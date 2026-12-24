@@ -3,53 +3,20 @@
 //! Settings -> Appearance -> Presets, shortcuts, plugin detail, and consent cards.
 
 use iris_core::locale::UiLocale;
+
 use iris_core::preset::{PresetOrigin, WorkspacePreset};
 use iris_core::settings::{DockStyle, WindowFrame};
 
 use crate::theme::builtin_theme_id;
 
-pub(in crate::ui) const fn default_preset_name(loc: UiLocale) -> &'static str {
-    loc.pick("默认工作区", "Default")
-}
+l10n!(pub(in crate::ui) default_preset_name => ("默认工作区", "Default Workspace"););
 
 pub(in crate::ui) fn preset_display_name(loc: UiLocale, preset: &WorkspacePreset) -> String {
-    match preset.id.as_str() {
-        "default" => default_preset_name(loc).to_owned(),
-        "cinema" => loc.pick("沉浸观影", "Cinema").to_owned(),
-        "study" => loc.pick("精听学习", "Study").to_owned(),
-        "compact" => loc.pick("小窗置顶", "Compact").to_owned(),
-        _ => preset.name.clone(),
-    }
+    preset.localized_name(loc).to_owned()
 }
 
 pub(in crate::ui) fn preset_display_description(loc: UiLocale, preset: &WorkspacePreset) -> String {
-    match preset.id.as_str() {
-        "default" => loc
-            .pick(
-                "恢复你的个人基线设置与默认工作区布局",
-                "Restore your personal baseline settings and default workspace",
-            )
-            .to_owned(),
-        "cinema" => loc
-            .pick(
-                "OLED 纯黑配色、无边框、悬浮胶囊控制栏、收起侧栏",
-                "Pure black OLED theme, frameless window, floating controls, sidebar hidden",
-            )
-            .to_owned(),
-        "study" => loc
-            .pick(
-                "3 秒精细快退快进、1.15× 字幕缩放、变速音调校正与目录展开",
-                "3s seek step, 1.15× subtitle scale, pitch correction, sidebar open",
-            )
-            .to_owned(),
-        "compact" => loc
-            .pick(
-                "640×360 小窗、窗口置顶、无边框与窗口贴合视频",
-                "640×360 compact window, always on top, frameless, fit to video",
-            )
-            .to_owned(),
-        _ => preset.description.clone(),
-    }
+    preset.localized_description(loc).to_owned()
 }
 
 pub(in crate::ui) fn pill_tooltip(loc: UiLocale, active_name: &str, modified: bool) -> String {
@@ -67,40 +34,18 @@ pub(in crate::ui) fn pill_tooltip(loc: UiLocale, active_name: &str, modified: bo
     }
 }
 
-pub(in crate::ui) const fn popover_title(loc: UiLocale) -> &'static str {
-    loc.pick("工作区预设", "Workspace Presets")
-}
-
-pub(in crate::ui) const fn section_builtin(loc: UiLocale) -> &'static str {
-    loc.pick("内置预设", "Built-in Presets")
-}
-
-pub(in crate::ui) const fn section_plugins(loc: UiLocale) -> &'static str {
-    loc.pick("插件模式", "Plugin Presets")
-}
-
-pub(in crate::ui) const fn section_custom(loc: UiLocale) -> &'static str {
-    loc.pick("我的预设", "My Presets")
-}
-
-pub(in crate::ui) const fn modified_badge(loc: UiLocale) -> &'static str {
-    loc.pick("已微调", "Modified")
-}
-
-pub(in crate::ui) const fn active_badge(loc: UiLocale) -> &'static str {
-    loc.pick("当前", "Active")
-}
-
-pub(in crate::ui) const fn builtin_origin_badge(loc: UiLocale) -> &'static str {
-    loc.pick("内置", "Built-in")
-}
-
-pub(in crate::ui) const fn custom_origin_badge(loc: UiLocale) -> &'static str {
-    loc.pick("自定义", "Custom")
-}
-
-pub(in crate::ui) const fn save_new_action(loc: UiLocale) -> &'static str {
-    loc.pick("+ 保存当前状态为新预设…", "+ Save Current as New Preset…")
+l10n! {
+    pub(in crate::ui), {
+        popover_title => ("工作区预设", "Workspace Presets");
+        section_builtin => ("内置预设", "Built-in Presets");
+        section_plugins => ("插件模式", "Plugin Presets");
+        section_custom => ("我的预设", "My Presets");
+        modified_badge => ("已微调", "Modified");
+        active_badge => ("当前", "Active");
+        builtin_origin_badge => ("内置", "Built-in");
+        custom_origin_badge => ("自定义", "Custom");
+        save_new_action => ("+ 保存当前状态为新预设…", "+ Save Current as New Preset…");
+    }
 }
 
 pub(in crate::ui) fn update_active_action(loc: UiLocale, name: &str) -> String {
@@ -110,75 +55,26 @@ pub(in crate::ui) fn update_active_action(loc: UiLocale, name: &str) -> String {
     }
 }
 
-pub(in crate::ui) const fn reapply_active_action(loc: UiLocale) -> &'static str {
-    loc.pick("↺ 还原到预设初始状态", "↺ Reset Preset Changes")
-}
+l10n! {
+    pub(in crate::ui), {
+        reapply_active_action => ("↺ 还原到预设初始状态", "↺ Reset Preset Changes");
+        manage_presets_action => ("管理全部预设…", "Manage Presets…");
+        return_default_preset_action => ("退回默认预设", "Return to Default Preset");
+        switch_preset_action => ("切换预设…", "Switch Preset…");
 
-pub(in crate::ui) const fn manage_presets_action(loc: UiLocale) -> &'static str {
-    loc.pick("管理全部预设…", "Manage Presets…")
-}
-
-pub(in crate::ui) const fn return_default_preset_action(loc: UiLocale) -> &'static str {
-    loc.pick("退回默认预设", "Return to Default Preset")
-}
-
-pub(in crate::ui) const fn switch_preset_action(loc: UiLocale) -> &'static str {
-    loc.pick("切换预设…", "Switch Preset…")
-}
-
-// ── Save / Edit dialogs ───────────────────────────────────────────────────────
-
-pub(in crate::ui) const fn save_dialog_title(loc: UiLocale) -> &'static str {
-    loc.pick("保存为新预设", "Save as New Preset")
-}
-
-pub(in crate::ui) const fn save_dialog_submit(loc: UiLocale) -> &'static str {
-    loc.pick("保存预设", "Save Preset")
-}
-
-pub(in crate::ui) const fn edit_dialog_title(loc: UiLocale) -> &'static str {
-    loc.pick("编辑预设信息", "Edit Preset")
-}
-
-pub(in crate::ui) const fn edit_dialog_submit(loc: UiLocale) -> &'static str {
-    loc.pick("保存修改", "Save Changes")
-}
-
-pub(in crate::ui) const fn name_label(loc: UiLocale) -> &'static str {
-    loc.pick("预设名称", "Preset Name")
-}
-
-pub(in crate::ui) const fn name_placeholder(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "例如：夜间追番、外语精听、双屏审片",
-        "e.g. Night Cinema, Language Study",
-    )
-}
-
-pub(in crate::ui) const fn desc_label(loc: UiLocale) -> &'static str {
-    loc.pick("简短说明（可选）", "Description (optional)")
-}
-
-pub(in crate::ui) const fn desc_placeholder(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "记录此预设的适用场景",
-        "Notes about when to use this preset",
-    )
-}
-
-pub(in crate::ui) const fn default_new_preset_name(loc: UiLocale) -> &'static str {
-    loc.pick("自定义预设", "Custom Preset")
-}
-
-pub(in crate::ui) const fn scope_heading(loc: UiLocale) -> &'static str {
-    loc.pick("要保存到此预设的内容", "Include in This Preset")
-}
-
-pub(in crate::ui) const fn scope_layout_label(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "界面与布局（主题、窗口与控制栏、缩放、侧栏、窗口置顶、OSD）",
-        "Appearance & Layout (theme, window & controls, UI scale, sidebar, pin, OSD)",
-    )
+        // ── Save / Edit dialogs ───────────────────────────────────────────────────────
+        save_dialog_title => ("保存为新预设", "Save as New Preset");
+        save_dialog_submit => ("保存预设", "Save Preset");
+        edit_dialog_title => ("编辑预设信息", "Edit Preset");
+        edit_dialog_submit => ("保存修改", "Save Changes");
+        name_label => ("预设名称", "Preset Name");
+        name_placeholder => ("例如：夜间追番、外语精听、双屏审片", "e.g. Night Cinema, Language Study");
+        desc_label => ("简短说明（可选）", "Description (optional)");
+        desc_placeholder => ("记录此预设的适用场景", "Notes about when to use this preset");
+        default_new_preset_name => ("自定义预设", "Custom Preset");
+        scope_heading => ("要保存到此预设的内容", "Include in This Preset");
+        scope_layout_label => ("界面与布局（主题、窗口与控制栏、缩放、侧栏、窗口置顶、OSD）", "Appearance & Layout (theme, window & controls, UI scale, sidebar, pin, OSD)");
+    }
 }
 
 pub(in crate::ui) fn scope_window_size_label(loc: UiLocale, size: Option<(f32, f32)>) -> String {
@@ -200,113 +96,31 @@ pub(in crate::ui) fn scope_window_size_label(loc: UiLocale, size: Option<(f32, f
     }
 }
 
-pub(in crate::ui) const fn scope_playback_label(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "播放、字幕与音频偏好（步长、播完行为、字幕样式、音效）",
-        "Playback, Subtitle & Audio preferences (seek step, EOF, subtitles, EQ)",
-    )
-}
+l10n! {
+    pub(in crate::ui), {
+        scope_playback_label => ("播放、字幕与音频偏好（步长、播完行为、字幕样式、音效）", "Playback, Subtitle & Audio preferences (seek step, EOF, subtitles, EQ)");
+        scope_plugins_label => ("插件启用 / 禁用状态", "Enabled / disabled plugin states");
+        scope_empty_error => ("请至少勾选一项要保存的预设维度", "Select at least one category to include in this preset");
+        name_empty_error => ("请输入预设名称", "Enter a preset name");
+        name_too_long_error => ("预设名称不能超过 64 字节（约 21 个中文字符）", "Preset name cannot exceed 64 UTF-8 bytes");
+        desc_too_long_error => ("预设说明不能超过 160 字节", "Preset description cannot exceed 160 UTF-8 bytes");
+        text_control_error => ("名称或说明包含不允许的控制字符", "Name or description contains disallowed control characters");
+        write_blocked_error => ("presets.json 处于损坏保护锁定状态，无法保存修改", "presets.json is write-protected due to a parse failure; changes cannot be saved");
+        save_preset_failed_error => ("保存预设失败（可能已达自定义预设数量上限或磁盘写入失败）", "Failed to save preset (custom preset limit reached or disk write error)");
 
-pub(in crate::ui) const fn scope_plugins_label(loc: UiLocale) -> &'static str {
-    loc.pick("插件启用 / 禁用状态", "Enabled / disabled plugin states")
-}
-
-pub(in crate::ui) const fn scope_empty_error(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "请至少勾选一项要保存的预设维度",
-        "Select at least one category to include in this preset",
-    )
-}
-
-pub(in crate::ui) const fn name_empty_error(loc: UiLocale) -> &'static str {
-    loc.pick("请输入预设名称", "Enter a preset name")
-}
-
-pub(in crate::ui) const fn name_too_long_error(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "预设名称不能超过 64 字节（约 21 个中文字符）",
-        "Preset name cannot exceed 64 UTF-8 bytes",
-    )
-}
-
-pub(in crate::ui) const fn desc_too_long_error(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "预设说明不能超过 160 字节",
-        "Preset description cannot exceed 160 UTF-8 bytes",
-    )
-}
-
-pub(in crate::ui) const fn text_control_error(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "名称或说明包含不允许的控制字符",
-        "Name or description contains disallowed control characters",
-    )
-}
-
-pub(in crate::ui) const fn write_blocked_error(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "presets.json 处于损坏保护锁定状态，无法保存修改",
-        "presets.json is write-protected due to a parse failure; changes cannot be saved",
-    )
-}
-
-pub(in crate::ui) const fn save_preset_failed_error(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "保存预设失败（可能已达自定义预设数量上限或磁盘写入失败）",
-        "Failed to save preset (custom preset limit reached or disk write error)",
-    )
-}
-
-// ── Settings -> Appearance -> Presets ─────────────────────────────────────────
-
-pub(in crate::ui) const fn settings_heading(loc: UiLocale) -> &'static str {
-    loc.pick("工作区预设与插件模式", "Workspace Presets & Plugin Modes")
-}
-
-pub(in crate::ui) const fn settings_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "一键切换界面、布局、播放偏好与插件模式；切回「默认工作区」始终还原你的个人基线设置。",
-        "Switch appearance, layout, playback preferences, and plugin modes in one click; returning to Default always restores your personal baseline.",
-    )
-}
-
-pub(in crate::ui) const fn active_card_label(loc: UiLocale) -> &'static str {
-    loc.pick("当前生效预设", "Active Preset")
-}
-
-pub(in crate::ui) const fn save_current_btn(loc: UiLocale) -> &'static str {
-    loc.pick("保存当前为新预设", "Save Current as Preset")
-}
-
-pub(in crate::ui) const fn switch_btn(loc: UiLocale) -> &'static str {
-    loc.pick("切换", "Switch")
-}
-
-pub(in crate::ui) const fn update_btn(loc: UiLocale) -> &'static str {
-    loc.pick("覆盖更新", "Update")
-}
-
-pub(in crate::ui) const fn reapply_btn(loc: UiLocale) -> &'static str {
-    loc.pick("还原预设", "Reapply")
-}
-
-pub(in crate::ui) const fn duplicate_btn(loc: UiLocale) -> &'static str {
-    loc.pick("复制为自定义", "Duplicate")
-}
-
-pub(in crate::ui) const fn edit_btn(loc: UiLocale) -> &'static str {
-    loc.pick("编辑", "Edit")
-}
-
-pub(in crate::ui) const fn delete_btn(loc: UiLocale) -> &'static str {
-    loc.pick("删除", "Delete")
-}
-
-pub(in crate::ui) const fn custom_empty_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "尚未保存自定义预设。调整好主题、侧栏、播放参数后，点击右上角预设下拉菜单或上方按钮即可保存。",
-        "No custom presets yet. Adjust your theme, sidebar, or playback settings, then save from the top-right preset switcher or the button above.",
-    )
+        // ── Settings -> Appearance -> Presets ─────────────────────────────────────────
+        settings_heading => ("工作区预设与插件模式", "Workspace Presets & Plugin Modes");
+        settings_hint => ("一键切换界面、布局、播放偏好与插件模式；切回「默认工作区」始终还原你的个人基线设置。", "Switch appearance, layout, playback preferences, and plugin modes in one click; returning to Default always restores your personal baseline.");
+        active_card_label => ("当前生效预设", "Active Preset");
+        save_current_btn => ("保存当前为新预设", "Save Current as Preset");
+        switch_btn => ("切换", "Switch");
+        update_btn => ("覆盖更新", "Update");
+        reapply_btn => ("还原预设", "Reapply");
+        duplicate_btn => ("复制为自定义", "Duplicate");
+        edit_btn => ("编辑", "Edit");
+        delete_btn => ("删除", "Delete");
+        custom_empty_hint => ("尚未保存自定义预设。调整好主题、侧栏、播放参数后，点击右上角预设下拉菜单或上方按钮即可保存。", "No custom presets yet. Adjust your theme, sidebar, or playback settings, then save from the top-right preset switcher or the button above.");
+    }
 }
 
 pub(in crate::ui) fn duplicate_copy_name(loc: UiLocale, source_name: &str) -> String {
@@ -350,6 +164,12 @@ pub(in crate::ui) fn preset_summary_tags(loc: UiLocale, preset: &WorkspacePreset
                 .to_owned(),
             );
         }
+        if layout.dock_precision_controls == Some(true) {
+            tags.push(
+                loc.pick("控制栏精修工具", "Dock Precision Controls")
+                    .to_owned(),
+            );
+        }
         if let Some(size) = layout.ui_size {
             tags.push(ui_size_label(size, loc));
         }
@@ -382,16 +202,12 @@ pub(in crate::ui) fn preset_origin_badge(loc: UiLocale, origin: &PresetOrigin) -
 
 // ── Shortcuts & Palette ───────────────────────────────────────────────────────
 
-pub(in crate::ui) const fn preset_shortcuts_section(loc: UiLocale) -> &'static str {
-    loc.pick("工作区预设直达", "Workspace Preset Shortcuts")
-}
-
-pub(in crate::ui) const fn preset_shortcut_filter_chip(loc: UiLocale) -> &'static str {
-    loc.pick("预设", "Presets")
-}
-
-pub(in crate::ui) const fn preset_shortcut_badge(loc: UiLocale) -> &'static str {
-    loc.pick("预设", "Preset")
+l10n! {
+    pub(in crate::ui), {
+        preset_shortcuts_section => ("工作区预设直达", "Workspace Preset Shortcuts");
+        preset_shortcut_filter_chip => ("预设", "Presets");
+        preset_shortcut_badge => ("预设", "Preset");
+    }
 }
 
 pub(in crate::ui) const PRESET_SHORTCUT_KEYWORDS: &str = "preset workspace mode 预设 模式 工作区";
@@ -408,36 +224,17 @@ pub(in crate::ui) fn palette_preset_title(loc: UiLocale, name: &str, active: boo
     }
 }
 
-pub(in crate::ui) const fn palette_save_preset_title(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "预设：保存当前状态为新预设…",
-        "Preset: Save Current as New Preset…",
-    )
-}
+l10n! {
+    pub(in crate::ui), {
+        palette_save_preset_title => ("预设：保存当前状态为新预设…", "Preset: Save Current as New Preset…");
+        palette_save_preset_sub => ("捕获当前主题、布局、播放参数或插件状态，便于右上角一键切换", "Capture current theme, layout, playback, or plugin state for quick switching");
 
-pub(in crate::ui) const fn palette_save_preset_sub(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "捕获当前主题、布局、播放参数或插件状态，便于右上角一键切换",
-        "Capture current theme, layout, playback, or plugin state for quick switching",
-    )
-}
-
-// ── Plugin detail & consent ───────────────────────────────────────────────────
-
-pub(in crate::ui) const fn consent_presets_heading(loc: UiLocale) -> &'static str {
-    loc.pick("包含的工作区预设", "Workspace Preset Included")
-}
-
-pub(in crate::ui) const fn plugin_contrib_presets_title(loc: UiLocale) -> &'static str {
-    loc.pick("工作区预设", "Workspace Preset")
-}
-
-pub(in crate::ui) const fn plugin_contrib_preset_apply_btn(loc: UiLocale) -> &'static str {
-    loc.pick("启用预设", "Apply Preset")
-}
-
-pub(in crate::ui) const fn plugin_contrib_preset_exit_btn(loc: UiLocale) -> &'static str {
-    loc.pick("当前生效 · 退出", "Active · Exit")
+        // ── Plugin detail & consent ───────────────────────────────────────────────────
+        consent_presets_heading => ("包含的工作区预设", "Workspace Preset Included");
+        plugin_contrib_presets_title => ("工作区预设", "Workspace Preset");
+        plugin_contrib_preset_apply_btn => ("启用预设", "Apply Preset");
+        plugin_contrib_preset_exit_btn => ("当前生效 · 退出", "Active · Exit");
+    }
 }
 
 pub(in crate::ui) fn plugin_contrib_presets_desc(
@@ -512,11 +309,36 @@ pub(in crate::ui) fn deleted_toast(loc: UiLocale, name: &str) -> String {
     }
 }
 
-pub(in crate::ui) const fn fallback_default_toast(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "当前插件预设已不可用，已回退到默认工作区",
-        "Active plugin preset is no longer available; restored Default workspace",
-    )
+l10n! {
+    pub(in crate::ui), {
+        fallback_default_toast => ("当前插件预设已不可用，已回退到默认工作区", "Active plugin preset is no longer available; restored Default workspace");
+
+        // ── Preset active-stream conflict guard ───────────────────────────────────────
+        stream_guard_title => ("Iris · 切换预设将中断其他窗口的播放流", "Iris · Switching Preset Will Interrupt Active Streams");
+    }
+}
+
+pub(in crate::ui) fn stream_guard_desc(
+    loc: UiLocale,
+    preset_name: &str,
+    affected_count: usize,
+) -> String {
+    match loc {
+        UiLocale::ZhHans => format!(
+            "切换到「{preset_name}」会停用正在为其他窗口供流的 {affected_count} 个插件。继续切换将立即中断这些窗口的远程播放。"
+        ),
+        UiLocale::En => format!(
+            "Switching to \"{preset_name}\" will disable {affected_count} plugin(s) currently streaming media in other windows. Continuing will interrupt those streams."
+        ),
+    }
+}
+
+l10n! {
+    pub(in crate::ui), {
+        stream_guard_plugins_heading => ("受影响的供流插件", "Affected Streaming Plugins");
+        stream_guard_confirm_btn => ("仍然切换预设", "Switch Anyway");
+        stream_guard_cancel_btn => ("取消切换", "Cancel");
+    }
 }
 
 pub(crate) fn ui_size_label(size: iris_core::settings::UiSize, loc: UiLocale) -> String {
@@ -753,6 +575,22 @@ mod tests {
                 switch_preset_action(UiLocale::ZhHans),
                 switch_preset_action(UiLocale::En),
             ),
+            (
+                stream_guard_title(UiLocale::ZhHans),
+                stream_guard_title(UiLocale::En),
+            ),
+            (
+                stream_guard_plugins_heading(UiLocale::ZhHans),
+                stream_guard_plugins_heading(UiLocale::En),
+            ),
+            (
+                stream_guard_confirm_btn(UiLocale::ZhHans),
+                stream_guard_confirm_btn(UiLocale::En),
+            ),
+            (
+                stream_guard_cancel_btn(UiLocale::ZhHans),
+                stream_guard_cancel_btn(UiLocale::En),
+            ),
         ];
         for &(zh, en) in static_pairs {
             assert!(!zh.is_empty() && !en.is_empty() && zh != en);
@@ -764,8 +602,12 @@ mod tests {
             let desc_en = preset_display_description(UiLocale::En, &preset);
             assert!(!name_en.is_empty() && !has_cjk(&name_en));
             assert!(!desc_en.is_empty() && !has_cjk(&desc_en));
-            for tag in preset_summary_tags(UiLocale::En, &preset) {
-                assert!(!has_cjk(&tag), "unexpected CJK in EN tag: {tag}");
+            let tags_en = preset_summary_tags(UiLocale::En, &preset);
+            for tag in &tags_en {
+                assert!(!has_cjk(tag), "unexpected CJK in EN tag: {tag}");
+            }
+            if preset.id == "study" {
+                assert!(tags_en.contains(&"Dock Precision Controls".to_owned()));
             }
         }
 
@@ -806,6 +648,7 @@ mod tests {
             renamed_toast(UiLocale::En, "Night"),
             duplicated_toast(UiLocale::En, "Night"),
             deleted_toast(UiLocale::En, "Night"),
+            stream_guard_desc(UiLocale::En, "Cinema", 2),
         ];
         for s in en_dynamic {
             assert!(!s.is_empty() && !has_cjk(&s), "unexpected CJK in EN: {s}");

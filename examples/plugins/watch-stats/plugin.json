@@ -2,7 +2,7 @@
   "id": "example.watch-stats",
   "name": "窗口观影计时与媒体概览",
   "version": "0.1.0",
-  "api_version": "0.0.2",
+  "api_version": "0.1.1",
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",

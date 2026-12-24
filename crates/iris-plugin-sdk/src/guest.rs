@@ -141,7 +141,10 @@ pub fn fail_stream(request: Id, error: ErrorCode) -> Result<(), ErrorCode> {
 }
 
 pub fn crypto(spec: &CryptoSpec, input: &[u8], out_cap: usize) -> Result<Vec<u8>, ErrorCode> {
-    if input.len() > CHUNK_LIMIT + 16 || out_cap > CHUNK_LIMIT + 16 {
+    // The host ABI accepts at most CHUNK_LIMIT input bytes. AEAD tags can
+    // expand the output by 16 bytes, so only the output capacity uses the
+    // larger bound.
+    if input.len() > CHUNK_LIMIT || out_cap > CHUNK_LIMIT + 16 {
         return Err(ErrorCode::QuotaExceeded);
     }
     let spec_bytes = crate::json::encode(spec, MESSAGE_LIMIT)?;

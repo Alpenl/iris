@@ -1,10 +1,14 @@
 //! Bounded JSON validation and serialization shared by host stores, updater, and protocol-2 runtime.
-//! Validates nesting depth, byte size, finite floats, and duplicate keys before decoding.
+//! Validates nesting depth, byte size, finite floats, and duplicate keys in a single pass.
 
-use serde::de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
-use std::borrow::Cow;
+use serde::de::{
+    self, DeserializeOwned, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess,
+    Visitor,
+};
+use std::borrow::{Borrow, Cow};
 use std::collections::BTreeSet;
 use std::fmt;
+use std::marker::PhantomData;
 
 pub const JSON_DEPTH_LIMIT: usize = 32;
 
@@ -30,6 +34,12 @@ impl std::error::Error for BoundedJsonError {}
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct BorrowedKey<'de>(Cow<'de, str>);
 
+impl Borrow<str> for BorrowedKey<'_> {
+    fn borrow(&self) -> &str {
+        self.0.as_ref()
+    }
+}
+
 impl<'de> de::Deserialize<'de> for BorrowedKey<'de> {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct KeyVisitor;
@@ -52,64 +62,739 @@ impl<'de> de::Deserialize<'de> for BorrowedKey<'de> {
     }
 }
 
-struct Bounded(usize);
+const INLINE_KEY_CAP: usize = 8;
 
-impl<'de> DeserializeSeed<'de> for Bounded {
-    type Value = ();
-    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
-        if self.0 > JSON_DEPTH_LIMIT {
-            return Err(de::Error::custom("JSON nesting limit"));
+enum KeySet<'de> {
+    Inline {
+        len: usize,
+        keys: [BorrowedKey<'de>; INLINE_KEY_CAP],
+    },
+    Spilled(BTreeSet<BorrowedKey<'de>>),
+}
+
+impl<'de> KeySet<'de> {
+    fn new() -> Self {
+        Self::Inline {
+            len: 0,
+            keys: [const { BorrowedKey(Cow::Borrowed("")) }; INLINE_KEY_CAP],
         }
-        d.deserialize_any(self)
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        match self {
+            Self::Inline { len, keys } => keys[..*len].iter().any(|k| k.0.as_ref() == key),
+            Self::Spilled(set) => set.contains(key),
+        }
+    }
+
+    fn insert(&mut self, key: BorrowedKey<'de>) -> bool {
+        match self {
+            Self::Inline { len, keys } => {
+                if keys[..*len].iter().any(|k| k.0 == key.0) {
+                    return false;
+                }
+                if *len < INLINE_KEY_CAP {
+                    keys[*len] = key;
+                    *len += 1;
+                    return true;
+                }
+                let mut set = BTreeSet::new();
+                for slot in keys.iter_mut() {
+                    set.insert(std::mem::replace(slot, BorrowedKey(Cow::Borrowed(""))));
+                }
+                let inserted = set.insert(key);
+                *self = Self::Spilled(set);
+                inserted
+            }
+            Self::Spilled(set) => set.insert(key),
+        }
     }
 }
 
-impl<'de> Visitor<'de> for Bounded {
-    type Value = ();
+enum KeyStr<'de, 'a> {
+    Borrowed(&'de str),
+    Owned(&'a str),
+}
+
+impl KeyStr<'_, '_> {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(s) => s,
+        }
+    }
+}
+
+struct KeyDeserializer<'de, 'a, E> {
+    key: KeyStr<'de, 'a>,
+    _err: PhantomData<fn() -> E>,
+}
+
+impl<'de, 'a, E: de::Error> KeyDeserializer<'de, 'a, E> {
+    fn borrowed(s: &'de str) -> Self {
+        Self {
+            key: KeyStr::Borrowed(s),
+            _err: PhantomData,
+        }
+    }
+
+    fn owned(s: &'a str) -> Self {
+        Self {
+            key: KeyStr::Owned(s),
+            _err: PhantomData,
+        }
+    }
+
+    fn parse_int<T: std::str::FromStr>(&self, expected: &dyn de::Expected) -> Result<T, E> {
+        let s = self.key.as_str();
+        if s.starts_with('+') || s.trim() != s {
+            return Err(E::invalid_value(de::Unexpected::Str(s), expected));
+        }
+        s.parse::<T>()
+            .map_err(|_| E::invalid_value(de::Unexpected::Str(s), expected))
+    }
+
+    fn parse_float(&self, expected: &dyn de::Expected) -> Result<f64, E> {
+        let s = self.key.as_str();
+        if s.is_empty() || s.trim() != s {
+            return Err(E::invalid_value(de::Unexpected::Str(s), expected));
+        }
+        let mut d = serde_json::Deserializer::from_str(s);
+        let v = <f64 as de::Deserialize>::deserialize(&mut d)
+            .map_err(|_| E::invalid_value(de::Unexpected::Str(s), expected))?;
+        d.end()
+            .map_err(|_| E::invalid_value(de::Unexpected::Str(s), expected))?;
+        if !v.is_finite() {
+            return Err(E::custom("non-finite value"));
+        }
+        Ok(v)
+    }
+}
+
+macro_rules! forward_key_to_str {
+    ($($method:ident),* $(,)?) => {
+        $(
+            fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                self.deserialize_str(visitor)
+            }
+        )*
+    };
+}
+
+macro_rules! key_int_deserializers {
+    ($(($method:ident, $ty:ty, $visit:ident)),* $(,)?) => {
+        $(
+            fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                let v: $ty = self.parse_int(&visitor)?;
+                visitor.$visit(v)
+            }
+        )*
+    };
+}
+
+impl<'de, 'a, E: de::Error> de::Deserializer<'de> for KeyDeserializer<'de, 'a, E> {
+    type Error = E;
+
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.key {
+            KeyStr::Borrowed(s) => visitor.visit_borrowed_str(s),
+            KeyStr::Owned(s) => visitor.visit_str(s),
+        }
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_unit()
+    }
+
+    fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.key.as_str() {
+            "true" => visitor.visit_bool(true),
+            "false" => visitor.visit_bool(false),
+            other => Err(E::invalid_value(de::Unexpected::Str(other), &visitor)),
+        }
+    }
+
+    key_int_deserializers!(
+        (deserialize_i8, i8, visit_i8),
+        (deserialize_i16, i16, visit_i16),
+        (deserialize_i32, i32, visit_i32),
+        (deserialize_i64, i64, visit_i64),
+        (deserialize_i128, i128, visit_i128),
+        (deserialize_u8, u8, visit_u8),
+        (deserialize_u16, u16, visit_u16),
+        (deserialize_u32, u32, visit_u32),
+        (deserialize_u64, u64, visit_u64),
+        (deserialize_u128, u128, visit_u128),
+    );
+
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let v = self.parse_float(&visitor)? as f32;
+        if !v.is_finite() {
+            return Err(E::custom("non-finite value"));
+        }
+        visitor.visit_f32(v)
+    }
+
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let v = self.parse_float(&visitor)?;
+        visitor.visit_f64(v)
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_some(self)
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.key {
+            KeyStr::Borrowed(s) => visitor.visit_enum(de::value::BorrowedStrDeserializer::new(s)),
+            KeyStr::Owned(s) => visitor.visit_enum(de::value::StrDeserializer::new(s)),
+        }
+    }
+
+    fn deserialize_unit_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_str(visitor)
+    }
+
+    fn deserialize_tuple<V: Visitor<'de>>(
+        self,
+        _len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_str(visitor)
+    }
+
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_str(visitor)
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_str(visitor)
+    }
+
+    forward_key_to_str!(
+        deserialize_any,
+        deserialize_char,
+        deserialize_string,
+        deserialize_bytes,
+        deserialize_byte_buf,
+        deserialize_unit,
+        deserialize_seq,
+        deserialize_map,
+        deserialize_identifier,
+    );
+}
+
+struct ValidatingDeserializer<D> {
+    inner: D,
+    depth: usize,
+}
+
+struct ValidatingSeed<T> {
+    inner: T,
+    depth: usize,
+}
+
+impl<'de, T: DeserializeSeed<'de>> DeserializeSeed<'de> for ValidatingSeed<T> {
+    type Value = T::Value;
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        if self.depth > JSON_DEPTH_LIMIT {
+            return Err(de::Error::custom("JSON nesting limit"));
+        }
+        self.inner.deserialize(ValidatingDeserializer {
+            inner: deserializer,
+            depth: self.depth,
+        })
+    }
+}
+
+struct ValidatingVisitor<V> {
+    inner: V,
+    depth: usize,
+}
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for ValidatingVisitor<V> {
+    type Value = V::Value;
+
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("bounded JSON")
+        self.inner.expecting(f)
     }
-    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
-        Ok(())
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        self.inner.visit_bool(v)
     }
-    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
-        Ok(())
+
+    fn visit_i8<E: de::Error>(self, v: i8) -> Result<Self::Value, E> {
+        self.inner.visit_i8(v)
     }
-    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
-        Ok(())
+
+    fn visit_i16<E: de::Error>(self, v: i16) -> Result<Self::Value, E> {
+        self.inner.visit_i16(v)
     }
-    fn visit_f64<E: de::Error>(self, v: f64) -> Result<(), E> {
+
+    fn visit_i32<E: de::Error>(self, v: i32) -> Result<Self::Value, E> {
+        self.inner.visit_i32(v)
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        self.inner.visit_i64(v)
+    }
+
+    fn visit_i128<E: de::Error>(self, v: i128) -> Result<Self::Value, E> {
+        self.inner.visit_i128(v)
+    }
+
+    fn visit_u8<E: de::Error>(self, v: u8) -> Result<Self::Value, E> {
+        self.inner.visit_u8(v)
+    }
+
+    fn visit_u16<E: de::Error>(self, v: u16) -> Result<Self::Value, E> {
+        self.inner.visit_u16(v)
+    }
+
+    fn visit_u32<E: de::Error>(self, v: u32) -> Result<Self::Value, E> {
+        self.inner.visit_u32(v)
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        self.inner.visit_u64(v)
+    }
+
+    fn visit_u128<E: de::Error>(self, v: u128) -> Result<Self::Value, E> {
+        self.inner.visit_u128(v)
+    }
+
+    fn visit_f32<E: de::Error>(self, v: f32) -> Result<Self::Value, E> {
         if v.is_finite() {
-            Ok(())
+            self.inner.visit_f32(v)
         } else {
             Err(E::custom("non-finite value"))
         }
     }
-    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
-        Ok(())
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        if v.is_finite() {
+            self.inner.visit_f64(v)
+        } else {
+            Err(E::custom("non-finite value"))
+        }
     }
-    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
-        Ok(())
+
+    fn visit_char<E: de::Error>(self, v: char) -> Result<Self::Value, E> {
+        self.inner.visit_char(v)
     }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        if self.0 >= JSON_DEPTH_LIMIT {
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        self.inner.visit_str(v)
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+        self.inner.visit_borrowed_str(v)
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        self.inner.visit_string(v)
+    }
+
+    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+        self.inner.visit_bytes(v)
+    }
+
+    fn visit_borrowed_bytes<E: de::Error>(self, v: &'de [u8]) -> Result<Self::Value, E> {
+        self.inner.visit_borrowed_bytes(v)
+    }
+
+    fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+        self.inner.visit_byte_buf(v)
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.inner.visit_none()
+    }
+
+    fn visit_some<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        self.inner.visit_some(ValidatingDeserializer {
+            inner: deserializer,
+            depth: self.depth,
+        })
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.inner.visit_unit()
+    }
+
+    fn visit_newtype_struct<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        self.inner.visit_newtype_struct(ValidatingDeserializer {
+            inner: deserializer,
+            depth: self.depth,
+        })
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        if self.depth >= JSON_DEPTH_LIMIT {
             return Err(de::Error::custom("JSON nesting limit"));
         }
-        while seq.next_element_seed(Bounded(self.0 + 1))?.is_some() {}
-        Ok(())
+        self.inner.visit_seq(ValidatingSeqAccess {
+            inner: seq,
+            depth: self.depth + 1,
+        })
     }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        if self.0 >= JSON_DEPTH_LIMIT {
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        if self.depth >= JSON_DEPTH_LIMIT {
             return Err(de::Error::custom("JSON nesting limit"));
         }
-        let mut keys = BTreeSet::new();
-        while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
-            if !keys.insert(key) {
-                return Err(de::Error::custom("duplicate key"));
+        self.inner.visit_map(ValidatingMapAccess {
+            inner: map,
+            depth: self.depth + 1,
+            keys: KeySet::new(),
+        })
+    }
+
+    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+        self.inner.visit_enum(ValidatingEnumAccess {
+            inner: data,
+            depth: self.depth,
+        })
+    }
+}
+
+struct ValidatingSeqAccess<A> {
+    inner: A,
+    depth: usize,
+}
+
+impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for ValidatingSeqAccess<A> {
+    type Error = A::Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Self::Error> {
+        self.inner.next_element_seed(ValidatingSeed {
+            inner: seed,
+            depth: self.depth,
+        })
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        self.inner.size_hint()
+    }
+}
+
+struct ValidatingMapAccess<'de, A> {
+    inner: A,
+    depth: usize,
+    keys: KeySet<'de>,
+}
+
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for ValidatingMapAccess<'de, A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        let Some(key) = self.inner.next_key::<BorrowedKey<'de>>()? else {
+            return Ok(None);
+        };
+        match key.0 {
+            Cow::Borrowed(s) => {
+                if !self.keys.insert(BorrowedKey(Cow::Borrowed(s))) {
+                    return Err(de::Error::custom("duplicate key"));
+                }
+                seed.deserialize(KeyDeserializer::borrowed(s)).map(Some)
             }
-            map.next_value_seed(Bounded(self.0 + 1))?;
+            Cow::Owned(s) => {
+                if self.keys.contains(&s) {
+                    return Err(de::Error::custom("duplicate key"));
+                }
+                let out = seed.deserialize(KeyDeserializer::owned(&s))?;
+                self.keys.insert(BorrowedKey(Cow::Owned(s)));
+                Ok(Some(out))
+            }
         }
-        Ok(())
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.next_value_seed(ValidatingSeed {
+            inner: seed,
+            depth: self.depth,
+        })
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        self.inner.size_hint()
+    }
+}
+
+struct ValidatingEnumAccess<A> {
+    inner: A,
+    depth: usize,
+}
+
+impl<'de, A: EnumAccess<'de>> EnumAccess<'de> for ValidatingEnumAccess<A> {
+    type Error = A::Error;
+    type Variant = ValidatingVariantAccess<A::Variant>;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, Self::Variant), Self::Error> {
+        let (val, variant) = self.inner.variant_seed(seed)?;
+        Ok((
+            val,
+            ValidatingVariantAccess {
+                inner: variant,
+                depth: self.depth,
+            },
+        ))
+    }
+}
+
+struct ValidatingVariantAccess<V> {
+    inner: V,
+    depth: usize,
+}
+
+impl<'de, V: VariantAccess<'de>> VariantAccess<'de> for ValidatingVariantAccess<V> {
+    type Error = V::Error;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+        self.inner.unit_variant()
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+        self,
+        seed: T,
+    ) -> Result<T::Value, Self::Error> {
+        if self.depth >= JSON_DEPTH_LIMIT {
+            return Err(de::Error::custom("JSON nesting limit"));
+        }
+        self.inner.newtype_variant_seed(ValidatingSeed {
+            inner: seed,
+            depth: self.depth + 1,
+        })
+    }
+
+    fn tuple_variant<Vis: Visitor<'de>>(
+        self,
+        len: usize,
+        visitor: Vis,
+    ) -> Result<Vis::Value, Self::Error> {
+        if self.depth >= JSON_DEPTH_LIMIT {
+            return Err(de::Error::custom("JSON nesting limit"));
+        }
+        self.inner.tuple_variant(
+            len,
+            ValidatingVisitor {
+                inner: visitor,
+                depth: self.depth + 1,
+            },
+        )
+    }
+
+    fn struct_variant<Vis: Visitor<'de>>(
+        self,
+        fields: &'static [&'static str],
+        visitor: Vis,
+    ) -> Result<Vis::Value, Self::Error> {
+        if self.depth >= JSON_DEPTH_LIMIT {
+            return Err(de::Error::custom("JSON nesting limit"));
+        }
+        self.inner.struct_variant(
+            fields,
+            ValidatingVisitor {
+                inner: visitor,
+                depth: self.depth + 1,
+            },
+        )
+    }
+}
+
+macro_rules! wrap_deserializer_methods {
+    ($($method:ident),* $(,)?) => {
+        $(
+            fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                self.inner.$method(ValidatingVisitor {
+                    inner: visitor,
+                    depth: self.depth,
+                })
+            }
+        )*
+    };
+}
+
+impl<'de, D: de::Deserializer<'de>> de::Deserializer<'de> for ValidatingDeserializer<D> {
+    type Error = D::Error;
+
+    wrap_deserializer_methods!(
+        deserialize_any,
+        deserialize_bool,
+        deserialize_i8,
+        deserialize_i16,
+        deserialize_i32,
+        deserialize_i64,
+        deserialize_i128,
+        deserialize_u8,
+        deserialize_u16,
+        deserialize_u32,
+        deserialize_u64,
+        deserialize_u128,
+        deserialize_f32,
+        deserialize_f64,
+        deserialize_char,
+        deserialize_str,
+        deserialize_string,
+        deserialize_bytes,
+        deserialize_byte_buf,
+        deserialize_option,
+        deserialize_unit,
+        deserialize_seq,
+        deserialize_map,
+        deserialize_identifier,
+    );
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        // Must NOT delegate to `inner.deserialize_ignored_any`, which skips
+        // duplicate-key, nesting-depth, and float validation inside ignored values.
+        self.inner.deserialize_any(ValidatingVisitor {
+            inner: visitor,
+            depth: self.depth,
+        })
+    }
+
+    fn deserialize_unit_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_unit_struct(
+            name,
+            ValidatingVisitor {
+                inner: visitor,
+                depth: self.depth,
+            },
+        )
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_newtype_struct(
+            name,
+            ValidatingVisitor {
+                inner: visitor,
+                depth: self.depth,
+            },
+        )
+    }
+
+    fn deserialize_tuple<V: Visitor<'de>>(
+        self,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_tuple(
+            len,
+            ValidatingVisitor {
+                inner: visitor,
+                depth: self.depth,
+            },
+        )
+    }
+
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_tuple_struct(
+            name,
+            len,
+            ValidatingVisitor {
+                inner: visitor,
+                depth: self.depth,
+            },
+        )
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_struct(
+            name,
+            fields,
+            ValidatingVisitor {
+                inner: visitor,
+                depth: self.depth,
+            },
+        )
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_enum(
+            name,
+            variants,
+            ValidatingVisitor {
+                inner: visitor,
+                depth: self.depth,
+            },
+        )
+    }
+
+    fn is_human_readable(&self) -> bool {
+        self.inner.is_human_readable()
     }
 }
 
@@ -118,12 +803,13 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8], limit: usize) -> Result<T, Boun
         return Err(BoundedJsonError::QuotaExceeded);
     }
     let mut d = serde_json::Deserializer::from_slice(bytes);
-    Bounded(0)
-        .deserialize(&mut d)
-        .map_err(|_| BoundedJsonError::Invalid)?;
+    let value = T::deserialize(ValidatingDeserializer {
+        inner: &mut d,
+        depth: 0,
+    })
+    .map_err(|_| BoundedJsonError::Invalid)?;
     d.end().map_err(|_| BoundedJsonError::Invalid)?;
-    T::deserialize(&mut serde_json::Deserializer::from_slice(bytes))
-        .map_err(|_| BoundedJsonError::Invalid)
+    Ok(value)
 }
 
 /// Bounds the serialized representation, including escaping, before allocating it.
@@ -147,7 +833,7 @@ pub fn encode<T: serde::Serialize>(value: &T, limit: usize) -> Result<Vec<u8>, B
         }
     }
     let mut writer = Writer {
-        bytes: Vec::new(),
+        bytes: Vec::with_capacity(limit.min(256)),
         limit,
         exceeded: false,
     };
@@ -169,31 +855,70 @@ pub fn decode_exact<T: DeserializeOwned + serde::Serialize>(
     bytes: &[u8],
     limit: usize,
 ) -> Result<T, BoundedJsonError> {
-    let wire: serde_json::Value = decode(bytes, limit)?;
-    let value: T = serde_json::from_slice(bytes).map_err(|_| BoundedJsonError::Invalid)?;
-    let normalized = serde_json::to_value(&value).map_err(|_| BoundedJsonError::Invalid)?;
-    fn known(input: &serde_json::Value, normalized: &serde_json::Value) -> bool {
-        match (input, normalized) {
-            (serde_json::Value::Object(a), serde_json::Value::Object(b)) => a
-                .iter()
-                .all(|(key, value)| b.get(key).is_some_and(|other| known(value, other))),
-            (serde_json::Value::Array(a), serde_json::Value::Array(b)) => {
-                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| known(a, b))
+    let value: T = decode(bytes, limit)?;
+    if !bytes.contains(&b'{') && !bytes.contains(&b'[') {
+        value
+            .serialize(exact_check::SinkSerializer)
+            .map_err(|_| BoundedJsonError::Invalid)?;
+        return Ok(value);
+    }
+    let (arena, root) =
+        exact_check::ShapeArena::parse(bytes).map_err(|_| BoundedJsonError::Invalid)?;
+    value
+        .serialize(exact_check::ShapeCheckSerializer {
+            arena: &arena,
+            node: root,
+        })
+        .map_err(|_| BoundedJsonError::Invalid)?;
+    Ok(value)
+}
+
+/// Bounds the serialized representation while pre-sizing the output buffer up to `limit`.
+pub fn encode_with_capacity<T: serde::Serialize>(
+    value: &T,
+    limit: usize,
+    initial_capacity: usize,
+) -> Result<Vec<u8>, BoundedJsonError> {
+    struct Writer {
+        bytes: Vec<u8>,
+        limit: usize,
+        exceeded: bool,
+    }
+    impl std::io::Write for Writer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+                self.exceeded = true;
+                return Err(std::io::ErrorKind::OutOfMemory.into());
             }
-            _ => true,
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
     }
-    if known(&wire, &normalized) {
-        Ok(value)
-    } else {
-        Err(BoundedJsonError::Invalid)
+    let mut writer = Writer {
+        bytes: Vec::with_capacity(initial_capacity.min(limit)),
+        limit,
+        exceeded: false,
+    };
+    if serde_json::to_writer(&mut writer, value).is_err() {
+        return Err(if writer.exceeded {
+            BoundedJsonError::QuotaExceeded
+        } else {
+            BoundedJsonError::Invalid
+        });
     }
+    Ok(writer.bytes)
 }
+
+mod exact_check;
 
 #[cfg(test)]
 mod tests {
-    use super::{BoundedJsonError, decode, decode_exact, encode};
+    use super::{BoundedJsonError, JSON_DEPTH_LIMIT, decode, decode_exact, encode};
     use serde::{Deserialize, Serialize};
+    use std::collections::BTreeMap;
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -210,6 +935,19 @@ mod tests {
         SetSpeed { speed: f64 },
     }
 
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct PermissiveStruct {
+        keep: i32,
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    enum ExternalEnum {
+        Unit,
+        Newtype(Box<ExternalEnum>),
+        Struct { x: i32 },
+        Tuple(i32, i32),
+    }
+
     #[test]
     fn rejects_duplicate_keys_depth_and_escaped_overflow() {
         assert_eq!(
@@ -221,13 +959,86 @@ mod tests {
             decode::<serde_json::Value>(br#"{"a":1,"\u0061":2}"#, 65536),
             Err(BoundedJsonError::Invalid)
         );
-        let deep = format!("{}0{}", "[".repeat(33), "]".repeat(33));
+        // Duplicate key beyond the 8-key inline fast path triggers BTreeSet spill.
+        assert_eq!(
+            decode::<serde_json::Value>(
+                br#"{"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k1":10}"#,
+                65536
+            ),
+            Err(BoundedJsonError::Invalid)
+        );
+        assert_eq!(
+            decode::<serde_json::Value>(
+                br#"{"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"\u006b9":10}"#,
+                65536
+            ),
+            Err(BoundedJsonError::Invalid)
+        );
+        // Duplicate key inside an ignored struct field is still rejected in single-pass decode.
+        assert_eq!(
+            decode::<PermissiveStruct>(br#"{"keep":1,"ignored":{"a":1,"a":2}}"#, 65536),
+            Err(BoundedJsonError::Invalid)
+        );
+        // Excess depth inside an ignored struct field is still rejected in single-pass decode.
+        let deep_ignored = format!(
+            r#"{{"keep":1,"ignored":{}0{}}}"#,
+            "[".repeat(JSON_DEPTH_LIMIT),
+            "]".repeat(JSON_DEPTH_LIMIT)
+        );
+        assert_eq!(
+            decode::<PermissiveStruct>(deep_ignored.as_bytes(), 65536),
+            Err(BoundedJsonError::Invalid)
+        );
+        // Exact depth limit boundary: 32 nested arrays succeed, 33 fail.
+        let max_depth = format!(
+            "{}0{}",
+            "[".repeat(JSON_DEPTH_LIMIT),
+            "]".repeat(JSON_DEPTH_LIMIT)
+        );
+        assert!(decode::<serde_json::Value>(max_depth.as_bytes(), 65536).is_ok());
+        let deep = format!(
+            "{}0{}",
+            "[".repeat(JSON_DEPTH_LIMIT + 1),
+            "]".repeat(JSON_DEPTH_LIMIT + 1)
+        );
         assert_eq!(
             decode::<serde_json::Value>(deep.as_bytes(), 65536),
             Err(BoundedJsonError::Invalid)
         );
+        // Trailing data and non-finite/overflowing floats fail.
+        assert_eq!(
+            decode::<serde_json::Value>(b"{} {}", 65536),
+            Err(BoundedJsonError::Invalid)
+        );
+        assert_eq!(
+            decode::<serde_json::Value>(b"1e999", 65536),
+            Err(BoundedJsonError::Invalid)
+        );
         assert_eq!(encode(&"\0\0", 13), Err(BoundedJsonError::QuotaExceeded));
         assert_eq!(encode(&"\0\0", 14).unwrap(), br#""\u0000\u0000""#);
+    }
+
+    #[test]
+    fn enforces_depth_and_duplicate_keys_on_enums_and_typed_map_keys() {
+        // Externally-tagged enum nesting respects exact JSON_DEPTH_LIMIT.
+        let mut ok_enum = String::from("\"Unit\"");
+        for _ in 0..JSON_DEPTH_LIMIT {
+            ok_enum = format!("{{\"Newtype\":{ok_enum}}}");
+        }
+        assert!(decode::<ExternalEnum>(ok_enum.as_bytes(), 65536).is_ok());
+        let too_deep = format!("{{\"Newtype\":{ok_enum}}}");
+        assert_eq!(
+            decode::<ExternalEnum>(too_deep.as_bytes(), 65536),
+            Err(BoundedJsonError::Invalid)
+        );
+
+        // Typed integer map keys work and reject duplicates.
+        let map: BTreeMap<u32, String> = decode(br#"{"1":"a","2":"b"}"#, 4096).unwrap();
+        assert_eq!(map.get(&1).map(String::as_str), Some("a"));
+        assert_eq!(
+            decode::<BTreeMap<u32, String>>(br#"{"1":"a","1":"b"}"#, 4096),
+            Err(BoundedJsonError::Invalid)
+        );
     }
 
     #[test]
@@ -262,6 +1073,18 @@ mod tests {
                 4096
             ),
             Err(BoundedJsonError::Invalid)
+        );
+        assert_eq!(
+            decode_exact::<PermissiveStruct>(br#"{"keep":1,"extra":2}"#, 4096),
+            Err(BoundedJsonError::Invalid)
+        );
+        assert_eq!(
+            decode_exact::<ExternalEnum>(br#"{"Struct":{"x":7}}"#, 4096).unwrap(),
+            ExternalEnum::Struct { x: 7 }
+        );
+        assert_eq!(
+            decode_exact::<ExternalEnum>(br#"{"Tuple":[1,2]}"#, 4096).unwrap(),
+            ExternalEnum::Tuple(1, 2)
         );
     }
 }

@@ -197,7 +197,7 @@ impl RenderOnce for BackupSection {
                     *field(&mut selection) = next;
                     if selection.any() && selection != this.overlays.backup_selection {
                         this.overlays.backup_selection = selection;
-                        this.overlays.pending_confirm = None;
+                        this.overlays.clear_pending_confirm();
                         this.notify_ui(cx);
                     }
                 }),

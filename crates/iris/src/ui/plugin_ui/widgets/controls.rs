@@ -6,12 +6,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Bounds, ClipboardItem, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, RenderImage,
+    AnyElement, Bounds, ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ObjectFit, ParentElement, Pixels, Point, RenderImage,
     StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, prelude::FluentBuilder,
     px, relative,
 };
 
+use super::super::super::WindowShell;
 use super::super::super::kit::form::{StepAvailability, checkbox_row, chip_button, stepper_box};
 use super::super::super::kit::text_buffer::format_slider_value;
 use super::super::super::kit::text_field::{FormEnterCallback, TextFieldSpec, render_text_field};
@@ -26,7 +27,17 @@ use iris_api::{ButtonSpec, Color, SelectOption};
 use iris_core::locale::UiLocale;
 
 use crate::assets::Icon;
-use crate::theme::ThemeFonts;
+use crate::theme::{SPACE_LG, SPACE_SM, SPACE_XS, ThemeFonts};
+
+const SLIDER_TRACK_PAD_X: f32 = 5.;
+const SLIDER_BAR_TOP: f32 = 6.;
+const SLIDER_PILL_RADIUS: f32 = 99.;
+const TOGGLE_MODAL_PAD_X: f32 = 10.;
+const LIST_THUMB_W: f32 = 40.;
+const LIST_THUMB_H: f32 = 26.;
+const LIST_BADGE_PAD_X: f32 = 5.;
+const LIST_BADGE_PAD_Y: f32 = 1.;
+const LIST_ROW_PAD_Y: f32 = 6.;
 
 pub(super) struct SliderSpec {
     pub(super) id: String,
@@ -61,6 +72,44 @@ pub(super) struct ListItemSpec {
     pub(super) secondary_action: Option<ButtonSpec>,
 }
 
+/// Active plugin slider drag state owned by `PluginUiState` and driven by `#root`
+/// pointer capture (eliminating paint-time `window.on_mouse_event` listener leaks
+/// and per-frame `last_emitted` resets).
+#[derive(Clone, Debug)]
+pub(in crate::ui) struct ActiveSliderDrag {
+    pub(in crate::ui) scope: String,
+    pub(in crate::ui) plugin_id: String,
+    pub(in crate::ui) widget_id: String,
+    pub(in crate::ui) action_id: String,
+    pub(in crate::ui) modal_id: Option<String>,
+    pub(in crate::ui) modal_key: Option<String>,
+    pub(in crate::ui) track_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(in crate::ui) min: f64,
+    pub(in crate::ui) max: f64,
+    pub(in crate::ui) step: f64,
+    pub(in crate::ui) last_emitted: f64,
+}
+
+impl ActiveSliderDrag {
+    fn next_emitted_value(&mut self, x_px: f32) -> Option<f64> {
+        let bounds = self.track_bounds.get()?;
+        let snapped = slider_value_at_x(
+            x_px,
+            f32::from(bounds.origin.x),
+            f32::from(bounds.size.width),
+            self.min,
+            self.max,
+            self.step,
+        )?;
+        if (snapped - self.last_emitted).abs() > 1e-9 {
+            self.last_emitted = snapped;
+            Some(snapped)
+        } else {
+            None
+        }
+    }
+}
+
 fn slider_value_at_x(
     x_px: f32,
     origin_x_px: f32,
@@ -76,6 +125,93 @@ fn slider_value_at_x(
     let raw = lo + r * (hi - lo);
     let steps = ((raw - lo) / st).round();
     Some(step_clamped(lo, steps * st, lo, hi))
+}
+
+impl WindowShell {
+    /// Drives an active plugin slider drag from `#root`'s window-level pointer move handler.
+    pub(in crate::ui) fn handle_plugin_slider_drag_move(
+        &mut self,
+        position: Point<Pixels>,
+        pressed_left: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.plugin_ui.active_slider_drag.is_none() {
+            return false;
+        }
+        if !pressed_left {
+            self.plugin_ui.active_slider_drag = None;
+            self.reconcile_dock_hover(window, cx);
+            self.wake_cursor(cx);
+            self.notify_ui(cx);
+            return true;
+        }
+        let next = self.plugin_ui.active_slider_drag.as_mut().and_then(|drag| {
+            let snapped = drag.next_emitted_value(f32::from(position.x))?;
+            let clamped = finite_value(snapped, drag.min, drag.max, drag.min);
+            Some((
+                drag.plugin_id.clone(),
+                drag.widget_id.clone(),
+                drag.action_id.clone(),
+                drag.modal_key.clone(),
+                format_slider_value(clamped, drag.step),
+            ))
+        });
+        if let Some((pid, widget_id, action_id, modal_key, next_s)) = next {
+            dispatch_widget_value(
+                self,
+                (
+                    &pid,
+                    &widget_id,
+                    Some(action_id.as_str()),
+                    modal_key.as_deref(),
+                ),
+                next_s,
+                window,
+                cx,
+            );
+        }
+        true
+    }
+
+    /// Finishes an active plugin slider drag from `#root`'s window-level pointer up handler.
+    pub(in crate::ui) fn finish_plugin_slider_drag(
+        &mut self,
+        position: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(mut drag) = self.plugin_ui.active_slider_drag.take() else {
+            return false;
+        };
+        if let Some(pos) = position
+            && let Some(snapped) = drag.next_emitted_value(f32::from(pos.x))
+        {
+            let clamped = finite_value(snapped, drag.min, drag.max, drag.min);
+            let next_s = format_slider_value(clamped, drag.step);
+            dispatch_widget_value(
+                self,
+                (
+                    &drag.plugin_id,
+                    &drag.widget_id,
+                    Some(drag.action_id.as_str()),
+                    drag.modal_key.as_deref(),
+                ),
+                next_s,
+                window,
+                cx,
+            );
+        }
+        self.reconcile_dock_hover(window, cx);
+        self.wake_cursor(cx);
+        self.notify_ui(cx);
+        true
+    }
+
+    /// Unconditionally clears any active plugin slider drag (blur, collapse, unmount, workbench switch).
+    pub(in crate::ui) fn clear_plugin_slider_drag(&mut self) {
+        self.plugin_ui.active_slider_drag = None;
+    }
 }
 
 impl WidgetCx<'_> {
@@ -104,6 +240,11 @@ impl WidgetCx<'_> {
             .map_or(val_str.clone(), |u| format!("{val_str}{u}"));
 
         let pid_owned = self.pid.to_string();
+        let id_for_drag = id.clone();
+        let action_for_drag = action_id.clone();
+        let modal_id_for_drag = self.modal_id.map(str::to_owned);
+        let mk_for_drag = mk.clone();
+        let pid_for_drag = pid_owned.clone();
         let mk_for_step = mk.clone();
         let dispatch_val: ValCallback<f64> = Rc::new(move |this, next_val, w, cx| {
             let clamped = finite_value(next_val, lo, hi, cur_val);
@@ -135,24 +276,20 @@ impl WidgetCx<'_> {
             model_listener(self.model, move |this, _, w, cx| dec_cb(this, -st, w, cx)),
             model_listener(self.model, move |this, _, w, cx| step_cb(this, st, w, cx)),
         );
-        let is_dragging = self
+        let active_drag_bounds = self
             .model
             .read(self.cx)
             .plugin_ui
             .active_slider_drag
-            .as_deref()
-            == Some(self.scope.as_str());
-        let track_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+            .as_ref()
+            .filter(|drag| drag.scope == self.scope)
+            .map(|drag| drag.track_bounds.clone());
+        let is_dragging = active_drag_bounds.is_some();
+        let track_bounds: Rc<Cell<Option<Bounds<Pixels>>>> =
+            active_drag_bounds.unwrap_or_else(|| Rc::new(Cell::new(None)));
         let probe_bounds = track_bounds.clone();
-        let last_emitted: Rc<Cell<f64>> = Rc::new(Cell::new(cur_val));
-        let move_last = last_emitted.clone();
-        let move_dispatch = dispatch_val.clone();
         let track_dispatch = dispatch_val;
-        let weak_move = self.model.downgrade();
-        let weak_up = self.model.downgrade();
         let scope_down = self.scope.clone();
-        let scope_move = self.scope.clone();
-        let scope_up = self.scope.clone();
         let (thumb_sz, thumb_top, thumb_ml) = if is_dragging {
             (12., 2., -6.)
         } else {
@@ -161,17 +298,16 @@ impl WidgetCx<'_> {
         let track = div()
             .id(widget_element_id("pl-sldr-trk", &self.scope, None))
             .w_full()
-            .px(px(5.))
-            .h(px(16.))
+            .px(px(SLIDER_TRACK_PAD_X))
+            .h(px(SPACE_LG))
             .flex()
             .items_center()
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
                 model_listener(self.model, move |this, ev: &MouseDownEvent, w, cx| {
-                    this.plugin_ui.active_slider_drag = Some(scope_down.clone());
-                    if let Some(b) = track_bounds.get()
-                        && let Some(snapped) = slider_value_at_x(
+                    let initial_snapped = track_bounds.get().and_then(|b| {
+                        slider_value_at_x(
                             f32::from(ev.position.x),
                             f32::from(b.origin.x),
                             f32::from(b.size.width),
@@ -179,8 +315,21 @@ impl WidgetCx<'_> {
                             hi,
                             st,
                         )
-                    {
-                        last_emitted.set(snapped);
+                    });
+                    this.plugin_ui.active_slider_drag = Some(ActiveSliderDrag {
+                        scope: scope_down.clone(),
+                        plugin_id: pid_for_drag.clone(),
+                        widget_id: id_for_drag.clone(),
+                        action_id: action_for_drag.clone(),
+                        modal_id: modal_id_for_drag.clone(),
+                        modal_key: mk_for_drag.clone(),
+                        track_bounds: track_bounds.clone(),
+                        min: lo,
+                        max: hi,
+                        step: st,
+                        last_emitted: initial_snapped.unwrap_or(cur_val),
+                    });
+                    if let Some(snapped) = initial_snapped {
                         track_dispatch(this, snapped, w, cx);
                     }
                     this.notify_ui(cx);
@@ -191,92 +340,30 @@ impl WidgetCx<'_> {
                 div()
                     .relative()
                     .w_full()
-                    .h(px(16.))
+                    .h(px(SPACE_LG))
                     .child(
-                        canvas(
-                            move |b, _, _| probe_bounds.set(Some(b)),
-                            move |bounds, _, window, _| {
-                                // Capture mouse move/up across the whole window so dragging off the
-                                // 16px vertical track continues updating smoothly until release.
-                                window.on_mouse_event(
-                                    move |ev: &MouseMoveEvent, phase, window, cx| {
-                                        if !phase.capture() {
-                                            return;
-                                        }
-                                        let mut handled = false;
-                                        let _ = weak_move.update(cx, |this, cx| {
-                                            if this.plugin_ui.active_slider_drag.as_deref()
-                                                != Some(scope_move.as_str())
-                                            {
-                                                return;
-                                            }
-                                            if ev.pressed_button != Some(MouseButton::Left) {
-                                                this.plugin_ui.active_slider_drag = None;
-                                                this.notify_ui(cx);
-                                                return;
-                                            }
-                                            handled = true;
-                                            if let Some(snapped) = slider_value_at_x(
-                                                f32::from(ev.position.x),
-                                                f32::from(bounds.origin.x),
-                                                f32::from(bounds.size.width),
-                                                lo,
-                                                hi,
-                                                st,
-                                            ) && (snapped - move_last.get()).abs() > 1e-9
-                                            {
-                                                move_last.set(snapped);
-                                                move_dispatch(this, snapped, window, cx);
-                                            }
-                                        });
-                                        if handled {
-                                            cx.stop_propagation();
-                                        }
-                                    },
-                                );
-                                window.on_mouse_event(
-                                    move |ev: &MouseUpEvent, phase, _window, cx| {
-                                        if !phase.capture() || ev.button != MouseButton::Left {
-                                            return;
-                                        }
-                                        let mut handled = false;
-                                        let _ = weak_up.update(cx, |this, cx| {
-                                            if this.plugin_ui.active_slider_drag.as_deref()
-                                                == Some(scope_up.as_str())
-                                            {
-                                                this.plugin_ui.active_slider_drag = None;
-                                                handled = true;
-                                                this.notify_ui(cx);
-                                            }
-                                        });
-                                        if handled {
-                                            cx.stop_propagation();
-                                        }
-                                    },
-                                );
-                            },
-                        )
-                        .absolute()
-                        .size_full(),
+                        canvas(move |b, _, _| probe_bounds.set(Some(b)), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
                     )
                     .child(
                         div()
                             .absolute()
-                            .top(px(6.))
+                            .top(px(SLIDER_BAR_TOP))
                             .left_0()
                             .right_0()
-                            .h(px(4.))
-                            .rounded(px(99.))
+                            .h(px(SPACE_XS))
+                            .rounded(px(SLIDER_PILL_RADIUS))
                             .bg(t.line),
                     )
                     .child(
                         div()
                             .absolute()
-                            .top(px(6.))
+                            .top(px(SLIDER_BAR_TOP))
                             .left_0()
-                            .h(px(4.))
+                            .h(px(SPACE_XS))
                             .w(relative(ratio))
-                            .rounded(px(99.))
+                            .rounded(px(SLIDER_PILL_RADIUS))
                             .bg(t.accent),
                     )
                     .child(
@@ -287,7 +374,7 @@ impl WidgetCx<'_> {
                             .ml(px(thumb_ml))
                             .w(px(thumb_sz))
                             .h(px(thumb_sz))
-                            .rounded(px(99.))
+                            .rounded(px(SLIDER_PILL_RADIUS))
                             .bg(t.accent)
                             .border_1()
                             .border_color(t.window_bg),
@@ -358,7 +445,7 @@ impl WidgetCx<'_> {
             this.invoke_plugin_widget_action(&pid_owned, &target_act, Some(val), w, cx);
             if had_modal || this.plugins().active_modal().is_none() {
                 this.text_inputs.active_form_key = None;
-                this.focus.focus(w);
+                this.focus.focus(w, cx);
             }
             this.notify_ui(cx);
         });
@@ -375,7 +462,7 @@ impl WidgetCx<'_> {
         .on_click(model_listener(self.model, move |this, _, w, cx| {
             btn_cb(this, w, cx);
         }));
-        let field = div().flex_1().min_w(px(0.)).child(render_text_field(
+        let field = div().flex_1().min_w_0().child(render_text_field(
             self.model,
             spec,
             Some(window),
@@ -420,7 +507,11 @@ impl WidgetCx<'_> {
         let row_id = widget_element_id("pl-tgl", &self.scope, Some(&id));
         let row = row_box(row_id, self.rest_bg, border, t)
             .h(self.control_h())
-            .px(px(if is_modal { 10. } else { 8. }))
+            .px(px(if is_modal {
+                TOGGLE_MODAL_PAD_X
+            } else {
+                SPACE_SM
+            }))
             .child(lbl);
         checkbox_row(
             row,
@@ -478,7 +569,7 @@ impl WidgetCx<'_> {
             .when_some(label.filter(|l| !l.is_empty()), |d, l| {
                 d.child(txt(l, lbl_size, lbl_col))
             })
-            .child(div().flex().flex_wrap().gap(px(4.)).children(chips))
+            .child(div().flex().flex_wrap().gap(px(SPACE_XS)).children(chips))
             .into_any_element()
     }
 
@@ -498,8 +589,8 @@ impl WidgetCx<'_> {
         } = spec;
         let thumb_el = has_thumbnail.then(|| {
             let frame = div()
-                .w(px(40.))
-                .h(px(26.))
+                .w(px(LIST_THUMB_W))
+                .h(px(LIST_THUMB_H))
                 .flex_none()
                 .rounded(t.radius_sm)
                 .overflow_hidden()
@@ -516,7 +607,7 @@ impl WidgetCx<'_> {
         let t_col = if active { t.text } else { t.text_muted };
         let text_col = vstack(1.)
             .flex_1()
-            .min_w(px(0.))
+            .min_w_0()
             .child(
                 hstack(0.)
                     .w_full()
@@ -534,8 +625,8 @@ impl WidgetCx<'_> {
                 let col = resolve_overlay_color(bc, 1.0, t);
                 div()
                     .flex_none()
-                    .px(px(5.))
-                    .py(px(1.))
+                    .px(px(LIST_BADGE_PAD_X))
+                    .py(px(LIST_BADGE_PAD_Y))
                     .rounded(t.radius_sm)
                     .border_1()
                     .border_color(col)
@@ -588,8 +679,8 @@ impl WidgetCx<'_> {
         let pid_owned = self.pid.to_string();
         let rid = widget_element_id("pl-li", &self.scope, Some(&id));
         row_box(rid, bg, border, t)
-            .px(px(8.))
-            .py(px(6.))
+            .px(px(SPACE_SM))
+            .py(px(LIST_ROW_PAD_Y))
             .on_click(model_listener(self.model, move |this, _, w, cx| {
                 this.invoke_plugin_action(&pid_owned, &action_id, w, cx);
             }))
@@ -719,7 +810,12 @@ fn extract_url_host(url: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::slider_value_at_x;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui::{Bounds, point, px, size};
+
+    use super::{ActiveSliderDrag, slider_value_at_x};
 
     #[test]
     fn slider_value_at_x_snaps_clamps_and_rejects_degenerate_bounds() {
@@ -745,5 +841,31 @@ mod tests {
             slider_value_at_x(34.0, 10.0, 100.0, 0.0, 10.0, 0.5),
             Some(2.5)
         );
+    }
+
+    #[test]
+    fn active_slider_drag_deduplicates_repeated_moves_on_same_step() {
+        let mut drag = ActiveSliderDrag {
+            scope: "sb:11:iris.guides:0:1".into(),
+            plugin_id: "iris.guides".into(),
+            widget_id: "opacity".into(),
+            action_id: "set_opacity".into(),
+            modal_id: None,
+            modal_key: None,
+            track_bounds: Rc::new(Cell::new(Some(Bounds::new(
+                point(px(10.0), px(20.0)),
+                size(px(100.0), px(16.0)),
+            )))),
+            min: 0.0,
+            max: 10.0,
+            step: 1.0,
+            last_emitted: 5.0,
+        };
+        // Pointer jitter inside the same snapped step (5.0) emits nothing.
+        assert_eq!(drag.next_emitted_value(59.0), None);
+        assert_eq!(drag.next_emitted_value(61.0), None);
+        // Moving to a new step (7.0) emits once, then suppresses repeats at 7.0.
+        assert_eq!(drag.next_emitted_value(80.0), Some(7.0));
+        assert_eq!(drag.next_emitted_value(81.0), None);
     }
 }

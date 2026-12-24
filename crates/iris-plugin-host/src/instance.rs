@@ -10,7 +10,7 @@ use iris_api::v2::{
 };
 use iris_base::net::http_client::HttpCancel;
 use iris_base::rt::{CancelToken, Deadline};
-use iris_core::bounded_json::{decode, decode_exact};
+use iris_core::bounded_json::decode_exact;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -172,6 +172,10 @@ impl Instance {
         });
         store.set_epoch_deadline(1);
         let _execution = engine.execution()?;
+        engine
+            .telemetry()
+            .wasm_instantiations
+            .fetch_add(1, Ordering::AcqRel);
         let instance = engine
             .linker()
             .instantiate(&mut store, &module.module)
@@ -194,7 +198,7 @@ impl Instance {
                 .check_live()
                 .err()
                 .unwrap_or(ErrorCode::InvalidArgument)
-        })? != 2
+        })? != iris_api::v2::ABI_VERSION as i32
         {
             return Err(ErrorCode::Unsupported);
         }
@@ -257,18 +261,23 @@ impl Instance {
         {
             return Err(ErrorCode::StaleHandle);
         }
-        Ok(ids
-            .iter()
-            .map(|id| {
-                (
-                    *id,
-                    DetachedBlob {
-                        data: state.blobs.remove(&id.0).unwrap(),
-                        _handle: state.blob_handles.remove(&id.0).unwrap(),
-                    },
-                )
-            })
-            .collect())
+        let mut detached = BTreeMap::new();
+        for &id in ids {
+            let Some(data) = state.blobs.remove(&id.0) else {
+                return Err(ErrorCode::StaleHandle);
+            };
+            let Some(handle) = state.blob_handles.remove(&id.0) else {
+                return Err(ErrorCode::StaleHandle);
+            };
+            detached.insert(
+                id,
+                DetachedBlob {
+                    data,
+                    _handle: handle,
+                },
+            );
+        }
+        Ok(detached)
     }
 
     pub(crate) fn call(
@@ -282,7 +291,9 @@ impl Instance {
         if input.is_empty() {
             return Err(ErrorCode::InvalidArgument);
         }
-        decode::<serde::de::IgnoredAny>(input, MESSAGE_LIMIT).map_err(json_error)?;
+        if input.len() > MESSAGE_LIMIT {
+            return Err(ErrorCode::QuotaExceeded);
+        }
         let _scratch = self.store.data().ledger.reserve(
             &self.store.data().owner,
             &[(Resource::HostBytes, (MESSAGE_LIMIT * 2) as u64)],
@@ -335,6 +346,10 @@ impl Instance {
             .write(&mut self.store, input_range.start, bytes)
             .map_err(|_| ErrorCode::InvalidArgument)?;
         // No borrowed Memory data crosses the guest callback (which may grow it).
+        self.engine
+            .telemetry()
+            .guest_entry_calls
+            .fetch_add(1, Ordering::AcqRel);
         let packed = self
             .event
             .call(&mut self.store, (input_ptr as i32, input_len as i32))

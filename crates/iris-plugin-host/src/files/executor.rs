@@ -6,12 +6,12 @@ use crate::{
     instance::Blob,
     ledger::{Activity, Ledger, Resource},
     network::NetworkGrant,
+    scope::{EventScope, SingleScopeTracker},
 };
 use iris_api::v2::{
     CHUNK_LIMIT, Capability, ErrorCode, Generation, Id, Role, task::Task,
     task_result::ArtifactResult,
 };
-use iris_base::net::http_client::HttpCancel;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -31,9 +31,7 @@ struct ArtifactEntry {
 }
 
 struct State {
-    stopped: bool,
-    instance: Option<Id>,
-    generation: Option<Generation>,
+    scope: SingleScopeTracker,
     artifacts: BTreeMap<Id, ArtifactEntry>,
     writers: BTreeMap<Id, writer::WriterEntry>,
     current: Option<(Id, Generation, CurrentFile)>,
@@ -59,7 +57,6 @@ struct Inner {
     shared: Arc<Shared>,
     state: Mutex<State>,
     activity: Activity,
-    cancel: HttpCancel,
 }
 
 #[derive(Clone)]
@@ -82,11 +79,8 @@ impl FileExecutor {
         Self(Arc::new(Inner {
             shared,
             activity: Activity::default(),
-            cancel: HttpCancel::default(),
             state: Mutex::new(State {
-                stopped: false,
-                instance: None,
-                generation: None,
+                scope: SingleScopeTracker::new(),
                 artifacts: BTreeMap::new(),
                 writers: BTreeMap::new(),
                 current: None,
@@ -136,7 +130,12 @@ impl FileExecutor {
             return Err(ErrorCode::Denied);
         }
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stopped || state.generation.is_some_and(|g| g != generation) {
+        if state.scope.is_stopped()
+            || state
+                .scope
+                .generation()
+                .is_some_and(|g| !EventScope::MediaScoped.matches(g, generation))
+        {
             return Err(ErrorCode::StaleHandle);
         }
         if path.as_ref().is_some_and(|p| !p.is_absolute()) {
@@ -151,21 +150,13 @@ impl FileExecutor {
             return Err(ErrorCode::Denied);
         }
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stopped || context.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
-        if state.instance.is_some_and(|id| id != context.instance_id) {
-            return Err(ErrorCode::Denied);
-        }
-        if state.generation.is_some_and(|g| g != context.generation) {
-            return Err(ErrorCode::StaleHandle);
-        }
-        state.instance = Some(context.instance_id);
-        state.generation.get_or_insert(context.generation);
-        self.0
-            .cancel
-            .link(&context.cancel)
-            .map_err(|_| ErrorCode::Cancelled)
+        state.scope.bind_with(
+            context.instance_id,
+            context.generation,
+            &context.cancel,
+            true,
+            |cur, expected| EventScope::Exact.matches(cur, expected),
+        )
     }
 
     fn artifact(&self, id: Id, generation: Generation) -> Result<Arc<Artifact>, ErrorCode> {
@@ -199,10 +190,10 @@ impl FileExecutor {
         let value = serde_json::to_value(result).map_err(|_| ErrorCode::Internal)?;
         let id = artifact.id;
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stopped || context.cancel.is_cancelled() {
+        if state.scope.is_stopped() || context.cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
         }
-        if state.generation != Some(context.generation) {
+        if state.scope.generation() != Some(context.generation) {
             return Err(ErrorCode::StaleHandle);
         }
         state.artifacts.insert(
@@ -251,7 +242,9 @@ impl Executor for FileExecutor {
                 let file = {
                     let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
                     let (id, generation, file) = state.current.as_ref().ok_or(ErrorCode::Denied)?;
-                    if *id != media || *generation != context.generation {
+                    if *id != media
+                        || !EventScope::MediaScoped.matches(*generation, context.generation)
+                    {
                         return Err(ErrorCode::StaleHandle);
                     }
                     file.clone()
@@ -271,7 +264,7 @@ impl Executor for FileExecutor {
                             let mut state = this.0.state.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some((cur_id, cur_gen, cur_file)) = state.current.as_mut()
                                 && *cur_id == media
-                                && *cur_gen == context.generation
+                                && EventScope::MediaScoped.matches(*cur_gen, context.generation)
                             {
                                 *cur_file = CurrentFile::Pinned(pinned.clone());
                             }
@@ -338,26 +331,40 @@ impl Executor for FileExecutor {
     }
 
     fn stop(&self) {
-        self.0.cancel.cancel();
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.stopped = true;
-        state.artifacts.clear();
-        for writer in state.writers.values() {
+        let (stop_cancel, writers) = {
+            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            let stop_cancel = state.scope.stop();
+            state.artifacts.clear();
+            let writers = std::mem::take(&mut state.writers);
+            state.current = None;
+            (stop_cancel, writers)
+        };
+        if let Some(cancel) = stop_cancel {
+            cancel.cancel();
+        }
+        for writer in writers.values() {
             writer.cancel.cancel();
         }
-        state.writers.clear();
-        state.current = None;
     }
 
     fn generation_changed(&self, generation: Generation) {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.generation = Some(generation);
-        state.artifacts.clear();
-        for writer in state.writers.values() {
+        let writers = {
+            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.scope.set_generation(generation);
+            state.artifacts.clear();
+            let writers = std::mem::take(&mut state.writers);
+            // Preserve `current` local file path across seek-only advances so
+            // `Task::HashCurrentMedia` remains available without re-registering.
+            if state.current.as_ref().is_some_and(|(_, cur_gen, _)| {
+                !EventScope::MediaScoped.matches(*cur_gen, generation)
+            }) {
+                state.current = None;
+            }
+            writers
+        };
+        for writer in writers.values() {
             writer.cancel.cancel();
         }
-        state.writers.clear();
-        state.current = None;
     }
 
     fn is_quiescent(&self) -> bool {

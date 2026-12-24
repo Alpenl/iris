@@ -17,10 +17,10 @@ mod time_parse;
 use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, anyhow};
 use futures::channel::mpsc::UnboundedReceiver;
+use iris_base::rt::CheckedIdCounter;
 use iris_mpv::{Mpv, RenderHandle};
 use machine::{
     FailedEnhancements, MediaIdentity, MediaSourceState, OpeningTransport, PlayerMachine,
@@ -33,23 +33,28 @@ use crate::library::Kind;
 use crate::logging;
 use crate::media_uri::MediaUri;
 use crate::photo::{Photo, PhotoBackground};
+use crate::settings::DEFAULT_SUB_SCALE;
 use crate::settings::Settings;
 use iris_base::net::http_client::{origin_headers, validate_stream_url};
 
 pub use enhance::ExternalTrack;
-pub use inspect::PlaybackSnapshotInput;
+pub use inspect::{
+    PhotoFormat, PlaybackSnapshotInput, format_audio_codec_label, format_container_label,
+    format_photo_label, format_video_codec_badge, format_video_codec_label,
+};
 pub use machine::coalesce_updates;
 pub use model::{
-    AspectMode, AudioDevice, BackendDiagnostics, Chapter, Command, MediaStats, PlaybackState,
-    PlayerActionError, RemoteMediaRequest, RemoteSubtitle, SPEED_STEPS, SessionEvent,
-    SessionUpdate, Track, TrackKind, format_time, step_speed, step_speed_by_cents,
+    AspectMode, AudioDevice, BackendDiagnostics, Chapter, Command, MAX_SUB_TEXT_BYTES, MediaStats,
+    PlaybackState, PlayerActionError, RemoteMediaRequest, RemoteSubtitle, SPEED_STEPS,
+    ScreenshotCompletion, SessionEvent, SessionUpdate, Track, TrackKind, format_time,
+    mpv_volume_to_ui, step_speed, step_speed_by_cents, ui_volume_to_mpv,
 };
 pub use prepare::{Prepared, UnreadablePhoto, prepare, prepare_queue};
 pub use preview::{
     MAX_HOVER_CACHE, MAX_THUMB_CACHE, PreviewEvent, PreviewFrame, VideoPreviewService,
     quantize_preview_secs, thumbnail_target_secs,
 };
-pub use recovery::{ActiveVideoTrack, VideoRecoveryHandle};
+pub use recovery::{ActiveVideoTrack, ActiveVideoTrackRequest, VideoRecoveryHandle};
 #[doc(hidden)]
 pub use relay::fuzz_hls;
 pub use scoped::{ScopedAttachment, ScopedPlayback, ScopedStream, StreamProfile};
@@ -62,17 +67,17 @@ pub trait MonitorLutFilter: Send + Sync {
 
 /// Session-scoped monotonic command receipt generator (no process-wide static).
 #[derive(Clone)]
-struct CommandReceipts(Arc<AtomicU64>);
+struct CommandReceipts(Arc<CheckedIdCounter>);
 
 impl CommandReceipts {
     fn new() -> Self {
-        Self(Arc::new(AtomicU64::new(1)))
+        Self(Arc::new(CheckedIdCounter::new(1)))
     }
 
     fn next(&self) -> Result<u64> {
         self.0
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| anyhow!("exhausted mpv command receipt identifiers"))
+            .next()
+            .ok_or_else(|| anyhow!("exhausted mpv command receipt identifiers"))
     }
 }
 
@@ -104,12 +109,70 @@ impl PluginEnhancements {
     }
 }
 
+/// Tracks arrival of separate mpv width/height reconfiguration notifications during a photo refit.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum RefitDims {
+    #[default]
+    Pending,
+    GotWidth,
+    GotHeight,
+    Ready,
+}
+
+impl RefitDims {
+    fn mark_width(&mut self) {
+        *self = match *self {
+            Self::Pending | Self::GotWidth => Self::GotWidth,
+            Self::GotHeight | Self::Ready => Self::Ready,
+        };
+    }
+
+    fn mark_height(&mut self) {
+        *self = match *self {
+            Self::Pending | Self::GotHeight => Self::GotHeight,
+            Self::GotWidth | Self::Ready => Self::Ready,
+        };
+    }
+
+    fn is_ready(self) -> bool {
+        matches!(self, Self::Ready)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum PhotoResolution {
+    #[default]
+    Fit,
+    Detail,
+    // Apply the latest requested view only when mpv has replaced the
+    // detail buffer. Otherwise it downscales the old full image first.
+    Refitting {
+        detail_edge: i64,
+        zoom: f64,
+        pan: [f64; 2],
+        // mpv reports output width and height as separate property events. Keep
+        // the pending transform until both events from this reconfiguration have
+        // arrived, so a stale dimension cannot make the old detail surface look
+        // ready for the fit transform.
+        dims: RefitDims,
+    },
+}
+
 /// Visual orientation and subtitle safe-area state for the active viewport.
 #[derive(Default)]
 struct VisualTransform {
     extra_rotate: u16,
     source_rotation: u16,
     subtitle_inset: f64,
+    photo_resolution: PhotoResolution,
+}
+
+impl VisualTransform {
+    fn reset_media(&mut self) {
+        self.extra_rotate = 0;
+        self.source_rotation = 0;
+        self.photo_resolution = PhotoResolution::Fit;
+    }
 }
 
 pub struct Session {
@@ -124,6 +187,9 @@ pub struct Session {
     enhancements: PluginEnhancements,
     visual: VisualTransform,
     photo_background: PhotoBackground,
+    /// Global subtitle scale that must be re-applied after mpv's per-file
+    /// subtitle defaults run. `sub-pos` already lives in `PlaybackState`.
+    subtitle_scale: f64,
     /// Preserves initial pause in `Session::new_headless(true)` integration tests.
     start_paused: bool,
 }
@@ -163,6 +229,7 @@ impl Session {
             video_recovery,
             visual: VisualTransform::default(),
             photo_background: PhotoBackground::default(),
+            subtitle_scale: DEFAULT_SUB_SCALE,
             start_paused,
         })
     }
@@ -184,6 +251,10 @@ impl Session {
 
     pub fn state(&self) -> &PlaybackState {
         &self.machine.state
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.machine.is_loaded()
     }
 
     pub fn current(&self) -> Option<&Path> {
@@ -240,7 +311,7 @@ impl Session {
     /// Update a displayed photo without reopening it. File-local options are
     /// restored by mpv before the next load, including a transition to video.
     pub fn set_photo_background(&mut self, background: PhotoBackground) -> Result<()> {
-        if self.kind() != Some(Kind::Photo) || !self.state().loaded || self.is_failed() {
+        if self.kind() != Some(Kind::Photo) || !self.is_loaded() || self.is_failed() {
             return Err(anyhow!("photo is not ready"));
         }
         if background != self.photo_background && !self.is_native_photo() {
@@ -265,15 +336,22 @@ impl Session {
 
     pub fn is_actively_playing_video(&self) -> bool {
         self.kind() == Some(Kind::Video)
-            && self.machine.state.loaded
+            && self.is_loaded()
             && !self.machine.state.paused
             && !self.machine.state.ended
     }
 
+    pub(super) fn finish_transition_to_idle(&mut self, ended_now: bool) {
+        self.machine.transition_to_idle(ended_now);
+        self.event_pump.set_relay(Default::default());
+        self.event_pump.set_scoped(scoped::empty_scoped());
+        self.enhancements.timeline_owner = None;
+        self.visual.reset_media();
+    }
+
     pub fn stop(&mut self) -> Result<()> {
         if self.is_native_photo() {
-            self.machine.transition_to_idle(false);
-            self.visual.extra_rotate = 0;
+            self.finish_transition_to_idle(false);
             return Ok(());
         }
         let ended_now = self.machine.state.ended
@@ -313,12 +391,7 @@ impl Session {
             self.mpv.command_async(&["stop"])?;
             self.enhancements.tracks.clear();
         }
-        self.machine.transition_to_idle(ended_now);
-        self.event_pump.set_relay(Default::default());
-        self.event_pump.set_scoped(scoped::empty_scoped());
-        self.enhancements.timeline_owner = None;
-        self.visual.extra_rotate = 0;
-        self.visual.source_rotation = 0;
+        self.finish_transition_to_idle(ended_now);
         Ok(())
     }
 
@@ -346,8 +419,7 @@ impl Session {
         }
         self.enhancements.tracks.loading();
         self.enhancements.timeline_owner = None;
-        self.visual.extra_rotate = 0;
-        self.visual.source_rotation = 0;
+        self.visual.reset_media();
     }
 
     fn snapshot_failed_enhancements(&mut self) -> FailedEnhancements {
@@ -381,8 +453,8 @@ impl Session {
                 if !self.is_native_photo() && self.kind().is_some() {
                     self.stop()?;
                 }
-                self.visual.extra_rotate = 0;
-                self.visual.source_rotation = 0;
+                self.enhancements.timeline_owner = None;
+                self.visual.reset_media();
                 self.machine.show_native_photo(
                     MediaIdentity {
                         uri: MediaUri::Local(path.clone()).to_uri_string(),
@@ -545,8 +617,15 @@ impl Session {
         let mut owned_opts: Vec<(&'static str, String)> = Vec::new();
         if kind == Kind::Photo {
             owned_opts.extend(self.photo_load_options(photo.as_ref()));
-        } else if matches!(kind, Kind::Video | Kind::Audio) && resume.is_finite() && resume > 0. {
-            owned_opts.push(("start", format!("{resume:.3}")));
+        } else if matches!(kind, Kind::Video | Kind::Audio) {
+            owned_opts.extend(
+                backend::LOCAL_MEDIA_CACHE_OPTIONS
+                    .iter()
+                    .map(|&(k, v)| (k, v.to_owned())),
+            );
+            if resume.is_finite() && resume > 0. {
+                owned_opts.push(("start", format!("{resume:.3}")));
+            }
         }
         if !self.mpv_has_zlib
             && photo.is_none()
@@ -613,13 +692,12 @@ impl Session {
 
     pub fn progress(&self) -> Option<(&Path, f64, f64, bool)> {
         let path = self.current()?;
-        (matches!(self.kind(), Some(Kind::Video | Kind::Audio)) && self.machine.state.loaded)
-            .then_some((
-                path,
-                self.machine.state.time_pos,
-                self.machine.state.duration,
-                self.machine.state.ended,
-            ))
+        (matches!(self.kind(), Some(Kind::Video | Kind::Audio)) && self.is_loaded()).then_some((
+            path,
+            self.machine.state.time_pos,
+            self.machine.state.duration,
+            self.machine.state.ended,
+        ))
     }
 
     pub fn uri_progress(&self) -> Option<(&str, f64, f64, bool)> {
@@ -627,13 +705,13 @@ impl Session {
         (!self.machine.private_identity()
             && !self.machine.state.is_live
             && matches!(self.kind(), Some(Kind::Video | Kind::Audio))
-            && self.machine.state.loaded)
-            .then_some((
-                uri,
-                self.machine.state.time_pos,
-                self.machine.state.duration,
-                self.machine.state.ended,
-            ))
+            && self.is_loaded())
+        .then_some((
+            uri,
+            self.machine.state.time_pos,
+            self.machine.state.duration,
+            self.machine.state.ended,
+        ))
     }
 
     /// Applies current-playback and session-wide events, returning the event
@@ -647,6 +725,22 @@ impl Session {
     pub fn flush_deferred(&mut self) {
         let ops = self.machine.take_deferred_refresh_ops();
         let _ = self.run_ops(ops);
+    }
+
+    /// Requests a tracked asynchronous `screenshot-to-file` command and returns
+    /// its mpv command receipt identifier. Completion is reported via
+    /// [`Self::take_completed_screenshots`] once mpv delivers `CommandReply`.
+    pub fn request_screenshot(&mut self, path: std::path::PathBuf, with_subs: bool) -> Result<u64> {
+        self.execute(Command::Screenshot { path, with_subs })?;
+        self.machine
+            .take_last_screenshot_receipt()
+            .ok_or_else(|| anyhow!("screenshot command did not produce a receipt"))
+    }
+
+    /// Drains all completed mpv screenshot commands observed during recent
+    /// [`Self::apply_update`] / [`Self::apply`] calls.
+    pub fn take_completed_screenshots(&mut self) -> Vec<ScreenshotCompletion> {
+        self.machine.take_completed_screenshots()
     }
 
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -750,7 +844,7 @@ mod tests {
             );
         }
         assert!(!session.state().ended);
-        assert!(!session.state().loaded);
+        assert!(!session.is_loaded());
         assert_eq!(session.state().time_pos, 8.);
         assert_eq!(session.visual.source_rotation, 270);
         assert_eq!(session.state().volume, 43.);
@@ -769,7 +863,7 @@ mod tests {
             session.apply_update(&update),
             Some(SessionEvent::Loaded)
         ));
-        assert!(session.state().loaded);
+        assert!(session.is_loaded());
         assert!(matches!(
             &session.machine.source,
             MediaSourceState::Loaded {
@@ -831,7 +925,7 @@ mod tests {
         let mut events = session.events().unwrap();
         let mut ready = |s: &mut Session| {
             let deadline = Instant::now() + Duration::from_secs(5);
-            while !s.state().loaded {
+            while !s.is_loaded() {
                 assert!(Instant::now() < deadline, "media did not load");
                 if let Ok(update) = events.try_recv() {
                     s.apply_update(&update);
@@ -913,7 +1007,7 @@ mod tests {
             session
                 .open(super::prepare(&file, None).unwrap(), 0.)
                 .unwrap();
-            assert!(!session.state().loaded);
+            assert!(!session.is_loaded());
             let entry_id = session.machine.source.entry_id().unwrap();
             // Replace these entries before consuming their first frame.
             if name == "skipped.png" {
@@ -940,7 +1034,7 @@ mod tests {
                     break;
                 }
             }
-            assert!(session.state().loaded);
+            assert!(session.is_loaded());
             assert_eq!(
                 session.mpv.get_property_string("pause").unwrap(),
                 if name == "d.png" { "no" } else { "yes" },
@@ -986,7 +1080,7 @@ mod tests {
             // `video-params` can arrive after `file-loaded`, so wait for both. A reload that
             // dropped the size never gets it back: mpv does not resend unchanged params.
             let deadline = Instant::now() + Duration::from_secs(5);
-            while !session.state().loaded || session.state().video_size != (16, 16) {
+            while !session.is_loaded() || session.state().video_size != (16, 16) {
                 assert!(
                     Instant::now() < deadline,
                     "video load timed out with size {:?}",
@@ -1054,14 +1148,11 @@ mod tests {
             );
         };
 
-        assert!(matches!(
-            session.machine.source,
-            MediaSourceState::Idle { .. }
-        ));
+        assert!(matches!(session.machine.source, MediaSourceState::Idle));
         assert_eq!(session.apply_update(&overflow), Some(&overflow.event));
         assert_eq!(session.state().duration, 0.);
         assert!(
-            !session.state().loaded,
+            !session.is_loaded(),
             "QueueOverflow in Idle must not mark session loaded"
         );
 
@@ -1069,13 +1160,13 @@ mod tests {
         assert_eq!(session.apply_update(&overflow), Some(&overflow.event));
         assert_eq!(session.machine.source.entry_id(), Some(active_id + 1));
         assert_eq!(session.state().duration, 0.);
-        assert!(!session.state().loaded);
+        assert!(!session.is_loaded());
 
-        session.machine.transition_to_failed(Default::default());
+        session.machine.transition_to_failed(Default::default(), 0);
         assert!(session.is_failed());
         assert_eq!(session.apply_update(&overflow), Some(&overflow.event));
         assert!(
-            !session.state().loaded,
+            !session.is_loaded(),
             "QueueOverflow in Failed must not mark session loaded"
         );
         assert!(session.is_failed());
@@ -1083,7 +1174,7 @@ mod tests {
         // Lost FILE_LOADED: a matching entry must promote the opening session.
         begin(&mut session, active_id);
         assert_eq!(session.apply_update(&overflow), Some(&overflow.event));
-        assert!(session.state().loaded);
+        assert!(session.is_loaded());
         assert_eq!(session.state().duration, duration);
         let refresh = [MpvOp::RefreshTracks, MpvOp::RefreshChapters];
         assert_eq!(session.machine.take_deferred_refresh_ops(), refresh);

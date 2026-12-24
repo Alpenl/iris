@@ -1,7 +1,7 @@
 # “Core 不可改，其余皆可自定义”：PotPlayer 皮肤架构调研与 Iris 下一版高自由度声明式 UI & 能力边界设计方案
 
 > [!NOTE]
-> **历史调研归档**：本文为 2026-12-03 阶段的前期架构调研与方案设计稿，部分构想（如早期皮肤槽位方案）已按后续决议收敛为纯视觉 `UiThemeSpec` + `UiShellSpec` 与正交 `WindowFrame × DockStyle`；现行实现请以 [ARCHITECTURE.md](../ARCHITECTURE.md)、[DECISIONS.md](../DECISIONS.md) 与 [PLUGINS.md](../PLUGINS.md) 为准。
+> **历史设计稿归档（非现行规范）**：本文为 2026-12-03（`GPUI 0.2.2` / `v0.0.7` 时期）的前期调研与方案讨论稿，文中的未决问题与早期槽位/兼容设想均已由后续 `GPUI 0.3.0` + `API 0.1.0` 实现取代并收敛为纯视觉 `UiThemeSpec` + `UiShellSpec`、正交 `WindowFrame × DockStyle` 与声明式 `workbench_view`；现行实现请以 [ARCHITECTURE.md](../ARCHITECTURE.md)、[DECISIONS.md](../DECISIONS.md) 与 [PLUGINS.md](../PLUGINS.md) 为准。
 
 > **产品定调（2026-12-03 拍板）**：
 > 1. **核心原则**：除 `core`（播放/色彩/安全/沙箱内核）不可更改外，其余 UI 形态、按钮位置、视觉样式、交互映射皆可高度自定义——作为下个版本的核心主题。
@@ -278,7 +278,10 @@ pub struct ShellLayoutSpec {
 
 ---
 
-## 六、进入编码前只需和你最后对齐的 4 个细节点
+## 六、进入编码前只需和你最后对齐的 4 个细节点（历史讨论记录，已结项）
+
+> [!NOTE]
+> 以下 4 项为 2026-12-03 `GPUI 0.2.2` 编码前的历史讨论问题，均已随后续版本拍板并收口（已升级至 `GPUI 0.3.0`，零历史兼容准则见 [AGENTS.md](../../AGENTS.md) §0，现行声明式工作台与主题契约见 [ARCHITECTURE.md](../ARCHITECTURE.md) 与 [DECISIONS.md](../DECISIONS.md)）。
 
 1. **旧版 `hidden_dock_buttons` 的兼容方式**：Milestone 2 落地后，老 `settings.conf` 和老主题里的 `hidden_dock_buttons` 是自动转换成槽位表的过滤兼容层（推荐，无缝无痛），还是直接迁移重写？
 2. **自定义 SVG 图标包优先级**：Milestone 3 中“主题包支持覆盖矢量 SVG 图标集”是否纳入下个版本，还是先做「布局槽位重排 + 深度配色/圆角/双行/悬浮/亮暗主题」，SVG 图标覆盖放到后续小版本？

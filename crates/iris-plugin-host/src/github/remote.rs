@@ -86,32 +86,21 @@ pub(crate) fn parse_trusted_github_url(
     raw: &str,
     allow_loopback_http: bool,
 ) -> Result<Url, String> {
-    let parsed = Url::parse(raw).map_err(|_| format!("无效的 GitHub 下载地址：{raw}"))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("拒绝包含凭据的下载链接".into());
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "下载链接缺少主机名".to_owned())?;
-    if allow_loopback_http
-        && parsed.scheme() == "http"
-        && (host == "127.0.0.1" || host == "localhost" || host == "[::1]")
-    {
-        return Ok(parsed);
-    }
-    if parsed.scheme() != "https" {
-        return Err(format!(
-            "插件下载必须使用 HTTPS（当前：{}）",
-            parsed.scheme()
-        ));
-    }
-    let trusted = ALLOWED_GITHUB_HOSTS
-        .iter()
-        .any(|allowed| host.eq_ignore_ascii_case(allowed));
-    if !trusted {
-        return Err(format!("不在受信任的 GitHub 域名白名单中：{host}"));
-    }
-    Ok(parsed)
+    super::parse_trusted_https_url(raw, ALLOWED_GITHUB_HOSTS, allow_loopback_http).map_err(|err| {
+        match err {
+            super::TrustedUrlError::InvalidUrl => format!("Invalid GitHub download URL: {raw}"),
+            super::TrustedUrlError::HasCredentials => {
+                "Download URL must not contain credentials".into()
+            }
+            super::TrustedUrlError::MissingHost => "Download URL is missing a host".into(),
+            super::TrustedUrlError::InsecureScheme(scheme) => {
+                format!("Plugin downloads must use HTTPS (got: {scheme})")
+            }
+            super::TrustedUrlError::UntrustedHost(host) => {
+                format!("Host is not in the trusted GitHub domain allowlist: {host}")
+            }
+        }
+    })
 }
 
 pub(crate) fn resolve_github_plugin_release(
@@ -130,7 +119,7 @@ pub(crate) fn resolve_github_plugin_release(
     // avoiding `api.github.com` 60 req/hr shared-IP rate limits.
     for tag_opt in &tag_candidates {
         if cancel.is_cancelled() {
-            return Err("请求已取消".into());
+            return Err("Request cancelled".into());
         }
         let dl_prefix = match tag_opt {
             None => format!(
@@ -158,7 +147,7 @@ pub(crate) fn resolve_github_plugin_release(
     let mut last_api_err = None;
     for tag_opt in &tag_candidates {
         if cancel.is_cancelled() {
-            return Err("请求已取消".into());
+            return Err("Request cancelled".into());
         }
         let api_url = match tag_opt {
             None => format!(
@@ -180,14 +169,14 @@ pub(crate) fn resolve_github_plugin_release(
         ) {
             Ok(Some(resolved)) => return Ok(resolved),
             Ok(None) => {}
-            Err(_) if cancel.is_cancelled() => return Err("请求已取消".into()),
+            Err(_) if cancel.is_cancelled() => return Err("Request cancelled".into()),
             Err(err) => last_api_err = Some(err),
         }
     }
 
     Err(last_api_err.unwrap_or_else(|| {
         format!(
-            "未在 {}/{} 的 GitHub Releases 中找到带有效 SHA-256 摘要的 .irisplugin 插件包",
+            "No .irisplugin package with a valid SHA-256 digest found in GitHub Releases for {}/{}",
             spec.owner, spec.repo
         )
     }))
@@ -216,13 +205,13 @@ fn try_resolve_via_cdn(
 ) -> Result<Option<ResolvedPluginRelease>, String> {
     for sums_name in ["SHA256SUMS", "SHA256SUMS.txt"] {
         if cancel.is_cancelled() {
-            return Err("请求已取消".into());
+            return Err("Request cancelled".into());
         }
         let sums_url = format!("{dl_prefix}/{sums_name}");
         let (status, bytes) = match fetch_small_bytes(&sums_url, false, allow_loopback_http, cancel)
         {
             Ok(res) => res,
-            Err(_) if cancel.is_cancelled() => return Err("请求已取消".into()),
+            Err(_) if cancel.is_cancelled() => return Err("Request cancelled".into()),
             Err(_) => continue,
         };
         if status != 200 {
@@ -272,7 +261,7 @@ fn try_resolve_via_cdn(
     }
 
     if cancel.is_cancelled() {
-        return Err("请求已取消".into());
+        return Err("Request cancelled".into());
     }
     let manifest_url = format!("{dl_prefix}/latest.json");
     match fetch_small_bytes(&manifest_url, false, allow_loopback_http, cancel) {
@@ -321,7 +310,7 @@ fn try_resolve_via_cdn(
                 }
             }
         }
-        Err(_) if cancel.is_cancelled() => return Err("请求已取消".into()),
+        Err(_) if cancel.is_cancelled() => return Err("Request cancelled".into()),
         _ => {}
     }
 
@@ -378,10 +367,10 @@ fn try_resolve_via_github_api(
         return Ok(None);
     }
     if status != 200 {
-        return Err(format!("查询 GitHub Releases 接口返回 HTTP {status}"));
+        return Err(format!("GitHub Releases API returned HTTP {status}"));
     }
-    let rel: GithubReleaseDoc =
-        serde_json::from_slice(&bytes).map_err(|_| "解析 GitHub Release JSON 失败".to_owned())?;
+    let rel: GithubReleaseDoc = serde_json::from_slice(&bytes)
+        .map_err(|_| "Failed to parse GitHub Release JSON".to_owned())?;
     if rel.draft || (reject_prerelease && rel.prerelease) {
         return Ok(None);
     }
@@ -490,7 +479,7 @@ fn select_plugin_candidate(
 
     if filtered.is_empty() {
         return Err(format!(
-            "在 {owner}/{repo} 的 Release 中未找到匹配的 .irisplugin 插件包"
+            "No matching .irisplugin package found in release for {owner}/{repo}"
         ));
     }
 
@@ -507,18 +496,27 @@ fn select_plugin_candidate(
             .filter_map(|group| group.first().map(|c| c.name.as_str()))
             .collect();
         return Err(format!(
-            "{owner}/{repo} 的 Release 含有多个不同插件包（{}），请粘贴具体 .irisplugin 资产链接以指定安装项",
-            names.join("、")
+            "Release for {owner}/{repo} contains multiple distinct plugin packages ({}); paste the specific .irisplugin asset URL to choose one",
+            names.join(", ")
         ));
     }
 
-    let group = by_sha.into_values().next().unwrap();
+    let Some(group) = by_sha.into_values().next() else {
+        return Err(format!(
+            "No matching .irisplugin package found in release for {owner}/{repo}"
+        ));
+    };
     // Prefer the `-vX.Y.Z.irisplugin` filename when available so version inference works on CDN path.
-    let best = group
+    let Some(best) = group
         .iter()
         .copied()
         .find(|c| infer_version_from_asset_name(&c.name).is_some())
-        .unwrap_or(group[0]);
+        .or_else(|| group.first().copied())
+    else {
+        return Err(format!(
+            "No matching .irisplugin package found in release for {owner}/{repo}"
+        ));
+    };
     Ok(best.clone())
 }
 
@@ -529,7 +527,7 @@ pub(crate) fn download_verified_plugin_bytes(
     cancel: &CancelToken,
 ) -> Result<Vec<u8>, String> {
     let expected = normalize_sha256(expected_sha256)
-        .ok_or_else(|| "插件包缺少有效的 SHA-256 摘要".to_owned())?;
+        .ok_or_else(|| "Plugin package is missing a valid SHA-256 digest".to_owned())?;
     let url = parse_trusted_github_url(raw_url, allow_loopback_http)?;
     let scope = github_network_scope(url.clone(), allow_loopback_http);
     let deadline = Instant::now() + DOWNLOAD_TIMEOUT;
@@ -545,10 +543,13 @@ pub(crate) fn download_verified_plugin_bytes(
         cancel,
         Some(deadline),
     )
-    .map_err(|e| format!("连接 GitHub 下载插件包失败：{e:#}"))?;
+    .map_err(|e| format!("Failed to connect to GitHub to download plugin package: {e:#}"))?;
 
     if stream.status != 200 {
-        return Err(format!("下载插件包返回 HTTP {}", stream.status));
+        return Err(format!(
+            "Plugin package download returned HTTP {}",
+            stream.status
+        ));
     }
     if let Some(len) = stream
         .headers
@@ -556,7 +557,7 @@ pub(crate) fn download_verified_plugin_bytes(
         .and_then(|v| v.parse::<usize>().ok())
         && len > PACKAGE_LIMIT
     {
-        return Err("插件包体积超过 32 MiB 安全上限".into());
+        return Err("Plugin package size exceeds the 32 MiB safety limit".into());
     }
 
     let mut out = Vec::new();
@@ -564,20 +565,20 @@ pub(crate) fn download_verified_plugin_bytes(
     let mut buf = [0u8; 32 * 1024];
     loop {
         if cancel.is_cancelled() {
-            return Err("下载已取消".into());
+            return Err("Download cancelled".into());
         }
         if Instant::now() >= deadline {
-            return Err("下载插件包超时".into());
+            return Err("Plugin package download timed out".into());
         }
         let n = stream
             .body()
             .read(&mut buf)
-            .map_err(|e| format!("读取插件包数据流失败：{e}"))?;
+            .map_err(|e| format!("Failed to read plugin package stream: {e}"))?;
         if n == 0 {
             break;
         }
         if out.len().saturating_add(n) > PACKAGE_LIMIT {
-            return Err("插件包体积超过 32 MiB 安全上限".into());
+            return Err("Plugin package size exceeds the 32 MiB safety limit".into());
         }
         hasher.update(&buf[..n]);
         out.extend_from_slice(&buf[..n]);
@@ -591,7 +592,7 @@ pub(crate) fn download_verified_plugin_bytes(
         .collect();
     if actual_hex != expected {
         return Err(format!(
-            "插件包 SHA-256 校验失败（预期 {}…，实际 {}…）",
+            "Plugin package SHA-256 verification failed (expected {}..., got {}...)",
             &expected[..12],
             &actual_hex[..12]
         ));
@@ -657,7 +658,7 @@ fn fetch_small_bytes(
         cancel,
         Some(deadline),
     )
-    .map_err(|e| format!("请求 GitHub 元数据失败：{e:#}"))?;
+    .map_err(|e| format!("Failed to fetch GitHub metadata: {e:#}"))?;
 
     let status = stream.status;
     if status != 200 {

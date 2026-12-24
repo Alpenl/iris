@@ -2,26 +2,18 @@
 //! operations for local plugin directory review, hot-reload, and in-memory
 //! dev source tracking.
 
-use std::{
-    path::PathBuf,
-    sync::{Arc, PoisonError},
-    time::Duration,
-};
+use std::{path::PathBuf, sync::PoisonError};
 
 use iris_api::v2::{ErrorCode, Id};
-use iris_base::rt::{CancelToken, Deadline};
+use iris_base::rt::CancelToken;
 
 use super::{
-    Client, Command, Notice, ReviewSummary,
+    Client, Command, Notice,
     client::ClientState,
     jobs::{DecisionResult, Work, guarded_detailed},
-    worker::{PendingReview, PendingUpgrade, Worker},
+    worker::{PendingUpgrade, UpgradeTarget, Worker},
 };
-use crate::{
-    diagnostics::DiagnosticSource,
-    installation::{DevReloadDecision, Review},
-    ledger::Resource,
-};
+use crate::{diagnostics::DiagnosticSource, installation::DevReloadDecision};
 
 impl Client {
     pub(crate) fn dev_review_path(&self, path: PathBuf) -> Result<Id, ErrorCode> {
@@ -99,36 +91,16 @@ impl Worker {
         id: Id,
         path: PathBuf,
     ) -> Result<(), ErrorCode> {
-        if self.review_slots.len() >= 2 {
-            return Err(ErrorCode::Backpressure);
-        }
-        if self.active_window(window).is_none() {
-            return Err(ErrorCode::Cancelled);
-        }
-        let cancel = CancelToken::new();
-        let worker_cancel = cancel.clone();
-        let installer = self.config.installer.clone();
-        let resources = self.config.runtime.resources.clone();
         let job_path = path.clone();
-        self.submit(true, "dev-review", move || Work::Reviewed {
+        self.submit_package_review(
+            window,
             id,
-            result: guarded_detailed(|| {
-                installer.review_dev_path_detailed(&job_path, &resources, &worker_cancel)
-            })
-            .map(Box::new),
-        })?;
-        self.reviews.insert(
-            id,
-            PendingReview {
-                window,
-                cancel,
-                expires: Deadline::after(Duration::from_secs(300)),
-                review: None,
+            "dev-review",
+            Some(path),
+            move |installer, resources, cancel| {
+                installer.review_dev_path_detailed(&job_path, &resources, &cancel)
             },
-        );
-        self.review_slots.insert(id);
-        self.dev_review_sources.insert(id, path);
-        Ok(())
+        )
     }
 
     pub(crate) fn submit_dev_reload(
@@ -143,7 +115,7 @@ impl Worker {
         if self.config.installer.is_bundled(&plugin) {
             return Err(ErrorCode::Denied);
         }
-        if self.uninstalling.contains_key(&plugin) {
+        if self.is_uninstalling(&plugin) {
             return Err(ErrorCode::Backpressure);
         }
         let Some(target_path) = path.or_else(|| self.get_dev_source(&plugin)) else {
@@ -152,7 +124,7 @@ impl Worker {
                 Some(plugin),
                 None,
                 ErrorCode::StaleHandle,
-                Some("未关联本地开发目录，请先从开发目录加载或指定路径".into()),
+                Some("No local dev directory linked; load from a dev directory or specify a path first".into()),
             );
             return Ok(());
         };
@@ -175,20 +147,19 @@ impl Worker {
                     &resources,
                     &job_cancel,
                 )?;
-                let manifest = match &decision {
+                let meta = match &decision {
                     DevReloadDecision::Applied { installed, .. } => {
-                        installer.read_manifest(installed).map(Arc::new)
+                        installer.read_package_meta(installed, None)
                     }
                     DevReloadDecision::Escalated { .. } => None,
                 };
-                Ok((decision, manifest))
+                Ok((decision, meta))
             }),
         })?;
         self.upgrade_jobs.insert(
             job_id,
             PendingUpgrade {
-                plugin_id: Some(plugin),
-                github_repo: None,
+                target: UpgradeTarget::DevPlugin(plugin),
                 cancel,
             },
         );
@@ -208,43 +179,20 @@ impl Worker {
             .remove(&job_id)
             .is_some_and(|job| job.cancel.is_cancelled());
         match result {
-            Ok((DevReloadDecision::Applied { installed, version }, manifest)) => {
+            Ok((DevReloadDecision::Applied { installed, version }, meta)) => {
                 let installed = *installed;
-                if self.shutdown
-                    || cancelled
-                    || self.uninstalling.contains_key(&installed.plugin_id)
-                {
+                if self.shutdown || cancelled || self.is_uninstalling(&installed.plugin_id) {
                     return;
                 }
-                let Some(state) = self.plugins.get_mut(&installed.plugin_id) else {
+                if !self.apply_installed_record(&installed, meta, false, true) {
                     return;
-                };
-                let old_installation_id = state
-                    .record
-                    .as_ref()
-                    .ok()
-                    .map(|r| r.installation_id.clone());
-                state.stop();
-                if let Some(control) = state.control.take()
-                    && !control.is_quiescent()
-                {
-                    self.retiring.push(control);
-                }
-                state.record = Ok(installed.clone());
-                state.manifest = manifest;
-                state.enabled = true;
-                state.failure = None;
-                state.restart = true;
-                if let Some(old_id) = old_installation_id {
-                    self.fail_plugin_requests(&installed.plugin_id, &old_id, ErrorCode::Cancelled);
                 }
                 self.set_dev_source(&installed.plugin_id, Some(path));
+                self.publish();
                 self.config.runtime.resources.diagnostics.record_lifecycle(
                     &installed.plugin_id,
-                    &format!("开发目录热重载完成 (v{version})"),
+                    &format!("Dev directory hot-reload completed (v{version})"),
                 );
-                self.config.disabled.remove(&installed.plugin_id);
-                self.dirty = true;
                 if let Some(win) = self.active_window(window)
                     && let Err(err) = win.inbox.push(Notice::Installed(installed))
                 {
@@ -257,6 +205,7 @@ impl Worker {
                     version,
                     new_permissions,
                     network_changed,
+                    subtitle_transfer_changed,
                     prior_manifest_unavailable,
                     review,
                 },
@@ -264,25 +213,30 @@ impl Worker {
             )) => {
                 if self.shutdown
                     || cancelled
-                    || self.uninstalling.contains_key(&plugin_id)
+                    || self.is_uninstalling(&plugin_id)
                     || !self.plugins.contains_key(&plugin_id)
                 {
                     return;
                 }
+                let transfer_or_net = network_changed || subtitle_transfer_changed;
                 let reason = if prior_manifest_unavailable {
-                    "原插件清单不可读"
-                } else if !new_permissions.is_empty() && network_changed {
-                    "新增权限且网络规则变更"
+                    "previous plugin manifest unavailable"
+                } else if !new_permissions.is_empty() && transfer_or_net {
+                    "new permissions and network or subtitle transfer rules changed"
                 } else if !new_permissions.is_empty() {
-                    "新增权限"
+                    "new permissions requested"
+                } else if subtitle_transfer_changed && !network_changed {
+                    "subtitle transfer rules changed"
                 } else {
-                    "网络规则变更"
+                    "network rules changed"
                 };
                 self.config.runtime.resources.diagnostics.record_lifecycle(
                     &plugin_id,
-                    &format!("开发目录重载触发权限审核 (v{version} · {reason})"),
+                    &format!(
+                        "Dev directory reload requires permission review (v{version} · {reason})"
+                    ),
                 );
-                if let Err(err) = self.present_dev_review(window, *review, path) {
+                if let Err(err) = self.present_package_review(window, *review, Some(path)) {
                     self.error(window, Some(plugin_id), None, err, None);
                 }
             }
@@ -294,54 +248,11 @@ impl Worker {
                     plugin,
                     DiagnosticSource::HostError,
                     error,
-                    &format!("开发目录热重载失败 ({error:?})"),
+                    &format!("Dev directory hot-reload failed ({error:?})"),
                 );
                 self.error(window, Some(plugin.to_owned()), None, error, message);
             }
         }
-    }
-
-    fn present_dev_review(
-        &mut self,
-        window: Id,
-        mut review: Review,
-        path: PathBuf,
-    ) -> Result<(), ErrorCode> {
-        if self.review_slots.len() >= 2 {
-            return Err(ErrorCode::Backpressure);
-        }
-        let Some(win) = self.active_window(window) else {
-            return Err(ErrorCode::Cancelled);
-        };
-        let inbox = win.inbox.clone();
-        let id = super::super::instance::next_id().map(Id)?;
-        let lease = self
-            .shared
-            .ledger
-            .reserve("host-coordinator", &[(Resource::HostBytes, 2 << 20)])?;
-        let summary = Arc::new(ReviewSummary {
-            id,
-            manifest: review.manifest().clone(),
-            digest: review.digest(),
-            previous: review.previous().cloned(),
-            archived: review.archived().cloned(),
-            github: review.github().cloned(),
-            _lease: lease,
-        });
-        inbox.push(Notice::Review(summary))?;
-        review.refresh_expiry();
-        self.reviews.insert(
-            id,
-            PendingReview {
-                window,
-                cancel: CancelToken::new(),
-                expires: Deadline::after(Duration::from_secs(300)),
-                review: Some(review),
-            },
-        );
-        self.review_slots.insert(id);
-        self.dev_review_sources.insert(id, path);
-        Ok(())
     }
 }
 
@@ -422,7 +333,11 @@ mod tests {
         ));
         let dev_dir = root.join("dev-src");
         let resources = Resources::new().unwrap();
-        let installer = Installer::new(root.join("plugins"), resources.ledger.clone());
+        let installer = Installer::new(
+            root.join("plugins"),
+            root.join("state"),
+            resources.ledger.clone(),
+        );
         let setup = Setup {
             resources,
             state_directory: root.join("state"),
@@ -519,7 +434,11 @@ mod tests {
         ));
         let dev_dir = root.join("dev-src");
         let resources = Resources::new().unwrap();
-        let installer = Installer::new(root.join("plugins"), resources.ledger.clone());
+        let installer = Installer::new(
+            root.join("plugins"),
+            root.join("state"),
+            resources.ledger.clone(),
+        );
         let setup = Setup {
             resources: resources.clone(),
             state_directory: root.join("state"),
@@ -604,6 +523,7 @@ mod tests {
             Notice::Installed(rec) if rec.plugin_id == "vendor.src" => Some(rec),
             _ => None,
         });
+        client.activate_plugin("vendor.src", true).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
@@ -687,6 +607,8 @@ mod tests {
                 plugins: Vec::new(),
             })),
             ledger: resources.ledger.clone(),
+            assets: crate::package::AssetStore::default(),
+            subtitle_transfers: crate::subtitle_transfer::SubtitleTransferRegistry::default(),
             _lease: lease,
         });
         let mut worker = super::Worker::new(
@@ -704,8 +626,7 @@ mod tests {
         worker.upgrade_jobs.insert(
             late_job_id,
             super::PendingUpgrade {
-                plugin_id: Some("vendor.src".into()),
-                github_repo: None,
+                target: super::UpgradeTarget::DevPlugin("vendor.src".into()),
                 cancel: cancel_token.clone(),
             },
         );

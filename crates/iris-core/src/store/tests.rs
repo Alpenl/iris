@@ -106,6 +106,64 @@ fn session_only_links_never_become_records_or_history() {
 }
 
 #[test]
+fn recent_rejects_bidi_uri_components_before_hex_roundtrip() {
+    let dir = TestDir::new("store-recent-uri-controls");
+    let mut store = Store::load_from_dir(dir.path());
+    let bidi = MediaUri::Plugin {
+        plugin_id: "plugin".into(),
+        source_id: "source".into(),
+        entry_id: "entry\u{202e}".into(),
+    };
+    store.push_recent(&bidi);
+    assert!(store.recent().is_empty());
+    assert!(!dir.join("recent.tsv").exists());
+
+    let encoded = hex_str("iris-plugin://plugin/source/entry%E2%80%AE");
+    std::fs::write(dir.join("recent.tsv"), format!("{encoded}\n")).unwrap();
+    let loaded = Store::load_from_dir(dir.path());
+    assert!(loaded.is_recent_write_blocked());
+    assert!(loaded.recent().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("recent.tsv")).unwrap(),
+        format!("{encoded}\n")
+    );
+
+    let records_dir = TestDir::new("store-record-uri-controls");
+    let record = format!("{encoded}\t1\t10.000\t100.000\n");
+    std::fs::write(records_dir.join("records.tsv"), &record).unwrap();
+    let mut records_store = Store::load_from_dir(records_dir.path());
+    assert!(records_store.is_records_write_blocked());
+    assert!(records_store.records().is_empty());
+    assert!(!records_store.toggle_favorite(&bidi));
+    assert!(!records_store.remember(&bidi, 10., 100., false));
+    assert_eq!(
+        std::fs::read_to_string(records_dir.join("records.tsv")).unwrap(),
+        record
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_tsv_files_are_rejected_without_following_targets() {
+    let dir = TestDir::new("store-symlinked-tsv");
+    let record_target = dir.join("records-target.tsv");
+    let recent_target = dir.join("recent-target.tsv");
+    let record = hex_str("https://example.com/clip.mp4");
+    let record_bytes = format!("{record}\t1\t10\t100\n").into_bytes();
+    let recent_bytes = format!("{record}\n").into_bytes();
+    std::fs::write(&record_target, &record_bytes).unwrap();
+    std::fs::write(&recent_target, &recent_bytes).unwrap();
+    std::os::unix::fs::symlink(&record_target, dir.join("records.tsv")).unwrap();
+    std::os::unix::fs::symlink(&recent_target, dir.join("recent.tsv")).unwrap();
+
+    let store = Store::load_from_dir(dir.path());
+    assert!(store.is_records_write_blocked());
+    assert!(store.is_recent_write_blocked());
+    assert_eq!(std::fs::read(&record_target).unwrap(), record_bytes);
+    assert_eq!(std::fs::read(&recent_target).unwrap(), recent_bytes);
+}
+
+#[test]
 fn scrub_existing_files_before_clear() {
     let dir = TestDir::new("store-scrub");
     let unsafe_key = hex_str("https://a.test/1?ticket=private");
@@ -128,7 +186,7 @@ fn scrub_existing_files_before_clear() {
     }
     store.clear_recent().unwrap();
     assert!(store.remove_favorite(&plugin));
-    assert!(store.reset_progress(&plugin));
+    assert!(store.reset_progress(&plugin).unwrap());
     let reopened = Store::load_from_dir(dir.path());
     assert!(reopened.records().is_empty());
     assert!(reopened.recent().is_empty());
@@ -166,6 +224,25 @@ fn failed_flush_retains_edits_and_preserves_previous_data() {
 }
 
 #[test]
+fn remember_rejects_out_of_duration_samples_after_existing_progress() {
+    let dir = TestDir::new("store-progress-range");
+    let clip = MediaUri::parse("range.mkv");
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(store.remember(&clip, 20., 100., false));
+    assert_eq!(store.resume(&clip), 20.);
+
+    // Existing records used to bypass the near-EOF guard and accept positions
+    // beyond duration, which could poison the persisted resume point.
+    assert!(!store.remember(&clip, 200., 100., false));
+    assert!(!store.remember(&clip, 96., 100., false));
+    assert_eq!(store.resume(&clip), 20.);
+    assert_eq!(
+        store.records().get(&clip.to_uri_string()).unwrap().position,
+        20.
+    );
+}
+
+#[test]
 fn stale_instances_merge_fields_and_never_restore_unrelated_deletes() {
     let dir = TestDir::new("store-merge");
     let x = MediaUri::parse("x.mkv");
@@ -183,7 +260,7 @@ fn stale_instances_merge_fields_and_never_restore_unrelated_deletes() {
     assert_eq!(b.recent(), &[y.clone(), x.clone()]);
     b.clear_recent().unwrap();
     a.push_recent(&y);
-    assert!(b.reset_progress(&x));
+    assert!(b.reset_progress(&x).unwrap());
     assert!(b.remove_favorite(&x));
     assert!(a.remember(&y, 50., 100., false));
     a.save();
@@ -203,7 +280,7 @@ fn progress_pending_before_another_instances_reset_does_not_undo_it() {
     first.save();
     let mut second = Store::load_from_dir(dir.path());
     assert!(first.remember(&x, 35., 100., false));
-    assert!(second.reset_progress(&x));
+    assert!(second.reset_progress(&x).unwrap());
     first.save();
     assert_eq!(first.resume(&x), 0.);
     assert!(Store::load_from_dir(dir.path()).records().is_empty());
@@ -263,7 +340,7 @@ fn unified_store_roundtrips_local_and_plugin_tsvs() {
 
     // EOF prunes non-favorite progress while keeping favorites.
     assert!(reloaded.remember(&cloud_item, 60.0, 60.0, true));
-    assert_eq!(reloaded.clear_progress(), 2);
+    assert_eq!(reloaded.clear_progress().unwrap(), 2);
     assert!(reloaded.is_favorite(&webdav_uri));
     assert_eq!(reloaded.resume(&webdav_uri), 0.0);
     assert_eq!(reloaded.resume(&cloud_item), 0.0);
@@ -460,9 +537,9 @@ fn in_flight_progress_flush_never_resurrects_first_play_progress_after_reset_or_
     // 1. First-time progress prepared for background flush, then reset_progress runs before flush.run().
     assert!(store.remember(&first_play, 25., 100., false));
     let flush1 = store.prepare_progress_flush().unwrap();
-    assert!(store.reset_progress(&first_play));
+    assert!(store.reset_progress(&first_play).unwrap());
     let applied1 = flush1.run();
-    assert!(applied1.is_none());
+    assert_eq!(applied1.outcome, super::ProgressFlushOutcome::Cancelled);
     store.finish_progress_flush(applied1);
     assert_eq!(store.resume(&first_play), 0.);
     assert!(Store::load_from_dir(dir.path()).records().is_empty());
@@ -470,9 +547,9 @@ fn in_flight_progress_flush_never_resurrects_first_play_progress_after_reset_or_
     // 2. First-time progress prepared for background flush, then clear_progress runs before flush.run().
     assert!(store.remember(&second_play, 40., 120., false));
     let flush2 = store.prepare_progress_flush().unwrap();
-    assert_eq!(store.clear_progress(), 1);
+    assert_eq!(store.clear_progress().unwrap(), 1);
     let applied2 = flush2.run();
-    assert!(applied2.is_none());
+    assert_eq!(applied2.outcome, super::ProgressFlushOutcome::Cancelled);
     store.finish_progress_flush(applied2);
     assert_eq!(store.resume(&second_play), 0.);
     assert!(Store::load_from_dir(dir.path()).records().is_empty());
@@ -483,11 +560,30 @@ fn in_flight_progress_flush_never_resurrects_first_play_progress_after_reset_or_
     let mut other_window = Store::load_from_dir(dir.path());
     assert!(store.remember(&first_play, 35., 100., false));
     let flush3 = store.prepare_progress_flush().unwrap();
-    assert!(other_window.reset_progress(&first_play));
+    assert!(other_window.reset_progress(&first_play).unwrap());
     let applied3 = flush3.run();
-    assert!(applied3.as_ref().is_some_and(BTreeMap::is_empty));
+    assert!(store.remember(&first_play, 38., 100., false));
     store.finish_progress_flush(applied3);
+    assert!(!store.is_dirty());
+    assert_eq!(store.resume(&first_play), 0.);
+    assert!(!store.has_in_flight_flush());
     assert!(Store::load_from_dir(dir.path()).records().is_empty());
+}
+
+#[test]
+fn progress_flush_does_not_replace_an_existing_in_flight_transaction() {
+    let dir = TestDir::new("store-flush-single-flight");
+    let clip = MediaUri::parse("single-flight.mkv");
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(store.remember(&clip, 12., 90., false));
+
+    let first = store.prepare_progress_flush().expect("first flush");
+    assert!(store.prepare_progress_flush().is_none());
+
+    let outcome = first.run();
+    store.finish_progress_flush(outcome);
+    assert_eq!(Store::load_from_dir(dir.path()).resume(&clip), 12.);
+    assert!(!store.is_dirty());
 }
 
 #[test]
@@ -894,4 +990,326 @@ fn refresh_from_disk_merges_sibling_window_updates_without_losing_local_edits() 
     assert!(final_disk.is_favorite(&media_a));
     assert_eq!(final_disk.resume(&media_a), 42.0);
     assert_eq!(final_disk.resume(&media_b), 17.5);
+}
+
+#[test]
+fn failed_clear_progress_never_arms_deferred_wipe_on_later_repair_or_unlock() {
+    let dir = TestDir::new("store-clear-progress-no-deferred-wipe");
+    let clip_a = MediaUri::parse("https://example.test/a.mp4");
+    let clip_b = MediaUri::parse("https://example.test/b.mp4");
+
+    // (a) Calling clear_progress while records_write_blocked must fail closed and NOT wipe
+    //     repaired progress when refresh_from_disk() runs later.
+    std::fs::write(dir.join("records.tsv"), "corrupt-line\n").unwrap();
+    let mut blocked = Store::load_from_dir(dir.path());
+    assert!(blocked.is_records_write_blocked());
+    assert!(blocked.clear_progress().is_err());
+
+    std::fs::write(
+        dir.join("records.tsv"),
+        format!("{}\t0\t45.000\t200.000\n", hex_str(&clip_a.to_uri_string())),
+    )
+    .unwrap();
+    blocked.refresh_from_disk();
+    assert!(!blocked.is_records_write_blocked());
+    assert_eq!(blocked.resume(&clip_a), 45.0);
+    assert_eq!(Store::load_from_dir(dir.path()).resume(&clip_a), 45.0);
+
+    // (b) Calling clear_progress while records.lock is contended must fail closed, keep
+    //     prepare_progress_flush usable, and NOT wipe sibling-window progress saved afterward.
+    let mut win_a = Store::load_from_dir(dir.path());
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    assert!(win_a.clear_progress().is_err());
+    assert_eq!(win_a.resume(&clip_a), 45.0);
+    drop(lock);
+
+    let mut win_b = Store::load_from_dir(dir.path());
+    assert!(win_b.remember(&clip_b, 30.0, 120.0, false));
+    win_b.save();
+
+    assert!(win_a.remember(&clip_a, 60.0, 200.0, false));
+    assert!(win_a.prepare_progress_flush().is_some());
+    win_a.save();
+
+    let after = Store::load_from_dir(dir.path());
+    assert_eq!(after.resume(&clip_a), 60.0);
+    assert_eq!(after.resume(&clip_b), 30.0);
+}
+
+#[test]
+fn failed_single_reset_cannot_clear_a_newer_sibling_save_on_shutdown() {
+    let dir = TestDir::new("store-single-reset-locked");
+    let x = MediaUri::parse("episode.mkv");
+    let mut a = Store::load_from_dir(dir.path());
+    assert!(a.remember(&x, 20., 100., false));
+    a.save();
+    let mut b = Store::load_from_dir(dir.path());
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    let failed = a.reset_progress(&x);
+    drop(lock);
+    assert!(b.remember(&x, 60., 100., false));
+    b.save();
+    a.save_on_shutdown();
+    assert_eq!(Store::load_from_dir(dir.path()).resume(&x), 60.);
+    assert_eq!(failed.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(a.resume(&x), 20.);
+}
+
+#[test]
+fn flush_conflict_retires_the_batch_and_new_progress_uses_the_disk_baseline() {
+    let dir = TestDir::new("store-flush-conflict");
+    let x = MediaUri::parse("x.mkv");
+    let y = MediaUri::parse("y.mkv");
+    let mut a = Store::load_from_dir(dir.path());
+    assert!(a.remember(&x, 20., 100., false));
+    a.save();
+    let mut b = Store::load_from_dir(dir.path());
+    assert!(a.remember(&x, 35., 100., false));
+    assert!(a.remember(&y, 25., 100., false));
+    let batch = a.prepare_progress_flush().unwrap();
+    assert!(b.remember(&x, 40., 100., false));
+    b.save();
+    assert!(a.remember(&y, 30., 100., false));
+    a.finish_progress_flush(batch.run());
+    assert!(!a.has_in_flight_flush());
+    assert_eq!(a.resume(&x), 40.);
+    assert_eq!(a.resume(&y), 30.);
+    assert!(a.remember(&x, 55., 100., false));
+    let batch = a.prepare_progress_flush().unwrap();
+    a.finish_progress_flush(batch.run());
+    assert!(!a.is_dirty());
+    let disk = Store::load_from_dir(dir.path());
+    assert_eq!(disk.resume(&x), 55.);
+    assert_eq!(disk.resume(&y), 30.);
+}
+
+#[test]
+fn corrupt_records_during_flush_block_retries_until_refresh() {
+    let dir = TestDir::new("store-flush-blocked");
+    let x = MediaUri::parse("episode.mkv");
+    let mut a = Store::load_from_dir(dir.path());
+    assert!(a.remember(&x, 30., 100., false));
+    let batch = a.prepare_progress_flush().unwrap();
+    let path = dir.join("records.tsv");
+    std::fs::write(&path, "broken").unwrap();
+    a.finish_progress_flush(batch.run());
+    assert!(a.is_records_write_blocked());
+    assert!(!a.has_in_flight_flush());
+    assert!(a.prepare_progress_flush().is_none());
+    a.save_on_shutdown();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "broken");
+    std::fs::write(&path, "").unwrap();
+    a.refresh_from_disk();
+    assert!(!a.is_records_write_blocked());
+    assert_eq!(Store::load_from_dir(dir.path()).resume(&x), 30.);
+}
+
+#[test]
+fn reset_preserves_favorite_extensions_and_unrelated_pending_edits() {
+    let dir = TestDir::new("store-reset-extras");
+    let x = MediaUri::parse("https://example.test/x.mp4");
+    let y = MediaUri::parse("y.mp4");
+    let path = dir.join("records.tsv");
+    let key = hex_str(&x.to_uri_string());
+    std::fs::write(&path, format!("{key}\t1\t20.000\t100.000\tmore\tdata\n")).unwrap();
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(store.remember(&y, 15., 100., false));
+    let pending = store.prepare_progress_flush().unwrap();
+    assert!(store.reset_progress(&x).unwrap());
+    assert!(!store.reset_progress(&x).unwrap());
+    store.finish_progress_flush(pending.run());
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(&format!("{key}\t1\t0.000\t0.000\tmore\tdata\n"))
+    );
+    let disk = Store::load_from_dir(dir.path());
+    assert!(disk.is_favorite(&x));
+    assert_eq!(disk.resume(&x), 0.);
+    assert_eq!(disk.resume(&y), 15.);
+}
+
+#[test]
+fn overlapping_aborted_flush_receipt_cannot_steal_new_flush_or_drop_edits() {
+    let dir = TestDir::new("store-flush-fenced-overlap");
+    let clip = MediaUri::parse("overlap.mkv");
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(store.remember(&clip, 20., 100., false));
+    store.save();
+
+    // Prepare flush #1 and let it commit to disk before EOF aborts it on the UI thread.
+    assert!(store.remember(&clip, 30., 100., false));
+    let flush1 = store.prepare_progress_flush().unwrap();
+    let flush1_id = flush1.id();
+    let receipt1 = flush1.run();
+    assert!(receipt1.is_committed());
+
+    // EOF aborts flush #1 and queues a progress reset, allowing flush #2 to be prepared.
+    assert!(store.remember(&clip, 100., 100., true));
+    let flush2 = store.prepare_progress_flush().unwrap();
+    assert!(flush2.id() > flush1_id);
+
+    // Late receipt #1 (whether Committed, Blocked, Retry, or Cancelled) must be ignored
+    // without stealing flush #2's active state, poisoning write_guard, or dropping edits.
+    store.finish_progress_flush(receipt1);
+    assert!(store.has_in_flight_flush());
+    assert!(store.is_dirty());
+    assert!(!store.is_records_write_blocked());
+
+    store.finish_progress_flush(super::ProgressFlushReceipt {
+        flush_id: flush1_id,
+        outcome: super::ProgressFlushOutcome::Blocked,
+    });
+    assert!(!store.is_records_write_blocked());
+    assert!(store.has_in_flight_flush());
+
+    // Flush #2 sees flush #1's disk write (30.0) in `prior_in_flight` and commits EOF reset cleanly.
+    let receipt2 = flush2.run();
+    assert!(receipt2.is_committed());
+    store.finish_progress_flush(receipt2);
+    assert!(!store.has_in_flight_flush());
+    assert!(!store.is_dirty());
+    assert_eq!(Store::load_from_dir(dir.path()).resume(&clip), 0.);
+}
+
+#[test]
+fn save_wouldblock_abort_allows_fenced_second_flush_without_stale_receipt_interference() {
+    let dir = TestDir::new("store-flush-wouldblock-overlap");
+    let clip = MediaUri::parse("wouldblock.mkv");
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(store.remember(&clip, 25., 100., false));
+    let flush1 = store.prepare_progress_flush().unwrap();
+
+    // Sync save hits WouldBlock after aborting flush #1.
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    store.save();
+    drop(lock);
+
+    // A newer progress sample and flush #2 can now be prepared before flush #1's receipt returns.
+    assert!(store.remember(&clip, 40., 100., false));
+    let flush2 = store.prepare_progress_flush().unwrap();
+    assert!(flush2.id() > flush1.id());
+
+    let receipt1 = flush1.run();
+    assert_eq!(receipt1.outcome, super::ProgressFlushOutcome::Cancelled);
+    store.finish_progress_flush(receipt1);
+    assert!(store.has_in_flight_flush());
+    assert!(store.is_dirty());
+
+    let receipt2 = flush2.run();
+    assert!(receipt2.is_committed());
+    store.finish_progress_flush(receipt2);
+    assert!(!store.has_in_flight_flush());
+    assert!(!store.is_dirty());
+    assert_eq!(Store::load_from_dir(dir.path()).resume(&clip), 40.);
+}
+
+#[test]
+fn clear_progress_aborts_in_flight_before_locking_and_in_memory_clear_drops_in_flight() {
+    let dir = TestDir::new("store-clear-aborts-before-lock");
+    let clip = MediaUri::parse("clear-abort.mkv");
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(store.remember(&clip, 25., 100., false));
+    let flush = store.prepare_progress_flush().unwrap();
+
+    // Even when `records.lock` is contended, `clear_progress` must cancel the in-flight flush first.
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    assert_eq!(
+        store.clear_progress().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(lock);
+    let receipt = flush.run();
+    assert_eq!(receipt.outcome, super::ProgressFlushOutcome::Cancelled);
+    store.finish_progress_flush(receipt);
+    assert!(!store.has_in_flight_flush());
+    assert!(Store::load_from_dir(dir.path()).records().is_empty());
+
+    // In-memory clear path (`target_dir() == None`) must also clear active/prior in-flight state.
+    assert!(store.remember(&clip, 30., 100., false));
+    let flush_mem = store.prepare_progress_flush().unwrap();
+    assert_eq!(
+        store.clear_progress_in_memory(super::RecordSync::ClearAll),
+        1
+    );
+    assert!(!store.has_in_flight_flush());
+    assert_eq!(
+        flush_mem.run().outcome,
+        super::ProgressFlushOutcome::Cancelled
+    );
+}
+
+#[test]
+fn reverted_or_sub_millisecond_identical_progress_edits_do_not_rewrite_records_tsv() {
+    let dir = TestDir::new("store-skip-noop-writes");
+    let clip = MediaUri::parse("https://example.test/movie.mkv");
+    let key = hex_str(&clip.to_uri_string());
+    let path = dir.join("records.tsv");
+    // Use 4-decimal formatting as a sentinel: `read_records` accepts it without `needs_rewrite`,
+    // whereas `write_records` would rewrite it to 3 decimals (`42.123\t120.456`).
+    let sentinel = format!("{key}\t0\t42.1230\t120.4560\n");
+    std::fs::write(&path, &sentinel).unwrap();
+
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(!store.is_dirty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), sentinel);
+
+    // 1. Seek away and back to an equivalent millisecond position before any flush -> edit cancels out.
+    assert!(store.remember(&clip, 80.0, 120.456, false));
+    assert!(store.is_dirty());
+    assert!(store.remember(&clip, 42.1234, 120.4561, false));
+    assert!(!store.is_dirty());
+    assert!(store.prepare_progress_flush().is_none());
+    store.save();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), sentinel);
+
+    // 2. Unsaved new-item progress followed by EOF before any flush -> cancels out without dirtying.
+    let short_clip = MediaUri::parse("https://example.test/short.mkv");
+    assert!(store.remember(&short_clip, 15.0, 60.0, false));
+    assert!(store.is_dirty());
+    assert!(store.remember(&short_clip, 60.0, 60.0, true));
+    assert!(!store.is_dirty());
+    assert!(store.prepare_progress_flush().is_none());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), sentinel);
+
+    // 3. Even when a flush commits an edit whose serialized `{:.3}` matches disk (e.g. after an
+    //    aborted in-flight flush that cancelled before writing), `ProgressFlush::commit` and
+    //    `sync_records` both skip `write_records`.
+    assert!(store.remember(&clip, 85.0, 120.456, false));
+    let aborted = store.prepare_progress_flush().unwrap();
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    store.save(); // aborts `aborted` without committing due to lock contention
+    drop(lock);
+    assert_eq!(
+        aborted.run().outcome,
+        super::ProgressFlushOutcome::Cancelled
+    );
+
+    // Returning to `42.1234` while `clip` is in `active_flush` keeps the edit so a real
+    // racing commit would be rolled back, yet because disk still holds `42.1230` (`42.123`),
+    // committing the flush detects serialized equality and skips rewriting `records.tsv`.
+    assert!(store.remember(&clip, 42.1234, 120.4561, false));
+    assert!(store.is_dirty());
+    let flush = store.prepare_progress_flush().unwrap();
+    let receipt = flush.run();
+    assert!(receipt.is_committed());
+    store.finish_progress_flush(receipt);
+    assert!(!store.is_dirty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), sentinel);
+
+    // 4. Synchronous `save()` (`sync_records`) likewise skips `write_records` on identical `{:.3}`.
+    assert!(store.remember(&clip, 90.0, 120.456, false));
+    let aborted_sync = store.prepare_progress_flush().unwrap();
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    store.save();
+    drop(lock);
+    assert_eq!(
+        aborted_sync.run().outcome,
+        super::ProgressFlushOutcome::Cancelled
+    );
+    assert!(store.remember(&clip, 42.1234, 120.4561, false));
+    assert!(store.is_dirty());
+    store.save();
+    assert!(!store.is_dirty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), sentinel);
 }

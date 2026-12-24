@@ -1,0 +1,118 @@
+//! Windows native window, sleep prevention, WIC thumbnail, GDI capture, and
+//! same-user named pipe helpers.
+
+mod appearance;
+mod dialogs;
+mod photo;
+pub(super) mod photo_transfer;
+pub(crate) mod pipe;
+mod smtc;
+mod subclass;
+#[cfg(any(debug_assertions, feature = "devtools"))]
+mod synth;
+mod wic;
+mod window_ops;
+
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows::Win32::{
+    Foundation::{HWND, POINT, RECT},
+    Graphics::Gdi::ClientToScreen,
+    System::Com::CoUninitialize,
+    UI::WindowsAndMessaging::GetClientRect,
+};
+
+pub(crate) use appearance::{sync_window_appearance, sync_window_icon};
+pub(super) use dialogs::{
+    clear_os_recent_documents, is_safe_mode_shift_held, known_screenshot_dir,
+    prompt_safe_mode_choice, show_profile_error, show_safe_mode_instance_conflict,
+    system_locale_tag,
+};
+pub(crate) use photo::{PhotoPixels, decode_photo};
+pub(crate) use smtc::MediaKeyBridge;
+pub(crate) use subclass::{
+    WinVideoHost, is_window_resizing, sync_window_aspect_lock, touchscreen_pinches,
+};
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(crate) use synth::{snapshot_window, synth_key_up, synth_mouse, window_visibility};
+pub(super) use wic::decode_thumbnail_wic;
+pub(crate) use window_ops::{
+    SleepPreventer, begin_window_drag, exit_fullscreen_unmaximized, hide_window_for_close,
+    is_cursor_inside_window, prepare_move_window_to_display, prepare_set_window_bounds,
+    set_always_on_top, set_cursor_hidden, sync_fullscreen_shell, titlebar_double_click,
+    toggle_fullscreen, toggle_maximize,
+};
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    pub(super) fn GetDpiForWindow(hwnd: HWND) -> u32;
+    pub(super) fn GetSystemMetricsForDpi(nindex: i32, dpi: u32) -> i32;
+}
+
+#[link(name = "shcore")]
+unsafe extern "system" {
+    pub(super) fn GetDpiForMonitor(
+        hmonitor: windows::Win32::Graphics::Gdi::HMONITOR,
+        dpi_type: i32,
+        dpi_x: *mut u32,
+        dpi_y: *mut u32,
+    ) -> i32;
+}
+
+pub(super) fn hwnd(window: &gpui::Window) -> Option<HWND> {
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
+        _ => None,
+    }
+}
+
+pub(super) struct ComScope(pub(super) bool);
+
+impl Drop for ComScope {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Balances a `S_OK` / `S_FALSE` `CoInitializeEx` on this thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// GPUI's viewport uses the client area. `GetWindowRect` also includes invisible
+/// resize borders, so using it as a pixel origin shifts 1:1 photo samples.
+pub(super) fn client_screen_rect(hwnd: HWND) -> Option<RECT> {
+    let mut client = RECT::default();
+    // SAFETY: Both points and the RECT are writable stack storage. No handles escape.
+    unsafe {
+        GetClientRect(hwnd, &mut client).ok()?;
+        let mut tl = POINT {
+            x: client.left,
+            y: client.top,
+        };
+        let mut br = POINT {
+            x: client.right,
+            y: client.bottom,
+        };
+        if !ClientToScreen(hwnd, &mut tl).as_bool() || !ClientToScreen(hwnd, &mut br).as_bool() {
+            return None;
+        }
+        Some(RECT {
+            left: tl.x,
+            top: tl.y,
+            right: br.x,
+            bottom: br.y,
+        })
+    }
+}
+
+pub(crate) fn next_traffic_light_slot(
+    _window: &gpui::Window,
+) -> Option<crate::platform::NativeLightSlot> {
+    None
+}
+
+pub(crate) fn sync_pin_hover(_window: &gpui::Window, _inside: bool) {}
+
+pub(crate) fn sync_traffic_lights(_window: &gpui::Window, _visible: bool, _titlebar_h: f32) {}
+
+pub(crate) fn mark_app_menus_dirty() {}
+
+pub(crate) fn sync_app_menus() {}

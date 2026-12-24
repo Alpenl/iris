@@ -3,8 +3,8 @@
 
 use crate::ui::kit::IconSize;
 use gpui::{
-    App, Entity, InteractiveElement, IntoElement, ParentElement, ScrollWheelEvent, SharedString,
-    Styled, prelude::FluentBuilder, px,
+    App, Entity, InteractiveElement, IntoElement, ParentElement, ScrollEvent, SharedString, Styled,
+    prelude::FluentBuilder, px,
 };
 use iris_core::{library::Kind, settings::OnEof};
 
@@ -329,18 +329,18 @@ pub(super) fn speed_button(
                 cx.stop_propagation();
             }),
         );
-    anchor_wrap(slot, btn).on_scroll_wheel(model_listener(
-        model,
-        |this, ev: &ScrollWheelEvent, _, cx| {
-            let step = this.damped_wheel_steps(ev, 36.);
-            if step != 0 {
-                let out = this.app.playback_mut().step_speed(step.signum());
-                this.apply_playback_action(out, cx);
-                this.notify_ui(cx);
-            }
-            cx.stop_propagation();
-        },
-    ))
+    anchor_wrap(slot, btn).on_scroll(model_listener(model, |this, ev: &ScrollEvent, _, cx| {
+        let step =
+            this.chrome
+                .scrub
+                .wheel_delta(ev, crate::ui::state::WheelTarget::SpeedButton) as isize;
+        if step != 0 {
+            let out = this.app.playback_mut().step_speed(step.signum());
+            this.apply_playback_action(out, cx);
+            this.notify_ui(cx);
+        }
+        cx.stop_propagation();
+    }))
 }
 
 #[cfg(test)]

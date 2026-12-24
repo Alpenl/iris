@@ -154,34 +154,36 @@ fn photo_ratings_only_dispatch_in_an_unblocked_photo_viewport() {
     use iris_core::keymap::{Keymap, KeymapScheme, PHOTO_RATING_ACTIONS};
     use iris_core::library::Kind;
 
-    for &scheme in KeymapScheme::ALL {
-        let mut keymap = Keymap::default();
-        keymap.scheme = scheme;
-        let bindings = runtime_bindings(&keymap);
-        let verify = |action: &dyn Action, id: &str| {
-            let binding = bindings
-                .iter()
-                .find(|b| action.partial_eq(b.action()))
-                .unwrap();
-            let matches = |blocked, popup, text, kind| {
-                let viewport = build_viewport_key_context(blocked, popup, text, kind, true);
-                binding.predicate().unwrap().depth_of(&[viewport]).is_some()
+    crate::with_test_app(|cx| {
+        for &scheme in KeymapScheme::ALL {
+            let mut keymap = Keymap::default();
+            keymap.scheme = scheme;
+            let bindings = runtime_bindings(&keymap, cx);
+            let verify = |action: &dyn Action, id: &str| {
+                let binding = bindings
+                    .iter()
+                    .find(|b| action.partial_eq(b.action()))
+                    .unwrap();
+                let matches = |blocked, popup, text, kind| {
+                    let viewport = build_viewport_key_context(blocked, popup, text, kind, true);
+                    binding.predicate().unwrap().depth_of(&[viewport]).is_some()
+                };
+                assert!(matches(false, false, false, Some(Kind::Photo)), "{id}");
+                assert!(!matches(true, false, false, Some(Kind::Photo)));
+                assert!(!matches(false, true, false, Some(Kind::Photo)));
+                assert!(!matches(false, false, true, Some(Kind::Photo)));
+                for kind in [None, Some(Kind::Audio), Some(Kind::Video)] {
+                    assert!(!matches(false, false, false, kind), "{id} {kind:?}");
+                }
             };
-            assert!(matches(false, false, false, Some(Kind::Photo)), "{id}");
-            assert!(!matches(true, false, false, Some(Kind::Photo)));
-            assert!(!matches(false, true, false, Some(Kind::Photo)));
-            assert!(!matches(false, false, true, Some(Kind::Photo)));
-            for kind in [None, Some(Kind::Audio), Some(Kind::Video)] {
-                assert!(!matches(false, false, false, kind), "{id} {kind:?}");
+            for (rating, id) in PHOTO_RATING_ACTIONS.iter().enumerate() {
+                verify(&RatePhoto(rating as u8), id);
             }
-        };
-        for (rating, id) in PHOTO_RATING_ACTIONS.iter().enumerate() {
-            verify(&RatePhoto(rating as u8), id);
+            verify(&UndoPhotoMark, "photo_undo");
+            verify(&RedoPhotoMark, "photo_redo");
+            verify(&TogglePhotoRejection, "photo_reject");
         }
-        verify(&UndoPhotoMark, "photo_undo");
-        verify(&RedoPhotoMark, "photo_redo");
-        verify(&TogglePhotoRejection, "photo_reject");
-    }
+    });
 }
 
 #[test]
@@ -206,7 +208,11 @@ fn text_input_context_firewall_tracks_focus() {
 #[test]
 fn shortcut_recording_needs_visible_settings_and_recorder_focus() {
     let mut overlay = OverlayState {
-        recording_shortcut: Some(("toggle_pause".into(), "Workspace".into())),
+        recording_shortcut: Some(super::state::RecordingShortcut {
+            target_id: "toggle_pause".into(),
+            context_pred: "Workspace".into(),
+            mode: iris_app::ShortcutRecordMode::Replace(None),
+        }),
         ..Default::default()
     };
     assert!(!overlay.is_recording(true));
@@ -224,10 +230,15 @@ fn platform_primary_workspace_keys_preserve_text_editing() {
 
     use super::actions::{Quit, TakeScreenshot, runtime_bindings};
 
-    let bindings = runtime_bindings(&Keymap::default());
     let mut classic = Keymap::default();
     classic.scheme = KeymapScheme::MpvClassic;
-    let classic_bindings = runtime_bindings(&classic);
+    let (os, bindings, classic_bindings) = crate::with_test_app(|cx| {
+        (
+            cx.platform_info().os,
+            runtime_bindings(&Keymap::default(), cx),
+            runtime_bindings(&classic, cx),
+        )
+    });
     let typing = [
         KeyContext::parse("Workspace").unwrap(),
         KeyContext::parse("TextInput").unwrap(),
@@ -237,7 +248,7 @@ fn platform_primary_workspace_keys_preserve_text_editing() {
         ("take_screenshot", &TakeScreenshot),
     ] {
         let entry = find_action(id).unwrap();
-        let typed = Keystroke::parse(entry.default_key).unwrap();
+        let typed = Keystroke::parse_with_os(entry.default_key, os).unwrap();
         let binding = bindings
             .iter()
             .find(|binding| action.partial_eq(binding.action()))
@@ -248,7 +259,7 @@ fn platform_primary_workspace_keys_preserve_text_editing() {
             .iter()
             .find(|binding| action.partial_eq(binding.action()))
             .unwrap();
-        let typed = Keystroke::parse(&classic.effective_key(id)).unwrap();
+        let typed = Keystroke::parse_with_os(&classic.effective_key(id), os).unwrap();
         assert_eq!(classic_binding.match_keystrokes(&[typed]), Some(false));
         assert!(
             classic_binding
@@ -353,7 +364,8 @@ fn recorded_shifted_symbols_match_runtime_bindings() {
         ("take_screenshot".into(), "secondary-shift-/".into()),
         ("plugin:demo:command".into(), "secondary-shift--".into()),
     ]);
-    let bindings = runtime_bindings(&keymap);
+    let (os, bindings) =
+        crate::with_test_app(|cx| (cx.platform_info().os, runtime_bindings(&keymap, cx)));
     let plugin = TriggerPluginCommand {
         plugin_id: "demo".into(),
         command_id: "command".into(),
@@ -363,7 +375,7 @@ fn recorded_shifted_symbols_match_runtime_bindings() {
         (&plugin, "_", "-"),
     ] {
         // GPUI reports the shifted glyph with Shift cleared on all supported platforms.
-        let typed = Keystroke::parse(&format!("secondary-{glyph}")).unwrap();
+        let typed = Keystroke::parse_with_os(&format!("secondary-{glyph}"), os).unwrap();
         let recorded = normalize_gpui_keystroke(
             &typed.key,
             typed.modifiers.platform,
@@ -386,7 +398,7 @@ fn recorded_shifted_symbols_match_runtime_bindings() {
             .find(|binding| action.partial_eq(binding.action()))
             .unwrap();
         assert_eq!(binding.match_keystrokes(&[typed]), Some(false));
-        let unshifted = Keystroke::parse(&format!("secondary-{base}")).unwrap();
+        let unshifted = Keystroke::parse_with_os(&format!("secondary-{base}"), os).unwrap();
         assert_eq!(binding.match_keystrokes(&[unshifted]), None);
     }
 }
@@ -401,7 +413,11 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
     assert_eq!(ov.popover, Some(PopoverKind::Speed));
     ov.open_settings(Some(SettingsTab::Shortcuts));
     assert!(ov.settings_open && ov.popover.is_none());
-    ov.recording_shortcut = Some(("open_file".into(), "Workspace".into()));
+    ov.recording_shortcut = Some(super::state::RecordingShortcut {
+        target_id: "open_file".into(),
+        context_pred: "Workspace".into(),
+        mode: iris_app::ShortcutRecordMode::Replace(None),
+    });
     ov.open_context_menu(ContextMenu {
         pos: Point::new(px(4.), px(4.)),
         target: ContextTarget::Viewport,
@@ -438,16 +454,20 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
     });
     ov.dialog = Some(BuiltinDialog::OpenUrl);
     buf.active_form_key = Some("url".into());
-    ov.recording_shortcut = Some(("open_file".into(), "Workspace".into()));
+    ov.recording_shortcut = Some(super::state::RecordingShortcut {
+        target_id: "open_file".into(),
+        context_pred: "Workspace".into(),
+        mode: iris_app::ShortcutRecordMode::Replace(None),
+    });
     buf.search_open = true;
     buf.search_input = TextInputState::with_text("clip");
 
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::Floating, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::Floating, false, true),
         EscapeStep::CancelRecording
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::Floating, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::Floating, false, true),
         EscapeStep::CancelPluginModal
     );
     let expected_tail = [
@@ -456,22 +476,38 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
         EscapeStep::CloseSettings,
         EscapeStep::CloseContextMenu,
         EscapeStep::ClosePopover,
-        EscapeStep::CloseInfo,
-        EscapeStep::CloseDirPopup,
         EscapeStep::ClearSearchText,
         EscapeStep::CloseSearch,
+        EscapeStep::CloseDirPopup,
         EscapeStep::ExitFullscreen,
     ];
     for step in expected_tail {
         assert_eq!(
-            ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
+            ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
             step
         );
     }
+    // Fullscreen Esc exits fullscreen while keeping Media Info open (#319);
+    // once windowed, Esc closes an unpinned Media Info panel.
+    assert!(ov.info_open);
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
+        EscapeStep::CloseInfo
+    );
+    assert!(!ov.info_open);
+    // Pinned Media Info stays open on Esc in both fullscreen and windowed modes (#319).
+    ov.info_open = true;
+    ov.info_pinned = true;
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
+        EscapeStep::ExitFullscreen
+    );
+    assert!(ov.info_open);
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
         EscapeStep::Noop
     );
+    assert!(ov.info_open);
     assert!(buf.palette_input.is_empty() && buf.search_input.is_empty());
 }
 
@@ -664,7 +700,7 @@ fn five_layer_input_priority_stack_enforces_recorder_text_modal_workspace_and_fu
     use super::build_root_key_context;
     use super::viewport::build_viewport_key_context;
 
-    let bindings = runtime_bindings(&Keymap::default());
+    let bindings = crate::with_test_app(|cx| runtime_bindings(&Keymap::default(), cx));
     let matches_ctx = |action: &dyn Action, ctx: &[KeyContext]| {
         bindings
             .iter()
@@ -725,30 +761,34 @@ fn five_layer_input_priority_stack_enforces_recorder_text_modal_workspace_and_fu
     // modals, popovers, sidebar form fields, or search inputs.
     let mut ov = OverlayState {
         settings_open: true,
-        recording_shortcut: Some(("toggle_pause".into(), "Workspace".into())),
+        recording_shortcut: Some(super::state::RecordingShortcut {
+            target_id: "toggle_pause".into(),
+            context_pred: "Workspace".into(),
+            mode: iris_app::ShortcutRecordMode::Replace(None),
+        }),
         popover: Some(PopoverKind::Speed),
         ..Default::default()
     };
     let mut buf = TextInputBuffers::default();
     buf.search_open = true;
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
         EscapeStep::CancelRecording
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
         EscapeStep::CloseSettings
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
         EscapeStep::ClosePopover
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
         EscapeStep::CloseSearch
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
         EscapeStep::ExitFullscreen
     );
 }
@@ -965,12 +1005,17 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
         SETTINGS_TABS, matching_settings_entries, settings_tab_for_digit, step_settings_tab,
     };
 
-    // Layer 1 & Layer 2 always block #root navigation, even when modals/popovers are open.
+    use super::state::OverlayStackSnapshot;
+
+    // Layer 1 & Layer 2 always block #root navigation for non-trusted overlays.
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
             recording_shortcut: true,
-            settings_open: true,
-            has_popover: true,
+            overlays: OverlayStackSnapshot {
+                settings_open: true,
+                has_popover: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::Blocked
@@ -978,68 +1023,133 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
             text_input_focused: true,
-            settings_open: true,
-            has_context_menu: true,
+            overlays: OverlayStackSnapshot {
+                settings_open: true,
+                has_context_menu: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::Blocked
     );
 
-    // Layer 3 strict reverse Z-order: HostConsent > PluginModal > BuiltinDialog > Palette > Settings > ContextMenu > Popover > Workspace.
+    // Strict reverse Z-order: HostConsent > TrustedWorkbenchModal > WorkbenchEntryMenu >
+    // FloatingPluginModal > BuiltinDialog > Palette > Settings > ContextMenu > AppMenu > Popover > Workspace.
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            has_host_consent: true,
-            has_plugin_modal: true,
-            settings_open: true,
-            ..Default::default()
+            recording_shortcut: true,
+            text_input_focused: true,
+            overlays: OverlayStackSnapshot {
+                has_host_consent: true,
+                has_trusted_workbench_modal: true,
+                has_floating_plugin_modal: true,
+                settings_open: true,
+                ..Default::default()
+            },
         }),
         RootNavLayer::HostConsent
     );
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            has_plugin_modal: true,
-            has_builtin_dialog: true,
-            settings_open: true,
+            text_input_focused: true,
+            overlays: OverlayStackSnapshot {
+                has_trusted_workbench_modal: true,
+                has_workbench_entry_menu: true,
+                has_floating_plugin_modal: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        RootNavLayer::TrustedWorkbenchModal
+    );
+    assert_eq!(
+        resolve_root_nav_layer(RootNavSnapshot {
+            text_input_focused: true,
+            overlays: OverlayStackSnapshot {
+                has_workbench_entry_menu: true,
+                has_floating_plugin_modal: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        RootNavLayer::WorkbenchEntryMenu
+    );
+    assert_eq!(
+        resolve_root_nav_layer(RootNavSnapshot {
+            overlays: OverlayStackSnapshot {
+                has_floating_plugin_modal: true,
+                has_builtin_dialog: true,
+                settings_open: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::PluginModal
     );
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            has_builtin_dialog: true,
-            settings_open: true,
+            overlays: OverlayStackSnapshot {
+                has_builtin_dialog: true,
+                settings_open: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::BuiltinDialog
     );
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            palette_open: true,
-            settings_open: true,
+            overlays: OverlayStackSnapshot {
+                palette_open: true,
+                settings_open: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::Palette
     );
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            settings_open: true,
-            has_context_menu: true,
-            has_popover: true,
+            overlays: OverlayStackSnapshot {
+                settings_open: true,
+                has_context_menu: true,
+                has_app_menu: true,
+                has_popover: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::Settings
     );
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            has_context_menu: true,
-            has_popover: true,
+            overlays: OverlayStackSnapshot {
+                has_context_menu: true,
+                has_app_menu: true,
+                has_popover: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::ContextMenu
     );
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            has_popover: true,
+            overlays: OverlayStackSnapshot {
+                has_app_menu: true,
+                has_popover: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        RootNavLayer::AppMenu
+    );
+    assert_eq!(
+        resolve_root_nav_layer(RootNavSnapshot {
+            overlays: OverlayStackSnapshot {
+                has_popover: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::Popover
@@ -1122,25 +1232,25 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
     };
     let mut buf = TextInputBuffers::default();
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
         EscapeStep::LeavePluginDetail
     );
     assert!(ov.settings_open);
     assert_eq!(ov.plugin_detail, None);
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
         EscapeStep::CloseSettings
     );
     assert!(!ov.settings_open);
     assert_eq!(ov.settings_search_index, None);
     assert!(!ov.settings_tab_kb_focused);
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
         EscapeStep::CloseContextMenu
     );
     assert_eq!(ov.context_menu_index, None);
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
         EscapeStep::ClosePopover
     );
     assert_eq!(ov.popover_index, None);
@@ -1414,20 +1524,20 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
     );
 
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
         EscapeStep::BlurSidebarForm
     );
     assert!(!buf.form_fields.contains_key("settings:global-search"));
     assert!(ov.settings_open && ov.plugin_detail.is_some());
 
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
         EscapeStep::LeavePluginDetail
     );
     assert!(ov.settings_open && ov.plugin_detail.is_none());
 
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
         EscapeStep::CloseSettings
     );
     assert!(!ov.settings_open);
@@ -1442,26 +1552,26 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
         TextInputState::with_text("webp"),
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
         EscapeStep::BlurSidebarForm
     );
     assert!(buf.active_form_key.is_none());
     assert!(buf.form_fields["settings:global-search"].is_empty());
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
         EscapeStep::CloseSettings
     );
 
     // 3. Global Settings Search shows `Tab › Sub-tab` badges, includes new keywords
-    //    (volume/150, png/jpeg/webp), routes Startup Window State to General -> Basic,
+    //    (volume/200, png/jpeg/webp), routes Startup Window State to General -> Basic,
     //    and excludes deleted live toggles.
-    let vol_hits = matching_settings_entries(UiLocale::En, "volume 150");
+    let vol_hits = matching_settings_entries(UiLocale::En, "volume 200");
     assert!(
         vol_hits
             .iter()
             .any(|(tab, _, badge)| *tab == SettingsTab::Tracks
                 && badge == "Subtitles & Audio › Audio"),
-        "expected volume 150 hit in Subtitles & Audio › Audio: {vol_hits:?}"
+        "expected volume 200 hit in Subtitles & Audio › Audio: {vol_hits:?}"
     );
     let shot_hits = matching_settings_entries(UiLocale::En, "webp");
     assert!(
@@ -1608,13 +1718,13 @@ fn app_menu_state_is_mutually_exclusive_with_menus_and_modals_and_dismisses_on_e
     overlay.open_app_menu();
     overlay.info_open = true;
     assert_eq!(
-        overlay.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false),
+        overlay.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false, false),
         EscapeStep::CloseAppMenu
     );
     assert!(overlay.app_menu.is_none());
     assert!(overlay.info_open);
     assert_eq!(
-        overlay.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false),
+        overlay.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false, false),
         EscapeStep::CloseInfo
     );
 }
@@ -1786,37 +1896,44 @@ fn dock_slot_reclamation_popover_clamping_and_sidebar_nav_firewall_hold_under_sc
             false,
         ),
     ];
-    for scheme in [KeymapScheme::IrisDefault, KeymapScheme::PotPlayer] {
-        let mut km = Keymap::default();
-        km.scheme = scheme;
-        let bindings = runtime_bindings(&km);
-        let matches_ctx = |action: &dyn Action, ctx: &[KeyContext]| {
-            bindings
-                .iter()
-                .filter(|b| action.partial_eq(b.action()))
-                .any(|b| b.predicate().is_none_or(|p| p.depth_of(ctx).is_some()))
-        };
-        assert!(matches_ctx(&TogglePause, &sidebar_nav_ctx));
-        assert!(matches_ctx(&SeekForwardExact, &sidebar_nav_ctx));
-        assert!(matches_ctx(&ToggleMute, &sidebar_nav_ctx));
-        assert!(matches_ctx(&ToggleSubs, &sidebar_nav_ctx));
-        assert!(matches_ctx(&RotateCw, &sidebar_nav_ctx));
-        assert!(!matches_ctx(&VolumeUp, &sidebar_nav_ctx));
-        if scheme == KeymapScheme::IrisDefault {
-            assert!(!matches_ctx(&CycleWindowSize, &sidebar_nav_ctx));
-            assert!(!matches_ctx(&SpeedDown, &sidebar_nav_ctx));
-            assert!(matches_ctx(&ToggleDirectory, &sidebar_nav_ctx));
-            assert!(matches_ctx(&ToggleFullscreen, &sidebar_nav_ctx));
-        } else {
-            // PotPlayer binds `Enter` to `ToggleFullscreen` and `F7` to `ToggleDirectory`.
-            assert!(!matches_ctx(&ToggleFullscreen, &sidebar_nav_ctx));
-            assert!(matches_ctx(&ToggleDirectory, &sidebar_nav_ctx));
+    crate::with_test_app(|cx| {
+        for scheme in [KeymapScheme::IrisDefault, KeymapScheme::PotPlayer] {
+            let mut km = Keymap::default();
+            km.scheme = scheme;
+            let bindings = runtime_bindings(&km, cx);
+            let matches_ctx = |action: &dyn Action, ctx: &[KeyContext]| {
+                bindings
+                    .iter()
+                    .filter(|b| action.partial_eq(b.action()))
+                    .any(|b| b.predicate().is_none_or(|p| p.depth_of(ctx).is_some()))
+            };
+            assert!(matches_ctx(&TogglePause, &sidebar_nav_ctx));
+            assert!(matches_ctx(
+                &SeekForwardExact {
+                    key: "right".into()
+                },
+                &sidebar_nav_ctx
+            ));
+            assert!(matches_ctx(&ToggleMute, &sidebar_nav_ctx));
+            assert!(matches_ctx(&ToggleSubs, &sidebar_nav_ctx));
+            assert!(matches_ctx(&RotateCw, &sidebar_nav_ctx));
+            assert!(!matches_ctx(&VolumeUp, &sidebar_nav_ctx));
+            if scheme == KeymapScheme::IrisDefault {
+                assert!(!matches_ctx(&CycleWindowSize, &sidebar_nav_ctx));
+                assert!(!matches_ctx(&SpeedDown, &sidebar_nav_ctx));
+                assert!(matches_ctx(&ToggleDirectory, &sidebar_nav_ctx));
+                assert!(matches_ctx(&ToggleFullscreen, &sidebar_nav_ctx));
+            } else {
+                // PotPlayer binds `Enter` to `ToggleFullscreen` and `F7` to `ToggleDirectory`.
+                assert!(!matches_ctx(&ToggleFullscreen, &sidebar_nav_ctx));
+                assert!(matches_ctx(&ToggleDirectory, &sidebar_nav_ctx));
+            }
+            assert!(matches_ctx(&OpenCommandPalette, &sidebar_nav_ctx));
+            assert!(matches_ctx(&ToggleSearch, &sidebar_nav_ctx));
+            assert!(matches_ctx(&OpenFile, &sidebar_nav_ctx));
+            assert!(matches_ctx(&ExitFullscreen, &sidebar_nav_ctx));
         }
-        assert!(matches_ctx(&OpenCommandPalette, &sidebar_nav_ctx));
-        assert!(matches_ctx(&ToggleSearch, &sidebar_nav_ctx));
-        assert!(matches_ctx(&OpenFile, &sidebar_nav_ctx));
-        assert!(matches_ctx(&ExitFullscreen, &sidebar_nav_ctx));
-    }
+    });
 }
 
 #[test]
@@ -1838,7 +1955,7 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
     let mut km = Keymap::default();
     km.overrides.insert("preset:cinema".into(), "alt-1".into());
     km.overrides.insert("preset:compact".into(), "enter".into());
-    let bindings = runtime_bindings(&km);
+    let bindings = crate::with_test_app(|cx| runtime_bindings(&km, cx));
 
     let cycle_binding = bindings
         .iter()
@@ -1954,7 +2071,7 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
     assert!(!ov.settings_open);
     let mut buffers = TextInputBuffers::default();
     assert_eq!(
-        ov.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false, false),
         EscapeStep::ClosePopover
     );
     assert!(ov.popover.is_none());
@@ -1966,7 +2083,7 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
     assert_eq!(ov.popover, Some(PopoverKind::PlaybackMode));
     assert!(!ov.settings_open);
     assert_eq!(
-        ov.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false, false),
         EscapeStep::ClosePopover
     );
     assert!(ov.popover.is_none());
@@ -1979,7 +2096,7 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
     assert!(ov.dialog.is_some());
     buffers.active_form_key = Some("preset_name".into());
     assert_eq!(
-        ov.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false, false),
         EscapeStep::CloseBuiltinDialog
     );
     assert!(ov.dialog.is_none());
@@ -2034,7 +2151,7 @@ fn privacy_mode_action_binding_search_and_sync_contracts() {
     use super::state::SettingsTab;
 
     let keymap = Keymap::default();
-    let bindings = runtime_bindings(&keymap);
+    let bindings = crate::with_test_app(|cx| runtime_bindings(&keymap, cx));
     assert!(
         bindings
             .iter()
@@ -2061,37 +2178,50 @@ fn privacy_mode_action_binding_search_and_sync_contracts() {
 #[test]
 fn inline_plugin_form_demotes_escape_below_overlays_and_does_not_claim_modal_nav_layer() {
     use super::nav::{RootNavLayer, RootNavSnapshot, resolve_root_nav_layer};
+    use super::state::OverlayStackSnapshot;
 
-    // 1. An inline sidebar form does NOT set `has_plugin_modal` (which tracks floating
-    //    center modals only), so foreground overlays keep their own RootNavLayer priority.
+    // 1. An inline sidebar form does NOT set `has_floating_plugin_modal`, so foreground
+    //    overlays keep their own RootNavLayer priority.
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            has_plugin_modal: false,
-            settings_open: true,
+            overlays: OverlayStackSnapshot {
+                has_floating_plugin_modal: false,
+                settings_open: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::Settings
     );
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            has_plugin_modal: false,
-            has_builtin_dialog: true,
+            overlays: OverlayStackSnapshot {
+                has_floating_plugin_modal: false,
+                has_builtin_dialog: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::BuiltinDialog
     );
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            has_plugin_modal: false,
-            has_context_menu: true,
+            overlays: OverlayStackSnapshot {
+                has_floating_plugin_modal: false,
+                has_context_menu: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::ContextMenu
     );
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            has_plugin_modal: false,
-            has_popover: true,
+            overlays: OverlayStackSnapshot {
+                has_floating_plugin_modal: false,
+                has_popover: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::Popover
@@ -2124,10 +2254,9 @@ fn inline_plugin_form_demotes_escape_below_overlays_and_does_not_claim_modal_nav
         EscapeStep::CloseSettings,
         EscapeStep::CloseContextMenu,
         EscapeStep::ClosePopover,
-        EscapeStep::CloseInfo,
     ] {
         assert_eq!(
-            ov.dismiss_next_escape(&mut buf, PluginModalLayer::Inline, true),
+            ov.dismiss_next_escape(&mut buf, PluginModalLayer::Inline, false, true),
             expected,
             "foreground overlay {expected:?} must dismiss before inline plugin form"
         );
@@ -2138,22 +2267,78 @@ fn inline_plugin_form_demotes_escape_below_overlays_and_does_not_claim_modal_nav
         );
     }
 
-    // Once foreground overlays are gone, Esc cancels the inline form before closing dir_popup.
+    // Once foreground overlays are gone, Esc cancels the inline form before closing dir_popup,
+    // leaving the passive Media Info inspector open across fullscreen exit (#319).
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::Inline, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::Inline, false, true),
         EscapeStep::CancelPluginModal
     );
     assert!(
         !buf.form_fields
             .contains_key("modal:iris.webdav:webdav.add:url")
     );
-    // Next Esc closes the floating sidebar drawer, then exits fullscreen.
+    // Next Esc closes the floating sidebar drawer, then exits fullscreen while keeping Media Info open.
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
         EscapeStep::CloseDirPopup
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
+        EscapeStep::ExitFullscreen
+    );
+    assert!(ov.info_open);
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
+        EscapeStep::CloseInfo
+    );
+    assert!(!ov.info_open);
+}
+
+#[test]
+fn floating_sidebar_escape_peels_search_and_source_tab_dropdown_before_drawer_and_fullscreen() {
+    let mut ov = OverlayState {
+        dir_popup: DirectoryPopup::Manual,
+        ..Default::default()
+    };
+    let mut buf = TextInputBuffers::default();
+    buf.active_form_key = Some("sb:demo.plugin:filter".into());
+    buf.search_open = true;
+    buf.search_input = TextInputState::with_text("episode");
+    let mut dropdown_open = true;
+
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, dropdown_open, true),
+        EscapeStep::BlurSidebarForm
+    );
+    assert!(ov.dir_popup.is_open() && buf.search_open && dropdown_open);
+
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, dropdown_open, true),
+        EscapeStep::ClearSearchText
+    );
+    assert!(ov.dir_popup.is_open() && buf.search_open && buf.search_input.is_empty());
+
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, dropdown_open, true),
+        EscapeStep::CloseSearch
+    );
+    assert!(ov.dir_popup.is_open() && !buf.search_open && dropdown_open);
+
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, dropdown_open, true),
+        EscapeStep::CloseSourceTabDropdown
+    );
+    dropdown_open = false;
+    assert!(ov.dir_popup.is_open());
+
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, dropdown_open, true),
+        EscapeStep::CloseDirPopup
+    );
+    assert!(!ov.dir_popup.is_open());
+
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, dropdown_open, true),
         EscapeStep::ExitFullscreen
     );
 }
@@ -2194,4 +2379,323 @@ fn video_preview_ui_state_evicts_caches_and_skips_slow_network_paths() {
     assert!(preview.cached_thumbnail(&local_video).is_some());
     preview.shutdown();
     assert!(preview.cached_thumbnail(&local_video).is_none());
+}
+
+#[test]
+fn dock_precision_controls_scale_cleanly_across_media_kinds_and_widths() {
+    use iris_core::library::Kind;
+    use iris_core::settings::DockStyle;
+
+    use super::controls::{DockSlotOccupancy, DockVisibility, FLOATING_DOCK_MAX_W};
+
+    let empty_slots = DockSlotOccupancy {
+        toolbar_buttons: 0,
+        status_badges: 0,
+        has_stream_variant: false,
+    };
+
+    // 1. Default (`precision_controls = false`) never surfaces `-1f`/`+1f` or idle `A-B`.
+    for width in [500.0_f32, FLOATING_DOCK_MAX_W, 1280.0] {
+        for style in [DockStyle::Standard, DockStyle::Floating] {
+            for kind in [Kind::Video, Kind::Audio, Kind::Photo] {
+                let vis = DockVisibility::for_width_with_precision(
+                    width,
+                    kind,
+                    style,
+                    empty_slots,
+                    false,
+                );
+                assert!(!vis.show_frame_step);
+                assert!(!vis.show_idle_ab_loop);
+            }
+        }
+    }
+
+    // 2. Floating dock (`760px`) with idle plugin slots surfaces `-1f`, `+1f`, idle `A-B`,
+    //    `Loop`, and `Favorite`, while overflowing `MediaInfo` cleanly into `More`.
+    let floating_video = DockVisibility::for_width_with_precision(
+        FLOATING_DOCK_MAX_W,
+        Kind::Video,
+        DockStyle::Floating,
+        empty_slots,
+        true,
+    );
+    assert!(floating_video.show_frame_step);
+    assert!(floating_video.show_idle_ab_loop);
+    assert!(floating_video.show_loop);
+    assert!(floating_video.show_favorite);
+    assert!(!floating_video.show_info);
+
+    // 3. Wide Standard dock (`1280px`) keeps precision controls alongside worst-case slots & info.
+    let wide_standard = DockVisibility::for_width_with_precision(
+        1280.0,
+        Kind::Video,
+        DockStyle::Standard,
+        DockSlotOccupancy::WORST_CASE,
+        true,
+    );
+    assert!(wide_standard.show_frame_step);
+    assert!(wide_standard.show_idle_ab_loop);
+    assert!(wide_standard.show_info);
+    assert!(wide_standard.status_inline.is_some());
+
+    // 4. Narrow dock (`500px`) backs off both precision controls cleanly.
+    let narrow_video = DockVisibility::for_width_with_precision(
+        500.0,
+        Kind::Video,
+        DockStyle::Standard,
+        empty_slots,
+        true,
+    );
+    assert!(!narrow_video.show_frame_step);
+    assert!(!narrow_video.show_idle_ab_loop);
+
+    // 5. Audio exposes idle `A-B` (with `Loop`) without video frame-step; Photo exposes neither.
+    let wide_audio = DockVisibility::for_width_with_precision(
+        FLOATING_DOCK_MAX_W,
+        Kind::Audio,
+        DockStyle::Floating,
+        empty_slots,
+        true,
+    );
+    assert!(!wide_audio.show_frame_step);
+    assert!(wide_audio.show_idle_ab_loop);
+    assert!(wide_audio.show_loop);
+
+    let wide_photo = DockVisibility::for_width_with_precision(
+        1280.0,
+        Kind::Photo,
+        DockStyle::Standard,
+        empty_slots,
+        true,
+    );
+    assert!(!wide_photo.show_frame_step);
+    assert!(!wide_photo.show_idle_ab_loop);
+}
+
+#[test]
+fn hold_speed_boost_keymap_firewalls_scope_badge_and_settings_search_contracts() {
+    use gpui::{Action as _, KeyContext, Keystroke};
+    use iris_core::keymap::{Keymap, KeymapScheme, find_action};
+    use iris_core::library::Kind;
+    use iris_core::locale::UiLocale;
+
+    use super::actions::{HoldSpeedBoost, runtime_bindings};
+    use super::build_root_key_context;
+    use super::settings::{matching_settings_entries, scope_short_label};
+    use super::strings::actions::{action_search_keywords, action_title};
+    use super::viewport::build_viewport_key_context;
+
+    // 1. `hold_speed_boost` has no default binding in any of the 4 built-in schemes,
+    //    and Shortcuts Settings still displays the Video/Audio scope badge via `scope_mask()`.
+    let entry = find_action("hold_speed_boost").expect("hold_speed_boost catalog entry");
+    assert_eq!(scope_short_label(entry, UiLocale::ZhHans), "视频/音频");
+    assert_eq!(scope_short_label(entry, UiLocale::En), "Video/Audio");
+    assert_eq!(action_title(UiLocale::ZhHans, entry.id), "按住临时倍速");
+    assert_eq!(
+        action_title(UiLocale::En, entry.id),
+        "Hold for Temporary Speed"
+    );
+    assert!(!action_search_keywords(entry.id).is_empty());
+
+    crate::with_test_app(|cx| {
+        for &scheme in KeymapScheme::ALL {
+            let mut km = Keymap::default();
+            km.scheme = scheme;
+            let bindings = runtime_bindings(&km, cx);
+            assert!(
+                !bindings
+                    .iter()
+                    .any(|b| b.action().as_any().is::<HoldSpeedBoost>()),
+                "hold_speed_boost must be unbound by default in {scheme:?}"
+            );
+        }
+
+        // 2. When rebound (e.g. `d`), `HoldSpeedBoost` matches ONLY unobstructed Video/Audio
+        //    viewports and is blocked by Photo, empty viewport, Modal, TextInput, and Recorder.
+        let mut custom = Keymap::default();
+        custom
+            .overrides
+            .insert("hold_speed_boost".into(), "d".into());
+        let bindings = runtime_bindings(&custom, cx);
+        let boost_bindings: Vec<_> = bindings
+            .iter()
+            .filter(|b| HoldSpeedBoost { key: "d".into() }.partial_eq(b.action()))
+            .collect();
+        assert_eq!(boost_bindings.len(), 2, "expected video + audio bindings");
+        let typed = Keystroke::parse("d").unwrap();
+        assert!(
+            boost_bindings
+                .iter()
+                .all(|b| b.match_keystrokes(std::slice::from_ref(&typed)) == Some(false))
+        );
+
+        let matches_ctx = |ctx: &[KeyContext]| {
+            boost_bindings
+                .iter()
+                .any(|b| b.predicate().unwrap().depth_of(ctx).is_some())
+        };
+        for kind in [Some(Kind::Video), Some(Kind::Audio)] {
+            let ok_ctx = [
+                build_root_key_context(false, false, false),
+                build_viewport_key_context(false, false, false, kind, false),
+            ];
+            assert!(matches_ctx(&ok_ctx), "should dispatch for {kind:?}");
+        }
+        for blocked_kind in [None, Some(Kind::Photo)] {
+            let ctx = [
+                build_root_key_context(false, false, false),
+                build_viewport_key_context(false, false, false, blocked_kind, false),
+            ];
+            assert!(!matches_ctx(&ctx), "must not dispatch for {blocked_kind:?}");
+        }
+        for (recording, modal, typing) in [
+            (true, true, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let ctx = [
+                build_root_key_context(recording, modal, typing),
+                build_viewport_key_context(modal, false, typing, Some(Kind::Video), false),
+            ];
+            assert!(
+                !matches_ctx(&ctx),
+                "firewall must block hold_speed_boost for ({recording}, {modal}, {typing})"
+            );
+        }
+    });
+
+    // 3. Global Settings Search finds the new hold-right speed boost controls in both locales.
+    let zh_hits = matching_settings_entries(UiLocale::ZhHans, "长按 倍速");
+    assert!(
+        zh_hits
+            .iter()
+            .any(|(tab, _, badge)| *tab == SettingsTab::Playback && badge == "播放 › 视频播放"),
+        "expected zh hold-speed hit in Playback › Video: {zh_hits:?}"
+    );
+    let en_hits = matching_settings_entries(UiLocale::En, "hold right speed");
+    assert!(
+        en_hits
+            .iter()
+            .any(|(tab, _, badge)| *tab == SettingsTab::Playback && badge == "Playback › Video"),
+        "expected en hold-speed hit in Playback › Video: {en_hits:?}"
+    );
+    let zh_simul = matching_settings_entries(UiLocale::ZhHans, "多窗口 同时播放");
+    assert!(
+        zh_simul
+            .iter()
+            .any(|(tab, _, badge)| *tab == SettingsTab::Playback && badge == "播放 › 视频播放"),
+        "expected zh simultaneous playback hit in Playback › Video: {zh_simul:?}"
+    );
+    let en_simul = matching_settings_entries(UiLocale::En, "simultaneous playback");
+    assert!(
+        en_simul
+            .iter()
+            .any(|(tab, _, badge)| *tab == SettingsTab::Playback && badge == "Playback › Video"),
+        "expected en simultaneous playback hit in Playback › Video: {en_simul:?}"
+    );
+}
+
+#[test]
+fn stats_hud_and_info_card_stay_mutually_exclusive_share_polling_and_bind_cleanly() {
+    use gpui::Action;
+    use iris_core::keymap::{Keymap, KeymapScheme};
+    use iris_core::library::Kind;
+
+    use super::actions::ToggleStatsHud;
+    use super::build_root_key_context;
+    use super::viewport::build_viewport_key_context;
+    use super::views::should_repaint_playback;
+
+    // 1. OverlayState keeps Info card and Stats HUD mutually exclusive, shares a single
+    //    `stats_overlay_open()` polling predicate, clears cleanly on media leave, and peels on Esc.
+    let mut ov = OverlayState::default();
+    let mut buf = TextInputBuffers::default();
+    assert!(!ov.stats_overlay_open());
+
+    assert!(ov.toggle_stats_hud());
+    assert!(ov.stats_hud_open);
+    assert!(!ov.info_open);
+    assert!(ov.stats_overlay_open());
+
+    // Opening Info card closes Stats HUD cleanly.
+    assert!(ov.toggle_info_card());
+    assert!(ov.info_open);
+    assert!(!ov.stats_hud_open);
+    assert!(ov.stats_overlay_open());
+
+    // Opening Stats HUD closes Info card cleanly.
+    assert!(ov.toggle_stats_hud());
+    assert!(ov.stats_hud_open);
+    assert!(!ov.info_open);
+    assert!(ov.stats_overlay_open());
+
+    // Escape dismisses Stats HUD cleanly.
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
+        EscapeStep::CloseInfo
+    );
+    assert!(!ov.stats_hud_open);
+    assert!(!ov.stats_overlay_open());
+
+    // Leaving media (`close_stats_overlays`) hides whichever stats surface was active.
+    assert!(ov.toggle_stats_hud());
+    ov.close_stats_overlays();
+    assert!(!ov.stats_hud_open);
+    assert!(!ov.info_open);
+    assert!(!ov.stats_overlay_open());
+
+    // 2. Refreshing MediaStats triggers repaint even when dock/settings/popovers are hidden.
+    assert!(should_repaint_playback(
+        &iris_app::PlaybackDomainChanges::default(),
+        false,
+        true,
+        false,
+        false,
+        false,
+    ));
+
+    // 3. `toggle_stats_hud` binds to `shift-i` in `Viewport` context across all 4 built-in
+    //    schemes and respects modal/recording/typing firewalls.
+    crate::with_test_app(|cx| {
+        for &scheme in KeymapScheme::ALL {
+            let mut km = Keymap::default();
+            km.scheme = scheme;
+            let bindings = super::actions::runtime_bindings(&km, cx);
+            let hud_bindings: Vec<_> = bindings
+                .iter()
+                .filter(|b| ToggleStatsHud.partial_eq(b.action()))
+                .collect();
+            assert_eq!(
+                hud_bindings.len(),
+                1,
+                "expected single runtime binding for toggle_stats_hud in {scheme:?}"
+            );
+            let pred = hud_bindings[0].predicate().expect("Viewport predicate");
+            for kind in [Some(Kind::Video), Some(Kind::Audio), Some(Kind::Photo)] {
+                let active_ctx = [
+                    build_root_key_context(false, false, false),
+                    build_viewport_key_context(false, false, false, kind, false),
+                ];
+                assert!(
+                    pred.depth_of(&active_ctx).is_some(),
+                    "toggle_stats_hud should match in {scheme:?} for {kind:?}"
+                );
+            }
+            for (recording, modal, typing) in [
+                (true, true, false),
+                (false, true, false),
+                (false, false, true),
+            ] {
+                let blocked_ctx = [
+                    build_root_key_context(recording, modal, typing),
+                    build_viewport_key_context(modal, false, typing, Some(Kind::Video), false),
+                ];
+                assert!(
+                    pred.depth_of(&blocked_ctx).is_none(),
+                    "toggle_stats_hud must be blocked during ({recording}, {modal}, {typing})"
+                );
+            }
+        }
+    });
 }

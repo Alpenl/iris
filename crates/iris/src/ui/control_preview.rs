@@ -10,7 +10,7 @@ use std::{
     rc::Rc,
 };
 
-use gpui::{Bounds, Context, FocusHandle, KeyDownEvent, Pixels, ScrollHandle, Window};
+use gpui::{App, Bounds, Context, FocusHandle, KeyDownEvent, Pixels, ScrollHandle, Window};
 use iris_core::{locale::UiLocale, settings::UiSize};
 
 use super::{WindowShell, nav::ListCursor};
@@ -188,19 +188,19 @@ impl Preview {
         self.invalidate();
     }
 
-    fn dismiss_menu(&mut self, window: &mut Window) {
+    fn dismiss_menu(&mut self, window: &mut Window, cx: &mut App) {
         let Some(menu) = self.menu.take() else { return };
         if self.menu_focus.is_focused(window) {
-            menu.origin.focus(window);
+            menu.origin.focus(window, cx);
         }
         self.invalidate();
     }
 
-    fn choose(&mut self, index: usize, window: &mut Window) {
+    fn choose(&mut self, index: usize, window: &mut Window, cx: &mut App) {
         self.record(ITEMS[index]);
         if self.menu.is_some() {
             self.samples.choice = index;
-            self.dismiss_menu(window);
+            self.dismiss_menu(window, cx);
         }
     }
 }
@@ -225,7 +225,7 @@ impl WindowShell {
             preview.menu = None;
             preview.page = page;
             preview.scroll.set_offset(Default::default());
-            preview.root_focus.focus(window);
+            preview.root_focus.focus(window, cx);
             preview.invalidate();
             self.notify_ui(cx);
         }
@@ -247,7 +247,7 @@ impl WindowShell {
         if self.control_preview.take().is_some() {
             self.leave_preview_field();
             self.text_inputs.form_fields.remove(FIELD);
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
             self.notify_ui(cx);
             eprintln!("[iris/control] preview-ended");
         }
@@ -260,7 +260,7 @@ impl WindowShell {
         if id == "menu" {
             preview.samples.record(id);
             if preview.menu.is_some() {
-                preview.dismiss_menu(window);
+                preview.dismiss_menu(window, cx);
             } else {
                 let origin = window
                     .focused(cx)
@@ -270,7 +270,7 @@ impl WindowShell {
                     origin,
                     index: preview.samples.choice,
                 });
-                preview.menu_focus.focus(window);
+                preview.menu_focus.focus(window, cx);
                 preview.scroll.scroll_to_bottom();
                 preview.menu_scroll.scroll_to_item(preview.samples.choice);
             }
@@ -301,18 +301,18 @@ impl WindowShell {
         };
         let key = event.keystroke.key.as_str();
         match key {
-            "escape" if preview.menu.is_some() => preview.dismiss_menu(window),
+            "escape" if preview.menu.is_some() => preview.dismiss_menu(window, cx),
             "escape" | "enter" if field => {
-                preview.root_focus.focus(window);
+                preview.root_focus.focus(window, cx);
                 self.leave_preview_field();
             }
             "escape" => self.close_preview(window, cx),
             "tab" => {
-                preview.dismiss_menu(window);
+                preview.dismiss_menu(window, cx);
                 if mods.shift {
-                    window.focus_prev();
+                    window.focus_prev(cx);
                 } else {
-                    window.focus_next();
+                    window.focus_next(cx);
                 }
                 if let Some(focus) = window.focused(cx)
                     && let Some(id) = TAB_KEYS.get(focus.tab_index as usize)

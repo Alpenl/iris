@@ -2,8 +2,9 @@ use super::event::EventBus;
 use super::redact::redact_url;
 use super::writer::{LogWriteStatus, RotatingFile, backup_path};
 use super::{
-    EVENT_SCHEMA_VERSION, EventLevel, TelemetryEvent, TelemetrySink, format_log_line, redact_json,
-    redact_text, register_sensitive_keys, should_flush_level, url_host,
+    EVENT_SCHEMA_VERSION, EventLevel, TelemetryEvent, TelemetrySink, emit_session_start,
+    format_log_line, redact_json, redact_text, register_sensitive_keys, should_flush_level,
+    url_host,
 };
 use crate::test_util::TestDir;
 use crate::vault::CredentialVault;
@@ -448,6 +449,7 @@ fn jsonl_partial_write_cannot_swallow_the_first_recovered_event() {
     let bus = EventBus::new();
     bus.set_jsonl_file(file.clone());
     let first = bus.emit(EventLevel::Info, "test", "before", json!({}));
+    bus.flush();
     let mut prefix = std::fs::read(&path).unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&prefix).unwrap(),
@@ -458,6 +460,7 @@ fn jsonl_partial_write_cannot_swallow_the_first_recovered_event() {
     // by ENOSPC would have left, including a truncated multibyte character.
     file.reopen_read_only();
     let _ = bus.emit(EventLevel::Info, "test", "dropped", json!({}));
+    bus.flush();
     prefix.extend_from_slice(b"{\"event\":\"\xe4\xb8");
     std::fs::write(&path, &prefix).unwrap();
     assert_eq!(
@@ -468,6 +471,7 @@ fn jsonl_partial_write_cannot_swallow_the_first_recovered_event() {
         }
     );
     let recovered = bus.emit(EventLevel::Info, "test", "after", json!({}));
+    bus.flush();
     assert_eq!(
         file.status(),
         LogWriteStatus {
@@ -603,4 +607,83 @@ fn generic_diagnostic_key_sign_sig_fields_are_not_over_redacted() {
     assert_eq!(obj["sig"], "SIGTERM");
     assert_eq!(obj["api_key"], "<redacted>");
     assert_eq!(obj["signature"], "<redacted>");
+}
+
+#[test]
+fn rotating_file_buffers_unflushed_writes_and_flushes_on_demand_or_drop() {
+    let dir = TestDir::new("log-buffered-flush");
+    let path = dir.join("iris.log");
+    {
+        let writer = RotatingFile::open(path.clone(), 4096, 2).unwrap();
+        // Unflushed info-level write stays in user-space BufWriter instead of hitting disk per line.
+        writer.write_bytes(b"info-1\n", false);
+        assert!(std::fs::read(&path).unwrap().is_empty());
+
+        // Warn/Error flush persists both prior buffered lines and the new line immediately.
+        writer.write_bytes(b"warn-1\n", true);
+        assert_eq!(std::fs::read(&path).unwrap(), b"info-1\nwarn-1\n");
+
+        // Explicit flush persists buffered lines.
+        writer.write_bytes(b"info-2\n", false);
+        assert_eq!(std::fs::read(&path).unwrap(), b"info-1\nwarn-1\n");
+        writer.flush();
+        assert_eq!(std::fs::read(&path).unwrap(), b"info-1\nwarn-1\ninfo-2\n");
+
+        // Remaining buffered bytes flush cleanly when RotatingFile drops.
+        writer.write_bytes(b"info-3\n", false);
+        assert_eq!(std::fs::read(&path).unwrap(), b"info-1\nwarn-1\ninfo-2\n");
+        assert_eq!(writer.status(), LogWriteStatus::default());
+    }
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"info-1\nwarn-1\ninfo-2\ninfo-3\n"
+    );
+}
+
+#[test]
+fn rotating_file_flushes_buffered_bytes_before_rotation_with_accurate_accounting() {
+    let dir = TestDir::new("log-buffered-rotate");
+    let path = dir.join("iris.log");
+    let writer = RotatingFile::open(path.clone(), 1024, 2).unwrap();
+
+    // First 600 bytes stay buffered; active file on disk is still empty.
+    writer.write_bytes(&[b'a'; 600], false);
+    assert!(std::fs::read(&path).unwrap().is_empty());
+
+    // Second 600 bytes cross max_bytes (1024): buffered bytes must flush before rename,
+    // while the new file buffers its own write until flushed.
+    writer.write_bytes(&[b'b'; 600], false);
+    assert_eq!(writer.status(), LogWriteStatus::default());
+    assert_eq!(std::fs::read(backup_path(&path, 1)).unwrap(), &[b'a'; 600]);
+    assert!(std::fs::read(&path).unwrap().is_empty());
+
+    writer.flush();
+    assert_eq!(std::fs::read(&path).unwrap(), &[b'b'; 600]);
+    assert_eq!(writer.status(), LogWriteStatus::default());
+}
+
+#[test]
+fn session_start_event_flushes_events_jsonl_immediately_on_startup() {
+    let dir = TestDir::new("log-session-start-flush");
+    let path = dir.join("events.jsonl");
+    let file = Arc::new(RotatingFile::open(path.clone(), 4096, 1).unwrap());
+    let bus = EventBus::new();
+    bus.set_jsonl_file(file);
+
+    emit_session_start(&bus, true, true);
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["event"], "session_start");
+    assert_eq!(lines[0]["fields"]["text_log_ready"], true);
+    assert_eq!(lines[0]["fields"]["events_log_ready"], true);
+
+    // Subsequent ordinary Info events remain buffered until flush.
+    let _ = bus.emit(EventLevel::Info, "player", "media_open", json!({}));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    bus.flush();
+    assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2);
 }

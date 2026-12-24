@@ -4,29 +4,111 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
-use iris_api::v2::{ErrorCode, Id};
-use iris_api::{PluginModal, SourceManageAction};
+use iris_api::v2::{
+    ComponentSlotSpec, ErrorCode, Id, SubtitleTransferSpec, enhance::Chapter as ApiChapter,
+    source::SourceEntrySummary,
+};
+use iris_api::{DecorNode, PluginModal, SourceManageAction, WorkbenchSpec};
 use iris_core::library::Kind;
+use iris_core::ownership::ControlledStateKey;
 use iris_core::store::AnnotationEdit;
-use iris_plugin_host::{Event as PluginEvent, PluginDiagnosticsSnapshot, RegistryKind};
+use iris_plugin_host::{
+    BeginSubtitleTranslationParams, Event as PluginEvent, PluginDiagnosticsSnapshot,
+    PluginLifecycleSnapshot, PluginStatus, RegistryKind, SubtitleTransferGrant,
+    ValidatedWorkbenchBundle,
+};
 
 use super::AppModel;
 use crate::playback::{NowPlayingSnapshot, SessionPort};
 use crate::plugins::{
-    OpenUrlOutcome, PendingHostAnnotation, PluginBatchOutcome, PluginContext, PluginController,
-    PluginGithubMirror, PluginSideEffect,
+    DialCancelReason, OpenUrlOutcome, PendingHostAnnotation, PluginBatchOutcome, PluginContext,
+    PluginController, PluginGithubMirror, PluginPlaybackMutation, PluginSideEffect,
+    WorkbenchExitReason,
 };
 use crate::workbench::WorkbenchDomainChanges;
 
 impl<S: SessionPort> AppModel<S> {
+    /// Releases automation ownership for any plugin that is no longer installed, enabled,
+    /// or eligible (e.g. disabled via backup import/reset/sibling window, `Failed`, or
+    /// `FaultSuspended`).
+    pub(super) fn reconcile_automation_owners(&mut self) {
+        let stale_owners: Vec<String> = {
+            let ownership = self.playback.ownership();
+            let list = self.plugins.list();
+            let disabled_prefs = &self.workbench.settings.disabled_plugins;
+            let mut owners = Vec::new();
+            for key in ControlledStateKey::ALL {
+                if let Some(owner) = ownership.active_owner(key) {
+                    let disabled_in_prefs = disabled_prefs.iter().any(|d| d == &owner.plugin_id);
+                    let still_eligible = !disabled_in_prefs
+                        && list.iter().any(|info| {
+                            info.id == owner.plugin_id
+                                && info.enabled
+                                && !matches!(
+                                    info.status,
+                                    PluginStatus::Disabled
+                                        | PluginStatus::Failed(_)
+                                        | PluginStatus::FaultSuspended
+                                )
+                        });
+                    if !still_eligible && !owners.iter().any(|p| p == &owner.plugin_id) {
+                        owners.push(owner.plugin_id.clone());
+                    }
+                }
+            }
+            owners
+        };
+        for pid in stale_owners {
+            self.playback.release_automation_owner(&pid);
+        }
+    }
+
     /// Single-owner post-mutation reconciliation for every plugin batch outcome emitted by
     /// `AppModel`: reloads bookmarks, repairs removed plugin themes, and rebuilds directory
     /// rows exactly once so UI shells never re-run domain reconciliation or duplicate rebuilds.
     pub(super) fn reconcile_plugin_outcome(&mut self, out: &mut PluginBatchOutcome) {
+        match out.playback_mutation.take() {
+            Some(PluginPlaybackMutation::Resumed) => {
+                out.claimed_playback = self.playback.reconcile_plugin_resume();
+            }
+            Some(PluginPlaybackMutation::Paused { superseded_unpause }) => {
+                self.playback.note_explicit_pause_sent(superseded_unpause);
+                self.playback.cancel_temporary_speed_boost(
+                    crate::playback::SpeedBoostCancelReason::SuppressUntilRelease,
+                );
+                out.claimed_playback = false;
+            }
+            Some(PluginPlaybackMutation::Toggled {
+                was_paused,
+                was_ended,
+            }) => {
+                out.claimed_playback = self.playback.reconcile_plugin_toggle(was_paused, was_ended);
+                if !was_paused && !was_ended {
+                    self.playback.cancel_temporary_speed_boost(
+                        crate::playback::SpeedBoostCancelReason::SuppressUntilRelease,
+                    );
+                }
+            }
+            Some(PluginPlaybackMutation::Stopped) => {
+                self.playback.clear_playback_claim();
+                self.playback.cancel_temporary_speed_boost(
+                    crate::playback::SpeedBoostCancelReason::SuppressUntilRelease,
+                );
+                out.claimed_playback = false;
+            }
+            None => {}
+        }
+        if out.speed_mutated {
+            self.playback.supersede_temporary_speed_boost();
+        }
         if out.domain.locations_reloaded {
             self.catalog.reload_locations();
+        }
+        if out.status_changed || out.domain.uninstalled_changed {
+            self.reconcile_automation_owners();
         }
         if out.domain.uninstalled_changed && self.reconcile_missing_plugin_theme() {
             out.domain.theme_changed = true;
@@ -37,9 +119,139 @@ impl<S: SessionPort> AppModel<S> {
                 out.domain.catalog_changed = true;
             }
         }
+        if out.domain.track_changed {
+            self.playback.bump_all_subtitle_track_revisions(false);
+            self.sync_subtitle_track_revisions_to_plugins();
+        }
+        if (out.domain.workbench_region_changed
+            || out.status_changed
+            || out.domain.uninstalled_changed)
+            && let Some(exit) = self.reconcile_custom_workbench()
+        {
+            self.pending_workbench_exit = Some(exit);
+        }
+        if (out.domain.modal_changed && self.plugins.active_modal().is_some())
+            || (out.domain.consent_changed && self.plugins.has_host_consent())
+        {
+            self.playback.cancel_temporary_speed_boost(
+                crate::playback::SpeedBoostCancelReason::SuppressUntilRelease,
+            );
+            if let Some(wb) = self.custom_workbench.as_mut() {
+                wb.cancel_interactions(DialCancelReason::ModalOpened);
+            }
+        }
         if out.domain.catalog_changed || out.domain.favorites_changed {
             self.rebuild_directory_rows();
         }
+    }
+
+    /// Returns static source entry summaries for enabled `MediaSource` plugins (including `Dormant` plugins).
+    pub fn source_summaries(&self) -> Vec<(&str, &str, &[SourceEntrySummary])> {
+        self.plugins.source_summaries()
+    }
+
+    /// Requests on-demand activation of a `Dormant` enabled plugin for this window.
+    pub fn activate_plugin(&self, plugin_id: &str) -> Result<(), ErrorCode> {
+        self.plugins.activate_plugin(plugin_id)
+    }
+
+    /// Releases this window's active UI dependency on `plugin_id`.
+    pub fn release_plugin_ui(&self, plugin_id: &str) -> Result<(), ErrorCode> {
+        self.plugins.release_plugin_ui(plugin_id)
+    }
+
+    /// Requests a single explicit manual retry for a `FaultSuspended` or auto-paused plugin.
+    pub fn retry_suspended_plugin(&self, plugin_id: &str) -> Result<(), ErrorCode> {
+        self.plugins.retry_suspended_plugin(plugin_id)
+    }
+
+    /// Lists enabled plugins declaring a declarative custom workbench.
+    pub fn workbenches(&self) -> Vec<(&str, &str, &WorkbenchSpec)> {
+        self.plugins.workbenches()
+    }
+
+    /// Returns the validated immutable workbench bundle for `plugin_id`, if available.
+    pub fn workbench_bundle(&self, plugin_id: &str) -> Option<Arc<ValidatedWorkbenchBundle>> {
+        self.plugins.workbench_bundle(plugin_id)
+    }
+
+    /// Lists validated component slots contributed by enabled plugins.
+    pub fn component_slots(
+        &self,
+        slot_kind: Option<&str>,
+    ) -> Vec<(&str, &ComponentSlotSpec, Arc<ValidatedWorkbenchBundle>)> {
+        self.plugins.component_slots(slot_kind)
+    }
+
+    /// Lists enabled plugins authorized for scoped subtitle translation.
+    pub fn subtitle_translators(&self) -> Vec<(&str, &str, &SubtitleTransferSpec)> {
+        self.plugins.subtitle_translators()
+    }
+
+    /// Content-addressed immutable package asset lookup strictly keyed by
+    /// `(installation_id, content_digest, normalized_path)`.
+    pub fn load_plugin_asset(
+        &self,
+        installation_id: &str,
+        content_digest: [u8; 32],
+        normalized_path: &str,
+    ) -> Option<Arc<[u8]>> {
+        self.plugins
+            .load_plugin_asset(installation_id, content_digest, normalized_path)
+    }
+
+    /// Requests a declarative workbench region update (`DecorNode`s), waking `Dormant` Wasm plugins
+    /// via a [`crate::plugins::ScopedPendingIntent`] when necessary.
+    pub fn request_workbench_region(
+        &mut self,
+        plugin_id: &str,
+        region_id: &str,
+        canvas_size: [f32; 2],
+        duration_secs: f64,
+        chapters: &[ApiChapter],
+        now: Instant,
+    ) -> Result<(), ErrorCode> {
+        self.plugins.request_workbench_region(
+            plugin_id,
+            region_id,
+            canvas_size,
+            duration_secs,
+            chapters,
+            now,
+        )
+    }
+
+    /// Returns the currently active decorative nodes for `(plugin_id, region_id)`.
+    pub fn workbench_region_nodes(&self, plugin_id: &str, region_id: &str) -> &[DecorNode] {
+        self.plugins.workbench_region_nodes(plugin_id, region_id)
+    }
+
+    /// Starts a scoped, single-use subtitle translation request immediately on `WindowSession`.
+    pub fn begin_subtitle_translation(
+        &mut self,
+        params: BeginSubtitleTranslationParams,
+    ) -> Result<SubtitleTransferGrant, ErrorCode> {
+        self.plugins.begin_subtitle_translation(params)
+    }
+
+    /// Starts a scoped subtitle translation request if `Ready`, or wakes a `Dormant`/`Loading`
+    /// translator via a [`crate::plugins::ScopedPendingIntent`].
+    pub fn request_subtitle_translation(
+        &mut self,
+        params: BeginSubtitleTranslationParams,
+        now: Instant,
+    ) -> Result<Option<SubtitleTransferGrant>, ErrorCode> {
+        self.plugins.request_subtitle_translation(params, now)
+    }
+
+    /// Explicitly revokes an active subtitle translation grant.
+    pub fn revoke_subtitle_translation(&self, grant_id: Id) -> bool {
+        self.plugins.revoke_subtitle_translation(grant_id)
+    }
+
+    /// Returns atomic plugin lifecycle counters from the underlying `PluginHost`.
+    pub fn plugin_lifecycle_telemetry(&self) -> PluginLifecycleSnapshot {
+        self.plugins.telemetry()
     }
 
     fn run_plugin_outcome(
@@ -176,6 +388,7 @@ impl<S: SessionPort> AppModel<S> {
                 (Some(generation), np)
             }
             PluginSideEffect::MediaLoadCancelled => {
+                self.catalog_visits.cancel_in_flight_play();
                 let _ = self.playback.cancel_in_flight_load(true);
                 (None, None)
             }
@@ -187,19 +400,27 @@ impl<S: SessionPort> AppModel<S> {
             }
             PluginSideEffect::MediaOpenFailed { .. } => {
                 self.catalog.cancel_remote_load();
+                self.catalog_visits.cancel_in_flight_play();
                 self.playback.commit_media_open_generation();
                 let np = self.playback.on_media_open_failed(now);
                 (None, np)
             }
             PluginSideEffect::PlaybackStopped => {
                 self.queue_stop_after_current = false;
+                self.playback.on_media_stopped();
+                self.plugins
+                    .replace_subtitle_track_revisions(std::iter::empty());
+                self.rebuild_directory_rows();
+                if let Some(wb) = self.custom_workbench.as_mut() {
+                    wb.cancel_interactions(DialCancelReason::MediaChanged);
+                }
+                self.catalog_visits.cancel_in_flight_play();
                 (None, None)
             }
             _ => (None, None),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn resolve_plugin_entry(
         &mut self,
         plugin_id: &str,
@@ -210,7 +431,17 @@ impl<S: SessionPort> AppModel<S> {
         now: Instant,
     ) -> PluginBatchOutcome {
         self.run_plugin_outcome(|ctrl, ctx| {
-            ctrl.resolve_entry(ctx, plugin_id, source_id, entry_id, title, variant, now)
+            ctrl.resolve_entry(
+                ctx,
+                crate::plugins::ResolveEntryParams {
+                    plugin_id,
+                    source_id,
+                    entry_id,
+                    title,
+                    variant,
+                },
+                now,
+            )
         })
     }
 
@@ -271,7 +502,6 @@ impl<S: SessionPort> AppModel<S> {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn invoke_plugin_source_entry_action(
         &mut self,
         plugin_id: &str,
@@ -283,7 +513,15 @@ impl<S: SessionPort> AppModel<S> {
     ) -> PluginBatchOutcome {
         self.run_plugin_outcome(|ctrl, ctx| {
             ctrl.invoke_source_entry_action(
-                ctx, plugin_id, source_id, folder_id, entry_id, action_id, now,
+                ctx,
+                crate::plugins::SourceEntryActionParams {
+                    plugin_id,
+                    source_id,
+                    folder_id,
+                    entry_id,
+                    action_id,
+                },
+                now,
             )
         })
     }
@@ -553,6 +791,16 @@ impl<S: SessionPort> AppModel<S> {
         enabled: bool,
         now: Instant,
     ) -> (PluginBatchOutcome, WorkbenchDomainChanges) {
+        if !enabled {
+            self.playback.release_automation_owner(id);
+            if self
+                .custom_workbench
+                .as_ref()
+                .is_some_and(|wb| wb.plugin_id == id)
+            {
+                self.exit_and_stash_custom_workbench(WorkbenchExitReason::PluginDisabled);
+            }
+        }
         self.workbench.set_plugin_enabled_preference(id, enabled);
         let out =
             self.run_plugin_outcome(|ctrl, ctx| ctrl.toggle_plugin_enabled(ctx, id, enabled, now));
@@ -579,6 +827,15 @@ impl<S: SessionPort> AppModel<S> {
         now: Instant,
         out: &mut PluginBatchOutcome,
     ) -> WorkbenchDomainChanges {
+        self.playback.release_automation_owner(id);
+        self.approved_custom_workbenches.remove(id);
+        if self
+            .custom_workbench
+            .as_ref()
+            .is_some_and(|wb| wb.plugin_id == id)
+        {
+            self.exit_and_stash_custom_workbench(WorkbenchExitReason::PluginUninstalled);
+        }
         let mut wb = WorkbenchDomainChanges::empty();
         // If the uninstalled plugin owned the active (or pending startup) plugin preset, fall back
         // to `"default"` BEFORE `on_plugin_uninstalled` checks `settings.theme_id` so the user's
@@ -611,10 +868,7 @@ impl<S: SessionPort> AppModel<S> {
         let uninstall_wb = self.workbench.on_plugin_uninstalled(id);
         wb.merge(uninstall_wb);
         if wb.theme_changed {
-            let cur_theme = self.workbench.settings.theme_id.clone();
-            if self.plugins.select_theme(&cur_theme).is_err() {
-                let _ = self.plugins.select_theme("graphite");
-            }
+            let _ = self.reconcile_selected_theme(false);
             out.domain.theme_changed = true;
         }
         wb
@@ -685,7 +939,7 @@ impl<S: SessionPort> AppModel<S> {
                 ))
             } else if edit.is_some() && self.has_media_load_pending() {
                 Some(loc.pick("照片切换中，请稍后标记", "Wait for the next photo to load"))
-            } else if edit.is_some() && (player.is_failed() || !player.state().loaded) {
+            } else if edit.is_some() && (player.is_failed() || !player.is_loaded()) {
                 Some(loc.pick("请先成功打开照片再标记", "Load the photo before marking it"))
             } else {
                 None

@@ -1,6 +1,6 @@
 //! Shared filesystem helpers: application data directory lookup and atomic file writes.
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -58,14 +58,16 @@ pub fn lock_file_shared_with_timeout(path: &Path, timeout: Duration) -> io::Resu
 
 fn lock_file_impl(path: &Path, timeout: Duration, shared: bool) -> io::Result<std::fs::File> {
     create_parent(path)?;
-    let lock = retry_sharing_violation(|| {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-    })?;
+    let lock = match retry_sharing_violation(|| open_lock_file(path)) {
+        Ok(file) => file,
+        Err(error) if is_symlink_open_error(&error) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "lock path is a symlink",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     let deadline = std::time::Instant::now() + timeout;
     loop {
         let attempt = if shared {
@@ -117,6 +119,173 @@ fn windows_sharing_violation(e: &io::Error) -> bool {
 /// transient sharing locks.
 pub fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
     write_impl(path, bytes.as_ref(), false, || Ok(()))
+}
+
+/// Reads an already-opened regular file up to `max_bytes`, returning
+/// `io::ErrorKind::InvalidData` when the file exceeds `max_bytes`.
+pub fn read_file_bounded(file: &std::fs::File, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let open_meta = file.metadata()?;
+    if open_meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds maximum byte limit",
+        ));
+    }
+    let hint = usize::try_from(open_meta.len())
+        .unwrap_or(max_bytes)
+        .min(max_bytes);
+    let mut bytes = Vec::with_capacity(hint);
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds maximum byte limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Reads a regular file up to `max_bytes`, returning `Ok(None)` if absent.
+///
+/// Matches `std::fs::read_to_string` / `Settings::save_to` error semantics so callers can
+/// distinguish non-regular I/O targets from corrupt/oversized file contents:
+/// - Directory target -> `io::ErrorKind::IsADirectory`
+/// - Symlink or other non-regular object -> `io::ErrorKind::InvalidInput`
+/// - Regular file exceeding `max_bytes` -> `io::ErrorKind::InvalidData`
+pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+    let Some(file) = open_regular_file(path)? else {
+        return Ok(None);
+    };
+    read_file_bounded(&file, max_bytes).map(Some)
+}
+
+/// Opens a regular file without following a symlink at the target path.
+/// Returns `Ok(None)` when the path is absent and rejects directories, symlinks,
+/// and other non-regular filesystem objects.
+pub fn open_regular_file(path: &Path) -> io::Result<Option<std::fs::File>> {
+    let meta = match retry_sharing_violation(|| std::fs::symlink_metadata(path)) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let ft = meta.file_type();
+    if ft.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::IsADirectory,
+            "path is a directory",
+        ));
+    }
+    if !ft.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    let file = match retry_sharing_violation(|| open_without_following_symlink(path)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if is_symlink_open_error(&e) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path is a symlink",
+            ));
+        }
+        Err(e) => return Err(e),
+    };
+    let open_meta = file.metadata()?;
+    let open_ft = open_meta.file_type();
+    if open_ft.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::IsADirectory,
+            "opened target is a directory",
+        ));
+    }
+    if !open_ft.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "opened target is not a regular file",
+        ));
+    }
+    Ok(Some(file))
+}
+
+fn is_symlink_open_error(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ELOOP)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+fn open_without_following_symlink(path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::fs::File::open(path)
+    }
+}
+
+fn open_lock_file(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "lock path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Reads a regular UTF-8 text file up to `max_bytes`, returning `Ok(None)` if absent.
+/// Returns `IsADirectory` / `InvalidInput` on non-regular paths and `InvalidData` on size
+/// overflow or invalid UTF-8.
+pub fn read_regular_utf8_bounded(path: &Path, max_bytes: usize) -> io::Result<Option<String>> {
+    let Some(bytes) = read_regular_file_bounded(path, max_bytes)? else {
+        return Ok(None);
+    };
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Atomically writes sensitive `bytes` to `path` with owner-only `0600` permissions
@@ -266,6 +435,20 @@ mod tests {
         let _w = lock_file_with_timeout(&lock_path, Duration::from_millis(50)).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn lock_file_rejects_symlink_without_following_target() {
+        let dir = TestDir::new("fs-lock-symlink");
+        let target = dir.join("target.lock");
+        let link = dir.join("vault.lock");
+        std::fs::write(&target, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let error = super::lock_file(&link).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+    }
+
     #[test]
     fn atomic_write_and_private_mode_roundtrip() {
         let dir = TestDir::new("fs-util");
@@ -321,6 +504,60 @@ mod tests {
         for bad in ["", ".", "..", "/"] {
             let err = atomic_write(Path::new(bad), b"x").unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn read_regular_bounded_distinguishes_non_regular_targets_from_invalid_data() {
+        use super::{open_regular_file, read_regular_file_bounded, read_regular_utf8_bounded};
+
+        let dir = TestDir::new("fs-read-regular");
+        let missing = dir.join("missing.json");
+        assert_eq!(read_regular_file_bounded(&missing, 64).unwrap(), None);
+        assert_eq!(read_regular_utf8_bounded(&missing, 64).unwrap(), None);
+
+        let subdir = dir.join("as-dir.json");
+        std::fs::create_dir_all(&subdir).unwrap();
+        assert_eq!(
+            read_regular_file_bounded(&subdir, 64).unwrap_err().kind(),
+            io::ErrorKind::IsADirectory
+        );
+        assert_eq!(
+            read_regular_utf8_bounded(&subdir, 64).unwrap_err().kind(),
+            io::ErrorKind::IsADirectory
+        );
+
+        let regular = dir.join("ok.json");
+        std::fs::write(&regular, "hello").unwrap();
+        assert_eq!(
+            read_regular_utf8_bounded(&regular, 64).unwrap().as_deref(),
+            Some("hello")
+        );
+        assert!(open_regular_file(&regular).unwrap().is_some());
+        assert_eq!(
+            read_regular_file_bounded(&regular, 4).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let bad_utf8 = dir.join("bad-utf8.json");
+        std::fs::write(&bad_utf8, [0xFF, 0xFE]).unwrap();
+        assert_eq!(
+            read_regular_utf8_bounded(&bad_utf8, 64).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.json");
+            std::os::unix::fs::symlink(&regular, &link).unwrap();
+            assert_eq!(
+                read_regular_file_bounded(&link, 64).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                open_regular_file(&link).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
         }
     }
 }

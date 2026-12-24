@@ -44,7 +44,7 @@ impl WorkbenchController {
         let prev_theme = self.settings.theme_id.clone();
         let prev_size = self.settings.ui_size;
         let prev_disabled_plugins = self.settings.disabled_plugins.clone();
-        let prev_pinned = self.settings.always_on_top;
+        let prev_pinned = self.settings.always_on_top_mode;
         self.pending_startup_preset = None;
         self.pending_startup_open_source = None;
         self.startup_preset_transition = None;
@@ -59,9 +59,8 @@ impl WorkbenchController {
             layout_changed: true,
             keymap_changed: false,
             locale_changed: false,
-            always_on_top_changed: (self.settings.always_on_top != prev_pinned
-                || self.settings.always_on_top)
-                .then_some(self.settings.always_on_top),
+            always_on_top_changed: (self.settings.always_on_top_mode != prev_pinned)
+                .then_some(self.settings.always_on_top_mode.should_pin(false)),
             window_resize: transition.window_size,
         };
         PresetSwitchStep {
@@ -166,10 +165,11 @@ impl WorkbenchController {
         &mut self,
         source: &WorkspacePreset,
         new_name: &str,
+        locale: iris_core::locale::UiLocale,
     ) -> Result<PresetSaveStep, String> {
         let clean_name = new_name.trim();
         let final_name = if clean_name.is_empty() {
-            format!("{} (Copy)", source.name)
+            format!("{} (Copy)", source.localized_name(locale))
         } else {
             clean_name.to_owned()
         };
@@ -193,15 +193,15 @@ impl WorkbenchController {
             return Ok(None);
         }
         let binding_id = format!("preset:{id}");
-        let had_binding = self.keymap.is_overridden(&binding_id);
-        self.keymap.reset_binding(&binding_id);
+        let binding_removed =
+            self.keymap.is_overridden(&binding_id) && self.keymap.reset_binding(&binding_id);
         let was_active = self.settings.active_preset == id;
         Ok(Some(PresetDeleteStep {
             deleted_id: id.to_owned(),
             was_active,
             changes: WorkbenchDomainChanges {
                 changed: true,
-                keymap_changed: had_binding,
+                keymap_changed: binding_removed,
                 ..WorkbenchDomainChanges::empty()
             },
         }))

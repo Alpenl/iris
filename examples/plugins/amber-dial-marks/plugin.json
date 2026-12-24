@@ -1,0 +1,39 @@
+{
+  "id": "example.amber-dial-marks",
+  "name": "琥珀唱盘 · 章节刻度",
+  "version": "0.1.0",
+  "api_version": "0.1.1",
+  "protocol": 2,
+  "abi": 2,
+  "author": "Iris Examples",
+  "description": "琥珀唱盘的可选 Wasm 增强：仅在宿主请求 marks 区域时按章节与时长计算弧形刻度（非交互矢量），不按帧唤醒；只申请 read_chapters。",
+  "entry": "plugin.wasm",
+  "permissions": [
+    "read_chapters"
+  ],
+  "workbench": {
+    "view": "assets/player.json",
+    "window": {
+      "frame": "frameless",
+      "initial_size": [680, 360]
+    },
+    "icons": {
+      "play": "assets/play.svg"
+    },
+    "auxiliary": [
+      {
+        "id": "lyrics",
+        "view": "assets/lyrics.json",
+        "initial_size": [560, 160]
+      }
+    ]
+  },
+  "locales": {
+    "default_locale": "zh-Hans",
+    "files": {
+      "zh-Hans": "assets/locales/zh-Hans.json",
+      "en": "assets/locales/en.json",
+      "ja": "assets/locales/ja.json"
+    }
+  }
+}

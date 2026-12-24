@@ -11,6 +11,7 @@ mod folder_skip;
 mod ports;
 mod shutdown;
 mod slideshow;
+mod speed_boost;
 mod state;
 mod view;
 
@@ -19,18 +20,23 @@ pub use crate::i18n::{
     player_action_error_label, track_label, video_eq_profile_label,
 };
 pub use ports::{
-    EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot,
+    CompletedScreenshot, EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot,
     PlaybackActionOutcome, PlaybackDomainChanges, PlaybackEventReport, PlayerProgress, SessionPort,
-    SubtitleFlushOutcome,
+    SubtitleFlushOutcome, controlled_state_key_for_command,
 };
 pub use shutdown::{VideoAttachSlot, WindowShutdownCoordinator};
 pub use slideshow::{SlideshowContext, SlideshowInterval, SlideshowState, SlideshowTick};
-pub use state::{
-    NOW_PLAYING_MIN_INTERVAL, PendingSubtitles, PlaybackController, PlaybackOrchestrator,
-    STATS_REFRESH_INTERVAL, VOLUME_ANNOUNCE_WINDOW, compute_now_playing,
-    should_prevent_display_sleep, should_recover_after_gpu_reset, split_open_paths,
+pub use speed_boost::{
+    HOLD_RIGHT_SPEED_BOOST_DELAY, HeldBoostKey, SpeedBoostCancelReason, SpeedBoostInputOutcome,
+    SpeedBoostTrigger,
 };
-pub use view::PlaybackView;
+pub use state::{
+    NOW_PLAYING_MIN_INTERVAL, PendingSubtitles, PlaybackClaimState, PlaybackController,
+    PlaybackOrchestrator, STATS_REFRESH_INTERVAL, VOLUME_ANNOUNCE_WINDOW, compute_now_playing,
+    is_actively_playing, should_prevent_display_sleep, should_recover_after_gpu_reset,
+    split_open_paths,
+};
+pub use view::{PlaybackView, ReadableSubtitleTrack};
 
 #[cfg(test)]
 mod tests;

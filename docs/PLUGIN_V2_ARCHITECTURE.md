@@ -35,7 +35,7 @@
 - 设置中的安装选择器先校验不可变包快照，再审核授权和原子安装；失败保留旧版本。禁止运行包内原生可执行文件。
 - 安装审核保留已读取的不可变包内容，后台完成格式及 Wasm 编译校验；批准前不实例化或执行 start/init。审核有效期 5 分钟，协调器最多保留两份；批准绑定所展示的摘要、权限及旧安装记录，在安装锁内再次比对旧记录。期间换文件或另一窗口完成更新都不能偷换审核对象。ZIP 中央目录最多 4 MiB，先验证记录数量、偏移及范围，再交给 ZIP 库解析。
 - 校验 ZIP 条目数、压缩及展开总量；拒绝绝对路径、盘符/UNC、`..`、反斜杠歧义、NUL、符号链接/reparse 越界、重复路径和大小写折叠冲突。开发目录也验证最终路径归属，不把 ZIP 路径规则当作目录安全替代品。
-- 清单含 `protocol: 2`、`abi: 2`、`api_version`（必填，当前 `PLUGIN_API_VERSION = "0.0.2"`）、`entry`（或纯声明式 `theme` / `preset`）、能力与网络范围声明；未知协议、缺失或不兼容 `api_version`（按 Cargo SemVer `^P` 语义执行 `check_api_compatibility`；`0.0.x` 要求精确匹配，在清单校验、安装、审核、加载与自动更新阶段统一强校验）、未知/退役字段、必需能力、导入或不支持的 Wasm 特性均严格拒绝。可选贡献项允许明确的能力发现与降级，不静默授予权限。`HostEvent::Init` 同步携带 `api_version: String`。
+- 清单含 `protocol: 2`、`abi: 2`、`api_version`（必填，当前 `PLUGIN_API_VERSION = "0.1.1"`）、`entry`（或纯声明式 `theme` / `preset`）、能力与网络范围声明；未知协议、缺失或不兼容 `api_version`（按[接口兼容系列](PLUGIN_API_0_0_1_MIGRATION.md)执行 `check_api_compatibility`；`0.1.x` 接受冻结基线 `0.0.3` 和同系列不高于宿主的版本，在清单校验、安装、审核、加载与自动更新阶段统一强校验）、未知/退役字段、必需能力、导入或不支持的 Wasm 特性均严格拒绝。可选贡献项允许明确的能力发现与降级，不静默授予权限。`HostEvent::Init` 同步携带 `api_version: String`。
 - 首版上限：包 32 MiB、展开 64 MiB、1,024 项、单 Wasm 16 MiB、单清单 64 KiB。所有额度在读入/展开前及过程中核算。
 
 ### 2.2 身份、升级与凭据
@@ -251,6 +251,7 @@ accepted op 最终产生一个终态事件：完成、失败或取消；成功�
 - 轨道：稳定 ID、种类、编解码信息、时间基准、语言、分组/可选变体及初始化资源。
 - 时间线：起点、时长、时间戳偏移、discontinuity、sequence、有限直播滑动窗口；支持 byte range。
 - 支持的 `VirtualHls` 与远端 HLS 转换子集：HLS 点播/主清单/独立音轨/fMP4 初始化/byte range/普通直播更新（支持 EXTM3U、VERSION 1..7、TARGETDURATION、MEDIA-SEQUENCE、DISCONTINUITY-SEQUENCE、PLAYLIST-TYPE、EXTINF、BYTERANGE、MAP、KEY NONE/AES-128 identity、DISCONTINUITY、ENDLIST、INDEPENDENT-SEGMENTS）。
+- 初次探测在单个 HTTP 响应中取得完整 HLS 清单时，宿主直接按授权重定向后的最终地址解析相对引用。探测结果不完整或缺少最终地址时，重新获取完整清单。
 - 远端媒体清单校验后丢弃缓存提示 `EXT-X-ALLOW-CACHE`、起播建议 `EXT-X-START` 和分片辅助信息 `EXT-BILI-AUX`，播放端按重写后的直播窗口选择起点。这些字段不产生资源绑定。部分直播 CDN 对新分片的 HEAD 返回 404，即使 GET 已可用。整段读取未知长度的远端媒体和初始化分片时，直接使用 GET 响应确定长度。
 - 低延迟 HLS、内容 steering 与其他未列出的扩展按能力发现处理，未实现或缺少必要语义时明确返回 UNSUPPORTED。逻辑 ID 为至多 128 字节 ASCII 字母数字及 `_-.`，拒绝 `..` 和宿主保留前缀。宿主稳定的直播清单 URL 指向新快照，未变化资源保持原令牌；重新绑定和移出窗口的资源令牌撤销。整个更新先准备、再比较版本提交，失败保留旧快照。
 - 远端 DirectHttp 若返回 HLS，必须经过宿主受控解析与重写；默认保持引用访问关闭，只有已重写且受支持的清单才按格式打开。未知容器引用、扩展或异常输入失败关闭，禁止回退原文绕过检查。
@@ -361,11 +362,11 @@ StreamStore 的上下文刷新在同一原始传输能力和 Origin 授权集合
 3. **官方包与交付演练**：构建 iris.guides/iris.webdav，准备 Rust Wasm 示例及打包流程；验证连接配置、凭据、稳定 source/media ID、收藏/续播、禁用状态和多实例行为。备份并测试失败回退；旧凭据在迁移成功前不删除。
 4. **一个切换变更**：同步提升 PROTOCOL_VERSION 到 2、更新所有示例/清单门禁/SDK fixtures、启用随包发现与发布打包、更新当前架构/开发文档，并删除 BuiltinPlugin、旧 process/Python 路径及已替代的内置实现。Windows 进程监管中被工具桥复用的通用部分应迁移保留，不能按旧目录整段误删。
 
-官方包在构建前生成到 `Resources/Plugins/`，归档与摘要索引一起嵌入宿主；源码戳和归档/规范内容双摘要可由构建脚本复核。全仓实行三层版本解耦：7 个宿主 crate 随 `[workspace.package].version` 递增，`iris-api`/`iris-plugin-sdk` 固定遵循接口版本 `0.0.2`，官方插件（`iris.guides` / `iris.webdav`）与示例插件独立保持 `0.1.0`（声明 `"api_version": "0.0.2"`）；`scripts/build-official-plugins.py`（`root_cargo_closure`）在哈希输入时排除 `[workspace.package].version`，确保宿主版本号递增不改变 `Resources/Plugins/` 的 `source_sha256`。启动扫描在后台先完成官方包校验与安装，再开放 ControlStore；损坏记录遵循 Fail-Closed 原则，不降级为空配置，只阻止对应安装加载并在修正后可重试。
+官方包在构建前生成到 `Resources/Plugins/`，归档与摘要索引一起嵌入宿主；源码戳和归档/规范内容双摘要可由构建脚本复核。全仓实行三层版本解耦：7 个宿主 crate 随 `[workspace.package].version` 递增，`iris-api`/`iris-plugin-sdk` 遵循接口版本 `0.1.1`，官方插件（`iris.guides` / `iris.webdav`）与示例插件独立版本（清单声明 `"api_version": "0.1.1"`）；`scripts/build-official-plugins.py`（`root_cargo_closure`）在哈希输入时排除 `[workspace.package].version`，确保宿主版本号递增不改变 `Resources/Plugins/` 的 `source_sha256`。启动扫描在后台先完成官方包校验与安装，再开放 ControlStore；损坏记录遵循 Fail-Closed 原则，不降级为空配置，只阻止对应安装加载并在修正后可重试。
 
 官方 `iris.webdav` 的连接配置与凭据全部保存在各自安装的 `plugin-v2.<installation_id>` 状态与凭据桶内；配置编辑先保存新的随机凭据键，再原子切换服务器列表引用，结果不确定时重读并保留旧凭据至明确成功回执。早期 `v1` 内置 WebDAV 资料迁移与旧 `plugin_state/` 兼容路径已按零历史兼容准则移除。
 
-切换必须通过第 12 节；未就绪就推迟切换，不以删门禁过关。宿主版本发布、插件接口版本（`PLUGIN_API_VERSION = "0.0.2"`）与官方/示例插件版本（`0.1.0`）各自独立管理；宿主当前仅准许 `0.0.x` 的发布门禁规则保持，宿主 `0.1.0` 发布需相应授权并同步版本门禁。
+切换必须通过第 12 节；未就绪就推迟切换，不以删门禁过关。宿主版本发布、插件接口版本（`PLUGIN_API_VERSION = "0.1.1"`）与官方/示例插件版本各自独立管理；宿主当前仅准许 `0.0.x` 的发布门禁规则保持，宿主 `0.1.0` 发布需相应授权并同步版本门禁。
 
 ## 11. 演进路线图
 
@@ -374,7 +375,7 @@ StreamStore 的上下文刷新在同一原始传输能力和 Origin 授权集合
 | Stage 1：0.0.x → 0.1.0（规划） | v2 运行时/SDK、网络与三模流、标记/A-B、窗口叠层、私有产物与官方自举 | 契约与安全验收、迁移/打包验收完成；实际版本发布另行授权。 |
 | Stage 2：0.1.x → 0.3.x | 外部 OpenList/S3/Emby/Jellyfin/SMB；字幕/弹幕/审片工具；远程缓存、缩略图、双语字幕 | 用真实连接器验证接口；缓存密钥/稀疏块/回收独立设计与测试。 |
 | Stage 3：0.3.x → 0.6.x | HDR/EDR、ICC/LUT、原生照片层、瓦片与 RAW | 逐平台验证色彩/交换链、画质、内存与翻页性能，不承诺任意素材固定耗时。 |
-| Stage 4：0.6.x → 1.0 | 双视口/独立监看、GPUI 基线升级、Linux/Windows ARM64、签名插件索引 | 单独评估平台、依赖和分发兼容性，不把尚未存在/验证的上游能力写成现状。 |
+| Stage 4：0.6.x → 1.0 | 双视口/独立监看、Linux/Windows ARM64、签名插件索引（GPUI 0.3.0 基线升级已提前于 0.0.x 完成） | 单独评估平台、依赖和分发兼容性，不把尚未存在/验证的上游能力写成现状。 |
 
 照片预解码、瓦片尺寸/内存、冷启动、解密吞吐、60/120Hz 叠层等以固定设备和素材的测试报告验收，不再宣称 48MP 固定 15ms、RAW 秒开、JIT 固定耗时或某个 CPU 百分比。
 

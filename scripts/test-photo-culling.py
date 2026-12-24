@@ -134,7 +134,7 @@ def exercise(s, photos, db, seed):
             rejections.append(row.get("rejected"))
 
     s.open_and_wait(a)
-    reply(s, "focus-window 0")
+    UI["focus_test_window"](s)
     s.resize(1100, 820)
     opened.append(at(s, a))
     first = interaction(s)["window_id"]
@@ -254,7 +254,7 @@ def reopen(binary, profile, photos):
     a, b, _, d = photos
     with UI["IrisHarnessSession"](binary, timeout=15, profile=profile) as s:
         s.open_and_wait(a)
-        reply(s, "focus-window 0")
+        UI["focus_test_window"](s)
         s.resize(1100, 820)
         at(s, a)
         wait(lambda: ready(s), lambda row: row and not row["filter"] and not row["undo"]
@@ -279,7 +279,7 @@ def private_controls(binary, photo, seed):
         db.write_bytes(original)
         with UI["IrisHarnessSession"](binary, timeout=15, profile=profile) as s:
             UI["open_private_photo"](s, photo)
-            reply(s, "focus-window 0")
+            UI["focus_test_window"](s)
             key(s, "i")
             wait(s.query_ui_json, lambda view: view["bounds"]["info"], "private details")
             for stroke in (f"{MOD}-z", f"{MOD}-shift-z", "shift-x", "5"):

@@ -6,21 +6,26 @@ mod dispatch;
 mod github_ops;
 mod jobs;
 mod origin;
+mod plugin_state;
+mod review_slots;
 mod worker;
 use super::{
     actor::Update,
     diagnostics::{DiagnosticsStore, PluginDiagnosticsSnapshot},
     github::GithubSourceRecord,
     installation::{ArchivedIdentity, Installed, Installer},
+    instance::Blob,
     ledger::{Reservation, Resource},
+    package::{AssetStore, ValidatedWorkbenchBundle},
     requests::{AcceptedPage, RequestTicket, SourceRequests},
     runtime::{Control, Setup},
     stream::prepare::Playback,
+    subtitle_transfer::SubtitleTransferRegistry,
 };
 pub(crate) use client::Client;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use iris_api::v2::{
-    Capability, ErrorCode, Generation, HostEvent, Id, Manifest,
+    Capability, ErrorCode, Generation, HostEvent, Id, Manifest, SourceEntrySummary,
     enhance::{Chapter, HeatRange, SkipRange},
     source::{PlaybackSnapshot, PlaylistEntry, SourceDescriptor},
 };
@@ -32,7 +37,11 @@ use std::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
+
+/// Host-controlled standby eviction timeout (never configurable by plugin authors).
+pub const STANDBY_TTL: Duration = Duration::from_secs(30);
 
 pub(crate) struct Config {
     pub installer: Installer,
@@ -47,12 +56,81 @@ pub enum PluginStatus {
     Ready,
     Disabled,
     Stopping,
+    FaultSuspended,
     Failed(ErrorCode),
 }
+
+/// Active runtime dependency reasons keeping a Wasm plugin instance alive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeReason {
+    ActiveUi(usize),
+    Streaming(usize),
+    InFlightRequests(usize),
+    BackgroundTasks(usize),
+}
+
+/// Breakdown of live host-tracked dependencies for a running Wasm plugin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuntimeDependency {
+    pub active_ui_windows: usize,
+    pub active_streams: usize,
+    pub in_flight_requests: usize,
+    pub background_tasks: usize,
+}
+
+impl RuntimeDependency {
+    pub const fn is_idle(self) -> bool {
+        self.active_ui_windows == 0
+            && self.active_streams == 0
+            && self.in_flight_requests == 0
+            && self.background_tasks == 0
+    }
+
+    pub fn reasons(self) -> Vec<RuntimeReason> {
+        let mut out = Vec::new();
+        if self.active_ui_windows > 0 {
+            out.push(RuntimeReason::ActiveUi(self.active_ui_windows));
+        }
+        if self.active_streams > 0 {
+            out.push(RuntimeReason::Streaming(self.active_streams));
+        }
+        if self.in_flight_requests > 0 {
+            out.push(RuntimeReason::InFlightRequests(self.in_flight_requests));
+        }
+        if self.background_tasks > 0 {
+            out.push(RuntimeReason::BackgroundTasks(self.background_tasks));
+        }
+        out
+    }
+}
+
+/// Structured lifecycle state surfaced on [`PluginInfo`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeState {
+    DeclarativeApplied,
+    Dormant,
+    Loading,
+    Running {
+        reasons: Vec<RuntimeReason>,
+    },
+    Standby {
+        since_ms: u64,
+    },
+    FaultSuspended {
+        consecutive_init_failures: u32,
+        last_error: Option<i32>,
+    },
+    SecurityBlocked {
+        code: ErrorCode,
+    },
+    Disabled,
+}
+
 /// Revocation is observable even after a batch left the coordinator/UI queue.
 pub struct Binding {
     pub installed: Installed,
     pub manifest: Arc<Manifest>,
+    pub workbench: Option<Arc<ValidatedWorkbenchBundle>>,
     alive: AtomicBool,
     _lease: Reservation,
 }
@@ -66,12 +144,42 @@ pub struct PluginInfo {
     pub id: String,
     pub enabled: bool,
     pub status: PluginStatus,
+    pub runtime_state: RuntimeState,
+    pub runtime_auto_paused: bool,
     pub installed: Option<Installed>,
     pub manifest: Option<Arc<Manifest>>,
+    pub workbench: Option<Arc<ValidatedWorkbenchBundle>>,
     pub binding: Option<Arc<Binding>>,
     pub sources: Option<Arc<SourceSnapshot>>,
+    pub source_summaries: BTreeMap<String, Vec<SourceEntrySummary>>,
 }
 impl PluginInfo {
+    /// Static discovery can expose a source before its control actor is loaded.
+    pub fn api_compatibility(&self) -> iris_api::ApiCompatibility {
+        self.binding
+            .as_ref()
+            .map(|b| b.manifest.as_ref())
+            .or(self.manifest.as_deref())
+            .map_or(iris_api::ApiCompatibility::Compatible, |m| {
+                m.check_api_compatibility(iris_api::PLUGIN_API_VERSION)
+            })
+    }
+
+    /// Only explicit window-level opt-in may wake an approved automation on media open.
+    pub fn allows_media_trigger(&self) -> bool {
+        self.enabled
+            && !self.runtime_auto_paused
+            && matches!(
+                self.status,
+                PluginStatus::Dormant | PluginStatus::Loading | PluginStatus::Ready
+            )
+            && self.has_capability(Capability::ControlPlayback)
+            && self.has_capability(Capability::ReadState)
+            && self.manifest.as_ref().is_some_and(|m| {
+                m.entry.is_some() && m.auto_rules.iter().any(|rule| rule.default_enabled)
+            })
+    }
+
     /// Returns whether the installed or live binding for this plugin currently holds `capability`.
     pub fn has_capability(&self, capability: Capability) -> bool {
         self.binding
@@ -89,6 +197,8 @@ impl PluginInfo {
 }
 pub struct SourceSnapshot {
     pub sources: Vec<SourceDescriptor>,
+    /// True once the live control instance has explicitly published dynamic sources via `SetSources`.
+    pub dynamic: bool,
     _lease: Reservation,
 }
 pub(crate) struct Catalog {
@@ -222,9 +332,36 @@ pub(super) struct InboxSnapshot {
     pub access: BTreeMap<String, super::runtime::WindowAccess>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct MediaTrigger {
+    installation: String,
+    digest: [u8; 32],
+    kind: iris_api::MediaKind,
+}
+
+impl MediaTrigger {
+    fn matches(&self, installed: &Installed) -> bool {
+        self.installation == installed.installation_id
+            && self.digest == installed.digest
+            && installed.grants.contains(&Capability::ControlPlayback)
+            && installed.grants.contains(&Capability::ReadState)
+    }
+}
+
+pub(super) struct SubtitleWindowState {
+    pub session_id: Id,
+    pub media_id: Id,
+    pub track_id: Option<i64>,
+    pub track_revisions: BTreeMap<i64, u64>,
+    pub alive_workbenches: BTreeSet<Id>,
+}
+
 pub(super) struct InboxState {
+    media_triggers: BTreeMap<String, MediaTrigger>,
     pub generation: Generation,
+    pub subtitle: SubtitleWindowState,
     pub ready: BTreeSet<String>,
+    pub retained_session_owners: BTreeSet<String>,
     pub access: BTreeMap<String, super::runtime::WindowAccess>,
     pub requests: SourceRequests,
     pub cancelled: BTreeMap<String, BTreeSet<Id>>,
@@ -233,6 +370,24 @@ pub(super) struct InboxState {
     pub lifecycle_overflow: bool,
     pub closed: bool,
     pub wake_pending: bool,
+}
+
+impl InboxState {
+    pub(super) fn pending_notices_for(&self, installation_id: &str) -> usize {
+        self.notices
+            .iter()
+            .filter(|notice| match notice {
+                Notice::Commands(c) => c.binding.installed.installation_id == installation_id,
+                Notice::Page { binding, .. }
+                | Notice::Playback { binding, .. }
+                | Notice::Browser { binding, .. } => {
+                    binding.installed.installation_id == installation_id
+                }
+                Notice::Origin(o) => o.binding.installed.installation_id == installation_id,
+                _ => false,
+            })
+            .count()
+    }
 }
 
 struct Inbox {
@@ -317,6 +472,11 @@ enum Command {
         window: Id,
         snapshot: PlaybackSnapshot,
     },
+    SyncChapters {
+        window: Id,
+        duration: f64,
+        chapters: Vec<Chapter>,
+    },
     Open {
         inbox: Arc<Inbox>,
         snapshot: Option<PlaybackSnapshot>,
@@ -332,7 +492,24 @@ enum Command {
         generation: Generation,
         request: Option<Arc<RequestTicket>>,
         user_initiated: bool,
+        wake_if_dormant: bool,
+        attachment: Option<(Id, Arc<Blob>)>,
     },
+    Activate {
+        window: Id,
+        plugin: String,
+        hold_ui: bool,
+    },
+    ReleaseUi {
+        window: Id,
+        plugin: String,
+    },
+    RetrySuspended {
+        window: Id,
+        plugin: String,
+    },
+    #[cfg(test)]
+    SetStandbyTtl(Duration),
     Enabled {
         plugin: String,
         enabled: bool,
@@ -416,6 +593,8 @@ struct Shared {
     changed: Condvar,
     catalog: Mutex<Arc<Catalog>>,
     ledger: super::ledger::Ledger,
+    assets: AssetStore,
+    subtitle_transfers: SubtitleTransferRegistry,
     _lease: Reservation,
 }
 
@@ -457,6 +636,7 @@ impl Hub {
     pub(crate) fn new(mut config: Config) -> Result<Self, ErrorCode> {
         let ledger = config.runtime.resources.ledger.clone();
         let diagnostics = config.runtime.resources.diagnostics.clone();
+        let assets = AssetStore::new(Some(config.installer.root().join("objects")));
         let lease = ledger.reserve("host-coordinator", &[(Resource::HostBytes, 32 << 20)])?;
         let shared = Arc::new(Shared {
             gate: Mutex::new(Gate {
@@ -469,6 +649,8 @@ impl Hub {
                 plugins: Vec::new(),
             })),
             ledger,
+            assets,
+            subtitle_transfers: SubtitleTransferRegistry::default(),
             _lease: lease,
         });
         let weak = Arc::downgrade(&shared);
@@ -502,8 +684,17 @@ impl Hub {
         let inbox = Arc::new(Inbox {
             id,
             state: Mutex::new(InboxState {
+                media_triggers: BTreeMap::new(),
                 generation,
+                subtitle: SubtitleWindowState {
+                    session_id: id,
+                    media_id: generation.media,
+                    track_id: None,
+                    track_revisions: BTreeMap::new(),
+                    alive_workbenches: BTreeSet::new(),
+                },
                 ready: BTreeSet::new(),
+                retained_session_owners: BTreeSet::new(),
                 access: BTreeMap::new(),
                 requests: SourceRequests::new(shared.ledger.clone()),
                 cancelled: BTreeMap::new(),
@@ -549,6 +740,39 @@ impl Hub {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub(crate) fn load_package_asset(
+        &self,
+        installation_id: &str,
+        content_digest: [u8; 32],
+        normalized_path: &str,
+    ) -> Option<Arc<[u8]>> {
+        let is_active = || {
+            self.catalog().plugins.iter().any(|p| {
+                p.status != PluginStatus::Stopping
+                    && p.manifest.is_some()
+                    && p.installed.as_ref().is_some_and(|r| {
+                        r.installation_id == installation_id && r.digest == content_digest
+                    })
+            })
+        };
+        self.0.0.assets.load(
+            installation_id,
+            content_digest,
+            normalized_path,
+            &self.0.0.ledger,
+            is_active,
+        )
+    }
+
+    pub(crate) fn subtitle_transfers(&self) -> SubtitleTransferRegistry {
+        self.0.0.subtitle_transfers.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_standby_ttl(&self, ttl: Duration) -> Result<(), ErrorCode> {
+        self.0.0.enqueue(Command::SetStandbyTtl(ttl))
     }
 }
 

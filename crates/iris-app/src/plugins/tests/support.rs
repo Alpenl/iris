@@ -71,6 +71,7 @@ pub(super) enum RecordedOp {
 
 pub(super) struct FakePlayer {
     pub state: PlaybackState,
+    pub loaded: bool,
     pub local_path: Option<PathBuf>,
     pub uri: Option<MediaUri>,
     pub title: Option<String>,
@@ -89,11 +90,11 @@ impl Default for FakePlayer {
     fn default() -> Self {
         Self {
             state: PlaybackState {
-                loaded: true,
                 duration: 120.0,
                 time_pos: 12.5,
                 ..Default::default()
             },
+            loaded: true,
             local_path: None,
             uri: None,
             title: None,
@@ -114,7 +115,7 @@ impl FakePlayer {
     /// Mirrors `Session::apply(&SessionEvent::Loaded)` for `PluginScoped` playback,
     /// promoting `loaded = true` and installing initial `ScopedPlayback.chapters`.
     pub fn simulate_loaded(&mut self) {
-        self.state.loaded = true;
+        self.loaded = true;
         if let Some(scoped) = &self.scoped
             && let Some((_, chapters)) = &scoped.chapters
         {
@@ -154,6 +155,10 @@ impl SessionPort for FakePlayer {
 
     fn state(&self) -> &PlaybackState {
         &self.state
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded
     }
 
     fn has_scoped_stream(&self) -> bool {
@@ -205,7 +210,7 @@ impl SessionPort for FakePlayer {
             resume,
         });
         // Mirrors real `Session::open_scoped` -> `PlayerMachine::begin_load`.
-        self.state.loaded = false;
+        self.loaded = false;
         self.state.chapters.clear();
         self.state.current_chapter = -1;
         self.title = Some(scoped.title.clone());
@@ -223,7 +228,7 @@ impl SessionPort for FakePlayer {
         if let Some(s) = self.scoped.take() {
             s.stream.stop();
         }
-        self.state.loaded = false;
+        self.loaded = false;
         self.state.chapters.clear();
         self.state.current_chapter = -1;
         self.ops.push(RecordedOp::Stop);
@@ -243,7 +248,7 @@ impl SessionPort for FakePlayer {
             count: chapters.len(),
         });
         if self.fail_timeline
-            || !self.state.loaded
+            || !self.loaded
             || chapters.len() > 1000
             || !chapters.iter().all(|c| c.time.is_finite() && c.time >= 0.)
             || !chapters.windows(2).all(|w| w[0].time < w[1].time)
@@ -291,12 +296,12 @@ pub(super) struct AppRig {
 }
 
 impl AppRig {
-    pub fn new(label: &str, deferred: Vec<(String, String)>) -> Self {
+    pub fn new(label: &str) -> Self {
         let dir = TempDir::new(label);
         let host =
             PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).expect("host");
         let now = Instant::now();
-        let (ctrl, wake_rx) = PluginController::open_window(host, &[], "graphite", deferred, now);
+        let (ctrl, wake_rx) = PluginController::open_window(host, &[], "graphite", now);
         let store = Store::load_from_dir(&dir.0);
         Self {
             dir,
@@ -316,12 +321,15 @@ impl AppRig {
                 store: &mut self.store,
                 settings: &self.settings,
                 active_source: &mut self.active_source,
+                ownership: None,
             },
             now,
         )
     }
 
-    pub fn install_zip(&mut self, name: &str, bytes: &[u8]) {
+    /// Installs `bytes` through Host Permission Review and waits until the plugin is
+    /// registered in the catalog (typically `Dormant` for Wasm plugins, `Ready` for declarative).
+    pub fn install_zip_dormant(&mut self, name: &str, bytes: &[u8]) {
         let pkg_path = self.dir.0.join(format!("{name}.irisplugin"));
         std::fs::write(&pkg_path, bytes).unwrap();
         let out = self.ctrl.review_package_path(pkg_path);
@@ -335,6 +343,20 @@ impl AppRig {
         });
         let approve = self.ctrl.approve_host_consent();
         assert!(approve.domain.consent_changed);
+        wait_until("plugin installed", || {
+            let _ = self.poll(Instant::now());
+            !self.ctrl.has_host_consent()
+                && self.ctrl.list().iter().any(|p| {
+                    p.id == name && matches!(p.status, PluginStatus::Dormant | PluginStatus::Ready)
+                })
+        });
+    }
+
+    pub fn install_zip(&mut self, name: &str, bytes: &[u8]) {
+        self.install_zip_dormant(name, bytes);
+        if !self.ctrl.is_ready(name) {
+            let _ = self.ctrl.activate_plugin(name);
+        }
         wait_until("plugin ready", || {
             let live_ready = self.ctrl.is_ready(name);
             let _ = self.poll(Instant::now());
@@ -355,6 +377,7 @@ impl AppRig {
                 store: &mut self.store,
                 settings: &self.settings,
                 active_source: &mut self.active_source,
+                ownership: None,
             },
             plugin_id,
             cmd_id,
@@ -560,12 +583,23 @@ pub(super) fn build_routed_wat(rules: &[(&[u8; 8], &str)], fallback_json: &str) 
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn package_zip(
     id: &str,
     perms: &[Capability],
     commands: &[CommandSpec],
     url_patterns: &[&str],
+    theme: Option<UiThemeSpec>,
+    wat_src: &str,
+) -> Vec<u8> {
+    package_zip_with_sources(id, perms, commands, url_patterns, &[], theme, wat_src)
+}
+
+pub(super) fn package_zip_with_sources(
+    id: &str,
+    perms: &[Capability],
+    commands: &[CommandSpec],
+    url_patterns: &[&str],
+    sources: &[iris_api::v2::source::SourceDescriptor],
     theme: Option<UiThemeSpec>,
     wat_src: &str,
 ) -> Vec<u8> {
@@ -576,11 +610,12 @@ pub(super) fn package_zip(
         "version": "0.1.0",
         "protocol": 2,
         "abi": 2,
-        "api_version": "0.0.2",
+        "api_version": iris_api::PLUGIN_API_VERSION,
         "entry": "plugin.wasm",
         "permissions": perms,
         "commands": commands,
         "url_patterns": url_patterns,
+        "sources": sources,
     });
     if let Some(t) = theme {
         manifest["theme"] = serde_json::to_value(t).unwrap();

@@ -4,9 +4,9 @@
 use super::kit::{IconSize, icon_px};
 
 use gpui::{
-    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ObjectFit,
-    ParentElement, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage,
-    Window, canvas, div, img, prelude::FluentBuilder, px,
+    AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton, ObjectFit,
+    ParentElement, ScrollEvent, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    StyledImage, Window, canvas, div, img, prelude::FluentBuilder, px,
 };
 use iris_core::catalog::SidebarMode;
 use iris_core::library::{self, Kind};
@@ -18,12 +18,40 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::WindowShell;
 use super::actions::{OpenCommandPalette, OpenFile, OpenFolder};
-use super::kit::{badge_pill, bordered_button, ellipsis_text, hstack, icon, tip};
+use super::kit::{
+    badge_pill, bordered_button, ellipsis_text, hstack, icon, stable_element_id, tip,
+};
 use super::plugin_runtime::annotations::{color_label_opt_name, label_swatch};
 use super::state::{BrowsePage, BuiltinDialog};
 use super::views::model_listener;
 use crate::assets::Icon;
-use crate::theme::{ThemeFonts, ThemeTokens};
+use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
+use std::path::{Path, PathBuf};
+
+const AUDIO_CARD_W: f32 = 400.;
+const MEDIA_ERROR_CARD_W: f32 = 420.;
+const CARD_PAD: f32 = 20.;
+const MEDIA_ERR_ACTIONS_PT: f32 = 2.;
+const FILMSTRIP_MARK_OFFSET: f32 = 1.;
+const FILMSTRIP_MARK_H: f32 = 13.;
+const FILMSTRIP_MARK_PAD_X: f32 = 3.;
+const FILMSTRIP_MARK_RADIUS: f32 = 3.;
+const FILMSTRIP_MARK_CLOSE_ICON: f32 = 10.;
+const FILMSTRIP_MARK_DOT: f32 = 7.;
+const FILMSTRIP_MARK_TEXT: f32 = 10.;
+const FILMSTRIP_MARK_LINE_H: f32 = 12.;
+const FILMSTRIP_MARK_STAR_ICON: f32 = 9.;
+const FILMSTRIP_THUMB_W: f32 = 56.;
+const FILMSTRIP_THUMB_H: f32 = 38.;
+const FILMSTRIP_BORDER_ACTIVE: f32 = 2.;
+const FILMSTRIP_BORDER_IDLE: f32 = 1.;
+
+// The filmstrip window is recentered on every photo change. An index-based
+// ElementId would therefore reuse GPUI pointer state for a different path when
+// `start` moves. Keep identity tied to the media path instead.
+fn filmstrip_thumb_id(path: &Path) -> gpui::ElementId {
+    stable_element_id("photo-filmstrip-thumb", path)
+}
 
 pub(super) fn render_audio_card(
     m: &WindowShell,
@@ -78,9 +106,9 @@ pub(super) fn render_audio_card(
         .justify_center()
         .child(
             div()
-                .w(px(400.))
+                .w(px(AUDIO_CARD_W))
                 .max_w(gpui::relative(0.88))
-                .p(px(20.))
+                .p(px(CARD_PAD))
                 .rounded(t.radius_lg)
                 .bg(t.panel)
                 .border_1()
@@ -88,7 +116,7 @@ pub(super) fn render_audio_card(
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(12.))
+                .gap(px(SPACE_MD))
                 .child(
                     div()
                         .size(px((48. * t.ui_scale).round()))
@@ -149,15 +177,15 @@ pub(super) fn render_media_error_card(
         .inset_0()
         .when(bottom_clearance > 0., |d| d.pb(px(bottom_clearance)))
         .bg(t.window_bg)
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .flex()
         .items_center()
         .justify_center()
         .child(
             div()
-                .w(px(420.))
+                .w(px(MEDIA_ERROR_CARD_W))
                 .max_w(gpui::relative(0.88))
-                .p(px(20.))
+                .p(px(CARD_PAD))
                 .rounded(t.radius_lg)
                 .bg(t.panel)
                 .border_1()
@@ -166,7 +194,7 @@ pub(super) fn render_media_error_card(
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(12.))
+                .gap(px(SPACE_MD))
                 .child(
                     div()
                         .size(px((44. * t.ui_scale).round()))
@@ -208,12 +236,12 @@ pub(super) fn render_media_error_card(
                 )
                 .child(
                     div()
-                        .pt(px(2.))
+                        .pt(px(MEDIA_ERR_ACTIONS_PT))
                         .flex()
                         .flex_wrap()
                         .justify_center()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(px(SPACE_SM))
                         .when_some(retry_uri, |d, uri| {
                             d.child(
                                 bordered_button(
@@ -242,6 +270,402 @@ pub(super) fn render_media_error_card(
         )
 }
 
+const EMPTY_PAD_X: f32 = 24.;
+const EMPTY_PAD_Y: f32 = 20.;
+const EMPTY_STACK_GAP: f32 = 14.;
+const EMPTY_RECENTS_W: f32 = 560.;
+const EMPTY_LINK_PAD_Y: f32 = 3.;
+const EMPTY_LINK_GAP: f32 = 5.;
+const EMPTY_PILL_GAP: f32 = 6.;
+const EMPTY_PILL_PAD_X: f32 = 10.;
+const EMPTY_PILL_MT: f32 = 2.;
+
+fn render_empty_shortcut_link(
+    id: &'static str,
+    glyph: Icon,
+    label: &'static str,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(crate::theme::SPACE_SM))
+        .py(px(EMPTY_LINK_PAD_Y))
+        .rounded(t.radius_sm)
+        .flex()
+        .items_center()
+        .gap(px(EMPTY_LINK_GAP))
+        .cursor_pointer()
+        .text_size(t.text_sm)
+        .text_color(t.text_faint)
+        .hover(|s| s.bg(t.hover).text_color(t.text))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(icon(glyph, IconSize::Sm, t.text_faint, t))
+        .child(label)
+}
+
+fn render_empty_cta_button(
+    id: &'static str,
+    glyph: Icon,
+    accent_icon: bool,
+    label: &'static str,
+    key: Option<SharedString>,
+    mono_font: SharedString,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .whitespace_nowrap()
+        .h(t.control_h_md)
+        .px(px(crate::theme::SPACE_MD))
+        .flex()
+        .items_center()
+        .gap(px(crate::theme::SPACE_SM))
+        .rounded(t.radius_md)
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line_strong)
+        .text_size(t.text_md)
+        .cursor_pointer()
+        .hover(|s| s.bg(t.hover).border_color(t.accent))
+        .active(|s| s.bg(t.selected))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(icon(
+            glyph,
+            IconSize::Sm,
+            if accent_icon { t.accent } else { t.text_dim },
+            t,
+        ))
+        .child(label)
+        .when_some(key, |d, k| {
+            d.child(
+                div()
+                    .font_family(mono_font)
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim)
+                    .child(k),
+            )
+        })
+}
+
+fn render_empty_cta_row(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    split_open: bool,
+    mono_font: &SharedString,
+    t: ThemeTokens,
+) -> Div {
+    let loc = m.ui_locale();
+    let open_local_key = m.key_hint("open_file");
+    let open_folder_key = split_open.then(|| m.key_hint("open_folder")).flatten();
+    let open_url_key = m.key_hint("open_url");
+
+    div()
+        .flex()
+        .flex_wrap()
+        .justify_center()
+        .items_center()
+        .gap(px(crate::theme::SPACE_SM))
+        .child(
+            render_empty_cta_button(
+                "open-file",
+                Icon::FolderOpen,
+                false,
+                button_title(loc, "open_file"),
+                open_local_key,
+                mono_font.clone(),
+                t,
+            )
+            .on_click(model_listener(model, |this, _, w, cx| {
+                this.open_file(&OpenFile, w, cx);
+            })),
+        )
+        .when(split_open, |d| {
+            d.child(
+                render_empty_cta_button(
+                    "open-folder",
+                    Icon::Folder,
+                    false,
+                    button_title(loc, "open_folder"),
+                    open_folder_key,
+                    mono_font.clone(),
+                    t,
+                )
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.open_folder(&OpenFolder, w, cx);
+                })),
+            )
+        })
+        .child(
+            render_empty_cta_button(
+                "open-remote-stream",
+                Icon::Globe,
+                true,
+                super::strings::chrome::open_stream_dialog_title(loc),
+                open_url_key,
+                mono_font.clone(),
+                t,
+            )
+            .on_click(model_listener(model, |this, _, w, cx| {
+                this.open_builtin_dialog(BuiltinDialog::OpenUrl, w, cx);
+            })),
+        )
+}
+
+fn render_empty_links_row(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    mono_font: &SharedString,
+    t: ThemeTokens,
+) -> Div {
+    let loc = m.ui_locale();
+    let palette_key = m.key_hint("open_palette");
+
+    div()
+        .flex()
+        .flex_wrap()
+        .justify_center()
+        .items_center()
+        .gap_x(px(EMPTY_STACK_GAP))
+        .gap_y(px(crate::theme::SPACE_XS))
+        .child(
+            render_empty_shortcut_link(
+                "browse-sources-link",
+                Icon::Bookmark,
+                loc.pick(
+                    "管理 WebDAV / 云盘 / 插件数据源 →",
+                    "Manage WebDAV / Cloud / Plugin Sources →",
+                ),
+                t,
+            )
+            .on_click(model_listener(model, |this, _, _, cx| {
+                this.catalog_ui.browse_page = BrowsePage::Home;
+                this.catalog_ui.browse_page_gen = this.catalog().dir_generation();
+                this.set_sidebar_mode(SidebarMode::Browse, cx);
+            })),
+        )
+        .child(
+            render_empty_shortcut_link(
+                "empty-open-palette",
+                Icon::Command,
+                button_title(loc, "open_palette"),
+                t,
+            )
+            .when_some(palette_key, |d, k| {
+                d.child(
+                    div()
+                        .font_family(mono_font.clone())
+                        .text_size(t.text_xs)
+                        .text_color(t.text_dim)
+                        .child(k),
+                )
+            })
+            .on_click(model_listener(model, |this, _, w, cx| {
+                this.open_command_palette(&OpenCommandPalette, w, cx);
+            })),
+        )
+}
+
+fn render_empty_privacy_pill(
+    model: &Entity<WindowShell>,
+    loc: iris_core::locale::UiLocale,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    div()
+        .id("empty-privacy-pill")
+        .mt(px(EMPTY_PILL_MT))
+        .px(px(EMPTY_PILL_PAD_X))
+        .py(px(crate::theme::SPACE_XS))
+        .rounded_full()
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line)
+        .flex()
+        .items_center()
+        .gap(px(EMPTY_PILL_GAP))
+        .cursor_pointer()
+        .text_size(t.text_xs)
+        .text_color(t.text_dim)
+        .hover(|s| s.bg(t.hover).text_color(t.text))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .w(px(EMPTY_PILL_GAP))
+                .h(px(EMPTY_PILL_GAP))
+                .rounded_full()
+                .bg(t.accent),
+        )
+        .child(loc.pick(
+            "隐私模式已开启 · 不记录播放历史（点击关闭）",
+            "Privacy Mode On · Playback history paused (Click to turn off)",
+        ))
+        .on_click(model_listener(model, |this, _, w, cx| {
+            this.set_privacy_mode(false, Some(w), cx);
+        }))
+}
+
+fn render_empty_recent_row(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    index: usize,
+    item: iris_app::BrowseRecentItem,
+    t: ThemeTokens,
+    cx: &App,
+) -> Stateful<Div> {
+    let loc = m.ui_locale();
+    let uri = item.uri;
+    let stored_title = item.title;
+    let label = item.display_name;
+    let setup = match &uri {
+        MediaUri::Plugin { plugin_id, .. } => m.plugins().source_setup_action(plugin_id),
+        _ => None,
+    };
+    let uri_remove = uri.clone();
+    let (glyph, badge, remote) = match &uri {
+        MediaUri::Local(p) => {
+            let g = match library::kind_of(p) {
+                Some(Kind::Video) => Icon::Video,
+                Some(Kind::Photo) => Icon::Photo,
+                Some(Kind::Audio) => Icon::Music,
+                None => Icon::Folder,
+            };
+            (g, None::<SharedString>, false)
+        }
+        MediaUri::Plugin {
+            plugin_id,
+            source_id,
+            ..
+        } => (
+            m.plugin_source_icon(plugin_id, source_id),
+            Some(m.plugin_source_badge(plugin_id, source_id)),
+            true,
+        ),
+        MediaUri::HttpUrl(_) => (Icon::Link, Some(loc.pick("网络流", "Stream").into()), true),
+    };
+    div()
+        .id(super::kit::list_row::media_row_id("recent-item", &uri))
+        .h(px((f32::from(t.row_h) + 4.).max(32.)))
+        .px(px(crate::theme::SPACE_MD))
+        .flex()
+        .items_center()
+        .gap(px(EMPTY_PILL_PAD_X))
+        .cursor_pointer()
+        .text_size(t.text_md)
+        .text_color(t.text_muted)
+        .hover(|s| s.bg(t.hover).text_color(t.text))
+        .child(icon(
+            glyph,
+            IconSize::Sm,
+            if remote { t.accent } else { t.text_faint },
+            t,
+        ))
+        .child(ellipsis_text(label).flex_1())
+        .when_some(setup.map(SharedString::from).or(badge), |r, b| {
+            r.child(badge_pill(b, false, t, cx))
+        })
+        .when(setup.is_some(), |row| {
+            row.tooltip(super::kit::tip(
+                loc.pick("管理插件", "Manage plugins"),
+                None,
+            ))
+            .child(
+                super::kit::list_row::row_action_icon("recent-remove", Icon::Close, false, true, t)
+                    .tooltip(super::kit::tip(
+                        loc.pick("从最近播放移除", "Remove from Recent"),
+                        None,
+                    ))
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.remove_recent_row(index, &uri_remove, cx);
+                    })),
+            )
+        })
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            if setup.is_some()
+                && let MediaUri::Plugin { plugin_id, .. } = &uri
+            {
+                this.open_recent_plugin_settings(plugin_id, w, cx);
+                return;
+            }
+            this.open_media_uri(&uri, stored_title.clone(), cx);
+        }))
+}
+
+fn render_empty_recents_card(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    recents: Vec<iris_app::BrowseRecentItem>,
+    confirm_recent: bool,
+    t: ThemeTokens,
+    cx: &App,
+) -> Div {
+    let loc = m.ui_locale();
+    div()
+        .mt(px(crate::theme::SPACE_XS))
+        .w(px(EMPTY_RECENTS_W))
+        .max_w(gpui::relative(0.88))
+        .rounded(t.radius_lg)
+        .overflow_hidden()
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line)
+        .flex()
+        .flex_col()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .min_h(px((f32::from(t.row_h) + 4.).max(32.)))
+                .px(px(crate::theme::SPACE_MD))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(EMPTY_PILL_PAD_X))
+                .border_b_1()
+                .border_color(t.line)
+                .child(
+                    div()
+                        .text_size(t.text_sm)
+                        .text_color(t.text_dim)
+                        .child(loc.pick("继续观看", "Continue Watching")),
+                )
+                .child(
+                    div()
+                        .id("clear-recent")
+                        .px(px(EMPTY_PILL_GAP))
+                        .py(px(EMPTY_LINK_PAD_Y))
+                        .rounded(t.radius_sm)
+                        .text_size(t.text_xs)
+                        .text_color(if confirm_recent {
+                            t.danger
+                        } else {
+                            t.text_faint
+                        })
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(t.hover)
+                                .text_color(if confirm_recent { t.danger } else { t.text })
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(if confirm_recent {
+                            loc.pick("再次点击确认清空", "Click again to clear")
+                        } else {
+                            loc.pick("清空", "Clear")
+                        })
+                        .on_click(model_listener(model, |this, _, _, cx| {
+                            if this.confirm_destructive("clear-recent", cx) {
+                                this.clear_recent_and_os_history(cx);
+                            }
+                        })),
+                ),
+        )
+        .children(
+            recents
+                .into_iter()
+                .enumerate()
+                .map(|(i, item)| render_empty_recent_row(model, m, i, item, t, cx)),
+        )
+}
+
 pub(super) fn render_empty_state(
     model: &Entity<WindowShell>,
     t: ThemeTokens,
@@ -258,7 +682,7 @@ pub(super) fn render_empty_state(
             .flex()
             .items_center()
             .justify_center()
-            .px(px(24.))
+            .px(px(EMPTY_PAD_X))
             .text_size(t.text_lg)
             .text_color(t.text_dim)
             .text_center()
@@ -269,7 +693,7 @@ pub(super) fn render_empty_state(
             .into_any_element();
     }
     let privacy_mode = m.settings().privacy_mode;
-    // The docked 浏览 home already lists the same history as 继续观看; don't repeat it here.
+    // The docked Browse home already lists the same history as Continue Watching; don't repeat it here.
     let sidebar_lists_recents = m.docked_sidebar_open()
         && m.app.sidebar_mode() == SidebarMode::Browse
         && m.effective_browse_page() == BrowsePage::Home
@@ -280,81 +704,14 @@ pub(super) fn render_empty_state(
         m.app.browse_home_recent_items(6)
     };
     let split_open = !cx.can_select_mixed_files_and_dirs();
-    let open_local_key = m.key_hint("open_file");
-    let open_folder_key = if split_open {
-        m.key_hint("open_folder")
-    } else {
-        None
-    };
-    let open_url_key = m.key_hint("open_url");
-    let palette_key = m.key_hint("open_palette");
     let confirm_recent = m.is_confirming("clear-recent");
     let mono_font = ThemeFonts::of(cx).mono;
-
-    let shortcut_link = |id: &'static str, glyph: Icon, label: &'static str| {
-        div()
-            .id(id)
-            .px(px(8.))
-            .py(px(3.))
-            .rounded(t.radius_sm)
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .cursor_pointer()
-            .text_size(t.text_sm)
-            .text_color(t.text_faint)
-            .hover(|s| s.bg(t.hover).text_color(t.text))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(icon(glyph, IconSize::Sm, t.text_faint, t))
-            .child(label)
-    };
-
-    let cta_btn = |id: &'static str,
-                   glyph: Icon,
-                   accent_icon: bool,
-                   label: &'static str,
-                   key: Option<SharedString>| {
-        div()
-            .id(id)
-            .flex_none()
-            .whitespace_nowrap()
-            .h(t.control_h_md)
-            .px(px(12.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .rounded(t.radius_md)
-            .bg(t.panel)
-            .border_1()
-            .border_color(t.line_strong)
-            .text_size(t.text_md)
-            .cursor_pointer()
-            .hover(|s| s.bg(t.hover).border_color(t.accent))
-            .active(|s| s.bg(t.selected))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(icon(
-                glyph,
-                IconSize::Sm,
-                if accent_icon { t.accent } else { t.text_dim },
-                t,
-            ))
-            .child(label)
-            .when_some(key, |d, k| {
-                d.child(
-                    div()
-                        .font_family(mono_font.clone())
-                        .text_size(t.text_sm)
-                        .text_color(t.text_dim)
-                        .child(k),
-                )
-            })
-    };
 
     div()
         .absolute()
         .inset_0()
         .bg(t.window_bg)
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .id("empty-state-scroll")
@@ -367,12 +724,12 @@ pub(super) fn render_empty_state(
                         .w_full()
                         .flex_none()
                         .my_auto()
-                        .px(px(24.))
-                        .py(px(20.))
+                        .px(px(EMPTY_PAD_X))
+                        .py(px(EMPTY_PAD_Y))
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap(px(14.))
+                        .gap(px(EMPTY_STACK_GAP))
                         .child(
                             div()
                                 .text_size(t.text_lg)
@@ -383,293 +740,20 @@ pub(super) fn render_empty_state(
                                     "Drop local media or folders, or connect a network stream or remote source",
                                 )),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .justify_center()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
-                                    cta_btn(
-                                        "open-file",
-                                        Icon::FolderOpen,
-                                        false,
-                                        button_title(loc, "open_file"),
-                                        open_local_key,
-                                    )
-                                    .on_click(model_listener(model, |this, _, w, cx| {
-                                        this.open_file(&OpenFile, w, cx);
-                                    })),
-                                )
-                                .when(split_open, |d| {
-                                    d.child(
-                                        cta_btn(
-                                            "open-folder",
-                                            Icon::Folder,
-                                            false,
-                                            button_title(
-                                                loc,
-                                                "open_folder",
-                                            ),
-                                            open_folder_key,
-                                        )
-                                        .on_click(model_listener(model, |this, _, w, cx| {
-                                            this.open_folder(&OpenFolder, w, cx);
-                                        })),
-                                    )
-                                })
-                                .child(
-                                    cta_btn(
-                                        "open-remote-stream",
-                                        Icon::Globe,
-                                        true,
-                                        super::strings::chrome::open_stream_dialog_title(loc),
-                                        open_url_key,
-                                    )
-                                    .on_click(model_listener(model, |this, _, w, cx| {
-                                        this.open_builtin_dialog(BuiltinDialog::OpenUrl, w, cx);
-                                    })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .justify_center()
-                                .items_center()
-                                .gap_x(px(14.))
-                                .gap_y(px(4.))
-                                .child(
-                                    shortcut_link(
-                                        "browse-sources-link",
-                                        Icon::Bookmark,
-                                        loc.pick(
-                                            "管理 WebDAV / 云盘 / 插件数据源 →",
-                                            "Manage WebDAV / Cloud / Plugin Sources →",
-                                        ),
-                                    )
-                                        .on_click(model_listener(model, |this, _, _, cx| {
-                                            this.catalog_ui.browse_page = BrowsePage::Home;
-                                            this.catalog_ui.browse_page_gen =
-                                                this.catalog().dir_generation();
-                                            this.set_sidebar_mode(SidebarMode::Browse, cx);
-                                        })),
-                                )
-                                .child(
-                                    shortcut_link(
-                                        "empty-open-palette",
-                                        Icon::Command,
-                                        button_title(loc, "open_palette"),
-                                    )
-                                        .when_some(palette_key, |d, k| {
-                                            d.child(
-                                                div()
-                                                    .font_family(mono_font.clone())
-                                                    .text_size(t.text_xs)
-                                                    .text_color(t.text_dim)
-                                                    .child(k),
-                                            )
-                                        })
-                                        .on_click(model_listener(model, |this, _, w, cx| {
-                                            this.open_command_palette(&OpenCommandPalette, w, cx);
-                                        })),
-                                ),
-                        )
+                        .child(render_empty_cta_row(model, m, split_open, &mono_font, t))
+                        .child(render_empty_links_row(model, m, &mono_font, t))
                         .when(privacy_mode, |d| {
-                            d.child(
-                                div()
-                                    .id("empty-privacy-pill")
-                                    .mt(px(2.))
-                                    .px(px(10.))
-                                    .py(px(4.))
-                                    .rounded_full()
-                                    .bg(t.panel)
-                                    .border_1()
-                                    .border_color(t.line)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .cursor_pointer()
-                                    .text_size(t.text_xs)
-                                    .text_color(t.text_dim)
-                                    .hover(|s| s.bg(t.hover).text_color(t.text))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(t.accent))
-                                    .child(loc.pick(
-                                        "隐私模式已开启 · 不记录播放历史（点击关闭）",
-                                        "Privacy Mode On · Playback history paused (Click to turn off)",
-                                    ))
-                                    .on_click(model_listener(model, |this, _, w, cx| {
-                                        this.set_privacy_mode(false, Some(w), cx);
-                                    })),
-                            )
+                            d.child(render_empty_privacy_pill(model, loc, t))
                         })
                         .when(!recents.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .mt(px(4.))
-                                    .w(px(560.))
-                                    .max_w(gpui::relative(0.88))
-                                    .rounded(t.radius_lg)
-                                    .overflow_hidden()
-                                    .bg(t.panel)
-                                    .border_1()
-                                    .border_color(t.line)
-                                    .flex()
-                                    .flex_col()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .child(
-                                        div()
-                                            .min_h(px((f32::from(t.row_h) + 4.).max(32.)))
-                                            .px(px(12.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(10.))
-                                            .border_b_1()
-                                            .border_color(t.line)
-                                            .child(
-                                                div()
-                                                    .text_size(t.text_sm)
-                                                    .text_color(t.text_dim)
-                                                    .child(loc.pick("继续观看", "Continue Watching")),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("clear-recent")
-                                                    .px(px(6.))
-                                                    .py(px(3.))
-                                                    .rounded(t.radius_sm)
-                                                    .text_size(t.text_xs)
-                                                    .text_color(if confirm_recent {
-                                                        t.danger
-                                                    } else {
-                                                        t.text_faint
-                                                    })
-                                                    .cursor_pointer()
-                                                    .hover(|s| {
-                                                        s.bg(t.hover).text_color(
-                                                            if confirm_recent {
-                                                                t.danger
-                                                            } else {
-                                                                t.text
-                                                            },
-                                                        )
-                                                    })
-                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                        cx.stop_propagation();
-                                                    })
-                                                    .child(if confirm_recent {
-                                                        loc.pick(
-                                                            "再次点击确认清空",
-                                                            "Click again to clear",
-                                                        )
-                                                    } else {
-                                                        loc.pick("清空", "Clear")
-                                                    })
-                                                    .on_click(model_listener(
-                                                        model,
-                                                        |this, _, _, cx| {
-                                                            if this.confirm_destructive(
-                                                                "clear-recent",
-                                                                cx,
-                                                            ) {
-                                                                this.clear_recent_and_os_history(
-                                                                    cx,
-                                                                );
-                                                            }
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                    .children(recents.into_iter().enumerate().map(
-                                        |(i, item)| {
-                                            let uri = item.uri;
-                                            let stored_title = item.title;
-                                            let label = item.display_name;
-                                            let setup = match &uri {
-                                                MediaUri::Plugin { plugin_id, .. } => m.plugins().source_setup_action(plugin_id),
-                                                _ => None,
-                                            };
-                                            let uri_remove = uri.clone();
-                                            let (glyph, badge, remote) = match &uri {
-                                                MediaUri::Local(p) => {
-                                                    let g = match library::kind_of(p) {
-                                                        Some(Kind::Video) => Icon::Video,
-                                                        Some(Kind::Photo) => Icon::Photo,
-                                                        Some(Kind::Audio) => Icon::Music,
-                                                        None => Icon::Folder,
-                                                    };
-                                                    (g, None::<SharedString>, false)
-                                                }
-                                                MediaUri::Plugin {
-                                                    plugin_id,
-                                                    source_id,
-                                                    ..
-                                                } => (
-                                                    m.plugin_source_icon(plugin_id, source_id),
-                                                    Some(
-                                                        m.plugin_source_badge(plugin_id, source_id),
-                                                    ),
-                                                    true,
-                                                ),
-                                                MediaUri::HttpUrl(_) => (
-                                                    Icon::Link,
-                                                    Some(loc.pick("网络流", "Stream").into()),
-                                                    true,
-                                                ),
-                                            };
-                                            div()
-                                                .id(super::kit::list_row::media_row_id("recent-item", &uri))
-                                                .h(px((f32::from(t.row_h) + 4.).max(32.)))
-                                                .px(px(12.))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(10.))
-                                                .cursor_pointer()
-                                                .text_size(t.text_md)
-                                                .text_color(t.text_muted)
-                                                .hover(|s| s.bg(t.hover).text_color(t.text))
-                                                .child(icon(
-                                                    glyph,
-                                                    IconSize::Sm,
-                                                    if remote { t.accent } else { t.text_faint },
-                                                    t,
-                                                ))
-                                                .child(ellipsis_text(label).flex_1())
-                                                .when_some(setup.map(SharedString::from).or(badge), |r, b| {
-                                                    r.child(badge_pill(b, false, t, cx))
-                                                })
-                                                .when(setup.is_some(), |row| row
-                                                    .tooltip(super::kit::tip(loc.pick("管理插件", "Manage plugins"), None))
-                                                    .child(super::kit::list_row::row_action_icon("recent-remove", Icon::Close, false, true, t)
-                                                        .tooltip(super::kit::tip(loc.pick("从最近播放移除", "Remove from Recent"), None))
-                                                        .on_click(model_listener(model, move |this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.remove_recent_row(i, &uri_remove, cx);
-                                                        }))))
-                                                .on_click(model_listener(
-                                                    model,
-                                                    move |this, _, w, cx| {
-                                                        if setup.is_some() && let MediaUri::Plugin { plugin_id, .. } = &uri {
-    this.open_recent_plugin_settings(plugin_id, w, cx);
-    return;
-                                                        }
-                                                        this.open_media_uri(
-                                                            &uri,
-                                                            stored_title.clone(),
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                        },
-                                    )),
-                            )
+                            d.child(render_empty_recents_card(
+                                model,
+                                m,
+                                recents,
+                                confirm_recent,
+                                t,
+                                cx,
+                            ))
                         }),
                 ),
         )
@@ -731,11 +815,11 @@ pub(super) fn photo_failure(
             .top(px(m
                 .shell_presentation()
                 .inspector_top(m.is_fullscreen(), &t)))
-            .px(px(12.))
+            .px(px(SPACE_MD))
             .flex()
             .justify_center()
             .child(
-                hstack(8.)
+                hstack(SPACE_SM)
                     .id("photo-open-error")
                     .max_w_full()
                     .min_w_0()
@@ -743,8 +827,8 @@ pub(super) fn photo_failure(
                     .rounded(t.radius_md)
                     .border_1()
                     .border_color(t.line)
-                    .px(px(12.))
-                    .py(px(8.))
+                    .px(px(SPACE_MD))
+                    .py(px(SPACE_SM))
                     .text_color(t.text)
                     .text_size(t.text_sm)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -799,6 +883,18 @@ fn filmstrip_file_label(name: &str, budget: usize) -> String {
     )
 }
 
+/// A click can be delivered from a filmstrip row rendered before a directory refresh.
+/// Require both the same catalog generation and membership in the current photo snapshot
+/// before opening the captured path.
+fn filmstrip_path_is_current(
+    expected_generation: u64,
+    current_generation: u64,
+    photos: &[PathBuf],
+    path: &Path,
+) -> bool {
+    expected_generation == current_generation && photos.iter().any(|photo| photo == path)
+}
+
 fn filmstrip_position(
     index: usize,
     total: usize,
@@ -825,24 +921,37 @@ pub(super) fn filmstrip_mark(mark: &Annotations) -> gpui::Div {
     // Keep a single small, high-contrast corner over arbitrary image colours.
     hstack(2.)
         .absolute()
-        .bottom(px(1.))
-        .left(px(1.))
-        .h(px(13.))
-        .px(px(3.))
-        .rounded(px(3.))
+        .bottom(px(FILMSTRIP_MARK_OFFSET))
+        .left(px(FILMSTRIP_MARK_OFFSET))
+        .h(px(FILMSTRIP_MARK_H))
+        .px(px(FILMSTRIP_MARK_PAD_X))
+        .rounded(px(FILMSTRIP_MARK_RADIUS))
         .bg(gpui::rgba(0x0C0D11D9))
         .when(mark.rejected, |badge| {
-            badge.child(icon_px(Icon::Close, px(10.), gpui::rgb(0xFF8578)))
+            badge.child(icon_px(
+                Icon::Close,
+                px(FILMSTRIP_MARK_CLOSE_ICON),
+                gpui::rgb(0xFF8578),
+            ))
         })
         .when_some(mark.color, |badge, color| {
-            badge.child(div().size(px(7.)).rounded_full().bg(label_swatch(color)))
+            badge.child(
+                div()
+                    .size(px(FILMSTRIP_MARK_DOT))
+                    .rounded_full()
+                    .bg(label_swatch(color)),
+            )
         })
         .when(mark.rating > 0, |badge| {
             badge
-                .text_size(px(10.))
-                .line_height(px(12.))
+                .text_size(px(FILMSTRIP_MARK_TEXT))
+                .line_height(px(FILMSTRIP_MARK_LINE_H))
                 .text_color(gpui::white())
-                .child(icon_px(Icon::StarFill, px(9.), gpui::rgb(0xFFCF67)))
+                .child(icon_px(
+                    Icon::StarFill,
+                    px(FILMSTRIP_MARK_STAR_ICON),
+                    gpui::rgb(0xFFCF67),
+                ))
                 .child(mark.rating.to_string())
         })
 }
@@ -859,6 +968,7 @@ pub(super) fn render_photo_filmstrip(
         return None;
     }
     let cur_ix = m.app.selected_photo_index()?;
+    let strip_generation = m.catalog().dir_generation();
     let vp_w = f32::from(window.viewport_size().width);
     let pres = m.shell_presentation();
     let sidebar_w = m.docked_sidebar_width(vp_w);
@@ -870,7 +980,9 @@ pub(super) fn render_photo_filmstrip(
         .saturating_sub(window_len / 2)
         .min(photos.len().saturating_sub(window_len));
     let slice = &photos[start..(start + window_len).min(photos.len())];
-    let bottom = if m.dock_is_visible() {
+    let bottom = if m.dock_is_flow_docked() {
+        12.
+    } else if m.dock_is_visible() {
         let extra = if pres.floating_dock.margin_bottom > 0. {
             pres.floating_dock.margin_bottom + 8.
         } else {
@@ -898,48 +1010,27 @@ pub(super) fn render_photo_filmstrip(
                 div()
                     .id("photo-filmstrip")
                     .relative()
-                    .p(px(4.))
+                    .p(px(SPACE_XS))
                     .flex()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(px(SPACE_XS))
                     .rounded(t.radius_lg)
                     .bg(t.overlay)
                     .border_1()
                     .border_color(t.line)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .on_scroll_wheel(model_listener(
-                        model,
-                        |this, ev: &ScrollWheelEvent, _, cx| {
-                            let delta = ev.delta.pixel_delta(px(20.));
-                            let (dx, dy) = (f32::from(delta.x) as f64, f32::from(delta.y) as f64);
-                            let raw = if dx.abs() > dy.abs() { dx } else { dy };
-                            let step: isize = if ev.delta.precise() {
-                                this.chrome.scrub.wheel_accum += raw;
-                                if this.chrome.scrub.wheel_accum.abs() >= 36. {
-                                    let dir = if this.chrome.scrub.wheel_accum < 0. {
-                                        1
-                                    } else {
-                                        -1
-                                    };
-                                    this.chrome.scrub.wheel_accum = 0.;
-                                    dir
-                                } else {
-                                    0
-                                }
-                            } else if raw < 0. {
-                                1
-                            } else if raw > 0. {
-                                -1
-                            } else {
-                                0
-                            };
-                            if step != 0 {
-                                this.step_photo(step, cx);
-                            }
-                            cx.stop_propagation();
-                        },
-                    ))
+                    .on_scroll(model_listener(model, |this, ev: &ScrollEvent, _, cx| {
+                        let step = -this
+                            .chrome
+                            .scrub
+                            .wheel_delta(ev, super::state::WheelTarget::Filmstrip)
+                            as isize;
+                        if step != 0 {
+                            this.step_photo(step, cx);
+                        }
+                        cx.stop_propagation();
+                    }))
                     .child(
                         canvas(move |b, _, _| strip_slot.set(Some(b)), |_, _, _, _| {})
                             .absolute()
@@ -965,15 +1056,19 @@ pub(super) fn render_photo_filmstrip(
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
                         let label = filmstrip_file_label(&name, budget);
                         div()
-                            .id(("thumb", start + offset))
+                            .id(filmstrip_thumb_id(path))
                             .relative()
-                            .w(px(56.))
-                            .h(px(38.))
+                            .w(px(FILMSTRIP_THUMB_W))
+                            .h(px(FILMSTRIP_THUMB_H))
                             .flex_none()
                             .rounded(t.radius_sm)
                             .overflow_hidden()
                             .bg(t.window_bg)
-                            .border(px(if is_cur { 2. } else { 1. }))
+                            .border(px(if is_cur {
+                                FILMSTRIP_BORDER_ACTIVE
+                            } else {
+                                FILMSTRIP_BORDER_IDLE
+                            }))
                             .border_color(if is_cur { t.accent } else { t.line })
                             .tooltip(tip(label, Some(position.into())))
                             .cursor_pointer()
@@ -982,6 +1077,15 @@ pub(super) fn render_photo_filmstrip(
                             .items_center()
                             .justify_center()
                             .on_click(model_listener(model, move |this, _, _, cx| {
+                                let catalog = this.catalog();
+                                if !filmstrip_path_is_current(
+                                    strip_generation,
+                                    catalog.dir_generation(),
+                                    catalog.photo_paths(),
+                                    p_open.as_path(),
+                                ) {
+                                    return;
+                                }
                                 let selected = this
                                     .playback()
                                     .pending_path()
@@ -1009,8 +1113,12 @@ fn button_title(loc: iris_core::locale::UiLocale, id: &str) -> &'static str {
 
 #[cfg(test)]
 mod filmstrip_tests {
-    use super::{Annotations, UiLocale, filmstrip_file_label, filmstrip_position};
+    use super::{
+        Annotations, UiLocale, filmstrip_file_label, filmstrip_path_is_current, filmstrip_position,
+        filmstrip_thumb_id,
+    };
     use iris_core::store::ColorLabel;
+    use std::path::PathBuf;
 
     #[test]
     fn filmstrip_position_includes_only_saved_marks_and_names_the_colour() {
@@ -1037,5 +1145,24 @@ mod filmstrip_tests {
             filmstrip_file_label("🌅e\u{301}海边的夕阳.jpg", 9),
             "🌅e\u{301}海边….jpg"
         );
+    }
+
+    #[test]
+    fn filmstrip_click_requires_current_generation_and_snapshot_membership() {
+        let a = PathBuf::from("/photos/a.jpg");
+        let b = PathBuf::from("/photos/b.jpg");
+        let current = vec![a.clone(), b];
+        assert!(filmstrip_path_is_current(7, 7, &current, &a));
+        assert!(!filmstrip_path_is_current(7, 8, &current, &a));
+        let old = PathBuf::from("/photos/old.jpg");
+        assert!(!filmstrip_path_is_current(7, 7, &current, &old));
+    }
+
+    #[test]
+    fn filmstrip_thumb_identity_follows_path_when_window_recenters() {
+        let a = PathBuf::from("/photos/a.jpg");
+        let b = PathBuf::from("/photos/b.jpg");
+        assert_eq!(filmstrip_thumb_id(&a), filmstrip_thumb_id(&a));
+        assert_ne!(filmstrip_thumb_id(&a), filmstrip_thumb_id(&b));
     }
 }

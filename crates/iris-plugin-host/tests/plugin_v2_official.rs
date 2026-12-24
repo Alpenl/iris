@@ -75,7 +75,7 @@ impl Fixture {
 
     fn shutdown(self) {
         self.host.shutdown();
-        wait(|| self.host.host_bytes_used() == 0);
+        wait(|| self.host.is_ledger_empty());
     }
 }
 
@@ -108,6 +108,19 @@ fn official_guides_wasm_supports_concurrent_windows_and_persists_state_across_re
     ));
     drop((three, four, fifth));
 
+    wait(|| {
+        one.poll();
+        two.poll();
+        one.list()
+            .iter()
+            .any(|p| p.id == "iris.guides" && p.enabled)
+            && two
+                .list()
+                .iter()
+                .any(|p| p.id == "iris.guides" && p.enabled)
+    });
+    one.activate_plugin("iris.guides").unwrap();
+    two.activate_plugin("iris.guides").unwrap();
     wait(|| {
         let ready1 = one.is_ready("iris.guides");
         let ready2 = two.is_ready("iris.guides");
@@ -172,6 +185,14 @@ fn official_guides_wasm_supports_concurrent_windows_and_persists_state_across_re
     drop(one);
     wait(|| fixture.host.control_stores_used() == 0);
     let mut reopened = fixture.open_window();
+    wait(|| {
+        reopened.poll();
+        reopened
+            .list()
+            .iter()
+            .any(|p| p.id == "iris.guides" && p.enabled)
+    });
+    reopened.activate_plugin("iris.guides").unwrap();
     wait(|| {
         reopened.poll();
         reopened

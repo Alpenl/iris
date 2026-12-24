@@ -1,7 +1,7 @@
 # Iris vs 主流社区播放器横向对比 & 插件系统（protocol: 2）深度评估
 
 > [!NOTE]
-> **历史调研归档**：本文为 `v0.0.7` 阶段的横向对比与插件评估归档，部分现状描述（如旧设置项与早期插件边界）已被后续版本更新；现行架构与插件契约（`API 0.0.2`）请以 [ARCHITECTURE.md](../ARCHITECTURE.md)、[DECISIONS.md](../DECISIONS.md) 与 [PLUGINS.md](../PLUGINS.md) 为准。
+> **历史调研归档**：本文为 `v0.0.7` 阶段的横向对比与插件评估归档，部分现状描述（如旧设置项与早期插件边界）已被后续版本更新；现行架构与插件契约（`API 0.1.0`）请以 [ARCHITECTURE.md](../ARCHITECTURE.md)、[DECISIONS.md](../DECISIONS.md) 与 [PLUGINS.md](../PLUGINS.md) 为准。
 
 > 本文结合 [01-current-system-audit.md](01-current-system-audit.md) 与 [02-community-players-research.md](02-community-players-research.md)，从快捷键、设置、交互、UI 定制与扩展生态五个维度对 Iris 进行横向对标，并对 Iris 当时 `protocol: 2 / ABI: 2` 插件系统的质量、自由度及两个核心设计问题给出源码级解答。
 

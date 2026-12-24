@@ -14,8 +14,12 @@ pub use wire::{
 };
 
 pub use crate::integer::{Id, WireU64};
-pub use manifest::{Capability, HostRule, Manifest, NetworkDeclaration};
+pub use manifest::{
+    AutoRuleSpec, AutoRuleStateKey, Capability, ComponentSlotSpec, HostRule, Manifest,
+    NetworkDeclaration, SubtitleTransferMode, SubtitleTransferSpec,
+};
 use serde::{Deserialize, Serialize};
+pub use source::SourceEntrySummary;
 
 pub const ABI_VERSION: u32 = 2;
 pub const MESSAGE_LIMIT: usize = 64 * 1024;

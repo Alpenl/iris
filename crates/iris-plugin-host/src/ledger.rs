@@ -478,6 +478,11 @@ impl Ledger {
         })
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.global.iter().all(|&value| value == 0)
+    }
+
     pub(crate) fn used(&self, owner: Option<&str>, kind: Resource) -> u64 {
         let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let idx = kind.index();

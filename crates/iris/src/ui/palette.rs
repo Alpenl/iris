@@ -1,10 +1,10 @@
 //! Command Palette (`⌘P` / `Ctrl+P` / `⌘⇧P`): aggregates core commands,
 //! `ResetAppearance`, themes, dynamic `source_providers()` &
-//! `media_sources()`, pinned bookmarks, recent media, and plugin commands using `kit::text_field`.
+//! `browsable_media_sources()`, pinned bookmarks, recent media, and plugin commands using `kit::text_field`.
 
 use gpui::{
     App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_app::UpdaterState;
 use iris_core::bookmarks::PinnedBookmark;
@@ -18,6 +18,7 @@ use super::WindowShell;
 use super::kit::list_row::with_kb_focus_ring;
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::kit::{badge_pill, ellipsis_text, hstack};
+use super::nav::ListCursor;
 use super::state::{BuiltinDialog, SettingsTab};
 use super::strings::actions::{action_category_label, action_search_keywords, action_title};
 use super::strings::chrome;
@@ -107,6 +108,11 @@ impl PaletteEntry {
         self.keywords = keywords.into();
         self
     }
+}
+
+#[inline]
+fn palette_entry_element_id(entry: &PaletteEntry) -> SharedString {
+    SharedString::from(format!("pal-row:{:?}", entry.target))
 }
 
 fn palette_selected_index(palette_index: usize, entry_count: usize) -> Option<usize> {
@@ -247,7 +253,11 @@ impl WindowShell {
                 .filter(|action| {
                     !matches!(
                         action.id,
-                        "open_file" | "open_folder" | "open_url" | "open_palette"
+                        "open_file"
+                            | "open_folder"
+                            | "open_url"
+                            | "open_palette"
+                            | "hold_speed_boost"
                     )
                 })
                 .filter_map(action_entry),
@@ -418,26 +428,29 @@ impl WindowShell {
         }
 
         let source_limit = if has_query { usize::MAX } else { 4 };
-        for (pid, pname, src) in self
+        for src in self
             .plugins()
-            .media_sources()
+            .browsable_media_sources()
             .into_iter()
             .take(source_limit)
         {
             let title = match loc {
-                UiLocale::ZhHans => format!("媒体库：浏览 {} · {}", pname, src.name),
-                UiLocale::En => format!("Library: Browse {} · {}", pname, src.name),
+                UiLocale::ZhHans => format!("媒体库：浏览 {} · {}", src.plugin_name, src.name),
+                UiLocale::En => format!("Library: Browse {} · {}", src.plugin_name, src.name),
             };
             let mut entry = PaletteEntry::new(
                 title,
-                pname,
+                src.plugin_name,
                 PaletteTarget::BrowsePluginSource {
-                    plugin_id: pid.to_string(),
-                    source_id: src.id.clone(),
+                    plugin_id: src.plugin_id.to_owned(),
+                    source_id: src.id.to_owned(),
                 },
             )
-            .kw(format!("library source {pid} {} meitiku sjy", src.id));
-            entry.subtitle = src.subtitle.clone();
+            .kw(format!(
+                "library source {} {} meitiku sjy",
+                src.plugin_id, src.id
+            ));
+            entry.subtitle = src.subtitle.map(str::to_owned);
             top_context.push(entry);
         }
 
@@ -665,10 +678,9 @@ impl WindowShell {
         );
         let loc = self.ui_locale();
         if let UpdaterState::ReadyToRestart {
-            info,
-            can_replace_in_place: true,
-            ..
+            info, replacement, ..
         } = self.app.updater_state()
+            && replacement.can_replace_in_place()
         {
             let title = match loc {
                 UiLocale::ZhHans => format!("立即重启并更新至 Iris v{}", info.version),
@@ -701,10 +713,10 @@ impl WindowShell {
 
     pub(in crate::ui) fn move_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         let len = self.palette_entries().len();
-        let Some(cur) = palette_selected_index(self.overlays.palette_index, len) else {
+        let cur = palette_selected_index(self.overlays.palette_index, len);
+        let Some(next) = ListCursor::move_by(cur, delta, len) else {
             return;
         };
-        let next = (cur as isize + delta).rem_euclid(len as isize) as usize;
         self.overlays.palette_index = next;
         self.overlays.palette_scroll.scroll_to_item(next);
         self.notify_ui(cx);
@@ -730,8 +742,8 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.overlays.palette_open = false;
-        self.text_inputs.palette_input.clear();
+        self.overlays
+            .close_palette_with_inputs(&mut self.text_inputs);
         self.touch_dock_if_visible(cx);
         self.notify_ui(cx);
 
@@ -862,16 +874,17 @@ pub(super) fn render_command_palette(
         .on_mouse_down(
             MouseButton::Left,
             model_listener(model, |this, _, w, cx| {
-                this.overlays.palette_open = false;
-                this.text_inputs.palette_input.clear();
+                this.overlays
+                    .close_palette_with_inputs(&mut this.text_inputs);
                 this.reconcile_input_focus(w, cx);
                 this.touch_dock_if_visible(cx);
+                this.wake_cursor(cx);
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),
         )
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .id("palette-box")
@@ -943,10 +956,11 @@ pub(super) fn render_command_palette(
                         })
                         .children(entries.into_iter().enumerate().map(|(ix, entry)| {
                             let selected = Some(ix) == active_ix;
+                            let row_id = palette_entry_element_id(&entry);
                             let target = entry.target;
                             let row = with_kb_focus_ring(
                                 div()
-                                    .id(("pal-row", ix))
+                                    .id(row_id)
                                     .w_full()
                                     .px(px(10.))
                                     .py(px(7.))
@@ -1077,6 +1091,24 @@ mod tests {
         assert_eq!(palette_selected_index(1, 4), Some(1));
         assert_eq!(palette_selected_index(10, 3), Some(2));
         assert_eq!(palette_selected_index(3, 3), Some(2));
+    }
+
+    #[test]
+    fn palette_row_ids_follow_targets_when_filtering_reorders_entries() {
+        let first = PaletteEntry::new("Open", "Host", PaletteTarget::Action("open_file".into()));
+        let second = PaletteEntry::new(
+            "Close",
+            "Host",
+            PaletteTarget::Action("close_window".into()),
+        );
+        assert_ne!(
+            palette_entry_element_id(&first),
+            palette_entry_element_id(&second)
+        );
+        assert_eq!(
+            palette_entry_element_id(&first).as_ref(),
+            "pal-row:Action(\"open_file\")"
+        );
     }
 
     #[test]

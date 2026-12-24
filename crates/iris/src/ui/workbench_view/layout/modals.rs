@@ -1,0 +1,994 @@
+//! Single-source-of-truth priority stack (`TrustedModalStack`) and `"graphite"`-themed
+//! host-trusted modal renderers for custom workbenches and automation guards.
+//!
+//! Security invariant: trusted host consent modals ALWAYS resolve built-in `"graphite"`
+//! tokens (NEVER the active plugin theme!), and visual rendering, `Esc` dismissal, and
+//! `Enter` confirmation ALL dispatch strictly against `trusted_modals.top()`.
+
+use std::rc::Rc;
+
+use gpui::{
+    AnyElement, App, Entity, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
+};
+use iris_api::v2::SubtitleTransferMode;
+use iris_core::locale::UiLocale;
+use iris_core::ownership::{AutomationOwner, ControlledStateKey};
+
+use super::super::super::WindowShell;
+use super::super::super::kit::form::chip_button;
+use super::super::super::kit::{
+    hstack,
+    modal::{ModalCallback, ModalShellSpec, modal_shell},
+    section_label, surface_card, vstack,
+};
+use super::super::super::plugin_runtime::{format_digest_chunks, meta_field as meta_line};
+use super::super::super::views::model_listener;
+use super::super::{EntryMenu, SubtitleTransferPromptState};
+use crate::theme::{ThemeFonts, ThemeTokens};
+
+/// Priority rank of a host-trusted workbench modal.
+/// Ordering matches visual Z-order, `Esc`, and `Enter` in strict lockstep:
+/// `AutomationConflict > SubtitleTransfer > WorkbenchConsent > PresetStreamGuard`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::ui) enum TrustedModalKind {
+    PresetStreamGuard = 0,
+    WorkbenchConsent = 1,
+    SubtitleTransfer = 2,
+    AutomationConflict = 3,
+}
+
+/// One pending host-trusted modal entry managed by [`TrustedModalStack`].
+#[derive(Clone, Debug)]
+pub(in crate::ui) enum TrustedModal {
+    AutomationConflict {
+        key: ControlledStateKey,
+        active_owner: AutomationOwner,
+        challenger: AutomationOwner,
+    },
+    SubtitleTransfer(SubtitleTransferPromptState),
+    WorkbenchConsent(Box<iris_app::WorkbenchConsentPrompt>),
+    PresetStreamGuard {
+        preset_id: String,
+        affected_plugins: Vec<String>,
+    },
+}
+
+impl TrustedModal {
+    pub(in crate::ui) const fn kind(&self) -> TrustedModalKind {
+        match self {
+            Self::AutomationConflict { .. } => TrustedModalKind::AutomationConflict,
+            Self::SubtitleTransfer(_) => TrustedModalKind::SubtitleTransfer,
+            Self::WorkbenchConsent(_) => TrustedModalKind::WorkbenchConsent,
+            Self::PresetStreamGuard { .. } => TrustedModalKind::PresetStreamGuard,
+        }
+    }
+
+    fn is_media_scoped(&self) -> bool {
+        matches!(
+            self,
+            Self::AutomationConflict { .. } | Self::SubtitleTransfer(_)
+        )
+    }
+
+    fn is_workbench_scoped(&self) -> bool {
+        matches!(self, Self::WorkbenchConsent(_) | Self::SubtitleTransfer(_))
+    }
+
+    fn should_keep_for_plugin(&self, keep_plugin: &mut impl FnMut(&str) -> bool) -> bool {
+        match self {
+            Self::WorkbenchConsent(prompt) => keep_plugin(&prompt.plugin_id),
+            Self::PresetStreamGuard {
+                affected_plugins, ..
+            } => affected_plugins.iter().all(|pid| keep_plugin(pid)),
+            Self::SubtitleTransfer(prompt) => !prompt.involves_any(|pid| !keep_plugin(pid)),
+            Self::AutomationConflict {
+                active_owner,
+                challenger,
+                ..
+            } => keep_plugin(&active_owner.plugin_id) && keep_plugin(&challenger.plugin_id),
+        }
+    }
+}
+
+/// Prioritized, deduplicated stack of host-trusted workbench modals.
+///
+/// Entries are kept unique per [`TrustedModalKind`] and sorted ascending by priority so
+/// [`TrustedModalStack::top`] is ALWAYS the single visually topmost modal and the sole
+/// target of `Esc` and `Enter` handling.
+#[derive(Clone, Debug, Default)]
+pub(in crate::ui) struct TrustedModalStack {
+    entries: Vec<TrustedModal>,
+}
+
+impl TrustedModalStack {
+    pub(in crate::ui) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(in crate::ui) fn top(&self) -> Option<&TrustedModal> {
+        self.entries.last()
+    }
+
+    pub(in crate::ui) fn top_kind(&self) -> Option<TrustedModalKind> {
+        self.top().map(TrustedModal::kind)
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools", test))]
+    pub(in crate::ui) fn has(&self, kind: TrustedModalKind) -> bool {
+        self.entries.iter().any(|entry| entry.kind() == kind)
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(in crate::ui) fn has_workbench_consent(&self) -> bool {
+        self.has(TrustedModalKind::WorkbenchConsent)
+    }
+
+    /// Inserts or replaces the entry for `modal.kind()`, preserving strict priority order.
+    pub(in crate::ui) fn push(&mut self, modal: TrustedModal) {
+        let kind = modal.kind();
+        self.entries.retain(|entry| entry.kind() != kind);
+        self.entries.push(modal);
+        self.entries.sort_by_key(TrustedModal::kind);
+    }
+
+    pub(in crate::ui) fn remove_kind(&mut self, kind: TrustedModalKind) -> Option<TrustedModal> {
+        let pos = self.entries.iter().position(|entry| entry.kind() == kind)?;
+        Some(self.entries.remove(pos))
+    }
+
+    pub(in crate::ui) fn subtitle_transfer(&self) -> Option<&SubtitleTransferPromptState> {
+        self.entries.iter().find_map(|entry| match entry {
+            TrustedModal::SubtitleTransfer(state) => Some(state),
+            _ => None,
+        })
+    }
+
+    pub(in crate::ui) fn subtitle_transfer_mut(
+        &mut self,
+    ) -> Option<&mut SubtitleTransferPromptState> {
+        self.entries.iter_mut().find_map(|entry| match entry {
+            TrustedModal::SubtitleTransfer(state) => Some(state),
+            _ => None,
+        })
+    }
+
+    pub(in crate::ui) fn take_subtitle_transfer(&mut self) -> Option<SubtitleTransferPromptState> {
+        match self.remove_kind(TrustedModalKind::SubtitleTransfer)? {
+            TrustedModal::SubtitleTransfer(state) => Some(state),
+            _ => unreachable!("matched by TrustedModalKind::SubtitleTransfer"),
+        }
+    }
+
+    pub(in crate::ui) fn take_workbench_consent(
+        &mut self,
+    ) -> Option<Box<iris_app::WorkbenchConsentPrompt>> {
+        match self.remove_kind(TrustedModalKind::WorkbenchConsent)? {
+            TrustedModal::WorkbenchConsent(prompt) => Some(prompt),
+            _ => unreachable!("matched by TrustedModalKind::WorkbenchConsent"),
+        }
+    }
+
+    pub(in crate::ui) fn take_preset_stream_guard(&mut self) -> Option<(String, Vec<String>)> {
+        match self.remove_kind(TrustedModalKind::PresetStreamGuard)? {
+            TrustedModal::PresetStreamGuard {
+                preset_id,
+                affected_plugins,
+            } => Some((preset_id, affected_plugins)),
+            _ => unreachable!("matched by TrustedModalKind::PresetStreamGuard"),
+        }
+    }
+
+    pub(in crate::ui) fn take_automation_conflict(
+        &mut self,
+    ) -> Option<(ControlledStateKey, AutomationOwner, AutomationOwner)> {
+        match self.remove_kind(TrustedModalKind::AutomationConflict)? {
+            TrustedModal::AutomationConflict {
+                key,
+                active_owner,
+                challenger,
+            } => Some((key, active_owner, challenger)),
+            _ => unreachable!("matched by TrustedModalKind::AutomationConflict"),
+        }
+    }
+
+    pub(in crate::ui) fn clear_all(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Removes media-scoped modals (`AutomationConflict`, `SubtitleTransfer`), returning
+    /// `true` if any modal was dismissed.
+    pub(in crate::ui) fn clear_media_scoped(&mut self) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| !entry.is_media_scoped());
+        self.entries.len() != before
+    }
+
+    /// Removes workbench-scoped modals (`WorkbenchConsent`, `SubtitleTransfer`).
+    pub(in crate::ui) fn clear_workbench_scoped(&mut self) {
+        self.entries.retain(|entry| !entry.is_workbench_scoped());
+    }
+
+    /// Drops any modal referencing a plugin for which `keep_plugin(pid)` returns `false`.
+    pub(in crate::ui) fn prune_for_plugin(&mut self, mut keep_plugin: impl FnMut(&str) -> bool) {
+        self.entries
+            .retain(|entry| entry.should_keep_for_plugin(&mut keep_plugin));
+    }
+
+    /// Drops consent or subtitle transfer modals whose plugin digest/installation changed.
+    pub(in crate::ui) fn retain_matching_identities(
+        &mut self,
+        mut has_workbench_digest: impl FnMut(&str, [u8; 32]) -> bool,
+        mut has_plugin_identity: impl FnMut(&str, &str, [u8; 32]) -> bool,
+    ) {
+        self.entries.retain(|entry| match entry {
+            TrustedModal::WorkbenchConsent(prompt) => {
+                has_workbench_digest(&prompt.plugin_id, prompt.content_digest)
+            }
+            TrustedModal::SubtitleTransfer(prompt) => {
+                prompt.all_routes_match(|pid, inst, dig| has_plugin_identity(pid, inst, dig))
+            }
+            TrustedModal::AutomationConflict { .. } | TrustedModal::PresetStreamGuard { .. } => {
+                true
+            }
+        });
+    }
+}
+
+struct ModalChrome {
+    loc: UiLocale,
+    tokens: ThemeTokens,
+    mono_font: SharedString,
+    width: f32,
+    max_height: f32,
+}
+
+/// Renders ONLY the visually topmost host-trusted modal (`trusted_modals.top()`, falling back
+/// to `workbench_ui.entry_menu` when the stack is empty) using built-in `"graphite"` tokens.
+pub(in crate::ui) fn render_trusted_workbench_modals(
+    model: &Entity<WindowShell>,
+    window: &Window,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let m = model.read(cx);
+    let vp = window.viewport_size();
+    let scrim_top = f32::from(m.modal_scrim_top(ThemeTokens::of(cx)));
+    let chrome = ModalChrome {
+        loc: m.ui_locale(),
+        // Security invariant: trusted host consent modals ALWAYS use built-in "graphite".
+        tokens: ThemeTokens::resolve_scaled("graphite", None, m.settings().ui_size),
+        mono_font: ThemeFonts::of(cx).mono,
+        width: (f32::from(vp.width) - 24.).clamp(0., 600.),
+        max_height: (f32::from(vp.height) - scrim_top - 24.).clamp(0., 580.),
+    };
+
+    if let Some(top) = m.trusted_modals.top() {
+        let modal = match top {
+            TrustedModal::AutomationConflict {
+                key,
+                active_owner,
+                challenger,
+            } => render_automation_conflict_modal(
+                model,
+                *key,
+                active_owner.clone(),
+                challenger.clone(),
+                &chrome,
+                cx,
+            ),
+            TrustedModal::SubtitleTransfer(sub) => {
+                render_subtitle_transfer_modal(model, sub, &chrome, cx)
+            }
+            TrustedModal::WorkbenchConsent(prompt) => {
+                render_workbench_consent_modal(model, prompt, &chrome, cx)
+            }
+            TrustedModal::PresetStreamGuard {
+                preset_id,
+                affected_plugins,
+            } => {
+                render_preset_stream_guard_modal(model, m, preset_id, affected_plugins, &chrome, cx)
+            }
+        };
+        return vec![modal];
+    }
+
+    if let Some(menu) = m.workbench_ui.entry_menu.as_ref() {
+        return vec![render_entry_menu_modal(model, menu, &chrome, cx)];
+    }
+
+    Vec::new()
+}
+
+fn render_preset_stream_guard_modal(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    preset_id: &str,
+    affected_plugins: &[String],
+    chrome: &ModalChrome,
+    cx: &App,
+) -> AnyElement {
+    use super::super::super::strings::presets as p_str;
+    let loc = chrome.loc;
+    let t = chrome.tokens;
+    let preset_name = m
+        .app
+        .find_preset(preset_id)
+        .map(|p| p_str::preset_display_name(loc, &p))
+        .unwrap_or_else(|| preset_id.to_owned());
+    let affected_names: Vec<String> = affected_plugins
+        .iter()
+        .map(|pid| {
+            let name = m.plugins().display_name(pid);
+            if name == *pid {
+                pid.clone()
+            } else {
+                format!("{name} ({pid})")
+            }
+        })
+        .collect();
+    let mut body = vstack(10.)
+        .w_full()
+        .min_w(px(0.))
+        .child(
+            div()
+                .text_size(t.text_md)
+                .text_color(t.text)
+                .child(p_str::stream_guard_desc(
+                    loc,
+                    &preset_name,
+                    affected_names.len(),
+                )),
+        )
+        .child(section_label(p_str::stream_guard_plugins_heading(loc), t));
+    let mut list_card = surface_card(6., t).min_w(px(0.)).border_color(t.danger);
+    for item in affected_names {
+        list_card = list_card.child(
+            div()
+                .text_size(t.text_sm)
+                .text_color(t.text)
+                .child(format!("• {item}")),
+        );
+    }
+    body = body
+        .child(list_card)
+        .child(
+            div()
+                .text_size(t.text_sm)
+                .text_color(t.text_dim)
+                .child(loc.pick(
+                    "取消将保持当前窗口与其他窗口的流媒体播放不受影响。",
+                    "Cancelling keeps all active streams untouched across every window.",
+                )),
+        );
+    let cancel: ModalCallback<WindowShell> =
+        Rc::new(|this, window, cx| this.cancel_preset_stream_guard(window, cx));
+    let confirm: ModalCallback<WindowShell> =
+        Rc::new(|this, window, cx| this.confirm_preset_stream_guard(window, cx));
+    modal_shell(
+        model,
+        ModalShellSpec::dialog(
+            "host-preset-stream-guard",
+            p_str::stream_guard_title(loc),
+            chrome.width,
+            chrome.max_height,
+            p_str::stream_guard_cancel_btn(loc),
+            p_str::stream_guard_confirm_btn(loc),
+            body.into_any_element(),
+            cancel,
+            confirm,
+        )
+        .with_submit_danger(true),
+        t,
+        cx,
+    )
+}
+
+fn render_workbench_consent_modal(
+    model: &Entity<WindowShell>,
+    prompt: &iris_app::WorkbenchConsentPrompt,
+    chrome: &ModalChrome,
+    cx: &App,
+) -> AnyElement {
+    let loc = chrome.loc;
+    let t = chrome.tokens;
+    let mono_font = &chrome.mono_font;
+    let digest_chunks = format_digest_chunks(&prompt.content_digest);
+    let identity_card = surface_card(8., t)
+        .min_w(px(0.))
+        .child(meta_line(
+            loc.pick("工作台插件", "Workbench Plugin"),
+            format!("{} ({})", prompt.plugin_name, prompt.plugin_id),
+            false,
+            t,
+            mono_font,
+        ))
+        .child(meta_line(
+            loc.pick("执行模式", "Execution Mode"),
+            if prompt.has_wasm_code {
+                loc.pick(
+                    "声明式布局 + 沙箱 Wasm",
+                    "Declarative View + Sandboxed Wasm",
+                )
+                .to_owned()
+            } else {
+                loc.pick(
+                    "纯声明式工作台（零 Wasm）",
+                    "Pure Declarative Workbench (Zero Wasm)",
+                )
+                .to_owned()
+            },
+            false,
+            t,
+            mono_font,
+        ))
+        .child(meta_line(
+            loc.pick("包摘要 (SHA-256)", "Package Digest (SHA-256)"),
+            digest_chunks,
+            true,
+            t,
+            mono_font,
+        ));
+
+    let mut scope_box = vstack(4.).w_full().min_w(px(0.)).child(section_label(
+        loc.pick(
+            "宿主派生的直接操作范围",
+            "Host-Derived Direct Operation Scope",
+        ),
+        t,
+    ));
+    for line in &prompt.capabilities_lines {
+        scope_box = scope_box.child(
+            div()
+                .text_size(t.text_md)
+                .text_color(t.text)
+                .child(format!("• {line}")),
+        );
+    }
+
+    let mut bounds_box = vstack(4.)
+        .w_full()
+        .min_w(px(0.))
+        .pt(px(6.))
+        .border_t_1()
+        .border_color(t.line)
+        .child(section_label(
+            loc.pick("宿主安全边界保证", "Host Security Guarantees"),
+            t,
+        ));
+    for line in &prompt.boundary_guarantees {
+        bounds_box = bounds_box.child(
+            div()
+                .text_size(t.text_sm)
+                .text_color(t.text_dim)
+                .child(format!("✓ {line}")),
+        );
+    }
+
+    let body = vstack(10.)
+        .w_full()
+        .min_w(px(0.))
+        .child(identity_card)
+        .child(
+            div()
+                .text_size(t.text_md)
+                .text_color(t.text)
+                .child(prompt.summary.clone()),
+        )
+        .child(scope_box)
+        .child(bounds_box);
+
+    let cancel: ModalCallback<WindowShell> =
+        Rc::new(|this, window, cx| this.cancel_custom_workbench_consent(window, cx));
+    let confirm: ModalCallback<WindowShell> =
+        Rc::new(|this, window, cx| this.confirm_custom_workbench_consent(window, cx));
+    modal_shell(
+        model,
+        ModalShellSpec::dialog(
+            "host-workbench-consent",
+            prompt.title.clone(),
+            chrome.width,
+            chrome.max_height,
+            super::super::super::strings::settings::workspace::workbench_consent_cancel_btn(loc),
+            super::super::super::strings::settings::workspace::workbench_consent_confirm_btn(loc),
+            body.into_any_element(),
+            cancel,
+            confirm,
+        ),
+        t,
+        cx,
+    )
+}
+
+fn render_entry_menu_modal(
+    model: &Entity<WindowShell>,
+    menu: &EntryMenu,
+    chrome: &ModalChrome,
+    cx: &App,
+) -> AnyElement {
+    let loc = chrome.loc;
+    let t = chrome.tokens;
+    let mut body = vstack(8.).w_full().child(
+        div()
+            .text_color(t.text_dim)
+            .child(format!("{} · {}", menu.name, menu.plugin_id)),
+    );
+    for (i, action) in menu.choices.iter().enumerate() {
+        let choice = action.clone();
+        body = body.child(
+            chip_button(
+                ("entry-choice", i),
+                action.label.clone(),
+                menu.selected == Some(i),
+                t,
+            )
+            .on_click(model_listener(model, move |this, _, _, cx| {
+                if let Some(menu) = this.workbench_ui.entry_menu.as_mut()
+                    && menu.choices.get(i) == Some(&choice)
+                {
+                    menu.selected = Some(i);
+                    this.notify_ui(cx);
+                }
+            })),
+        );
+    }
+    modal_shell(
+        model,
+        ModalShellSpec::dialog(
+            "host-entry-menu",
+            loc.pick("选择条目操作", "Choose an entry action"),
+            chrome.width,
+            chrome.max_height,
+            loc.pick("取消", "Cancel"),
+            loc.pick("执行所选操作", "Run selected action"),
+            body.into_any_element(),
+            Rc::new(|this: &mut WindowShell, window, cx| this.close_entry_menu(window, cx)),
+            Rc::new(|this, window, cx| this.confirm_entry_menu(window, cx)),
+        )
+        .with_submit_busy(menu.selected.is_none()),
+        t,
+        cx,
+    )
+}
+
+const TARGET_LANGUAGES: [(&str, &str); 15] = [
+    ("zh-Hans", "简体中文"),
+    ("zh-Hant", "繁體中文"),
+    ("en", "English"),
+    ("ja", "日本語"),
+    ("ko", "한국어"),
+    ("fr", "Français"),
+    ("de", "Deutsch"),
+    ("es", "Español"),
+    ("pt", "Português"),
+    ("it", "Italiano"),
+    ("ru", "Русский"),
+    ("ar", "العربية"),
+    ("hi", "हिन्दी"),
+    ("id", "Bahasa Indonesia"),
+    ("vi", "Tiếng Việt"),
+];
+
+fn render_subtitle_transfer_modal(
+    model: &Entity<WindowShell>,
+    sub: &SubtitleTransferPromptState,
+    chrome: &ModalChrome,
+    cx: &App,
+) -> AnyElement {
+    let loc = chrome.loc;
+    let t = chrome.tokens;
+    let mono_font = &chrome.mono_font;
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let probes = model.read(cx).workbench_ui.probes.clone();
+    let mut body = vstack(10.)
+        .w_full()
+        .min_w(px(0.))
+        .child(meta_line(
+            loc.pick("完整字幕轨道", "Full subtitle track"),
+            format!(
+                "{} (#{}, rev {})",
+                sub.track_label, sub.track.id, sub.track_revision
+            ),
+            false,
+            t,
+            mono_font,
+        ))
+        .child(section_label(
+            loc.pick(
+                "选择翻译提供者和目的地",
+                "Choose a translator and destination",
+            ),
+            t,
+        ));
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    {
+        let colors_slot = probes.modal_colors.clone();
+        let window_bg_hex = crate::theme::rgba_to_hex(t.window_bg);
+        let panel_hex = crate::theme::rgba_to_hex(t.panel);
+        body = body.child(
+            gpui::canvas(
+                move |_, _, _| {
+                    *colors_slot.borrow_mut() = Some((window_bg_hex.clone(), panel_hex.clone()));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size(px(0.)),
+        );
+    }
+    for (i, route) in sub.routes.iter().enumerate() {
+        let selected = sub.selected == Some(i);
+        let expected = route.clone();
+        let destination = route
+            .destination
+            .clone()
+            .unwrap_or_else(|| loc.pick("仅本地", "Local only").to_owned());
+        let label = format!("{} ({})", route.name, route.plugin_id);
+        let route_chip = chip_button(("translator", i), label, selected, t);
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let route_chip = {
+            let routes_slot = probes.modal_routes.clone();
+            route_chip.relative().child(
+                gpui::canvas(
+                    move |rect, window, _| {
+                        let bounds = rect.intersect(&window.content_mask().bounds);
+                        if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+                            routes_slot.borrow_mut().push(super::super::ModalChipProbe {
+                                key: i,
+                                selected,
+                                bounds,
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+        };
+        body = body.child(
+            surface_card(5., t)
+                .min_w(px(0.))
+                .child(
+                    route_chip.on_click(model_listener(model, move |this, _, _, cx| {
+                        if let Some(prompt) = this.trusted_modals.subtitle_transfer_mut()
+                            && prompt.routes.get(i) == Some(&expected)
+                        {
+                            prompt.selected = Some(i);
+                            this.notify_ui(cx);
+                        }
+                    })),
+                )
+                .child(
+                    div()
+                        .text_size(t.text_sm)
+                        .text_color(t.text)
+                        .child(destination),
+                ),
+        );
+    }
+    let mut languages = hstack(5.).flex_wrap().w_full();
+    for (code, label) in TARGET_LANGUAGES {
+        let lang_selected = sub.target_lang == Some(code);
+        let lang_chip = chip_button(
+            SharedString::from(format!("translate-{code}")),
+            label,
+            lang_selected,
+            t,
+        );
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let lang_chip = {
+            let langs_slot = probes.modal_languages.clone();
+            lang_chip.relative().child(
+                gpui::canvas(
+                    move |rect, window, _| {
+                        let bounds = rect.intersect(&window.content_mask().bounds);
+                        if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+                            langs_slot.borrow_mut().push(super::super::ModalChipProbe {
+                                key: code,
+                                selected: lang_selected,
+                                bounds,
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+        };
+        languages = languages.child(lang_chip.on_click(model_listener(
+            model,
+            move |this, _, _, cx| {
+                if let Some(prompt) = this.trusted_modals.subtitle_transfer_mut() {
+                    prompt.target_lang = Some(code);
+                    this.notify_ui(cx);
+                }
+            },
+        )));
+    }
+    body = body
+        .child(section_label(
+            loc.pick("选择目标语言", "Choose a target language"),
+            t,
+        ))
+        .child(languages);
+    if let Some(route) = sub.route() {
+        let explanation = match route.mode {
+            SubtitleTransferMode::LocalOnly => loc.pick(
+                "字幕仅交给所选本地插件翻译，不联网。",
+                "Only the selected local translator receives the text. No network transfer.",
+            ),
+            SubtitleTransferMode::HostMediated => loc.pick(
+                "Iris 仅向以下 HTTPS 地址提交一次字幕文本。",
+                "Iris sends the subtitle text once to this HTTPS address.",
+            ),
+        };
+        let mut summary = surface_card(7., t)
+            .min_w(px(0.))
+            .border_color(t.accent)
+            .child(
+                div()
+                    .text_size(t.text_sm)
+                    .text_color(t.text)
+                    .child(explanation),
+            );
+        if let Some(endpoint) = &route.destination {
+            summary = summary.child(
+                div()
+                    .text_size(t.text_sm)
+                    .text_color(t.text)
+                    .child(endpoint.clone()),
+            );
+        }
+        summary = summary
+            .child(meta_line(
+                loc.pick("接收方与目标语言", "Recipient and language"),
+                format!("{} · {}", route.plugin_id, sub.target_lang.unwrap_or("—")),
+                false,
+                t,
+                mono_font,
+            ))
+            .child(meta_line(
+                loc.pick("大小上限和有效期", "Size limit and lifetime"),
+                format!(
+                    "{} bytes · {} s",
+                    route.max_bytes,
+                    iris_plugin_host::SUBTITLE_GRANT_TTL.as_secs()
+                ),
+                false,
+                t,
+                mono_font,
+            ));
+        if let Some(note) = &route.disclosure {
+            summary = summary.child(meta_line(
+                loc.pick("插件声明", "Plugin disclosure"),
+                note.clone(),
+                false,
+                t,
+                mono_font,
+            ));
+        }
+        body = body.child(summary);
+    }
+
+    let cancel: ModalCallback<WindowShell> =
+        Rc::new(|this, window, cx| this.cancel_subtitle_transfer_prompt(window, cx));
+    let confirm: ModalCallback<WindowShell> =
+        Rc::new(|this, window, cx| this.confirm_subtitle_transfer_prompt(window, cx));
+    let spec = ModalShellSpec::dialog(
+        "host-subtitle-transfer-consent",
+        super::super::super::strings::settings::workspace::subtitle_transfer_consent_title(loc),
+        chrome.width,
+        chrome.max_height,
+        super::super::super::strings::settings::workspace::subtitle_transfer_cancel_btn(loc),
+        super::super::super::strings::settings::workspace::subtitle_transfer_confirm_btn(loc),
+        body.into_any_element(),
+        cancel,
+        confirm,
+    )
+    .with_submit_busy(!sub.can_submit());
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let spec = spec.with_footer_probes(probes.modal_cancel, probes.modal_submit);
+    modal_shell(model, spec, t, cx)
+}
+
+fn render_automation_conflict_modal(
+    model: &Entity<WindowShell>,
+    conflict_key: ControlledStateKey,
+    active_owner: AutomationOwner,
+    challenger: AutomationOwner,
+    chrome: &ModalChrome,
+    cx: &App,
+) -> AnyElement {
+    let loc = chrome.loc;
+    let t = chrome.tokens;
+    let mono_font = &chrome.mono_font;
+    let notice =
+        iris_app::i18n::automation_conflict_notice(loc, conflict_key, &active_owner, &challenger);
+    let active_label = format!("{} / {}", active_owner.plugin_id, active_owner.rule_id);
+    let challenger_label = format!("{} / {}", challenger.plugin_id, challenger.rule_id);
+    let body = vstack(8.)
+        .w_full()
+        .min_w(px(0.))
+        .child(div().text_size(t.text_md).text_color(t.text).child(notice))
+        .child(
+            surface_card(6., t)
+                .min_w(px(0.))
+                .child(meta_line(
+                    loc.pick("当前控制方", "Current Owner"),
+                    active_label,
+                    true,
+                    t,
+                    mono_font,
+                ))
+                .child(meta_line(
+                    loc.pick("冲突规则方", "Challenger Rule"),
+                    challenger_label,
+                    true,
+                    t,
+                    mono_font,
+                )),
+        );
+    let keep_owner = active_owner;
+    let switch_owner = challenger;
+    let cancel: ModalCallback<WindowShell> = Rc::new(move |this, window, cx| {
+        this.resolve_pending_automation_conflict(conflict_key, keep_owner.clone(), window, cx);
+    });
+    let confirm: ModalCallback<WindowShell> = Rc::new(move |this, window, cx| {
+        this.resolve_pending_automation_conflict(conflict_key, switch_owner.clone(), window, cx);
+    });
+    modal_shell(
+        model,
+        ModalShellSpec::dialog(
+            "host-automation-conflict",
+            loc.pick(
+                "Iris · 解决播放自动规则冲突",
+                "Iris · Resolve Automation Rule Conflict",
+            ),
+            chrome.width,
+            chrome.max_height,
+            loc.pick("保留当前规则", "Keep Current Owner"),
+            loc.pick("切换为新规则", "Switch to Challenger"),
+            body.into_any_element(),
+            cancel,
+            confirm,
+        ),
+        t,
+        cx,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_consent(pid: &str) -> iris_app::WorkbenchConsentPrompt {
+        iris_app::WorkbenchConsentPrompt {
+            plugin_id: pid.to_owned(),
+            plugin_name: pid.to_owned(),
+            installation_id: format!("inst-{pid}"),
+            content_digest: [3; 32],
+            has_wasm_code: true,
+            permissions: Default::default(),
+            derived_scope: Default::default(),
+            title: "Consent".into(),
+            summary: String::new(),
+            capabilities_lines: Vec::new(),
+            boundary_guarantees: Vec::new(),
+        }
+    }
+
+    fn sample_conflict(active: &str, challenger: &str) -> TrustedModal {
+        TrustedModal::AutomationConflict {
+            key: ControlledStateKey::PlaybackSpeed,
+            active_owner: AutomationOwner::new(active, "rule.1"),
+            challenger: AutomationOwner::new(challenger, "rule.2"),
+        }
+    }
+
+    #[test]
+    fn stack_maintains_strict_priority_lockstep_for_render_escape_and_enter() {
+        let mut stack = TrustedModalStack::default();
+        assert_eq!(stack.top_kind(), None);
+
+        // Push in scrambled order; `top_kind()` must strictly reflect
+        // AutomationConflict > SubtitleTransfer > WorkbenchConsent > PresetStreamGuard.
+        stack.push(TrustedModal::PresetStreamGuard {
+            preset_id: "p1".into(),
+            affected_plugins: vec!["plugin.p".into()],
+        });
+        assert_eq!(stack.top_kind(), Some(TrustedModalKind::PresetStreamGuard));
+
+        stack.push(TrustedModal::SubtitleTransfer(
+            SubtitleTransferPromptState::test_for_plugin("plugin.sub"),
+        ));
+        assert_eq!(stack.top_kind(), Some(TrustedModalKind::SubtitleTransfer));
+
+        stack.push(TrustedModal::WorkbenchConsent(Box::new(sample_consent(
+            "plugin.wb",
+        ))));
+        // WorkbenchConsent has lower priority than SubtitleTransfer.
+        assert_eq!(stack.top_kind(), Some(TrustedModalKind::SubtitleTransfer));
+
+        stack.push(sample_conflict("plugin.a", "plugin.b"));
+        // AutomationConflict sits visually on top; both Esc and Enter target it,
+        // NEVER leaking through to SubtitleTransfer underneath.
+        assert_eq!(stack.top_kind(), Some(TrustedModalKind::AutomationConflict));
+
+        assert!(stack.take_automation_conflict().is_some());
+        assert_eq!(stack.top_kind(), Some(TrustedModalKind::SubtitleTransfer));
+
+        assert!(stack.take_subtitle_transfer().is_some());
+        assert_eq!(stack.top_kind(), Some(TrustedModalKind::WorkbenchConsent));
+
+        assert!(stack.take_workbench_consent().is_some());
+        assert_eq!(stack.top_kind(), Some(TrustedModalKind::PresetStreamGuard));
+
+        assert!(stack.take_preset_stream_guard().is_some());
+        assert!(stack.is_empty());
+        assert_eq!(stack.top_kind(), None);
+    }
+
+    #[test]
+    fn scoped_clears_only_drop_matching_modal_categories() {
+        let mut stack = TrustedModalStack::default();
+        stack.push(TrustedModal::PresetStreamGuard {
+            preset_id: "p1".into(),
+            affected_plugins: vec!["plugin.p".into()],
+        });
+        stack.push(TrustedModal::WorkbenchConsent(Box::new(sample_consent(
+            "plugin.wb",
+        ))));
+        stack.push(TrustedModal::SubtitleTransfer(
+            SubtitleTransferPromptState::test_for_plugin("plugin.sub"),
+        ));
+        stack.push(sample_conflict("plugin.a", "plugin.b"));
+
+        assert!(stack.clear_media_scoped());
+        assert!(!stack.has(TrustedModalKind::AutomationConflict));
+        assert!(!stack.has(TrustedModalKind::SubtitleTransfer));
+        assert!(stack.has(TrustedModalKind::WorkbenchConsent));
+        assert!(stack.has(TrustedModalKind::PresetStreamGuard));
+        assert!(!stack.clear_media_scoped());
+
+        stack.clear_workbench_scoped();
+        assert!(!stack.has(TrustedModalKind::WorkbenchConsent));
+        assert!(stack.has(TrustedModalKind::PresetStreamGuard));
+
+        stack.clear_all();
+        assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn prune_for_plugin_clears_all_affected_modals_and_preserves_unrelated_ones() {
+        let mut stack = TrustedModalStack::default();
+        stack.push(TrustedModal::WorkbenchConsent(Box::new(sample_consent(
+            "plugin.a",
+        ))));
+        stack.push(TrustedModal::PresetStreamGuard {
+            preset_id: "preset.1".into(),
+            affected_plugins: vec!["plugin.b".into(), "plugin.c".into()],
+        });
+        stack.push(TrustedModal::SubtitleTransfer(
+            SubtitleTransferPromptState::test_for_plugin("plugin.d"),
+        ));
+        stack.push(sample_conflict("plugin.a", "plugin.b"));
+
+        stack.prune_for_plugin(|pid| pid != "plugin.other");
+        assert!(stack.has(TrustedModalKind::WorkbenchConsent));
+        assert!(stack.has(TrustedModalKind::PresetStreamGuard));
+        assert!(stack.has(TrustedModalKind::SubtitleTransfer));
+        assert!(stack.has(TrustedModalKind::AutomationConflict));
+
+        stack.prune_for_plugin(|pid| pid != "plugin.b");
+        assert!(stack.has(TrustedModalKind::WorkbenchConsent));
+        assert!(!stack.has(TrustedModalKind::PresetStreamGuard));
+        assert!(stack.has(TrustedModalKind::SubtitleTransfer));
+        assert!(!stack.has(TrustedModalKind::AutomationConflict));
+
+        stack.push(sample_conflict("plugin.a", "plugin.c"));
+        stack.prune_for_plugin(|pid| pid == "plugin.c");
+        assert!(stack.is_empty());
+    }
+}

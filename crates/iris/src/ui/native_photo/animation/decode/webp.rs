@@ -20,13 +20,16 @@ fn chunk<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<(&'a [u8], &'a [u8])> {
     Some((&head[..4], bytes.get(start..start + n)?))
 }
 
-pub(super) fn first(data: &[u8], size: (u32, u32)) -> Option<usize> {
-    let mut pos = 0;
-    let (tag, body) = chunk(data, &mut pos)?;
-    if tag != b"RIFF" || pos != data.len() || !body.starts_with(b"WEBP") {
-        return None;
-    }
-    pos = 12;
+pub(super) struct Header {
+    pub(super) first_frame: usize,
+    pub(super) has_icc: bool,
+}
+
+pub(super) fn first(data: &[u8], size: (u32, u32)) -> Option<Header> {
+    // Reuse the shared bounded RIFF/WebP metadata scanner so unflagged `ICCP`
+    // chunks, truncated chunks, and missing padding are handled identically to still WebP.
+    let meta = crate::platform::webp_metadata(Cursor::new(data), data.len() as u64)?;
+    let mut pos = 12;
     let (tag, ext) = chunk(data, &mut pos)?;
     if tag != b"VP8X"
         || ext.len() != 10
@@ -35,10 +38,16 @@ pub(super) fn first(data: &[u8], size: (u32, u32)) -> Option<usize> {
     {
         return None;
     }
+    let has_icc = meta.has_icc || (ext[0] & 0x20 != 0);
     // ICC and other metadata may precede ANIM.
     for _ in 0..64 {
         match chunk(data, &mut pos)? {
-            (b"ANIM", control) if control.len() == 6 => return next_position(data, pos),
+            (b"ANIM", control) if control.len() == 6 => {
+                return Some(Header {
+                    first_frame: next_position(data, pos)?,
+                    has_icc,
+                });
+            }
             (b"ANIM" | b"ANMF" | b"VP8 " | b"VP8L", _) => return None,
             _ => {}
         }

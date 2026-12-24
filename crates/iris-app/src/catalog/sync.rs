@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use iris_core::catalog::{
     CatalogItem, CatalogItemKind, LocalDirectory, MediaFilter, sort_catalog_items_with_order,
@@ -12,7 +12,7 @@ use iris_core::library::{self, FolderEntry, Kind, ScanResult, SortBy, SortOrder}
 use iris_core::media_uri::MediaUri;
 use iris_plugin_host::catalog_item_from_source_entry;
 
-use super::{CatalogController, DirRow, PhotoFilter, StepAction};
+use super::{CatalogController, DirRow, FilteredItems, PhotoFilter, StepAction};
 use crate::playback::SessionPort;
 use crate::plugins::{ActiveSource, PluginController};
 use crate::text_match::CaseInsensitiveNeedle;
@@ -144,6 +144,73 @@ pub fn fav_uri_to_catalog_item((uri, known_title): (MediaUri, Option<String>)) -
     }
 }
 
+fn is_catalog_name_asc_sorted(items: &[CatalogItem]) -> bool {
+    let mut seen_media = false;
+    let mut prev_name: Option<&str> = None;
+    for item in items {
+        if item.is_folder() {
+            if seen_media {
+                return false;
+            }
+        } else if !seen_media {
+            seen_media = true;
+            prev_name = None;
+        }
+        if let Some(prev) = prev_name
+            && library::natural_cmp(prev, &item.name) == std::cmp::Ordering::Greater
+        {
+            return false;
+        }
+        prev_name = Some(&item.name);
+    }
+    true
+}
+
+/// Reverses a `natural_cmp`-sorted slice in-place while restoring original relative order
+/// inside any adjacent `Ordering::Equal` runs so the output matches a stable opposite-order sort.
+/// Returns `true` if any equal-name tie run was encountered.
+fn reverse_name_partition_stable<T>(slice: &mut [T], mut name_of: impl FnMut(&T) -> &str) -> bool {
+    if slice.len() <= 1 {
+        return false;
+    }
+    slice.reverse();
+    let mut had_ties = false;
+    let mut i = 0;
+    while i + 1 < slice.len() {
+        if library::natural_cmp(name_of(&slice[i]), name_of(&slice[i + 1]))
+            == std::cmp::Ordering::Equal
+        {
+            had_ties = true;
+            let start = i;
+            i += 2;
+            while i < slice.len()
+                && library::natural_cmp(name_of(&slice[start]), name_of(&slice[i]))
+                    == std::cmp::Ordering::Equal
+            {
+                i += 1;
+            }
+            slice[start..i].reverse();
+        } else {
+            i += 1;
+        }
+    }
+    had_ties
+}
+
+fn rows_key_matches_except_sort(prev: &BuiltRowsKey, next: &BuiltRowsKey) -> bool {
+    prev.source_key.base == next.source_key.base
+        && prev.filter == next.filter
+        && prev.photo_filter == next.photo_filter
+        && prev.search_query == next.search_query
+        && prev.has_up_row == next.has_up_row
+        && prev.up_parent == next.up_parent
+        && prev.load_more_folder == next.load_more_folder
+        && prev.load_more_token == next.load_more_token
+        && prev.remote_search_matched == next.remote_search_matched
+        && prev.favorite_gen == next.favorite_gen
+        && prev.favorite_items_len == next.favorite_items_len
+}
+
 fn next_sort_mode(by: SortBy, order: SortOrder) -> (SortBy, SortOrder) {
     match (by, order) {
         (SortBy::Name, SortOrder::Asc) => (SortBy::Name, SortOrder::Desc),
@@ -161,14 +228,13 @@ impl CatalogController {
     /// Synchronizes favorite count and invalidates cached `favorite_items` when `Store::favorites()` changed.
     pub(super) fn sync_favorites_from_store(&mut self) -> bool {
         let favorites = self.store.favorites();
-        self.counts.favorite = favorites.len();
+        self.cache.counts.favorite = favorites.len();
         if self.favorite_uris != favorites {
             self.favorite_uris = favorites;
             self.favorite_items.clear();
-            self.favorite_scan_generation = self.favorite_scan_generation.wrapping_add(1);
-            self.favorite_scan_in_flight = None;
+            self.jobs.favorite_scan.invalidate();
             if self.filter == MediaFilter::FavoritesOnly {
-                self.built_rows_key = None;
+                self.cache.built_rows_key = None;
             }
             return true;
         }
@@ -178,7 +244,7 @@ impl CatalogController {
     fn current_source_key(&self, plugins: &PluginController) -> BuiltSourceKey {
         match &self.active_source {
             ActiveSource::Local => BuiltSourceKey {
-                base: BuiltSourceBase::Local(self.local_source_rev),
+                base: BuiltSourceBase::Local(self.cache.local_source_rev),
                 sort: Some((self.sort_by, self.sort_order)),
             },
             ActiveSource::Plugin(view) => BuiltSourceKey {
@@ -254,7 +320,7 @@ impl CatalogController {
             load_more_token,
             remote_search_matched,
             favorite_gen: if self.filter == MediaFilter::FavoritesOnly {
-                self.favorite_scan_generation
+                self.jobs.favorite_scan.generation()
             } else {
                 0
             },
@@ -269,12 +335,12 @@ impl CatalogController {
     /// Lazily builds the URI -> slot index once per rebuilt row list so search keystrokes and
     /// sorts pay zero HashMap overhead while repeated `step` / `current_row_index` calls are O(1).
     pub(super) fn uri_slots(&self) -> &HashMap<MediaUri, CatalogItemSlot> {
-        self.uri_slots.get_or_init(|| {
+        self.cache.uri_slots.get_or_init(|| {
             let mut map: HashMap<MediaUri, CatalogItemSlot> =
-                HashMap::with_capacity(self.items.len());
+                HashMap::with_capacity(self.items().len());
             let mut playable_pos = 0usize;
             let mut photo_index = 0usize;
-            for (row_index, row) in self.rows.iter().enumerate() {
+            for (row_index, row) in self.cache.rows.iter().enumerate() {
                 let DirRow::Item(item) = row else {
                     continue;
                 };
@@ -316,19 +382,19 @@ impl CatalogController {
     /// Updates `current_playable_number` and `filmstrip_index` in O(1) without rebuilding rows.
     pub(super) fn sync_current_selection(&mut self, current_uri: Option<&MediaUri>) {
         let Some(cur) = current_uri else {
-            self.current_playable_number = None;
-            self.filmstrip_index = 0;
+            self.cache.current_playable_number = None;
+            self.cache.filmstrip_index = 0;
             return;
         };
         if let Some(&slot) = self.uri_slots().get(cur) {
-            self.current_playable_number = slot.playable_pos.map(|p| p + 1);
-            self.filmstrip_index = slot.photo_index.unwrap_or(0);
+            self.cache.current_playable_number = slot.playable_pos.map(|p| p + 1);
+            self.cache.filmstrip_index = slot.photo_index.unwrap_or(0);
             if slot.playable_pos.is_some() {
                 self.capture_play_source(cur);
             }
         } else {
-            self.current_playable_number = None;
-            self.filmstrip_index = 0;
+            self.cache.current_playable_number = None;
+            self.cache.filmstrip_index = 0;
         }
     }
 
@@ -370,62 +436,187 @@ impl CatalogController {
         let effective_uri = current_uri.or(fallback_uri.as_ref());
 
         let next_source_key = self.current_source_key(plugins);
-        let source_unchanged = self.built_source_key.as_ref() == Some(&next_source_key);
+        let source_unchanged = self.cache.built_source_key.as_ref() == Some(&next_source_key);
 
         if !source_unchanged {
-            self.capture_sort = Default::default();
-            let can_resort_in_place = self.built_source_base.as_ref()
+            self.jobs.capture_sort.reset();
+            let can_resort_in_place = self.cache.built_source_base.as_ref()
                 == Some(&next_source_key.base)
                 && next_source_key.sort.is_some();
             if can_resort_in_place {
+                if self.try_flip_name_sort_in_place(&next_source_key, effective_uri) {
+                    return;
+                }
                 if let Some((by, order)) = next_source_key.sort {
-                    sort_catalog_items_with_order(&mut self.sorted_source_items, by, order);
+                    sort_catalog_items_with_order(
+                        Arc::make_mut(&mut self.cache.sorted_source_items).as_mut_slice(),
+                        by,
+                        order,
+                    );
+                    self.catalog_shuffle.clear();
                 }
             } else {
-                let mut source_items: Vec<CatalogItem> = match &self.active_source {
-                    ActiveSource::Local => self.local_dir.to_catalog_items(),
-                    ActiveSource::Plugin(view) => plugins
-                        .source_entries(&view.source_id)
-                        .map(|entry| {
-                            catalog_item_from_source_entry(&view.plugin_id, &view.source_id, entry)
-                        })
-                        .collect(),
-                };
-                if let Some((by, order)) = next_source_key.sort {
-                    sort_catalog_items_with_order(&mut source_items, by, order);
-                }
-
-                let (mut videos, mut audio, mut photos) = (0, 0, 0);
-                for item in &source_items {
-                    match item.media_kind() {
-                        Some(Kind::Video) => videos += 1,
-                        Some(Kind::Audio) => audio += 1,
-                        Some(Kind::Photo) => photos += 1,
-                        None => {}
-                    }
-                }
-                self.counts.video = videos;
-                self.counts.audio = audio;
-                self.counts.photo = photos;
-                self.sorted_source_items = source_items;
+                self.rebuild_sorted_source_items(plugins, next_source_key.sort);
             }
-            self.built_source_base = Some(next_source_key.base.clone());
-            self.built_source_key = Some(next_source_key.clone());
-            self.built_rows_key = None;
+            self.cache.built_source_base = Some(next_source_key.base.clone());
+            self.cache.built_source_key = Some(next_source_key.clone());
+            self.cache.built_rows_key = None;
         }
 
         let next_rows_key = self.current_rows_key(next_source_key);
-        if self.built_rows_key.as_ref() == Some(&next_rows_key) {
+        if self.cache.built_rows_key.as_ref() == Some(&next_rows_key) {
             self.sync_current_selection(effective_uri);
             return;
         }
         self.filter_rows_with_key(effective_uri, Some(next_rows_key));
     }
 
+    /// Fast O(n) in-place reversal when flipping `SortBy::Name` direction on unchanged source items.
+    /// Returns `true` when rows and photo paths were updated in place without full re-filtering.
+    fn try_flip_name_sort_in_place(
+        &mut self,
+        next_source_key: &BuiltSourceKey,
+        effective_uri: Option<&MediaUri>,
+    ) -> bool {
+        let is_name_flip = matches!(
+            (
+                self.cache.built_source_key.as_ref().and_then(|k| k.sort),
+                next_source_key.sort,
+            ),
+            (Some((SortBy::Name, old_ord)), Some((SortBy::Name, new_ord))) if old_ord != new_ord
+        );
+        if !is_name_flip {
+            return false;
+        }
+        let source = Arc::make_mut(&mut self.cache.sorted_source_items);
+        let split = source.partition_point(CatalogItem::is_folder);
+        reverse_name_partition_stable(&mut source[..split], |item| &item.name);
+        reverse_name_partition_stable(&mut source[split..], |item| &item.name);
+        self.catalog_shuffle.clear();
+
+        let next_rows_key = self.current_rows_key(next_source_key.clone());
+        if self.filter == MediaFilter::FavoritesOnly
+            || !self
+                .cache
+                .built_rows_key
+                .as_ref()
+                .is_some_and(|prev| rows_key_matches_except_sort(prev, &next_rows_key))
+        {
+            return false;
+        }
+        let row_start = usize::from(matches!(self.cache.rows.first(), Some(DirRow::Up { .. })));
+        let row_end = self.cache.rows.len()
+            - usize::from(matches!(
+                self.cache.rows.last(),
+                Some(DirRow::LoadMore { .. })
+            ));
+        let item_rows = &mut self.cache.rows[row_start..row_end];
+        let row_split =
+            item_rows.partition_point(|r| matches!(r, DirRow::Item(it) if it.is_folder()));
+        fn row_item_name(row: &DirRow) -> &str {
+            match row {
+                DirRow::Item(it) => it.name.as_str(),
+                _ => "",
+            }
+        }
+        reverse_name_partition_stable(&mut item_rows[..row_split], row_item_name);
+        let had_media_ties =
+            reverse_name_partition_stable(&mut item_rows[row_split..], row_item_name);
+
+        if let FilteredItems::Owned(items) = &mut self.cache.filtered {
+            let item_split = items.partition_point(CatalogItem::is_folder);
+            reverse_name_partition_stable(&mut items[..item_split], |it| it.name.as_str());
+            reverse_name_partition_stable(&mut items[item_split..], |it| it.name.as_str());
+        }
+        if !had_media_ties {
+            self.cache.photo_paths.reverse();
+        } else {
+            self.rebuild_photo_paths_from_slice(row_split);
+        }
+        self.cache.invalidate_uri_slots();
+        self.cache.built_source_base = Some(next_source_key.base.clone());
+        self.cache.built_source_key = Some(next_source_key.clone());
+        self.cache.built_rows_key = Some(next_rows_key);
+        self.sync_current_selection(effective_uri);
+        true
+    }
+
+    fn rebuild_photo_paths_from_slice(&mut self, row_split: usize) {
+        self.cache.photo_paths.clear();
+        let media_items: &[CatalogItem] = match &self.cache.filtered {
+            FilteredItems::Source => &self.cache.sorted_source_items[row_split..],
+            FilteredItems::Owned(items) => &items[row_split..],
+        };
+        for item in media_items {
+            if item.media_kind() == Some(Kind::Photo)
+                && let Some(path) = item.uri.as_local_path()
+            {
+                self.cache.photo_paths.push(path.to_path_buf());
+            }
+        }
+    }
+
+    fn rebuild_sorted_source_items(
+        &mut self,
+        plugins: &PluginController,
+        sort: Option<(SortBy, SortOrder)>,
+    ) {
+        let (mut videos, mut audio, mut photos) = (0, 0, 0);
+        let mut source_items: Vec<CatalogItem> = match &self.active_source {
+            ActiveSource::Local => {
+                let mut out = Vec::with_capacity(
+                    self.local_dir.subfolders.len() + self.local_dir.entries.len(),
+                );
+                for folder in &self.local_dir.subfolders {
+                    out.push(CatalogItem::from_local_folder(folder));
+                }
+                for entry in &self.local_dir.entries {
+                    match entry.kind {
+                        Kind::Video => videos += 1,
+                        Kind::Audio => audio += 1,
+                        Kind::Photo => photos += 1,
+                    }
+                    out.push(CatalogItem::from_local_entry(entry));
+                }
+                out
+            }
+            ActiveSource::Plugin(view) => plugins
+                .source_entries(&view.source_id)
+                .map(|entry| {
+                    let item =
+                        catalog_item_from_source_entry(&view.plugin_id, &view.source_id, entry);
+                    match item.media_kind() {
+                        Some(Kind::Video) => videos += 1,
+                        Some(Kind::Audio) => audio += 1,
+                        Some(Kind::Photo) => photos += 1,
+                        None => {}
+                    }
+                    item
+                })
+                .collect(),
+        };
+        if let Some((by, order)) = sort {
+            let already_sorted = matches!(
+                (by, order),
+                (SortBy::Name, SortOrder::Asc) | (SortBy::DateTaken, _)
+            ) && is_catalog_name_asc_sorted(&source_items);
+            if !already_sorted {
+                sort_catalog_items_with_order(&mut source_items, by, order);
+            }
+        }
+
+        self.cache.counts.video = videos;
+        self.cache.counts.audio = audio;
+        self.cache.counts.photo = photos;
+        self.cache.sorted_source_items = Arc::new(source_items);
+        self.catalog_shuffle.clear();
+    }
+
     /// Re-filters `rows`, `items`, `playable_count`, and `current_playable_number` using the
     /// active `filter` and `search_query`.
     pub fn filter_rows(&mut self, current_uri: Option<&MediaUri>) {
         let next_rows_key = self
+            .cache
             .built_source_key
             .clone()
             .map(|sk| self.current_rows_key(sk));
@@ -451,10 +642,11 @@ impl CatalogController {
         let needle = CaseInsensitiveNeedle::new(effective_query);
         let has_query = !needle.is_empty();
 
-        let raw_items = if self.filter == MediaFilter::FavoritesOnly {
+        let use_source = self.filter == MediaFilter::All && !photo_filter.active() && !has_query;
+        let raw_items: &[CatalogItem] = if self.filter == MediaFilter::FavoritesOnly {
             &self.favorite_items
         } else {
-            &self.sorted_source_items
+            self.cache.sorted_source_items.as_slice()
         };
 
         let est_cap = if has_query {
@@ -463,7 +655,11 @@ impl CatalogController {
             raw_items.len()
         };
         let mut rows = Vec::with_capacity(est_cap + 2);
-        let mut items = Vec::with_capacity(est_cap);
+        let mut items = if use_source {
+            Vec::new()
+        } else {
+            Vec::with_capacity(est_cap)
+        };
         if trimmed.is_empty() && self.filter == MediaFilter::All && !photo_filter.active() {
             match &self.active_source {
                 ActiveSource::Local => {
@@ -497,57 +693,88 @@ impl CatalogController {
         let store = &self.store;
         let media_filter = self.filter;
         let current_local = current_uri.and_then(MediaUri::as_local_path);
-        let mut playable_indices = Vec::with_capacity(items.capacity());
+        let mut playable_indices = Vec::with_capacity(est_cap);
         let mut current_playable_number = None;
-        let mut photo_paths = Vec::new();
+        let photo_cap = if self.active_source.is_local()
+            && matches!(media_filter, MediaFilter::All | MediaFilter::Photo)
+            && !has_query
+            && !photo_filter.active()
+        {
+            self.cache.counts.photo
+        } else {
+            0
+        };
+        let mut photo_paths = Vec::with_capacity(photo_cap);
         let mut filmstrip_index = 0;
-        let mut scratch = String::new();
 
-        for item in raw_items {
-            let type_ok = match media_filter {
-                MediaFilter::All => true,
-                MediaFilter::Video => item.media_kind() == Some(Kind::Video),
-                MediaFilter::Photo => item.media_kind() == Some(Kind::Photo),
-                MediaFilter::Audio => item.media_kind() == Some(Kind::Audio),
-                MediaFilter::FavoritesOnly => store.is_favorite(&item.uri),
-            };
-            if !type_ok
-                || (photo_filter.active()
-                    && (item.media_kind() != Some(Kind::Photo)
-                        || !photo_filter.matches(&item.uri, store)))
-            {
-                continue;
-            }
-            if has_query
-                && !needle.matches_with_scratch(&item.name, &mut scratch)
-                && !item
-                    .subtitle
-                    .as_deref()
-                    .is_some_and(|sub| needle.matches_with_scratch(sub, &mut scratch))
-            {
-                continue;
-            }
-
-            let item_ix = items.len();
-            if !item.is_folder() {
-                let p_ix = playable_indices.len();
-                playable_indices.push(item_ix);
-                if current_playable_number.is_none() && current_uri == Some(&item.uri) {
-                    current_playable_number = Some(p_ix + 1);
-                }
-                if item.media_kind() == Some(Kind::Photo)
-                    && let Some(path) = item.uri.as_local_path()
-                {
-                    let px = photo_paths.len();
-                    if current_local == Some(path) {
-                        filmstrip_index = px;
+        if use_source {
+            for (item_ix, item) in raw_items.iter().enumerate() {
+                if !item.is_folder() {
+                    let p_ix = playable_indices.len();
+                    playable_indices.push(item_ix);
+                    if current_playable_number.is_none() && current_uri == Some(&item.uri) {
+                        current_playable_number = Some(p_ix + 1);
                     }
-                    photo_paths.push(path.to_path_buf());
+                    if item.media_kind() == Some(Kind::Photo)
+                        && let Some(path) = item.uri.as_local_path()
+                    {
+                        let px = photo_paths.len();
+                        if current_local == Some(path) {
+                            filmstrip_index = px;
+                        }
+                        photo_paths.push(path.to_path_buf());
+                    }
                 }
+                rows.push(DirRow::Item(item.clone()));
             }
-            let cloned = item.clone();
-            rows.push(DirRow::Item(cloned.clone()));
-            items.push(cloned);
+        } else {
+            let mut scratch = String::new();
+            for item in raw_items {
+                let type_ok = match media_filter {
+                    MediaFilter::All => true,
+                    MediaFilter::Video => item.media_kind() == Some(Kind::Video),
+                    MediaFilter::Photo => item.media_kind() == Some(Kind::Photo),
+                    MediaFilter::Audio => item.media_kind() == Some(Kind::Audio),
+                    MediaFilter::FavoritesOnly => store.is_favorite(&item.uri),
+                };
+                if !type_ok
+                    || (photo_filter.active()
+                        && (item.media_kind() != Some(Kind::Photo)
+                            || !photo_filter.matches(&item.uri, store)))
+                {
+                    continue;
+                }
+                if has_query
+                    && !needle.matches_with_scratch(&item.name, &mut scratch)
+                    && !item
+                        .subtitle
+                        .as_deref()
+                        .is_some_and(|sub| needle.matches_with_scratch(sub, &mut scratch))
+                {
+                    continue;
+                }
+
+                let item_ix = items.len();
+                if !item.is_folder() {
+                    let p_ix = playable_indices.len();
+                    playable_indices.push(item_ix);
+                    if current_playable_number.is_none() && current_uri == Some(&item.uri) {
+                        current_playable_number = Some(p_ix + 1);
+                    }
+                    if item.media_kind() == Some(Kind::Photo)
+                        && let Some(path) = item.uri.as_local_path()
+                    {
+                        let px = photo_paths.len();
+                        if current_local == Some(path) {
+                            filmstrip_index = px;
+                        }
+                        photo_paths.push(path.to_path_buf());
+                    }
+                }
+                let cloned = item.clone();
+                rows.push(DirRow::Item(cloned.clone()));
+                items.push(cloned);
+            }
         }
 
         if let ActiveSource::Plugin(ps) = &self.active_source
@@ -561,25 +788,38 @@ impl CatalogController {
                 next_page: np.clone(),
             });
         }
-        let same_playables = self.playable_indices.len() == playable_indices.len()
-            && self
-                .playable_indices
-                .iter()
-                .zip(playable_indices.iter())
-                .all(|(&old_ix, &new_ix)| self.items[old_ix].uri == items[new_ix].uri);
-        self.playable_count = playable_indices.len();
-        self.playable_indices = playable_indices;
-        if !same_playables {
-            self.catalog_shuffle_plan.clear();
+        if !self.catalog_shuffle.is_empty() {
+            let old_items = self.items();
+            let new_items: &[CatalogItem] = if use_source {
+                self.cache.sorted_source_items.as_slice()
+            } else {
+                items.as_slice()
+            };
+            let same_playables = self.cache.playable_indices.len() == playable_indices.len()
+                && self
+                    .cache
+                    .playable_indices
+                    .iter()
+                    .zip(playable_indices.iter())
+                    .all(|(&old_ix, &new_ix)| old_items[old_ix].uri == new_items[new_ix].uri);
+            if !same_playables {
+                self.catalog_shuffle.clear();
+            }
         }
-        self.uri_slots = OnceLock::new();
-        self.items = items;
-        self.current_playable_number = current_playable_number;
-        self.photo_paths = photo_paths;
-        self.filmstrip_index = filmstrip_index;
-        self.rows = rows;
-        self.built_rows_key = rows_key;
-        if let (Some(_), Some(cur)) = (self.current_playable_number, current_uri) {
+        self.cache.playable_count = playable_indices.len();
+        self.cache.playable_indices = playable_indices;
+        self.cache.invalidate_uri_slots();
+        self.cache.filtered = if use_source {
+            FilteredItems::Source
+        } else {
+            FilteredItems::Owned(items)
+        };
+        self.cache.current_playable_number = current_playable_number;
+        self.cache.photo_paths = photo_paths;
+        self.cache.filmstrip_index = filmstrip_index;
+        self.cache.rows = rows;
+        self.cache.built_rows_key = rows_key;
+        if let (Some(_), Some(cur)) = (self.cache.current_playable_number, current_uri) {
             self.capture_play_source(cur);
         }
     }
@@ -587,38 +827,65 @@ impl CatalogController {
     /// Remembers the active view's playable list as the source `Next` follows, once the
     /// current item is found in it. Re-captures only when the list actually changed.
     fn capture_play_source(&mut self, current: &MediaUri) {
+        let cur_items = self.items();
         let same = self.play_source.as_ref().is_some_and(|src| {
+            let slice = src.slice();
             src.positions.contains_key(current)
-                && src.items.len() == self.playable_indices.len()
-                && src
-                    .items
+                && slice.len() == self.cache.playable_indices.len()
+                && slice
                     .iter()
-                    .zip(&self.playable_indices)
-                    .all(|(a, &ix)| a.uri == self.items[ix].uri)
+                    .zip(&self.cache.playable_indices)
+                    .all(|(a, &ix)| a.uri == cur_items[ix].uri)
         });
         if same {
             return;
         }
-        let items: Vec<CatalogItem> = self
-            .playable_indices
-            .iter()
-            .map(|&ix| self.items[ix].clone())
-            .collect();
-        let mut positions = HashMap::with_capacity(items.len());
-        for (pos, item) in items.iter().enumerate() {
+        let contiguous_source_tail = matches!(self.cache.filtered, FilteredItems::Source)
+            && self
+                .cache
+                .playable_indices
+                .first()
+                .copied()
+                .is_some_and(|start| {
+                    start + self.cache.playable_indices.len()
+                        == self.cache.sorted_source_items.len()
+                });
+        let (items, offset) = if contiguous_source_tail {
+            (
+                Arc::clone(&self.cache.sorted_source_items),
+                self.cache.playable_indices[0],
+            )
+        } else {
+            (
+                Arc::new(
+                    self.cache
+                        .playable_indices
+                        .iter()
+                        .map(|&ix| cur_items[ix].clone())
+                        .collect(),
+                ),
+                0,
+            )
+        };
+        let slice = &items[offset..];
+        let mut positions = HashMap::with_capacity(slice.len());
+        for (pos, item) in slice.iter().enumerate() {
             positions.entry(item.uri.clone()).or_insert(pos);
         }
         self.play_source = Some(super::PlaySource {
             title: self.sidebar_header_title(),
             items,
+            offset,
             positions,
-            shuffle_seed: self.catalog_shuffle_seed,
-            shuffle_plan: self.catalog_shuffle_plan.clone(),
+            shuffle: self.catalog_shuffle.clone(),
         });
     }
 
     pub fn set_filter(&mut self, filter: MediaFilter, current_uri: Option<&MediaUri>) {
-        if !self.photo_filter.active() && self.filter == filter && self.built_rows_key.is_some() {
+        if !self.photo_filter.active()
+            && self.filter == filter
+            && self.cache.built_rows_key.is_some()
+        {
             self.sync_current_selection(current_uri);
             return;
         }
@@ -631,7 +898,7 @@ impl CatalogController {
 
     pub fn set_search_query(&mut self, query: impl Into<String>, current_uri: Option<&MediaUri>) {
         let query = query.into();
-        if self.search_query == query && self.built_rows_key.is_some() {
+        if self.search_query == query && self.cache.built_rows_key.is_some() {
             self.sync_current_selection(current_uri);
             return;
         }
@@ -640,7 +907,7 @@ impl CatalogController {
     }
 
     pub fn clear_search_query(&mut self, current_uri: Option<&MediaUri>) {
-        if self.search_query.is_empty() && self.built_rows_key.is_some() {
+        if self.search_query.is_empty() && self.cache.built_rows_key.is_some() {
             self.sync_current_selection(current_uri);
             return;
         }
@@ -674,7 +941,7 @@ impl CatalogController {
         if self.active_source.is_local() {
             let next = next_sort_mode(self.sort_by, self.sort_order);
             let (next_by, next_ord) = if next.0 == SortBy::DateTaken
-                && (self.counts.photo == 0
+                && (self.cache.counts.photo == 0
                     || self.local_dir.folder().is_none()
                     || !matches!(self.filter, MediaFilter::All | MediaFilter::Photo))
             {
@@ -706,10 +973,10 @@ impl CatalogController {
             && (Arc::ptr_eq(&self.local_dir, &dir) || self.local_dir == dir);
         self.active_source = ActiveSource::Local;
         if !unchanged {
-            self.capture_sort = Default::default();
+            self.jobs.capture_sort.reset();
             self.local_dir = dir;
-            self.local_source_rev = self.local_source_rev.wrapping_add(1);
-            self.built_rows_key = None;
+            self.cache.local_source_rev = self.cache.local_source_rev.wrapping_add(1);
+            self.cache.built_rows_key = None;
         }
     }
 
@@ -732,15 +999,22 @@ impl CatalogController {
             return None;
         }
         let folder = self.local_dir.folder()?.to_path_buf();
-        let generation = self.bump_dir_generation();
-        self.active_local_refresh = Some((generation, folder.clone()));
+        let generation = self.jobs.local_refresh.start(folder.clone());
         Some(LocalRefreshTicket { generation, folder })
+    }
+
+    /// Returns whether a local folder scan is still the current refresh request.
+    ///
+    /// A completed scan can be rejected because media loading started while it was in
+    /// flight. The caller uses this state to release its UI task handle without
+    /// accidentally clearing a newer refresh request.
+    pub fn is_local_directory_refresh_in_flight(&self) -> bool {
+        self.jobs.local_refresh.is_active()
     }
 
     /// Commits a completed background folder scan if and only if its `ticket` still matches
     /// the current `dir_generation`, active local folder, and non-pending media state.
     /// Late/stale scans are silently discarded (`false`).
-    #[allow(clippy::too_many_arguments)]
     pub fn finish_local_directory_refresh(
         &mut self,
         ticket: &LocalRefreshTicket,
@@ -750,25 +1024,27 @@ impl CatalogController {
         current_uri: Option<&MediaUri>,
         current_local: Option<&Path>,
     ) -> bool {
+        // A matching scan has reached a terminal state even when media loading
+        // fences its result. Release the request slot so a later refresh can start.
+        let ticket_is_current = self
+            .jobs
+            .local_refresh
+            .finish_if(ticket.generation, |folder| folder == &ticket.folder)
+            .is_some();
         let valid = !media_load_pending
-            && self.dir_generation == ticket.generation
             && self.active_source.is_local()
             && self.local_dir.folder() == Some(ticket.folder.as_path())
-            && self
-                .active_local_refresh
-                .as_ref()
-                .is_some_and(|(g, f)| *g == ticket.generation && f == &ticket.folder);
+            && ticket_is_current;
         if !valid {
             return false;
         }
-        self.active_local_refresh = None;
         self.local_dir = Arc::new(LocalDirectory {
             folder: Some(ticket.folder.clone()),
             entries: scan.entries,
             subfolders: scan.subfolders,
         });
-        self.local_source_rev = self.local_source_rev.wrapping_add(1);
-        self.built_rows_key = None;
+        self.cache.local_source_rev = self.cache.local_source_rev.wrapping_add(1);
+        self.cache.built_rows_key = None;
         self.rebuild_rows(plugins, current_uri, current_local);
         true
     }
@@ -776,19 +1052,17 @@ impl CatalogController {
     /// Prepares a background [`FavoriteScanJob`] when `FavoritesOnly` is active and uncached.
     pub fn begin_favorite_scan(&mut self) -> Option<FavoriteScanJob> {
         if self.filter != MediaFilter::FavoritesOnly
-            || self.favorite_scan_in_flight.is_some()
             || !self.favorite_items.is_empty()
             || self.favorite_uris.is_empty()
         {
             return None;
         }
-        let generation = self.favorite_scan_generation;
+        let generation = self.jobs.favorite_scan.start_at_current(())?;
         let uris = self
             .favorite_uris
             .iter()
             .map(|u| (u.clone(), self.store.recent_title(u).map(str::to_owned)))
             .collect();
-        self.favorite_scan_in_flight = Some(generation);
         Some(FavoriteScanJob { generation, uris })
     }
 
@@ -799,12 +1073,14 @@ impl CatalogController {
         completed: CompletedFavoriteScan,
         current_uri: Option<&MediaUri>,
     ) -> bool {
-        if self.favorite_scan_in_flight != Some(completed.generation)
-            || completed.generation != self.favorite_scan_generation
+        if self
+            .jobs
+            .favorite_scan
+            .finish_if(completed.generation, |_| true)
+            .is_none()
         {
             return false;
         }
-        self.favorite_scan_in_flight = None;
         self.favorite_items = completed.items;
         if self.filter == MediaFilter::FavoritesOnly {
             self.filter_rows(current_uri);
@@ -821,7 +1097,12 @@ impl CatalogController {
     /// The visible photo index may lead the committed selection during key repeat.
     pub(crate) fn photo_index(&self, path: &Path) -> Option<usize> {
         let current = self.filmstrip_index();
-        if self.photo_paths.get(current).is_some_and(|p| p == path) {
+        if self
+            .cache
+            .photo_paths
+            .get(current)
+            .is_some_and(|p| p == path)
+        {
             return Some(current);
         }
         self.uri_slots().get(&MediaUri::from(path))?.photo_index
@@ -844,7 +1125,7 @@ impl CatalogController {
             });
         }
         if let Some(path) = current.as_local_path() {
-            let photos = &self.photo_paths;
+            let photos = &self.cache.photo_paths;
             let next = match self.photo_index(path) {
                 Some(pos) if photos.len() > 1 => {
                     (pos as isize + dir).rem_euclid(photos.len() as isize) as usize
@@ -860,10 +1141,10 @@ impl CatalogController {
         // Only catalog entries advertise a trustworthy media kind and stream variants.
         // Never guess from a plugin playlist title or fall through to another source.
         let pos = self.uri_slots().get(current)?.playable_pos?;
-        let len = self.playable_indices.len();
+        let len = self.cache.playable_indices.len();
         (1..len).find_map(|distance| {
             let ix = (pos as isize + dir * distance as isize).rem_euclid(len as isize) as usize;
-            let item = &self.items[self.playable_indices[ix]];
+            let item = &self.items()[self.cache.playable_indices[ix]];
             (item.media_kind() == Some(Kind::Photo) && &item.uri != current)
                 .then(|| StepAction::OpenCatalogItem(item.clone()))
         })
@@ -875,7 +1156,7 @@ impl CatalogController {
         selection: Option<usize>,
         filmstrip_enabled: bool,
     ) -> Vec<PathBuf> {
-        let len = self.photo_paths.len();
+        let len = self.cache.photo_paths.len();
         let Some(cur) = selection.filter(|&i| filmstrip_enabled && len >= 2 && i < len) else {
             return Vec::new();
         };
@@ -883,13 +1164,13 @@ impl CatalogController {
         let start = cur.saturating_sub(count / 2).min(len - count);
         let end = start + count;
         let mut prioritized = Vec::with_capacity(count);
-        prioritized.push(self.photo_paths[cur].clone());
+        prioritized.push(self.cache.photo_paths[cur].clone());
         for d in 1..count {
             if cur + d < end {
-                prioritized.push(self.photo_paths[cur + d].clone());
+                prioritized.push(self.cache.photo_paths[cur + d].clone());
             }
             if d <= cur - start {
-                prioritized.push(self.photo_paths[cur - d].clone());
+                prioritized.push(self.cache.photo_paths[cur - d].clone());
             }
         }
         prioritized
@@ -919,7 +1200,7 @@ impl CatalogController {
                 .map_or_else(|| "—".to_string(), |i| (i + 1).to_string());
             return (pos, self.queue.len().to_string());
         }
-        let standalone_remote = self.current_playable_number.is_none()
+        let standalone_remote = self.cache.current_playable_number.is_none()
             && !has_local_current
             && self.active_source.is_local()
             && self.filter != MediaFilter::FavoritesOnly;
@@ -931,9 +1212,10 @@ impl CatalogController {
             }
         } else {
             let pos = self
+                .cache
                 .current_playable_number
                 .map_or_else(|| "—".to_string(), |number| number.to_string());
-            (pos, self.playable_count.to_string())
+            (pos, self.cache.playable_count.to_string())
         }
     }
 }

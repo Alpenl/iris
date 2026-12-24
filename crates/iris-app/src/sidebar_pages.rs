@@ -3,15 +3,18 @@
 //! The GPUI layer renders these; everything that decides *what* shows lives here so it
 //! can be tested without a window.
 
+use std::ops::Range;
+
 use iris_api::CommandSpec;
-use iris_api::v2::source::{PlaylistEntry, SourceDescriptor};
+use iris_api::v2::source::PlaylistEntry;
 use iris_core::catalog::{CatalogItem, QueueItem};
 use iris_core::media_uri::MediaUri;
 use iris_core::store::Store;
+use iris_plugin_host::PluginStatus;
 
 use crate::catalog::CatalogController;
 pub use crate::catalog::default_sidebar_mode;
-use crate::plugins::PluginController;
+use crate::plugins::{PluginController, PluginMediaSource};
 
 /// Effective watch progress ratio (`0.0..=1.0`) for a playlist item, preferring real `Store`
 /// progress records (`watched_ratio` / `progress_ratio`) and falling back to plugin metadata
@@ -91,24 +94,14 @@ pub fn browse_home_recent_items(
         .collect()
 }
 
-/// Whether a media source represents an independent user-managed location
-/// (e.g. a WebDAV server) promoted directly into Browse Home 「位置」 rather
-/// than folded under its plugin's group.
-pub fn is_standalone_location_source(desc: &SourceDescriptor) -> bool {
-    desc.configurable || desc.removable
-}
-
 /// An entry in Browse Home 「位置」 contributed by media-source plugins:
-/// either an independent user-managed location (e.g. a WebDAV server) or
-/// a plugin whose non-configurable sources fold into one location with tabs.
+/// either an independent user-managed location (e.g. a WebDAV server, whether
+/// live or persisted as a dormant summary) or a plugin whose non-standalone
+/// sources fold into one location with tabs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BrowseLocation<'a> {
     /// One standalone server/location promoted directly into 「位置」.
-    Standalone {
-        plugin_id: &'a str,
-        plugin_name: &'a str,
-        source: &'a SourceDescriptor,
-    },
+    Standalone(PluginMediaSource<'a>),
     /// One plugin's sources folded into a single 「位置」 entry.
     PluginGroup(PluginLocation<'a>),
 }
@@ -116,37 +109,31 @@ pub enum BrowseLocation<'a> {
 impl<'a> BrowseLocation<'a> {
     pub fn plugin_id(&self) -> &'a str {
         match self {
-            Self::Standalone { plugin_id, .. } => plugin_id,
+            Self::Standalone(source) => source.plugin_id,
             Self::PluginGroup(group) => group.plugin_id,
         }
     }
 }
 
-/// Organizes `(plugin_id, plugin_name, source)` triples into Browse Home 「位置」
-/// entries, promoting configurable/removable sources (such as WebDAV servers) to
-/// top-level entries while folding multi-tab plugin sources by `plugin_id`.
-pub fn browse_locations<'a>(
-    sources: &[(&'a str, &'a str, &'a SourceDescriptor)],
-) -> Vec<BrowseLocation<'a>> {
+/// Organizes unified [`PluginMediaSource`] entries into Browse Home 「位置」
+/// entries, promoting standalone user-managed sources (such as live or dormant
+/// WebDAV servers) to top-level entries while folding multi-tab plugin sources
+/// by `plugin_id`.
+pub fn browse_locations<'a>(sources: &[PluginMediaSource<'a>]) -> Vec<BrowseLocation<'a>> {
     let mut out: Vec<BrowseLocation<'a>> = Vec::new();
-    for &(pid, pname, desc) in sources {
-        if is_standalone_location_source(desc) {
-            out.push(BrowseLocation::Standalone {
-                plugin_id: pid,
-                plugin_name: pname,
-                source: desc,
-            });
-        } else if let Some(BrowseLocation::PluginGroup(loc)) = out
-            .iter_mut()
-            .find(|entry| matches!(entry, BrowseLocation::PluginGroup(g) if g.plugin_id == pid))
-        {
-            loc.sources.push(desc);
+    for &source in sources {
+        if source.standalone {
+            out.push(BrowseLocation::Standalone(source));
+        } else if let Some(BrowseLocation::PluginGroup(loc)) = out.iter_mut().find(|entry| {
+            matches!(entry, BrowseLocation::PluginGroup(g) if g.plugin_id == source.plugin_id)
+        }) {
+            loc.sources.push(source);
         } else {
             out.push(BrowseLocation::PluginGroup(PluginLocation {
-                plugin_id: pid,
-                plugin_name: pname,
-                icon: desc.icon.as_deref(),
-                sources: vec![desc],
+                plugin_id: source.plugin_id,
+                plugin_name: source.plugin_name,
+                icon: source.icon,
+                sources: vec![source],
             }));
         }
     }
@@ -160,8 +147,8 @@ pub struct PluginLocation<'a> {
     pub plugin_name: &'a str,
     /// Icon of the plugin's first source.
     pub icon: Option<&'a str>,
-    /// Sources in manifest order.
-    pub sources: Vec<&'a SourceDescriptor>,
+    /// Sources in catalog/manifest order.
+    pub sources: Vec<PluginMediaSource<'a>>,
 }
 
 /// A plugin command shown in the playlist page's action button row.
@@ -256,69 +243,94 @@ pub struct PlaylistRow {
     pub watched: bool,
 }
 
-/// Everything the 播放列表 page shows, in display order.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PlaylistPage {
-    /// Source name for the header (plugin name or captured view title).
-    pub source_title: Option<String>,
-    /// Plugin owning the current item; its context-menu commands form the action row.
-    pub action_plugin: Option<String>,
-    /// Every item of the source list.
-    pub source_rows: Vec<PlaylistRow>,
-    /// Index in `source_rows` of the source item playback is on (or returns to after
-    /// the queue that cut in).
-    pub anchor: Option<usize>,
-    /// Whether the current item is a queued item cutting in on the source.
-    pub playing_queue_item: bool,
-    /// 你排的队列: queue index and item, without the item now playing.
-    pub queue: Vec<(usize, QueueItem)>,
-    /// Queued items already played after cutting in (oldest first).
-    pub played_queue: Vec<QueueItem>,
-    /// Render `source_rows` as a number grid.
-    pub number_grid: bool,
+/// Section header kind in the 播放列表 virtualized list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaylistSection {
+    NowPlaying,
+    Queue,
+    Upcoming,
+    Played,
 }
 
-impl PlaylistPage {
-    /// 「第 n / N」 of the source, 1-based.
-    pub fn position(&self) -> Option<(usize, usize)> {
-        self.anchor.map(|ix| (ix + 1, self.source_rows.len()))
-    }
+/// Zero-clone descriptor of one virtualized row in the 播放列表 list.
+///
+/// Indices pair with [`PlaylistView`] O(1) lookup methods (`queue_item_by_index`,
+/// `source_row`, `played_queue_item`) so `uniform_list` computes row data and
+/// `effective_watched_ratio` lazily only for the visible range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaylistVirtualRow {
+    Section(PlaylistSection, usize),
+    NowPlaying,
+    /// Queue entry: `queue_index` is the real index in `PlayQueue::items()`.
+    Queue {
+        queue_index: usize,
+    },
+    EmptyQueue,
+    /// Source entry at `source_index` (`0..view.source_len()`).
+    Source {
+        source_index: usize,
+    },
+    /// Number-grid segment header (1-based inclusive episode span `from..=to`).
+    GridLabel {
+        from: usize,
+        to: usize,
+    },
+    /// Number-grid row covering source indices `start..end`.
+    Grid {
+        start: usize,
+        end: usize,
+    },
+    /// Played queue entry at `played_index` (`0..view.played_queue().len()`).
+    PlayedQueue {
+        played_index: usize,
+    },
+}
 
-    /// 接下来 · 来自来源: source rows after the anchor (all of them with no anchor).
-    pub fn upcoming(&self) -> &[PlaylistRow] {
-        match self.anchor {
-            Some(ix) => self.source_rows.get(ix + 1..).unwrap_or(&[]),
-            None => &self.source_rows,
-        }
-    }
+enum PlaylistSourceRef<'a> {
+    Empty,
+    Plugin {
+        plugin_id: &'a str,
+        entries: &'a [PlaylistEntry],
+    },
+    Catalog(&'a [CatalogItem]),
+}
 
-    /// Source rows before the anchor (shown under 已播放).
-    pub fn played_source(&self) -> &[PlaylistRow] {
-        match self.anchor {
-            Some(ix) => &self.source_rows[..ix.min(self.source_rows.len())],
-            None => &[],
-        }
-    }
+const GRID_ROWS_PER_FULL_SEGMENT: usize = 1 + NUMBER_GRID_SEGMENT.div_ceil(NUMBER_GRID_COLUMNS);
 
-    /// Builds the page for `current` (the media now playing or loading).
-    pub fn build(
-        catalog: &CatalogController,
-        plugins: &PluginController,
+/// Zero-clone, borrowed indexed view over the 播放列表 sidebar page.
+///
+/// Provides O(1) row counts, O(1) virtual row mapping, and lazy per-index
+/// [`Self::source_row`] materialization so `uniform_list` renders large queues
+/// and folders without cloning the full list or scanning `Store` on every frame.
+pub struct PlaylistView<'a> {
+    store: &'a Store,
+    plugins: &'a PluginController,
+    source_title: Option<&'a str>,
+    action_plugin: Option<String>,
+    source: PlaylistSourceRef<'a>,
+    anchor: Option<usize>,
+    playing_queue_item: bool,
+    queue_items: &'a [QueueItem],
+    skip_queue_ix: Option<usize>,
+    played_queue: &'a [QueueItem],
+    number_grid: bool,
+}
+
+impl<'a> PlaylistView<'a> {
+    /// Builds a zero-clone indexed view for `current` (the media now playing or loading).
+    pub fn new(
+        catalog: &'a CatalogController,
+        plugins: &'a PluginController,
         current: Option<&MediaUri>,
     ) -> Self {
         let queue_items = catalog.queue().items();
-        let playing_queue_item = current.is_some_and(|u| catalog.queue().contains(u));
+        let skip_queue_ix = current.and_then(|u| catalog.queue().position_of(u));
+        let playing_queue_item = skip_queue_ix.is_some();
         let anchor_uri = if playing_queue_item {
             catalog.queue_return_anchor().or(current)
         } else {
             current
         };
-        let queue = queue_items
-            .iter()
-            .enumerate()
-            .filter(|(_, q)| current != Some(&q.uri))
-            .map(|(ix, q)| (ix, q.clone()))
-            .collect();
         let action_plugin = match current {
             Some(MediaUri::Plugin { plugin_id, .. }) => Some(plugin_id.clone()),
             _ => plugins
@@ -326,94 +338,479 @@ impl PlaylistPage {
                 .and_then(|m| m.plugin_id.clone()),
         };
 
-        let mut page = PlaylistPage {
-            action_plugin,
-            playing_queue_item,
-            queue,
-            played_queue: catalog.queue_played().to_vec(),
-            ..Default::default()
-        };
+        let mut source_title = None;
+        let mut source = PlaylistSourceRef::Empty;
+        let mut anchor = None;
+        let mut number_grid = false;
+
         if let Some((pid, ix)) = plugins.playlist_position(anchor_uri) {
-            let pname = plugins
-                .media_sources()
-                .into_iter()
-                .find(|(p, _, _)| *p == pid)
-                .map(|(_, name, _)| name.to_owned())
-                .or_else(|| {
-                    plugins
-                        .commands()
-                        .into_iter()
-                        .find(|(p, _, _)| *p == pid)
-                        .map(|(_, name, _)| name.to_owned())
-                });
-            let anchor = Some(ix);
-            let store = catalog.store();
-            page.source_title = pname;
-            page.source_rows = plugins
-                .playlist()
-                .iter()
-                .enumerate()
-                .map(|(row_ix, e)| {
-                    let uri = MediaUri::Plugin {
-                        plugin_id: pid.to_owned(),
-                        source_id: e.source_id.clone(),
-                        entry_id: e.entry_id.clone(),
-                    };
-                    let entry_watched = plugins
-                        .source_entry_for_plugin(pid, &e.source_id, &e.entry_id)
-                        .and_then(|se| se.watched_ratio);
-                    let watched_ratio = effective_watched_ratio(store, &uri, entry_watched);
-                    let watched = is_row_watched(row_ix, anchor, watched_ratio);
-                    PlaylistRow {
-                        title: e.title.clone(),
-                        target: PlaylistTarget::PluginEntry {
-                            plugin_id: pid.to_owned(),
-                            entry: e.clone(),
-                        },
-                        watched_ratio,
-                        watched,
-                    }
-                })
-                .collect();
-            page.anchor = anchor;
+            source_title = plugin_playlist_source_title(plugins, pid);
+            let entries = plugins.playlist();
+            number_grid = wants_number_grid(entries.iter().map(|e| e.title.as_str()));
+            source = PlaylistSourceRef::Plugin {
+                plugin_id: pid,
+                entries,
+            };
+            anchor = Some(ix);
         } else if let Some((title, items, pos)) = catalog.play_source_view(anchor_uri)
             && (pos.is_some() || anchor_uri.is_none() || playing_queue_item)
         {
-            let store = catalog.store();
-            page.source_title = Some(title.to_owned());
-            page.source_rows = items
-                .iter()
-                .enumerate()
-                .map(|(row_ix, it)| {
-                    let entry_watched = match &it.uri {
-                        MediaUri::Plugin {
-                            plugin_id,
-                            source_id,
-                            entry_id,
-                        } => plugins
-                            .source_entry_for_plugin(plugin_id, source_id, entry_id)
-                            .and_then(|se| se.watched_ratio),
-                        _ => None,
-                    };
-                    let watched_ratio = effective_watched_ratio(store, &it.uri, entry_watched);
-                    let watched = is_row_watched(row_ix, pos, watched_ratio);
-                    PlaylistRow {
-                        title: it.name.clone(),
-                        target: PlaylistTarget::Catalog(it.clone()),
-                        watched_ratio,
-                        watched,
-                    }
-                })
-                .collect();
-            page.anchor = pos;
+            source_title = Some(title);
+            number_grid = wants_number_grid(items.iter().map(|it| it.name.as_str()));
+            source = PlaylistSourceRef::Catalog(items);
+            anchor = pos;
         }
-        page.number_grid = wants_number_grid(page.source_rows.iter().map(|r| r.title.as_str()));
-        page
+
+        Self {
+            store: catalog.store(),
+            plugins,
+            source_title,
+            action_plugin,
+            source,
+            anchor,
+            playing_queue_item,
+            queue_items,
+            skip_queue_ix,
+            played_queue: catalog.queue_played(),
+            number_grid,
+        }
     }
+
+    pub fn source_title(&self) -> Option<&'a str> {
+        self.source_title
+    }
+
+    pub fn action_plugin(&self) -> Option<&str> {
+        self.action_plugin.as_deref()
+    }
+
+    pub fn anchor(&self) -> Option<usize> {
+        self.anchor
+    }
+
+    pub fn playing_queue_item(&self) -> bool {
+        self.playing_queue_item
+    }
+
+    pub fn number_grid(&self) -> bool {
+        self.number_grid
+    }
+
+    pub fn source_len(&self) -> usize {
+        match self.source {
+            PlaylistSourceRef::Empty => 0,
+            PlaylistSourceRef::Plugin { entries, .. } => entries.len(),
+            PlaylistSourceRef::Catalog(items) => items.len(),
+        }
+    }
+
+    /// 「第 n / N」 of the source, 1-based.
+    pub fn position(&self) -> Option<(usize, usize)> {
+        self.anchor.map(|ix| (ix + 1, self.source_len()))
+    }
+
+    /// Source index span shown under 接下来 · 来自来源.
+    pub fn upcoming_range(&self) -> Range<usize> {
+        let len = self.source_len();
+        match self.anchor {
+            Some(ix) => (ix + 1).min(len)..len,
+            None => 0..len,
+        }
+    }
+
+    /// Source index span before `anchor` (shown under 已播放 when not in number-grid mode).
+    pub fn played_source_range(&self) -> Range<usize> {
+        let len = self.source_len();
+        match self.anchor {
+            Some(ix) => 0..ix.min(len),
+            None => 0..0,
+        }
+    }
+
+    /// Source index span navigable via keyboard (`0..len` in number-grid mode, else upcoming).
+    pub fn navigable_source_range(&self) -> Range<usize> {
+        if self.number_grid {
+            0..self.source_len()
+        } else {
+            self.upcoming_range()
+        }
+    }
+
+    /// Number of visible rows in 你排的队列 (excluding the currently playing queue item).
+    pub fn queue_len(&self) -> usize {
+        self.queue_items
+            .len()
+            .saturating_sub(usize::from(self.skip_queue_ix.is_some()))
+    }
+
+    pub fn queue_is_empty(&self) -> bool {
+        self.queue_len() == 0
+    }
+
+    /// O(1) visible queue item at display offset `display_pos` (`0..self.queue_len()`),
+    /// returning `(real_queue_index, &QueueItem)`.
+    pub fn queue_entry(&self, display_pos: usize) -> Option<(usize, &'a QueueItem)> {
+        if display_pos >= self.queue_len() {
+            return None;
+        }
+        let qix = match self.skip_queue_ix {
+            Some(skip) if display_pos >= skip => display_pos + 1,
+            _ => display_pos,
+        };
+        Some((qix, self.queue_items.get(qix)?))
+    }
+
+    /// O(1) lookup of a visible queue item by its real `PlayQueue` index.
+    pub fn queue_item_by_index(&self, queue_index: usize) -> Option<&'a QueueItem> {
+        if self.skip_queue_ix == Some(queue_index) {
+            return None;
+        }
+        self.queue_items.get(queue_index)
+    }
+
+    /// O(1) display position (`0..self.queue_len()`) of real `PlayQueue` index `queue_index`.
+    pub fn queue_display_pos(&self, queue_index: usize) -> Option<usize> {
+        if queue_index >= self.queue_items.len() || self.skip_queue_ix == Some(queue_index) {
+            return None;
+        }
+        Some(match self.skip_queue_ix {
+            Some(skip) if queue_index > skip => queue_index - 1,
+            _ => queue_index,
+        })
+    }
+
+    pub fn first_queue_index(&self) -> Option<usize> {
+        self.queue_entry(0).map(|(qix, _)| qix)
+    }
+
+    pub fn last_queue_index(&self) -> Option<usize> {
+        let len = self.queue_len();
+        len.checked_sub(1)
+            .and_then(|pos| self.queue_entry(pos))
+            .map(|(qix, _)| qix)
+    }
+
+    /// Returns the first visible `PlayQueue` index `>= min_queue_index`, or `None`.
+    pub fn next_queue_index_at_or_after(&self, min_queue_index: usize) -> Option<usize> {
+        let len = self.queue_items.len();
+        if min_queue_index >= len {
+            return None;
+        }
+        let qix = if self.skip_queue_ix == Some(min_queue_index) {
+            min_queue_index + 1
+        } else {
+            min_queue_index
+        };
+        (qix < len).then_some(qix)
+    }
+
+    pub fn played_queue(&self) -> &'a [QueueItem] {
+        self.played_queue
+    }
+
+    pub fn played_queue_item(&self, played_index: usize) -> Option<&'a QueueItem> {
+        self.played_queue.get(played_index)
+    }
+
+    /// O(1) zero-allocation title lookup for source row `index`.
+    pub fn source_title_at(&self, index: usize) -> Option<&'a str> {
+        match self.source {
+            PlaylistSourceRef::Empty => None,
+            PlaylistSourceRef::Plugin { entries, .. } => {
+                entries.get(index).map(|e| e.title.as_str())
+            }
+            PlaylistSourceRef::Catalog(items) => items.get(index).map(|it| it.name.as_str()),
+        }
+    }
+
+    /// O(1) lazy materialization of one visible source row, computing `effective_watched_ratio`
+    /// and `is_row_watched` only for `index`.
+    pub fn source_row(&self, index: usize) -> Option<PlaylistRow> {
+        match self.source {
+            PlaylistSourceRef::Empty => None,
+            PlaylistSourceRef::Plugin { plugin_id, entries } => {
+                let e = entries.get(index)?;
+                let uri = MediaUri::Plugin {
+                    plugin_id: plugin_id.to_owned(),
+                    source_id: e.source_id.clone(),
+                    entry_id: e.entry_id.clone(),
+                };
+                let entry_watched = self
+                    .plugins
+                    .source_entry_for_plugin(plugin_id, &e.source_id, &e.entry_id)
+                    .and_then(|se| se.watched_ratio);
+                let watched_ratio = effective_watched_ratio(self.store, &uri, entry_watched);
+                let watched = is_row_watched(index, self.anchor, watched_ratio);
+                Some(PlaylistRow {
+                    title: e.title.clone(),
+                    target: PlaylistTarget::PluginEntry {
+                        plugin_id: plugin_id.to_owned(),
+                        entry: e.clone(),
+                    },
+                    watched_ratio,
+                    watched,
+                })
+            }
+            PlaylistSourceRef::Catalog(items) => {
+                let it = items.get(index)?;
+                let entry_watched = match &it.uri {
+                    MediaUri::Plugin {
+                        plugin_id,
+                        source_id,
+                        entry_id,
+                    } => self
+                        .plugins
+                        .source_entry_for_plugin(plugin_id, source_id, entry_id)
+                        .and_then(|se| se.watched_ratio),
+                    _ => None,
+                };
+                let watched_ratio = effective_watched_ratio(self.store, &it.uri, entry_watched);
+                let watched = is_row_watched(index, self.anchor, watched_ratio);
+                Some(PlaylistRow {
+                    title: it.name.clone(),
+                    target: PlaylistTarget::Catalog(it.clone()),
+                    watched_ratio,
+                    watched,
+                })
+            }
+        }
+    }
+
+    fn grid_body_rows(&self) -> usize {
+        let total = self.source_len();
+        let full_segs = total / NUMBER_GRID_SEGMENT;
+        let rem = total % NUMBER_GRID_SEGMENT;
+        full_segs * GRID_ROWS_PER_FULL_SEGMENT
+            + if rem > 0 {
+                1 + rem.div_ceil(NUMBER_GRID_COLUMNS)
+            } else {
+                0
+            }
+    }
+
+    fn section_offsets(&self, has_now_playing: bool) -> (usize, usize, usize, usize) {
+        let queue_section_start = if has_now_playing { 2 } else { 0 };
+        let queue_body_len = self.queue_len().max(1);
+        let upcoming_section_start = queue_section_start + 1 + queue_body_len;
+        let upcoming_total = if self.number_grid {
+            1 + self.grid_body_rows()
+        } else {
+            let len = self.upcoming_range().len();
+            if len > 0 { 1 + len } else { 0 }
+        };
+        let played_section_start = upcoming_section_start + upcoming_total;
+        (
+            queue_section_start,
+            upcoming_section_start,
+            played_section_start,
+            upcoming_total,
+        )
+    }
+
+    /// O(1) total virtual row count for `uniform_list`.
+    pub fn virtual_row_count(&self, has_now_playing: bool, played_expanded: bool) -> usize {
+        let (_, _, played_start, _) = self.section_offsets(has_now_playing);
+        let played_source_len = if self.number_grid {
+            0
+        } else {
+            self.played_source_range().len()
+        };
+        let played_count = played_source_len + self.played_queue.len();
+        if played_count == 0 {
+            played_start
+        } else if played_expanded {
+            played_start + 1 + played_count
+        } else {
+            played_start + 1
+        }
+    }
+
+    /// O(1) flat row lookup for `uniform_list` rendering.
+    pub fn virtual_row_at(
+        &self,
+        flat_index: usize,
+        has_now_playing: bool,
+        played_expanded: bool,
+    ) -> Option<PlaylistVirtualRow> {
+        let (queue_start, upcoming_start, played_start, upcoming_total) =
+            self.section_offsets(has_now_playing);
+        if has_now_playing {
+            if flat_index == 0 {
+                return Some(PlaylistVirtualRow::Section(PlaylistSection::NowPlaying, 0));
+            }
+            if flat_index == 1 {
+                return Some(PlaylistVirtualRow::NowPlaying);
+            }
+        }
+        if flat_index == queue_start {
+            return Some(PlaylistVirtualRow::Section(
+                PlaylistSection::Queue,
+                self.queue_len(),
+            ));
+        }
+        if flat_index < upcoming_start {
+            if self.queue_is_empty() {
+                return Some(PlaylistVirtualRow::EmptyQueue);
+            }
+            let (queue_index, _) = self.queue_entry(flat_index - queue_start - 1)?;
+            return Some(PlaylistVirtualRow::Queue { queue_index });
+        }
+        if upcoming_total > 0 && flat_index < played_start {
+            let rel = flat_index - upcoming_start;
+            if self.number_grid {
+                let total = self.source_len();
+                if rel == 0 {
+                    return Some(PlaylistVirtualRow::Section(
+                        PlaylistSection::Upcoming,
+                        total,
+                    ));
+                }
+                let grid_offset = rel - 1;
+                let seg_idx = grid_offset / GRID_ROWS_PER_FULL_SEGMENT;
+                let within = grid_offset % GRID_ROWS_PER_FULL_SEGMENT;
+                let seg_start = seg_idx * NUMBER_GRID_SEGMENT;
+                let seg_end = (seg_start + NUMBER_GRID_SEGMENT).min(total);
+                if within == 0 {
+                    return Some(PlaylistVirtualRow::GridLabel {
+                        from: seg_start + 1,
+                        to: seg_end,
+                    });
+                }
+                let start = seg_start + (within - 1) * NUMBER_GRID_COLUMNS;
+                let end = (start + NUMBER_GRID_COLUMNS).min(seg_end);
+                return Some(PlaylistVirtualRow::Grid { start, end });
+            } else {
+                let upcoming = self.upcoming_range();
+                if rel == 0 {
+                    return Some(PlaylistVirtualRow::Section(
+                        PlaylistSection::Upcoming,
+                        upcoming.len(),
+                    ));
+                }
+                let source_index = upcoming.start + (rel - 1);
+                return (source_index < upcoming.end)
+                    .then_some(PlaylistVirtualRow::Source { source_index });
+            }
+        }
+        let played_source_len = if self.number_grid {
+            0
+        } else {
+            self.played_source_range().len()
+        };
+        let played_count = played_source_len + self.played_queue.len();
+        if played_count == 0 {
+            return None;
+        }
+        let rel = flat_index.checked_sub(played_start)?;
+        if rel == 0 {
+            return Some(PlaylistVirtualRow::Section(
+                PlaylistSection::Played,
+                played_count,
+            ));
+        }
+        if !played_expanded {
+            return None;
+        }
+        let body_rel = rel - 1;
+        if body_rel < self.played_queue.len() {
+            return Some(PlaylistVirtualRow::PlayedQueue {
+                played_index: self.played_queue.len() - 1 - body_rel,
+            });
+        }
+        let src_rel = body_rel - self.played_queue.len();
+        (src_rel < played_source_len).then_some(PlaylistVirtualRow::Source {
+            source_index: played_source_len - 1 - src_rel,
+        })
+    }
+
+    /// O(1) flat row index for scrolling to a visible queue item.
+    pub fn flat_row_index_for_queue(
+        &self,
+        queue_index: usize,
+        has_now_playing: bool,
+    ) -> Option<usize> {
+        let display_pos = self.queue_display_pos(queue_index)?;
+        let (queue_start, _, _, _) = self.section_offsets(has_now_playing);
+        Some(queue_start + 1 + display_pos)
+    }
+
+    /// O(1) flat row index for scrolling to a source item or number-grid cell.
+    pub fn flat_row_index_for_source(
+        &self,
+        source_index: usize,
+        has_now_playing: bool,
+        played_expanded: bool,
+    ) -> Option<usize> {
+        if source_index >= self.source_len() {
+            return None;
+        }
+        let (_, upcoming_start, played_start, _) = self.section_offsets(has_now_playing);
+        if self.number_grid {
+            let seg_idx = source_index / NUMBER_GRID_SEGMENT;
+            let in_seg = source_index % NUMBER_GRID_SEGMENT;
+            let grid_offset =
+                seg_idx * GRID_ROWS_PER_FULL_SEGMENT + 1 + (in_seg / NUMBER_GRID_COLUMNS);
+            return Some(upcoming_start + 1 + grid_offset);
+        }
+        let upcoming = self.upcoming_range();
+        if upcoming.contains(&source_index) {
+            return Some(upcoming_start + 1 + (source_index - upcoming.start));
+        }
+        let played_source = self.played_source_range();
+        if played_expanded && played_source.contains(&source_index) {
+            return Some(
+                played_start
+                    + 1
+                    + self.played_queue.len()
+                    + (played_source.len() - 1 - source_index),
+            );
+        }
+        None
+    }
+}
+
+fn plugin_playlist_source_title<'a>(plugins: &'a PluginController, pid: &str) -> Option<&'a str> {
+    if plugins.is_safe_mode() {
+        return None;
+    }
+    let info = plugins.list().iter().find(|p| {
+        p.id == pid
+            && p.enabled
+            && matches!(
+                p.status,
+                PluginStatus::Dormant | PluginStatus::Loading | PluginStatus::Ready
+            )
+    })?;
+    let has_sources = info.has_capability(iris_api::v2::Capability::MediaSource)
+        && if let Some(snapshot) = info.sources.as_ref().filter(|s| s.dynamic) {
+            !snapshot.sources.is_empty()
+        } else {
+            info.sources.as_ref().is_some_and(|s| !s.sources.is_empty())
+                || info
+                    .manifest
+                    .as_ref()
+                    .is_some_and(|m| !m.sources.is_empty())
+                || info
+                    .source_summaries
+                    .values()
+                    .any(|entries| !entries.is_empty())
+        };
+    if has_sources {
+        return Some(
+            info.manifest
+                .as_ref()
+                .map_or(info.id.as_str(), |m| m.name.as_str()),
+        );
+    }
+    info.manifest
+        .as_ref()
+        .filter(|m| !m.commands.is_empty())
+        .map(|m| m.name.as_str())
 }
 
 #[cfg(test)]
 mod tests {
+    use iris_api::v2::source::SourceDescriptor;
     use iris_core::catalog::SidebarMode;
 
     use super::*;
@@ -464,20 +861,19 @@ mod tests {
         let bili_later = src("later", "哔哩哔哩 · 稍后再看", Some("clock"));
 
         let list = [
-            ("iris.webdav", "WebDAV 远程存储", &nas_a),
-            ("bili", "哔哩哔哩", &bili_fav),
-            ("iris.webdav", "WebDAV 远程存储", &nas_b),
-            ("bili", "哔哩哔哩", &bili_later),
+            PluginMediaSource::from_descriptor("iris.webdav", "WebDAV 远程存储", &nas_a),
+            PluginMediaSource::from_descriptor("bili", "哔哩哔哩", &bili_fav),
+            PluginMediaSource::from_descriptor("iris.webdav", "WebDAV 远程存储", &nas_b),
+            PluginMediaSource::from_descriptor("bili", "哔哩哔哩", &bili_later),
         ];
         let locs = browse_locations(&list);
         assert_eq!(locs.len(), 3);
         assert!(matches!(
             locs[0],
-            BrowseLocation::Standalone {
-                plugin_id: "iris.webdav",
-                source,
-                ..
-            } if source.id == "home-nas" && source.name == "家里的 NAS"
+            BrowseLocation::Standalone(source)
+                if source.plugin_id == "iris.webdav"
+                    && source.id == "home-nas"
+                    && source.name == "家里的 NAS"
         ));
         assert!(matches!(
             &locs[1],
@@ -485,11 +881,58 @@ mod tests {
         ));
         assert!(matches!(
             locs[2],
-            BrowseLocation::Standalone {
-                plugin_id: "iris.webdav",
-                source,
-                ..
-            } if source.id == "work-dav"
+            BrowseLocation::Standalone(source)
+                if source.plugin_id == "iris.webdav" && source.id == "work-dav"
+        ));
+    }
+
+    #[test]
+    fn browse_locations_promotes_dormant_provider_summaries_and_groups_non_provider_summaries() {
+        let dormant_webdav = PluginMediaSource {
+            plugin_id: "iris.webdav",
+            plugin_name: "WebDAV 远程存储",
+            id: "6pan",
+            name: "6盘",
+            subtitle: None,
+            icon: Some("globe"),
+            standalone: true,
+            configurable: true,
+            removable: true,
+        };
+        let dormant_tab_a = PluginMediaSource {
+            plugin_id: "vendor.tabs",
+            plugin_name: "云端媒体库",
+            id: "movies",
+            name: "电影",
+            subtitle: None,
+            icon: Some("folder"),
+            standalone: false,
+            configurable: false,
+            removable: false,
+        };
+        let dormant_tab_b = PluginMediaSource {
+            plugin_id: "vendor.tabs",
+            plugin_name: "云端媒体库",
+            id: "series",
+            name: "剧集",
+            subtitle: None,
+            icon: Some("folder"),
+            standalone: false,
+            configurable: false,
+            removable: false,
+        };
+
+        let locs = browse_locations(&[dormant_webdav, dormant_tab_a, dormant_tab_b]);
+        assert_eq!(locs.len(), 2);
+        assert_eq!(locs[0], BrowseLocation::Standalone(dormant_webdav));
+        assert!(matches!(
+            &locs[1],
+            BrowseLocation::PluginGroup(g)
+                if g.plugin_id == "vendor.tabs"
+                    && g.plugin_name == "云端媒体库"
+                    && g.sources.len() == 2
+                    && g.sources[0].id == "movies"
+                    && g.sources[1].id == "series"
         ));
     }
 
@@ -547,52 +990,72 @@ mod tests {
         assert!(wants_number_grid(parts.iter().map(String::as_str)));
     }
 
-    fn row(title: &str) -> PlaylistRow {
-        PlaylistRow {
-            title: title.into(),
-            target: PlaylistTarget::Catalog(CatalogItem::from_local_entry(
-                &iris_core::library::Entry {
-                    path: title.into(),
-                    name: title.into(),
-                    kind: iris_core::library::Kind::Video,
-                    size: 0,
-                    modified_secs: 0,
-                },
-            )),
-            watched_ratio: None,
-            watched: false,
-        }
-    }
-
     #[test]
-    fn page_splits_source_rows_around_the_anchor() {
-        let page = PlaylistPage {
-            source_rows: vec![row("a"), row("b"), row("c"), row("d")],
-            anchor: Some(1),
-            ..Default::default()
-        };
-        assert_eq!(page.position(), Some((2, 4)));
-        assert_eq!(
-            page.upcoming()
-                .iter()
-                .map(|r| r.title.as_str())
-                .collect::<Vec<_>>(),
-            ["c", "d"]
+    fn view_splits_source_rows_around_the_anchor() {
+        use std::time::Instant;
+
+        use iris_core::bookmarks::LocationStore;
+        use iris_core::catalog::LocalDirectory;
+        use iris_core::library::{Entry, Kind, SortBy, SortOrder};
+        use iris_core::store::Store;
+        use iris_core::vault::CredentialVault;
+        use iris_plugin_host::PluginHost;
+
+        let dir =
+            std::env::temp_dir().join(format!("iris-sidebar-pages-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data_dir = dir.join("app-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let now = Instant::now();
+        let host = PluginHost::open_in(&data_dir, CredentialVault::in_memory(), &[], true)
+            .expect("open test PluginHost");
+        let (plugins, _wake_rx) = PluginController::open_window(host, &[], "graphite", now);
+        let mut catalog = CatalogController::with_stores(
+            LocationStore::load_from(&data_dir.join("locations.json")),
+            Store::load_from_dir(&data_dir),
+            SidebarMode::Playlist,
+            SortBy::Name,
+            SortOrder::Asc,
         );
-        assert_eq!(
-            page.played_source()
-                .iter()
-                .map(|r| r.title.as_str())
-                .collect::<Vec<_>>(),
-            ["a"]
+        let entries: Vec<Entry> = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(|name| Entry {
+                path: dir.join(format!("{name}.mp4")),
+                name: name.into(),
+                kind: Kind::Video,
+                size: 0,
+                modified_secs: 0,
+            })
+            .collect();
+        let uri_b = MediaUri::Local(dir.join("b.mp4"));
+        catalog.set_local_directory(
+            LocalDirectory {
+                folder: Some(dir.clone()),
+                entries,
+                subfolders: Vec::new(),
+            },
+            &plugins,
+            Some(&uri_b),
+            uri_b.as_local_path(),
         );
-        let idle = PlaylistPage {
-            source_rows: vec![row("a"), row("b")],
-            ..Default::default()
-        };
+        let view = PlaylistView::new(&catalog, &plugins, Some(&uri_b));
+        assert_eq!(view.position(), Some((2, 4)));
+        let upcoming: Vec<_> = view
+            .upcoming_range()
+            .filter_map(|ix| view.source_title_at(ix))
+            .collect();
+        assert_eq!(upcoming, ["c", "d"]);
+        let played: Vec<_> = view
+            .played_source_range()
+            .filter_map(|ix| view.source_title_at(ix))
+            .collect();
+        assert_eq!(played, ["a"]);
+
+        let idle = PlaylistView::new(&catalog, &plugins, None);
         assert_eq!(idle.position(), None);
-        assert_eq!(idle.upcoming().len(), 2);
-        assert!(idle.played_source().is_empty());
+        assert_eq!(idle.upcoming_range().len(), 4);
+        assert!(idle.played_source_range().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -611,7 +1074,6 @@ mod tests {
             iris_core::catalog::SidebarMode::Browse,
             iris_core::library::SortBy::Name,
             iris_core::library::SortOrder::Asc,
-            std::time::Instant::now(),
         );
         let uri = MediaUri::Local(clip.clone());
         catalog.record_media_opened(Some(uri.clone()), true, None, false);
@@ -674,13 +1136,26 @@ mod tests {
             })
             .collect();
 
+        // Seed ep4 as a near-end record that could have been written by an older
+        // host. New samples reject this position, while the reader still needs
+        // to expose it as watched without offering it as a resume point.
+        let ep4_key = uris[3].to_uri_string();
+        let ep4_hex: String = ep4_key
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        std::fs::write(
+            data_dir.join("records.tsv"),
+            format!("{ep4_hex}\t0\t595.000\t600.000\n"),
+        )
+        .unwrap();
+
         let mut store = Store::load_from_dir(&data_dir);
         // ep2 (current anchor) has progress, ep3 has mid-video progress, ep4 is completed near-end
         // (where `Store::progress_ratio` returns None, but `Store::watched_ratio` keeps real ratio).
         store.remember(&uris[1], 40.0, 600.0, false);
         store.remember(&uris[2], 180.0, 600.0, false);
-        store.remember(&uris[3], 100.0, 600.0, false);
-        store.remember(&uris[3], 595.0, 600.0, false);
         assert!(store.progress_ratio(&uris[3]).is_none());
         assert!(store.watched_ratio(&uris[3]).is_some_and(|r| r > 0.95));
 
@@ -699,18 +1174,17 @@ mod tests {
         assert!(is_row_watched(2, Some(1), Some(0.3)));
         assert!(!is_row_watched(2, Some(1), None));
 
-        // End-to-end `PlaylistPage::build`: anchor is ep2 (index 1).
+        // End-to-end `PlaylistView::new`: anchor is ep2 (index 1).
         let now = Instant::now();
         let host = PluginHost::open_in(&data_dir, CredentialVault::in_memory(), &[], false)
             .expect("open test PluginHost");
-        let (plugins, _wake_rx) = PluginController::open_window(host, &[], "graphite", vec![], now);
+        let (plugins, _wake_rx) = PluginController::open_window(host, &[], "graphite", now);
         let mut catalog = CatalogController::with_stores(
             LocationStore::load_from(&data_dir.join("locations.json")),
             store,
             SidebarMode::Playlist,
             SortBy::Name,
             SortOrder::Asc,
-            now,
         );
         catalog.set_local_directory(
             LocalDirectory {
@@ -722,21 +1196,202 @@ mod tests {
             Some(&uris[1]),
             uris[1].as_local_path(),
         );
-        let page = PlaylistPage::build(&catalog, &plugins, Some(&uris[1]));
-        assert_eq!(page.anchor, Some(1));
-        assert_eq!(page.source_rows.len(), 4);
+        let view = PlaylistView::new(&catalog, &plugins, Some(&uris[1]));
+        assert_eq!(view.anchor(), Some(1));
+        assert_eq!(view.source_len(), 4);
+        let r0 = view.source_row(0).unwrap();
+        let r1 = view.source_row(1).unwrap();
+        let r2 = view.source_row(2).unwrap();
+        let r3 = view.source_row(3).unwrap();
         // ep1: before anchor -> dimmed even without Store record.
-        assert!(page.source_rows[0].watched);
-        assert_eq!(page.source_rows[0].watched_ratio, None);
+        assert!(r0.watched);
+        assert_eq!(r0.watched_ratio, None);
         // ep2: active anchor -> NEVER dimmed as watched even with Store progress.
-        assert!(!page.source_rows[1].watched);
-        assert!(page.source_rows[1].watched_ratio.is_some());
+        assert!(!r1.watched);
+        assert!(r1.watched_ratio.is_some());
         // ep3: after anchor, mid-video Store progress -> dimmed + ratio populated.
-        assert!(page.source_rows[2].watched);
-        assert!((page.source_rows[2].watched_ratio.unwrap() - 0.3).abs() < 0.01);
+        assert!(r2.watched);
+        assert!((r2.watched_ratio.unwrap() - 0.3).abs() < 0.01);
         // ep4: after anchor, near-end Store completion -> dimmed + high ratio populated.
-        assert!(page.source_rows[3].watched);
-        assert!(page.source_rows[3].watched_ratio.unwrap() > 0.95);
+        assert!(r3.watched);
+        assert!(r3.watched_ratio.unwrap() > 0.95);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playlist_view_zero_clone_indexing_and_virtual_rows() {
+        use std::time::Instant;
+
+        use iris_core::bookmarks::LocationStore;
+        use iris_core::catalog::LocalDirectory;
+        use iris_core::library::{Entry, Kind, SortBy, SortOrder};
+        use iris_core::store::Store;
+        use iris_core::vault::CredentialVault;
+        use iris_plugin_host::PluginHost;
+
+        let dir =
+            std::env::temp_dir().join(format!("iris-sidebar-pages-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data_dir = dir.join("app-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let now = Instant::now();
+        let host = PluginHost::open_in(&data_dir, CredentialVault::in_memory(), &[], false)
+            .expect("open test PluginHost");
+        let (plugins, _wake_rx) = PluginController::open_window(host, &[], "graphite", now);
+
+        // 1. Regular list with anchor + skipped playing queue item + played queue items.
+        let mut store = Store::load_from_dir(&data_dir);
+        let uris: Vec<MediaUri> = (1..=5)
+            .map(|n| MediaUri::Local(dir.join(format!("ep{n}.mp4"))))
+            .collect();
+        let entries: Vec<Entry> = (1..=5)
+            .map(|n| Entry {
+                path: dir.join(format!("ep{n}.mp4")),
+                name: format!("Episode {n}"),
+                kind: Kind::Video,
+                size: 0,
+                modified_secs: 0,
+            })
+            .collect();
+        store.remember(&uris[3], 120.0, 600.0, false);
+
+        let mut catalog = CatalogController::with_stores(
+            LocationStore::load_from(&data_dir.join("locations.json")),
+            store,
+            SidebarMode::Playlist,
+            SortBy::Name,
+            SortOrder::Asc,
+        );
+        catalog.set_local_directory(
+            LocalDirectory {
+                folder: Some(dir.clone()),
+                entries,
+                subfolders: Vec::new(),
+            },
+            &plugins,
+            Some(&uris[1]),
+            uris[1].as_local_path(),
+        );
+        let q0 = MediaUri::HttpUrl("https://cdn.example.com/q0.mp4".into());
+        let q1 = MediaUri::HttpUrl("https://cdn.example.com/q1.mp4".into());
+        let q2 = MediaUri::HttpUrl("https://cdn.example.com/q2.mp4".into());
+        assert!(catalog.push_queue_item(QueueItem::new(q0.clone(), "Q0", Kind::Video)));
+        assert!(catalog.push_queue_item(QueueItem::new(q1.clone(), "Q1", Kind::Video)));
+        assert!(catalog.push_queue_item(QueueItem::new(q2.clone(), "Q2", Kind::Video)));
+
+        // Playing q1 skips queue index 1 while keeping indices 0 and 2 visible.
+        let view = PlaylistView::new(&catalog, &plugins, Some(&q1));
+        assert!(view.playing_queue_item());
+        assert_eq!(view.queue_len(), 2);
+        assert_eq!(view.first_queue_index(), Some(0));
+        assert_eq!(view.last_queue_index(), Some(2));
+        assert_eq!(view.queue_display_pos(0), Some(0));
+        assert_eq!(view.queue_display_pos(1), None);
+        assert_eq!(view.queue_display_pos(2), Some(1));
+        assert_eq!(view.next_queue_index_at_or_after(1), Some(2));
+        assert_eq!(view.next_queue_index_at_or_after(3), None);
+        assert!(view.queue_item_by_index(1).is_none());
+        assert_eq!(view.queue_item_by_index(2).unwrap().uri, q2);
+        assert_eq!(view.queue_entry(0).map(|(ix, _)| ix), Some(0));
+        assert_eq!(view.queue_entry(1).map(|(ix, _)| ix), Some(2));
+        assert!(view.queue_entry(2).is_none());
+
+        // Playing source item uris[2] (anchor = 2) verifies lazy source_row & virtual row math.
+        let src_view = PlaylistView::new(&catalog, &plugins, Some(&uris[2]));
+        assert_eq!(src_view.anchor(), Some(2));
+        assert_eq!(src_view.position(), Some((3, 5)));
+        assert_eq!(src_view.upcoming_range(), 3..5);
+        assert_eq!(src_view.played_source_range(), 0..2);
+        for ix in 0..5 {
+            let expected_title = format!("Episode {}", ix + 1);
+            let row = src_view.source_row(ix).expect("source row in range");
+            assert_eq!(row.title, expected_title);
+            assert_eq!(src_view.source_title_at(ix), Some(expected_title.as_str()));
+        }
+        assert!(src_view.source_row(5).is_none());
+
+        // Collapsed played section: NowPlaying(2) + Queue(1+3) + Upcoming(1+2) + PlayedHeader(1) = 10.
+        assert_eq!(src_view.virtual_row_count(true, false), 10);
+        assert_eq!(
+            src_view.virtual_row_at(0, true, false),
+            Some(PlaylistVirtualRow::Section(PlaylistSection::NowPlaying, 0))
+        );
+        assert_eq!(
+            src_view.virtual_row_at(1, true, false),
+            Some(PlaylistVirtualRow::NowPlaying)
+        );
+        assert_eq!(src_view.flat_row_index_for_queue(1, true), Some(4));
+        assert_eq!(
+            src_view.virtual_row_at(4, true, false),
+            Some(PlaylistVirtualRow::Queue { queue_index: 1 })
+        );
+        assert_eq!(src_view.flat_row_index_for_source(4, true, false), Some(8));
+        assert_eq!(
+            src_view.virtual_row_at(8, true, false),
+            Some(PlaylistVirtualRow::Source { source_index: 4 })
+        );
+        assert_eq!(src_view.flat_row_index_for_source(0, true, false), None);
+        // Expanded played section renders played source rows in reverse order (1 then 0).
+        assert_eq!(src_view.virtual_row_count(true, true), 12);
+        assert_eq!(src_view.flat_row_index_for_source(1, true, true), Some(10));
+        assert_eq!(
+            src_view.virtual_row_at(10, true, true),
+            Some(PlaylistVirtualRow::Source { source_index: 1 })
+        );
+        assert_eq!(src_view.flat_row_index_for_source(0, true, true), Some(11));
+        assert_eq!(
+            src_view.virtual_row_at(11, true, true),
+            Some(PlaylistVirtualRow::Source { source_index: 0 })
+        );
+
+        // 2. Number grid (> 30 numbered episodes): verify segment labels, 6-col chunks & scroll lookup.
+        let grid_entries: Vec<Entry> = (1..=35)
+            .map(|n| Entry {
+                path: dir.join(format!("g{n:02}.mp4")),
+                name: format!("第{n}集"),
+                kind: Kind::Video,
+                size: 0,
+                modified_secs: 0,
+            })
+            .collect();
+        let grid_cur = MediaUri::Local(dir.join("g32.mp4"));
+        catalog.clear_queue();
+        catalog.set_local_directory(
+            LocalDirectory {
+                folder: Some(dir.clone()),
+                entries: grid_entries,
+                subfolders: Vec::new(),
+            },
+            &plugins,
+            Some(&grid_cur),
+            grid_cur.as_local_path(),
+        );
+        let grid_view = PlaylistView::new(&catalog, &plugins, Some(&grid_cur));
+        assert!(grid_view.number_grid());
+        // No NowPlaying: Queue(hdr + EmptyQueue = 2) + Upcoming hdr(1) + Seg0(1+5=6) + Seg1(1+1=2) = 11.
+        assert_eq!(grid_view.virtual_row_count(false, false), 11);
+        assert_eq!(
+            grid_view.virtual_row_at(3, false, false),
+            Some(PlaylistVirtualRow::GridLabel { from: 1, to: 30 })
+        );
+        assert_eq!(
+            grid_view.virtual_row_at(4, false, false),
+            Some(PlaylistVirtualRow::Grid { start: 0, end: 6 })
+        );
+        assert_eq!(
+            grid_view.virtual_row_at(9, false, false),
+            Some(PlaylistVirtualRow::GridLabel { from: 31, to: 35 })
+        );
+        assert_eq!(
+            grid_view.virtual_row_at(10, false, false),
+            Some(PlaylistVirtualRow::Grid { start: 30, end: 35 })
+        );
+        assert_eq!(
+            grid_view.flat_row_index_for_source(31, false, false),
+            Some(10)
+        );
+        assert_eq!(grid_view.virtual_row_at(11, false, false), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

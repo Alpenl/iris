@@ -31,7 +31,8 @@ use iris_plugin_host::{PluginHost, PluginStatus};
 use super::AppModel;
 use crate::catalog::{CatalogController, StepAction};
 use crate::playback::{
-    EofOutcome, PlaybackOrchestrator, PlayerProgress, SessionPort, WindowShutdownCoordinator,
+    EofOutcome, EqChannel, PlaybackOrchestrator, PlayerProgress, SessionPort,
+    WindowShutdownCoordinator,
 };
 use crate::plugins::{
     ActiveStreamMeta, PluginController, PluginModalState, PluginThemeStatus,
@@ -42,6 +43,7 @@ use crate::workbench::{StartupWorkbench, WindowStateSnapshot};
 
 mod photo_edits;
 mod photo_fallback;
+mod wave3;
 
 struct TempAppDir {
     path: PathBuf,
@@ -73,11 +75,13 @@ impl Drop for TempAppDir {
 
 struct MockAppSession {
     state: PlaybackState,
+    loaded: bool,
     kind: Option<Kind>,
     local_path: Option<PathBuf>,
     title: Option<String>,
     private_identity: bool,
     has_scoped: bool,
+    async_pause: bool,
     commands: Vec<String>,
     trace: Rc<RefCell<Vec<&'static str>>>,
     shutdown_count: Cell<usize>,
@@ -87,7 +91,6 @@ impl MockAppSession {
     fn new(local_path: PathBuf, trace: Rc<RefCell<Vec<&'static str>>>) -> Self {
         Self {
             state: PlaybackState {
-                loaded: true,
                 duration: 240.0,
                 time_pos: 64.5,
                 volume: 72.0,
@@ -96,11 +99,13 @@ impl MockAppSession {
                 hwdec: "auto-safe".into(),
                 ..Default::default()
             },
+            loaded: true,
             kind: Some(Kind::Video),
             local_path: Some(local_path),
             title: Some("Sample Clip".into()),
             private_identity: false,
             has_scoped: false,
+            async_pause: false,
             commands: Vec::new(),
             trace,
             shutdown_count: Cell::new(0),
@@ -117,6 +122,10 @@ impl SessionPort for MockAppSession {
 
     fn state(&self) -> &PlaybackState {
         &self.state
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded
     }
 
     fn kind(&self) -> Option<Kind> {
@@ -155,12 +164,19 @@ impl SessionPort for MockAppSession {
         (false, false)
     }
 
-    fn tracks_of(&self, _kind: TrackKind) -> Vec<&Track> {
-        Vec::new()
+    fn tracks_of(&self, kind: TrackKind) -> Vec<&Track> {
+        self.state
+            .tracks
+            .iter()
+            .filter(|t| t.kind == kind)
+            .collect()
     }
 
-    fn selected_track(&self, _kind: TrackKind) -> Option<&Track> {
-        None
+    fn selected_track(&self, kind: TrackKind) -> Option<&Track> {
+        self.state
+            .tracks
+            .iter()
+            .find(|t| t.kind == kind && t.selected)
     }
 
     fn media_stats(&self) -> MediaStats {
@@ -170,8 +186,18 @@ impl SessionPort for MockAppSession {
     fn refresh_dynamic_stats(&self, _stats: &mut MediaStats) {}
 
     fn apply_update<'a>(&mut self, update: &'a SessionEvent) -> Option<&'a SessionEvent> {
-        if let SessionEvent::Ended(ended) = update {
-            self.state.ended = *ended;
+        match update {
+            SessionEvent::Loaded => {
+                self.loaded = true;
+                self.state.ended = false;
+            }
+            SessionEvent::Position(pos) => self.state.time_pos = *pos,
+            SessionEvent::Paused(paused) => self.state.paused = *paused,
+            SessionEvent::Ended(ended) => self.state.ended = *ended,
+            SessionEvent::SubTextChanged(text) => {
+                self.state.current_sub_text = text.clone();
+            }
+            _ => {}
         }
         Some(update)
     }
@@ -189,22 +215,65 @@ impl SessionPort for MockAppSession {
                 format!("SetAspect({asp:?})")
             }
             Command::SetVolume(vol) => {
-                self.state.volume = *vol;
+                let max = self
+                    .state
+                    .max_volume
+                    .max(iris_core::settings::DEFAULT_MAX_VOLUME);
+                self.state.volume = vol.clamp(0., max);
+                if self.state.volume > 0. && self.state.muted {
+                    self.state.muted = false;
+                }
                 format!("SetVolume({vol:.1})")
+            }
+            Command::SetVolumeBoost(en) => {
+                self.state.max_volume = if *en {
+                    iris_core::settings::BOOST_MAX_VOLUME
+                } else {
+                    iris_core::settings::DEFAULT_MAX_VOLUME
+                };
+                if !*en && self.state.volume > iris_core::settings::DEFAULT_MAX_VOLUME {
+                    self.state.volume = iris_core::settings::DEFAULT_MAX_VOLUME;
+                }
+                format!("SetVolumeBoost({en})")
             }
             Command::SetLoop(on) => {
                 self.state.loop_file = *on;
                 format!("SetLoop({on})")
             }
-            Command::SetPaused(p) => {
-                self.state.paused = *p;
-                if !*p {
+            Command::TogglePlayback => {
+                if !self.async_pause {
+                    self.state.paused = !self.state.paused;
                     self.state.ended = false;
+                }
+                "TogglePlayback".into()
+            }
+            Command::SetPaused(p) => {
+                if !self.async_pause {
+                    self.state.paused = *p;
+                    if !*p {
+                        self.state.ended = false;
+                    }
                 }
                 format!("SetPaused({p})")
             }
             Command::SeekAbsolute(s) => format!("SeekAbsolute({s:.1})"),
             Command::SetAudioDevice(dev) => format!("SetAudioDevice({dev})"),
+            Command::SetAudioEqPreset(preset) => {
+                self.state.audio_eq_preset = *preset;
+                format!("SetAudioEqPreset({preset:?})")
+            }
+            Command::SetVideoEq {
+                brightness,
+                contrast,
+                saturation,
+                gamma,
+            } => {
+                self.state.eq_brightness = *brightness;
+                self.state.eq_contrast = *contrast;
+                self.state.eq_saturation = *saturation;
+                self.state.eq_gamma = *gamma;
+                format!("SetVideoEq({brightness},{contrast},{saturation},{gamma})")
+            }
             _ => "Command".into(),
         };
         self.commands.push(tag);
@@ -274,7 +343,7 @@ impl SessionPort for MockAppSession {
     }
 
     fn stop(&mut self) -> Result<()> {
-        self.state.loaded = false;
+        self.loaded = false;
         Ok(())
     }
 
@@ -282,7 +351,7 @@ impl SessionPort for MockAppSession {
         if self.has_scoped {
             self.has_scoped = false;
             self.local_path = None;
-            self.state.loaded = false;
+            self.loaded = false;
         }
     }
 
@@ -327,7 +396,6 @@ fn build_test_app_model(
         host,
         &startup.settings().disabled_plugins,
         &startup.settings().theme_id,
-        Vec::new(),
         now,
     );
     let store = Store::load_from_dir(&store_dir);
@@ -338,7 +406,6 @@ fn build_test_app_model(
         SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
-        now,
     );
     let playback = PlaybackOrchestrator::new(MockAppSession::new(media_file.clone(), trace), now);
     let mut app = AppModel::from_parts(playback, catalog, plugins, startup.workbench);
@@ -443,7 +510,7 @@ fn photo_rating_and_colour_follow_the_original_file_across_navigation() {
     let b = dir.join("B.jpg");
     std::fs::write(&a, b"original").unwrap();
     app.playback.session_mut().kind = Some(Kind::Photo);
-    app.playback.session_mut().state.loaded = true;
+    app.playback.session_mut().loaded = true;
     for edit in [
         AnnotationEdit::Color {
             color: Some(ColorLabel::Green),
@@ -457,14 +524,19 @@ fn photo_rating_and_colour_follow_the_original_file_across_navigation() {
         } else {
             0
         };
-        let (target, uri, edit, cancel, job) =
-            app.begin_host_annotation(Some(edit)).unwrap().unwrap();
+        let pending = app.begin_host_annotation(Some(edit)).unwrap().unwrap();
+        let job_id = pending.job_id;
         assert!(app.advance_plugin_media().0);
         app.playback.session_mut().local_path = Some(b.clone());
         // Start the actual storage transaction only *after* changing the session.
-        let (result, _lease) = job.run(&target, &uri, edit.as_ref(), &cancel);
+        let (result, _lease) = pending.host_job.run(
+            &pending.target,
+            &pending.uri,
+            pending.edit.as_ref(),
+            &pending.cancel,
+        );
         assert!(result.is_ok(), "navigation cancelled a confirmed edit");
-        app.finish_host_annotation(true, result);
+        app.finish_host_annotation(job_id, true, result);
         let disk = Store::load_from_dir(&store_dir);
         for store in [&disk, app.catalog.store()] {
             let saved = store.annotations(&MediaUri::Local(a.clone())).unwrap();
@@ -484,9 +556,9 @@ fn photo_edits_are_rejected_during_local_and_remote_loads_and_before_decode() {
     let (mut app, _, store_dir, _) = build_test_app_model(&dir, Rc::default());
     app.playback.session_mut().kind = Some(Kind::Photo);
     let rate = Some(AnnotationEdit::Rating { rating: 4 });
-    app.playback.session_mut().state.loaded = false;
+    app.playback.session_mut().loaded = false;
     assert!(app.begin_host_annotation(rate.clone()).is_err());
-    app.playback.session_mut().state.loaded = true;
+    app.playback.session_mut().loaded = true;
     app.begin_local_open(Some(dir.join("B.jpg")));
     assert!(app.begin_host_annotation(rate.clone()).is_err());
     app.cancel_in_flight_media_loads();
@@ -529,9 +601,9 @@ fn photo_navigation_cancels_reads_and_privacy_and_shutdown_still_cancel_writes()
         if boundary != "video" {
             app.playback.session_mut().kind = Some(Kind::Photo);
         }
-        app.playback.session_mut().state.loaded = true;
+        app.playback.session_mut().loaded = true;
         let edit = (boundary != "refresh").then_some(AnnotationEdit::Rating { rating: 4 });
-        let (target, uri, edit, cancel, job) = app.begin_host_annotation(edit).unwrap().unwrap();
+        let pending = app.begin_host_annotation(edit).unwrap().unwrap();
         match boundary {
             "refresh" | "video" => assert!(app.advance_plugin_media().0),
             "privacy" => {
@@ -540,7 +612,12 @@ fn photo_navigation_cancels_reads_and_privacy_and_shutdown_still_cancel_writes()
             "shutdown" => app.shutdown_plugins(),
             _ => unreachable!(),
         }
-        let (result, _lease) = job.run(&target, &uri, edit.as_ref(), &cancel);
+        let (result, _lease) = pending.host_job.run(
+            &pending.target,
+            &pending.uri,
+            pending.edit.as_ref(),
+            &pending.cancel,
+        );
         assert!(matches!(result, Err(ErrorCode::Cancelled)), "{boundary}");
         assert!(!store_dir.join("annotations.json").exists());
     }
@@ -697,6 +774,18 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
     app.set_on_eof(OnEof::Loop);
     let (audio_out, _) = app.set_audio_device("dac-usb".into());
     assert!(audio_out.error.is_none());
+    let (eq_out, _) = app.set_video_eq(EqChannel::Brightness, 12);
+    assert!(eq_out.error.is_none());
+    let persisted = Settings::load_from(&settings_file);
+    assert_eq!(
+        (
+            persisted.video_eq_brightness,
+            persisted.video_eq_contrast,
+            persisted.video_eq_saturation,
+            persisted.video_eq_gamma,
+        ),
+        (12, 0, 0, 0)
+    );
     let (next_sort, _) = app.cycle_sort();
     assert_eq!(
         Some((app.settings().sort_by, app.settings().sort_order)),
@@ -725,7 +814,7 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
     assert_eq!(app.settings().window_frame, WindowFrame::Standard);
     assert_eq!(app.settings().dock_style, DockStyle::Standard);
     assert_eq!(app.effective_osd_anchor(), OsdAnchor::TopCenter);
-    assert!(!app.settings().always_on_top);
+    assert!(!app.settings().always_on_top_mode.should_pin(false));
     assert_eq!(app.settings().ui_size, UiSize::Standard);
     assert!(app.settings().ui_font.is_empty());
     assert!(app.settings().mono_font.is_empty());
@@ -747,6 +836,10 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
 
     // 5. Two-phase shutdown coordinator enforces `VideoSurface` drop strictly BEFORE `Session::shutdown()`
     // while persisting `Store` progress and `settings.conf` first.
+    let session = app.playback.session_mut();
+    session.state.paused = false;
+    session.state.ended = false;
+    session.commands.clear();
     let mut coord = WindowShutdownCoordinator::default();
     let run_window_shutdown = |coord: &mut WindowShutdownCoordinator,
                                app: &mut AppModel<MockAppSession>| {
@@ -759,7 +852,6 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
                 fullscreen: false,
             }),
             true,
-            now,
             || trace.borrow_mut().push("sleep_preventer_off"),
             || trace.borrow_mut().push("media_keys_drop"),
             || trace.borrow_mut().push("video_surface_drop"),
@@ -769,6 +861,7 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
     assert!(run_window_shutdown(&mut coord, &mut app));
     // Re-entrant quit / Drop invocations are strict no-ops.
     assert!(!run_window_shutdown(&mut coord, &mut app));
+    assert_eq!(app.playback.session().commands, ["SetPaused(true)"]);
     assert!(
         app.plugins()
             .window()
@@ -809,18 +902,14 @@ fn shutdown_persists_fullscreen_and_respects_disabled_remember_window_size() {
     let dir = TempAppDir::new("window-mode-shutdown");
     let trace = Rc::new(RefCell::new(Vec::new()));
     let (mut app, settings_file, _, _) = build_test_app_model(&dir, Rc::clone(&trace));
-    let now = Instant::now();
 
     // Fullscreen takes precedence over maximized on shutdown persistence.
-    app.persist_shutdown_state(
-        Some(WindowStateSnapshot {
-            normal_origin: Some((180.0, 110.0)),
-            normal_size: Some((1400.0, 820.0)),
-            maximized: true,
-            fullscreen: true,
-        }),
-        now,
-    );
+    app.persist_shutdown_state(Some(WindowStateSnapshot {
+        normal_origin: Some((180.0, 110.0)),
+        normal_size: Some((1400.0, 820.0)),
+        maximized: true,
+        fullscreen: true,
+    }));
     let saved = Settings::load_from(&settings_file);
     assert_eq!(saved.window_x, Some(180.0));
     assert_eq!(saved.window_y, Some(110.0));
@@ -832,15 +921,12 @@ fn shutdown_persists_fullscreen_and_respects_disabled_remember_window_size() {
     // Turning off `remember_window_size` prevents later shutdowns from mutating window geometry.
     assert!(app.workbench_mut().set_remember_window_size(false).changed);
     app.shutdown_plugins();
-    app.persist_shutdown_state(
-        Some(WindowStateSnapshot {
-            normal_origin: Some((0.0, 0.0)),
-            normal_size: Some((900.0, 600.0)),
-            maximized: false,
-            fullscreen: false,
-        }),
-        now,
-    );
+    app.persist_shutdown_state(Some(WindowStateSnapshot {
+        normal_origin: Some((0.0, 0.0)),
+        normal_size: Some((900.0, 600.0)),
+        maximized: false,
+        fullscreen: false,
+    }));
     let after_disabled = Settings::load_from(&settings_file);
     assert!(!after_disabled.remember_window_size);
     assert_eq!(after_disabled.window_width, Some(1400.0));
@@ -1143,10 +1229,14 @@ fn locale_preference_resolves_and_propagates_across_controllers() {
         Some("Speed · 1.50×")
     );
     assert_eq!(app.catalog().sidebar_header_title(), "Local Folder");
-    let tr = app.on_updater_event(UpdaterEvent::StateChanged(UpdaterState::UpToDate {
-        current_version: "0.0.10".into(),
-        manual: true,
-    }));
+    app.updater.set_active_job_id_for_test(Some(1));
+    let tr = app.on_updater_event(UpdaterEvent::StateChanged {
+        job_id: 1,
+        state: UpdaterState::UpToDate {
+            current_version: "0.0.10".into(),
+            manual: true,
+        },
+    });
     assert_eq!(
         tr.toast.as_ref().map(|(msg, _)| msg.as_str()),
         Some("Already up to date (v0.0.10)")
@@ -1233,7 +1323,7 @@ fn package_model_plugin_zip(
         "version": "0.1.0",
         "protocol": 2,
         "abi": 2,
-        "api_version": "0.0.2",
+        "api_version": iris_api::PLUGIN_API_VERSION,
         "entry": "plugin.wasm",
         "permissions": perms,
         "commands": commands,
@@ -1272,6 +1362,16 @@ fn install_plugin_with_grants(
         .window()
         .approve_review(review_id, grants, false)
         .expect("approve review");
+    wait_until_app("plugin installed", || {
+        let _ = app.poll_plugins(Instant::now());
+        !app.plugins().has_host_consent()
+            && app.plugins().list().iter().any(|p| {
+                p.id == plugin_id && matches!(p.status, PluginStatus::Dormant | PluginStatus::Ready)
+            })
+    });
+    if !app.plugins().is_ready(plugin_id) {
+        let _ = app.activate_plugin(plugin_id);
+    }
     wait_until_app("plugin ready", || {
         let _ = app.poll_plugins(Instant::now());
         !app.plugins().has_host_consent()
@@ -1420,7 +1520,7 @@ fn theme_layout_is_only_a_suggestion_with_permission_denial_and_reset_appearance
     assert_eq!(app.settings().window_frame, WindowFrame::Standard);
     assert_eq!(app.settings().dock_style, DockStyle::Standard);
     assert_eq!(app.effective_osd_anchor(), OsdAnchor::TopCenter);
-    assert!(!app.settings().always_on_top);
+    assert!(!app.settings().always_on_top_mode.should_pin(false));
     assert_eq!(app.settings().ui_size, UiSize::Standard);
     assert!(app.settings().ui_font.is_empty());
     assert!(app.settings().mono_font.is_empty());
@@ -1575,7 +1675,7 @@ fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_sin
     let fire_eof = |app: &mut AppModel<MockAppSession>, path: &Path, loop_file: bool| {
         let sess = app.playback.session_mut();
         sess.local_path = Some(path.to_path_buf());
-        sess.state.loaded = true;
+        sess.loaded = true;
         sess.state.duration = 120.0;
         sess.state.ended = false;
         sess.state.loop_file = loop_file;
@@ -1770,12 +1870,30 @@ fn effective_shell_config_follows_settings_and_takes_only_appearance_from_theme(
         FitWindowToVideoPreference::Off,
     );
 
-    // 1. Defaults: titlebar docked, standard dock, no fit.
+    // 1. Defaults: titlebar docked, standard dock, auto timeline visibility, no fit.
     let default_cfg = EffectiveShellConfig::resolve(&std_settings, None);
     assert_eq!(default_cfg.frame, WindowFrame::Standard);
     assert_eq!(default_cfg.dock_style, DockStyle::Standard);
+    assert_eq!(
+        default_cfg.timeline_visibility,
+        iris_core::settings::TimelineVisibility::Auto
+    );
     assert!(!default_cfg.hide_dividers);
     assert!(!default_cfg.fit_window_to_video);
+
+    // 1b. Timeline visibility propagates from user settings untouched by themes.
+    for vis in [
+        iris_core::settings::TimelineVisibility::Auto,
+        iris_core::settings::TimelineVisibility::Always,
+        iris_core::settings::TimelineVisibility::Never,
+    ] {
+        let with_vis = Settings {
+            timeline_visibility: vis,
+            ..std_settings.clone()
+        };
+        let resolved = EffectiveShellConfig::resolve(&with_vis, None);
+        assert_eq!(resolved.timeline_visibility, vis);
+    }
 
     // 2. Frame and dock combine independently.
     let frameless_std = EffectiveShellConfig::resolve(
@@ -1840,7 +1958,7 @@ fn advance_plugin_media_and_resolve_started_stop_scoped_playback_and_clear_now_p
     let now = Instant::now();
 
     app.playback_mut().session_mut().has_scoped = true;
-    app.playback_mut().session_mut().state.loaded = true;
+    app.playback_mut().session_mut().loaded = true;
     app.playback_mut().session_mut().state.paused = false;
     assert!(app.playback().should_prevent_sleep());
 
@@ -1848,7 +1966,7 @@ fn advance_plugin_media_and_resolve_started_stop_scoped_playback_and_clear_now_p
     assert!(ok);
     assert!(out.domain.playback_changed);
     assert!(!app.playback().session().has_scoped_stream());
-    assert!(!app.playback().session().state().loaded);
+    assert!(!app.playback().session().is_loaded());
     assert!(!app.playback().should_prevent_sleep());
 
     let (loading_gen, np_update) =
@@ -1873,7 +1991,7 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
         "version": "0.1.0",
         "protocol": 2,
         "abi": 2,
-        "api_version": "0.0.2",
+        "api_version": iris_api::PLUGIN_API_VERSION,
         "entry": null,
         "permissions": ["ui_theme"],
         "theme": {
@@ -2038,13 +2156,16 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
     let _ = app
         .switch_preset("study", Some((1280., 800.)), now)
         .expect("switch to study");
+    assert!(app.settings().dock_precision_controls);
     assert_eq!(app.settings().seek_step, 3.0);
     assert_eq!(app.settings().on_eof, OnEof::Pause);
+    assert!(!app.workbench().baseline_settings().dock_precision_controls);
     assert_eq!(app.workbench().baseline_settings().seek_step, 12.0);
 
     let reset = app.reset_appearance(now);
     assert_eq!(app.settings().active_preset, "default");
     assert_eq!(app.settings().theme_id, "graphite");
+    assert!(!app.settings().dock_precision_controls);
     assert_eq!(app.settings().seek_step, 12.0);
     assert_eq!(app.settings().on_eof, OnEof::Next);
     assert_eq!(app.workbench().baseline_settings().seek_step, 12.0);
@@ -2076,7 +2197,7 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
             "version": "0.1.0",
             "protocol": 2,
             "abi": 2,
-            "api_version": "0.0.2",
+            "api_version": iris_api::PLUGIN_API_VERSION,
             "entry": null,
             "permissions": [],
             "preset": {
@@ -2128,7 +2249,7 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
             "version": "0.1.0",
             "protocol": 2,
             "abi": 2,
-            "api_version": "0.0.2",
+            "api_version": iris_api::PLUGIN_API_VERSION,
             "entry": null,
             "permissions": ["ui_theme"],
             "theme": { "name": "Temp Theme", "accent": "#FF55AA" },
@@ -2282,6 +2403,7 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
     wb.persist_shutdown_baseline(
         100.0,
         1.0,
+        false,
         Some(WindowStateSnapshot {
             normal_origin: Some((100.0, 100.0)),
             normal_size: Some((648.0, 370.0)),
@@ -2303,11 +2425,13 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
     let (mut app, _, _, _) = build_test_app_model(&dir, trace);
     let now = Instant::now();
 
-    // 1. Default workspace fallback name respects English locale.
+    // 1. Built-in & default workspace names respect English locale.
     app.set_system_locale_tag(Some("en-US".into()));
-    let _ = app
+    let to_cinema = app
         .switch_preset("cinema", Some((1280., 800.)), now)
         .expect("switch to cinema");
+    assert_eq!(to_cinema.active_preset_name, "Cinema");
+    assert_eq!(app.active_preset_display_name().as_deref(), Some("Cinema"));
     let back_default = app
         .switch_preset("default", Some((1280., 800.)), now)
         .expect("switch back to default");
@@ -2352,7 +2476,7 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
             "version": "1.0.0",
             "protocol": 2,
             "abi": 2,
-            "api_version": "0.0.2",
+            "api_version": iris_api::PLUGIN_API_VERSION,
             "entry": null,
             "permissions": ["ui_theme"],
             "theme": {
@@ -2398,7 +2522,7 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
             "version": "1.0.0",
             "protocol": 2,
             "abi": 2,
-            "api_version": "0.0.2",
+            "api_version": iris_api::PLUGIN_API_VERSION,
             "entry": null,
             "permissions": [],
             "theme": { "name": "Unauthorized Theme" }
@@ -2453,7 +2577,7 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
             "version": "1.0.0",
             "protocol": 2,
             "abi": 2,
-            "api_version": "0.0.2",
+            "api_version": iris_api::PLUGIN_API_VERSION,
             "entry": null,
             "permissions": ["media_source"],
             "preset": { "name": "Src" }
@@ -2589,7 +2713,6 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
             Arc::clone(&gh_updater),
             &wb.settings().disabled_plugins,
             &wb.settings().theme_id,
-            Vec::new(),
             now,
         );
         let catalog = CatalogController::with_stores(
@@ -2598,7 +2721,6 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
             SidebarMode::Browse,
             SortBy::Name,
             SortOrder::Asc,
-            now,
         );
         let playback = PlaybackOrchestrator::new(MockAppSession::new(media, trace), now);
         AppModel::from_parts(playback, catalog, plugins, wb)
@@ -2615,7 +2737,7 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
     assert!(win_a.window_occupancy().is_protected());
     win_a.playback.session_mut().kind = Some(Kind::Photo);
     assert_eq!(win_a.window_occupancy(), crate::WindowOccupancy::Photo);
-    assert!(!win_a.window_occupancy().is_protected());
+    assert!(win_a.window_occupancy().is_protected());
     win_a.playback.session_mut().kind = Some(Kind::Audio);
     win_a.playback.session_mut().state.paused = false;
     win_a.playback.session_mut().state.ended = false;
@@ -2631,13 +2753,13 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
     );
     assert!(!win_a.window_occupancy().is_protected());
     win_a.playback.session_mut().kind = None;
-    win_a.playback.session_mut().state.loaded = false;
+    win_a.playback.session_mut().loaded = false;
     win_a.playback.session_mut().local_path = None;
     assert_eq!(win_a.window_occupancy(), crate::WindowOccupancy::Idle);
     assert!(!win_a.window_occupancy().is_protected());
     // Restore video state for shutdown progress flush check.
     win_a.playback.session_mut().kind = Some(Kind::Video);
-    win_a.playback.session_mut().state.loaded = true;
+    win_a.playback.session_mut().loaded = true;
     win_a.playback.session_mut().local_path = Some(video_a.clone());
     win_a.playback.session_mut().state.time_pos = 33.0;
     win_a.playback.session_mut().state.duration = 120.0;
@@ -2656,7 +2778,6 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
             fullscreen: false,
         }),
         false,
-        Instant::now(),
         || trace_a.borrow_mut().push("sleep_off"),
         || trace_a.borrow_mut().push("media_keys_off"),
         || trace_a.borrow_mut().push("surface_drop"),
@@ -2698,7 +2819,6 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
             fullscreen: false,
         }),
         true,
-        Instant::now(),
         || trace_b.borrow_mut().push("sleep_off"),
         || trace_b.borrow_mut().push("media_keys_off"),
         || trace_b.borrow_mut().push("surface_drop"),
@@ -2743,7 +2863,6 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
             Arc::clone(&gh_updater),
             &wb.settings().disabled_plugins,
             &wb.settings().theme_id,
-            Vec::new(),
             now,
         );
         let catalog = CatalogController::with_stores(
@@ -2752,7 +2871,6 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
             SidebarMode::Browse,
             SortBy::Name,
             SortOrder::Asc,
-            now,
         );
         let trace = Rc::new(RefCell::<Vec<&'static str>>::default());
         let playback = PlaybackOrchestrator::new(MockAppSession::new(media.clone(), trace), now);
@@ -2771,7 +2889,7 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
             "id": "vendor.dyn-preset",
             "name": "Dynamic Preset Plugin",
             "version": "1.0.0",
-            "api_version": "0.0.2",
+            "api_version": iris_api::PLUGIN_API_VERSION,
             "protocol": 2,
             "abi": 2,
             "entry": null,
@@ -2987,7 +3105,7 @@ fn unified_playback_modes_cycle_toggle_loop_queue_stop_after_current_and_snapsho
     //     must not misreport `effective_playback_mode() == OnEof::Loop`.
     let _ = app.set_playback_mode(OnEof::Next);
     let _ = app.set_playback_mode(OnEof::Loop);
-    app.playback.session_mut().state.loaded = true;
+    app.playback.session_mut().loaded = true;
     app.playback.session_mut().state.loop_file = false;
     assert_eq!(app.effective_playback_mode(), OnEof::Next);
     app.playback.session_mut().state.is_live = true;
@@ -3046,12 +3164,12 @@ fn privacy_round_trip_restores_queue_and_fences_late_work_and_progress() {
     assert_ne!(app.privacy_epoch(), epoch);
     assert!(!app.playback.accept_prepared_load(generation));
     assert!(app.push_queue_item(item("after")));
-    app.persist_shutdown_state(None, Instant::now());
+    app.persist_shutdown_state(None);
     let saved = iris_core::store::QueueStore::load_from(&path);
     assert_eq!(saved.items(), &[item("before"), item("after")]);
     assert_eq!(Store::load_from_dir(&store).resume_path(&media), 0.);
     app.finish_media_open();
-    app.save_current_progress_sync(Instant::now());
+    app.save_current_progress_sync();
     assert!(Store::load_from_dir(&store).resume_path(&media) > 60.);
     app.shutdown_plugins();
     drop(app);
@@ -3110,7 +3228,7 @@ fn privacy_backup_switch_does_not_make_private_playback_a_public_return_target()
         matches!(app.step_media(1, false, Instant::now()), StepAction::OpenMediaUri { uri, .. } if uri == public.uri)
     );
     assert!(app.catalog.queue_return_anchor().is_none());
-    app.persist_shutdown_state(None, Instant::now());
+    app.persist_shutdown_state(None);
     assert_eq!(
         iris_core::store::QueueStore::load_from(&store.join("queue.json")).items(),
         &[public]
@@ -3144,7 +3262,6 @@ fn importing_privacy_settings_fences_both_windows_once_and_preserves_the_public_
         Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled()),
         &wb.settings().disabled_plugins,
         &wb.settings().theme_id,
-        Vec::new(),
         now,
     );
     let mut peer = AppModel::from_parts(
@@ -3155,7 +3272,6 @@ fn importing_privacy_settings_fences_both_windows_once_and_preserves_the_public_
             SidebarMode::Browse,
             SortBy::Name,
             SortOrder::Asc,
-            now,
         ),
         plugins,
         wb,
@@ -3225,7 +3341,6 @@ fn privacy_mode_keeps_queue_json_memory_only_across_mutations_and_shutdown() {
     let dir = TempAppDir::new("privacy-queue");
     let trace = Rc::new(RefCell::new(Vec::new()));
     let (mut app, _, store_dir, media) = build_test_app_model(&dir, trace);
-    let now = Instant::now();
     let queue_file = store_dir.join("queue.json");
 
     let clip_a = dir.join("secret-a.mp4");
@@ -3275,14 +3390,13 @@ fn privacy_mode_keeps_queue_json_memory_only_across_mutations_and_shutdown() {
     );
 
     // Sync progress and full shutdown must also keep queue.json untouched in privacy mode.
-    app.save_current_progress_sync(now);
+    app.save_current_progress_sync();
     assert!(!queue_file.exists());
     let mut coord = WindowShutdownCoordinator::default();
     assert!(app.shutdown_with_coordinator_and_persist(
         &mut coord,
         None,
         false,
-        now,
         || {},
         || {},
         || {},
@@ -3336,21 +3450,14 @@ fn write_blocked_configs_reports_corrupt_queue_records_recent_and_import_guards_
             .expect("open host"),
     );
     let gh_updater = Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled());
-    let (plugins, _wake) = PluginController::open_shared_window(
-        Arc::clone(&host),
-        gh_updater,
-        &[],
-        "graphite",
-        Vec::new(),
-        now,
-    );
+    let (plugins, _wake) =
+        PluginController::open_shared_window(Arc::clone(&host), gh_updater, &[], "graphite", now);
     let catalog = CatalogController::with_stores(
         LocationStore::load_from(&locations_file),
         Store::load_from_dir(&store_dir),
         SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
-        now,
     );
     let trace = Rc::new(RefCell::<Vec<&'static str>>::default());
     let playback = PlaybackOrchestrator::new(MockAppSession::new(media, trace), now);
@@ -3458,7 +3565,7 @@ fn folder_skip_single_and_batch_preserve_resume_until_a_real_eof() {
     app.process_session_updates(vec![SessionEvent::Position(0.)], false, now);
     assert_eq!(app.playback.session().commands, ["SeekAbsolute(35.0)"]);
     app.playback.session_mut().state.time_pos = 67.;
-    app.save_current_progress_sync(now);
+    app.save_current_progress_sync();
     let resume = app.catalog.resume_for_local(true, Some(&media));
     assert_eq!(resume, 67.);
 
@@ -3493,7 +3600,7 @@ fn folder_skip_single_and_batch_preserve_resume_until_a_real_eof() {
             shuffle: false
         }
     );
-    app.save_current_progress_sync(now);
+    app.save_current_progress_sync();
     assert_eq!(Store::load_from_dir(&profile).resume_path(&media), 0.);
     assert!(matches!(
         app.step_media_with_mode(1, false, false, now),
@@ -3505,4 +3612,854 @@ fn folder_skip_single_and_batch_preserve_resume_until_a_real_eof() {
         EofOutcome::None
     );
     app.shutdown_plugins();
+}
+
+#[test]
+fn apply_plugin_playback_stopped_clears_playback_orchestrator_and_rebuilds_rows() {
+    use crate::plugins::PluginSideEffect;
+    use iris_core::ownership::{AutomationOutcome, ControlledStateKey};
+    use iris_core::store::FolderSkip;
+
+    let dir = TempAppDir::new("plugin-stop-model-reset");
+    let (mut app, _, _, media) = build_test_app_model(&dir, Default::default());
+    let now = Instant::now();
+    let folder = media.parent().unwrap().to_path_buf();
+    let scan = iris_core::library::scan_local_or_share(&folder);
+    app.catalog.set_local_directory(
+        iris_core::catalog::LocalDirectory {
+            folder: Some(folder.clone()),
+            entries: scan.entries,
+            subfolders: scan.subfolders,
+        },
+        &app.plugins,
+        Some(&MediaUri::Local(media.clone())),
+        Some(&media),
+    );
+    app.finish_local_media_open(0.0);
+    assert!(app.set_folder_skip(
+        &folder,
+        FolderSkip::default(),
+        FolderSkip {
+            intro_seconds: 15,
+            outro_seconds: 5,
+        }
+    ));
+    let (auto_out, _, _) =
+        app.apply_plugin_automation_command("vendor.auto", "r1", Command::SetSpeed(1.5));
+    assert_eq!(auto_out, AutomationOutcome::Applied);
+    assert!(app.playback_ownership().is_speed_owned_by_automation());
+    assert!(app.current_folder_skip().is_some());
+    assert_eq!(app.catalog().current_playable_number(), Some(1));
+
+    // Simulate `StopPlayback` stopping session and delivering `PlaybackStopped` side effect.
+    let _ = app.playback.session_mut().stop();
+    app.playback.session_mut().local_path = None;
+    app.apply_plugin_media_side_effect(&PluginSideEffect::PlaybackStopped, now);
+
+    assert!(!app.playback_ownership().is_speed_owned_by_automation());
+    assert!(
+        !app.playback_ownership()
+            .is_manual_takeover(ControlledStateKey::PlaybackSpeed)
+    );
+    assert_eq!(app.current_folder_skip(), None);
+    assert_eq!(app.catalog().current_playable_number(), None);
+    app.shutdown_plugins();
+}
+
+#[test]
+fn safe_mode_profile_import_preserves_plugin_theme_and_skips_plugin_preset_replay() {
+    let dir = TempAppDir::new("safe-mode-import-guard");
+    let settings_file = dir.join("settings.conf");
+    let keymap_file = dir.join("keymap.json");
+    let presets_file = dir.join("presets.json");
+    let locations_file = dir.join("locations.json");
+    let store_dir = dir.join("store");
+    let media = dir.join("clip.mp4");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::write(&media, b"mp4").unwrap();
+
+    let now = Instant::now();
+    let wb =
+        StartupWorkbench::from_paths_with_presets(settings_file.clone(), keymap_file, presets_file)
+            .workbench;
+    let safe_host = Arc::new(PluginHost::open_safe_mode(Some(dir.path.clone())));
+    let (plugins, _wake) = PluginController::open_safe_mode_window(Arc::clone(&safe_host), now);
+    let catalog = CatalogController::with_stores(
+        LocationStore::load_from(&locations_file),
+        Store::load_from_dir(&store_dir),
+        SidebarMode::Browse,
+        SortBy::Name,
+        SortOrder::Asc,
+    );
+    let playback = PlaybackOrchestrator::new(MockAppSession::new(media, Default::default()), now);
+    let mut app = AppModel::from_parts(playback, catalog, plugins, wb);
+    assert!(app.is_safe_mode());
+
+    let bundle = br#"{
+        "schema_version": 1,
+        "app_version": "0.0.43",
+        "sections": {
+            "settings_conf": "theme_id = plugin:vendor.paper\nactive_preset = plugin:vendor.work\ndisabled_plugins = vendor.foo\n"
+        }
+    }"#;
+    let sel = iris_core::backup::BackupSelection {
+        settings: true,
+        keymap: false,
+        bookmarks: false,
+        presets: false,
+    };
+    let (outcome, _) = app
+        .import_profile_bundle_bytes(bundle, sel, now)
+        .expect("safe mode profile import succeeds");
+    assert!(outcome.settings_changed);
+    assert_eq!(
+        Settings::load_from(&settings_file).theme_id,
+        "plugin:vendor.paper",
+        "Safe Mode import must NOT clobber imported plugin theme_id back to graphite"
+    );
+    assert_eq!(
+        Settings::load_from(&settings_file).active_preset,
+        "plugin:vendor.work"
+    );
+    assert!(
+        app.workbench.pending_startup_preset.is_none(),
+        "Safe Mode import must not schedule plugin preset activation"
+    );
+
+    app.shutdown_plugins();
+}
+
+#[test]
+fn toggle_single_loop_never_clobbers_saved_on_eof_when_live_loop_desyncs() {
+    let dir = TempAppDir::new("toggle-single-loop-desync");
+    let (mut app, _, _, _) = build_test_app_model(&dir, Default::default());
+
+    let _ = app.set_playback_mode(OnEof::RepeatAll);
+    assert_eq!(app.settings().on_eof, OnEof::RepeatAll);
+
+    // Enable single loop -> saves RepeatAll as `last_non_loop_on_eof`.
+    assert_eq!(app.toggle_single_loop().0, OnEof::Loop);
+    assert_eq!(app.settings().on_eof, OnEof::Loop);
+    assert!(app.playback_view().state().loop_file);
+
+    // Simulate external mpv desync where live `loop_file` dropped to false while `settings.on_eof`
+    // is still `OnEof::Loop`.
+    app.playback.session_mut().state.loop_file = false;
+
+    // Re-enabling single loop must NOT overwrite `last_non_loop_on_eof` with `OnEof::Loop`.
+    assert_eq!(app.toggle_single_loop().0, OnEof::Loop);
+    assert!(app.playback_view().state().loop_file);
+
+    // Disabling single loop must restore `OnEof::RepeatAll` (not fall back to `OnEof::Pause`).
+    assert_eq!(app.toggle_single_loop().0, OnEof::RepeatAll);
+    assert_eq!(app.settings().on_eof, OnEof::RepeatAll);
+    assert!(!app.playback_view().state().loop_file);
+
+    app.shutdown_plugins();
+}
+
+#[test]
+fn exclusive_playback_coordinates_two_windows_across_opens_photos_and_slow_loads() {
+    use crate::plugins::PluginSideEffect;
+
+    let now = Instant::now();
+    let dir1 = TempAppDir::new("exclusive-w1");
+    let dir2 = TempAppDir::new("exclusive-w2");
+    let (mut w1, _, _, media1) = build_test_app_model(&dir1, Rc::default());
+    let (mut w2, _, _, _) = build_test_app_model(&dir2, Rc::default());
+    w1.playback.session_mut().async_pause = true;
+    w2.playback.session_mut().async_pause = true;
+    w1.playback.session_mut().commands.clear();
+    w2.playback.session_mut().commands.clear();
+
+    // 1. Window 1 is actively playing Video; Window 2 opens a Photo -> never claims or yields Window 1.
+    assert!(w1.holds_active_playback_claim());
+    let photo_gen = w2.begin_local_open(Some(dir2.join("still.jpg")));
+    assert!(w2.playback.accept_prepared_load(photo_gen));
+    w2.playback.session_mut().kind = Some(Kind::Photo);
+    w2.playback.session_mut().loaded = true;
+    w2.playback.session_mut().state.paused = false;
+    w2.finish_media_open();
+    assert!(!w2.should_claim_playback_after_open());
+    assert!(!w2.holds_active_playback_claim());
+    assert!(w1.playback.session().commands.is_empty());
+
+    // 2. Window 2 opens a Video unpaused -> claims playback and silently yields Window 1.
+    let vid2_gen = w2.begin_local_open(Some(dir2.join("cut-in.mp4")));
+    assert!(w2.playback.accept_prepared_load(vid2_gen));
+    w2.playback.session_mut().kind = Some(Kind::Video);
+    w2.playback.session_mut().loaded = false;
+    w2.playback.session_mut().state.paused = false;
+    w2.finish_media_open();
+    assert!(w2.should_claim_playback_after_open());
+    assert!(w2.holds_active_playback_claim());
+    assert!(w1.yield_playback_to_sibling());
+    assert_eq!(w1.playback.session().commands, ["SetPaused(true)"]);
+    assert!(!w1.holds_active_playback_claim());
+    // Yielding a photo window is a no-op.
+    w1.playback.session_mut().kind = Some(Kind::Photo);
+    assert!(!w1.yield_playback_to_sibling());
+    w1.playback.session_mut().kind = Some(Kind::Video);
+    let _ = w1.process_session_updates(vec![SessionEvent::Paused(true)], false, now);
+
+    // 3. Slow remote load on Window 1 yielded while probing stays paused on completion.
+    w1.playback.session_mut().commands.clear();
+    let (remote_gen, _cancel, _slot) = w1.begin_remote_stream_open();
+    assert!(w1.has_media_load_pending());
+    assert!(w1.yield_playback_to_sibling());
+    assert!(w1.playback.accept_prepared_load(remote_gen));
+    w1.cancel_remote_media_load();
+    // Simulate `open_remote` resetting the session to `Opening` unpaused before `finish_media_open`.
+    let (remote_gen2, _cancel2, _slot2) = w1.begin_remote_stream_open();
+    assert!(w1.yield_playback_to_sibling());
+    assert!(w1.playback.accept_prepared_load(remote_gen2));
+    w1.catalog.cancel_remote_load();
+    w1.playback.session_mut().kind = Some(Kind::Video);
+    w1.playback.session_mut().loaded = false;
+    w1.playback.session_mut().state.paused = false;
+    w1.finish_media_open();
+    assert_eq!(w1.playback.session().commands, ["SetPaused(true)"]);
+    assert!(!w1.should_claim_playback_after_open());
+    assert!(!w1.holds_active_playback_claim());
+    assert!(
+        !w1.process_session_updates(vec![SessionEvent::Loaded], false, now)
+            .became_actively_playing
+    );
+    let _ = w1.process_session_updates(vec![SessionEvent::Paused(true)], false, now);
+
+    // 4. Slow plugin resolve on Window 1 yielded while resolving stays paused on `MediaOpenSucceeded`.
+    w1.playback.session_mut().commands.clear();
+    let _ = w1.apply_plugin_media_side_effect(&PluginSideEffect::MediaResolveStarted, now);
+    // Simulate `has_media_load_pending()` being true during plugin resolve by passing `true` through
+    // `begin_local_open` / `playback.yield_playback(true)`.
+    assert!(w1.playback.yield_playback(true));
+    w1.playback.session_mut().kind = Some(Kind::Audio);
+    w1.playback.session_mut().loaded = false;
+    w1.playback.session_mut().state.paused = false;
+    let _ = w1.apply_plugin_media_side_effect(&PluginSideEffect::MediaOpenSucceeded, now);
+    assert_eq!(w1.playback.session().commands, ["SetPaused(true)"]);
+    assert!(!w1.should_claim_playback_after_open());
+    assert!(
+        !w1.process_session_updates(vec![SessionEvent::Loaded], false, now)
+            .became_actively_playing
+    );
+    let _ = w1.process_session_updates(vec![SessionEvent::Paused(true)], false, now);
+
+    // 5. Explicit new local open on Window 1 clears prior yield state and reclaims playback.
+    w1.playback.session_mut().commands.clear();
+    let fresh_gen = w1.begin_local_open(Some(media1));
+    assert!(w1.playback.accept_prepared_load(fresh_gen));
+    w1.playback.session_mut().kind = Some(Kind::Video);
+    w1.playback.session_mut().loaded = false;
+    w1.playback.session_mut().state.paused = false;
+    w1.finish_media_open();
+    assert!(w1.playback.session().commands.is_empty());
+    assert!(w1.should_claim_playback_after_open());
+    assert!(w1.holds_active_playback_claim());
+
+    w1.shutdown_plugins();
+    w2.shutdown_plugins();
+}
+
+#[test]
+fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
+    let dir = TempAppDir::new("exclusive-plugin");
+    let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+    app.playback.session_mut().async_pause = true;
+    app.playback.session_mut().state.paused = true;
+
+    let cmd_spec = |id: &str| CommandSpec {
+        id: id.into(),
+        title: id.into(),
+        subtitle: None,
+        shortcut_hint: None,
+        context_menu: false,
+    };
+    let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: vec![] }).unwrap();
+    let resume_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetPaused { paused: false }],
+    })
+    .unwrap();
+    let pause_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetPaused { paused: true }],
+    })
+    .unwrap();
+    let toggle_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::TogglePlayback],
+    })
+    .unwrap();
+    let resume_then_pause_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![
+            HostCommand::SetPaused { paused: false },
+            HostCommand::SetPaused { paused: true },
+        ],
+    })
+    .unwrap();
+    let stop_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::StopPlayback],
+    })
+    .unwrap();
+
+    let wat = build_simple_routed_wat(
+        &[
+            (b"cmd_resm", &resume_reply),
+            (b"cmd_paus", &pause_reply),
+            (b"cmd_togl", &toggle_reply),
+            (b"cmd_both", &resume_then_pause_reply),
+            (b"cmd_stop", &stop_reply),
+        ],
+        &empty_reply,
+    );
+    let zip = package_model_plugin_zip(
+        "demo.ctrl",
+        &[Capability::ControlPlayback],
+        &[
+            cmd_spec("cmd_resm"),
+            cmd_spec("cmd_paus"),
+            cmd_spec("cmd_togl"),
+            cmd_spec("cmd_both"),
+            cmd_spec("cmd_stop"),
+        ],
+        None,
+        &wat,
+    );
+    install_plugin_with_grants(
+        &mut app,
+        &dir,
+        "demo.ctrl",
+        &zip,
+        BTreeSet::from([Capability::ControlPlayback]),
+    );
+
+    let run_cmd = |app: &mut AppModel<MockAppSession>, cmd: &str| -> crate::PluginBatchOutcome {
+        app.playback.session_mut().commands.clear();
+        let mut combined = app.invoke_plugin_command("demo.ctrl", cmd, Instant::now());
+        wait_until_app(cmd, || {
+            let (out, _) = app.poll_plugins(Instant::now());
+            let changed = out.domain.playback_changed || !out.effects.is_empty();
+            combined.merge(out);
+            changed
+        });
+        combined
+    };
+
+    // 1. Plugin `SetPaused(false)` on paused Video claims playback and marks unpause pending.
+    let res = run_cmd(&mut app, "cmd_resm");
+    assert!(res.claimed_playback);
+    assert!(app.holds_active_playback_claim());
+    assert_eq!(app.playback.session().commands, ["SetPaused(false)"]);
+
+    // 2. Sibling yield during async unpause still pauses; stale `Paused(false)` is suppressed.
+    assert!(app.yield_playback_to_sibling());
+    assert!(!app.holds_active_playback_claim());
+    assert!(
+        !app.process_session_updates(vec![SessionEvent::Paused(false)], false, Instant::now())
+            .became_actively_playing
+    );
+    let _ = app.process_session_updates(vec![SessionEvent::Paused(true)], false, Instant::now());
+
+    // 3. Plugin `TogglePlayback` while paused claims playback; `SetPaused(true)` does not.
+    let tog = run_cmd(&mut app, "cmd_togl");
+    assert!(tog.claimed_playback);
+    assert!(app.holds_active_playback_claim());
+    let pau = run_cmd(&mut app, "cmd_paus");
+    assert!(!pau.claimed_playback);
+    assert!(!app.holds_active_playback_claim());
+    let _ = app.process_session_updates(
+        vec![SessionEvent::Paused(false), SessionEvent::Paused(true)],
+        false,
+        Instant::now(),
+    );
+
+    // 3b. Plugin `TogglePlayback` mid-yield (while `SetPaused(true)` is still in flight)
+    //     unpauses in mpv and claims playback cleanly.
+    let _ = app.process_session_updates(vec![SessionEvent::Paused(false)], false, Instant::now());
+    assert!(app.yield_playback_to_sibling());
+    assert!(!app.holds_active_playback_claim());
+    let tog_mid_yield = run_cmd(&mut app, "cmd_togl");
+    assert!(tog_mid_yield.claimed_playback);
+    assert!(app.holds_active_playback_claim());
+    let _ = app.process_session_updates(
+        vec![SessionEvent::Paused(true), SessionEvent::Paused(false)],
+        false,
+        Instant::now(),
+    );
+    let _ = app.process_session_updates(vec![SessionEvent::Paused(true)], false, Instant::now());
+
+    // 4. Same-batch `[SetPaused(false), SetPaused(true)]` never claims and suppresses stale ack.
+    let both = run_cmd(&mut app, "cmd_both");
+    assert!(!both.claimed_playback);
+    assert!(!app.holds_active_playback_claim());
+    assert!(
+        !app.process_session_updates(vec![SessionEvent::Paused(false)], false, Instant::now())
+            .became_actively_playing
+    );
+    let _ = app.process_session_updates(vec![SessionEvent::Paused(true)], false, Instant::now());
+
+    // 5. Plugin `SetPaused(false)` on a still Photo never claims playback.
+    app.playback.session_mut().kind = Some(Kind::Photo);
+    let photo_res = run_cmd(&mut app, "cmd_resm");
+    assert!(!photo_res.claimed_playback);
+    assert!(!app.holds_active_playback_claim());
+
+    // 6. Plugin `StopPlayback` clears any pending yield/unpause claim.
+    app.playback.session_mut().kind = Some(Kind::Video);
+    let _ = run_cmd(&mut app, "cmd_resm");
+    assert!(app.holds_active_playback_claim());
+    let stop = run_cmd(&mut app, "cmd_stop");
+    assert!(!stop.claimed_playback);
+    assert!(!app.holds_active_playback_claim());
+
+    app.shutdown_plugins();
+}
+
+#[test]
+fn app_model_syncs_last_non_loop_on_eof_stashes_workbench_exits_and_cancels_in_flight_play() {
+    use crate::plugins::{CatalogEntryKey, PluginSideEffect, WorkbenchEnterOutcome};
+    use iris_core::backup::BackupSelection;
+
+    let dir = TempAppDir::new("app-model-regressions");
+    let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+    let now = Instant::now();
+
+    // 1. `last_non_loop_on_eof` stays synced across `apply_workbench_sync_snapshot`,
+    //    `import_profile_bundle_bytes`, and `reset_appearance`.
+    let _ = app.set_playback_mode(OnEof::Next);
+    assert_eq!(app.last_non_loop_on_eof, OnEof::Next);
+    let mut snap = app.export_workbench_sync_snapshot();
+    snap.active_settings.on_eof = OnEof::RepeatAll;
+    let _ = app.apply_workbench_sync_snapshot(&snap);
+    assert_eq!(app.last_non_loop_on_eof, OnEof::RepeatAll);
+    assert_eq!(app.toggle_single_loop().0, OnEof::Loop);
+    assert_eq!(app.toggle_single_loop().0, OnEof::RepeatAll);
+
+    // Import bundle setting `on_eof = shuffle` updates `last_non_loop_on_eof`.
+    let bundle = br#"{
+        "schema_version": 1,
+        "app_version": "0.0.54",
+        "sections": { "settings_conf": "on_eof = shuffle\n" }
+    }"#;
+    let sel = BackupSelection {
+        settings: true,
+        keymap: false,
+        bookmarks: false,
+        presets: false,
+    };
+    let _ = app
+        .import_profile_bundle_bytes(bundle, sel, now)
+        .expect("import on_eof");
+    assert_eq!(app.last_non_loop_on_eof, OnEof::Shuffle);
+    assert_eq!(app.toggle_single_loop().0, OnEof::Loop);
+    assert_eq!(app.toggle_single_loop().0, OnEof::Shuffle);
+
+    // 2. `catalog_visits.in_flight_play` is cancelled across local/remote cancels and plugin failures.
+    let key = CatalogEntryKey::new("inst-1", "src-1", "ep-1");
+    assert!(matches!(
+        app.catalog_visits_mut()
+            .begin_play_entry("demo.plug", key.clone(), now),
+        crate::plugins::PlayEntryGate::Submit { .. }
+    ));
+    app.cancel_in_flight_media_loads();
+    assert!(app.catalog_visits().in_flight_play().is_none());
+
+    assert!(matches!(
+        app.catalog_visits_mut()
+            .begin_play_entry("demo.plug", key.clone(), now),
+        crate::plugins::PlayEntryGate::Submit { .. }
+    ));
+    app.cancel_remote_media_load();
+    assert!(app.catalog_visits().in_flight_play().is_none());
+
+    assert!(matches!(
+        app.catalog_visits_mut()
+            .begin_play_entry("demo.plug", key.clone(), now),
+        crate::plugins::PlayEntryGate::Submit { .. }
+    ));
+    let _ = app.apply_plugin_media_side_effect(&PluginSideEffect::MediaLoadCancelled, now);
+    assert!(app.catalog_visits().in_flight_play().is_none());
+
+    assert!(matches!(
+        app.catalog_visits_mut()
+            .begin_play_entry("demo.plug", key, now),
+        crate::plugins::PlayEntryGate::Submit { .. }
+    ));
+    let _ = app.apply_plugin_media_side_effect(
+        &PluginSideEffect::MediaOpenFailed { show_toast: false },
+        now,
+    );
+    assert!(app.catalog_visits().in_flight_play().is_none());
+
+    // 3. Internal custom workbench exit (e.g. `reset_appearance`) stashes `WorkbenchExitOutcome`
+    //    so `reconcile_custom_workbench()` delivers `closed_auxiliary` and `restore_normal_size`,
+    //    and uninstalling prunes `approved_custom_workbenches`.
+    let wb_zip = wave3::make_workbench_zip(
+        "vendor.stash-wb",
+        "Stash Workbench",
+        "frameless",
+        [480, 320],
+        true,
+        None,
+    );
+    let pkg = dir.join("vendor.stash-wb.irisplugin");
+    std::fs::write(&pkg, wb_zip).unwrap();
+    let _ = app.review_plugin_package(pkg);
+    wait_until_app("stash-wb review arrives", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins().review_summary().is_some()
+    });
+    let _ = app.approve_host_consent();
+    wait_until_app("stash-wb installed", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins()
+            .list()
+            .iter()
+            .any(|p| p.id == "vendor.stash-wb")
+    });
+    let prompt = match app
+        .select_custom_workbench("vendor.stash-wb", Some((1280, 720)), None)
+        .unwrap()
+    {
+        WorkbenchEnterOutcome::ConsentRequired(p) => *p,
+        other => panic!("expected consent prompt, got {other:?}"),
+    };
+    let entered = app
+        .select_custom_workbench("vendor.stash-wb", Some((1280, 720)), Some(&prompt))
+        .unwrap();
+    assert!(matches!(entered, WorkbenchEnterOutcome::Entered { .. }));
+    let _ = app.open_auxiliary_window("inspector");
+    assert!(
+        app.approved_custom_workbenches
+            .contains_key("vendor.stash-wb")
+    );
+
+    // `reset_appearance` exits the workbench internally and stashes its outcome.
+    let _ = app.reset_appearance(now);
+    assert!(app.active_custom_workbench().is_none());
+    let exit = app
+        .reconcile_custom_workbench()
+        .expect("stashed exit outcome must be delivered by reconcile_custom_workbench");
+    assert_eq!(exit.exited_plugin_id, "vendor.stash-wb");
+    assert_eq!(exit.restore_normal_size, Some((1280, 720)));
+    assert_eq!(exit.closed_auxiliary, vec!["inspector".to_owned()]);
+    assert!(app.reconcile_custom_workbench().is_none());
+
+    // Uninstalling prunes `approved_custom_workbenches`.
+    let _ = app.uninstall_plugin("vendor.stash-wb", false, now);
+    wait_until_app("stash-wb uninstalled", || {
+        let _ = app.poll_plugins(Instant::now());
+        !app.plugins()
+            .list()
+            .iter()
+            .any(|p| p.id == "vendor.stash-wb")
+    });
+    assert!(
+        !app.approved_custom_workbenches
+            .contains_key("vendor.stash-wb")
+    );
+
+    app.shutdown_plugins();
+}
+
+#[test]
+fn event_driven_progress_persistence_zero_steady_writes_and_flushes_on_all_boundaries() {
+    use std::time::Duration;
+
+    let dir = TempAppDir::new("event-driven-progress");
+    let (mut app, _, store_dir, media) = build_test_app_model(&dir, Rc::default());
+    let records_file = store_dir.join("records.tsv");
+    let now = Instant::now();
+    app.playback.session_mut().state.duration = 240.0;
+    app.playback.session_mut().state.time_pos = 0.0;
+    app.playback.session_mut().state.paused = false;
+    app.playback.session_mut().state.ended = false;
+
+    // 1. Steady-state playback ticks across 30s produce ZERO `records.tsv` writes.
+    for sec in 1..=30 {
+        let report = app.process_session_updates(
+            vec![SessionEvent::Position(sec as f64)],
+            false,
+            now + Duration::from_secs(sec),
+        );
+        assert!(!report.should_flush_progress);
+        assert_eq!(report.eof_outcome, EofOutcome::None);
+    }
+    assert!(
+        !records_file.exists(),
+        "steady playback must perform 0 records.tsv writes"
+    );
+    assert!(!app.catalog().store().is_dirty());
+
+    // 2. Pause triggers an async flush persisting 30.0s.
+    let pause_report = app.process_session_updates(
+        vec![SessionEvent::Paused(true)],
+        false,
+        now + Duration::from_secs(31),
+    );
+    assert!(pause_report.should_flush_progress);
+    let pause_intent = app
+        .flush_current_progress()
+        .expect("pause must schedule async StoreFlushIntent");
+    let pause_receipt = pause_intent.run();
+    assert!(pause_receipt.succeeded());
+    assert!(app.complete_store_flush(pause_receipt).is_none());
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 30.0);
+
+    // 3. Redundant window blur immediately after pause performs 0 writes.
+    assert!(app.flush_current_progress().is_none());
+
+    // 4. Unpause + steady playback to 48s triggers 0 writes; window blur flushes 48.0s.
+    assert!(
+        !app.process_session_updates(
+            vec![SessionEvent::Paused(false)],
+            false,
+            now + Duration::from_secs(32),
+        )
+        .should_flush_progress
+    );
+    for sec in 31..=48 {
+        assert!(
+            !app.process_session_updates(
+                vec![SessionEvent::Position(sec as f64)],
+                false,
+                now + Duration::from_secs(sec + 2),
+            )
+            .should_flush_progress
+        );
+    }
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 30.0);
+    let blur_intent = app
+        .flush_current_progress()
+        .expect("window blur must schedule async StoreFlushIntent");
+    let blur_receipt = blur_intent.run();
+    assert!(blur_receipt.succeeded());
+    assert!(app.complete_store_flush(blur_receipt).is_none());
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 48.0);
+
+    // 5. Seek flushes settled post-seek position (92.0s) without flushing stale pre-seek (55.0s).
+    assert!(
+        !app.process_session_updates(
+            vec![SessionEvent::Position(55.0), SessionEvent::Seek],
+            false,
+            now + Duration::from_secs(60),
+        )
+        .should_flush_progress
+    );
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 48.0);
+    let seek_report = app.process_session_updates(
+        vec![SessionEvent::Position(92.0)],
+        false,
+        now + Duration::from_secs(61),
+    );
+    assert!(seek_report.should_flush_progress);
+    let seek_intent = app
+        .flush_current_progress()
+        .expect("settled seek must schedule async StoreFlushIntent");
+    let seek_receipt = seek_intent.run();
+    assert!(seek_receipt.succeeded());
+    assert!(app.complete_store_flush(seek_receipt).is_none());
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 92.0);
+
+    // 6. File switch / open-next flushes synchronously before replacing media.
+    assert!(
+        !app.process_session_updates(
+            vec![SessionEvent::Position(105.0)],
+            false,
+            now + Duration::from_secs(75),
+        )
+        .should_flush_progress
+    );
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 92.0);
+    app.save_current_progress_sync();
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 105.0);
+
+    // 7. EOF flushes synchronously and clears the completed video's resume point.
+    let eof_report = app.process_session_updates(
+        vec![SessionEvent::Ended(true)],
+        false,
+        now + Duration::from_secs(80),
+    );
+    assert_ne!(eof_report.eof_outcome, EofOutcome::None);
+    assert!(!eof_report.should_flush_progress);
+    app.save_current_progress_sync();
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 0.0);
+
+    // 8. Playback stop (`StopPlayback` / `stop_active_playback`) persists current position.
+    let _ = app.process_session_updates(
+        vec![SessionEvent::Ended(false), SessionEvent::Position(77.0)],
+        false,
+        now + Duration::from_secs(90),
+    );
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 0.0);
+    app.save_current_progress_sync();
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 77.0);
+
+    // 9. Window close / app quit flushes latest steady-state progress synchronously.
+    assert!(
+        !app.process_session_updates(
+            vec![SessionEvent::Position(111.0)],
+            false,
+            now + Duration::from_secs(120),
+        )
+        .should_flush_progress
+    );
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 77.0);
+    let mut coord = WindowShutdownCoordinator::default();
+    assert!(app.shutdown_with_coordinator_and_persist(
+        &mut coord,
+        None,
+        false,
+        || {},
+        || {},
+        || {},
+    ));
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 111.0);
+}
+
+#[test]
+fn temporary_speed_boost_preserves_persisted_baseline_speed_and_persists_new_settings() {
+    use crate::playback::{HeldBoostKey, SpeedBoostInputOutcome};
+    use iris_core::preset::PresetCaptureScope;
+    use iris_core::settings::{HoldSpeedBoostRate, Settings};
+
+    let dir = TempAppDir::new("temp-speed-boost-baseline");
+    let (mut app, settings_file, _, _) = build_test_app_model(&dir, Rc::default());
+    let now = Instant::now();
+
+    // 1. Default playback settings leave hold-right boost disabled and rate at 3x.
+    assert!(!app.settings().hold_right_speed_boost);
+    assert_eq!(
+        app.settings().hold_speed_boost_rate,
+        HoldSpeedBoostRate::Three
+    );
+
+    // Toggling and selecting rate persist cleanly to `settings.conf`.
+    assert!(app.workbench_mut().toggle_hold_right_speed_boost().changed);
+    assert!(
+        app.workbench_mut()
+            .set_hold_speed_boost_rate(HoldSpeedBoostRate::TwoPointFive)
+            .changed
+    );
+    let saved_opts = Settings::load_from(&settings_file);
+    assert!(saved_opts.hold_right_speed_boost);
+    assert_eq!(
+        saved_opts.hold_speed_boost_rate,
+        HoldSpeedBoostRate::TwoPointFive
+    );
+
+    // 2. Configure remembered baseline speed `1.25x` and engage temporary `2.5x` boost.
+    assert!(app.settings().remember_speed);
+    app.playback_mut().session_mut().loaded = true;
+    app.playback_mut().session_mut().kind = Some(Kind::Video);
+    app.playback_mut().session_mut().state.paused = false;
+    assert!(app.playback_mut().set_speed(1.25).error.is_none());
+    assert_eq!(app.playback().session().state().speed, 1.25);
+
+    let key = HeldBoostKey::from_parts("d", false, false, false, false);
+    let (engaged, err) = app
+        .playback_mut()
+        .on_hold_speed_boost_key_down(key, HoldSpeedBoostRate::TwoPointFive);
+    assert!(err.is_none());
+    assert_eq!(
+        engaged,
+        SpeedBoostInputOutcome::BoostEngaged {
+            rate: HoldSpeedBoostRate::TwoPointFive,
+        }
+    );
+    assert_eq!(app.playback().session().state().speed, 2.5);
+    assert_eq!(app.playback().effective_baseline_speed(), 1.25);
+
+    // 3. Capturing a workspace preset while temporary boost is held records `1.25x`, NOT `2.5x`.
+    let scope = PresetCaptureScope {
+        layout: false,
+        playback: true,
+        window_size: false,
+        plugins: false,
+    };
+    let saved = app
+        .save_current_as_preset(
+            "Boost Safe".into(),
+            String::new(),
+            scope,
+            "Boost Safe",
+            None,
+            now,
+        )
+        .expect("save preset while boosting");
+    let captured = app
+        .find_preset(&saved.saved_id)
+        .expect("saved preset present");
+    assert_eq!(captured.playback.as_ref().and_then(|p| p.speed), Some(1.25));
+    // Saving switched onto the new preset (speed 1.25x), superseding the temporary boost.
+    assert!(!app.playback().is_temporary_speed_boost_active());
+    assert_eq!(app.playback().session().state().speed, 1.25);
+
+    // 4. Switch back to default preset (so baseline speed persistence is active), set 1.25x,
+    //    re-engage temporary 2.5x boost, and shut down while active: `persist_shutdown_state`
+    //    must persist exact baseline `1.25x`, never `2.5x`, and clear the active boost cleanly.
+    let _ = app.playback_mut().on_speed_boost_key_up("d");
+    assert!(app.switch_preset("default", None, now).is_some());
+    assert!(app.playback_mut().set_speed(1.25).error.is_none());
+    let key2 = HeldBoostKey::from_parts("d", false, false, false, false);
+    let (engaged2, err2) = app
+        .playback_mut()
+        .on_hold_speed_boost_key_down(key2, HoldSpeedBoostRate::TwoPointFive);
+    assert!(err2.is_none());
+    assert_eq!(
+        engaged2,
+        SpeedBoostInputOutcome::BoostEngaged {
+            rate: HoldSpeedBoostRate::TwoPointFive,
+        }
+    );
+    assert_eq!(app.playback().session().state().speed, 2.5);
+    app.shutdown_plugins();
+    app.persist_shutdown_state(None);
+    assert!(!app.playback().is_temporary_speed_boost_active());
+    assert_eq!(app.playback().session().state().speed, 1.25);
+    let reloaded = Settings::load_from(&settings_file);
+    assert_eq!(reloaded.speed, Some(1.25));
+    assert!(reloaded.hold_right_speed_boost);
+    assert_eq!(
+        reloaded.hold_speed_boost_rate,
+        HoldSpeedBoostRate::TwoPointFive
+    );
+}
+
+#[test]
+fn toggle_volume_boost_persists_setting_raises_ceiling_to_200_and_clamps_on_disable() {
+    use iris_core::settings::{BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME, Settings};
+
+    assert_eq!(BOOST_MAX_VOLUME, 200.0);
+    let dir = TempAppDir::new("volume-boost-toggle");
+    let (mut app, settings_file, _, _) = build_test_app_model(&dir, Rc::default());
+    let now = Instant::now();
+
+    assert!(!app.settings().volume_boost);
+    assert_eq!(app.settings().max_volume(), DEFAULT_MAX_VOLUME);
+
+    // 1. Toggling on persists `volume_boost = true` and expands mpv ceiling to 200%.
+    let (on_out, on_wb) = app.toggle_volume_boost();
+    assert!(on_out.error.is_none());
+    assert!(on_wb.changed);
+    assert!(app.settings().volume_boost);
+    assert_eq!(app.settings().max_volume(), BOOST_MAX_VOLUME);
+    assert_eq!(
+        app.playback().session().state().max_volume,
+        BOOST_MAX_VOLUME
+    );
+    assert!(Settings::load_from(&settings_file).volume_boost);
+
+    // 2. Volume can now exceed 150% up to 200%, and clamps at 200%.
+    assert!(app.playback_mut().set_volume(180.0, now).error.is_none());
+    assert_eq!(app.playback().session().state().volume, 180.0);
+    assert!(app.playback_mut().set_volume(240.0, now).error.is_none());
+    assert_eq!(app.playback().session().state().volume, BOOST_MAX_VOLUME);
+
+    // 3. Toggling off persists `volume_boost = false` and clamps volume back to 100%.
+    let (off_out, off_wb) = app.toggle_volume_boost();
+    assert!(off_out.error.is_none());
+    assert!(off_wb.changed);
+    assert!(!app.settings().volume_boost);
+    assert_eq!(app.settings().max_volume(), DEFAULT_MAX_VOLUME);
+    assert_eq!(app.playback().session().state().volume, DEFAULT_MAX_VOLUME);
+    assert!(!Settings::load_from(&settings_file).volume_boost);
 }

@@ -34,29 +34,29 @@ fn whole_movie_pages_can_exceed_residency_but_not_bypass_shared_quotas() {
         let data: Vec<_> = (page * 2000..(page + 1) * 2000)
             .map(|n| cue(n, 1000))
             .collect();
-        bank.submit(
-            "a",
-            Id(1),
-            Generation::default(),
-            "track",
-            Id(1),
-            &blob(&ledger, "a", &data),
-            page != 0,
-        )
+        bank.submit(CueSubmission {
+            owner: "a",
+            media: Id(1),
+            generation: Generation::default(),
+            name: "track",
+            revision: Id(1),
+            blob: &blob(&ledger, "a", &data),
+            append: page != 0,
+        })
         .unwrap();
     }
     assert_eq!(ledger.used(Some("a"), Resource::OverlayCues), 10_000);
     let one = blob(&ledger, "a", &[cue(10_001, 1000)]);
     assert_eq!(
-        bank.submit(
-            "a",
-            Id(1),
-            Generation::default(),
-            "another",
-            Id(1),
-            &one,
-            false
-        ),
+        bank.submit(CueSubmission {
+            owner: "a",
+            media: Id(1),
+            generation: Generation::default(),
+            name: "another",
+            revision: Id(1),
+            blob: &one,
+            append: false,
+        }),
         Err(ErrorCode::QuotaExceeded)
     );
     let frame = bank.frame(1500, false, 1.).unwrap();
@@ -65,29 +65,29 @@ fn whole_movie_pages_can_exceed_residency_but_not_bypass_shared_quotas() {
     assert!(frame.animate);
     drop(frame);
     // Replacement can atomically exchange its own lease without double charging.
-    bank.submit(
-        "a",
-        Id(1),
-        Generation::default(),
-        "track",
-        Id(1),
-        &one,
-        false,
-    )
+    bank.submit(CueSubmission {
+        owner: "a",
+        media: Id(1),
+        generation: Generation::default(),
+        name: "track",
+        revision: Id(1),
+        blob: &one,
+        append: false,
+    })
     .unwrap();
     assert_eq!(ledger.used(Some("a"), Resource::OverlayCues), 1);
     bank.advance(Id(1), Generation::default(), 60_000).unwrap();
     assert_eq!(ledger.used(Some("a"), Resource::OverlayCues), 0);
     let future = blob(&ledger, "a", &[cue(20_000, 61_000)]);
-    bank.submit(
-        "a",
-        Id(1),
-        Generation::default(),
-        "track",
-        Id(2),
-        &future,
-        false,
-    )
+    bank.submit(CueSubmission {
+        owner: "a",
+        media: Id(1),
+        generation: Generation::default(),
+        name: "track",
+        revision: Id(2),
+        blob: &future,
+        append: false,
+    })
     .unwrap();
     assert_eq!(bank.frame(61_500, true, 1.).unwrap().cues.len(), 1);
     bank.revoke("a");
@@ -101,17 +101,41 @@ fn window_and_seek_generation_reject_stale_or_far_future_submissions_without_tru
     let mut bank = OverlayBank::new(ledger.clone(), Id(1), generation, 0);
     let too_far = blob(&ledger, "a", &[cue(1, 120_000)]);
     assert_eq!(
-        bank.submit("a", Id(1), generation, "track", Id(1), &too_far, false),
+        bank.submit(CueSubmission {
+            owner: "a",
+            media: Id(1),
+            generation,
+            name: "track",
+            revision: Id(1),
+            blob: &too_far,
+            append: false,
+        }),
         Err(ErrorCode::OutOfWindow)
     );
     assert_eq!(ledger.used(None, Resource::OverlayCues), 0);
     let valid = blob(&ledger, "a", &[cue(2, 1000)]);
     assert_eq!(
-        bank.submit("b", Id(1), generation, "track", Id(1), &valid, false),
+        bank.submit(CueSubmission {
+            owner: "b",
+            media: Id(1),
+            generation,
+            name: "track",
+            revision: Id(1),
+            blob: &valid,
+            append: false,
+        }),
         Err(ErrorCode::Denied)
     );
-    bank.submit("a", Id(1), generation, "track", Id(1), &valid, false)
-        .unwrap();
+    bank.submit(CueSubmission {
+        owner: "a",
+        media: Id(1),
+        generation,
+        name: "track",
+        revision: Id(1),
+        blob: &valid,
+        append: false,
+    })
+    .unwrap();
     let paused = bank.frame(1500, true, 1.).unwrap();
     assert!(!paused.animate);
     assert!(paused.next_change.is_none());
@@ -128,7 +152,15 @@ fn window_and_seek_generation_reject_stale_or_far_future_submissions_without_tru
     bank.advance(Id(1), seek, 1000).unwrap();
     assert_eq!(ledger.used(None, Resource::OverlayCues), 0);
     assert_eq!(
-        bank.submit("a", Id(1), generation, "track", Id(1), &valid, false),
+        bank.submit(CueSubmission {
+            owner: "a",
+            media: Id(1),
+            generation,
+            name: "track",
+            revision: Id(1),
+            blob: &valid,
+            append: false,
+        }),
         Err(ErrorCode::StaleHandle)
     );
     let empty = bank.frame(1500, false, 1.).unwrap();
@@ -164,12 +196,28 @@ fn submit_rejects_unknown_fields_and_charges_bounded_overlay_bytes() {
         .unwrap(),
     );
     assert_eq!(
-        bank.submit("a", Id(1), generation, "track", Id(1), &bad_blob, false),
+        bank.submit(CueSubmission {
+            owner: "a",
+            media: Id(1),
+            generation,
+            name: "track",
+            revision: Id(1),
+            blob: &bad_blob,
+            append: false,
+        }),
         Err(ErrorCode::InvalidArgument)
     );
     let good = blob(&ledger, "a", &[cue(1, 500), cue(2, 1500)]);
-    bank.submit("a", Id(1), generation, "track", Id(1), &good, false)
-        .unwrap();
+    bank.submit(CueSubmission {
+        owner: "a",
+        media: Id(1),
+        generation,
+        name: "track",
+        revision: Id(1),
+        blob: &good,
+        append: false,
+    })
+    .unwrap();
     assert!(ledger.used(Some("a"), Resource::OverlayBytes) > 0);
     bank.revoke("a");
     assert_eq!(ledger.used(Some("a"), Resource::OverlayBytes), 0);
@@ -183,15 +231,15 @@ fn scrolling_rows_survive_expiry_and_sliding_window_replacement() {
     let generation = Generation::default();
     let mut bank = OverlayBank::new(ledger.clone(), Id(1), generation, 30_000);
     let submit = |bank: &mut OverlayBank, cues: &[TimedCue]| {
-        bank.submit(
-            "a",
-            Id(1),
+        bank.submit(CueSubmission {
+            owner: "a",
+            media: Id(1),
             generation,
-            "track",
-            bank.window().revision,
-            &blob(&ledger, "a", cues),
-            false,
-        )
+            name: "track",
+            revision: bank.window().revision,
+            blob: &blob(&ledger, "a", cues),
+            append: false,
+        })
         .unwrap();
     };
     let active = cue(2, 44_500);
@@ -244,8 +292,10 @@ fn overlay_clock_discards_correction_on_seek_speed_change_and_pause() {
     assert_eq!(clock.position_ms(sample + Duration::from_secs(1)), 3200);
     clock.seek();
     assert_eq!(clock.position_ms(sample), 2200);
-    clock.update(2.25, 2., false, false, 20., sample);
-    assert_eq!(clock.position_ms(sample + Duration::from_millis(250)), 2750);
+    clock.update(2.25, 1., false, false, 20., sample);
+    assert_eq!(clock.position_ms(sample), 2250);
+    clock.update(2.20, 2., false, false, 20., sample);
+    assert_eq!(clock.position_ms(sample + Duration::from_millis(250)), 2700);
     clock.update(2.3, 2., true, false, 20., sample);
     assert_eq!(clock.position_ms(sample + Duration::from_millis(250)), 2300);
 }

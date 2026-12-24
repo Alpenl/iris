@@ -19,64 +19,43 @@ use crate::platform;
 /// Logical pixel tolerance used to deduplicate State 1 (`DefaultCentered`) and State 2 (`LastCustom`).
 pub(super) const WINDOW_CYCLE_TOLERANCE: f32 = 8.0;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct WindowRect {
-    pub(super) x: f32,
-    pub(super) y: f32,
-    pub(super) w: f32,
-    pub(super) h: f32,
+/// Alias for [`FitWindowRect`] (eliminating the duplicate mirror struct and `to_fit`/`from_fit` shims).
+pub(super) type WindowRect = FitWindowRect;
+
+pub(super) fn rect_is_valid(rect: WindowRect) -> bool {
+    rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.w.is_finite()
+        && rect.h.is_finite()
+        && rect.w >= MIN_WINDOW_SIZE.0
+        && rect.h >= MIN_WINDOW_SIZE.1
 }
 
-impl WindowRect {
-    pub(super) fn is_valid(self) -> bool {
-        self.x.is_finite()
-            && self.y.is_finite()
-            && self.w.is_finite()
-            && self.h.is_finite()
-            && self.w >= 480.
-            && self.h >= 300.
-    }
-
-    pub(super) fn has_positive_geometry(self) -> bool {
-        self.x.is_finite()
-            && self.y.is_finite()
-            && self.w.is_finite()
-            && self.h.is_finite()
-            && self.w > 0.
-            && self.h > 0.
-    }
-
-    pub(super) fn approx_eq(self, other: Self) -> bool {
-        self.approx_eq_within(other, WINDOW_CYCLE_TOLERANCE)
-    }
-
-    pub(super) fn approx_eq_within(self, other: Self, tol: f32) -> bool {
-        (self.x - other.x).abs() <= tol
-            && (self.y - other.y).abs() <= tol
-            && (self.w - other.w).abs() <= tol
-            && (self.h - other.h).abs() <= tol
-    }
-
-    pub(super) const fn to_fit(self) -> FitWindowRect {
-        FitWindowRect {
-            x: self.x,
-            y: self.y,
-            w: self.w,
-            h: self.h,
-        }
-    }
-
-    pub(super) const fn from_fit(rect: FitWindowRect) -> Self {
-        Self {
-            x: rect.x,
-            y: rect.y,
-            w: rect.w,
-            h: rect.h,
-        }
-    }
+pub(super) fn rect_has_positive_geometry(rect: WindowRect) -> bool {
+    rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.w.is_finite()
+        && rect.h.is_finite()
+        && rect.w > 0.
+        && rect.h > 0.
 }
 
-/// Persisted or live custom windowed geometry (State 2). Never stores Fullscreen or Maximized.
+pub(super) fn rect_approx_eq(a: WindowRect, b: WindowRect) -> bool {
+    rect_approx_eq_within(a, b, WINDOW_CYCLE_TOLERANCE)
+}
+
+pub(super) fn rect_approx_eq_within(a: WindowRect, b: WindowRect, tol: f32) -> bool {
+    (a.x - b.x).abs() <= tol
+        && (a.y - b.y).abs() <= tol
+        && (a.w - b.w).abs() <= tol
+        && (a.h - b.h).abs() <= tol
+}
+
+pub(in crate::ui) use crate::ui::state::{
+    clamp_centered_size_in_display, clamp_rect_on_display, rect_overlaps_display,
+};
+
+/// GPUI restore placement for State 2. Never stores Fullscreen or Maximized.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct CustomWindowBounds {
     pub(super) origin: Option<(f32, f32)>,
@@ -158,8 +137,8 @@ pub(super) fn centered_rect_in_display(
     desired: (f32, f32),
     display: platform::DisplayWorkBounds,
 ) -> WindowRect {
-    let w = desired.0.min((display.w - 24.).max(480.)).max(480.);
-    let h = desired.1.min((display.h - 48.).max(300.)).max(300.);
+    let display = display.sanitized();
+    let (w, h) = clamp_centered_size_in_display(desired, display.w, display.h, true);
     let x = display.x + (display.w - w) * 0.5;
     let min_y = display.y + display.top_inset.max(0.);
     let max_y = (display.y + display.h - h).max(min_y);
@@ -176,14 +155,14 @@ pub(super) fn default_centered_rect(
     chrome_insets: (f32, f32),
 ) -> WindowRect {
     if fit_enabled && let Some(video) = active_video {
-        return WindowRect::from_fit(compute_fitted_window_rect(
+        return compute_fitted_window_rect(
             video,
             None,
             chrome_insets,
             display.usable_work_rect(),
             MIN_WINDOW_SIZE,
             WindowFitAnchor::CenterInWorkArea,
-        ));
+        );
     }
     centered_rect_in_display(DEFAULT_WINDOW_SIZE, display)
 }
@@ -209,49 +188,53 @@ pub(super) fn resolve_custom_rect_for_fit(
     fit_video: Option<((f32, f32), (f32, f32))>,
 ) -> Option<WindowRect> {
     let custom = custom?;
+    let display = display.sanitized();
     let (cw, ch) = custom.size;
-    if !cw.is_finite() || !ch.is_finite() || cw < 480. || ch < 300. {
+    if !cw.is_finite() || !ch.is_finite() || cw < MIN_WINDOW_SIZE.0 || ch < MIN_WINDOW_SIZE.1 {
         return None;
     }
-    let w = cw.clamp(480., display.w.max(480.));
-    let h = ch.clamp(300., display.h.max(300.));
+    let display_rect = FitWindowRect {
+        x: display.x,
+        y: display.y,
+        w: display.w,
+        h: display.h,
+    };
     let min_y = display.y + display.top_inset.max(0.);
-    let max_y = (display.y + display.h - 60.).max(min_y);
     let raw = if let Some((ox, oy)) = custom.origin
         && ox.is_finite()
         && oy.is_finite()
     {
-        let right = ox + w;
-        let disp_right = display.x + display.w;
-        let overlap_x = right.min(disp_right) - ox.max(display.x);
-        let on_display = overlap_x >= 120. && oy >= display.y - 8. && oy <= max_y;
-        if on_display {
-            WindowRect {
-                x: ox,
-                y: oy.clamp(min_y, max_y),
-                w,
-                h,
-            }
+        let clamped = clamp_rect_on_display((ox, oy), (cw, ch), display_rect, display.top_inset);
+        let candidate = FitWindowRect {
+            x: ox,
+            y: oy,
+            w: clamped.w,
+            h: clamped.h,
+        };
+        if rect_overlaps_display(candidate, display_rect, min_y) {
+            clamped
         } else {
-            centered_rect_in_display((w, h), display)
+            centered_rect_in_display((clamped.w, clamped.h), display)
         }
     } else {
+        let w = cw.clamp(MIN_WINDOW_SIZE.0, display.w.max(MIN_WINDOW_SIZE.0));
+        let h = ch.clamp(MIN_WINDOW_SIZE.1, display.h.max(MIN_WINDOW_SIZE.1));
         centered_rect_in_display((w, h), display)
     };
     let rect = if let Some((video, chrome)) = fit_video {
         let desired_video = ((raw.w - chrome.0).max(1.0), (raw.h - chrome.1).max(1.0));
-        WindowRect::from_fit(compute_fitted_window_rect(
+        compute_fitted_window_rect(
             video,
             Some(desired_video),
             chrome,
             display.usable_work_rect(),
             MIN_WINDOW_SIZE,
-            WindowFitAnchor::KeepCenter(raw.to_fit()),
-        ))
+            WindowFitAnchor::KeepCenter(raw),
+        )
     } else {
         raw
     };
-    if !rect.is_valid() || rect.approx_eq(default_centered) {
+    if !rect_is_valid(rect) || rect_approx_eq(rect, default_centered) {
         None
     } else {
         Some(rect)
@@ -272,7 +255,7 @@ pub(super) fn next_window_cycle_target(
         }
         CurrentWindowPresentation::Maximized => WindowCycleTarget::Fullscreen,
         CurrentWindowPresentation::Windowed(rect) => {
-            if rect.approx_eq(default_centered) {
+            if rect_approx_eq(rect, default_centered) {
                 match resolved_custom {
                     Some(custom) => WindowCycleTarget::LastCustom(custom),
                     None => WindowCycleTarget::Fullscreen,
@@ -297,7 +280,7 @@ fn resolve_window_bounds_apply(
     has_pending_bounds: bool,
 ) -> WindowBoundsApplyAction {
     match target {
-        Some(target) if !actual_current.approx_eq_within(target, 1.0) => {
+        Some(target) if !rect_approx_eq_within(actual_current, target, 1.0) => {
             WindowBoundsApplyAction::Schedule(target)
         }
         Some(_) if has_pending_bounds => WindowBoundsApplyAction::CancelPending,
@@ -319,6 +302,11 @@ struct FitTracker {
     last_enabled: bool,
     last_aspect_lock: Option<platform::WindowAspectLock>,
     settle_task: Option<gpui::Task<()>>,
+    /// Re-runs Fit-to-Video after the native window finishes an interactive
+    /// edge resize. The final WM_SIZE/windowDidResize callback can arrive
+    /// before the platform clears its live-resize flag, so one deferred retry
+    /// is kept separate from the macOS chrome-aspect settle task.
+    resize_settle_task: Option<gpui::Task<()>>,
     /// Target bounds of an in-flight async `schedule_set_window_bounds` call that has not yet
     /// executed `apply()`. Rapid toggles (e.g. double-Tab) derive from this target and cancel
     /// superseded tasks instead of computing from stale pre-resize `window.bounds()`.
@@ -364,25 +352,17 @@ impl WindowFitPlan {
     }
 }
 
-/// Inputs sampled from the live window for `snapshot_window_state`.
+/// Sample both coordinate spaces together for persistence and the Enter cycle.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct WindowSnapshotInput {
     pub(super) fullscreen: bool,
     pub(super) maximized: bool,
+    /// Live client bounds used by native moves, video fit and centering.
     pub(super) bounds: WindowRect,
+    /// Inverse of GPUI's startup placement. On Windows, GPUI 0.3 splits the
+    /// non-client area evenly between opposite sides in both directions.
+    /// WM_MOVE instead reports the true client origin of our custom frame.
     pub(super) restore_bounds: WindowRect,
-    pub(super) fit_enabled: bool,
-    pub(super) active_video: Option<(f32, f32)>,
-    pub(super) chrome_insets: (f32, f32),
-}
-
-/// Inputs sampled from the live window for `perform_window_size_cycle`.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct WindowCycleInput {
-    pub(super) fullscreen: bool,
-    pub(super) maximized: bool,
-    pub(super) bounds: WindowRect,
-    pub(super) raw_display: platform::DisplayWorkBounds,
     pub(super) fit_enabled: bool,
     pub(super) active_video: Option<(f32, f32)>,
     pub(super) chrome_insets: (f32, f32),
@@ -437,7 +417,6 @@ pub(in crate::ui) struct WindowGeometryState {
     last_windowed_display: Option<platform::DisplayWorkBounds>,
     custom_window_bounds: Option<CustomWindowBounds>,
     last_window_maximized: bool,
-    last_window_fullscreen: bool,
     ignore_custom_bounds_until: Option<Instant>,
     last_scale: f64,
 }
@@ -457,7 +436,6 @@ impl WindowGeometryState {
             }
             InitialWindowMode::Windowed => WindowTransition::Idle,
         };
-        let opening_fullscreen = initial_window.mode == InitialWindowMode::Fullscreen;
         let opening_maximized = initial_window.mode == InitialWindowMode::Maximized;
         Self {
             fullscreen: false,
@@ -471,7 +449,6 @@ impl WindowGeometryState {
                 size: initial_window.size,
             }),
             last_window_maximized: opening_maximized,
-            last_window_fullscreen: opening_fullscreen,
             ignore_custom_bounds_until: None,
             last_scale: initial_scale,
         }
@@ -512,12 +489,31 @@ impl WindowGeometryState {
         self.fit.settle_task = Some(task);
     }
 
+    #[inline]
+    pub(super) fn has_resize_settle_task(&self) -> bool {
+        self.fit.resize_settle_task.is_some()
+    }
+
+    #[inline]
+    pub(super) fn clear_resize_settle_task(&mut self) {
+        self.fit.resize_settle_task = None;
+    }
+
+    #[inline]
+    pub(super) fn set_resize_settle_task(&mut self, task: gpui::Task<()>) {
+        self.fit.resize_settle_task = Some(task);
+    }
+
     fn is_pending_startup(&self) -> bool {
         matches!(self.transition, WindowTransition::PendingStartup(_))
     }
 
-    fn is_pending_startup_fullscreen(&self) -> bool {
+    pub(in crate::ui) fn is_pending_startup_fullscreen(&self) -> bool {
         self.transition == WindowTransition::PendingStartup(StartupMode::Fullscreen)
+    }
+
+    fn effective_fullscreen(&self) -> bool {
+        self.fullscreen || self.is_pending_startup_fullscreen()
     }
 
     fn is_pending_startup_maximized(&self) -> bool {
@@ -644,7 +640,7 @@ impl WindowGeometryState {
         {
             return false;
         }
-        if input.active_video.is_none() || !input.actual_bounds.has_positive_geometry() {
+        if input.active_video.is_none() || !rect_has_positive_geometry(input.actual_bounds) {
             self.fit.snap_generation = Some(pending);
             return false;
         }
@@ -689,6 +685,11 @@ impl WindowGeometryState {
             if !input.enabled || input.fullscreen || input.maximized || input.active_video.is_none()
             {
                 self.fit.settle_task = None;
+                // A previously planned native resize belongs to the old fit state.  If fit is
+                // disabled, the window enters a managed mode, or the media disappears, let the
+                // current state supersede that request before its async task can apply stale
+                // geometry.
+                self.cancel_pending_bounds_apply();
             }
             return WindowFitPlan {
                 aspect_lock,
@@ -709,7 +710,7 @@ impl WindowGeometryState {
         else {
             return WindowFitPlan::noop();
         };
-        if !input.actual_bounds.has_positive_geometry() {
+        if !rect_has_positive_geometry(input.actual_bounds) {
             return WindowFitPlan::noop();
         }
 
@@ -721,7 +722,7 @@ impl WindowGeometryState {
             .fit
             .pending_bounds_target
             .unwrap_or(input.actual_bounds);
-        let below_min = !effective_current.is_valid();
+        let below_min = !rect_is_valid(effective_current);
         let cur_video = (
             (effective_current.w - chrome_w).max(1.0),
             (effective_current.h - chrome_h).max(1.0),
@@ -756,14 +757,14 @@ impl WindowGeometryState {
                 self.fit.user_desired_video_size.or(Some(cur_video))
             };
             let fit = |insets| {
-                WindowRect::from_fit(compute_fitted_window_rect(
+                compute_fitted_window_rect(
                     (vw, vh),
                     desired_video,
                     insets,
                     work,
                     MIN_WINDOW_SIZE,
-                    WindowFitAnchor::KeepCenter(effective_current.to_fit()),
-                ))
+                    WindowFitAnchor::KeepCenter(effective_current),
+                )
             };
             let mut insets = input.chrome_insets;
             let mut target = fit(insets);
@@ -882,26 +883,29 @@ impl WindowGeometryState {
         }
     }
 
-    /// Plans a preset-driven window resize, clamping strictly within `display.usable_work_rect()`,
-    /// atomically synchronizing `FitTracker` baseline state so follow-up `plan_window_fit` passes
-    /// never fight the resize, and deferring via `AwaitingFullscreenExit` while fullscreen.
-    pub(super) fn plan_preset_resize(
+    /// Plans a preset or custom-workbench window resize with an explicit minimum size floor
+    /// (standard presets use `480x300`; compact custom workbenches allow down to
+    /// `WORKBENCH_MIN_WIDTH x WORKBENCH_MIN_HEIGHT`).
+    pub(super) fn plan_window_resize_with_min(
         &mut self,
         input: PresetResizeInput,
+        min_size: (f32, f32),
         now: Instant,
     ) -> WindowFitPlan {
+        let min_w = min_size.0.max(1.0);
+        let min_h = min_size.1.max(1.0);
         let (dw, dh) = input.desired;
-        if !dw.is_finite() || !dh.is_finite() || dw < 480. || dh < 300. {
+        if !dw.is_finite() || !dh.is_finite() || dw < min_w || dh < min_h {
             return WindowFitPlan::noop();
         }
         self.fit.snap_generation = None;
         let display = self.effective_windowed_display(input.raw_display, input.fullscreen, now);
         let work = display.usable_work_rect();
         let (cw, ch) = input.chrome_insets;
-        let w = dw.clamp(480., work.w.max(480.));
-        let h = dh.clamp(300., work.h.max(300.));
+        let w = dw.clamp(min_w, work.w.max(min_w));
+        let h = dh.clamp(min_h, work.h.max(min_h));
         let base_rect =
-            if input.fullscreen || input.maximized || !input.bounds.has_positive_geometry() {
+            if input.fullscreen || input.maximized || !rect_has_positive_geometry(input.bounds) {
                 WindowRect {
                     x: work.x + ((work.w - w) * 0.5).max(0.),
                     y: work.y + ((work.h - h) * 0.5).max(0.),
@@ -926,19 +930,18 @@ impl WindowGeometryState {
             && let Some(video) = input.active_video
         {
             let desired_video = ((w - cw).max(1.0), (h - ch).max(1.0));
-            WindowRect::from_fit(compute_fitted_window_rect(
+            compute_fitted_window_rect(
                 video.size,
                 Some(desired_video),
                 (cw, ch),
                 work,
-                MIN_WINDOW_SIZE,
-                WindowFitAnchor::KeepCenter(base_rect.to_fit()),
-            ))
+                (min_w, min_h),
+                WindowFitAnchor::KeepCenter(base_rect),
+            )
         } else {
             base_rect
         };
 
-        self.clear_pending_startup();
         self.fit.settle_task = None;
         self.fit.user_desired_video_size =
             Some(((target.w - cw).max(1.0), (target.h - ch).max(1.0)));
@@ -957,9 +960,9 @@ impl WindowGeometryState {
         };
 
         if input.fullscreen {
-            self.transition =
-                WindowTransition::AwaitingFullscreenExit(PendingWindowBounds::Exact(target));
-            self.extend_ignore_custom_bounds(now, Duration::from_millis(800));
+            // `apply_window_resize_with_min` does not exit fullscreen; arming
+            // `AwaitingFullscreenExit` here would permanently deadlock `Enter`
+            // (`plan_window_cycle`) while fullscreen and teleport on OS exit.
             let aspect_lock = self.take_aspect_lock_update(None);
             return WindowFitPlan {
                 aspect_lock,
@@ -967,7 +970,9 @@ impl WindowGeometryState {
             };
         }
 
-        let needs_resize = input.maximized || !input.bounds.approx_eq_within(target, 1.0);
+        self.clear_pending_startup();
+
+        let needs_resize = input.maximized || !rect_approx_eq_within(input.bounds, target, 1.0);
         if needs_resize {
             let aspect_lock = if self.fit.last_aspect_lock.is_some() {
                 self.fit.last_aspect_lock = None;
@@ -995,14 +1000,15 @@ impl WindowGeometryState {
     /// strictly excluding `Maximized` and skipping any duplicate states).
     pub(super) fn plan_window_cycle(
         &mut self,
-        input: WindowCycleInput,
+        input: WindowSnapshotInput,
+        raw_display: platform::DisplayWorkBounds,
         now: Instant,
     ) -> WindowCyclePlan {
         self.fit.snap_generation = None;
         if input.fullscreen && self.has_pending_exit_bounds() {
             return WindowCyclePlan::Noop;
         }
-        let display = self.effective_windowed_display(input.raw_display, input.fullscreen, now);
+        let display = self.effective_windowed_display(raw_display, input.fullscreen, now);
         let default_centered = default_centered_rect(
             display,
             input.fit_enabled,
@@ -1022,19 +1028,25 @@ impl WindowGeometryState {
             // moves/resizes into `custom_window_bounds`; never overwrite that with an auto-fitted
             // or screen-height-clamped portrait rectangle.
             if !input.fit_enabled
-                && input.bounds.is_valid()
-                && !input.bounds.approx_eq(default_centered)
+                && rect_is_valid(input.restore_bounds)
+                && !rect_approx_eq(input.bounds, default_centered)
             {
-                self.custom_window_bounds = Some(CustomWindowBounds::from_rect(input.bounds));
+                self.custom_window_bounds =
+                    Some(CustomWindowBounds::from_rect(input.restore_bounds));
             }
             CurrentWindowPresentation::Windowed(input.bounds)
         };
-        let resolved_custom = resolve_custom_rect_for_fit(
-            self.custom_window_bounds,
-            display,
-            default_centered,
-            fit_video,
-        );
+        // Enter applies a native client rect. Convert only when windowed,
+        // using this frame's observed offset rather than guessing its insets.
+        let mut custom = self.custom_window_bounds;
+        if matches!(current, CurrentWindowPresentation::Windowed(_))
+            && let Some((x, y)) = custom.as_mut().and_then(|c| c.origin.as_mut())
+        {
+            *x += input.bounds.x - input.restore_bounds.x;
+            *y += input.bounds.y - input.restore_bounds.y;
+        }
+        let resolved_custom =
+            resolve_custom_rect_for_fit(custom, display, default_centered, fit_video);
         let (cw, ch) = input.chrome_insets;
         match next_window_cycle_target(current, default_centered, resolved_custom) {
             WindowCycleTarget::DefaultCentered(target) => {
@@ -1094,8 +1106,8 @@ impl WindowGeometryState {
         }
         if !input.fullscreen && !input.maximized && !self.is_pending_startup() {
             let display = self.effective_windowed_display(raw_display(), false, now);
-            let rect = input.bounds;
-            if rect.is_valid() {
+            let rect = input.restore_bounds;
+            if rect_is_valid(rect) {
                 let prev_size = self.last_window_size;
                 let prev_origin = self.last_window_origin;
                 self.last_window_size = Some((rect.w, rect.h));
@@ -1127,7 +1139,7 @@ impl WindowGeometryState {
                             input.active_video,
                             input.chrome_insets,
                         );
-                        if !rect.approx_eq(default_centered) {
+                        if !rect_approx_eq(input.bounds, default_centered) {
                             self.custom_window_bounds = Some(CustomWindowBounds::from_rect(rect));
                         }
                     }
@@ -1135,7 +1147,7 @@ impl WindowGeometryState {
             }
         } else if self.last_window_size.is_none() {
             let rect = input.restore_bounds;
-            if rect.is_valid() {
+            if rect_is_valid(rect) {
                 self.last_window_size = Some((rect.w, rect.h));
                 self.last_window_origin = Some((rect.x, rect.y));
                 if self.custom_window_bounds.is_none() {
@@ -1150,15 +1162,15 @@ impl WindowGeometryState {
                         input.active_video,
                         input.chrome_insets,
                     );
-                    if !rect.approx_eq(default_centered) {
+                    if !rect_approx_eq(rect, default_centered) {
                         self.custom_window_bounds = Some(CustomWindowBounds::from_rect(rect));
                     }
                 }
             }
         }
-        self.last_window_fullscreen = input.fullscreen || self.is_pending_startup_fullscreen();
-        self.last_window_maximized = !self.last_window_fullscreen
-            && (input.maximized || self.is_pending_startup_maximized());
+        let effective_fs = input.fullscreen || self.is_pending_startup_fullscreen();
+        self.last_window_maximized =
+            !effective_fs && (input.maximized || self.is_pending_startup_maximized());
         user_resized_now
     }
 
@@ -1224,22 +1236,22 @@ impl WindowGeometryState {
 
     /// Builds the final persistence snapshot for `AppModel::shutdown_with_coordinator`.
     pub(in crate::ui) fn shutdown_snapshot(&self) -> WindowStateSnapshot {
-        let (normal_origin, normal_size) =
-            if self.last_window_fullscreen || self.last_window_maximized {
-                match self.custom_window_bounds {
-                    Some(custom) => (custom.origin.or(self.last_window_origin), Some(custom.size)),
-                    None => (self.last_window_origin, self.last_window_size),
-                }
-            } else if !self.has_pending_exit_bounds() {
-                (self.last_window_origin, self.last_window_size)
-            } else {
-                (self.last_window_origin, None)
-            };
+        let fullscreen = self.effective_fullscreen();
+        let (normal_origin, normal_size) = if fullscreen || self.last_window_maximized {
+            match self.custom_window_bounds {
+                Some(custom) => (custom.origin.or(self.last_window_origin), Some(custom.size)),
+                None => (self.last_window_origin, self.last_window_size),
+            }
+        } else if !self.has_pending_exit_bounds() {
+            (self.last_window_origin, self.last_window_size)
+        } else {
+            (self.last_window_origin, None)
+        };
         WindowStateSnapshot {
             normal_origin,
             normal_size,
             maximized: self.last_window_maximized,
-            fullscreen: self.last_window_fullscreen,
+            fullscreen,
         }
     }
 }
@@ -1256,11 +1268,11 @@ mod tests {
 
     use super::{
         ActiveVideoFit, CurrentWindowPresentation, CustomWindowBounds, FullscreenExitContext,
-        FullscreenTransitionAction, PresetResizeInput, WindowBoundsApplyAction, WindowCycleInput,
-        WindowCyclePlan, WindowCycleTarget, WindowFitInput, WindowFitPlan, WindowGeometryState,
-        WindowRect, WindowSnapshotInput, centered_rect_in_display, next_window_cycle_target,
-        resolve_custom_rect, resolve_custom_rect_for_fit, resolve_window_bounds_apply,
-        resolve_windowed_display_bounds,
+        FullscreenTransitionAction, PresetResizeInput, WindowBoundsApplyAction, WindowCyclePlan,
+        WindowCycleTarget, WindowFitInput, WindowFitPlan, WindowGeometryState, WindowRect,
+        WindowSnapshotInput, centered_rect_in_display, next_window_cycle_target,
+        rect_has_positive_geometry, rect_is_valid, resolve_custom_rect,
+        resolve_custom_rect_for_fit, resolve_window_bounds_apply, resolve_windowed_display_bounds,
     };
     use crate::platform::DisplayWorkBounds;
 
@@ -1296,6 +1308,48 @@ mod tests {
             size: DEFAULT_WINDOW_SIZE,
             mode: InitialWindowMode::Windowed,
         }
+    }
+
+    #[test]
+    fn invalid_display_metrics_fall_back_to_finite_centered_geometry() {
+        let invalid = DisplayWorkBounds {
+            x: f32::NAN,
+            y: f32::INFINITY,
+            w: f32::NAN,
+            h: f32::NEG_INFINITY,
+            top_inset: f32::NAN,
+            left_inset: f32::INFINITY,
+            right_inset: -10.0,
+            bottom_inset: f32::NAN,
+        };
+        let rect = centered_rect_in_display(DEFAULT_WINDOW_SIZE, invalid);
+        assert!(rect.x.is_finite() && rect.y.is_finite());
+        assert!(rect.w.is_finite() && rect.h.is_finite());
+        assert!(rect.w >= 480.0 && rect.h >= 300.0);
+        assert_eq!(invalid.usable_work_rect().x, 0.0);
+        assert_eq!(invalid.usable_work_rect().y, 0.0);
+        assert!(invalid.usable_work_rect().w.is_finite());
+        assert!(invalid.usable_work_rect().h.is_finite());
+    }
+
+    #[test]
+    fn extreme_display_insets_keep_work_rect_finite() {
+        let display = DisplayWorkBounds {
+            x: f32::MAX,
+            y: f32::MAX,
+            w: f32::MAX,
+            h: f32::MAX,
+            top_inset: f32::MAX,
+            left_inset: f32::MAX,
+            right_inset: f32::MAX,
+            bottom_inset: f32::MAX,
+        };
+        let work = display.usable_work_rect();
+        assert!(
+            [work.x, work.y, work.w, work.h]
+                .into_iter()
+                .all(|value| value.is_finite())
+        );
     }
 
     #[test]
@@ -1441,14 +1495,14 @@ mod tests {
             resolve_windowed_display_bounds(fullscreen_space, Some(desktop), true);
         assert_eq!(resolved_display, desktop);
 
-        let def_16_9 = WindowRect::from_fit(compute_fitted_window_rect(
+        let def_16_9 = compute_fitted_window_rect(
             (1280., 720.),
             None,
             (0., 0.),
             resolved_display.usable_work_rect(),
             MIN_WINDOW_SIZE,
             WindowFitAnchor::CenterInWorkArea,
-        ));
+        );
         assert_eq!(
             def_16_9,
             WindowRect {
@@ -1458,14 +1512,14 @@ mod tests {
                 h: 720.,
             }
         );
-        let def_9_16 = WindowRect::from_fit(compute_fitted_window_rect(
+        let def_9_16 = compute_fitted_window_rect(
             (720., 1280.),
             None,
             (0., 0.),
             resolved_display.usable_work_rect(),
             MIN_WINDOW_SIZE,
             WindowFitAnchor::CenterInWorkArea,
-        ));
+        );
         assert_eq!(
             def_9_16,
             WindowRect {
@@ -1497,14 +1551,14 @@ mod tests {
             origin: Some((40., 100.)),
             size: (640., 360.),
         };
-        let def_4_3 = WindowRect::from_fit(compute_fitted_window_rect(
+        let def_4_3 = compute_fitted_window_rect(
             (960., 720.),
             None,
             (0., 0.),
             desktop.usable_work_rect(),
             MIN_WINDOW_SIZE,
             WindowFitAnchor::CenterInWorkArea,
-        ));
+        );
         let fitted_custom_4_3 = resolve_custom_rect_for_fit(
             Some(custom_small),
             desktop,
@@ -1512,7 +1566,7 @@ mod tests {
             Some(((960., 720.), (0., 0.))),
         )
         .expect("distinct custom rect should remain selectable");
-        assert!(fitted_custom_4_3.is_valid());
+        assert!(rect_is_valid(fitted_custom_4_3));
         assert!(((fitted_custom_4_3.w / fitted_custom_4_3.h) - (4.0 / 3.0)).abs() < 0.02);
 
         // A window narrower than 480 still has positive geometry and recovers on the next video.
@@ -1522,47 +1576,44 @@ mod tests {
             w: 476.,
             h: 846.,
         };
-        assert!(!squeezed.is_valid());
-        assert!(squeezed.has_positive_geometry());
-        let recovered = WindowRect::from_fit(compute_fitted_window_rect(
+        assert!(!rect_is_valid(squeezed));
+        assert!(rect_has_positive_geometry(squeezed));
+        let recovered = compute_fitted_window_rect(
             (1280., 720.),
             None,
             (0., 0.),
             desktop.usable_work_rect(),
             MIN_WINDOW_SIZE,
-            WindowFitAnchor::KeepCenter(squeezed.to_fit()),
-        ));
-        assert!(recovered.is_valid());
+            WindowFitAnchor::KeepCenter(squeezed),
+        );
+        assert!(rect_is_valid(recovered));
         assert_eq!(recovered.w, 1280.);
         assert_eq!(recovered.h, 720.);
 
         // Portrait LastCustom height-clamping must NOT shrink subsequent landscape videos.
         let desired_custom = (1000., 563.);
-        let portrait_clamped = WindowRect::from_fit(compute_fitted_window_rect(
+        let portrait_clamped = compute_fitted_window_rect(
             (720., 1280.),
             Some(desired_custom),
             (0., 0.),
             desktop.usable_work_rect(),
             MIN_WINDOW_SIZE,
-            WindowFitAnchor::KeepCenter(
-                WindowRect {
-                    x: 79.,
-                    y: 118.,
-                    w: 1000.,
-                    h: 563.,
-                }
-                .to_fit(),
-            ),
-        ));
+            WindowFitAnchor::KeepCenter(WindowRect {
+                x: 79.,
+                y: 118.,
+                w: 1000.,
+                h: 563.,
+            }),
+        );
         assert_eq!((portrait_clamped.w, portrait_clamped.h), (480., 846.));
-        let restored_landscape = WindowRect::from_fit(compute_fitted_window_rect(
+        let restored_landscape = compute_fitted_window_rect(
             (1280., 720.),
             Some(desired_custom),
             (0., 0.),
             desktop.usable_work_rect(),
             MIN_WINDOW_SIZE,
-            WindowFitAnchor::KeepCenter(portrait_clamped.to_fit()),
-        ));
+            WindowFitAnchor::KeepCenter(portrait_clamped),
+        );
         assert!((restored_landscape.w - 1000.).abs() <= 1.0);
         assert!((restored_landscape.h - 563.).abs() <= 1.0);
     }
@@ -1596,6 +1647,49 @@ mod tests {
             resolve_window_bounds_apply(actual, None, true),
             WindowBoundsApplyAction::Keep
         );
+    }
+
+    #[test]
+    fn disabling_fit_cancels_an_inflight_resize_before_it_can_apply() {
+        let now = Instant::now();
+        let display = macos_desktop_display();
+        let mut geom = WindowGeometryState::new(2.0, initial_normal(), false);
+        let input = WindowFitInput {
+            enabled: true,
+            fullscreen: false,
+            maximized: false,
+            resizing_sidebar: false,
+            chrome_insets: (0., 60.),
+            active_video: Some(ActiveVideoFit {
+                size: (1920., 1080.),
+                key: (7, 1920, 1080),
+            }),
+            actual_bounds: WindowRect {
+                x: 100.,
+                y: 100.,
+                w: 960.,
+                h: 700.,
+            },
+        };
+        let target = geom
+            .plan_window_fit(input, || display, None, now)
+            .schedule_bounds
+            .expect("non-fitting viewport should schedule a correction");
+        let seq = geom.register_bounds_apply_target(target);
+
+        // Turning the preference off before the async native call runs must revoke that target.
+        let disabled = geom.plan_window_fit(
+            WindowFitInput {
+                enabled: false,
+                ..input
+            },
+            || display,
+            None,
+            now,
+        );
+        assert_eq!(disabled.schedule_bounds, None);
+        assert!(!geom.claim_bounds_apply(seq));
+        assert!(geom.fit.pending_bounds_target.is_none());
     }
 
     #[test]
@@ -1661,7 +1755,7 @@ mod tests {
 
         // Press Enter in fullscreen -> queues AwaitingFullscreenExit(DefaultCentered).
         let cycle = geom.plan_window_cycle(
-            WindowCycleInput {
+            WindowSnapshotInput {
                 fullscreen: true,
                 maximized: false,
                 bounds: WindowRect {
@@ -1670,18 +1764,19 @@ mod tests {
                     w: 1470.,
                     h: 956.,
                 },
-                raw_display: fs_space,
+                restore_bounds: custom_rect,
                 fit_enabled: true,
                 active_video: Some((1280., 720.)),
                 chrome_insets: (0., 0.),
             },
+            fs_space,
             t0 + Duration::from_millis(200),
         );
         assert_eq!(cycle, WindowCyclePlan::ExitFullscreen);
 
         // Duplicate Enter while still exiting fullscreen is ignored cleanly.
         let dup = geom.plan_window_cycle(
-            WindowCycleInput {
+            WindowSnapshotInput {
                 fullscreen: true,
                 maximized: false,
                 bounds: WindowRect {
@@ -1690,11 +1785,12 @@ mod tests {
                     w: 1470.,
                     h: 956.,
                 },
-                raw_display: fs_space,
+                restore_bounds: custom_rect,
                 fit_enabled: true,
                 active_video: Some((1280., 720.)),
                 chrome_insets: (0., 0.),
             },
+            fs_space,
             t0 + Duration::from_millis(210),
         );
         assert_eq!(dup, WindowCyclePlan::Noop);
@@ -1860,6 +1956,73 @@ mod tests {
     }
 
     #[test]
+    fn asymmetric_frame_keeps_saved_placement_across_restarts_and_manual_moves() {
+        let now = Instant::now();
+        let display = DisplayWorkBounds {
+            x: 0.,
+            y: 0.,
+            w: 1920.,
+            h: 1080.,
+            top_inset: 0.,
+            left_inset: 0.,
+            right_inset: 0.,
+            bottom_inset: 0.,
+        };
+        // Measured at 100% DPI on Windows: the outer rect is (525,94,1296,808),
+        // the client begins at (533,94), and GPUI's restore rect at (533,98).
+        let mut initial = InitialWindowState {
+            origin: Some((533., 98.)),
+            size: (1280., 800.),
+            mode: InitialWindowMode::Windowed,
+        };
+        let snapshot = |(x, y)| {
+            let restore_bounds = WindowRect {
+                x,
+                y,
+                w: 1280.,
+                h: 800.,
+            };
+            WindowSnapshotInput {
+                fullscreen: false,
+                maximized: false,
+                bounds: WindowRect {
+                    y: y - 4.,
+                    ..restore_bounds
+                },
+                restore_bounds,
+                fit_enabled: false,
+                active_video: None,
+                chrome_insets: (0., 0.),
+            }
+        };
+        for _ in 0..10 {
+            let mut geom = WindowGeometryState::new(1., initial, true);
+            let input = snapshot(initial.origin.unwrap());
+            assert!(!geom.record_window_snapshot(input, || display, now));
+            let saved = geom.shutdown_snapshot();
+            assert_eq!(saved.normal_origin, Some((533., 98.)));
+            assert_eq!(saved.normal_size, Some(initial.size));
+            initial.origin = saved.normal_origin;
+        }
+
+        // A deliberate move must be saved, while Enter must send the original
+        // client position (not the GPUI placement) to the native bounds setter.
+        let mut geom = WindowGeometryState::new(1., initial, true);
+        let moved = snapshot((183., 202.));
+        geom.record_window_snapshot(moved, || display, now);
+        assert_eq!(geom.shutdown_snapshot().normal_origin, Some((183., 202.)));
+        assert_eq!(
+            geom.plan_window_cycle(moved, display, now),
+            WindowCyclePlan::EnterFullscreen
+        );
+        let centered = snapshot((320., 144.));
+        assert_eq!(
+            geom.plan_window_cycle(centered, display, now),
+            WindowCyclePlan::ScheduleBounds(moved.bounds)
+        );
+    }
+
+    #[test]
     fn manual_fullscreen_toggle_and_programmatic_grace_protect_custom_bounds() {
         let t0 = Instant::now();
         let desktop = macos_desktop_display();
@@ -1960,7 +2123,7 @@ mod tests {
             w: 500.,
             h: 320.,
         };
-        let plan = geom.plan_preset_resize(
+        let plan = geom.plan_window_resize_with_min(
             PresetResizeInput {
                 desired: (640., 360.),
                 fullscreen: false,
@@ -1971,6 +2134,7 @@ mod tests {
                 active_video: None,
                 chrome_insets: (0., 0.),
             },
+            (480., 300.),
             t0,
         );
         let target = plan
@@ -1987,7 +2151,7 @@ mod tests {
             size: (1920., 1080.),
             key: (7, 1920, 1080),
         };
-        let fit_plan = geom.plan_preset_resize(
+        let fit_plan = geom.plan_window_resize_with_min(
             PresetResizeInput {
                 desired: (640., 360.),
                 fullscreen: false,
@@ -2003,6 +2167,7 @@ mod tests {
                 active_video: Some(video),
                 chrome_insets: (0., 0.),
             },
+            (480., 300.),
             t0 + Duration::from_millis(10),
         );
         let fitted = fit_plan.schedule_bounds.expect("fitted preset target");
@@ -2024,7 +2189,8 @@ mod tests {
         );
         assert_eq!(followup.schedule_bounds, None);
 
-        // 3. Fullscreen preset resize queues AwaitingFullscreenExit(Exact) and applies on exit.
+        // 3. Fullscreen preset resize stays in fullscreen without arming AwaitingFullscreenExit,
+        //    so OS fullscreen exit syncs fit cleanly without teleporting to a stale target.
         assert!(geom.begin_fullscreen_sync(true));
         assert_eq!(
             geom.finish_fullscreen_sync(
@@ -2033,7 +2199,7 @@ mod tests {
             ),
             FullscreenTransitionAction::EnteredFullscreen
         );
-        let fs_plan = geom.plan_preset_resize(
+        let fs_plan = geom.plan_window_resize_with_min(
             PresetResizeInput {
                 desired: (640., 360.),
                 fullscreen: true,
@@ -2049,9 +2215,11 @@ mod tests {
                 active_video: Some(video),
                 chrome_insets: (0., 0.),
             },
+            MIN_WINDOW_SIZE,
             t0 + Duration::from_millis(40),
         );
         assert_eq!(fs_plan.schedule_bounds, None);
+        assert!(!geom.has_pending_exit_bounds());
         assert!(geom.begin_fullscreen_sync(false));
         let exit_action = geom.finish_fullscreen_sync(
             || FullscreenExitContext {
@@ -2062,17 +2230,11 @@ mod tests {
             },
             t0 + Duration::from_millis(50),
         );
-        match exit_action {
-            FullscreenTransitionAction::ExitedScheduleBounds(rect) => {
-                assert!((rect.w - 640.).abs() <= 2.0);
-                assert!((rect.h - 360.).abs() <= 2.0);
-            }
-            other => panic!("expected queued preset bounds on fullscreen exit, got {other:?}"),
-        }
+        assert_eq!(exit_action, FullscreenTransitionAction::ExitedSyncWindowFit);
 
         // 4. Invalid / undersized desired sizes are ignored cleanly.
         assert_eq!(
-            geom.plan_preset_resize(
+            geom.plan_window_resize_with_min(
                 PresetResizeInput {
                     desired: (200., 200.),
                     fullscreen: false,
@@ -2083,9 +2245,106 @@ mod tests {
                     active_video: None,
                     chrome_insets: (0., 0.),
                 },
+                MIN_WINDOW_SIZE,
                 t0 + Duration::from_millis(60),
             ),
             WindowFitPlan::noop()
+        );
+    }
+
+    #[test]
+    fn fullscreen_preset_resize_does_not_brick_enter_cycle_and_compact_min_size_is_respected() {
+        let t0 = Instant::now();
+        let desktop = macos_desktop_display();
+        let fs_space = macos_fullscreen_space_display();
+        let mut geom = WindowGeometryState::new(2.0, initial_normal(), false);
+        geom.record_windowed_display(false, || desktop, t0);
+
+        // Enter fullscreen and apply a sized preset.
+        assert!(geom.begin_fullscreen_sync(true));
+        assert_eq!(
+            geom.finish_fullscreen_sync(
+                || unreachable!("entering fullscreen never reads exit_ctx"),
+                t0 + Duration::from_millis(10),
+            ),
+            FullscreenTransitionAction::EnteredFullscreen
+        );
+        let fs_bounds = WindowRect {
+            x: 0.,
+            y: 0.,
+            w: 1470.,
+            h: 956.,
+        };
+        let plan = geom.plan_window_resize_with_min(
+            PresetResizeInput {
+                desired: (800., 500.),
+                fullscreen: true,
+                maximized: false,
+                bounds: fs_bounds,
+                raw_display: fs_space,
+                fit_enabled: false,
+                active_video: None,
+                chrome_insets: (0., 0.),
+            },
+            MIN_WINDOW_SIZE,
+            t0 + Duration::from_millis(20),
+        );
+        assert_eq!(plan.schedule_bounds, None);
+        assert!(!geom.has_pending_exit_bounds());
+
+        // Pressing Enter in fullscreen must still exit fullscreen (never Noop!).
+        let cycle = geom.plan_window_cycle(
+            WindowSnapshotInput {
+                fullscreen: true,
+                maximized: false,
+                bounds: fs_bounds,
+                restore_bounds: WindowRect {
+                    x: 100.,
+                    y: 100.,
+                    w: 1000.,
+                    h: 640.,
+                },
+                fit_enabled: false,
+                active_video: None,
+                chrome_insets: (0., 0.),
+            },
+            fs_space,
+            t0 + Duration::from_millis(30),
+        );
+        assert_eq!(cycle, WindowCyclePlan::ExitFullscreen);
+
+        // Compact custom workbench resize with fit_enabled honors explicit min_size (< 480x300).
+        let mut compact_geom = WindowGeometryState::new(1.0, initial_normal(), false);
+        let compact = compact_geom
+            .plan_window_resize_with_min(
+                PresetResizeInput {
+                    desired: (320., 180.),
+                    fullscreen: false,
+                    maximized: false,
+                    bounds: WindowRect {
+                        x: 100.,
+                        y: 100.,
+                        w: 960.,
+                        h: 540.,
+                    },
+                    raw_display: desktop,
+                    fit_enabled: true,
+                    active_video: Some(ActiveVideoFit {
+                        size: (1920., 1080.),
+                        key: (1, 1920, 1080),
+                    }),
+                    chrome_insets: (0., 0.),
+                },
+                (240., 120.),
+                t0 + Duration::from_millis(40),
+            )
+            .schedule_bounds
+            .expect("compact workbench resize should schedule bounds");
+        assert!(
+            compact.w < MIN_WINDOW_SIZE.0 && compact.h < MIN_WINDOW_SIZE.1,
+            "compact workbench target should respect explicit min_size, got {}x{}",
+            compact.w,
+            compact.h
         );
     }
 
@@ -2348,9 +2607,11 @@ mod tests {
         };
         geom.record_window_snapshot(initial, || display, now);
         geom.request_video_snap(Some(42));
+        let resized = WindowRect { w: 900., ..bounds };
         assert!(geom.record_window_snapshot(
             WindowSnapshotInput {
-                bounds: WindowRect { w: 900., ..bounds },
+                bounds: resized,
+                restore_bounds: resized,
                 ..initial
             },
             || display,

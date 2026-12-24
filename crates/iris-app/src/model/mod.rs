@@ -12,6 +12,7 @@ mod plugin_ops;
 mod presets_ops;
 mod workbench_ops;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -20,16 +21,21 @@ use iris_core::catalog::SidebarMode;
 use iris_core::keymap::Keymap;
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::player::{Command, Session, SessionUpdate};
+use iris_core::safe_mode::{LaunchMode, SafeModeReason};
 use iris_core::settings::{OnEof, Settings};
 use iris_core::store::Store;
-use iris_plugin_host::{PluginHost, PluginUpdaterHandle};
+use iris_plugin_host::{PluginHost, PluginUpdaterHandle, SafeModeInventory};
 use iris_updater::{UpdaterEvent, UpdaterState};
 
 use crate::catalog::CatalogController;
 use crate::playback::{
-    PlaybackOrchestrator, PlaybackView, SessionPort, VideoAttachSlot, WindowShutdownCoordinator,
+    PlaybackOrchestrator, PlaybackView, ReadableSubtitleTrack, SessionPort, VideoAttachSlot,
+    WindowShutdownCoordinator,
 };
-use crate::plugins::{PluginContext, PluginController};
+use crate::plugins::{
+    ActiveCustomWorkbench, CatalogVisitManager, PluginContext, PluginController,
+    WorkbenchExitOutcome,
+};
 use crate::updater::{UpdaterController, UpdaterTransition};
 use crate::window_routing::WindowOccupancy;
 use crate::workbench::{
@@ -45,7 +51,9 @@ pub use debug::{
     debug_json_rect, debug_json_string, parse_debug_filter,
 };
 pub use photo_edits::{HostAnnotationCompletion, PhotoHistoryAction};
-pub use presets_ops::{PresetDeleteOutcome, PresetSaveOutcome, PresetSwitchOutcome};
+pub use presets_ops::{
+    GuardedPresetSwitchOutcome, PresetDeleteOutcome, PresetSaveOutcome, PresetSwitchOutcome,
+};
 pub use workbench_ops::{EffectiveShellConfig, ResetAppearanceOutcome, ThemeSelectError};
 
 /// Unified headless application model for a single player window.
@@ -60,6 +68,12 @@ pub struct AppModel<S = Session> {
     pub(crate) plugins: PluginController,
     pub(crate) workbench: WorkbenchController,
     pub(crate) updater: UpdaterController,
+    pub(crate) launch_mode: LaunchMode,
+    pub(crate) custom_workbench: Option<ActiveCustomWorkbench>,
+    pub(crate) pending_workbench_exit: Option<WorkbenchExitOutcome>,
+    pub(crate) approved_custom_workbenches: BTreeMap<String, (String, [u8; 32])>,
+    pub(crate) last_workbench_fault_notice: Option<String>,
+    pub(crate) catalog_visits: CatalogVisitManager,
     pub(crate) system_locale_tag: Option<String>,
     pub(crate) active_locale: UiLocale,
     pub(crate) last_non_loop_on_eof: OnEof,
@@ -85,30 +99,77 @@ impl AppModel<Session> {
     )> {
         let (playback, session_rx) = PlaybackOrchestrator::open_window(session, now)?;
         let (workbench, locations) = startup.into_parts();
-        let (plugins, plugin_wake_rx) = PluginController::open_shared_window(
-            plugin_host,
-            github_updater,
-            &workbench.settings.disabled_plugins,
-            &workbench.settings.theme_id,
-            Vec::new(),
-            now,
-        );
-        let preset_sidebar_mode = workbench
-            .startup_preset_transition
-            .as_ref()
-            .and_then(|t| t.sidebar_mode);
+        let launch_mode = if plugin_host.is_safe_mode() {
+            LaunchMode::SafeMode(SafeModeReason::CliFlag)
+        } else {
+            LaunchMode::Normal
+        };
+        let (plugins, plugin_wake_rx) = if launch_mode.is_safe_mode() {
+            PluginController::open_safe_mode_window(plugin_host, now)
+        } else {
+            PluginController::open_shared_window(
+                plugin_host,
+                github_updater,
+                &workbench.settings.disabled_plugins,
+                &workbench.settings.theme_id,
+                now,
+            )
+        };
+        let preset_sidebar_mode = (!launch_mode.is_safe_mode())
+            .then(|| {
+                workbench
+                    .startup_preset_transition
+                    .as_ref()
+                    .and_then(|t| t.sidebar_mode)
+            })
+            .flatten();
         let mut catalog = CatalogController::with_stores(
             locations,
             Store::load(),
             preset_sidebar_mode.unwrap_or(SidebarMode::Browse),
             workbench.settings.sort_by,
             workbench.settings.sort_order,
-            now,
         );
         if let Some(mode) = preset_sidebar_mode {
             catalog.set_sidebar_mode(mode);
         }
-        let mut model = Self::from_parts(playback, catalog, plugins, workbench);
+        let mut model =
+            Self::from_parts_with_mode(playback, catalog, plugins, workbench, launch_mode);
+        model.apply_startup_session_settings();
+        Ok((model, session_rx, plugin_wake_rx))
+    }
+
+    /// Opens a Safe Mode window against a Safe Mode [`PluginHost`]: skips plugin themes,
+    /// plugin presets, plugin workbenches, and plugin auto-updater polling while keeping
+    /// local playback and native photo annotations operational.
+    pub fn open_safe_mode_window(
+        session: Session,
+        plugin_host: Arc<PluginHost>,
+        startup: StartupWorkbench,
+        reason: SafeModeReason,
+        now: Instant,
+    ) -> anyhow::Result<(
+        Self,
+        UnboundedReceiver<SessionUpdate>,
+        UnboundedReceiver<()>,
+    )> {
+        let (playback, session_rx) = PlaybackOrchestrator::open_window(session, now)?;
+        let (workbench, locations) = startup.into_parts();
+        let (plugins, plugin_wake_rx) = PluginController::open_safe_mode_window(plugin_host, now);
+        let catalog = CatalogController::with_stores(
+            locations,
+            Store::load(),
+            SidebarMode::Browse,
+            workbench.settings.sort_by,
+            workbench.settings.sort_order,
+        );
+        let mut model = Self::from_parts_with_mode(
+            playback,
+            catalog,
+            plugins,
+            workbench,
+            LaunchMode::SafeMode(reason),
+        );
         model.apply_startup_session_settings();
         Ok((model, session_rx, plugin_wake_rx))
     }
@@ -125,10 +186,34 @@ impl<S> AppModel<S> {
     /// and headless unit/contract tests).
     pub fn from_parts(
         playback: PlaybackOrchestrator<S>,
-        mut catalog: CatalogController,
+        catalog: CatalogController,
         plugins: PluginController,
         workbench: WorkbenchController,
     ) -> Self {
+        let mode = if plugins.is_safe_mode() {
+            LaunchMode::SafeMode(SafeModeReason::CliFlag)
+        } else {
+            LaunchMode::Normal
+        };
+        Self::from_parts_with_mode(playback, catalog, plugins, workbench, mode)
+    }
+
+    /// Deterministic constructor with an explicit [`LaunchMode`] for Normal or Safe Mode testing.
+    pub fn from_parts_with_mode(
+        mut playback: PlaybackOrchestrator<S>,
+        mut catalog: CatalogController,
+        plugins: PluginController,
+        mut workbench: WorkbenchController,
+        launch_mode: LaunchMode,
+    ) -> Self {
+        if launch_mode.is_safe_mode() {
+            // Never activate deferred plugin presets or plugin source navigation in Safe Mode
+            // without overwriting the user's persisted `settings.conf`.
+            workbench.pending_startup_preset = None;
+            workbench.pending_startup_open_source = None;
+            workbench.startup_preset_transition = None;
+        }
+        playback.set_privacy_mode(workbench.settings.privacy_mode);
         catalog.sync_queue_privacy(workbench.settings.privacy_mode);
         let last_non_loop_on_eof = if workbench.settings.on_eof.is_loop_file() {
             OnEof::Pause
@@ -141,6 +226,12 @@ impl<S> AppModel<S> {
             plugins,
             workbench,
             updater: UpdaterController::disabled(),
+            launch_mode,
+            custom_workbench: None,
+            pending_workbench_exit: None,
+            approved_custom_workbenches: BTreeMap::new(),
+            last_workbench_fault_notice: None,
+            catalog_visits: CatalogVisitManager::new(),
             system_locale_tag: None,
             active_locale: UiLocale::default(),
             last_non_loop_on_eof,
@@ -148,6 +239,56 @@ impl<S> AppModel<S> {
             privacy_epoch: 0,
             photo_edits: Default::default(),
         }
+    }
+
+    /// Returns this window's active [`LaunchMode`] (`Normal` or `SafeMode(reason)`).
+    pub const fn launch_mode(&self) -> LaunchMode {
+        self.launch_mode
+    }
+
+    /// Returns `true` when this window is running in Safe Mode (plugins/workbenches/plugin updater off).
+    pub const fn is_safe_mode(&self) -> bool {
+        self.launch_mode.is_safe_mode() || self.plugins.is_safe_mode()
+    }
+
+    pub(super) fn sync_last_non_loop_on_eof(&mut self) {
+        if !self.workbench.settings.on_eof.is_loop_file() {
+            self.last_non_loop_on_eof = self.workbench.settings.on_eof;
+        }
+    }
+
+    /// Reads installed plugin metadata on disk without instantiating or running any plugin code.
+    pub fn safe_mode_inventory(&self) -> SafeModeInventory {
+        self.plugins.safe_mode_inventory()
+    }
+
+    /// Disables `plugin_id` in Safe Mode by persisting `disabled_plugins` via Fail-Closed save.
+    ///
+    /// Returns `Err` and does NOT claim the plugin was disabled if `settings.conf` is
+    /// write-blocked or cannot be persisted to disk.
+    pub fn safe_mode_disable_plugin(&mut self, plugin_id: &str) -> Result<(), String> {
+        self.workbench.safe_mode_disable_plugin(plugin_id)
+    }
+
+    /// Uninstalls a third-party plugin directly on disk in Safe Mode without executing Wasm.
+    pub fn safe_mode_uninstall_plugin(
+        &mut self,
+        plugin_id: &str,
+        delete_data: bool,
+    ) -> Result<(), String> {
+        self.plugins
+            .safe_mode_uninstall(plugin_id, delete_data)
+            .map_err(|code| crate::i18n::error_code_label(self.active_locale, code).to_owned())
+    }
+
+    /// Returns this window's multi-tab/multi-page catalog visit manager (strictly window-local).
+    pub fn catalog_visits(&self) -> &CatalogVisitManager {
+        &self.catalog_visits
+    }
+
+    /// Mutable access to this window's multi-tab/multi-page catalog visit manager.
+    pub fn catalog_visits_mut(&mut self) -> &mut CatalogVisitManager {
+        &mut self.catalog_visits
     }
 
     /// Resolves the UI locale for the current settings against an optional OS/environment tag.
@@ -189,6 +330,7 @@ impl<S> AppModel<S> {
         self.plugins.set_locale(locale);
         self.updater.set_locale(locale);
         self.workbench.set_resolved_locale(locale);
+        self.refresh_custom_workbench_locale();
     }
 
     pub fn set_updater_controller(&mut self, mut updater: UpdaterController) {
@@ -288,7 +430,21 @@ impl<S> AppModel<S> {
     where
         S: SessionPort,
     {
-        self.playback.view()
+        self.playback
+            .view_with_privacy(self.workbench.settings.privacy_mode)
+    }
+
+    /// Readable text subtitle tracks on the active media paired with their monotonic `content_revision`.
+    pub fn readable_subtitle_tracks(&self) -> Vec<ReadableSubtitleTrack>
+    where
+        S: SessionPort,
+    {
+        self.playback.readable_subtitle_tracks()
+    }
+
+    /// Current monotonic `content_revision` for subtitle track `track_id`.
+    pub fn subtitle_track_revision(&self, track_id: i64) -> u64 {
+        self.playback.subtitle_track_revision(track_id)
     }
 
     pub fn catalog(&self) -> &CatalogController {
@@ -350,37 +506,45 @@ impl<S: SessionPort> AppModel<S> {
 
     /// Phase 1b of two-phase native window shutdown: flushes `Store` playback progress
     /// synchronously and commits `volume`, `speed`, and window geometry/mode to `settings.conf`.
-    pub fn persist_shutdown_state(
-        &mut self,
-        window_state_to_save: Option<WindowStateSnapshot>,
-        now: Instant,
-    ) {
+    pub fn persist_shutdown_state(&mut self, window_state_to_save: Option<WindowStateSnapshot>) {
+        self.playback.clear_ready_seek_progress_flush();
         let progress = self.playback.session().progress();
         self.catalog.flush_on_shutdown(
             progress,
             self.workbench.settings.resume_playback,
             self.plugins.scoped_released(),
             self.workbench.settings.privacy_mode,
-            now,
         );
-        let (volume, speed) = {
-            let st = self.playback.session().state();
-            (st.volume, st.speed)
-        };
-        self.workbench
-            .persist_shutdown_baseline(volume, speed, window_state_to_save);
+        let (volume, speed) = (
+            self.playback.session().state().volume,
+            self.playback.effective_baseline_speed(),
+        );
+        self.playback
+            .cancel_temporary_speed_boost(crate::playback::SpeedBoostCancelReason::ResetToIdle);
+        let effective_window_state = sanitize_window_state_for_custom_workbench(
+            window_state_to_save,
+            self.custom_workbench.as_ref(),
+        );
+        let speed_owned_by_automation = self.playback.is_speed_owned_by_automation();
+        self.workbench.persist_shutdown_baseline(
+            volume,
+            speed,
+            speed_owned_by_automation,
+            effective_window_state,
+        );
     }
 
     /// Classifies this window's current media occupancy for multi-window open routing.
     pub fn window_occupancy(&self) -> WindowOccupancy {
-        let st = self.playback.session().state();
+        let session = self.playback.session();
+        let st = session.state();
         WindowOccupancy::from_state(
-            self.playback.session().kind(),
-            st.loaded,
+            session.kind(),
+            session.is_loaded(),
             st.paused,
             st.ended,
             self.has_media_load_pending(),
-            self.playback.session().is_failed(),
+            session.is_failed(),
         )
     }
 
@@ -400,12 +564,13 @@ impl<S: SessionPort> AppModel<S> {
         let previous_settings = self.workbench.settings.clone();
         let mut changes = self.workbench.apply_sync_snapshot(snap);
         changes.changed |= self.inherit_workbench_write_blocks(snap);
+        self.sync_last_non_loop_on_eof();
         self.sync_privacy();
         if changes.locale_changed {
             let loc = self.ui_locale(self.system_locale_tag.as_deref());
             self.sync_resolved_locale(loc);
         }
-        if changes.theme_changed {
+        if changes.theme_changed && !self.is_safe_mode() {
             let theme_id = self.workbench.settings.theme_id.clone();
             if self.plugins.select_theme(&theme_id).is_err() {
                 let _ = self.plugins.select_theme("graphite");
@@ -434,17 +599,40 @@ impl<S: SessionPort> AppModel<S> {
     /// guaranteeing that `drop_video_surface_first` completes strictly BEFORE `Session::shutdown()`.
     /// Multi-window app quit flushes playback progress on every window while persisting
     /// `settings.conf` only for the focused/MRU window (`persist_settings = true`).
-    #[allow(clippy::too_many_arguments)]
     pub fn shutdown_with_coordinator_and_persist(
         &mut self,
         coordinator: &mut WindowShutdownCoordinator,
         window_state_to_save: Option<WindowStateSnapshot>,
         persist_settings: bool,
-        now: Instant,
         disable_sleep_preventer: impl FnOnce(),
         release_media_keys: impl FnOnce(),
         drop_video_surface_first: impl FnOnce(),
     ) -> bool {
+        if coordinator.is_done() {
+            return false;
+        }
+        // Once the UI stops presenting frames, mpv can starve its audio
+        // output while plugins and stores finish. Freeze playback before
+        // draining them, keeping the surface alive until native teardown.
+        let session = self.playback.session_mut();
+        let state = session.state();
+        if session.is_loaded() && !state.paused && !state.ended {
+            let _ = session.execute(Command::SetPaused(true));
+        }
+        self.playback.clear_ready_seek_progress_flush();
+        let effective_window_state = sanitize_window_state_for_custom_workbench(
+            window_state_to_save,
+            self.custom_workbench.as_ref(),
+        );
+        let baseline_speed = self.playback.effective_baseline_speed();
+        self.playback
+            .cancel_temporary_speed_boost(crate::playback::SpeedBoostCancelReason::ResetToIdle);
+        let speed_owned_by_automation = self.playback.is_speed_owned_by_automation();
+        if let Some(wb) = self.custom_workbench.take() {
+            self.plugins
+                .close_workbench_instance(wb.workbench_instance_id);
+            let _ = self.plugins.release_plugin_ui(&wb.plugin_id);
+        }
         let Self {
             playback,
             catalog,
@@ -467,11 +655,15 @@ impl<S: SessionPort> AppModel<S> {
                     workbench.settings.resume_playback,
                     plugins.scoped_released(),
                     workbench.settings.privacy_mode,
-                    now,
                 );
                 if persist_settings {
                     let st = playback.session().state();
-                    workbench.persist_shutdown_baseline(st.volume, st.speed, window_state_to_save);
+                    workbench.persist_shutdown_baseline(
+                        st.volume,
+                        baseline_speed,
+                        speed_owned_by_automation,
+                        effective_window_state,
+                    );
                 }
             },
             drop_video_surface_first,
@@ -500,7 +692,7 @@ impl<S: SessionPort> AppModel<S> {
                     "dark"
                 }
             });
-        let always_on_top = self.workbench.settings.always_on_top;
+        let always_on_top = self.workbench.settings.always_on_top_mode.should_pin(false);
         let sidebar_open = self.workbench.settings.directory_open;
         let sidebar_mode = self.catalog.sidebar_mode();
         let effective_on_eof = self.effective_playback_mode();
@@ -558,7 +750,7 @@ impl<S: SessionPort> AppModel<S> {
     ) -> R {
         self.sync_plugin_context_meta();
         let plugins = &mut self.plugins;
-        let player = self.playback.session_mut();
+        let (player, ownership) = self.playback.session_and_ownership_mut();
         let settings = &self.workbench.settings;
         self.catalog.with_plugin_parts(|store, active_source| {
             f(
@@ -568,10 +760,24 @@ impl<S: SessionPort> AppModel<S> {
                     store,
                     settings,
                     active_source,
+                    ownership: Some(ownership),
                 },
             )
         })
     }
+}
+
+fn sanitize_window_state_for_custom_workbench(
+    window_state_to_save: Option<WindowStateSnapshot>,
+    active_workbench: Option<&ActiveCustomWorkbench>,
+) -> Option<WindowStateSnapshot> {
+    let mut snap = window_state_to_save?;
+    if let Some(wb) = active_workbench {
+        // Never persist a custom mini workbench's window size into `settings.conf`:
+        // restore `pre_enter_normal_size` if captured, or suppress size overwrite.
+        snap.normal_size = wb.pre_enter_normal_size.map(|(w, h)| (w as f32, h as f32));
+    }
+    Some(snap)
 }
 
 fn update_string_in_place(dst: &mut String, src: &str) {

@@ -10,17 +10,19 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use mio::{Events, Interest, Poll, Token, Waker};
+use percent_encoding::percent_decode_str;
 use rustls_pki_types::ServerName;
 use url::{Host, Url};
 
 pub use crate::rt::SocketRegistration;
 use crate::rt::{CancelToken, Deadline, WaitError};
+use crate::text::has_control_or_bidi;
 pub type HttpCancel = CancelToken;
 
 use super::address::{
     AddressKind, address_kind, is_public_or_tun_domain_ip, is_tun_or_nat64_domain_ip,
 };
-use super::{CONNECT_TIMEOUT, IO_TIMEOUT};
+use super::{CONNECT_TIMEOUT, HttpPhase, IO_TIMEOUT};
 use dns::resolve_system;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,7 +147,7 @@ fn is_loopback_url(url: &Url) -> bool {
 
 /// Validates an already-parsed remote media or bridge URL (`http`/`https` only; loopback requires port `>= 1024`).
 pub fn validate_parsed_stream_url(parsed: Url) -> Result<Url> {
-    if parsed.as_str().bytes().any(|b| b < 0x20 || b == 0x7F) {
+    if contains_forbidden_url_char(parsed.as_str()) {
         bail!("URL is empty or contains forbidden control characters");
     }
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -171,10 +173,28 @@ pub fn validate_parsed_stream_url(parsed: Url) -> Result<Url> {
     Ok(parsed)
 }
 
+fn contains_forbidden_url_char(raw: &str) -> bool {
+    has_malformed_percent_escape(raw)
+        || has_control_or_bidi(raw)
+        || percent_decode_str(raw)
+            .decode_utf8()
+            .is_ok_and(|decoded| has_control_or_bidi(&decoded))
+}
+
+fn has_malformed_percent_escape(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.iter().enumerate().any(|(index, &byte)| {
+        byte == b'%'
+            && (index + 2 >= bytes.len()
+                || !bytes[index + 1].is_ascii_hexdigit()
+                || !bytes[index + 2].is_ascii_hexdigit())
+    })
+}
+
 /// Validates a remote media or bridge URL (`http`/`https` only; loopback requires port `>= 1024`).
 pub fn validate_stream_url(raw: &str) -> Result<Url> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+    if trimmed.is_empty() || contains_forbidden_url_char(trimmed) {
         bail!("URL is empty or contains forbidden control characters");
     }
     let parsed = Url::parse(trimmed).context("invalid stream URL")?;
@@ -528,6 +548,12 @@ fn resolve_authorized_addresses(
     Ok(addrs)
 }
 
+#[derive(Clone, Copy)]
+struct ConnectOptions {
+    negotiate_tls: bool,
+    allow_http_forward_proxy: bool,
+}
+
 pub fn connect_transport(
     url: &Url,
     scope: &NetworkScope,
@@ -539,8 +565,10 @@ pub fn connect_transport(
         scope,
         cancel,
         deadline,
-        true,
-        false,
+        ConnectOptions {
+            negotiate_tls: true,
+            allow_http_forward_proxy: false,
+        },
         &resolve_system,
     )?;
     Ok((transport, reg))
@@ -555,7 +583,17 @@ pub fn connect_http_transport(
     cancel: &HttpCancel,
     deadline: Option<Instant>,
 ) -> Result<(Transport, SocketRegistration, HttpProxyMode)> {
-    connect_authorized_with_resolver(url, scope, cancel, deadline, true, true, &resolve_system)
+    connect_authorized_with_resolver(
+        url,
+        scope,
+        cancel,
+        deadline,
+        ConnectOptions {
+            negotiate_tls: true,
+            allow_http_forward_proxy: true,
+        },
+        &resolve_system,
+    )
 }
 
 /// Formats an HTTP/1.1 request-target according to [`HttpProxyMode`].
@@ -580,8 +618,7 @@ fn connect_authorized_with_resolver(
     scope: &NetworkScope,
     cancel: &HttpCancel,
     deadline: Option<Instant>,
-    negotiate_tls: bool,
-    allow_http_forward_proxy: bool,
+    options: ConnectOptions,
     resolve: &impl Fn(&str, &HttpCancel, Option<Instant>, &NetworkScope) -> Result<Vec<IpAddr>>,
 ) -> Result<(Transport, SocketRegistration, HttpProxyMode)> {
     if let Some(check) = &scope.url_check {
@@ -610,6 +647,13 @@ fn connect_authorized_with_resolver(
 
     let mut checked_addrs = None;
     let mut proxy_mode = HttpProxyMode::Direct;
+    let proxy_ctx = proxy::ProxyConnectOptions {
+        idle_timeout,
+        cancel,
+        connect_deadline,
+        body_deadline: deadline,
+        scope,
+    };
     let proxied = if !scope.bypasses_proxy(url)
         && let Some(proxy_ep) = proxy::resolve_for_url(url)
     {
@@ -624,16 +668,7 @@ fn connect_authorized_with_resolver(
         }
         // The proxy still receives the hostname and resolves it independently;
         // DNS rebinding and local/proxy DNS differences are outside this check.
-        match proxy::connect_via_proxy(
-            &proxy_ep,
-            host,
-            port,
-            idle_timeout,
-            cancel,
-            connect_deadline,
-            deadline,
-            scope,
-        ) {
+        match proxy::connect_via_proxy(&proxy_ep, host, port, &proxy_ctx) {
             Ok(Some(pair)) => {
                 proxy_mode = HttpProxyMode::Tunnel {
                     route: proxy::ProxyRouteKey::from_endpoint(proxy_ep),
@@ -642,21 +677,14 @@ fn connect_authorized_with_resolver(
             }
             Ok(None) => None,
             Err(err)
-                if allow_http_forward_proxy
+                if options.allow_http_forward_proxy
                     && url.scheme() == "http"
                     && proxy_ep.proto == proxy::ProxyProto::HttpConnect
                     && err
                         .downcast_ref::<proxy::HttpConnectRejected>()
                         .is_some_and(|r| matches!(r.status, 403 | 405 | 501)) =>
             {
-                let pair = proxy::connect_http_forward_proxy(
-                    &proxy_ep,
-                    idle_timeout,
-                    cancel,
-                    connect_deadline,
-                    deadline,
-                    scope,
-                )?;
+                let pair = proxy::connect_http_forward_proxy(&proxy_ep, &proxy_ctx)?;
                 if pair.is_some() {
                     proxy_mode = HttpProxyMode::ForwardProxy {
                         proxy_auth: proxy_ep.auth.as_ref().map(proxy::basic_proxy_auth_header),
@@ -731,7 +759,7 @@ fn connect_authorized_with_resolver(
         sock.set_write_timeout(Some(timeout))?;
         (TimedSocket::new(sock, deadline, idle_timeout, timeout), reg)
     };
-    if negotiate_tls && matches!(url.scheme(), "https" | "wss") {
+    if options.negotiate_tls && matches!(url.scheme(), "https" | "wss") {
         let sni = ServerName::try_from(host.to_string()).map_err(|_| anyhow!("bad SNI: {host}"))?;
         let mut conn = rustls::ClientConnection::new(tls_config()?, sni)?;
         let handshake_end =
@@ -741,7 +769,8 @@ fn connect_authorized_with_resolver(
         tcp.last_write_timeout = None;
         while conn.is_handshaking() {
             remaining_timeout(cancel, Some(handshake_end), CONNECT_TIMEOUT)?;
-            conn.complete_io(&mut tcp)?;
+            conn.complete_io(&mut tcp)
+                .context(HttpPhase::TlsHandshake)?;
         }
         tcp.restore_deadline(cancel, deadline)?;
         Ok((
@@ -765,6 +794,38 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     use url::Url;
+
+    #[test]
+    fn eof_during_tls_handshake_preserves_the_io_error_and_phase() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("https://{}/", listener.local_addr().unwrap())).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(super::IO_TIMEOUT)).unwrap();
+                // End the server half of the connection after the ClientHello starts.
+                socket.read_exact(&mut [0; 1]).unwrap();
+                socket.shutdown(std::net::Shutdown::Write).unwrap();
+                std::io::copy(&mut socket, &mut std::io::sink()).unwrap();
+            });
+            let error = super::connect_transport(
+                &url,
+                &NetworkScope::new(url.clone()),
+                &HttpCancel::default(),
+                Some(Instant::now() + super::IO_TIMEOUT),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(
+                error.downcast_ref::<super::HttpPhase>(),
+                Some(&super::HttpPhase::TlsHandshake)
+            );
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        });
+    }
 
     #[test]
     fn resolved_policy_applies_ports_and_pins_private_redirects() {

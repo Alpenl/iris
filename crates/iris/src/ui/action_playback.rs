@@ -4,20 +4,24 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use gpui::{Context, PathPromptOptions, Window};
-use iris_app::PlaybackActionOutcome;
+use gpui::{Context, Keystroke, Modifiers, PathPromptOptions, Window};
+use iris_app::{
+    HOLD_RIGHT_SPEED_BOOST_DELAY, HeldBoostKey, PlaybackActionOutcome, SpeedBoostCancelReason,
+    SpeedBoostInputOutcome,
+};
 use iris_core::library::{self, Kind};
 use iris_core::settings::OnEof;
 
 use super::WindowShell;
 use super::actions::{
     AudioDelayBack, AudioDelayForward, AudioDelayReset, ClearAbLoop, CycleAbLoop, CycleAudio,
-    CyclePlaybackMode, CycleSub, FrameBack, FrameForward, LoadSubtitle, NextChapter, OpenNextMedia,
-    OpenPreviousMedia, PrevChapter, ResetSpeed, SeekBackwardExact, SeekBackwardLarge,
-    SeekForwardExact, SeekForwardLarge, SpeedDown, SpeedUp, SubDelayBack, SubDelayForward,
-    SubDelayReset, SubSeekNext, SubSeekPrev, ToggleLoop, ToggleMute, TogglePause, ToggleSubs,
-    VolumeDown, VolumeUp,
+    CyclePlaybackMode, CycleSub, FrameBack, FrameForward, HoldSpeedBoost, LoadSubtitle,
+    NextChapter, OpenNextMedia, OpenPreviousMedia, PrevChapter, ResetSpeed, SeekBackwardExact,
+    SeekBackwardLarge, SeekForwardExact, SeekForwardLarge, SpeedDown, SpeedUp, SubDelayBack,
+    SubDelayForward, SubDelayReset, SubSeekNext, SubSeekPrev, ToggleLoop, ToggleMute, TogglePause,
+    ToggleSubs, VolumeDown, VolumeUp,
 };
+use super::window_manager::WindowManager;
 
 impl WindowShell {
     pub(in crate::ui) fn apply_playback_action(
@@ -25,11 +29,31 @@ impl WindowShell {
         outcome: PlaybackActionOutcome,
         cx: &mut Context<Self>,
     ) {
+        self.apply_playback_action_inner(outcome, true, cx);
+    }
+
+    pub(in crate::ui) fn apply_playback_action_silent(
+        &mut self,
+        outcome: PlaybackActionOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_playback_action_inner(outcome, false, cx);
+    }
+
+    fn apply_playback_action_inner(
+        &mut self,
+        outcome: PlaybackActionOutcome,
+        show_osd: bool,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(error) = outcome.error {
             log::warn!("player command failed: {error:#}");
             let loc = self.ui_locale();
             self.show_error_toast(super::strings::errors::player_action_error(loc, &error), cx);
             return;
+        }
+        if outcome.claimed_playback {
+            WindowManager::defer_claim_active_playback(self.window_id, cx);
         }
         if outcome.reset_image_view {
             self.app.playback_mut().take_pending_photo_actual();
@@ -46,7 +70,7 @@ impl WindowShell {
             self.active_mut().image.flip_pan(axis);
             self.apply_image_view(cx);
         }
-        if let Some(osd) = outcome.osd {
+        if show_osd && let Some(osd) = outcome.osd {
             self.show_osd(osd, cx);
         }
     }
@@ -72,6 +96,8 @@ impl WindowShell {
     }
 
     pub(super) fn toggle_pause(&mut self, _: &TogglePause, _: &mut Window, cx: &mut Context<Self>) {
+        // Explicit pause/play supersedes any pending 200ms single-click viewport debounce.
+        self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
         #[cfg(any(debug_assertions, feature = "devtools"))]
         {
             self.pause_dispatches += 1;
@@ -94,14 +120,195 @@ impl WindowShell {
         self.apply_playback_action(out, cx);
     }
 
-    pub(super) fn seek_forward(
-        &mut self,
-        _: &SeekForwardExact,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn seek_forward_immediate(&mut self, cx: &mut Context<Self>) {
         let out = self.app.seek_relative_step(true);
         self.apply_playback_action(out, cx);
+    }
+
+    fn seek_forward_allows_hold_key(&self, key: &HeldBoostKey) -> bool {
+        !key.has_modifiers()
+            && self
+                .keymap()
+                .effective_keys("seek_forward")
+                .iter()
+                .any(|spec| {
+                    iris_core::keymap::unmodified_single_key(spec)
+                        .is_some_and(|bare| bare.eq_ignore_ascii_case(&key.key))
+                })
+    }
+
+    pub(super) fn seek_forward(
+        &mut self,
+        action: &SeekForwardExact,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hold_right_enabled = self.settings().hold_right_speed_boost;
+        let hold_key = if action.key.is_empty() {
+            iris_core::keymap::unmodified_single_key(&self.keymap().effective_key("seek_forward"))
+        } else {
+            iris_core::keymap::unmodified_single_key(&action.key)
+        }
+        .map(HeldBoostKey::bare);
+        match self
+            .app
+            .playback_mut()
+            .on_seek_forward_key_down(hold_right_enabled, hold_key)
+        {
+            SpeedBoostInputOutcome::SeekForward => self.seek_forward_immediate(cx),
+            SpeedBoostInputOutcome::ArmRightHoldTimer { token } => {
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor()
+                        .timer(HOLD_RIGHT_SPEED_BOOST_DELAY)
+                        .await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.on_hold_right_speed_boost_timeout(token, window, cx);
+                    });
+                })
+                .detach();
+            }
+            SpeedBoostInputOutcome::Ignored
+            | SpeedBoostInputOutcome::BoostEngaged { .. }
+            | SpeedBoostInputOutcome::BoostEnded => {}
+        }
+    }
+
+    fn apply_speed_boost_outcome(
+        &mut self,
+        outcome: SpeedBoostInputOutcome,
+        error: Option<anyhow::Error>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(error) = error {
+            log::warn!("temporary speed boost command failed: {error:#}");
+            let loc = self.ui_locale();
+            self.show_error_toast(super::strings::errors::player_action_error(loc, &error), cx);
+        }
+        match outcome {
+            SpeedBoostInputOutcome::Ignored => {}
+            SpeedBoostInputOutcome::SeekForward => self.seek_forward_immediate(cx),
+            SpeedBoostInputOutcome::ArmRightHoldTimer { .. } => {}
+            SpeedBoostInputOutcome::BoostEngaged { .. } => {
+                self.chrome.feedback.clear_osd();
+                self.notify_ui(cx);
+            }
+            SpeedBoostInputOutcome::BoostEnded => {
+                self.notify_ui(cx);
+            }
+        }
+    }
+
+    fn on_hold_right_speed_boost_timeout(
+        &mut self,
+        token: u64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key_still_bound = self
+            .app
+            .playback()
+            .pending_hold_right_key()
+            .is_some_and(|key| self.seek_forward_allows_hold_key(key));
+        let ui_allows_boost = window.is_window_active()
+            && !self.has_blocking_overlay()
+            && !self.text_inputs.is_any_focused(window)
+            && !self.gallery_open()
+            && self.settings().hold_right_speed_boost
+            && key_still_bound;
+        let rate = self.settings().hold_speed_boost_rate;
+        let (outcome, err) =
+            self.app
+                .playback_mut()
+                .on_hold_right_timeout(token, rate, ui_allows_boost);
+        self.apply_speed_boost_outcome(outcome, err, cx);
+    }
+
+    pub(super) fn hold_speed_boost(
+        &mut self,
+        action: &HoldSpeedBoost,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !window.is_window_active()
+            || self.has_blocking_overlay()
+            || self.text_inputs.is_any_focused(window)
+            || self.gallery_open()
+        {
+            return;
+        }
+        let os = cx.platform_info().os;
+        let spec = if action.key.is_empty() {
+            self.keymap().effective_key("hold_speed_boost")
+        } else {
+            action.key.clone()
+        };
+        let Some(binding) = iris_core::keymap::gpui_binding(&spec)
+            .and_then(|spec| Keystroke::parse_with_os(&spec, os).ok())
+        else {
+            return;
+        };
+        let key = HeldBoostKey::from_parts(
+            binding.key,
+            binding.modifiers.shift,
+            binding.modifiers.control,
+            binding.modifiers.alt,
+            binding.modifiers.platform,
+        );
+        let rate = self.settings().hold_speed_boost_rate;
+        let (outcome, err) = self
+            .app
+            .playback_mut()
+            .on_hold_speed_boost_key_down(key, rate);
+        self.apply_speed_boost_outcome(outcome, err, cx);
+    }
+
+    pub(super) fn handle_speed_boost_key_up(&mut self, released_key: &str, cx: &mut Context<Self>) {
+        let (outcome, err) = self.app.playback_mut().on_speed_boost_key_up(released_key);
+        self.apply_speed_boost_outcome(outcome, err, cx);
+    }
+
+    pub(super) fn handle_speed_boost_modifiers_changed(
+        &mut self,
+        mods: Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        let (outcome, err) = self.app.playback_mut().on_speed_boost_modifiers_changed(
+            mods.shift,
+            mods.control,
+            mods.alt,
+            mods.platform,
+        );
+        self.apply_speed_boost_outcome(outcome, err, cx);
+    }
+
+    pub(super) fn cancel_temporary_speed_boost(
+        &mut self,
+        reason: SpeedBoostCancelReason,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app.playback_mut().cancel_temporary_speed_boost(reason) {
+            self.notify_ui(cx);
+        }
+    }
+
+    pub(super) fn reconcile_temporary_speed_boost(
+        &mut self,
+        keymap_changed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let hold_right_enabled = self.settings().hold_right_speed_boost;
+        let seek_forward_allows_hold = self
+            .app
+            .playback()
+            .hold_right_key()
+            .is_some_and(|key| self.seek_forward_allows_hold_key(key));
+        if self.app.playback_mut().reconcile_temporary_speed_boost(
+            hold_right_enabled,
+            seek_forward_allows_hold,
+            keymap_changed,
+        ) {
+            self.notify_ui(cx);
+        }
     }
 
     pub(super) fn seek_back_large(
@@ -125,6 +332,7 @@ impl WindowShell {
     }
 
     pub(super) fn frame_back(&mut self, _: &FrameBack, _: &mut Window, cx: &mut Context<Self>) {
+        self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
         let out = self.app.playback_mut().frame_step(false);
         self.apply_playback_action(out, cx);
     }
@@ -135,6 +343,7 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
         let out = self.app.playback_mut().frame_step(true);
         self.apply_playback_action(out, cx);
     }
@@ -148,6 +357,10 @@ impl WindowShell {
     }
 
     pub(super) fn adjust_volume_by(&mut self, delta: f64, cx: &mut Context<Self>) {
+        let at_default_ceiling = delta > 0.0
+            && !self.settings().volume_boost
+            && !self.playback_view().state().muted
+            && self.playback_view().state().volume >= iris_core::settings::DEFAULT_MAX_VOLUME - 0.5;
         if let Err(error) = self
             .app
             .playback_mut()
@@ -155,7 +368,23 @@ impl WindowShell {
         {
             let prefix = self.ui_locale().pick("操作失败", "Action failed");
             self.show_toast(format!("{prefix} · {error}"), cx);
+        } else if at_default_ceiling {
+            let loc = self.ui_locale();
+            self.show_osd(
+                loc.pick(
+                    "音量 · 100%（音频菜单可开启 200% 增益）",
+                    "Volume · 100% (enable 200% boost in Audio menu)",
+                ),
+                cx,
+            );
         }
+    }
+
+    pub(in crate::ui) fn reset_volume(&mut self, cx: &mut Context<Self>) {
+        self.chrome.scrub.dragging_volume = false;
+        let out = self.app.playback_mut().reset_volume();
+        self.apply_playback_action(out, cx);
+        self.notify_ui(cx);
     }
 
     pub(super) fn toggle_mute(&mut self, _: &ToggleMute, _: &mut Window, cx: &mut Context<Self>) {
@@ -240,8 +469,8 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let st = self.playback_view().state();
-        if !st.loaded || st.is_live {
+        let view = self.playback_view();
+        if !view.is_loaded() || view.state().is_live {
             return;
         }
         let (mode, wb, queue_changed) = self.app.toggle_single_loop();

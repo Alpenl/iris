@@ -1,25 +1,388 @@
 //! Cohesive UI domain state structs: overlays, dialogs, window-local catalog GPUI
 //! handles, scrub/pointer tracking, escape-dismissal priority, and bounded LRU thumbnail cache.
 
+use std::borrow::Borrow;
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui::{RenderImage, ScrollHandle, SharedString, Task, UniformListScrollHandle};
+use gpui::{Pixels, Point, RenderImage, ScrollHandle, SharedString, Task};
+use iris_app::{FitWindowRect, ShortcutRecordMode};
 use iris_core::keymap::{ActionCategory, ConflictTarget};
+use iris_core::library::Kind;
+use iris_core::media_uri::MediaUri;
 use iris_core::player::{
     MAX_HOVER_CACHE, MAX_THUMB_CACHE as MAX_VIDEO_THUMB_CACHE, PreviewEvent, VideoPreviewService,
 };
 use iris_core::preset::PresetCaptureScope;
 use iris_core::store::ColorLabel;
 
-use super::chrome::DirectoryPopup;
-use super::context_menu::ContextMenu;
 use super::kit::text_buffer::TextInputBuffers;
-use super::sidebar::PlaylistFocusTarget;
 use crate::platform::FileAssociationStatus;
+
+/// Clamps a desired window size inside a display work area leaving `(24, 48)` margin.
+pub(in crate::ui) fn clamp_centered_size_in_display(
+    desired: (f32, f32),
+    display_w: f32,
+    display_h: f32,
+    enforce_min: bool,
+) -> (f32, f32) {
+    let (min_w, min_h) = iris_app::MIN_WINDOW_SIZE;
+    let w = desired.0.min((display_w - 24.).max(min_w));
+    let h = desired.1.min((display_h - 48.).max(min_h));
+    if enforce_min {
+        (w.max(min_w), h.max(min_h))
+    } else {
+        (w, h)
+    }
+}
+
+/// Returns whether a windowed candidate rect keeps a usable titlebar overlap (`>= 120px` wide)
+/// on `display` (relative to `min_y`).
+pub(in crate::ui) fn rect_overlaps_display(
+    rect: FitWindowRect,
+    display: FitWindowRect,
+    min_y: f32,
+) -> bool {
+    let overlap_x = (rect.x + rect.w).min(display.x + display.w) - rect.x.max(display.x);
+    let max_y = (display.y + display.h - 60.).max(min_y);
+    overlap_x >= 120. && rect.y >= display.y - 8. && rect.y <= max_y
+}
+
+/// Clamps a windowed rect's size (`>= MIN_WINDOW_SIZE`, `<= display`) and vertical origin (`>= min_y`)
+/// so the titlebar stays reachable on `display`.
+pub(in crate::ui) fn clamp_rect_on_display(
+    origin: (f32, f32),
+    desired: (f32, f32),
+    display: FitWindowRect,
+    top_inset: f32,
+) -> FitWindowRect {
+    let (min_w, min_h) = iris_app::MIN_WINDOW_SIZE;
+    let w = desired.0.clamp(min_w, display.w.max(min_w));
+    let h = desired.1.clamp(min_h, display.h.max(min_h));
+    let min_y = display.y + top_inset.max(0.);
+    let max_y = (display.y + display.h - 60.).max(min_y);
+    FitWindowRect {
+        x: origin.0,
+        y: origin.1.clamp(min_y, max_y),
+        w,
+        h,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum DirectoryPopup {
+    Hidden,
+    Hover,
+    Manual,
+}
+
+impl DirectoryPopup {
+    pub(in crate::ui) fn is_open(self) -> bool {
+        self != Self::Hidden
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::ui) enum ContextTarget {
+    Viewport,
+    SidebarFolder,
+    PluginSource {
+        plugin_id: String,
+        source_id: String,
+        source_name: String,
+        configurable: bool,
+        removable: bool,
+    },
+    Media {
+        uri: MediaUri,
+        title: String,
+        kind: Option<Kind>,
+        folder_id: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::ui) struct ContextMenu {
+    pub(in crate::ui) pos: Point<Pixels>,
+    pub(in crate::ui) target: ContextTarget,
+}
+
+/// Declarative Z-order of all blocking overlays and modals from lowest (painted first)
+/// to highest (painted last, highest keyboard & `Esc` priority).
+///
+/// Single source of truth shared across visual mounting (`ui/mod.rs`), capture-phase
+/// key handling (`handle_root_capture_key_down`), bubble-phase root navigation (`nav.rs`),
+/// `Esc` dismissal (`action_view.rs` / `state.rs`), and modal-open guards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::ui) enum ActiveOverlayLayer {
+    Popover,
+    AppMenu,
+    ContextMenu,
+    Settings,
+    Palette,
+    BuiltinDialog,
+    FloatingPluginModal,
+    WorkbenchEntryMenu,
+    TrustedWorkbenchModal,
+    HostConsent,
+}
+
+impl ActiveOverlayLayer {
+    /// True for host-trusted security surfaces that must preempt all other modals,
+    /// text inputs, and shortcut recording.
+    pub(in crate::ui) const fn is_trusted(self) -> bool {
+        matches!(
+            self,
+            Self::HostConsent | Self::TrustedWorkbenchModal | Self::WorkbenchEntryMenu
+        )
+    }
+
+    /// True for centered modals (`Settings` and above), excluding anchored menus.
+    pub(in crate::ui) const fn is_modal(self) -> bool {
+        !matches!(self, Self::Popover | Self::AppMenu | Self::ContextMenu)
+    }
+}
+
+/// Window-independent snapshot of all active blocking overlay surfaces used to resolve
+/// the single top-most [`ActiveOverlayLayer`] identically across render, key routing,
+/// `Esc` dismissal, and modal-open guards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::ui) struct OverlayStackSnapshot {
+    pub(in crate::ui) has_host_consent: bool,
+    pub(in crate::ui) has_trusted_workbench_modal: bool,
+    pub(in crate::ui) has_workbench_entry_menu: bool,
+    pub(in crate::ui) has_floating_plugin_modal: bool,
+    pub(in crate::ui) has_builtin_dialog: bool,
+    pub(in crate::ui) palette_open: bool,
+    pub(in crate::ui) settings_open: bool,
+    pub(in crate::ui) has_context_menu: bool,
+    pub(in crate::ui) has_app_menu: bool,
+    pub(in crate::ui) has_popover: bool,
+}
+
+impl OverlayStackSnapshot {
+    /// Resolves the single highest-priority active overlay layer in strict reverse Z-order.
+    pub(in crate::ui) const fn top_layer(self) -> Option<ActiveOverlayLayer> {
+        if self.has_host_consent {
+            Some(ActiveOverlayLayer::HostConsent)
+        } else if self.has_trusted_workbench_modal {
+            Some(ActiveOverlayLayer::TrustedWorkbenchModal)
+        } else if self.has_workbench_entry_menu {
+            Some(ActiveOverlayLayer::WorkbenchEntryMenu)
+        } else if self.has_floating_plugin_modal {
+            Some(ActiveOverlayLayer::FloatingPluginModal)
+        } else if self.has_builtin_dialog {
+            Some(ActiveOverlayLayer::BuiltinDialog)
+        } else if self.palette_open {
+            Some(ActiveOverlayLayer::Palette)
+        } else if self.settings_open {
+            Some(ActiveOverlayLayer::Settings)
+        } else if self.has_context_menu {
+            Some(ActiveOverlayLayer::ContextMenu)
+        } else if self.has_app_menu {
+            Some(ActiveOverlayLayer::AppMenu)
+        } else if self.has_popover {
+            Some(ActiveOverlayLayer::Popover)
+        } else {
+            None
+        }
+    }
+
+    /// True when no higher-priority modal (`BuiltinDialog`, `FloatingPluginModal`,
+    /// `WorkbenchEntryMenu`, `TrustedWorkbenchModal`, or `HostConsent`) blocks opening
+    /// Settings, Command Palette, or a new BuiltinDialog.
+    pub(in crate::ui) fn can_open_host_modal(self) -> bool {
+        self.top_layer()
+            .is_none_or(|layer| layer < ActiveOverlayLayer::BuiltinDialog)
+    }
+
+    /// True when no centered modal (`Settings` or above) blocks opening an anchored
+    /// menu (`Popover`, `AppMenu`, or `ContextMenu`).
+    pub(in crate::ui) fn can_open_anchored_menu(self) -> bool {
+        self.top_layer().is_none_or(|layer| !layer.is_modal())
+    }
+}
+
+/// Centralized form-field keys for host [`BuiltinDialog`] inputs (`TextInputBuffers::form_fields`).
+pub(in crate::ui) mod dialog_keys {
+    pub(in crate::ui) const URL: &str = "url";
+    pub(in crate::ui) const URL_RESOLVER: &str = "url-resolver";
+    pub(in crate::ui) const JUMP_TIME: &str = "jump_time";
+    pub(in crate::ui) const MARKER_LABEL: &str = "marker_label";
+    pub(in crate::ui) const GITHUB_PLUGIN_SPEC: &str = "github_plugin_spec";
+    pub(in crate::ui) const PRESET_NAME: &str = "preset_name";
+    pub(in crate::ui) const PRESET_DESC: &str = "preset_desc";
+
+    pub(in crate::ui) fn is_dialog_input(key: &str) -> bool {
+        matches!(
+            key,
+            URL | JUMP_TIME | MARKER_LABEL | GITHUB_PLUGIN_SPEC | PRESET_NAME | PRESET_DESC
+        )
+    }
+}
+
+/// Structured classification of a [`TextInputBuffers::form_fields`] key, eliminating
+/// ad-hoc prefix sniffing across focus capture, visibility checks, and `Esc` dismissal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum FormKeyScope<'a> {
+    PluginModal(&'a str),
+    SidebarPlugin {
+        plugin_id: &'a str,
+        input_id: &'a str,
+    },
+    Settings(&'a str),
+    BuiltinDialog(&'a str),
+    Other(&'a str),
+}
+
+impl FormKeyScope<'_> {
+    /// True for keys owned by a blocking modal overlay whose focus must be saved
+    /// when a trusted security modal temporarily covers it.
+    pub(in crate::ui) const fn belongs_to_modal_overlay(self) -> bool {
+        matches!(
+            self,
+            Self::Settings(_) | Self::PluginModal(_) | Self::BuiltinDialog(_)
+        )
+    }
+}
+
+/// Classifies a [`TextInputBuffers::form_fields`] key into its owning UI scope.
+pub(in crate::ui) fn classify_form_key(key: &str) -> FormKeyScope<'_> {
+    if let Some(rest) = key.strip_prefix("modal:") {
+        FormKeyScope::PluginModal(rest)
+    } else if let Some(rest) = key.strip_prefix("sb:") {
+        match rest.split_once(':') {
+            Some((plugin_id, input_id)) => FormKeyScope::SidebarPlugin {
+                plugin_id,
+                input_id,
+            },
+            None => FormKeyScope::Other(key),
+        }
+    } else if key.starts_with(settings_keys::PREFIX) {
+        FormKeyScope::Settings(key)
+    } else if dialog_keys::is_dialog_input(key) {
+        FormKeyScope::BuiltinDialog(key)
+    } else {
+        FormKeyScope::Other(key)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum FocusTarget {
+    Viewport,
+    Search,
+    Palette,
+    Form(String),
+}
+
+impl FocusTarget {
+    pub(super) fn validated(
+        self,
+        inputs: &TextInputBuffers,
+        search_visible: bool,
+        palette_visible: bool,
+        field_visible: impl FnOnce(&str) -> bool,
+    ) -> Self {
+        match &self {
+            Self::Search if inputs.search_open && search_visible => self,
+            Self::Palette if palette_visible => self,
+            Self::Form(key) if inputs.form_fields.contains_key(key) && field_visible(key) => self,
+            _ => Self::Viewport,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct OverlayFocus {
+    origin: Option<FocusTarget>,
+    // Settings inputs covered by a built-in dialog or the shortcut recorder.
+    covered_settings_field: Option<String>,
+    // Any overlay input (Settings, BuiltinDialog, PluginModal, or Palette) covered
+    // when a trusted security prompt temporarily takes focus.
+    covered_by_trusted: Option<FocusTarget>,
+}
+
+impl OverlayFocus {
+    pub(super) fn active(&self) -> bool {
+        self.origin.is_some()
+    }
+
+    pub(super) fn needs_capture(
+        &self,
+        blocking: bool,
+        trusted: bool,
+        overlay_focused: bool,
+    ) -> bool {
+        // A trusted prompt can arrive over Settings, BuiltinDialog, PluginModal, or
+        // Palette while the outer overlay already owns the original focus target.
+        blocking && (!self.active() || (trusted && !overlay_focused))
+    }
+
+    pub(super) fn capture(
+        &mut self,
+        inputs: &mut TextInputBuffers,
+        search: bool,
+        palette: bool,
+        form: bool,
+        for_trusted: bool,
+    ) {
+        let target = if search && inputs.search_open {
+            inputs.search_input.marked_range = None;
+            FocusTarget::Search
+        } else if palette {
+            inputs.palette_input.marked_range = None;
+            FocusTarget::Palette
+        } else if form && let Some(key) = inputs.active_form_key.take() {
+            if let Some(field) = inputs.form_fields.get_mut(&key) {
+                field.marked_range = None;
+            }
+            FocusTarget::Form(key)
+        } else {
+            FocusTarget::Viewport
+        };
+        if self.origin.is_none() {
+            self.origin = Some(target);
+        } else if for_trusted {
+            match target {
+                FocusTarget::Palette => self.covered_by_trusted = Some(FocusTarget::Palette),
+                FocusTarget::Form(key) if classify_form_key(&key).belongs_to_modal_overlay() => {
+                    self.covered_by_trusted = Some(FocusTarget::Form(key));
+                }
+                _ => {}
+            }
+        } else if let FocusTarget::Form(key) = target
+            && matches!(classify_form_key(&key), FormKeyScope::Settings(_))
+        {
+            self.covered_settings_field = Some(key);
+        }
+    }
+
+    pub(super) fn release(
+        &mut self,
+        blocking: bool,
+        trusted: bool,
+        covering_settings: bool,
+        owns_handle: bool,
+        focused_field: Option<&str>,
+    ) -> Option<FocusTarget> {
+        let target = if !blocking {
+            self.covered_by_trusted = None;
+            self.covered_settings_field = None;
+            self.origin.take()
+        } else if !trusted && self.covered_by_trusted.is_some() {
+            self.covered_by_trusted.take()
+        } else if !trusted && !covering_settings {
+            self.covered_settings_field.take().map(FocusTarget::Form)
+        } else {
+            None
+        };
+        target.filter(|_| owns_handle && focused_field.is_none())
+    }
+}
 
 /// Centralized form-field keys for Settings text inputs (`TextInputBuffers::form_fields`).
 pub(in crate::ui) mod settings_keys {
@@ -84,9 +447,14 @@ pub(in crate::ui) mod settings_keys {
 }
 
 /// State of the anchored Windows in-window App Menu popup.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// `index` is only a render/navigation cache. `action_id` is the source of
+/// truth for a selected row because the menu can be rebuilt while it is open
+/// when plugins or workbenches are added or removed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::ui) struct AppMenuState {
     pub(in crate::ui) index: Option<usize>,
+    pub(in crate::ui) action_id: Option<String>,
 }
 
 /// Cap in-memory decoded thumbnails to keep RAM usage tiny.
@@ -205,12 +573,12 @@ pub(crate) enum BuiltinDialog {
 impl BuiltinDialog {
     pub(super) fn has_input(&self, key: &str) -> bool {
         match self {
-            Self::OpenUrl => key == "url",
-            Self::JumpToTime => key == "jump_time",
-            Self::EditTimeMarker { .. } => key == "marker_label",
-            Self::InstallGithubPlugin => key == "github_plugin_spec",
+            Self::OpenUrl => key == dialog_keys::URL,
+            Self::JumpToTime => key == dialog_keys::JUMP_TIME,
+            Self::EditTimeMarker { .. } => key == dialog_keys::MARKER_LABEL,
+            Self::InstallGithubPlugin => key == dialog_keys::GITHUB_PLUGIN_SPEC,
             Self::SavePreset { .. } | Self::EditPreset { .. } => {
-                matches!(key, "preset_name" | "preset_desc")
+                matches!(key, dialog_keys::PRESET_NAME | dialog_keys::PRESET_DESC)
             }
             Self::ConfirmUninstallPlugin { .. } => false,
         }
@@ -230,6 +598,7 @@ pub(super) enum EscapeStep {
     CloseSettings,
     ClosePopover,
     CloseInfo,
+    CloseSourceTabDropdown,
     CloseDirPopup,
     BlurSidebarForm,
     ClearSearchText,
@@ -277,53 +646,12 @@ pub(in crate::ui) enum BrowsePage {
     InlineForm,
 }
 
-/// Window-local GPUI handles (`ThumbCache`, virtual-list scroll handle, and background
-/// `gpui::Task`s) paired with [`iris_app::CatalogController`].
-#[derive(Default)]
-pub(in crate::ui) struct CatalogUiState {
-    pub(in crate::ui) thumbs: ThumbCache,
-    pub(in crate::ui) gallery: super::photo_gallery::Gallery,
-    pub(in crate::ui) dir_scroll: UniformListScrollHandle,
-    pub(in crate::ui) dir_focus_index: Option<usize>,
-    pub(in crate::ui) playlist_focus: Option<PlaylistFocusTarget>,
-    pub(in crate::ui) sidebar_kb_active: bool,
-    pub(in crate::ui) source_tab_dropdown_open: bool,
-    pub(in crate::ui) auto_load_more_key: Option<AutoLoadMoreKey>,
-    pub(in crate::ui) queue_scroll: UniformListScrollHandle,
-    pub(in crate::ui) recent_history_collapsed: bool,
-    /// Last 浏览 view the user picked; any catalog navigation since
-    /// (`browse_page_gen` ≠ `dir_generation`) shows the location instead.
-    pub(in crate::ui) browse_page: BrowsePage,
-    pub(in crate::ui) browse_page_gen: u64,
-    /// Active or pending inline sidebar form backed by a plugin's declarative modal.
-    pub(in crate::ui) inline_form: Option<InlinePluginForm>,
-    /// Exclusive-preset plugin whose location was last pulled in, and the
-    /// `dir_generation` right after; stops a failing browse from retrying each frame.
-    pub(in crate::ui) exclusive_pull: Option<(String, u64)>,
-    /// 已播放 section of the playlist page is expanded.
-    pub(in crate::ui) played_expanded: bool,
-    pub(in crate::ui) slideshow: iris_app::SlideshowState,
-    pub(in crate::ui) slideshow_task: Option<gpui::Task<()>>,
-    pub(in crate::ui) favorite_scan: Option<gpui::Task<()>>,
-    pub(in crate::ui) capture_sort: Option<gpui::Task<()>>,
-    pub(in crate::ui) directory_refresh: Option<gpui::Task<()>>,
-    pub(in crate::ui) remote_load: Option<gpui::Task<()>>,
-    pub(in crate::ui) store_flush: Option<gpui::Task<()>>,
-    pub(in crate::ui) pending_remote_search_clear_gen: Cell<Option<u64>>,
-}
-
-impl CatalogUiState {
-    pub(in crate::ui) fn mark_pending_remote_search_clear(&self, dir_gen: u64) {
-        self.pending_remote_search_clear_gen.set(Some(dir_gen));
-    }
-
-    pub(in crate::ui) fn clear_pending_remote_search_clear(&self) {
-        self.pending_remote_search_clear_gen.set(None);
-    }
-
-    pub(in crate::ui) fn take_pending_remote_search_clear(&self, current_gen: u64) -> bool {
-        self.pending_remote_search_clear_gen.take() == Some(current_gen)
-    }
+/// Active shortcut recording session in Settings -> Shortcuts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RecordingShortcut {
+    pub(super) target_id: String,
+    pub(super) context_pred: String,
+    pub(super) mode: ShortcutRecordMode,
 }
 
 /// Structured shortcut recording conflict kept alive until dismissed or resolved.
@@ -332,6 +660,7 @@ pub(super) struct ShortcutConflictInfo {
     pub(super) message: String,
     pub(super) target_id: String,
     pub(super) context_pred: String,
+    pub(super) mode: ShortcutRecordMode,
     pub(super) canonical: String,
     pub(super) display: String,
     pub(super) conflict_target: ConflictTarget,
@@ -339,7 +668,7 @@ pub(super) struct ShortcutConflictInfo {
 
 /// Manages mutually exclusive modals, popovers, command palette, and shortcut recorder.
 pub(super) struct OverlayState {
-    pub(super) focus: super::focus::OverlayFocus,
+    pub(super) focus: OverlayFocus,
     pub(super) dir_popup: DirectoryPopup,
     pub(super) settings_open: bool,
     pub(super) settings_tab: SettingsTab,
@@ -354,6 +683,10 @@ pub(super) struct OverlayState {
     pub(super) plugin_detail: Option<String>,
     pub(super) shortcut_filter: ShortcutFilter,
     pub(super) info_open: bool,
+    pub(super) info_pinned: bool,
+    pub(super) info_pos: Option<(f32, f32)>,
+    pub(super) info_drag: Option<(f32, f32, f32, f32)>,
+    pub(super) stats_hud_open: bool,
     pub(super) info_scroll: ScrollHandle,
     pub(super) popover: Option<PopoverKind>,
     pub(super) popover_index: Option<usize>,
@@ -366,9 +699,10 @@ pub(super) struct OverlayState {
     pub(super) menu_scroll: ScrollHandle,
     pub(super) dialog: Option<BuiltinDialog>,
     pub(super) dialog_error: Option<SharedString>,
-    pub(super) recording_shortcut: Option<(String, String)>,
+    pub(super) recording_shortcut: Option<RecordingShortcut>,
     pub(super) shortcut_conflict: Option<ShortcutConflictInfo>,
     pub(super) pending_confirm: Option<(String, Instant)>,
+    pub(super) pending_confirm_task: Option<Task<()>>,
     pub(super) file_association_status: Option<FileAssociationStatus>,
     pub(super) backup_selection: iris_core::backup::BackupSelection,
 }
@@ -391,6 +725,10 @@ impl Default for OverlayState {
             plugin_detail: None,
             shortcut_filter: ShortcutFilter::All,
             info_open: false,
+            info_pinned: false,
+            info_pos: None,
+            info_drag: None,
+            stats_hud_open: false,
             info_scroll: ScrollHandle::new(),
             popover: None,
             popover_index: None,
@@ -406,6 +744,7 @@ impl Default for OverlayState {
             recording_shortcut: None,
             shortcut_conflict: None,
             pending_confirm: None,
+            pending_confirm_task: None,
             file_association_status: None,
             backup_selection: Default::default(),
         }
@@ -423,6 +762,41 @@ pub(super) enum PluginModalLayer {
 }
 
 impl OverlayState {
+    /// Returns whether any media stats surface (Media Info card or Stats HUD) is active.
+    pub(super) fn stats_overlay_open(&self) -> bool {
+        self.info_open || self.stats_hud_open
+    }
+
+    /// Closes both the Media Info card and the Stats HUD overlay.
+    pub(super) fn close_stats_overlays(&mut self) {
+        self.info_open = false;
+        self.info_drag = None;
+        self.stats_hud_open = false;
+    }
+
+    /// Toggles the floating Media Info card, closing the Stats HUD when opening so
+    /// the two stats surfaces remain mutually exclusive.
+    pub(super) fn toggle_info_card(&mut self) -> bool {
+        self.info_open = !self.info_open;
+        if self.info_open {
+            self.stats_hud_open = false;
+        } else {
+            self.info_drag = None;
+        }
+        self.info_open
+    }
+
+    /// Toggles the transparent on-screen Stats HUD, closing the Media Info card when
+    /// opening so the two stats surfaces never overlap.
+    pub(super) fn toggle_stats_hud(&mut self) -> bool {
+        self.stats_hud_open = !self.stats_hud_open;
+        if self.stats_hud_open {
+            self.info_open = false;
+            self.info_drag = None;
+        }
+        self.stats_hud_open
+    }
+
     pub(super) fn has_menu_or_modal(&self) -> bool {
         self.popover.is_some()
             || self.settings_open
@@ -440,14 +814,80 @@ impl OverlayState {
         self.app_menu.take().is_some()
     }
 
+    #[cfg(test)]
     pub(in crate::ui) fn open_app_menu(&mut self) {
-        self.close_menus();
-        self.palette_open = false;
-        self.close_settings();
-        self.dialog = None;
-        self.dialog_error = None;
+        self.close_blocking_overlays();
         self.reset_menu_scroll();
         self.app_menu = Some(AppMenuState::default());
+    }
+
+    pub(in crate::ui) fn open_app_menu_with_inputs(&mut self, buffers: &mut TextInputBuffers) {
+        self.close_blocking_overlays_with_inputs(buffers);
+        self.reset_menu_scroll();
+        self.app_menu = Some(AppMenuState::default());
+    }
+
+    fn close_dialog_state(&mut self) {
+        self.dialog = None;
+        self.dialog_error = None;
+    }
+
+    pub(super) fn clear_pending_confirm(&mut self) {
+        self.pending_confirm = None;
+        self.pending_confirm_task = None;
+    }
+
+    fn close_palette_state(&mut self) {
+        self.palette_open = false;
+        self.palette_index = 0;
+    }
+
+    pub(in crate::ui) fn close_palette_with_inputs(&mut self, buffers: &mut TextInputBuffers) {
+        self.close_palette_state();
+        buffers.palette_input.clear();
+    }
+
+    /// Clears transient Settings / Palette / closed-dialog input state whenever those
+    /// overlay surfaces are no longer open (keeping buffer-free callers symmetric).
+    pub(in crate::ui) fn sync_closed_overlay_inputs(&mut self, buffers: &mut TextInputBuffers) {
+        if !self.settings_open {
+            let has_transient = settings_keys::TRANSIENT
+                .iter()
+                .any(|key| buffers.form_fields.contains_key(*key))
+                || buffers
+                    .active_form_key
+                    .as_deref()
+                    .is_some_and(|key| matches!(classify_form_key(key), FormKeyScope::Settings(_)));
+            if has_transient {
+                settings_keys::clear_transient(buffers);
+            }
+        }
+        if !self.palette_open {
+            self.palette_index = 0;
+            if !buffers.palette_input.is_empty() {
+                buffers.palette_input.clear();
+            }
+        }
+        if self.dialog.is_none()
+            && buffers
+                .active_form_key
+                .as_deref()
+                .is_some_and(|key| matches!(classify_form_key(key), FormKeyScope::BuiltinDialog(_)))
+        {
+            buffers.active_form_key = None;
+        }
+    }
+
+    fn close_blocking_overlays(&mut self) {
+        self.close_menus();
+        self.close_settings();
+        self.close_palette_state();
+        self.close_dialog_state();
+    }
+
+    fn close_blocking_overlays_with_inputs(&mut self, buffers: &mut TextInputBuffers) {
+        self.close_blocking_overlays();
+        self.sync_closed_overlay_inputs(buffers);
     }
 
     pub(super) fn close_menus(&mut self) {
@@ -495,9 +935,10 @@ impl OverlayState {
     ) -> bool {
         let key = key.into();
         if self.is_confirming(&key, now) {
-            self.pending_confirm = None;
+            self.clear_pending_confirm();
             true
         } else {
+            self.pending_confirm_task = None;
             self.pending_confirm = Some((key, now + ttl));
             false
         }
@@ -545,20 +986,33 @@ impl OverlayState {
         self.recording_shortcut = None;
         self.shortcut_conflict = None;
         self.shortcut_filter = ShortcutFilter::All;
+        self.file_association_status = None;
+        self.clear_pending_confirm();
         self.reset_settings_scroll();
     }
 
-    pub(super) fn close_all(&mut self) {
-        self.dir_popup = DirectoryPopup::Hidden;
-        self.close_menus();
-        self.close_settings();
-        self.palette_open = false;
-        self.dialog = None;
-        self.dialog_error = None;
-        self.pending_confirm = None;
-        self.file_association_status = None;
+    /// Closes menus, settings, command palette, built-in dialogs, and pending
+    /// confirmations while preserving an open floating directory popup (e.g., for
+    /// inline sidebar plugin forms).
+    pub(in crate::ui) fn close_overlays_keep_dir_popup(&mut self) {
+        self.close_blocking_overlays();
+        self.clear_pending_confirm();
     }
 
+    pub(super) fn close_all(&mut self) -> bool {
+        let was_dir_open = self.dir_popup.is_open();
+        self.dir_popup = DirectoryPopup::Hidden;
+        self.close_overlays_keep_dir_popup();
+        was_dir_open
+    }
+
+    pub(super) fn close_all_with_inputs(&mut self, buffers: &mut TextInputBuffers) -> bool {
+        let was_dir_open = self.close_all();
+        self.sync_closed_overlay_inputs(buffers);
+        was_dir_open
+    }
+
+    #[cfg(test)]
     pub(super) fn open_settings(&mut self, tab: Option<SettingsTab>) {
         self.close_all();
         if let Some(t) = tab {
@@ -568,11 +1022,25 @@ impl OverlayState {
         self.settings_open = true;
     }
 
-    pub(super) fn toggle_settings(&mut self) -> bool {
+    pub(super) fn open_settings_with_inputs(
+        &mut self,
+        tab: Option<SettingsTab>,
+        buffers: &mut TextInputBuffers,
+    ) {
+        self.close_all_with_inputs(buffers);
+        if let Some(t) = tab {
+            self.settings_tab = t;
+        }
+        self.file_association_status = Some(crate::platform::file_association_status());
+        self.settings_open = true;
+    }
+
+    pub(super) fn toggle_settings_with_inputs(&mut self, buffers: &mut TextInputBuffers) -> bool {
         if self.settings_open {
             self.close_settings();
+            self.sync_closed_overlay_inputs(buffers);
         } else {
-            self.open_settings(None);
+            self.open_settings_with_inputs(None, buffers);
         }
         self.settings_open
     }
@@ -582,11 +1050,24 @@ impl OverlayState {
             .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
     }
 
+    #[cfg(test)]
     pub(super) fn toggle_palette(&mut self) -> bool {
         if self.palette_open {
-            self.palette_open = false;
+            self.close_palette_state();
         } else {
             self.close_all();
+            self.palette_scroll
+                .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+            self.palette_open = true;
+        }
+        self.palette_open
+    }
+
+    pub(super) fn toggle_palette_with_inputs(&mut self, buffers: &mut TextInputBuffers) -> bool {
+        if self.palette_open {
+            self.close_palette_with_inputs(buffers);
+        } else {
+            self.close_all_with_inputs(buffers);
             self.palette_scroll
                 .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
             self.palette_open = true;
@@ -597,9 +1078,8 @@ impl OverlayState {
     pub(super) fn toggle_popover(&mut self, kind: PopoverKind) {
         let closing = self.popover == Some(kind);
         self.close_menus();
-        self.palette_open = false;
-        self.dialog = None;
-        self.dialog_error = None;
+        self.close_palette_state();
+        self.close_dialog_state();
         if !closing {
             self.popover = Some(kind);
             self.reset_menu_scroll();
@@ -607,28 +1087,56 @@ impl OverlayState {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn open_context_menu(&mut self, menu: ContextMenu) {
-        self.close_menus();
-        self.palette_open = false;
-        self.close_settings();
-        self.dialog = None;
-        self.dialog_error = None;
+        self.close_blocking_overlays();
         self.reset_menu_scroll();
         self.context_menu = Some(menu);
     }
 
+    pub(super) fn open_context_menu_with_inputs(
+        &mut self,
+        menu: ContextMenu,
+        buffers: &mut TextInputBuffers,
+    ) {
+        self.close_blocking_overlays_with_inputs(buffers);
+        self.reset_menu_scroll();
+        self.context_menu = Some(menu);
+    }
+
+    #[cfg(test)]
     pub(super) fn open_dialog(&mut self, dialog: BuiltinDialog) {
         self.close_all();
-        self.dialog_error = None;
+        self.dialog = Some(dialog);
+    }
+
+    pub(super) fn open_dialog_with_inputs(
+        &mut self,
+        dialog: BuiltinDialog,
+        buffers: &mut TextInputBuffers,
+    ) {
+        self.close_all_with_inputs(buffers);
         self.dialog = Some(dialog);
     }
 
     pub(super) fn open_dialog_over_settings(&mut self, dialog: BuiltinDialog) {
         self.close_menus();
-        self.palette_open = false;
+        self.close_palette_state();
         self.recording_shortcut = None;
-        self.dialog_error = None;
+        self.shortcut_conflict = None;
+        self.close_dialog_state();
         self.dialog = Some(dialog);
+    }
+
+    pub(super) fn open_dialog_over_settings_with_inputs(
+        &mut self,
+        dialog: BuiltinDialog,
+        buffers: &mut TextInputBuffers,
+    ) {
+        self.open_dialog_over_settings(dialog);
+        if !buffers.palette_input.is_empty() {
+            buffers.palette_input.clear();
+        }
     }
 
     pub(super) fn close_dialog(&mut self, buffers: &mut TextInputBuffers) -> bool {
@@ -646,99 +1154,151 @@ impl OverlayState {
         true
     }
 
-    /// Peels exactly one top-most UI layer on `Esc` without skipping levels.
+    /// Peels exactly one top-most non-trusted UI layer on `Esc` without skipping levels,
+    /// deriving modal/menu priority from [`OverlayStackSnapshot::top_layer`].
     pub(super) fn dismiss_next_escape(
         &mut self,
         buffers: &mut TextInputBuffers,
         plugin_modal: PluginModalLayer,
+        source_tab_dropdown_open: bool,
         is_fullscreen: bool,
     ) -> EscapeStep {
         if self.recording_shortcut.take().is_some() {
             self.shortcut_conflict = None;
-            EscapeStep::CancelRecording
-        } else if plugin_modal == PluginModalLayer::Floating {
-            buffers.clear_modal_fields();
-            EscapeStep::CancelPluginModal
-        } else if self.close_dialog(buffers) {
-            EscapeStep::CloseBuiltinDialog
-        } else if self.palette_open {
-            self.palette_open = false;
-            buffers.palette_input.clear();
-            EscapeStep::ClosePalette
-        } else if self.settings_open {
-            if let Some(key) = buffers
-                .active_form_key
-                .clone()
-                .filter(|k| k.starts_with(settings_keys::PREFIX))
-            {
-                if settings_keys::is_transient(&key)
-                    && let Some(st) = buffers.form_fields.get_mut(&key)
-                    && !st.is_empty()
-                {
-                    st.clear();
-                    if key == settings_keys::GLOBAL_SEARCH {
-                        self.settings_search_index = None;
-                        self.reset_settings_scroll();
-                    }
-                }
-                buffers.active_form_key = None;
-                EscapeStep::BlurSidebarForm
-            } else if buffers
-                .form_fields
-                .get(settings_keys::GLOBAL_SEARCH)
-                .is_some_and(|st| !st.text().trim().is_empty())
-            {
-                buffers.form_fields.remove(settings_keys::GLOBAL_SEARCH);
-                self.settings_search_index = None;
-                self.reset_settings_scroll();
-                EscapeStep::BlurSidebarForm
-            } else if self.settings_tab == SettingsTab::Plugins
-                && self.plugins_view == PluginsView::Installed
-                && self.plugin_detail.take().is_some()
-            {
-                self.reset_settings_scroll();
-                EscapeStep::LeavePluginDetail
-            } else {
-                self.close_settings();
-                settings_keys::clear_transient(buffers);
-                EscapeStep::CloseSettings
+            return EscapeStep::CancelRecording;
+        }
+        let snapshot = OverlayStackSnapshot {
+            has_floating_plugin_modal: plugin_modal == PluginModalLayer::Floating,
+            has_builtin_dialog: self.dialog.is_some(),
+            palette_open: self.palette_open,
+            settings_open: self.settings_open,
+            has_context_menu: self.context_menu.is_some(),
+            has_app_menu: self.app_menu.is_some(),
+            has_popover: self.popover.is_some(),
+            ..Default::default()
+        };
+        match snapshot.top_layer() {
+            Some(ActiveOverlayLayer::FloatingPluginModal) => {
+                buffers.clear_modal_fields();
+                EscapeStep::CancelPluginModal
             }
-        } else if self.context_menu.take().is_some() {
-            self.context_menu_index = None;
-            EscapeStep::CloseContextMenu
-        } else if self.app_menu.take().is_some() {
-            EscapeStep::CloseAppMenu
-        } else if self.popover.take().is_some() {
-            self.popover_index = None;
-            EscapeStep::ClosePopover
-        } else if self.info_open {
-            self.info_open = false;
-            EscapeStep::CloseInfo
-        } else if plugin_modal == PluginModalLayer::Inline {
-            buffers.clear_modal_fields();
-            EscapeStep::CancelPluginModal
-        } else if self.dir_popup.is_open() {
-            self.dir_popup = DirectoryPopup::Hidden;
-            EscapeStep::CloseDirPopup
-        } else if buffers
-            .active_form_key
-            .as_deref()
-            .is_some_and(|k| k.starts_with("sb:"))
-        {
-            buffers.active_form_key = None;
-            EscapeStep::BlurSidebarForm
-        } else if buffers.search_open && !buffers.search_input.is_empty() {
-            buffers.search_input.clear();
-            EscapeStep::ClearSearchText
-        } else if buffers.search_open {
-            buffers.search_open = false;
-            EscapeStep::CloseSearch
-        } else if is_fullscreen {
-            EscapeStep::ExitFullscreen
-        } else {
-            EscapeStep::Noop
+            Some(ActiveOverlayLayer::BuiltinDialog) => {
+                self.close_dialog(buffers);
+                EscapeStep::CloseBuiltinDialog
+            }
+            Some(ActiveOverlayLayer::Palette) => {
+                self.close_palette_with_inputs(buffers);
+                EscapeStep::ClosePalette
+            }
+            Some(ActiveOverlayLayer::Settings) => {
+                if let Some(key) = buffers
+                    .active_form_key
+                    .clone()
+                    .filter(|k| matches!(classify_form_key(k), FormKeyScope::Settings(_)))
+                {
+                    if settings_keys::is_transient(&key)
+                        && let Some(st) = buffers.form_fields.get_mut(&key)
+                        && !st.is_empty()
+                    {
+                        st.clear();
+                        if key == settings_keys::GLOBAL_SEARCH {
+                            self.settings_search_index = None;
+                            self.reset_settings_scroll();
+                        }
+                    }
+                    buffers.active_form_key = None;
+                    EscapeStep::BlurSidebarForm
+                } else if buffers
+                    .form_fields
+                    .get(settings_keys::GLOBAL_SEARCH)
+                    .is_some_and(|st| !st.text().trim().is_empty())
+                {
+                    buffers.form_fields.remove(settings_keys::GLOBAL_SEARCH);
+                    self.settings_search_index = None;
+                    self.reset_settings_scroll();
+                    EscapeStep::BlurSidebarForm
+                } else if self.settings_tab == SettingsTab::Plugins
+                    && self.plugins_view == PluginsView::Installed
+                    && self.plugin_detail.take().is_some()
+                {
+                    self.reset_settings_scroll();
+                    EscapeStep::LeavePluginDetail
+                } else {
+                    self.close_settings();
+                    settings_keys::clear_transient(buffers);
+                    EscapeStep::CloseSettings
+                }
+            }
+            Some(ActiveOverlayLayer::ContextMenu) => {
+                self.context_menu = None;
+                self.context_menu_index = None;
+                EscapeStep::CloseContextMenu
+            }
+            Some(ActiveOverlayLayer::AppMenu) => {
+                self.app_menu = None;
+                EscapeStep::CloseAppMenu
+            }
+            Some(ActiveOverlayLayer::Popover) => {
+                self.popover = None;
+                self.popover_index = None;
+                EscapeStep::ClosePopover
+            }
+            Some(
+                ActiveOverlayLayer::HostConsent
+                | ActiveOverlayLayer::TrustedWorkbenchModal
+                | ActiveOverlayLayer::WorkbenchEntryMenu,
+            ) => unreachable!("trusted security layers are dispatched before dismiss_next_escape"),
+            None => {
+                if plugin_modal == PluginModalLayer::Inline {
+                    buffers.clear_modal_fields();
+                    EscapeStep::CancelPluginModal
+                } else if buffers.active_form_key.as_deref().is_some_and(|k| {
+                    matches!(classify_form_key(k), FormKeyScope::SidebarPlugin { .. })
+                }) {
+                    buffers.active_form_key = None;
+                    EscapeStep::BlurSidebarForm
+                } else if buffers.search_open && !buffers.search_input.is_empty() {
+                    buffers.search_input.clear();
+                    EscapeStep::ClearSearchText
+                } else if buffers.search_open {
+                    buffers.search_open = false;
+                    EscapeStep::CloseSearch
+                } else if source_tab_dropdown_open {
+                    EscapeStep::CloseSourceTabDropdown
+                } else if self.dir_popup.is_open() {
+                    self.dir_popup = DirectoryPopup::Hidden;
+                    EscapeStep::CloseDirPopup
+                } else if is_fullscreen {
+                    // Fullscreen `Esc` exits fullscreen directly and keeps Media Info /
+                    // Stats HUD open across the transition (#319).
+                    EscapeStep::ExitFullscreen
+                } else if (self.info_open && !self.info_pinned) || self.stats_hud_open {
+                    if !self.info_pinned {
+                        self.info_open = false;
+                        self.info_drag = None;
+                    }
+                    self.stats_hud_open = false;
+                    EscapeStep::CloseInfo
+                } else {
+                    EscapeStep::Noop
+                }
+            }
         }
     }
+}
+
+/// Identifies whichever window-captured pointer drag is currently active across
+/// chrome, viewport, text inputs, and plugin controls.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::ui) enum ActivePointerDrag {
+    SidebarResize,
+    InfoCard,
+    TextField,
+    Scrollbar(ScrollbarDrag),
+    Volume,
+    TimelineSeek,
+    PluginSlider,
+    ViewportPan,
 }
 
 /// Which virtualized list owns an active pointer scrollbar drag.
@@ -756,6 +1316,15 @@ pub(in crate::ui) struct ScrollbarDrag {
     pub(in crate::ui) grab_offset: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum WheelTarget {
+    Seek,
+    Speed,
+    SpeedButton,
+    Filmstrip,
+    Volume,
+}
+
 /// Timeline scrubbing, volume/scrollbar dragging, wheel damping, and double-click debounce.
 pub(super) struct ScrubState {
     pub(super) timeline_hover: bool,
@@ -766,7 +1335,7 @@ pub(super) struct ScrubState {
     pub(super) last_seek_drag: Instant,
     pub(super) dragging_volume: bool,
     pub(in crate::ui) scrollbar_drag: Option<ScrollbarDrag>,
-    pub(super) wheel_accum: f64,
+    wheel: Option<(WheelTarget, f64)>,
     pub(super) click_seq: u64,
 }
 
@@ -781,8 +1350,306 @@ impl Default for ScrubState {
             last_seek_drag: Instant::now(),
             dragging_volume: false,
             scrollbar_drag: None,
-            wheel_accum: 0.,
+            wheel: None,
             click_seq: 0,
+        }
+    }
+}
+
+/// Extracts the active signed scroll delta in logical pixels (1 line = 20px).
+///
+/// On Windows, `gpui_platform_windows::events::handle_mouse_wheel_msg` maps
+/// `WM_MOUSEWHEEL` onto `delta.x` (with `delta.y == 0`) whenever `modifiers.shift`
+/// is held; on macOS, AppKit `NSEventType::ScrollWheel` similarly remaps
+/// `Shift + vertical mouse wheel` into `scrollingDeltaX` while preserving sign.
+/// When `ev.modifiers.shift` is held or horizontal scrolling is explicitly
+/// accepted (e.g. the photo filmstrip), pick the dominant axis so both remapped
+/// mouse wheels (`delta.x`) and vertical trackpad scrolls (`delta.y`) work.
+///
+/// Returns `None` if either delta component is non-finite.
+pub(super) fn scroll_axis_delta(ev: &gpui::ScrollEvent, accept_horizontal: bool) -> Option<f64> {
+    let delta = ev.delta.pixel_delta(gpui::px(20.));
+    let (x, y) = (f64::from(f32::from(delta.x)), f64::from(f32::from(delta.y)));
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let raw = if (accept_horizontal || ev.modifiers.shift) && x.abs() > y.abs() {
+        x
+    } else {
+        y
+    };
+    Some(raw)
+}
+
+impl ScrubState {
+    pub(super) fn clear_wheel(&mut self) {
+        self.wheel = None;
+    }
+
+    /// Trackpad steps use pixel thresholds, while volume uses fractional
+    /// percentage points. A new action must never inherit the previous units.
+    pub(super) fn wheel_delta(&mut self, ev: &gpui::ScrollEvent, target: WheelTarget) -> f64 {
+        use gpui::TouchPhase;
+        let old = self.wheel.take();
+        if ev.touch_phase == TouchPhase::Cancelled {
+            return 0.;
+        }
+        let Some(raw) = scroll_axis_delta(ev, target == WheelTarget::Filmstrip) else {
+            return 0.;
+        };
+        if !ev.delta.precise() {
+            return if target == WheelTarget::Volume {
+                (raw / 10.).clamp(-10., 10.)
+            } else if raw == 0. {
+                0.
+            } else {
+                raw.signum()
+            };
+        }
+        let remainder = old
+            .filter(|(kind, _)| *kind == target && ev.touch_phase != TouchPhase::Started)
+            .map_or(0., |(_, n)| n);
+        let (result, rest) = if target == WheelTarget::Volume {
+            let sum = remainder + raw * 0.14;
+            (sum.trunc().clamp(-8., 8.), sum.fract())
+        } else {
+            let sum = remainder + raw;
+            let threshold = if target == WheelTarget::Speed {
+                48.
+            } else {
+                36.
+            };
+            if sum.abs() >= threshold {
+                (sum.signum(), 0.)
+            } else {
+                (0., sum)
+            }
+        };
+        if rest != 0. && ev.touch_phase != TouchPhase::Ended {
+            self.wheel = Some((target, rest));
+        }
+        result
+    }
+
+    /// Media changes invalidate every pointer interaction tied to the previous source.  A
+    /// keyboard or side-button navigation can happen without a matching mouse-up, so leave no
+    /// drag capture, hover debounce, click-to-toggle timer, or wheel remainder attached to
+    /// the next media item.
+    pub(super) fn reset_for_media_change(&mut self) {
+        self.cancel_active_drags();
+    }
+
+    /// Cancels all scrub/volume/scrollbar pointer drags, hover preview state, wheel
+    /// remainders, and pending click-to-toggle timers. Returns `true` if any active drag
+    /// or hover state was cleared.
+    pub(in crate::ui) fn cancel_active_drags(&mut self) -> bool {
+        let had_drag = self.seeking
+            || self.seek_dragged
+            || self.dragging_volume
+            || self.scrollbar_drag.is_some()
+            || self.seek_preview_ratio.is_some()
+            || self.timeline_hover;
+        self.timeline_hover = false;
+        self.seeking = false;
+        self.seek_dragged = false;
+        self.seek_preview_ratio = None;
+        self.seek_preview_timeout = None;
+        self.dragging_volume = false;
+        self.scrollbar_drag = None;
+        self.wheel = None;
+        self.click_seq = self.click_seq.wrapping_add(1);
+        had_drag
+    }
+}
+
+/// Generic bounded LRU image cache owning monotonic recency ticks (`Cell<u64>`,
+/// allowing `&self` touch during GPUI `Render`) and structural `images_rev` revision
+/// tracking (bumped only on insert, replace, evict, or clear so `PresentedImages`
+/// never rebuilds on pure cache hits).
+pub(in crate::ui) struct BoundedImageCache<K, V = Arc<RenderImage>> {
+    entries: HashMap<K, (Cell<u64>, V)>,
+    /// Monotonic LRU access counter (bumped on cache hits, inserts, and clears).
+    tick: Cell<u64>,
+    /// Structural image-set revision (bumped ONLY on insert, replace, evict, or clear).
+    images_rev: u64,
+}
+
+impl<K, V> Default for BoundedImageCache<K, V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: Cell::new(0),
+            images_rev: 0,
+        }
+    }
+}
+
+impl<K, V> BoundedImageCache<K, V> {
+    pub(in crate::ui) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(in crate::ui) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(in crate::ui) fn image_revision(&self) -> u64 {
+        self.images_rev
+    }
+
+    pub(in crate::ui) fn next_tick(&self) -> u64 {
+        let next = self.tick.get().wrapping_add(1);
+        self.tick.set(next);
+        next
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn tick(&self) -> u64 {
+        self.tick.get()
+    }
+
+    pub(in crate::ui) fn keys(&self) -> impl Iterator<Item = &K> {
+        self.entries.keys()
+    }
+
+    pub(in crate::ui) fn values(&self) -> impl Iterator<Item = &V> {
+        self.entries.values().map(|(_, v)| v)
+    }
+
+    pub(in crate::ui) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.entries.iter().map(|(k, (_, v))| (k, v))
+    }
+
+    pub(in crate::ui) fn clear(&mut self) -> bool {
+        self.next_tick();
+        if self.entries.is_empty() {
+            return false;
+        }
+        self.entries.clear();
+        self.images_rev = self.images_rev.wrapping_add(1);
+        true
+    }
+}
+
+impl<K: Eq + Hash, V> BoundedImageCache<K, V> {
+    pub(in crate::ui) fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.entries.contains_key(key)
+    }
+
+    /// Pure lookup that does not touch recency or structural revision.
+    pub(in crate::ui) fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.entries.get(key).map(|(_, v)| v)
+    }
+
+    /// Lookup that bumps the entry's LRU recency tick without bumping `images_rev`.
+    pub(in crate::ui) fn touch<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let (stamp, value) = self.entries.get(key)?;
+        stamp.set(self.next_tick());
+        Some(value)
+    }
+
+    pub(in crate::ui) fn remove<Q>(&mut self, key: &Q, bump_rev: bool) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let (_, value) = self.entries.remove(key)?;
+        if bump_rev {
+            self.images_rev = self.images_rev.wrapping_add(1);
+        }
+        Some(value)
+    }
+}
+
+impl<K: Eq + Hash + Clone, V> BoundedImageCache<K, V> {
+    /// Inserts `(key, value)` while enforcing `max_entries` via LRU eviction.
+    /// Always bumps `tick` and `images_rev`.
+    pub(in crate::ui) fn insert_bounded(
+        &mut self,
+        key: K,
+        value: V,
+        max_entries: usize,
+    ) -> Option<V> {
+        let stamp = self.next_tick();
+        if max_entries > 0 && self.entries.len() >= max_entries && !self.entries.contains_key(&key)
+        {
+            self.evict_oldest_internal();
+        }
+        let prev = self
+            .entries
+            .insert(key, (Cell::new(stamp), value))
+            .map(|(_, v)| v);
+        self.images_rev = self.images_rev.wrapping_add(1);
+        prev
+    }
+
+    /// Evicts oldest entries until `self.len() <= limit`, bumping `images_rev` once if any were evicted.
+    pub(in crate::ui) fn trim_to(&mut self, limit: usize) -> usize {
+        let mut evicted = 0usize;
+        while self.entries.len() > limit && self.evict_oldest_internal().is_some() {
+            evicted += 1;
+        }
+        if evicted > 0 {
+            self.images_rev = self.images_rev.wrapping_add(1);
+        }
+        evicted
+    }
+
+    /// Evicts the least-recently-used entry matching `pred`, bumping `images_rev` when `bump_rev` holds.
+    pub(in crate::ui) fn evict_oldest_matching(
+        &mut self,
+        mut pred: impl FnMut(&K, &V) -> bool,
+        bump_rev: bool,
+    ) -> Option<(K, V)> {
+        let oldest = self
+            .entries
+            .iter()
+            .filter(|(k, (_, v))| pred(k, v))
+            .min_by_key(|(_, (stamp, _))| stamp.get())
+            .map(|(k, _)| k.clone())?;
+        let (_, val) = self.entries.remove(&oldest)?;
+        if bump_rev {
+            self.images_rev = self.images_rev.wrapping_add(1);
+        }
+        Some((oldest, val))
+    }
+
+    fn evict_oldest_internal(&mut self) -> Option<(K, V)> {
+        let oldest = self
+            .entries
+            .iter()
+            .min_by_key(|(_, (stamp, _))| stamp.get())
+            .map(|(k, _)| k.clone())?;
+        self.entries.remove(&oldest).map(|(_, v)| (oldest, v))
+    }
+}
+
+/// Source of live GPUI `RenderImage`s tracked by [`PresentedImages`] for atlas retirement.
+pub(in crate::ui) trait LiveImageSet {
+    fn live_image_revision(&self) -> u64;
+    fn for_each_live_image<'a>(&'a self, f: &mut dyn FnMut(&'a Arc<RenderImage>));
+}
+
+impl<K> LiveImageSet for BoundedImageCache<K, Arc<RenderImage>> {
+    fn live_image_revision(&self) -> u64 {
+        self.image_revision()
+    }
+
+    fn for_each_live_image<'a>(&'a self, f: &mut dyn FnMut(&'a Arc<RenderImage>)) {
+        for image in self.values() {
+            f(image);
         }
     }
 }
@@ -790,14 +1657,13 @@ impl Default for ScrubState {
 /// Bounded LRU thumbnail cache with priority decode queue and concurrency cap.
 #[derive(Default)]
 pub(in crate::ui) struct ThumbCache {
-    entries: HashMap<PathBuf, (u64, Arc<RenderImage>)>,
+    cache: BoundedImageCache<PathBuf>,
     /// Missing paths in the latest window, including those already decoding.
     needed: Vec<PathBuf>,
     inflight: HashMap<PathBuf, ThumbDecode>,
     // One screen at the current grid density, not the size of the catalog.
     visible_capacity: usize,
     next_job: u64,
-    tick: u64,
 }
 
 struct ThumbDecode {
@@ -808,7 +1674,7 @@ struct ThumbDecode {
 impl ThumbCache {
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) fn len(&self) -> usize {
-        self.entries.len()
+        self.cache.len()
     }
 
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -816,8 +1682,12 @@ impl ThumbCache {
         (self.inflight.len(), self.needed.len(), self.next_job)
     }
 
+    pub(super) fn image_revision(&self) -> u64 {
+        self.cache.image_revision()
+    }
+
     pub(super) fn get(&self, path: &Path) -> Option<Arc<RenderImage>> {
-        self.entries.get(path).map(|(_, img)| img.clone())
+        self.cache.get(path).cloned()
     }
 
     pub(super) fn enqueue_window(&mut self, prioritized: Vec<PathBuf>) {
@@ -831,19 +1701,15 @@ impl ThumbCache {
         }
         self.visible_capacity = MAX_THUMB_CACHE.max(prioritized.len());
         for path in prioritized {
-            if let Some((stamp, _)) = self.entries.get_mut(&path) {
-                self.tick += 1;
-                *stamp = self.tick;
-            } else if !self.needed.contains(&path) {
+            if self.cache.touch(&path).is_none() && !self.needed.contains(&path) {
                 self.needed.push(path);
             }
         }
-        self.trim_to(self.visible_capacity);
+        self.cache.trim_to(self.visible_capacity);
     }
 
     pub(super) fn clear(&mut self) {
-        self.tick = self.tick.wrapping_add(1);
-        self.entries.clear();
+        self.cache.clear();
         self.enqueue_window(Vec::new());
     }
 
@@ -892,22 +1758,19 @@ impl ThumbCache {
         let Some(img) = decoded else {
             return false;
         };
-        self.trim_to(self.visible_capacity.saturating_sub(1));
-        self.tick += 1;
-        self.entries.insert(path, (self.tick, img));
+        self.cache.trim_to(self.visible_capacity.saturating_sub(1));
+        self.cache.insert_bounded(path, img, self.visible_capacity);
         true
     }
+}
 
-    fn trim_to(&mut self, limit: usize) {
-        while self.entries.len() > limit
-            && let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (stamp, _))| *stamp)
-                .map(|(path, _)| path.clone())
-        {
-            self.entries.remove(&oldest);
-        }
+impl LiveImageSet for ThumbCache {
+    fn live_image_revision(&self) -> u64 {
+        self.image_revision()
+    }
+
+    fn for_each_live_image<'a>(&'a self, f: &mut dyn FnMut(&'a Arc<RenderImage>)) {
+        self.cache.for_each_live_image(f);
     }
 }
 
@@ -920,10 +1783,10 @@ pub(in crate::ui) struct VideoPreviewUiState {
     wake_task: Option<Task<()>>,
     clear_epoch: u64,
     hover_path: Option<PathBuf>,
-    hover_images: HashMap<u32, (u64, Arc<RenderImage>)>,
+    hover_images: BoundedImageCache<u32>,
     hover_latest: Option<Arc<RenderImage>>,
-    thumb_images: HashMap<PathBuf, (u64, Arc<RenderImage>)>,
-    tick: u64,
+    hover_latest_rev: u64,
+    thumb_images: BoundedImageCache<PathBuf>,
 }
 
 /// Paths found while rendering can cross a history clear before the next frame,
@@ -955,7 +1818,14 @@ impl VideoPreviewUiState {
     pub(super) fn debug_hover_bucket(&self, id: gpui::ImageId) -> Option<u32> {
         self.hover_images
             .iter()
-            .find_map(|(bucket, (_, img))| (img.id == id).then_some(*bucket))
+            .find_map(|(bucket, img)| (img.id == id).then_some(*bucket))
+    }
+
+    pub(super) fn image_revision(&self) -> u64 {
+        self.hover_images
+            .image_revision()
+            .wrapping_add(self.thumb_images.image_revision())
+            .wrapping_add(self.hover_latest_rev)
     }
 
     pub(in crate::ui) fn defer_thumbnails(&self, paths: Vec<PathBuf>) -> PendingVideoThumbnails {
@@ -1002,8 +1872,16 @@ impl VideoPreviewUiState {
         }
         self.hover_images
             .get(&bucket_sec)
-            .map(|(_, img)| Arc::clone(img))
+            .cloned()
             .or_else(|| self.hover_latest.clone())
+    }
+
+    fn clear_hover_storage(&mut self) {
+        let cleared_map = self.hover_images.clear();
+        let cleared_latest = self.hover_latest.take().is_some();
+        if cleared_latest && !cleared_map {
+            self.hover_latest_rev = self.hover_latest_rev.wrapping_add(1);
+        }
     }
 
     pub(in crate::ui) fn prepare_hover_request(
@@ -1012,15 +1890,10 @@ impl VideoPreviewUiState {
         bucket_sec: u32,
     ) -> Option<Arc<RenderImage>> {
         if self.hover_path.as_deref() != Some(path) {
-            self.tick = self.tick.wrapping_add(1);
             self.hover_path = Some(path.to_path_buf());
-            self.hover_images.clear();
-            self.hover_latest = None;
+            self.clear_hover_storage();
         }
-        if let Some((stamp, img)) = self.hover_images.get_mut(&bucket_sec) {
-            self.tick = self.tick.wrapping_add(1);
-            *stamp = self.tick;
-            let hit = Arc::clone(img);
+        if let Some(hit) = self.hover_images.touch(&bucket_sec).cloned() {
             self.hover_latest = Some(Arc::clone(&hit));
             return Some(hit);
         }
@@ -1028,10 +1901,8 @@ impl VideoPreviewUiState {
     }
 
     pub(in crate::ui) fn clear_hover(&mut self) {
-        self.tick = self.tick.wrapping_add(1);
         self.hover_path = None;
-        self.hover_images.clear();
-        self.hover_latest = None;
+        self.clear_hover_storage();
         if let Some(svc) = &self.service {
             svc.clear_hover_cache();
         }
@@ -1039,11 +1910,9 @@ impl VideoPreviewUiState {
 
     /// Evicts all UI-held hover preview and video thumbnail images (e.g. Privacy Mode or history clear).
     pub(in crate::ui) fn clear_caches(&mut self) {
-        self.tick = self.tick.wrapping_add(1);
         self.clear_epoch = self.clear_epoch.wrapping_add(1);
         self.hover_path = None;
-        self.hover_images.clear();
-        self.hover_latest = None;
+        self.clear_hover_storage();
         self.thumb_images.clear();
         if let Some(svc) = &self.service {
             svc.clear_all();
@@ -1052,7 +1921,7 @@ impl VideoPreviewUiState {
 
     /// Side-effect-free lookup of a decoded local video thumbnail.
     pub(in crate::ui) fn cached_thumbnail(&self, path: &Path) -> Option<Arc<RenderImage>> {
-        self.thumb_images.get(path).map(|(_, img)| Arc::clone(img))
+        self.thumb_images.get(path).cloned()
     }
 
     /// Side-effect-free check whether `path` should be queued for background video thumbnail decode
@@ -1099,36 +1968,14 @@ impl VideoPreviewUiState {
     }
 
     pub(in crate::ui) fn insert_hover_image(&mut self, bucket_sec: u32, img: Arc<RenderImage>) {
-        self.tick = self.tick.wrapping_add(1);
-        let stamp = self.tick;
-        if self.hover_images.len() >= MAX_HOVER_CACHE
-            && !self.hover_images.contains_key(&bucket_sec)
-            && let Some(oldest) = self
-                .hover_images
-                .iter()
-                .min_by_key(|(_, (t, _))| *t)
-                .map(|(k, _)| *k)
-        {
-            self.hover_images.remove(&oldest);
-        }
         self.hover_latest = Some(Arc::clone(&img));
-        self.hover_images.insert(bucket_sec, (stamp, img));
+        self.hover_images
+            .insert_bounded(bucket_sec, img, MAX_HOVER_CACHE);
     }
 
     pub(in crate::ui) fn insert_thumb_image(&mut self, path: PathBuf, img: Arc<RenderImage>) {
-        self.tick = self.tick.wrapping_add(1);
-        let stamp = self.tick;
-        if self.thumb_images.len() >= MAX_VIDEO_THUMB_CACHE
-            && !self.thumb_images.contains_key(&path)
-            && let Some(oldest) = self
-                .thumb_images
-                .iter()
-                .min_by_key(|(_, (t, _))| *t)
-                .map(|(k, _)| k.clone())
-        {
-            self.thumb_images.remove(&oldest);
-        }
-        self.thumb_images.insert(path, (stamp, img));
+        self.thumb_images
+            .insert_bounded(path, img, MAX_VIDEO_THUMB_CACHE);
     }
 
     pub(in crate::ui) fn shutdown(&mut self) {
@@ -1140,9 +1987,24 @@ impl VideoPreviewUiState {
     }
 }
 
-/// The renderer needs an image handle for the last frame even after the decoder
-/// caches evict it. Keep one per ID in this window, including shared fallback
-/// images. Replaying a retired ID or dropping it twice is unsafe on GPUI 0.2.2.
+impl LiveImageSet for VideoPreviewUiState {
+    fn live_image_revision(&self) -> u64 {
+        self.image_revision()
+    }
+
+    fn for_each_live_image<'a>(&'a self, f: &mut dyn FnMut(&'a Arc<RenderImage>)) {
+        self.hover_images.for_each_live_image(f);
+        self.thumb_images.for_each_live_image(f);
+        if let Some(latest) = self.hover_latest.as_ref() {
+            f(latest);
+        }
+    }
+}
+
+/// Tracks the set of live `RenderImage` IDs presented by this window across its
+/// decoder caches so each evicted image calls `Window::drop_image` once per window
+/// (GPUI 0.3.0's `WindowImageAtlasCache` defers atlas removal until neither the
+/// rendered frame nor the next frame references the image).
 #[derive(Default)]
 pub(super) struct PresentedImages {
     ticks: (u64, u64, u64),
@@ -1155,33 +2017,32 @@ impl PresentedImages {
         self.images.len()
     }
 
-    pub(super) fn take_retired(
+    pub(super) fn take_retired<S: LiveImageSet>(
         &mut self,
         video: &VideoPreviewUiState,
         photos: &ThumbCache,
-        svgs: &super::plugin_ui::InlineSvgCache,
+        svgs: &S,
     ) -> Vec<Arc<RenderImage>> {
-        let ticks = (video.tick, photos.tick, svgs.image_revision());
+        let ticks = (
+            video.live_image_revision(),
+            photos.live_image_revision(),
+            svgs.live_image_revision(),
+        );
         if self.ticks == ticks {
             return Vec::new();
         }
         self.ticks = ticks;
-        let live = video
-            .hover_images
-            .values()
-            .chain(video.thumb_images.values())
-            .chain(photos.entries.values())
-            .map(|(_, img)| img)
-            .chain(video.hover_latest.iter())
-            .chain(svgs.images());
         let mut next = HashMap::with_capacity(self.images.len());
-        for image in live {
+        let mut record = |image: &Arc<RenderImage>| {
             next.entry(image.id).or_insert_with(|| {
                 self.images
                     .remove(&image.id)
                     .unwrap_or_else(|| Arc::clone(image))
             });
-        }
+        };
+        video.for_each_live_image(&mut record);
+        photos.for_each_live_image(&mut record);
+        svgs.for_each_live_image(&mut record);
         std::mem::replace(&mut self.images, next)
             .into_values()
             .collect()
@@ -1203,12 +2064,162 @@ pub(in crate::ui) fn preview_frame_to_render_image(
 #[cfg(test)]
 mod tests {
     use super::{
-        BuiltinDialog, MAX_THUMB_CONCURRENT, OverlayState, TextInputBuffers, ThumbCache,
-        VideoPreviewUiState,
+        BuiltinDialog, MAX_THUMB_CONCURRENT, OverlayState, ScrollbarDrag, ScrollbarTarget,
+        ScrubState, TextInputBuffers, ThumbCache, VideoPreviewUiState,
     };
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn wheel_remainders_stay_with_one_action_and_one_gesture() {
+        use super::WheelTarget::*;
+        use gpui::{ScrollDelta, ScrollEvent, TouchPhase, point, px};
+        let sample = |v| ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(0.), px(v))),
+            ..Default::default()
+        };
+        let mut scrub = ScrubState::default();
+        assert_eq!(scrub.wheel_delta(&sample(35.), Seek), 0.);
+        assert_eq!(scrub.wheel_delta(&sample(1.), Volume), 0.);
+        assert_eq!(scrub.wheel_delta(&sample(7.), Volume), 1.);
+        assert_eq!(scrub.wheel_delta(&sample(35.), Filmstrip), 0.);
+        assert_eq!(scrub.wheel_delta(&sample(1.), SpeedButton), 0.);
+        assert_eq!(scrub.wheel_delta(&sample(46.), Speed), 0.);
+        let cancelled = ScrollEvent {
+            touch_phase: TouchPhase::Cancelled,
+            ..sample(2.)
+        };
+        assert_eq!(scrub.wheel_delta(&cancelled, Speed), 0.);
+        assert_eq!(scrub.wheel_delta(&sample(2.), Speed), 0.);
+        assert_eq!(scrub.wheel_delta(&sample(f32::NAN), Speed), 0.);
+        assert_eq!(scrub.wheel_delta(&sample(48.), Speed), 1.);
+    }
+
+    #[test]
+    fn shift_remapped_horizontal_wheel_deltas_work_for_all_targets() {
+        use super::WheelTarget::*;
+        use super::scroll_axis_delta;
+        use gpui::{Modifiers, ScrollDelta, ScrollEvent, point, px};
+
+        let shift_lines = |x| ScrollEvent {
+            delta: ScrollDelta::Lines(point(x, 0.)),
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let plain_horiz_lines = |x| ScrollEvent {
+            delta: ScrollDelta::Lines(point(x, 0.)),
+            ..Default::default()
+        };
+
+        let mut scrub = ScrubState::default();
+        // Windows GPUI / macOS AppKit remap Shift + vertical wheel into delta.x with delta.y == 0.
+        assert_eq!(scroll_axis_delta(&shift_lines(3.), false), Some(60.));
+        assert_eq!(scroll_axis_delta(&shift_lines(-3.), false), Some(-60.));
+        assert_eq!(scrub.wheel_delta(&shift_lines(3.), Volume), 6.);
+        assert_eq!(scrub.wheel_delta(&shift_lines(-3.), Volume), -6.);
+        assert_eq!(scrub.wheel_delta(&shift_lines(3.), Seek), 1.);
+        assert_eq!(scrub.wheel_delta(&shift_lines(-3.), Seek), -1.);
+        assert_eq!(scrub.wheel_delta(&shift_lines(3.), Speed), 1.);
+        assert_eq!(scrub.wheel_delta(&shift_lines(-3.), Speed), -1.);
+        assert_eq!(scrub.wheel_delta(&shift_lines(3.), SpeedButton), 1.);
+        assert_eq!(scrub.wheel_delta(&shift_lines(3.), Filmstrip), 1.);
+
+        // Unshifted horizontal wheel/swipe must not trigger non-filmstrip vertical targets.
+        assert_eq!(scroll_axis_delta(&plain_horiz_lines(3.), false), Some(0.));
+        assert_eq!(scrub.wheel_delta(&plain_horiz_lines(3.), Volume), 0.);
+        assert_eq!(scrub.wheel_delta(&plain_horiz_lines(3.), Seek), 0.);
+        assert_eq!(scrub.wheel_delta(&plain_horiz_lines(3.), Speed), 0.);
+        assert_eq!(scrub.wheel_delta(&plain_horiz_lines(3.), SpeedButton), 0.);
+        assert_eq!(scrub.wheel_delta(&plain_horiz_lines(3.), Filmstrip), 1.);
+
+        // Trackpad vertical scroll with Shift held still uses dominant vertical axis.
+        let shift_trackpad_vertical = ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(2.), px(48.))),
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            scroll_axis_delta(&shift_trackpad_vertical, false),
+            Some(48.)
+        );
+        assert_eq!(scrub.wheel_delta(&shift_trackpad_vertical, Speed), 1.);
+
+        // Trackpad / smooth horizontal scroll with Shift held accumulates across events.
+        let shift_trackpad_horiz = |x| ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(x), px(0.))),
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(scrub.wheel_delta(&shift_trackpad_horiz(20.), Seek), 0.);
+        assert_eq!(scrub.wheel_delta(&shift_trackpad_horiz(16.), Seek), 1.);
+
+        // Non-finite horizontal component is rejected and clears any accumulated remainder.
+        assert_eq!(scrub.wheel_delta(&shift_trackpad_horiz(20.), Seek), 0.);
+        let nan_x = ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(f32::NAN), px(0.))),
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(scroll_axis_delta(&nan_x, false), None);
+        assert_eq!(scrub.wheel_delta(&nan_x, Seek), 0.);
+        assert_eq!(scrub.wheel_delta(&shift_trackpad_horiz(20.), Seek), 0.);
+    }
+
+    #[test]
+    fn media_change_reset_releases_all_pointer_capture_state() {
+        let mut scrub = ScrubState {
+            timeline_hover: true,
+            seeking: true,
+            seek_dragged: true,
+            seek_preview_ratio: Some(0.5),
+            dragging_volume: true,
+            scrollbar_drag: Some(ScrollbarDrag {
+                target: ScrollbarTarget::Files,
+                grab_offset: 12.,
+            }),
+            wheel: Some((super::WheelTarget::Seek, 24.)),
+            click_seq: 4,
+            ..Default::default()
+        };
+
+        scrub.reset_for_media_change();
+
+        assert!(!scrub.timeline_hover);
+        assert!(!scrub.seeking);
+        assert!(!scrub.seek_dragged);
+        assert!(scrub.seek_preview_ratio.is_none());
+        assert!(!scrub.dragging_volume);
+        assert!(scrub.scrollbar_drag.is_none());
+        assert!(scrub.wheel.is_none());
+        assert_eq!(scrub.click_seq, 5);
+
+        // cancel_active_drags returns false when idle while still invalidating pending click timers,
+        // and clears + bumps click_seq when dragging.
+        assert!(!scrub.cancel_active_drags());
+        assert_eq!(scrub.click_seq, 6);
+        scrub.dragging_volume = true;
+        scrub.scrollbar_drag = Some(ScrollbarDrag {
+            target: ScrollbarTarget::Queue,
+            grab_offset: 3.,
+        });
+        assert!(scrub.cancel_active_drags());
+        assert!(!scrub.dragging_volume);
+        assert!(scrub.scrollbar_drag.is_none());
+        assert_eq!(scrub.click_seq, 7);
+    }
 
     #[test]
     fn closing_a_dialog_only_releases_its_own_active_field() {
@@ -1233,7 +2244,7 @@ mod tests {
         let make = || crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
         let mut photos = ThumbCache::default();
         let mut video = VideoPreviewUiState::default();
-        let svgs = Default::default();
+        let svgs = super::BoundedImageCache::<u32>::default();
         let mut first = super::PresentedImages::default();
         let mut second = super::PresentedImages::default();
         let path = PathBuf::from("clip.mp4");
@@ -1271,7 +2282,7 @@ mod tests {
     #[test]
     fn preview_lru_eviction_retires_the_oldest_unreferenced_image() {
         let make = || crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
-        let svgs = Default::default();
+        let svgs = super::BoundedImageCache::<u32>::default();
         let mut window = super::PresentedImages::default();
         let mut video = VideoPreviewUiState::default();
         let photos = ThumbCache::default();
@@ -1320,7 +2331,7 @@ mod tests {
             assert!(active.len() <= MAX_THUMB_CONCURRENT);
         }
         assert_eq!(dispatched, photo_paths(&["a", "b", "c", "d"]));
-        assert_eq!(cache.entries.len(), 3);
+        assert_eq!(cache.cache.len(), 3);
         for path in photo_paths(&["b", "c", "d"]) {
             assert!(cache.get(&path).is_some());
         }
@@ -1377,7 +2388,7 @@ mod tests {
         let mut cache = ThumbCache::default();
         let mut window = super::PresentedImages::default();
         let video = VideoPreviewUiState::default();
-        let svgs = Default::default();
+        let svgs = super::BoundedImageCache::<u32>::default();
         let decode = |cache: &mut ThumbCache| {
             let (id, path) = cache.pop_next_batch().pop().unwrap();
             let image = crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
@@ -1480,5 +2491,347 @@ mod tests {
             &["rm-src:", "demo", ":", "s1"],
             now + Duration::from_secs(4)
         ));
+    }
+
+    #[test]
+    fn cache_lru_hits_do_not_bump_image_revision_or_trigger_presented_images_rebuild() {
+        #[derive(Default)]
+        struct EmptyLiveSet;
+        impl super::LiveImageSet for EmptyLiveSet {
+            fn live_image_revision(&self) -> u64 {
+                0
+            }
+            fn for_each_live_image<'a>(&'a self, _f: &mut dyn FnMut(&'a Arc<gpui::RenderImage>)) {}
+        }
+        let mut presented = super::PresentedImages::default();
+        let mut video = VideoPreviewUiState::default();
+        let mut photos = ThumbCache::default();
+        let svgs = EmptyLiveSet;
+
+        // Populate one photo thumbnail and one video hover frame.
+        let photo_path = PathBuf::from("photo-0.jpg");
+        photos.enqueue_window(vec![photo_path.clone()]);
+        let (job_id, job_path) = photos.pop_next_batch().pop().unwrap();
+        let photo_img =
+            crate::platform::render_image_from_bgra(1, 1, vec![10, 20, 30, 255]).unwrap();
+        assert!(photos.finish(job_id, job_path, Some(Arc::clone(&photo_img))));
+
+        let video_path = PathBuf::from("clip.mp4");
+        assert!(video.prepare_hover_request(&video_path, 2).is_none());
+        let hover_img =
+            crate::platform::render_image_from_bgra(1, 1, vec![40, 50, 60, 255]).unwrap();
+        video.insert_hover_image(2, Arc::clone(&hover_img));
+
+        assert!(presented.take_retired(&video, &photos, &svgs).is_empty());
+        let rev_before = (video.image_revision(), photos.image_revision());
+        let tick_before = (video.hover_images.tick(), photos.cache.tick());
+
+        // Repeated LRU cache hits must update LRU ticks without bumping images_rev.
+        photos.enqueue_window(vec![photo_path.clone()]);
+        assert!(video.prepare_hover_request(&video_path, 2).is_some());
+        assert!(video.hover_images.tick() > tick_before.0);
+        assert!(photos.cache.tick() > tick_before.1);
+        assert_eq!(
+            (video.image_revision(), photos.image_revision()),
+            rev_before
+        );
+        assert!(presented.take_retired(&video, &photos, &svgs).is_empty());
+
+        // Real mutations (clear/evict) DO bump images_rev and retire evicted images.
+        photos.clear();
+        video.clear_hover();
+        assert!(photos.image_revision() > rev_before.1);
+        assert!(video.image_revision() > rev_before.0);
+        let retired = presented.take_retired(&video, &photos, &svgs);
+        assert_eq!(retired.len(), 2);
+        assert!(retired.iter().any(|img| img.id == photo_img.id));
+        assert!(retired.iter().any(|img| img.id == hover_img.id));
+    }
+
+    #[test]
+    fn overlay_partial_clear_clears_file_association_status_while_keeping_dir_popup() {
+        let mut overlays = OverlayState::default();
+        overlays.open_settings(None);
+        overlays.dir_popup = super::DirectoryPopup::Manual;
+        overlays.pending_confirm = Some(("k".into(), Instant::now() + Duration::from_secs(5)));
+        assert!(overlays.file_association_status.is_some());
+
+        overlays.close_overlays_keep_dir_popup();
+        assert!(!overlays.settings_open);
+        assert!(overlays.file_association_status.is_none());
+        assert!(overlays.pending_confirm.is_none());
+        assert_eq!(overlays.dir_popup, super::DirectoryPopup::Manual);
+
+        overlays.close_all();
+        assert_eq!(overlays.dir_popup, super::DirectoryPopup::Hidden);
+    }
+
+    #[test]
+    fn bounded_image_cache_evicts_lru_and_preserves_rev_on_touch() {
+        let make = |b: u8| crate::platform::render_image_from_bgra(1, 1, vec![b; 4]).unwrap();
+        let mut cache = super::BoundedImageCache::<u32>::default();
+        let a = make(1);
+        let b = make(2);
+        let c = make(3);
+        cache.insert_bounded(1, Arc::clone(&a), 2);
+        cache.insert_bounded(2, Arc::clone(&b), 2);
+        let rev = cache.image_revision();
+        let tick = cache.tick();
+        assert!(cache.touch(&1).is_some());
+        assert!(cache.tick() > tick);
+        assert_eq!(cache.image_revision(), rev);
+        // Inserting key 3 evicts key 2 (oldest) and retains touched key 1.
+        cache.insert_bounded(3, Arc::clone(&c), 2);
+        assert!(cache.get(&1).is_some());
+        assert!(cache.get(&2).is_none());
+        assert!(cache.get(&3).is_some());
+        assert!(cache.image_revision() > rev);
+
+        // `evict_oldest_matching` & `remove` behave consistently with revision tracking.
+        let rev2 = cache.image_revision();
+        let evicted = cache.evict_oldest_matching(|&k, _| k == 1 || k == 3, true);
+        assert_eq!(evicted.map(|(k, _)| k), Some(1));
+        assert!(cache.image_revision() > rev2);
+        let rev3 = cache.image_revision();
+        assert!(cache.remove(&3, false).is_some());
+        assert_eq!(cache.image_revision(), rev3);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn overlay_stack_snapshot_z_order_and_host_modal_guards() {
+        use super::{ActiveOverlayLayer, OverlayStackSnapshot};
+
+        let ordered = [
+            ActiveOverlayLayer::Popover,
+            ActiveOverlayLayer::AppMenu,
+            ActiveOverlayLayer::ContextMenu,
+            ActiveOverlayLayer::Settings,
+            ActiveOverlayLayer::Palette,
+            ActiveOverlayLayer::BuiltinDialog,
+            ActiveOverlayLayer::FloatingPluginModal,
+            ActiveOverlayLayer::WorkbenchEntryMenu,
+            ActiveOverlayLayer::TrustedWorkbenchModal,
+            ActiveOverlayLayer::HostConsent,
+        ];
+        for pair in ordered.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "{:?} must be below {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        assert!(ActiveOverlayLayer::HostConsent.is_trusted());
+        assert!(ActiveOverlayLayer::TrustedWorkbenchModal.is_trusted());
+        assert!(ActiveOverlayLayer::WorkbenchEntryMenu.is_trusted());
+        assert!(!ActiveOverlayLayer::FloatingPluginModal.is_trusted());
+        assert!(!ActiveOverlayLayer::Popover.is_modal());
+        assert!(!ActiveOverlayLayer::AppMenu.is_modal());
+        assert!(!ActiveOverlayLayer::ContextMenu.is_modal());
+        assert!(ActiveOverlayLayer::Settings.is_modal());
+
+        // HostConsent > TrustedWorkbenchModal > WorkbenchEntryMenu > FloatingPluginModal > BuiltinDialog > Palette > Settings > ContextMenu > AppMenu > Popover
+        let mut snap = OverlayStackSnapshot {
+            has_host_consent: true,
+            has_trusted_workbench_modal: true,
+            has_workbench_entry_menu: true,
+            has_floating_plugin_modal: true,
+            has_builtin_dialog: true,
+            palette_open: true,
+            settings_open: true,
+            has_context_menu: true,
+            has_app_menu: true,
+            has_popover: true,
+        };
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::HostConsent));
+        assert!(!snap.can_open_host_modal());
+
+        snap.has_host_consent = false;
+        assert_eq!(
+            snap.top_layer(),
+            Some(ActiveOverlayLayer::TrustedWorkbenchModal)
+        );
+        assert!(!snap.can_open_host_modal());
+
+        snap.has_trusted_workbench_modal = false;
+        assert_eq!(
+            snap.top_layer(),
+            Some(ActiveOverlayLayer::WorkbenchEntryMenu)
+        );
+        assert!(!snap.can_open_host_modal());
+
+        snap.has_workbench_entry_menu = false;
+        assert_eq!(
+            snap.top_layer(),
+            Some(ActiveOverlayLayer::FloatingPluginModal)
+        );
+        assert!(!snap.can_open_host_modal());
+
+        snap.has_floating_plugin_modal = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::BuiltinDialog));
+        assert!(!snap.can_open_host_modal());
+
+        snap.has_builtin_dialog = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::Palette));
+        assert!(snap.can_open_host_modal());
+
+        snap.palette_open = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::Settings));
+        assert!(snap.can_open_host_modal());
+
+        snap.settings_open = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::ContextMenu));
+        assert!(snap.can_open_host_modal());
+
+        snap.has_context_menu = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::AppMenu));
+        assert!(snap.can_open_host_modal());
+
+        snap.has_app_menu = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::Popover));
+        assert!(snap.can_open_host_modal());
+
+        snap.has_popover = false;
+        assert_eq!(snap.top_layer(), None);
+        assert!(snap.can_open_host_modal());
+    }
+
+    #[test]
+    fn classify_form_key_covers_dialogs_settings_and_plugin_scopes() {
+        use super::{FormKeyScope, classify_form_key, dialog_keys, settings_keys};
+
+        for key in [
+            dialog_keys::URL,
+            dialog_keys::JUMP_TIME,
+            dialog_keys::MARKER_LABEL,
+            dialog_keys::GITHUB_PLUGIN_SPEC,
+            dialog_keys::PRESET_NAME,
+            dialog_keys::PRESET_DESC,
+        ] {
+            assert_eq!(classify_form_key(key), FormKeyScope::BuiltinDialog(key));
+        }
+        assert_eq!(
+            classify_form_key(settings_keys::GLOBAL_SEARCH),
+            FormKeyScope::Settings(settings_keys::GLOBAL_SEARCH)
+        );
+        assert_eq!(
+            classify_form_key("modal:demo.plugin:auth:token"),
+            FormKeyScope::PluginModal("demo.plugin:auth:token")
+        );
+        assert_eq!(
+            classify_form_key("sb:demo.plugin:query"),
+            FormKeyScope::SidebarPlugin {
+                plugin_id: "demo.plugin",
+                input_id: "query",
+            }
+        );
+        assert_eq!(classify_form_key("unknown"), FormKeyScope::Other("unknown"));
+    }
+
+    #[test]
+    fn asymmetric_overlay_teardown_clears_transient_inputs_confirm_and_conflicts() {
+        use super::{ShortcutConflictInfo, settings_keys};
+        use crate::ui::kit::text_buffer::TextInputState;
+        use iris_app::ShortcutRecordMode;
+        use iris_core::keymap::ConflictTarget;
+
+        let mut ov = OverlayState::default();
+        let mut buf = TextInputBuffers::default();
+        ov.open_settings_with_inputs(Some(super::SettingsTab::Shortcuts), &mut buf);
+        ov.pending_confirm = Some(("k".into(), Instant::now() + Duration::from_secs(5)));
+        ov.shortcut_conflict = Some(ShortcutConflictInfo {
+            message: "conflict".into(),
+            target_id: "a".into(),
+            context_pred: "Workspace".into(),
+            mode: ShortcutRecordMode::Add,
+            canonical: "space".into(),
+            display: "Space".into(),
+            conflict_target: ConflictTarget::Reserved("Esc"),
+        });
+        ov.palette_index = 4;
+        buf.palette_input = TextInputState::with_text("old");
+        buf.form_fields.insert(
+            settings_keys::GLOBAL_SEARCH.into(),
+            TextInputState::with_text("query"),
+        );
+
+        // Opening a dialog over Settings clears shortcut_conflict, palette_index, and palette_input.
+        ov.open_dialog_over_settings_with_inputs(BuiltinDialog::InstallGithubPlugin, &mut buf);
+        assert!(ov.shortcut_conflict.is_none());
+        assert_eq!(ov.palette_index, 0);
+        assert!(buf.palette_input.is_empty());
+        assert!(ov.settings_open);
+
+        // Opening AppMenu tears down Settings + transient settings inputs + pending_confirm.
+        ov.open_app_menu_with_inputs(&mut buf);
+        assert!(!ov.settings_open);
+        assert!(ov.dialog.is_none());
+        assert!(ov.pending_confirm.is_none());
+        assert!(!buf.form_fields.contains_key(settings_keys::GLOBAL_SEARCH));
+
+        // Clearing modal fields bumps modal_session_gen so reopening the same modal resets scroll.
+        let gen0 = buf.modal_session_gen();
+        buf.clear_modal_fields();
+        assert!(buf.modal_session_gen() > gen0);
+    }
+
+    #[test]
+    fn anchored_menu_guard_blocks_all_centered_modals_and_close_all_reports_dir_popup() {
+        use super::{ActiveOverlayLayer, OverlayStackSnapshot};
+        use crate::ui::chrome::DirectoryPopup;
+
+        let mut snap = OverlayStackSnapshot {
+            has_host_consent: true,
+            has_trusted_workbench_modal: true,
+            has_workbench_entry_menu: true,
+            has_floating_plugin_modal: true,
+            has_builtin_dialog: true,
+            palette_open: true,
+            settings_open: true,
+            has_context_menu: true,
+            has_app_menu: true,
+            has_popover: true,
+        };
+        assert!(!snap.can_open_anchored_menu());
+
+        snap.has_host_consent = false;
+        assert!(!snap.can_open_anchored_menu());
+        snap.has_trusted_workbench_modal = false;
+        assert!(!snap.can_open_anchored_menu());
+        snap.has_workbench_entry_menu = false;
+        assert!(!snap.can_open_anchored_menu());
+        snap.has_floating_plugin_modal = false;
+        assert!(!snap.can_open_anchored_menu());
+        snap.has_builtin_dialog = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::Palette));
+        assert!(!snap.can_open_anchored_menu());
+        snap.palette_open = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::Settings));
+        assert!(!snap.can_open_anchored_menu());
+
+        snap.settings_open = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::ContextMenu));
+        assert!(snap.can_open_anchored_menu());
+        snap.has_context_menu = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::AppMenu));
+        assert!(snap.can_open_anchored_menu());
+        snap.has_app_menu = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::Popover));
+        assert!(snap.can_open_anchored_menu());
+        snap.has_popover = false;
+        assert_eq!(snap.top_layer(), None);
+        assert!(snap.can_open_anchored_menu());
+
+        // `close_all_with_inputs` returns whether a floating `dir_popup` was hidden so
+        // callers always run `on_sidebar_hidden` symmetrically.
+        let mut ov = OverlayState::default();
+        let mut buf = TextInputBuffers::default();
+        assert!(!ov.close_all_with_inputs(&mut buf));
+        ov.dir_popup = DirectoryPopup::Manual;
+        assert!(ov.close_all_with_inputs(&mut buf));
+        assert!(!ov.dir_popup.is_open());
+        assert!(!ov.close_all_with_inputs(&mut buf));
     }
 }

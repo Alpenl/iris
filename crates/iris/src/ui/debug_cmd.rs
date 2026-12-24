@@ -14,6 +14,9 @@ use iris_core::settings::{DockStyle, WindowFrame};
 
 use super::WindowShell;
 use super::chrome::{PluginButtonProbe, TitlebarState};
+use super::workbench_view::{
+    SubtitleTransferPromptState, WorkbenchButtonProbe, WorkbenchDevtoolsProbes,
+};
 use crate::platform;
 use crate::theme::{BUILTIN_THEMES, ThemeTokens, rgba_to_hex};
 
@@ -76,33 +79,6 @@ impl RenderProbe {
             self.intervals_us, self.live, self.peak, self.retired, self.dropped, self.errors,
         )
     }
-}
-
-pub(super) fn parse_mouse_command(line: &str) -> Option<(platform::SyntheticMouse, f32, f32)> {
-    use platform::SyntheticMouse;
-    let (cmd, arg) = line.split_once(' ')?;
-    let mut it = arg.split_whitespace();
-    let action = match cmd {
-        "move" => SyntheticMouse::Move,
-        "wheel" => {
-            let ticks = it.next_back()?.parse::<i16>().ok()?;
-            // WM_MOUSEWHEEL represents the delta in a signed 16-bit word.
-            if !matches!(ticks, -200..=-1 | 1..=200) {
-                return None;
-            }
-            SyntheticMouse::Wheel(ticks)
-        }
-        "click" => SyntheticMouse::Click,
-        "double-click" => SyntheticMouse::DoubleClick,
-        "right-click" => SyntheticMouse::RightClick,
-        "drag-start" => SyntheticMouse::DragStart,
-        "drag-move" => SyntheticMouse::DragMove,
-        "drag-end" => SyntheticMouse::DragEnd,
-        _ => return None,
-    };
-    let x = it.next()?.parse::<f32>().ok()?;
-    let y = it.next()?.parse::<f32>().ok()?;
-    (x.is_finite() && y.is_finite() && it.next().is_none()).then_some((action, x, y))
 }
 
 fn parse_window_frame(raw: &str) -> Option<WindowFrame> {
@@ -182,6 +158,225 @@ fn to_plugin_buttons<'a>(buttons: &'a [PluginButtonProbe]) -> Vec<DebugToolbarBu
             bounds: to_debug_rect(Some(button.bounds)),
         })
         .collect()
+}
+
+fn opt_json_string(value: Option<&str>) -> String {
+    value.map_or_else(|| "null".to_owned(), debug_json_string)
+}
+
+const fn subtitle_transfer_mode_str(mode: iris_api::v2::SubtitleTransferMode) -> &'static str {
+    match mode {
+        iris_api::v2::SubtitleTransferMode::LocalOnly => "local_only",
+        iris_api::v2::SubtitleTransferMode::HostMediated => "host_mediated",
+    }
+}
+
+struct WorkbenchSubtitleTrackJson<'a> {
+    id: i64,
+    title: &'a str,
+    lang: &'a str,
+    codec: &'a str,
+    selected: bool,
+    external: bool,
+    is_text_codec: bool,
+    readable: bool,
+    revision: Option<u64>,
+}
+
+struct WorkbenchSubtitleJsonInput<'a> {
+    active_workbench: Option<&'a str>,
+    workbench_instance_id: Option<u64>,
+    page: Option<&'a str>,
+    window_tokens: ThemeTokens,
+    translators: Vec<(&'a str, &'a iris_api::v2::SubtitleTransferSpec)>,
+    component_slots: Vec<(&'a str, &'a str, &'a str)>,
+    subtitle_tracks: Vec<WorkbenchSubtitleTrackJson<'a>>,
+    modal: Option<&'a SubtitleTransferPromptState>,
+    probes: &'a WorkbenchDevtoolsProbes,
+}
+
+fn format_workbench_subtitle_json(input: &WorkbenchSubtitleJsonInput<'_>) -> String {
+    let translators = input
+        .translators
+        .iter()
+        .map(|(pid, spec)| {
+            let endpoints = spec
+                .endpoints
+                .iter()
+                .map(|ep| debug_json_string(ep))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#"{{"plugin_id":{},"mode":"{}","endpoints":[{}],"disclosure":{}}}"#,
+                debug_json_string(pid),
+                subtitle_transfer_mode_str(spec.mode),
+                endpoints,
+                opt_json_string(spec.disclosure.as_deref()),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let component_slots = input
+        .component_slots
+        .iter()
+        .map(|(pid, id, slot_kind)| {
+            format!(
+                r#"{{"plugin_id":{},"id":{},"slot_kind":{}}}"#,
+                debug_json_string(pid),
+                debug_json_string(id),
+                debug_json_string(slot_kind),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let buttons = input
+        .probes
+        .buttons
+        .borrow()
+        .iter()
+        .map(|button: &WorkbenchButtonProbe| {
+            format!(
+                r#"{{"plugin_id":{},"id":{},"action":{},"in_slot":{},"disabled":{},"bounds":{}}}"#,
+                debug_json_string(&button.plugin_id),
+                debug_json_string(&button.node_id),
+                debug_json_string(button.action),
+                button.in_slot,
+                button.disabled,
+                json_bounds(Some(button.bounds)),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    // Never include `external_path` or subtitle plaintext in diagnostic JSON.
+    let subtitle_tracks = input
+        .subtitle_tracks
+        .iter()
+        .map(|track| {
+            let revision = track
+                .revision
+                .map_or_else(|| "null".to_owned(), |rev| rev.to_string());
+            format!(
+                concat!(
+                    r#"{{"id":{},"title":{},"lang":{},"codec":{},"selected":{},"#,
+                    r#""external":{},"is_text_codec":{},"readable":{},"revision":{}}}"#
+                ),
+                track.id,
+                debug_json_string(track.title),
+                debug_json_string(track.lang),
+                debug_json_string(track.codec),
+                track.selected,
+                track.external,
+                track.is_text_codec,
+                track.readable,
+                revision,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let modal = match input.modal {
+        Some(sub) => {
+            let colors = input.probes.modal_colors.borrow();
+            let (theme_window_bg, theme_panel) = match colors.as_ref() {
+                Some((bg, panel)) => (debug_json_string(bg), debug_json_string(panel)),
+                None => ("null".to_owned(), "null".to_owned()),
+            };
+            let route_bounds = input.probes.modal_routes.borrow();
+            let routes = sub
+                .routes()
+                .iter()
+                .enumerate()
+                .map(|(i, route)| {
+                    let probe = route_bounds.iter().find(|chip| chip.key == i);
+                    format!(
+                        concat!(
+                            r#"{{"index":{},"plugin_id":{},"mode":"{}","destination":{},"#,
+                            r#""disclosure":{},"selected":{},"painted_selected":{},"bounds":{}}}"#
+                        ),
+                        i,
+                        debug_json_string(&route.plugin_id),
+                        subtitle_transfer_mode_str(route.mode),
+                        opt_json_string(route.destination.as_deref()),
+                        opt_json_string(route.disclosure.as_deref()),
+                        sub.selected_index() == Some(i),
+                        probe.is_some_and(|chip| chip.selected),
+                        json_bounds(probe.map(|chip| chip.bounds)),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let languages = input
+                .probes
+                .modal_languages
+                .borrow()
+                .iter()
+                .map(|chip| {
+                    format!(
+                        r#"{{"code":{},"selected":{},"painted_selected":{},"bounds":{}}}"#,
+                        debug_json_string(chip.key),
+                        sub.target_lang() == Some(chip.key),
+                        chip.selected,
+                        json_bounds(Some(chip.bounds)),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let selected = sub
+                .selected_index()
+                .map_or_else(|| "null".to_owned(), |idx| idx.to_string());
+            let wb_id = sub
+                .workbench_instance_id
+                .map_or_else(|| "null".to_owned(), |id| id.0.to_string());
+            let submit_probe = input.probes.modal_submit.get();
+            format!(
+                concat!(
+                    r#"{{"track_id":{},"track_revision":{},"track_label":{},"#,
+                    r#""source_lang":{},"target_lang":{},"selected":{},"can_submit":{},"#,
+                    r#""workbench_instance_id":{},"theme_window_bg":{},"theme_panel":{},"#,
+                    r#""routes":[{}],"languages":[{}],"cancel_bounds":{},"submit_bounds":{},"#,
+                    r#""submit_painted_enabled":{}}}"#
+                ),
+                sub.track.id,
+                sub.track_revision,
+                debug_json_string(&sub.track_label),
+                opt_json_string(sub.source_lang.as_deref()),
+                opt_json_string(sub.target_lang()),
+                selected,
+                sub.can_submit(),
+                wb_id,
+                theme_window_bg,
+                theme_panel,
+                routes,
+                languages,
+                json_bounds(input.probes.modal_cancel.get()),
+                json_bounds(submit_probe.map(|state| state.bounds)),
+                submit_probe.is_some_and(|state| state.enabled),
+            )
+        }
+        None => "null".to_owned(),
+    };
+    let wb_id = input
+        .workbench_instance_id
+        .map_or_else(|| "null".to_owned(), |id| id.to_string());
+    let modal_scene = input.probes.modal_colors.borrow().is_some();
+    format!(
+        concat!(
+            r#"{{"active_workbench":{},"workbench_instance_id":{},"page":{},"#,
+            r#""window_theme_bg":{},"window_panel_bg":{},"#,
+            r#""translators":[{}],"component_slots":[{}],"buttons":[{}],"#,
+            r#""subtitle_tracks":[{}],"modal_scene":{},"modal":{}}}"#
+        ),
+        opt_json_string(input.active_workbench),
+        wb_id,
+        opt_json_string(input.page),
+        debug_json_string(&rgba_to_hex(input.window_tokens.window_bg)),
+        debug_json_string(&rgba_to_hex(input.window_tokens.panel)),
+        translators,
+        component_slots,
+        buttons,
+        subtitle_tracks,
+        modal_scene,
+        modal,
+    )
 }
 
 struct UiJsonInput<'a> {
@@ -324,14 +519,32 @@ impl WindowShell {
             parts.next().unwrap_or(""),
             parts.next().unwrap_or("").trim(),
         );
+        if self.debug_cmd_window_and_nav(cmd, arg, window, cx)
+            || self.debug_cmd_snapshots(cmd, window, cx)
+            || self.debug_cmd_photo(cmd, arg, window, cx)
+            || self.debug_cmd_appearance_and_mpv(cmd, arg, window, cx)
+            || self.debug_cmd_plugins_and_workbench(cmd, arg, window, cx)
+        {
+            return;
+        }
+        eprintln!("[iris/control] unknown command: {line}");
+    }
+
+    fn debug_cmd_window_and_nav(
+        &mut self,
+        cmd: &str,
+        arg: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         match cmd {
             "preview" => {
                 let state = self.preview_command(arg, window, cx);
                 eprintln!("[iris/control] preview {state}");
             }
-            // GPUI's public keystroke dispatch covers key-down only. Exercise
-            // our release handler directly, without synthesizing OS input.
-            "key-up" => match gpui::Keystroke::parse(arg) {
+            // Exercise our release handler directly without synthesizing OS input
+            // (avoiding re-entrant `window.dispatch_event` while `WindowShell` is borrowed).
+            "key-up" => match gpui::Keystroke::parse_with_os(arg, cx.platform_info().os) {
                 Ok(keystroke) => {
                     self.handle_root_key_up(&gpui::KeyUpEvent { keystroke }, window, cx);
                     eprintln!("[iris/control] key-up ok");
@@ -353,6 +566,10 @@ impl WindowShell {
                     platform::window_visibility(window)
                 );
             }
+            "close-window" => {
+                self.close_window(window, cx);
+                eprintln!("[iris/control] close-window ok");
+            }
             "snap" => {
                 platform::snapshot_window(window, Path::new(arg), |path, result| match result {
                     Ok(()) => eprintln!("[iris/control] snap {} ok", path.display()),
@@ -370,7 +587,7 @@ impl WindowShell {
             "scroll-info-end" => {
                 if self.overlays.info_open {
                     let scroll = &self.overlays.info_scroll;
-                    scroll.set_offset(gpui::point(px(0.), -scroll.max_offset().height));
+                    scroll.set_offset(gpui::point(px(0.), -scroll.max_offset().y));
                     self.notify_ui(cx);
                 }
                 eprintln!("[iris/control] scroll-info-end {}", self.overlays.info_open);
@@ -382,7 +599,7 @@ impl WindowShell {
                     "home" => (SidebarMode::Browse, Some(super::state::BrowsePage::Home)),
                     _ => {
                         eprintln!("[iris/control] sidebar: expected playlist|browse|home");
-                        return;
+                        return true;
                     }
                 };
                 match page {
@@ -398,89 +615,321 @@ impl WindowShell {
                 eprintln!("[iris/control] filter {:?}", applied);
                 self.notify_ui(cx);
             }
-            "state" => {
-                let snap = self.app.debug_state_snapshot();
-                let vp_size = window.viewport_size();
-                eprintln!(
-                    "[iris/control] state pos={:.2} dur={:.2} paused={} vol={} muted={} speed={:.2} loop={} on_eof={} aspect={:?} sub_delay={:.1} video={:?} hwdec={} dir={} dir_w={:.0} side={:?} popup={} settings={} info={} popover={:?} chrome={} fullscreen={} video_rect={:?} dock={:?} filter={:?} favorite={} renders={} win=({:.1},{:.1}) capture={} visibility={}",
-                    snap.time_pos,
-                    snap.duration,
-                    snap.paused,
-                    snap.volume,
-                    snap.muted,
-                    snap.speed,
-                    snap.loop_file,
-                    snap.on_eof.wire_name(),
-                    snap.aspect,
-                    snap.sub_delay,
-                    snap.video_size,
-                    snap.hwdec,
-                    snap.directory_open,
-                    snap.directory_width,
-                    snap.directory_side,
-                    self.overlays.dir_popup.is_open(),
-                    self.overlays.settings_open,
-                    self.overlays.info_open,
-                    self.overlays.popover,
-                    self.chrome.dock_revealed,
-                    window.is_fullscreen(),
-                    self.active().rect.get().map(|r| r.0),
-                    self.chrome.probes.dock_bounds.get().map(|b| (
-                        b.origin.x,
-                        b.origin.y,
-                        b.size.width,
-                        b.size.height
-                    )),
-                    snap.filter,
-                    snap.favorite,
-                    self.chrome.render.render_count(),
-                    f32::from(vp_size.width),
-                    f32::from(vp_size.height),
-                    platform::snapshot_backend(),
-                    platform::window_visibility(window),
-                );
-            }
-            "gallery" => {
-                eprintln!("[iris/control] gallery {}", self.gallery_debug());
-            }
-            "ui" => {
-                let snap = self.app.debug_ui_snapshot();
-                let shell = self.effective_shell_config();
-                eprintln!(
-                    "[iris/control] ui frame={:?} dock_style={:?} tb_mode={:?} hide_div={} dir_open={} seek_step={:.1} top={} filmstrip={} thumbs={} sb_mode={:?} rows={} queue={} search_open={} search_q={:?} palette={} palette_q={:?} scheme={:?} theme={} tb_hover={} ctx_menu={} modal={} consent={} sources={} osd={:?} toast={:?}",
-                    snap.window_frame,
-                    snap.dock_style,
-                    self.shell_presentation().titlebar,
-                    shell.hide_dividers,
-                    snap.directory_open,
-                    snap.seek_step,
-                    snap.always_on_top,
-                    snap.photo_filmstrip,
-                    self.catalog_ui.thumbs.len(),
-                    snap.sidebar_mode,
-                    snap.rows_len,
-                    snap.queue_len,
-                    self.text_inputs.search_open,
-                    self.text_inputs.search_input.text(),
-                    self.overlays.palette_open,
-                    self.text_inputs.palette_input.text(),
-                    snap.keymap_scheme,
-                    snap.theme_id,
-                    self.chrome.titlebar_hover,
-                    self.overlays.context_menu.is_some(),
-                    snap.modal_open,
-                    snap.consent_open,
-                    snap.sources_len,
-                    self.chrome.feedback.osd(),
-                    self.chrome.feedback.toast(),
-                );
-            }
+            "quit" => cx.quit(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn debug_cmd_snapshots(
+        &mut self,
+        cmd: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match cmd {
+            "state" => self.debug_dump_state(window),
+            "gallery" => eprintln!("[iris/control] gallery {}", self.gallery_debug()),
+            "ui" => self.debug_dump_ui(),
+            "interaction" => self.debug_dump_interaction(window),
+            "ui_json" => self.debug_dump_ui_json(window, cx),
+            _ => return false,
+        }
+        true
+    }
+
+    fn debug_dump_state(&self, window: &Window) {
+        let snap = self.app.debug_state_snapshot();
+        let vp_size = window.viewport_size();
+        eprintln!(
+            "[iris/control] state pos={:.2} dur={:.2} paused={} vol={} muted={} speed={:.2} loop={} on_eof={} aspect={:?} sub_delay={:.1} video={:?} hwdec={} dir={} dir_w={:.0} side={:?} popup={} settings={} info={} popover={:?} chrome={} fullscreen={} video_rect={:?} dock={:?} filter={:?} favorite={} renders={} win=({:.1},{:.1}) capture={} visibility={}",
+            snap.time_pos,
+            snap.duration,
+            snap.paused,
+            snap.volume,
+            snap.muted,
+            snap.speed,
+            snap.loop_file,
+            snap.on_eof.wire_name(),
+            snap.aspect,
+            snap.sub_delay,
+            snap.video_size,
+            snap.hwdec,
+            snap.directory_open,
+            snap.directory_width,
+            snap.directory_side,
+            self.overlays.dir_popup.is_open(),
+            self.overlays.settings_open,
+            self.overlays.info_open,
+            self.overlays.popover,
+            self.chrome.dock_revealed,
+            window.is_fullscreen(),
+            self.active().probe.get().rect.map(|r| r.0),
+            self.chrome.probes.dock_bounds.get().map(|b| (
+                b.origin.x,
+                b.origin.y,
+                b.size.width,
+                b.size.height
+            )),
+            snap.filter,
+            snap.favorite,
+            self.chrome.render.render_count(),
+            f32::from(vp_size.width),
+            f32::from(vp_size.height),
+            platform::snapshot_backend(),
+            platform::window_visibility(window),
+        );
+    }
+
+    fn debug_dump_ui(&self) {
+        let snap = self.app.debug_ui_snapshot();
+        let shell = self.effective_shell_config();
+        eprintln!(
+            "[iris/control] ui frame={:?} dock_style={:?} tb_mode={:?} hide_div={} dir_open={} seek_step={:.1} top={} filmstrip={} thumbs={} sb_mode={:?} rows={} queue={} search_open={} search_q={:?} palette={} palette_q={:?} scheme={:?} theme={} tb_hover={} ctx_menu={} modal={} consent={} sources={} osd={:?} toast={:?}",
+            snap.window_frame,
+            snap.dock_style,
+            self.shell_presentation().titlebar,
+            shell.hide_dividers,
+            snap.directory_open,
+            snap.seek_step,
+            snap.always_on_top,
+            snap.photo_filmstrip,
+            self.catalog_ui.thumbs.len(),
+            snap.sidebar_mode,
+            snap.rows_len,
+            snap.queue_len,
+            self.text_inputs.search_open,
+            self.text_inputs.search_input.text(),
+            self.overlays.palette_open,
+            self.text_inputs.palette_input.text(),
+            snap.keymap_scheme,
+            snap.theme_id,
+            self.chrome.titlebar_hover,
+            self.overlays.context_menu.is_some(),
+            snap.modal_open,
+            snap.consent_open,
+            snap.sources_len,
+            self.chrome.feedback.osd(),
+            self.chrome.feedback.toast(),
+        );
+    }
+
+    fn debug_dump_interaction(&self, window: &Window) {
+        // Do not dump media paths, clipboard data or user-entered text.
+        let (epoch, buckets, thumbnails) = self.video_preview.debug_cache_state();
+        let image = self.active().image;
+        let width_index = self
+            .photo_width_menu_index()
+            .map_or_else(|| "null".into(), |n| n.to_string());
+        let scroll_y = if image.fits_width()
+            && self.photo_ready()
+            && !self.settings().privacy_mode
+            && self.playback_view().may_share_current_identity()
+        {
+            let (viewport, media) = self.image_geometry();
+            let height = image.displayed(viewport, media)[1];
+            let extent = (height - viewport[1]).max(0.);
+            let offset = (extent * 0.5 - image.pan[1] * height).clamp(0., extent);
+            format!("[{offset:.3},{extent:.3}]")
+        } else {
+            "null".into()
+        };
+        let zoom_label = if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
+            debug_json_string(&self.photo_zoom_label(f64::from(window.scale_factor())))
+        } else {
+            "null".to_owned()
+        };
+        let painted = self
+            .chrome
+            .probes
+            .preview_painted
+            .get()
+            .map(|(id, sec)| format!("{{\"bucket\":{sec},\"id\":{}}}", id.0));
+        let wb = self.app.workbench();
+        let sort = self
+            .catalog()
+            .active_sort()
+            .map_or_else(String::new, |(by, order)| format!("{by:?}-{order:?}"));
+        let culling = if self.app.can_cull_photos() && !self.media_load_pending() {
+            let controls = self
+                .chrome
+                .probes
+                .photo_buttons
+                .borrow()
+                .iter()
+                .map(|(kind, index, rect)| {
+                    format!(r#""{kind}-{index}":{}"#, json_bounds(Some(*rect)))
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#"{{"busy":{},"auto":{},"filter":{},"matches":{},"undo":{},"redo":{},"controls":{{{controls}}}}}"#,
+                self.plugins().host_annotation_in_flight(),
+                self.app.photo_auto_advance(),
+                self.catalog().photo_filter().active(),
+                self.app.matching_photo_count(),
+                self.app
+                    .can_replay_photo_edit(iris_app::PhotoHistoryAction::Undo),
+                self.app
+                    .can_replay_photo_edit(iris_app::PhotoHistoryAction::Redo),
+            )
+        } else {
+            "null".to_owned()
+        };
+        let covers = self
+            .chrome
+            .probes
+            .directory_covers
+            .borrow()
+            .iter()
+            .map(|(row, id)| format!("[{row},{id}]"))
+            .collect::<Vec<_>>()
+            .join(",");
+        eprintln!(
+            concat!(
+                "[iris/control] interaction {{\"window_id\":{},\"viewport_focus\":{},",
+                "\"search_focus\":{},\"overlay_focus\":{},\"form_focus\":{},",
+                "\"add_source\":{},\"focused_form\":{},",
+                "\"dialog_open\":{},\"context_menu_scene\":{},",
+                "\"palette_open\":{},\"palette_focus\":{},\"query_chars\":{},",
+                "\"pause_dispatches\":{},\"privacy\":{},\"save_pending\":{},",
+                "\"timeline_activity\":{{\"held\":{},\"drag_moves\":{},",
+                "\"exact\":{},\"fast\":{},\"previews\":{}}},",
+                "\"write_blocked\":{},\"preview_epoch\":{},\"hover_buckets\":{:?},",
+                "\"video_thumbnails\":{},\"photo_thumbnails\":{},\"media_ready\":{},{}, ",
+                "\"photo_zoom\":{},\"photo_zoom_label\":{},\"filmstrip\":{},\"slideshow\":{},\"photo_shuffled\":{},",
+                "\"photo_width_index\":{},\"photo_fit_width\":{},\"photo_scroll_y\":{},",
+                "\"photo_sort_button\":{},\"photo_sort\":\"{}\",\"photo_sorting\":{},",
+                "\"directory_covers\":[{}],\"photo_culling\":{},\"retry_settings\":{},",
+                "\"painted_preview\":{},\"timeline\":{}}}"
+            ),
+            self.window_id,
+            self.focus.is_focused(window),
+            self.text_inputs.search_focus.is_focused(window),
+            self.text_inputs.overlay_focus.is_focused(window),
+            self.text_inputs.form_focus.is_focused(window),
+            json_bounds(self.chrome.probes.add_source.get()),
+            json_bounds(self.text_inputs.focused_form_bounds(window)),
+            self.overlays.dialog.is_some(),
+            self.chrome.render.context_menu_scene.get(),
+            self.overlays.palette_open,
+            self.text_inputs.palette_focus.is_focused(window),
+            self.text_inputs.palette_input.text().chars().count(),
+            self.pause_dispatches,
+            self.settings().privacy_mode,
+            wb.settings_save_pending(),
+            self.chrome.scrub.seeking,
+            self.timeline_activity.drag_moves,
+            self.timeline_activity.exact,
+            self.timeline_activity.fast,
+            self.timeline_activity.previews,
+            wb.is_settings_write_blocked(),
+            epoch,
+            buckets,
+            thumbnails,
+            self.catalog_ui.thumbs.len(),
+            if self.photo_open_failed() {
+                false
+            } else if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
+                self.photo_ready()
+            } else {
+                !self.media_load_pending()
+                    && self.playback_view().is_loaded()
+                    && !self.playback_view().is_failed()
+            },
+            self.photo_debug_fields(),
+            json_bounds(self.chrome.probes.anchor_photo_zoom.get()),
+            zoom_label,
+            json_bounds(self.chrome.probes.filmstrip_bounds.get()),
+            self.catalog_ui.slideshow.is_active(),
+            self.catalog_ui.slideshow.shuffled(),
+            width_index,
+            image.fits_width(),
+            scroll_y,
+            json_bounds(self.chrome.probes.photo_sort.get()),
+            sort,
+            self.catalog_ui.capture_sort.is_some(),
+            covers,
+            culling,
+            json_bounds(self.chrome.probes.retry_settings.get()),
+            painted.as_deref().unwrap_or("null"),
+            json_bounds(self.chrome.probes.progress_bounds.get()),
+        );
+    }
+
+    fn debug_dump_ui_json(&self, window: &Window, cx: &Context<Self>) {
+        let snap = self.app.debug_ui_snapshot();
+        let shell = self.effective_shell_config();
+        let pres = self.shell_presentation();
+        let vp_size = window.viewport_size();
+        let tokens = ThemeTokens::of(cx);
+        let probes = &self.chrome.probes;
+        let toolbar_total = self.visible_toolbar_buttons().len();
+        let status_total = self.visible_status_badges().len();
+        let overlay_nodes = self.plugins().overlay_nodes().count();
+        let timed_cues = self.plugins().overlay_frame().map_or(0, |f| f.cues.len());
+        let dock_visible = self.dock_is_visible();
+        let layout = self
+            .current_dock_visibility(window)
+            .filter(|_| dock_visible);
+        let toolbar_inline = layout.and_then(|v| v.toolbar_inline);
+        let json = format_ui_json(&UiJsonInput {
+            theme_id: snap.theme_id,
+            ui_size: self.settings().ui_size,
+            active_plugin_theme_loaded: snap.active_plugin_theme_loaded,
+            shell,
+            titlebar_mode: pres.titlebar,
+            titlebar_visible: self.titlebar_visible(),
+            viewport_drag_window: pres.viewport_drag_window,
+            effective_sidebar_width: self.effective_sidebar_content_width(f32::from(vp_size.width)),
+            directory_open: snap.directory_open,
+            dock_visible,
+            chrome_visible: self.chrome.dock_revealed,
+            consent_open: snap.consent_open,
+            installed_plugins: &snap.installed_plugins,
+            renders: self.chrome.render.render_count(),
+            window_w: f32::from(vp_size.width),
+            window_h: f32::from(vp_size.height),
+            tokens,
+            bounds_settings: probes.anchor_settings.get(),
+            bounds_sidebar_toggle: probes.anchor_sidebar_toggle.get(),
+            bounds_dock: probes.dock_bounds.get(),
+            bounds_more_menu: probes.anchor_more.get(),
+            bounds_plugin_overflow: probes.anchor_plugin_overflow.get(),
+            bounds_info: probes.info_bounds.get(),
+            bounds_app_menu: probes.anchor_titlebar_app_menu.get(),
+            bounds_frame_toggle: probes.anchor_frame_toggle.get(),
+            bounds_presets: probes.anchor_presets.get(),
+            toolbar_total,
+            toolbar_inline: toolbar_inline.is_some(),
+            toolbar_visible: toolbar_inline.unwrap_or_default(),
+            status_visible: layout.and_then(|v| v.status_inline).unwrap_or_default(),
+            toolbar_buttons: &probes.toolbar_buttons.borrow(),
+            toolbar_overflow_buttons: &probes.toolbar_overflow_buttons.borrow(),
+            status_total,
+            status_buttons: &probes.status_buttons.borrow(),
+            overlay_nodes,
+            timed_cues,
+        });
+        eprintln!("[iris/control] ui_json {json}");
+    }
+
+    fn debug_cmd_photo(
+        &mut self,
+        cmd: &str,
+        arg: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        #[cfg(not(feature = "devtools"))]
+        let _ = window;
+        match cmd {
             #[cfg(feature = "devtools")]
             "photo-transfer" => {
                 use crate::platform::photo_transfer::Target;
                 if !matches!(Target::resolve(), Some(Target::Isolated { .. })) {
                     eprintln!("[iris/control] photo-transfer null");
-                    return;
+                    return true;
                 }
                 eprintln!(
                     r#"[iris/control] photo-transfer {{"debug":{},"active":{},"focus":"{}","rendered_menu":{},"copy":{},"export":{}}}"#,
@@ -500,7 +949,7 @@ impl WindowShell {
                     "checker" => PhotoBackground::Checker,
                     _ => {
                         eprintln!("[iris/control] photo-background invalid");
-                        return;
+                        return true;
                     }
                 };
                 if self.set_photo_background(mode, cx) {
@@ -513,13 +962,13 @@ impl WindowShell {
                 let path = Path::new(arg);
                 if !path.is_absolute() || self.settings().privacy_mode || !self.photo_ready() {
                     eprintln!("[iris/control] photo-path-matches false");
-                    return;
+                    return true;
                 }
                 let current = self.playback_view().current_media_uri();
                 let expected = iris_core::media_uri::MediaUri::from(path);
                 if current.as_ref() == Some(&expected) {
                     eprintln!("[iris/control] photo-path-matches true");
-                    return;
+                    return true;
                 }
                 // Match the identity committed by prepare(), including a
                 // required Windows verbatim prefix for long paths. Compare
@@ -534,210 +983,23 @@ impl WindowShell {
                     })
                     .detach();
             }
-            "interaction" => {
-                // Do not dump media paths, clipboard data or user-entered text.
-                let (epoch, buckets, thumbnails) = self.video_preview.debug_cache_state();
-                let image = self.active().image;
-                let width_index = self
-                    .photo_width_menu_index()
-                    .map_or_else(|| "null".into(), |n| n.to_string());
-                let scroll_y = if image.fits_width()
-                    && self.photo_ready()
-                    && !self.settings().privacy_mode
-                    && self.playback_view().may_share_current_identity()
-                {
-                    let (viewport, media) = self.image_geometry();
-                    let height = image.displayed(viewport, media)[1];
-                    let extent = (height - viewport[1]).max(0.);
-                    let offset = (extent * 0.5 - image.pan[1] * height).clamp(0., extent);
-                    format!("[{offset:.3},{extent:.3}]")
-                } else {
-                    "null".into()
-                };
-                let zoom_label =
-                    if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
-                        debug_json_string(&self.photo_zoom_label(f64::from(window.scale_factor())))
-                    } else {
-                        "null".to_owned()
-                    };
-                let painted = self
-                    .chrome
-                    .probes
-                    .preview_painted
-                    .get()
-                    .map(|(id, sec)| format!("{{\"bucket\":{sec},\"id\":{}}}", id.0));
-                let wb = self.app.workbench();
-                let sort = self
-                    .catalog()
-                    .active_sort()
-                    .map_or_else(String::new, |(by, order)| format!("{by:?}-{order:?}"));
-                let culling = if self.app.can_cull_photos() && !self.media_load_pending() {
-                    let controls = self
-                        .chrome
-                        .probes
-                        .photo_buttons
-                        .borrow()
-                        .iter()
-                        .map(|(kind, index, rect)| {
-                            format!(r#""{kind}-{index}":{}"#, json_bounds(Some(*rect)))
-                        })
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    format!(
-                        r#"{{"busy":{},"auto":{},"filter":{},"matches":{},"undo":{},"redo":{},"controls":{{{controls}}}}}"#,
-                        self.plugins().host_annotation_in_flight(),
-                        self.app.photo_auto_advance(),
-                        self.catalog().photo_filter().active(),
-                        self.app.matching_photo_count(),
-                        self.app
-                            .can_replay_photo_edit(iris_app::PhotoHistoryAction::Undo),
-                        self.app
-                            .can_replay_photo_edit(iris_app::PhotoHistoryAction::Redo),
-                    )
-                } else {
-                    "null".to_owned()
-                };
-                let covers = self
-                    .chrome
-                    .probes
-                    .directory_covers
-                    .borrow()
-                    .iter()
-                    .map(|(row, id)| format!("[{row},{id}]"))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                eprintln!(
-                    concat!(
-                        "[iris/control] interaction {{\"window_id\":{},\"viewport_focus\":{},",
-                        "\"search_focus\":{},\"overlay_focus\":{},\"form_focus\":{},",
-                        "\"add_source\":{},\"focused_form\":{},",
-                        "\"dialog_open\":{},\"context_menu_scene\":{},",
-                        "\"palette_open\":{},\"palette_focus\":{},\"query_chars\":{},",
-                        "\"pause_dispatches\":{},\"privacy\":{},\"save_pending\":{},",
-                        "\"timeline_activity\":{{\"held\":{},\"drag_moves\":{},",
-                        "\"exact\":{},\"fast\":{},\"previews\":{}}},",
-                        "\"write_blocked\":{},\"preview_epoch\":{},\"hover_buckets\":{:?},",
-                        "\"video_thumbnails\":{},\"photo_thumbnails\":{},\"media_ready\":{},{}, ",
-                        "\"photo_zoom\":{},\"photo_zoom_label\":{},\"filmstrip\":{},\"slideshow\":{},\"photo_shuffled\":{},",
-                        "\"photo_width_index\":{},\"photo_fit_width\":{},\"photo_scroll_y\":{},",
-                        "\"photo_sort_button\":{},\"photo_sort\":\"{}\",\"photo_sorting\":{},",
-                        "\"directory_covers\":[{}],\"photo_culling\":{},\"retry_settings\":{},",
-                        "\"painted_preview\":{},\"timeline\":{}}}"
-                    ),
-                    self.window_id,
-                    self.focus.is_focused(window),
-                    self.text_inputs.search_focus.is_focused(window),
-                    self.text_inputs.overlay_focus.is_focused(window),
-                    self.text_inputs.form_focus.is_focused(window),
-                    json_bounds(self.chrome.probes.add_source.get()),
-                    json_bounds(self.text_inputs.focused_form_bounds(window)),
-                    self.overlays.dialog.is_some(),
-                    self.chrome.render.context_menu_scene.get(),
-                    self.overlays.palette_open,
-                    self.text_inputs.palette_focus.is_focused(window),
-                    self.text_inputs.palette_input.text().chars().count(),
-                    self.pause_dispatches,
-                    self.settings().privacy_mode,
-                    wb.settings_save_pending(),
-                    self.chrome.scrub.seeking,
-                    self.timeline_activity.drag_moves,
-                    self.timeline_activity.exact,
-                    self.timeline_activity.fast,
-                    self.timeline_activity.previews,
-                    wb.is_settings_write_blocked(),
-                    epoch,
-                    buckets,
-                    thumbnails,
-                    self.catalog_ui.thumbs.len(),
-                    if self.photo_open_failed() {
-                        false
-                    } else if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
-                        self.photo_ready()
-                    } else {
-                        !self.media_load_pending()
-                            && self.playback_view().state().loaded
-                            && !self.playback_view().is_failed()
-                    },
-                    self.photo_debug_fields(),
-                    json_bounds(self.chrome.probes.anchor_photo_zoom.get()),
-                    zoom_label,
-                    json_bounds(self.chrome.probes.filmstrip_bounds.get()),
-                    self.catalog_ui.slideshow.is_active(),
-                    self.catalog_ui.slideshow.shuffled(),
-                    width_index,
-                    image.fits_width(),
-                    scroll_y,
-                    json_bounds(self.chrome.probes.photo_sort.get()),
-                    sort,
-                    self.catalog_ui.capture_sort.is_some(),
-                    covers,
-                    culling,
-                    json_bounds(self.chrome.probes.retry_settings.get()),
-                    painted.as_deref().unwrap_or("null"),
-                    json_bounds(self.chrome.probes.progress_bounds.get()),
-                );
-            }
-            "ui_json" => {
-                let snap = self.app.debug_ui_snapshot();
-                let shell = self.effective_shell_config();
-                let pres = self.shell_presentation();
-                let vp_size = window.viewport_size();
-                let tokens = ThemeTokens::of(cx);
-                let probes = &self.chrome.probes;
-                let toolbar_total = self.visible_toolbar_buttons().len();
-                let status_total = self.visible_status_badges().len();
-                let overlay_nodes = self.plugins().overlay_nodes().count();
-                let timed_cues = self.plugins().overlay_frame().map_or(0, |f| f.cues.len());
-                let dock_visible = self.dock_is_visible();
-                let layout = self
-                    .current_dock_visibility(window)
-                    .filter(|_| dock_visible);
-                let toolbar_inline = layout.and_then(|v| v.toolbar_inline);
-                let json = format_ui_json(&UiJsonInput {
-                    theme_id: snap.theme_id,
-                    ui_size: self.settings().ui_size,
-                    active_plugin_theme_loaded: snap.active_plugin_theme_loaded,
-                    shell,
-                    titlebar_mode: pres.titlebar,
-                    titlebar_visible: self.titlebar_visible(),
-                    viewport_drag_window: pres.viewport_drag_window,
-                    effective_sidebar_width: self
-                        .effective_sidebar_content_width(f32::from(vp_size.width)),
-                    directory_open: snap.directory_open,
-                    dock_visible,
-                    chrome_visible: self.chrome.dock_revealed,
-                    consent_open: snap.consent_open,
-                    installed_plugins: &snap.installed_plugins,
-                    renders: self.chrome.render.render_count(),
-                    window_w: f32::from(vp_size.width),
-                    window_h: f32::from(vp_size.height),
-                    tokens,
-                    bounds_settings: probes.anchor_settings.get(),
-                    bounds_sidebar_toggle: probes.anchor_sidebar_toggle.get(),
-                    bounds_dock: probes.dock_bounds.get(),
-                    bounds_more_menu: probes.anchor_more.get(),
-                    bounds_plugin_overflow: probes.anchor_plugin_overflow.get(),
-                    bounds_info: probes.info_bounds.get(),
-                    bounds_app_menu: probes.anchor_titlebar_app_menu.get(),
-                    bounds_frame_toggle: probes.anchor_frame_toggle.get(),
-                    bounds_presets: probes.anchor_presets.get(),
-                    toolbar_total,
-                    toolbar_inline: toolbar_inline.is_some(),
-                    toolbar_visible: toolbar_inline.unwrap_or_default(),
-                    status_visible: layout.and_then(|v| v.status_inline).unwrap_or_default(),
-                    toolbar_buttons: &probes.toolbar_buttons.borrow(),
-                    toolbar_overflow_buttons: &probes.toolbar_overflow_buttons.borrow(),
-                    status_total,
-                    status_buttons: &probes.status_buttons.borrow(),
-                    overlay_nodes,
-                    timed_cues,
-                });
-                eprintln!("[iris/control] ui_json {json}");
-            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn debug_cmd_appearance_and_mpv(
+        &mut self,
+        cmd: &str,
+        arg: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match cmd {
             "set_theme" => {
                 let Some(target) = normalize_debug_theme_arg(arg) else {
                     eprintln!("[iris/control] set_theme failed: missing theme id");
-                    return;
+                    return true;
                 };
                 match self.app.set_theme_id(&target) {
                     Ok(wb) => {
@@ -790,6 +1052,21 @@ impl WindowShell {
                     }
                 }
             }
+            _ => return false,
+        }
+        true
+    }
+
+    fn debug_cmd_plugins_and_workbench(
+        &mut self,
+        cmd: &str,
+        arg: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let disposable_profile =
+            || platform::is_disposable_devtools_profile(|key| std::env::var_os(key).is_some());
+        match cmd {
             "refresh-plugin-modal" => {
                 // Replay the modal invalidation delivered by plugin discovery
                 // through the same focus and input reconciliation as a poll.
@@ -800,6 +1077,151 @@ impl WindowShell {
                 self.apply_plugin_outcome(out, Some(window), cx);
                 let consumed = !self.plugins().modal().focus_pending();
                 eprintln!("[iris/control] refresh-plugin-modal {consumed}");
+            }
+            "safe-disable-plugin" if disposable_profile() && self.app.is_safe_mode() => {
+                let installed = self
+                    .app
+                    .safe_mode_inventory()
+                    .plugins
+                    .iter()
+                    .any(|p| p.plugin_id == arg);
+                let ok = installed && self.app.safe_mode_disable_plugin(arg).is_ok();
+                eprintln!("[iris/control] safe-disable-plugin {ok}");
+            }
+            "plugin-photo-trigger" if disposable_profile() => {
+                // Exercise the same session-scoped opt-in as the settings chip.
+                let session = self.plugins().window();
+                let ok = session
+                    .list()
+                    .iter()
+                    .find(|info| info.id == arg && info.allows_media_trigger())
+                    .and_then(|info| info.installed.as_ref())
+                    .is_some_and(|installed| {
+                        session
+                            .set_media_trigger(
+                                arg,
+                                &installed.installation_id,
+                                installed.digest,
+                                Some(iris_api::MediaKind::Photo),
+                            )
+                            .is_ok()
+                    });
+                eprintln!("[iris/control] plugin-photo-trigger {ok}");
+            }
+            "plugin-lifecycle" => {
+                let counts = self.app.plugin_lifecycle_telemetry();
+                let reason = self.app.launch_mode().safe_mode_reason();
+                eprintln!(
+                    "[iris/control] plugin-lifecycle {reason:?} {} {} {} {} {} {} {}",
+                    counts.safe_mode_active,
+                    counts.discovered_count,
+                    counts.wasm_compiles,
+                    counts.wasm_instantiations,
+                    counts.guest_entry_calls,
+                    counts.active_control_instances,
+                    counts.standby_instances,
+                );
+            }
+            "workbench-dial" => {
+                let wb = self.app.active_custom_workbench();
+                let preview = wb
+                    .and_then(|wb| wb.range.dragging().filter(|d| d.is_arc()))
+                    .map_or(-1.0, |d| d.preview_ratio);
+                let [x, y, r, start, sweep] = wb
+                    .and_then(|_| self.workbench_ui.arc_geometry.get())
+                    .unwrap_or_default();
+                eprintln!(
+                    "[iris/control] workbench-dial {} {preview} {x} {y} {r} {start} {sweep}",
+                    self.workbench_ui.seek_dispatches
+                );
+            }
+            "workbench-subtitle" => {
+                let wb = self.app.active_custom_workbench();
+                let translators = self
+                    .app
+                    .subtitle_translators()
+                    .into_iter()
+                    .map(|(pid, _, spec)| (pid, spec))
+                    .collect();
+                let component_slots = self
+                    .app
+                    .component_slots(None)
+                    .into_iter()
+                    .map(|(pid, spec, _)| (pid, spec.id.as_str(), spec.slot_kind.as_str()))
+                    .collect();
+                let readable = self.app.readable_subtitle_tracks();
+                let tracks = self
+                    .playback_view()
+                    .tracks_of(iris_core::player::TrackKind::Sub);
+                let subtitle_tracks = tracks
+                    .iter()
+                    .map(|track| {
+                        let rev = readable
+                            .iter()
+                            .find(|r| r.track.id == track.id)
+                            .map(|r| r.content_revision);
+                        WorkbenchSubtitleTrackJson {
+                            id: track.id,
+                            title: &track.title,
+                            lang: &track.lang,
+                            codec: &track.codec,
+                            selected: track.selected,
+                            external: track.external,
+                            is_text_codec: track.is_text_codec,
+                            readable: rev.is_some(),
+                            revision: rev,
+                        }
+                    })
+                    .collect();
+                let json = format_workbench_subtitle_json(&WorkbenchSubtitleJsonInput {
+                    active_workbench: wb.map(|w| w.plugin_id.as_str()),
+                    workbench_instance_id: wb.map(|w| w.workbench_instance_id.0),
+                    page: wb.and_then(|w| w.pages.current_page_id()),
+                    window_tokens: ThemeTokens::of(cx),
+                    translators,
+                    component_slots,
+                    subtitle_tracks,
+                    modal: self.trusted_modals.subtitle_transfer(),
+                    probes: &self.workbench_ui.probes,
+                });
+                eprintln!("[iris/control] workbench-subtitle {json}");
+            }
+            "workbench" => {
+                // Route through the real modal and action checks. The harness must
+                // approve a new installation using a separate interactive key event.
+                match arg.split_once(' ') {
+                    Some(("open", id)) if !self.has_active_modal() => {
+                        self.open_custom_workbench_from_ui(id, window, cx);
+                    }
+                    Some(("aux", target)) => {
+                        if let Some(wb) = self.app.active_custom_workbench() {
+                            self.execute_workbench_action(
+                                wb.workbench_instance_id,
+                                iris_api::ViewAction::OpenAuxiliary,
+                                Some(target),
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    None if arg == "exit" => {
+                        self.dispatch_action_id("exit_custom_workbench", window, cx);
+                    }
+                    _ => {}
+                }
+                let active = self
+                    .app
+                    .active_custom_workbench()
+                    .map_or("-", |wb| wb.plugin_id.as_str());
+                let consent = self.trusted_modals.has_workbench_consent();
+                let windows = cx.windows().len();
+                eprintln!("[iris/control] workbench {active} {consent} {windows}");
+            }
+            "plugin-start" => {
+                // Exercise the same explicit per-window activation as plugin details.
+                let result = self.app.activate_plugin(arg.trim());
+                eprintln!("[iris/control] plugin-start {}", result.is_ok());
             }
             "plugin_dev_open" => {
                 if arg.is_empty() {
@@ -837,59 +1259,14 @@ impl WindowShell {
                     }
                 }
             }
-            "quit" => cx.quit(),
-            _ => eprintln!("[iris/control] unknown command: {line}"),
+            _ => return false,
         }
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn pointer_gestures_require_exactly_two_finite_coordinates() {
-        use super::parse_mouse_command;
-        use crate::platform::SyntheticMouse;
-        for (name, action) in [
-            ("move", SyntheticMouse::Move),
-            ("click", SyntheticMouse::Click),
-            ("double-click", SyntheticMouse::DoubleClick),
-            ("right-click", SyntheticMouse::RightClick),
-            ("drag-start", SyntheticMouse::DragStart),
-            ("drag-move", SyntheticMouse::DragMove),
-            ("drag-end", SyntheticMouse::DragEnd),
-        ] {
-            let input = format!("{name} 1.25 -2");
-            assert_eq!(parse_mouse_command(&input), Some((action, 1.25, -2.)));
-        }
-        for n in [-200, -1, 1, 200] {
-            let input = format!("wheel 150.5 280 {n}");
-            assert_eq!(
-                parse_mouse_command(&input),
-                Some((SyntheticMouse::Wheel(n), 150.5, 280.))
-            );
-        }
-        for invalid in [
-            "wheel 12 20",
-            "wheel nan 20 1",
-            "wheel 12 20 1.5",
-            "wheel 12 20 -201",
-            "wheel 12 20 201",
-            "wheel 12 20 0",
-            "wheel 12 20 1 extra",
-            "click NaN 1",
-            "move 2 inf",
-            "double-click 5",
-            "click x 1 2",
-            "right-click 1 2 3",
-            "drag-start -inf 1",
-            "drag-move 1",
-            "drag-end 0 0 extra",
-            "bogus 0 1",
-        ] {
-            assert!(parse_mouse_command(invalid).is_none());
-        }
-    }
-
     use gpui::{Bounds, point, px, size};
     use iris_app::EffectiveShellConfig;
     use iris_core::settings::{DockStyle, WindowFrame};
@@ -1144,5 +1521,95 @@ mod tests {
         assert!(min_json.contains("\"frame_toggle\":null"));
         assert!(min_json.contains("\"effective_sidebar_width\":240.0"));
         assert!(min_json.contains("\"app_menu\":null"));
+    }
+
+    #[test]
+    fn workbench_subtitle_json_is_single_line_redacts_paths_and_resets_probes() {
+        use super::super::kit::modal::ModalSubmitState;
+        use super::super::workbench_view::{
+            ModalChipProbe, SubtitleTransferPromptState, WorkbenchButtonProbe,
+            WorkbenchDevtoolsProbes,
+        };
+        use super::{
+            WorkbenchSubtitleJsonInput, WorkbenchSubtitleTrackJson, format_workbench_subtitle_json,
+        };
+
+        let probes = WorkbenchDevtoolsProbes::default();
+        let rect = Bounds::new(point(px(12.), px(34.)), size(px(88.), px(28.)));
+        probes.buttons.borrow_mut().push(WorkbenchButtonProbe {
+            plugin_id: "test.slot".into(),
+            node_id: "slot-btn".into(),
+            action: "toggle_playback",
+            in_slot: true,
+            disabled: false,
+            bounds: rect,
+        });
+        *probes.modal_colors.borrow_mut() = Some(("#111317".into(), "#191c22".into()));
+        probes.modal_routes.borrow_mut().push(ModalChipProbe {
+            key: 0,
+            selected: true,
+            bounds: rect,
+        });
+        probes.modal_languages.borrow_mut().push(ModalChipProbe {
+            key: "zh-Hans",
+            selected: true,
+            bounds: rect,
+        });
+        probes.modal_cancel.set(Some(rect));
+        probes.modal_submit.set(Some(ModalSubmitState {
+            bounds: rect,
+            enabled: true,
+        }));
+
+        let mut prompt = SubtitleTransferPromptState::test_for_plugin("test.local-translator");
+        prompt.track.external_path = Some("/secret/private/movie.en.srt".into());
+        prompt.track_label = "English · SRT".into();
+        let spec = iris_api::v2::SubtitleTransferSpec {
+            mode: iris_api::v2::SubtitleTransferMode::LocalOnly,
+            endpoints: Vec::new(),
+            max_payload_bytes: Some(65536),
+            disclosure: Some("Local only\nno network".into()),
+        };
+
+        let json = format_workbench_subtitle_json(&WorkbenchSubtitleJsonInput {
+            active_workbench: Some("example.deep-cinema"),
+            workbench_instance_id: Some(3),
+            page: Some("player"),
+            window_tokens: ThemeTokens::resolve("daylight", None),
+            translators: vec![("test.local-translator", &spec)],
+            component_slots: vec![("test.slot", "quick_tools", "media.tools")],
+            subtitle_tracks: vec![WorkbenchSubtitleTrackJson {
+                id: 1,
+                title: "English",
+                lang: "en",
+                codec: "subrip",
+                selected: true,
+                external: true,
+                is_text_codec: true,
+                readable: true,
+                revision: Some(2),
+            }],
+            modal: Some(&prompt),
+            probes: &probes,
+        });
+
+        assert!(!json.contains('\n'));
+        assert!(!json.contains("/secret/private/movie.en.srt"));
+        assert!(json.contains(r#""active_workbench":"example.deep-cinema""#));
+        assert!(json.contains(r#""page":"player""#));
+        assert!(json.contains(r#""in_slot":true"#));
+        assert!(json.contains(r##""theme_window_bg":"#111317""##));
+        assert!(json.contains(r#""modal_scene":true"#));
+        assert!(json.contains(r#""mode":"local_only""#));
+        assert!(json.contains(r#""code":"zh-Hans","selected":true,"painted_selected":true"#));
+        assert!(json.contains(r#""submit_painted_enabled":true"#));
+
+        probes.reset_frame();
+        assert!(probes.buttons.borrow().is_empty());
+        assert!(probes.modal_colors.borrow().is_none());
+        assert!(probes.modal_routes.borrow().is_empty());
+        assert!(probes.modal_languages.borrow().is_empty());
+        assert!(probes.modal_cancel.get().is_none());
+        assert!(probes.modal_submit.get().is_none());
     }
 }

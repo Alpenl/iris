@@ -27,8 +27,13 @@ fn rewrite_playlist_inner(
     input: &str,
     base: &Url,
     routes: &Routes,
-    mut extracted: Option<&mut Vec<String>>,
+    extracted: Option<&mut Vec<String>>,
 ) -> Result<String> {
+    let body = input.trim_start_matches('\u{feff}');
+    ensure!(
+        !body.chars().any(crate::text::is_bidi_format),
+        "HLS playlist contains forbidden bidi format controls"
+    );
     let lines = parse_lines(input, HlsLineOptions::CORE_REWRITE).map_err(|e| anyhow!(e))?;
     let mut out = String::with_capacity(input.len().saturating_mul(2).min(MAX_REWRITTEN_PLAYLIST));
     out.push_str("#EXTM3U\n");
@@ -39,12 +44,18 @@ fn rewrite_playlist_inner(
 
     let mut variant = false;
     let mut cache = PlaylistCache::default();
+    let mut ctx = RewriteCtx {
+        base,
+        routes,
+        out: &mut out,
+        extracted,
+    };
     for item in lines {
         let line = item.map_err(|e| anyhow!(e))?;
-        let before = out.len();
+        let before = ctx.out.len();
         match line {
             HlsLine::Empty => {}
-            HlsLine::Comment(raw) => out.push_str(raw),
+            HlsLine::Comment(raw) => ctx.out.push_str(raw),
             HlsLine::Tag { raw, name, value } => {
                 ensure!(
                     !(matches!(name, "#EXT-X-DEFINE" | "#EXT-X-CONTENT-STEERING")
@@ -66,7 +77,7 @@ fn rewrite_playlist_inner(
                         | "#EXT-X-PLAYLIST-TYPE"
                         | "#EXT-X-BYTERANGE"
                         | "#EXT-X-PROGRAM-DATE-TIME"
-                        | "#EXT-X-BITRATE" => out.push_str(raw),
+                        | "#EXT-X-BITRATE" => ctx.out.push_str(raw),
                         "#EXT-X-STREAM-INF"
                         | "#EXT-X-KEY"
                         | "#EXT-X-MEDIA"
@@ -83,24 +94,16 @@ fn rewrite_playlist_inner(
                         | "#EXT-X-SKIP"
                         | "#EXT-X-PRELOAD-HINT"
                         | "#EXT-X-RENDITION-REPORT" => {
-                            out.push_str(name);
-                            out.push(':');
-                            rewrite_attributes(
-                                name,
-                                attrs,
-                                base,
-                                routes,
-                                &mut cache,
-                                &mut out,
-                                extracted.as_deref_mut(),
-                            )?;
+                            ctx.out.push_str(name);
+                            ctx.out.push(':');
+                            rewrite_attributes(name, attrs, &mut cache, &mut ctx)?;
                         }
                         // Preserve compatibility with private scalar extensions by
                         // skipping unrecognized tags before they reach the demuxer.
                         _ => continue,
                     }
                 } else {
-                    out.push_str(raw);
+                    ctx.out.push_str(raw);
                 }
             }
             HlsLine::Uri(reference) => {
@@ -109,25 +112,17 @@ fn rewrite_playlist_inner(
                 } else {
                     (RouteKind::Media, "ts")
                 };
-                cache.rewrite_reference(
-                    reference,
-                    kind,
-                    ext,
-                    base,
-                    routes,
-                    &mut out,
-                    extracted.as_deref_mut(),
-                )?;
+                cache.rewrite_reference(reference, kind, ext, &mut ctx)?;
                 variant = false;
             }
         }
         ensure!(
-            out.len() - before < 4096,
+            ctx.out.len() - before < 4096,
             "HLS line exceeds the demuxer limit"
         );
-        out.push('\n');
+        ctx.out.push('\n');
         ensure!(
-            out.len() <= MAX_REWRITTEN_PLAYLIST,
+            ctx.out.len() <= MAX_REWRITTEN_PLAYLIST,
             "rewritten playlist exceeds limit"
         );
     }
@@ -153,6 +148,13 @@ pub mod fuzz_hls {
     }
 }
 
+struct RewriteCtx<'a, 'b> {
+    base: &'a Url,
+    routes: &'a Routes,
+    out: &'b mut String,
+    extracted: Option<&'b mut Vec<String>>,
+}
+
 #[derive(Default)]
 struct PlaylistCache<'a> {
     by_ref: HashMap<(&'a str, &'static str, &'static str), usize>,
@@ -161,31 +163,27 @@ struct PlaylistCache<'a> {
 }
 
 impl<'a> PlaylistCache<'a> {
-    #[allow(clippy::too_many_arguments)]
     fn rewrite_reference(
         &mut self,
         reference: &'a str,
         kind: RouteKind,
         extension: &'static str,
-        base: &Url,
-        routes: &Routes,
-        out: &mut String,
-        extracted: Option<&mut Vec<String>>,
+        ctx: &mut RewriteCtx<'_, '_>,
     ) -> Result<()> {
         let tag = kind.tag();
         if let Some(&idx) = self.by_ref.get(&(reference, tag, extension)) {
             let (url_str, local) = &self.entries[idx];
-            if let Some(sink) = extracted {
+            if let Some(sink) = ctx.extracted.as_deref_mut() {
                 sink.push(url_str.clone());
             }
-            out.push_str(local);
+            ctx.out.push_str(local);
             return Ok(());
         }
-        let url = validate_parsed_stream_url(base.join(reference)?)?;
+        let url = validate_parsed_stream_url(ctx.base.join(reference)?)?;
         let idx = if let Some(&existing) = self.by_url.get(&(url.clone(), tag, extension)) {
             existing
         } else {
-            let local = routes.seal(&url, kind, extension)?;
+            let local = ctx.routes.seal(&url, kind, extension)?;
             let url_str = url.as_str().to_owned();
             let idx = self.entries.len();
             self.entries.push((url_str, local));
@@ -194,10 +192,10 @@ impl<'a> PlaylistCache<'a> {
         };
         self.by_ref.insert((reference, tag, extension), idx);
         let (url_str, local) = &self.entries[idx];
-        if let Some(sink) = extracted {
+        if let Some(sink) = ctx.extracted.as_deref_mut() {
             sink.push(url_str.clone());
         }
-        out.push_str(local);
+        ctx.out.push_str(local);
         Ok(())
     }
 }
@@ -206,21 +204,18 @@ impl<'a> PlaylistCache<'a> {
 fn rewrite_attributes<'a>(
     tag: &str,
     attrs: &'a str,
-    base: &Url,
-    routes: &Routes,
     cache: &mut PlaylistCache<'a>,
-    out: &mut String,
-    mut extracted: Option<&mut Vec<String>>,
+    ctx: &mut RewriteCtx<'_, '_>,
 ) -> Result<()> {
     let parsed = parse_attributes(attrs, AttributeOptions::CORE_REWRITE).map_err(|e| anyhow!(e))?;
     for (idx, attr) in parsed.into_iter().enumerate() {
         if idx > 0 {
-            out.push(',');
+            ctx.out.push(',');
         }
-        out.push_str(attr.name);
-        out.push('=');
+        ctx.out.push_str(attr.name);
+        ctx.out.push('=');
         if attr.quoted {
-            out.push('"');
+            ctx.out.push('"');
         }
         if attr.name == "URI" || attr.name.ends_with("-URI") {
             ensure!(
@@ -236,23 +231,15 @@ fn rewrite_attributes<'a>(
                 "#EXT-X-MAP" => (RouteKind::Media, "mp4"),
                 _ => (RouteKind::Media, "ts"),
             };
-            cache.rewrite_reference(
-                attr.value,
-                kind,
-                fallback,
-                base,
-                routes,
-                out,
-                extracted.as_deref_mut(),
-            )?;
+            cache.rewrite_reference(attr.value, kind, fallback, ctx)?;
         } else {
-            out.push_str(attr.value);
+            ctx.out.push_str(attr.value);
         }
         if attr.quoted {
-            out.push('"');
+            ctx.out.push('"');
         }
         ensure!(
-            out.len() <= MAX_REWRITTEN_PLAYLIST,
+            ctx.out.len() <= MAX_REWRITTEN_PLAYLIST,
             "rewritten playlist exceeds limit"
         );
     }

@@ -89,10 +89,19 @@ impl RenderContext {
         let mut ctx = ptr::null_mut();
         // SAFETY: `mpv.0` holds a live `mpv_handle`, `params` is `MPV_RENDER_PARAM_INVALID`-terminated,
         // and the caller guarantees a current GL context matching `get_proc_address`.
-        check(
-            unsafe { sys::mpv_render_context_create(&mut ctx, mpv.0.raw(), params.as_mut_ptr()) },
-            || "mpv_render_context_create(opengl)".into(),
-        )?;
+        let code =
+            unsafe { sys::mpv_render_context_create(&mut ctx, mpv.0.raw(), params.as_mut_ptr()) };
+        if code < 0 {
+            if !ctx.is_null() {
+                // SAFETY: Defensive cleanup for a non-null context returned alongside an error;
+                // `mpv.0` is still alive and `ctx` is not retained after this early return.
+                unsafe { sys::mpv_render_context_free(ctx) };
+            }
+            return Err(Error {
+                code,
+                context: "mpv_render_context_create(opengl)".into(),
+            });
+        }
         if ctx.is_null() {
             return Err(Error {
                 code: -1,
@@ -135,10 +144,19 @@ impl RenderContext {
         let mut ctx = ptr::null_mut();
         // SAFETY: `mpv.0` holds a live `mpv_handle`, `params` is `MPV_RENDER_PARAM_INVALID`-terminated,
         // and the caller guarantees `device` is a valid multi-thread-safe ID3D11Device.
-        check(
-            unsafe { sys::mpv_render_context_create(&mut ctx, mpv.0.raw(), params.as_mut_ptr()) },
-            || "mpv_render_context_create(d3d11)".into(),
-        )?;
+        let code =
+            unsafe { sys::mpv_render_context_create(&mut ctx, mpv.0.raw(), params.as_mut_ptr()) };
+        if code < 0 {
+            if !ctx.is_null() {
+                // SAFETY: Defensive cleanup for a non-null context returned alongside an error;
+                // `mpv.0` is still alive and `ctx` is not retained after this early return.
+                unsafe { sys::mpv_render_context_free(ctx) };
+            }
+            return Err(Error {
+                code,
+                context: "mpv_render_context_create(d3d11)".into(),
+            });
+        }
         if ctx.is_null() {
             return Err(Error {
                 code: -1,
@@ -194,13 +212,14 @@ impl RenderContext {
         }
         let callback: UpdateFn = Box::new(f);
         let data = Box::into_raw(Box::new(callback));
-        // Register only after releasing ownership into a raw pointer. libmpv can
-        // invoke the new callback before this function returns.
+        // SAFETY: `self.ctx` is valid, `trampoline` matches libmpv's C ABI, and `data` stays
+        // owned by `self.update` until replaced or dropped after unregistering.
         unsafe {
             sys::mpv_render_context_set_update_callback(self.ctx, Some(trampoline), data.cast())
         };
-        // SAFETY: libmpv has replaced and finished using the previous callback.
         if let Some(old) = self.update.replace(ptr::NonNull::new(data).unwrap()) {
+            // SAFETY: libmpv has replaced and finished using the previous callback pointer
+            // that was created via `Box::into_raw` above.
             unsafe { drop(Box::from_raw(old.as_ptr())) };
         }
     }
@@ -309,6 +328,8 @@ impl Drop for RenderContext {
             sys::mpv_render_context_free(self.ctx);
         }
         if let Some(callback) = self.update.take() {
+            // SAFETY: The update callback was detached and `self.ctx` freed above, so no
+            // mpv thread can access `callback` again; reclaim the `Box::into_raw` allocation.
             unsafe { drop(Box::from_raw(callback.as_ptr())) };
         }
     }

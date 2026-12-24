@@ -5,6 +5,7 @@ use super::{
     instance::{Blob, next_id},
     ledger::{Activity, Ledger, Reservation, Resource},
     network::{NetworkGrant, TransportKind, normalize_url},
+    scope::{EventScope, WindowChangeOutcome, WindowScopeTracker},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use iris_api::v2::{ErrorCode, Generation, Id, Role, task::Task};
@@ -29,15 +30,8 @@ use url::Url;
 /// the UI loop. It must not open a browser or wait on the calling Store thread.
 pub(crate) type BrowserOpen =
     Arc<dyn Fn(Id, Generation, &str) -> Result<(), ErrorCode> + Send + Sync>;
-struct WindowScope {
-    generation: Option<Generation>,
-    browser: BrowserOpen,
-}
 struct State {
-    instance: Option<Id>,
-    global_generation: Option<Generation>,
-    windows: BTreeMap<Id, WindowScope>,
-    stopped: bool,
+    scopes: WindowScopeTracker<BrowserOpen>,
     transactions: BTreeMap<u64, Arc<Transaction>>,
 }
 struct Inner {
@@ -77,58 +71,29 @@ impl AuthExecutor {
             ttl: Duration::from_secs(300),
             activity: Activity::default(),
             state: Mutex::new(State {
-                instance: None,
-                global_generation: None,
-                windows: BTreeMap::new(),
-                stopped: false,
+                scopes: WindowScopeTracker::new(),
                 transactions: BTreeMap::new(),
             }),
         }))
     }
     pub(crate) fn open_window(&self, window: Id, generation: Generation, browser: BrowserOpen) {
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.windows.insert(
-            window,
-            WindowScope {
-                generation: Some(generation),
-                browser,
-            },
-        );
+        let _ = state.scopes.open_window(window, generation, browser);
     }
     fn bind(&self, context: &TaskContext) -> Result<(), ErrorCode> {
         if context.role != Role::Control || context.owner != self.0.network.owner() {
             return Err(ErrorCode::Denied);
         }
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stopped || context.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
-        if state.instance.is_some_and(|i| i != context.instance_id) {
-            return Err(ErrorCode::Denied);
-        }
-        state.instance = Some(context.instance_id);
-        match context.window {
-            None => {
-                if state
-                    .global_generation
-                    .is_some_and(|g| g.context != context.generation.context)
-                {
-                    return Err(ErrorCode::StaleHandle);
-                }
-                state.global_generation = Some(context.generation);
-            }
-            Some(win) => {
-                let scope = state.windows.get_mut(&win).ok_or(ErrorCode::StaleHandle)?;
-                if scope
-                    .generation
-                    .is_some_and(|g| g.context != context.generation.context)
-                {
-                    return Err(ErrorCode::StaleHandle);
-                }
-                scope.generation = Some(context.generation);
-            }
-        }
-        Ok(())
+        state.scopes.bind_instance_and_scope(
+            context.instance_id,
+            context.window,
+            context.generation,
+            &context.cancel,
+            EventScope::ContextScoped,
+            false,
+            || None,
+        )
     }
     fn begin(
         &self,
@@ -212,13 +177,13 @@ impl AuthExecutor {
             {
                 let mut state = this.0.state.lock().unwrap_or_else(|e| e.into_inner());
                 let scope_gen = match transaction.window {
-                    None => state.global_generation,
-                    Some(win) => match state.windows.get(&win) {
-                        Some(scope) => scope.generation,
+                    None => state.scopes.global_generation(),
+                    Some(win) => match state.scopes.get(win) {
+                        Some(scope) => Some(scope.generation),
                         None => return Err(ErrorCode::Cancelled),
                     },
                 };
-                if state.stopped
+                if state.scopes.is_stopped()
                     || transaction.cancel.is_cancelled()
                     || scope_gen.is_some_and(|g| g.context != transaction.generation.context)
                 {
@@ -271,10 +236,10 @@ impl AuthExecutor {
             let browser = match context.window {
                 None => self.0.browser.clone(),
                 Some(win) => state
-                    .windows
-                    .get(&win)
+                    .scopes
+                    .get(win)
                     .ok_or(ErrorCode::StaleHandle)?
-                    .browser
+                    .data
                     .clone(),
             };
             (transaction, browser)
@@ -376,30 +341,33 @@ impl Executor for AuthExecutor {
         {
             return Err(ErrorCode::StaleHandle);
         }
-        let transaction = state.transactions.remove(&id).unwrap();
+        let Some(transaction) = state.transactions.remove(&id) else {
+            return Err(ErrorCode::StaleHandle);
+        };
         drop(state);
         transaction.cancel.cancel();
         Ok(())
     }
     fn stop(&self) {
-        let transactions = {
+        let (stopped, transactions) = {
             let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.stopped = true;
-            state.windows.clear();
-            std::mem::take(&mut state.transactions)
+            (state.scopes.stop(), std::mem::take(&mut state.transactions))
         };
+        if let Some((global_cancel, windows)) = stopped {
+            global_cancel.cancel();
+            for (_, entry) in windows {
+                entry.cancel.cancel();
+            }
+        }
         for (_, transaction) in transactions {
             transaction.cancel.cancel();
         }
     }
     fn generation_changed(&self, generation: Generation) {
-        let cancelled = {
+        let (old_cancel, cancelled) = {
             let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-            let context_changed = state
-                .global_generation
-                .is_some_and(|old| old.context != generation.context);
-            state.global_generation = Some(generation);
-            if context_changed {
+            let (context_changed, old_cancel) = state.scopes.advance_global(generation);
+            let cancelled = if context_changed {
                 let ids: Vec<_> = state
                     .transactions
                     .iter()
@@ -410,33 +378,32 @@ impl Executor for AuthExecutor {
                     .collect::<Vec<_>>()
             } else {
                 Vec::new()
-            }
+            };
+            (old_cancel, cancelled)
         };
+        if let Some(cancel) = old_cancel {
+            cancel.cancel();
+        }
         for transaction in cancelled {
             transaction.cancel.cancel();
         }
     }
     fn window_changed(&self, window: Id, generation: Option<Generation>) {
-        let cancelled = {
+        let (old_cancel, cancelled) = {
             let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-            let cancel_all = match generation {
-                Some(next) => {
-                    if let Some(scope) = state.windows.get_mut(&window) {
-                        let context_changed = scope
-                            .generation
-                            .is_some_and(|old| old.context != next.context);
-                        scope.generation = Some(next);
-                        context_changed
-                    } else {
-                        false
-                    }
-                }
-                None => {
-                    state.windows.remove(&window);
-                    true
-                }
-            };
-            if cancel_all {
+            let (cancel_all, old_cancel) =
+                match state
+                    .scopes
+                    .advance_or_close_window(window, generation, || None)
+                {
+                    WindowChangeOutcome::Noop => (false, None),
+                    WindowChangeOutcome::Advanced {
+                        context_changed,
+                        old_cancel,
+                    } => (context_changed, old_cancel),
+                    WindowChangeOutcome::Closed(entry) => (true, Some(entry.cancel)),
+                };
+            let cancelled = if cancel_all {
                 let ids: Vec<_> = state
                     .transactions
                     .iter()
@@ -447,8 +414,12 @@ impl Executor for AuthExecutor {
                     .collect::<Vec<_>>()
             } else {
                 Vec::new()
-            }
+            };
+            (old_cancel, cancelled)
         };
+        if let Some(cancel) = old_cancel {
+            cancel.cancel();
+        }
         for transaction in cancelled {
             transaction.cancel.cancel();
         }

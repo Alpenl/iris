@@ -11,10 +11,11 @@ use anyhow::Result;
 use iris_core::library::Kind;
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
+use iris_core::ownership::ControlledStateKey;
 use iris_core::player::{
     Chapter, Command, ExternalTrack, MediaStats, MonitorLutFilter, PlaybackSnapshotInput,
-    PlaybackState, ScopedPlayback, Session, SessionEvent, SessionUpdate, Track, TrackKind,
-    coalesce_updates,
+    PlaybackState, ScopedPlayback, ScreenshotCompletion, Session, SessionEvent, SessionUpdate,
+    Track, TrackKind, coalesce_updates,
 };
 use iris_core::settings::{Hwdec, OnEof, Settings, SubLang};
 
@@ -44,11 +45,20 @@ pub trait SessionPort {
     type Update;
 
     fn state(&self) -> &PlaybackState;
+    fn is_loaded(&self) -> bool;
     fn current(&self) -> Option<&Path>;
     fn current_media_uri(&self) -> Option<MediaUri>;
     fn current_title(&self) -> Option<&str>;
     fn may_share_current_identity(&self) -> bool;
     fn execute(&mut self, command: Command) -> Result<()>;
+
+    fn request_screenshot(&mut self, path: PathBuf, with_subs: bool) -> Result<u64> {
+        self.execute(Command::Screenshot { path, with_subs })?;
+        Ok(0)
+    }
+    fn take_completed_screenshots(&mut self) -> Vec<ScreenshotCompletion> {
+        Vec::new()
+    }
 
     fn coalesce_updates(batch: Vec<Self::Update>) -> Vec<Self::Update> {
         batch
@@ -71,11 +81,18 @@ pub trait SessionPort {
     fn display_flips(&self) -> (bool, bool) {
         (false, false)
     }
-    fn tracks_of(&self, _kind: TrackKind) -> Vec<&Track> {
-        Vec::new()
+    fn tracks_of(&self, kind: TrackKind) -> Vec<&Track> {
+        self.state()
+            .tracks
+            .iter()
+            .filter(|track| track.kind == kind)
+            .collect()
     }
-    fn selected_track(&self, _kind: TrackKind) -> Option<&Track> {
-        None
+    fn selected_track(&self, kind: TrackKind) -> Option<&Track> {
+        self.state()
+            .tracks
+            .iter()
+            .find(|track| track.kind == kind && track.selected)
     }
     fn media_stats(&self) -> MediaStats {
         MediaStats::default()
@@ -175,6 +192,10 @@ impl SessionPort for Session {
         Session::state(self)
     }
 
+    fn is_loaded(&self) -> bool {
+        Session::is_loaded(self)
+    }
+
     fn kind(&self) -> Option<Kind> {
         Session::kind(self)
     }
@@ -241,6 +262,14 @@ impl SessionPort for Session {
 
     fn execute(&mut self, command: Command) -> Result<()> {
         Session::execute(self, command)
+    }
+
+    fn request_screenshot(&mut self, path: PathBuf, with_subs: bool) -> Result<u64> {
+        Session::request_screenshot(self, path, with_subs)
+    }
+
+    fn take_completed_screenshots(&mut self) -> Vec<ScreenshotCompletion> {
+        Session::take_completed_screenshots(self)
     }
 
     fn set_hwdec(&mut self, hwdec: Hwdec) {
@@ -356,6 +385,7 @@ pub struct PlaybackDomainChanges {
     pub seeked: bool,
     pub audio_track_changed: bool,
     pub subtitle_track_changed: bool,
+    pub sub_text_changed: bool,
     pub volume_changed: bool,
     pub error_surfaced: bool,
     pub audio_devices_changed: bool,
@@ -408,6 +438,15 @@ pub struct NowPlayingSnapshot {
     pub is_video: bool,
 }
 
+/// Completed mpv `screenshot-to-file` command paired with whether clipboard copy was requested.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletedScreenshot {
+    pub id: u64,
+    pub path: PathBuf,
+    pub copy_to_clipboard: bool,
+    pub error: Option<i32>,
+}
+
 /// Structured report produced from a coalesced batch of [`SessionUpdate`]s.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlaybackEventReport {
@@ -419,6 +458,12 @@ pub struct PlaybackEventReport {
     pub ended: bool,
     pub cache_end: Option<f64>,
     pub clock_changed: bool,
+    /// Edge-triggered (`!was_actively_playing && now_actively_playing`) for timed (`Video` /
+    /// `Audio`) playback, suppressed while a media load is pending or this window yielded.
+    pub became_actively_playing: bool,
+    /// Event-driven `records.tsv` persistence trigger (`true` on pause transition or
+    /// post-seek position settlement when not scrubbing, loading, or at EOF).
+    pub should_flush_progress: bool,
     pub should_flush_subtitles: bool,
     pub sleep_prevent_active: bool,
     /// `Some(Some(info))` updates OS Now Playing, `Some(None)` clears it, `None` keeps prior state (throttled).
@@ -428,6 +473,7 @@ pub struct PlaybackEventReport {
     /// end-of-file (not suppressed by scrub/seek, frame-step, live/photo, or `loop-file`).
     pub eof_natural_settle: bool,
     pub osd_messages: Vec<String>,
+    pub completed_screenshots: Vec<CompletedScreenshot>,
     pub error_code: Option<i32>,
 }
 
@@ -438,6 +484,8 @@ pub struct PlaybackActionOutcome {
     pub error: Option<anyhow::Error>,
     pub reset_image_view: bool,
     pub flip_pan_axis: Option<usize>,
+    /// `true` when this action explicitly resumed timed (`Video` / `Audio`) playback.
+    pub claimed_playback: bool,
 }
 
 /// Normalized hardware/system media key input routed into [`super::PlaybackOrchestrator`].
@@ -455,7 +503,7 @@ pub enum MediaKeyInput {
 #[derive(Debug)]
 pub enum MediaKeyOutcome {
     Ignored,
-    Executed,
+    Executed { claimed_playback: bool },
     StepQueue { delta: isize },
     Failed(anyhow::Error),
 }
@@ -509,5 +557,22 @@ impl EqChannel {
             EqChannel::Saturation => state.eq_saturation,
             EqChannel::Gamma => state.eq_gamma,
         }
+    }
+}
+
+/// Maps a player [`Command`] onto its arbitration [`ControlledStateKey`], if governed
+/// by per-session ownership (`SessionOwnership`).
+pub const fn controlled_state_key_for_command(cmd: &Command) -> Option<ControlledStateKey> {
+    match cmd {
+        Command::SetSpeed(_) => Some(ControlledStateKey::PlaybackSpeed),
+        Command::SetAspect(_) => Some(ControlledStateKey::AspectRatio),
+        Command::SelectSubtitle(_)
+        | Command::NextSubtitle
+        | Command::ToggleSubtitles
+        | Command::SelectSecondarySubtitle(_)
+        | Command::ToggleSecondarySubtitles => Some(ControlledStateKey::SubtitleSelection),
+        Command::SetDeinterlace(_) => Some(ControlledStateKey::Deinterlace),
+        Command::SetAudioEqPreset(_) => Some(ControlledStateKey::AudioEq),
+        _ => None,
     }
 }

@@ -168,6 +168,29 @@ class CaptureTest(unittest.TestCase):
 
 
 class ProbeTest(unittest.TestCase):
+    def test_last_window_reports_case_and_windows_status_without_process_details(self):
+        session = Mock()
+        session.wait_for.return_value = (0, "[iris/control] close-window ok")
+        session.proc.wait.return_value = 0
+        UI["close_last_window"](session, "workbench/windows")
+        session.send.assert_called_once_with("close-window")
+        session.proc.wait.assert_called_once_with(timeout=12)
+        for code in (0xC0000005, -1073741819):
+            session.proc.wait.return_value = code
+            with self.assertRaises(AssertionError) as failure:
+                UI["close_last_window"](session, "recovery/explicit")
+            self.assertEqual(str(failure.exception),
+                             f"recovery/explicit shutdown failed: exit code {code} (0xC0000005)")
+
+    def test_last_window_shortcut_and_timeout_preserve_the_case(self):
+        session = Mock()
+        session.proc.wait.side_effect = subprocess.TimeoutExpired("private path", 8)
+        with self.assertRaisesRegex(AssertionError, "^inline-focus shutdown timed out after 8s$"):
+            UI["close_last_window"](session, "inline-focus", timeout=8, shortcut="cmd-w")
+        session.send_key.assert_called_once_with("cmd-w")
+        session.send.assert_not_called()
+        session.proc.wait.assert_called_once_with(timeout=8)
+
     def test_startup_profiles_request_a_fixed_window_and_still_reject_observed_drift(self):
         with perf.ui_profile() as cold:
             settings = Path(cold.name) / "settings.conf"

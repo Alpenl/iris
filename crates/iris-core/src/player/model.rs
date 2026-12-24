@@ -18,6 +18,39 @@ pub const SPEED_STEPS: &[f64] = &[
     MIN_SPEED, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, MAX_SPEED,
 ];
 
+/// Converts an Iris UI/setting volume percentage (`0..=200`) to mpv's `volume` property (#314).
+///
+/// mpv applies cubic amplitude gain `(mpv_volume / 100)^3`, which makes `20%` roughly `-42 dB`
+/// (far quieter than HTML5/browser players' `-14 dB`). Mapping `0..=100%` via cube root
+/// `100 * cbrt(p / 100)` yields linear amplitude gain aligned with mainstream players while
+/// keeping `100..=200%` mapped 1:1 to preserve mpv's full `+18 dB` boost headroom.
+pub fn ui_volume_to_mpv(ui_volume: f64) -> f64 {
+    if !ui_volume.is_finite() || ui_volume <= 0.0 {
+        0.0
+    } else if ui_volume < DEFAULT_MAX_VOLUME {
+        DEFAULT_MAX_VOLUME * (ui_volume / DEFAULT_MAX_VOLUME).cbrt()
+    } else {
+        ui_volume
+    }
+}
+
+/// Inverse of [`ui_volume_to_mpv`]: converts mpv's `volume` property back to Iris UI percentage.
+pub fn mpv_volume_to_ui(mpv_volume: f64) -> f64 {
+    if !mpv_volume.is_finite() || mpv_volume <= 0.0 {
+        0.0
+    } else if mpv_volume < DEFAULT_MAX_VOLUME {
+        let ui = DEFAULT_MAX_VOLUME * (mpv_volume / DEFAULT_MAX_VOLUME).powi(3);
+        let rounded = ui.round();
+        if (ui - rounded).abs() < 1e-6 {
+            rounded
+        } else {
+            ui
+        }
+    } else {
+        mpv_volume
+    }
+}
+
 pub fn step_speed(current: f64, dir: isize) -> f64 {
     if dir > 0 {
         SPEED_STEPS
@@ -121,6 +154,44 @@ impl AspectMode {
     }
 }
 
+/// Maximum UTF-8 byte length retained for live observed `sub-text` cues (4 KiB),
+/// preventing oversized styled ASS blobs from flooding state updates.
+pub const MAX_SUB_TEXT_BYTES: usize = 4 * 1024;
+
+/// Normalizes and bounds an observed mpv `sub-text` cue to at most
+/// [`MAX_SUB_TEXT_BYTES`] UTF-8 bytes on a valid character boundary.
+pub(super) fn bound_sub_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().any(is_forbidden_sub_text_char) {
+        return None;
+    }
+    if trimmed.len() <= MAX_SUB_TEXT_BYTES {
+        return Some(trimmed.to_owned());
+    }
+    let end = trimmed.floor_char_boundary(MAX_SUB_TEXT_BYTES);
+    let bounded = trimmed[..end].trim_end();
+    (!bounded.is_empty()).then(|| bounded.to_owned())
+}
+
+fn is_forbidden_sub_text_char(ch: char) -> bool {
+    crate::text::is_disallowed_multiline_char(ch)
+}
+
+/// Keeps audio-device names safe for structured mpv commands and UI labels.
+/// Device names are opaque to Iris, so any control or bidi character makes the
+/// input unusable and falls back to mpv's automatic device selection.
+pub(super) fn sanitize_audio_device(raw: &str) -> String {
+    let clean = raw.trim();
+    if clean.is_empty() || crate::text::has_control_or_bidi(clean) {
+        "auto".into()
+    } else {
+        clean.to_owned()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackKind {
     Audio,
@@ -136,6 +207,17 @@ pub struct Track {
     pub codec: String,
     pub selected: bool,
     pub external: bool,
+    pub external_path: Option<String>,
+    pub is_text_codec: bool,
+}
+
+impl Track {
+    /// Returns whether this track is a text-based subtitle track whose cues can
+    /// be read as text (excluding audio and bitmap/image subtitle codecs such as
+    /// PGS, VobSub, DVD, DVB, and XSUB).
+    pub fn is_readable_text_subtitle(&self) -> bool {
+        self.kind == TrackKind::Sub && self.is_text_codec
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -191,6 +273,7 @@ pub(super) fn subtitle_text(text: &str) -> Result<&str> {
     if header.is_empty()
         || text.len() > 8 * 1024 * 1024
         || text.contains('\0')
+        || text.chars().any(is_forbidden_sub_text_char)
         || ["# mpv EDL", "#EXTM3U", "[playlist]", "<asx", "<?xml"]
             .into_iter()
             .any(starts)
@@ -221,6 +304,9 @@ pub struct MediaStats {
     pub resolution: Option<(i64, i64)>,
     pub video_codec: String,
     pub video_fps: Option<f64>,
+    /// Static container/stream average video bitrate (`current-tracks/video/demux-bitrate`, bps).
+    pub video_stream_bitrate: Option<f64>,
+    /// Live dynamic video packet bitrate (`video-bitrate`, bps).
     pub video_bitrate: Option<f64>,
     pub pixel_format: String,
     pub video_primaries: String,
@@ -228,7 +314,10 @@ pub struct MediaStats {
     pub video_sig_peak: Option<f64>,
     pub video_colormatrix: String,
     pub hwdec: String,
+    /// Video output (presentation) dropped frames (`frame-drop-count`).
     pub dropped_frames: Option<i64>,
+    /// Decoder dropped frames (`decoder-frame-drop-count`).
+    pub decoder_dropped_frames: Option<i64>,
     pub audio_codec: String,
     pub audio_channels: String,
     pub audio_sample_rate: Option<i64>,
@@ -252,6 +341,14 @@ pub struct BackendDiagnostics {
     pub paused: bool,
 }
 
+/// Completion outcome for an asynchronous mpv `screenshot-to-file` command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenshotCompletion {
+    pub id: u64,
+    pub path: PathBuf,
+    pub error: Option<i32>,
+}
+
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone, PartialEq))]
 pub enum SessionEvent {
@@ -269,6 +366,7 @@ pub enum SessionEvent {
     Speed(f64),
     Width(i64),
     Height(i64),
+    VideoCodec(String),
     Hardware(String),
     Subtitles(bool),
     SubtitleTrack(String),
@@ -276,6 +374,7 @@ pub enum SessionEvent {
     SecondarySubtitleTrack(String),
     SubDelay(f64),
     SubPos(i64),
+    SubTextChanged(Option<String>),
     Ended(bool),
     Audio(String),
     AudioDelay(f64),
@@ -318,12 +417,14 @@ pub struct PlaybackState {
     pub muted: bool,
     pub speed: f64,
     pub video_size: (i64, i64),
+    pub video_codec: String,
     pub hwdec: String,
     pub subs_visible: bool,
     pub secondary_subs_visible: bool,
     pub secondary_sub: String,
     pub sub_delay: f64,
     pub sub_pos: i64,
+    pub current_sub_text: Option<String>,
     pub ended: bool,
     pub audio: String,
     pub audio_delay: f64,
@@ -339,7 +440,6 @@ pub struct PlaybackState {
     pub current_chapter: i64,
     pub photo_colour: Option<&'static str>,
     pub photo_exif: Option<ExifSummary>,
-    pub loaded: bool,
     pub buffering: bool,
     pub cache_duration: f64,
     pub is_live: bool,
@@ -364,12 +464,14 @@ impl Default for PlaybackState {
             muted: false,
             speed: 1.,
             video_size: (0, 0),
+            video_codec: String::new(),
             hwdec: String::new(),
             subs_visible: true,
             secondary_subs_visible: true,
             secondary_sub: String::new(),
             sub_delay: 0.,
             sub_pos: DEFAULT_SUB_POS,
+            current_sub_text: None,
             ended: false,
             audio: String::new(),
             audio_delay: 0.,
@@ -385,7 +487,6 @@ impl Default for PlaybackState {
             current_chapter: -1,
             photo_colour: None,
             photo_exif: None,
-            loaded: false,
             buffering: false,
             cache_duration: 0.,
             is_live: false,
@@ -468,4 +569,24 @@ pub enum Command {
         path: PathBuf,
         with_subs: bool,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::subtitle_text;
+
+    #[test]
+    fn external_subtitle_text_rejects_controls_and_bidi_overrides() {
+        assert!(subtitle_text("WEBVTT\r\n\r\n00:00.000 --> 00:01.000\r\nHello").is_ok());
+        for raw in [
+            "caption\u{061c}",
+            "caption\u{200e}",
+            "caption\u{202e}",
+            "caption\u{2066}",
+            "caption\u{feff}",
+            "caption\u{001b}",
+        ] {
+            assert!(subtitle_text(raw).is_err(), "{raw:?}");
+        }
+    }
 }

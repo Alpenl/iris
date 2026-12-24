@@ -3,6 +3,7 @@ mod clock;
 use super::{
     instance::Blob,
     ledger::{Ledger, Reservation, Resource},
+    scope::GenerationExt,
     validation,
 };
 pub(crate) use clock::OverlayClock;
@@ -68,6 +69,16 @@ pub(crate) struct OverlayBank {
     anchor: u64,
     tracks: BTreeMap<(String, String), Track>,
 }
+pub(crate) struct CueSubmission<'a> {
+    pub owner: &'a str,
+    pub media: Id,
+    pub generation: Generation,
+    pub name: &'a str,
+    pub revision: Id,
+    pub blob: &'a Arc<Blob>,
+    pub append: bool,
+}
+
 impl OverlayBank {
     pub(crate) fn new(ledger: Ledger, media: Id, generation: Generation, position_ms: u64) -> Self {
         Self {
@@ -85,6 +96,9 @@ impl OverlayBank {
     pub(crate) fn is_empty(&self) -> bool {
         self.tracks.is_empty()
     }
+    pub(crate) fn active_owners(&self) -> BTreeSet<String> {
+        self.tracks.keys().map(|(owner, _)| owner.clone()).collect()
+    }
     /// A changed media/seek clears old submissions. Clock motion moves the
     /// window every 15 seconds; retained overlapping cues keep their identity.
     pub(crate) fn advance(
@@ -93,11 +107,7 @@ impl OverlayBank {
         generation: Generation,
         position_ms: u64,
     ) -> Result<bool, ErrorCode> {
-        if generation.media < self.generation.media
-            || (generation.media == self.generation.media
-                && (generation.seek < self.generation.seek
-                    || generation.context < self.generation.context))
-        {
+        if !self.generation.can_stay_or_advance_to(generation) {
             return Err(ErrorCode::StaleHandle);
         }
         let reset = media != self.media
@@ -142,17 +152,16 @@ impl OverlayBank {
         self.anchor = position_ms;
         Ok(true)
     }
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn submit(
-        &mut self,
-        owner: &str,
-        media: Id,
-        generation: Generation,
-        name: &str,
-        revision: Id,
-        blob: &Arc<Blob>,
-        append: bool,
-    ) -> Result<(), ErrorCode> {
+    pub(crate) fn submit(&mut self, submission: CueSubmission<'_>) -> Result<(), ErrorCode> {
+        let CueSubmission {
+            owner,
+            media,
+            generation,
+            name,
+            revision,
+            blob,
+            append,
+        } = submission;
         self.check(media, generation, revision)?;
         validation::identifier(name)?;
         if blob.owner != owner {

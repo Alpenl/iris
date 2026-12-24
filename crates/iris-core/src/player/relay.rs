@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,7 +37,7 @@ use iris_base::net::loopback_http::{
     ClientHub, HttpMethod, HttpRequestError, enter_nonblocking_body, parse_http_request,
     read_request,
 };
-use iris_base::rt::{ThreadRole, budget, spawn_thread};
+use iris_base::rt::{CheckedIdCounter, ThreadRole, budget, spawn_thread};
 
 use super::model::fetch_subtitle;
 
@@ -143,7 +143,7 @@ impl RouteKind {
 /// Each token authorizes one exact URL. No mutable playlist index is retained for live streams.
 struct Routes {
     key: LessSafeKey,
-    nonce: AtomicU64,
+    nonce: CheckedIdCounter,
     authority: SocketAddr,
     authority_str: String,
 }
@@ -169,7 +169,7 @@ impl Routes {
             .map_err(|_| anyhow!("invalid playback key"))?;
         Ok(Self {
             key: LessSafeKey::new(key),
-            nonce: AtomicU64::new(0),
+            nonce: CheckedIdCounter::new(0),
             authority,
             authority_str: authority.to_string(),
         })
@@ -199,8 +199,8 @@ impl Routes {
         };
         let sequence = self
             .nonce
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| anyhow!("exhausted playback resource identifiers"))?;
+            .next()
+            .ok_or_else(|| anyhow!("exhausted playback resource identifiers"))?;
         let mut iv = [0; 12];
         iv[4..].copy_from_slice(&sequence.to_be_bytes());
         let mut sealed = Vec::with_capacity(url_bytes.len() + 16);

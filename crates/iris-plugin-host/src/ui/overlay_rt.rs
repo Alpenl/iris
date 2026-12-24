@@ -34,7 +34,7 @@ impl WindowSession {
         access: &WindowAccess,
         position_ms: u64,
     ) -> Arc<Mutex<OverlayBank>> {
-        let overlay_gen = self.enhance.overlay_generation;
+        let overlay_gen = self.overlay_generation();
         self.enhance
             .bank
             .get_or_insert_with(|| {
@@ -50,6 +50,7 @@ impl WindowSession {
 
     pub fn reset_timed_overlays(&mut self) {
         self.enhance.reset_overlays();
+        self.sync_retained_dependencies();
     }
 
     pub fn update_overlay_clock(
@@ -66,6 +67,23 @@ impl WindowSession {
             .update(position_secs, speed, paused, buffering, duration, now);
     }
 
+    fn drain_pending_overlay_revocations(&mut self) -> bool {
+        if self.enhance.pending_overlay_revocations.is_empty() {
+            return true;
+        }
+        let Some(bank) = &self.enhance.bank else {
+            self.enhance.pending_overlay_revocations.clear();
+            return true;
+        };
+        let Ok(mut guard) = bank.try_lock() else {
+            return false;
+        };
+        for owner in std::mem::take(&mut self.enhance.pending_overlay_revocations) {
+            guard.revoke(&owner);
+        }
+        true
+    }
+
     /// Reconciles dead enhancement `Binding`s and initializes `OverlayBank` for ready
     /// `UiOverlay` plugins.
     pub fn reconcile_enhancements(
@@ -74,6 +92,7 @@ impl WindowSession {
         position_ms: u64,
         now: Instant,
     ) -> (RevokedEnhancements, Vec<PollReport>) {
+        self.drain_pending_overlay_revocations();
         let dead: Vec<_> = self
             .enhance
             .bindings
@@ -84,6 +103,7 @@ impl WindowSession {
         let mut out = RevokedEnhancements::default();
         for owner in dead {
             self.enhance.selections.remove(&owner);
+            self.enhance.announced.remove(&owner);
             if self
                 .enhance
                 .timeline
@@ -97,12 +117,15 @@ impl WindowSession {
                 self.enhance.lut_owner = None;
                 out.clear_lut = true;
             }
-            self.enhance.pending.retain(|(id, _), _| *id != owner);
+            self.enhance.remove_pending_for_owner(&owner);
             if let Some(bank) = &self.enhance.bank {
-                let Ok(mut guard) = bank.try_lock() else {
-                    continue;
-                };
-                guard.revoke(&owner);
+                if let Ok(mut guard) = bank.try_lock() {
+                    guard.revoke(&owner);
+                } else {
+                    self.enhance
+                        .pending_overlay_revocations
+                        .insert(owner.clone());
+                }
             }
             self.enhance.bindings.remove(&owner);
             out.revoked_owners.push(owner);
@@ -123,6 +146,11 @@ impl WindowSession {
             .collect();
         for binding in overlays {
             let owner = binding.installed.installation_id.clone();
+            if self.enhance.pending_overlay_revocations.contains(&owner)
+                && !self.drain_pending_overlay_revocations()
+            {
+                continue;
+            }
             let Ok(access) = self.client.access(&binding.installed.plugin_id) else {
                 continue;
             };
@@ -130,6 +158,7 @@ impl WindowSession {
             self.enhance.bindings.insert(owner, binding);
         }
         let reports = self.update_overlay_window(media_loaded, now);
+        self.sync_retained_dependencies();
         (out, reports)
     }
 
@@ -141,16 +170,16 @@ impl WindowSession {
             return Vec::new();
         };
         let position = self.enhance.clock.position_ms(now);
+        let overlay_gen = self.overlay_generation();
         let (changed, window) = {
             let Ok(mut guard) = bank.try_lock() else {
                 return Vec::new();
             };
+            for owner in std::mem::take(&mut self.enhance.pending_overlay_revocations) {
+                guard.revoke(&owner);
+            }
             let changed = guard
-                .advance(
-                    self.generation().media,
-                    self.enhance.overlay_generation,
-                    position,
-                )
+                .advance(self.generation().media, overlay_gen, position)
                 .unwrap_or(false);
             (changed, guard.window().clone())
         };
@@ -170,7 +199,7 @@ impl WindowSession {
             clock.effectively_paused(now),
             clock.speed(),
         );
-        let generation = self.enhance.overlay_generation;
+        let generation = self.overlay_generation();
         let has_unannounced = self.enhance.bindings.values().any(|b| {
             b.is_live()
                 && b.installed.grants.contains(&Capability::UiOverlay)
@@ -182,6 +211,9 @@ impl WindowSession {
                     retry_after: (!paused).then_some(Duration::from_millis(16)),
                 };
             };
+            for owner in std::mem::take(&mut self.enhance.pending_overlay_revocations) {
+                guard.revoke(&owner);
+            }
             let changed = guard
                 .advance(self.generation().media, generation, position)
                 .unwrap_or(false);
@@ -200,10 +232,15 @@ impl WindowSession {
             };
         };
         frame.cues.retain(|cue| {
-            self.enhance
-                .bindings
-                .get(&cue.owner)
-                .is_some_and(|b| b.is_live())
+            !self
+                .enhance
+                .pending_overlay_revocations
+                .contains(&cue.owner)
+                && self
+                    .enhance
+                    .bindings
+                    .get(&cue.owner)
+                    .is_some_and(|b| b.is_live())
         });
         OverlayStep::Updated {
             frame: Some(Arc::new(frame)),
@@ -216,7 +253,7 @@ impl WindowSession {
         changed: bool,
         window: OverlayWindow,
     ) -> Vec<PollReport> {
-        let generation = self.enhance.overlay_generation;
+        let generation = self.overlay_generation();
         let media = self.generation().media;
         let recipients: Vec<_> = self
             .enhance

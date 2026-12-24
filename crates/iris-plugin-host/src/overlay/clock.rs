@@ -58,6 +58,8 @@ impl OverlayClock {
         self.duration = (duration.is_finite() && duration > 0.).then_some(duration);
     }
     pub(crate) fn seek(&mut self) {
+        // The next native position is a new anchor, even for sub-frame seeks.
+        self.paused = true;
         self.offset = 0.;
     }
 

@@ -161,6 +161,7 @@ mod enabled {
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
                 *ATEXIT_SOCKET.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some((path_buf.clone(), inode, device));
+                // SAFETY: `cleanup_atexit` is a valid `extern "C" fn()` registered at most once.
                 ATEXIT_INIT.call_once(|| unsafe {
                     let _ = libc::atexit(cleanup_atexit);
                 });
@@ -184,7 +185,8 @@ mod enabled {
                     };
                     let mut uid = 0;
                     let mut gid = 0;
-                    // SAFETY: stream owns a live socket and both output pointers are valid.
+                    // SAFETY: `stream` owns a live socket, both output pointers are valid, and
+                    // `geteuid` is a stateless POSIX query with no preconditions.
                     let result =
                         unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
                     if result != 0 || uid != unsafe { libc::geteuid() } {
@@ -246,6 +248,8 @@ mod enabled {
 
             pub(super) fn run(mut self, tx: UnboundedSender<String>) {
                 while !tx.is_closed() {
+                    // SAFETY: `self.0` is an owned synchronous named-pipe server handle created
+                    // by `platform::pipe::create_inbound`; null overlapped blocks until connect.
                     let connected =
                         unsafe { ConnectNamedPipe(self.0.as_raw_handle(), std::ptr::null_mut()) };
                     if connected == 0 {
@@ -256,6 +260,7 @@ mod enabled {
                                 if code == ERROR_NO_DATA as i32
                                     || code == ERROR_BROKEN_PIPE as i32 =>
                             {
+                                // SAFETY: `self.0` is a valid owned server pipe handle.
                                 let _ = unsafe { DisconnectNamedPipe(self.0.as_raw_handle()) };
                                 continue;
                             }
@@ -268,6 +273,7 @@ mod enabled {
                     if let Err(error) = forward(&mut self.0, &tx) {
                         log::warn!("control connection closed: {error}");
                     }
+                    // SAFETY: `self.0` is a valid owned server pipe handle ready to reset for the next client.
                     if unsafe { DisconnectNamedPipe(self.0.as_raw_handle()) } == 0 {
                         let error = io::Error::last_os_error();
                         if error.raw_os_error() != Some(ERROR_NO_DATA as i32)

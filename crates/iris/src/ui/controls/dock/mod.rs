@@ -88,6 +88,8 @@ pub(in crate::ui) enum DockOverflowControl {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) struct DockVisibility {
     pub(in crate::ui) compact: bool,
+    pub(in crate::ui) show_frame_step: bool,
+    pub(in crate::ui) show_idle_ab_loop: bool,
     pub(in crate::ui) show_subtitles: bool,
     pub(in crate::ui) show_audio_track: bool,
     pub(in crate::ui) show_audio_lang: bool,
@@ -127,12 +129,24 @@ impl DockVisibility {
         )
     }
 
+    #[cfg(test)]
     pub(in crate::ui) fn for_scaled_width_with_slots(
         avail_w: f32,
         ui_scale: f32,
         kind: Kind,
         style: DockStyle,
         slots: DockSlotOccupancy,
+    ) -> Self {
+        Self::for_scaled_width_with_precision(avail_w, ui_scale, kind, style, slots, false)
+    }
+
+    pub(in crate::ui) fn for_scaled_width_with_precision(
+        avail_w: f32,
+        ui_scale: f32,
+        kind: Kind,
+        style: DockStyle,
+        slots: DockSlotOccupancy,
+        precision_controls: bool,
     ) -> Self {
         let scale = if ui_scale.is_finite() && ui_scale > 0. {
             ui_scale
@@ -144,7 +158,7 @@ impl DockVisibility {
         } else {
             0.
         };
-        Self::for_width_with_slots(norm_w, kind, style, slots)
+        Self::for_width_with_precision(norm_w, kind, style, slots, precision_controls)
     }
 
     #[cfg(test)]
@@ -152,11 +166,22 @@ impl DockVisibility {
         Self::for_width_with_slots(avail_w, kind, style, DockSlotOccupancy::WORST_CASE)
     }
 
+    #[cfg(test)]
     pub(in crate::ui) fn for_width_with_slots(
         avail_w: f32,
         kind: Kind,
         style: DockStyle,
         slots: DockSlotOccupancy,
+    ) -> Self {
+        Self::for_width_with_precision(avail_w, kind, style, slots, false)
+    }
+
+    pub(in crate::ui) fn for_width_with_precision(
+        avail_w: f32,
+        kind: Kind,
+        style: DockStyle,
+        slots: DockSlotOccupancy,
+        precision_controls: bool,
     ) -> Self {
         let raw_w = if avail_w.is_finite() {
             avail_w.max(0.)
@@ -164,11 +189,35 @@ impl DockVisibility {
             0.
         };
         let floating = style == DockStyle::Floating;
+        // Keep compact spacing/readout tied to true geometric width so `HH:MM:SS` docks stay
+        // unclipped across the non-compact transition while wide `Floating` capsules keep
+        // normal spacing and volume readout, and reclaim unused plugin/variant budget (`w`).
+        let compact = raw_w < 680.;
+        let w = if raw_w >= 460. {
+            raw_w + slots.reclaimed_width_for_kind(kind)
+        } else {
+            raw_w
+        };
+        let (show_frame_step, show_idle_ab_loop, w_sec) = match kind {
+            Kind::Video => {
+                let show = precision_controls && raw_w >= 620. && w >= 792.;
+                let cost = if show { 112. } else { 0. };
+                (show, show, (w - cost).max(0.))
+            }
+            Kind::Audio => {
+                let show_ab = precision_controls && raw_w >= 560. && w >= 682.;
+                let cost = if show_ab { 42. } else { 0. };
+                (false, show_ab, (w - cost).max(0.))
+            }
+            Kind::Photo => (false, false, w),
+        };
         // Gate plugin toolbar/status strictly on true geometric width (`raw_w`) so empty slots
         // never self-bootstrap plugin buttons onto a narrow dock and clip `More`/`Fullscreen`.
         let (show_plugin_status, show_plugin_toolbar) = match kind {
             Kind::Video => (
-                if floating {
+                if show_frame_step {
+                    raw_w >= 880.
+                } else if floating {
                     raw_w >= 660.
                 } else {
                     raw_w >= 760.
@@ -208,29 +257,22 @@ impl DockVisibility {
             show_plugin_status.then(|| slots.status_badges.min(visible_status_badge_limit(raw_w)));
         let toolbar_inline =
             show_plugin_toolbar.then(|| slots.toolbar_buttons.min(visible_toolbar_limit(raw_w)));
-        // Keep compact spacing/readout tied to true geometric width so `HH:MM:SS` docks stay
-        // unclipped across the non-compact transition while wide `Floating` capsules keep
-        // normal spacing and volume readout, and reclaim unused plugin/variant budget (`w`).
-        let compact = raw_w < 680.;
-        let w = if raw_w >= 460. {
-            raw_w + slots.reclaimed_width_for_kind(kind)
-        } else {
-            raw_w
-        };
         match kind {
             Kind::Video => Self {
                 compact,
-                show_subtitles: w >= 520.,
-                show_audio_track: w >= 560.,
-                show_audio_lang: w >= 860. && !floating,
-                show_speed: w >= 600.,
-                show_loop: w >= 680.,
-                show_volume_bars: w >= 640.,
-                show_favorite: w >= 760.,
-                show_info: w >= 900.,
+                show_frame_step,
+                show_idle_ab_loop,
+                show_subtitles: w_sec >= 520.,
+                show_audio_track: w_sec >= 560.,
+                show_audio_lang: w_sec >= 860. && !floating,
+                show_speed: w_sec >= 600.,
+                show_loop: w_sec >= 680.,
+                show_volume_bars: w_sec >= 640.,
+                show_favorite: w_sec >= 760.,
+                show_info: w_sec >= 900.,
                 status_inline,
                 toolbar_inline,
-                show_stream_variant: w >= 560.,
+                show_stream_variant: w_sec >= 560.,
                 show_photo_zoom_pct: false,
                 show_photo_slideshow: false,
                 show_photo_fit: false,
@@ -241,17 +283,19 @@ impl DockVisibility {
             },
             Kind::Audio => Self {
                 compact,
+                show_frame_step,
+                show_idle_ab_loop,
                 show_subtitles: false,
-                show_audio_track: w >= 520.,
+                show_audio_track: w_sec >= 520.,
                 show_audio_lang: false,
-                show_speed: w >= 560.,
-                show_loop: w >= 640.,
-                show_volume_bars: w >= 600.,
-                show_favorite: w >= 700.,
-                show_info: w >= 840.,
+                show_speed: w_sec >= 560.,
+                show_loop: w_sec >= 640.,
+                show_volume_bars: w_sec >= 600.,
+                show_favorite: w_sec >= 700.,
+                show_info: w_sec >= 840.,
                 status_inline,
                 toolbar_inline,
-                show_stream_variant: w >= 540.,
+                show_stream_variant: w_sec >= 540.,
                 show_photo_zoom_pct: false,
                 show_photo_slideshow: false,
                 show_photo_fit: false,
@@ -262,24 +306,26 @@ impl DockVisibility {
             },
             Kind::Photo => Self {
                 compact,
+                show_frame_step,
+                show_idle_ab_loop,
                 show_subtitles: false,
                 show_audio_track: false,
                 show_audio_lang: false,
                 show_speed: false,
                 show_loop: false,
                 show_volume_bars: false,
-                show_favorite: w >= 720.,
-                show_info: w >= 860.,
+                show_favorite: w_sec >= 720.,
+                show_info: w_sec >= 860.,
                 status_inline,
                 toolbar_inline,
                 show_stream_variant: false,
-                show_photo_zoom_pct: w >= 540.,
-                show_photo_slideshow: w >= 800.,
-                show_photo_fit: w >= 560.,
-                show_photo_actual: w >= 600.,
-                show_photo_rotate: w >= 640.,
-                show_photo_flip_h: w >= 760.,
-                show_photo_filmstrip: w >= 680.,
+                show_photo_zoom_pct: w_sec >= 540.,
+                show_photo_slideshow: w_sec >= 800.,
+                show_photo_fit: w_sec >= 560.,
+                show_photo_actual: w_sec >= 600.,
+                show_photo_rotate: w_sec >= 640.,
+                show_photo_flip_h: w_sec >= 760.,
+                show_photo_filmstrip: w_sec >= 680.,
             },
         }
     }
@@ -443,12 +489,14 @@ pub(super) fn timestamp_min_w(
         0.
     };
     let max_sec = dur.max(pos);
-    let base_chars = if max_sec >= 36_000.0 {
-        8.0
-    } else if max_sec >= 3_600.0 {
-        7.0
-    } else {
+    let total_seconds = max_sec as u64;
+    let hours = total_seconds / 3_600;
+    let base_chars = if hours == 0 {
         5.0
+    } else {
+        // `format_time` keeps all hour digits, so 100:00:00 needs one more
+        // reserved glyph than 10:00:00. Reserve the exact width up front.
+        (hours.ilog10() + 7) as f32
     };
     let chars = base_chars + if include_minus { 1.0 } else { 0.0 };
     let font_px = if text_size.is_finite() && text_size > 0. {
@@ -702,6 +750,11 @@ mod tests {
 
         // 10+ hour streams reserve HH:MM:SS cleanly, and non-finite inputs stay finite.
         assert!(timestamp_min_w(40_000., 0., false, 0., 11.) > hour_start);
+        // Three-digit hours must reserve the full `100:00:00` width too.
+        assert!(
+            timestamp_min_w(360_000., 0., false, 0., 11.)
+                > timestamp_min_w(40_000., 0., false, 0., 11.)
+        );
         assert_eq!(
             timestamp_min_w(f64::NAN, f64::INFINITY, false, f32::NAN, f32::NAN),
             36.0

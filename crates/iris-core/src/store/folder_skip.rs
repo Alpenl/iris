@@ -1,7 +1,7 @@
 //! Exact local parent-directory preferences. Keep paths in the profile, never in a media folder.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -35,23 +35,12 @@ fn key(folder: &Path) -> io::Result<&str> {
 
 impl Preferences {
     fn read(path: &Path) -> io::Result<Self> {
-        match path.symlink_metadata() {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(Self {
-                    version: 1,
-                    folders: BTreeMap::new(),
-                });
-            }
-            Ok(m) if !m.is_file() || m.len() > LIMIT as u64 => {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            Err(e) => return Err(e),
-            Ok(_) => {}
-        }
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)?
-            .take(LIMIT as u64 + 1)
-            .read_to_end(&mut bytes)?;
+        let Some(bytes) = fs_util::read_regular_file_bounded(path, LIMIT)? else {
+            return Ok(Self {
+                version: 1,
+                folders: BTreeMap::new(),
+            });
+        };
         let prefs: Self = bounded_json::decode(&bytes, LIMIT).map_err(io::Error::other)?;
         if prefs.version != 1 || prefs.folders.keys().any(|k| key(Path::new(k)).is_err()) {
             return Err(io::ErrorKind::InvalidData.into());
@@ -194,5 +183,32 @@ mod tests {
                 .is_err()
         );
         assert!(path.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_skip_rejects_symlink_without_following_target() {
+        let dir = TestDir::new("folder-skip-symlink");
+        let target = dir.join("target.json");
+        let path = dir.join("folder-skips.json");
+        let folder = dir.join("show");
+        std::fs::write(&target, b"{}").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let store = Store::load_from_dir(&dir);
+        assert!(store.folder_skip(&folder).is_err());
+        assert!(
+            store
+                .save_folder_skip(
+                    &folder,
+                    FolderSkip::default(),
+                    FolderSkip {
+                        intro_seconds: 5,
+                        outro_seconds: 10,
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"{}");
     }
 }

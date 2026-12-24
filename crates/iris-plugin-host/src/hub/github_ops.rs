@@ -1,21 +1,17 @@
 //! Coordinator worker operations for GitHub plugin package review, silent
 //! same-origin upgrade with capability/network escalation gating, and policy updates.
 
-use std::sync::Arc;
-use std::time::Duration;
-
 use iris_api::v2::{ErrorCode, Id};
-use iris_base::rt::{CancelToken, Deadline};
+use iris_base::rt::CancelToken;
 
 use super::{
-    Notice, ReviewSummary,
+    Notice,
     jobs::{DecisionResult, Work, guarded, guarded_detailed},
-    worker::{PendingReview, PendingUpgrade, Worker},
+    worker::{PendingUpgrade, UpgradeTarget, Worker},
 };
 use crate::{
     github::GithubSourceRecord,
     installation::{GithubUpgradeDecision, Installed, Review},
-    ledger::Resource,
     package::PACKAGE_LIMIT,
 };
 
@@ -30,34 +26,15 @@ impl Worker {
         if bytes.len() > PACKAGE_LIMIT {
             return Err(ErrorCode::QuotaExceeded);
         }
-        if self.review_slots.len() >= 2 {
-            return Err(ErrorCode::Backpressure);
-        }
-        if self.active_window(window).is_none() {
-            return Err(ErrorCode::Cancelled);
-        }
-        let cancel = CancelToken::new();
-        let worker_cancel = cancel.clone();
-        let installer = self.config.installer.clone();
-        let resources = self.config.runtime.resources.clone();
-        self.submit(true, "review-github", move || Work::Reviewed {
+        self.submit_package_review(
+            window,
             id,
-            result: guarded_detailed(|| {
-                Review::from_github_detailed(bytes, github, &installer, &resources, &worker_cancel)
-            })
-            .map(Box::new),
-        })?;
-        self.reviews.insert(
-            id,
-            PendingReview {
-                window,
-                cancel,
-                expires: Deadline::after(Duration::from_secs(300)),
-                review: None,
+            "review-github",
+            None,
+            move |installer, resources, cancel| {
+                Review::from_github_detailed(bytes, github, &installer, &resources, &cancel)
             },
-        );
-        self.review_slots.insert(id);
-        Ok(())
+        )
     }
 
     pub(crate) fn submit_github_upgrade(
@@ -91,20 +68,22 @@ impl Worker {
                     &resources,
                     &job_cancel,
                 )?;
-                let manifest = match &decision {
+                let meta = match &decision {
                     GithubUpgradeDecision::Applied { installed, .. } => {
-                        installer.read_manifest(installed).map(Arc::new)
+                        installer.read_package_meta(installed, None)
                     }
                     _ => None,
                 };
-                Ok((decision, manifest))
+                Ok((decision, meta))
             }),
         })?;
         self.upgrade_jobs.insert(
             job_id,
             PendingUpgrade {
-                plugin_id: None,
-                github_repo: Some(repo_key),
+                target: UpgradeTarget::GithubRepo {
+                    owner: repo_key.0,
+                    repo: repo_key.1,
+                },
                 cancel,
             },
         );
@@ -124,38 +103,15 @@ impl Worker {
             .is_some_and(|job| job.cancel.is_cancelled());
         match result {
             Ok((GithubUpgradeDecision::UpToDate, _)) => {}
-            Ok((GithubUpgradeDecision::Applied { installed, version }, manifest)) => {
+            Ok((GithubUpgradeDecision::Applied { installed, version }, meta)) => {
                 let installed = *installed;
-                if self.shutdown
-                    || cancelled
-                    || self.uninstalling.contains_key(&installed.plugin_id)
-                {
+                if self.shutdown || cancelled || self.is_uninstalling(&installed.plugin_id) {
                     return;
                 }
-                let Some(state) = self.plugins.get_mut(&installed.plugin_id) else {
+                if !self.apply_installed_record(&installed, meta, false, false) {
                     return;
-                };
-                let enabled = !self.config.disabled.contains(&installed.plugin_id);
-                let old_installation_id = state
-                    .record
-                    .as_ref()
-                    .ok()
-                    .map(|r| r.installation_id.clone());
-                state.stop();
-                if let Some(control) = state.control.take()
-                    && !control.is_quiescent()
-                {
-                    self.retiring.push(control);
                 }
-                state.record = Ok(installed.clone());
-                state.manifest = manifest;
-                state.enabled = enabled;
-                state.failure = None;
-                state.restart = enabled;
-                if let Some(old_id) = old_installation_id {
-                    self.fail_plugin_requests(&installed.plugin_id, &old_id, ErrorCode::Cancelled);
-                }
-                self.dirty = true;
+                self.publish();
                 if let Some(win) = self.active_window(window)
                     && let Err(err) = win.inbox.push(Notice::GithubUpdated {
                         installed,
@@ -179,13 +135,13 @@ impl Worker {
             )) => {
                 if self.shutdown
                     || cancelled
-                    || self.uninstalling.contains_key(&plugin_id)
+                    || self.is_uninstalling(&plugin_id)
                     || !self.plugins.contains_key(&plugin_id)
                 {
                     return;
                 }
                 let presented = if let Some(review) = review {
-                    match self.present_github_review(window, *review) {
+                    match self.present_package_review(window, *review, None) {
                         Ok(()) => true,
                         Err(err) => {
                             self.error(window, Some(plugin_id.clone()), None, err, None);
@@ -219,43 +175,6 @@ impl Worker {
                 }
             }
         }
-    }
-
-    fn present_github_review(&mut self, window: Id, mut review: Review) -> Result<(), ErrorCode> {
-        if self.review_slots.len() >= 2 {
-            return Err(ErrorCode::Backpressure);
-        }
-        let Some(win) = self.active_window(window) else {
-            return Err(ErrorCode::Cancelled);
-        };
-        let inbox = win.inbox.clone();
-        let id = super::super::instance::next_id().map(Id)?;
-        let lease = self
-            .shared
-            .ledger
-            .reserve("host-coordinator", &[(Resource::HostBytes, 2 << 20)])?;
-        let summary = Arc::new(ReviewSummary {
-            id,
-            manifest: review.manifest().clone(),
-            digest: review.digest(),
-            previous: review.previous().cloned(),
-            archived: review.archived().cloned(),
-            github: review.github().cloned(),
-            _lease: lease,
-        });
-        inbox.push(Notice::Review(summary))?;
-        review.refresh_expiry();
-        self.reviews.insert(
-            id,
-            PendingReview {
-                window,
-                cancel: CancelToken::new(),
-                expires: Deadline::after(Duration::from_secs(300)),
-                review: Some(review),
-            },
-        );
-        self.review_slots.insert(id);
-        Ok(())
     }
 
     pub(crate) fn submit_github_policy(

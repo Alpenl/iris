@@ -99,6 +99,21 @@ fn install_and_wait_ready(session: &mut WindowSession, pkg_path: &Path, plugin_i
     let grants = summary.manifest.permissions.iter().copied().collect();
     session.approve_review(review_id, grants, false).unwrap();
     until(
+        || {
+            session.poll();
+            session.list().iter().any(|p| {
+                p.id == plugin_id
+                    && p.enabled
+                    && matches!(
+                        p.status,
+                        PluginStatus::Dormant | PluginStatus::Loading | PluginStatus::Ready
+                    )
+            })
+        },
+        Duration::from_secs(60),
+    );
+    session.activate_plugin(plugin_id).unwrap();
+    until(
         || is_synced_ready(session, plugin_id),
         Duration::from_secs(60),
     );
@@ -347,6 +362,21 @@ fn installed_guest_persists_state_without_read_state_and_cannot_receive_local_sn
 
     let reopened_host = PluginHost::open_in(dir.path(), vault, &[], false).unwrap();
     let (mut reopened, _) = reopened_host.open_window(&[], "dark");
+    until(
+        || {
+            reopened.poll();
+            reopened.list().iter().any(|p| {
+                p.id == "test.runtime"
+                    && p.enabled
+                    && matches!(
+                        p.status,
+                        PluginStatus::Dormant | PluginStatus::Loading | PluginStatus::Ready
+                    )
+            })
+        },
+        Duration::from_secs(60),
+    );
+    reopened.activate_plugin("test.runtime").unwrap();
     until(
         || is_synced_ready(&mut reopened, "test.runtime"),
         Duration::from_secs(60),

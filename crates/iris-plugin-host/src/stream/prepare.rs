@@ -129,109 +129,42 @@ impl Playback {
     }
 }
 
-impl Preparation {
-    pub(crate) fn prepare(
-        self,
-        spec: &StreamSpec,
-        blobs: &BTreeMap<Id, DetachedBlob>,
-        cancel: &HttpCancel,
-    ) -> Result<Playback, ErrorCode> {
-        validate(spec)?;
-        let id = new_session_id()?;
-        let context = match &spec.source {
-            StreamSource::RandomAccess { context, .. } => Some(context),
-            StreamSource::VirtualManifest { context, .. } => context.as_ref(),
-            _ => None,
-        };
-        let blob = |id: Id| {
-            let blob = blobs.get(&id).ok_or(ErrorCode::StaleHandle)?.data.clone();
-            if blob.owner != self.network.owner() {
-                return Err(ErrorCode::Denied);
-            }
-            Ok::<_, ErrorCode>(blob)
-        };
-        let store = if let Some(context) = context {
-            let origins = context.origin_grants.iter().copied().collect();
-            self.network.validate_origins(&origins)?;
-            let factory = self.guest.ok_or(ErrorCode::Unsupported)?;
-            let executor = Arc::new(NetworkExecutor::new(
-                self.network.clone(),
-                self.ledger.clone(),
-                origins,
-            )?);
-            Some(Arc::new(StreamStore::spawn(
-                Spawn {
-                    engine: factory.engine,
-                    module: factory.module,
-                    role: Role::Stream,
-                    owner: self.network.owner().into(),
-                    grants: factory.capabilities,
-                    ledger: self.ledger.clone(),
-                    io: factory.io,
-                    executor,
-                    generation: self.generation,
-                    wake: factory.wake,
-                },
-                id,
-                context,
-                blob(context.blob)?,
-            )?))
-        } else {
-            None
-        };
-        let io = self.io.clone();
-        let owner = self.network.owner().to_owned();
-        let factory = RemoteFactory::new(self.network.clone(), self.ledger)?;
-        let bound = BoundRelay::bind()?;
-        let session = StreamSession::new(
-            id,
-            self.generation,
-            bound.authority()?,
-            factory.clone(),
-            store.clone(),
-        )?;
-        // The caller's preparation task does not own the admitted playback.
-        // A short-lived bridge cancels work before return; the host separately
-        // binds the ready relay to installation/window/media lifetime.
-        let preparation_cancel = cancel.child().map_err(|_| ErrorCode::Cancelled)?;
-        preparation_cancel
-            .link(session.cancellation())
-            .map_err(|_| ErrorCode::Cancelled)?;
-        let kind = match spec.kind {
-            Some(SourceEntryKind::Audio) => Kind::Audio,
-            Some(SourceEntryKind::Photo) => Kind::Photo,
-            _ => Kind::Video,
-        };
-        let mut is_live = spec.is_live;
-        let mut photo: Option<Box<Photo>> = None;
+struct AttachmentBatch {
+    specs: Vec<(bool, bool, Attachment)>,
+    inline: Vec<(usize, bool, bool, Attachment)>,
+    in_flight: usize,
+    rx: std::sync::mpsc::Receiver<(usize, PreparedAttachment)>,
+}
 
-        // Dispatch attachment preparation (audio tracks + subtitles) onto free
-        // Stream-lane workers so their upstream probes overlap with the primary
-        // stream probe instead of adding serial RTTs.
+impl AttachmentBatch {
+    fn dispatch(
+        spec: &StreamSpec,
+        io: Option<&crate::pool::IoPool>,
+        owner: &str,
+        factory: &RemoteFactory,
+        cancel: &HttpCancel,
+        session_cancel: &HttpCancel,
+    ) -> Self {
         let default_audio_idx = spec
             .audio_tracks
             .iter()
             .position(|a| a.default)
             .unwrap_or(0);
-        let attachment_specs: Vec<(bool, bool, Attachment)> = spec
+        let specs: Vec<(bool, bool, Attachment)> = spec
             .audio_tracks
             .iter()
             .enumerate()
             .map(|(i, a)| (true, i == default_audio_idx, a.clone()))
             .chain(spec.subtitles.iter().map(|s| (false, false, s.clone())))
             .collect();
-        let total_attachments = attachment_specs.len();
-        let mut attachment_results: Vec<Option<PreparedAttachment>> =
-            (0..total_attachments).map(|_| None).collect();
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut in_flight_attachments = 0usize;
-        let mut inline_attachments: Vec<(usize, bool, bool, Attachment)> = Vec::new();
-        for (idx, (audio, stash_stream, attachment)) in attachment_specs.iter().cloned().enumerate()
-        {
-            if let Some(pool) = &io {
+        let mut in_flight = 0usize;
+        let mut inline = Vec::new();
+        for (idx, (audio, stash_stream, attachment)) in specs.iter().cloned().enumerate() {
+            if let Some(pool) = io {
                 let factory_c = factory.clone();
                 let cancel_c = cancel.clone();
-                let session_cancel_c = session.cancellation().clone();
+                let session_cancel_c = session_cancel.clone();
                 let tx_c = tx.clone();
                 let att_c = attachment.clone();
                 let job = Box::new(move || {
@@ -245,136 +178,46 @@ impl Preparation {
                     );
                     let _ = tx_c.send((idx, res));
                 });
-                if pool.try_submit_immediate(Role::Stream, &owner, job).is_ok() {
-                    in_flight_attachments += 1;
+                if pool.try_submit_immediate(Role::Stream, owner, job).is_ok() {
+                    in_flight += 1;
                     continue;
                 }
             }
-            inline_attachments.push((idx, audio, stash_stream, attachment));
+            inline.push((idx, audio, stash_stream, attachment));
         }
-        drop(tx);
-
-        let primary_result: Result<(), ErrorCode> = (|| {
-            match &spec.source {
-                StreamSource::DirectHttp {
-                    primary,
-                    fallback_urls,
-                    identity,
-                } => {
-                    let proof = identity
-                        .as_ref()
-                        .map(|i| Ok::<_, ErrorCode>((i, blob(i.hashes)?)))
-                        .transpose()?;
-                    let (reader, prefix, eof): (Arc<dyn Reader>, Vec<u8>, bool) =
-                        if kind != Kind::Photo && proof.is_none() && fallback_urls.is_empty() {
-                            let remote = factory.reader(primary, None)?;
-                            let (prefix, eof) = remote
-                                .probe_and_stash(ADAPTIVE_PROBE_LIMIT, session.cancellation())
-                                .inspect_err(|err| {
-                                    log::warn!("plugin primary stream probe failed: {err:?}");
-                                })?;
-                            (remote, prefix, eof)
-                        } else {
-                            let reader = factory.direct(primary, fallback_urls, proof)?;
-                            let probe_limit = if kind == Kind::Photo {
-                                PHOTO_PROBE_LIMIT
-                            } else {
-                                ADAPTIVE_PROBE_LIMIT
-                            };
-                            let (prefix, eof) = probe_prefix_eof(&reader, probe_limit, cancel)
-                                .inspect_err(|err| {
-                                    log::warn!("plugin primary stream probe failed: {err:?}");
-                                })?;
-                            (reader, prefix, eof)
-                        };
-                    let sniff = &prefix[..prefix.len().min(ADAPTIVE_PROBE_LIMIT)];
-                    let sniff_eof = eof && prefix.len() <= ADAPTIVE_PROBE_LIMIT;
-                    if adaptive(sniff) {
-                        if identity.is_some() || !fallback_urls.is_empty() {
-                            return Err(ErrorCode::Unsupported);
-                        }
-                        let document = remote_manifest::convert(&factory, primary, cancel)?;
-                        session.commit(session.prepare_manifest(
-                            Id(0),
-                            document.format,
-                            &document.bytes,
-                        )?)?;
-                        is_live = document.live;
-                        remote_manifest::live::attach(&session, primary.clone(), &document)?;
-                    } else if !sniff_eof && adaptive_undecided(sniff) {
-                        return Err(ErrorCode::Unsupported);
-                    } else {
-                        if kind == Kind::Photo {
-                            let hint = spec
-                                .title
-                                .as_deref()
-                                .filter(|t| !t.is_empty())
-                                .or(Some(primary.url.as_str()));
-                            photo = Some(Box::new(iris_core::photo::probe_bytes(&prefix, hint)));
-                        }
-                        session.commit(session.prepare_reader(reader)?)?;
-                    }
-                }
-                StreamSource::RandomAccess {
-                    resource_id, size, ..
-                } => {
-                    let reader = store
-                        .as_ref()
-                        .ok_or(ErrorCode::BadState)?
-                        .reader(resource_id.clone(), size.map(|n| n.0))?;
-                    // RandomAccess is an opaque byte representation, not an escape
-                    // hatch for raw playlists. Adaptive output uses VirtualManifest.
-                    ensure_non_adaptive_prefix(&reader, cancel)?;
-                    if kind == Kind::Photo {
-                        match probe_prefix_eof(&reader, PHOTO_PROBE_LIMIT, cancel) {
-                            Ok((bytes, _)) => {
-                                photo = Some(Box::new(iris_core::photo::probe_bytes(
-                                    &bytes,
-                                    spec.title.as_deref().filter(|t| !t.is_empty()),
-                                )));
-                            }
-                            Err(ErrorCode::Cancelled) => return Err(ErrorCode::Cancelled),
-                            Err(err) => {
-                                log::warn!(
-                                    "plugin random-access photo header probe failed: {err:?}"
-                                );
-                            }
-                        }
-                    }
-                    session.commit(session.prepare_reader(reader)?)?;
-                }
-                StreamSource::VirtualManifest {
-                    format, document, ..
-                } => {
-                    session.enable_guest_manifest_updates();
-                    session.commit(session.prepare_manifest(
-                        Id(0),
-                        *format,
-                        &blob(*document)?.bytes,
-                    )?)?;
-                }
-            }
-            Ok(())
-        })();
-
-        if let Err(err) = primary_result {
-            session.cancel();
-            for _ in 0..in_flight_attachments {
-                let _ = rx.recv();
-            }
-            return Err(err);
+        Self {
+            specs,
+            inline,
+            in_flight,
+            rx,
         }
+    }
 
-        for (idx, audio, stash_stream, attachment) in inline_attachments {
+    fn drain_on_abort(self) {
+        for _ in 0..self.in_flight {
+            let _ = self.rx.recv();
+        }
+    }
+
+    fn finish(
+        self,
+        factory: &RemoteFactory,
+        session: &StreamSession,
+        has_audio_tracks: bool,
+        cancel: &HttpCancel,
+    ) -> Result<Vec<AttachmentView>, ErrorCode> {
+        let mut results: Vec<Option<PreparedAttachment>> =
+            (0..self.specs.len()).map(|_| None).collect();
+        for (idx, audio, stash_stream, attachment) in self.inline {
             if cancel.is_cancelled() {
                 session.cancel();
-                for _ in 0..in_flight_attachments {
-                    let _ = rx.recv();
+                for _ in 0..self.in_flight {
+                    let _ = self.rx.recv();
                 }
                 return Err(ErrorCode::Cancelled);
             }
-            attachment_results[idx] = Some(prepare_attachment(
-                &factory,
+            results[idx] = Some(prepare_attachment(
+                factory,
                 audio,
                 stash_stream,
                 &attachment,
@@ -382,25 +225,20 @@ impl Preparation {
                 session.cancellation(),
             ));
         }
-
-        for _ in 0..in_flight_attachments {
-            match rx.recv() {
-                Ok((idx, res)) => attachment_results[idx] = Some(res),
+        for _ in 0..self.in_flight {
+            match self.rx.recv() {
+                Ok((idx, res)) => results[idx] = Some(res),
                 Err(_) => break,
             }
         }
-
         let mut attachments = Vec::new();
-        for ((audio, _, attachment), prepared) in
-            attachment_specs.into_iter().zip(attachment_results)
-        {
+        for ((audio, _, attachment), prepared) in self.specs.into_iter().zip(results) {
             if cancel.is_cancelled() {
                 session.cancel();
                 return Err(ErrorCode::Cancelled);
             }
             let route_id = format!("{}_{}", if audio { "audio" } else { "sub" }, attachment.id);
-            let prepared = prepared.unwrap_or(Err(ErrorCode::Cancelled));
-            let (reader, extension) = match prepared {
+            let (reader, extension) = match prepared.unwrap_or(Err(ErrorCode::Cancelled)) {
                 Ok(pair) => pair,
                 Err(ErrorCode::Cancelled) => {
                     session.cancel();
@@ -430,12 +268,275 @@ impl Preparation {
                 audio,
             });
         }
-        if !spec.audio_tracks.is_empty()
+        if has_audio_tracks
             && !attachments.iter().any(|t| t.audio && t.default)
             && let Some(first_audio) = attachments.iter_mut().find(|t| t.audio)
         {
             first_audio.default = true;
         }
+        Ok(attachments)
+    }
+}
+
+fn owned_blob(
+    blobs: &BTreeMap<Id, DetachedBlob>,
+    owner: &str,
+    id: Id,
+) -> Result<Arc<crate::instance::Blob>, ErrorCode> {
+    let blob = blobs.get(&id).ok_or(ErrorCode::StaleHandle)?.data.clone();
+    if blob.owner != owner {
+        return Err(ErrorCode::Denied);
+    }
+    Ok(blob)
+}
+
+struct PrimaryOutcome {
+    is_live: bool,
+    photo: Option<Box<Photo>>,
+}
+
+struct PrimarySourceCtx<'a> {
+    spec: &'a StreamSpec,
+    kind: Kind,
+    owner: &'a str,
+    blobs: &'a BTreeMap<Id, DetachedBlob>,
+    factory: &'a RemoteFactory,
+    store: Option<&'a Arc<StreamStore>>,
+    session: &'a Arc<StreamSession>,
+    cancel: &'a HttpCancel,
+}
+
+fn prepare_primary_source(ctx: PrimarySourceCtx<'_>) -> Result<PrimaryOutcome, ErrorCode> {
+    let PrimarySourceCtx {
+        spec,
+        kind,
+        owner,
+        blobs,
+        factory,
+        store,
+        session,
+        cancel,
+    } = ctx;
+    let mut is_live = spec.is_live;
+    let mut photo: Option<Box<Photo>> = None;
+    match &spec.source {
+        StreamSource::DirectHttp {
+            primary,
+            fallback_urls,
+            identity,
+        } => {
+            let proof = identity
+                .as_ref()
+                .map(|i| Ok::<_, ErrorCode>((i, owned_blob(blobs, owner, i.hashes)?)))
+                .transpose()?;
+            let (reader, probe): (Arc<dyn Reader>, Probe) =
+                if kind != Kind::Photo && proof.is_none() && fallback_urls.is_empty() {
+                    let remote = factory.reader(primary, None)?;
+                    let probe = remote
+                        .probe_and_stash(ADAPTIVE_PROBE_LIMIT, session.cancellation())
+                        .inspect_err(|err| {
+                            log::warn!("plugin primary stream probe failed: {err:?}");
+                        })?;
+                    (remote, probe)
+                } else {
+                    let reader = factory.direct(primary, fallback_urls, proof)?;
+                    let probe_limit = if kind == Kind::Photo {
+                        PHOTO_PROBE_LIMIT
+                    } else {
+                        ADAPTIVE_PROBE_LIMIT
+                    };
+                    let probe =
+                        probe_prefix_eof(&reader, probe_limit, cancel).inspect_err(|err| {
+                            log::warn!("plugin primary stream probe failed: {err:?}");
+                        })?;
+                    (reader, probe)
+                };
+            let Probe {
+                prefix,
+                eof,
+                final_url,
+            } = probe;
+            let sniff = &prefix[..prefix.len().min(ADAPTIVE_PROBE_LIMIT)];
+            let sniff_eof = eof && prefix.len() <= ADAPTIVE_PROBE_LIMIT;
+            if adaptive(sniff) {
+                if identity.is_some() || !fallback_urls.is_empty() {
+                    return Err(ErrorCode::Unsupported);
+                }
+                // A complete initial GET already contains the playlist. Relative
+                // references must use the response URL after authorized redirects.
+                let document = match final_url {
+                    Some(url) if sniff_eof => {
+                        let fetched = factory.probed_document(primary, &url, prefix)?;
+                        remote_manifest::convert_fetched(factory, fetched, cancel)?
+                    }
+                    _ => remote_manifest::convert(factory, primary, cancel)?,
+                };
+                session.commit(session.prepare_manifest(
+                    Id(0),
+                    document.format,
+                    &document.bytes,
+                )?)?;
+                is_live = document.live;
+                remote_manifest::live::attach(session, primary.clone(), &document)?;
+            } else if !sniff_eof && adaptive_undecided(sniff) {
+                return Err(ErrorCode::Unsupported);
+            } else {
+                if kind == Kind::Photo {
+                    let hint = spec
+                        .title
+                        .as_deref()
+                        .filter(|t| !t.is_empty())
+                        .or(Some(primary.url.as_str()));
+                    photo = Some(Box::new(iris_core::photo::probe_bytes(&prefix, hint)));
+                }
+                session.commit(session.prepare_reader(reader)?)?;
+            }
+        }
+        StreamSource::RandomAccess {
+            resource_id, size, ..
+        } => {
+            let reader = store
+                .ok_or(ErrorCode::BadState)?
+                .reader(resource_id.clone(), size.map(|n| n.0))?;
+            // RandomAccess is an opaque byte representation, not an escape
+            // hatch for raw playlists. Adaptive output uses VirtualManifest.
+            ensure_non_adaptive_prefix(&reader, cancel)?;
+            if kind == Kind::Photo {
+                match probe_prefix_eof(&reader, PHOTO_PROBE_LIMIT, cancel) {
+                    Ok(Probe { prefix: bytes, .. }) => {
+                        photo = Some(Box::new(iris_core::photo::probe_bytes(
+                            &bytes,
+                            spec.title.as_deref().filter(|t| !t.is_empty()),
+                        )));
+                    }
+                    Err(ErrorCode::Cancelled) => return Err(ErrorCode::Cancelled),
+                    Err(err) => {
+                        log::warn!("plugin random-access photo header probe failed: {err:?}");
+                    }
+                }
+            }
+            session.commit(session.prepare_reader(reader)?)?;
+        }
+        StreamSource::VirtualManifest {
+            format, document, ..
+        } => {
+            session.enable_guest_manifest_updates();
+            session.commit(session.prepare_manifest(
+                Id(0),
+                *format,
+                &owned_blob(blobs, owner, *document)?.bytes,
+            )?)?;
+        }
+    }
+    Ok(PrimaryOutcome { is_live, photo })
+}
+
+impl Preparation {
+    fn spawn_stream_store(
+        &mut self,
+        id: Id,
+        spec: &StreamSpec,
+        blobs: &BTreeMap<Id, DetachedBlob>,
+    ) -> Result<Option<Arc<StreamStore>>, ErrorCode> {
+        let context = match &spec.source {
+            StreamSource::RandomAccess { context, .. } => Some(context),
+            StreamSource::VirtualManifest { context, .. } => context.as_ref(),
+            _ => None,
+        };
+        let Some(context) = context else {
+            return Ok(None);
+        };
+        let origins = context.origin_grants.iter().copied().collect();
+        self.network.validate_origins(&origins)?;
+        let factory = self.guest.take().ok_or(ErrorCode::Unsupported)?;
+        let executor = Arc::new(NetworkExecutor::new(
+            self.network.clone(),
+            self.ledger.clone(),
+            origins,
+        )?);
+        let blob = owned_blob(blobs, self.network.owner(), context.blob)?;
+        Ok(Some(Arc::new(StreamStore::spawn(
+            Spawn {
+                engine: factory.engine,
+                module: factory.module,
+                role: Role::Stream,
+                owner: self.network.owner().into(),
+                grants: factory.capabilities,
+                ledger: self.ledger.clone(),
+                io: factory.io,
+                executor,
+                generation: self.generation,
+                wake: factory.wake,
+            },
+            id,
+            context,
+            blob,
+        )?)))
+    }
+
+    pub(crate) fn prepare(
+        mut self,
+        spec: &StreamSpec,
+        blobs: &BTreeMap<Id, DetachedBlob>,
+        cancel: &HttpCancel,
+    ) -> Result<Playback, ErrorCode> {
+        validate(spec)?;
+        let id = new_session_id()?;
+        let store = self.spawn_stream_store(id, spec, blobs)?;
+        let io = self.io.clone();
+        let owner = self.network.owner().to_owned();
+        let factory = RemoteFactory::new(self.network.clone(), self.ledger)?;
+        let bound = BoundRelay::bind()?;
+        let session = StreamSession::new(
+            id,
+            self.generation,
+            bound.authority()?,
+            factory.clone(),
+            store.clone(),
+        )?;
+        // The caller's preparation task does not own the admitted playback.
+        // A short-lived bridge cancels work before return; the host separately
+        // binds the ready relay to installation/window/media lifetime.
+        let preparation_cancel = cancel.child().map_err(|_| ErrorCode::Cancelled)?;
+        preparation_cancel
+            .link(session.cancellation())
+            .map_err(|_| ErrorCode::Cancelled)?;
+        let kind = match spec.kind {
+            Some(SourceEntryKind::Audio) => Kind::Audio,
+            Some(SourceEntryKind::Photo) => Kind::Photo,
+            _ => Kind::Video,
+        };
+
+        // Dispatch attachment preparation (audio tracks + subtitles) onto free
+        // Stream-lane workers so their upstream probes overlap with the primary
+        // stream probe instead of adding serial RTTs.
+        let batch = AttachmentBatch::dispatch(
+            spec,
+            io.as_ref(),
+            &owner,
+            &factory,
+            cancel,
+            session.cancellation(),
+        );
+        let primary = match prepare_primary_source(PrimarySourceCtx {
+            spec,
+            kind,
+            owner: &owner,
+            blobs,
+            factory: &factory,
+            store: store.as_ref(),
+            session: &session,
+            cancel,
+        }) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                session.cancel();
+                batch.drain_on_abort();
+                return Err(err);
+            }
+        };
+        let attachments =
+            batch.finish(&factory, &session, !spec.audio_tracks.is_empty(), cancel)?;
         if cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
         }
@@ -449,8 +550,8 @@ impl Preparation {
             title: spec.title.clone().unwrap_or_default(),
             source_id: spec.source_id.clone(),
             entry_id: spec.entry_id.clone(),
-            is_live,
-            photo,
+            is_live: primary.is_live,
+            photo: primary.photo,
             attachments,
             chapters: Vec::new(),
             variants: spec.variants.clone(),
@@ -478,7 +579,8 @@ fn prepare_attachment(
     if audio {
         let reader = factory.reader(&attachment.resource, None)?;
         if stash_stream {
-            let (prefix, eof) = reader.probe_and_stash(ADAPTIVE_PROBE_LIMIT, session_cancel)?;
+            let Probe { prefix, eof, .. } =
+                reader.probe_and_stash(ADAPTIVE_PROBE_LIMIT, session_cancel)?;
             if adaptive(&prefix) || (!eof && adaptive_undecided(&prefix)) {
                 return Err(ErrorCode::Unsupported);
             }
@@ -499,13 +601,21 @@ pub(crate) fn probe_prefix<R: Reader + ?Sized>(
     limit: usize,
     cancel: &HttpCancel,
 ) -> Result<Vec<u8>, ErrorCode> {
-    probe_prefix_eof(reader, limit, cancel).map(|(bytes, _)| bytes)
+    probe_prefix_eof(reader, limit, cancel).map(|probe| probe.prefix)
 }
+#[derive(Default)]
+pub(crate) struct Probe {
+    pub prefix: Vec<u8>,
+    pub eof: bool,
+    // Only a single HTTP response has an unambiguous effective base URL.
+    pub final_url: Option<url::Url>,
+}
+
 pub(crate) fn probe_prefix_eof<R: Reader + ?Sized>(
     reader: &Arc<R>,
     limit: usize,
     cancel: &HttpCancel,
-) -> Result<(Vec<u8>, bool), ErrorCode> {
+) -> Result<Probe, ErrorCode> {
     let mut out = Vec::with_capacity(limit.min(ADAPTIVE_PROBE_LIMIT));
     let mut eof = false;
     while out.len() < limit {
@@ -521,7 +631,11 @@ pub(crate) fn probe_prefix_eof<R: Reader + ?Sized>(
             break;
         }
     }
-    Ok((out, eof))
+    Ok(Probe {
+        prefix: out,
+        eof,
+        final_url: None,
+    })
 }
 pub(crate) fn ensure_non_adaptive_prefix<R: Reader + ?Sized>(
     reader: &Arc<R>,

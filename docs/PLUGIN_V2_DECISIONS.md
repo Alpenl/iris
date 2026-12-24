@@ -164,7 +164,7 @@ ABI 明确 wasm32 内存模型、UTF-8 JSON 控制编码、`u64 (ptr, len)` 布�
 
 ### 4.9 插件接口版本控制（`0.0.1`）、三层版本解耦、单插件单预设与组织目录（2026-12-10，历史演进记录）
 
-1. **插件接口版本控制（首版 `0.0.1`，现已升至 `0.0.2`）**：
+1. **插件接口版本控制（首版 `0.0.1`，现已升至 `0.0.3`，见 [DECISIONS.md](DECISIONS.md) §4.20）**：
    - 在 `iris-api` 新增 `PLUGIN_API_VERSION`、`ApiVersion`、`ApiCompatibility` 与 `check_api_compatibility`（遵循 Cargo SemVer `^P` 语义：`0.0.x` 要求精确匹配，`0.x.y` `x>=1` 同次版本向后兼容，`>=1.0.0` 同主版本向后兼容）。
    - `Manifest` 新增 `api_version` 字段，`HostEvent::Init` 与 `sdk::client::Init` 同步携带 `api_version: String`。早期允许缺失 `api_version` 与跳过校验读取旧清单的做法已于 §4.10 彻底清理。
 2. **三层版本解耦**：

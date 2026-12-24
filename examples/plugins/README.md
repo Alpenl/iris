@@ -7,10 +7,24 @@
 > Real plugins such as Bilibili, YouTube and Slate live there too.
 >
 > The plugins below stay in this repository as host regression fixtures: CI builds them, `crates/iris-plugin-host/tests/plugin_v2_examples.rs`
-> drives the two Wasm examples end to end, and the theme tests parse the five theme manifests. They are not listed in the community directory.
-> `examples/registry.json` is the repository reference sample for the community directory (`schema_version: 1`); every entry must declare `"api_version": "0.0.2"` matching `PLUGIN_API_VERSION`.
+> drives the Wasm examples end to end, and the theme tests parse the theme manifests. They are not listed in the community directory.
+> `examples/registry.json` is the repository reference sample for the community directory (`schema_version: 1`); every entry must declare an `api_version` compatible with `PLUGIN_API_VERSION` (`0.1.1`).
 
-All examples target Iris Plugin Protocol v2 / ABI v2 (`api_version: "0.0.2"`) and build into `.irisplugin` archives via `scripts/build-example-plugins.py`.
+All examples target Iris Plugin Protocol v2 / ABI v2 (`api_version: "0.1.1"`) and build into `.irisplugin` archives (including every `assets/**` file) via `scripts/build-example-plugins.py`.
+
+## Declarative Workbenches (Plugin API 0.1.x)
+
+- `amber-dial` (`example.amber-dial`, zero Wasm, zero permissions): circular turntable workbench. A responsive `flow` (`compact_below: 560`) holds a 240×240 `canvas` with a host-clocked `svg_decor` groove ring (`effective_playback_time`, 4 s period), a `region` named `marks` with static fallback ticks, a 270° `range` arc bound to `playback.position` (`seek_absolute`, `step: 5`, `hit_width: 28`), and a circular `toggle_playback` button with a packaged `assets/play.svg` icon. The side column shows `media.title`, a `time`-formatted position, and opens the `lyrics` auxiliary window (`assets/lyrics.json`, `lyrics.current_line`). Strings come from `zh-Hans` / `en` / `ja` locale catalogs.
+- `amber-dial-marks` (`example.amber-dial-marks`, Cargo package `iris-example-amber-dial-marks`, permission `read_chapters`): the same workbench plus an optional Wasm enhancement that answers only `WorkbenchRegionRequest` for `marks` with sorted, non-interactive `DecorNode::Line` chapter ticks (`SetWorkbenchRegion`). It never reacts to `Tick`; chapters come from `PlaybackSnapshot.chapters`.
+- `deep-cinema` (`example.deep-cinema`, zero Wasm, zero permissions): multi-page cinema. `pages` (`start: home`) with a `media.sources` list → `browse_source`, a virtualized `source.entries` poster `grid` (`min_column_width: 180`, `gap: 12`, `prefetch_rows: 1`) → `open_entry`, a detail page (`selection.name`, `play_entry`, `entry_actions`) and a player page with one `viewport`, responsive controls (transport / subtitle / translate / fullscreen) and a `media.tools` `slot`. Its `assets/play.svg` has the same relative path as amber-dial's but different bytes: package assets are never shared by name. The translate button stays valid without any translation provider installed.
+- `subtitle-translator` (`example.subtitle-translator`, Cargo package `iris-example-subtitle-translator`, permission `subtitle_translate` only): host-mediated translation contract. `SubtitleTranslateRequest` → one `ExecuteScopedSubtitleTransfer` to the single declared HTTPS endpoint; `SubtitleTransferCompleted` → validated WebVTT → one `SubmitTranslatedSubtitle`. No raw network capability, no subtitle text in logs.
+
+Validate any of them with the canonical validator (the same `iris-api` contracts the host enforces):
+
+```text
+python3 -B scripts/iris-plugin.py check examples/plugins/amber-dial
+cargo run --locked --offline -p iris-plugin-sdk --example validate-manifest -- --dir examples/plugins/deep-cinema
+```
 
 ## Declarative Theme v2 + Shell Hints & Safe Static SVG Icon Packs (zero Wasm)
 
@@ -35,7 +49,7 @@ python3 -B scripts/build-example-plugins.py
 ```
 
 Install any generated `target/plugin-v2/examples/*.irisplugin` archive through
-Settings → Plugins → Install. Installation reviews and displays the requested
+Settings → Plugins → Discover → Manual Install → Local Package…. Installation reviews and displays the requested
 capabilities before activation. Copying a source folder into the plugin
 directory does not execute it. Protocol 1 Python/stdio plugins are not supported.
 

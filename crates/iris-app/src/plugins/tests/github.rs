@@ -25,8 +25,9 @@ fn declarative_plugin_zip(id: &str, version: &str, permissions_json: &str) -> Ve
     let mut buf = Cursor::new(Vec::new());
     {
         let mut writer = zip::ZipWriter::new(&mut buf);
+        let api_version = iris_api::PLUGIN_API_VERSION;
         let manifest = format!(
-            r##"{{"id":"{id}","name":"GitHub Demo","version":"{version}","protocol":2,"abi":2,"api_version":"0.0.2","entry":null,"permissions":{permissions_json},"theme":{{"name":"GitHub Demo","accent":"#4ea1ff"}}}}"##
+            r##"{{"id":"{id}","name":"GitHub Demo","version":"{version}","protocol":2,"abi":2,"api_version":"{api_version}","entry":null,"permissions":{permissions_json},"theme":{{"name":"GitHub Demo","accent":"#4ea1ff"}}}}"##
         );
         writer
             .start_file("plugin.json", SimpleFileOptions::default())
@@ -146,7 +147,7 @@ fn installed_github_demo_with_available_update() -> (AppRig, DemoRelease) {
         }
     });
 
-    let mut rig = AppRig::new("github-e2e", Vec::new());
+    let mut rig = AppRig::new("github-e2e");
     let config = PluginUpdaterConfig {
         github_web_base: base.clone(),
         github_api_base: base,
@@ -232,7 +233,7 @@ fn github_npm_install_silent_auto_update_playback_deferral_and_escalation_gate()
         .clone();
 
     // 2. v0.0.2 has unchanged capabilities. Keep v0.0.1 live while playing.
-    rig.player.state.loaded = true;
+    rig.player.loaded = true;
     rig.player.state.ended = false;
     rig.player.uri = Some(MediaUri::Plugin {
         plugin_id: "demo.github".into(),
@@ -302,7 +303,7 @@ fn github_npm_install_silent_auto_update_playback_deferral_and_escalation_gate()
         st.versioned_asset_name = "demo.github-v0.0.3.irisplugin".into();
         st.zip_bytes = zip_v3_escalated;
     }
-    rig.player.state.loaded = false;
+    rig.player.loaded = false;
     rig.player.uri = None;
     let t2 = t1 + PLUGIN_AUTO_CHECK_INTERVAL + Duration::from_secs(10);
     assert_eq!(rig.ctrl.check_github_updates(false, None, t2), (true, 1));
@@ -331,7 +332,7 @@ fn github_npm_install_silent_auto_update_playback_deferral_and_escalation_gate()
     );
 
     // Starting playback after escalation must also protect the review re-fetch.
-    rig.player.state.loaded = true;
+    rig.player.loaded = true;
     rig.player.state.ended = false;
     rig.player.uri = Some(MediaUri::Plugin {
         plugin_id: "demo.github".into(),
@@ -345,7 +346,7 @@ fn github_npm_install_silent_auto_update_playback_deferral_and_escalation_gate()
             Some(PluginGithubCardState::PendingPlaybackIdle { version }) if version == "0.0.3")
     });
     assert!(!rig.ctrl.has_host_consent());
-    rig.player.state.loaded = false;
+    rig.player.loaded = false;
     rig.player.uri = None;
     wait_until("escalated review sheet opens", || {
         let _ = rig.poll(Instant::now());
@@ -427,6 +428,7 @@ fn manual_update_waits_for_every_window_and_remains_manual_after_idle() {
                 store: &mut rig.store,
                 settings: &rig.settings,
                 active_source: &mut rig.active_source,
+                ownership: None,
             },
             &playing,
         );
@@ -442,7 +444,7 @@ fn manual_update_waits_for_every_window_and_remains_manual_after_idle() {
     );
 
     // Playback transfers from the other window to this one.
-    rig.player.state.loaded = true;
+    rig.player.loaded = true;
     rig.player.state.ended = false;
     rig.player.uri = Some(MediaUri::Plugin {
         plugin_id: id.into(),
@@ -495,13 +497,8 @@ fn unparseable_installation_can_fetch_a_verified_update_but_only_recover_by_revi
         false,
     )
     .unwrap();
-    (rig.ctrl, rig.wake_rx) = crate::plugins::PluginController::open_window(
-        host,
-        &[],
-        "graphite",
-        Vec::new(),
-        Instant::now(),
-    );
+    (rig.ctrl, rig.wake_rx) =
+        crate::plugins::PluginController::open_window(host, &[], "graphite", Instant::now());
     rig.ctrl
         .enable_github_updater_with_config(release.config.clone());
     wait_until("broken package quarantined", || {
@@ -599,7 +596,7 @@ fn github_tag_pinning_skips_auto_update_until_unpinned_and_persists_policy() {
         }
     });
 
-    let mut rig = AppRig::new("github-pinning", Vec::new());
+    let mut rig = AppRig::new("github-pinning");
     rig.ctrl
         .enable_github_updater_with_config(PluginUpdaterConfig {
             github_web_base: base.clone(),
@@ -695,6 +692,172 @@ fn github_tag_pinning_skips_auto_update_until_unpinned_and_persists_policy() {
             .and_then(|p| p.manifest.as_ref())
             .is_some_and(|m| m.version == "0.0.2")
     });
+
+    let _ = std::net::TcpStream::connect(addr)
+        .and_then(|mut s| s.write_all(b"GET /__stop HTTP/1.1\r\n\r\n"));
+    let _ = server.join();
+}
+
+#[test]
+fn github_install_single_flight_and_uninstalled_update_drop() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let zip_v1 = declarative_plugin_zip("demo.ghguard", "0.0.1", r#"["ui_theme"]"#);
+    let zip_v2 = declarative_plugin_zip("demo.ghguard", "0.0.2", r#"["ui_theme"]"#);
+    let sha_v1 = hex_sha256(&zip_v1);
+    let sha_v2 = hex_sha256(&zip_v2);
+
+    let gate_release = Arc::new(AtomicBool::new(false));
+    let gate_hit = Arc::new(AtomicBool::new(false));
+    let serve_v2 = Arc::new(AtomicBool::new(false));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+
+    let gate_release_srv = gate_release.clone();
+    let gate_hit_srv = gate_hit.clone();
+    let serve_v2_srv = serve_v2.clone();
+    let server = std::thread::spawn(move || {
+        for _ in 0..32 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            if first.starts_with("GET /__stop ") {
+                break;
+            }
+            if first.contains("/iris-plugin-gated/") || serve_v2_srv.load(Ordering::Acquire) {
+                gate_hit_srv.store(true, Ordering::Release);
+                while !gate_release_srv.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            let (status, body): (&str, Vec<u8>) = if first.contains("/SHA256SUMS ") {
+                if serve_v2_srv.load(Ordering::Acquire) {
+                    (
+                        "200 OK",
+                        format!("{sha_v2}  demo.ghguard-v0.0.2.irisplugin\n").into_bytes(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        format!("{sha_v1}  demo.ghguard-v0.0.1.irisplugin\n").into_bytes(),
+                    )
+                }
+            } else if first.contains("demo.ghguard-v0.0.1.irisplugin ") {
+                ("200 OK", zip_v1.clone())
+            } else if first.contains("demo.ghguard-v0.0.2.irisplugin ") {
+                ("200 OK", zip_v2.clone())
+            } else {
+                ("404 Not Found", b"not found".to_vec())
+            };
+            let header = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        }
+    });
+
+    let mut rig = AppRig::new("github-single-flight-uninstall");
+    rig.ctrl
+        .enable_github_updater_with_config(PluginUpdaterConfig {
+            github_web_base: base.clone(),
+            github_api_base: base,
+            allow_loopback_http: true,
+            ..PluginUpdaterConfig::default()
+        });
+
+    // 1. CORE-33: while one GitHub install is in flight, a second concurrent install is rejected
+    //    without clobbering `installing_spec`.
+    assert!(
+        rig.ctrl
+            .install_plugin_from_github("Alpenl/iris-plugin-gated")
+            .is_ok()
+    );
+    assert_eq!(
+        rig.ctrl.is_github_installing(),
+        Some("github:Alpenl/iris-plugin-gated")
+    );
+    assert!(
+        rig.ctrl
+            .install_plugin_from_github("Alpenl/iris-plugin-other")
+            .is_err()
+    );
+    assert_eq!(
+        rig.ctrl.is_github_installing(),
+        Some("github:Alpenl/iris-plugin-gated")
+    );
+    gate_release.store(true, Ordering::Release);
+    wait_until("first gated install completes review", || {
+        let _ = rig.poll(Instant::now());
+        rig.ctrl.review_summary().is_some()
+    });
+    let _ = rig.ctrl.approve_host_consent();
+    wait_until("demo.ghguard v0.0.1 installed", || {
+        let _ = rig.poll(Instant::now());
+        rig.ctrl
+            .list()
+            .iter()
+            .any(|p| p.id == "demo.ghguard" && p.status == PluginStatus::Ready)
+    });
+
+    // 2. CORE-35: start update check for v0.0.2, pause fetch at server gate, uninstall the plugin,
+    //    then release server so `PluginUpdateFetched` arrives AFTER uninstall -> dropped cleanly!
+    gate_release.store(false, Ordering::Release);
+    gate_hit.store(false, Ordering::Release);
+    serve_v2.store(true, Ordering::Release);
+    let t1 = Instant::now() + PLUGIN_AUTO_CHECK_INTERVAL + Duration::from_secs(10);
+    assert_eq!(
+        rig.ctrl
+            .check_github_updates(true, Some("demo.ghguard"), t1),
+        (true, 1)
+    );
+    wait_until("update worker hits server gate", || {
+        gate_hit.load(Ordering::Acquire)
+    });
+
+    let _ = rig.ctrl.uninstall_plugin(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        "demo.ghguard",
+        false,
+        Instant::now(),
+    );
+    wait_until("demo.ghguard uninstalled before update finishes", || {
+        let _ = rig.poll(Instant::now());
+        rig.ctrl.list().iter().all(|p| p.id != "demo.ghguard")
+    });
+
+    // Release server so `PluginUpdateFetched` delivers for the already-uninstalled plugin.
+    gate_release.store(true, Ordering::Release);
+    let mut saw_error_toast = false;
+    wait_until(
+        "update batch finishes after dropping uninstalled update",
+        || {
+            let out = rig.poll(Instant::now());
+            saw_error_toast |= out
+                .effects
+                .iter()
+                .any(|e| matches!(e, PluginSideEffect::ShowToast { is_error: true, .. }));
+            !rig.ctrl.is_checking_github_updates()
+        },
+    );
+    assert!(!saw_error_toast);
+    assert!(rig.ctrl.list().iter().all(|p| p.id != "demo.ghguard"));
+    assert!(rig.ctrl.github_card_state("demo.ghguard").is_none());
+    assert!(rig.ctrl.review_summary().is_none());
 
     let _ = std::net::TcpStream::connect(addr)
         .and_then(|mut s| s.write_all(b"GET /__stop HTTP/1.1\r\n\r\n"));

@@ -55,15 +55,29 @@ SIGNING_ENV = ("IRIS_WINDOWS_PFX", "IRIS_WINDOWS_PFX_PASSWORD", "IRIS_TIMESTAMP_
 DMG_CREATE_RETRY_DELAYS = (2.0, 5.0, 10.0)
 
 
-def create_macos_dmg(stage: Path, dmg_path: Path, *, runner=None, sleeper=None):
-    """Create a UDZO .dmg, retrying transient macOS Spotlight/diskimages 'Resource busy' errors."""
+def _build_macos_dmg(app: Path, dmg_path: Path, work: Path, run_cmd):
+    """Copy the app into the drag-to-install template (see dmg_layout.py) and compress it."""
+    writable, mount = work / "writable.dmg", work / "mount"
+    mount.mkdir()
+    run_cmd(["hdiutil", "convert", ROOT / "Resources/dmg/template.dmg", "-format", "UDRW", "-o", writable])
+    run_cmd(["hdiutil", "attach", "-nobrowse", "-noautoopen", "-mountpoint", mount, writable])
+    try:
+        run_cmd(["ditto", app, mount / "Iris.app"])
+    finally:
+        run_cmd(["hdiutil", "detach", mount])
+    run_cmd(["hdiutil", "convert", writable, "-format", "UDZO", "-o", dmg_path])
+
+
+def create_macos_dmg(app: Path, dmg_path: Path, *, runner=None, sleeper=None):
+    """Create the installer .dmg, retrying transient macOS Spotlight/diskimages 'Resource busy' errors."""
     exec_run = run if runner is None else runner
     sleep_fn = time.sleep if sleeper is None else sleeper
-    cmd = ["hdiutil", "create", "-volname", "Iris", "-srcfolder", stage, "-ov", "-format", "UDZO", dmg_path]
     attempts = len(DMG_CREATE_RETRY_DELAYS) + 1
     for attempt in range(1, attempts + 1):
+        work = Path(tempfile.mkdtemp(prefix="iris-dmg-"))
+        mount = work / "mount"
         try:
-            exec_run(cmd)
+            _build_macos_dmg(app, dmg_path, work, exec_run)
             return
         except subprocess.CalledProcessError as err:
             output = f"{err.output or ''}\n{err.stderr or ''}".lower()
@@ -73,26 +87,35 @@ def create_macos_dmg(stage: Path, dmg_path: Path, *, runner=None, sleeper=None):
             dmg_path.unlink(missing_ok=True)
             delay = DMG_CREATE_RETRY_DELAYS[attempt - 1]
             print(
-                f"hdiutil create hit transient busy error (attempt {attempt}/{attempts}); retrying in {delay:.0f}s",
+                f"hdiutil hit transient busy error (attempt {attempt}/{attempts}); retrying in {delay:.0f}s",
                 file=sys.stderr,
                 flush=True,
             )
             sleep_fn(delay)
+        finally:
+            if mount.is_mount():
+                subprocess.run(["hdiutil", "detach", "-force", mount], check=False)
+            # Never delete through a volume that refused to detach.
+            if not mount.is_mount():
+                shutil.rmtree(work)
 
 # Crates verified to ship an SPDX declaration in Cargo.toml without a standalone
 # notice file. Match by crate name and resolve locked versions from Cargo.lock
 # rather than hardcoding brittle crate versions.
 METADATA_LICENSE_CRATES = frozenset("""
-block convert_case cranelift-assembler-x64 cranelift-assembler-x64-meta
-cranelift-bitset cranelift-isle cranelift-srcgen dtor dtor-proc-macro
-dwrote gloo-timers hexf-parse leak leaky-cow lyon
-lyon_algorithms lyon_geom lyon_path lyon_tessellation mac malloc_buf
-naga pathfinder_geometry pathfinder_simd profiling profiling-procmacros
-pulley-interpreter pulley-macros r-efi seahash simd_helpers
-stacksafe stacksafe-macro svg_fmt taffy wasmtime-internal-component-util
-wasmtime-internal-core wasmtime-internal-jit-debug wasmtime-internal-jit-icache-coherence
-wasmtime-internal-versioned-export-macros winapi-i686-pc-windows-gnu winapi-x86_64-pc-windows-gnu
-zune-inflate
+accesskit accesskit_consumer accesskit_macos accesskit_windows block block2
+cranelift-assembler-x64 cranelift-assembler-x64-meta cranelift-bitset
+cranelift-isle cranelift-srcgen dispatch2 dwrote lyon_geom lyon_path
+malloc_buf objc-sys objc2 objc2-app-kit objc2-core-data
+objc2-core-foundation objc2-core-graphics objc2-core-image objc2-core-text
+objc2-core-video objc2-encode objc2-io-surface objc2-metal objc2-quartz-core
+objc2-security objc2-uniform-type-identifiers objc2-user-notifications
+pathfinder_geometry pathfinder_simd profiling profiling-procmacros
+pulley-interpreter pulley-macros r-efi seahash simd_helpers svg_fmt taffy
+wasmtime-internal-component-util wasmtime-internal-core
+wasmtime-internal-jit-debug wasmtime-internal-jit-icache-coherence
+wasmtime-internal-versioned-export-macros winapi-i686-pc-windows-gnu
+winapi-x86_64-pc-windows-gnu zune-inflate
 """.split())
 
 # alloc-stdlib 0.2.4 omits the workspace license from its published subdirectory.
@@ -172,7 +195,21 @@ def _workspace_member_dirs():
     return dirs
 
 
-_SKIP_APP_DIRS = frozenset({"__pycache__", "IconConcepts", "target"})
+_SKIP_APP_DIRS = frozenset({"__pycache__", "IconConcepts", "target", ".git"})
+
+
+def _source_files(base):
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in _SKIP_APP_DIRS and not os.path.islink(os.path.join(dirpath, d))
+        ]
+        for fname in filenames:
+            if fname in (".DS_Store", ".git") or fname.endswith(".pyc"):
+                continue
+            p = Path(dirpath) / fname
+            if not p.is_symlink() and p.is_file():
+                yield p
 
 
 def _application_input_paths():
@@ -189,26 +226,16 @@ def _application_input_paths():
         )
         if (ROOT / name).is_file()
     }
-    directories = ["crates", "Resources", "scripts/release"]
+    # cargo vendor omits path dependencies. Keep their original paths so
+    # [patch.crates-io] still resolves in the extracted application archive.
+    directories = ["crates", "Resources", "scripts/release", "third_party"]
     for member_dir in _workspace_member_dirs():
         if not any(member_dir == existing or member_dir.startswith(existing + "/") for existing in directories):
             directories.append(member_dir)
     for directory in directories:
         base = ROOT / directory
-        if not base.is_dir():
-            continue
-        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-            dirnames[:] = [
-                d for d in dirnames
-                if d not in _SKIP_APP_DIRS and not os.path.islink(os.path.join(dirpath, d))
-            ]
-            dp = Path(dirpath)
-            for fname in filenames:
-                if fname == ".DS_Store" or fname.endswith(".pyc"):
-                    continue
-                p = dp / fname
-                if not p.is_symlink() and p.is_file():
-                    files.add(p)
+        if base.is_dir() and not base.is_symlink():
+            files.update(_source_files(base))
     return sorted(files)
 
 
@@ -306,12 +333,13 @@ def imports_pe(path):
     return names
 
 
-def windows_dependencies(executable, prefix, manifest, destination, *, debug_executable=False):
+def windows_dependencies(executable, prefix, manifest, destination, *, debug_executable=False, standalone_executables=()):
     available = {p.name.lower(): p for p in prefix.rglob("*.dll")}
     # OS components only. Third party runtimes must come from our checksum manifest.
     system = set("advapi32 avrt bcrypt cabinet cfgmgr32 comctl32 comdlg32 crypt32 cryptbase cryptnet d2d1 d3d11 d3d12 d3dcompiler_47 dcomp dbghelp dnsapi dwrite dwmapi dxgi dxva2 gdi32 hid imm32 iphlpapi kernel32 kernelbase mf mfplat mfreadwrite mfuuid mmdevapi mpr msimg32 msvcrt ncrypt netapi32 normaliz ntdll ole32 oleacc oleaut32 opengl32 powrprof propsys psapi rpcrt4 secur32 setupapi shell32 shcore shlwapi synchronization ucrtbase user32 userenv usp10 uxtheme version windowscodecs winhttp wininet winmm winscard winspool wintrust ws2_32 wtsapi32".split())
     # The Windows photo renderer calls GetStandardColorSpaceProfileW from mscms.dll.
-    system.update({"bcryptprimitives", "icuuc", "mscms"})
+    # GPUI's AccessKit backend calls UiaReturnRawElementProvider from UIAutomationCore.dll.
+    system.update({"bcryptprimitives", "icuuc", "mscms", "uiautomationcore"})
     queue = [executable]
     seen = set()
     graph = {}
@@ -338,6 +366,25 @@ def windows_dependencies(executable, prefix, manifest, destination, *, debug_exe
                 continue
             elif key.removesuffix(".dll") not in system and not key.startswith(("api-ms-win-", "ext-ms-win-")):
                 raise RuntimeError(f"Unapproved external DLL {dep} imported by {binary}; refusing host fallback")
+    for standalone in standalone_executables:
+        standalone = Path(standalone)
+        if standalone.name.lower() in seen:
+            continue
+        seen.add(standalone.name.lower())
+        deps = imports_pe(standalone)
+        graph[standalone.name] = deps
+        for dep in deps:
+            key = dep.lower()
+            if key in available:
+                raise RuntimeError(
+                    f"Standalone helper {standalone} must not import media SDK DLL {dep}"
+                )
+            if debug_executable and key == "vcruntime140.dll":
+                continue
+            if key.removesuffix(".dll") not in system and not key.startswith(("api-ms-win-", "ext-ms-win-")):
+                raise RuntimeError(
+                    f"Unapproved external DLL {dep} imported by {standalone}; refusing host fallback"
+                )
     return graph
 
 
@@ -426,6 +473,10 @@ def mac_dependencies(executable, prefix, manifest, frameworks, arch, root_source
             if dep == identity:
                 continue
             path = PurePosixPath(posixpath.normpath(dep))
+            # A newer Swift runtime can satisfy dyld on the builder but fail
+            # before main on supported macOS versions (Iris #291).
+            if source is not None and path.name.startswith("libswift") and path.suffix == ".dylib":
+                raise RuntimeError(f"Unexpected Swift runtime dependency in media SDK: {binary.name} -> {dep}")
             if dep.startswith(("/opt/homebrew/", "/usr/local/", "/opt/local/")) or path.as_posix().startswith(
                     ("/opt/homebrew/", "/usr/local/", "/opt/local/")):
                 raise RuntimeError("Homebrew/MacPorts media forbidden: " + dep)
@@ -446,7 +497,33 @@ def mac_dependencies(executable, prefix, manifest, frameworks, arch, root_source
             run(["install_name_tool", "-delete_rpath", rpath, binary])
         rpath_target = "@executable_path/../Frameworks" if root_source is None and binary == executable else "@loader_path"
         run(["install_name_tool", "-add_rpath", rpath_target, binary])
+    if root_source is None:
+        # Drop the build-machine debug map from the staged app before signing.
+        # Keep local function names for Iris's panic backtraces and leave both
+        # the unsigned build checkpoint and the pinned media dylibs untouched.
+        run(["strip", "-S", executable])
     return graph
+
+
+def _verified_vendor_files(directory):
+    if not directory.is_dir():
+        raise RuntimeError("Vendored crate missing: " + str(directory))
+    checksum_path = directory / ".cargo-checksum.json"
+    if not checksum_path.is_file():
+        raise RuntimeError("Vendored crate checksum manifest missing: " + str(directory))
+    checksums = json.loads(checksum_path.read_text(encoding="utf-8"))["files"]
+    paths = []
+    for relative in checksums:
+        file = directory / relative
+        if (PureWindowsPath(relative).anchor or ".." in PureWindowsPath(relative).parts
+                or "\\" in relative or not file.is_file()):
+            raise RuntimeError("Vendored crate file checksum mismatch: " + str(file))
+        paths.append(file)
+    digests = _hash_files(paths)
+    for relative, digest in checksums.items():
+        if digests[directory / relative] != digest:
+            raise RuntimeError("Vendored crate file checksum mismatch: " + str(directory / relative))
+    return checksums.keys()
 
 
 def rust_notices(destination, env, checkpoint, state):
@@ -458,7 +535,7 @@ def rust_notices(destination, env, checkpoint, state):
     if not state.get("vendor"):
         vendored = subprocess.run(["cargo", "vendor", "--locked", "--versioned-dirs", str(vendor)],
                                   cwd=ROOT, env=env, check=True, stdout=subprocess.PIPE,
-                                  text=True, encoding="utf-8")
+                                  text=True, encoding="utf-8", errors="replace")
         config = vendored.stdout.replace(str(vendor).replace("\\", "\\\\"), "rust-vendor")
         (destination / "cargo-vendor-config.toml").write_text(config, encoding="utf-8", newline="\n")
         state["vendor"] = True
@@ -468,52 +545,55 @@ def rust_notices(destination, env, checkpoint, state):
     # Cargo diagnostics belong on stderr; only stdout is a JSON document.
     metadata_result = subprocess.run(["cargo", "metadata", "--locked", "--format-version", "1"],
                                      cwd=ROOT, env=env, check=True, stdout=subprocess.PIPE,
-                                     text=True, encoding="utf-8")
+                                     text=True, encoding="utf-8", errors="replace")
     metadata = json.loads(metadata_result.stdout)
     notices = destination / "rust-licenses"
     notices.mkdir(exist_ok=True)
     allowed_metadata_licenses = resolve_metadata_licenses()
     entries = []
     for package in metadata["packages"]:
+        crate_dir = package["name"] + "-" + package["version"]
         if package["source"] is None:
-            continue
-        directory = vendor / (package["name"] + "-" + package["version"])
-        if not directory.is_dir():
-            raise RuntimeError("Vendored crate missing: " + str(directory))
-        checksum_path = directory / ".cargo-checksum.json"
-        if not checksum_path.is_file():
-            raise RuntimeError("Vendored crate checksum manifest missing: " + str(directory))
-        checksums = json.loads(checksum_path.read_text(encoding="utf-8"))
-        file_checks = [(directory / relative, digest) for relative, digest in checksums["files"].items()]
-        for file, _ in file_checks:
-            if not file.is_file():
-                raise RuntimeError("Vendored crate file checksum mismatch: " + str(file))
-        digests = _hash_files([file for file, _ in file_checks])
-        for file, digest in file_checks:
-            if digests[file] != digest:
-                raise RuntimeError("Vendored crate file checksum mismatch: " + str(file))
+            if package["id"] in metadata["workspace_members"]:
+                continue
+            # A local third-party crate is part of iris-source, not rust-vendor.
+            # Use the same file selection as the application source archive.
+            directory = Path(package["manifest_path"]).parent
+            if (not directory.is_relative_to(ROOT / "third_party")
+                    or directory.resolve() != directory):
+                raise RuntimeError(f"Local dependency outside packaged third_party source: {directory}")
+            crate_files = {p.relative_to(directory).as_posix() for p in _source_files(directory)}
+        else:
+            directory = vendor / crate_dir
+            crate_files = _verified_vendor_files(directory)
         files = []
-        for file in directory.rglob("*"):
-            if file.is_file() and re.match(r"(?i)(licen[sc]e|copying|copyright|notice)([.\-_].*)?$", file.name):
-                rel_notice = file.relative_to(directory)
-                target = notices / directory.name / rel_notice
+        for relative in crate_files:
+            file = directory / relative
+            if re.match(r"(?i)(licen[sc]e|copying|copyright|notice)([.\-_].*)?$", file.name):
+                target = notices / crate_dir / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(file, target)
-                files.append(rel_notice.as_posix())
+                files.append(relative)
         if package["license_file"]:
             custom = Path(package["license_file"])
             if custom.is_absolute() or ".." in custom.parts:
                 raise RuntimeError(f"Declared license must be within the vendored crate: {directory}: {custom}")
             original = directory / custom
             custom_posix = custom.as_posix()
-            if custom_posix not in checksums["files"] or not original.is_file():
+            if custom_posix not in crate_files or not original.is_file():
                 raise RuntimeError(f"Declared license missing from verified vendor files: {original}")
             if custom_posix not in files:
-                target = notices / directory.name / custom
+                target = notices / crate_dir / custom
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(original, target)
                 files.append(custom_posix)
         crate = f"{package['name']}@{package['version']}"
+        if package["source"] is None and not any(
+            (name == package["license_file"] or re.match(r"(?i)(licen[sc]e|copying)([.\-_].*)?$", Path(name).name))
+            and (directory / name).read_bytes().strip()
+            for name in files
+        ):
+            raise RuntimeError(f"No license file for local dependency: {crate}")
         if not files and crate == "alloc-stdlib@0.2.4" and package["license"] == "BSD-3-Clause":
             shared = vendor / "alloc-no-stdlib-2.0.4" / "LICENSE"
             if shared.is_symlink() or not shared.is_file():
@@ -530,7 +610,7 @@ def rust_notices(destination, env, checkpoint, state):
             if (
                 crate not in allowed_metadata_licenses
                 or not package["license"]
-                or "Cargo.toml" not in checksums["files"]
+                or "Cargo.toml" not in crate_files
                 or not (directory / "Cargo.toml").is_file()
             ):
                 raise RuntimeError(f"No upstream license notice in vendored crate: {crate}")
@@ -590,6 +670,7 @@ def _rust_reuse_inputs(application):
         name: digest
         for name, digest in application.items()
         if name.endswith("Cargo.toml")
+        or name.startswith("third_party/")
         or name in (
             "Cargo.lock",
             "deny.toml",
@@ -697,11 +778,14 @@ MEDIA_EXTENSIONS = (
 )
 
 
-def stage_payload(payload, built, windows, version):
+def stage_payload(payload, built, windows, version, updater=None):
     if windows:
+        if updater is None or not Path(updater).is_file():
+            raise RuntimeError(f"Windows swap helper binary missing: {updater}")
         payload.mkdir(parents=True)
         executable = payload / "iris.exe"
         frameworks = payload
+        shutil.copy2(updater, payload / "iris-updater.exe")
     else:
         icon = ROOT / "Resources/AppIcon.icns"
         if not icon.is_file():
@@ -904,9 +988,19 @@ def check_plugin_runtime(payload, windows, output):
     record.unlink(missing_ok=True)
     env = {key: value for key, value in os.environ.items() if key not in SIGNING_ENV}
     with tempfile.TemporaryDirectory() as run_dir:
+        # Exercise the signed host entry point before the deeper Wasm probe.
+        # This catches missing loader dependencies and malformed app staging
+        # even when the plugin-runtime subcommand itself would be skipped.
+        launch = subprocess.run(
+            [str(executable), "--version"], cwd=run_dir, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", timeout=30, check=True,
+        )
+        if not launch.stdout.strip():
+            raise RuntimeError("staged Iris host returned an empty --version response")
         smoke = subprocess.run([str(executable), "--check-plugin-runtime"], cwd=run_dir, env=env,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               text=True, encoding="utf-8", timeout=180, check=True)
+                               text=True, encoding="utf-8", errors="replace", timeout=180, check=True)
     receipt = json.loads(smoke.stdout)
     verify_runtime_receipt(receipt)
     record.write_text(
@@ -930,7 +1024,9 @@ def sign_payload(payload, executable, frameworks, notices, graph, target, mode, 
               "target": target, "version": version, "native_dependencies": graph}
     if windows and release:
         signer = _windows_signer()
-        for file in [executable, *sorted(frameworks.glob("*.dll"))]:
+        exe_key = executable.resolve()
+        extra_exes = [p for p in sorted(frameworks.glob("*.exe")) if p.resolve() != exe_key]
+        for file in [executable, *extra_exes, *sorted(frameworks.glob("*.dll"))]:
             run([*signer, file])
         record["signing"] = "authenticode-verified"
     if not windows:
@@ -1160,7 +1256,10 @@ def main():
             env["RUSTFLAGS"] = "-C link-arg=-Wl,-headerpad_max_install_names"
         cargo_target = Path(env.get("CARGO_TARGET_DIR", str(output / "cargo-target"))).resolve()
         env["CARGO_TARGET_DIR"] = str(cargo_target)
-        run(["cargo", "build", "--locked", "--release", "--target", target, "-p", "iris"], ROOT, env)
+        build_cmd = ["cargo", "build", "--locked", "--release", "--target", target, "-p", "iris"]
+        if windows:
+            build_cmd += ["-p", "iris-updater", "--bins"]
+        run(build_cmd, ROOT, env)
         return
     checkpoint = output / "package-checkpoint.json"
     identity = {"application": application_inputs(), "sdk_manifest": sha(compliance / "build-manifest.json"),
@@ -1210,10 +1309,13 @@ def main():
         if manifest["mpv"].get(key) != value:
             raise RuntimeError("mpv manifest license gate rejected")
     built = output / "unsigned" / ("iris.exe" if windows else "iris")
+    built_updater = (output / "unsigned" / "iris-updater.exe") if windows else None
     prepared = output / "unsigned"
     if args.verify_media_only or args.finalize_unsigned:
         if not built.is_file() or sha(built) != state["build"]:
             raise RuntimeError("Completed unsigned application changed or disappeared")
+        if built_updater is not None and (not built_updater.is_file() or sha(built_updater) != state.get("updater_build")):
+            raise RuntimeError("Completed unsigned updater helper changed or disappeared")
         if tree_hashes(prepared) != state["prepared"]:
             raise RuntimeError("Completed unsigned package inputs changed or disappeared")
     output.mkdir(parents=True, exist_ok=args.resume)
@@ -1289,13 +1391,21 @@ def main():
         else:
             verify_official_plugins(env, output)
             state.pop("official_plugins_deferred", None)
-        run(["cargo", "build", "--locked", "--release", "--target", target, "-p", "iris"], ROOT, env)
+        build_cmd = ["cargo", "build", "--locked", "--release", "--target", target, "-p", "iris"]
+        if windows:
+            build_cmd += ["-p", "iris-updater", "--bins"]
+        run(build_cmd, ROOT, env)
         built.parent.mkdir(exist_ok=True)
         shutil.copy2(cargo_target / target / "release" / built.name, built)
         state["build"] = sha(built)
+        if built_updater is not None:
+            shutil.copy2(cargo_target / target / "release" / built_updater.name, built_updater)
+            state["updater_build"] = sha(built_updater)
         save_checkpoint(checkpoint, state)
     elif not built.is_file() or sha(built) != state["build"]:
         raise RuntimeError("Completed unsigned application changed or disappeared")
+    elif built_updater is not None and (not built_updater.is_file() or sha(built_updater) != state.get("updater_build")):
+        raise RuntimeError("Completed unsigned updater helper changed or disappeared")
     notices = prepared / "compliance"
     archive_dir = prepared / "source"
     if not state.get("prepared"):
@@ -1388,7 +1498,7 @@ def main():
     else:
         if stage.exists():
             shutil.rmtree(stage)
-        executable, frameworks = stage_payload(payload, built, windows, args.version)
+        executable, frameworks = stage_payload(payload, built, windows, args.version, updater=built_updater)
         shutil.copytree(notices, packaged_notices)
         (packaged_notices / "CORRESPONDING-SOURCE.txt").write_text(
             "Full third-party license notices, pinned upstream revisions (sources.lock.json), and\n"
@@ -1399,7 +1509,10 @@ def main():
             encoding="utf-8",
             newline="\n",
         )
-        graph = windows_dependencies(executable, prefix, manifest, frameworks) if windows else mac_dependencies(
+        graph = windows_dependencies(
+            executable, prefix, manifest, frameworks,
+            standalone_executables=(payload / "iris-updater.exe",),
+        ) if windows else mac_dependencies(
             executable, prefix, manifest, frameworks, manifest["target"].removeprefix("macos-"))
         package = sign_payload(payload, executable, frameworks, packaged_notices, graph,
                                target, args.mode, args.version, windows, output, continuity=continuity)
@@ -1427,7 +1540,7 @@ def main():
         if windows:
             build_installer(payload, output, artifact, args.version, release)
         else:
-            create_macos_dmg(stage, setup)
+            create_macos_dmg(payload, setup)
             if release:
                 run(["codesign", "--sign", os.environ["IRIS_MAC_SIGN_IDENTITY"], "--timestamp", setup])
                 run(["codesign", "--verify", "--strict", setup])

@@ -131,99 +131,7 @@ fn serve_listener(bound: &mut BoundRelay, service: &Arc<Service>) {
     let mut ready = false;
     while !service.session.cancellation().is_cancelled() {
         if ready {
-            for _ in 0..128 {
-                if service.session.cancellation().is_cancelled() {
-                    break;
-                }
-                match bound.listener.accept() {
-                    Ok((socket, peer)) if peer.ip().is_loopback() => {
-                        let mut socket = TcpStream::from(socket);
-                        let _ = socket.set_nodelay(true);
-                        if let Ok(worker) = reserve_worker(service) {
-                            // A second handle answers the client when no worker thread can
-                            // start; it is dropped right after `spawn` so the worker's close
-                            // still ends the connection.
-                            let fallback = socket.try_clone();
-                            let spawned = spawn_thread(ThreadRole::PluginRelayWorker, move || {
-                                let service = worker.service.clone();
-                                let Ok(cancel) = service.session.cancellation().child() else {
-                                    return;
-                                };
-                                let Ok(_socket) = cancel.register(&socket) else {
-                                    return;
-                                };
-                                let mut committed = false;
-                                if let Err(error) =
-                                    serve(&service, &mut socket, &cancel, &mut committed)
-                                {
-                                    if matches!(
-                                        error,
-                                        ErrorCode::Cancelled | ErrorCode::RangeInvalid
-                                    ) || (committed && error == ErrorCode::IoError)
-                                    {
-                                        log::debug!(
-                                            "plugin stream relay closed (committed={committed}): {error:?}"
-                                        );
-                                    } else {
-                                        logging::event(
-                                            logging::EventLevel::Warn,
-                                            "stream",
-                                            "relay_error",
-                                            json!({
-                                                "committed": committed,
-                                                "error": format!("{error:?}"),
-                                            }),
-                                        );
-                                    }
-                                    if !committed {
-                                        let session_dead =
-                                            service.session.cancellation().is_cancelled();
-                                        let status = match error {
-                                            ErrorCode::RangeInvalid => 416,
-                                            ErrorCode::StaleHandle => 410,
-                                            ErrorCode::Denied => 403,
-                                            ErrorCode::QuotaExceeded | ErrorCode::Backpressure => {
-                                                503
-                                            }
-                                            ErrorCode::Cancelled if !session_dead => 503,
-                                            ErrorCode::InvalidArgument => 400,
-                                            _ => 502,
-                                        };
-                                        let _ = socket.set_nonblocking(false);
-                                        let _ = socket
-                                            .set_write_timeout(Some(Duration::from_millis(200)));
-                                        let _ = write!(
-                                            socket,
-                                            "HTTP/1.1 {status} Error\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n"
-                                        );
-                                    }
-                                }
-                                cancel.cancel();
-                            });
-                            if let Err(error) = spawned {
-                                log::warn!(
-                                    "plugin stream relay could not start a range worker: {error}"
-                                );
-                                if let Ok(socket) = fallback {
-                                    reject_busy(socket);
-                                }
-                            }
-                        } else {
-                            reject_busy(socket);
-                        }
-                    }
-                    Ok(_) => (),
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        ready = false;
-                        break;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        ready = false;
-                        break;
-                    }
-                }
-            }
+            ready = accept_pending_connections(&bound.listener, service);
         }
         match bound
             .poll
@@ -241,6 +149,102 @@ fn serve_listener(bound: &mut BoundRelay, service: &Arc<Service>) {
             }
         }
     }
+}
+
+fn accept_pending_connections(listener: &mio::net::TcpListener, service: &Arc<Service>) -> bool {
+    for _ in 0..128 {
+        if service.session.cancellation().is_cancelled() {
+            return true;
+        }
+        match listener.accept() {
+            Ok((socket, peer)) if peer.ip().is_loopback() => {
+                spawn_relay_worker(TcpStream::from(socket), service);
+            }
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return false,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn spawn_relay_worker(socket: TcpStream, service: &Arc<Service>) {
+    let _ = socket.set_nodelay(true);
+    let Ok(worker) = reserve_worker(service) else {
+        reject_busy(socket);
+        return;
+    };
+    // A second handle answers the client when no worker thread can
+    // start; it is dropped right after `spawn` so the worker's close
+    // still ends the connection.
+    let fallback = socket.try_clone();
+    if let Err(error) = spawn_thread(ThreadRole::PluginRelayWorker, move || {
+        run_relay_worker(worker, socket);
+    }) {
+        log::warn!("plugin stream relay could not start a range worker: {error}");
+        if let Ok(socket) = fallback {
+            reject_busy(socket);
+        }
+    }
+}
+
+fn run_relay_worker(worker: Worker, mut socket: TcpStream) {
+    let service = worker.service.clone();
+    let Ok(cancel) = service.session.cancellation().child() else {
+        return;
+    };
+    let Ok(_socket) = cancel.register(&socket) else {
+        return;
+    };
+    let mut committed = false;
+    if let Err(error) = serve(&service, &mut socket, &cancel, &mut committed) {
+        log_relay_error(error, committed);
+        if !committed {
+            write_uncommitted_error(
+                &mut socket,
+                error,
+                service.session.cancellation().is_cancelled(),
+            );
+        }
+    }
+    cancel.cancel();
+}
+
+fn log_relay_error(error: ErrorCode, committed: bool) {
+    if matches!(error, ErrorCode::Cancelled | ErrorCode::RangeInvalid)
+        || (committed && error == ErrorCode::IoError)
+    {
+        log::debug!("plugin stream relay closed (committed={committed}): {error:?}");
+        return;
+    }
+    logging::event(
+        logging::EventLevel::Warn,
+        "stream",
+        "relay_error",
+        json!({
+            "committed": committed,
+            "error": format!("{error:?}"),
+        }),
+    );
+}
+
+fn write_uncommitted_error(socket: &mut TcpStream, error: ErrorCode, session_dead: bool) {
+    let status = match error {
+        ErrorCode::RangeInvalid => 416,
+        ErrorCode::StaleHandle => 410,
+        ErrorCode::Denied => 403,
+        ErrorCode::QuotaExceeded | ErrorCode::Backpressure => 503,
+        ErrorCode::Cancelled if !session_dead => 503,
+        ErrorCode::InvalidArgument => 400,
+        _ => 502,
+    };
+    let _ = socket.set_nonblocking(false);
+    let _ = socket.set_write_timeout(Some(Duration::from_millis(200)));
+    let _ = write!(
+        socket,
+        "HTTP/1.1 {status} Error\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n"
+    );
 }
 fn reject_busy(mut socket: TcpStream) {
     // Drain the ordinary small request before replying so closing the socket on
@@ -412,13 +416,15 @@ fn serve(
         *committed = true;
         write_response_headers(
             socket,
-            &range,
-            size.is_some() || range.total.is_some(),
-            false,
-            access.profile,
+            ResponseHead {
+                range: &range,
+                accept_ranges: size.is_some() || range.total.is_some(),
+                head: false,
+                profile: access.profile,
+                timeout: service.pre_body_timeout,
+            },
             &mut watch,
             &access.cancel,
-            service.pre_body_timeout,
         )?;
         return write_stream_body(socket, access, range, stream, &mut watch);
     }
@@ -459,58 +465,62 @@ fn serve(
     *committed = true;
     write_response_headers(
         socket,
-        &range,
-        size.is_some(),
-        head,
-        access.profile,
+        ResponseHead {
+            range: &range,
+            accept_ranges: size.is_some(),
+            head,
+            profile: access.profile,
+            timeout: service.pre_body_timeout,
+        },
         &mut watch,
         &access.cancel,
-        service.pre_body_timeout,
     )?;
     if head {
         return Ok(());
     }
     write_body(socket, access, range, first, &mut watch)
 }
-#[allow(clippy::too_many_arguments)]
-fn write_response_headers(
-    socket: &mut TcpStream,
-    range: &Range,
+struct ResponseHead<'a> {
+    range: &'a Range,
     accept_ranges: bool,
     head: bool,
     profile: Option<super::manifest::Profile>,
+    timeout: Duration,
+}
+fn write_response_headers(
+    socket: &mut TcpStream,
+    meta: ResponseHead<'_>,
     watch: &mut ClientWatch,
     cancel: &HttpCancel,
-    timeout: Duration,
 ) -> Result<(), ErrorCode> {
     use std::fmt::Write as _;
     let mut header = String::with_capacity(256);
     let _ = write!(
         header,
         "HTTP/1.1 {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",
-        if range.partial {
+        if meta.range.partial {
             "206 Partial Content"
         } else {
             "200 OK"
         }
     );
-    if let Some(size) = range.len {
+    if let Some(size) = meta.range.len {
         let _ = write!(header, "Content-Length: {size}\r\n");
-    } else if !head {
+    } else if !meta.head {
         header.push_str("Transfer-Encoding: chunked\r\n");
     }
-    if accept_ranges {
+    if meta.accept_ranges {
         header.push_str("Accept-Ranges: bytes\r\n");
     }
-    if let Some(cr) = range.content_range() {
+    if let Some(cr) = meta.range.content_range() {
         let _ = write!(header, "Content-Range: {cr}\r\n");
     }
-    let mime = match profile {
+    let mime = match meta.profile {
         Some(super::manifest::Profile::Hls) => "application/vnd.apple.mpegurl",
         None => "application/octet-stream",
     };
     let _ = write!(header, "Content-Type: {mime}\r\n\r\n");
-    write_all_bounded(socket, header.as_bytes(), watch, cancel, timeout)
+    write_all_bounded(socket, header.as_bytes(), watch, cancel, meta.timeout)
         .map_err(|e| map_watch_io(e, cancel))
 }
 fn write_chunk(

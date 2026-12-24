@@ -1,12 +1,22 @@
-use super::{Mailbox, Message, WindowContext};
+use super::{DetachedBlob, Mailbox, Message, WindowContext};
+use crate::instance::Blob;
 use crate::ledger::Resource;
+use crate::scope::{EventScope, GenerationExt};
 use iris_api::v2::{ErrorCode, Generation, HostCommand, Id, MESSAGE_LIMIT, Role};
 use iris_base::net::http_client::HttpCancel;
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 fn same(a: Generation, b: Generation) -> bool {
     a.media == b.media && a.seek == b.seek
 }
+pub(crate) struct WindowSendOpts {
+    pub request_cancel: Option<HttpCancel>,
+    pub user_initiated: bool,
+    pub scope: EventScope,
+}
+
 impl Mailbox {
     pub(crate) fn contexts(&self) -> (Generation, BTreeMap<Id, Generation>) {
         let state = self.lock();
@@ -19,23 +29,11 @@ impl Mailbox {
                 .collect(),
         )
     }
-    pub(crate) fn is_current(&self, window: Option<Id>, generation: Generation) -> bool {
-        let state = self.lock();
-        if self.cancel.is_cancelled() {
-            return false;
-        }
-        match window {
-            Some(id) => state
-                .windows
-                .get(&id)
-                .is_some_and(|scope| scope.ready && scope.generation == generation),
-            None => same(state.generation, generation),
-        }
-    }
-    pub(crate) fn current_context_generation(
+    pub(crate) fn current_generation_for_scope(
         &self,
         window: Option<Id>,
         generation: Generation,
+        scope: EventScope,
     ) -> Option<Generation> {
         let state = self.lock();
         if self.cancel.is_cancelled() {
@@ -45,9 +43,14 @@ impl Mailbox {
             Some(id) => state
                 .windows
                 .get(&id)
-                .filter(|scope| scope.ready && scope.generation.context == generation.context)
-                .map(|scope| scope.generation),
-            None => (state.generation.context == generation.context).then_some(state.generation),
+                .filter(|win| win.ready && scope.matches(generation, win.generation))
+                .map(|win| win.generation),
+            None => match scope {
+                EventScope::Exact => same(state.generation, generation).then_some(generation),
+                EventScope::MediaScoped | EventScope::ContextScoped => scope
+                    .matches(generation, state.generation)
+                    .then_some(state.generation),
+            },
         }
     }
     pub(crate) fn is_update_deliverable(
@@ -56,13 +59,24 @@ impl Mailbox {
         generation: Generation,
         commands: &[HostCommand],
     ) -> bool {
-        if self.is_current(window, generation) {
+        if self
+            .current_generation_for_scope(window, generation, EventScope::Exact)
+            .is_some()
+        {
             return true;
         }
-        window.is_some()
-            && self
-                .current_context_generation(window, generation)
-                .is_some()
+        if window.is_none() {
+            return false;
+        }
+        if self
+            .current_generation_for_scope(window, generation, EventScope::MediaScoped)
+            .is_some()
+            && commands.iter().any(is_media_deliverable_command)
+        {
+            return true;
+        }
+        self.current_generation_for_scope(window, generation, EventScope::ContextScoped)
+            .is_some()
             && commands.iter().any(is_context_deliverable_command)
     }
     pub(crate) fn is_session_current(&self, generation: Generation) -> Option<Generation> {
@@ -180,6 +194,7 @@ impl Mailbox {
             bytes,
             initialization: false,
             user_initiated: false,
+            scope: EventScope::Exact,
             request_cancel: None,
             generation,
             window: Some(window),
@@ -208,15 +223,10 @@ impl Mailbox {
                 return Err(ErrorCode::Backpressure);
             }
             let old = scope.generation;
-            // A new medium starts its own seek/context counters. Within one
-            // medium both counters remain monotonic.
-            if generation.media < old.media
-                || generation == old
-                || (generation.media == old.media
-                    && (generation.seek < old.seek || generation.context < old.context))
-            {
+            if !old.can_advance_to(generation) {
                 return Err(ErrorCode::StaleHandle);
             }
+            let media_changed = generation.media != old.media;
             let context_changed = generation.context != old.context;
             scope.generation = generation;
             scope.ready = false;
@@ -226,9 +236,15 @@ impl Mailbox {
             } else {
                 None
             };
-            state.events.retain(|m| m.window() != Some(window));
+            state.events.retain(|m| {
+                m.window() != Some(window)
+                    || m.delivery_scope()
+                        .survives_advance(media_changed, context_changed)
+            });
             state.completions.retain(|m| {
-                m.window() != Some(window) || (!context_changed && m.is_context_scoped())
+                m.window() != Some(window)
+                    || m.delivery_scope()
+                        .survives_advance(media_changed, context_changed)
             });
             state.sweep = true;
             (cancel, context_cancel)
@@ -329,19 +345,33 @@ impl Mailbox {
                     | iris_api::v2::HostEvent::ModalSubmit { .. }
                     | iris_api::v2::HostEvent::SourceEntryAction { .. }
             );
-        self.send_window_trusted(window, generation, bytes, request_cancel, user_initiated)
+        let scope = crate::scope::event_scope(&body);
+        self.send_window_trusted_with_attachment(
+            window,
+            generation,
+            bytes,
+            WindowSendOpts {
+                request_cancel,
+                user_initiated,
+                scope,
+            },
+            None,
+        )
     }
 
-    /// Trusted internal path for host callers (`runtime::Control`) that already
-    /// filtered and serialized a typed `HostEvent` and computed `user_initiated`.
-    pub(crate) fn send_window_trusted(
+    pub(crate) fn send_window_trusted_with_attachment(
         &self,
         window: Id,
         generation: Generation,
         bytes: Vec<u8>,
-        request_cancel: Option<HttpCancel>,
-        user_initiated: bool,
+        opts: WindowSendOpts,
+        attachment: Option<(Id, DetachedBlob)>,
     ) -> Result<(), ErrorCode> {
+        let WindowSendOpts {
+            request_cancel,
+            user_initiated,
+            scope,
+        } = opts;
         if request_cancel
             .as_ref()
             .is_some_and(HttpCancel::is_cancelled)
@@ -359,27 +389,49 @@ impl Mailbox {
         if self.cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
         }
-        let scope = state.windows.get(&window).ok_or(ErrorCode::StaleHandle)?;
-        if scope.generation != generation {
+        let win_scope = state.windows.get(&window).ok_or(ErrorCode::StaleHandle)?;
+        if !scope.matches(generation, win_scope.generation) {
             return Err(ErrorCode::StaleHandle);
         }
-        if !scope.ready || state.events.len() >= 32 {
+        if !win_scope.ready || state.events.len() >= 32 {
             return Err(ErrorCode::Backpressure);
         }
         state.events.push_back(Message::Event {
             bytes,
             initialization: false,
             user_initiated,
+            scope,
             request_cancel,
             generation,
             window: Some(window),
             read: None,
-            attachment: None,
+            attachment,
             _memory: memory,
         });
         self.changed.notify_one();
         Ok(())
     }
+
+    pub(crate) fn pending_work_count(&self) -> usize {
+        let state = self.lock();
+        state.events.len()
+            + state.completions.len()
+            + state.closed.len()
+            + state.reads.len()
+            + self.outstanding.load(Ordering::Acquire)
+            + usize::from(self.in_callback.load(Ordering::Acquire))
+    }
+}
+
+fn is_media_deliverable_command(command: &HostCommand) -> bool {
+    matches!(
+        command,
+        HostCommand::UpdateManifest { .. }
+            | HostCommand::UpdateStreamContext { .. }
+            | HostCommand::SubmitTranslatedSubtitle { .. }
+            | HostCommand::SetWorkbenchRegion { .. }
+            | HostCommand::ExecuteScopedSubtitleTransfer { .. }
+    )
 }
 
 fn is_context_deliverable_command(command: &HostCommand) -> bool {
@@ -396,7 +448,11 @@ fn is_context_deliverable_command(command: &HostCommand) -> bool {
             | HostCommand::CloseModal { .. }
             | HostCommand::SetTheme { .. }
             | HostCommand::SetPreset { .. }
+            | HostCommand::SetWorkbenchRegion { .. }
             | HostCommand::SetSources { .. }
+            | HostCommand::PublishSourceSummaries { .. }
+            | HostCommand::ExecuteScopedSubtitleTransfer { .. }
+            | HostCommand::SubmitTranslatedSubtitle { .. }
             | HostCommand::Log { .. }
     )
 }
@@ -412,16 +468,37 @@ impl super::super::Actor {
             .open_window_with_trusted_event(window, generation, bytes)
     }
 
-    pub(crate) fn send_window_trusted(
+    pub(crate) fn send_window_trusted_with_blob(
         &self,
         window: Id,
         generation: Generation,
         bytes: Vec<u8>,
-        request_cancel: Option<HttpCancel>,
-        user_initiated: bool,
+        opts: WindowSendOpts,
+        attachment: Option<(Id, Arc<Blob>)>,
     ) -> Result<(), ErrorCode> {
+        let detached = match attachment {
+            Some((id, blob)) => Some((
+                id,
+                DetachedBlob::reserve(&self.shared.ledger, &self.shared.owner, blob)?,
+            )),
+            None => None,
+        };
         self.shared
-            .send_window_trusted(window, generation, bytes, request_cancel, user_initiated)
+            .send_window_trusted_with_attachment(window, generation, bytes, opts, detached)
+    }
+
+    pub(crate) fn pending_work_count(&self) -> usize {
+        // Read `in_callback` (Acquire) before locking `updates` so a callback
+        // finishing after `push_update` cannot hide an unpolled update.
+        let mailbox = self.shared.pending_work_count();
+        let updates = self
+            .updates
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .items
+            .len();
+        mailbox + updates
     }
 }
 

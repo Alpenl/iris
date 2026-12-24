@@ -5,6 +5,15 @@ use iris_core::keymap::{self, ConflictTarget, KeymapImportError, KeymapScheme};
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
 
+/// Whether shortcut recording replaces an existing binding slot or appends a new binding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShortcutRecordMode {
+    /// Replace a specific existing key binding (`Some(old_key)`) or the primary slot (`None`).
+    Replace(Option<String>),
+    /// Append an additional binding (or set the primary binding if currently unbound).
+    Add,
+}
+
 /// Typed domain result of recording one normalized keystroke for `target_id`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShortcutRecordOutcome {
@@ -20,6 +29,8 @@ pub enum ShortcutRecordOutcome {
         canonical: String,
         target: ConflictTarget,
     },
+    /// The candidate could not be saved. Existing bindings are unchanged.
+    SaveFailed,
     /// Chord bound and persisted to `keymap.json`; caller should rebind GPUI keys.
     Bound {
         display: String,
@@ -44,6 +55,7 @@ impl WorkbenchController {
         &mut self,
         target_id: &str,
         context_pred: &str,
+        mode: &ShortcutRecordMode,
         key: &str,
         modifiers_cmd: bool,
         modifiers_ctrl: bool,
@@ -61,7 +73,7 @@ impl WorkbenchController {
         ) else {
             return ShortcutRecordOutcome::Ignored;
         };
-        self.record_normalized_shortcut(target_id, context_pred, &spec, is_macos)
+        self.record_normalized_shortcut(target_id, context_pred, mode, &spec, is_macos)
     }
 
     /// Evaluates an already-normalized portable shortcut spec (e.g. `"secondary-k"`, `"escape"`).
@@ -69,6 +81,7 @@ impl WorkbenchController {
         &mut self,
         target_id: &str,
         context_pred: &str,
+        mode: &ShortcutRecordMode,
         spec: &str,
         is_macos: bool,
     ) -> ShortcutRecordOutcome {
@@ -95,27 +108,72 @@ impl WorkbenchController {
                 target: conflict,
             };
         }
-        self.keymap.set_binding(target_id, canonical);
+        let ok = match mode {
+            ShortcutRecordMode::Replace(Some(old_key)) => {
+                self.keymap.replace_binding(target_id, old_key, canonical)
+            }
+            ShortcutRecordMode::Replace(None) => self.keymap.set_binding(target_id, canonical),
+            ShortcutRecordMode::Add => self.keymap.add_binding(target_id, canonical),
+        };
+        if !ok {
+            return ShortcutRecordOutcome::SaveFailed;
+        }
         ShortcutRecordOutcome::Bound {
             display,
             changes: Self::keymap_domain_changes(),
         }
     }
 
-    pub fn unbind_shortcut(&mut self, target_id: &str) -> WorkbenchDomainChanges {
-        self.keymap.unbind(target_id);
-        Self::keymap_domain_changes()
+    pub fn add_shortcut_binding(
+        &mut self,
+        target_id: &str,
+        canonical: &str,
+    ) -> Option<WorkbenchDomainChanges> {
+        self.keymap
+            .add_binding(target_id, canonical.to_string())
+            .then(Self::keymap_domain_changes)
+    }
+
+    pub fn remove_shortcut_binding(
+        &mut self,
+        target_id: &str,
+        keystroke: &str,
+    ) -> Option<WorkbenchDomainChanges> {
+        self.keymap
+            .remove_binding(target_id, keystroke)
+            .then(Self::keymap_domain_changes)
+    }
+
+    pub fn unbind_shortcut(&mut self, target_id: &str) -> Option<WorkbenchDomainChanges> {
+        self.keymap
+            .unbind(target_id)
+            .then(Self::keymap_domain_changes)
     }
 
     pub fn force_override_shortcut(
         &mut self,
         target_id: &str,
         context_pred: &str,
+        mode: &ShortcutRecordMode,
         canonical: &str,
     ) -> Option<WorkbenchDomainChanges> {
-        self.keymap
-            .force_set_binding(target_id, context_pred, canonical.to_string())
-            .then(Self::keymap_domain_changes)
+        let ok = match mode {
+            ShortcutRecordMode::Replace(Some(old_key)) => self.keymap.force_replace_binding(
+                target_id,
+                context_pred,
+                old_key,
+                canonical.to_string(),
+            ),
+            ShortcutRecordMode::Replace(None) => {
+                self.keymap
+                    .force_set_binding(target_id, context_pred, canonical.to_string())
+            }
+            ShortcutRecordMode::Add => {
+                self.keymap
+                    .force_add_binding(target_id, context_pred, canonical.to_string())
+            }
+        };
+        ok.then(Self::keymap_domain_changes)
     }
 
     pub fn export_keymap_json(&self) -> Result<String, String> {
@@ -158,19 +216,20 @@ impl WorkbenchController {
         Ok((count, Self::keymap_domain_changes()))
     }
 
-    pub fn reset_shortcut_binding(&mut self, target_id: &str) -> WorkbenchDomainChanges {
-        self.keymap.reset_binding(target_id);
-        Self::keymap_domain_changes()
+    pub fn reset_shortcut_binding(&mut self, target_id: &str) -> Option<WorkbenchDomainChanges> {
+        self.keymap
+            .reset_binding(target_id)
+            .then(Self::keymap_domain_changes)
     }
 
-    pub fn reset_all_shortcuts(&mut self) -> WorkbenchDomainChanges {
-        self.keymap.reset_all();
-        Self::keymap_domain_changes()
+    pub fn reset_all_shortcuts(&mut self) -> Option<WorkbenchDomainChanges> {
+        self.keymap.reset_all().then(Self::keymap_domain_changes)
     }
 
-    pub fn set_keymap_scheme(&mut self, scheme: KeymapScheme) -> WorkbenchDomainChanges {
-        self.keymap.set_scheme(scheme);
-        Self::keymap_domain_changes()
+    pub fn set_keymap_scheme(&mut self, scheme: KeymapScheme) -> Option<WorkbenchDomainChanges> {
+        self.keymap
+            .set_scheme(scheme)
+            .then(Self::keymap_domain_changes)
     }
 
     const fn keymap_domain_changes() -> WorkbenchDomainChanges {

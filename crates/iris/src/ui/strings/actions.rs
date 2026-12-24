@@ -77,9 +77,10 @@ pub(crate) fn action_title(locale: UiLocale, id: &str) -> &'static str {
         "speed_down" => locale.pick("减速播放", "Decrease Speed"),
         "speed_up" => locale.pick("加速播放", "Increase Speed"),
         "reset_speed" => locale.pick("恢复原速 (1.0×)", "Reset Speed (1.0×)"),
+        "hold_speed_boost" => locale.pick("按住临时倍速", "Hold for Temporary Speed"),
         "toggle_loop" => locale.pick("切换单曲循环", "Toggle Loop"),
         "cycle_playback_mode" => locale.pick("切换播放循环模式", "Cycle Playback Loop Mode"),
-        "cycle_ab_loop" => locale.pick("设置 A / B 点或清除区间", "Set / Clear A-B Loop"),
+        "cycle_ab_loop" => locale.pick("设置或调整 A / B 点", "Set or Adjust A-B Loop"),
         "clear_ab_loop" => locale.pick("清除 A-B 循环", "Clear A-B Loop"),
         "prev_chapter" => locale.pick("上一章节", "Previous Chapter"),
         "next_chapter" => locale.pick("下一章节", "Next Chapter"),
@@ -159,6 +160,8 @@ pub(crate) fn action_title(locale: UiLocale, id: &str) -> &'static str {
         "new_window" => locale.pick("新建窗口", "New Window"),
         "toggle_directory" => locale.pick("展开 / 收起侧栏", "Toggle Sidebar"),
         "toggle_fullscreen" => locale.pick("切换全屏", "Toggle Fullscreen"),
+        "fullscreen_display_1" => locale.pick("在显示器 1 全屏", "Fullscreen on Display 1"),
+        "fullscreen_display_2" => locale.pick("在显示器 2 全屏", "Fullscreen on Display 2"),
         "ui_size_up" => locale.pick("放大界面", "Increase Interface Size"),
         "ui_size_down" => locale.pick("缩小界面", "Decrease Interface Size"),
         "ui_size_reset" => locale.pick("恢复标准大小", "Reset Interface Size"),
@@ -166,6 +169,7 @@ pub(crate) fn action_title(locale: UiLocale, id: &str) -> &'static str {
         "toggle_always_on_top" => locale.pick("切换窗口置顶", "Toggle Always on Top"),
         "toggle_window_frame" => locale.pick("切换无边框窗口", "Toggle Frameless Window"),
         "toggle_info" => media_info_label(locale),
+        "toggle_stats_hud" => locale.pick("统计信息浮层", "Toggle Stats HUD"),
         "cycle_preset" => locale.pick("循环切换工作区预设", "Cycle Workspace Preset"),
         "toggle_privacy_mode" => locale.pick("切换隐私模式", "Toggle Privacy Mode"),
         "open_palette" => locale.pick("打开命令面板…", "Command Palette…"),
@@ -187,6 +191,9 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
         "speed_down" => "speed slower rate js jiansu beisu",
         "speed_up" => "speed faster rate js jiasu beisu",
         "reset_speed" => "speed reset normal 1x ys yuansu",
+        "hold_speed_boost" => {
+            "speed boost hold temporary fast 2x 2.5x 3x anzhulinshibeisu beisu jiasu 按住 临时 倍速 加速"
+        }
         "toggle_loop" => "loop repeat xh xunhuan danqu",
         "cycle_playback_mode" => {
             "loop repeat shuffle next mode playback xh xunhuan suiji lianbo bofang moshi"
@@ -262,6 +269,8 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
         "new_window" => "new window multi open xjck xinjian chuangkou",
         "toggle_directory" => "sidebar directory panel cl celan mulu",
         "toggle_fullscreen" => "fullscreen qp quanping",
+        "fullscreen_display_1" => "fullscreen display monitor screen 1 xianshiqi quanping",
+        "fullscreen_display_2" => "fullscreen display monitor screen 2 xianshiqi quanping",
         "ui_size_up" => "ui scale zoom in larger 界面 缩放 放大 字号 jiemian fangda",
         "ui_size_down" => "ui scale zoom out smaller 界面 缩放 缩小 字号 jiemian suoxiao",
         "ui_size_reset" => "ui scale zoom reset default 界面 缩放 重置 恢复 标准 jiemian huifu",
@@ -274,6 +283,9 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
         }
         "toggle_info" => {
             "info stats media codec fps photo image exif metadata camera lens exposure aperture shutter focal length iso 照片信息 图片详情 拍摄参数 相机 镜头 光圈 快门 焦距 感光度 拍摄时间 元数据 xq xiangqing tongji"
+        }
+        "toggle_stats_hud" => {
+            "stats hud overlay osd info fps bitrate codec drop frame transparent text 统计信息 统计信息浮层 浮层 透明 文字 帧率 码率 丢帧 tjxx fc"
         }
         "cycle_preset" => "preset workspace mode layout cycle ys yushe gongzuoqu moshi",
         "toggle_privacy_mode" => "privacy incognito private history clear ys yinsi wuhen lishi",
@@ -324,6 +336,7 @@ mod tests {
         for loc in [UiLocale::ZhHans, UiLocale::En] {
             for (id, queries) in [
                 ("toggle_info", ["EXIF", "photo metadata", "拍摄参数"]),
+                ("toggle_stats_hud", ["stats hud", "overlay", "统计信息"]),
                 ("toggle_image_size", ["100%", "actual size", "原图"]),
                 ("fit_image", ["fit window", "reset zoom", "适应窗口"]),
                 ("toggle_filmstrip", ["thumbnails", "filmstrip", "缩略图"]),

@@ -13,7 +13,17 @@ use super::sidebar::{
     PlaylistFocusTarget, PlaylistNavKey, clamp_playlist_focus, initial_playlist_focus,
     step_playlist_focus,
 };
-use super::state::{BrowsePage, BuiltinDialog, ScrollbarDrag, ScrollbarTarget, settings_keys};
+use super::state::{
+    ActiveOverlayLayer, BrowsePage, BuiltinDialog, OverlayStackSnapshot, ScrollbarDrag,
+    ScrollbarTarget, settings_keys,
+};
+
+/// Shared keyboard navigation outcome across `ContextMenu`, `Popover`, and `AppMenu`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum MenuKeyAction {
+    Move(usize),
+    Activate(usize),
+}
 
 /// Pure cursor stepping helpers for flat lists and divider/header-bearing menus.
 pub(in crate::ui) struct ListCursor;
@@ -124,6 +134,37 @@ impl ListCursor {
             (0..len).find(|&i| is_selectable(i))
         }
     }
+
+    /// Unified keyboard navigation (`up`, `down`, `home`, `end`, `enter`, optional `space`)
+    /// shared across `ContextMenu`, `Popover`, and `AppMenu`.
+    pub(in crate::ui) fn handle_menu_key<F>(
+        key: &str,
+        current: Option<usize>,
+        len: usize,
+        allow_space_activate: bool,
+        mut is_selectable: F,
+    ) -> Option<MenuKeyAction>
+    where
+        F: FnMut(usize) -> bool,
+    {
+        match key {
+            "up" | "down" => {
+                let delta = if key == "down" { 1 } else { -1 };
+                Self::skip_non_selectable(current, delta, len, is_selectable)
+                    .map(MenuKeyAction::Move)
+            }
+            "home" | "end" => {
+                Self::edge_selectable(key == "end", len, is_selectable).map(MenuKeyAction::Move)
+            }
+            "enter" => current
+                .filter(|&ix| ix < len && is_selectable(ix))
+                .map(MenuKeyAction::Activate),
+            "space" if allow_space_activate => current
+                .filter(|&ix| ix < len && is_selectable(ix))
+                .map(MenuKeyAction::Activate),
+            _ => None,
+        }
+    }
 }
 
 /// Top-most active surface owning `#root` keyboard navigation under the 5-Layer Priority Stack.
@@ -132,13 +173,15 @@ pub(in crate::ui) enum RootNavLayer {
     /// Layer 1 (`ShortcutRecorder`) or Layer 2 (active `TextInput`) owns the keystroke.
     Blocked,
     HostConsent,
+    TrustedWorkbenchModal,
+    WorkbenchEntryMenu,
     PluginModal,
     BuiltinDialog,
     Palette,
     Settings,
     ContextMenu,
-    Popover,
     AppMenu,
+    Popover,
     Workspace,
 }
 
@@ -147,38 +190,40 @@ pub(in crate::ui) enum RootNavLayer {
 pub(in crate::ui) struct RootNavSnapshot {
     pub(in crate::ui) recording_shortcut: bool,
     pub(in crate::ui) text_input_focused: bool,
-    pub(in crate::ui) has_host_consent: bool,
-    pub(in crate::ui) has_plugin_modal: bool,
-    pub(in crate::ui) has_builtin_dialog: bool,
-    pub(in crate::ui) palette_open: bool,
-    pub(in crate::ui) settings_open: bool,
-    pub(in crate::ui) has_context_menu: bool,
-    pub(in crate::ui) has_popover: bool,
-    pub(in crate::ui) has_app_menu: bool,
+    pub(in crate::ui) overlays: OverlayStackSnapshot,
 }
 
-/// Resolves which surface owns `#root` key navigation in strict reverse Z-order.
+/// Resolves which surface owns `#root` key navigation in strict reverse Z-order,
+/// derived from the single [`OverlayStackSnapshot::top_layer`] truth source.
 pub(in crate::ui) fn resolve_root_nav_layer(s: RootNavSnapshot) -> RootNavLayer {
+    let top = s.overlays.top_layer();
+    // Trusted host security prompts preempt all lower surfaces, including transient
+    // text-input or shortcut-recorder focus before focus reconciliation completes.
+    match top {
+        Some(ActiveOverlayLayer::HostConsent) => return RootNavLayer::HostConsent,
+        Some(ActiveOverlayLayer::TrustedWorkbenchModal) => {
+            return RootNavLayer::TrustedWorkbenchModal;
+        }
+        Some(ActiveOverlayLayer::WorkbenchEntryMenu) => return RootNavLayer::WorkbenchEntryMenu,
+        _ => {}
+    }
     if s.recording_shortcut || s.text_input_focused {
-        RootNavLayer::Blocked
-    } else if s.has_host_consent {
-        RootNavLayer::HostConsent
-    } else if s.has_plugin_modal {
-        RootNavLayer::PluginModal
-    } else if s.has_builtin_dialog {
-        RootNavLayer::BuiltinDialog
-    } else if s.palette_open {
-        RootNavLayer::Palette
-    } else if s.settings_open {
-        RootNavLayer::Settings
-    } else if s.has_context_menu {
-        RootNavLayer::ContextMenu
-    } else if s.has_popover {
-        RootNavLayer::Popover
-    } else if s.has_app_menu {
-        RootNavLayer::AppMenu
-    } else {
-        RootNavLayer::Workspace
+        return RootNavLayer::Blocked;
+    }
+    match top {
+        Some(ActiveOverlayLayer::FloatingPluginModal) => RootNavLayer::PluginModal,
+        Some(ActiveOverlayLayer::BuiltinDialog) => RootNavLayer::BuiltinDialog,
+        Some(ActiveOverlayLayer::Palette) => RootNavLayer::Palette,
+        Some(ActiveOverlayLayer::Settings) => RootNavLayer::Settings,
+        Some(ActiveOverlayLayer::ContextMenu) => RootNavLayer::ContextMenu,
+        Some(ActiveOverlayLayer::AppMenu) => RootNavLayer::AppMenu,
+        Some(ActiveOverlayLayer::Popover) => RootNavLayer::Popover,
+        Some(
+            ActiveOverlayLayer::HostConsent
+            | ActiveOverlayLayer::TrustedWorkbenchModal
+            | ActiveOverlayLayer::WorkbenchEntryMenu,
+        ) => unreachable!("trusted security layers resolved above"),
+        None => RootNavLayer::Workspace,
     }
 }
 
@@ -275,17 +320,17 @@ impl WindowShell {
             (
                 f32::from(b.origin.y),
                 f32::from(b.size.height),
-                f32::from(st.base_handle.max_offset().height),
+                f32::from(st.base_handle.max_offset().y),
                 st.base_handle.offset().x,
             )
         };
         let local_y = f32::from(ev.position.y) - track_top_y;
         let next_y = scrollbar_offset_for_pointer(local_y, view_h, max_y, drag.grab_offset);
-        handle
-            .0
-            .borrow()
-            .base_handle
-            .set_offset(point(cur_x, px(next_y)));
+        {
+            let mut st = handle.0.borrow_mut();
+            st.deferred_scroll_to_item = None;
+            st.base_handle.set_offset(point(cur_x, px(next_y)));
+        }
         self.notify_ui(cx);
         true
     }
@@ -310,14 +355,7 @@ impl WindowShell {
         let layer = resolve_root_nav_layer(RootNavSnapshot {
             recording_shortcut: self.overlays.recording_shortcut.is_some(),
             text_input_focused: self.text_inputs.is_any_focused(window),
-            has_host_consent: self.has_host_consent(),
-            has_plugin_modal: self.has_floating_plugin_modal(),
-            has_builtin_dialog: self.overlays.dialog.is_some(),
-            palette_open: self.overlays.palette_open,
-            settings_open: self.overlays.settings_open,
-            has_context_menu: self.overlays.context_menu.is_some(),
-            has_popover: self.overlays.popover.is_some(),
-            has_app_menu: self.app_menu_visible(),
+            overlays: self.overlay_stack_snapshot(),
         });
 
         if layer == RootNavLayer::Settings
@@ -359,7 +397,10 @@ impl WindowShell {
         }
 
         let handled = match layer {
-            RootNavLayer::Blocked | RootNavLayer::Palette => false,
+            RootNavLayer::Blocked
+            | RootNavLayer::Palette
+            | RootNavLayer::TrustedWorkbenchModal
+            | RootNavLayer::WorkbenchEntryMenu => false,
             RootNavLayer::Workspace => {
                 if self.sidebar_kb_nav_active() {
                     self.handle_sidebar_workspace_key(key, window, cx)
@@ -445,14 +486,9 @@ impl WindowShell {
             return;
         };
         self.catalog_ui.dir_focus_index = Some(next);
-        let strategy = if next == 0 {
-            ScrollStrategy::Top
-        } else if next + 1 == len || delta > 0 {
-            ScrollStrategy::Bottom
-        } else {
-            ScrollStrategy::Top
-        };
-        self.catalog_ui.dir_scroll.scroll_to_item(next, strategy);
+        self.catalog_ui
+            .dir_scroll
+            .scroll_to_item(next, ScrollStrategy::Nearest);
         self.notify_ui(cx);
     }
 
@@ -500,7 +536,7 @@ impl WindowShell {
     pub(in crate::ui) fn sidebar_grid_nav_active(&self) -> bool {
         self.sidebar_kb_nav_active()
             && self.app.sidebar_mode() == SidebarMode::Playlist
-            && self.app.playlist_page().number_grid
+            && self.app.playlist_view().number_grid()
     }
 
     pub(in crate::ui) fn activate_sidebar_kb_nav(&mut self) {
@@ -528,8 +564,10 @@ impl WindowShell {
                 }
             }
             SidebarMode::Playlist => {
-                let page = self.app.playlist_page();
-                let next = initial_playlist_focus(&page, self.catalog_ui.playlist_focus);
+                let next = {
+                    let view = self.app.playlist_view();
+                    initial_playlist_focus(&view, self.catalog_ui.playlist_focus)
+                };
                 self.catalog_ui.playlist_focus = next;
                 if let Some(target) = next {
                     self.scroll_playlist_to_target(target, ScrollStrategy::Center);
@@ -538,16 +576,29 @@ impl WindowShell {
         }
     }
 
-    fn switch_visible_sidebar_mode(
+    pub(in crate::ui) fn switch_visible_sidebar_mode(
         &mut self,
         target_mode: SidebarMode,
+        reset_browse_home_if_same: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.catalog_ui.source_tab_dropdown_open = false;
         self.plugin_ui.active_slider_drag = None;
+        self.cancel_inline_plugin_form(Some(window), cx);
+        if reset_browse_home_if_same
+            && target_mode == SidebarMode::Browse
+            && self.app.sidebar_mode() == target_mode
+        {
+            // Clicking 浏览 again goes back to its root.
+            self.catalog_ui.browse_page = BrowsePage::Home;
+            self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
+        }
         self.app.set_sidebar_mode(target_mode);
-        self.sync_sidebar_kb_cursor();
+        if self.catalog_ui.sidebar_kb_active {
+            self.sync_sidebar_kb_cursor();
+        }
+        self.sync_exclusive_sidebar_location(cx);
         self.sync_view_timer(cx);
         self.reconcile_input_focus(window, cx);
         self.broadcast_workspace_changed_now(Some(window), cx);
@@ -565,7 +616,7 @@ impl WindowShell {
             "2" => SidebarMode::Browse,
             _ => return false,
         };
-        self.switch_visible_sidebar_mode(target_mode, window, cx);
+        self.switch_visible_sidebar_mode(target_mode, false, window, cx);
         true
     }
 
@@ -581,24 +632,20 @@ impl WindowShell {
             .position(|&m| m == self.app.sidebar_mode())
             .unwrap_or(0);
         let next = (cur as isize + delta).rem_euclid(tabs.len() as isize) as usize;
-        self.switch_visible_sidebar_mode(tabs[next], window, cx);
+        self.switch_visible_sidebar_mode(tabs[next], false, window, cx);
         true
     }
 
     fn move_playlist_focus(&mut self, nav_key: PlaylistNavKey, cx: &mut Context<Self>) {
-        let page = self.app.playlist_page();
-        let Some(next) = step_playlist_focus(&page, self.catalog_ui.playlist_focus, nav_key) else {
+        let Some(next) = ({
+            let view = self.app.playlist_view();
+            step_playlist_focus(&view, self.catalog_ui.playlist_focus, nav_key)
+        }) else {
             self.catalog_ui.playlist_focus = None;
             return;
         };
         self.catalog_ui.playlist_focus = Some(next);
-        let strategy = match nav_key {
-            PlaylistNavKey::Home | PlaylistNavKey::Up | PlaylistNavKey::Left => ScrollStrategy::Top,
-            PlaylistNavKey::End | PlaylistNavKey::Down | PlaylistNavKey::Right => {
-                ScrollStrategy::Bottom
-            }
-        };
-        self.scroll_playlist_to_target(next, strategy);
+        self.scroll_playlist_to_target(next, ScrollStrategy::Nearest);
         self.notify_ui(cx);
     }
 
@@ -664,7 +711,7 @@ impl WindowShell {
             }
             SidebarMode::Browse => false,
             SidebarMode::Playlist => {
-                let page = self.app.playlist_page();
+                let number_grid = self.app.playlist_view().number_grid();
                 match key {
                     "up" => {
                         self.move_playlist_focus(PlaylistNavKey::Up, cx);
@@ -674,11 +721,11 @@ impl WindowShell {
                         self.move_playlist_focus(PlaylistNavKey::Down, cx);
                         true
                     }
-                    "left" if page.number_grid => {
+                    "left" if number_grid => {
                         self.move_playlist_focus(PlaylistNavKey::Left, cx);
                         true
                     }
-                    "right" if page.number_grid => {
+                    "right" if number_grid => {
                         self.move_playlist_focus(PlaylistNavKey::Right, cx);
                         true
                     }
@@ -691,32 +738,42 @@ impl WindowShell {
                         true
                     }
                     "enter" => {
-                        let target = clamp_playlist_focus(&page, self.catalog_ui.playlist_focus)
-                            .or_else(|| initial_playlist_focus(&page, None));
-                        match target {
-                            Some(PlaylistFocusTarget::Queue(qix)) => {
-                                self.play_queue_row(qix, cx);
-                            }
-                            Some(PlaylistFocusTarget::Source(six)) => {
-                                if let Some(row) = page.source_rows.get(six).cloned() {
-                                    self.open_playlist_target(row.target, row.title, cx);
+                        let action = {
+                            let view = self.app.playlist_view();
+                            let target =
+                                clamp_playlist_focus(&view, self.catalog_ui.playlist_focus)
+                                    .or_else(|| initial_playlist_focus(&view, None));
+                            match target {
+                                Some(PlaylistFocusTarget::Queue(qix)) => Some(Ok(qix)),
+                                Some(PlaylistFocusTarget::Source(six)) => {
+                                    view.source_row(six).map(Err)
                                 }
+                                None => None,
                             }
+                        };
+                        match action {
+                            Some(Ok(qix)) => self.play_queue_row(qix, cx),
+                            Some(Err(row)) => self.open_playlist_target(row.target, row.title, cx),
                             None => {}
                         }
                         true
                     }
                     "backspace" | "delete" => {
-                        if let Some(PlaylistFocusTarget::Queue(qix)) =
-                            clamp_playlist_focus(&page, self.catalog_ui.playlist_focus)
-                        {
+                        let target = {
+                            let view = self.app.playlist_view();
+                            clamp_playlist_focus(&view, self.catalog_ui.playlist_focus)
+                        };
+                        if let Some(PlaylistFocusTarget::Queue(qix)) = target {
                             self.app.remove_queue_at(qix);
-                            let next_page = self.app.playlist_page();
-                            self.catalog_ui.playlist_focus = clamp_playlist_focus(
-                                &next_page,
-                                Some(PlaylistFocusTarget::Queue(qix)),
-                            )
-                            .or_else(|| initial_playlist_focus(&next_page, None));
+                            let next = {
+                                let next_view = self.app.playlist_view();
+                                clamp_playlist_focus(
+                                    &next_view,
+                                    Some(PlaylistFocusTarget::Queue(qix)),
+                                )
+                                .or_else(|| initial_playlist_focus(&next_view, None))
+                            };
+                            self.catalog_ui.playlist_focus = next;
                             self.broadcast_queue_changed_now(Some(window), cx);
                             self.notify_ui(cx);
                         }
@@ -777,33 +834,118 @@ impl WindowShell {
 #[cfg(test)]
 mod tests {
     use super::{
-        RootNavLayer, RootNavSnapshot, is_settings_tab_shortcut_modifier, resolve_root_nav_layer,
+        ListCursor, MenuKeyAction, OverlayStackSnapshot, RootNavLayer, RootNavSnapshot,
+        is_settings_tab_shortcut_modifier, resolve_root_nav_layer,
     };
 
     #[test]
-    fn app_menu_root_nav_layer_sits_below_modals_and_above_workspace() {
+    fn app_menu_and_trusted_modals_match_overlay_stack_z_order() {
         assert_eq!(
             resolve_root_nav_layer(RootNavSnapshot {
-                has_app_menu: true,
+                overlays: OverlayStackSnapshot {
+                    has_app_menu: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            RootNavLayer::AppMenu
+        );
+        // AppMenu outranks Popover identically to render stacking and Esc dismissal.
+        assert_eq!(
+            resolve_root_nav_layer(RootNavSnapshot {
+                overlays: OverlayStackSnapshot {
+                    has_popover: true,
+                    has_app_menu: true,
+                    ..Default::default()
+                },
                 ..Default::default()
             }),
             RootNavLayer::AppMenu
         );
         assert_eq!(
             resolve_root_nav_layer(RootNavSnapshot {
-                has_popover: true,
-                has_app_menu: true,
+                text_input_focused: true,
+                overlays: OverlayStackSnapshot {
+                    has_app_menu: true,
+                    ..Default::default()
+                },
                 ..Default::default()
             }),
-            RootNavLayer::Popover
+            RootNavLayer::Blocked
+        );
+        // Trusted workbench modals & entry menus preempt all lower modals, menus, and text inputs.
+        assert_eq!(
+            resolve_root_nav_layer(RootNavSnapshot {
+                recording_shortcut: true,
+                text_input_focused: true,
+                overlays: OverlayStackSnapshot {
+                    has_trusted_workbench_modal: true,
+                    has_floating_plugin_modal: true,
+                    has_builtin_dialog: true,
+                    settings_open: true,
+                    ..Default::default()
+                },
+            }),
+            RootNavLayer::TrustedWorkbenchModal
         );
         assert_eq!(
             resolve_root_nav_layer(RootNavSnapshot {
                 text_input_focused: true,
-                has_app_menu: true,
+                overlays: OverlayStackSnapshot {
+                    has_workbench_entry_menu: true,
+                    has_builtin_dialog: true,
+                    has_app_menu: true,
+                    ..Default::default()
+                },
                 ..Default::default()
             }),
-            RootNavLayer::Blocked
+            RootNavLayer::WorkbenchEntryMenu
+        );
+        // HostConsent outranks TrustedWorkbenchModal & WorkbenchEntryMenu.
+        assert_eq!(
+            resolve_root_nav_layer(RootNavSnapshot {
+                overlays: OverlayStackSnapshot {
+                    has_host_consent: true,
+                    has_trusted_workbench_modal: true,
+                    has_workbench_entry_menu: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            RootNavLayer::HostConsent
+        );
+    }
+
+    #[test]
+    fn list_cursor_menu_key_helper_steps_and_activates_selectables() {
+        let items = [false, true, false, true];
+        assert_eq!(
+            ListCursor::handle_menu_key("down", None, items.len(), false, |i| items[i]),
+            Some(MenuKeyAction::Move(1))
+        );
+        assert_eq!(
+            ListCursor::handle_menu_key("down", Some(1), items.len(), false, |i| items[i]),
+            Some(MenuKeyAction::Move(3))
+        );
+        assert_eq!(
+            ListCursor::handle_menu_key("home", Some(3), items.len(), false, |i| items[i]),
+            Some(MenuKeyAction::Move(1))
+        );
+        assert_eq!(
+            ListCursor::handle_menu_key("enter", Some(3), items.len(), false, |i| items[i]),
+            Some(MenuKeyAction::Activate(3))
+        );
+        assert_eq!(
+            ListCursor::handle_menu_key("space", Some(3), items.len(), false, |i| items[i]),
+            None
+        );
+        assert_eq!(
+            ListCursor::handle_menu_key("space", Some(3), items.len(), true, |i| items[i]),
+            Some(MenuKeyAction::Activate(3))
+        );
+        assert_eq!(
+            ListCursor::handle_menu_key("enter", Some(0), items.len(), true, |i| items[i]),
+            None
         );
     }
 

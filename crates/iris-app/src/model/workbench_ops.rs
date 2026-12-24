@@ -4,6 +4,7 @@
 //! Single-controller workbench mutations live on [`crate::workbench::WorkbenchController`]
 //! via [`AppModel::workbench_mut`].
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Instant;
 
@@ -11,15 +12,22 @@ use iris_api::UiThemeSpec;
 use iris_api::v2::ErrorCode;
 use iris_core::backup::{BackupError, BackupSelection};
 use iris_core::catalog::SidebarMode;
+use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::player::Command;
 use iris_core::settings::{
     AutoUpdateMode, DockStyle, FitWindowToVideoPreference, Hwdec, OnEof, OsdAnchor, Settings,
-    SubLang, WindowFrame,
+    SubLang, TimelineVisibility, WindowFrame,
 };
+use iris_plugin_host::PluginStatus;
 
 use super::AppModel;
 use crate::playback::{PlaybackActionOutcome, SessionPort};
-use crate::plugins::{PluginBatchOutcome, PluginThemeOption, PluginThemeStatus};
+use crate::plugins::{
+    ActiveCustomWorkbench, AuxiliaryAction, DialCancelReason, PluginBatchOutcome,
+    PluginThemeOption, PluginThemeStatus, WorkbenchButtonState, WorkbenchConsentPrompt,
+    WorkbenchEnterOutcome, WorkbenchExitOutcome, WorkbenchExitReason, WorkbenchPageState,
+    WorkbenchRangeState, build_workbench_consent_prompt,
+};
 use crate::workbench::{BackupImportOutcome, WorkbenchDomainChanges};
 
 /// Structured error returned when selecting a UI theme is rejected by plugin permissions or validation.
@@ -44,6 +52,7 @@ impl std::error::Error for ThemeSelectError {}
 pub struct EffectiveShellConfig {
     pub frame: WindowFrame,
     pub dock_style: DockStyle,
+    pub timeline_visibility: TimelineVisibility,
     pub directory_open: bool,
     pub hide_dividers: bool,
     pub fit_window_to_video: bool,
@@ -60,6 +69,7 @@ impl EffectiveShellConfig {
         Self {
             frame,
             dock_style,
+            timeline_visibility: TimelineVisibility::Auto,
             directory_open: false,
             hide_dividers: frameless,
             fit_window_to_video: false,
@@ -78,6 +88,7 @@ impl EffectiveShellConfig {
         shell: Option<&iris_api::UiShellSpec>,
     ) -> Self {
         let mut cfg = Self::preset(settings.window_frame, settings.dock_style);
+        cfg.timeline_visibility = settings.timeline_visibility;
         cfg.directory_open = settings.directory_open;
         cfg.fit_window_to_video = settings.fit_window_to_video == FitWindowToVideoPreference::On;
         if let Some(shell) = shell {
@@ -113,25 +124,452 @@ pub struct ResetAppearanceOutcome {
 
 impl<S> AppModel<S> {
     /// Returns the currently active plugin theme specification, if a granted & enabled plugin
-    /// theme is selected and active.
+    /// theme is selected and active (always `None` in Safe Mode).
     pub fn active_plugin_theme(&self) -> Option<UiThemeSpec> {
+        if self.is_safe_mode() {
+            return None;
+        }
         self.plugins.active_theme()
     }
 
-    /// Returns the display name of the active plugin theme when one is currently active.
+    /// Returns the display name of the active plugin theme when one is currently active
+    /// (always `None` in Safe Mode).
     pub fn active_plugin_theme_name(&self) -> Option<String> {
+        if self.is_safe_mode() {
+            return None;
+        }
         self.plugins
             .active_theme_display_name(&self.workbench.settings.theme_id)
     }
 
     /// Single authoritative resolution of the active window shell configuration.
+    ///
+    /// Skips plugin theme hints in Safe Mode, and applies a window-local custom workbench
+    /// `frame_override` ONLY to this window's [`EffectiveShellConfig`] without ever
+    /// mutating persisted `settings.window_frame`.
     pub fn effective_shell_config(&self) -> EffectiveShellConfig {
-        EffectiveShellConfig::resolve_from_hints(
-            &self.workbench.settings,
+        let theme_shell = (!self.is_safe_mode())
+            .then(|| {
+                self.plugins
+                    .active_theme_summary()
+                    .and_then(|t| t.shell.as_ref())
+            })
+            .flatten();
+        let mut cfg =
+            EffectiveShellConfig::resolve_from_hints(&self.workbench.settings, theme_shell);
+        if let Some(frame) = self
+            .custom_workbench
+            .as_ref()
+            .and_then(|wb| wb.frame_override)
+        {
+            cfg.frame = frame;
+            if matches!(frame, WindowFrame::Frameless) {
+                cfg.hide_dividers = true;
+            }
+        }
+        cfg
+    }
+
+    /// Returns this window's active custom workbench state, if any (strictly window-local).
+    pub fn active_custom_workbench(&self) -> Option<&ActiveCustomWorkbench> {
+        self.custom_workbench.as_ref()
+    }
+
+    /// Mutable access to this window's active custom workbench state (dial, button, pages).
+    pub fn active_custom_workbench_mut(&mut self) -> Option<&mut ActiveCustomWorkbench> {
+        self.custom_workbench.as_mut()
+    }
+
+    /// Returns the non-blocking fault notice from the most recent custom workbench fallback, if any.
+    pub fn last_workbench_fault_notice(&self) -> Option<&str> {
+        self.last_workbench_fault_notice.as_deref()
+    }
+
+    /// Clears the last custom workbench fault notice after the UI acknowledges or dismisses it.
+    pub fn clear_workbench_fault_notice(&mut self) {
+        self.last_workbench_fault_notice = None;
+    }
+
+    /// Builds a host-derived, localized consent prompt from `plugin_id`'s validated
+    /// workbench bundle (`DerivedWorkbenchScope`) and granted permissions.
+    pub fn workbench_consent_prompt(&self, plugin_id: &str) -> Option<WorkbenchConsentPrompt> {
+        if self.is_safe_mode() {
+            return None;
+        }
+        let info = self.plugins.list().iter().find(|p| p.id == plugin_id)?;
+        if !info.enabled
+            || matches!(
+                info.status,
+                PluginStatus::Disabled | PluginStatus::Failed(_) | PluginStatus::FaultSuspended
+            )
+        {
+            return None;
+        }
+        let manifest = info
+            .binding
+            .as_ref()
+            .map(|b| b.manifest.as_ref())
+            .or(info.manifest.as_deref())?;
+        manifest.workbench.as_ref()?;
+        let bundle = self.plugins.workbench_bundle(plugin_id)?;
+        build_workbench_consent_prompt(info, manifest, &bundle, self.active_locale)
+    }
+
+    fn resolve_bundle_locale_tag(
+        &self,
+        bundle: &iris_plugin_host::ValidatedWorkbenchBundle,
+    ) -> String {
+        let explicit = match self.workbench.settings.locale {
+            AppLocale::System => None,
+            AppLocale::ZhHans => Some("zh-Hans"),
+            AppLocale::En => Some("en"),
+        };
+        let sys_slice: Vec<&str> = self.system_locale_tag.as_deref().into_iter().collect();
+        bundle
+            .resolve_locale_tag(explicit, &sys_slice)
+            .unwrap_or_else(|| match self.active_locale {
+                UiLocale::ZhHans => "zh-Hans".to_owned(),
+                UiLocale::En => "en".to_owned(),
+            })
+    }
+
+    pub(super) fn refresh_custom_workbench_locale(&mut self) {
+        let next_locale = self
+            .custom_workbench
+            .as_ref()
+            .map(|wb| self.resolve_bundle_locale_tag(&wb.bundle));
+        if let (Some(wb), Some(loc)) = (self.custom_workbench.as_mut(), next_locale) {
+            wb.active_locale = loc;
+        }
+    }
+
+    /// Switches THIS window only into `plugin_id`'s custom workbench (NEVER mutates
+    /// `settings.window_frame`, `disabled_plugins`, `PresetRuntime`, or sibling windows).
+    ///
+    /// Saves `current_normal_window_size` into `pre_enter_normal_size` ONCE on entry
+    /// (preserving the original normal size when switching directly between custom workbenches).
+    pub fn select_custom_workbench(
+        &mut self,
+        plugin_id: &str,
+        current_normal_window_size: Option<(u32, u32)>,
+        approved_prompt: Option<&WorkbenchConsentPrompt>,
+    ) -> Result<WorkbenchEnterOutcome, String> {
+        if self.is_safe_mode() {
+            return Err(self
+                .active_locale
+                .pick(
+                    "安全模式下不可启用插件自定义工作台",
+                    "Custom plugin workbenches are disabled in Safe Mode",
+                )
+                .to_owned());
+        }
+        let info = self
+            .plugins
+            .list()
+            .iter()
+            .find(|p| p.id == plugin_id)
+            .ok_or_else(|| {
+                self.active_locale
+                    .pick("未找到该插件工作台", "Plugin workbench not found")
+                    .to_owned()
+            })?;
+        if !info.enabled
+            || matches!(
+                info.status,
+                PluginStatus::Disabled | PluginStatus::Failed(_) | PluginStatus::FaultSuspended
+            )
+        {
+            return Err(self
+                .active_locale
+                .pick(
+                    "该插件当前未启用或处于异常状态，无法打开工作台",
+                    "This plugin is disabled or unavailable; cannot open workbench",
+                )
+                .to_owned());
+        }
+        let manifest = info
+            .binding
+            .as_ref()
+            .map(|b| b.manifest.as_ref())
+            .or(info.manifest.as_deref())
+            .ok_or_else(|| {
+                self.active_locale
+                    .pick("插件清单不可用", "Plugin manifest unavailable")
+                    .to_owned()
+            })?;
+        let spec = manifest.workbench.clone().ok_or_else(|| {
+            self.active_locale
+                .pick(
+                    "该插件未声明自定义工作台",
+                    "This plugin does not declare a custom workbench",
+                )
+                .to_owned()
+        })?;
+        let bundle = self.plugins.workbench_bundle(plugin_id).ok_or_else(|| {
+            self.active_locale
+                .pick(
+                    "插件工作台视图校验未通过或资源缺失",
+                    "Plugin workbench bundle is unavailable or invalid",
+                )
+                .to_owned()
+        })?;
+        let installed = info
+            .binding
+            .as_ref()
+            .filter(|b| b.is_live())
+            .map(|b| &b.installed)
+            .or(info.installed.as_ref())
+            .ok_or_else(|| {
+                self.active_locale
+                    .pick(
+                        "插件安装记录不可用",
+                        "Plugin installation record unavailable",
+                    )
+                    .to_owned()
+            })?;
+        let installation_id = installed.installation_id.clone();
+        let content_digest = installed.digest;
+
+        // The same plugin ID can be replaced or reinstalled while a consent
+        // dialog is open. Only approve the exact package the user reviewed.
+        let identity = (installation_id.clone(), content_digest);
+        if self.approved_custom_workbenches.get(plugin_id) != Some(&identity) {
+            let prompt =
+                build_workbench_consent_prompt(info, manifest, &bundle, self.active_locale)
+                    .ok_or_else(|| {
+                        self.active_locale
+                            .pick(
+                                "无法生成工作台权限说明",
+                                "Unable to build workbench consent summary",
+                            )
+                            .to_owned()
+                    })?;
+            if approved_prompt != Some(&prompt) {
+                return Ok(WorkbenchEnterOutcome::ConsentRequired(Box::new(prompt)));
+            }
+        }
+
+        // Reserve the new instance before revoking the current one.
+        let workbench_instance_id = self
+            .plugins
+            .open_workbench_instance()
+            .map_err(|code| crate::i18n::error_code_label(self.active_locale, code).to_owned())?;
+        self.approved_custom_workbenches
+            .insert(plugin_id.to_owned(), identity);
+
+        // Preserve pre-enter normal window size ONCE across workbench-to-workbench switches.
+        let mut closed_auxiliary = Vec::new();
+        let preserved_normal_size = if let Some(prev) = self.custom_workbench.take() {
+            closed_auxiliary = prev.open_auxiliary_targets();
             self.plugins
-                .active_theme_summary()
-                .and_then(|t| t.shell.as_ref()),
-        )
+                .close_workbench_instance(prev.workbench_instance_id);
+            let _ = self.plugins.release_plugin_ui(&prev.plugin_id);
+            prev.pre_enter_normal_size.or(current_normal_window_size)
+        } else {
+            current_normal_window_size
+        };
+
+        let frame_override = spec
+            .window
+            .as_ref()
+            .and_then(|w| w.frame)
+            .map(ActiveCustomWorkbench::map_window_frame);
+        let initial_size = spec
+            .window
+            .as_ref()
+            .and_then(|w| w.initial_size)
+            .map(|[w, h]| (w, h));
+        let active_locale = self.resolve_bundle_locale_tag(&bundle);
+        let pages = WorkbenchPageState::from_bundle(&bundle);
+        let mut region_nodes = BTreeMap::new();
+        for region_id in &bundle.derived_scope.region_ids {
+            let nodes = self
+                .plugins
+                .workbench_region_nodes(plugin_id, region_id)
+                .to_vec();
+            if !nodes.is_empty() {
+                region_nodes.insert(region_id.clone(), nodes);
+            }
+        }
+        self.pending_workbench_exit = None;
+        self.custom_workbench = Some(ActiveCustomWorkbench {
+            plugin_id: plugin_id.to_owned(),
+            installation_id,
+            content_digest,
+            workbench_instance_id,
+            spec,
+            bundle,
+            pre_enter_normal_size: preserved_normal_size,
+            initial_size_applied: initial_size.is_some(),
+            frame_override,
+            active_locale,
+            pages,
+            auxiliary_open: BTreeSet::new(),
+            range: WorkbenchRangeState::default(),
+            button: WorkbenchButtonState::default(),
+            region_nodes,
+        });
+        self.last_workbench_fault_notice = None;
+        Ok(WorkbenchEnterOutcome::Entered {
+            workbench_instance_id,
+            initial_size,
+            frame_override,
+            closed_auxiliary,
+        })
+    }
+
+    /// Exits this window's active custom workbench back to the default host UI, closing all
+    /// child auxiliary targets, revoking the workbench instance ID, clearing `frame_override`,
+    /// and returning `pre_enter_normal_size` while keeping playback, queue, tracks, and all
+    /// shared user settings untouched.
+    pub fn exit_custom_workbench(
+        &mut self,
+        reason: WorkbenchExitReason,
+    ) -> Option<WorkbenchExitOutcome> {
+        self.pending_workbench_exit = None;
+        let mut wb = self.custom_workbench.take()?;
+        wb.cancel_interactions(DialCancelReason::TargetReplaced);
+        let closed_auxiliary = wb.open_auxiliary_targets();
+        wb.auxiliary_open.clear();
+        self.plugins
+            .close_workbench_instance(wb.workbench_instance_id);
+        let _ = self.plugins.release_plugin_ui(&wb.plugin_id);
+        let fault_notice = match reason {
+            WorkbenchExitReason::FatalFault(detail) => {
+                let plugin_name = self.plugins.display_name(&wb.plugin_id);
+                let msg = match self.active_locale {
+                    UiLocale::ZhHans => {
+                        format!("工作台「{plugin_name}」发生异常，已自动回退到默认界面 · {detail}")
+                    }
+                    UiLocale::En => {
+                        format!(
+                            "Workbench \"{plugin_name}\" encountered a fault and fell back to default UI · {detail}"
+                        )
+                    }
+                };
+                self.last_workbench_fault_notice = Some(msg.clone());
+                Some(msg)
+            }
+            _ => None,
+        };
+        Some(WorkbenchExitOutcome {
+            exited_plugin_id: wb.plugin_id,
+            closed_workbench_instance_id: wb.workbench_instance_id,
+            closed_auxiliary,
+            restore_normal_size: wb.pre_enter_normal_size,
+            fault_notice,
+        })
+    }
+
+    /// Immediately exits the active custom workbench on a fatal fault, recording a non-blocking
+    /// fault notice and returning the restoration delta.
+    pub fn fallback_custom_workbench_on_fault(
+        &mut self,
+        reason: impl Into<String>,
+    ) -> Option<WorkbenchExitOutcome> {
+        self.exit_custom_workbench(WorkbenchExitReason::FatalFault(reason.into()))
+    }
+
+    /// Exits the active custom workbench and preserves its [`WorkbenchExitOutcome`] so the
+    /// next [`Self::reconcile_custom_workbench`] call delivers `closed_auxiliary` and
+    /// `restore_normal_size` to the host shell instead of discarding them.
+    pub(super) fn exit_and_stash_custom_workbench(&mut self, reason: WorkbenchExitReason) {
+        if let Some(exit) = self.exit_custom_workbench(reason) {
+            self.pending_workbench_exit = Some(exit);
+        }
+    }
+
+    /// Keep the validated layout independent of optional guest decoration.
+    /// Disabled, suspended or replaced installations lose the entire workbench.
+    pub fn reconcile_custom_workbench(&mut self) -> Option<WorkbenchExitOutcome> {
+        if let Some(pending) = self.pending_workbench_exit.take() {
+            return Some(pending);
+        }
+        let wb = self.custom_workbench.as_mut()?;
+        let plugin_id = &wb.plugin_id;
+        let Some(info) = self.plugins.list().iter().find(|p| &p.id == plugin_id) else {
+            return self.exit_custom_workbench(WorkbenchExitReason::PluginUninstalled);
+        };
+        if !info.enabled {
+            return self.exit_custom_workbench(WorkbenchExitReason::PluginDisabled);
+        }
+        let installed = info
+            .binding
+            .as_ref()
+            .filter(|b| b.is_live())
+            .map(|b| &b.installed)
+            .or(info.installed.as_ref());
+        let identity_changed = installed.is_none_or(|ins| {
+            ins.installation_id != wb.installation_id || ins.digest != wb.content_digest
+        });
+        if identity_changed {
+            let reason = self
+                .active_locale
+                .pick(
+                    "插件已更新或重新安装，需要重新打开工作台",
+                    "Plugin was updated or reinstalled; reopen workbench",
+                )
+                .to_owned();
+            return self.fallback_custom_workbench_on_fault(reason);
+        }
+        wb.region_nodes.clear();
+        match info.status {
+            PluginStatus::FaultSuspended => {
+                let reason = self
+                    .active_locale
+                    .pick("插件因异常已暂停", "Plugin was suspended after fault")
+                    .to_owned();
+                return self.fallback_custom_workbench_on_fault(reason);
+            }
+            PluginStatus::Failed(_) if !wb.bundle.derived_scope.region_ids.is_empty() => {
+                // The host blocks further guest calls. Drop dynamic nodes so the
+                // same approved controls render with the static region fallback.
+                return None;
+            }
+            PluginStatus::Failed(code) => {
+                let reason = crate::i18n::error_code_label(self.active_locale, code).to_owned();
+                return self.fallback_custom_workbench_on_fault(reason);
+            }
+            _ => {}
+        }
+        for region_id in &wb.bundle.derived_scope.region_ids {
+            let nodes = self.plugins.workbench_region_nodes(plugin_id, region_id);
+            if !nodes.is_empty() {
+                wb.region_nodes.insert(region_id.clone(), nodes.to_vec());
+            }
+        }
+        None
+    }
+
+    /// Opens or focuses a declared auxiliary window for this window's active custom workbench.
+    /// Enforces at most 1 instance per `(window, target_id)` and the per-window budget.
+    pub fn open_auxiliary_window(&mut self, target_id: &str) -> AuxiliaryAction {
+        let Some(wb) = self.custom_workbench.as_mut() else {
+            return AuxiliaryAction::NoActiveWorkbench;
+        };
+        wb.open_auxiliary_window(target_id)
+    }
+
+    /// Closes a tracked auxiliary window target for this window's active custom workbench.
+    pub fn close_auxiliary_window(&mut self, target_id: &str) -> bool {
+        self.custom_workbench
+            .as_mut()
+            .is_some_and(|wb| wb.close_auxiliary_window(target_id))
+    }
+
+    /// Lists currently open auxiliary window target IDs belonging to this window's custom workbench.
+    pub fn open_auxiliary_targets(&self) -> Vec<String> {
+        self.custom_workbench
+            .as_ref()
+            .map_or_else(Vec::new, ActiveCustomWorkbench::open_auxiliary_targets)
+    }
+
+    /// Records a manual host window resize while inside a custom workbench.
+    ///
+    /// By contract (06§4), manually resizing inside a custom mini workbench NEVER overwrites
+    /// `pre_enter_normal_size` and NEVER writes `settings.window_width/height`.
+    pub fn note_custom_workbench_resized(&mut self, _new_size: (u32, u32)) {
+        // Intentionally preserves `pre_enter_normal_size` and `settings.window_width/height`.
     }
 
     /// Updates persisted `settings.fit_window_to_video` cleanly.
@@ -155,6 +593,19 @@ impl<S> AppModel<S> {
     /// Updates persisted `settings.dock_style`.
     pub fn set_dock_style(&mut self, style: DockStyle) -> WorkbenchDomainChanges {
         self.workbench.set_dock_style(style)
+    }
+
+    /// Updates persisted `settings.timeline_visibility`.
+    pub fn set_timeline_visibility(
+        &mut self,
+        visibility: iris_core::settings::TimelineVisibility,
+    ) -> WorkbenchDomainChanges {
+        self.workbench.set_timeline_visibility(visibility)
+    }
+
+    /// Updates persisted `settings.dock_precision_controls`.
+    pub fn set_dock_precision_controls(&mut self, enabled: bool) -> WorkbenchDomainChanges {
+        self.workbench.set_dock_precision_controls(enabled)
     }
 
     /// Atomically updates persisted `settings.window_frame` and `settings.dock_style`.
@@ -185,6 +636,44 @@ impl<S> AppModel<S> {
         Ok(self.workbench.set_theme_id(next))
     }
 
+    /// Validates `settings.theme_id` against `self.plugins.select_theme` and falls back to
+    /// `baseline.theme_id` (when preset-owned or `preserve_baseline`) or `"graphite"`.
+    /// Returns `(active_plugin_theme_spec, fell_back)`.
+    pub(super) fn reconcile_selected_theme(
+        &mut self,
+        preserve_baseline: bool,
+    ) -> (Option<UiThemeSpec>, bool) {
+        let theme_id = self.workbench.settings.theme_id.clone();
+        match self.plugins.select_theme(&theme_id) {
+            Ok(spec) => (spec, false),
+            Err(err) => {
+                log::warn!(
+                    "active theme `{theme_id}` rejected by plugin host ({err:?}); falling back"
+                );
+                if preserve_baseline
+                    || self
+                        .workbench
+                        .preset_rt
+                        .owns_theme(&self.workbench.settings)
+                {
+                    let base = self.workbench.baseline_settings().theme_id.clone();
+                    if base != theme_id
+                        && let Ok(base_spec) = self.plugins.select_theme(&base)
+                    {
+                        self.workbench.fallback_rejected_preset_theme(&base);
+                        return (base_spec, true);
+                    }
+                    let _ = self.plugins.select_theme("graphite");
+                    self.workbench.fallback_rejected_preset_theme("graphite");
+                } else {
+                    let _ = self.plugins.select_theme("graphite");
+                    let _ = self.workbench.set_theme_id("graphite");
+                }
+                (None, true)
+            }
+        }
+    }
+
     /// Synchronizes the active plugin theme with `settings.theme_id` and returns
     /// `(theme_id, plugin_theme_spec, ui_size)` for resolving UI `ThemeTokens`.
     ///
@@ -194,35 +683,17 @@ impl<S> AppModel<S> {
         &mut self,
     ) -> (String, Option<UiThemeSpec>, iris_core::settings::UiSize) {
         let theme_id = self.workbench.settings.theme_id.clone();
-        let plugin_theme = match self.plugins.select_theme(&theme_id) {
-            Ok(spec) => spec,
-            Err(err) => {
-                log::warn!(
-                    "active theme `{theme_id}` rejected by plugin host ({err:?}); falling back"
-                );
-                if self
-                    .workbench
-                    .preset_rt
-                    .owns_theme(&self.workbench.settings)
-                {
-                    let base = self.workbench.baseline_settings().theme_id.clone();
-                    if base != theme_id
-                        && let Ok(base_spec) = self.plugins.select_theme(&base)
-                    {
-                        self.workbench.fallback_rejected_preset_theme(&base);
-                        base_spec
-                    } else {
-                        let _ = self.plugins.select_theme("graphite");
-                        self.workbench.fallback_rejected_preset_theme("graphite");
-                        None
-                    }
-                } else {
-                    let _ = self.plugins.select_theme("graphite");
-                    let _ = self.workbench.set_theme_id("graphite");
-                    None
-                }
-            }
-        };
+        if self.is_safe_mode() {
+            // In Safe Mode, never apply plugin themes AND never overwrite the user's persisted
+            // `settings.theme_id` on disk.
+            let effective = if theme_id.starts_with("plugin:") {
+                "graphite".to_owned()
+            } else {
+                theme_id
+            };
+            return (effective, None, self.workbench.settings.ui_size);
+        }
+        let (plugin_theme, _) = self.reconcile_selected_theme(false);
         (
             self.workbench.settings.theme_id.clone(),
             plugin_theme,
@@ -321,28 +792,37 @@ impl<S> AppModel<S> {
         self.catalog.apply_default_sidebar_mode_on_open(has_media)
     }
 
+    fn reconcile_auto_update_mode(
+        &mut self,
+        prev_mode: AutoUpdateMode,
+        mode: AutoUpdateMode,
+        now: Instant,
+    ) -> bool {
+        match mode {
+            AutoUpdateMode::Off => self.updater.cancel_and_reset(),
+            AutoUpdateMode::AutoDownload if prev_mode != AutoUpdateMode::AutoDownload => {
+                if !self.updater.download_available() {
+                    let _ = self.updater.check_for_updates(false, mode, now);
+                }
+                false
+            }
+            AutoUpdateMode::NotifyOnly if prev_mode != AutoUpdateMode::NotifyOnly => {
+                let _ = self.updater.check_for_updates(false, mode, now);
+                false
+            }
+            _ => false,
+        }
+    }
+
     pub fn set_auto_update_mode(
         &mut self,
         mode: AutoUpdateMode,
         now: Instant,
     ) -> Option<WorkbenchDomainChanges> {
+        let prev_mode = self.workbench.settings.auto_update;
         let mut changes = self.workbench.set_auto_update_mode(mode);
-        match mode {
-            AutoUpdateMode::AutoDownload => {
-                if changes.is_some() && !self.updater.download_available() {
-                    let _ = self.updater.check_for_updates(false, mode, now);
-                }
-            }
-            AutoUpdateMode::NotifyOnly => {
-                if changes.is_some() {
-                    let _ = self.updater.check_for_updates(false, mode, now);
-                }
-            }
-            AutoUpdateMode::Off => {
-                if self.updater.cancel_and_reset() && changes.is_none() {
-                    changes = Some(WorkbenchDomainChanges::changed());
-                }
-            }
+        if self.reconcile_auto_update_mode(prev_mode, mode, now) && changes.is_none() {
+            changes = Some(WorkbenchDomainChanges::changed());
         }
         changes
     }
@@ -355,6 +835,8 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub(super) fn sync_privacy(&mut self) {
+        self.playback
+            .set_privacy_mode(self.workbench.settings.privacy_mode);
         if self
             .catalog
             .sync_queue_privacy(self.workbench.settings.privacy_mode)
@@ -430,11 +912,50 @@ impl<S: SessionPort> AppModel<S> {
         (playback_out, changes)
     }
 
+    /// Reconciles live plugin enablement against `disabled_plugins`, releasing automation
+    /// ownership and stashing any custom workbench exit for newly disabled plugins.
+    pub(super) fn reconcile_plugin_enablement_delta(
+        &mut self,
+        disabled_plugins: &[String],
+        now: Instant,
+    ) -> (Vec<(String, bool)>, Vec<String>, PluginBatchOutcome) {
+        let toggles: Vec<(String, bool)> = self
+            .plugins
+            .list()
+            .iter()
+            .filter_map(|p| {
+                let want_enabled = !disabled_plugins.iter().any(|d| d == &p.id);
+                (p.enabled != want_enabled).then(|| (p.id.clone(), want_enabled))
+            })
+            .collect();
+        let mut cleared_sidebar_plugins = Vec::new();
+        let mut out = PluginBatchOutcome::default();
+        for (pid, want_enabled) in &toggles {
+            if !*want_enabled {
+                cleared_sidebar_plugins.push(pid.clone());
+                self.playback.release_automation_owner(pid);
+                if self
+                    .custom_workbench
+                    .as_ref()
+                    .is_some_and(|wb| wb.plugin_id == *pid)
+                {
+                    self.exit_and_stash_custom_workbench(WorkbenchExitReason::PluginDisabled);
+                }
+            }
+            let step_out = self.with_plugin_ctx(|ctrl, ctx| {
+                ctrl.toggle_plugin_enabled(ctx, pid, *want_enabled, now)
+            });
+            out.merge(step_out);
+        }
+        (toggles, cleared_sidebar_plugins, out)
+    }
+
     /// Guardrail #3: exits any active plugin preset, reverts non-appearance preset overrides
     /// back to personal baseline (so they are never baked into `settings.conf`), disables all
     /// active `UiTheme` plugins, dismisses plugin modals, clears active plugin theme selection,
     /// restores Graphite appearance + `"default"` preset, and pushes restored settings to playback.
     pub fn reset_appearance(&mut self, now: Instant) -> ResetAppearanceOutcome {
+        self.exit_and_stash_custom_workbench(WorkbenchExitReason::ResetAppearance);
         let mut plugin_outcome = PluginBatchOutcome::default();
         if let Some(pid) =
             iris_core::preset::parse_plugin_preset_id(&self.workbench.settings.active_preset)
@@ -460,9 +981,11 @@ impl<S: SessionPort> AppModel<S> {
         let workbench = self
             .workbench
             .finish_appearance_reset(Some(reverted_tr.clone()));
+        self.sync_last_non_loop_on_eof();
         let active_settings = self.workbench.settings.clone();
         self.playback.session_mut().apply_settings(&active_settings);
         if let Some(speed) = reverted_tr.speed {
+            let _ = self.playback.supersede_temporary_speed_boost();
             let _ = self
                 .playback
                 .session_mut()
@@ -480,6 +1003,7 @@ impl<S: SessionPort> AppModel<S> {
         if let Some(mode) = reverted_tr.sidebar_mode {
             self.set_sidebar_mode(mode);
         }
+        self.reconcile_automation_owners();
         self.reconcile_plugin_outcome(&mut plugin_outcome);
         ResetAppearanceOutcome {
             cleared_sidebar_plugins,
@@ -507,6 +1031,7 @@ impl<S: SessionPort> AppModel<S> {
         let mut plugin_outcome = PluginBatchOutcome::default();
         if outcome.settings_changed {
             self.sync_privacy();
+            self.sync_last_non_loop_on_eof();
             if let Some(old_pid) = iris_core::preset::parse_plugin_preset_id(&prev_active_preset) {
                 let old_pid = old_pid.to_owned();
                 let out = self
@@ -534,63 +1059,26 @@ impl<S: SessionPort> AppModel<S> {
                 );
             }
             // Reconcile live plugin enablement against restored `settings.disabled_plugins`.
-            let plugin_toggles: Vec<(String, bool)> = self
-                .plugins
-                .list()
-                .iter()
-                .filter_map(|p| {
-                    let want_enabled = !active_settings.disabled_plugins.iter().any(|d| d == &p.id);
-                    (p.enabled != want_enabled).then(|| (p.id.clone(), want_enabled))
-                })
-                .collect();
-            let toggled_plugins = !plugin_toggles.is_empty();
-            for (pid, want_enabled) in plugin_toggles {
-                let out = self.with_plugin_ctx(|ctrl, ctx| {
-                    ctrl.toggle_plugin_enabled(ctx, &pid, want_enabled, now)
-                });
-                plugin_outcome.merge(out);
-            }
-            if toggled_plugins {
+            if !self.is_safe_mode() {
+                let (plugin_toggles, _, toggle_out) =
+                    self.reconcile_plugin_enablement_delta(&active_settings.disabled_plugins, now);
+                plugin_outcome.merge(toggle_out);
                 self.reconcile_plugin_outcome(&mut plugin_outcome);
-                if plugin_outcome.dirty_slots.theme || plugin_outcome.domain.theme_changed {
+                if !plugin_toggles.is_empty()
+                    && (plugin_outcome.dirty_slots.theme || plugin_outcome.domain.theme_changed)
+                {
                     outcome.workbench.theme_changed = true;
                     outcome.workbench.layout_changed = true;
                 }
             }
             // Reconcile updater lifecycle against restored `settings.auto_update`.
-            match active_settings.auto_update {
-                AutoUpdateMode::Off => {
-                    if self.updater.cancel_and_reset() {
-                        outcome.workbench.changed = true;
-                    }
-                }
-                AutoUpdateMode::AutoDownload
-                    if prev_auto_update != AutoUpdateMode::AutoDownload =>
-                {
-                    if !self.updater.download_available() {
-                        let _ = self.updater.check_for_updates(
-                            false,
-                            AutoUpdateMode::AutoDownload,
-                            now,
-                        );
-                    }
-                }
-                AutoUpdateMode::NotifyOnly if prev_auto_update == AutoUpdateMode::Off => {
-                    let _ = self
-                        .updater
-                        .check_for_updates(false, AutoUpdateMode::NotifyOnly, now);
-                }
-                _ => {}
+            if self.reconcile_auto_update_mode(prev_auto_update, active_settings.auto_update, now) {
+                outcome.workbench.changed = true;
             }
-            if self.reconcile_missing_plugin_theme() {
+            if !self.is_safe_mode()
+                && (self.reconcile_missing_plugin_theme() || self.reconcile_selected_theme(false).1)
+            {
                 outcome.workbench.theme_changed = true;
-            } else {
-                let theme_id = self.workbench.settings.theme_id.clone();
-                if self.plugins.select_theme(&theme_id).is_err() {
-                    let _ = self.plugins.select_theme("graphite");
-                    let _ = self.workbench.set_theme_id("graphite");
-                    outcome.workbench.theme_changed = true;
-                }
             }
             // Reconcile imported `active_preset` onto `PresetRuntime` and live settings.
             let wanted = self.workbench.settings.active_preset.trim().to_owned();
@@ -601,17 +1089,25 @@ impl<S: SessionPort> AppModel<S> {
                         .reset_active_preset_to_default(&mut self.workbench.settings);
                 }
             } else if iris_core::preset::is_plugin_preset_id(&wanted) {
-                self.workbench.pending_startup_preset = Some(wanted);
-                if let Some(sw) = self.reconcile_plugin_presets(None, now) {
-                    plugin_outcome.merge(sw.plugin_outcome);
-                    outcome.workbench.merge(sw.workbench);
+                if !self.is_safe_mode() {
+                    self.workbench.pending_startup_preset = Some(wanted);
+                    if let Some(sw) = self.reconcile_plugin_presets(None, now) {
+                        plugin_outcome.merge(sw.plugin_outcome);
+                        outcome.workbench.merge(sw.workbench);
+                    }
                 }
             } else if let Some(preset) = self.workbench.presets().get(&wanted).cloned() {
                 let initial_layout = self.capture_current_layout_snap(None);
                 let step = self
                     .workbench
                     .apply_resolved_startup_preset(&preset, initial_layout);
-                let sw = self.finish_preset_switch_step(&wanted, preset.name, step, false, now);
+                let sw = self.finish_preset_switch_step(
+                    &wanted,
+                    preset.localized_name(self.active_locale).to_owned(),
+                    step,
+                    false,
+                    now,
+                );
                 plugin_outcome.merge(sw.plugin_outcome);
                 outcome.workbench.merge(sw.workbench);
             } else if !self.workbench.is_presets_write_blocked() {
@@ -640,6 +1136,9 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub(super) fn reconcile_missing_plugin_theme(&mut self) -> bool {
+        if self.is_safe_mode() {
+            return false;
+        }
         let plugins = &self.plugins;
         let fell_back = self.workbench.ensure_valid_plugin_theme(|pid| {
             plugins

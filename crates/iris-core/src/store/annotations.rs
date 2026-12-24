@@ -3,11 +3,10 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use iris_base::rt::CheckedIdCounter;
 use serde::{Deserialize, Serialize};
 
 use crate::bounded_json::{self, BoundedJsonError};
@@ -18,12 +17,10 @@ const BYTE_LIMIT: usize = 16 << 20;
 const MEDIA_LIMIT: usize = 4096;
 const MARKER_LIMIT: usize = 10_000;
 
-static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+static NEXT_REVISION: CheckedIdCounter = CheckedIdCounter::new(1);
 
 pub(super) fn next_revision() -> Result<u64, AnnotationError> {
-    NEXT_REVISION
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .map_err(|_| AnnotationError::QuotaExceeded)
+    NEXT_REVISION.next().ok_or(AnnotationError::QuotaExceeded)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,17 +226,13 @@ fn is_valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-}
-
 fn validate_label(value: &str) -> Result<(), AnnotationError> {
     if value.len() > 256 {
         return Err(AnnotationError::QuotaExceeded);
     }
     if value
         .chars()
-        .any(|c| (c.is_control() && c != '\n' && c != '\t') || is_bidi_control(c))
+        .any(|c| (c.is_control() && c != '\n' && c != '\t') || crate::text::is_bidi_format(c))
     {
         return Err(AnnotationError::InvalidArgument);
     }
@@ -313,6 +306,10 @@ type Records = BTreeMap<String, Annotations>;
 pub(super) struct AnnotationStore {
     records: Arc<Records>,
     pub(super) loaded: bool,
+    /// A failed disk refresh keeps the last accepted records for display, but
+    /// blocks annotation reads that could classify missing data as unrated and
+    /// all new writes until a valid snapshot is observed.
+    pub(super) write_guard: crate::write_guard::WriteGuard,
     revision: u64,
     lease: Option<Arc<dyn Any + Send + Sync>>,
 }
@@ -321,6 +318,8 @@ impl std::fmt::Debug for AnnotationStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AnnotationStore")
             .field("records", &self.records.len())
+            .field("loaded", &self.loaded)
+            .field("write_blocked", &self.write_guard.is_blocked())
             .finish()
     }
 }
@@ -332,6 +331,10 @@ impl AnnotationStore {
         store
     }
 
+    pub(super) fn is_write_blocked(&self) -> bool {
+        self.write_guard.is_blocked()
+    }
+
     pub(super) fn refresh(&mut self, directory: &Path) {
         // A delayed background read must not roll back a newer disk refresh.
         // Reserve before checking for the first writer, which creates the lock.
@@ -340,25 +343,48 @@ impl AnnotationStore {
         };
         // An active writer may already have its revision but not yet published.
         // Keep the accepted view without waiting or creating files on a read.
-        let _guard = match std::fs::File::open(directory.join("annotations.lock")) {
-            Ok(file) if file.try_lock_shared().is_ok() => Some(file),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        let _guard = match crate::fs_util::open_regular_file(&directory.join("annotations.lock")) {
+            Ok(Some(file)) if file.try_lock_shared().is_ok() => Some(file),
+            Ok(None) => None,
+            Err(_) => {
+                self.write_guard.mark_load_error();
+                self.revision = revision;
+                return;
+            }
             _ => return,
         };
-        *self = Self {
-            revision,
-            ..Default::default()
-        };
-        match read(&directory.join("annotations.json")) {
-            Ok(records) => {
-                self.records = Arc::new(records);
-                self.loaded = true;
-            }
+        let records = match read(&directory.join("annotations.json")) {
+            Ok(records) => records,
             Err(_) => {
+                // Keep the last accepted snapshot when a refresh cannot read
+                // the new file. Replacing `self` before parsing would silently
+                // discard usable in-memory annotations and contradict the
+                // fail-closed persistence contract. The snapshot remains useful
+                // for display, while all annotation-dependent operations are
+                // disabled until a valid disk snapshot is seen again.
+                // Fence delayed snapshots from before this failed read.
+                self.write_guard.mark_load_error();
+                self.revision = revision;
                 log::warn!(
-                    "could not load personal annotations; existing data will not be replaced"
+                    "could not load personal annotations; existing data will not be replaced and writes are blocked"
                 );
+                return;
             }
+        };
+        self.records = Arc::new(records);
+        self.loaded = true;
+        self.write_guard.clear();
+        self.revision = revision;
+        self.lease = None;
+    }
+
+    /// Blocks annotation reads and writes after a background transaction cannot
+    /// read the canonical file. Advance the revision so a delayed snapshot
+    /// from before the failure cannot silently clear the fail-closed state.
+    pub(super) fn block_writes(&mut self) {
+        self.write_guard.mark_load_error();
+        if let Ok(revision) = next_revision() {
+            self.revision = revision;
         }
     }
 
@@ -368,15 +394,17 @@ impl AnnotationStore {
 }
 
 pub(super) fn read(path: &Path) -> Result<Records, AnnotationError> {
-    let file = match crate::fs_util::retry_sharing_violation(|| std::fs::File::open(path)) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(_) => return Err(AnnotationError::Io),
+    let Some(bytes) =
+        crate::fs_util::read_regular_file_bounded(path, BYTE_LIMIT).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::InvalidData {
+                AnnotationError::QuotaExceeded
+            } else {
+                AnnotationError::Io
+            }
+        })?
+    else {
+        return Ok(BTreeMap::new());
     };
-    let mut bytes = Vec::new();
-    file.take(BYTE_LIMIT as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| AnnotationError::Io)?;
     // All annotation structs derive `#[serde(deny_unknown_fields)]` and hold no floats,
     // so 2-pass `bounded_json::decode` enforces size, depth, duplicate keys, and exact schema.
     let value: Records = bounded_json::decode(&bytes, BYTE_LIMIT)?;
@@ -433,7 +461,7 @@ fn sanitize_single_line_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_space = false;
     for ch in raw.chars() {
-        if (ch.is_control() && !matches!(ch, '\t' | '\n' | '\r')) || is_bidi_control(ch) {
+        if crate::text::is_disallowed_multiline_char(ch) {
             continue;
         }
         if ch.is_whitespace() {
@@ -462,7 +490,7 @@ fn escape_ffmetadata(raw: &str) -> String {
             out.push_str("\\\n");
             continue;
         }
-        if (ch.is_control() && !matches!(ch, '\n' | '\t')) || is_bidi_control(ch) {
+        if (ch.is_control() && !matches!(ch, '\n' | '\t')) || crate::text::is_bidi_format(ch) {
             continue;
         }
         if matches!(ch, '=' | ';' | '#' | '\\' | '\n') {
@@ -595,6 +623,86 @@ mod tests {
         Ok(Arc::new(()))
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_annotations_file_is_rejected_without_following_target() {
+        let dir = TestDir::new("annotations-symlink");
+        let target = dir.path().join("target.json");
+        let path = dir.path().join("annotations.json");
+        std::fs::write(&target, b"{}").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let store = AnnotationStore::load(dir.path());
+        assert!(store.is_write_blocked());
+        assert_eq!(std::fs::read(&target).unwrap(), b"{}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_annotations_lock_blocks_refresh_without_following_target() {
+        let dir = TestDir::new("annotations-lock-symlink");
+        let target = dir.path().join("target.lock");
+        let path = dir.path().join("annotations.lock");
+        std::fs::write(&target, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let store = AnnotationStore::load(dir.path());
+        assert!(store.is_write_blocked());
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn refresh_corrupt_file_keeps_last_accepted_snapshot() {
+        let dir = TestDir::new("annotations-refresh-corrupt");
+        let source = dir.path().join("video.mp4");
+        std::fs::write(&source, b"source bytes").unwrap();
+        let uri = MediaUri::from(source);
+        let uris = [uri.clone()];
+        let target = AnnotationTarget::new(dir.path().to_path_buf());
+        target
+            .transact(
+                Some((&uris, &AnnotationEdit::Rating { rating: 4 })),
+                "test",
+                noop_reserve,
+                || Ok(()),
+            )
+            .unwrap();
+
+        let mut store = AnnotationStore::load(dir.path());
+        let revision = store.revision;
+        assert_eq!(store.get(&uri).map(|value| value.rating), Some(4));
+
+        // A newer transaction can be queued for this window while its refresh
+        // is in flight. It must not be accepted after a corrupt read fences the
+        // disk revision.
+        let newer = target
+            .transact(
+                Some((&uris, &AnnotationEdit::Rating { rating: 5 })),
+                "test",
+                noop_reserve,
+                || Ok(()),
+            )
+            .unwrap();
+        let path = dir.path().join("annotations.json");
+        let valid = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"broken").unwrap();
+        store.refresh(dir.path());
+        assert!(store.revision > revision);
+        assert!(store.loaded);
+        assert!(store.is_write_blocked());
+        assert_eq!(store.get(&uri).map(|value| value.rating), Some(4));
+        assert!(!store.accept(newer));
+        assert!(store.is_write_blocked());
+        assert_eq!(store.get(&uri).map(|value| value.rating), Some(4));
+
+        // Once the canonical snapshot is readable again, the retained view may
+        // safely resume writes and annotation-dependent operations.
+        std::fs::write(&path, valid).unwrap();
+        store.refresh(dir.path());
+        assert!(!store.is_write_blocked());
+        assert_eq!(store.get(&uri).map(|value| value.rating), Some(5));
+    }
+
     #[test]
     fn annotations_merge_via_transact_reject_corrupt_and_never_write_media() {
         let dir = TestDir::new("annotations");
@@ -700,7 +808,7 @@ mod tests {
                 noop_reserve,
                 || Ok(()),
             ),
-            Err(AnnotationError::InvalidArgument)
+            Err(AnnotationError::Io)
         ));
         assert_eq!(std::fs::read_to_string(&json_path).unwrap(), invalid);
 

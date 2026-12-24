@@ -19,7 +19,17 @@ use super::super::popover::presets::render_preset_icon;
 use super::super::strings::presets as p_str;
 use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
-use crate::theme::ThemeTokens;
+use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens};
+
+const PRESET_CARD_PAD: f32 = 10.;
+const PRESET_TITLE_MIN_W: f32 = 180.;
+const PRESET_META_GAP: f32 = 6.;
+const PRESET_ICON_PT: f32 = 2.;
+
+#[inline]
+fn preset_action_element_id(kind: &str, preset_id: &str) -> SharedString {
+    SharedString::from(format!("{kind}:{preset_id}"))
+}
 
 fn render_active_card(
     model: &Entity<WindowShell>,
@@ -75,18 +85,18 @@ fn render_active_card(
         })),
     );
 
-    surface_card(8., t)
-        .p(px(12.))
+    surface_card(SPACE_SM, t)
+        .p(px(SPACE_MD))
         .border_color(if modified { t.accent } else { t.line_strong })
         .child(
-            hbetween(10.)
+            hbetween(PRESET_CARD_PAD)
                 .w_full()
                 .flex_wrap()
-                .gap_y(px(8.))
+                .gap_y(px(SPACE_SM))
                 .child(
                     vstack(3.)
                         .flex_1()
-                        .min_w(px(180.))
+                        .min_w(px(PRESET_TITLE_MIN_W))
                         .child(
                             div()
                                 .text_size(t.text_xs)
@@ -121,7 +131,6 @@ fn render_preset_card(
     model: &Entity<WindowShell>,
     m: &WindowShell,
     preset: &WorkspacePreset,
-    card_ix: usize,
     modified: bool,
     t: ThemeTokens,
     cx: &App,
@@ -146,7 +155,7 @@ fn render_preset_card(
         let switch_id = id.clone();
         actions = actions.child(
             chip_button(
-                SharedString::from(format!("preset-switch-{card_ix}")),
+                preset_action_element_id("preset-switch", &switch_id),
                 p_str::switch_btn(loc),
                 false,
                 t,
@@ -160,7 +169,7 @@ fn render_preset_card(
         let upd_id = id.clone();
         actions = actions.child(
             chip_button(
-                SharedString::from(format!("preset-update-{card_ix}")),
+                preset_action_element_id("preset-update", &upd_id),
                 p_str::update_btn(loc),
                 false,
                 t,
@@ -172,7 +181,7 @@ fn render_preset_card(
         let edit_id = id.clone();
         actions = actions.child(
             chip_button(
-                SharedString::from(format!("preset-edit-{card_ix}")),
+                preset_action_element_id("preset-edit", &edit_id),
                 p_str::edit_btn(loc),
                 false,
                 t,
@@ -185,7 +194,7 @@ fn render_preset_card(
         let del_key = format!("delete-preset:{id}");
         actions = actions.child(
             Button::text(
-                SharedString::from(format!("preset-delete-{card_ix}")),
+                preset_action_element_id("preset-delete", &del_id),
                 if confirming_delete {
                     s_str::confirm_again(loc)
                 } else {
@@ -210,7 +219,7 @@ fn render_preset_card(
         let dup_id = id.clone();
         actions = actions.child(
             chip_button(
-                SharedString::from(format!("preset-dup-{card_ix}")),
+                preset_action_element_id("preset-dup", &dup_id),
                 p_str::duplicate_btn(loc),
                 false,
                 t,
@@ -221,20 +230,20 @@ fn render_preset_card(
         );
     }
 
-    surface_card(6., t)
-        .p(px(10.))
+    surface_card(PRESET_META_GAP, t)
+        .p(px(PRESET_CARD_PAD))
         .when(active, |d| d.bg(t.selected).border_color(t.accent))
         .child(
-            hbetween(10.)
+            hbetween(PRESET_CARD_PAD)
                 .w_full()
                 .flex_wrap()
-                .gap_y(px(6.))
+                .gap_y(px(PRESET_META_GAP))
                 .child(
-                    hstack(8.)
+                    hstack(SPACE_SM)
                         .flex_1()
-                        .min_w(px(180.))
+                        .min_w(px(PRESET_TITLE_MIN_W))
                         .items_start()
-                        .child(div().pt(px(2.)).child(render_preset_icon(
+                        .child(div().pt(px(PRESET_ICON_PT)).child(render_preset_icon(
                             &preset.origin,
                             IconSize::Sm,
                             if active { t.accent } else { t.text_dim },
@@ -243,7 +252,7 @@ fn render_preset_card(
                         .child(
                             vstack(3.)
                                 .flex_1()
-                                .min_w(px(0.))
+                                .min_w_0()
                                 .child(
                                     hstack(6.)
                                         .w_full()
@@ -285,10 +294,15 @@ fn render_preset_card(
                                 })
                                 .when(!tags.is_empty(), |d| {
                                     d.child(
-                                        div().flex().flex_wrap().gap(px(4.)).pt(px(2.)).children(
-                                            tags.into_iter()
-                                                .map(|tag| badge_pill(tag, false, t, cx)),
-                                        ),
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(SPACE_XS))
+                                            .pt(px(PRESET_ICON_PT))
+                                            .children(
+                                                tags.into_iter()
+                                                    .map(|tag| badge_pill(tag, false, t, cx)),
+                                            ),
                                     )
                                 }),
                         ),
@@ -321,14 +335,9 @@ pub(super) fn render_presets_page(
         }
     }
 
-    let mut card_ix = 0usize;
-    let mut build_cards = |list: Vec<&WorkspacePreset>| -> Vec<AnyElement> {
+    let build_cards = |list: Vec<&WorkspacePreset>| -> Vec<AnyElement> {
         list.into_iter()
-            .map(|p| {
-                let ix = card_ix;
-                card_ix += 1;
-                render_preset_card(model, m, p, ix, modified, t, cx)
-            })
+            .map(|p| render_preset_card(model, m, p, modified, t, cx))
             .collect()
     };
 
@@ -361,7 +370,7 @@ pub(super) fn render_presets_page(
                 .child(section_label(p_str::section_custom(loc), t))
                 .when(custom_cards.is_empty(), |d| {
                     d.child(
-                        surface_card(4., t).p(px(12.)).child(
+                        surface_card(SPACE_XS, t).p(px(SPACE_MD)).child(
                             div()
                                 .text_size(t.text_sm)
                                 .text_color(t.text_faint)
@@ -386,4 +395,17 @@ pub(super) fn render_presets_page(
                 .children(builtin_cards),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preset_action_element_id;
+
+    #[test]
+    fn preset_action_ids_follow_preset_identity_instead_of_card_position() {
+        let first = preset_action_element_id("preset-edit", "custom.first");
+        let second = preset_action_element_id("preset-edit", "custom.second");
+        assert_ne!(first, second);
+        assert_eq!(first.as_ref(), "preset-edit:custom.first");
+    }
 }

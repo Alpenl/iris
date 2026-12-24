@@ -5,21 +5,20 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{Context, PathPromptOptions, Window};
 use iris_app::{ActiveSource, OpenOrigin};
-use iris_core::catalog::SidebarMode;
 use iris_core::library::Kind;
 use iris_core::settings::WindowFrame;
 
 use super::WindowShell;
 use super::actions::{
     ActivatePreset, CycleAspect, CyclePreset, CycleWindowSize, ExitFullscreen, FitImage,
-    JumpToTime, NewWindow, NextPhoto, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings,
-    OpenStreamUrl, PreviousPhoto, RefreshDirectory, RotateCcw, RotateCw, TakeScreenshot,
-    ToggleAlwaysOnTop, ToggleDirectory, ToggleFavorite, ToggleFilmstrip, ToggleFullscreen,
-    ToggleHFlip, ToggleImageSize, ToggleInfo, TogglePrivacyMode, ToggleSearch, ToggleVFlip,
-    ToggleWindowFrame, TriggerPluginCommand, ZoomIn, ZoomOut,
+    FullscreenDisplay1, FullscreenDisplay2, JumpToTime, NewWindow, NextPhoto, OpenCommandPalette,
+    OpenFile, OpenFolder, OpenSettings, OpenStreamUrl, PreviousPhoto, RefreshDirectory, RotateCcw,
+    RotateCw, TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory, ToggleFavorite, ToggleFilmstrip,
+    ToggleFullscreen, ToggleHFlip, ToggleImageSize, ToggleInfo, TogglePrivacyMode, ToggleSearch,
+    ToggleStatsHud, ToggleVFlip, ToggleWindowFrame, TriggerPluginCommand, ZoomIn, ZoomOut,
 };
 use super::chrome::DirectoryPopup;
-use super::state::{BrowsePage, BuiltinDialog, EscapeStep};
+use super::state::{ActiveOverlayLayer, BrowsePage, BuiltinDialog, EscapeStep};
 use super::window_manager::WindowManager;
 use crate::platform;
 
@@ -50,6 +49,236 @@ fn format_screenshot_stamp() -> String {
 }
 
 impl WindowShell {
+    pub(super) fn fullscreen_display_1(
+        &mut self,
+        _: &FullscreenDisplay1,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.fullscreen_on_display(0, window, cx);
+    }
+
+    pub(super) fn fullscreen_display_2(
+        &mut self,
+        _: &FullscreenDisplay2,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.fullscreen_on_display(1, window, cx);
+    }
+
+    pub(in crate::ui) fn fullscreen_on_display(
+        &mut self,
+        display_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !platform::IS_WINDOWS || self.has_blocking_overlay() {
+            return;
+        }
+        let primary = cx.primary_display().map(|display| display.id());
+        let mut displays = cx.displays();
+        displays.sort_by(|a, b| {
+            let a_bounds = a.visible_bounds();
+            let b_bounds = b.visible_bounds();
+            f32::from(a_bounds.origin.x)
+                .total_cmp(&f32::from(b_bounds.origin.x))
+                .then_with(|| f32::from(a_bounds.origin.y).total_cmp(&f32::from(b_bounds.origin.y)))
+        });
+        let mut ordered = Vec::with_capacity(displays.len());
+        if let Some(primary) = primary {
+            ordered.push(primary);
+        }
+        ordered.extend(
+            displays
+                .into_iter()
+                .map(|display| display.id())
+                .filter(|id| Some(*id) != primary),
+        );
+        let Some(display_id) = ordered.get(display_index).copied() else {
+            let loc = self.ui_locale();
+            self.show_toast(
+                loc.pick(
+                    "没有可用的目标显示器",
+                    "The requested display is unavailable",
+                ),
+                cx,
+            );
+            return;
+        };
+        let origin_display = window.display(cx).map(|display| display.id());
+        let presenter_plan = super::presenter_control::plan_presenter_throw(
+            origin_display,
+            display_id,
+            self.chrome.presenter_origin_display,
+        );
+        self.overlays.close_menus();
+        let Some(apply_move) = platform::prepare_move_window_to_display(
+            window,
+            display_id,
+            self.always_on_top_target(),
+        ) else {
+            let loc = self.ui_locale();
+            self.show_toast(
+                loc.pick(
+                    "无法移动到目标显示器",
+                    "Could not move to the requested display",
+                ),
+                cx,
+            );
+            return;
+        };
+        let window_handle = self.window_handle;
+        let task = cx.spawn(async move |this, cx| {
+            // Execute `SetWindowPos` outside GPUI's `App`/`Window` borrow so synchronous
+            // `WM_MOVE`/`WM_SIZE`/`WM_DPICHANGED` callbacks can run `Window::bounds_changed`.
+            let moved = apply_move();
+            let _ = window_handle.update(cx, |_, window, app| {
+                let _ = this.update(app, |this, cx| {
+                    this.chrome.display_move_task = None;
+                    if !moved {
+                        let loc = this.ui_locale();
+                        this.show_toast(
+                            loc.pick(
+                                "无法移动到目标显示器",
+                                "Could not move to the requested display",
+                            ),
+                            cx,
+                        );
+                        return;
+                    }
+                    let wid = this.window_id;
+                    let target_num = display_index + 1;
+                    match presenter_plan {
+                        super::presenter_control::PresenterThrowPlan::OpenControl {
+                            control_display,
+                            return_display,
+                        } => {
+                            this.chrome.presenter_origin_display = return_display;
+                            this.chrome.presenter_target_display_num = Some(target_num);
+                            if !window.is_fullscreen() {
+                                this.chrome.geometry.prepare_manual_fullscreen_toggle(false);
+                                this.record_windowed_display(window, cx);
+                                platform::sync_window_aspect_lock(window, None);
+                                platform::toggle_fullscreen(window, this.always_on_top_target());
+                                // `on_presenter_fullscreen_changed` opens the Presenter Control
+                                // Window once fullscreen finishes settling on the audience screen.
+                            } else {
+                                // Moving a fullscreen window across displays leaves the pointer on
+                                // the previous monitor; reconcile hover chrome and open/refocus
+                                // the Presenter Control Window on the operator monitor.
+                                this.reconcile_pointer_inside_window(window, cx);
+                                this.sync_window_and_viewport(window, cx);
+                                cx.defer(move |cx| {
+                                    WindowManager::open_presenter_control(
+                                        wid,
+                                        control_display,
+                                        target_num,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }
+                        super::presenter_control::PresenterThrowPlan::CloseControl => {
+                            this.chrome.presenter_origin_display = None;
+                            this.chrome.presenter_target_display_num = None;
+                            cx.defer(move |cx| WindowManager::close_presenter_control(wid, cx));
+                            if !window.is_fullscreen() {
+                                this.chrome.geometry.prepare_manual_fullscreen_toggle(false);
+                                this.record_windowed_display(window, cx);
+                                platform::sync_window_aspect_lock(window, None);
+                                platform::toggle_fullscreen(window, this.always_on_top_target());
+                            } else {
+                                // The console that sent this may be closing; keep the keyboard here.
+                                window.activate_window();
+                                this.reconcile_pointer_inside_window(window, cx);
+                                this.sync_window_and_viewport(window, cx);
+                            }
+                        }
+                    }
+                    this.notify_ui(cx);
+                });
+            });
+        });
+        self.chrome.display_move_task = Some(task);
+    }
+
+    /// Synchronizes the dual-screen Presenter Control Window with fullscreen transitions (#324).
+    /// Returns `true` when fullscreen exit initiates moving the restored windowed player back
+    /// onto its original operator display.
+    pub(in crate::ui) fn on_presenter_fullscreen_changed(
+        &mut self,
+        fullscreen: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let wid = self.window_id;
+        if fullscreen {
+            if let Some(control_display) = self.chrome.presenter_origin_display {
+                let target_num = self.chrome.presenter_target_display_num.unwrap_or(2);
+                cx.defer(move |cx| {
+                    WindowManager::open_presenter_control(wid, control_display, target_num, cx);
+                });
+            }
+            return false;
+        }
+        let return_display = self.chrome.presenter_origin_display.take();
+        self.chrome.presenter_target_display_num = None;
+        cx.defer(move |cx| WindowManager::close_presenter_control(wid, cx));
+        let Some(return_display) = return_display else {
+            return false;
+        };
+        if window.display(cx).map(|d| d.id()) == Some(return_display) {
+            return false;
+        }
+        let Some(apply_move) = platform::prepare_move_window_to_display(
+            window,
+            return_display,
+            self.always_on_top_target(),
+        ) else {
+            return false;
+        };
+        let window_handle = self.window_handle;
+        let task = cx.spawn(async move |this, cx| {
+            let moved = apply_move();
+            let _ = window_handle.update(cx, |_, window, app| {
+                if moved {
+                    window.activate_window();
+                    app.activate(true);
+                }
+                let _ = this.update(app, |this, cx| {
+                    this.chrome.display_move_task = None;
+                    if moved {
+                        this.record_windowed_display(window, cx);
+                        this.sync_window_and_viewport(window, cx);
+                        this.notify_ui(cx);
+                    }
+                });
+            });
+        });
+        self.chrome.display_move_task = Some(task);
+        true
+    }
+
+    /// Exits cross-screen fullscreen presentation from the Presenter Control Window (#324).
+    pub(in crate::ui) fn exit_presenter_fullscreen(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.is_fullscreen() {
+            self.overlays.close_menus();
+            self.chrome.geometry.prepare_manual_fullscreen_toggle(true);
+            platform::toggle_fullscreen(window, self.always_on_top_target());
+        } else {
+            self.chrome.presenter_origin_display = None;
+            self.chrome.presenter_target_display_num = None;
+            let wid = self.window_id;
+            cx.defer(move |cx| WindowManager::close_presenter_control(wid, cx));
+            self.notify_ui(cx);
+        }
+    }
+
     pub(super) fn toggle_favorite(
         &mut self,
         _: &ToggleFavorite,
@@ -117,7 +346,7 @@ impl WindowShell {
         let (kind, loaded, is_live, duration) = {
             let view = self.playback_view();
             let st = view.state();
-            (view.kind(), st.loaded, st.is_live, st.duration)
+            (view.kind(), view.is_loaded(), st.is_live, st.duration)
         };
         let loc = self.ui_locale();
         if !matches!(kind, Some(Kind::Video | Kind::Audio)) || !loaded {
@@ -230,8 +459,7 @@ impl WindowShell {
     }
 
     pub(super) fn toggle_info(&mut self, _: &ToggleInfo, _: &mut Window, cx: &mut Context<Self>) {
-        self.overlays.info_open = !self.overlays.info_open;
-        if self.overlays.info_open {
+        if self.overlays.toggle_info_card() {
             self.overlays.info_scroll.set_offset(Default::default());
             self.app
                 .playback_mut()
@@ -243,10 +471,30 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
+    pub(super) fn toggle_stats_hud(
+        &mut self,
+        _: &ToggleStatsHud,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let can_show = self.playback_view().current_media_uri().is_some()
+            && !self.gallery_open()
+            && !self.photo_open_failed();
+        if !can_show && !self.overlays.stats_hud_open {
+            return;
+        }
+        if self.overlays.toggle_stats_hud() {
+            self.app
+                .playback_mut()
+                .refresh_cached_stats(true, Instant::now());
+        }
+        self.notify_ui(cx);
+    }
+
     pub(super) fn take_screenshot(
         &mut self,
         _: &TakeScreenshot,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let session = self.playback_view();
@@ -299,7 +547,7 @@ impl WindowShell {
         let ext = self.settings().screenshot_format.extension();
         let filename = format!("Iris-{stem}-{}.{ext}", format_screenshot_stamp());
         if session.native_photo_rotation().is_some() {
-            self.save_native_screenshot(PathBuf::from(filename), cx);
+            self.save_native_screenshot(PathBuf::from(filename), window, cx);
             return;
         }
         let custom_dir = self.settings().screenshot_dir.trim();
@@ -318,22 +566,29 @@ impl WindowShell {
         };
         let out = dir.join(filename);
         let with_subs = self.settings().screenshot_subs;
-        if let Some(e) = self
+        let copy_to_clipboard =
+            self.settings().screenshot_copy_clipboard && !self.settings().privacy_mode;
+        let clipboard = if copy_to_clipboard && window.is_window_active() {
+            platform::photo_transfer::Clipboard::snapshot()
+        } else {
+            None
+        };
+        let receipt = match self
             .app
             .playback_mut()
-            .screenshot(out.clone(), with_subs)
-            .error
+            .screenshot(out, with_subs, copy_to_clipboard)
         {
-            log::warn!("screenshot failed: {e:#}");
-            self.show_error_toast(
-                loc.pick("截图失败，请稍后重试", "Screenshot failed; please retry"),
-                cx,
-            );
-            return;
-        }
-        let name = out.file_name().unwrap_or_default().to_string_lossy();
-        let prefix = loc.pick("已请求截图", "Screenshot requested");
-        self.show_toast(format!("{prefix} · {name}"), cx);
+            Ok(receipt) => receipt,
+            Err(e) => {
+                log::warn!("screenshot failed: {e:#}");
+                self.show_error_toast(
+                    loc.pick("截图失败，请稍后重试", "Screenshot failed; please retry"),
+                    cx,
+                );
+                return;
+            }
+        };
+        self.register_video_screenshot(receipt, clipboard);
     }
 
     pub(super) fn cycle_aspect(&mut self, _: &CycleAspect, _: &mut Window, cx: &mut Context<Self>) {
@@ -356,7 +611,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_active_modal() {
+        if self.has_active_modal() || self.app.active_custom_workbench().is_some() {
             return;
         }
         self.overlays.close_menus();
@@ -364,10 +619,10 @@ impl WindowShell {
         if opening {
             self.app.apply_default_sidebar_mode_on_open();
         } else {
-            self.cancel_inline_plugin_form(Some(window), cx);
-            self.catalog_ui.source_tab_dropdown_open = false;
+            self.on_sidebar_hidden(Some(window), cx);
         }
 
+        self.cancel_edge_hover_dwell();
         let changes = if self.sidebar_floats() {
             self.overlays.dir_popup = if opening {
                 DirectoryPopup::Manual
@@ -376,9 +631,11 @@ impl WindowShell {
             };
             None
         } else {
+            self.overlays.dir_popup = DirectoryPopup::Hidden;
             self.app.workbench_mut().set_docked_directory_open(opening)
         };
         if opening {
+            self.sync_exclusive_sidebar_location(cx);
             self.scroll_directory_to_current();
         }
         if opening && activate_kb {
@@ -403,30 +660,40 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_active_modal() {
+        if self.has_active_modal() || self.app.active_custom_workbench().is_some() {
             return;
         }
         self.overlays.close_menus();
+        // When search is already visible, close it directly without re-opening a hidden sidebar.
+        if self.search_visible() {
+            self.text_inputs.search_open = false;
+            self.text_inputs.search_input.clear();
+            self.clear_directory_search(cx);
+            self.focus.focus(window, cx);
+            self.notify_ui(cx);
+            return;
+        }
+        self.cancel_edge_hover_dwell();
+        self.cancel_inline_plugin_form(Some(window), cx);
         if self.sidebar_floats() {
             self.overlays.dir_popup = DirectoryPopup::Manual;
             self.wake_cursor(cx);
-        } else if let Some(wb) = self.app.workbench_mut().set_docked_directory_open(true) {
-            self.apply_workbench_changes(wb, Some(window), cx);
-        }
-        self.app.set_sidebar_mode(SidebarMode::Browse);
-        if self.effective_browse_page() == BrowsePage::Home {
-            self.catalog_ui.browse_page = BrowsePage::Location;
-        }
-        self.sync_view_timer(cx);
-        self.broadcast_workspace_changed_now(Some(window), cx);
-        self.text_inputs.search_open = !self.text_inputs.search_open;
-        if self.text_inputs.search_open {
-            self.text_inputs.search_focus.focus(window);
         } else {
-            self.text_inputs.search_input.clear();
-            self.clear_directory_search(cx);
-            self.focus.focus(window);
+            self.overlays.dir_popup = DirectoryPopup::Hidden;
+            if let Some(wb) = self.app.workbench_mut().set_docked_directory_open(true) {
+                self.apply_workbench_changes(wb, Some(window), cx);
+            }
         }
+        self.show_browse_page(BrowsePage::Location, cx);
+        self.broadcast_workspace_changed_now(Some(window), cx);
+        if self.effective_browse_page() == BrowsePage::Location {
+            self.text_inputs.search_open = true;
+            self.text_inputs.search_focus.focus(window, cx);
+        } else {
+            self.text_inputs.search_open = false;
+            self.text_inputs.search_input.clear();
+        }
+        self.reconcile_input_focus(window, cx);
         self.notify_ui(cx);
     }
 
@@ -448,19 +715,41 @@ impl WindowShell {
             return;
         };
         let ticket_scan = ticket.clone();
+        let refresh_generation = ticket.generation;
         let task = cx
             .background_executor()
             .spawn(async move { ticket_scan.run_scan() });
+        self.catalog_ui.directory_refresh_gen = Some(refresh_generation);
         self.catalog_ui.directory_refresh = Some(cx.spawn(async move |this, cx| {
             let scan = task.await;
             let _ = this.update(cx, |this, cx| {
-                if !this
-                    .app
-                    .finish_local_directory_refresh(&ticket, scan, load_generation)
-                {
+                let focused = this.catalog_ui.dir_focus_index.and_then(|i| {
+                    match this.catalog().rows().get(i)? {
+                        iris_app::DirRow::Item(item) => Some(item.uri.clone()),
+                        _ => None,
+                    }
+                });
+                let accepted =
+                    this.app
+                        .finish_local_directory_refresh(&ticket, scan, load_generation);
+                // Only the request that installed the current UI handle may clear
+                // it. Older completions can arrive after a newer refresh starts.
+                if this.catalog_ui.directory_refresh_gen != Some(refresh_generation) {
                     return;
                 }
                 this.catalog_ui.directory_refresh = None;
+                this.catalog_ui.directory_refresh_gen = None;
+                if !accepted {
+                    return;
+                }
+                this.catalog_ui.dir_focus_index = focused
+                    .as_ref()
+                    .and_then(|uri| this.catalog().current_row_index(Some(uri)));
+                // A directory refresh can replace a file at the same path.
+                // Path-only thumbnail caches must not keep presenting pixels
+                // decoded from the previous file contents.
+                this.catalog_ui.thumbs.clear();
+                this.video_preview.clear_caches();
                 this.scroll_directory_to_current();
                 this.ensure_filmstrip_thumbnails(cx);
                 this.notify_ui(cx);
@@ -476,10 +765,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_host_consent()
-            || self.has_floating_plugin_modal()
-            || self.overlays.dialog.is_some()
-        {
+        if !self.can_open_host_modal() {
             return;
         }
         self.toggle_settings_panel(Some(window), cx);
@@ -494,20 +780,19 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_host_consent()
-            || self.has_floating_plugin_modal()
-            || self.overlays.dialog.is_some()
-        {
+        if !self.can_open_host_modal() {
             return;
         }
-        if self.overlays.toggle_palette() {
-            self.begin_overlay_focus(window);
-            self.cancel_inline_plugin_form(Some(window), cx);
+        let was_dir_open = self.overlays.dir_popup.is_open();
+        if self
+            .overlays
+            .toggle_palette_with_inputs(&mut self.text_inputs)
+        {
+            self.begin_overlay_focus(window, cx);
+            self.finish_overlay_transition_from_dir_popup(was_dir_open, true, Some(window), cx);
             self.text_inputs.palette_input.clear();
             self.overlays.palette_index = 0;
-            self.text_inputs.palette_focus.focus(window);
-        } else {
-            self.text_inputs.palette_input.clear();
+            self.text_inputs.palette_focus.focus(window, cx);
         }
         self.reconcile_input_focus(window, cx);
         self.wake_cursor(cx);
@@ -530,7 +815,7 @@ impl WindowShell {
             self.record_windowed_display(window, cx);
             platform::sync_window_aspect_lock(window, None);
         }
-        platform::toggle_fullscreen(window, self.settings().always_on_top);
+        platform::toggle_fullscreen(window, self.always_on_top_target());
     }
 
     pub(super) fn cycle_window_size(
@@ -554,8 +839,30 @@ impl WindowShell {
     /// Single unified `Esc` dismissal pipeline across workspace, modals, menus, and text inputs.
     pub(in crate::ui) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reconcile_app_menu();
-        if self.has_host_consent() {
-            self.cancel_host_consent(window, cx);
+        // Trusted security surfaces always match `ActiveOverlayLayer` top-down priority.
+        match self.top_overlay_layer() {
+            Some(ActiveOverlayLayer::HostConsent) => {
+                self.cancel_host_consent(window, cx);
+                return;
+            }
+            Some(ActiveOverlayLayer::TrustedWorkbenchModal) => {
+                if let Some(kind) = self.trusted_modals.top_kind() {
+                    self.dismiss_top_trusted_modal(kind, window, cx);
+                }
+                return;
+            }
+            Some(ActiveOverlayLayer::WorkbenchEntryMenu) => {
+                self.close_entry_menu(window, cx);
+                return;
+            }
+            _ => {}
+        }
+        if self
+            .app
+            .active_custom_workbench()
+            .is_some_and(|wb| wb.has_active_drag())
+        {
+            let _ = self.cancel_workbench_interactions(iris_app::DialCancelReason::EscapeKey, cx);
             return;
         }
         let modal_layer = if self.has_floating_plugin_modal() {
@@ -568,6 +875,7 @@ impl WindowShell {
         let step = self.overlays.dismiss_next_escape(
             &mut self.text_inputs,
             modal_layer,
+            self.catalog_ui.source_tab_dropdown_open,
             window.is_fullscreen(),
         );
         // Plugin cancellation reconciles after the host actually removes the modal.
@@ -599,10 +907,13 @@ impl WindowShell {
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
-            EscapeStep::CloseDirPopup => {
-                self.catalog_ui.sidebar_kb_active = false;
+            EscapeStep::CloseSourceTabDropdown => {
                 self.catalog_ui.source_tab_dropdown_open = false;
-                self.sync_view_timer(cx);
+                self.wake_cursor(cx);
+                self.notify_ui(cx);
+            }
+            EscapeStep::CloseDirPopup => {
+                self.on_sidebar_hidden(Some(window), cx);
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
@@ -619,15 +930,12 @@ impl WindowShell {
             EscapeStep::ExitFullscreen => {
                 self.catalog_ui.sidebar_kb_active = false;
                 self.chrome.geometry.prepare_manual_fullscreen_toggle(true);
-                platform::toggle_fullscreen(window, self.settings().always_on_top);
+                platform::toggle_fullscreen(window, self.always_on_top_target());
             }
             EscapeStep::Noop => {
-                if self.catalog_ui.source_tab_dropdown_open {
-                    self.catalog_ui.source_tab_dropdown_open = false;
-                    self.notify_ui(cx);
-                } else if self.sidebar_kb_nav_active() {
+                if self.sidebar_kb_nav_active() {
                     self.catalog_ui.sidebar_kb_active = false;
-                    self.focus.focus(window);
+                    self.focus.focus(window, cx);
                     self.wake_cursor(cx);
                     self.notify_ui(cx);
                 }

@@ -19,7 +19,9 @@ pub const MAX_SUB_SCALE: f64 = 2.5;
 
 pub const DEFAULT_SUB_POS: i64 = 100;
 pub const MIN_SUB_POS: i64 = 0;
-pub const MAX_SUB_POS: i64 = 100;
+/// mpv accepts positions through 150%. Values above 100% place subtitles in
+/// the lower letterbox area when one is available.
+pub const MAX_SUB_POS: i64 = 150;
 
 pub const MAX_SUB_FONT_LEN: usize = 128;
 
@@ -43,7 +45,7 @@ pub fn sub_back_color_hex(opacity_percent: u8) -> String {
 }
 
 pub const DEFAULT_MAX_VOLUME: f64 = 100.0;
-pub const BOOST_MAX_VOLUME: f64 = 150.0;
+pub const BOOST_MAX_VOLUME: f64 = 200.0;
 
 pub const DEFAULT_FULLSCREEN_HIDE_MS: u64 = 2000;
 pub const MIN_FULLSCREEN_HIDE_MS: u64 = 1000;
@@ -117,6 +119,18 @@ pub enum DockStyle {
     Standard,
     /// Rounded capsule floating above the bottom edge.
     Floating,
+}
+
+/// Controls whether the playback timeline is shown with the transport dock.
+/// `Auto` follows the pointer hover policy, while `Always` and `Never` pin the
+/// timeline visibility for users who need a persistent or distraction-free bar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimelineVisibility {
+    #[default]
+    Auto,
+    Always,
+    Never,
 }
 
 /// User preference for resizing and aspect-locking the windowed frame to the active video.
@@ -510,6 +524,61 @@ pub enum AutoUpdateMode {
     Off,
 }
 
+/// Policy controlling the native window's topmost state.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlwaysOnTopMode {
+    /// Never place the window above other applications.
+    #[default]
+    Never,
+    /// Keep the window above other applications regardless of playback state.
+    Always,
+    /// Place the window above other applications only while timed media plays.
+    WhilePlaying,
+}
+
+impl AlwaysOnTopMode {
+    pub const ALL: [Self; 3] = [Self::Never, Self::Always, Self::WhilePlaying];
+
+    pub const fn should_pin(self, actively_playing: bool) -> bool {
+        match self {
+            Self::Never => false,
+            Self::Always => true,
+            Self::WhilePlaying => actively_playing,
+        }
+    }
+}
+
+/// Temporary playback speed multiplier used by hold-Right and `hold_speed_boost`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldSpeedBoostRate {
+    Two,
+    TwoPointFive,
+    #[default]
+    Three,
+}
+
+impl HoldSpeedBoostRate {
+    pub const ALL: [Self; 3] = [Self::Two, Self::TwoPointFive, Self::Three];
+
+    pub const fn multiplier(self) -> f64 {
+        match self {
+            Self::Two => 2.0,
+            Self::TwoPointFive => 2.5,
+            Self::Three => 3.0,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Two => "2×",
+            Self::TwoPointFive => "2.5×",
+            Self::Three => "3×",
+        }
+    }
+}
+
 /// Canonical conf-file spelling of an enum setting (one name per variant).
 pub(super) trait ConfEnum: Copy + PartialEq + 'static {
     const NAMES: &'static [(&'static str, Self)];
@@ -642,6 +711,14 @@ impl ConfEnum for DockStyle {
     ];
 }
 
+impl ConfEnum for TimelineVisibility {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("auto", TimelineVisibility::Auto),
+        ("always", TimelineVisibility::Always),
+        ("never", TimelineVisibility::Never),
+    ];
+}
+
 impl ConfEnum for FitWindowToVideoPreference {
     const NAMES: &'static [(&'static str, Self)] = &[
         ("on", FitWindowToVideoPreference::On),
@@ -663,6 +740,14 @@ impl ConfEnum for AutoUpdateMode {
         ("auto", AutoUpdateMode::AutoDownload),
         ("notify", AutoUpdateMode::NotifyOnly),
         ("off", AutoUpdateMode::Off),
+    ];
+}
+
+impl ConfEnum for AlwaysOnTopMode {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("never", AlwaysOnTopMode::Never),
+        ("always", AlwaysOnTopMode::Always),
+        ("while_playing", AlwaysOnTopMode::WhilePlaying),
     ];
 }
 
@@ -706,5 +791,13 @@ impl ConfEnum for AppLocale {
         ("system", AppLocale::System),
         ("zh-hans", AppLocale::ZhHans),
         ("en", AppLocale::En),
+    ];
+}
+
+impl ConfEnum for HoldSpeedBoostRate {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("2x", HoldSpeedBoostRate::Two),
+        ("2.5x", HoldSpeedBoostRate::TwoPointFive),
+        ("3x", HoldSpeedBoostRate::Three),
     ];
 }

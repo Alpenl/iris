@@ -67,7 +67,7 @@ impl Fixture {
             vault: CredentialVault::in_memory(),
             wake: Arc::new(|| {}),
         };
-        let mut installer = Installer::new(root.join("packages"), resources.ledger.clone());
+        let mut installer = Installer::for_test_dir(&root, resources.ledger.clone());
         let bytes = package(reply, grants.clone(), fields);
         let digest = Package::from_zip(&bytes, Provenance::User).unwrap().digest;
         let installed = installer
@@ -77,6 +77,7 @@ impl Fixture {
                     digest,
                     grants: grants.into_iter().collect(),
                     network: NetworkDeclaration::default(),
+                    subtitle_transfer: None,
                     previous: None,
                 },
             )
@@ -524,7 +525,7 @@ fn control_load_rejects_incompatible_api_version_with_diagnostic() {
             vault: CredentialVault::in_memory(),
             wake: Arc::new(|| {}),
         };
-        let mut installer = Installer::new(root.join("packages"), resources.ledger.clone());
+        let mut installer = Installer::for_test_dir(&root, resources.ledger.clone());
         let mut manifest = serde_json::json!({
             "id": format!("fixture.api_{suffix}"),
             "name": "ApiGate",
@@ -554,6 +555,7 @@ fn control_load_rejects_incompatible_api_version_with_diagnostic() {
                     digest,
                     grants: BTreeSet::new(),
                     network: NetworkDeclaration::default(),
+                    subtitle_transfer: None,
                     previous: None,
                 },
             )
@@ -606,7 +608,7 @@ fn control_load_rejects_incompatible_api_version_with_diagnostic() {
         vault: CredentialVault::in_memory(),
         wake: Arc::new(|| {}),
     };
-    let installer = Installer::new(root.join("packages"), resources.ledger.clone());
+    let installer = Installer::for_test_dir(&root, resources.ledger.clone());
     let legacy_manifest = serde_json::json!({
         "id": "fixture.legacy_presets",
         "name": "Legacy Preset Plugin",
@@ -651,7 +653,10 @@ fn control_load_rejects_incompatible_api_version_with_diagnostic() {
         object,
         grants: BTreeSet::new(),
         network: NetworkDeclaration::default(),
+        subtitle_transfer: None,
         github: None,
+        commit_state: crate::installation::UpdateCommitState::Confirmed,
+        previous_good: None,
     };
     std::fs::write(
         root.join("packages/installed/fixture.legacy_presets.json"),
@@ -739,4 +744,89 @@ fn log_rate_limiter_deduplicates_identical_repeats_within_cooldown_and_enforces_
         limiter.decide(LogLevel::Info, "msg-overflow", burst_t),
         LogDecision::RateLimited
     );
+}
+
+#[test]
+fn active_streams_count_includes_websocket_tcp_and_http_ledger_handles() {
+    let root = std::env::temp_dir().join(format!("iris-v2-active-handles-{}", next_id().unwrap()));
+    std::fs::create_dir_all(&root).unwrap();
+    let resources = Resources::new().unwrap();
+    let installer = Installer::for_test_dir(&root, resources.ledger.clone());
+    let setup = Setup {
+        resources: resources.clone(),
+        state_directory: root.join("state"),
+        temporary_directory: root.join("temp"),
+        vault: CredentialVault::in_memory(),
+        wake: Arc::new(|| {}),
+    };
+    let wat = r#"(module
+        (memory (export "memory") 1 4)
+        (func (export "iris_abi_version") (result i32) i32.const 2)
+        (func (export "iris_alloc") (param i32) (result i32) i32.const 1024)
+        (func (export "iris_dealloc") (param i32 i32))
+        (func (export "iris_on_event") (param i32 i32) (result i64) i64.const 0)
+    )"#;
+    let wasm = wat::parse_str(wat).unwrap();
+    let manifest = serde_json::json!({
+        "id": "fixture.handles",
+        "name": "Handles",
+        "version": "1.0.0",
+        "api_version": iris_api::PLUGIN_API_VERSION,
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.wasm",
+        "permissions": []
+    });
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, bytes) in [
+        ("plugin.json", serde_json::to_vec(&manifest).unwrap()),
+        ("plugin.wasm", wasm),
+    ] {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(&bytes).unwrap();
+    }
+    let bytes = zip.finish().unwrap().into_inner();
+    let pkg = crate::package::Package::from_zip(&bytes, crate::package::Provenance::User).unwrap();
+    let mut installer_mut = installer.clone();
+    let installed = installer_mut
+        .install(
+            &bytes,
+            Approval {
+                digest: pkg.digest,
+                grants: BTreeSet::new(),
+                network: NetworkDeclaration::default(),
+                subtitle_transfer: None,
+                previous: None,
+            },
+        )
+        .unwrap();
+    let control = Control::load(&installer, installed.clone(), setup, &CancelToken::new()).unwrap();
+    let owner = &installed.installation_id;
+    assert_eq!(control.active_streams_count(), 0);
+
+    let ws = resources
+        .ledger
+        .reserve(owner, &[(Resource::WebSocket, 1)])
+        .unwrap();
+    assert_eq!(control.active_streams_count(), 1);
+    let tcp = resources
+        .ledger
+        .reserve(owner, &[(Resource::Tcp, 2)])
+        .unwrap();
+    assert_eq!(control.active_streams_count(), 3);
+    let http = resources
+        .ledger
+        .reserve(owner, &[(Resource::Http, 1)])
+        .unwrap();
+    assert_eq!(control.active_streams_count(), 4);
+
+    drop(http);
+    assert_eq!(control.active_streams_count(), 3);
+    drop(tcp);
+    assert_eq!(control.active_streams_count(), 1);
+    drop(ws);
+    assert_eq!(control.active_streams_count(), 0);
+
+    drop(control);
+    let _ = std::fs::remove_dir_all(&root);
 }

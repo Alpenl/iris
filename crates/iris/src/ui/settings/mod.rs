@@ -13,6 +13,8 @@ mod plugin_github;
 mod plugins;
 mod presets;
 mod shortcuts;
+#[cfg(test)]
+pub(in crate::ui) use self::shortcuts::scope_short_label;
 mod tracks;
 mod updates;
 
@@ -20,7 +22,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, KeyContext, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
 use iris_core::locale::UiLocale;
 use iris_core::settings::path as settings_path;
@@ -30,7 +33,7 @@ use super::kit::form::chip_button;
 use super::kit::list_row::select_row;
 use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::kit::{badge_pill, hbetween, hstack, surface_card, vstack};
+use super::kit::{badge_pill, hbetween, hstack, surface_card, tab_strip_item, vstack};
 use super::nav::ListCursor;
 use super::state::{SettingsSubView, SettingsTab, ShortcutFilter, settings_keys};
 use super::strings::settings::{self as s_str, SettingsSearchEntry};
@@ -70,7 +73,7 @@ pub(in crate::ui) fn step_settings_tab(current: SettingsTab, delta: isize) -> Se
 }
 
 /// Shared container frame for top-level sub-page tab strips inside Settings tabs.
-pub(super) fn sub_view_strip_container(t: ThemeTokens) -> gpui::Div {
+fn sub_view_strip_container(t: ThemeTokens) -> gpui::Div {
     hstack(2.)
         .w_full()
         .p(px(2.))
@@ -78,6 +81,64 @@ pub(super) fn sub_view_strip_container(t: ThemeTokens) -> gpui::Div {
         .border_1()
         .border_color(t.line)
         .bg(t.window_bg)
+}
+
+/// Configuration for [`render_sub_view_tabs`].
+pub(super) struct SubViewTabStrip<'a, V: Copy + Eq + 'static> {
+    pub(super) id_prefix: &'static str,
+    pub(super) views: &'a [V],
+    pub(super) current: V,
+    pub(super) view_ix: fn(V) -> usize,
+    pub(super) on_select: fn(&mut WindowShell, V, &mut Window, &mut Context<WindowShell>),
+}
+
+/// Shared top-level sub-page tab strip for Settings tabs (`General`, `Appearance`,
+/// `Playback`, `Tracks`, `Plugins`).
+pub(super) fn render_sub_view_tabs<V: Copy + Eq + 'static>(
+    model: &Entity<WindowShell>,
+    strip: SubViewTabStrip<'_, V>,
+    mut label: impl FnMut(V) -> &'static str,
+    mut badge: impl FnMut(V) -> Option<SharedString>,
+    t: ThemeTokens,
+    cx: &App,
+) -> gpui::Div {
+    let SubViewTabStrip {
+        id_prefix,
+        views,
+        current,
+        view_ix,
+        on_select,
+    } = strip;
+    sub_view_strip_container(t).children(views.iter().copied().map(|view| {
+        let text = label(view);
+        tab_strip_item(
+            (id_prefix, view_ix(view)),
+            text,
+            badge(view),
+            view == current,
+            t,
+            cx,
+        )
+        .role(Role::Tab)
+        .aria_label(text)
+        .aria_selected(view == current)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            on_select(this, view, w, cx);
+        }))
+    }))
+}
+
+/// Click/toggle listener that applies a [`iris_app::WorkbenchDomainChanges`] mutation
+/// against the latest shell state (even if rapid clicks arrive before repaint).
+pub(super) fn wb_listener<E: 'static>(
+    model: &Entity<WindowShell>,
+    mutate: impl Fn(&mut WindowShell) -> iris_app::WorkbenchDomainChanges + 'static,
+) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+    model_listener(model, move |this, _, _, cx| {
+        let wb = mutate(this);
+        this.apply_workbench_changes(wb, None, cx);
+    })
 }
 
 fn settings_entry_matches(entry: &SettingsSearchEntry, tokens: &[String]) -> bool {
@@ -308,7 +369,11 @@ fn render_global_search_results(
                     let sub_view = entry.sub_view;
                     let title = entry.title(loc);
                     surface_card(4., t)
-                        .id(("settings-search-hit", ix))
+                        // The query can change between mouse-down and mouse-up. Keep the
+                        // element identity tied to the immutable search entry so GPUI cannot
+                        // deliver a pending click for the old row to a different result that
+                        // moved into the same visible index.
+                        .id(settings_search_entry_element_id(entry))
                         .cursor_pointer()
                         .when(kb_focused, |d| d.bg(t.hover).border_color(t.accent))
                         .when(!kb_focused, |d| {
@@ -345,6 +410,13 @@ fn render_global_search_results(
     items
 }
 
+fn settings_search_entry_element_id(entry: &SettingsSearchEntry) -> SharedString {
+    SharedString::from(format!(
+        "settings-search-hit:{:?}:{}",
+        entry.tab, entry.title_en
+    ))
+}
+
 impl WindowShell {
     fn clear_settings_transient_fields(&mut self) {
         settings_keys::clear_transient(&mut self.text_inputs);
@@ -368,9 +440,18 @@ impl WindowShell {
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.cancel_inline_plugin_form(window.as_deref_mut(), cx);
-        self.clear_settings_transient_fields();
-        self.overlays.open_settings(tab);
+        if !self.can_open_host_modal() {
+            return;
+        }
+        let was_dir_open = self.overlays.dir_popup.is_open();
+        self.overlays
+            .open_settings_with_inputs(tab, &mut self.text_inputs);
+        self.finish_overlay_transition_from_dir_popup(
+            was_dir_open,
+            true,
+            window.as_deref_mut(),
+            cx,
+        );
         if let Some(window) = window {
             self.reconcile_input_focus(window, cx);
         }
@@ -381,10 +462,12 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.clear_settings_transient_fields();
-        let opened = self.overlays.toggle_settings();
+        let was_dir_open = self.overlays.dir_popup.is_open();
+        let opened = self
+            .overlays
+            .toggle_settings_with_inputs(&mut self.text_inputs);
         if opened {
-            self.cancel_inline_plugin_form(window, cx);
+            self.finish_overlay_transition_from_dir_popup(was_dir_open, true, window, cx);
         }
         opened
     }

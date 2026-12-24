@@ -173,6 +173,7 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn refresh_annotations(&mut self, cx: &mut Context<Self>) {
+        self.plugin_ui.reset_marker_page();
         self.native_annotation(None, cx);
     }
 
@@ -205,7 +206,14 @@ impl WindowShell {
         job: Result<Option<PendingHostAnnotation>, PluginBatchOutcome>,
         cx: &mut Context<Self>,
     ) {
-        let (target, uri, edit, cancel, host_job) = match job {
+        let PendingHostAnnotation {
+            job_id,
+            target,
+            uri,
+            edit,
+            cancel,
+            host_job,
+        } = match job {
             Ok(Some(args)) => args,
             Ok(None) => return,
             Err(outcome) => {
@@ -220,7 +228,7 @@ impl WindowShell {
         cx.spawn(async move |this, cx| {
             let (result, _lease) = job.await;
             let _ = this.update(cx, |this, cx| {
-                let completed = this.app.finish_host_annotation(saving, result);
+                let completed = this.app.finish_host_annotation(job_id, saving, result);
                 this.apply_plugin_outcome(completed.outcome, None, cx);
                 if let Some(snapshot) = completed.shared {
                     let id = this.window_id;
@@ -488,408 +496,517 @@ pub(in crate::ui) fn photo_filters(
         })
 }
 
+struct AnnotationRenderCtx<'a> {
+    model: &'a Entity<WindowShell>,
+    shell: &'a WindowShell,
+    loc: UiLocale,
+    photo: bool,
+    generation: u64,
+    t: ThemeTokens,
+}
+
+fn build_rating_buttons(
+    rctx: &AnnotationRenderCtx<'_>,
+    current_rating: u8,
+) -> Vec<gpui::AnyElement> {
+    let (model, m, loc, photo, generation, t) = (
+        rctx.model,
+        rctx.shell,
+        rctx.loc,
+        rctx.photo,
+        rctx.generation,
+        rctx.t,
+    );
+    (0u8..=5)
+        .map(|rating| {
+            let id = ("rating", rating as usize);
+            let label = if rating == 0 && photo {
+                loc.pick("清除评分", "Clear rating").to_string()
+            } else if rating == 0 {
+                loc.pick("清除", "Clear").to_string()
+            } else {
+                format!("{rating}★")
+            };
+            let button = if photo {
+                let filled = rating > 0 && rating <= current_rating;
+                let glyph = if rating == 0 {
+                    Icon::Close
+                } else if filled {
+                    Icon::StarFill
+                } else {
+                    Icon::Star
+                };
+                let action = iris_core::keymap::PHOTO_RATING_ACTIONS[usize::from(rating)];
+                Button::compact_icon(id, glyph, t)
+                    .selected(filled)
+                    .accent_when_selected(true)
+                    .tooltip(m.act_tip(label, action))
+            } else {
+                chip_button(id, label, current_rating == rating, t)
+            };
+            button
+                .on_click(model_listener(model, move |this, _, window, cx| {
+                    if this.playback().load_generation() != generation {
+                        return;
+                    }
+                    if photo {
+                        this.rate_photo(&RatePhoto(rating), window, cx);
+                    } else {
+                        this.native_annotation(Some(StoreAnnotationEdit::Rating { rating }), cx);
+                    }
+                }))
+                .into_any_element()
+        })
+        .collect()
+}
+
+fn build_color_buttons(
+    rctx: &AnnotationRenderCtx<'_>,
+    current_color: Option<ColorLabel>,
+) -> Vec<gpui::AnyElement> {
+    let (model, m, loc, photo, generation, t) = (
+        rctx.model,
+        rctx.shell,
+        rctx.loc,
+        rctx.photo,
+        rctx.generation,
+        rctx.t,
+    );
+    COLOR_LABELS
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, color)| {
+            let id = ("color-label", i);
+            let name = color_label_opt_name(loc, color);
+            let selected = current_color == color;
+            let button = if !photo {
+                chip_button(id, name, selected, t)
+            } else if let Some(color) = color {
+                Button::ghost(id, t)
+                    .selected(selected)
+                    .min_w(t.control_h_sm)
+                    .h(t.control_h_sm)
+                    .when(selected, |d| d.border_1().border_color(t.text))
+                    .child(div().size(t.icon_sm).rounded_full().bg(label_swatch(color)))
+                    .tooltip(tip(name, None))
+            } else {
+                Button::compact_icon(id, Icon::Close, t)
+                    .tooltip(tip(loc.pick("清除色标", "Clear color label"), None))
+            };
+            button
+                .when(photo, |d| photo_button(m, "label", i, d))
+                .on_click(model_listener(model, move |this, _, _, cx| {
+                    if this.playback().load_generation() != generation {
+                        return;
+                    }
+                    this.native_annotation(Some(StoreAnnotationEdit::Color { color }), cx);
+                }))
+                .into_any_element()
+        })
+        .collect()
+}
+
+fn render_photo_annotations_panel(
+    rctx: &AnnotationRenderCtx<'_>,
+    value: &iris_core::store::Annotations,
+    ratings: Vec<gpui::AnyElement>,
+    colors: Vec<gpui::AnyElement>,
+    cx: &App,
+) -> gpui::AnyElement {
+    let (model, m, loc, generation, t) =
+        (rctx.model, rctx.shell, rctx.loc, rctx.generation, rctx.t);
+    let row = |label: &'static str, buttons: gpui::Div| {
+        hstack(4.)
+            .w_full()
+            .justify_between()
+            .flex_wrap()
+            .child(
+                div()
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim)
+                    .child(label),
+            )
+            .child(buttons)
+    };
+    let controls = || hstack(1.).max_w_full().flex_wrap();
+    vstack(4.)
+        .w_full()
+        .flex_none()
+        .p(px(10.))
+        .border_t_1()
+        .border_color(t.line)
+        .child(row(
+            loc.pick("评分", "Rating"),
+            controls().children(ratings),
+        ))
+        .child(row(loc.pick("色标", "Color"), controls().children(colors)))
+        .when(m.app.can_cull_photos(), |panel| {
+            let history = [
+                (
+                    PhotoHistoryAction::Undo,
+                    "photo_undo",
+                    loc.pick("撤销", "Undo"),
+                ),
+                (
+                    PhotoHistoryAction::Redo,
+                    "photo_redo",
+                    loc.pick("重做", "Redo"),
+                ),
+            ]
+            .map(|(action, id, label)| {
+                let enabled = m.app.can_replay_photo_edit(action);
+                photo_button(m, id, 0, chip_button(id, label, false, t))
+                    .disabled_with_tip(
+                        !enabled,
+                        match action {
+                            PhotoHistoryAction::Undo => {
+                                loc.pick("当前无法撤销照片更改", "No photo edit available to undo")
+                            }
+                            PhotoHistoryAction::Redo => {
+                                loc.pick("当前无法重做照片更改", "No photo edit available to redo")
+                            }
+                        },
+                        m.act_tip(label, id),
+                    )
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        if this.playback().load_generation() == generation
+                            && this.app.can_replay_photo_edit(action)
+                        {
+                            this.replay_photo_edit(action, cx);
+                        }
+                    }))
+            });
+            let rejected = value.rejected;
+            let label = if rejected {
+                loc.pick("取消淘汰", "Unreject")
+            } else {
+                loc.pick("淘汰", "Reject")
+            };
+            let reject = photo_button(
+                m,
+                "photo_reject",
+                0,
+                chip_button("photo_reject", label, rejected, t),
+            )
+            .tooltip(m.act_tip(label, "photo_reject"))
+            .on_click(model_listener(model, move |this, _, _, cx| {
+                if this.playback().load_generation() == generation {
+                    this.toggle_photo_rejection(Some(rejected), cx);
+                }
+            }));
+            let auto = m.app.photo_auto_advance();
+            panel
+                .child(row(
+                    loc.pick("标记", "Marks"),
+                    controls().child(reject).children(history),
+                ))
+                .child(row(
+                    loc.pick("评分后自动下一张", "Advance after rating"),
+                    controls().child(photo_button(
+                        m,
+                        "auto",
+                        0,
+                        crate::ui::kit::form::toggle(
+                            "photo-auto-advance",
+                            auto,
+                            t,
+                            None,
+                            model_listener(model, move |this, &next, _, cx| {
+                                if this.playback().load_generation() == generation
+                                    && this.app.can_cull_photos()
+                                {
+                                    this.app.set_photo_auto_advance(next);
+                                    this.notify_ui(cx);
+                                }
+                            }),
+                        ),
+                    )),
+                ))
+                .when(
+                    m.catalog().active_source().is_local() || m.app.is_queue_active_for_current(),
+                    |p| p.child(photo_filters(model, t, cx)),
+                )
+        })
+        .into_any_element()
+}
+
+fn render_marker_row(
+    model: &Entity<WindowShell>,
+    index: usize,
+    generation: u64,
+    marker: TimeMarker,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> gpui::Div {
+    let time = marker.position_ms as f64 / 1000.;
+    let edit_id = marker.id.clone();
+    let edit_pos = marker.position_ms;
+    let edit_label = marker.label.clone();
+    let edit_color = marker.color;
+    let remove_id = marker.id;
+    let seek_text = if let Some(color) = marker.color {
+        format!(
+            "{} · [{}] {}",
+            iris_core::player::format_time(time),
+            color_label_name(loc, color),
+            marker.label
+        )
+    } else {
+        format!(
+            "{} · {}",
+            iris_core::player::format_time(time),
+            marker.label
+        )
+    };
+    hstack(4.)
+        .w_full()
+        .min_w(px(0.))
+        .child(
+            div()
+                .id(("marker-seek", index))
+                .flex_1()
+                .min_w(px(0.))
+                .h(t.control_h_sm)
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .rounded(t.radius_sm)
+                .cursor_pointer()
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.line_strong)
+                .text_size(t.text_sm)
+                .text_color(t.text_muted)
+                .hover(|s| s.bg(t.hover).text_color(t.text))
+                .active(|s| s.bg(t.selected))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .tooltip(tip(seek_text.clone(), None))
+                .child(
+                    hstack(0.)
+                        .w_full()
+                        .min_w(px(0.))
+                        .child(ellipsis_text(seek_text).flex_1()),
+                )
+                .on_click(model_listener(model, move |this, _, _, cx| {
+                    if this.playback().load_generation() != generation {
+                        return;
+                    }
+                    let out = this.app.playback_mut().seek_absolute(time);
+                    this.apply_playback_action(out, cx);
+                })),
+        )
+        .child(
+            chip_button(("marker-edit", index), loc.pick("编辑", "Edit"), false, t).on_click(
+                model_listener(model, move |this, _, w, cx| {
+                    if this.playback().load_generation() != generation {
+                        return;
+                    }
+                    this.open_builtin_dialog(
+                        BuiltinDialog::EditTimeMarker {
+                            id: edit_id.clone(),
+                            position_ms: edit_pos,
+                            label: edit_label.clone(),
+                            color: edit_color,
+                        },
+                        w,
+                        cx,
+                    );
+                }),
+            ),
+        )
+        .child(
+            chip_button(
+                ("marker-remove", index),
+                loc.pick("移除", "Remove"),
+                false,
+                t,
+            )
+            .on_click(model_listener(model, move |this, _, _, cx| {
+                if this.playback().load_generation() != generation {
+                    return;
+                }
+                this.native_annotation(
+                    Some(StoreAnnotationEdit::RemoveMarker {
+                        id: remove_id.clone(),
+                    }),
+                    cx,
+                );
+            })),
+        )
+}
+
+fn render_media_markers_panel(
+    rctx: &AnnotationRenderCtx<'_>,
+    value: &iris_core::store::Annotations,
+    ratings: Vec<gpui::AnyElement>,
+    colors: Vec<gpui::AnyElement>,
+) -> gpui::AnyElement {
+    let (model, m, loc, generation, t) =
+        (rctx.model, rctx.shell, rctx.loc, rctx.generation, rctx.t);
+    let marker_count = value.markers.len();
+    let has_chapters = !m.playback_view().state().chapters.is_empty();
+    let pages = marker_count.div_ceil(8).max(1);
+    let page = m.plugin_ui.marker_page_for(generation).min(pages - 1);
+    let mut all_markers: Vec<TimeMarker> = value.markers.values().cloned().collect();
+    all_markers.sort_by(|a, b| a.position_ms.cmp(&b.position_ms).then(a.id.cmp(&b.id)));
+    let marker_rows = all_markers
+        .into_iter()
+        .skip(page * 8)
+        .take(8)
+        .enumerate()
+        .map(|(i, marker)| render_marker_row(model, i, generation, marker, loc, t));
+    let header_text = match loc {
+        UiLocale::ZhHans => format!("个人标记 · {marker_count} 个时间标记"),
+        UiLocale::En => format!("Annotations · {marker_count} marker(s)"),
+    };
+    vstack(6.)
+        .p(px(10.))
+        .border_t_1()
+        .border_color(t.line)
+        .child(
+            div()
+                .text_size(t.text_sm)
+                .text_color(t.text_dim)
+                .child(header_text),
+        )
+        .child(div().flex().flex_wrap().gap(px(3.)).children(ratings))
+        .child(div().flex().flex_wrap().gap(px(3.)).children(colors))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.))
+                .child(
+                    chip_button(
+                        "add-time-marker",
+                        loc.pick("标记当前时间", "Add Marker Here"),
+                        false,
+                        t,
+                    )
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        if this.playback().load_generation() != generation {
+                            return;
+                        }
+                        let position =
+                            (this.playback_view().state().time_pos.max(0.) * 1000.).round() as u64;
+                        let id = this.next_quick_marker_id(position);
+                        this.native_annotation(
+                            Some(StoreAnnotationEdit::UpsertMarker {
+                                marker: TimeMarker {
+                                    id,
+                                    position_ms: position,
+                                    label: iris_core::player::format_time(position as f64 / 1000.),
+                                    color: None,
+                                },
+                            }),
+                            cx,
+                        );
+                    })),
+                )
+                .when(marker_count > 0 || has_chapters, |d| {
+                    d.child(
+                        chip_button(
+                            "copy-markers-md",
+                            loc.pick("复制 Markdown", "Copy Markdown"),
+                            false,
+                            t,
+                        )
+                        .on_click(model_listener(
+                            model,
+                            move |this, _, _, cx| {
+                                if this.playback().load_generation() != generation {
+                                    return;
+                                }
+                                this.copy_markers_markdown(cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        chip_button(
+                            "copy-markers-ffmeta",
+                            loc.pick("复制 FFmetadata", "Copy FFmetadata"),
+                            false,
+                            t,
+                        )
+                        .on_click(model_listener(
+                            model,
+                            move |this, _, _, cx| {
+                                if this.playback().load_generation() != generation {
+                                    return;
+                                }
+                                this.copy_markers_ffmetadata(cx);
+                            },
+                        )),
+                    )
+                }),
+        )
+        .children(marker_rows)
+        .when(pages > 1, |d| {
+            d.child(
+                hstack(4.)
+                    .child(
+                        chip_button("marker-prev-page", loc.pick("上一页", "Prev"), false, t)
+                            .on_click(model_listener(model, move |this, _, _, cx| {
+                                if this.playback().load_generation() != generation {
+                                    return;
+                                }
+                                this.plugin_ui
+                                    .set_marker_page(generation, page.saturating_sub(1));
+                                this.notify_ui(cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.text_sm)
+                            .child(format!("{} / {pages}", page + 1)),
+                    )
+                    .child(
+                        chip_button("marker-next-page", loc.pick("下一页", "Next"), false, t)
+                            .on_click(model_listener(model, move |this, _, _, cx| {
+                                if this.playback().load_generation() != generation {
+                                    return;
+                                }
+                                this.plugin_ui
+                                    .set_marker_page(generation, (page + 1).min(pages - 1));
+                                this.notify_ui(cx);
+                            })),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
 pub(in crate::ui) fn render_personal_annotations(
     model: &Entity<WindowShell>,
     t: ThemeTokens,
     cx: &App,
 ) -> Option<gpui::AnyElement> {
     let m = model.read(cx);
-    let loc = m.ui_locale();
     let photo = m.playback_view().kind() == Some(Kind::Photo);
     if photo && (m.media_load_pending() || !m.app.can_access_photo_annotations()) {
         return None;
     }
-    let generation = m.playback().load_generation();
     let uri = m.annotation_uri()?;
     let empty = iris_core::store::Annotations::default();
     let value = m.catalog().store().annotations(&uri).unwrap_or(&empty);
-    let current_rating = value.rating;
-    let current_color = value.color;
-    let ratings = (0u8..=5).map(|rating| {
-        let id = ("rating", rating as usize);
-        let label = if rating == 0 && photo {
-            loc.pick("清除评分", "Clear rating").to_string()
-        } else if rating == 0 {
-            loc.pick("清除", "Clear").to_string()
-        } else {
-            format!("{rating}★")
-        };
-        let button = if photo {
-            let filled = rating > 0 && rating <= current_rating;
-            let glyph = if rating == 0 {
-                Icon::Close
-            } else if filled {
-                Icon::StarFill
-            } else {
-                Icon::Star
-            };
-            let action = iris_core::keymap::PHOTO_RATING_ACTIONS[usize::from(rating)];
-            Button::compact_icon(id, glyph, t)
-                .selected(filled)
-                .accent_when_selected(true)
-                .tooltip(m.act_tip(label, action))
-        } else {
-            chip_button(id, label, current_rating == rating, t)
-        };
-        button.on_click(model_listener(model, move |this, _, window, cx| {
-            if this.playback().load_generation() != generation {
-                return;
-            }
-            if photo {
-                this.rate_photo(&RatePhoto(rating), window, cx);
-            } else {
-                this.native_annotation(Some(StoreAnnotationEdit::Rating { rating }), cx);
-            }
-        }))
-    });
-    let colors = COLOR_LABELS.iter().copied().enumerate().map(|(i, color)| {
-        let id = ("color-label", i);
-        let name = color_label_opt_name(loc, color);
-        let selected = current_color == color;
-        let button = if !photo {
-            chip_button(id, name, selected, t)
-        } else if let Some(color) = color {
-            Button::ghost(id, t)
-                .selected(selected)
-                .min_w(t.control_h_sm)
-                .h(t.control_h_sm)
-                .when(selected, |d| d.border_1().border_color(t.text))
-                .child(div().size(t.icon_sm).rounded_full().bg(label_swatch(color)))
-                .tooltip(tip(name, None))
-        } else {
-            Button::compact_icon(id, Icon::Close, t)
-                .tooltip(tip(loc.pick("清除色标", "Clear color label"), None))
-        };
-        button
-            .when(photo, |d| photo_button(m, "label", i, d))
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                if this.playback().load_generation() != generation {
-                    return;
-                }
-                this.native_annotation(Some(StoreAnnotationEdit::Color { color }), cx);
-            }))
-    });
-    if photo {
-        let row = |label: &'static str, buttons: gpui::Div| {
-            hstack(4.)
-                .w_full()
-                .justify_between()
-                .flex_wrap()
-                .child(
-                    div()
-                        .text_size(t.text_sm)
-                        .text_color(t.text_dim)
-                        .child(label),
-                )
-                .child(buttons)
-        };
-        let controls = || hstack(1.).max_w_full().flex_wrap();
-        return Some(
-            vstack(4.)
-                .w_full()
-                .flex_none()
-                .p(px(10.))
-                .border_t_1()
-                .border_color(t.line)
-                .child(row(
-                    loc.pick("评分", "Rating"),
-                    controls().children(ratings),
-                ))
-                .child(row(loc.pick("色标", "Color"), controls().children(colors)))
-                .when(m.app.can_cull_photos(), |panel| {
-                    let history = [
-                        (
-                            PhotoHistoryAction::Undo,
-                            "photo_undo",
-                            loc.pick("撤销", "Undo"),
-                        ),
-                        (
-                            PhotoHistoryAction::Redo,
-                            "photo_redo",
-                            loc.pick("重做", "Redo"),
-                        ),
-                    ]
-                    .map(|(action, id, label)| {
-                        let enabled = m.app.can_replay_photo_edit(action);
-                        photo_button(m, id, 0, chip_button(id, label, false, t))
-                            .disabled_with_tip(
-                                !enabled,
-                                match action {
-                                    PhotoHistoryAction::Undo => loc.pick(
-                                        "当前无法撤销照片更改",
-                                        "No photo edit available to undo",
-                                    ),
-                                    PhotoHistoryAction::Redo => loc.pick(
-                                        "当前无法重做照片更改",
-                                        "No photo edit available to redo",
-                                    ),
-                                },
-                                m.act_tip(label, id),
-                            )
-                            .on_click(model_listener(model, move |this, _, _, cx| {
-                                if this.playback().load_generation() == generation
-                                    && this.app.can_replay_photo_edit(action)
-                                {
-                                    this.replay_photo_edit(action, cx);
-                                }
-                            }))
-                    });
-                    let rejected = value.rejected;
-                    let label = if rejected {
-                        loc.pick("取消淘汰", "Unreject")
-                    } else {
-                        loc.pick("淘汰", "Reject")
-                    };
-                    let reject = photo_button(
-                        m,
-                        "photo_reject",
-                        0,
-                        chip_button("photo_reject", label, rejected, t),
-                    )
-                    .tooltip(m.act_tip(label, "photo_reject"))
-                    .on_click(model_listener(model, move |this, _, _, cx| {
-                        if this.playback().load_generation() == generation {
-                            this.toggle_photo_rejection(Some(rejected), cx);
-                        }
-                    }));
-                    let auto = m.app.photo_auto_advance();
-                    panel
-                        .child(row(
-                            loc.pick("标记", "Marks"),
-                            controls().child(reject).children(history),
-                        ))
-                        .child(row(
-                            loc.pick("评分后自动下一张", "Advance after rating"),
-                            controls().child(photo_button(
-                                m,
-                                "auto",
-                                0,
-                                crate::ui::kit::form::toggle(
-                                    "photo-auto-advance",
-                                    auto,
-                                    t,
-                                    None,
-                                    model_listener(model, move |this, &next, _, cx| {
-                                        if this.playback().load_generation() == generation
-                                            && this.app.can_cull_photos()
-                                        {
-                                            this.app.set_photo_auto_advance(next);
-                                            this.notify_ui(cx);
-                                        }
-                                    }),
-                                ),
-                            )),
-                        ))
-                        .when(
-                            m.catalog().active_source().is_local()
-                                || m.app.is_queue_active_for_current(),
-                            |p| p.child(photo_filters(model, t, cx)),
-                        )
-                })
-                .into_any_element(),
-        );
-    }
-    let marker_count = value.markers.len();
-    let has_chapters = !m.playback_view().state().chapters.is_empty();
-    let pages = marker_count.div_ceil(8).max(1);
-    let page = m.plugin_ui.marker_page.min(pages - 1);
-    let mut all_markers: Vec<TimeMarker> = value.markers.values().cloned().collect();
-    all_markers.sort_by(|a, b| a.position_ms.cmp(&b.position_ms).then(a.id.cmp(&b.id)));
-    let markers: Vec<_> = all_markers.into_iter().skip(page * 8).take(8).collect();
-    let marker_rows = markers.into_iter().enumerate().map(|(i, marker)| {
-        let time = marker.position_ms as f64 / 1000.;
-        let edit_id = marker.id.clone();
-        let edit_pos = marker.position_ms;
-        let edit_label = marker.label.clone();
-        let edit_color = marker.color;
-        let remove_id = marker.id;
-        let seek_text = if let Some(color) = marker.color {
-            format!(
-                "{} · [{}] {}",
-                iris_core::player::format_time(time),
-                color_label_name(loc, color),
-                marker.label
-            )
-        } else {
-            format!(
-                "{} · {}",
-                iris_core::player::format_time(time),
-                marker.label
-            )
-        };
-        hstack(4.)
-            .w_full()
-            .min_w(px(0.))
-            .child(
-                div()
-                    .id(("marker-seek", i))
-                    .flex_1()
-                    .min_w(px(0.))
-                    .h(t.control_h_sm)
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .rounded(t.radius_sm)
-                    .cursor_pointer()
-                    .bg(t.panel)
-                    .border_1()
-                    .border_color(t.line_strong)
-                    .text_size(t.text_sm)
-                    .text_color(t.text_muted)
-                    .hover(|s| s.bg(t.hover).text_color(t.text))
-                    .active(|s| s.bg(t.selected))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .tooltip(tip(seek_text.clone(), None))
-                    .child(
-                        hstack(0.)
-                            .w_full()
-                            .min_w(px(0.))
-                            .child(ellipsis_text(seek_text).flex_1()),
-                    )
-                    .on_click(model_listener(model, move |this, _, _, cx| {
-                        let out = this.app.playback_mut().seek_absolute(time);
-                        this.apply_playback_action(out, cx);
-                    })),
-            )
-            .child(
-                chip_button(("marker-edit", i), loc.pick("编辑", "Edit"), false, t).on_click(
-                    model_listener(model, move |this, _, w, cx| {
-                        this.open_builtin_dialog(
-                            BuiltinDialog::EditTimeMarker {
-                                id: edit_id.clone(),
-                                position_ms: edit_pos,
-                                label: edit_label.clone(),
-                                color: edit_color,
-                            },
-                            w,
-                            cx,
-                        );
-                    }),
-                ),
-            )
-            .child(
-                chip_button(("marker-remove", i), loc.pick("移除", "Remove"), false, t).on_click(
-                    model_listener(model, move |this, _, _, cx| {
-                        this.native_annotation(
-                            Some(StoreAnnotationEdit::RemoveMarker {
-                                id: remove_id.clone(),
-                            }),
-                            cx,
-                        );
-                    }),
-                ),
-            )
-    });
-    let header_text = match loc {
-        UiLocale::ZhHans => format!("个人标记 · {marker_count} 个时间标记"),
-        UiLocale::En => format!("Annotations · {marker_count} marker(s)"),
+    let rctx = AnnotationRenderCtx {
+        model,
+        shell: m,
+        loc: m.ui_locale(),
+        photo,
+        generation: m.playback().load_generation(),
+        t,
     };
-    Some(
-        vstack(6.)
-            .p(px(10.))
-            .border_t_1()
-            .border_color(t.line)
-            .child(
-                div()
-                    .text_size(t.text_sm)
-                    .text_color(t.text_dim)
-                    .child(header_text),
-            )
-            .child(div().flex().flex_wrap().gap(px(3.)).children(ratings))
-            .child(div().flex().flex_wrap().gap(px(3.)).children(colors))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(4.))
-                    .child(
-                        chip_button(
-                            "add-time-marker",
-                            loc.pick("标记当前时间", "Add Marker Here"),
-                            false,
-                            t,
-                        )
-                        .on_click(model_listener(
-                            model,
-                            |this, _, _, cx| {
-                                let position = (this.playback_view().state().time_pos.max(0.)
-                                    * 1000.)
-                                    .round() as u64;
-                                let id = this.next_quick_marker_id(position);
-                                this.native_annotation(
-                                    Some(StoreAnnotationEdit::UpsertMarker {
-                                        marker: TimeMarker {
-                                            id,
-                                            position_ms: position,
-                                            label: iris_core::player::format_time(
-                                                position as f64 / 1000.,
-                                            ),
-                                            color: None,
-                                        },
-                                    }),
-                                    cx,
-                                );
-                            },
-                        )),
-                    )
-                    .when(marker_count > 0 || has_chapters, |d| {
-                        d.child(
-                            chip_button(
-                                "copy-markers-md",
-                                loc.pick("复制 Markdown", "Copy Markdown"),
-                                false,
-                                t,
-                            )
-                            .on_click(model_listener(
-                                model,
-                                |this, _, _, cx| {
-                                    this.copy_markers_markdown(cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            chip_button(
-                                "copy-markers-ffmeta",
-                                loc.pick("复制 FFmetadata", "Copy FFmetadata"),
-                                false,
-                                t,
-                            )
-                            .on_click(model_listener(
-                                model,
-                                |this, _, _, cx| {
-                                    this.copy_markers_ffmetadata(cx);
-                                },
-                            )),
-                        )
-                    }),
-            )
-            .children(marker_rows)
-            .when(pages > 1, |d| {
-                d.child(
-                    hstack(4.)
-                        .child(
-                            chip_button("marker-prev-page", loc.pick("上一页", "Prev"), false, t)
-                                .on_click(model_listener(model, move |this, _, _, cx| {
-                                    this.plugin_ui.marker_page = page.saturating_sub(1);
-                                    this.notify_ui(cx);
-                                })),
-                        )
-                        .child(
-                            div()
-                                .text_size(t.text_sm)
-                                .child(format!("{} / {pages}", page + 1)),
-                        )
-                        .child(
-                            chip_button("marker-next-page", loc.pick("下一页", "Next"), false, t)
-                                .on_click(model_listener(model, move |this, _, _, cx| {
-                                    this.plugin_ui.marker_page = (page + 1).min(pages - 1);
-                                    this.notify_ui(cx);
-                                })),
-                        ),
-                )
-            })
-            .into_any_element(),
-    )
+    let ratings = build_rating_buttons(&rctx, value.rating);
+    let colors = build_color_buttons(&rctx, value.color);
+    if photo {
+        Some(render_photo_annotations_panel(
+            &rctx, value, ratings, colors, cx,
+        ))
+    } else {
+        Some(render_media_markers_panel(&rctx, value, ratings, colors))
+    }
 }
 
 #[cfg(test)]

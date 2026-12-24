@@ -69,6 +69,59 @@ pub struct ScopedPlayback {
     pub stream: Arc<dyn ScopedStream>,
 }
 
+const MAX_SCOPED_ATTACHMENTS: usize = 32;
+const MAX_SCOPED_ATTACHMENT_URL_BYTES: usize = 16 * 1024;
+
+fn has_forbidden_scoped_char(text: &str) -> bool {
+    crate::text::has_control_or_bidi(text)
+}
+
+fn has_forbidden_scoped_url_char(url: &str) -> bool {
+    let memory_payload = url
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("memory://"));
+    if memory_payload {
+        crate::text::has_disallowed_multiline_char(url)
+    } else {
+        crate::text::has_control_or_bidi(url)
+    }
+}
+
+fn validate_scoped_attachments(attachments: &[ScopedAttachment]) -> Result<()> {
+    ensure!(
+        attachments.len() <= MAX_SCOPED_ATTACHMENTS,
+        "too many scoped attachments"
+    );
+    for attachment in attachments {
+        ensure!(
+            !attachment.id.is_empty()
+                && attachment.id.len() <= 110
+                && !has_forbidden_scoped_char(&attachment.id),
+            "invalid scoped attachment id"
+        );
+        ensure!(
+            !attachment.url.is_empty()
+                && attachment.url.len() <= MAX_SCOPED_ATTACHMENT_URL_BYTES
+                && !has_forbidden_scoped_url_char(&attachment.url),
+            "invalid scoped attachment URL"
+        );
+        ensure!(
+            attachment.label.len() <= 256 && !has_forbidden_scoped_char(&attachment.label),
+            "invalid scoped attachment label"
+        );
+        if let Some(lang) = &attachment.lang {
+            ensure!(
+                lang.len() <= 48
+                    && lang
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+                "invalid scoped attachment language"
+            );
+        }
+    }
+    Ok(())
+}
+
 const OPAQUE_FORMATS: &str = "mov,matroska,mpegts,mpeg,mpegvideo,avi,flv,ogg,mp3,aac,ac3,eac3,flac,wav,aiff,webvtt,srt,ass,yuv4mpegpipe,jpeg_pipe,png_pipe,webp_pipe,bmp_pipe,tiff_pipe,gif,ico,avif";
 
 fn options(profile: Option<StreamProfile>) -> Vec<(&'static str, String)> {
@@ -147,6 +200,7 @@ impl Session {
             "plugin media cannot adopt a local identity"
         );
         ensure!(!playback.stream.is_cancelled(), "playback session expired");
+        validate_scoped_attachments(&playback.attachments)?;
         if let Some((_, chapters)) = &playback.chapters {
             super::enhance::validate_plugin_chapters(chapters)?;
         }
@@ -246,7 +300,6 @@ impl Session {
             if let Err(err) = self.stop() {
                 log::warn!("stopping scoped playback failed: {err:#}");
                 self.discard_scoped();
-                self.machine.state.loaded = false;
             }
             return;
         }
@@ -255,14 +308,60 @@ impl Session {
 
     pub(super) fn discard_scoped(&mut self) {
         if self.machine.source.is_plugin_scoped() {
-            let eof_paused = self.machine.source.eof_paused();
-            self.machine.source.stop_active_transports();
-            self.machine.source = super::MediaSourceState::Idle { eof_paused };
+            self.enhancements.tracks.clear();
+            self.enhancements.monitor_lut = None;
+            self.enhancements.loading_luts.clear();
+            self.finish_transition_to_idle(false);
+        } else {
+            self.event_pump.set_scoped(empty_scoped());
         }
-        self.event_pump.set_scoped(empty_scoped());
     }
 }
 
 #[cfg(test)]
 #[path = "scoped/tests/lifecycle.rs"]
 mod tests;
+
+#[cfg(test)]
+mod validation_tests {
+    use super::{ScopedAttachment, validate_scoped_attachments};
+
+    fn valid_attachment() -> ScopedAttachment {
+        ScopedAttachment {
+            id: "sub-1".into(),
+            url: "memory://WEBVTT\n".into(),
+            label: "English".into(),
+            lang: Some("en".into()),
+            default: false,
+            audio: false,
+        }
+    }
+
+    #[test]
+    fn scoped_attachment_validation_rejects_controls_bidi_bad_languages_and_overflow() {
+        let mut control = valid_attachment();
+        control.label = "bad\u{202e}label".into();
+        assert!(validate_scoped_attachments(&[control]).is_err());
+
+        let mut bad_lang = valid_attachment();
+        bad_lang.lang = Some("en_US".into());
+        assert!(validate_scoped_attachments(&[bad_lang]).is_err());
+
+        let mut too_many = Vec::new();
+        for _ in 0..33 {
+            too_many.push(valid_attachment());
+        }
+        assert!(validate_scoped_attachments(&too_many).is_err());
+
+        let memory = valid_attachment();
+        assert!(validate_scoped_attachments(&[memory]).is_ok());
+
+        let mut nul_memory = valid_attachment();
+        nul_memory.url = "memory://WEBVTT\0".into();
+        assert!(validate_scoped_attachments(&[nul_memory]).is_err());
+
+        let mut http_newline = valid_attachment();
+        http_newline.url = "https://example.invalid/sub\n".into();
+        assert!(validate_scoped_attachments(&[http_newline]).is_err());
+    }
+}

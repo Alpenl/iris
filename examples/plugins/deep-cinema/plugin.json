@@ -1,0 +1,28 @@
+{
+  "id": "example.deep-cinema",
+  "name": "深海影院",
+  "version": "0.1.0",
+  "api_version": "0.1.1",
+  "protocol": 2,
+  "abi": 2,
+  "author": "Iris Examples",
+  "description": "纯声明式多页影院工作台：媒体源列表、虚拟化海报网格、详情页与带字幕/翻译/全屏控制和工具插槽的播放页；未安装翻译提供者时翻译按钮由宿主禁用。不执行 Guest 代码。",
+  "entry": null,
+  "permissions": [],
+  "workbench": {
+    "view": "assets/cinema.json",
+    "window": {
+      "frame": "standard"
+    },
+    "icons": {
+      "play": "assets/play.svg"
+    }
+  },
+  "locales": {
+    "default_locale": "zh-Hans",
+    "files": {
+      "zh-Hans": "assets/locales/zh-Hans.json",
+      "en": "assets/locales/en.json"
+    }
+  }
+}

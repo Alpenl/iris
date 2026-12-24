@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import difflib
 from importlib import import_module
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -38,14 +39,9 @@ def _require(condition: bool, message: str):
 # Dependencies with no released fix, and the exact (code, message) warnings
 # each one may report. A new package or a new warning still fails the gate.
 KNOWN_FUTURE_INCOMPATIBILITIES = {
-    # GPUI 0.2.2 pulls in stacksafe-macro 0.1.4. Its proc-macro-error2
-    # dependency has no released fix for rust-lang/rust#127909.
-    "proc-macro-error2@2.0.1": [
-        ("E0365", "extern crate `proc_macro` is private and cannot be re-exported"),
-    ],
-    # macOS only: GPUI 0.2.2 pulls in block 0.1.6 directly and through cocoa,
-    # core-video and metal. It is the crate's last release (superseded by
-    # block2), and its `_NSConcreteStackBlock` static has an uninhabited type,
+    # macOS only: Iris still depends on block 0.1.6 directly (snapshot.rs) and
+    # through cocoa. It is the crate's last release (superseded by block2), and
+    # its `_NSConcreteStackBlock` static has an uninhabited type,
     # rust-lang/rust#74840.
     "block@0.1.6": [
         ("", "static of uninhabited type"),
@@ -59,6 +55,40 @@ KNOWN_MODULE_CYCLE_EDGES: dict[str, frozenset[tuple[str, str]]] = {
     "iris-app": frozenset(),
     "iris-plugin-host": frozenset(),
 }
+
+# One-way ratchet for top-level submodule dependency cycles inside `crates/iris/src/ui/`.
+# New cycle edges fail immediately; resolved edges fail with a prompt to shrink this baseline.
+KNOWN_UI_CYCLE_EDGES: frozenset[tuple[str, str]] = frozenset({
+    ("chrome", "controls"),
+    ("chrome", "info"),
+    ("context_menu", "controls"),
+    ("context_menu", "nav"),
+    ("context_menu", "window_manager"),
+    ("controls", "chrome"),
+    ("controls", "plugin_runtime"),
+    ("controls", "plugin_ui"),
+    ("info", "chrome"),
+    ("info", "plugin_runtime"),
+    ("native_photo", "photo_controls"),
+    ("nav", "sidebar"),
+    ("photo_controls", "native_photo"),
+    ("plugin_runtime", "plugin_ui"),
+    ("plugin_runtime", "window_manager"),
+    ("plugin_ui", "chrome"),
+    ("plugin_ui", "sidebar"),
+    ("sidebar", "context_menu"),
+    ("sidebar", "controls"),
+    ("sidebar", "nav"),
+    ("sidebar", "plugin_runtime"),
+    ("sidebar", "plugin_ui"),
+    ("sidebar", "window_manager"),
+    ("window_manager", "workbench_view"),
+    ("workbench_view", "chrome"),
+    ("workbench_view", "plugin_runtime"),
+    ("workbench_view", "plugin_ui"),
+    ("workbench_view", "sidebar"),
+    ("workbench_view", "window_manager"),
+})
 
 # Exact file/directory exemptions for `allow/expect(clippy::disallowed_*)` across `crates/*/{src,tests}`.
 DISALLOWED_LINT_EXEMPT_PREFIXES = ("crates/iris/src/video/",)
@@ -502,6 +532,115 @@ def check_module_cycle_ratchet(
     )
 
 
+def _resolve_target_ui_submodule(
+    path_expr: str,
+    mod_chain: list[str],
+    submods: set[str],
+) -> str | None:
+    if path_expr.startswith("::"):
+        return None
+    segs = [seg for seg in path_expr.split("::") if seg]
+    if not segs:
+        return None
+    if segs[0] == "crate":
+        cur: list[str] = []
+        rest = segs[1:]
+    elif segs[0] in ("super", "self"):
+        cur = list(mod_chain)
+        rest = segs
+    else:
+        return None
+    while rest and rest[0] in ("super", "self"):
+        head = rest.pop(0)
+        if head == "super":
+            if not cur:
+                return None
+            cur.pop()
+    resolved = cur + rest
+    if len(resolved) >= 2 and resolved[0] == "ui" and resolved[1] in submods:
+        return resolved[1]
+    return None
+
+
+def extract_ui_submodule_edges(
+    ui_dir: Path,
+    *,
+    prod_code_reader=None,
+) -> tuple[set[str], set[tuple[str, str]]]:
+    """Extract top-level submodules declared in `ui/mod.rs` and directed inter-submodule edges."""
+    read_prod = prod_code_reader or (lambda p: prod_code_only(p.read_text(encoding="utf-8")))
+    submods: set[str] = set()
+    mod_rs = ui_dir / "mod.rs"
+    if mod_rs.is_file():
+        root_prod = read_prod(mod_rs)
+        for match in TOP_MOD_DECL_RE.finditer(root_prod):
+            submods.add(match.group(1))
+
+    edges: set[tuple[str, str]] = set()
+    if not submods:
+        return submods, edges
+
+    for rs in sorted(ui_dir.rglob("*.rs")):
+        rel_ui = rs.relative_to(ui_dir)
+        if is_standalone_test_file(rs, Path("src/ui") / rel_ui):
+            continue
+        parts = rel_ui.parts
+        if len(parts) == 1 and parts[0] == "mod.rs":
+            continue
+        src_mod = parts[0].removesuffix(".rs")
+        if src_mod not in submods:
+            continue
+        mod_chain = ["ui", *parts[:-1]]
+        if parts[-1] != "mod.rs":
+            mod_chain.append(parts[-1].removesuffix(".rs"))
+
+        prod_code = read_prod(rs)
+        for match in USE_STMT_RE.finditer(prod_code):
+            for path_expr in expand_use_tree(match.group(1)):
+                target = _resolve_target_ui_submodule(path_expr, mod_chain, submods)
+                if target is not None and target != src_mod:
+                    edges.add((src_mod, target))
+        for match in QUALIFIED_REL_PATH_RE.finditer(prod_code):
+            target = _resolve_target_ui_submodule(match.group(1), mod_chain, submods)
+            if target is not None and target != src_mod:
+                edges.add((src_mod, target))
+    return submods, edges
+
+
+def check_ui_submodule_cycles(
+    ui_dir: Path,
+    baseline: frozenset[tuple[str, str]] = KNOWN_UI_CYCLE_EDGES,
+    *,
+    prod_code_reader=None,
+):
+    """Enforce a one-way cycle ratchet on top-level submodules inside `crates/iris/src/ui/`."""
+    nodes, edges = extract_ui_submodule_edges(ui_dir, prod_code_reader=prod_code_reader)
+    sccs = tarjan_sccs(nodes, edges)
+    cycle_edges = frozenset(
+        (u, v)
+        for scc in sccs
+        for scc_set in (set(scc),)
+        for (u, v) in edges
+        if u in scc_set and v in scc_set
+    )
+    if cycle_edges != baseline:
+        added = cycle_edges - baseline
+        resolved = baseline - cycle_edges
+        scc_desc = "; ".join("[" + ", ".join(scc) + "]" for scc in sccs) if sccs else "none"
+        lines = [
+            "UI submodule cycle ratchet mismatch in `crates/iris/src/ui/`:",
+            f"  SCCs ({len(sccs)}): {scc_desc}",
+            f"  Current cycle edges ({len(cycle_edges)}): {_format_edges(cycle_edges)}",
+        ]
+        if added:
+            lines.append(f"  New UI cycle edges (forbidden): {_format_edges(added)}")
+        if resolved:
+            lines.append(
+                f"  Resolved UI cycle edges (remove from KNOWN_UI_CYCLE_EDGES): {_format_edges(resolved)}"
+            )
+        raise AssertionError("\n".join(lines))
+
+
 POISON_UNWRAP_RE = re.compile(r"\.(?:lock|read|write)\(\)\s*\.(?:unwrap|expect)\(")
 RAW_THREAD_SPAWN_RE = re.compile(
     r"\bthread::(?:spawn|Builder|scope)\b"
@@ -641,11 +780,27 @@ def check_disallowed_lint_suppressions(rel: Path, raw_text: str, *, sanitized: s
 def run_cargo_tree(extra_args: list[str], *, cwd: Path = ROOT) -> str:
     """Run `cargo tree --locked`, trying `--offline` first and falling back to online when uncached."""
     offline_cmd = ["cargo", "tree", "--offline", "--locked", *extra_args]
-    offline = subprocess.run(offline_cmd, cwd=cwd, check=False, capture_output=True, text=True)
+    offline = subprocess.run(
+        offline_cmd,
+        cwd=cwd,
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     if offline.returncode == 0:
         return offline.stdout
     online_cmd = ["cargo", "tree", "--locked", *extra_args]
-    online = subprocess.run(online_cmd, cwd=cwd, check=False, capture_output=True, text=True)
+    online = subprocess.run(
+        online_cmd,
+        cwd=cwd,
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     if online.returncode != 0:
         raise subprocess.CalledProcessError(
             online.returncode, online_cmd, output=online.stdout, stderr=online.stderr or offline.stderr
@@ -660,8 +815,16 @@ IRIS_APP_TREE_ARGS = [
 ]
 
 
+# Official GPUI workspace crates: `gpui`, `gpui-macros`, and `gpui_*` split crates.
+FORBIDDEN_GPUI_TREE_RE = re.compile(r"(?:^|\s)(gpui(?:_[A-Za-z0-9_]+|-macros)?)\s+v[0-9]")
+
+
+def is_forbidden_gpui_crate(name: str) -> bool:
+    return name == "gpui" or name == "gpui-macros" or name.startswith("gpui_")
+
+
 def check_no_transitive_gpui(tree_output: str):
-    """Reject GPUI and show the offending branch, including build and dev edges."""
+    """Reject GPUI and its split crates, showing the offending branch including build/dev edges."""
     path: list[str] = []
     for line in tree_output.splitlines():
         # Both Cargo charsets use four columns per level. Headers belong to
@@ -678,9 +841,13 @@ def check_no_transitive_gpui(tree_output: str):
         path[depth:] = [package]
 
         # Keep the actual ban independent of the indentation used for diagnostics.
-        if re.search(r"(?:^|\s)gpui\s+v[0-9]", line):
-            detail = " -> ".join(path) if package == "gpui" else line.strip()
-            raise AssertionError(f"iris-app transitive dependency graph must never contain `gpui`: {detail}")
+        match = FORBIDDEN_GPUI_TREE_RE.search(line)
+        if match:
+            matched_pkg = match.group(1)
+            detail = " -> ".join(path) if package == matched_pkg else line.strip()
+            raise AssertionError(
+                f"iris-app transitive dependency graph must never contain `{matched_pkg}`: {detail}"
+            )
 
 
 CONTROL_CRATES = ("iris", "iris-core", "iris-app")
@@ -879,6 +1046,185 @@ def check_bounded_json_in_sync(base_src: str, sdk_src: str, api_wire: str):
         _require(False, f"bounded JSON validators drifted between iris-base and iris-plugin-sdk:\n{diff}")
 
 
+_UNICODE_CHAR_ITEM_RE = re.compile(
+    r"'\\u\{([0-9A-Fa-f]+)\}'(?:\s*(\.\.=?)\s*'\\u\{([0-9A-Fa-f]+)\}')?"
+)
+_BIDI_FN_DEF_RE = re.compile(r"\bfn\s+(is_bidi_format|is_bidi_control)\s*\(")
+_BIDI_UNICODE_CHAR_RE = re.compile(r"'\\u\{([0-9A-Fa-f]+)\}'")
+_BIDI_INLINE_RANGE_RE = re.compile(
+    r"__UNICODE_CHAR_(?:202[Aa]|2066)__\s*\.\.=?\s*__UNICODE_CHAR_(?:202[Ee]|2069)__"
+)
+
+
+def _prod_code_with_unicode_char_tokens(raw_src: str) -> str:
+    """Strip comments, strings, and `#[cfg(test)]` items while keeping `\\u{HEX}` char literals tokenized."""
+    no_comments = strip_comments(raw_src)
+    tokenized = _BIDI_UNICODE_CHAR_RE.sub(lambda m: f"__UNICODE_CHAR_{m.group(1).upper()}__", no_comments)
+    return strip_cfg_test_items(strip_comments_and_literals(tokenized))
+
+
+def _extract_fn_body_with_literals(src: str, fn_name: str, label: str) -> str:
+    clean = strip_comments(src)
+    match = re.search(rf"\bfn\s+{re.escape(fn_name)}\s*\([^)]*\)\s*->\s*bool\s*\{{", clean)
+    _require(match is not None, f"{label} must define `fn {fn_name}(...) -> bool`")
+    open_idx = match.end() - 1
+    depth = 0
+    pos = open_idx
+    n = len(clean)
+    while pos < n:
+        ch = clean[pos]
+        if ch == "'":
+            pos += 1
+            if pos < n and clean[pos] == "\\":
+                pos += 2
+            while pos < n and clean[pos] != "'":
+                pos += 1
+            pos += 1
+            continue
+        if ch == '"':
+            pos += 1
+            while pos < n:
+                if clean[pos] == "\\":
+                    pos += 2
+                    continue
+                if clean[pos] == '"':
+                    pos += 1
+                    break
+                pos += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return clean[open_idx:pos + 1]
+        pos += 1
+    raise AssertionError(f"Unclosed `{{` in `{fn_name}` in {label}")
+
+
+def _extract_bidi_codepoints(src: str, fn_name: str, label: str) -> frozenset[int]:
+    body = _extract_fn_body_with_literals(src, fn_name, label)
+    codepoints: set[int] = set()
+    for start_hex, op, end_hex in _UNICODE_CHAR_ITEM_RE.findall(body):
+        start = int(start_hex, 16)
+        if op:
+            end = int(end_hex, 16)
+            stop = end + 1 if op == "..=" else end
+            _require(start <= end, f"{label} `{fn_name}` has inverted Unicode range U+{start:04X}..U+{end:04X}")
+            codepoints.update(range(start, stop))
+        else:
+            codepoints.add(start)
+    _require(bool(codepoints), f"{label} `{fn_name}` must match explicit Unicode codepoints")
+    return frozenset(codepoints)
+
+
+def check_bidi_parity_sources(base_text_src: str, api_manifest_src: str):
+    """Ensure `iris-base::text::is_bidi_format` and `iris-api::is_bidi_control` match identical codepoints."""
+    base_cps = _extract_bidi_codepoints(base_text_src, "is_bidi_format", "crates/iris-base/src/text.rs")
+    api_cps = _extract_bidi_codepoints(api_manifest_src, "is_bidi_control", "crates/iris-api/src/manifest.rs")
+    if base_cps != api_cps:
+        base_only = ", ".join(f"U+{cp:04X}" for cp in sorted(base_cps - api_cps)) or "none"
+        api_only = ", ".join(f"U+{cp:04X}" for cp in sorted(api_cps - base_cps)) or "none"
+        raise AssertionError(
+            "Bidi control-character sets drifted between `iris-base::text::is_bidi_format` "
+            "and `iris-api::manifest::is_bidi_control`: "
+            f"base-only=[{base_only}], api-only=[{api_only}]"
+        )
+
+
+def check_bidi_parity(root: Path, *, prod_code_reader=None, raw_code_reader=None):
+    """Verify Bidi codepoint parity and single-source ownership once `crates/iris-base/src/text.rs` exists."""
+    base_text = root / "crates/iris-base/src/text.rs"
+    if not base_text.is_file():
+        return
+    api_manifest = root / "crates/iris-api/src/manifest.rs"
+    _require(api_manifest.is_file(), "crates/iris-api/src/manifest.rs missing for Bidi parity check")
+    read_raw = raw_code_reader or (lambda p: p.read_text(encoding="utf-8"))
+    check_bidi_parity_sources(read_raw(base_text), read_raw(api_manifest))
+
+    read_prod = prod_code_reader or (lambda p: prod_code_only(read_raw(p)))
+    canonical = {"crates/iris-base/src/text.rs", "crates/iris-api/src/manifest.rs"}
+    crates_dir = root / "crates"
+    if not crates_dir.is_dir():
+        return
+    duplicates: list[str] = []
+    for path in sorted(crates_dir.rglob("*.rs")):
+        rel = path.relative_to(root)
+        posix = rel.as_posix()
+        if posix in canonical or "/src/" not in posix or is_standalone_test_file(path, rel):
+            continue
+        match = _BIDI_FN_DEF_RE.search(read_prod(path))
+        if match is not None:
+            duplicates.append(f"{posix} (`fn {match.group(1)}`)")
+            continue
+        raw_src = read_raw(path)
+        if "\\u{" in raw_src and _BIDI_INLINE_RANGE_RE.search(_prod_code_with_unicode_char_tokens(raw_src)):
+            duplicates.append(f"{posix} (inline Bidi range literal)")
+    _require(
+        not duplicates,
+        "Duplicate Bidi filter definitions found outside canonical `iris-base`/`iris-api` sources: "
+        + ", ".join(duplicates),
+    )
+
+
+def _dependency_version(spec) -> str | None:
+    if isinstance(spec, str):
+        return spec.strip()
+    if isinstance(spec, dict) and isinstance(spec.get("version"), str):
+        return spec["version"].strip()
+    return None
+
+
+def check_vendored_d3d11_patch(root: Path):
+    """Keep vendored `third_party/gpui_renderer_d3d11` synced with the pinned `gpui` version."""
+    root_cargo = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+    gpui_spec = root_cargo.get("workspace", {}).get("dependencies", {}).get("gpui")
+    gpui_ver_raw = _dependency_version(gpui_spec)
+    _require(bool(gpui_ver_raw), "Root Cargo.toml must pin `workspace.dependencies.gpui` version")
+    pinned_gpui = gpui_ver_raw.lstrip("=").strip()
+
+    patch_entry = root_cargo.get("patch", {}).get("crates-io", {}).get("gpui_renderer_d3d11")
+    default_manifest = root / "third_party/gpui_renderer_d3d11/Cargo.toml"
+    if patch_entry is None and not default_manifest.is_file():
+        return
+    _require(
+        isinstance(patch_entry, dict) and isinstance(patch_entry.get("path"), str),
+        "Orphaned `third_party/gpui_renderer_d3d11` without `[patch.crates-io].gpui_renderer_d3d11` in root Cargo.toml",
+    )
+    patched_manifest = root / patch_entry["path"] / "Cargo.toml"
+    _require(
+        patched_manifest.is_file(),
+        f"[patch.crates-io].gpui_renderer_d3d11 points to missing manifest: {patch_entry['path']}",
+    )
+    vendored = tomllib.loads(patched_manifest.read_text(encoding="utf-8"))
+    pkg = vendored.get("package", {})
+    _require(
+        pkg.get("name") == "gpui_renderer_d3d11",
+        f"{patched_manifest.relative_to(root)} must declare package `gpui_renderer_d3d11`",
+    )
+    vendored_ver = str(pkg.get("version", "")).strip()
+    _require(
+        vendored_ver == pinned_gpui,
+        f"Vendored `gpui_renderer_d3d11` version ({vendored_ver}) != pinned `gpui` version ({pinned_gpui}) "
+        "in root Cargo.toml; rebase `third_party/gpui_renderer_d3d11` when bumping GPUI",
+    )
+    dep_tables = [vendored.get("dependencies", {})]
+    for target_cfg in vendored.get("target", {}).values():
+        if isinstance(target_cfg, dict):
+            dep_tables.append(target_cfg.get("dependencies", {}))
+    for deps in dep_tables:
+        if not isinstance(deps, dict):
+            continue
+        for dep_name in ("gpui", "gpui_util"):
+            if dep_name in deps:
+                dep_ver = _dependency_version(deps[dep_name])
+                _require(
+                    dep_ver is not None and dep_ver.lstrip("=").strip() == pinned_gpui,
+                    f"Vendored `gpui_renderer_d3d11` dependency `{dep_name}` ({dep_ver!r}) "
+                    f"must match pinned `gpui` version ({pinned_gpui})",
+                )
+
+
 def discover_python_unit_suites(root: Path) -> list[str]:
     """Only direct test_*.py files are unit suites. test-*.py scripts drive external tools or UI."""
     return sorted(
@@ -913,13 +1259,18 @@ def _rerun_command(command: list[str]) -> str:
 def run_python_unit_suite(unit_suite: str, *, cwd: Path = ROOT):
     """Run one suite in isolation and keep each process's output together."""
     command = [sys.executable, "-B", "scripts/check-project.py", "--python-unit-suite", unit_suite]
+    env = os.environ.copy()
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
     completed = subprocess.run(
         command,
         cwd=cwd,
+        env=env,
         check=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
         errors="backslashreplace",
     )
     stream = sys.stderr if completed.returncode else sys.stdout
@@ -943,6 +1294,8 @@ def _run_cargo_metadata(cwd: Path) -> dict:
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if completed.returncode != 0:
         if completed.stderr:
@@ -1076,6 +1429,8 @@ def main():
 
         # 3. Module cycles, lock poisoning, registered OS thread spawns & guest policy sync
         check_module_cycle_ratchet(ROOT / "crates", prod_code_reader=read_prod)
+        check_ui_submodule_cycles(ui_dir, prod_code_reader=read_prod)
+        check_vendored_d3d11_patch(ROOT)
 
         crates_rs = sorted((ROOT / "crates").rglob("*.rs"))
         example_plugins_rs = sorted((ROOT / "examples/plugins").rglob("*.rs"))
@@ -1104,6 +1459,7 @@ def main():
             read_raw(ROOT / "crates/iris-plugin-sdk/src/json.rs"),
             read_raw(ROOT / "crates/iris-api/src/v2/mod.rs"),
         )
+        check_bidi_parity(ROOT, prod_code_reader=read_prod, raw_code_reader=read_raw)
 
         # 4. Bidirectional SVG icon registry & zero-reference check
         icons_on_disk = {p.name for p in (ROOT / "Resources/Icons").glob("*.svg")}
@@ -1163,8 +1519,13 @@ def main():
                 )
             else:
                 _require(
-                    bool(plugin_data.get("theme") or plugin_data.get("preset")),
-                    f"{manifest_path}: missing declarative theme or preset",
+                    bool(
+                        plugin_data.get("theme")
+                        or plugin_data.get("preset")
+                        or plugin_data.get("workbench")
+                        or plugin_data.get("component_slots")
+                    ),
+                    f"{manifest_path}: missing declarative theme, preset, workbench, or component_slots",
                 )
                 _require("chrome" not in plugin_data, f"{manifest_path}: retired 'chrome' field is forbidden")
 
@@ -1180,8 +1541,8 @@ def main():
             reg_id = reg_entry.get("id", "")
             _require(bool(reg_id) and not reg_id.lower().startswith("iris."), f"{registry_path}: reserved id `{reg_id}`")
             _require(
-                reg_entry.get("api_version") == plugin_api_version,
-                f"{registry_path}: entry `{reg_id}` api_version `{reg_entry.get('api_version')}` != PLUGIN_API_VERSION `{plugin_api_version}`",
+                bool(reg_entry.get("api_version")),
+                f"{registry_path}: entry `{reg_id}` missing api_version (compatibility tested by iris-plugin-host)",
             )
             raw_spec = str(reg_entry.get("github_spec", "")).strip()
             _require(bool(raw_spec), f"{registry_path}: entry `{reg_id}` missing github_spec")
@@ -1229,6 +1590,8 @@ def main():
             "iris-plugin-webdav",
             "iris-example-watch-stats",
             "iris-example-virtual-audio",
+            "iris-example-amber-dial-marks",
+            "iris-example-subtitle-translator",
         )
         _require(
             set(pkgs) == set(host_crates) | set(plugin_crates),
@@ -1251,7 +1614,14 @@ def main():
             f"Plugin interface crate versions differ: iris-api={pkgs['iris-api']['version']}, "
             f"iris-plugin-sdk={pkgs['iris-plugin-sdk']['version']}, PLUGIN_API_VERSION={plugin_api_version}",
         )
-        for name in ("iris-plugin-guides", "iris-plugin-webdav", "iris-example-watch-stats", "iris-example-virtual-audio"):
+        for name in (
+            "iris-plugin-guides",
+            "iris-plugin-webdav",
+            "iris-example-watch-stats",
+            "iris-example-virtual-audio",
+            "iris-example-amber-dial-marks",
+            "iris-example-subtitle-translator",
+        ):
             manifest_path = Path(pkgs[name]["manifest_path"]).parent / "plugin.json"
             plugin_data = json.loads(manifest_path.read_text(encoding="utf-8"))
             _require(
@@ -1309,6 +1679,7 @@ def main():
 
         forbidden_headless = {
             "gpui",
+            "gpui-macros",
             "cocoa",
             "objc",
             "objc2",
@@ -1318,29 +1689,33 @@ def main():
             "image",
             "iris-plugin-sdk",
         }
+
+        def forbidden_in(deps: set[str], extra: set[str]) -> set[str]:
+            return (deps & (forbidden_headless | extra)) | {d for d in deps if is_forbidden_gpui_crate(d)}
+
         base_deps = {d["name"] for d in pkgs["iris-base"]["dependencies"]}
-        forbidden_base = forbidden_headless | {"iris-core", "iris-plugin-host", "iris-app", "iris", "iris-api", "iris-mpv"}
-        _require(not (base_deps & forbidden_base), f"iris-base must stay domain-free, found {base_deps & forbidden_base}")
+        bad_base = forbidden_in(base_deps, {"iris-core", "iris-plugin-host", "iris-app", "iris", "iris-api", "iris-mpv"})
+        _require(not bad_base, f"iris-base must stay domain-free, found {bad_base}")
 
         core_deps = {d["name"] for d in pkgs["iris-core"]["dependencies"]}
-        forbidden_core = forbidden_headless | {"iris-plugin-host", "iris-app", "iris", "iris-api", "wasmtime"}
-        _require(not (core_deps & forbidden_core), f"iris-core must stay headless and plugin-free, found {core_deps & forbidden_core}")
+        bad_core = forbidden_in(core_deps, {"iris-plugin-host", "iris-app", "iris", "iris-api", "wasmtime"})
+        _require(not bad_core, f"iris-core must stay headless and plugin-free, found {bad_core}")
 
         host_deps = {d["name"] for d in pkgs["iris-plugin-host"]["dependencies"]}
-        forbidden_host = forbidden_headless | {"iris-app", "iris", "iris-mpv", "iris-updater"}
-        _require(not (host_deps & forbidden_host), f"iris-plugin-host must stay headless and mpv-free, found {host_deps & forbidden_host}")
+        bad_host = forbidden_in(host_deps, {"iris-app", "iris", "iris-mpv", "iris-updater"})
+        _require(not bad_host, f"iris-plugin-host must stay headless and mpv-free, found {bad_host}")
 
         updater_deps = {d["name"] for d in pkgs["iris-updater"]["dependencies"]}
-        forbidden_updater = forbidden_headless | {"iris-core", "iris-plugin-host", "iris-app", "iris", "iris-api", "iris-mpv", "wasmtime"}
+        bad_updater = forbidden_in(updater_deps, {"iris-core", "iris-plugin-host", "iris-app", "iris", "iris-api", "iris-mpv", "wasmtime"})
         _require(
-            not (updater_deps & forbidden_updater),
-            f"iris-updater must stay headless, core-free, and plugin-free, found {updater_deps & forbidden_updater}",
+            not bad_updater,
+            f"iris-updater must stay headless, core-free, and plugin-free, found {bad_updater}",
         )
         _require("iris-updater" not in core_deps, "iris-core must not depend on iris-updater")
 
         app_deps = {d["name"] for d in pkgs["iris-app"]["dependencies"]}
-        forbidden_app = forbidden_headless | {"iris-mpv", "iris"}
-        _require(not (app_deps & forbidden_app), f"iris-app must stay headless and mpv-free, found {app_deps & forbidden_app}")
+        bad_app = forbidden_in(app_deps, {"iris-mpv", "iris"})
+        _require(not bad_app, f"iris-app must stay headless and mpv-free, found {bad_app}")
 
         crates_on_disk = {
             p.name for p in (ROOT / "crates").iterdir() if p.is_dir() and (p / "Cargo.toml").is_file()

@@ -177,12 +177,19 @@ impl SlideshowState {
         if changed {
             self.remaining.retain(|i| Some(*i) != current);
         }
-        let index = self.remaining.pop()?;
+        // A new permutation may start with a file that just failed at the
+        // end of the previous round. Keep it for after a successful frame;
+        // a repeated failure is not proof that the whole album is unreadable.
+        let slot = self
+            .remaining
+            .iter()
+            .rposition(|&i| Some(i) != current && !self.unreadable.contains(&photos[i]))?;
+        let index = self.remaining.swap_remove(slot);
         Some(photos[index].clone())
     }
 
-    /// A run of failed images must stop at the first repeat. A good frame
-    /// clears this set, so a bad file never permanently blacklists itself.
+    /// Ordered playback stops at the first repeat. Shuffling also uses this
+    /// set when drawing a candidate. A good frame clears the failed run.
     pub(crate) fn can_advance_to(&mut self, failed: Option<&Path>, target: Option<&Path>) -> bool {
         if let Some(path) = failed {
             self.unreadable.insert(path.to_owned());
@@ -299,6 +306,44 @@ mod tests {
         slides.stop();
         assert!(slides.album.is_empty());
         assert!(slides.remaining.is_empty());
+    }
+
+    #[test]
+    fn shuffle_skips_failed_candidates_until_a_frame_is_displayed() {
+        use std::path::PathBuf;
+        let photos = ["good.png", "bad-a.png", "bad-b.png"].map(PathBuf::from);
+        let mut slides = SlideshowState::new();
+        slides.toggle_shuffle();
+        slides.toggle();
+        // At the round boundary the new draw can lead with the first bad
+        // photo, even though it avoids the one currently selected.
+        slides.album = photos.to_vec();
+        slides.remaining = vec![0, 1];
+        assert!(slides.can_advance_to(Some(&photos[1]), Some(&photos[2])));
+        let next = slides.shuffled_target(&photos, &photos[2]);
+        assert_eq!(next.as_ref(), Some(&photos[0]));
+        assert!(slides.can_advance_to(Some(&photos[2]), next.as_deref()));
+        slides.photo_ready(Instant::now());
+        assert_eq!(
+            slides.shuffled_target(&photos, &photos[0]),
+            Some(photos[1].clone())
+        );
+    }
+
+    #[test]
+    fn shuffled_all_bad_album_stops_at_the_round_boundary() {
+        use std::path::PathBuf;
+        let photos = ["a.png", "b.png", "c.png"].map(PathBuf::from);
+        let mut slides = SlideshowState::new();
+        slides.toggle_shuffle();
+        slides.toggle();
+        let mut current = photos[0].clone();
+        for _ in 1..photos.len() {
+            let next = slides.shuffled_target(&photos, &current).unwrap();
+            assert!(slides.can_advance_to(Some(&current), Some(&next)));
+            current = next;
+        }
+        assert_eq!(slides.shuffled_target(&photos, &current), None);
     }
 
     #[test]

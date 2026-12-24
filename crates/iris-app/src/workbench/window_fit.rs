@@ -205,7 +205,12 @@ pub fn fit_video_viewport_size(
         min_win_h
     };
     let aspect = if video.0.is_finite() && video.1.is_finite() && video.0 > 0.0 && video.1 > 0.0 {
-        video.0 / video.1
+        let ratio = video.0 / video.1;
+        if ratio.is_finite() && ratio > 0.0 {
+            ratio
+        } else {
+            16.0 / 9.0
+        }
     } else {
         16.0 / 9.0
     };
@@ -220,7 +225,11 @@ pub fn fit_video_viewport_size(
 
     let (mut vw, mut vh) = match desired_video {
         Some((cur_w, cur_h))
-            if cur_w.is_finite() && cur_h.is_finite() && cur_w > 1.0 && cur_h > 1.0 =>
+            if cur_w.is_finite()
+                && cur_h.is_finite()
+                && cur_w > 1.0
+                && cur_h > 1.0
+                && (cur_w * cur_h).is_finite() =>
         {
             let area = cur_w * cur_h;
             let mut w = (area * aspect).sqrt();
@@ -273,6 +282,23 @@ pub fn compute_fitted_window_rect(
 ) -> FitWindowRect {
     let (chrome_w, chrome_h) = sanitize_chrome(chrome);
     let (min_win_w, min_win_h) = sanitize_min_window(min_window);
+    // A transient display query can provide an invalid origin while still
+    // reporting usable dimensions. Never let that reach `clamp`, which
+    // panics when either bound is NaN and would take down the UI thread.
+    let work = WorkRect {
+        x: if work.x.is_finite() { work.x } else { 0.0 },
+        y: if work.y.is_finite() { work.y } else { 0.0 },
+        w: if work.w.is_finite() && work.w > 0.0 {
+            work.w
+        } else {
+            min_win_w
+        },
+        h: if work.h.is_finite() && work.h > 0.0 {
+            work.h
+        } else {
+            min_win_h
+        },
+    };
     let (vw, vh) =
         fit_video_viewport_size(video, desired_video, (chrome_w, chrome_h), work, min_window);
     let w = (vw + chrome_w).max(min_win_w);
@@ -552,6 +578,45 @@ mod tests {
     }
 
     #[test]
+    fn fit_rejects_desired_viewport_area_overflow() {
+        let work = WorkRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1040.0,
+        };
+        let (w, h) = fit_video_viewport_size(
+            (1920.0, 1080.0),
+            Some((f32::MAX, f32::MAX)),
+            (0.0, 0.0),
+            work,
+            MIN_WINDOW_SIZE,
+        );
+        assert!(w.is_finite() && h.is_finite());
+        assert!(w <= work.w && h <= work.h);
+        assert_aspect_within_1pt(w, h, (1920.0, 1080.0));
+    }
+
+    #[test]
+    fn fit_falls_back_for_unrepresentable_video_aspect_ratio() {
+        let (w, h) = fit_video_viewport_size(
+            (f32::MAX, f32::MIN_POSITIVE),
+            None,
+            (0.0, 0.0),
+            WorkRect {
+                x: 0.0,
+                y: 0.0,
+                w: 1920.0,
+                h: 1040.0,
+            },
+            MIN_WINDOW_SIZE,
+        );
+        assert!(w.is_finite() && h.is_finite());
+        assert!(w >= MIN_WINDOW_SIZE.0 && w <= 1920.0);
+        assert!(h >= MIN_WINDOW_SIZE.1 && h <= 1040.0);
+    }
+
+    #[test]
     fn constrain_aspect_resize_preserves_video_ratio_across_all_8_edges_with_chrome_and_nc() {
         let aspect = 16.0 / 9.0;
         let nc = (16, 8);
@@ -606,6 +671,46 @@ mod tests {
                 ResizeEdge::BottomRight => assert_eq!((out.0, out.1), (dragged.0, dragged.1)),
             }
         }
+    }
+
+    #[test]
+    fn compute_fitted_rect_sanitizes_non_finite_display_origins() {
+        let rect = compute_fitted_window_rect(
+            (1920.0, 1080.0),
+            None,
+            (0.0, 0.0),
+            WorkRect {
+                x: f32::NAN,
+                y: f32::INFINITY,
+                w: 1920.0,
+                h: 1080.0,
+            },
+            MIN_WINDOW_SIZE,
+            WindowFitAnchor::CenterInWorkArea,
+        );
+        assert!(rect.x.is_finite() && rect.y.is_finite());
+        assert!(rect.w.is_finite() && rect.h.is_finite());
+        assert!(rect.w >= MIN_WINDOW_SIZE.0 && rect.h >= MIN_WINDOW_SIZE.1);
+    }
+
+    #[test]
+    fn compute_fitted_rect_sanitizes_non_finite_display_dimensions() {
+        let rect = compute_fitted_window_rect(
+            (1920.0, 1080.0),
+            None,
+            (0.0, 0.0),
+            WorkRect {
+                x: 40.0,
+                y: 20.0,
+                w: f32::NAN,
+                h: f32::INFINITY,
+            },
+            MIN_WINDOW_SIZE,
+            WindowFitAnchor::CenterInWorkArea,
+        );
+        assert!(rect.x.is_finite() && rect.y.is_finite());
+        assert!(rect.w.is_finite() && rect.h.is_finite());
+        assert!(rect.w >= MIN_WINDOW_SIZE.0 && rect.h >= MIN_WINDOW_SIZE.1);
     }
 
     #[test]

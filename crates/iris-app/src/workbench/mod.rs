@@ -18,7 +18,10 @@ use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::preset::{
     PresetLayout, PresetManager, PresetRuntime, PresetTransition, is_plugin_preset_id,
 };
-use iris_core::settings::{DEFAULT_WINDOW_SIZE, MAX_SPEED, MIN_SPEED, Settings, SettingsLoad};
+use iris_core::settings::{
+    AlwaysOnTopMode, DEFAULT_WINDOW_SIZE, MAX_SPEED, MIN_SPEED, Settings, SettingsLoad,
+};
+use iris_core::write_guard::WriteBlock;
 
 pub use backup::BackupImportOutcome;
 pub use presets::{PresetDeleteStep, PresetSaveStep, PresetSwitchStep};
@@ -31,7 +34,7 @@ pub use settings_ops::{
     resolve_responsive_sidebar_width, resolve_sidebar_layout_mode, sidebar_compact_height_at,
     sidebar_is_narrow_at,
 };
-pub use shortcuts::ShortcutRecordOutcome;
+pub use shortcuts::{ShortcutRecordMode, ShortcutRecordOutcome};
 pub use window_fit::{
     FIT_ASPECT_DEADBAND, FitWindowRect, MIN_WINDOW_SIZE, ResizeEdge, WindowFitAnchor, WorkRect,
     aspect_within_deadband, compute_fitted_window_rect, constrain_aspect_resize_rect,
@@ -344,7 +347,7 @@ pub struct WorkbenchController {
 impl WorkbenchController {
     /// In-memory workbench controller (no disk writes to user config directories).
     pub fn new(settings: Settings, keymap: Keymap) -> Self {
-        let preset_rt = PresetRuntime::new(settings.clone(), None, false);
+        let preset_rt = PresetRuntime::new(settings.clone(), None, WriteBlock::None);
         Self {
             settings,
             presets: PresetManager::in_memory(),
@@ -363,10 +366,17 @@ impl WorkbenchController {
         presets: PresetManager,
         settings_path: Option<PathBuf>,
     ) -> Self {
-        let mut settings = loaded.settings;
         // Only new() explicitly requests an in-memory workbench. A live
         // profile without a resolvable destination cannot report a saved edit.
-        let blocked = loaded.write_blocked || settings_path.is_none();
+        let write_block = if settings_path.is_none() {
+            match loaded.write_block() {
+                WriteBlock::RestoreConflict => WriteBlock::RestoreConflict,
+                WriteBlock::None | WriteBlock::LoadError => WriteBlock::LoadError,
+            }
+        } else {
+            loaded.write_block()
+        };
+        let mut settings = loaded.settings;
         let wanted = settings.active_preset.trim().to_owned();
         if wanted.is_empty()
             || wanted == "default"
@@ -376,7 +386,8 @@ impl WorkbenchController {
         {
             settings.active_preset = "default".into();
         }
-        let mut preset_rt = PresetRuntime::new(settings.clone(), settings_path.clone(), blocked);
+        let mut preset_rt =
+            PresetRuntime::new(settings.clone(), settings_path.clone(), write_block);
         let mut pending_startup_preset = None;
         let mut startup_preset_transition = None;
         let mut pending_startup_open_source = None;
@@ -520,15 +531,17 @@ impl WorkbenchController {
     /// new window starts windowed and unpinned without mutating the shared baseline.
     pub fn clone_for_secondary_window(&self) -> StartupWorkbench {
         let mut settings = self.settings.clone();
-        settings.always_on_top = false;
+        settings.always_on_top_mode = AlwaysOnTopMode::Never;
         settings.window_fullscreen = false;
         settings.window_maximized = false;
+        let mut preset_rt = self.preset_rt.clone();
+        preset_rt.sync_external_runtime(&self.preset_rt, &settings);
         StartupWorkbench {
             locations: None,
             workbench: Self {
                 settings,
                 presets: self.presets.clone(),
-                preset_rt: self.preset_rt.clone(),
+                preset_rt,
                 pending_startup_preset: None,
                 startup_preset_transition: None,
                 pending_startup_open_source: None,
@@ -543,7 +556,7 @@ impl WorkbenchController {
     pub fn apply_sync_snapshot(&mut self, snap: &WorkbenchSyncSnapshot) -> WorkbenchDomainChanges {
         let mut merged = snap.active_settings.clone();
         merged.directory_open = self.settings.directory_open;
-        merged.always_on_top = self.settings.always_on_top;
+        merged.always_on_top_mode = self.settings.always_on_top_mode;
         merged.window_width = self.settings.window_width;
         merged.window_height = self.settings.window_height;
         merged.window_x = self.settings.window_x;
@@ -572,11 +585,14 @@ impl WorkbenchController {
         }
         if self.settings.window_frame != merged.window_frame
             || self.settings.dock_style != merged.dock_style
+            || self.settings.timeline_visibility != merged.timeline_visibility
+            || self.settings.dock_precision_controls != merged.dock_precision_controls
             || self.settings.fit_window_to_video != merged.fit_window_to_video
             || self.settings.directory_side != merged.directory_side
             || self.settings.directory_width != merged.directory_width
             || self.settings.directory_width_auto != merged.directory_width_auto
             || self.settings.sidebar_row_density != merged.sidebar_row_density
+            || self.settings.windowed_edge_hover_sidebar != merged.windowed_edge_hover_sidebar
             || self.settings.osd_anchor != merged.osd_anchor
             || self.settings.photo_filmstrip != merged.photo_filmstrip
         {
@@ -611,17 +627,72 @@ impl WorkbenchController {
         changes
     }
 
+    /// Persists disabling `plugin_id` into `settings.conf` under strict Fail-Closed guarantees
+    /// for Safe Mode recovery. Returns `Err` and rolls back in-memory state if `settings.conf`
+    /// is write-blocked or cannot be saved, never claiming the plugin was disabled.
+    pub fn safe_mode_disable_plugin(&mut self, plugin_id: &str) -> Result<(), String> {
+        if !iris_api::is_valid_id(plugin_id) {
+            return Err(self
+                .locale
+                .pick("无效的插件标识符", "Invalid plugin identifier")
+                .to_owned());
+        }
+        if self.is_settings_write_blocked() {
+            return Err(self
+                .locale
+                .pick(
+                    "settings.conf 处于只读保护状态，无法持久化禁用插件",
+                    "settings.conf is write-protected; cannot persist disabled plugin",
+                )
+                .to_owned());
+        }
+        let prev_settings = self.settings.clone();
+        let prev_rt = self.preset_rt.clone();
+        if !self
+            .settings
+            .disabled_plugins
+            .iter()
+            .any(|d| d == plugin_id)
+        {
+            self.settings.disabled_plugins.push(plugin_id.to_owned());
+        }
+        self.save_settings_with_forced_plugin(plugin_id);
+        if self.settings_save_pending() {
+            let _ = self.retry_settings_save();
+        }
+        if self.is_settings_write_blocked() || self.settings_save_pending() {
+            let blocked_now = self.is_settings_write_blocked();
+            self.settings = prev_settings;
+            self.preset_rt = prev_rt;
+            if blocked_now {
+                self.preset_rt.block_settings_writes();
+            }
+            return Err(self
+                .locale
+                .pick(
+                    "写入 settings.conf 失败，未标记该插件为已禁用",
+                    "Failed to save settings.conf; plugin was not marked disabled",
+                )
+                .to_owned());
+        }
+        Ok(())
+    }
+
     /// Persists user-edited `volume`, `speed`, and optional window geometry/mode into
     /// `settings.conf` during graceful window shutdown without letting window-local
-    /// toggles (`always_on_top`, `directory_open`) clobber peer windows' saved settings.
+    /// toggles (`always_on_top`, `directory_open`) or automation-owned playback speed
+    /// clobber peer windows' saved settings.
     pub(crate) fn persist_shutdown_baseline(
         &mut self,
         volume: f64,
         speed: f64,
+        speed_owned_by_automation: bool,
         window_state_to_save: Option<WindowStateSnapshot>,
     ) {
         let clamped_vol = volume.clamp(0., self.settings.max_volume());
-        let save_speed = (self.settings.remember_speed && !self.preset_rt.owns_speed())
+        let save_speed = (self.settings.remember_speed
+            && !self.preset_rt.owns_speed()
+            && !speed_owned_by_automation)
             .then(|| speed.clamp(MIN_SPEED, MAX_SPEED));
         let remember_win = self.settings.remember_window_size;
         let owns_win_size = self.preset_rt.owns_window_size();

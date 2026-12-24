@@ -515,6 +515,10 @@ def validate_official_manifest(manifest: dict):
         isinstance(permissions, list) and all(isinstance(p, str) for p in permissions),
         f"{plugin_id}: permissions must be a list of strings",
     )
+    _require(
+        len(permissions) == len(set(permissions)),
+        f"{plugin_id}: official plugin declared duplicate permissions: {permissions!r}",
+    )
     extra_permissions = sorted(set(permissions) - allowed_permissions)
     _require(
         not extra_permissions,

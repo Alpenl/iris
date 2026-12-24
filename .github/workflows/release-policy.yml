@@ -2,9 +2,9 @@ name: Release recipe policy
 on:
   workflow_dispatch:
   pull_request:
-    paths: ['scripts/release/**', 'scripts/ci-deps-hash.py', 'scripts/build-official-plugins.py', 'scripts/run-plugin-v2-ci.py', 'scripts/rust_tests.py', 'scripts/test_package.py', 'scripts/check-project.py', 'scripts/check-windows-installer.py', '.github/workflows/release-*.yml', '.github/workflows/media-sdk*.yml', 'Resources/**', 'LICENSE-*', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/**/Cargo.toml', 'examples/**/Cargo.toml', 'deny.toml']
+    paths: ['scripts/release/**', 'scripts/ci-deps-hash.py', 'scripts/build-official-plugins.py', 'scripts/run-plugin-v2-ci.py', 'scripts/rust_tests.py', 'scripts/test_package.py', 'scripts/check-project.py', 'scripts/check-windows-installer.py', '.github/workflows/release-*.yml', '.github/workflows/media-sdk*.yml', 'Resources/**', 'third_party/**', 'LICENSE-*', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/**/Cargo.toml', 'examples/**/Cargo.toml', 'deny.toml']
   push:
-    paths: ['scripts/release/**', 'scripts/ci-deps-hash.py', 'scripts/build-official-plugins.py', 'scripts/run-plugin-v2-ci.py', 'scripts/rust_tests.py', 'scripts/test_package.py', 'scripts/check-project.py', 'scripts/check-windows-installer.py', '.github/workflows/release-*.yml', '.github/workflows/media-sdk*.yml', 'Resources/**', 'LICENSE-*', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/**/Cargo.toml', 'examples/**/Cargo.toml', 'deny.toml']
+    paths: ['scripts/release/**', 'scripts/ci-deps-hash.py', 'scripts/build-official-plugins.py', 'scripts/run-plugin-v2-ci.py', 'scripts/rust_tests.py', 'scripts/test_package.py', 'scripts/check-project.py', 'scripts/check-windows-installer.py', '.github/workflows/release-*.yml', '.github/workflows/media-sdk*.yml', 'Resources/**', 'third_party/**', 'LICENSE-*', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/**/Cargo.toml', 'examples/**/Cargo.toml', 'deny.toml']
 permissions:
   contents: read
 concurrency:
@@ -23,6 +23,19 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.12'
+      - name: Validate GitHub Actions workflows with pinned actionlint
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' \
+            8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 \
+            "$archive" | sha256sum --check --status
+          tar -C "$RUNNER_TEMP" -xzf "$archive" actionlint
+          "$RUNNER_TEMP/actionlint" -color=false -shellcheck='' .github/workflows/*.yml
       - name: Parse Python recipes and reject mutable source inputs
         shell: bash
         run: |

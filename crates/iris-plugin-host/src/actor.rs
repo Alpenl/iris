@@ -21,13 +21,13 @@ use iris_api::v2::{
 };
 use iris_base::net::http_client::HttpCancel;
 use iris_base::rt::{Deadline, ThreadRole, spawn_thread_named};
-pub(crate) use mailbox::command_name;
 use mailbox::{Mailbox, Message};
+pub(crate) use mailbox::{WindowSendOpts, command_name, is_global_command};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -218,7 +218,7 @@ impl Actor {
                                 record_actor_error(
                                     &diag,
                                     code,
-                                    &format!("Wasm 实例化失败 ({code:?})"),
+                                    &format!("Wasm instantiation failed ({code:?})"),
                                 );
                             }
                             return Err(code);
@@ -228,7 +228,11 @@ impl Actor {
                     run(&mut instance, &thread_shared, &thread_updates, &diag)
                 }))
                 .unwrap_or_else(|_| {
-                    record_actor_error(&diag, ErrorCode::Internal, "插件宿主执行发生内部异常");
+                    record_actor_error(
+                        &diag,
+                        ErrorCode::Internal,
+                        "Internal error during plugin host execution",
+                    );
                     Err(ErrorCode::Internal)
                 });
                 thread_shared.stop();
@@ -244,6 +248,10 @@ impl Actor {
         Ok(Self { shared, updates })
     }
 
+    pub(crate) fn send_init(&self, bytes: Vec<u8>) -> Result<(), ErrorCode> {
+        self.shared.send_trusted(bytes, true, None)
+    }
+    #[cfg(test)]
     pub(crate) fn send(&self, bytes: Vec<u8>) -> Result<(), ErrorCode> {
         self.shared.send(bytes, None)
     }
@@ -300,7 +308,7 @@ impl Actor {
         let blob = DetachedBlob::reserve(&self.shared.ledger, &self.shared.owner, blob)?;
         object.insert("context_blob".into(), serde_json::json!(id));
         let bytes = iris_core::bounded_json::encode(&event, MESSAGE_LIMIT).map_err(json_error)?;
-        self.shared.send(bytes, Some((id, blob)))
+        self.shared.send_trusted(bytes, false, Some((id, blob)))
     }
     pub(crate) fn poll(&self) -> Option<Update> {
         let (lock, cv) = &*self.updates;
@@ -411,6 +419,13 @@ impl Drop for TaskLease {
     }
 }
 
+struct CallbackGuard<'a>(&'a AtomicBool);
+impl Drop for CallbackGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 fn run(
     instance: &mut Instance,
     shared: &Arc<Mailbox>,
@@ -418,6 +433,8 @@ fn run(
     diag: &ActorDiag,
 ) -> Result<(), ErrorCode> {
     while let Some(mut message) = shared.next() {
+        let _in_callback =
+            (!matches!(message, Message::Sweep)).then_some(CallbackGuard(&shared.in_callback));
         let (global, windows) = shared.contexts();
         instance.retain_contexts(global, &windows);
         if matches!(message, Message::Sweep) {
@@ -448,7 +465,7 @@ fn run(
         let window = message.window();
         let request_cancel = message.request_cancel();
         let user_initiated = message.is_user_initiated();
-        let context_completed = message.is_context_scoped();
+        let delivery_scope = message.delivery_scope();
         let is_closed = matches!(&message, Message::Closed { .. });
         let session_event =
             window.is_none() && matches!(&message, Message::Event { read: None, .. });
@@ -463,16 +480,13 @@ fn run(
                 continue;
             };
             current
-        } else if context_completed {
-            let Some(current) = shared.current_context_generation(window, generation) else {
+        } else {
+            let Some(current) =
+                shared.current_generation_for_scope(window, generation, delivery_scope)
+            else {
                 continue;
             };
             current
-        } else {
-            if !shared.is_current(window, generation) {
-                continue;
-            }
-            generation
         };
         if read.is_some_and(|id| !shared.has_read(id))
             || request_cancel
@@ -586,16 +600,16 @@ fn run(
             Err(code) => {
                 if code != ErrorCode::Cancelled {
                     let phase = if initialization {
-                        "初始化回调"
+                        "Init callback"
                     } else {
-                        "事件回调"
+                        "Event callback"
                     };
                     let detail = match code {
-                        ErrorCode::Timeout => format!("{phase}执行超时 (Timeout)"),
+                        ErrorCode::Timeout => format!("{phase} timed out (Timeout)"),
                         ErrorCode::QuotaExceeded => {
-                            format!("{phase}超出内存或消息配额 (QuotaExceeded)")
+                            format!("{phase} exceeded memory or message quota (QuotaExceeded)")
                         }
-                        _ => format!("{phase} Wasm 陷阱或 ABI 编解码异常 ({code:?})"),
+                        _ => format!("{phase} trapped or failed ABI codec ({code:?})"),
                     };
                     record_actor_error(diag, code, &detail);
                 }
@@ -604,7 +618,8 @@ fn run(
         };
         match reply {
             Reply::Ok { ok } if !ok.is_empty() => {
-                if let Err((code, detail)) = shared.validate_commands_detailed(&ok, user_initiated)
+                if let Err((code, detail)) =
+                    shared.validate_commands_detailed(&ok, window, user_initiated)
                 {
                     record_actor_error(diag, code, &detail);
                     return Err(code);
@@ -615,7 +630,7 @@ fn run(
                         record_actor_error(
                             diag,
                             ErrorCode::InvalidArgument,
-                            "返回指令重复引用了同一个 Blob 句柄",
+                            "Returned commands referenced the same Blob handle more than once",
                         );
                         return Err(ErrorCode::InvalidArgument);
                     }
@@ -626,7 +641,9 @@ fn run(
                         record_actor_error(
                             diag,
                             code,
-                            &format!("提取返回指令 Blob 句柄失败 ({code:?})"),
+                            &format!(
+                                "Failed to detach Blob handle for returned command ({code:?})"
+                            ),
                         );
                         return Err(code);
                     }
@@ -658,9 +675,9 @@ fn run(
             Reply::Error { error } => {
                 let code = ErrorCode::from_i32(error.code).unwrap_or(ErrorCode::Internal);
                 let detail = if error.message.trim().is_empty() {
-                    format!("插件返回错误 ({code:?})")
+                    format!("Plugin returned error ({code:?})")
                 } else {
-                    format!("插件返回错误 ({code:?}): {}", error.message)
+                    format!("Plugin returned error ({code:?}): {}", error.message)
                 };
                 record_actor_error(diag, code, &detail);
                 return Err(code);

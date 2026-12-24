@@ -1,5 +1,4 @@
-//! macOS native window, sleep prevention, trackpad pinch, media key,
-//! and debug synthetic input helpers.
+//! macOS native window, sleep prevention, media key, and debug synthetic input helpers.
 
 mod imageio;
 pub(super) mod photo_transfer;
@@ -20,12 +19,47 @@ use objc::runtime::{Class, Object, Sel};
 use objc::{class, msg_send, sel, sel_impl};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use super::{MediaKey, NativeLightSlot, NowPlaying, PinchEvent};
+use super::{
+    MediaKey, NativeLightSlot, NowPlaying, SafeModePromptChoice, macos_alert_response_to_choice,
+};
+
+/// AppKit's hide-until-movement reveals the pointer even for sub-threshold jitter.
+/// Iris owns the fullscreen wake threshold, so pair each hide with one explicit unhide.
+pub(crate) fn set_cursor_hidden(hidden: bool) {
+    // SAFETY: IrisWindow balances these calls on the AppKit main thread, including on drop.
+    unsafe {
+        if hidden {
+            let _: () = msg_send![class!(NSCursor), hide];
+        } else {
+            let _: () = msg_send![class!(NSCursor), unhide];
+        }
+    }
+}
 
 pub(super) use imageio::decode_thumbnail_imageio;
 pub(crate) use imageio::{PhotoPixels, decode_photo, photo_from_bgra};
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) use snapshot::{snapshot_backend, snapshot_window};
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventSourceFlagsState(state_id: i32) -> u64;
+}
+
+/// `kCGEventSourceStateHIDSystemState` (1) and `kCGEventFlagMaskShift` (`1 << 17`).
+const CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
+const CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+/// `NSAlertStyleWarning` (0).
+const NS_ALERT_STYLE_WARNING: usize = 0;
+
+/// Returns the shared `NSApplication` instance, preferring GPUI's `GPUIApplication`
+/// subclass when registered so pre-launch modal alerts never freeze `NSApp` as a plain
+/// `NSApplication` lacking GPUI's `platform` ivar.
+unsafe fn shared_application() -> id {
+    let app_cls = Class::get("GPUIApplication").unwrap_or_else(|| class!(NSApplication));
+    // SAFETY: `app_cls` is `GPUIApplication` (subclass of `NSApplication`) or `NSApplication`.
+    unsafe { msg_send![app_cls, sharedApplication] }
+}
 
 pub(super) fn show_profile_error(message: &str) {
     // SAFETY: AppKit runs on the main thread. The alert owns its strings
@@ -35,7 +69,7 @@ pub(super) fn show_profile_error(message: &str) {
         if main == NO {
             return;
         }
-        let app: id = msg_send![class!(NSApplication), sharedApplication];
+        let app = shared_application();
         let screen: id = msg_send![class!(NSScreen), mainScreen];
         if app == nil || screen == nil {
             return;
@@ -53,7 +87,102 @@ pub(super) fn show_profile_error(message: &str) {
     });
 }
 
+pub(super) fn is_safe_mode_shift_held() -> bool {
+    // SAFETY: `CGEventSourceFlagsState` is a pure CoreGraphics HID modifier state query
+    // safe to invoke before `Application::run` initializes the AppKit event loop.
+    let flags = unsafe { CGEventSourceFlagsState(CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
+    (flags & CG_EVENT_FLAG_MASK_SHIFT) != 0
+}
+
+pub(super) fn prompt_safe_mode_choice(
+    title: &str,
+    detail: &str,
+    safe_mode_label: &str,
+    normal_retry_label: &str,
+    quit_label: &str,
+) -> SafeModePromptChoice {
+    // SAFETY: AppKit modal alerts run synchronously on the main thread. Every owned
+    // Objective-C object created via `new`/`alloc` is explicitly released after `runModal`.
+    objc::rc::autoreleasepool(|| unsafe {
+        let main: BOOL = msg_send![class!(NSThread), isMainThread];
+        if main == NO {
+            return SafeModePromptChoice::SafeMode;
+        }
+        let app = shared_application();
+        let screen: id = msg_send![class!(NSScreen), mainScreen];
+        if app == nil || screen == nil {
+            return SafeModePromptChoice::SafeMode;
+        }
+        let alert: id = msg_send![class!(NSAlert), new];
+        let title_ns = NSString::alloc(nil).init_str(title);
+        let detail_ns = NSString::alloc(nil).init_str(detail);
+        let safe_btn_ns = NSString::alloc(nil).init_str(safe_mode_label);
+        let normal_btn_ns = NSString::alloc(nil).init_str(normal_retry_label);
+        let quit_btn_ns = NSString::alloc(nil).init_str(quit_label);
+        let esc_ns = NSString::alloc(nil).init_str("\x1b");
+
+        let _: () = msg_send![alert, setAlertStyle: NS_ALERT_STYLE_WARNING];
+        let _: () = msg_send![alert, setMessageText: title_ns];
+        let _: () = msg_send![alert, setInformativeText: detail_ns];
+        // First button is the default Return action (1000), second is NormalRetry (1001),
+        // third is Quit (1002) and explicitly bound to Escape for both locales.
+        let _: id = msg_send![alert, addButtonWithTitle: safe_btn_ns];
+        let _: id = msg_send![alert, addButtonWithTitle: normal_btn_ns];
+        let quit_btn: id = msg_send![alert, addButtonWithTitle: quit_btn_ns];
+        if quit_btn != nil {
+            let _: () = msg_send![quit_btn, setKeyEquivalent: esc_ns];
+        }
+
+        let _: () = msg_send![app, activateIgnoringOtherApps: YES];
+        let response: isize = msg_send![alert, runModal];
+
+        let _: () = msg_send![esc_ns, release];
+        let _: () = msg_send![quit_btn_ns, release];
+        let _: () = msg_send![normal_btn_ns, release];
+        let _: () = msg_send![safe_btn_ns, release];
+        let _: () = msg_send![detail_ns, release];
+        let _: () = msg_send![title_ns, release];
+        let _: () = msg_send![alert, release];
+
+        macos_alert_response_to_choice(response)
+    })
+}
+
+pub(super) fn show_safe_mode_instance_conflict(title: &str, detail: &str, ok_label: &str) {
+    // SAFETY: AppKit modal alerts run synchronously on the main thread. Every owned
+    // Objective-C object created via `new`/`alloc` is explicitly released after `runModal`.
+    objc::rc::autoreleasepool(|| unsafe {
+        let main: BOOL = msg_send![class!(NSThread), isMainThread];
+        if main == NO {
+            return;
+        }
+        let app = shared_application();
+        let screen: id = msg_send![class!(NSScreen), mainScreen];
+        if app == nil || screen == nil {
+            return;
+        }
+        let alert: id = msg_send![class!(NSAlert), new];
+        let title_ns = NSString::alloc(nil).init_str(title);
+        let detail_ns = NSString::alloc(nil).init_str(detail);
+        let ok_btn_ns = NSString::alloc(nil).init_str(ok_label);
+
+        let _: () = msg_send![alert, setAlertStyle: NS_ALERT_STYLE_WARNING];
+        let _: () = msg_send![alert, setMessageText: title_ns];
+        let _: () = msg_send![alert, setInformativeText: detail_ns];
+        let _: id = msg_send![alert, addButtonWithTitle: ok_btn_ns];
+
+        let _: () = msg_send![app, activateIgnoringOtherApps: YES];
+        let _: isize = msg_send![alert, runModal];
+
+        let _: () = msg_send![ok_btn_ns, release];
+        let _: () = msg_send![detail_ns, release];
+        let _: () = msg_send![title_ns, release];
+        let _: () = msg_send![alert, release];
+    });
+}
+
 pub(super) fn system_locale_tag() -> Option<String> {
+    // SAFETY: Creates and drains a local `NSAutoreleasePool` around `NSLocale` queries.
     unsafe {
         let pool: id = msg_send![class!(NSAutoreleasePool), new];
         let tag = read_preferred_language();
@@ -68,11 +197,14 @@ unsafe fn nsstring_to_string(ns: id) -> Option<String> {
     if ns == nil {
         return None;
     }
+    // SAFETY: Caller passes a valid `NSString` pointer; `UTF8String` returns a NUL-terminated
+    // interior buffer valid for the enclosing autorelease pool.
     let utf8: *const c_char = unsafe { msg_send![ns, UTF8String] };
     if utf8.is_null() {
         return None;
     }
     Some(
+        // SAFETY: `utf8` was checked non-null and is NUL-terminated by `NSString::UTF8String`.
         unsafe { std::ffi::CStr::from_ptr(utf8) }
             .to_string_lossy()
             .into_owned(),
@@ -80,6 +212,8 @@ unsafe fn nsstring_to_string(ns: id) -> Option<String> {
 }
 
 fn read_preferred_language() -> Option<String> {
+    // SAFETY: Invoked inside an active autorelease pool; `preferredLanguages` returns an
+    // `NSArray<NSString *>` and index `0` is bounds-checked via `count`.
     unsafe {
         let langs: id = msg_send![class!(NSLocale), preferredLanguages];
         if langs == nil {
@@ -105,6 +239,7 @@ pub(super) fn ns_view(window: &gpui::Window) -> Option<id> {
 
 fn ns_window(window: &gpui::Window) -> Option<id> {
     let view = ns_view(window)?;
+    // SAFETY: `view` is a live `NSView` owned by the borrowed GPUI window on the main thread.
     let win: id = unsafe { msg_send![view, window] };
     (win != nil).then_some(win)
 }
@@ -131,33 +266,13 @@ pub(crate) fn window_visibility(window: &gpui::Window) -> &'static str {
     }
 }
 
-#[link(name = "AppKit", kind = "framework")]
-unsafe extern "C" {
-    static NSAppearanceNameAqua: id;
-    static NSAppearanceNameDarkAqua: id;
-}
-
-fn set_traffic_lights_hidden(win: id, hidden: bool) {
-    let want: BOOL = if hidden { YES } else { NO };
-    for kind in 0u64..3 {
-        unsafe {
-            let button: id = msg_send![win, standardWindowButton: kind];
-            if button != nil {
-                let current: BOOL = msg_send![button, isHidden];
-                if current != want {
-                    let _: () = msg_send![button, setHidden: want];
-                }
-            }
-        }
-    }
-}
-
 fn native_light_diameter(w: f64, h: f64) -> f64 {
     (w.min(h) - (h - w).max(0.0)).max(8.0)
 }
 
 pub(crate) fn next_traffic_light_slot(window: &gpui::Window) -> Option<NativeLightSlot> {
     let win = ns_window(window)?;
+    // SAFETY: `win` is a live main-thread `NSWindow`; all returned button pointers are null-checked.
     unsafe {
         let close_btn: id = msg_send![win, standardWindowButton: 0u64];
         let min_btn: id = msg_send![win, standardWindowButton: 1u64];
@@ -201,9 +316,11 @@ pub(crate) fn next_traffic_light_slot(window: &gpui::Window) -> Option<NativeLig
 /// enter/exit to that view, synchronously, without posting a system event.
 fn pin_rollover_event_class() -> Option<&'static Class> {
     extern "C" fn area(event: &Object, _: Sel) -> id {
+        // SAFETY: `irisArea` ivar is registered as `id` on `IrisLightRolloverEvent`.
         unsafe { *event.get_ivar("irisArea") }
     }
     extern "C" fn kind(event: &Object, _: Sel) -> u64 {
+        // SAFETY: `irisKind` ivar is registered as `u64` on `IrisLightRolloverEvent`.
         unsafe { *event.get_ivar("irisKind") }
     }
     static CLASS: std::sync::OnceLock<Option<&Class>> = std::sync::OnceLock::new();
@@ -211,6 +328,7 @@ fn pin_rollover_event_class() -> Option<&'static Class> {
         let mut decl = ClassDecl::new("IrisLightRolloverEvent", class!(NSEvent))?;
         decl.add_ivar::<id>("irisArea");
         decl.add_ivar::<u64>("irisKind");
+        // SAFETY: Both `extern "C"` function signatures match the `NSEvent` selectors they override.
         unsafe {
             decl.add_method(
                 sel!(trackingArea),
@@ -235,6 +353,8 @@ pub(crate) fn sync_pin_hover(window: &gpui::Window, inside: bool) {
         return;
     }
     let Some(win) = ns_window(window) else { return };
+    // SAFETY: Runs on AppKit's main thread; every returned Cocoa object is null-checked and
+    // `event`/`area` are retained across the synchronous `mouseEntered:`/`mouseExited:` dispatch.
     unsafe {
         let close: id = msg_send![win, standardWindowButton: 0u64];
         let zoom: id = msg_send![win, standardWindowButton: 2u64];
@@ -285,72 +405,31 @@ pub(crate) fn sync_pin_hover(window: &gpui::Window, inside: bool) {
     }
 }
 
-fn traffic_light_y(native_tb_h: f64, btn_h: f64, titlebar_h: f32) -> f64 {
-    let max_y = (native_tb_h - btn_h).max(0.0);
-    let top_inset = ((f64::from(titlebar_h) - btn_h) * 0.5).max(4.0);
-    (native_tb_h - top_inset - btn_h).clamp(0.0, max_y)
-}
-
 /// Shows or hides native macOS traffic-light buttons and vertically centers them
-/// within `titlebar_h` when windowed (never repositioning inside native fullscreen).
+/// within `titlebar_h` when windowed via GPUI 0.3.0's native titlebar APIs.
 pub(crate) fn sync_traffic_lights(window: &gpui::Window, visible: bool, titlebar_h: f32) {
-    let Some(win) = ns_window(window) else { return };
     let fullscreen = window.is_fullscreen();
-    set_traffic_lights_hidden(win, !visible && !fullscreen);
-    if fullscreen || !visible {
-        return;
-    }
-    unsafe {
-        let frame: NSRect = msg_send![win, frame];
-        let content_layout: NSRect = msg_send![win, contentLayoutRect];
-        let native_tb_h = frame.size.height - content_layout.size.height;
-        if !native_tb_h.is_finite() || native_tb_h <= 0.0 {
-            return;
-        }
-        let close_btn: id = msg_send![win, standardWindowButton: 0u64];
-        let min_btn: id = msg_send![win, standardWindowButton: 1u64];
-        let zoom_btn: id = msg_send![win, standardWindowButton: 2u64];
-        if close_btn == nil || min_btn == nil || zoom_btn == nil {
-            return;
-        }
-        let mut close_f: NSRect = msg_send![close_btn, frame];
-        let mut min_f: NSRect = msg_send![min_btn, frame];
-        let mut zoom_f: NSRect = msg_send![zoom_btn, frame];
-        let spacing = (min_f.origin.x - close_f.origin.x).max(16.0);
-        let y = traffic_light_y(native_tb_h, close_f.size.height, titlebar_h);
-        let x0 = 12.0;
-        if (close_f.origin.x - x0).abs() > 0.5 || (close_f.origin.y - y).abs() > 0.5 {
-            close_f.origin = NSPoint::new(x0, y);
-            min_f.origin = NSPoint::new(x0 + spacing, y);
-            zoom_f.origin = NSPoint::new(x0 + spacing * 2.0, y);
-            let _: () = msg_send![close_btn, setFrame: close_f];
-            let _: () = msg_send![min_btn, setFrame: min_f];
-            let _: () = msg_send![zoom_btn, setFrame: zoom_f];
-            let bar: id = msg_send![close_btn, superview];
-            if bar != nil {
-                let _: () = msg_send![bar, updateTrackingAreas];
-            }
-        }
+    window.set_native_titlebar_visibility(visible || fullscreen);
+    if !fullscreen && visible && titlebar_h.is_finite() {
+        let top_inset = ((titlebar_h - 16.0) * 0.5).max(4.0);
+        window.set_traffic_light_position(gpui::point(gpui::px(12.0), gpui::px(top_inset)));
     }
 }
 
-/// Returns whether the global cursor (`[NSEvent mouseLocation]`) currently lies
-/// within `window`'s screen frame (AppKit bottom-left screen coordinates).
+/// GPUI 0.3.0 reports key-window status for is_window_hovered on macOS. A fullscreen
+/// window can stay key while the pointer is on another display.
 pub(crate) fn is_cursor_inside_window(window: &gpui::Window) -> bool {
     let Some(win) = ns_window(window) else {
         return false;
     };
+    // SAFETY: read AppKit screen coordinates on the window's owning thread.
     unsafe {
-        let visible: BOOL = msg_send![win, isVisible];
-        if visible == NO {
-            return false;
-        }
-        let mouse: NSPoint = msg_send![class!(NSEvent), mouseLocation];
         let frame: NSRect = msg_send![win, frame];
+        let mouse: NSPoint = msg_send![class!(NSEvent), mouseLocation];
         mouse.x >= frame.origin.x
-            && mouse.x <= frame.origin.x + frame.size.width
+            && mouse.x < frame.origin.x + frame.size.width
             && mouse.y >= frame.origin.y
-            && mouse.y <= frame.origin.y + frame.size.height
+            && mouse.y < frame.origin.y + frame.size.height
     }
 }
 
@@ -368,28 +447,38 @@ unsafe fn sanitize_menu_key_equivalents(menu: id, empty: id, services_menu: id) 
     if menu == nil || menu == services_menu {
         return;
     }
+    // SAFETY: Caller passes a valid main-thread `NSMenu` inside an autorelease pool.
     let count: isize = unsafe { msg_send![menu, numberOfItems] };
     for i in 0..count {
+        // SAFETY: `i` is in `0..count` for the live `NSMenu`.
         let item: id = unsafe { msg_send![menu, itemAtIndex: i] };
         if item == nil {
             continue;
         }
+        // SAFETY: `item` is a non-nil `NSMenuItem` owned by `menu`.
         let is_sep: BOOL = unsafe { msg_send![item, isSeparatorItem] };
         if is_sep == YES {
             continue;
         }
+        // SAFETY: `item` is a valid `NSMenuItem`.
         let submenu: id = unsafe { msg_send![item, submenu] };
         if submenu != nil {
+            // SAFETY: `submenu` is a non-nil child `NSMenu` on the same AppKit main thread.
             unsafe { sanitize_menu_key_equivalents(submenu, empty, services_menu) };
             continue;
         }
+        // SAFETY: `item` is a valid `NSMenuItem`; `keyEquivalent` returns a valid `NSString` or nil.
         let key_equiv: id = unsafe { msg_send![item, keyEquivalent] };
+        // SAFETY: `item` is a valid `NSMenuItem`.
         let mask: usize = unsafe { msg_send![item, keyEquivalentModifierMask] };
+        // SAFETY: `key_equiv` is an `NSString` (or nil) alive for this autorelease pool.
         if let Some(text) = unsafe { nsstring_to_string(key_equiv) }
             && should_strip_menu_key_equivalent(&text, mask)
             && empty != nil
         {
+            // SAFETY: `item` is a valid `NSMenuItem` and `empty` is a retained non-nil `NSString`.
             let _: () = unsafe { msg_send![item, setKeyEquivalent: empty] };
+            // SAFETY: `item` is a valid `NSMenuItem`.
             let _: () = unsafe { msg_send![item, setKeyEquivalentModifierMask: 0usize] };
         }
     }
@@ -404,17 +493,21 @@ pub(crate) fn mark_app_menus_dirty() {
     APP_MENUS_SYNC_NEEDED.store(true, std::sync::atomic::Ordering::Release);
 }
 
-/// Polishes `[NSApp mainMenu]` after GPUI `set_menus`: registers the localized `"窗口"`/`"Window"`
-/// menu with AppKit (`setWindowsMenu:`), strips unmodified (`modifierMask == 0`) and literal
-/// multi-char (`"tab"`/`"enter"`) `keyEquivalent`s set by GPUI `0.2.2`, and keeps `⌘Q` on Quit.
+/// Polishes `[NSApp mainMenu]` after GPUI `set_menus` for gaps still present in
+/// `gpui_platform_macos` 0.3.0 (which now handles `setAllowsAutomaticKeyEquivalentLocalization`,
+/// `checked`, `disabled`, and English `"Window"` natively):
+/// - registers the localized `"窗口"` menu with AppKit (`setWindowsMenu:`),
+/// - strips unmodified (`modifierMask == 0`) and literal multi-char (`"tab"`/`"enter"`)
+///   `keyEquivalent`s that `create_menu_item` still attaches, and
+/// - keeps `⌘Q` on Quit when a keymap scheme binds unmodified `q` before `cmd-q`.
 pub(crate) fn sync_app_menus() {
     if !APP_MENUS_SYNC_NEEDED.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
-    static POLISHED_KEY: u8 = 0;
-    const RETAIN_NONATOMIC: usize = 1;
     const NS_COMMAND_KEY_MASK: usize = 1 << 20;
 
+    // SAFETY: Runs on AppKit's main thread inside an autorelease pool; all `NSString`
+    // allocations (`empty`, `q`) are explicitly released and menu pointers are null-checked.
     objc::rc::autoreleasepool(|| unsafe {
         let app: id = msg_send![class!(NSApplication), sharedApplication];
         if app == nil {
@@ -424,13 +517,9 @@ pub(crate) fn sync_app_menus() {
         if main_menu == nil {
             return;
         }
-        let key = (&raw const POLISHED_KEY).cast();
-        if objc_getAssociatedObject(main_menu, key) != nil {
-            APP_MENUS_SYNC_NEEDED.store(false, std::sync::atomic::Ordering::Release);
-            return;
-        }
-        let marker: id = msg_send![class!(NSNumber), numberWithBool: YES];
-        objc_setAssociatedObject(main_menu, key, marker, RETAIN_NONATOMIC);
+        // `mark_app_menus_dirty` is the single repaint fence. The main menu is
+        // replaced by `cx.set_menus`, so an associated "already polished" bit
+        // would survive the replacement and skip sanitizing every later menu.
         APP_MENUS_SYNC_NEEDED.store(false, std::sync::atomic::Ordering::Release);
 
         let services_menu: id = msg_send![app, servicesMenu];
@@ -447,7 +536,7 @@ pub(crate) fn sync_app_menus() {
             }
             let title_id: id = msg_send![submenu, title];
             if let Some(title) = nsstring_to_string(title_id)
-                && (title == "Window" || title == "窗口")
+                && title == "窗口"
             {
                 let _: () = msg_send![app, setWindowsMenu: submenu];
             }
@@ -484,6 +573,7 @@ pub(crate) fn sync_window_icon(_window: &gpui::Window) {}
 
 /// Clears Iris's macOS native Recent Documents list (`NSDocumentController.clearRecentDocuments:`).
 pub(super) fn clear_os_recent_documents() {
+    // SAFETY: Guards on `NSThread.isMainThread` and null-checks the shared document controller.
     objc::rc::autoreleasepool(|| unsafe {
         let is_main: BOOL = msg_send![class!(NSThread), isMainThread];
         if is_main == NO {
@@ -496,23 +586,15 @@ pub(super) fn clear_os_recent_documents() {
     });
 }
 
-/// Syncs `NSWindow.appearance` to the active Iris theme polarity (keeping opaque window backing).
-pub(crate) fn sync_window_appearance(window: &gpui::Window, dark: bool) {
-    let Some(win) = ns_window(window) else { return };
-    objc::rc::autoreleasepool(|| unsafe {
-        let name = if dark {
-            NSAppearanceNameDarkAqua
-        } else {
-            NSAppearanceNameAqua
-        };
-        let target: id = msg_send![class!(NSAppearance), appearanceNamed: name];
-        if target != nil {
-            let current: id = msg_send![win, appearance];
-            if current != target {
-                let _: () = msg_send![win, setAppearance: target];
-            }
-        }
-    });
+/// Syncs `NSApplication.appearance` to the active Iris theme polarity via GPUI 0.3.0's
+/// native `App::set_window_appearance`.
+pub(crate) fn sync_window_appearance(_window: &gpui::Window, dark: bool, cx: &gpui::App) {
+    let appearance = if dark {
+        gpui::WindowAppearance::Dark
+    } else {
+        gpui::WindowAppearance::Light
+    };
+    cx.set_window_appearance(Some(appearance));
 }
 
 unsafe extern "C" {
@@ -539,6 +621,8 @@ pub(crate) fn set_always_on_top(window: &gpui::Window, on: bool) {
     const FLOATING_LEVEL: isize = 3;
     let Some(win) = ns_window(window) else { return };
     let key = (&raw const RESTORE_KEY).cast();
+    // SAFETY: `win` is a live main-thread `NSWindow` and `key` has a unique static address;
+    // associated `NSArray` of two `NSNumber`s is retained by ObjC runtime and cleared on restore.
     unsafe {
         let saved = objc_getAssociatedObject(win, key);
         if on && saved == nil {
@@ -623,6 +707,8 @@ impl SleepPreventer {
 
     pub(crate) fn set_active(&mut self, active: bool) {
         if active && self.assertion_id.is_none() {
+            // SAFETY: Both C strings are static UTF-8 literals; non-null CFStrings are released
+            // before returning and `id_out` is valid stack storage.
             unsafe {
                 let cf_ty = CFStringCreateWithCString(
                     ptr::null(),
@@ -649,6 +735,7 @@ impl SleepPreventer {
                 }
             }
         } else if !active && let Some(id_val) = self.assertion_id.take() {
+            // SAFETY: `id_val` was created by `IOPMAssertionCreateWithName` and taken once.
             unsafe {
                 let _ = IOPMAssertionRelease(id_val);
             }
@@ -659,105 +746,6 @@ impl SleepPreventer {
 impl Drop for SleepPreventer {
     fn drop(&mut self) {
         self.set_active(false);
-    }
-}
-
-// ---- native trackpad pinch (NSMagnificationGestureRecognizer) ----
-
-struct PinchTargetState {
-    tx: UnboundedSender<PinchEvent>,
-    view: id,
-}
-
-extern "C" fn on_magnify(this: &Object, _: Sel, recognizer: id) {
-    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| unsafe {
-        let p: *mut c_void = *this.get_ivar("irisPinch");
-        if p.is_null() {
-            return;
-        }
-        let state = &*(p as *const PinchTargetState);
-        let mag: f64 = msg_send![recognizer, magnification];
-        let _: () = msg_send![recognizer, setMagnification: 0.0f64];
-        if !mag.is_finite() || mag.abs() < 1e-4 {
-            return;
-        }
-        let loc: NSPoint = msg_send![recognizer, locationInView: state.view];
-        let bounds: NSRect = msg_send![state.view, bounds];
-        let flipped: cocoa::base::BOOL = msg_send![state.view, isFlipped];
-        let y = if flipped == YES {
-            loc.y
-        } else {
-            bounds.size.height - loc.y
-        };
-        let _ = state.tx.unbounded_send(PinchEvent {
-            delta: mag * 1.6,
-            position: [loc.x, y],
-        });
-    })) {
-        std::mem::forget(payload);
-    }
-}
-
-fn pinch_target_class() -> &'static Class {
-    static REGISTER: Once = Once::new();
-    REGISTER.call_once(|| {
-        let mut decl =
-            ClassDecl::new("IrisPinchTarget", class!(NSObject)).expect("IrisPinchTarget class");
-        decl.add_ivar::<*mut c_void>("irisPinch");
-        unsafe {
-            decl.add_method(
-                sel!(onMagnify:),
-                on_magnify as extern "C" fn(&Object, Sel, id),
-            );
-        }
-        decl.register();
-    });
-    Class::get("IrisPinchTarget").expect("IrisPinchTarget")
-}
-
-pub(crate) struct PinchMonitor {
-    view: id,
-    recognizer: id,
-    target: id,
-    state: *mut PinchTargetState,
-}
-
-impl PinchMonitor {
-    pub(crate) fn attach(window: &gpui::Window) -> Option<(Self, UnboundedReceiver<PinchEvent>)> {
-        let view = ns_view(window)?;
-        let (tx, rx) = unbounded();
-        let state = Box::into_raw(Box::new(PinchTargetState { tx, view }));
-        unsafe {
-            // Retain the NSView so Drop never messages a deallocated view during window close.
-            let _: id = msg_send![view, retain];
-            let target: id = msg_send![pinch_target_class(), new];
-            (*target).set_ivar("irisPinch", state as *mut c_void);
-            let rec: id = msg_send![class!(NSMagnificationGestureRecognizer), alloc];
-            let rec: id = msg_send![rec, initWithTarget: target action: sel!(onMagnify:)];
-            let _: () = msg_send![view, addGestureRecognizer: rec];
-            Some((
-                Self {
-                    view,
-                    recognizer: rec,
-                    target,
-                    state,
-                },
-                rx,
-            ))
-        }
-    }
-}
-
-impl Drop for PinchMonitor {
-    fn drop(&mut self) {
-        unsafe {
-            let _: () = msg_send![self.view, removeGestureRecognizer: self.recognizer];
-            (*self.target).set_ivar("irisPinch", ptr::null_mut::<c_void>());
-            let _: () = msg_send![self.recognizer, release];
-            let _: () = msg_send![self.target, release];
-            let _: () = msg_send![self.view, release];
-            drop(Box::from_raw(self.state));
-        }
     }
 }
 
@@ -774,6 +762,8 @@ struct MediaTargetState {
 
 fn send_media_key(this: &Object, key: MediaKey) -> isize {
     const COMMAND_FAILED: isize = 200;
+    // SAFETY: `irisMedia` holds either null or a boxed `MediaTargetState` owned by `this`
+    // until `media_target_dealloc`; panics are caught before crossing the ObjC FFI boundary.
     catch_unwind(AssertUnwindSafe(|| unsafe {
         let p: *mut c_void = *this.get_ivar("irisMedia");
         let Some(state) = p.cast::<MediaTargetState>().as_ref() else {
@@ -808,6 +798,8 @@ extern "C" fn cmd_prev(this: &Object, _: Sel, _: id) -> isize {
 }
 
 extern "C" fn media_target_dealloc(this: &Object, _: Sel) {
+    // SAFETY: `dealloc` runs exactly once when no references remain; reclaims the `Box<MediaTargetState>`
+    // stored in `irisMedia` during `attach_app`.
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| unsafe {
         let state: *mut c_void = *this.get_ivar("irisMedia");
         if !state.is_null() {
@@ -816,6 +808,7 @@ extern "C" fn media_target_dealloc(this: &Object, _: Sel) {
     })) {
         std::mem::forget(payload);
     }
+    // SAFETY: Chains to `-[NSObject dealloc]` as required by Objective-C subclass teardown.
     unsafe {
         let _: () = msg_send![super(this, class!(NSObject)), dealloc];
     }
@@ -837,6 +830,7 @@ fn media_target_class() -> &'static Class {
         let mut decl = ClassDecl::new("IrisMediaKeyTarget", class!(NSObject))
             .expect("IrisMediaKeyTarget class");
         decl.add_ivar::<*mut c_void>("irisMedia");
+        // SAFETY: Each `extern "C"` handler signature matches its Objective-C selector encoding.
         unsafe {
             decl.add_method(
                 sel!(dealloc),
@@ -870,6 +864,8 @@ impl MediaKeyBridge {
     /// Attaches a single process-wide macOS `MPRemoteCommandCenter` / `MPNowPlayingInfoCenter`
     /// bridge managed by `WindowManager` across all open windows.
     pub(crate) fn attach_app() -> Option<(Self, UnboundedReceiver<MediaKey>)> {
+        // SAFETY: Runs on the main thread; loads MediaPlayer.framework with a static C path,
+        // registers `target` owning `state` (freed in `media_target_dealloc`), and retains it.
         unsafe {
             if dlopen(
                 c"/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer".as_ptr(),
@@ -918,11 +914,12 @@ impl MediaKeyBridge {
     }
 
     fn set_commands_enabled(&self, enabled: bool) {
-        // The target owns state. This bridge retains the target until Drop.
+        // SAFETY: `self.target` owns `self.state` and this bridge retains `self.target` until Drop.
         if unsafe { (*self.state).enabled.swap(enabled, Ordering::AcqRel) } == enabled {
             return;
         }
         let enabled = if enabled { YES } else { NO };
+        // SAFETY: `self.command_center` is the process-wide `MPRemoteCommandCenter` singleton.
         unsafe {
             for (selector, _) in media_commands() {
                 let cmd: id = msg_send![self.command_center, performSelector: selector];
@@ -935,6 +932,8 @@ impl MediaKeyBridge {
 
     pub(crate) fn update_now_playing(&mut self, media: Option<NowPlaying<'_>>) {
         self.set_commands_enabled(media.is_some());
+        // SAFETY: Runs inside an autorelease pool on the main thread; every Cocoa return value is
+        // null-checked and the allocated `title` `NSString` is released after insertion.
         objc::rc::autoreleasepool(|| unsafe {
             let Some(info_cls) = Class::get("MPNowPlayingInfoCenter") else {
                 return;
@@ -1007,6 +1006,8 @@ impl MediaKeyBridge {
 impl Drop for MediaKeyBridge {
     fn drop(&mut self) {
         self.update_now_playing(None);
+        // SAFETY: Unregisters `self.target` from the shared command center before releasing our
+        // sole owning reference to `self.target` (which frees `self.state` in `dealloc`).
         unsafe {
             for (selector, _) in media_commands() {
                 let cmd: id = msg_send![self.command_center, performSelector: selector];
@@ -1019,13 +1020,23 @@ impl Drop for MediaKeyBridge {
     }
 }
 
-/// Starts a native window drag from the current mouse-down / mouse-dragged event.
+/// Starts a native window drag directly via `-[NSWindow performWindowDragWithEvent:]`.
+///
+/// Upstream `gpui_platform_macos-0.3.0/src/window.rs:2460-2472` (`MacWindow::start_window_move`)
+/// holds its non-reentrant `parking_lot::Mutex` across `performWindowDragWithEvent:`, which
+/// deadlocks the main thread as soon as AppKit's modal drag loop fires `windowDidMove:`
+/// (`:3469-3471`), and omits the left-mouse-down/drag event guard. Calling AppKit directly
+/// avoids holding GPUI's mutex while requiring no synthetic `mouseUp:` hack (`synthetic_drag`
+/// now self-terminates via `NSEvent::pressedMouseButtons` at `:4197-4201`).
 pub(crate) fn begin_window_drag(window: &gpui::Window) {
-    let Some(view) = ns_view(window) else { return };
-    let win: id = unsafe { msg_send![view, window] };
-    if win == nil {
+    if window.is_fullscreen() {
         return;
     }
+    let Some(win) = ns_window(window) else { return };
+    // SAFETY: Runs on AppKit's main thread without holding GPUI's `MacWindow` mutex.
+    // `StrongPtr::retain` keeps `win` alive across AppKit's nested modal drag loop, and
+    // restricting to `NSLeftMouseDown` (1) / `NSLeftMouseDragged` (6) on `win` avoids
+    // `NSInternalInconsistencyException`.
     unsafe {
         let app: id = msg_send![class!(NSApplication), sharedApplication];
         let event: id = msg_send![app, currentEvent];
@@ -1033,43 +1044,23 @@ pub(crate) fn begin_window_drag(window: &gpui::Window) {
             let event_type: usize = msg_send![event, type];
             let source_window: id = msg_send![event, window];
             if matches!(event_type, 1 | 6) && source_window == win {
-                let retained_view = objc::rc::StrongPtr::retain(view);
                 let retained_win = objc::rc::StrongPtr::retain(win);
-                let (view, win) = (*retained_view, *retained_win);
-                let _: () = msg_send![win, performWindowDragWithEvent: event];
-                // AppKit's modal `performWindowDragWithEvent:` consumes the terminating
-                // `NSLeftMouseUp`, leaving GPUI's 60Hz `synthetic_drag` timer running forever.
-                // Dispatch a synthetic off-window `NSLeftMouseUp` (`(-1, -1)`) to `GPUIView` so
-                // GPUI increments `synthetic_drag_counter` without hovering any hitbox or clicking.
-                objc::rc::autoreleasepool(|| {
-                    let current_win: id = msg_send![view, window];
-                    if current_win != win {
-                        return;
-                    }
-                    let number: isize = msg_send![win, windowNumber];
-                    let synthetic_up: id = msg_send![
-                        class!(NSEvent),
-                        mouseEventWithType: 2u64
-                        location: NSPoint::new(-1.0, -1.0)
-                        modifierFlags: 0u64
-                        timestamp: 0.0f64
-                        windowNumber: number
-                        context: nil
-                        eventNumber: 0isize
-                        clickCount: 0isize
-                        pressure: 0.0f32
-                    ];
-                    if synthetic_up != nil {
-                        let _: () = msg_send![view, mouseUp: synthetic_up];
-                    }
-                });
+                let _: () = msg_send![*retained_win, performWindowDragWithEvent: event];
             }
         }
     }
 }
 
-pub(crate) fn is_window_maximized(window: &gpui::Window) -> bool {
-    !window.is_fullscreen() && window.is_maximized()
+/// Returns whether AppKit is currently running the native live-resize loop.
+///
+/// Fit-to-video must not issue a competing `setFrame:` while the user is dragging
+/// the window edge. AppKit owns the intermediate frames until the gesture ends.
+pub(crate) fn is_window_resizing(window: &gpui::Window) -> bool {
+    // SAFETY: `win` is a live main-thread `NSWindow` borrowed from `window`.
+    ns_window(window).is_some_and(|win| unsafe {
+        let resizing: BOOL = msg_send![win, inLiveResize];
+        resizing == YES
+    })
 }
 
 pub(crate) fn toggle_maximize(window: &gpui::Window) {
@@ -1079,6 +1070,9 @@ pub(crate) fn toggle_maximize(window: &gpui::Window) {
     }
     window.zoom_window();
 }
+
+/// No-op on macOS; Windows cloaks its DWM composition tree before video teardown (#312).
+pub(crate) fn hide_window_for_close(_window: &gpui::Window) {}
 
 pub(crate) fn toggle_fullscreen(window: &gpui::Window, always_on_top: bool) {
     if !window.is_fullscreen() {
@@ -1100,6 +1094,7 @@ pub(crate) fn sync_window_aspect_lock(
     lock: Option<super::WindowAspectLock>,
 ) {
     let Some(win) = ns_window(window) else { return };
+    // SAFETY: `win` is a live main-thread `NSWindow` borrowed from `window`.
     unsafe {
         if let Some(lock) = lock
             && !window.is_fullscreen()
@@ -1123,41 +1118,6 @@ pub(crate) fn exit_fullscreen_unmaximized(window: &gpui::Window) {
     }
 }
 
-/// Returns the active display's dimensions in GPUI macOS screen-local coordinates `(0, 0, w, h)`
-/// plus the menu-bar top inset from `NSScreen.visibleFrame`.
-pub(crate) fn active_display_bounds(window: &gpui::Window) -> Option<super::DisplayWorkBounds> {
-    let win = ns_window(window)?;
-    unsafe {
-        let mut screen: id = msg_send![win, screen];
-        if screen == nil {
-            screen = msg_send![class!(NSScreen), mainScreen];
-        }
-        if screen == nil {
-            return None;
-        }
-        let frame: NSRect = msg_send![screen, frame];
-        let visible: NSRect = msg_send![screen, visibleFrame];
-        let top_inset = ((frame.origin.y + frame.size.height)
-            - (visible.origin.y + visible.size.height))
-            .max(0.0) as f32;
-        let bottom_inset = (visible.origin.y - frame.origin.y).max(0.0) as f32;
-        let left_inset = (visible.origin.x - frame.origin.x).max(0.0) as f32;
-        let right_inset = ((frame.origin.x + frame.size.width)
-            - (visible.origin.x + visible.size.width))
-            .max(0.0) as f32;
-        Some(super::DisplayWorkBounds {
-            x: 0.0,
-            y: 0.0,
-            w: frame.size.width as f32,
-            h: frame.size.height as f32,
-            top_inset,
-            left_inset,
-            right_inset,
-            bottom_inset,
-        })
-    }
-}
-
 /// Prepares a main-thread closure that repositions and resizes the `NSWindow` to GPUI's
 /// screen-local top-left `(x, y, w, h)`. Run outside GPUI's `App`/`Window` borrow on
 /// `foreground_executor` so synchronous `windowDidResize:` callbacks never re-enter GPUI.
@@ -1168,23 +1128,20 @@ pub(crate) fn prepare_set_window_bounds(
     w: f32,
     h: f32,
 ) -> Option<Box<dyn FnOnce()>> {
-    if window.is_fullscreen()
-        || !x.is_finite()
-        || !y.is_finite()
-        || !w.is_finite()
-        || !h.is_finite()
-        || w < 480.
-        || h < 300.
-    {
+    if !super::valid_window_bounds_request(window.is_fullscreen(), x, y, w, h) {
         return None;
     }
+    // SAFETY: Retains a live `NSWindow` pointer so it remains valid until the deferred task runs.
     let retained_win = unsafe { objc::rc::StrongPtr::retain(ns_window(window)?) };
     Some(Box::new(move || {
+        // SAFETY: Executed on AppKit's main thread inside an autorelease pool; `retained_win`
+        // keeps `win` alive and all queried `NSScreen` pointers are null-checked.
         objc::rc::autoreleasepool(|| unsafe {
             const NS_FULL_SCREEN_WINDOW_MASK: usize = 1 << 14;
             let win = *retained_win;
             let visible: BOOL = msg_send![win, isVisible];
-            if visible == NO {
+            let resizing: BOOL = msg_send![win, inLiveResize];
+            if visible == NO || resizing == YES {
                 return;
             }
             let style_mask: usize = msg_send![win, styleMask];
@@ -1219,9 +1176,7 @@ pub(crate) fn prepare_set_window_bounds(
 
 pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, always_on_top: bool) {
     if fullscreen {
-        if let Some(win) = ns_window(window) {
-            set_traffic_lights_hidden(win, false);
-        }
+        window.set_native_titlebar_visibility(true);
     } else if always_on_top {
         set_always_on_top(window, true);
     }
@@ -1273,6 +1228,7 @@ pub(crate) fn synth_key_up(
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) fn synth_mouse(
     window: &gpui::Window,
+    _: &gpui::App,
     action: super::SyntheticMouse,
     x: f64,
     y: f64,
@@ -1282,8 +1238,12 @@ pub(crate) fn synth_mouse(
         fn CGEventSetType(event: *mut c_void, ty: u32);
         fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
     }
+    // SAFETY: Retains the live AppKit view and window until the deferred main-thread task runs.
     let view = unsafe { objc::rc::StrongPtr::retain(ns_view(window)?) };
+    // SAFETY: `ns_window(window)` is a live `NSWindow` on the main thread.
     let win = unsafe { objc::rc::StrongPtr::retain(ns_window(window)?) };
+    // SAFETY: Runs on the main thread; verifies `view` is still attached to `win` and releases
+    // any copied `CGEvent` via `CFRelease` before returning.
     Some(Box::new(move || unsafe {
         let (view, win) = (*view, *win);
         let current: id = msg_send![view, window];
@@ -1375,7 +1335,7 @@ pub(crate) fn synth_mouse(
 
 #[cfg(test)]
 mod tests {
-    use super::{floating_collection_behavior, should_strip_menu_key_equivalent, traffic_light_y};
+    use super::{floating_collection_behavior, should_strip_menu_key_equivalent};
 
     #[test]
     fn rollover_matches_only_the_native_three_button_tracking_area() {
@@ -1407,17 +1367,6 @@ mod tests {
             assert_eq!(floating, stationary | 1 | (1 << 8));
             assert_eq!(floating_collection_behavior(floating), floating);
         }
-    }
-
-    #[test]
-    fn traffic_light_y_clamps_within_native_titlebar_at_high_scales() {
-        assert!((traffic_light_y(28.0, 16.0, 36.0) - 2.0).abs() < 1e-6);
-        assert!((traffic_light_y(28.0, 16.0, 31.0) - 4.5).abs() < 1e-6);
-        assert_eq!(traffic_light_y(28.0, 16.0, 41.0), 0.0);
-        assert_eq!(traffic_light_y(28.0, 16.0, 49.0), 0.0);
-        assert_eq!(traffic_light_y(28.0, 16.0, 79.0), 0.0);
-        assert_eq!(traffic_light_y(28.0, 16.0, 20.0), 8.0);
-        assert_eq!(traffic_light_y(14.0, 16.0, 36.0), 0.0);
     }
 
     #[test]

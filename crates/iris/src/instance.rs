@@ -1,7 +1,193 @@
-//! Windows file associations forward each open selection to the running instance
-//! of this user and logon session. The versioned wire format carries only bounded
-//! UTF-16 paths, with an empty batch requesting window activation.
-//! macOS needs none of this: LaunchServices delivers opens to the running app.
+//! Single-instance coordination across platforms.
+//!
+//! - Windows: per-session named mutex + named pipe (`iris-open-batch-v2-*`) forwards
+//!   file opens to a running normal instance. Safe Mode launches detect an existing
+//!   instance via the same mutex and return `InstanceOutcome::SafeModeConflict` without
+//!   forwarding files or mutating config.
+//! - macOS: LaunchServices handles ordinary file opens.
+//! - Both platforms: after forwarding, a per-profile advisory lock excludes competing
+//!   writers, including explicit CLI launches and isolated profiles.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+/// Process-global token-guarded single-instance resource slot.
+///
+/// Guarantees that any displaced or released resource is dropped **outside** the
+/// internal mutex so slow teardowns (such as Windows named-pipe listener shutdown)
+/// never block other callers or hold a global lock while sleeping.
+struct TokenSlot<T> {
+    next_token: AtomicU64,
+    inner: Mutex<Option<(u64, T)>>,
+}
+
+impl<T> TokenSlot<T> {
+    const fn new() -> Self {
+        Self {
+            next_token: AtomicU64::new(1),
+            inner: Mutex::new(None),
+        }
+    }
+
+    fn install(&self, value: T) -> u64 {
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        let displaced = {
+            let mut slot = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.replace((token, value))
+        };
+        drop(displaced);
+        token
+    }
+
+    fn release(&self) {
+        let held = {
+            let mut slot = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.take()
+        };
+        drop(held);
+    }
+
+    fn release_token(&self, token: u64) {
+        let held = {
+            let mut slot = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot
+                .as_ref()
+                .is_some_and(|(held_token, _)| *held_token == token)
+            {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        drop(held);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn with_value_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let mut slot = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.as_mut().map(|(_, value)| f(value))
+    }
+}
+
+mod lockfile {
+    use std::fs::{File, OpenOptions, TryLockError};
+    use std::path::{Path, PathBuf};
+
+    use super::TokenSlot;
+
+    /// Stable 0-byte sibling lockfile inside the active Iris data directory.
+    ///
+    /// Held with an exclusive OS advisory lock (`File::try_lock`) while an instance runs.
+    /// The OS kernel automatically releases the lock on process exit or crash (`SIGKILL`),
+    /// so crashed instances never leave stale lockfiles blocking Safe Mode.
+    pub(crate) const INSTANCE_LOCK_FILE_NAME: &str = ".iris-instance.lock";
+
+    static PRIMARY_LOCK: TokenSlot<File> = TokenSlot::new();
+
+    /// Holds an exclusive advisory OS lock on the instance lockfile.
+    /// Dropping releases the lock immediately unless already released via
+    /// [`crate::instance::release_primary_instance_lock`].
+    #[derive(Debug)]
+    pub(crate) struct InstanceLockGuard {
+        primary_token: Option<u64>,
+        #[cfg(test)]
+        _local_file: Option<File>,
+    }
+
+    impl Drop for InstanceLockGuard {
+        fn drop(&mut self) {
+            if let Some(token) = self.primary_token.take() {
+                PRIMARY_LOCK.release_token(token);
+            }
+        }
+    }
+
+    /// Outcome of probing or acquiring the advisory instance lockfile.
+    #[derive(Debug)]
+    pub(crate) enum InstanceLockOutcome {
+        /// No other instance held the lock; this process now holds it.
+        Acquired(InstanceLockGuard),
+        /// Another Iris instance currently holds the advisory lockfile.
+        AlreadyRunning,
+        /// The data directory or lockfile could not be accessed (e.g. missing or read-only);
+        /// callers should not misclassify this as a running-instance conflict.
+        Unavailable,
+    }
+
+    /// Returns the advisory instance lockfile path inside the active Iris data directory
+    /// (respecting `IRIS_SETTINGS` via `iris_base::fs_util::data_dir()`).
+    fn instance_lock_path() -> Option<PathBuf> {
+        iris_base::fs_util::data_dir().map(|dir| dir.join(INSTANCE_LOCK_FILE_NAME))
+    }
+
+    fn open_and_try_lock(path: &Path) -> Result<Option<File>, std::io::Error> {
+        iris_base::fs_util::create_parent(path)?;
+        let file = iris_base::fs_util::retry_sharing_violation(|| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+        })?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(err)) => Err(err),
+        }
+    }
+
+    /// Path-parameterized non-blocking exclusive lock acquisition (does not touch
+    /// process-global state).
+    #[cfg(test)]
+    pub(crate) fn try_acquire_instance_lock_at(path: &Path) -> InstanceLockOutcome {
+        match open_and_try_lock(path) {
+            Ok(Some(file)) => InstanceLockOutcome::Acquired(InstanceLockGuard {
+                primary_token: None,
+                _local_file: Some(file),
+            }),
+            Ok(None) => InstanceLockOutcome::AlreadyRunning,
+            Err(_) => InstanceLockOutcome::Unavailable,
+        }
+    }
+
+    /// Non-creating probe returning `true` iff `path` exists and is currently locked
+    /// by another Iris instance. Never creates files or writes config.
+    #[cfg(test)]
+    pub(crate) fn is_running_instance_locked_at(path: &Path) -> bool {
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
+            return false;
+        };
+        matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+    }
+
+    pub(super) fn acquire_primary_at(path: &Path) -> InstanceLockOutcome {
+        match open_and_try_lock(path) {
+            Ok(Some(file)) => {
+                let token = PRIMARY_LOCK.install(file);
+                InstanceLockOutcome::Acquired(InstanceLockGuard {
+                    primary_token: Some(token),
+                    #[cfg(test)]
+                    _local_file: None,
+                })
+            }
+            Ok(None) => InstanceLockOutcome::AlreadyRunning,
+            Err(_) => InstanceLockOutcome::Unavailable,
+        }
+    }
+
+    /// Only one process may restore or write this profile, in either launch mode.
+    pub(crate) fn acquire_primary_instance_lock() -> InstanceLockOutcome {
+        let Some(path) = instance_lock_path() else {
+            return InstanceLockOutcome::Unavailable;
+        };
+        acquire_primary_at(&path)
+    }
+
+    pub(super) fn release_primary_lockfile() {
+        PRIMARY_LOCK.release();
+    }
+}
 
 #[cfg(any(target_os = "windows", test))]
 mod wire {
@@ -77,6 +263,9 @@ mod imp {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::PathBuf;
     use std::ptr::null;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
     use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
     use windows_sys::Win32::Foundation::{
@@ -92,6 +281,7 @@ mod imp {
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 
+    use super::TokenSlot;
     use super::wire::{MAX_BATCH_UNITS, MAX_PATHS, MAX_UNITS, read_batch};
 
     pub(super) const IO_TIMEOUT: Duration = Duration::from_secs(3);
@@ -102,18 +292,123 @@ mod imp {
     pub(crate) struct OpenRequest {
         pub(crate) paths: Vec<PathBuf>,
         pub(crate) ack: oneshot::Sender<()>,
+        pub(crate) deadline: Instant,
+    }
+
+    struct PipeListener {
+        stop: Arc<AtomicBool>,
+        done: Arc<AtomicBool>,
+        endpoint: String,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl PipeListener {
+        /// Stops the background listener and waits until its `FILE_FLAG_FIRST_PIPE_INSTANCE`
+        /// handle is closed and the worker thread exits, so a subsequent `relaunch_normal()`
+        /// never hits `ERROR_ACCESS_DENIED`.
+        fn shutdown(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let deadline = Instant::now() + IO_TIMEOUT + Duration::from_millis(500);
+            let mut pipe_gone = false;
+            while !self.done.load(Ordering::Acquire) {
+                if !pipe_gone {
+                    match OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .custom_flags(SECURITY_SQOS_PRESENT)
+                        .open(&self.endpoint)
+                    {
+                        Ok(conn) => drop(conn),
+                        Err(err) if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
+                            pipe_gone = true;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if self.done.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if self.done.load(Ordering::Acquire)
+                && let Some(handle) = self.thread.take()
+            {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    struct PrimaryWindowsSlot {
+        _mutex: OwnedHandle,
+        pipe: Option<PipeListener>,
+    }
+
+    impl Drop for PrimaryWindowsSlot {
+        fn drop(&mut self) {
+            // `Drop::drop` runs before struct fields are dropped, so the pipe
+            // listener finishes closing its handle before `_mutex` closes.
+            if let Some(mut pipe) = self.pipe.take() {
+                pipe.shutdown();
+            }
+        }
+    }
+
+    static PRIMARY_WINDOWS_INSTANCE: TokenSlot<PrimaryWindowsSlot> = TokenSlot::new();
+
+    pub(super) fn release_primary_windows_instance() {
+        PRIMARY_WINDOWS_INSTANCE.release();
+    }
+
+    /// Stops any active Windows single-instance IPC pipe listener while keeping the
+    /// primary single-instance mutex held (used when the crash-loop prompt enters Safe Mode).
+    pub(crate) fn stop_windows_ipc_listener() {
+        let pipe = PRIMARY_WINDOWS_INSTANCE
+            .with_value_mut(|held| held.pipe.take())
+            .flatten();
+        if let Some(mut pipe) = pipe {
+            pipe.shutdown();
+        }
     }
 
     /// Holds the per-session mutex for the life of the primary instance.
     pub(crate) struct Guard {
-        _handle: Option<OwnedHandle>,
+        primary_token: Option<u64>,
     }
 
-    pub(crate) enum Claim {
+    impl Guard {
+        fn none() -> Self {
+            Self {
+                primary_token: None,
+            }
+        }
+
+        fn register(mutex: OwnedHandle, pipe: Option<PipeListener>) -> Self {
+            let token = PRIMARY_WINDOWS_INSTANCE.install(PrimaryWindowsSlot {
+                _mutex: mutex,
+                pipe,
+            });
+            Self {
+                primary_token: Some(token),
+            }
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(token) = self.primary_token.take() {
+                PRIMARY_WINDOWS_INSTANCE.release_token(token);
+            }
+        }
+    }
+
+    pub(crate) enum InstanceOutcome {
         /// This process is the primary instance; keep the guard alive.
         Primary(Guard),
-        /// The path went to the running instance; this process should exit.
+        /// The path went to the running normal instance; this process should exit.
         Forwarded,
+        /// Safe Mode was requested while another Iris instance already holds the
+        /// single-instance mutex. Nothing was forwarded or written; alert and exit.
+        SafeModeConflict,
         /// The primary instance could not accept this request.
         Rejected,
     }
@@ -127,63 +422,99 @@ mod imp {
         Ok(session)
     }
 
-    /// Becomes the primary instance or hands `initial` to the existing one.
-    /// Files later sent by other processes arrive on `opened`. Isolated test
-    /// instances (`IRIS_SETTINGS`) never take part.
-    pub(crate) fn claim(initial: &[PathBuf], opened: Sender<OpenRequest>) -> Claim {
+    /// Mode-aware single-instance claim.
+    ///
+    /// When `safe_mode == true` and another instance already owns the single-instance mutex,
+    /// returns [`InstanceOutcome::SafeModeConflict`] immediately without opening the pipe,
+    /// forwarding files, or allowing concurrent config writes.
+    pub(crate) fn claim_with_mode(
+        initial: &[PathBuf],
+        opened: Sender<OpenRequest>,
+        safe_mode: bool,
+    ) -> InstanceOutcome {
         if std::env::var_os("IRIS_SETTINGS").is_some() {
-            return Claim::Primary(Guard { _handle: None });
+            return InstanceOutcome::Primary(Guard::none());
         }
         let (session, sid) = match (session_id(), crate::platform::pipe::current_user_sid()) {
             (Ok(session), Ok(sid)) => (session, sid),
             (Err(e), _) | (_, Err(e)) => {
                 log::error!("single instance: {e}");
-                return Claim::Rejected;
+                return InstanceOutcome::Rejected;
             }
         };
         let endpoint = format!(r"\\.\pipe\iris-open-batch-v2-{session}-{sid}");
-        let name: Vec<u16> = format!(r"Local\Iris.Player.Batch.{sid}")
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+        let mutex_name = format!(r"Local\Iris.Player.Batch.{sid}");
+        claim_named_with_mode(&mutex_name, &endpoint, session, initial, opened, safe_mode)
+    }
+
+    pub(super) fn claim_named_with_mode(
+        mutex_name: &str,
+        endpoint: &str,
+        session: u32,
+        initial: &[PathBuf],
+        opened: Sender<OpenRequest>,
+        safe_mode: bool,
+    ) -> InstanceOutcome {
+        let name: Vec<u16> = mutex_name.encode_utf16().chain(Some(0)).collect();
         // SAFETY: NUL-terminated name; a non-null handle immediately gains an owner.
         let (mutex, exists) = unsafe {
             let handle = CreateMutexW(null(), 0, name.as_ptr());
             if handle.is_null() {
                 log::error!("single-instance mutex: {}", io::Error::last_os_error());
-                return Claim::Rejected;
+                return InstanceOutcome::Rejected;
             }
             let exists = GetLastError() == ERROR_ALREADY_EXISTS;
             (OwnedHandle::from_raw_handle(handle), exists)
         };
         if exists {
-            return match forward(&endpoint, session, initial) {
-                Ok(()) => Claim::Forwarded,
+            drop(mutex);
+            if safe_mode {
+                return InstanceOutcome::SafeModeConflict;
+            }
+            return match forward(endpoint, session, initial) {
+                Ok(()) => InstanceOutcome::Forwarded,
                 Err(e) => {
                     log::error!("forwarding to the running instance: {e}");
-                    Claim::Rejected
+                    InstanceOutcome::Rejected
                 }
             };
+        }
+        if safe_mode {
+            // Safe Mode holds the single-instance mutex without starting the file-open
+            // IPC pipe listener, keeping its surface minimal and ensuring clean relaunch.
+            return InstanceOutcome::Primary(Guard::register(mutex, None));
         }
         let wide: Vec<u16> = endpoint.encode_utf16().chain(Some(0)).collect();
         let pipe = match crate::platform::pipe::create_duplex(&wide, (MAX_UNITS * 2 + 4) as u32) {
             Ok(pipe) => pipe,
             Err(e) => {
                 log::error!("file-open pipe: {e}");
-                return Claim::Rejected;
+                return InstanceOutcome::Rejected;
             }
         };
-        if let Err(e) =
-            iris_base::rt::spawn_thread(iris_base::rt::ThreadRole::SingleInstanceIpc, move || {
-                serve(pipe, session, opened)
-            })
-        {
-            log::error!("starting file-open listener: {e}");
-            return Claim::Rejected;
-        }
-        Claim::Primary(Guard {
-            _handle: Some(mutex),
-        })
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread_done = Arc::clone(&done);
+        let handle = match iris_base::rt::spawn_thread(
+            iris_base::rt::ThreadRole::SingleInstanceIpc,
+            move || serve(pipe, session, opened, thread_stop, thread_done),
+        ) {
+            Ok(handle) => handle,
+            Err(e) => {
+                log::error!("starting file-open listener: {e}");
+                return InstanceOutcome::Rejected;
+            }
+        };
+        InstanceOutcome::Primary(Guard::register(
+            mutex,
+            Some(PipeListener {
+                stop,
+                done,
+                endpoint: endpoint.to_owned(),
+                thread: Some(handle),
+            }),
+        ))
     }
 
     pub(super) fn forward(endpoint: &str, session: u32, paths: &[PathBuf]) -> io::Result<()> {
@@ -241,15 +572,18 @@ mod imp {
             ));
         }
         let mut pid = 0;
+        // SAFETY: `pipe` is an open named-pipe client handle and `pid` is a valid out-pointer.
         if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
             return Err(io::Error::last_os_error());
         }
         // Windows only honors the grant when this launch is allowed to set focus.
+        // SAFETY: `pid` is a plain Win32 process identifier queried from the verified same-session server.
         let _ = unsafe { AllowSetForegroundWindow(pid) };
         set_pipe_mode(&pipe, PIPE_NOWAIT)?;
         let mut io = PipeIo {
             pipe: &pipe,
             deadline,
+            stop: None,
         };
         io.write_all(&message)?;
         let mut reply = [0];
@@ -266,21 +600,50 @@ mod imp {
         }
     }
 
-    fn serve(pipe: File, session: u32, mut opened: Sender<OpenRequest>) {
-        while !opened.is_closed() {
-            if let Err(error) = serve_connection(&pipe, session, &mut opened) {
+    struct DoneGuard(Arc<AtomicBool>);
+
+    impl Drop for DoneGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    fn serve(
+        pipe: File,
+        session: u32,
+        mut opened: Sender<OpenRequest>,
+        stop: Arc<AtomicBool>,
+        done: Arc<AtomicBool>,
+    ) {
+        // Declare `_done` before `pipe` so `pipe` drops FIRST (releasing
+        // `FILE_FLAG_FIRST_PIPE_INSTANCE`) before `done` flips to `true`, even on unwind.
+        let _done = DoneGuard(done);
+        let pipe = pipe;
+        while !stop.load(Ordering::Acquire) && !opened.is_closed() {
+            if let Err(error) = serve_connection_inner(&pipe, session, &mut opened, Some(&stop)) {
                 log::error!("file-open pipe listener: {error}");
-                return;
+                break;
             }
         }
     }
 
+    #[cfg(test)]
     pub(super) fn serve_connection(
         pipe: &File,
         session: u32,
         opened: &mut Sender<OpenRequest>,
     ) -> io::Result<()> {
+        serve_connection_inner(pipe, session, opened, None)
+    }
+
+    fn serve_connection_inner(
+        pipe: &File,
+        session: u32,
+        opened: &mut Sender<OpenRequest>,
+        stop: Option<&AtomicBool>,
+    ) -> io::Result<()> {
         // The idle accept blocks. Connected reads and writes have a deadline.
+        // SAFETY: `pipe` is a live synchronous server pipe handle; null overlapped waits until connect.
         let connected =
             if unsafe { ConnectNamedPipe(pipe.as_raw_handle(), std::ptr::null_mut()) } != 0 {
                 true
@@ -293,11 +656,23 @@ mod imp {
                     _ => return Err(error),
                 }
             };
-        if connected && let Err(e) = handle_request(pipe, session, opened) {
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            // SAFETY: `pipe` is a valid owned server pipe handle being torn down.
+            let _ = unsafe { DisconnectNamedPipe(pipe.as_raw_handle()) };
+            return Ok(());
+        }
+        if connected
+            && let Err(e) = handle_request(pipe, session, opened, stop)
+            && !stop.is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
             log::warn!("file-open message: {e}");
         }
+        // SAFETY: `pipe` is a valid owned server pipe handle ready to disconnect before the next client.
         if unsafe { DisconnectNamedPipe(pipe.as_raw_handle()) } == 0 {
             return Err(io::Error::last_os_error());
+        }
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Ok(());
         }
         set_pipe_mode(pipe, PIPE_WAIT)
     }
@@ -306,8 +681,10 @@ mod imp {
         pipe: &File,
         session: u32,
         opened: &mut Sender<OpenRequest>,
+        stop: Option<&AtomicBool>,
     ) -> io::Result<()> {
         let mut peer_session = u32::MAX;
+        // SAFETY: `pipe` is a connected server pipe handle and `peer_session` is a valid out-pointer.
         if unsafe { GetNamedPipeClientSessionId(pipe.as_raw_handle(), &mut peer_session) } == 0
             || peer_session != session
         {
@@ -318,11 +695,24 @@ mod imp {
         }
         set_pipe_mode(pipe, PIPE_NOWAIT)?;
         let deadline = Instant::now() + IO_TIMEOUT;
-        let mut io = PipeIo { pipe, deadline };
+        let mut io = PipeIo {
+            pipe,
+            deadline,
+            stop,
+        };
         let paths = read_batch(&mut io, |units| PathBuf::from(OsString::from_wide(units)))?;
         let (ack, mut acknowledged) = oneshot::channel();
-        let accepted = opened.try_send(OpenRequest { paths, ack }).is_ok()
+        let accepted = opened
+            .try_send(OpenRequest {
+                paths,
+                ack,
+                deadline,
+            })
+            .is_ok()
             && loop {
+                if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    break false;
+                }
                 match acknowledged.try_recv() {
                     Ok(Some(())) => break true,
                     Err(_) => break false,
@@ -331,6 +721,9 @@ mod imp {
                 }
             };
         drop(acknowledged);
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Ok(());
+        }
         // Reserve a short response window even if the UI took the whole deadline.
         io.deadline = Instant::now() + Duration::from_millis(100);
         let response = if accepted { ACCEPTED } else { REJECTED };
@@ -341,6 +734,7 @@ mod imp {
     }
 
     fn set_pipe_mode(pipe: &File, mode: u32) -> io::Result<()> {
+        // SAFETY: `pipe` is a valid pipe handle and `&mode` points to a live `u32` mode mask.
         if unsafe { SetNamedPipeHandleState(pipe.as_raw_handle(), &mode, null(), null()) } == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -362,11 +756,18 @@ mod imp {
     struct PipeIo<'a> {
         pipe: &'a File,
         deadline: Instant,
+        stop: Option<&'a AtomicBool>,
     }
 
     impl PipeIo<'_> {
         fn transfer(&self, mut call: impl FnMut(*mut u32) -> i32) -> io::Result<usize> {
             loop {
+                if self.stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "file-open pipe listener stopping",
+                    ));
+                }
                 if Instant::now() >= self.deadline {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -394,6 +795,8 @@ mod imp {
             if bytes.is_empty() {
                 return Ok(0);
             }
+            // SAFETY: `self.pipe` is a live handle, `bytes` is a valid writable buffer of
+            // `bytes.len()` bytes, and `transferred` points to stack storage in `transfer`.
             self.transfer(|transferred| unsafe {
                 ReadFile(
                     self.pipe.as_raw_handle(),
@@ -411,6 +814,8 @@ mod imp {
             if bytes.is_empty() {
                 return Ok(0);
             }
+            // SAFETY: `self.pipe` is a live handle, `bytes` is a valid readable slice of
+            // `bytes.len()` bytes, and `transferred` points to stack storage in `transfer`.
             self.transfer(|transferred| unsafe {
                 WriteFile(
                     self.pipe.as_raw_handle(),
@@ -429,8 +834,30 @@ mod imp {
     }
 }
 
+#[cfg(test)]
+use lockfile::{
+    INSTANCE_LOCK_FILE_NAME, is_running_instance_locked_at, try_acquire_instance_lock_at,
+};
+pub(crate) use lockfile::{InstanceLockGuard, InstanceLockOutcome, acquire_primary_instance_lock};
+
+/// Releases any primary single-instance lock held by this process (Windows mutex/pipe
+/// and/or advisory lockfile). Call immediately before `platform::relaunch_normal()` when
+/// restarting from Safe Mode into normal mode.
+pub(crate) fn release_primary_instance_lock() {
+    #[cfg(target_os = "windows")]
+    imp::release_primary_windows_instance();
+    lockfile::release_primary_lockfile();
+}
+
+/// Stops any active Windows single-instance IPC pipe listener while keeping the
+/// primary single-instance mutex held (no-op on non-Windows platforms).
+pub(crate) fn stop_windows_ipc_listener() {
+    #[cfg(target_os = "windows")]
+    imp::stop_windows_ipc_listener();
+}
+
 #[cfg(target_os = "windows")]
-pub(crate) use imp::{Claim, OpenRequest, claim};
+pub(crate) use imp::{Guard, InstanceOutcome, OpenRequest, claim_with_mode};
 
 #[cfg(test)]
 mod tests {
@@ -442,9 +869,13 @@ mod tests {
         use super::super::imp::*;
         use futures::channel::mpsc::{self, Receiver, TryRecvError};
         use std::io;
-        use std::sync::mpsc as sync;
+        use std::sync::{Mutex, PoisonError, mpsc as sync};
         use std::thread;
         use std::time::{Duration, Instant};
+
+        // Both primary-claim tests share process-global `PRIMARY_WINDOWS_INSTANCE`
+        // and the singleton `SingleInstanceIpc` thread cap.
+        static PRIMARY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
         fn request_from(receiver: &mut Receiver<OpenRequest>) -> OpenRequest {
             let deadline = Instant::now() + IO_TIMEOUT;
@@ -500,6 +931,90 @@ mod tests {
             server.join().unwrap();
             assert!(request.ack.send(()).is_err());
         }
+
+        #[test]
+        fn safe_mode_claim_returns_conflict_without_forwarding_or_touching_pipe() {
+            let _serial = PRIMARY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let session = session_id().unwrap();
+            let pid = std::process::id();
+            let mutex_name = format!(r"Local\Iris.Player.TestSafeMode.{pid}");
+            let endpoint = format!(r"\\.\pipe\iris-test-safe-mode-{pid}");
+            let (tx1, _rx1) = mpsc::channel(1);
+            let primary =
+                match claim_named_with_mode(&mutex_name, &endpoint, session, &[], tx1, true) {
+                    InstanceOutcome::Primary(guard) => guard,
+                    _ => panic!("expected first Safe Mode claim to acquire primary mutex"),
+                };
+
+            // While primary holds the mutex, a Safe Mode launch MUST return SafeModeConflict
+            // without attempting pipe I/O or forwarding paths.
+            let (tx2, _rx2) = mpsc::channel(1);
+            assert!(matches!(
+                claim_named_with_mode(
+                    &mutex_name,
+                    &endpoint,
+                    session,
+                    &[std::path::PathBuf::from(r"C:\never-forwarded.mkv")],
+                    tx2,
+                    true,
+                ),
+                InstanceOutcome::SafeModeConflict
+            ));
+
+            // This fixture owns only the Windows mutex. The file-lock test
+            // may be exercising a different profile on another test thread.
+            release_primary_windows_instance();
+            let (tx3, _rx3) = mpsc::channel(1);
+            let reclaimed = claim_named_with_mode(&mutex_name, &endpoint, session, &[], tx3, true);
+            assert!(matches!(reclaimed, InstanceOutcome::Primary(_)));
+            drop(primary);
+            drop(reclaimed);
+        }
+
+        #[test]
+        fn release_primary_waits_for_busy_pipe_listener_before_reclaim() {
+            let _serial = PRIMARY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let session = session_id().unwrap();
+            let pid = std::process::id();
+            let mutex_name = format!(r"Local\Iris.Player.TestRelaunchBusy.{pid}");
+            let endpoint = format!(r"\\.\pipe\iris-test-relaunch-busy-{pid}");
+            let (tx1, mut rx1) = mpsc::channel(1);
+            let primary =
+                match claim_named_with_mode(&mutex_name, &endpoint, session, &[], tx1, false) {
+                    InstanceOutcome::Primary(guard) => guard,
+                    _ => panic!("expected primary claim"),
+                };
+
+            // Start a client forward whose OpenRequest is intentionally left unacknowledged,
+            // holding the listener inside `handle_request`.
+            let client_endpoint = endpoint.clone();
+            let client = thread::spawn(move || forward(&client_endpoint, session, &[]));
+            let _pending_request = request_from(&mut rx1);
+
+            let started = Instant::now();
+            release_primary_windows_instance();
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "pipe shutdown should abort busy handle_request swiftly, took {elapsed:?}"
+            );
+
+            // Reclaiming immediately (like `relaunch_normal()`) must succeed with no
+            // `ERROR_ACCESS_DENIED` on `FILE_FLAG_FIRST_PIPE_INSTANCE`.
+            let (tx2, _rx2) = mpsc::channel(1);
+            let reclaimed =
+                match claim_named_with_mode(&mutex_name, &endpoint, session, &[], tx2, false) {
+                    InstanceOutcome::Primary(guard) => guard,
+                    _ => panic!("expected immediate primary reclaim after release"),
+                };
+            let _ = client.join();
+            drop(primary);
+            drop(reclaimed);
+        }
     }
 
     fn encode_units(units: &[u16]) -> Vec<u8> {
@@ -550,5 +1065,75 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn advisory_lockfile_detects_running_instance_and_releases_on_drop() {
+        let dir =
+            std::env::temp_dir().join(format!("iris-instance-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lock_path = dir.join(super::INSTANCE_LOCK_FILE_NAME);
+
+        assert!(!super::is_running_instance_locked_at(&lock_path));
+        assert!(!lock_path.exists());
+
+        let guard1 = match super::try_acquire_instance_lock_at(&lock_path) {
+            super::InstanceLockOutcome::Acquired(g) => g,
+            other => panic!("expected Acquired, got {other:?}"),
+        };
+        assert!(super::is_running_instance_locked_at(&lock_path));
+        assert!(matches!(
+            super::try_acquire_instance_lock_at(&lock_path),
+            super::InstanceLockOutcome::AlreadyRunning
+        ));
+
+        drop(guard1);
+        assert!(!super::is_running_instance_locked_at(&lock_path));
+
+        let guard2 = match super::try_acquire_instance_lock_at(&lock_path) {
+            super::InstanceLockOutcome::Acquired(g) => g,
+            other => panic!("expected re-Acquired after drop, got {other:?}"),
+        };
+        drop(guard2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn primary_lockfile_release_allows_immediate_reacquisition_for_relaunch() {
+        let dir = std::env::temp_dir().join(format!(
+            "iris-instance-relaunch-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lock_path = dir.join(super::INSTANCE_LOCK_FILE_NAME);
+
+        let guard1 = match super::lockfile::acquire_primary_at(&lock_path) {
+            super::InstanceLockOutcome::Acquired(g) => g,
+            other => panic!("expected Acquired, got {other:?}"),
+        };
+        assert!(matches!(
+            super::try_acquire_instance_lock_at(&lock_path),
+            super::InstanceLockOutcome::AlreadyRunning
+        ));
+
+        // Release only this fixture's lock, while guard1 is still alive.
+        // The concurrent Windows relaunch test owns the named mutex.
+        super::lockfile::release_primary_lockfile();
+        let guard2 = match super::lockfile::acquire_primary_at(&lock_path) {
+            super::InstanceLockOutcome::Acquired(g) => g,
+            other => panic!("expected immediate re-acquire after release, got {other:?}"),
+        };
+
+        // Dropping the old `guard1` MUST NOT release `guard2`'s newer lock.
+        drop(guard1);
+        assert!(super::is_running_instance_locked_at(&lock_path));
+        assert!(matches!(
+            super::try_acquire_instance_lock_at(&lock_path),
+            super::InstanceLockOutcome::AlreadyRunning
+        ));
+
+        drop(guard2);
+        assert!(!super::is_running_instance_locked_at(&lock_path));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

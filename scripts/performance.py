@@ -459,7 +459,8 @@ def capture(args):
                     "dirty": bool(output("git", "status", "--porcelain")),
                     "sha256": {name: digest(SCRIPTS / name) for name in (
                         "performance.py", "benchmark-plugin-v2.py", "test-window-interactions.py",
-                        "plugin-ui-harness.py", "control-client.py")}},
+                        "plugin-ui-harness.py", "plugin_ui_codecs.py", "plugin_ui_validators.py",
+                        "control-client.py")}},
         "binaries": {mode: binary_identity(path, mode, build, source, version)
                      for mode, (path, build) in paths.items() if path is not None},
         "origin_ns": time.perf_counter_ns(), "runs": args.runs, "fixtures": {},

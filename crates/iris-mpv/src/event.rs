@@ -215,6 +215,7 @@ pub struct RawFrame {
 pub(crate) unsafe fn decode_raw_frame(result: &sys::mpv_node) -> crate::Result<RawFrame> {
     const MAX_DIM: u32 = 16_384;
     const MAX_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_MAP_ENTRIES: usize = 1024;
 
     let err = |msg: &str| crate::Error {
         code: sys::MPV_ERROR_INVALID_PARAMETER,
@@ -232,7 +233,7 @@ pub(crate) unsafe fn decode_raw_frame(result: &sys::mpv_node) -> crate::Result<R
     // SAFETY: `list_ptr` is non-null and points to a valid `mpv_node_list`.
     let list = unsafe { &*list_ptr };
     let len = usize::try_from(list.num).map_err(|_| err("negative map length"))?;
-    if len == 0 || list.keys.is_null() || list.values.is_null() {
+    if len == 0 || len > MAX_MAP_ENTRIES || list.keys.is_null() || list.values.is_null() {
         return Err(err("empty result map"));
     }
 
@@ -248,17 +249,23 @@ pub(crate) unsafe fn decode_raw_frame(result: &sys::mpv_node) -> crate::Result<R
         if key_ptr.is_null() {
             continue;
         }
-        // SAFETY: `key_ptr` is non-null and NUL-terminated; `values.add(i)` is in bounds.
+        // SAFETY: `key_ptr` is non-null and points to a valid NUL-terminated C string.
         let key = unsafe { CStr::from_ptr(key_ptr) }.to_bytes();
+        // SAFETY: `values` is a non-null array of at least `len` elements and `i < len`.
         let value = unsafe { &*list.values.add(i) };
         match (key, value.format) {
+            // SAFETY: `value.format == MPV_FORMAT_INT64` selects the `int64` union field.
             (b"w", sys::MPV_FORMAT_INT64) => width_i64 = Some(unsafe { value.u.int64 }),
+            // SAFETY: `value.format == MPV_FORMAT_INT64` selects the `int64` union field.
             (b"h", sys::MPV_FORMAT_INT64) => height_i64 = Some(unsafe { value.u.int64 }),
+            // SAFETY: `value.format == MPV_FORMAT_INT64` selects the `int64` union field.
             (b"stride", sys::MPV_FORMAT_INT64) => stride_i64 = Some(unsafe { value.u.int64 }),
             (b"format", sys::MPV_FORMAT_STRING) => {
+                // SAFETY: `value.format == MPV_FORMAT_STRING` selects the nullable C string field.
                 format_str = Some(unsafe { lossy(value.u.string) });
             }
             (b"data", sys::MPV_FORMAT_BYTE_ARRAY) => {
+                // SAFETY: `value.format == MPV_FORMAT_BYTE_ARRAY` selects the `ba` union field.
                 byte_array = Some(unsafe { value.u.ba });
             }
             _ => {}
@@ -337,6 +344,7 @@ pub(crate) unsafe fn decode_raw_frame(result: &sys::mpv_node) -> crate::Result<R
 /// # Safety
 /// `result` must be a valid mpv node returned by a successful command.
 pub(crate) unsafe fn load_entry_id(result: &sys::mpv_node) -> Option<i64> {
+    const MAX_MAP_ENTRIES: usize = 1024;
     if result.format != sys::MPV_FORMAT_NODE_MAP {
         return None;
     }
@@ -350,7 +358,7 @@ pub(crate) unsafe fn load_entry_id(result: &sys::mpv_node) -> Option<i64> {
     let Ok(len) = usize::try_from(list.num) else {
         return None;
     };
-    if len == 0 || list.keys.is_null() || list.values.is_null() {
+    if len == 0 || len > MAX_MAP_ENTRIES || list.keys.is_null() || list.values.is_null() {
         return None;
     }
     for i in 0..len {
@@ -359,10 +367,12 @@ pub(crate) unsafe fn load_entry_id(result: &sys::mpv_node) -> Option<i64> {
         if key_ptr.is_null() {
             continue;
         }
-        // SAFETY: `key_ptr` is non-null and NUL-terminated; `values.add(i)` is in bounds.
+        // SAFETY: `key_ptr` is non-null and points to a valid NUL-terminated C string.
         let key = unsafe { CStr::from_ptr(key_ptr) };
+        // SAFETY: `values` is a non-null array of at least `len` elements and `i < len`.
         let value = unsafe { &*list.values.add(i) };
         if key.to_bytes() == b"playlist_entry_id" && value.format == sys::MPV_FORMAT_INT64 {
+            // SAFETY: `value.format == MPV_FORMAT_INT64` selects the `int64` union field.
             return Some(unsafe { value.u.int64 });
         }
     }
@@ -428,6 +438,7 @@ mod tests {
                 reply_userdata: 42,
                 data: ptr::null_mut(),
             };
+            // SAFETY: `ev` is a well-formed stack `mpv_event` with null payload pointer.
             let decoded = unsafe { decode_event(&ev) };
             assert!(
                 matches!(decoded, Some(Event::Other(id)) if id == event_id),
@@ -442,6 +453,7 @@ mod tests {
             data: ptr::null_mut(),
         };
         assert!(matches!(
+            // SAFETY: `prop_reply` is a well-formed stack `mpv_event` with null data pointer.
             unsafe { decode_event(&prop_reply) },
             Some(Event::GetPropertyReply {
                 id: 42,
@@ -457,6 +469,7 @@ mod tests {
             reply_userdata: 0,
             data: ptr::null_mut(),
         };
+        // SAFETY: `none_ev` is a well-formed stack `mpv_event` with `MPV_EVENT_NONE`.
         assert!(unsafe { decode_event(&none_ev) }.is_none());
     }
 
@@ -472,6 +485,7 @@ mod tests {
             data: (&raw mut start).cast(),
         };
         assert!(matches!(
+            // SAFETY: `ev.data` points to the live stack `start` struct matching `MPV_EVENT_START_FILE`.
             unsafe { decode_event(&ev) },
             Some(Event::StartFile(99))
         ));
@@ -490,6 +504,7 @@ mod tests {
             data: (&raw mut end).cast(),
         };
         assert!(matches!(
+            // SAFETY: `ev.data` points to the live stack `end` struct matching `MPV_EVENT_END_FILE`.
             unsafe { decode_event(&ev) },
             Some(Event::EndFile {
                 reason: EndReason::Error,
@@ -511,6 +526,7 @@ mod tests {
             data: (&raw mut prop).cast(),
         };
         assert!(matches!(
+            // SAFETY: `ev.data` points to the live stack `prop` struct with valid `CString` name.
             unsafe { decode_event(&ev) },
             Some(Event::PropertyChange {
                 id: 1,
@@ -528,6 +544,7 @@ mod tests {
             },
             format: sys::MPV_FORMAT_NODE_MAP,
         };
+        // SAFETY: `null_list` is a stack `mpv_node` with null list pointer to exercise the guard.
         assert_eq!(unsafe { load_entry_id(&null_list) }, None);
 
         for bad_num in [-1 as c_int, c_int::MIN, 0] {
@@ -542,6 +559,7 @@ mod tests {
                 },
                 format: sys::MPV_FORMAT_NODE_MAP,
             };
+            // SAFETY: `node.u.list` points to the live stack `list`; non-positive `num` returns early.
             assert_eq!(unsafe { load_entry_id(&node) }, None);
         }
 
@@ -556,6 +574,7 @@ mod tests {
             },
             format: sys::MPV_FORMAT_NODE_MAP,
         };
+        // SAFETY: `node.u.list` points to the live stack `null_arrays`; null key/value pointers are guarded.
         assert_eq!(unsafe { load_entry_id(&node) }, None);
 
         let key = CString::new("playlist_entry_id").unwrap();
@@ -581,7 +600,22 @@ mod tests {
             },
             format: sys::MPV_FORMAT_NODE_MAP,
         };
+        // SAFETY: `list` points to live 2-element `keys`/`values` arrays with valid NUL-terminated key.
         assert_eq!(unsafe { load_entry_id(&node) }, Some(77));
+
+        let mut oversized = sys::mpv_node_list {
+            num: 1025,
+            values: values.as_mut_ptr(),
+            keys: keys.as_mut_ptr(),
+        };
+        let oversized_node = sys::mpv_node {
+            u: sys::mpv_node_u {
+                list: &raw mut oversized,
+            },
+            format: sys::MPV_FORMAT_NODE_MAP,
+        };
+        // SAFETY: `oversized.num` exceeds `MAX_NODE_MAP_ENTRIES` so `load_entry_id` rejects before indexing.
+        assert_eq!(unsafe { load_entry_id(&oversized_node) }, None);
     }
 
     #[test]
@@ -590,7 +624,22 @@ mod tests {
             u: sys::mpv_node_u { int64: 0 },
             format: sys::MPV_FORMAT_INT64,
         };
+        // SAFETY: `non_map` is a valid stack `mpv_node` with integer format (rejected immediately).
         assert!(unsafe { decode_raw_frame(&non_map) }.is_err());
+
+        let mut oversized_list = sys::mpv_node_list {
+            num: 1025,
+            values: ptr::null_mut(),
+            keys: ptr::null_mut(),
+        };
+        let oversized_map = sys::mpv_node {
+            u: sys::mpv_node_u {
+                list: &raw mut oversized_list,
+            },
+            format: sys::MPV_FORMAT_NODE_MAP,
+        };
+        // SAFETY: `oversized_list.num` exceeds `MAX_NODE_MAP_ENTRIES` so decoding rejects before dereferencing.
+        assert!(unsafe { decode_raw_frame(&oversized_map) }.is_err());
 
         // 2x2 bgr0 with 12-byte stride (4 bytes row padding) and zeroed alpha bytes.
         let mut raw_pixels: Vec<u8> = vec![
@@ -649,6 +698,7 @@ mod tests {
             },
             format: sys::MPV_FORMAT_NODE_MAP,
         };
+        // SAFETY: `node` references live stack `list`, `keys`, `values`, `CString`s, and `raw_pixels`.
         let frame = unsafe { decode_raw_frame(&node) }.expect("valid padded bgr0 frame");
         assert_eq!(frame.width, 2);
         assert_eq!(frame.height, 2);
@@ -679,6 +729,7 @@ mod tests {
             },
             format: sys::MPV_FORMAT_NODE_MAP,
         };
+        // SAFETY: `short_node` references live stack arrays and `raw_pixels` (`size: 10 <= raw_pixels.len()`).
         assert!(unsafe { decode_raw_frame(&short_node) }.is_err());
 
         // Unsupported pixel format must be rejected.
@@ -696,6 +747,7 @@ mod tests {
             },
             format: sys::MPV_FORMAT_NODE_MAP,
         };
+        // SAFETY: `bad_node` references live stack arrays, valid `CString` `bad_fmt`, and `raw_pixels`.
         assert!(unsafe { decode_raw_frame(&bad_node) }.is_err());
     }
 }

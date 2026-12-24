@@ -47,11 +47,8 @@ pub(super) fn render_update_section(
         Button::text("upd-download-btn", label, variant, ButtonSize::Md, t)
             .busy_with_tip(matches!(state, UpdaterState::Downloading { .. }), label)
             .on_click(model_listener(model, |this, _, _, cx| {
-                if let UpdaterState::Available {
-                    can_replace_in_place: true,
-                    info,
-                    ..
-                } = this.app.updater_state()
+                if let UpdaterState::Available { info, replacement } = this.app.updater_state()
+                    && replacement.can_replace_in_place()
                     && info.asset.is_some()
                 {
                     this.trigger_update_download(cx);
@@ -71,12 +68,8 @@ pub(super) fn render_update_section(
             s_str::update_up_to_date_desc(loc, cur_ver),
             check(s_str::update_recheck_btn(loc)),
         ),
-        UpdaterState::Available {
-            info,
-            can_replace_in_place,
-            fallback_reason,
-        } => {
-            if *can_replace_in_place && info.asset.is_some() {
+        UpdaterState::Available { info, replacement } => {
+            if replacement.can_replace_in_place() && info.asset.is_some() {
                 (
                     s_str::update_available_download_desc(
                         loc,
@@ -91,8 +84,8 @@ pub(super) fn render_update_section(
                 )
             } else {
                 let url = info.html_url.clone();
-                let localized_reason = fallback_reason
-                    .as_ref()
+                let localized_reason = replacement
+                    .fallback_reason()
                     .map(|r| iris_app::updater::format_fallback_reason(loc, r));
                 (
                     s_str::update_available_fallback_desc(
@@ -129,10 +122,9 @@ pub(super) fn render_update_section(
         UpdaterState::ReadyToRestart {
             info,
             staged,
-            can_replace_in_place,
-            fallback_reason,
+            replacement,
         } => {
-            if *can_replace_in_place {
+            if replacement.can_replace_in_place() {
                 (
                     s_str::update_ready_restart_desc(loc, &info.version, staged.used_delta),
                     Button::text(
@@ -147,8 +139,8 @@ pub(super) fn render_update_section(
                     })),
                 )
             } else {
-                let localized_reason = fallback_reason
-                    .as_ref()
+                let localized_reason = replacement
+                    .fallback_reason()
                     .map(|r| iris_app::updater::format_fallback_reason(loc, r));
                 (
                     s_str::update_ready_fallback_desc(

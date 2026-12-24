@@ -12,10 +12,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from pathlib import PureWindowsPath
 import platform
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -89,8 +91,50 @@ def download(pin, destination):
 def extract(archive, destination, strip_root=True):
     destination.mkdir(parents=True)
     if zipfile.is_zipfile(archive):
+        destination = destination.resolve()
         with zipfile.ZipFile(archive) as z:
-            z.extractall(destination)
+            entries = []
+            seen = {}
+            for info in z.infolist():
+                name = info.filename
+                if not name or "\x00" in name or "\\" in name:
+                    raise RuntimeError(f"Unsafe ZIP member path: {name!r}")
+                is_directory = info.is_dir() or name.endswith("/")
+                path_name = name[:-1] if is_directory else name
+                if not path_name or path_name.startswith("/"):
+                    raise RuntimeError(f"Unsafe ZIP member path: {name!r}")
+                windows_name = PureWindowsPath(path_name)
+                if windows_name.drive or windows_name.is_absolute():
+                    raise RuntimeError(f"Unsafe ZIP member path: {name!r}")
+                parts = path_name.split("/")
+                if any(part in ("", ".", "..") for part in parts):
+                    raise RuntimeError(f"Unsafe ZIP member path: {name!r}")
+                mode = (info.external_attr >> 16) & 0xFFFF
+                if stat.S_ISLNK(mode):
+                    raise RuntimeError(f"Unexpected symlink in ZIP member: {name!r}")
+                if strip_root:
+                    parts = parts[1:]
+                if not parts:
+                    continue
+                target = (destination / Path(*parts)).resolve()
+                if not target.is_relative_to(destination):
+                    raise RuntimeError(f"Unsafe ZIP member path: {name!r}")
+                key = "/".join(part.casefold() for part in parts)
+                if key in seen:
+                    raise RuntimeError(f"Duplicate ZIP member path: {name!r}")
+                if any(key.startswith(prefix + "/") for prefix, is_dir in seen.items() if not is_dir):
+                    raise RuntimeError(f"ZIP member has a file parent: {name!r}")
+                if not is_directory and any(existing.startswith(key + "/") for existing in seen):
+                    raise RuntimeError(f"ZIP member is a file parent: {name!r}")
+                seen[key] = is_directory
+                entries.append((info, target, is_directory))
+            for info, target, is_directory in entries:
+                if is_directory:
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with z.open(info) as source, target.open("wb") as output:
+                    shutil.copyfileobj(source, output)
         return
     with tarfile.open(archive) as tar:
         members = tar.getmembers()
@@ -111,6 +155,37 @@ def source_archive(source, destination, epoch):
             for item in sorted(source.rglob("*")):
                 if item.is_file() or item.is_symlink():
                     tar.add(item, arcname=str(item.relative_to(source)), recursive=False, filter=normalize)
+
+
+def macos_libmpv_sources(meson, stream):
+    # --resume reuses the extracted sources. Fail on a changed or ambiguous site.
+    def adapt(text, upstream, embedded, feature):
+        if text.count(upstream) + text.count(embedded) != 1:
+            raise RuntimeError(f"Review the pinned mpv {feature} build requirements")
+        return text.replace(upstream, embedded)
+
+    # mpv d11ffba couples its Swift clipboard and standalone app to Cocoa.
+    # Iris supplies its own CGL context. Keep the CoreAudio string helpers and
+    # VideoToolbox interop without importing mpv's UI or its Swift runtime.
+    upstream = """videotoolbox_gl = get_option('videotoolbox-gl').require(
+    features['gl-cocoa'] or features['ios-gl'],
+    error_message: 'gl-cocoa nor ios-gl could be found!',
+)"""
+    embedded = """sources += files('osdep/utils-mac.c')
+dependencies += dependency('appleframeworks', modules: ['OpenGL', 'CoreVideo', 'IOSurface'])
+videotoolbox_gl = get_option('videotoolbox-gl').require(
+    darwin and plain_gl.allowed() and not features['cocoa'],
+    error_message: 'Iris requires embedded macOS OpenGL without the mpv application UI',
+)"""
+    meson = adapt(meson, upstream, embedded, "VideoToolbox")
+    # Finder launches need CFLocale preferences for automatic subtitle selection.
+    meson = adapt(meson, "sources += files('osdep/language-posix.c')",
+                  "sources += files('osdep/language-mac.c')", "language")
+    # Darwin's network-volume read-ahead control is independent of the UI.
+    read_ahead = "\n        if (fcntl(p->fd, F_RDAHEAD, 0) < 0)"
+    stream = adapt(stream, "#if HAVE_COCOA" + read_ahead,
+                   "#if HAVE_DARWIN && defined(F_RDAHEAD)" + read_ahead, "read-ahead")
+    return meson, stream
 
 
 def main():
@@ -235,10 +310,16 @@ def main():
     mpv_meson = src / "mpv/meson.build"
     mpv_meson_text = mpv_meson.read_text(encoding="utf-8")
     patched_mpv_meson = mpv_meson_text.replace(", '-L/usr/local/lib'", "")
+    if "'-L/usr/local/lib'" in patched_mpv_meson:
+        raise RuntimeError("Unexpected -L/usr/local/lib flag in mpv/meson.build")
+    if not windows:
+        stream = src / "mpv/stream/stream_file.c"
+        stream_text = stream.read_text(encoding="utf-8")
+        patched_mpv_meson, patched_stream = macos_libmpv_sources(patched_mpv_meson, stream_text)
+        if patched_stream != stream_text:
+            stream.write_text(patched_stream, encoding="utf-8", newline="\n")
     if patched_mpv_meson != mpv_meson_text:
         mpv_meson.write_text(patched_mpv_meson, encoding="utf-8", newline="\n")
-    elif "'-L/usr/local/lib'" in mpv_meson_text:
-        raise RuntimeError("Unexpected -L/usr/local/lib flag in mpv/meson.build")
     # Explicit vendoring, not network-capable Meson/CMake fallback downloads.
     for name, destination in (("fast-float", "fast_float"), ("glad", "glad"), ("jinja", "jinja"), ("markupsafe", "markupsafe"), ("vulkan-headers", "Vulkan-Headers")):
         target = src / "libplacebo/3rdparty" / destination
@@ -344,7 +425,8 @@ def main():
         options += ["-Dwin32-threads=enabled", "-Dwasapi=enabled", "-Dd3d11=enabled", "-Dshaderc=enabled",
                     "-Dspirv-cross=enabled", "-Dd3d-hwaccel=enabled", "-Dgl-win32=enabled"]
     else:
-        options += ["-Dswift-build=enabled", "-Dcoreaudio=enabled", "-Dgl-cocoa=enabled", "-Dcocoa=enabled", "-Dvideotoolbox-gl=enabled"]
+        options += ["-Dswift-build=disabled", "-Dcocoa=disabled", "-Dgl-cocoa=disabled",
+                    "-Dcoreaudio=enabled", "-Dvideotoolbox-gl=enabled"]
     meson("mpv", options)
     mpvoptions = json.loads((work / "build/mpv/meson-info/intro-buildoptions.json").read_text(encoding="utf-8"))
     values = {entry["name"]: entry["value"] for entry in mpvoptions}
@@ -358,6 +440,10 @@ def main():
         raise RuntimeError("mpv zlib support was not compiled")
     if windows and not re.search(r"^#define HAVE_D3D11 1$", mpvconfig, re.M):
         raise RuntimeError("D3D11 was not compiled")
+    if not windows:
+        for feature, expected in (("SWIFT", 0), ("COCOA", 0), ("GL", 1), ("COREAUDIO", 1), ("VIDEOTOOLBOX_GL", 1)):
+            if not re.search(rf"^#define HAVE_{feature} {expected}$", mpvconfig, re.M):
+                raise RuntimeError(f"Unexpected macOS libmpv configuration: HAVE_{feature} must be {expected}")
     shutil.copy2(work / "build/mpv/config.h", evidence / "mpv-config.h")
     # Some upstream versions omit this public header from their install list.
     # Install the unmodified header from the exact pinned corresponding source.

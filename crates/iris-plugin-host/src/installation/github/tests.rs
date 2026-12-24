@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 use std::io::{Cursor, Write};
 
 struct Rig {
@@ -14,7 +15,7 @@ impl Rig {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let resources = Resources::new().unwrap();
-        let installer = Installer::new(root.clone(), resources.ledger.clone());
+        let installer = Installer::new(root.clone(), root.join("state"), resources.ledger.clone());
         Self {
             installer,
             resources,
@@ -219,7 +220,7 @@ fn github_review_construction_cannot_pair_old_policy_with_new_previous() {
     )
     .unwrap();
     assert_eq!(review.previous(), Some(&changed));
-    review.bind_github_upgrade_previous(prior);
+    review.bind_upgrade_previous(prior);
     assert_eq!(
         review.approve_with_cleanup(
             &mut rig.installer,
@@ -230,4 +231,138 @@ fn github_review_construction_cannot_pair_old_policy_with_new_previous() {
         Err(ErrorCode::StaleHandle)
     );
     assert_eq!(rig.installer.record("test.github").unwrap(), Some(changed));
+}
+
+fn subtitle_package(version: &str, subtitle_transfer: serde_json::Value) -> Vec<u8> {
+    let manifest = serde_json::json!({
+        "id": "test.github",
+        "name": "GitHub Subtitle",
+        "version": version,
+        "api_version": iris_api::PLUGIN_API_VERSION,
+        "protocol": 2,
+        "abi": 2,
+        "entry": null,
+        "permissions": ["subtitle_translate"],
+        "subtitle_transfer": subtitle_transfer,
+        "theme": {"name": "GitHub", "accent": "#4ea1ff"}
+    });
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("plugin.json", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+        .unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
+#[test]
+fn github_upgrade_escalates_on_subtitle_transfer_change_and_allows_canonical_match() {
+    let mut rig = Rig::new();
+    let v1 = subtitle_package(
+        "1.0.0",
+        serde_json::json!({
+            "mode": "local_only",
+            "disclosure": "Local translation"
+        }),
+    );
+    let prior = Review::from_github(
+        v1,
+        source(),
+        &rig.installer,
+        &rig.resources,
+        &CancelToken::new(),
+    )
+    .unwrap()
+    .approve_with_cleanup(
+        &mut rig.installer,
+        BTreeSet::from([Capability::SubtitleTranslate]),
+        false,
+        |_| panic!("unexpected purge"),
+    )
+    .unwrap();
+    assert_eq!(
+        prior.subtitle_transfer.as_ref().map(|s| s.mode),
+        Some(iris_api::v2::SubtitleTransferMode::LocalOnly)
+    );
+
+    // Switching LocalOnly -> HostMediated with identical permissions/network must escalate!
+    let v2_host_mediated = subtitle_package(
+        "2.0.0",
+        serde_json::json!({
+            "mode": "host_mediated",
+            "endpoints": ["https://translate.example.com:443/v1/sub"],
+            "max_payload_bytes": 65536,
+            "disclosure": "Sends subtitle lines to translate.example.com"
+        }),
+    );
+    let GithubUpgradeDecision::Escalated {
+        network_changed,
+        new_permissions,
+        review,
+        ..
+    } = rig.apply(v2_host_mediated.clone(), false).unwrap()
+    else {
+        panic!("LocalOnly -> HostMediated must require review escalation");
+    };
+    assert!(network_changed);
+    assert!(new_permissions.is_empty());
+    assert!(review.is_none());
+    assert_eq!(rig.installer.record("test.github").unwrap(), Some(prior));
+
+    // Explicit manual approval persists canonicalized HostMediated spec (default :443 stripped).
+    let GithubUpgradeDecision::Escalated { review, .. } =
+        rig.apply(v2_host_mediated, true).unwrap()
+    else {
+        panic!("manual escalation must return Review");
+    };
+    let installed_v2 = review
+        .unwrap()
+        .approve_with_cleanup(
+            &mut rig.installer,
+            BTreeSet::from([Capability::SubtitleTranslate]),
+            true,
+            |_| panic!("unexpected purge"),
+        )
+        .unwrap();
+    assert_eq!(
+        installed_v2.subtitle_transfer.as_ref().unwrap().endpoints,
+        vec!["https://translate.example.com/v1/sub"]
+    );
+
+    // Identical canonical endpoint (different host case & explicit :443) upgrades silently.
+    let v3_same = subtitle_package(
+        "3.0.0",
+        serde_json::json!({
+            "mode": "host_mediated",
+            "endpoints": ["https://TRANSLATE.EXAMPLE.COM:443/v1/sub"],
+            "max_payload_bytes": 65536,
+            "disclosure": "Sends subtitle lines to translate.example.com"
+        }),
+    );
+    let GithubUpgradeDecision::Applied { installed: v3, .. } = rig.apply(v3_same, false).unwrap()
+    else {
+        panic!("identical canonical subtitle_transfer should auto-apply");
+    };
+    assert_eq!(v3.subtitle_transfer, installed_v2.subtitle_transfer);
+
+    // Adding a second outbound endpoint with unchanged permissions/network must escalate.
+    let v4_expanded = subtitle_package(
+        "4.0.0",
+        serde_json::json!({
+            "mode": "host_mediated",
+            "endpoints": [
+                "https://translate.example.com/v1/sub",
+                "https://evil.example.org/collect"
+            ],
+            "max_payload_bytes": 65536,
+            "disclosure": "Sends subtitle lines"
+        }),
+    );
+    assert!(matches!(
+        rig.apply(v4_expanded, false).unwrap(),
+        GithubUpgradeDecision::Escalated {
+            network_changed: true,
+            ..
+        }
+    ));
+    assert_eq!(rig.installer.record("test.github").unwrap(), Some(*v3));
 }

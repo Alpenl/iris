@@ -187,8 +187,12 @@ def verify_observations(data, platform):
             ensure(w <= sw and h <= sh and abs(w * sh - h * sw) <= max(sw, sh), "wrong decoded aspect")
             results["native"] += 1
         else:
-            # The giant panoramas exceed the native decoder limit. Other
-            # stills must exercise the native path on a full Mac run.
+            # A cold mpv handoff for an ordinary single-page TIFF used to
+            # consume most of the first second on Windows.
+            ensure(not path.endswith(".tiff"), f"unexpected TIFF fallback for {path}")
+            # ImageIO keeps the 16K limit. WIC checks expanded byte cost
+            # and can show both 40K strips without starting mpv.
+            ensure(platform != "windows" or max(item["size"]) <= 16384, f"unexpected panorama fallback for {path}")
             ensure(platform != "macos" or max(item["size"]) > 16384, "unexpected mpv fallback")
             ensure(row["source"] is None and row["output"] is None, "fallback retained stale dimensions")
             results["fallback"] += 1

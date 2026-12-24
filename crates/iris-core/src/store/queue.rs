@@ -6,7 +6,6 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use iris_base::net::http_client::validate_stream_url;
@@ -17,6 +16,9 @@ use crate::catalog::{PlayQueue, QueueItem, QueueOrder};
 use crate::fs_util;
 use crate::library::Kind;
 use crate::media_uri::MediaUri;
+use crate::photo::FileVersion;
+use crate::playlist::{is_forbidden_export_char, sanitize_single_line_title};
+use crate::write_guard::WriteGuard;
 
 /// Allow long, percent-encoded file URIs while bounding the entire snapshot.
 pub const MAX_QUEUE_BYTES: usize = 8 * 1024 * 1024;
@@ -61,7 +63,7 @@ impl From<BoundedJsonError> for QueueStoreError {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedQueueItem {
     uri: String,
@@ -69,12 +71,53 @@ struct PersistedQueueItem {
     kind: Kind,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedQueue {
     version: u32,
     order: QueueOrder,
     items: Vec<PersistedQueueItem>,
+}
+
+struct BorrowedQueueUri<'a>(&'a MediaUri);
+
+impl Serialize for BorrowedQueueUri<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.with_uri_str(|s| serializer.serialize_str(s))
+    }
+}
+
+struct BorrowedQueueItem<'a>(&'a QueueItem);
+
+impl Serialize for BorrowedQueueItem<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("PersistedQueueItem", 3)?;
+        state.serialize_field("uri", &BorrowedQueueUri(&self.0.uri))?;
+        state.serialize_field("title", &self.0.title)?;
+        state.serialize_field("kind", &self.0.kind)?;
+        state.end()
+    }
+}
+
+struct BorrowedQueueItems<'a>(&'a [QueueItem]);
+
+impl Serialize for BorrowedQueueItems<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for item in self.0 {
+            seq.serialize_element(&BorrowedQueueItem(item))?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct BorrowedPersistedQueue<'a> {
+    version: u32,
+    order: QueueOrder,
+    items: BorrowedQueueItems<'a>,
 }
 
 /// Fail-closed persistence handle for [`PlayQueue`] (`queue.json`).
@@ -83,8 +126,12 @@ pub struct QueueStore {
     items: Vec<QueueItem>,
     order: QueueOrder,
     backing_path: Option<PathBuf>,
-    write_blocked: bool,
+    write_guard: WriteGuard,
     warned_write_blocked: bool,
+    /// Last known on-disk file identity when disk matched `(self.items, self.order)`.
+    disk_version: Option<FileVersion>,
+    /// True only when the last load/save left disk identical to `(self.items, self.order)`.
+    disk_matches_local: bool,
 }
 
 impl QueueStore {
@@ -104,15 +151,18 @@ impl QueueStore {
 
     pub fn load_from(path: &Path) -> Self {
         match read_queue_file(path) {
-            Ok(Some((items, order))) => Self {
+            Ok(Some((items, order, disk_version))) => Self {
                 items,
                 order,
                 backing_path: Some(path.to_path_buf()),
-                write_blocked: false,
+                write_guard: WriteGuard::default(),
                 warned_write_blocked: false,
+                disk_version,
+                disk_matches_local: true,
             },
             Ok(None) => Self {
                 backing_path: Some(path.to_path_buf()),
+                disk_matches_local: true,
                 ..Self::default()
             },
             Err(err) => {
@@ -122,7 +172,7 @@ impl QueueStore {
                 );
                 Self {
                     backing_path: Some(path.to_path_buf()),
-                    write_blocked: true,
+                    write_guard: WriteGuard::load_error(),
                     warned_write_blocked: false,
                     ..Self::default()
                 }
@@ -131,7 +181,7 @@ impl QueueStore {
     }
 
     pub fn is_write_blocked(&self) -> bool {
-        self.write_blocked
+        self.write_guard.is_blocked()
     }
 
     pub fn backing_path(&self) -> Option<&Path> {
@@ -164,7 +214,7 @@ impl QueueStore {
         if self.items == next_items && self.order == next_order {
             return Ok(false);
         }
-        if self.write_blocked {
+        if self.write_guard.is_blocked() {
             if !self.warned_write_blocked {
                 log::warn!("refusing to overwrite unreadable or corrupt queue.json");
                 self.warned_write_blocked = true;
@@ -180,41 +230,77 @@ impl QueueStore {
         // this window's changes to the latest disk state under the writer lock.
         let _lock =
             fs_util::lock_file(&path.with_extension("lock")).map_err(|_| QueueStoreError::Io)?;
-        let (disk, disk_order) = match read_queue_file(path) {
-            Ok(existing) => existing.unwrap_or_default(),
-            Err(err) => {
-                self.write_blocked = true;
-                return Err(err);
+        let disk_unchanged = if self.disk_matches_local {
+            match (&self.disk_version, FileVersion::read_any(path)) {
+                (Some(known), Some(current)) => *known == current,
+                (None, None) => {
+                    self.items.is_empty()
+                        && std::fs::symlink_metadata(path)
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        let (written_version, matches_local) = if disk_unchanged {
+            let version = write_persisted_queue(path, &next_items, next_order)?;
+            (version, true)
+        } else {
+            let (disk, disk_order) = match read_queue_file(path) {
+                Ok(Some((items, order, _))) => (items, order),
+                Ok(None) => (Vec::new(), QueueOrder::default()),
+                Err(err) => {
+                    self.write_guard.mark_load_error();
+                    return Err(err);
+                }
+            };
+            let order = if next_order == self.order {
+                disk_order
+            } else {
+                next_order
+            };
+            if disk == self.items {
+                let version = write_persisted_queue(path, &next_items, order)?;
+                (version, order == next_order)
+            } else {
+                let merged = merge_window_edits(&self.items, &next_items, disk);
+                if merged.len() > MAX_QUEUE_ITEMS {
+                    return Err(QueueStoreError::QuotaExceeded);
+                }
+                let matches_local = merged == next_items && order == next_order;
+                let version = write_persisted_queue(path, &merged, order)?;
+                (version, matches_local)
             }
         };
-        let order = if next_order == self.order {
-            disk_order
-        } else {
-            next_order
-        };
-        if disk == self.items {
-            write_persisted_queue(path, &next_items, order)?;
-        } else {
-            let merged = merge_window_edits(&self.items, &next_items, disk);
-            if merged.len() > MAX_QUEUE_ITEMS {
-                return Err(QueueStoreError::QuotaExceeded);
-            }
-            write_persisted_queue(path, &merged, order)?;
-        }
         // Keep the local baseline. Otherwise the next local edit would look like
         // an explicit deletion of everything added by a sibling.
         self.items = next_items;
         self.order = next_order;
+        self.disk_version = if matches_local { written_version } else { None };
+        self.disk_matches_local = matches_local;
         Ok(true)
     }
 
     /// Explicitly writes `queue` to `path` unless this store is `write_blocked`.
     pub fn save_to(&self, path: &Path, queue: &PlayQueue) -> Result<(), QueueStoreError> {
-        if self.write_blocked {
+        if self.write_guard.is_blocked() {
             return Err(QueueStoreError::WriteBlocked);
         }
         let items = filter_persistable_items(queue.items())?;
-        write_persisted_queue(path, &items, queue.order())
+        // Keep this explicit persistence entry point fail-closed as well.  A
+        // caller can pass a path that was never loaded by this store, so the
+        // store-local `write_blocked` bit does not protect a corrupt target.
+        // Validate the current snapshot while holding the same sibling lock
+        // used by `sync_from_queue`, then replace it atomically.  This avoids
+        // clobbering an unreadable queue (or a file with an unknown schema)
+        // merely because the caller requested a direct save.
+        let _lock =
+            fs_util::lock_file(&path.with_extension("lock")).map_err(|_| QueueStoreError::Io)?;
+        if read_queue_file(path).is_err() {
+            return Err(QueueStoreError::WriteBlocked);
+        }
+        write_persisted_queue(path, &items, queue.order()).map(|_| ())
     }
 }
 
@@ -225,21 +311,26 @@ impl super::Store {
     }
 }
 
-fn read_queue_file(path: &Path) -> Result<Option<(Vec<QueueItem>, QueueOrder)>, QueueStoreError> {
-    let file = match fs_util::retry_sharing_violation(|| std::fs::File::open(path)) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(QueueStoreError::Io),
+type ReadQueueSnapshot = (Vec<QueueItem>, QueueOrder, Option<FileVersion>);
+
+fn read_queue_file(path: &Path) -> Result<Option<ReadQueueSnapshot>, QueueStoreError> {
+    let Some(file) = fs_util::open_regular_file(path).map_err(|_| QueueStoreError::Io)? else {
+        return Ok(None);
     };
-    let mut bytes = Vec::new();
-    file.take(MAX_QUEUE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| QueueStoreError::Io)?;
-    if bytes.len() > MAX_QUEUE_BYTES {
-        return Err(QueueStoreError::TooLarge);
+    let meta = file.metadata().map_err(|_| QueueStoreError::Io)?;
+    if !meta.is_file() {
+        return Err(QueueStoreError::Io);
     }
+    let version = FileVersion::from_file_any(&file, &meta);
+    let bytes = fs_util::read_file_bounded(&file, MAX_QUEUE_BYTES).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::InvalidData {
+            QueueStoreError::TooLarge
+        } else {
+            QueueStoreError::Io
+        }
+    })?;
     let decoded: PersistedQueue = bounded_json::decode(&bytes, MAX_QUEUE_BYTES)?;
-    validate_persisted_queue(decoded).map(Some)
+    validate_persisted_queue(decoded).map(|(items, order)| Some((items, order, version)))
 }
 
 fn validate_persisted_queue(
@@ -257,8 +348,8 @@ fn validate_persisted_queue(
         if raw.uri.is_empty()
             || raw.uri.len() > MAX_URI_BYTES
             || raw.title.len() > MAX_TITLE_BYTES
-            || raw.uri.chars().any(is_forbidden_char)
-            || raw.title.chars().any(is_forbidden_char)
+            || raw.uri.chars().any(is_forbidden_export_char)
+            || raw.title.chars().any(is_forbidden_export_char)
         {
             return Err(QueueStoreError::InvalidSchema);
         }
@@ -360,25 +451,24 @@ fn write_persisted_queue(
     path: &Path,
     items: &[QueueItem],
     order: QueueOrder,
-) -> Result<(), QueueStoreError> {
-    let wire_items: Vec<PersistedQueueItem> = items
-        .iter()
-        .map(|item| PersistedQueueItem {
-            uri: item.uri.to_uri_string(),
-            title: item.title.clone(),
-            kind: item.kind,
-        })
-        .collect();
-    let payload = PersistedQueue {
+) -> Result<Option<FileVersion>, QueueStoreError> {
+    let payload = BorrowedPersistedQueue {
         version: QUEUE_SCHEMA_VERSION,
         order,
-        items: wire_items,
+        items: BorrowedQueueItems(items),
     };
-    let bytes = bounded_json::encode(&payload, MAX_QUEUE_BYTES).map_err(|e| match e {
-        BoundedJsonError::QuotaExceeded => QueueStoreError::QuotaExceeded,
-        BoundedJsonError::Invalid => QueueStoreError::InvalidSchema,
-    })?;
-    fs_util::atomic_write(path, &bytes).map_err(|_| QueueStoreError::Io)
+    let estimated_cap = items
+        .len()
+        .saturating_mul(140)
+        .saturating_add(64)
+        .min(MAX_QUEUE_BYTES);
+    let bytes = bounded_json::encode_with_capacity(&payload, MAX_QUEUE_BYTES, estimated_cap)
+        .map_err(|e| match e {
+            BoundedJsonError::QuotaExceeded => QueueStoreError::QuotaExceeded,
+            BoundedJsonError::Invalid => QueueStoreError::InvalidSchema,
+        })?;
+    fs_util::atomic_write(path, &bytes).map_err(|_| QueueStoreError::Io)?;
+    Ok(FileVersion::read_any(path))
 }
 
 fn filter_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, QueueStoreError> {
@@ -388,20 +478,26 @@ fn filter_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, Queue
         if !is_persistable_uri(&item.uri) {
             continue;
         }
-        let encoded_uri = item.uri.to_uri_string();
-        if encoded_uri.is_empty() || encoded_uri.chars().any(is_forbidden_char) {
+        let Some(encoded_len) = item.uri.with_uri_str(|encoded_uri| {
+            if encoded_uri.is_empty() || encoded_uri.chars().any(is_forbidden_export_char) {
+                None
+            } else {
+                Some(encoded_uri.len())
+            }
+        }) else {
             continue;
-        }
+        };
         if !seen.insert(&item.uri) {
             continue;
         }
         // Never report a successful save after dropping the end of the queue.
         // Count only distinct, persistable entries (private streams do not count).
-        if out.len() >= MAX_QUEUE_ITEMS || encoded_uri.len() > MAX_URI_BYTES {
+        if out.len() >= MAX_QUEUE_ITEMS || encoded_len > MAX_URI_BYTES {
             return Err(QueueStoreError::QuotaExceeded);
         }
-        let title = sanitize_title(&item.title).unwrap_or_else(|| {
-            sanitize_title(&item.uri.display_name()).unwrap_or_else(|| "Media".into())
+        let title = sanitize_single_line_title(&item.title, MAX_TITLE_BYTES).unwrap_or_else(|| {
+            sanitize_single_line_title(&item.uri.display_name(), MAX_TITLE_BYTES)
+                .unwrap_or_else(|| "Media".into())
         });
         out.push(QueueItem::new(item.uri.clone(), title, item.kind));
     }
@@ -409,7 +505,7 @@ fn filter_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, Queue
 }
 
 fn is_persistable_uri(uri: &MediaUri) -> bool {
-    if !uri.may_share_identity() {
+    if !uri.may_share_identity() || uri.has_forbidden_non_local_char() {
         return false;
     }
     match uri {
@@ -421,43 +517,6 @@ fn is_persistable_uri(uri: &MediaUri) -> bool {
             entry_id,
         } => !plugin_id.is_empty() && !source_id.is_empty() && !entry_id.is_empty(),
     }
-}
-
-fn is_forbidden_char(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-        )
-}
-
-fn sanitize_title(raw: &str) -> Option<String> {
-    let mut out = String::with_capacity(raw.len().min(MAX_TITLE_BYTES));
-    let mut pending_space = false;
-    for ch in raw.chars() {
-        if is_forbidden_char(ch) {
-            if matches!(ch, '\t' | '\n' | '\r') && !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        let extra = usize::from(pending_space) + ch.len_utf8();
-        if out.len() + extra > MAX_TITLE_BYTES {
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            pending_space = false;
-        }
-        out.push(ch);
-    }
-    (!out.is_empty()).then_some(out)
 }
 
 #[cfg(test)]
@@ -514,6 +573,28 @@ mod tests {
         assert_eq!(restored.get(1).map(|i| &i.uri), Some(&public_http));
         assert_eq!(restored.get(2).map(|i| &i.uri), Some(&plugin_uri));
         assert_eq!(restored.get(2).map(|i| i.kind), Some(Kind::Audio));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_queue_file_is_rejected_without_following_target() {
+        let dir = TestDir::new("queue-store-symlink");
+        let target = dir.join("target.json");
+        let path = dir.join("queue.json");
+        let mut target_store = QueueStore::load_from(&target);
+        let mut queue = PlayQueue::new();
+        queue.push(QueueItem::new(
+            MediaUri::HttpUrl("https://example.com/episode.mp4".into()),
+            "episode",
+            Kind::Video,
+        ));
+        target_store.sync_from_queue(&queue).unwrap();
+        let before = std::fs::read(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let store = QueueStore::load_from(&path);
+        assert!(store.is_write_blocked());
+        assert_eq!(std::fs::read(&target).unwrap(), before);
     }
 
     #[test]
@@ -629,6 +710,30 @@ mod tests {
     }
 
     #[test]
+    fn direct_save_to_preserves_a_corrupt_existing_snapshot() {
+        let dir = TestDir::new("queue-store-direct-save-fail-closed");
+        let path = dir.join("queue.json");
+        let corrupt = br#"{"version":1,"items":[}"#;
+        std::fs::write(&path, corrupt).unwrap();
+
+        // This store was loaded from a different, clean path. Its local state
+        // therefore cannot tell save_to that the destination is unreadable.
+        let store = QueueStore::load_from(&dir.join("other.json"));
+        let mut queue = PlayQueue::new();
+        queue.push(QueueItem::new(
+            MediaUri::HttpUrl("https://example.com/episode.mp4".into()),
+            "episode",
+            Kind::Video,
+        ));
+
+        assert_eq!(
+            store.save_to(&path, &queue),
+            Err(QueueStoreError::WriteBlocked)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+    }
+
+    #[test]
     fn independent_play_next_edits_survive_both_save_orders() {
         let dir = TestDir::new("queue-play-next");
         let item = |name: char| {
@@ -738,6 +843,10 @@ mod tests {
                 "ssrf-url",
                 br#"{"version":1,"order":"sequential","items":[{"uri":"http://169.254.169.254/a.mp4","title":"Meta","kind":"video"}]}"#.to_vec(),
             ),
+            (
+                "plugin-bidi-uri",
+                br#"{"version":1,"order":"sequential","items":[{"uri":"iris-plugin://plugin/source/%E2%80%AEentry","title":"Bidi","kind":"video"}]}"#.to_vec(),
+            ),
             ("oversize", vec![b' '; MAX_QUEUE_BYTES + 1]),
         ];
 
@@ -784,5 +893,66 @@ mod tests {
             Err(QueueStoreError::WriteBlocked)
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), too_many);
+
+        let unsafe_uri = MediaUri::Plugin {
+            plugin_id: "plugin".into(),
+            source_id: "source".into(),
+            entry_id: "entry\u{202e}".into(),
+        };
+        let unsafe_item = QueueItem::new(unsafe_uri, "unsafe", Kind::Video);
+        assert!(
+            super::filter_persistable_items(&[unsafe_item])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn unchanged_disk_tracks_version_and_still_detects_empty_or_late_corrupt_files() {
+        let dir = TestDir::new("queue-store-version-fastpath");
+        let path = dir.join("queue.json");
+        let item = |name: &str| {
+            QueueItem::new(
+                MediaUri::HttpUrl(format!("https://example.com/{name}.mp4")),
+                name,
+                Kind::Video,
+            )
+        };
+
+        // Start from non-existent file; if a 0-byte file appears before first save,
+        // `FileVersion::read_any` returns None but symlink_metadata sees the file, so
+        // sync must fall back to read_queue_file and fail closed.
+        let mut empty_guard = QueueStore::load_from(&path);
+        std::fs::write(&path, b"").unwrap();
+        let mut q0 = PlayQueue::new();
+        q0.push(item("a"));
+        assert!(empty_guard.sync_from_queue(&q0).is_err());
+        assert!(empty_guard.is_write_blocked());
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        std::fs::remove_file(&path).unwrap();
+
+        // Normal clean saves advance disk_version and stay in sync.
+        let mut store = QueueStore::load_from(&path);
+        let mut q = PlayQueue::new();
+        q.push(item("one"));
+        assert_eq!(store.sync_from_queue(&q), Ok(true));
+        let v1 = store.disk_version.clone();
+        assert!(v1.is_some());
+        assert!(store.disk_matches_local);
+
+        q.push(item("two"));
+        assert_eq!(store.sync_from_queue(&q), Ok(true));
+        let v2 = store.disk_version.clone();
+        assert!(v2.is_some());
+        assert_ne!(v1, v2);
+        assert!(store.disk_matches_local);
+        assert_eq!(QueueStore::load_from(&path).items(), q.items());
+
+        // Late external corruption invalidates FileVersion and fails closed.
+        std::fs::write(&path, b"{corrupt").unwrap();
+        q.push(item("three"));
+        assert!(store.sync_from_queue(&q).is_err());
+        assert!(store.is_write_blocked());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{corrupt");
     }
 }

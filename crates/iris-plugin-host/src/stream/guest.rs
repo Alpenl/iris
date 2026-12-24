@@ -38,7 +38,7 @@ impl StreamStore {
         spawn.generation.context = context.version;
         let generation = spawn.generation;
         let actor = Actor::spawn(spawn)?;
-        actor.send(
+        actor.send_init(
             iris_core::bounded_json::encode(
                 &serde_json::json!({
                     "event":"init", "protocol":2, "abi":2, "api_version":iris_api::PLUGIN_API_VERSION, "host_version":env!("CARGO_PKG_VERSION"),

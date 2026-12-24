@@ -17,8 +17,17 @@ use iris_core::settings::Settings;
 use super::CatalogController;
 use crate::plugins::{
     ActiveSource, PluginBatchOutcome, PluginContext, PluginController, PluginPlaylistStep,
-    SessionPort, remote_search_query,
+    ResolveEntryParams, SessionPort, SourceBrowseParams, remote_search_query,
 };
+use crate::state_util::IndexedStep;
+
+/// Direction and wrap/shuffle options for [`CatalogController::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepOptions {
+    pub delta: isize,
+    pub wrap: bool,
+    pub shuffle: bool,
+}
 
 /// Resolved target action when opening a [`PinnedBookmark`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,7 +183,7 @@ impl CatalogController {
         let out = plugins.close_browse(&mut self.active_source);
         self.plugin_sort_override = None;
         self.active_source = ActiveSource::Local;
-        self.built_rows_key = None;
+        self.cache.built_rows_key = None;
         self.sidebar_mode = SidebarMode::Browse;
         self.rebuild_rows(plugins, current_uri, current_local);
         out
@@ -187,7 +196,7 @@ impl CatalogController {
         // turns. Only switching sources invalidates the local row index here.
         self.bump_dir_generation();
         if !self.active_source.is_local() {
-            self.built_rows_key = None;
+            self.cache.built_rows_key = None;
         }
         let out = plugins.close_browse(&mut self.active_source);
         self.plugin_sort_override = None;
@@ -196,33 +205,21 @@ impl CatalogController {
     }
 
     /// Initiates or paginates a `MediaSource` plugin browse request with monotonic generation fencing.
-    #[allow(clippy::too_many_arguments)]
     pub fn browse_plugin_source(
         &mut self,
         plugins: &mut PluginController,
-        plugin_id: &str,
-        source_id: &str,
-        folder_id: Option<String>,
-        page: Option<String>,
-        query: Option<String>,
+        params: SourceBrowseParams<'_>,
         now: Instant,
     ) -> (bool, PluginBatchOutcome) {
-        let is_new_view = page.is_none();
+        let is_new_view = params.page.is_none();
         if is_new_view {
             self.bump_dir_generation();
         }
-        let (started, out) = plugins.browse_source(
-            &mut self.active_source,
-            plugin_id,
-            source_id,
-            folder_id,
-            page,
-            query,
-            now,
-        );
+        let (started, out) = plugins.browse_source(&mut self.active_source, params, now);
         if started && is_new_view {
+            self.invalidate_capture_sort();
             self.plugin_sort_override = None;
-            self.built_rows_key = None;
+            self.cache.built_rows_key = None;
             self.sidebar_mode = SidebarMode::Browse;
         }
         (started, out)
@@ -243,9 +240,19 @@ impl CatalogController {
         if view.plugin_id != plugin_id || view.source_id != source_id {
             return None;
         }
-        let folder = view.folder_id.clone();
+        let folder_id = view.folder_id.clone();
         let query = remote_search_query(view.supports_search && search_open, &self.search_query);
-        Some(self.browse_plugin_source(plugins, plugin_id, source_id, folder, None, query, now))
+        Some(self.browse_plugin_source(
+            plugins,
+            SourceBrowseParams {
+                plugin_id,
+                source_id,
+                folder_id,
+                page: None,
+                query,
+            },
+            now,
+        ))
     }
 
     /// Submits the current `search_query`: triggers remote plugin `browse` when the active plugin
@@ -259,15 +266,26 @@ impl CatalogController {
         if let ActiveSource::Plugin(ps) = &self.active_source
             && ps.supports_search
         {
-            let (pid, sid, fid) = (
+            let (pid, sid, folder_id) = (
                 ps.plugin_id.clone(),
                 ps.source_id.clone(),
                 ps.folder_id.clone(),
             );
-            let q = remote_search_query(true, &self.search_query);
-            Some(self.browse_plugin_source(plugins, &pid, &sid, fid, None, q, now))
+            let query = remote_search_query(true, &self.search_query);
+            Some(self.browse_plugin_source(
+                plugins,
+                SourceBrowseParams {
+                    plugin_id: &pid,
+                    source_id: &sid,
+                    folder_id,
+                    page: None,
+                    query,
+                },
+                now,
+            ))
         } else {
             if self
+                .cache
                 .built_rows_key
                 .as_ref()
                 .is_some_and(|k| k.filter == self.filter && k.search_query == self.search_query)
@@ -293,12 +311,22 @@ impl CatalogController {
         if let ActiveSource::Plugin(ps) = &self.active_source
             && ps.remote_search_query.is_some()
         {
-            let (pid, sid, fid) = (
+            let (pid, sid, folder_id) = (
                 ps.plugin_id.clone(),
                 ps.source_id.clone(),
                 ps.folder_id.clone(),
             );
-            Some(self.browse_plugin_source(plugins, &pid, &sid, fid, None, None, now))
+            Some(self.browse_plugin_source(
+                plugins,
+                SourceBrowseParams {
+                    plugin_id: &pid,
+                    source_id: &sid,
+                    folder_id,
+                    page: None,
+                    query: None,
+                },
+                now,
+            ))
         } else {
             None
         }
@@ -316,7 +344,7 @@ impl CatalogController {
         let ActiveSource::Plugin(view) = &self.active_source else {
             return None;
         };
-        let (pid, sid, folder, supports_search) = (
+        let (pid, sid, folder_id, supports_search) = (
             view.plugin_id.clone(),
             view.source_id.clone(),
             view.folder_id.clone(),
@@ -324,7 +352,17 @@ impl CatalogController {
         );
         plugins.set_source_filter_value(filter_id, value);
         let query = remote_search_query(supports_search && search_open, &self.search_query);
-        Some(self.browse_plugin_source(plugins, &pid, &sid, folder, None, query, now))
+        Some(self.browse_plugin_source(
+            plugins,
+            SourceBrowseParams {
+                plugin_id: &pid,
+                source_id: &sid,
+                folder_id,
+                page: None,
+                query,
+            },
+            now,
+        ))
     }
 
     /// Returns the bookmark `id` if the currently browsed local folder or plugin folder is pinned.
@@ -386,7 +424,7 @@ impl CatalogController {
                 ps.folder_id.clone(),
             ),
         };
-        Ok(self.pin_bookmark(name, uri, folder_id))
+        self.pin_bookmark(name, uri, folder_id)
     }
 
     /// Adds or updates a pinned bookmark with a deterministic `bm-{n}` identifier and saves `locations.json`.
@@ -395,7 +433,7 @@ impl CatalogController {
         name: String,
         uri: MediaUri,
         folder_id: Option<String>,
-    ) -> PinnedBookmark {
+    ) -> Result<PinnedBookmark, &'static str> {
         let id = (1..)
             .map(|n| format!("bm-{n}"))
             .find(|id| !self.locations.bookmarks.iter().any(|bm| &bm.id == id))
@@ -406,28 +444,42 @@ impl CatalogController {
             uri,
             folder_id,
         };
-        self.locations.add_bookmark(bookmark.clone());
-        bookmark
+        self.locations
+            .add_bookmark(bookmark.clone())
+            .map_err(|_| self.bookmark_save_error())?;
+        Ok(bookmark)
     }
 
-    pub fn remove_bookmark(&mut self, id: &str) -> bool {
-        self.locations.remove_bookmark(id)
+    pub fn remove_bookmark(&mut self, id: &str) -> Result<bool, &'static str> {
+        self.locations
+            .remove_bookmark(id)
+            .map_err(|_| self.bookmark_save_error())
+    }
+
+    fn bookmark_save_error(&self) -> &'static str {
+        self.locale.pick(
+            "书签未保存，请检查 locations.json 后重试",
+            "Bookmarks were not saved. Check locations.json and retry.",
+        )
     }
 
     pub fn reload_locations(&mut self) {
         self.locations.reload();
     }
 
-    /// Updates `active_source` / `sidebar_mode` for opening `bm` and returns the concrete action to execute.
-    pub fn prepare_open_bookmark(&mut self, bm: &PinnedBookmark) -> BookmarkAction {
+    /// Updates `active_source` / `sidebar_mode` for opening `bm`, closes any active plugin
+    /// browse session when switching to a local bookmark, and returns `(BookmarkAction, PluginBatchOutcome)`.
+    pub fn prepare_open_bookmark(
+        &mut self,
+        plugins: &mut PluginController,
+        bm: &PinnedBookmark,
+    ) -> (BookmarkAction, PluginBatchOutcome) {
         match &bm.uri {
             MediaUri::Local(path) => {
-                self.bump_dir_generation();
-                self.plugin_sort_override = None;
-                self.active_source = ActiveSource::Local;
-                self.built_rows_key = None;
+                let out = self.close_plugin_browse(plugins);
+                self.cache.built_rows_key = None;
                 self.sidebar_mode = SidebarMode::Browse;
-                BookmarkAction::OpenLocal(path.clone())
+                (BookmarkAction::OpenLocal(path.clone()), out)
             }
             MediaUri::Plugin {
                 plugin_id,
@@ -435,16 +487,22 @@ impl CatalogController {
                 ..
             } => {
                 self.sidebar_mode = SidebarMode::Browse;
-                BookmarkAction::BrowsePlugin {
-                    plugin_id: plugin_id.clone(),
-                    source_id: source_id.clone(),
-                    folder_id: bm.folder_id.clone(),
-                }
+                (
+                    BookmarkAction::BrowsePlugin {
+                        plugin_id: plugin_id.clone(),
+                        source_id: source_id.clone(),
+                        folder_id: bm.folder_id.clone(),
+                    },
+                    PluginBatchOutcome::default(),
+                )
             }
-            MediaUri::HttpUrl(url) => BookmarkAction::OpenDirectStream {
-                url: url.clone(),
-                title: Some(bm.name.clone()),
-            },
+            MediaUri::HttpUrl(url) => (
+                BookmarkAction::OpenDirectStream {
+                    url: url.clone(),
+                    title: Some(bm.name.clone()),
+                },
+                PluginBatchOutcome::default(),
+            ),
         }
     }
 
@@ -464,23 +522,37 @@ impl CatalogController {
     }
 
     pub fn extend_queue_from_catalog(&mut self) -> usize {
-        self.queue.extend_catalog(&self.items)
+        self.queue.extend_catalog(self.cache.items())
     }
 
     pub fn replace_queue_from_entries(&mut self, entries: &[Entry]) {
         self.queue.replace_from_entries(entries);
+        self.queue_return = None;
+        self.queue_played.clear();
     }
 
     pub fn remove_queue_uri(&mut self, uri: &MediaUri) -> bool {
-        self.queue.remove(uri)
+        let removed = self.queue.remove(uri);
+        if removed && self.queue.is_empty() {
+            self.queue_return = None;
+            self.queue_played.clear();
+        }
+        removed
     }
 
     pub fn remove_queue_at(&mut self, index: usize) -> Option<QueueItem> {
-        self.queue.remove_at(index)
+        let removed = self.queue.remove_at(index);
+        if removed.is_some() && self.queue.is_empty() {
+            self.queue_return = None;
+            self.queue_played.clear();
+        }
+        removed
     }
 
     pub fn clear_queue(&mut self) {
         self.queue.clear();
+        self.queue_return = None;
+        self.queue_played.clear();
     }
 
     pub fn move_queue_item(&mut self, from: usize, to: usize) -> bool {
@@ -515,12 +587,17 @@ impl CatalogController {
         current: Option<&MediaUri>,
         delta: isize,
     ) -> bool {
-        if delta > 0
-            && (self.queue_return.is_some()
-                || current
-                    .is_some_and(|u| !self.queue.is_empty() && !self.queue.owns_or_anchored(u)))
-        {
-            return true;
+        if delta > 0 {
+            if let Some(ret) = &self.queue_return
+                && current.is_some_and(|u| self.queue.contains(u))
+            {
+                return self.queue.len() > 1
+                    || ret.plugin_next.is_some()
+                    || self.can_step_non_queue_source(plugins, Some(&ret.anchor), delta);
+            }
+            if current.is_some_and(|u| !self.queue.is_empty() && !self.queue.owns_or_anchored(u)) {
+                return true;
+            }
         }
         if delta < 0
             && self.queue_return.is_some()
@@ -531,31 +608,41 @@ impl CatalogController {
         if self.is_queue_active(current) {
             return can_step_queue(&self.queue, current, delta);
         }
+        self.can_step_non_queue_source(plugins, current, delta)
+    }
+
+    fn can_step_non_queue_source(
+        &self,
+        plugins: &PluginController,
+        current: Option<&MediaUri>,
+        delta: isize,
+    ) -> bool {
         let in_source = current.is_some_and(|u| {
             self.play_source
                 .as_ref()
-                .is_some_and(|src| src.items.len() > 1 && src.positions.contains_key(u))
+                .is_some_and(|src| src.slice().len() > 1 && src.positions.contains_key(u))
         });
-        self.playable_count > 1 || in_source || plugins.can_step_playlist(current, delta)
+        self.cache.playable_count > 1 || in_source || plugins.can_step_playlist(current, delta)
     }
 
     /// Unified `Prev` / `Next` navigation: steps `PlayQueue` first when active,
     /// then active plugin playlist, and finally playable `CatalogItem`s in the active view.
-    #[allow(clippy::too_many_arguments)]
     pub fn step<P: SessionPort>(
         &mut self,
         plugins: &mut PluginController,
         player: &mut P,
         settings: &Settings,
         current: Option<&MediaUri>,
-        delta: isize,
-        wrap: bool,
-        shuffle: bool,
+        opts: StepOptions,
         now: Instant,
     ) -> StepAction {
-        if let Some(action) = self.step_queue_cut_in(
-            plugins, player, settings, current, delta, wrap, shuffle, now,
-        ) {
+        let StepOptions {
+            delta,
+            wrap,
+            shuffle,
+        } = opts;
+        if let Some(action) = self.step_queue_cut_in(plugins, player, settings, current, opts, now)
+        {
             return action;
         }
         if self.is_queue_active(current) {
@@ -578,11 +665,11 @@ impl CatalogController {
         // The view no longer holds the current item (the user browsed elsewhere): keep
         // following the list playback was started from.
         let source_ix = match (cur_ix, current, &self.play_source) {
-            (None, Some(u), Some(src)) if src.items.len() > 1 => src.positions.get(u).copied(),
+            (None, Some(u), Some(src)) if src.slice().len() > 1 => src.positions.get(u).copied(),
             _ => None,
         };
         let catalog_has_siblings =
-            (self.playable_indices.len() > 1 && cur_ix.is_some()) || source_ix.is_some();
+            (self.cache.playable_indices.len() > 1 && cur_ix.is_some()) || source_ix.is_some();
         let playlist_step = (!catalog_has_siblings || plugins.playlist().len() > 1)
             .then(|| {
                 self.with_plugin_parts(|store, active_source| {
@@ -591,6 +678,7 @@ impl CatalogController {
                         store,
                         settings,
                         active_source,
+                        ownership: None,
                     };
                     plugins.step_playlist(ctx, current, delta, wrap, shuffle, now)
                 })
@@ -604,23 +692,15 @@ impl CatalogController {
         }
 
         if let (Some(ix), Some(src)) = (source_ix, self.play_source.as_mut()) {
-            let len = src.items.len();
-            return match step_playable(
-                len,
-                Some(ix),
-                delta,
-                wrap,
-                shuffle,
-                &mut src.shuffle_plan,
-                &mut src.shuffle_seed,
-            ) {
-                PlayableStep::Replay => StepAction::ReplayCurrent,
-                PlayableStep::Open(next) => StepAction::OpenCatalogItem(src.items[next].clone()),
-                PlayableStep::End => StepAction::EndOfList,
+            let len = src.slice().len();
+            return match src.shuffle.step(len, Some(ix), delta, wrap, shuffle) {
+                IndexedStep::Replay => StepAction::ReplayCurrent,
+                IndexedStep::Open(next) => StepAction::OpenCatalogItem(src.slice()[next].clone()),
+                IndexedStep::End => StepAction::EndOfList,
             };
         }
 
-        let len = self.playable_indices.len();
+        let len = self.cache.playable_indices.len();
         if len == 0 {
             let can_eof_replay = wrap
                 && current.is_some()
@@ -633,20 +713,12 @@ impl CatalogController {
                 StepAction::Noop
             };
         }
-        match step_playable(
-            len,
-            cur_ix,
-            delta,
-            wrap,
-            shuffle,
-            &mut self.catalog_shuffle_plan,
-            &mut self.catalog_shuffle_seed,
-        ) {
-            PlayableStep::Replay => StepAction::ReplayCurrent,
-            PlayableStep::Open(ix) => {
-                StepAction::OpenCatalogItem(self.items[self.playable_indices[ix]].clone())
+        match self.catalog_shuffle.step(len, cur_ix, delta, wrap, shuffle) {
+            IndexedStep::Replay => StepAction::ReplayCurrent,
+            IndexedStep::Open(ix) => {
+                StepAction::OpenCatalogItem(self.items()[self.cache.playable_indices[ix]].clone())
             }
-            PlayableStep::End => StepAction::EndOfList,
+            IndexedStep::End => StepAction::EndOfList,
         }
     }
 }
@@ -659,7 +731,9 @@ impl CatalogController {
     ) -> Option<super::QueueReturn> {
         // A private item may still be playing after exit. Do not make it a
         // return target for a subsequent public queue cut-in.
-        if self.queue_before_privacy.is_none() && self.store.playback_progress_suppressed() {
+        if self.queue_before_privacy.is_none()
+            && (self.current_media_private || self.store.playback_progress_suppressed())
+        {
             return None;
         }
         let (plugin_anchor, plugin_next) = match plugins.playlist_position(Some(anchor)) {
@@ -685,7 +759,7 @@ impl CatalogController {
                 self.play_source.as_ref().and_then(|src| {
                     src.positions
                         .get(anchor)
-                        .and_then(|&ix| src.items.get(ix))
+                        .and_then(|&ix| src.slice().get(ix))
                         .map(|it| it.name.clone())
                 })
             })
@@ -704,18 +778,16 @@ impl CatalogController {
     /// `Prev` while playing a cut-in queue item walks back through played cut-in queue items
     /// (re-queuing them in order) and finally returns cleanly to the play-source anchor.
     /// Returns `None` when the legacy queue / source stepping applies.
-    #[allow(clippy::too_many_arguments)]
     fn step_queue_cut_in<P: SessionPort>(
         &mut self,
         plugins: &mut PluginController,
         player: &mut P,
         settings: &Settings,
         current: Option<&MediaUri>,
-        delta: isize,
-        wrap: bool,
-        shuffle: bool,
+        opts: StepOptions,
         now: Instant,
     ) -> Option<StepAction> {
+        let delta = opts.delta;
         let cur = current?;
         let in_queue = self.queue.contains(cur);
         if self.queue_return.is_some() && !in_queue {
@@ -756,14 +828,17 @@ impl CatalogController {
                         store,
                         settings,
                         active_source,
+                        ownership: None,
                     };
                     plugins.resolve_entry(
                         ctx,
-                        &pid,
-                        &entry.source_id,
-                        &entry.entry_id,
-                        Some(entry.title.clone()),
-                        None,
+                        ResolveEntryParams {
+                            plugin_id: &pid,
+                            source_id: &entry.source_id,
+                            entry_id: &entry.entry_id,
+                            title: Some(entry.title.clone()),
+                            variant: None,
+                        },
                         now,
                     )
                 });
@@ -771,7 +846,7 @@ impl CatalogController {
             }
             if let Some(src) = &self.play_source
                 && let Some(&pos) = src.positions.get(&back.anchor)
-                && let Some(item) = src.items.get(pos).cloned()
+                && let Some(item) = src.slice().get(pos).cloned()
             {
                 return Some(StepAction::OpenCatalogItem(item));
             }
@@ -830,29 +905,23 @@ impl CatalogController {
                     store,
                     settings,
                     active_source,
+                    ownership: None,
                 };
                 plugins.resolve_entry(
                     ctx,
-                    &pid,
-                    &entry.source_id,
-                    &entry.entry_id,
-                    Some(entry.title.clone()),
-                    None,
+                    ResolveEntryParams {
+                        plugin_id: &pid,
+                        source_id: &entry.source_id,
+                        entry_id: &entry.entry_id,
+                        title: Some(entry.title.clone()),
+                        variant: None,
+                    },
                     now,
                 )
             });
             return Some(StepAction::PluginPlaylist(out));
         }
-        Some(self.step(
-            plugins,
-            player,
-            settings,
-            Some(&back.anchor),
-            delta,
-            wrap,
-            shuffle,
-            now,
-        ))
+        Some(self.step(plugins, player, settings, Some(&back.anchor), opts, now))
     }
 
     /// Source item playback returns to after the queue that cut in runs out.
@@ -879,95 +948,11 @@ impl CatalogController {
     ) -> Option<(&str, &[CatalogItem], Option<usize>)> {
         let src = self.play_source.as_ref()?;
         let pos = uri.and_then(|u| src.positions.get(u).copied());
-        Some((src.title.as_str(), src.items.as_slice(), pos))
+        Some((src.title.as_str(), src.slice(), pos))
     }
 
     /// Queue items already played this session after cutting in (oldest first).
     pub fn queue_played(&self) -> &[QueueItem] {
         &self.queue_played
-    }
-}
-
-enum PlayableStep {
-    Replay,
-    Open(usize),
-    End,
-}
-
-/// Steps through `len >= 1` playable slots, honoring wrap and the lazily built shuffle plan.
-fn step_playable(
-    len: usize,
-    cur_ix: Option<usize>,
-    delta: isize,
-    wrap: bool,
-    shuffle: bool,
-    plan: &mut Vec<usize>,
-    seed: &mut u64,
-) -> PlayableStep {
-    if len == 1 {
-        return if wrap {
-            if cur_ix == Some(0) {
-                PlayableStep::Replay
-            } else {
-                PlayableStep::Open(0)
-            }
-        } else if cur_ix.is_some() {
-            PlayableStep::End
-        } else {
-            PlayableStep::Open(0)
-        };
-    }
-    let next_ix = if shuffle {
-        if plan.len() != len {
-            *plan = iris_core::catalog::build_shuffle_plan(len, *seed);
-        }
-        let cur_slot = cur_ix.and_then(|ix| plan.iter().position(|&p| p == ix));
-        match cur_slot {
-            Some(slot) => {
-                let raw = slot as isize + delta;
-                if raw >= 0 && (raw as usize) < len {
-                    Some(plan[raw as usize])
-                } else if wrap {
-                    *seed = seed.wrapping_add(1);
-                    *plan = if delta < 0 {
-                        iris_core::catalog::build_shuffle_plan_avoiding_last(len, *seed, cur_ix)
-                    } else {
-                        iris_core::catalog::build_shuffle_plan_avoiding_first(len, *seed, cur_ix)
-                    };
-                    if delta < 0 {
-                        plan.last().copied()
-                    } else {
-                        plan.first().copied()
-                    }
-                } else {
-                    None
-                }
-            }
-            None => {
-                if delta < 0 {
-                    plan.last().copied()
-                } else {
-                    plan.first().copied()
-                }
-            }
-        }
-    } else {
-        match cur_ix {
-            Some(i) => {
-                let raw = i as isize + delta;
-                if wrap {
-                    Some(raw.rem_euclid(len as isize) as usize)
-                } else if raw >= 0 && (raw as usize) < len {
-                    Some(raw as usize)
-                } else {
-                    None
-                }
-            }
-            None => Some(if delta < 0 { len - 1 } else { 0 }),
-        }
-    };
-    match next_ix {
-        Some(ix) => PlayableStep::Open(ix),
-        None => PlayableStep::End,
     }
 }

@@ -4,18 +4,37 @@
 use crate::ui::kit::IconSize;
 use std::rc::Rc;
 
+#[cfg(any(debug_assertions, feature = "devtools"))]
+use std::cell::Cell;
+
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Rgba, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled,
     Window, div, prelude::FluentBuilder, px,
 };
+#[cfg(any(debug_assertions, feature = "devtools"))]
+use gpui::{Bounds, Pixels};
 
 use super::super::WindowShell;
+use super::super::views::model_listener;
 use super::{Button, ButtonSize, ButtonVariant, ellipsis_text, icon, panel_header, tip_in};
 use crate::assets::Icon;
 use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
 
 pub(in crate::ui) type ModalCallback<V> = Rc<dyn Fn(&mut V, &mut Window, &mut Context<V>)>;
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(in crate::ui) type ModalBoundsProbe = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+#[derive(Clone, Copy, Debug)]
+pub(in crate::ui) struct ModalSubmitState {
+    pub(in crate::ui) bounds: Bounds<Pixels>,
+    pub(in crate::ui) enabled: bool,
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(in crate::ui) type ModalSubmitProbe = Rc<Cell<Option<ModalSubmitState>>>;
 
 pub(in crate::ui) struct ModalFooterSpec<V> {
     pub(in crate::ui) cancel_label: SharedString,
@@ -24,6 +43,10 @@ pub(in crate::ui) struct ModalFooterSpec<V> {
     pub(in crate::ui) submit_danger: bool,
     pub(in crate::ui) secondary_buttons: Vec<AnyElement>,
     pub(in crate::ui) on_submit: ModalCallback<V>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(in crate::ui) cancel_probe: Option<ModalBoundsProbe>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(in crate::ui) submit_probe: Option<ModalSubmitProbe>,
 }
 
 pub(in crate::ui) struct ModalShellSpec<V> {
@@ -83,6 +106,10 @@ impl<V> ModalShellSpec<V> {
                 submit_danger: false,
                 secondary_buttons: Vec::new(),
                 on_submit,
+                #[cfg(any(debug_assertions, feature = "devtools"))]
+                cancel_probe: None,
+                #[cfg(any(debug_assertions, feature = "devtools"))]
+                submit_probe: None,
             }),
         }
     }
@@ -136,6 +163,54 @@ impl<V> ModalShellSpec<V> {
         self.body_gap = gap;
         self
     }
+
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(in crate::ui) fn with_footer_probes(
+        mut self,
+        cancel: ModalBoundsProbe,
+        submit: ModalSubmitProbe,
+    ) -> Self {
+        if let Some(footer) = &mut self.footer {
+            footer.cancel_probe = Some(cancel);
+            footer.submit_probe = Some(submit);
+        }
+        self
+    }
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+fn footer_button_probe(slot: ModalBoundsProbe) -> impl IntoElement + use<> {
+    gpui::canvas(
+        move |rect, window, _| {
+            let clipped = rect.intersect(&window.content_mask().bounds);
+            if clipped.size.width > px(0.) && clipped.size.height > px(0.) {
+                slot.set(Some(clipped));
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+fn footer_submit_probe(slot: ModalSubmitProbe, enabled: bool) -> impl IntoElement + use<> {
+    gpui::canvas(
+        move |rect, window, _| {
+            let clipped = rect.intersect(&window.content_mask().bounds);
+            if clipped.size.width > px(0.) && clipped.size.height > px(0.) {
+                slot.set(Some(ModalSubmitState {
+                    bounds: clipped,
+                    enabled,
+                }));
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
 }
 
 /// Centered modal shell with scrim backdrop anchored below any docked titlebar
@@ -219,16 +294,35 @@ pub(in crate::ui) fn modal_shell(
         } else {
             ButtonVariant::Primary
         };
-        let submit_el = Button::text(
+        let submit_btn_builder = Button::text(
             (spec.id_prefix, 5usize),
             f.submit_label.clone(),
             submit_variant,
             ButtonSize::Md,
             t,
         )
-        .busy_with_tip(f.submit_busy, f.submit_label)
-        .on_click(move |_, w, cx| {
+        .busy_with_tip(f.submit_busy, f.submit_label);
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let submit_btn_builder = submit_btn_builder.when_some(f.submit_probe, |btn, probe| {
+            btn.relative()
+                .child(footer_submit_probe(probe, !f.submit_busy))
+        });
+        let submit_el = submit_btn_builder.on_click(move |_, w, cx| {
             let _ = weak_sub.update(cx, |this, cx| submit_btn(this, w, cx));
+        });
+        let cancel_btn_builder = Button::text(
+            (spec.id_prefix, 4usize),
+            f.cancel_label,
+            ButtonVariant::Secondary,
+            ButtonSize::Md,
+            t,
+        );
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let cancel_btn_builder = cancel_btn_builder.when_some(f.cancel_probe, |btn, probe| {
+            btn.relative().child(footer_button_probe(probe))
+        });
+        let cancel_el = cancel_btn_builder.on_click(move |_, w, cx| {
+            let _ = weak_can.update(cx, |this, cx| cancel_btn(this, w, cx));
         });
         div()
             .w_full()
@@ -245,18 +339,7 @@ pub(in crate::ui) fn modal_shell(
             .border_t_1()
             .border_color(t.line)
             .children(f.secondary_buttons)
-            .child(
-                Button::text(
-                    (spec.id_prefix, 4usize),
-                    f.cancel_label,
-                    ButtonVariant::Secondary,
-                    ButtonSize::Md,
-                    t,
-                )
-                .on_click(move |_, w, cx| {
-                    let _ = weak_can.update(cx, |this, cx| cancel_btn(this, w, cx));
-                }),
-            )
+            .child(cancel_el)
             .child(submit_el)
     });
 
@@ -334,7 +417,7 @@ pub(in crate::ui) fn modal_shell(
             cx.stop_propagation();
         })
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .id((spec.id_prefix, 1usize))
@@ -343,7 +426,7 @@ pub(in crate::ui) fn modal_shell(
                 .when_some(spec.fixed_height, |d, h| d.h(px(h)))
                 .when(spec.fixed_height.is_some(), |d| d.max_h(gpui::relative(1.)))
                 .when(spec.fixed_height.is_none(), |d| {
-                    d.flex_shrink().min_h(px(0.)).max_h(px(spec.max_height))
+                    d.flex_shrink_1().min_h(px(0.)).max_h(px(spec.max_height))
                 })
                 .flex()
                 .flex_col()
@@ -370,6 +453,37 @@ pub(in crate::ui) fn modal_shell(
                 .children(footer),
         )
         .into_any_element()
+}
+
+/// Full-window transparent click/scroll backdrop for anchored menus (`ContextMenu`,
+/// `Popover`, `AppMenu`). Dismisses on left or right click outside the menu panel
+/// and swallows scroll events so background surfaces stay stationary.
+pub(in crate::ui) fn menu_backdrop(
+    id: &'static str,
+    model: &Entity<WindowShell>,
+    on_dismiss: impl Fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>) + Clone + 'static,
+) -> Stateful<Div> {
+    let left = on_dismiss.clone();
+    let right = on_dismiss;
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            model_listener(model, move |this, _, window, cx| {
+                left(this, window, cx);
+                cx.stop_propagation();
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            model_listener(model, move |this, _, window, cx| {
+                right(this, window, cx);
+                cx.stop_propagation();
+            }),
+        )
+        .on_scroll(|_, _, cx| cx.stop_propagation())
 }
 
 /// Both the app and context menus consume clicks inside the scrollable panel.

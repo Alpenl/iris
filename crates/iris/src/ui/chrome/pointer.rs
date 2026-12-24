@@ -5,17 +5,22 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, MouseButton,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, ScrollWheelEvent, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_core::library::Kind;
 use iris_core::settings::{OsdAnchor, Side};
 
-use super::{DirectoryPopup, DirectoryZone, pointer_distance, should_wake_chrome};
+use super::{
+    DirectoryEdgeHoverEligibility, DirectoryEdgeHoverMode, DirectoryHoverAction, DirectoryPopup,
+    DirectoryZone, WINDOWED_EDGE_HOVER_DWELL, finish_directory_hover_dwell, pointer_distance,
+    should_wake_chrome, step_directory_hover,
+};
 use crate::platform;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
 use crate::ui::WindowShell;
 use crate::ui::kit::ellipsis_text;
+use crate::ui::state::ActivePointerDrag;
 use crate::ui::views::model_listener;
 
 const SEEK_DRAG_INTERVAL: Duration = Duration::from_millis(40);
@@ -26,12 +31,26 @@ const SEEK_DRAG_INTERVAL: Duration = Duration::from_millis(40);
 pub(in crate::ui) fn render_top_pill(
     model: &Entity<WindowShell>,
     fullscreen: bool,
+    window: &Window,
     t: ThemeTokens,
     cx: &App,
 ) -> Vec<AnyElement> {
     let m = model.read(cx);
-    let banner = m.chrome.feedback.active_banner();
     let loc = m.ui_locale();
+    let banner = m
+        .chrome
+        .feedback
+        .active_toast()
+        .or_else(|| {
+            m.playback().temporary_speed_boost_rate().map(|rate| {
+                (
+                    SharedString::from(crate::ui::strings::chrome::temp_speed_boost_hud(loc, rate)),
+                    false,
+                    false,
+                )
+            })
+        })
+        .or_else(|| m.chrome.feedback.active_osd());
     let status_msg = if m.playback_view().state().buffering {
         Some(SharedString::from(loc.pick("缓冲中…", "Buffering…")))
     } else if m.playback().loading_visible() {
@@ -47,27 +66,23 @@ pub(in crate::ui) fn render_top_pill(
     let mut out =
         Vec::with_capacity(usize::from(banner.is_some()) + usize::from(status_msg.is_some()));
     let pres = m.shell_presentation();
-    let top_margin = if fullscreen {
-        FLOAT_GAP
-    } else if m.titlebar_visible() {
+    let top_margin = if m.titlebar_visible() {
         f32::from(t.titlebar_h) + 12.
+    } else if fullscreen {
+        FLOAT_GAP
     } else {
         12.
     };
-    let inspecting = m.overlays.info_open && m.playback_view().current_media_uri().is_some();
-    let insets = inspecting
-        .then(|| crate::ui::info::feedback_insets(m, fullscreen))
-        .flatten();
-    let anchor = if inspecting && insets.is_none() {
-        OsdAnchor::BottomCenter
-    } else {
-        m.app.effective_osd_anchor()
-    };
+    let placement = crate::ui::info::feedback_placement(m, fullscreen, window, top_margin, t);
+    let insets = placement.insets;
+    let anchor = placement.anchor;
+    let moved_to_bottom = anchor == OsdAnchor::BottomCenter
+        && m.app.effective_osd_anchor() != OsdAnchor::BottomCenter;
 
     if let Some((msg, is_toast, is_error)) = banner {
         let bottom_margin = if anchor == OsdAnchor::BottomCenter {
             let mut margin = 16.;
-            if pres.has_media {
+            if pres.has_media && pres.dock != super::DockState::Hidden {
                 margin += m.effective_dock_height(t) + pres.floating_dock.margin_bottom;
             }
             if m.photo_filmstrip_visible() {
@@ -181,7 +196,7 @@ pub(in crate::ui) fn render_top_pill(
     }
 
     if let Some(msg) = status_msg {
-        let status_top = if inspecting && insets.is_none() {
+        let status_top = if moved_to_bottom {
             top_margin + f32::from(t.titlebar_h) + 12.
         } else if out.is_empty() || anchor != OsdAnchor::TopCenter {
             top_margin
@@ -230,11 +245,78 @@ fn should_allow_directory_hover(
     has_blocking_overlay: bool,
     any_input_focused: bool,
     bottom_drawer: bool,
+    custom_workbench_active: bool,
 ) -> bool {
-    !has_blocking_overlay && !any_input_focused && !bottom_drawer
+    !has_blocking_overlay && !any_input_focused && !bottom_drawer && !custom_workbench_active
 }
 
 impl WindowShell {
+    /// Returns the single active window-captured pointer drag (if any) across chrome,
+    /// text inputs, plugin sliders, and viewport gestures.
+    pub(in crate::ui) fn active_pointer_drag(&self) -> Option<ActivePointerDrag> {
+        if self.chrome.resizing_dir.is_some() {
+            Some(ActivePointerDrag::SidebarResize)
+        } else if self.overlays.info_drag.is_some() {
+            Some(ActivePointerDrag::InfoCard)
+        } else if self.text_inputs.is_dragging() {
+            Some(ActivePointerDrag::TextField)
+        } else if let Some(drag) = self.chrome.scrub.scrollbar_drag {
+            Some(ActivePointerDrag::Scrollbar(drag))
+        } else if self.chrome.scrub.dragging_volume {
+            Some(ActivePointerDrag::Volume)
+        } else if self.chrome.scrub.seeking {
+            Some(ActivePointerDrag::TimelineSeek)
+        } else if self.plugin_ui.active_slider_drag.is_some() {
+            Some(ActivePointerDrag::PluginSlider)
+        } else if self.active().drag_origin.is_some() {
+            Some(ActivePointerDrag::ViewportPan)
+        } else {
+            None
+        }
+    }
+
+    /// Cancels every active window-captured pointer drag (timeline scrub, volume,
+    /// scrollbar, sidebar resize, viewport pan/click/win-drag, text selection, plugin
+    /// slider, and custom workbench dial/range drags) on window blur or focus loss.
+    pub(in crate::ui) fn cancel_all_pointer_drags(&mut self, cx: &mut Context<Self>) -> bool {
+        self.cancel_edge_hover_dwell();
+        let mut cancelled = self.chrome.resizing_dir.take().is_some();
+        cancelled |= self.overlays.info_drag.take().is_some();
+        cancelled |= self.chrome.scrub.cancel_active_drags();
+        cancelled |= self.active_mut().clear_viewport_gestures();
+        cancelled |= self.text_inputs.clear_drag();
+        if self.plugin_ui.active_slider_drag.is_some() {
+            self.clear_plugin_slider_drag();
+            cancelled = true;
+        }
+        cancelled |= self.cancel_workbench_interactions(iris_app::DialCancelReason::FocusLost, cx);
+        cancelled
+    }
+
+    /// Arms (or refreshes) the 350ms seek-preview linger timeout after an explicit
+    /// timeline scrub or skip-range jump.
+    pub(in crate::ui) fn schedule_seek_preview_timeout(
+        &mut self,
+        ratio: Option<f32>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(target_ratio) = ratio {
+            self.chrome.scrub.seek_preview_ratio = Some(target_ratio);
+        }
+        self.chrome.scrub.seek_preview_timeout = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.chrome.scrub.seeking
+                    && this.chrome.scrub.seek_preview_ratio.take().is_some()
+                {
+                    this.notify_ui(cx);
+                }
+            });
+        }));
+    }
+
     pub(in crate::ui) fn update_seek_preview(&mut self, x: Pixels) -> Option<f32> {
         let ratio = self
             .chrome
@@ -272,64 +354,151 @@ impl WindowShell {
         if b.size.width <= px(0.) {
             return;
         }
-        let vol = ((((x - b.origin.x) / b.size.width).clamp(0., 1.) as f64)
-            * self.settings().max_volume())
-        .round();
+        let ratio = ((x - b.origin.x) / b.size.width).clamp(0., 1.) as f64;
+        let vol = crate::ui::controls::volume_from_bar_ratio(ratio, self.settings().max_volume());
         let out = self.app.playback_mut().set_volume(vol, Instant::now());
         self.apply_playback_action(out, cx);
         self.notify_ui(cx);
     }
 
-    pub(in crate::ui) fn damped_volume_delta(&mut self, ev: &ScrollWheelEvent) -> f64 {
-        let raw_y = f32::from(ev.delta.pixel_delta(px(20.)).y) as f64;
-        if ev.delta.precise() {
-            self.chrome.scrub.wheel_accum += raw_y * 0.14;
-            let whole = self.chrome.scrub.wheel_accum.trunc();
-            if whole.abs() >= 1. {
-                self.chrome.scrub.wheel_accum -= whole;
-                whole.clamp(-8., 8.)
-            } else {
-                0.
-            }
-        } else {
-            (raw_y / 10.).clamp(-10., 10.)
-        }
+    pub(in crate::ui) fn cancel_edge_hover_dwell(&mut self) {
+        self.chrome.cancel_edge_hover_dwell();
     }
 
-    pub(in crate::ui) fn damped_wheel_steps(
-        &mut self,
-        ev: &ScrollWheelEvent,
-        threshold: f64,
-    ) -> isize {
-        let raw_y = f32::from(ev.delta.pixel_delta(px(20.)).y) as f64;
-        if ev.delta.precise() {
-            self.chrome.scrub.wheel_accum += raw_y;
-            if self.chrome.scrub.wheel_accum.abs() >= threshold {
-                let dir = if self.chrome.scrub.wheel_accum > 0. {
-                    1
-                } else {
-                    -1
-                };
-                self.chrome.scrub.wheel_accum = 0.;
-                dir
-            } else {
-                0
-            }
-        } else if raw_y > 0. {
-            1
-        } else if raw_y < 0. {
-            -1
-        } else {
-            0
-        }
-    }
-
-    fn directory_hover_allowed(&self, window: &Window) -> bool {
+    pub(in crate::ui) fn directory_hover_allowed(&self, window: &Window) -> bool {
         should_allow_directory_hover(
             self.has_blocking_overlay(),
             self.text_inputs.is_any_focused(window),
             self.sidebar_is_bottom_drawer(),
+            self.app.active_custom_workbench().is_some(),
         )
+    }
+
+    fn directory_edge_hover_mode(&self, pressed: bool, window: &Window) -> DirectoryEdgeHoverMode {
+        DirectoryEdgeHoverEligibility {
+            fullscreen: self.is_fullscreen(),
+            windowed_edge_hover_sidebar: self.settings().windowed_edge_hover_sidebar,
+            docked_sidebar_open: self.docked_sidebar_open(),
+            custom_workbench_active: self.app.active_custom_workbench().is_some(),
+            has_blocking_overlay: self.has_blocking_overlay(),
+            any_input_focused: self.text_inputs.is_any_focused(window),
+            bottom_drawer: self.sidebar_is_bottom_drawer(),
+            window_active: window.is_window_active(),
+            pointer_pressed_or_dragging: pressed || self.active_pointer_drag().is_some(),
+            window_resizing: platform::is_window_resizing(window),
+        }
+        .mode()
+    }
+
+    fn directory_zone_at(
+        &self,
+        position: gpui::Point<Pixels>,
+        mode: DirectoryEdgeHoverMode,
+        window: &Window,
+        t: ThemeTokens,
+    ) -> DirectoryZone {
+        let pres = self.shell_presentation();
+        let viewport = window.viewport_size();
+        let dock_excl = if self.dock_is_visible() {
+            let margin = if pres.dock == super::DockState::Docked {
+                0.
+            } else {
+                pres.floating_dock.margin_bottom
+            };
+            self.effective_dock_height(t) + margin
+        } else {
+            0.
+        };
+        let sidebar_w = self.effective_sidebar_width_for(f32::from(viewport.width), true);
+        // Top corners belong to the header, including window controls and Close button.
+        let top_inset = if pres.titlebar == super::TitlebarState::Hidden {
+            px(0.)
+        } else {
+            t.titlebar_h
+        };
+        DirectoryZone::at(
+            position,
+            viewport,
+            top_inset,
+            px(dock_excl),
+            self.settings().directory_side,
+            mode.edge_width(),
+            px(sidebar_w),
+        )
+    }
+
+    fn apply_directory_popup_transition(
+        &mut self,
+        next: DirectoryPopup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if next == self.overlays.dir_popup {
+            return;
+        }
+        let was_open = self.overlays.dir_popup.is_open();
+        if !was_open && next.is_open() {
+            self.app.apply_default_sidebar_mode_on_open();
+        }
+        self.overlays.dir_popup = next;
+        if was_open && !next.is_open() {
+            self.on_sidebar_hidden(Some(window), cx);
+            self.reconcile_input_focus(window, cx);
+        } else {
+            self.sync_exclusive_sidebar_location(cx);
+            self.sync_view_timer(cx);
+            if next == DirectoryPopup::Hover {
+                self.arm_chrome_hide(cx);
+            }
+        }
+        self.notify_ui(cx);
+    }
+
+    fn schedule_edge_hover_dwell(&mut self, seq: u64, cx: &mut Context<Self>) {
+        let window_handle = self.window_handle;
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(WINDOWED_EDGE_HOVER_DWELL)
+                .await;
+            let _ = window_handle.update(cx, |_, window, app| {
+                let _ = this.update(app, |this, cx| {
+                    this.complete_edge_hover_dwell(seq, window, cx);
+                });
+            });
+        });
+        self.chrome.edge_hover_dwell_task = Some(task);
+    }
+
+    fn complete_edge_hover_dwell(&mut self, seq: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let pointer_inside = {
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            let synth = self.chrome.synth_pointer_active;
+            #[cfg(not(any(debug_assertions, feature = "devtools")))]
+            let synth = false;
+            synth || platform::is_cursor_inside_window(window)
+        };
+        let mode = self.directory_edge_hover_mode(false, window);
+        let t = ThemeTokens::of(cx);
+        let current_zone = self.chrome.mouse_pos.map_or(DirectoryZone::Outside, |pos| {
+            self.directory_zone_at(pos, mode, window, t)
+        });
+        let was_current = self.chrome.edge_hover_dwell.is_current(seq);
+        let should_open = finish_directory_hover_dwell(
+            mode,
+            self.overlays.dir_popup,
+            &mut self.chrome.edge_hover_dwell,
+            seq,
+            pointer_inside,
+            current_zone,
+        );
+        if was_current {
+            self.chrome.edge_hover_dwell_task = None;
+        }
+        if should_open {
+            self.apply_directory_popup_transition(DirectoryPopup::Hover, window, cx);
+        } else if was_current && !pointer_inside {
+            self.on_window_pointer_exit(window, cx);
+        }
     }
 
     pub(in crate::ui) fn has_pointer_hover_state(&self) -> bool {
@@ -337,6 +506,7 @@ impl WindowShell {
             || self.chrome.titlebar_hover
             || self.chrome.dock_revealed
             || self.chrome.scrub.timeline_hover
+            || self.chrome.edge_hover_dwell.is_pending()
             || self.overlays.dir_popup == DirectoryPopup::Hover
     }
 
@@ -364,6 +534,12 @@ impl WindowShell {
             self.chrome.synth_pointer_active = false;
         }
         self.chrome.mouse_pos = None;
+        self.cancel_edge_hover_dwell();
+        if self.is_fullscreen() && !self.chrome.cursor_visible {
+            // Release the window's hide before the pointer reaches a different display.
+            self.sync_cursor_hidden(false);
+            self.wake_cursor(cx);
+        }
         if !self.is_fullscreen() {
             self.chrome.last_pointer_pos = None;
         }
@@ -375,7 +551,8 @@ impl WindowShell {
         if self.overlays.dir_popup == DirectoryPopup::Hover && self.directory_hover_allowed(window)
         {
             self.overlays.dir_popup = DirectoryPopup::Hidden;
-            self.sync_view_timer(cx);
+            self.on_sidebar_hidden(None, cx);
+            self.chrome.pending_focus_reconcile = true;
             self.arm_chrome_hide(cx);
             dirty = true;
         } else if self.chrome.dock_revealed || (self.is_fullscreen() && self.chrome.cursor_visible)
@@ -406,112 +583,176 @@ impl WindowShell {
             self.chrome.last_pointer_pos = Some(ev.position);
         }
         let t = ThemeTokens::of(cx);
-        if self.is_fullscreen()
-            && ev.pressed_button.is_none()
-            && self.directory_hover_allowed(window)
-        {
-            let viewport = window.viewport_size();
-            let dock_excl = if self.dock_is_visible() {
-                self.effective_dock_height(t)
-                    + self.shell_presentation().floating_dock.margin_bottom
-            } else {
-                0.
-            };
-            let sidebar_w = self.effective_sidebar_width_for(f32::from(viewport.width), true);
-            let zone = |position| {
-                DirectoryZone::at(
-                    position,
-                    viewport,
-                    px(dock_excl),
-                    self.settings().directory_side,
-                    px(sidebar_w),
-                )
-            };
-            let next = self.overlays.dir_popup.on_pointer(
-                previous.map_or(DirectoryZone::Outside, zone),
-                zone(ev.position),
-            );
-            if next != self.overlays.dir_popup {
-                if !self.overlays.dir_popup.is_open() && next.is_open() {
-                    self.app.apply_default_sidebar_mode_on_open();
-                }
-                self.overlays.dir_popup = next;
-                self.sync_view_timer(cx);
-                self.notify_ui(cx);
+        let pres = self.shell_presentation();
+        let edge_mode = self.directory_edge_hover_mode(ev.pressed_button.is_some(), window);
+        let (prev_zone, cur_zone) = if edge_mode == DirectoryEdgeHoverMode::Disabled {
+            (DirectoryZone::Outside, DirectoryZone::Outside)
+        } else {
+            (
+                previous.map_or(DirectoryZone::Outside, |pos| {
+                    self.directory_zone_at(pos, edge_mode, window, t)
+                }),
+                self.directory_zone_at(ev.position, edge_mode, window, t),
+            )
+        };
+        match step_directory_hover(
+            edge_mode,
+            self.overlays.dir_popup,
+            &mut self.chrome.edge_hover_dwell,
+            prev_zone,
+            cur_zone,
+        ) {
+            DirectoryHoverAction::None => {}
+            DirectoryHoverAction::CancelDwell => {
+                self.chrome.edge_hover_dwell_task = None;
+            }
+            DirectoryHoverAction::ArmDwell(seq) => {
+                self.schedule_edge_hover_dwell(seq, cx);
+            }
+            DirectoryHoverAction::SetPopup(next) => {
+                self.chrome.edge_hover_dwell_task = None;
+                self.apply_directory_popup_transition(next, window, cx);
             }
         }
-        let hot_h = if self.is_fullscreen() {
-            f32::from(t.control_h_md) + FLOAT_GAP + 12.
-        } else {
-            f32::from(t.titlebar_h) + 8.
-        };
         let in_hot = !self.has_blocking_overlay()
             && ev.position.x >= px(0.)
             && ev.position.x < window.viewport_size().width
             && ev.position.y >= px(0.)
-            && ev.position.y <= px(hot_h);
+            && ev.position.y <= pres.top_hover_height(&t);
         if in_hot != self.chrome.titlebar_hover {
             self.chrome.titlebar_hover = in_hot;
-            if self.shell_presentation().titlebar != super::TitlebarState::Docked {
+            if pres.titlebar != super::TitlebarState::Docked {
                 self.notify_ui(cx);
             }
         }
-        if self.titlebar_hover_poll_active() && !self.chrome.hide_armed {
+        if self.titlebar_hover_poll_active() {
             self.arm_chrome_hide(cx);
         }
-        if let Some((start_x, start_w)) = self.chrome.resizing_dir {
-            if ev.pressed_button == Some(MouseButton::Left) {
-                let wb = self.app.workbench_mut().drag_sidebar_width(
-                    f32::from(ev.position.x),
-                    f32::from(window.viewport_size().width),
-                    start_x,
-                    start_w,
-                );
-                self.apply_workbench_changes(wb, None, cx);
-            } else {
-                self.chrome.resizing_dir = None;
-                let wb = self.app.workbench_mut().commit_directory_width();
-                self.apply_workbench_changes(wb, Some(window), cx);
-                self.reconcile_dock_hover(window, cx);
-                self.wake_cursor(cx);
-                self.notify_ui(cx);
-            }
-            return;
-        }
-        if self.handle_scrollbar_drag_move(ev, cx) {
-            return;
-        }
-        if self.chrome.scrub.dragging_volume {
-            if ev.pressed_button == Some(MouseButton::Left) {
-                self.set_volume_from_x(ev.position.x, cx);
-            } else {
-                self.chrome.scrub.dragging_volume = false;
-                self.reconcile_dock_hover(window, cx);
-                self.wake_cursor(cx);
-                self.notify_ui(cx);
-            }
-            return;
-        }
-        if self.chrome.scrub.seeking {
-            if ev.pressed_button == Some(MouseButton::Left) {
-                self.chrome.scrub.seek_dragged = true;
-                #[cfg(any(debug_assertions, feature = "devtools"))]
-                {
-                    self.timeline_activity.drag_moves += 1;
+        match self.active_pointer_drag() {
+            Some(ActivePointerDrag::SidebarResize) => {
+                if let Some((start_x, start_w)) = self.chrome.resizing_dir {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        let wb = self.app.workbench_mut().drag_sidebar_width(
+                            f32::from(ev.position.x),
+                            f32::from(window.viewport_size().width),
+                            start_x,
+                            start_w,
+                        );
+                        self.apply_workbench_changes(wb, None, cx);
+                    } else {
+                        self.chrome.resizing_dir = None;
+                        let wb = self.app.workbench_mut().commit_directory_width();
+                        self.apply_workbench_changes(wb, Some(window), cx);
+                        self.reconcile_dock_hover(window, cx);
+                        self.wake_cursor(cx);
+                        self.notify_ui(cx);
+                    }
                 }
-                let ratio = self.update_seek_preview(ev.position.x);
-                self.request_timeline_preview_at(ev.position.x, cx);
-                if self.chrome.scrub.last_seek_drag.elapsed() >= SEEK_DRAG_INTERVAL
-                    && let Some(ratio) = ratio
-                {
-                    self.chrome.scrub.last_seek_drag = Instant::now();
-                    self.seek_to_ratio(ratio, false);
-                }
-            } else {
-                self.finish_seek(ev.position.x, cx);
+                return;
             }
-            self.notify_ui(cx);
-        } else if self.dock_is_visible() && self.chrome.scrub.timeline_hover {
+            Some(ActivePointerDrag::InfoCard) => {
+                if let Some((start_mx, start_my, start_left, start_top)) = self.overlays.info_drag {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        let raw = (
+                            start_left + (f32::from(ev.position.x) - start_mx),
+                            start_top + (f32::from(ev.position.y) - start_my),
+                        );
+                        self.overlays.info_pos = Some(crate::ui::info::clamp_dragged_info_pos(
+                            self, raw, window, t,
+                        ));
+                        self.notify_ui(cx);
+                    } else {
+                        self.overlays.info_drag = None;
+                        self.wake_cursor(cx);
+                        self.notify_ui(cx);
+                    }
+                }
+                return;
+            }
+            Some(ActivePointerDrag::TextField) => {
+                if self.handle_text_field_drag_move(ev, window, cx) {
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            Some(ActivePointerDrag::PluginSlider) => {
+                if self.handle_plugin_slider_drag_move(
+                    ev.position,
+                    ev.pressed_button == Some(MouseButton::Left),
+                    window,
+                    cx,
+                ) {
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            Some(ActivePointerDrag::Scrollbar(_)) => {
+                let _ = self.handle_scrollbar_drag_move(ev, cx);
+                return;
+            }
+            Some(ActivePointerDrag::Volume) => {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    self.set_volume_from_x(ev.position.x, cx);
+                } else {
+                    self.chrome.scrub.dragging_volume = false;
+                    self.reconcile_dock_hover(window, cx);
+                    self.wake_cursor(cx);
+                    self.notify_ui(cx);
+                }
+                return;
+            }
+            Some(ActivePointerDrag::TimelineSeek) => {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    self.chrome.scrub.seek_dragged = true;
+                    #[cfg(any(debug_assertions, feature = "devtools"))]
+                    {
+                        self.timeline_activity.drag_moves += 1;
+                    }
+                    let ratio = self.update_seek_preview(ev.position.x);
+                    self.request_timeline_preview_at(ev.position.x, cx);
+                    if self.chrome.scrub.last_seek_drag.elapsed() >= SEEK_DRAG_INTERVAL
+                        && let Some(ratio) = ratio
+                    {
+                        self.chrome.scrub.last_seek_drag = Instant::now();
+                        self.seek_to_ratio(ratio, false);
+                    }
+                } else {
+                    self.finish_seek(ev.position.x, cx);
+                    self.reconcile_dock_hover(window, cx);
+                }
+                self.notify_ui(cx);
+                return;
+            }
+            Some(ActivePointerDrag::ViewportPan) => {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    if self
+                        .active()
+                        .pending_click_origin
+                        .is_some_and(|start| pointer_distance(start, ev.position) > 5.)
+                    {
+                        self.active_mut().pending_click_origin = None;
+                    }
+                    if let Some(origin) = self.active().drag_origin
+                        && self.image_geometry_ready()
+                    {
+                        self.active_mut().drag_origin = Some(ev.position);
+                        let delta = [
+                            f32::from(ev.position.x - origin.x) as f64,
+                            f32::from(ev.position.y - origin.y) as f64,
+                        ];
+                        let (viewport, media) = self.image_geometry();
+                        let previous = self.active().image;
+                        self.active_mut().image.pan_by(delta, viewport, media);
+                        self.apply_image_change(previous, cx);
+                    }
+                } else if self.active_mut().clear_viewport_gestures() {
+                    self.notify_ui(cx);
+                }
+                return;
+            }
+            None => {}
+        }
+        if self.dock_is_visible() && self.chrome.scrub.timeline_hover {
             self.request_timeline_preview_at(ev.position.x, cx);
             self.notify_ui(cx);
         }
@@ -524,36 +765,17 @@ impl WindowShell {
                 self.active_mut().pending_click_origin = None;
             }
             const WINDOW_DRAG_THRESHOLD: f32 = 4.0;
-            if self.plugin_ui.active_slider_drag.is_none()
-                && let Some(start) = self.active().pending_win_drag_origin
+            if let Some(start) = self.active().pending_win_drag_origin
                 && pointer_distance(start, ev.position) > WINDOW_DRAG_THRESHOLD
             {
-                self.active_mut().pending_win_drag_origin = None;
-                self.active_mut().pending_click_origin = None;
-                self.chrome.scrub.click_seq += 1;
+                self.active_mut().clear_viewport_gestures();
+                self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
                 platform::begin_window_drag(window);
                 self.wake_cursor(cx);
                 return;
             }
-            if let Some(origin) = self.active().drag_origin
-                && self.image_geometry_ready()
-            {
-                self.active_mut().drag_origin = Some(ev.position);
-                let delta = [
-                    f32::from(ev.position.x - origin.x) as f64,
-                    f32::from(ev.position.y - origin.y) as f64,
-                ];
-                let (viewport, media) = self.image_geometry();
-                let previous = self.active().image;
-                self.active_mut().image.pan_by(delta, viewport, media);
-                self.apply_image_change(previous, cx);
-            }
-        } else {
-            self.active_mut().pending_win_drag_origin = None;
-            self.active_mut().pending_click_origin = None;
-            if self.active_mut().drag_origin.take().is_some() {
-                self.notify_ui(cx);
-            }
+        } else if self.active_mut().clear_viewport_gestures() {
+            self.notify_ui(cx);
         }
         let vp = window.viewport_size();
         if self.is_fullscreen() || self.playback_view().kind().is_some() {
@@ -568,7 +790,7 @@ impl WindowShell {
                 if self.is_fullscreen() {
                     if wake_chrome || in_hot {
                         self.wake_cursor(cx);
-                    } else if self.chrome.cursor_visible && !self.chrome.hide_armed {
+                    } else if self.chrome.cursor_visible {
                         self.arm_chrome_hide(cx);
                     }
                 }
@@ -582,8 +804,15 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_mut().pending_win_drag_origin = None;
-        if let Some(start) = self.active_mut().pending_click_origin.take()
+        if self.handle_text_field_drag_up() {
+            cx.stop_propagation();
+        }
+        if self.finish_plugin_slider_drag(Some(ev.position), window, cx) {
+            cx.stop_propagation();
+        }
+        let click_origin = self.active_mut().pending_click_origin.take();
+        let drag_released = self.active_mut().clear_viewport_gestures();
+        if let Some(start) = click_origin
             && pointer_distance(start, ev.position) <= 5.
             && ev.position.x >= px(0.)
             && ev.position.y >= px(0.)
@@ -591,7 +820,7 @@ impl WindowShell {
             && ev.position.y < window.viewport_size().height
             && !self.input_context().overlay
         {
-            self.chrome.scrub.click_seq += 1;
+            self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
             let seq = self.chrome.scrub.click_seq;
             let generation = self.playback().load_generation();
             cx.spawn(async move |this, cx| {
@@ -611,6 +840,10 @@ impl WindowShell {
             })
             .detach();
         }
+        if self.overlays.info_drag.take().is_some() {
+            self.wake_cursor(cx);
+            self.notify_ui(cx);
+        }
         if self.chrome.resizing_dir.take().is_some() {
             let wb = self.app.workbench_mut().commit_directory_width();
             self.apply_workbench_changes(wb, Some(window), cx);
@@ -623,7 +856,7 @@ impl WindowShell {
             self.notify_ui(cx);
         }
         self.finish_scrollbar_drag(cx);
-        if self.active_mut().drag_origin.take().is_some() {
+        if drag_released {
             self.wake_cursor(cx);
             self.notify_ui(cx);
         }
@@ -639,6 +872,7 @@ impl WindowShell {
                 self.chrome.mouse_pos = Some(ev.position);
             } else {
                 self.chrome.mouse_pos = None;
+                self.cancel_edge_hover_dwell();
             }
             self.reconcile_dock_hover(window, cx);
         }
@@ -653,19 +887,10 @@ impl WindowShell {
             && let Some(ratio) = self.update_seek_preview(x)
         {
             self.seek_to_ratio(ratio, true);
+        } else {
+            self.flush_progress_async(cx);
         }
-        self.chrome.scrub.seek_preview_timeout = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(350))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if !this.chrome.scrub.seeking
-                    && this.chrome.scrub.seek_preview_ratio.take().is_some()
-                {
-                    this.notify_ui(cx);
-                }
-            });
-        }));
+        self.schedule_seek_preview_timeout(None, cx);
         self.touch_dock_if_visible(cx);
         self.notify_ui(cx);
     }
@@ -675,9 +900,20 @@ impl WindowShell {
 mod tests {
     #[test]
     fn fullscreen_side_hover_is_disabled_in_bottom_drawer_mode() {
-        assert!(super::should_allow_directory_hover(false, false, false));
-        assert!(!super::should_allow_directory_hover(false, false, true));
-        assert!(!super::should_allow_directory_hover(true, false, false));
-        assert!(!super::should_allow_directory_hover(false, true, false));
+        assert!(super::should_allow_directory_hover(
+            false, false, false, false
+        ));
+        assert!(!super::should_allow_directory_hover(
+            false, false, true, false
+        ));
+        assert!(!super::should_allow_directory_hover(
+            true, false, false, false
+        ));
+        assert!(!super::should_allow_directory_hover(
+            false, true, false, false
+        ));
+        assert!(!super::should_allow_directory_hover(
+            false, false, false, true
+        ));
     }
 }

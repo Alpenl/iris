@@ -19,21 +19,47 @@ use crate::settings::{Hwdec, OnEof};
 use super::CommandReceipts;
 use super::MonitorLutFilter;
 use super::enhance::ExternalTrack;
-use super::model::{AspectMode, Chapter, PlaybackState, RemoteMediaRequest};
+use super::model::{AspectMode, Chapter, PlaybackState, RemoteMediaRequest, ScreenshotCompletion};
 use super::relay::PlaybackRelay;
 use super::scoped::{ScopedAttachment, ScopedPlayback, ScopedStream};
 
 pub use reduce::coalesce_updates;
+
+/// Maximum number of concurrent in-flight mpv `screenshot-to-file` commands tracked per session.
+pub(in crate::player) const MAX_PENDING_SCREENSHOTS: usize = 32;
+
+/// In-flight mpv `screenshot-to-file` command awaiting `MPV_EVENT_COMMAND_REPLY`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::player) struct PendingScreenshot {
+    pub id: u64,
+    pub path: PathBuf,
+    /// Set when `QueueOverflow` rebinds this entry to a trailing `ignore` barrier receipt.
+    pub barrier_receipt: Option<u64>,
+}
 
 /// Declarative mpv side effect emitted by [`PlayerMachine`] transitions and
 /// executed by the thin `Mpv` adapter on `Session`.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::player) enum MpvOp {
     CommandAsync(Vec<String>),
-    CommandWithReply { receipt: u64, args: Vec<String> },
+    CommandWithReply {
+        receipt: u64,
+        args: Vec<String>,
+    },
+    ScreenshotWithReply {
+        receipt: u64,
+        path: String,
+        flags: &'static str,
+    },
     CommandSync(Vec<String>),
-    SetPropertyString { name: String, value: String },
-    SetPropertyF64Async { name: String, value: f64 },
+    SetPropertyString {
+        name: String,
+        value: String,
+    },
+    SetPropertyF64Async {
+        name: String,
+        value: f64,
+    },
     RestoreAttachmentPolicy,
     DisableHlsPolicy,
     SyncVideoParams,
@@ -122,6 +148,24 @@ pub(in crate::player) struct FailedEnhancements {
     pub timeline: Option<(String, Vec<Chapter>)>,
 }
 
+/// Pre-failure playback parameters preserved inside [`MediaSourceState::Failed`]
+/// so GPU-reset recovery can restore user transforms and position while the live
+/// [`PlaybackState`] is cleanly reset.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(in crate::player) struct FailedRecovery {
+    pub time_pos: f64,
+    pub is_live: bool,
+    pub loop_file: bool,
+    pub ab_start: Option<f64>,
+    pub ab_end: Option<f64>,
+    pub hflip: bool,
+    pub vflip: bool,
+    pub extra_rotate: u16,
+    pub aspect: AspectMode,
+    pub sub_delay: f64,
+    pub audio_delay: f64,
+}
+
 /// Coalesced metadata refresh flags valid only while a medium is [`MediaSourceState::Loaded`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::player) struct DirtyFlags {
@@ -130,21 +174,17 @@ pub(in crate::player) struct DirtyFlags {
 }
 
 /// Explicit media session lifecycle state; eliminates loose boolean/Vec flags on `Session`.
+#[derive(Default)]
 pub(in crate::player) enum MediaSourceState {
-    Idle {
-        eof_paused: bool,
-    },
+    #[default]
+    Idle,
     /// A local still owned by the window compositor. It has no mpv entry.
-    NativePhoto {
-        identity: MediaIdentity,
-        eof_paused: bool,
-    },
+    NativePhoto { identity: MediaIdentity },
     Opening {
         entry_id: i64,
         identity: MediaIdentity,
         transport: OpeningTransport,
         reattach_on_load: Vec<Arc<dyn ExternalTrack>>,
-        eof_paused: bool,
     },
     Loaded {
         entry_id: i64,
@@ -153,47 +193,24 @@ pub(in crate::player) enum MediaSourceState {
         /// Validated UTF-8 local subtitle paths waiting for in-flight async track adds.
         deferred_local_subs: Vec<String>,
         dirty: DirtyFlags,
-        eof_paused: bool,
     },
     Failed {
         identity: MediaIdentity,
         transport: FailedTransport,
         enhancements: FailedEnhancements,
-        eof_paused: bool,
+        recovery: FailedRecovery,
     },
 }
 
-impl Default for MediaSourceState {
-    fn default() -> Self {
-        Self::Idle { eof_paused: false }
-    }
-}
-
 impl MediaSourceState {
-    pub fn eof_paused(&self) -> bool {
-        match self {
-            Self::Idle { eof_paused }
-            | Self::NativePhoto { eof_paused, .. }
-            | Self::Opening { eof_paused, .. }
-            | Self::Loaded { eof_paused, .. }
-            | Self::Failed { eof_paused, .. } => *eof_paused,
-        }
-    }
-
-    pub fn set_eof_paused(&mut self, value: bool) {
-        match self {
-            Self::Idle { eof_paused }
-            | Self::NativePhoto { eof_paused, .. }
-            | Self::Opening { eof_paused, .. }
-            | Self::Loaded { eof_paused, .. }
-            | Self::Failed { eof_paused, .. } => *eof_paused = value,
-        }
+    pub fn is_loaded(&self) -> bool {
+        matches!(self, Self::Loaded { .. } | Self::NativePhoto { .. })
     }
 
     pub fn entry_id(&self) -> Option<i64> {
         match self {
             Self::Opening { entry_id, .. } | Self::Loaded { entry_id, .. } => Some(*entry_id),
-            Self::Idle { .. } | Self::NativePhoto { .. } | Self::Failed { .. } => None,
+            Self::Idle | Self::NativePhoto { .. } | Self::Failed { .. } => None,
         }
     }
 
@@ -203,7 +220,7 @@ impl MediaSourceState {
             | Self::NativePhoto { identity, .. }
             | Self::Loaded { identity, .. }
             | Self::Failed { identity, .. } => Some(identity),
-            Self::Idle { .. } => None,
+            Self::Idle => None,
         }
     }
 
@@ -213,7 +230,7 @@ impl MediaSourceState {
             | Self::NativePhoto { identity, .. }
             | Self::Loaded { identity, .. }
             | Self::Failed { identity, .. } => Some(identity),
-            Self::Idle { .. } => None,
+            Self::Idle => None,
         }
     }
 
@@ -328,8 +345,12 @@ pub(in crate::player) struct PlayerMachine {
     pub source: MediaSourceState,
     pub user_hwdec: Hwdec,
     pub on_eof: OnEof,
+    eof_paused: bool,
     seekable: Option<bool>,
     receipts: CommandReceipts,
+    pub(in crate::player) pending_screenshots: Vec<PendingScreenshot>,
+    pub(in crate::player) last_screenshot_receipt: Option<u64>,
+    pub(in crate::player) completed_screenshots: Vec<ScreenshotCompletion>,
 }
 
 impl PlayerMachine {
@@ -339,9 +360,77 @@ impl PlayerMachine {
             source: MediaSourceState::default(),
             user_hwdec: Hwdec::AutoSafe,
             on_eof: OnEof::Pause,
+            eof_paused: false,
             seekable: None,
             receipts,
+            pending_screenshots: Vec::new(),
+            last_screenshot_receipt: None,
+            completed_screenshots: Vec::new(),
         }
+    }
+
+    pub fn has_pending_screenshots(&self) -> bool {
+        !self.pending_screenshots.is_empty()
+    }
+
+    pub fn rollback_pending_screenshot(&mut self, receipt: u64) {
+        self.pending_screenshots.retain(|p| p.id != receipt);
+        if self.last_screenshot_receipt == Some(receipt) {
+            self.last_screenshot_receipt = None;
+        }
+    }
+
+    pub fn take_last_screenshot_receipt(&mut self) -> Option<u64> {
+        self.last_screenshot_receipt.take()
+    }
+
+    pub fn take_completed_screenshots(&mut self) -> Vec<ScreenshotCompletion> {
+        std::mem::take(&mut self.completed_screenshots)
+    }
+
+    pub fn push_completed_screenshot(&mut self, completion: ScreenshotCompletion) {
+        self.completed_screenshots.push(completion);
+    }
+
+    pub fn rebind_pending_screenshots_to_barrier(&mut self, barrier: u64) {
+        for pending in &mut self.pending_screenshots {
+            pending.barrier_receipt = Some(barrier);
+        }
+    }
+
+    pub fn take_barrier_screenshots(&mut self, barrier: u64) -> Vec<PendingScreenshot> {
+        let mut matched = Vec::new();
+        let mut i = 0;
+        while i < self.pending_screenshots.len() {
+            if self.pending_screenshots[i].barrier_receipt == Some(barrier) {
+                matched.push(self.pending_screenshots.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        matched
+    }
+
+    pub fn fail_all_pending_screenshots(&mut self, error: i32) {
+        for pending in self.pending_screenshots.drain(..) {
+            self.completed_screenshots.push(ScreenshotCompletion {
+                id: pending.id,
+                path: pending.path,
+                error: Some(error),
+            });
+        }
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.source.is_loaded()
+    }
+
+    pub fn eof_paused(&self) -> bool {
+        self.eof_paused
+    }
+
+    pub fn set_eof_paused(&mut self, value: bool) {
+        self.eof_paused = value;
     }
 
     pub fn seekable(&self) -> Option<bool> {
@@ -422,7 +511,7 @@ impl PlayerMachine {
     }
 
     pub fn known_eof(&self) -> bool {
-        self.source.eof_paused() || self.state.ended
+        self.eof_paused || self.state.ended
     }
 
     pub fn photo_meta(&self) -> Option<&Photo> {
@@ -512,13 +601,17 @@ impl PlayerMachine {
             self.source.stop_active_transports();
         }
 
-        self.reset_media_state(&identity, is_live);
+        self.reset_media_state(
+            identity.photo.as_ref(),
+            is_live,
+            !is_live && self.on_eof.is_loop_file(),
+        );
+        self.eof_paused = false;
         self.source = MediaSourceState::Opening {
             entry_id,
             identity,
             transport,
             reattach_on_load: Vec::new(),
-            eof_paused: false,
         };
 
         let mut ops = Vec::new();
@@ -533,20 +626,15 @@ impl PlayerMachine {
     }
 
     pub fn show_native_photo(&mut self, identity: MediaIdentity, size: (u32, u32)) {
-        let eof_paused = self.known_eof();
-        self.reset_media_state(&identity, false);
-        self.source = MediaSourceState::NativePhoto {
-            identity,
-            eof_paused,
-        };
+        self.eof_paused = self.known_eof();
+        self.reset_media_state(identity.photo.as_ref(), false, false);
+        self.source = MediaSourceState::NativePhoto { identity };
         self.state.video_size = (size.0.into(), size.1.into());
-        self.state.loaded = true;
     }
 
-    fn reset_media_state(&mut self, identity: &MediaIdentity, is_live: bool) {
-        let photo = identity.photo.as_ref();
+    fn reset_media_state(&mut self, photo: Option<&Photo>, is_live: bool, loop_file: bool) {
         self.state.is_live = is_live;
-        self.state.loop_file = !is_live && self.on_eof.is_loop_file();
+        self.state.loop_file = loop_file;
         self.seekable = None;
         self.state.ab_start = None;
         self.state.ab_end = None;
@@ -559,43 +647,48 @@ impl PlayerMachine {
         self.state.vflip = false;
         self.state.sub_delay = 0.;
         self.state.secondary_sub.clear();
+        self.state.current_sub_text = None;
         self.state.audio_delay = 0.;
         self.state.ended = false;
-        self.state.loaded = false;
         self.state.time_pos = 0.;
         self.state.duration = 0.;
         self.state.video_size = (0, 0);
+        self.state.video_codec.clear();
         self.state.rotation = 0;
         self.state.tracks.clear();
         self.state.chapters.clear();
         self.state.current_chapter = -1;
     }
 
-    /// Transitions the state machine to [`MediaSourceState::Idle`] on explicit stop.
+    /// Transitions the state machine to [`MediaSourceState::Idle`] on explicit stop or discard.
     pub fn transition_to_idle(&mut self, ended_now: bool) {
-        let eof_paused = ended_now || self.known_eof();
+        self.eof_paused = ended_now || self.known_eof();
         self.source.stop_active_transports();
-        self.source = MediaSourceState::Idle { eof_paused };
-        self.state.ab_start = None;
-        self.state.ab_end = None;
-        self.state.photo_colour = None;
-        self.state.photo_exif = None;
-        self.state.tracks.clear();
-        self.state.chapters.clear();
-        self.state.secondary_sub.clear();
-        self.state.audio_delay = 0.;
-        self.state.loaded = false;
-        self.state.ended = false;
-        self.state.buffering = false;
-        self.state.cache_duration = 0.;
-        self.state.is_live = false;
-        self.seekable = None;
+        self.source = MediaSourceState::Idle;
+        self.reset_media_state(None, false, false);
+    }
+
+    fn capture_failed_recovery(&self, extra_rotate: u16) -> FailedRecovery {
+        FailedRecovery {
+            time_pos: self.state.time_pos,
+            is_live: self.state.is_live,
+            loop_file: self.state.loop_file,
+            ab_start: self.state.ab_start,
+            ab_end: self.state.ab_end,
+            hflip: self.state.hflip,
+            vflip: self.state.vflip,
+            extra_rotate,
+            aspect: self.state.aspect,
+            sub_delay: self.state.sub_delay,
+            audio_delay: self.state.audio_delay,
+        }
     }
 
     /// Transitions `Opening` or `Loaded` into [`MediaSourceState::Failed`], preserving
-    /// recoverable source descriptors for retry or GPU-reset reload.
-    pub fn transition_to_failed(&mut self, enhancements: FailedEnhancements) {
-        let eof_paused = self.source.eof_paused();
+    /// recoverable source descriptors and pre-failure playback parameters for retry or
+    /// GPU-reset reload while cleanly resetting all live per-media state.
+    pub fn transition_to_failed(&mut self, enhancements: FailedEnhancements, extra_rotate: u16) {
+        let captured = self.capture_failed_recovery(extra_rotate);
         let next = match std::mem::take(&mut self.source) {
             MediaSourceState::Opening {
                 identity,
@@ -606,7 +699,7 @@ impl PlayerMachine {
                     identity,
                     transport: FailedTransport::Local,
                     enhancements,
-                    eof_paused,
+                    recovery: captured,
                 },
                 OpeningTransport::DirectRemote {
                     relay, last_remote, ..
@@ -616,7 +709,7 @@ impl PlayerMachine {
                         identity,
                         transport: FailedTransport::StoppedRemote { last_remote },
                         enhancements,
-                        eof_paused,
+                        recovery: captured,
                     }
                 }
                 OpeningTransport::PluginScoped {
@@ -626,7 +719,7 @@ impl PlayerMachine {
                 } => {
                     if playback.stream.is_cancelled() {
                         playback.stream.stop();
-                        MediaSourceState::Idle { eof_paused }
+                        MediaSourceState::Idle
                     } else {
                         MediaSourceState::Failed {
                             identity,
@@ -635,7 +728,7 @@ impl PlayerMachine {
                                 timeline: enhancements.timeline.or(pending_chapters),
                                 ..enhancements
                             },
-                            eof_paused,
+                            recovery: captured,
                         }
                     }
                 }
@@ -649,7 +742,7 @@ impl PlayerMachine {
                     identity,
                     transport: FailedTransport::Local,
                     enhancements,
-                    eof_paused,
+                    recovery: captured,
                 },
                 LoadedTransport::DirectRemote { relay, last_remote } => {
                     relay.cancel();
@@ -657,19 +750,19 @@ impl PlayerMachine {
                         identity,
                         transport: FailedTransport::StoppedRemote { last_remote },
                         enhancements,
-                        eof_paused,
+                        recovery: captured,
                     }
                 }
                 LoadedTransport::PluginScoped { playback, .. } => {
                     if playback.stream.is_cancelled() {
                         playback.stream.stop();
-                        MediaSourceState::Idle { eof_paused }
+                        MediaSourceState::Idle
                     } else {
                         MediaSourceState::Failed {
                             identity,
                             transport: FailedTransport::PluginScoped { playback },
                             enhancements,
-                            eof_paused,
+                            recovery: captured,
                         }
                     }
                 }
@@ -677,29 +770,35 @@ impl PlayerMachine {
             MediaSourceState::Failed {
                 identity,
                 transport,
-                ..
+                enhancements: prev_enhancements,
+                recovery,
             } => MediaSourceState::Failed {
                 identity,
                 transport,
-                enhancements,
-                eof_paused,
+                enhancements: FailedEnhancements {
+                    lut: enhancements.lut.or(prev_enhancements.lut),
+                    tracks: if enhancements.tracks.is_empty() {
+                        prev_enhancements.tracks
+                    } else {
+                        enhancements.tracks
+                    },
+                    timeline: enhancements.timeline.or(prev_enhancements.timeline),
+                },
+                recovery,
             },
-            MediaSourceState::NativePhoto {
-                identity,
-                eof_paused,
-            } => MediaSourceState::Failed {
+            MediaSourceState::NativePhoto { identity } => MediaSourceState::Failed {
                 identity,
                 transport: FailedTransport::Local,
                 enhancements,
-                eof_paused,
+                recovery: captured,
             },
-            MediaSourceState::Idle { eof_paused } => MediaSourceState::Idle { eof_paused },
+            MediaSourceState::Idle => MediaSourceState::Idle,
         };
         self.source = next;
-        self.state.loaded = false;
+        self.reset_media_state(None, false, false);
     }
 
-    pub fn attach_failed_enhancements(&mut self, next: FailedEnhancements) {
+    pub fn restore_failed_enhancements(&mut self, next: FailedEnhancements) {
         if let MediaSourceState::Failed { enhancements, .. } = &mut self.source {
             let preserved_timeline = enhancements.timeline.take();
             *enhancements = next;
@@ -723,7 +822,6 @@ impl PlayerMachine {
                 identity,
                 transport,
                 reattach_on_load,
-                eof_paused,
             } => {
                 reattach = reattach_on_load;
                 let loaded_transport = match transport {
@@ -792,7 +890,6 @@ impl PlayerMachine {
                         tracks: true,
                         chapters: !installed_chapters,
                     },
-                    eof_paused,
                 }
             }
             MediaSourceState::Loaded {
@@ -800,7 +897,6 @@ impl PlayerMachine {
                 identity,
                 transport,
                 deferred_local_subs,
-                eof_paused,
                 ..
             } => MediaSourceState::Loaded {
                 entry_id,
@@ -811,14 +907,12 @@ impl PlayerMachine {
                     tracks: true,
                     chapters: true,
                 },
-                eof_paused,
             },
             other => {
                 self.source = other;
                 return (Vec::new(), Vec::new());
             }
         };
-        self.state.loaded = true;
         ops.extend(self.reconcile_direct_remote_live());
         ops.push(MpvOp::LogLoaded);
         (ops, reattach)

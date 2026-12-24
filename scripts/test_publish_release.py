@@ -76,10 +76,43 @@ class PublishTests(unittest.TestCase):
         (self.directory / "latest.json").write_bytes(raw)
         (self.directory / "latest.json.sig").write_bytes(signature(raw))
 
-    def run_publish(self):
-        sums = "".join(f"{digest(file.read_bytes())}  {file.name}\n" for file in self.directory.iterdir()
+    def sums(self):
+        return "".join(f"{digest(file.read_bytes())}  {file.name}\n" for file in self.directory.iterdir()
                        if file.name not in publish.PAIR)
-        self.release.publish(self.directory, self.notes, sums)
+
+    def subjects(self):
+        return [dict(name=file.name, digest=dict(sha256=digest(file.read_bytes()))) for file in self.directory.iterdir()]
+
+    def run_publish(self, subjects=None):
+        statement = dict(subject=self.subjects() if subjects is None else subjects)
+        self.release.publish(self.directory, self.notes, self.sums(), [dict(verificationResult=dict(statement=statement))])
+
+    def test_provenance_subjects_are_validated_before_attestation(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "sums").write_text(self.sums(), encoding="utf-8")
+        (root / "notes").write_text(self.notes, encoding="utf-8")
+        args = ["subjects", "--repo", self.release.repo, "--version", self.release.version, "--sha", self.release.sha,
+                "--assets-dir", str(self.directory), "--sums-file", str(root / "sums"), "--notes-file", str(root / "notes")]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(publish.main(args), 0)
+        self.assertCountEqual(output.getvalue().splitlines(),
+                              [f"{s['digest']['sha256']}  {s['name']}" for s in self.subjects()])
+        (self.directory / ".extra").write_bytes(b"unlisted")
+        with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(publish.main(args), 1)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(self.writes, [])
+
+    def test_verified_subjects_must_match_every_staged_file_before_any_write(self):
+        subjects = self.subjects()
+        for invalid in (subjects[:-1], subjects + subjects[:1], subjects[1:] + subjects[1:2]):
+            with self.assertRaisesRegex(ValueError, "Provenance subjects"):
+                self.run_publish(invalid)
+        for subject in subjects:
+            with patch.dict(subject["digest"], sha256="0" * 64), self.assertRaisesRegex(ValueError, "Provenance subjects"):
+                self.run_publish(subjects)
+        self.assertEqual(self.writes, [])
 
     def open(self, req, timeout):
         self.assertGreater(timeout, 0)

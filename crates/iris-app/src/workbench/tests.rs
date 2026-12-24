@@ -9,7 +9,8 @@ use iris_core::keymap::{ConflictTarget, Keymap, KeymapScheme};
 use iris_core::locale::UiLocale;
 use iris_core::settings::{
     DEFAULT_DIRECTORY_WIDTH, DEFAULT_WINDOW_SIZE, DockStyle, MAX_DIRECTORY_WIDTH,
-    MIN_DIRECTORY_WIDTH, OsdAnchor, Settings, Side, SidebarRowDensity, UiSize, WindowFrame,
+    MIN_DIRECTORY_WIDTH, OsdAnchor, Settings, Side, SidebarRowDensity, TimelineVisibility, UiSize,
+    WindowFrame,
 };
 
 use super::{
@@ -72,6 +73,33 @@ fn ui_size_steps_stop_at_bounds_and_noop_does_not_save() {
 }
 
 #[test]
+fn always_on_top_mode_persists_three_policies_and_reports_native_target() {
+    let dir = TempWorkbenchDir::new("always-on-top-mode");
+    let path = dir.join("settings.conf");
+    let mut wb = StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
+
+    for (mode, native_when_idle) in [
+        (iris_core::settings::AlwaysOnTopMode::Never, false),
+        (iris_core::settings::AlwaysOnTopMode::Always, true),
+        (iris_core::settings::AlwaysOnTopMode::WhilePlaying, false),
+    ] {
+        let changed = wb.settings().always_on_top_mode != mode;
+        let changes = wb.set_always_on_top_mode(mode);
+        assert_eq!(changes.changed, changed);
+        assert_eq!(
+            changes.always_on_top_changed,
+            changed.then_some(native_when_idle)
+        );
+        assert_eq!(Settings::load_from(&path).always_on_top_mode, mode);
+        assert_eq!(wb.always_on_top_for_playback(false), native_when_idle);
+        assert_eq!(
+            wb.always_on_top_for_playback(true),
+            mode != iris_core::settings::AlwaysOnTopMode::Never
+        );
+    }
+}
+
+#[test]
 fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     let dir = TempWorkbenchDir::new("appearance");
     let settings_file = dir.join("settings.conf");
@@ -87,6 +115,7 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     );
     assert_eq!(startup.settings().window_frame, WindowFrame::Standard);
     assert_eq!(startup.settings().dock_style, DockStyle::Standard);
+    assert!(!startup.settings().dock_precision_controls);
     assert_eq!(startup.settings().osd_anchor, OsdAnchor::TopCenter);
 
     let mut wb = startup.workbench;
@@ -113,8 +142,29 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     assert!(wb.settings().directory_open);
     assert_eq!(wb.settings().seek_step, 15.0);
 
+    assert_eq!(
+        wb.set_dock_precision_controls(false),
+        WorkbenchDomainChanges::empty()
+    );
+    let precision_changes = wb.set_dock_precision_controls(true);
+    assert!(precision_changes.changed && precision_changes.layout_changed);
+    assert!(!precision_changes.theme_changed);
+    assert!(wb.settings().dock_precision_controls);
+
+    let timeline_changes = wb.set_timeline_visibility(TimelineVisibility::Always);
+    assert!(timeline_changes.changed && timeline_changes.layout_changed);
+    assert_eq!(
+        wb.settings().timeline_visibility,
+        TimelineVisibility::Always
+    );
+
     let disk_after_style = Settings::load_from(&settings_file);
     assert_eq!(disk_after_style.dock_style, DockStyle::Floating);
+    assert!(disk_after_style.dock_precision_controls);
+    assert_eq!(
+        disk_after_style.timeline_visibility,
+        TimelineVisibility::Always
+    );
     assert_eq!(disk_after_style.theme_id, "nord");
 
     // Mutate all appearance fields, then run `reset_appearance()` and verify exact defaults.
@@ -138,8 +188,10 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     assert_eq!(wb.settings().theme_id, "graphite");
     assert_eq!(wb.settings().window_frame, WindowFrame::Standard);
     assert_eq!(wb.settings().dock_style, DockStyle::Standard);
+    assert_eq!(wb.settings().timeline_visibility, TimelineVisibility::Auto);
+    assert!(!wb.settings().dock_precision_controls);
     assert_eq!(wb.settings().osd_anchor, OsdAnchor::TopCenter);
-    assert!(!wb.settings().always_on_top);
+    assert!(!wb.settings().always_on_top_mode.should_pin(false));
     assert_eq!(wb.settings().ui_size, UiSize::Standard);
     assert!(wb.settings().ui_font.is_empty());
     assert!(wb.settings().mono_font.is_empty());
@@ -157,7 +209,7 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     assert_eq!(disk_after_reset.theme_id, "graphite");
     assert_eq!(disk_after_reset.window_frame, WindowFrame::Standard);
     assert_eq!(disk_after_reset.osd_anchor, OsdAnchor::TopCenter);
-    assert!(!disk_after_reset.always_on_top);
+    assert!(!disk_after_reset.always_on_top_mode.should_pin(false));
     assert_eq!(disk_after_reset.ui_size, UiSize::Standard);
     assert!(disk_after_reset.ui_font.is_empty());
     assert!(disk_after_reset.mono_font.is_empty());
@@ -293,6 +345,7 @@ fn initial_window_state_and_shutdown_persistence_cover_modes_origin_and_default_
     wb.persist_shutdown_baseline(
         80.0,
         1.0,
+        false,
         Some(WindowStateSnapshot {
             normal_origin: Some((-1400.0, 80.0)),
             normal_size: Some((1500.0, 880.0)),
@@ -314,6 +367,7 @@ fn initial_window_state_and_shutdown_persistence_cover_modes_origin_and_default_
     wb.persist_shutdown_baseline(
         80.0,
         1.0,
+        false,
         Some(WindowStateSnapshot {
             normal_origin: Some((120.0, 60.0)),
             normal_size: Some((200.0, 150.0)),
@@ -336,6 +390,7 @@ fn initial_window_state_and_shutdown_persistence_cover_modes_origin_and_default_
     wb.persist_shutdown_baseline(
         75.0,
         1.0,
+        false,
         Some(WindowStateSnapshot {
             normal_origin: Some((500.0, 500.0)),
             normal_size: Some((1920.0, 1080.0)),
@@ -381,23 +436,43 @@ fn corrupt_settings_conf_enforces_fail_closed_write_blocking() {
 
 #[test]
 fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset() {
+    use super::ShortcutRecordMode;
     let dir = TempWorkbenchDir::new("shortcuts");
     let keymap_file = dir.join("keymap.json");
     let mut wb = WorkbenchController::new(Settings::default(), Keymap::load_from(&keymap_file));
+    let replace_primary = ShortcutRecordMode::Replace(None);
 
     // 1. Escape cancels without mutating overrides; malformed chords are ignored.
     assert_eq!(
-        wb.record_normalized_shortcut("toggle_pause", "Viewport", "escape", false),
+        wb.record_normalized_shortcut(
+            "toggle_pause",
+            "Viewport",
+            &replace_primary,
+            "escape",
+            false
+        ),
         ShortcutRecordOutcome::Cancelled
     );
     assert_eq!(
-        wb.record_normalized_shortcut("toggle_pause", "Viewport", "ctrl--a", false),
+        wb.record_normalized_shortcut(
+            "toggle_pause",
+            "Viewport",
+            &replace_primary,
+            "ctrl--a",
+            false
+        ),
         ShortcutRecordOutcome::Ignored
     );
 
     // 2. Emergency `reset_appearance` shortcut passes through even while recorder is open.
     assert_eq!(
-        wb.record_normalized_shortcut("toggle_pause", "Viewport", "secondary-alt-shift-r", true),
+        wb.record_normalized_shortcut(
+            "toggle_pause",
+            "Viewport",
+            &replace_primary,
+            "secondary-alt-shift-r",
+            true
+        ),
         ShortcutRecordOutcome::PassThroughReserved("reset_appearance")
     );
 
@@ -406,6 +481,7 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
         wb.record_normalized_shortcut(
             "toggle_filmstrip",
             "Viewport && media == image",
+            &replace_primary,
             "left",
             false
         ),
@@ -416,7 +492,13 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
         }
     );
     assert_eq!(
-        wb.record_normalized_shortcut("zoom_in", "Viewport && media == image", "left", false),
+        wb.record_normalized_shortcut(
+            "zoom_in",
+            "Viewport && media == image",
+            &replace_primary,
+            "left",
+            false
+        ),
         ShortcutRecordOutcome::Conflict {
             display: "←".into(),
             canonical: "left".into(),
@@ -424,7 +506,7 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
         }
     );
     assert_eq!(
-        wb.record_normalized_shortcut("zoom_in", "Viewport", "secondary-i", true),
+        wb.record_normalized_shortcut("zoom_in", "Viewport", &replace_primary, "secondary-i", true),
         ShortcutRecordOutcome::Conflict {
             display: "⌘I".into(),
             canonical: "secondary-i".into(),
@@ -433,8 +515,13 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
     );
 
     // 4. Valid custom binding persists to `keymap.json` and updates formatted key hints.
-    let bound =
-        wb.record_normalized_shortcut("plugin:iris.guides:thirds", "Workspace", "alt-g", true);
+    let bound = wb.record_normalized_shortcut(
+        "plugin:iris.guides:thirds",
+        "Workspace",
+        &replace_primary,
+        "alt-g",
+        true,
+    );
     assert!(matches!(
         bound,
         ShortcutRecordOutcome::Bound {
@@ -454,13 +541,13 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
         Some("Ctrl+U")
     );
     let scheme_changes = wb.set_keymap_scheme(KeymapScheme::MpvClassic);
-    assert!(scheme_changes.keymap_changed);
+    assert!(scheme_changes.unwrap().keymap_changed);
     assert_eq!(wb.keymap().scheme, KeymapScheme::MpvClassic);
 
     wb.reset_shortcut_binding("plugin:iris.guides:thirds");
     assert!(wb.keymap().plugin_bindings().is_empty());
 
-    wb.record_normalized_shortcut("toggle_mute", "Viewport", "alt-m", false);
+    wb.record_normalized_shortcut("toggle_mute", "Viewport", &replace_primary, "alt-m", false);
     assert!(!wb.keymap().overrides.is_empty());
     wb.reset_all_shortcuts();
     assert!(wb.keymap().overrides.is_empty());
@@ -471,6 +558,7 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
             wb.record_shortcut_keystroke(
                 "toggle_pause",
                 "Viewport",
+                &replace_primary,
                 key,
                 true,
                 false,
@@ -485,6 +573,7 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
         wb.record_shortcut_keystroke(
             "toggle_pause",
             "Viewport",
+            &replace_primary,
             "f4",
             false,
             false,
@@ -499,6 +588,7 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
         wb.record_shortcut_keystroke(
             "toggle_favorite",
             "Viewport",
+            &replace_primary,
             "w",
             false,
             true,
@@ -586,24 +676,44 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
             .unwrap_err()
             .contains("Failed to save keymap.json")
     );
+    assert_eq!(
+        io_wb.record_normalized_shortcut(
+            "plugin:iris.guides:thirds",
+            "Workspace",
+            &replace_primary,
+            "alt-g",
+            true
+        ),
+        ShortcutRecordOutcome::SaveFailed
+    );
+    assert!(io_wb.set_keymap_scheme(KeymapScheme::MpvClassic).is_none());
     assert_eq!(io_wb.keymap().scheme, KeymapScheme::Iina);
+    assert!(io_wb.keymap().overrides.is_empty());
 }
 
 #[test]
 fn custom_chord_wins_when_switching_schemes_without_masking_other_media() {
+    use super::ShortcutRecordMode;
     let dir = TempWorkbenchDir::new("switch-shortcut-scheme");
     let file = dir.join("keymap.json");
     let mut wb = WorkbenchController::new(Settings::default(), Keymap::load_from(&file));
     let image = "Viewport && media == image";
     let mac = cfg!(target_os = "macos");
+    let replace_primary = ShortcutRecordMode::Replace(None);
     assert!(matches!(
-        wb.record_normalized_shortcut("toggle_pause", "Viewport && media == video", "2", mac),
+        wb.record_normalized_shortcut(
+            "toggle_pause",
+            "Viewport && media == video",
+            &replace_primary,
+            "2",
+            mac
+        ),
         ShortcutRecordOutcome::Bound { .. }
     ));
     assert_eq!(wb.keymap().effective_key("rate_photo_2"), "2");
     wb.set_keymap_scheme(KeymapScheme::MpvClassic);
     assert!(matches!(
-        wb.record_normalized_shortcut("photo_next", image, "2", mac),
+        wb.record_normalized_shortcut("photo_next", image, &replace_primary, "2", mac),
         ShortcutRecordOutcome::Bound { .. }
     ));
     wb.set_keymap_scheme(KeymapScheme::IrisDefault);
@@ -622,6 +732,88 @@ fn custom_chord_wins_when_switching_schemes_without_masking_other_media() {
     }
     wb.reset_shortcut_binding("photo_next");
     assert_eq!(wb.keymap().effective_key("rate_photo_2"), "2");
+}
+
+#[test]
+fn workbench_multi_binding_recording_conflict_override_and_sibling_sync() {
+    use super::ShortcutRecordMode;
+    let dir = TempWorkbenchDir::new("multibind-workbench");
+    let file = dir.join("keymap.json");
+    let mut wb1 = WorkbenchController::new(Settings::default(), Keymap::load_from(&file));
+    let mut wb2 = WorkbenchController::new(Settings::default(), Keymap::load_from(&file));
+    let video = "Viewport && media == video";
+
+    // Add `d` to `seek_forward` -> `[right, d]`, primary display stays `→`.
+    let out =
+        wb1.record_normalized_shortcut("seek_forward", video, &ShortcutRecordMode::Add, "d", false);
+    assert!(matches!(
+        out,
+        ShortcutRecordOutcome::Bound {
+            ref display,
+            ref changes
+        } if display == "D" && changes.keymap_changed
+    ));
+    assert_eq!(
+        wb1.keymap().effective_keys("seek_forward"),
+        vec!["right", "d"]
+    );
+    assert_eq!(
+        wb1.key_hint_string("seek_forward", false).as_deref(),
+        Some("→")
+    );
+
+    // Sibling window sync propagates `extra_bindings` and flags `keymap_changed`.
+    let snap = wb1.export_sync_snapshot();
+    let sync_changes = wb2.apply_sync_snapshot(&snap);
+    assert!(sync_changes.keymap_changed);
+    assert_eq!(
+        wb2.keymap().effective_keys("seek_forward"),
+        vec!["right", "d"]
+    );
+
+    // Adding a conflicting key (`a`, default `cycle_audio`) to `seek_back` triggers conflict,
+    // then `force_override_shortcut` in `Add` mode steals `a` cleanly.
+    assert_eq!(
+        wb1.record_normalized_shortcut("seek_back", video, &ShortcutRecordMode::Add, "a", false),
+        ShortcutRecordOutcome::Conflict {
+            display: "A".into(),
+            canonical: "a".into(),
+            target: ConflictTarget::Action("cycle_audio"),
+        }
+    );
+    let override_changes = wb1
+        .force_override_shortcut("seek_back", video, &ShortcutRecordMode::Add, "a")
+        .expect("force add binding");
+    assert!(override_changes.keymap_changed);
+    assert_eq!(wb1.keymap().effective_keys("seek_back"), vec!["left", "a"]);
+    assert!(wb1.keymap().effective_keys("cycle_audio").is_empty());
+
+    // Replace slot `d` on `seek_forward` with `k` -> `[right, k]`.
+    assert!(matches!(
+        wb1.record_normalized_shortcut(
+            "seek_forward",
+            video,
+            &ShortcutRecordMode::Replace(Some("d".into())),
+            "k",
+            false,
+        ),
+        ShortcutRecordOutcome::Bound { .. }
+    ));
+    assert_eq!(
+        wb1.keymap().effective_keys("seek_forward"),
+        vec!["right", "k"]
+    );
+
+    // Remove primary `right` -> promotes `k` to primary.
+    let rm_changes = wb1
+        .remove_shortcut_binding("seek_forward", "right")
+        .expect("remove primary");
+    assert!(rm_changes.keymap_changed);
+    assert_eq!(wb1.keymap().effective_keys("seek_forward"), vec!["k"]);
+    assert_eq!(
+        Keymap::load_from(&file).effective_keys("seek_forward"),
+        vec!["k"]
+    );
 }
 
 #[test]
@@ -845,6 +1037,15 @@ fn sidebar_density_and_width_auto_mutations_persist_and_reset_cleanly() {
         wb.set_sidebar_row_density(SidebarRowDensity::Comfortable),
         WorkbenchDomainChanges::empty()
     );
+
+    let initial_width = wb.settings().directory_width;
+    assert_eq!(
+        wb.drag_sidebar_width(f32::NAN, 800.0, 200.0, 256.0),
+        WorkbenchDomainChanges::empty()
+    );
+    assert!(wb.settings().directory_width_auto);
+    assert_eq!(wb.settings().directory_width, initial_width);
+
     let (next_density, toggle_changes) = wb.toggle_sidebar_row_density();
     assert_eq!(next_density, SidebarRowDensity::Compact);
     assert!(toggle_changes.changed && toggle_changes.layout_changed);
@@ -868,6 +1069,24 @@ fn sidebar_density_and_width_auto_mutations_persist_and_reset_cleanly() {
     let auto_changes = wb.reset_directory_width_auto();
     assert!(auto_changes.changed && auto_changes.layout_changed);
     assert!(wb.settings().directory_width_auto);
+
+    // `windowed_edge_hover_sidebar` defaults to false, is idempotent, persists, and syncs across windows.
+    assert!(!wb.settings().windowed_edge_hover_sidebar);
+    assert_eq!(
+        wb.set_windowed_edge_hover_sidebar(false),
+        WorkbenchDomainChanges::empty()
+    );
+    let edge_on = wb.set_windowed_edge_hover_sidebar(true);
+    assert!(edge_on.changed && edge_on.layout_changed);
+    assert!(wb.settings().windowed_edge_hover_sidebar);
+    assert!(Settings::load_from(&settings_file).windowed_edge_hover_sidebar);
+
+    let mut sibling =
+        StartupWorkbench::from_paths(settings_file.clone(), dir.join("k2.json")).workbench;
+    let _ = sibling.set_windowed_edge_hover_sidebar(false);
+    let sync = sibling.apply_sync_snapshot(&wb.export_sync_snapshot());
+    assert!(sync.changed && sync.layout_changed);
+    assert!(sibling.settings().windowed_edge_hover_sidebar);
     assert!(Settings::load_from(&settings_file).directory_width_auto);
     assert_eq!(
         wb.reset_directory_width_auto(),
@@ -900,14 +1119,14 @@ fn multi_window_workbench_sync_isolates_window_local_state_and_prevents_shutdown
 
     let mut win_a =
         StartupWorkbench::from_paths(settings_file.clone(), keymap_file.clone()).workbench;
-    win_a.settings.always_on_top = true;
+    win_a.settings.always_on_top_mode = iris_core::settings::AlwaysOnTopMode::Always;
     win_a.settings.window_fullscreen = true;
     win_a.settings.window_maximized = true;
     win_a.settings.directory_open = true;
 
     // 1. Secondary clone starts windowed & unpinned, inheriting global preferences and paths.
     let mut win_b = win_a.clone_for_secondary_window().workbench;
-    assert!(!win_b.settings().always_on_top);
+    assert!(!win_b.settings().always_on_top_mode.should_pin(false));
     assert!(!win_b.settings().window_fullscreen);
     assert!(!win_b.settings().window_maximized);
     assert_eq!(
@@ -917,7 +1136,7 @@ fn multi_window_workbench_sync_isolates_window_local_state_and_prevents_shutdown
 
     // Give Window B its own window-local layout, pin, geometry, volume, and speed.
     win_b.settings.directory_open = false;
-    win_b.settings.always_on_top = false;
+    win_b.settings.always_on_top_mode = iris_core::settings::AlwaysOnTopMode::Never;
     win_b.settings.window_width = Some(900.0);
     win_b.settings.window_height = Some(600.0);
     win_b.settings.volume = Some(55.0);
@@ -936,7 +1155,7 @@ fn multi_window_workbench_sync_isolates_window_local_state_and_prevents_shutdown
     assert_eq!(win_b.settings().locale, iris_core::locale::AppLocale::En);
     // Window B's local state stays isolated.
     assert!(!win_b.settings().directory_open);
-    assert!(!win_b.settings().always_on_top);
+    assert!(!win_b.settings().always_on_top_mode.should_pin(false));
     assert_eq!(win_b.settings().window_width, Some(900.0));
     assert_eq!(win_b.settings().volume, Some(55.0));
     assert_eq!(win_b.settings().speed, Some(1.5));
@@ -946,6 +1165,7 @@ fn multi_window_workbench_sync_isolates_window_local_state_and_prevents_shutdown
     win_b.persist_shutdown_baseline(
         65.0,
         1.25,
+        false,
         Some(WindowStateSnapshot {
             normal_origin: Some((120.0, 90.0)),
             normal_size: Some((1024.0, 680.0)),
@@ -1035,10 +1255,12 @@ fn responsive_sidebar_layout_mode_bottom_drawer_compact_and_narrow_breakpoints()
     assert_eq!(compute_bottom_drawer_height(0.0), 320.0);
     assert_eq!(compute_bottom_drawer_height(f32::NAN), 320.0);
 
-    // 4. Side overlay drawer width caps at `min(300, vp_w - 64)` in windowed mode, uncapped in fullscreen.
+    // 4. Side overlay drawer width caps at `min(300, vp_w - 64)` in narrow windowed side-drawer
+    //    mode (`vp_w < 824`), and uses `min(base, max_w)` on wide windows and in fullscreen.
     assert_eq!(compute_side_drawer_width(340.0, 700.0, false), 300.0);
     assert_eq!(compute_side_drawer_width(280.0, 700.0, false), 280.0);
     assert_eq!(compute_side_drawer_width(300.0, 340.0, false), 276.0);
+    assert_eq!(compute_side_drawer_width(360.0, 1280.0, false), 360.0);
     assert_eq!(compute_side_drawer_width(384.0, 1920.0, true), 384.0);
 
     // 5. Compact header (`vp_h < 480`) and narrow sidebar (`sidebar_w < 272`) predicates.
@@ -1154,7 +1376,7 @@ fn multi_window_sync_preserves_preset_runtime_and_prevents_baking_overrides_into
 
     let mut win_b = win_a.clone_for_secondary_window().workbench;
     win_b.settings.directory_open = true;
-    win_b.settings.always_on_top = false;
+    win_b.settings.always_on_top_mode = iris_core::settings::AlwaysOnTopMode::Never;
 
     // 1. Window A activates `"cinema"` (`oled`, `Frameless`, `Floating`, `directory_open = false`)
     //    and broadcasts a sync snapshot to Window B.
@@ -1231,7 +1453,7 @@ fn pending_settings_save_survives_sync_and_retries_only_the_baseline() {
     assert!(second.retry_settings_save());
     assert!(!second.settings_save_pending());
     let disk = Settings::load_from_checked(&path);
-    assert!(!disk.write_blocked);
+    assert!(!disk.is_write_blocked());
     assert!(disk.settings.privacy_mode);
     assert_eq!(disk.settings.theme_id, expected_base.theme_id);
     assert_eq!(disk.settings.active_preset, "cinema");
@@ -1272,7 +1494,7 @@ fn shutdown_retries_unsaved_changes_but_never_overwrites_incompatible_data() {
     assert!(!wb.retry_settings_save());
     peer.apply_sync_snapshot(&wb.export_sync_snapshot());
     assert!(peer.is_settings_write_blocked());
-    peer.persist_shutdown_baseline(48., 1.0, None);
+    peer.persist_shutdown_baseline(48., 1.0, false, None);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
 }
 
@@ -1327,7 +1549,7 @@ fn ui_size_edits_preserve_window_local_state_and_the_replayed_preset() {
         assert_eq!(second.baseline_settings().ui_size, expected_base);
         second.set_privacy_mode(true);
         let disk = Settings::load_from_checked(&path);
-        assert!(!disk.write_blocked && disk.settings.privacy_mode);
+        assert!(!disk.is_write_blocked() && disk.settings.privacy_mode);
         assert_eq!(disk.settings.ui_size, expected_base);
         assert_eq!(disk.settings.theme_id, Settings::default().theme_id);
 
@@ -1342,4 +1564,89 @@ fn ui_size_edits_preserve_window_local_state_and_the_replayed_preset() {
         assert_eq!(Settings::load_from(&path).ui_size, expected_base);
         assert_eq!(std::fs::read_to_string(&presets).unwrap(), original);
     }
+}
+
+#[test]
+fn secondary_window_cloned_from_compact_preset_syncs_external_runtime_baseline() {
+    use iris_core::preset::PresetLayout;
+
+    let dir = TempWorkbenchDir::new("compact-secondary-sync");
+    let settings_file = dir.join("settings.conf");
+    let keymap_file = dir.join("keymap.json");
+    let mut win_a = StartupWorkbench::from_paths(settings_file.clone(), keymap_file).workbench;
+    let compact = win_a.presets().get("compact").cloned().unwrap();
+    let _ = win_a.switch_to_resolved_preset("compact", Some(&compact), PresetLayout::default());
+    assert!(win_a.settings().always_on_top_mode.should_pin(false));
+    assert!(!win_a.is_preset_modified());
+
+    // Secondary window clears window-local flags (`always_on_top`, `window_fullscreen`, `window_maximized`)
+    // and must keep its PresetRuntime aligned so it neither shows as modified nor corrupts baseline on sync.
+    let mut win_b = win_a.clone_for_secondary_window().workbench;
+    assert_eq!(win_b.settings().active_preset, "compact");
+    assert!(!win_b.settings().always_on_top_mode.should_pin(false));
+    assert!(!win_b.is_preset_modified());
+    assert!(
+        !win_b
+            .baseline_settings()
+            .always_on_top_mode
+            .should_pin(false)
+    );
+
+    // Editing an unrelated setting in Window B and syncing back to Window A preserves baseline & preset cleanly.
+    let _ = win_b.set_seek_step(9.0);
+    assert!(!win_b.is_preset_modified());
+    let delta = win_a.apply_sync_snapshot(&win_b.export_sync_snapshot());
+    assert!(delta.changed);
+    assert_eq!(win_a.settings().seek_step, 9.0);
+    assert!(win_a.settings().always_on_top_mode.should_pin(false));
+    assert!(!win_a.is_preset_modified());
+
+    // Reverting Window B back to default restores baseline `always_on_top = false` and keeps `seek_step = 9.0`.
+    let _ = win_b.switch_to_resolved_preset("default", None, PresetLayout::default());
+    assert!(!win_b.settings().always_on_top_mode.should_pin(false));
+    assert_eq!(win_b.settings().seek_step, 9.0);
+    assert!(
+        !Settings::load_from(&settings_file)
+            .always_on_top_mode
+            .should_pin(false)
+    );
+}
+
+#[test]
+fn screenshot_copy_clipboard_persists_and_syncs_across_sibling_windows() {
+    let dir = TempWorkbenchDir::new("screenshot-copy-clipboard");
+    let settings_file = dir.join("settings.conf");
+    let keymap_file = dir.join("keymap.json");
+
+    let mut win_a =
+        StartupWorkbench::from_paths(settings_file.clone(), keymap_file.clone()).workbench;
+    let mut win_b = win_a.clone_for_secondary_window().workbench;
+
+    // Default is true and setting true again is idempotent.
+    assert!(win_a.settings().screenshot_copy_clipboard);
+    assert!(win_b.settings().screenshot_copy_clipboard);
+    assert_eq!(
+        win_a.set_screenshot_copy_clipboard(true),
+        WorkbenchDomainChanges::empty()
+    );
+
+    // Disabling persists to disk and propagates to sibling windows via sync snapshot.
+    let disabled = win_a.set_screenshot_copy_clipboard(false);
+    assert!(disabled.changed);
+    assert!(!win_a.settings().screenshot_copy_clipboard);
+    assert!(!Settings::load_from(&settings_file).screenshot_copy_clipboard);
+
+    let synced = win_b.apply_sync_snapshot(&win_a.export_sync_snapshot());
+    assert!(synced.changed);
+    assert!(!win_b.settings().screenshot_copy_clipboard);
+
+    // Toggling back on persists and syncs back to Window A.
+    let toggled = win_b.toggle_screenshot_copy_clipboard();
+    assert!(toggled.changed);
+    assert!(win_b.settings().screenshot_copy_clipboard);
+    assert!(Settings::load_from(&settings_file).screenshot_copy_clipboard);
+
+    let synced_back = win_a.apply_sync_snapshot(&win_b.export_sync_snapshot());
+    assert!(synced_back.changed);
+    assert!(win_a.settings().screenshot_copy_clipboard);
 }

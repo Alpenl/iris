@@ -1,7 +1,7 @@
 //! Size-bounded rotating file writer that preserves prior sessions and degrades gracefully on I/O errors.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -17,14 +17,18 @@ pub struct LogWriteStatus {
 }
 
 struct RotatingState {
-    file: Option<File>,
+    file: Option<BufWriter<File>>,
     written: u64,
+    flushed: u64,
     partial_line: bool,
 }
 
 /// Only probe the last byte on open or recovery. Never truncate a damaged
 /// entry, which could contain the only diagnostics from a previous session.
-fn open_append(path: &Path, previous: Option<&RotatingState>) -> io::Result<(File, u64, bool)> {
+fn open_append(
+    path: &Path,
+    previous: Option<&RotatingState>,
+) -> io::Result<(BufWriter<File>, u64, bool)> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     let mut file = options
@@ -41,9 +45,9 @@ fn open_append(path: &Path, previous: Option<&RotatingState>) -> io::Result<(Fil
             Ok(()) => tail[0] != b'\n',
             // Append-only files remain usable. Growth during a failed write is
             // evidence of a short write even when the tail cannot be read.
-            Err(_) => previous.is_some_and(|state| state.partial_line || written > state.written),
+            Err(_) => previous.is_some_and(|state| state.partial_line || written > state.flushed),
         };
-    Ok((file, written, partial_line))
+    Ok((BufWriter::new(file), written, partial_line))
 }
 
 /// Thread-safe size-bounded rotating file sink (`name.ext` -> `name.1.ext` .. `name.N.ext`).
@@ -73,6 +77,7 @@ impl RotatingFile {
             state: Mutex::new(RotatingState {
                 file: Some(file),
                 written,
+                flushed: written,
                 partial_line,
             }),
         })
@@ -96,7 +101,11 @@ impl RotatingFile {
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let retrying = state.file.is_none();
-        let failed = self.write_locked(&mut state, bytes, flush).is_err();
+        // Flush on recovery so `last_write_failed` only clears once a real OS
+        // write succeeds rather than when bytes only fit in the user-space buffer.
+        let failed = self
+            .write_locked(&mut state, bytes, flush || retrying)
+            .is_err();
         if failed || retrying {
             self.record_result(failed);
         }
@@ -110,6 +119,7 @@ impl RotatingFile {
             None => {
                 let (file, written, partial_line) = open_append(&self.path, Some(state))?;
                 state.written = written;
+                state.flushed = written;
                 state.partial_line = partial_line;
                 file
             }
@@ -118,6 +128,7 @@ impl RotatingFile {
         let size = bytes.len().saturating_add(usize::from(separate)) as u64;
         if state.written > 0 && state.written.saturating_add(size) > self.max_bytes {
             file.flush()?;
+            state.flushed = state.written;
             drop(file);
             let rotated = rotate_backups(&self.path, self.max_backups);
             let mut opts = OpenOptions::new();
@@ -127,41 +138,52 @@ impl RotatingFile {
             } else {
                 opts.append(true);
             }
-            file = opts.open(&self.path)?;
-            state.written = if rotated {
+            let raw = opts.open(&self.path)?;
+            let next_len = if rotated {
                 0
             } else {
-                file.metadata().map(|m| m.len()).unwrap_or(state.written)
+                raw.metadata().map(|m| m.len()).unwrap_or(state.written)
             };
+            file = BufWriter::new(raw);
+            state.written = next_len;
+            state.flushed = next_len;
         }
         if separate && state.written > 0 {
             file.write_all(b"\n")?;
             state.written = state.written.saturating_add(1);
         }
-        state.partial_line = false;
         file.write_all(bytes)?;
-        if flush {
-            file.flush()?;
-        }
         state.written = state.written.saturating_add(bytes.len() as u64);
+        if flush || separate {
+            file.flush()?;
+            state.flushed = state.written;
+        } else {
+            state.flushed = state.written.saturating_sub(file.buffer().len() as u64);
+        }
+        state.partial_line = false;
         state.file = Some(file);
         Ok(())
     }
 
     pub(super) fn flush(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(file) = state.file.as_mut()
-            && file.flush().is_err()
-        {
-            state.file = None;
-            self.record_result(true);
+        if let Some(file) = state.file.as_mut() {
+            match file.flush() {
+                Ok(()) => {
+                    state.flushed = state.written;
+                }
+                Err(_) => {
+                    state.file = None;
+                    self.record_result(true);
+                }
+            }
         }
     }
 
     #[cfg(test)]
     pub(super) fn reopen_read_only(&self) {
-        // Force write_all to fail on every platform, regardless of directory permissions.
-        self.state.lock().unwrap().file = Some(File::open(&self.path).unwrap());
+        // Force write_all/flush to fail on every platform, regardless of directory permissions.
+        self.state.lock().unwrap().file = Some(BufWriter::new(File::open(&self.path).unwrap()));
     }
 }
 

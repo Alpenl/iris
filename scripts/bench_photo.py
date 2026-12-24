@@ -35,7 +35,8 @@ else:
 UI = runpy.run_path(str(perf.SCRIPTS / "test-window-interactions.py"))
 SCHEMA = "iris.photo-bench/1"
 HARNESSES = ("bench_photo.py", "photo_frames.py", "performance.py", "benchmark-plugin-v2.py",
-             "test-window-interactions.py", "plugin-ui-harness.py", "control-client.py")
+             "test-window-interactions.py", "plugin-ui-harness.py", "plugin_ui_codecs.py",
+             "plugin_ui_validators.py", "control-client.py")
 DIRECTIONS = {"L": "left", "R": "right"}
 PASSES = ("response", "presentation")
 DIRECTORY_SIZES = (20, 8192)

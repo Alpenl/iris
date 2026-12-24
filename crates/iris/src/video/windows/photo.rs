@@ -23,18 +23,16 @@ use windows::Win32::{
 };
 use windows::core::{IUnknown, Interface, PCWSTR, PWSTR};
 
-use super::{
-    Layout, Renderer, VideoReset, client_pixel_size, is_device_lost, physical_rect,
-    skip_render_update,
-};
+use super::{Layout, Renderer, VideoReset, is_device_lost, physical_rect, skip_render_update};
 use crate::platform::PhotoPixels;
 use crate::video::PhotoPlane;
 
 #[derive(Default)]
 pub(super) struct Requests {
     planes: Arc<[PhotoPlane]>,
-    // An empty request after native content is a handoff, not proof that a
-    // fresh swapchain buffer is on screen. The Arc identifies this transition.
+    // Consecutive mpv stills both have empty planes. The load generation
+    // identifies each request, the Arc rejects superseded worker replies.
+    mpv_generation: Option<u64>,
     pub(super) awaiting_present: bool,
     // No ownership of a failed decode. A different image can immediately try again.
     failed: Vec<Weak<()>>,
@@ -72,13 +70,26 @@ impl Requests {
         let next = if accepted { requested } else { &[] };
         let changed = self.planes.as_ref() != next;
         if changed {
-            self.awaiting_present = accepted && next.is_empty();
+            self.mpv_generation = None;
+            self.awaiting_present = false;
             self.planes = Arc::from(next);
             if !next.is_empty() {
                 self.failed.clear();
             }
         }
         (accepted, changed)
+    }
+
+    // Called when mpv has a decoded photo. Direct opens and transitions
+    // from native or mpv content need the same first-buffer confirmation.
+    pub(super) fn request_mpv(&mut self, generation: u64) -> bool {
+        if self.mpv_generation == Some(generation) {
+            return false;
+        }
+        self.planes = Arc::from([]);
+        self.mpv_generation = Some(generation);
+        self.awaiting_present = true;
+        true
     }
 
     pub(super) fn presented(&mut self, request: &Arc<[PhotoPlane]>) {
@@ -97,6 +108,7 @@ impl Requests {
             .map(|plane| Arc::downgrade(&plane.pixels.source_id))
             .collect();
         self.planes = Arc::default();
+        self.mpv_generation = None;
         self.awaiting_present = false;
         true
     }
@@ -132,11 +144,46 @@ pub(super) fn supports_display(profile: Option<&str>) -> bool {
         })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhotoDrawFailure {
+    /// Transient GPU device reset while display is sRGB: keep the pending photo
+    /// request intact so the rebuilt D3D11 device re-uploads it natively.
+    RecoverDevice,
+    /// Permanent photo failure or non-sRGB display fallback (device still healthy).
+    RejectAndContinue,
+    /// Non-sRGB display fallback that also observed a lost GPU device.
+    RejectAndRecoverDevice,
+}
+
+fn classify_photo_draw_error(srgb: bool, device_lost: bool) -> PhotoDrawFailure {
+    match (srgb, device_lost) {
+        (true, true) => PhotoDrawFailure::RecoverDevice,
+        (false, true) => PhotoDrawFailure::RejectAndRecoverDevice,
+        (_, false) => PhotoDrawFailure::RejectAndContinue,
+    }
+}
+
 pub(super) struct Scene {
     request: Weak<[PhotoPlane]>,
     rect: [f64; 4],
     scale: f64,
+    viewport: (u32, u32),
     uploads: Vec<(Weak<PhotoPixels>, IDCompositionSurface)>,
+}
+
+/// Returns true when the 2×2 linear transform maps source pixels 1:1 onto physical
+/// device pixels along cardinal axes (unrotated, flipped, or 90°/270° rotated).
+fn is_unit_axis_aligned(a0: [f32; 2], a1: [f32; 2]) -> bool {
+    const EPS: f32 = 1e-3;
+    let normal = (a0[0].abs() - 1.0).abs() <= EPS
+        && a0[1].abs() <= EPS
+        && a1[0].abs() <= EPS
+        && (a1[1].abs() - 1.0).abs() <= EPS;
+    let rotated = a0[0].abs() <= EPS
+        && (a0[1].abs() - 1.0).abs() <= EPS
+        && (a1[0].abs() - 1.0).abs() <= EPS
+        && a1[1].abs() <= EPS;
+    normal || rotated
 }
 
 /// DComp multiplies a row vector by a 3×2 matrix. Map the origin and both basis
@@ -159,11 +206,17 @@ fn matrix(
     let origin = map(0., 0.);
     let axis =
         |pt: [f64; 2], n: u32| std::array::from_fn(|i| ((pt[i] - origin[i]) / f64::from(n)) as f32);
-    let result = [
-        axis(map(1., 0.), size.0),
-        axis(map(0., 1.), size.1),
-        origin.map(|v| v as f32),
-    ];
+    let a0 = axis(map(1., 0.), size.0);
+    let a1 = axis(map(0., 1.), size.1);
+    // At 1:1 physical scale under fractional DPI (e.g. 175% with odd viewport height),
+    // a centered even-sized image lands on a half-pixel offset (e.g. -986.5) and causes
+    // DComp linear filtering to blur 1px details. Snap 1:1 origin to whole physical pixels.
+    let snapped_origin = if is_unit_axis_aligned(a0, a1) {
+        origin.map(|v| v.round() as f32)
+    } else {
+        origin.map(|v| v as f32)
+    };
+    let result = [a0, a1, snapped_origin];
     result
         .iter()
         .flatten()
@@ -181,6 +234,14 @@ fn clip_bounds(clip: RectF64, size: (u32, u32), scale: f64) -> Option<[f32; 4]> 
         snap(clip.y + clip.h, size.1),
     ];
     (bounds[0] < bounds[2] && bounds[1] < bounds[3]).then_some(bounds)
+}
+
+// The active pane is last, covering the whole viewport or its right half.
+// These logical edges come from the same GPUI measurement, before DPI rounding.
+fn matches_viewport(planes: &[PhotoPlane], [_, _, width, height]: [f64; 4]) -> bool {
+    planes.last().is_some_and(|plane| {
+        plane.clip.x + plane.clip.w == width && plane.clip.y + plane.clip.h == height
+    })
 }
 
 impl Renderer {
@@ -297,14 +358,25 @@ impl Renderer {
         pending: &Mutex<Requests>,
         planes: &Arc<[PhotoPlane]>,
     ) -> Result<()> {
-        let request = Arc::downgrade(planes);
-        if self.photos.as_ref().is_some_and(|s| {
-            s.request.ptr_eq(&request) && s.rect == layout.rect && s.scale == layout.scale
-        }) {
+        // Prepaint publishes the new viewport before the UI resizes the panes.
+        // Keep the last scene until the matching request wakes us. Clipping a
+        // stale right pane to a smaller window could reject both photo sources.
+        if !matches_viewport(planes, layout.rect) {
             return Ok(());
         }
-        let (ox, oy, viewport) =
-            physical_rect(layout.rect, layout.scale, client_pixel_size(self.hwnd));
+        let request = Arc::downgrade(planes);
+        let (ox, oy, viewport) = physical_rect(layout.rect, layout.scale, layout.client_size);
+        if self.photos.as_ref().is_some_and(|s| {
+            s.request.ptr_eq(&request)
+                && s.rect == layout.rect
+                && s.scale == layout.scale
+                && s.viewport == viewport
+        }) {
+            // Re-attach the DComp visual if a prior zero-area frame detached it.
+            // SAFETY: Only this render worker owns the DComp visual tree.
+            unsafe { self.attach_visual(true)? };
+            return Ok(());
+        }
         let mut uploads = Vec::with_capacity(planes.len() + 1);
         // SAFETY: Build a detached visual tree first. All resources belong to this DComp
         // device and stay on this thread. No partially built pane can obscure playback.
@@ -375,13 +447,17 @@ impl Renderer {
                 request,
                 rect: layout.rect,
                 scale: layout.scale,
+                viewport,
                 uploads,
             });
+            self.visual.SetTransform(None::<&IDCompositionTransform>)?;
+            self.visual.SetClip(None::<&IDCompositionClip>)?;
             self.visual.SetContent(None::<&IUnknown>)?;
             self.visual.RemoveAllVisuals()?;
             self.visual.SetOffsetX2(ox)?;
             self.visual.SetOffsetY2(oy)?;
             self.visual.AddVisual(&group, false, None)?;
+            self.attach_visual(false)?;
             self.comp.Commit()?;
         }
         Ok(())
@@ -399,7 +475,7 @@ impl Renderer {
             (r.planes.clone(), r.awaiting_present)
         };
         if !request.is_empty() {
-            self.layout = None;
+            self.presented = super::PresentedFrame::Empty;
             let result = if srgb {
                 // The previous mpv buffer predates this native scene and
                 // cannot satisfy its eventual return to playback. A frame
@@ -415,6 +491,11 @@ impl Renderer {
             match result {
                 Ok(()) => return Ok(Draw::Native),
                 Err(error) => {
+                    let failure =
+                        classify_photo_draw_error(srgb, is_device_lost(&error, &self._device));
+                    if failure == PhotoDrawFailure::RecoverDevice {
+                        return Err(error);
+                    }
                     if pending
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
@@ -430,7 +511,7 @@ impl Renderer {
                             photo_failed: true,
                         });
                     }
-                    if is_device_lost(&error, &self._device) {
+                    if failure == PhotoDrawFailure::RejectAndRecoverDevice {
                         return Err(error);
                     }
                 }
@@ -445,10 +526,9 @@ impl Renderer {
                     // fail and must not leave the unconverted photo on screen.
                     self.comp.Commit()?;
                 }
-                self.visual.SetContent(&self.swap)?;
             }
             self.photos = None;
-            self.layout = None;
+            self.presented = super::PresentedFrame::Empty;
         }
         Ok(if awaiting_present {
             Draw::Handoff(request)
@@ -480,6 +560,32 @@ mod tests {
     }
 
     #[test]
+    fn photo_matrix_snaps_centered_1to1_origin_to_whole_physical_pixels_under_fractional_dpi() {
+        // 4096×3072 centered at 1:1 in a 175% DPI viewport with odd physical height 1099px:
+        // physical origin_y = (1099 - 3072) / 2 = -986.5 would blur 1px horizontal bars.
+        let scale = 1.75;
+        let rect = RectF64 {
+            x: (1680.0 - 4096.0) / (2.0 * scale),
+            y: (1099.0 - 3072.0) / (2.0 * scale),
+            w: 4096.0 / scale,
+            h: 3072.0 / scale,
+        };
+        let result = matrix(
+            (4096, 3072),
+            OrientationTransform::IDENTITY,
+            OrientationTransform::IDENTITY,
+            rect,
+            scale,
+        )
+        .unwrap();
+        assert_eq!(result[0], [1.0, 0.0]);
+        assert_eq!(result[1], [0.0, 1.0]);
+        assert_eq!(result[2][0].fract(), 0.0);
+        assert_eq!(result[2][1].fract(), 0.0);
+        assert_eq!(result[2], [-1208.0, -986.0]);
+    }
+
+    #[test]
     fn photo_compare_clips_share_the_exact_edge_without_exceeding_the_viewport() {
         let left = RectF64 {
             x: 0.,
@@ -500,6 +606,50 @@ mod tests {
         assert!(!supports_display(None));
         assert!(!supports_display(Some("")));
         assert!(!supports_display(Some("private-display.icm")));
+    }
+
+    #[test]
+    fn restore_waits_for_matching_photo_panes_without_rejecting_their_sources() {
+        let pixels = crate::platform::photo_from_rgba(image::RgbaImage::new(1, 1)).unwrap();
+        let plane = |x, w, h| PhotoPlane {
+            pixels: pixels.clone(),
+            background: None,
+            clip: RectF64 { x, y: 0., w, h },
+            rect: RECT,
+            orientation: OrientationTransform::IDENTITY,
+        };
+        let mut requests = Requests::default();
+        let maximized = [0., 0., 1920., 1080.];
+        let restored = [20., 40., 800., 600.];
+        let old = [plane(0., 960., 1080.), plane(960., 960., 1080.)];
+        assert_eq!(requests.update(&old), (true, true));
+        assert!(matches_viewport(&requests.planes, maximized));
+        assert!(clip_bounds(old[1].clip, (800, 600), 1.).is_none());
+        assert!(!matches_viewport(&requests.planes, restored));
+
+        let current = [plane(0., 400., 600.), plane(400., 400., 600.)];
+        assert_eq!(requests.update(&current), (true, true));
+        assert!(matches_viewport(&requests.planes, restored));
+        assert!(!matches_viewport(&requests.planes, maximized));
+        assert_eq!(requests.update(&[plane(0., 800., 600.)]), (true, true));
+        assert!(matches_viewport(&requests.planes, restored));
+        assert!(!matches_viewport(&requests.planes, [0., 0., 800., 601.]));
+    }
+
+    #[test]
+    fn photo_direct_and_consecutive_mpv_loads_require_distinct_presentations() {
+        let mut requests = Requests::default();
+        assert!(requests.request_mpv(1));
+        let prior = requests.planes.clone();
+        assert!(!requests.request_mpv(1));
+        assert!(requests.awaiting_present);
+        assert!(requests.request_mpv(2));
+        requests.presented(&prior);
+        assert!(requests.awaiting_present);
+        let current = requests.planes.clone();
+        requests.presented(&current);
+        assert!(!requests.request_mpv(2));
+        assert!(!requests.awaiting_present);
     }
 
     #[test]
@@ -559,6 +709,7 @@ mod tests {
         assert_eq!(requests.update(single), (true, true));
         assert_eq!(requests.update(&[]), (true, true));
         assert!(requests.planes.is_empty());
+        assert!(requests.request_mpv(1));
         let prior = requests.planes.clone();
         assert!(requests.awaiting_present);
         assert_eq!(requests.update(&[]), (true, false));
@@ -566,10 +717,31 @@ mod tests {
         assert_eq!(requests.update(single), (true, true));
         assert!(!requests.awaiting_present);
         assert_eq!(requests.update(&[]), (true, true));
+        assert!(requests.request_mpv(2));
         requests.presented(&prior);
         assert!(requests.awaiting_present);
         let current = requests.planes.clone();
         requests.presented(&current);
         assert!(!requests.awaiting_present);
+    }
+
+    #[test]
+    fn device_lost_on_srgb_display_recovers_without_rejecting_native_photo() {
+        assert_eq!(
+            classify_photo_draw_error(true, true),
+            PhotoDrawFailure::RecoverDevice
+        );
+        assert_eq!(
+            classify_photo_draw_error(true, false),
+            PhotoDrawFailure::RejectAndContinue
+        );
+        assert_eq!(
+            classify_photo_draw_error(false, false),
+            PhotoDrawFailure::RejectAndContinue
+        );
+        assert_eq!(
+            classify_photo_draw_error(false, true),
+            PhotoDrawFailure::RejectAndRecoverDevice
+        );
     }
 }

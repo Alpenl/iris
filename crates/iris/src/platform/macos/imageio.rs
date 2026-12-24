@@ -103,6 +103,8 @@ unsafe extern "C" {
 }
 
 fn oriented_dimensions(src: *mut c_void) -> Option<(u32, u32)> {
+    // SAFETY: `src` is a live non-null `CGImageSourceRef` owned by the caller; `props` is
+    // checked non-null and released via `CFRelease` on every exit path.
     unsafe {
         let props = CGImageSourceCopyPropertiesAtIndex(src, 0, ptr::null());
         if props.is_null() {
@@ -156,6 +158,7 @@ impl PhotoPixels {
 
 impl Drop for PhotoPixels {
     fn drop(&mut self) {
+        // SAFETY: `PhotoPixels` owns a retained `CGImageRef` released exactly once on drop.
         unsafe { CGImageRelease(self.image) };
     }
 }
@@ -210,6 +213,8 @@ pub(crate) fn decode_photo(path: &Path, max_edge: u32) -> Option<PhotoPixels> {
 // sample the original, otherwise an embedded JPEG can silently limit zoom.
 fn imageio_pixels(path: &Path, max_dim: u32, viewport: bool) -> Option<PhotoPixels> {
     let bytes = path.as_os_str().as_bytes();
+    // SAFETY: `bytes` stays alive for `CFURLCreateFromFileSystemRepresentation`; `url` is
+    // released immediately after creating `src`, and `pixels_from_source` takes ownership of `src`.
     unsafe {
         let url = CFURLCreateFromFileSystemRepresentation(
             ptr::null(),
@@ -232,6 +237,8 @@ unsafe fn pixels_from_source(
     max_dim: u32,
     viewport: bool,
 ) -> Option<PhotoPixels> {
+    // SAFETY: Caller transfers one retained `CGImageSourceRef` (or null); every created
+    // CoreFoundation object (`num`, `opts`, `src`, and rejected `cg_img`) is released before return.
     unsafe {
         if src.is_null() {
             return None;
@@ -322,6 +329,8 @@ pub(in crate::platform) fn decode_thumbnail_imageio(
 pub(super) fn transfer_bgra(bytes: &[u8]) -> Option<image::RgbaImage> {
     use cocoa::base::{NO, id};
     use objc::{class, msg_send, sel, sel_impl};
+    // SAFETY: `bytes` outlives the autorelease pool and the `NSData` no-copy wrapper (`freeWhenDone: NO`);
+    // `src` is released on early exit or consumed by `pixels_from_source`.
     objc::rc::autoreleasepool(|| unsafe {
         let data: id = msg_send![class!(NSData), dataWithBytesNoCopy: bytes.as_ptr().cast::<c_void>() length: bytes.len() freeWhenDone: NO];
         if data.is_null() {
@@ -348,6 +357,8 @@ pub(super) fn transfer_bgra(bytes: &[u8]) -> Option<image::RgbaImage> {
 pub(super) fn straight_bgra(image: &PhotoPixels) -> Option<image::RgbaImage> {
     let cg_img = image.cg_image();
     let (w, h) = (image.size.0 as usize, image.size.1 as usize);
+    // SAFETY: `cg_img` is a retained `CGImageRef` of size `(w, h)`; `pixels` provides `w * h * 4`
+    // writable bytes matching the `w * 4` stride, and both `ctx` and `cs` are released before return.
     unsafe {
         // kCGImageAlphaNone (0), kCGImageAlphaNoneSkipLast (5), kCGImageAlphaNoneSkipFirst (6)
         // are guaranteed opaque; skip the post-draw unpremultiply pass for JPEG/HEIC/opaque photos.
@@ -430,6 +441,8 @@ pub(super) fn legacy_snapshot(number: u32, path: &Path) -> anyhow::Result<()> {
 /// The caller keeps the CGImage alive until the PNG has been finalized.
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(super) unsafe fn write_snapshot(image: *mut c_void, path: &Path) -> anyhow::Result<()> {
+    // SAFETY: Caller guarantees `image` is a valid `CGImageRef` for the duration of this call;
+    // all created CF objects (`url`, `ty`, `dest`) are checked and released before return.
     unsafe {
         let bytes = path.as_os_str().as_bytes();
         let url = CFURLCreateFromFileSystemRepresentation(

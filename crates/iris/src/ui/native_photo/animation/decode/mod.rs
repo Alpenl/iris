@@ -49,7 +49,7 @@ impl Frames {
     pub(super) fn has_profile(&self) -> bool {
         match &self.reader {
             Reader::Png(reader, _) => reader.info().icc_profile.is_some(),
-            Reader::Webp(_) => self.data[20] & 0x20 != 0,
+            Reader::Webp { has_icc, .. } => *has_icc,
             Reader::Gif(_) => false,
         }
     }
@@ -69,7 +69,7 @@ impl Frames {
         let patch = match &mut self.reader {
             Reader::Gif(reader) => gif_patch(reader)?,
             Reader::Png(reader, remaining) => png_patch(reader, remaining)?,
-            Reader::Webp(position) => webp::next(&self.data, position, self.canvas.dimensions())?,
+            Reader::Webp { pos, .. } => webp::next(&self.data, pos, self.canvas.dimensions())?,
         };
         self.restart = patch.last;
         if self.index == 1 && patch.last {
@@ -92,7 +92,7 @@ impl Frames {
 enum Reader {
     Gif(Box<gif::Decoder<Input>>),
     Png(Box<png::Reader<Input>>, u32),
-    Webp(usize),
+    Webp { pos: usize, has_icc: bool },
 }
 
 impl Reader {
@@ -137,7 +137,13 @@ impl Reader {
                 }
                 Some(Self::Png(Box::new(reader), count))
             }
-            image::ImageFormat::WebP => Some(Self::Webp(webp::first(bytes, size)?)),
+            image::ImageFormat::WebP => {
+                let header = webp::first(bytes, size)?;
+                Some(Self::Webp {
+                    pos: header.first_frame,
+                    has_icc: header.has_icc,
+                })
+            }
             _ => None,
         }
     }

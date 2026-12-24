@@ -91,7 +91,7 @@ impl CatalogController {
 
     pub(crate) fn invalidate_photo_filter(&mut self) -> bool {
         if self.photo_filter.active() {
-            self.built_rows_key = None;
+            self.cache.built_rows_key = None;
             true
         } else {
             false
@@ -124,13 +124,13 @@ impl CatalogController {
     /// in the original sort order. Membership follows the filtered rows, so text
     /// search, favorites and the user's current sort all remain in force.
     pub(super) fn step_from_excluded_photo(&self, current: &MediaUri, dir: isize) -> Option<usize> {
-        if !self.photo_filter.active() || self.photo_paths.is_empty() {
+        if !self.photo_filter.active() || self.cache.photo_paths.is_empty() {
             return None;
         }
         let source = if self.filter == MediaFilter::FavoritesOnly {
-            &self.favorite_items
+            self.favorite_items.as_slice()
         } else {
-            &self.sorted_source_items
+            self.cache.sorted_source_items.as_slice()
         };
         let anchor = source.iter().position(|item| &item.uri == current)?;
         let slots = self.uri_slots();

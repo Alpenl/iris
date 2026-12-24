@@ -11,8 +11,10 @@ from unittest.mock import patch
 
 if __package__:
     from . import photo_matrix as matrix
+    from ._script_loader import load_script
 else:
     import photo_matrix as matrix
+    from _script_loader import load_script
 
 
 def swatches(layout):
@@ -80,10 +82,7 @@ class Recipe(unittest.TestCase):
 class RenderMatrix(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        import runpy
-        scripts = Path(__file__).resolve().parent
-        with patch.object(sys, "path", [str(scripts), *sys.path]):
-            cls.ui = runpy.run_path(str(scripts / "test-photo-matrix.py"))
+        cls.ui = load_script("test-photo-matrix.py")
 
     @staticmethod
     def view(item, layout):
@@ -114,6 +113,19 @@ class RenderMatrix(unittest.TestCase):
         self.assertNotIn("image-67", fixtures)  # missing.png
         self.assertIn("manifest", fixtures)
         self.assertEqual(len(fixtures), 72)
+
+    def test_windows_tiff_matrix_requires_native_pixels(self):
+        row = self.rows["valid/exif/o6.tiff"]
+        with patch.dict(row, native=False, source=None, output=None), self.assertRaisesRegex(ValueError, "TIFF fallback"):
+            self.ui["verify_observations"](self.data, "windows")
+
+    def test_windows_requires_native_panorama_pixels(self):
+        with self.assertRaisesRegex(ValueError, "panorama fallback"):
+            self.ui["verify_observations"](self.data, "windows")
+        for name, size, output in [("tall", [400, 40000], [10, 1024]), ("wide", [40000, 400], [1024, 10])]:
+            self.rows[f"valid/large/{name}.png"].update(native=True, source=size, output=output)
+        self.rows["valid/channels/cmyk.jpg"]["reference"] = None
+        self.ui["verify_observations"](self.data, "windows")
 
     def test_incomplete_evidence_and_substituted_frames_fail(self):
         for row, changes in [

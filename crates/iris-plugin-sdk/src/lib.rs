@@ -13,6 +13,7 @@ pub mod source;
 pub mod testing;
 pub mod ui;
 pub mod window;
+pub mod workbench_view;
 
 #[cfg(target_arch = "wasm32")]
 pub mod guest;

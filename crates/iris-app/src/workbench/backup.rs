@@ -199,10 +199,11 @@ impl WorkbenchController {
         }
 
         let next_settings = parsed.settings;
-        let staged_keymap = parsed.keymap.map(|(scheme, overrides)| {
+        let staged_keymap = parsed.keymap.map(|validated| {
             let mut candidate = self.keymap.clone();
-            candidate.scheme = scheme;
-            candidate.overrides = overrides;
+            candidate.scheme = validated.scheme;
+            candidate.overrides = validated.overrides;
+            candidate.extra_bindings = validated.extra_bindings;
             candidate
         });
         let staged_locations = parsed.bookmarks.map(|bookmarks| {
@@ -260,7 +261,7 @@ impl WorkbenchController {
         result.map_err(|cause| protect_failure(cause, self, locations))?;
 
         let prev_locale = self.settings.locale;
-        let prev_on_top = self.settings.always_on_top;
+        let prev_on_top = self.settings.always_on_top_mode;
         let mut changes = WorkbenchDomainChanges::empty();
         let mut summary = BackupSummary::default();
         let mut settings_changed = false;
@@ -281,13 +282,14 @@ impl WorkbenchController {
             if self.settings.locale != prev_locale {
                 changes.locale_changed = true;
             }
-            if self.settings.always_on_top != prev_on_top {
-                changes.always_on_top_changed = Some(self.settings.always_on_top);
+            if self.settings.always_on_top_mode != prev_on_top {
+                changes.always_on_top_changed =
+                    Some(self.settings.always_on_top_mode.should_pin(false));
             }
         }
 
         if let Some(km) = staged_keymap {
-            summary.keymap_override_count = Some(km.overrides.len());
+            summary.keymap_override_count = Some(km.custom_target_count());
             self.keymap = km;
             changes.changed = true;
             changes.keymap_changed = true;
@@ -599,7 +601,7 @@ mod tests {
             uri: MediaUri::Local(PathBuf::from("/kept")),
             folder_id: None,
         };
-        loc_km.add_bookmark(kept_bm.clone());
+        loc_km.add_bookmark(kept_bm.clone()).unwrap();
 
         std::fs::remove_file(&km_fail_keymap).unwrap();
         std::fs::create_dir_all(&km_fail_keymap).unwrap();
@@ -631,7 +633,7 @@ mod tests {
         let _ = wb_loc.set_theme_id("nord");
         let _ = wb_loc.set_keymap_scheme(KeymapScheme::MpvClassic);
         let mut loc_fail = LocationStore::load_from(&loc_fail_locations);
-        loc_fail.add_bookmark(kept_bm.clone());
+        loc_fail.add_bookmark(kept_bm.clone()).unwrap();
 
         std::fs::remove_file(&loc_fail_locations).unwrap();
         std::fs::create_dir_all(&loc_fail_locations).unwrap();
@@ -831,7 +833,7 @@ mod tests {
         let mut live = super::WorkbenchController::from_loaded(
             SettingsLoad {
                 settings: Settings::default(),
-                write_blocked: false,
+                write_guard: iris_core::write_guard::WriteGuard::default(),
                 error: None,
             },
             Keymap::default(),

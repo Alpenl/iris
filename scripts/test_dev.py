@@ -70,7 +70,7 @@ class Commands(unittest.TestCase):
         def preview(*args):
             return subprocess.check_output(
                 [sys.executable, "-B", str(root / "scripts/dev.py"), "check", "--dry-run", *args],
-                cwd=root.parent, env=env, text=True,
+                cwd=root.parent, env=env, text=True, encoding="utf-8", errors="replace",
             )
 
         git("init", "-q")

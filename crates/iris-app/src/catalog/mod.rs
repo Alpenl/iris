@@ -1,7 +1,7 @@
 //! Headless [`CatalogController`] vertical slice: single authoritative owner of
 //! directory catalog browsing, filter/sort/search state, monotonic async request
 //! generations, cross-source [`PlayQueue`], pinned [`LocationStore`] bookmarks,
-//! and [`Store`] persistence (`last_save`, flush intents, and completion receipts).
+//! and [`Store`] persistence (event-driven flush intents and completion receipts).
 //!
 //! Intentionally free of `gpui` types (`RenderImage`, `Task`, `UniformListScrollHandle`),
 //! window visibility flags, and UI repaint scheduling policies.
@@ -17,7 +17,6 @@ mod taken;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
 
 use iris_base::net::http_client::HttpCancel;
 use iris_core::bookmarks::{LocationStore, PinnedBookmark};
@@ -31,12 +30,13 @@ use iris_core::media_uri::MediaUri;
 use iris_core::store::{QueueStore, Store};
 
 use crate::plugins::{ActiveSource, PluginController};
+use crate::state_util::{ShufflePlan, SingleFlightSlot};
 
 pub use navigation::{
     BookmarkAction, DirectStreamTarget, OpenBatchPlan, OpenMediaBatchAction, StepAction,
-    can_step_queue, parse_direct_stream_input, plan_open_paths, resolve_queue_paths,
+    StepOptions, can_step_queue, parse_direct_stream_input, plan_open_paths, resolve_queue_paths,
 };
-pub use persistence::{SAVE_EVERY, StoreFlushIntent, StoreFlushReceipt};
+pub use persistence::{StoreFlushIntent, StoreFlushReceipt};
 pub use photo_filter::{PhotoColorFilter, PhotoFilter, PhotoRatingFilter};
 pub use photo_prefetch::{
     CachedPhotoEntry, DEFAULT_PHOTO_CACHE_BYTES, PhotoPrefetchPlan, PhotoPrefetchRole,
@@ -92,10 +92,101 @@ impl CatalogCounts {
 #[derive(Debug, Default)]
 struct PlaySource {
     title: String,
-    items: Vec<CatalogItem>,
+    items: Arc<Vec<CatalogItem>>,
+    offset: usize,
     positions: HashMap<MediaUri, usize>,
-    shuffle_seed: u64,
-    shuffle_plan: Vec<usize>,
+    shuffle: ShufflePlan,
+}
+
+impl PlaySource {
+    fn slice(&self) -> &[CatalogItem] {
+        self.items.get(self.offset..).unwrap_or(&[])
+    }
+}
+
+/// Tagged storage backing [`CatalogController::items`]: either borrows `sorted_source_items`
+/// directly (unfiltered `All` view) or owns a filtered subset.
+#[derive(Default)]
+enum FilteredItems {
+    #[default]
+    Source,
+    Owned(Vec<CatalogItem>),
+}
+
+/// Derived row, count, filmstrip, and lookup caches rebuilt from the active source and filters.
+struct CatalogRowCache {
+    rows: Vec<DirRow>,
+    filtered: FilteredItems,
+    playable_indices: Vec<usize>,
+    uri_slots: OnceLock<HashMap<MediaUri, CatalogItemSlot>>,
+    playable_count: usize,
+    current_playable_number: Option<usize>,
+    sorted_source_items: Arc<Vec<CatalogItem>>,
+    local_source_rev: u64,
+    built_source_base: Option<BuiltSourceBase>,
+    built_source_key: Option<BuiltSourceKey>,
+    built_rows_key: Option<BuiltRowsKey>,
+    photo_paths: Vec<PathBuf>,
+    filmstrip_index: usize,
+    counts: CatalogCounts,
+}
+
+impl CatalogRowCache {
+    fn new(favorite_count: usize) -> Self {
+        Self {
+            rows: Vec::new(),
+            filtered: FilteredItems::Owned(Vec::new()),
+            playable_indices: Vec::new(),
+            uri_slots: OnceLock::new(),
+            playable_count: 0,
+            current_playable_number: None,
+            sorted_source_items: Arc::new(Vec::new()),
+            local_source_rev: 0,
+            built_source_base: None,
+            built_source_key: None,
+            built_rows_key: None,
+            photo_paths: Vec::new(),
+            filmstrip_index: 0,
+            counts: CatalogCounts {
+                favorite: favorite_count,
+                ..CatalogCounts::default()
+            },
+        }
+    }
+
+    fn items(&self) -> &[CatalogItem] {
+        match &self.filtered {
+            FilteredItems::Source => self.sorted_source_items.as_slice(),
+            FilteredItems::Owned(items) => items,
+        }
+    }
+
+    fn invalidate_uri_slots(&mut self) {
+        self.uri_slots = OnceLock::new();
+    }
+}
+
+/// Generation-fenced and coalescing async job trackers owned by [`CatalogController`].
+struct CatalogJobs {
+    local_refresh: SingleFlightSlot<PathBuf>,
+    favorite_scan: SingleFlightSlot<()>,
+    capture_sort: taken::CaptureSortTracker,
+    remote_load: Option<RemoteLoadCancel>,
+    remote_work_slot: Arc<futures::lock::Mutex<()>>,
+    flush: StoreFlushState,
+}
+
+impl Default for CatalogJobs {
+    fn default() -> Self {
+        Self {
+            local_refresh: SingleFlightSlot::default(),
+            favorite_scan: SingleFlightSlot::default(),
+            capture_sort: taken::CaptureSortTracker::default(),
+            remote_load: None,
+            remote_work_slot: Arc::new(futures::lock::Mutex::new(())),
+            flush: StoreFlushState::default(),
+        }
+    }
 }
 
 /// Where playback returns once queued items that cut in (插队) have all played, or when
@@ -152,59 +243,32 @@ pub struct CatalogController {
     sort_order: SortOrder,
     plugin_sort_override: Option<(SortBy, SortOrder)>,
     search_query: String,
-    rows: Vec<DirRow>,
-    items: Vec<CatalogItem>,
-    playable_indices: Vec<usize>,
-    catalog_shuffle_seed: u64,
-    catalog_shuffle_plan: Vec<usize>,
+    cache: CatalogRowCache,
+    catalog_shuffle: ShufflePlan,
     play_source: Option<PlaySource>,
     queue_return: Option<QueueReturn>,
     queue_played: Vec<QueueItem>,
-    uri_slots: OnceLock<HashMap<MediaUri, CatalogItemSlot>>,
-    playable_count: usize,
-    current_playable_number: Option<usize>,
-    sorted_source_items: Vec<CatalogItem>,
-    capture_sort: taken::CaptureSort,
-    local_source_rev: u64,
-    built_source_base: Option<BuiltSourceBase>,
-    built_source_key: Option<BuiltSourceKey>,
-    built_rows_key: Option<BuiltRowsKey>,
     favorite_uris: Vec<MediaUri>,
     favorite_items: Vec<CatalogItem>,
-    photo_paths: Vec<PathBuf>,
-    filmstrip_index: usize,
-    counts: CatalogCounts,
-    dir_generation: u64,
-    active_local_refresh: Option<(u64, PathBuf)>,
-    favorite_scan_generation: u64,
-    favorite_scan_in_flight: Option<u64>,
-    remote_load: Option<RemoteLoadCancel>,
-    remote_work_slot: Arc<futures::lock::Mutex<()>>,
+    jobs: CatalogJobs,
     queue: PlayQueue,
     queue_before_privacy: Option<PlayQueue>,
+    current_media_private: bool,
     queue_store: QueueStore,
     locations: LocationStore,
     store: Store,
-    last_save: Instant,
-    flush_state: StoreFlushState,
     locale: UiLocale,
 }
 
 impl CatalogController {
     /// Loads [`LocationStore`] and [`Store`] from the default application data directory.
-    pub fn load(
-        sidebar_mode: SidebarMode,
-        sort_by: SortBy,
-        sort_order: SortOrder,
-        now: Instant,
-    ) -> Self {
+    pub fn load(sidebar_mode: SidebarMode, sort_by: SortBy, sort_order: SortOrder) -> Self {
         Self::with_stores(
             LocationStore::load(),
             Store::load(),
             sidebar_mode,
             sort_by,
             sort_order,
-            now,
         )
     }
 
@@ -216,7 +280,6 @@ impl CatalogController {
         sidebar_mode: SidebarMode,
         sort_by: SortBy,
         sort_order: SortOrder,
-        now: Instant,
     ) -> Self {
         let favorites = store.favorites();
         let favorite_count = favorites.len();
@@ -236,44 +299,20 @@ impl CatalogController {
             sort_order,
             plugin_sort_override: None,
             search_query: String::new(),
-            rows: Vec::new(),
-            items: Vec::new(),
-            playable_indices: Vec::new(),
-            catalog_shuffle_seed: 0,
-            catalog_shuffle_plan: Vec::new(),
+            cache: CatalogRowCache::new(favorite_count),
+            catalog_shuffle: ShufflePlan::default(),
             play_source: None,
             queue_return: None,
             queue_played: Vec::new(),
-            uri_slots: OnceLock::new(),
-            playable_count: 0,
-            current_playable_number: None,
-            sorted_source_items: Vec::new(),
-            capture_sort: Default::default(),
-            local_source_rev: 0,
-            built_source_base: None,
-            built_source_key: None,
-            built_rows_key: None,
             favorite_uris: favorites,
             favorite_items: Vec::new(),
-            photo_paths: Vec::new(),
-            filmstrip_index: 0,
-            counts: CatalogCounts {
-                favorite: favorite_count,
-                ..CatalogCounts::default()
-            },
-            dir_generation: 0,
-            active_local_refresh: None,
-            favorite_scan_generation: 0,
-            favorite_scan_in_flight: None,
-            remote_load: None,
-            remote_work_slot: Arc::new(futures::lock::Mutex::new(())),
+            jobs: CatalogJobs::default(),
             queue,
             queue_before_privacy: None,
+            current_media_private: false,
             queue_store,
             locations,
             store,
-            last_save: now,
-            flush_state: StoreFlushState::default(),
             locale: UiLocale::default(),
         }
     }
@@ -297,6 +336,11 @@ impl CatalogController {
     pub fn set_sidebar_mode(&mut self, mode: SidebarMode) {
         self.sidebar_mode = mode;
         self.sidebar_mode_explicit = true;
+    }
+
+    /// Restores a previously active sidebar mode without latching `sidebar_mode_explicit`.
+    pub(crate) fn restore_sidebar_mode(&mut self, mode: SidebarMode) {
+        self.sidebar_mode = mode;
     }
 
     /// Applies the default page rule when opening the sidebar without an explicit user or
@@ -348,19 +392,19 @@ impl CatalogController {
     }
 
     pub fn rows(&self) -> &[DirRow] {
-        &self.rows
+        &self.cache.rows
     }
 
     pub fn items(&self) -> &[CatalogItem] {
-        &self.items
+        self.cache.items()
     }
 
     pub fn playable_count(&self) -> usize {
-        self.playable_count
+        self.cache.playable_count
     }
 
     pub fn current_playable_number(&self) -> Option<usize> {
-        self.current_playable_number
+        self.cache.current_playable_number
     }
 
     pub fn favorite_items(&self) -> &[CatalogItem] {
@@ -368,27 +412,27 @@ impl CatalogController {
     }
 
     pub fn photo_paths(&self) -> &[PathBuf] {
-        &self.photo_paths
+        &self.cache.photo_paths
     }
 
     pub fn filmstrip_index(&self) -> usize {
-        self.filmstrip_index
+        self.cache.filmstrip_index
     }
 
     pub fn counts(&self) -> CatalogCounts {
-        self.counts
+        self.cache.counts
     }
 
     pub fn dir_generation(&self) -> u64 {
-        self.dir_generation
+        self.jobs.local_refresh.generation()
     }
 
     pub fn favorite_scan_generation(&self) -> u64 {
-        self.favorite_scan_generation
+        self.jobs.favorite_scan.generation()
     }
 
     pub fn is_favorite_scan_in_flight(&self) -> bool {
-        self.favorite_scan_in_flight.is_some()
+        self.jobs.favorite_scan.is_active()
     }
 
     pub fn queue(&self) -> &PlayQueue {
@@ -407,29 +451,25 @@ impl CatalogController {
         &self.store
     }
 
-    pub fn last_save(&self) -> Instant {
-        self.last_save
-    }
-
     pub fn has_remote_load(&self) -> bool {
-        self.remote_load.is_some()
+        self.jobs.remote_load.is_some()
     }
 
     /// Starts a tracked remote stream preparation, cancelling any superseded load and
     /// returning its cancellation token plus the serialized header-probe mutex.
     pub fn begin_remote_load(&mut self) -> (HttpCancel, Arc<futures::lock::Mutex<()>>) {
         let cancel = HttpCancel::default();
-        self.remote_load = Some(RemoteLoadCancel(cancel.clone()));
-        (cancel, Arc::clone(&self.remote_work_slot))
+        self.jobs.remote_load = Some(RemoteLoadCancel(cancel.clone()));
+        (cancel, Arc::clone(&self.jobs.remote_work_slot))
     }
 
     /// Cancels any active remote stream preparation and returns `true` if one was active.
     pub fn cancel_remote_load(&mut self) -> bool {
-        self.remote_load.take().is_some()
+        self.jobs.remote_load.take().is_some()
     }
 
     pub fn remote_work_slot(&self) -> &Arc<futures::lock::Mutex<()>> {
-        &self.remote_work_slot
+        &self.jobs.remote_work_slot
     }
 
     /// Splits mutable borrows of [`Store`] and [`ActiveSource`] for [`crate::PluginContext`],
@@ -448,7 +488,7 @@ impl CatalogController {
         let out = op(&mut self.store, &mut self.active_source);
         if was_plugin && self.active_source.is_local() {
             self.plugin_sort_override = None;
-            self.built_rows_key = None;
+            self.cache.built_rows_key = None;
             self.bump_dir_generation();
         }
         self.reconcile_plugin_store_edits();
@@ -456,9 +496,7 @@ impl CatalogController {
     }
 
     pub(crate) fn bump_dir_generation(&mut self) -> u64 {
-        self.dir_generation = self.dir_generation.wrapping_add(1);
-        self.active_local_refresh = None;
-        self.dir_generation
+        self.jobs.local_refresh.invalidate()
     }
 
     /// Share the immutable listing across sibling opens. A refresh publishes a
@@ -477,14 +515,9 @@ impl CatalogController {
         self.store.refresh_from_disk();
         self.invalidate_photo_filter();
         self.reconcile_plugin_store_edits();
-        let next_favs = self.store.favorites();
-        let favs_changed = self.favorite_uris != next_favs;
+        let favs_changed = self.sync_favorites_from_store();
         if favs_changed {
-            self.favorite_uris = next_favs;
-            self.counts.favorite = self.favorite_uris.len();
-            self.favorite_scan_generation = self.favorite_scan_generation.wrapping_add(1);
-            self.favorite_scan_in_flight = None;
-            self.built_rows_key = None;
+            self.cache.built_rows_key = None;
         }
         favs_changed
     }

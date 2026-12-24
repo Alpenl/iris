@@ -10,10 +10,13 @@ use std::sync::Arc;
 use anyhow::{Result, ensure};
 
 use crate::library::Kind;
-use crate::settings::{MAX_SUB_POS, MIN_SUB_POS};
+use crate::settings::{
+    DEFAULT_MAX_VOLUME, MAX_AUDIO_DELAY, MAX_SPEED, MAX_SUB_DELAY, MAX_SUB_POS, MIN_SPEED,
+    MIN_SUB_POS,
+};
 
 use super::super::enhance::ExternalTrack;
-use super::super::model::{SessionEvent, SessionUpdate, TrackKind};
+use super::super::model::{ScreenshotCompletion, SessionEvent, SessionUpdate, TrackKind};
 use super::super::mpv_path;
 use super::{EnhancementView, LoadedTransport, MediaSourceState, MpvOp, PlayerMachine};
 
@@ -41,7 +44,7 @@ impl PlayerMachine {
             anyhow::bail!("subtitle attachment requires loaded video or audio media");
         };
         ensure!(
-            self.state.loaded && matches!(identity.kind, Kind::Video | Kind::Audio),
+            matches!(identity.kind, Kind::Video | Kind::Audio),
             "subtitle attachment requires loaded video or audio media"
         );
         let in_flight_scoped = matches!(
@@ -64,7 +67,7 @@ impl PlayerMachine {
         has_pending_plugin_adds: bool,
         has_any_plugin_tracks: bool,
     ) -> Vec<MpvOp> {
-        if !self.state.loaded || has_pending_plugin_adds {
+        if has_pending_plugin_adds {
             return Vec::new();
         }
         let MediaSourceState::Loaded {
@@ -147,7 +150,19 @@ impl PlayerMachine {
         let mut reattach = Vec::new();
         match event {
             SessionEvent::Seek | SessionEvent::QueueOverflow | SessionEvent::PlaybackRestart => {}
-            SessionEvent::CommandReply { id, .. } => {
+            SessionEvent::CommandReply { id, error } => {
+                if let Some(pos) = self
+                    .pending_screenshots
+                    .iter()
+                    .position(|p| p.barrier_receipt.is_none() && p.id == *id)
+                {
+                    let pending = self.pending_screenshots.remove(pos);
+                    self.completed_screenshots.push(ScreenshotCompletion {
+                        id: pending.id,
+                        path: pending.path,
+                        error: (*error < 0).then_some(*error),
+                    });
+                }
                 let scoped_done = match &mut self.source {
                     MediaSourceState::Loaded {
                         transport: LoadedTransport::PluginScoped { in_flight_adds, .. },
@@ -166,10 +181,10 @@ impl PlayerMachine {
                 }
             }
             SessionEvent::Position(v) => {
-                self.state.time_pos = *v;
+                self.state.time_pos = if v.is_finite() { v.max(0.) } else { 0. };
             }
             SessionEvent::Duration(v) => {
-                self.state.duration = if v.is_finite() { *v } else { 0. };
+                self.state.duration = if v.is_finite() { v.max(0.) } else { 0. };
                 ops.extend(self.reconcile_direct_remote_live());
             }
             SessionEvent::Seekable(v) => {
@@ -179,14 +194,26 @@ impl PlayerMachine {
             SessionEvent::Paused(v) => {
                 self.state.paused = *v;
                 if !*v {
-                    self.source.set_eof_paused(false);
+                    self.set_eof_paused(false);
                 }
             }
-            SessionEvent::Volume(v) => self.state.volume = *v,
+            SessionEvent::Volume(v) => {
+                if v.is_finite() {
+                    let max = self.state.max_volume.max(DEFAULT_MAX_VOLUME);
+                    self.state.volume = v.clamp(0., max);
+                }
+            }
             SessionEvent::Muted(v) => self.state.muted = *v,
-            SessionEvent::Speed(v) => self.state.speed = *v,
-            SessionEvent::Width(v) => self.state.video_size.0 = *v,
-            SessionEvent::Height(v) => self.state.video_size.1 = *v,
+            SessionEvent::Speed(v) => {
+                if v.is_finite() {
+                    self.state.speed = v.clamp(MIN_SPEED, MAX_SPEED);
+                }
+            }
+            SessionEvent::Width(v) if *v > 0 => self.state.video_size.0 = *v,
+            SessionEvent::Width(_) => {}
+            SessionEvent::Height(v) if *v > 0 => self.state.video_size.1 = *v,
+            SessionEvent::Height(_) => {}
+            SessionEvent::VideoCodec(v) => self.state.video_codec.clone_from(v),
             SessionEvent::Hardware(v) => self.state.hwdec.clone_from(v),
             SessionEvent::Subtitles(v) => self.state.subs_visible = *v,
             SessionEvent::SubtitleTrack(v) => {
@@ -212,13 +239,16 @@ impl PlayerMachine {
                 }
             }
             SessionEvent::SubDelay(v) => {
-                self.state.sub_delay = if v.is_finite() { *v } else { 0. };
+                if v.is_finite() {
+                    self.state.sub_delay = v.clamp(-MAX_SUB_DELAY, MAX_SUB_DELAY);
+                }
             }
             SessionEvent::SubPos(v) => self.state.sub_pos = (*v).clamp(MIN_SUB_POS, MAX_SUB_POS),
+            SessionEvent::SubTextChanged(v) => self.state.current_sub_text.clone_from(v),
             SessionEvent::Ended(v) => {
                 self.state.ended = *v;
                 if *v {
-                    self.source.set_eof_paused(true);
+                    self.set_eof_paused(true);
                 }
             }
             SessionEvent::Audio(v) => {
@@ -237,7 +267,9 @@ impl PlayerMachine {
                 }
             }
             SessionEvent::AudioDelay(v) => {
-                self.state.audio_delay = if v.is_finite() { *v } else { 0. };
+                if v.is_finite() {
+                    self.state.audio_delay = v.clamp(-MAX_AUDIO_DELAY, MAX_AUDIO_DELAY);
+                }
             }
             SessionEvent::Rotation(v) => self.state.rotation = *v,
             SessionEvent::SourceRotation(_) => {}
@@ -246,7 +278,10 @@ impl PlayerMachine {
             SessionEvent::AbEnd(v) => self.state.ab_end = *v,
             SessionEvent::Chapter(v) => {
                 if !enh.has_timeline_owner {
-                    self.state.current_chapter = *v;
+                    // mpv uses -1 for "before the first chapter". Keep
+                    // malformed lower values from leaking into navigation and
+                    // snapshots as arbitrary negative chapter indexes.
+                    self.state.current_chapter = (*v).max(-1);
                 }
             }
             SessionEvent::ChaptersChanged => {
@@ -271,7 +306,7 @@ impl PlayerMachine {
             SessionEvent::AudioDevices(_) => {}
             SessionEvent::Reconfigured => ops.push(MpvOp::SyncVideoParams),
             SessionEvent::Error(code) => {
-                self.transition_to_failed(super::FailedEnhancements::default());
+                self.transition_to_failed(super::FailedEnhancements::default(), 0);
                 ops.push(MpvOp::LogError(*code));
             }
         }
@@ -334,6 +369,8 @@ fn property_coalesce_slot(event: &SessionEvent) -> Option<u8> {
         SessionEvent::SubPos(_) => Some(22),
         SessionEvent::AudioDelay(_) => Some(23),
         SessionEvent::Seekable(_) => Some(24),
+        SessionEvent::SubTextChanged(_) => Some(25),
+        SessionEvent::VideoCodec(_) => Some(26),
         // Lifecycle barriers (`Loaded`, `Ended`, `Paused`, `Seek`, `CommandReply`,
         // `Hardware`, `Audio`, `SubtitleTrack`, `Reconfigured`, `QueueOverflow`, `Error`)
         // preserve exact ordering and are never coalesced across.

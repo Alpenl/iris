@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
-"""Iris protocol-2 plugin developer CLI: scaffold (`init`), package (`pack`),
-and trigger devtools hot-reload (`reload` / `open`) over `IRIS_CONTROL`.
+"""Iris protocol-2 plugin developer CLI: scaffold (`init`), validate (`check`),
+package (`pack`), preview in an isolated profile (`preview`), and trigger devtools
+hot-reload (`reload` / `open`) over `IRIS_CONTROL`.
+
+`check` and `pack` run the canonical Rust validator (the same `iris-api` contracts the
+host loader enforces). When it is disabled or unavailable the result is reported as
+`UNVERIFIED`, never as a verified pass.
 
 Zero third-party dependencies (Python 3.11+ standard library only).
 """
@@ -11,9 +16,13 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
+import time
 import tomllib
 import zipfile
 
@@ -24,7 +33,7 @@ ROOT = SCRIPT_DIR.parent
 
 PROTOCOL_VERSION = 2
 ABI_VERSION = 2
-PLUGIN_API_VERSION = "0.0.2"
+PLUGIN_API_VERSION = "0.1.1"
 MESSAGE_LIMIT = 64 * 1024
 WASM_LIMIT = 16 * 1024 * 1024
 EXPANDED_LIMIT = 64 * 1024 * 1024
@@ -33,6 +42,10 @@ ENTRY_LIMIT = 1024
 WASM_MAGIC = b"\x00asm\x01\x00\x00\x00"
 ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 PINNED_TOOLCHAIN = "1.100.0"
+TEMPLATES = ("basic", "source", "theme", "workbench")
+WASM_TEMPLATES = ("basic", "source")
+VALIDATOR_EXAMPLE = "validate-manifest"
+VERIFIED, REJECTED, UNVERIFIED = "VERIFIED", "REJECTED", "UNVERIFIED"
 
 KNOWN_CAPABILITIES = frozenset({
     "read_state",
@@ -52,6 +65,8 @@ KNOWN_CAPABILITIES = frozenset({
     "net_http",
     "net_ws",
     "net_tcp",
+    "read_chapters",
+    "subtitle_translate",
 })
 
 _RESERVED_STEMS = frozenset({"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"})
@@ -108,13 +123,27 @@ def validate_archive_path(name: str) -> None:
 MANIFEST_FIELDS = {
     "plugin": """id name version protocol abi api_version author description entry permissions network
                  commands sources source_provider theme url_patterns sensitive_keys subscribe_events
-                 settings_command_id preset""",
+                 settings_command_id preset workbench locales subtitle_transfer component_slots
+                 auto_rules""",
     "network": "net_public net_hosts public_ports tcp_targets",
     "host_rule": "host schemes ports",
     "commands": "id title subtitle shortcut_hint context_menu",
     "sources": "id name subtitle icon badge supports_search requires_auth auth_command_id configurable removable",
     "source_provider": "label short_name add_command_id",
+    "workbench": "view window icons auxiliary",
+    "workbench.window": "frame initial_size",
+    "workbench.auxiliary": "id view initial_size",
+    "locales": "default_locale files",
+    "subtitle_transfer": "mode endpoints max_payload_bytes disclosure",
+    "component_slots": "id slot_kind view title",
+    "auto_rules": "id title description controls default_enabled",
 }
+
+
+def _has_declarative_contribution(manifest: dict) -> bool:
+    """Mirror `Manifest::validate`: an entry-less package must contribute declarative UI."""
+    return (any(manifest.get(key) is not None for key in ("theme", "preset", "workbench"))
+            or bool(manifest.get("component_slots")))
 
 
 # Keep the serialized Rust type beside each declarative field. The standalone
@@ -216,13 +245,19 @@ def _check_fields(value, section):
 
 def _validate_manifest_fields(manifest):
     _check_fields(manifest, "plugin")
-    for section in ("source_provider", "theme", "preset"):
+    for section in ("source_provider", "theme", "preset", "workbench", "locales", "subtitle_transfer"):
         if manifest.get(section) is not None:
             _check_fields(manifest[section], section)
+    workbench = manifest.get("workbench") or {}
+    if workbench.get("window") is not None:
+        _check_fields(workbench["window"], "workbench.window")
     network = manifest.get("network", {})
     _check_fields(network, "network")
     for parent, key, section in ((manifest, "sources", "sources"), (manifest, "commands", "commands"),
-                                 (network, "net_hosts", "host_rule"), (network, "tcp_targets", "host_rule")):
+                                 (network, "net_hosts", "host_rule"), (network, "tcp_targets", "host_rule"),
+                                 (workbench, "auxiliary", "workbench.auxiliary"),
+                                 (manifest, "component_slots", "component_slots"),
+                                 (manifest, "auto_rules", "auto_rules")):
         values = parent.get(key, [])
         if not isinstance(values, list):
             raise ValueError(f"{key} must be a list")
@@ -237,33 +272,68 @@ def _unique_object(pairs):
     return value
 
 
+def _reject_json_constant(token: str):
+    raise ValueError(f"non-standard JSON constant not allowed: {token}")
+
+
+def _has_disallowed_single_line_char(text: str) -> bool:
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or (0x80 <= code <= 0x9F) or (0x202A <= code <= 0x202E) or (0x2066 <= code <= 0x2069):
+            return True
+    return False
+
+
+def compatible_api(required, host=PLUGIN_API_VERSION):
+    """Mirror iris_api::check_api_compatibility for standalone, Rust-free packaging."""
+    def parse(raw):
+        if not isinstance(raw, str) or len(raw) > 32 or not re.fullmatch(
+                r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", raw):
+            return None
+        parts = tuple(map(int, raw.split(".")))
+        return parts if max(parts) < 2**64 else None
+
+    def floor(api):
+        major, minor, _ = api
+        if major:
+            return (major, 0, 0)
+        if minor == 1:
+            return (0, 0, 3)
+        return (0, minor, 0) if minor else api
+
+    plugin, current = parse(required), parse(host)
+    return bool(plugin and current and plugin <= current and floor(plugin) == floor(current))
+
+
 def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
     if not isinstance(manifest, dict):
         raise ValueError("plugin.json must be a JSON object")
     if (type(manifest.get("protocol")) is not int or manifest["protocol"] != PROTOCOL_VERSION
             or type(manifest.get("abi")) is not int or manifest["abi"] != ABI_VERSION):
         raise ValueError(f"manifest must declare protocol={PROTOCOL_VERSION} and abi={ABI_VERSION}")
-    if manifest.get("api_version") != PLUGIN_API_VERSION:
-        raise ValueError(f"manifest must declare api_version={PLUGIN_API_VERSION}")
+    if not compatible_api(manifest.get("api_version")):
+        raise ValueError(f"manifest must declare api_version compatible with {PLUGIN_API_VERSION}")
     _validate_manifest_fields(manifest)
     validate_plugin_id(manifest.get("id", ""), allow_official=allow_official)
     name = manifest.get("name")
     if not isinstance(name, str) or not name.strip() or len(name.encode("utf-8")) > 256:
         raise ValueError("manifest 'name' must be a non-empty string (<= 256 UTF-8 bytes)")
-    if any(ord(ch) < 32 for ch in name):
-        raise ValueError("manifest 'name' must be a single line without control characters")
+    if _has_disallowed_single_line_char(name):
+        raise ValueError("manifest 'name' must be a single line without control or bidi characters")
     version = manifest.get("version")
     if not isinstance(version, str) or not version.strip() or len(version.encode("utf-8")) > 64:
         raise ValueError("manifest 'version' must be a non-empty string (<= 64 UTF-8 bytes)")
-    if any(ord(ch) < 32 for ch in version):
-        raise ValueError("manifest 'version' must not contain control characters")
+    if _has_disallowed_single_line_char(version):
+        raise ValueError("manifest 'version' must not contain control or bidi characters")
     if any(ch in version for ch in "/\\:"):
         raise ValueError("manifest 'version' contains an invalid filename character")
     entry = manifest.get("entry")
     if entry is not None and entry != "plugin.wasm":
         raise ValueError(f"manifest 'entry' must be null or 'plugin.wasm', got {entry!r}")
-    if entry is None and manifest.get("theme") is None and manifest.get("preset") is None:
-        raise ValueError("declarative manifest (entry: null) must define 'theme' or 'preset'")
+    if entry is None and not _has_declarative_contribution(manifest):
+        raise ValueError(
+            "declarative manifest (entry: null) must define 'theme', 'preset', 'workbench', or 'component_slots'"
+        )
     permissions = manifest.get("permissions", [])
     if not isinstance(permissions, list) or not all(isinstance(p, str) for p in permissions):
         raise ValueError("manifest 'permissions' must be a list of capability strings")
@@ -746,6 +816,75 @@ jobs:
 """
 
 
+def _json_text(value) -> str:
+    return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+
+
+def _workbench_template(args: argparse.Namespace) -> tuple[dict, dict[str, str]]:
+    """Pure declarative workbench scaffold: no Wasm, no Rust toolchain."""
+    manifest = {
+        "id": args.id,
+        "name": args.name,
+        "version": args.version,
+        "api_version": PLUGIN_API_VERSION,
+        "protocol": PROTOCOL_VERSION,
+        "abi": ABI_VERSION,
+        "author": args.author,
+        "description": f"{args.name} — Iris 声明式工作台插件。",
+        "entry": None,
+        "permissions": [],
+        "workbench": {
+            "view": "assets/player.json",
+            "window": {"frame": "standard", "initial_size": [640, 400]},
+            "icons": {"play": "assets/play.svg"},
+            "auxiliary": [],
+        },
+        "locales": {
+            "default_locale": "en",
+            "files": {"en": "assets/locales/en.json", "zh-Hans": "assets/locales/zh-Hans.json"},
+        },
+    }
+    view = {
+        "kind": "flow",
+        "id": "layout",
+        "direction": "column",
+        "background": "#101318",
+        "children": [
+            {"kind": "viewport", "id": "screen"},
+            {
+                "kind": "flow",
+                "id": "controls",
+                "direction": "row",
+                "compact_below": 480.0,
+                "gap": 8.0,
+                "padding": 10.0,
+                "children": [
+                    {"kind": "button", "id": "transport", "action": "toggle_playback", "icon": "play",
+                     "label": {"message_key": "player.play"}},
+                    {"kind": "range", "id": "seek", "bind": "playback.position", "action": "seek_absolute",
+                     "step": 5.0, "shape": {"kind": "bar", "width": 320.0, "height": 6.0, "radius": 3.0},
+                     "hit_width": 20.0, "track": "dim", "fill": "accent",
+                     "label": {"message_key": "player.seek"}},
+                    {"kind": "text", "id": "clock", "bind": "playback.position", "format": "time",
+                     "foreground": "muted"},
+                    {"kind": "button", "id": "fullscreen", "action": "toggle_fullscreen",
+                     "label": {"message_key": "player.fullscreen"}},
+                ],
+            },
+        ],
+    }
+    files = {
+        "assets/player.json": _json_text(view),
+        "assets/play.svg": ('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" '
+                            'fill="currentColor"><polygon points="7 4 20 12 7 20 7 4"/></svg>\n'),
+        "assets/locales/en.json": _json_text({"messages": {
+            "player.fullscreen": "Fullscreen", "player.play": "Play / Pause", "player.seek": "Seek"}}),
+        "assets/locales/zh-Hans.json": _json_text({"messages": {
+            "player.fullscreen": "全屏", "player.play": "播放 / 暂停", "player.seek": "定位"}}),
+    }
+    return manifest, files
+
+
 def cmd_init(args: argparse.Namespace) -> Path:
     validate_plugin_id(args.id)
     if not args.name.strip() or len(args.name.encode("utf-8")) > 256 or any(ord(c) < 32 for c in args.name):
@@ -758,15 +897,28 @@ def cmd_init(args: argparse.Namespace) -> Path:
         raise FileExistsError(f"target directory {target} is not empty (pass --force to overwrite)")
     target.mkdir(parents=True, exist_ok=True)
 
-    if args.template != "theme":
+    if args.template in WASM_TEMPLATES:
         _scaffold_sdk(target, args.sdk_path)
     workflow_dir = target / ".github/workflows"
     workflow_dir.mkdir(parents=True, exist_ok=True)
     # Pin the same offline CLI that generated the project for its release workflow.
     shutil.copyfile(Path(__file__), workflow_dir.parent / "iris-plugin.py")
     (workflow_dir / "release.yml").write_text(
-        _render_release_workflow(args.id, args.template != "theme"), encoding="utf-8", newline="\n"
+        _render_release_workflow(args.id, args.template in WASM_TEMPLATES), encoding="utf-8", newline="\n"
     )
+
+    if args.template == "workbench":
+        manifest, files = _workbench_template(args)
+        validate_manifest(manifest)
+        (target / "plugin.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
+        for rel, content in files.items():
+            path = target / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8", newline="\n")
+        (target / ".gitignore").write_text("/dist\n", encoding="utf-8", newline="\n")
+        return target
 
     if args.template == "theme":
         manifest = {
@@ -876,6 +1028,12 @@ def _collect_assets(plugin_dir: Path, seen_lower: set[str], total_bytes: int, en
         raise ValueError("assets/ must not be a symlink")
     if not assets_dir.is_dir():
         raise ValueError("assets must be a directory")
+    entry_count += 1
+    if entry_count > ENTRY_LIMIT:
+        raise ValueError(f"package entry count exceeds ENTRY_LIMIT ({ENTRY_LIMIT})")
+    if "assets" in seen_lower:
+        raise ValueError("case-insensitive duplicate archive entry: 'assets'")
+    seen_lower.add("assets")
 
     collected: dict[str, bytes] = {}
 
@@ -1001,13 +1159,7 @@ def _stage_dev_dir(dev_dir: Path, parts: dict[str, bytes]) -> None:
         dest.write_bytes(data)
 
 
-def cmd_pack(args: argparse.Namespace) -> dict:
-    plugin_dir = Path(args.dir)
-    if plugin_dir.is_symlink():
-        raise ValueError(f"plugin directory {plugin_dir} must not be a symlink")
-    if not plugin_dir.is_dir():
-        raise FileNotFoundError(f"plugin directory not found: {plugin_dir}")
-
+def _read_manifest(plugin_dir: Path, *, allow_official: bool) -> dict:
     manifest_path = plugin_dir / "plugin.json"
     if manifest_path.is_symlink():
         raise ValueError("plugin.json must not be a symlink")
@@ -1016,8 +1168,26 @@ def cmd_pack(args: argparse.Namespace) -> dict:
     raw_manifest = manifest_path.read_bytes()
     if len(raw_manifest) > MESSAGE_LIMIT:
         raise ValueError(f"plugin.json exceeds MESSAGE_LIMIT ({MESSAGE_LIMIT} bytes)")
-    manifest = json.loads(raw_manifest.decode("utf-8"), object_pairs_hook=_unique_object)
-    validate_manifest(manifest)
+    manifest = json.loads(
+        raw_manifest.decode("utf-8"),
+        object_pairs_hook=_unique_object,
+        parse_constant=_reject_json_constant,
+    )
+    try:
+        validate_manifest(manifest, allow_official=allow_official)
+    except ValueError as err:
+        raise ValueError(f"plugin.json: {err}") from err
+    return manifest
+
+
+def collect_package_parts(plugin_dir: Path, *, release: bool, no_build: bool,
+                          allow_official: bool = False) -> tuple[dict, dict[str, bytes]]:
+    """Validate the manifest locally and gather the exact archive contents."""
+    if plugin_dir.is_symlink():
+        raise ValueError(f"plugin directory {plugin_dir} must not be a symlink")
+    if not plugin_dir.is_dir():
+        raise FileNotFoundError(f"plugin directory not found: {plugin_dir}")
+    manifest = _read_manifest(plugin_dir, allow_official=allow_official)
 
     manifest_bytes = canonical_manifest_bytes(manifest)
     parts: dict[str, bytes] = {"plugin.json": manifest_bytes}
@@ -1026,11 +1196,7 @@ def cmd_pack(args: argparse.Namespace) -> dict:
     entry_count = 1
 
     if manifest.get("entry") == "plugin.wasm":
-        wasm_bytes = _build_or_find_wasm(
-            plugin_dir,
-            release=not args.debug,
-            no_build=args.no_build,
-        )
+        wasm_bytes = _build_or_find_wasm(plugin_dir, release=release, no_build=no_build)
         if not wasm_bytes.startswith(WASM_MAGIC):
             raise ValueError("plugin.wasm does not start with valid Wasm v1 magic header")
         if len(wasm_bytes) > WASM_LIMIT:
@@ -1049,18 +1215,268 @@ def cmd_pack(args: argparse.Namespace) -> dict:
     assets, total_bytes, entry_count = _collect_assets(plugin_dir, seen_lower, total_bytes, entry_count)
     parts.update(assets)
     _check_prefix_collisions(list(parts))
+    return manifest, parts
 
-    out_dir = Path(args.out) if args.out is not None else (plugin_dir / "dist")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    archive_name = f"{manifest['id']}-v{manifest['version']}.irisplugin"
-    archive_path = out_dir / archive_name
 
+def _write_tree(dest: Path, parts: dict[str, bytes]) -> None:
+    for rel, data in sorted(parts.items()):
+        path = dest / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+
+def _write_archive(archive_path: Path, parts: dict[str, bytes]) -> None:
     with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_STORED) as archive:
         for name, data in sorted(parts.items()):
             info = zipfile.ZipInfo(name, ZIP_EPOCH)
             info.create_system = 3
             info.external_attr = 0o100644 << 16
             archive.writestr(info, data)
+
+
+def extract_archive_safely(archive: Path, dest: Path) -> dict[str, bytes]:
+    """Extract an `.irisplugin` into `dest` after enforcing the host's path/size/entry rules."""
+    if archive.is_symlink() or not archive.is_file():
+        raise ValueError(f"{archive} must be a regular .irisplugin file")
+    if archive.stat().st_size > PACKAGE_LIMIT:
+        raise ValueError(f"archive exceeds PACKAGE_LIMIT ({PACKAGE_LIMIT} bytes)")
+    parts: dict[str, bytes] = {}
+    seen_lower: set[str] = set()
+    total = 0
+    try:
+        zf = zipfile.ZipFile(archive)
+    except zipfile.BadZipFile as err:
+        raise ValueError(f"{archive} is not a valid ZIP archive: {err}") from err
+    with zf:
+        infos = zf.infolist()
+        if len(infos) > ENTRY_LIMIT:
+            raise ValueError(f"archive entry count exceeds ENTRY_LIMIT ({ENTRY_LIMIT})")
+        for info in infos:
+            name = info.filename
+            validate_archive_path(name)
+            if info.flag_bits & 0x1:
+                raise ValueError(f"encrypted archive entry rejected: {name!r}")
+            normalized = name.rstrip("/").lower()
+            if normalized in seen_lower:
+                raise ValueError(f"case-insensitive duplicate archive entry: {name!r}")
+            seen_lower.add(normalized)
+            if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise ValueError(f"unsupported compression for {name!r}")
+            file_type = stat.S_IFMT(info.external_attr >> 16)
+            if file_type == stat.S_IFLNK:
+                raise ValueError(f"symlink rejected in archive: {name!r}")
+            if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+                raise ValueError(
+                    f"unsupported unix file mode (0o{file_type:o}) rejected in archive: {name!r}"
+                )
+            if info.is_dir():
+                if info.file_size != 0:
+                    raise ValueError(f"directory entry must have zero size: {name!r}")
+                with zf.open(info) as handle:
+                    if handle.read(1):
+                        raise ValueError(f"directory entry must have zero size: {name!r}")
+                continue
+            if file_type == stat.S_IFDIR:
+                raise ValueError(f"directory unix mode on non-directory entry: {name!r}")
+            per_file_limit = (
+                MESSAGE_LIMIT if name == "plugin.json"
+                else (WASM_LIMIT if name == "plugin.wasm" else EXPANDED_LIMIT)
+            )
+            if info.file_size > per_file_limit:
+                raise ValueError(f"archive entry exceeds size limit ({per_file_limit} bytes): {name!r}")
+            total += info.file_size
+            if total > EXPANDED_LIMIT:
+                raise ValueError(f"expanded package size exceeds EXPANDED_LIMIT ({EXPANDED_LIMIT} bytes)")
+            with zf.open(info) as handle:
+                data = handle.read(info.file_size + 1)
+            if len(data) != info.file_size:
+                raise ValueError(f"archive entry size mismatch: {name!r}")
+            parts[name] = data
+    if "plugin.json" not in parts:
+        raise ValueError("archive is missing plugin.json")
+    if "plugin.wasm" in parts and not parts["plugin.wasm"].startswith(WASM_MAGIC):
+        raise ValueError("plugin.wasm does not start with valid Wasm v1 magic header")
+    _check_prefix_collisions(list(parts))
+    _write_tree(dest, parts)
+    return parts
+
+
+class Validation:
+    """Outcome of canonical validation: VERIFIED, REJECTED, or UNVERIFIED (never a silent pass)."""
+
+    def __init__(self, status: str, validator: str | None, report: dict | None, reason: str | None):
+        self.status = status
+        self.validator = validator
+        self.report = report
+        self.reason = reason
+
+    def as_dict(self) -> dict:
+        return {"validation": self.status, "validator": self.validator, "reason": self.reason,
+                "report": self.report}
+
+
+def format_diagnostics(report: dict | None) -> str:
+    lines = []
+    for diag in (report or {}).get("diagnostics", []):
+        where = diag.get("file") or "<package>"
+        if diag.get("object_id"):
+            where += f" [{diag['object_id']}]"
+        if diag.get("field"):
+            where += f" {diag['field']}"
+        lines.append(f"  {where}: {diag.get('reason', '')} (hint: {diag.get('hint', '')})")
+    return "\n".join(lines) or "  (no diagnostics reported)"
+
+
+_CHECKOUT_VALIDATOR: dict[str, Path] = {}
+
+
+def _build_checkout_validator() -> tuple[Path | None, str | None]:
+    """Build the in-tree `iris-plugin-sdk` validator example once per process."""
+    if "exe" in _CHECKOUT_VALIDATOR:
+        return _CHECKOUT_VALIDATOR["exe"], None
+    source = ROOT / "crates/iris-plugin-sdk/examples" / f"{VALIDATOR_EXAMPLE}.rs"
+    if not source.is_file():
+        return None, ("no canonical validator: not inside an Iris checkout "
+                      "(pass --validator, --iris-bin, or set IRIS_PLUGIN_VALIDATOR)")
+    cargo = shutil.which("cargo")
+    if cargo is None:
+        return None, "no canonical validator: cargo is not on PATH"
+    failures = []
+    for network in (["--offline"], []):
+        proc = subprocess.run(
+            [cargo, "build", "--locked", *network, "--quiet", "-p", "iris-plugin-sdk", "--example",
+             VALIDATOR_EXAMPLE, "--message-format=json-render-diagnostics"],
+            cwd=ROOT, capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            tail = proc.stderr.strip().splitlines()
+            failures.append(tail[-1] if tail else f"exit {proc.returncode}")
+            continue
+        for line in proc.stdout.splitlines():
+            try:
+                message = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if (message.get("reason") == "compiler-artifact"
+                    and message.get("target", {}).get("name") == VALIDATOR_EXAMPLE
+                    and message.get("executable")):
+                exe = Path(message["executable"])
+                _CHECKOUT_VALIDATOR["exe"] = exe
+                return exe, None
+        failures.append("cargo did not report the validator executable")
+        break
+    return None, "canonical validator build failed: " + "; ".join(failures)
+
+
+def _resolve_validator(
+    args: argparse.Namespace, *, allow_iris_bin: bool = True
+) -> tuple[str | None, list[str] | None, str | None]:
+    """Return (kind, argv, unavailable_reason); kind is `validator` or `iris`."""
+    if getattr(args, "no_verify", False):
+        return None, None, "canonical validation disabled by --no-verify"
+    explicit = getattr(args, "validator", None)
+    use_iris_bin = allow_iris_bin and getattr(args, "subcommand", None) != "preview"
+    iris_bin = getattr(args, "iris_bin", None) if use_iris_bin else None
+    env_validator = os.environ.get("IRIS_PLUGIN_VALIDATOR", "").strip()
+    for kind, raw in (("validator", explicit), ("iris", iris_bin), ("validator", env_validator or None)):
+        if raw:
+            path = Path(raw)
+            if not path.is_file():
+                raise FileNotFoundError(f"canonical validator not found: {path}")
+            return kind, [str(path)], None
+    exe, reason = _build_checkout_validator()
+    if exe is None:
+        return None, None, reason
+    return "validator", [str(exe)], None
+
+
+def run_canonical_validation(
+    stage_dir: Path, args: argparse.Namespace, *, allow_iris_bin: bool = True
+) -> Validation:
+    kind, argv, reason = _resolve_validator(args, allow_iris_bin=allow_iris_bin)
+    if kind is None or argv is None:
+        return Validation(UNVERIFIED, None, None, reason)
+    with tempfile.TemporaryDirectory(prefix="iris-plugin-check-") as tmp:
+        if kind == "iris":
+            archive = Path(tmp) / "package.irisplugin"
+            tree = {p.relative_to(stage_dir).as_posix(): p.read_bytes()
+                    for p in sorted(stage_dir.rglob("*")) if p.is_file()}
+            _write_archive(archive, tree)
+            command = [*argv, "--check-plugin-archive"]
+            if getattr(args, "allow_official", False):
+                command.append("--allow-official")
+            command.append(str(archive))
+        else:
+            command = [*argv, "--dir", str(stage_dir)]
+            if getattr(args, "allow_official", False):
+                command.append("--allow-official")
+        proc = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
+    report = None
+    if proc.returncode in (0, 1):
+        try:
+            report = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            report = None
+    if not isinstance(report, dict) or not isinstance(report.get("ok"), bool) \
+            or report["ok"] != (proc.returncode == 0):
+        tail = (proc.stderr or proc.stdout).strip()[-400:]
+        raise RuntimeError(f"canonical validator {argv[0]} failed (exit {proc.returncode}): {tail}")
+    return Validation(VERIFIED if report["ok"] else REJECTED, argv[0], report, None)
+
+
+def validate_parts(
+    parts: dict[str, bytes], args: argparse.Namespace, *, allow_iris_bin: bool = True
+) -> Validation:
+    with tempfile.TemporaryDirectory(prefix="iris-plugin-stage-") as tmp:
+        stage = Path(tmp) / "plugin"
+        _write_tree(stage, parts)
+        return run_canonical_validation(stage, args, allow_iris_bin=allow_iris_bin)
+
+
+def _enforce_validation(validation: Validation, args: argparse.Namespace, subject: str) -> None:
+    if validation.status == REJECTED:
+        raise ValueError(f"canonical validation rejected {subject}:\n{format_diagnostics(validation.report)}")
+    if validation.status == UNVERIFIED:
+        print(f"warning: {UNVERIFIED}: {validation.reason}", file=sys.stderr)
+        if getattr(args, "require_verified", False):
+            raise ValueError(f"{UNVERIFIED}: {validation.reason} (--require-verified)")
+
+
+def cmd_check(args: argparse.Namespace) -> tuple[dict, int]:
+    target = Path(args.path)
+    if target.is_file() or target.suffix == ".irisplugin":
+        with tempfile.TemporaryDirectory(prefix="iris-plugin-extract-") as tmp:
+            dest = Path(tmp) / "plugin"
+            extract_archive_safely(target, dest)
+            manifest = _read_manifest(dest, allow_official=args.allow_official)
+            validation = run_canonical_validation(dest, args)
+    else:
+        manifest, parts = collect_package_parts(target, release=not args.debug, no_build=args.no_build,
+                                                allow_official=args.allow_official)
+        validation = validate_parts(parts, args)
+    result = {"id": manifest["id"], "version": manifest["version"], "path": str(target),
+              **validation.as_dict()}
+    if validation.status == VERIFIED:
+        return result, 0
+    if validation.status == REJECTED:
+        print(f"error: canonical validation rejected {target}:\n{format_diagnostics(validation.report)}",
+              file=sys.stderr)
+        return result, 1
+    print(f"warning: {UNVERIFIED}: {validation.reason}", file=sys.stderr)
+    return result, 1 if args.require_verified else 0
+
+
+def cmd_pack(args: argparse.Namespace) -> dict:
+    plugin_dir = Path(args.dir)
+    manifest, parts = collect_package_parts(plugin_dir, release=not args.debug, no_build=args.no_build)
+    validation = validate_parts(parts, args)
+    _enforce_validation(validation, args, str(plugin_dir))
+
+    out_dir = Path(args.out) if args.out is not None else (plugin_dir / "dist")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    archive_name = f"{manifest['id']}-v{manifest['version']}.irisplugin"
+    archive_path = out_dir / archive_name
+    _write_archive(archive_path, parts)
 
     archive_bytes = archive_path.read_bytes()
     if len(archive_bytes) > PACKAGE_LIMIT:
@@ -1080,7 +1496,107 @@ def cmd_pack(args: argparse.Namespace) -> dict:
         "sha256": archive_sha256,
         "sha256sums": str(sums_path),
         "entries": sorted(parts),
+        "validation": validation.status,
+        "validator": validation.validator,
     }
+
+
+PREVIEW_MARKER = ".iris-preview-profile"
+
+
+def _resolve_iris_bin(explicit: Path | None) -> Path | None:
+    raw = str(explicit) if explicit is not None else os.environ.get("IRIS_BIN", "").strip()
+    if raw:
+        return Path(raw)
+    for profile in ("debug", "release"):
+        candidate = ROOT / "target" / profile / ("iris.exe" if os.name == "nt" else "iris")
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _prepare_preview_profile(requested: Path | None) -> Path:
+    """Create (or reuse a previous preview's) disposable profile; never adopt a real profile."""
+    if requested is None:
+        profile = Path(tempfile.mkdtemp(prefix="iris-preview-"))
+    else:
+        profile = requested
+        if profile.is_symlink():
+            raise ValueError(f"preview profile {profile} must not be a symlink")
+        if profile.exists() and any(profile.iterdir()) and not (profile / PREVIEW_MARKER).is_file():
+            raise ValueError(f"refusing to use non-empty directory {profile} as a preview profile "
+                             f"(no {PREVIEW_MARKER} marker); pass an empty or new directory")
+        if profile.exists():
+            shutil.rmtree(profile)
+        profile.mkdir(parents=True)
+    (profile / PREVIEW_MARKER).write_text("iris-plugin preview profile\n", encoding="utf-8")
+    return profile.resolve()
+
+
+def preview_environment(profile: Path, *, base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment for an isolated Iris: every IRIS_* variable from the daily shell is dropped."""
+    source = os.environ if base_env is None else base_env
+    env = {k: v for k, v in source.items() if not k.upper().startswith("IRIS_")}
+    control = (f"\\\\.\\pipe\\iris-preview-{secrets.token_hex(8)}" if os.name == "nt"
+               else str(profile / "control.sock"))
+    env.update({
+        "IRIS_SETTINGS": str(profile / "settings.conf"),
+        "IRIS_PLUGINS_V2": str(profile / "plugins-v2"),
+        "IRIS_TEST_VAULT": str(profile / "test-vault.json"),
+        "IRIS_CONTROL": control,
+    })
+    return env
+
+
+def cmd_preview(args: argparse.Namespace) -> dict:
+    plugin_dir = Path(args.dir)
+    manifest, parts = collect_package_parts(plugin_dir, release=not args.debug, no_build=args.no_build)
+    validation = validate_parts(parts, args, allow_iris_bin=False)
+    _enforce_validation(validation, args, str(plugin_dir))
+
+    profile = _prepare_preview_profile(args.profile_dir)
+    settings = ["plugin_developer_mode = true"]
+    if not args.online:
+        settings.append("auto_update = off")
+    (profile / "settings.conf").write_text("\n".join(settings) + "\n", encoding="utf-8", newline="\n")
+    (profile / "plugins-v2").mkdir(exist_ok=True)
+    dev_dir = profile / "dev" / manifest["id"]
+    _stage_dev_dir(dev_dir, parts)
+
+    env = preview_environment(profile)
+    iris_bin = _resolve_iris_bin(args.iris_bin)
+    plan = {
+        "id": manifest["id"],
+        "profile": str(profile),
+        "dev_dir": str(dev_dir),
+        "offline": not args.online,
+        "env": {k: v for k, v in env.items() if k.startswith("IRIS_")},
+        "command": [str(iris_bin)] if iris_bin is not None else None,
+        "control_command": f"plugin_dev_open {dev_dir}",
+        "validation": validation.status,
+        "launched": False,
+    }
+    if args.dry_run:
+        return plan
+    if iris_bin is None or not iris_bin.is_file():
+        raise FileNotFoundError("Iris binary not found: pass --iris-bin or set IRIS_BIN "
+                                "(a devtools build is required for IRIS_CONTROL)")
+    proc = subprocess.Popen([str(iris_bin)], env=env)
+    deadline = time.monotonic() + args.timeout
+    while True:
+        try:
+            _send_control_command(plan["control_command"], env["IRIS_CONTROL"], timeout=2.0)
+            break
+        except (OSError, RuntimeError, TimeoutError) as err:
+            if proc.poll() is not None or time.monotonic() > deadline:
+                proc.terminate()
+                raise RuntimeError(f"Iris preview did not accept the dev plugin: {err}") from err
+            time.sleep(0.25)
+    plan["launched"] = True
+    plan["exit_code"] = proc.wait()
+    if args.profile_dir is None and not args.keep_profile:
+        shutil.rmtree(profile, ignore_errors=True)
+    return plan
 
 
 def _load_control_client_class():
@@ -1130,6 +1646,18 @@ def cmd_open(args: argparse.Namespace) -> str:
     return _send_control_command(f"plugin_dev_open {resolved}", endpoint, args.timeout)
 
 
+def _add_validator_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--validator", type=Path, default=None,
+                        help="Canonical validator executable (`validate-manifest --dir`); "
+                             "defaults to $IRIS_PLUGIN_VALIDATOR or the in-checkout SDK example")
+    parser.add_argument("--iris-bin", type=Path, default=None,
+                        help="Validate with a built `iris --check-plugin-archive <archive>`")
+    parser.add_argument("--no-verify", action="store_true",
+                        help="Skip canonical validation; the result is reported as UNVERIFIED")
+    parser.add_argument("--require-verified", action="store_true",
+                        help="Fail unless canonical validation ran and VERIFIED the package")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="subcommand", required=True)
@@ -1140,9 +1668,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--name", required=True, help="Human-readable plugin display name")
     p_init.add_argument(
         "--template",
-        choices=("basic", "source", "theme"),
+        choices=TEMPLATES,
         default="basic",
-        help="Plugin template: basic, source, or theme",
+        help="Plugin template: basic (Wasm), source (Wasm media source), theme, or workbench "
+             "(declarative workbench; no Rust toolchain needed)",
     )
     p_init.add_argument("--sdk-path", type=Path, default=None, help="Use the API and SDK sources from this checkout (path to crates/iris-plugin-sdk)")
     p_init.add_argument("--version", default="0.1.0", help="Initial plugin semver version")
@@ -1157,6 +1686,31 @@ def build_parser() -> argparse.ArgumentParser:
     profile.add_argument("--debug", action="store_true", help="Build Wasm in debug profile")
     p_pack.add_argument("--no-build", action="store_true", help="Skip cargo build and use existing Wasm artifact")
     p_pack.add_argument("--dev-dir", type=Path, default=None, help="Also stage unpacked files for dev hot-reload")
+    _add_validator_args(p_pack)
+
+    p_check = sub.add_parser("check", help="Run canonical validation on a plugin directory or .irisplugin archive")
+    p_check.add_argument("path", type=Path, help="Plugin project directory or .irisplugin archive")
+    p_check.add_argument("--no-build", action="store_true", help="Skip cargo build and use existing Wasm artifact")
+    p_check.add_argument("--debug", action="store_true", help="Use the debug Wasm profile")
+    p_check.add_argument("--allow-official", action="store_true",
+                         help="Accept the reserved iris.* namespace (bundled official plugins in this repository)")
+    _add_validator_args(p_check)
+
+    p_preview = sub.add_parser("preview", help="Launch Iris with a disposable isolated profile and load the plugin")
+    p_preview.add_argument("dir", type=Path, help="Plugin project directory")
+    p_preview.add_argument("--iris-bin", type=Path, default=None,
+                           help="Iris devtools binary (defaults to $IRIS_BIN or target/{debug,release}/iris)")
+    p_preview.add_argument("--profile-dir", type=Path, default=None,
+                           help="Empty directory for the disposable profile (default: new temp dir)")
+    p_preview.add_argument("--keep-profile", action="store_true", help="Keep the temporary profile after Iris exits")
+    p_preview.add_argument("--online", action="store_true", help="Allow automatic update checks (offline by default)")
+    p_preview.add_argument("--dry-run", action="store_true", help="Prepare the profile and print the launch plan only")
+    p_preview.add_argument("--no-build", action="store_true", help="Skip cargo build and use existing Wasm artifact")
+    p_preview.add_argument("--debug", action="store_true", help="Use the debug Wasm profile")
+    p_preview.add_argument("--timeout", type=float, default=30.0, help="Seconds to wait for the control endpoint")
+    p_preview.add_argument("--validator", type=Path, default=None, help="Canonical validator executable")
+    p_preview.add_argument("--no-verify", action="store_true", help="Skip canonical validation (reports UNVERIFIED)")
+    p_preview.add_argument("--require-verified", action="store_true", help="Fail unless canonically VERIFIED")
 
     p_reload = sub.add_parser("reload", help="Trigger devtools hot-reload via IRIS_CONTROL")
     p_reload.add_argument("plugin_id", help="Installed user plugin ID to hot-reload")
@@ -1181,6 +1735,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Initialized {args.template} plugin '{args.id}' in {created}")
         elif args.subcommand == "pack":
             result = cmd_pack(args)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        elif args.subcommand == "check":
+            result, code = cmd_check(args)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return code
+        elif args.subcommand == "preview":
+            result = cmd_preview(args)
             print(json.dumps(result, ensure_ascii=False, indent=2))
         elif args.subcommand == "reload":
             sent = cmd_reload(args)

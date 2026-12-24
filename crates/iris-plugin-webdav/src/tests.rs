@@ -444,7 +444,7 @@ fn credentials_are_versioned_before_config_commit_and_uncertain_writes_reload() 
     plugin
         .event(HostEvent::WindowClosed { window: Id(1) }, &mut host)
         .unwrap();
-    assert!(!plugin.loaded);
+    assert!(!plugin.config.is_loaded());
     plugin
         .event(
             scoped(
@@ -481,20 +481,80 @@ fn credentials_are_versioned_before_config_commit_and_uncertain_writes_reload() 
         "unconfirmed old credential must not be deleted"
     );
 }
+fn parse_listing(
+    xml: &str,
+    url: &url::Url,
+    path: &str,
+) -> Result<protocol::WebDavListResult, ErrorCode> {
+    protocol::Propfind::new(url, path)?
+        .push(url, xml.as_bytes(), true)?
+        .ok_or(ErrorCode::BadState)
+}
+
+#[test]
+fn directory_children_use_one_authority_and_one_decoded_path_level() {
+    let (plugin, _) = fixture("https://nas.example/dav/");
+    let (url, _) = plugin.servers[0].root_segments().unwrap();
+    let mut xml = String::from("<d:multistatus xmlns:d='DAV:'>");
+    for href in [
+        "/dav/movie%201.mp4?opaque",
+        "/dav/movie 1.mp4#duplicate",
+        "/dav/影片%3F1.mp4#fragment",
+        "dav/?self",
+        "./dav/?child",
+        "/dav/%FF.mp4",
+        "/DAV/a%20b/",
+        "two.mp4",
+        "//nas.example/dav/three.mp4",
+        "https://nas.example/dav/four.mp4",
+        "//other.example/dav/foreign.mp4",
+        "//nas.example:9443/dav/port.mp4",
+        "//user@nas.example/dav/user.mp4",
+        "/dav/sub/nested.mp4",
+        "/dav/bad%5Cname.mp4",
+        "/dav/%2e%2e/escaped.mp4",
+        "/dav/bad%2Fname.mp4",
+        "/dav/bad%00.mp4",
+        "/other/foreign.mp4",
+    ] {
+        xml.push_str(&format!(
+            "<d:response><d:href>{href}</d:href><d:prop/></d:response>"
+        ));
+    }
+    xml.push_str("</d:multistatus>");
+    let listing = parse_listing(&xml, &url, "/").unwrap();
+    assert_eq!(
+        listing
+            .entries
+            .iter()
+            .map(|e| e.path.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "/four.mp4",
+            "/movie 1.mp4",
+            "/three.mp4",
+            "/two.mp4",
+            "/影片?1.mp4"
+        ]
+    );
+    assert_eq!(listing.subfolders.len(), 2);
+    assert_eq!(listing.subfolders[0].path, "/a b");
+    assert_eq!(listing.subfolders[1].path, "/dav");
+}
+
 #[test]
 fn xml_and_modal_reject_scope_escape_and_dtd() {
     let (plugin, _) = fixture("https://nas.example/dav/");
     let conn = &plugin.servers[0];
-    let (url, root) = conn.root_segments().unwrap();
+    let (url, _) = conn.root_segments().unwrap();
     let xml = "<d:multistatus xmlns:d='DAV:'><d:response><d:href>https://evil.example/dav/steal.mp4</d:href><d:prop/></d:response><d:response><d:href>/dav/a%2fb.mp4</d:href><d:prop/></d:response><d:response><d:href>/other/hidden.mp4</d:href><d:prop/></d:response><d:response><d:href>/dav/ok.mp4</d:href><d:prop/></d:response></d:multistatus>";
-    let listing = protocol::parse_propfind_xml(xml, &url, &root, "/").unwrap();
+    let listing = parse_listing(xml, &url, "/").unwrap();
     assert_eq!(listing.entries.len(), 1);
     assert_eq!(listing.entries[0].path, "/ok.mp4");
     assert!(
-        protocol::parse_propfind_xml(
+        parse_listing(
             "<!DOCTYPE a [<!ENTITY x SYSTEM 'file:///secret'>]><a>&x;</a>",
             &url,
-            &root,
             "/"
         )
         .is_err()
@@ -512,20 +572,33 @@ fn xml_and_modal_reject_scope_escape_and_dtd() {
     assert!(media::is_subtitle(std::path::Path::new("/Movies/ep1.ssa")));
     assert!(media::is_subtitle(std::path::Path::new("/Movies/ep1.SSA")));
     let sub_xml = "<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav/ep1.mkv</d:href><d:prop/></d:response><d:response><d:href>/dav/ep1.zh.ssa</d:href><d:prop/></d:response></d:multistatus>";
-    let sub_listing = protocol::parse_propfind_xml(sub_xml, &url, &root, "/").unwrap();
+    let sub_listing = parse_listing(sub_xml, &url, "/").unwrap();
     assert_eq!(sub_listing.subtitles.len(), 1);
     assert_eq!(sub_listing.subtitles[0].name, "ep1.zh.ssa");
 
     // Folders emitted by WebDAV browse cache are navigable only (not directly playable via
     // `SourceResolve`, which resolves individual media entries + sibling playlists).
     let folder_xml = "<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav/Season1/</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response><d:response><d:href>/dav/ep1.mp4</d:href><d:prop/></d:response></d:multistatus>";
-    let folder_listing = protocol::parse_propfind_xml(folder_xml, &url, &root, "/").unwrap();
-    let cache =
-        browse::Cache::new(conn.clone(), std::rc::Rc::new(folder_listing), Id(1), None).unwrap();
+    let folder_listing = parse_listing(folder_xml, &url, "/").unwrap();
+    let cache = browse::Cache::new(
+        conn.clone(),
+        std::rc::Rc::new(folder_listing),
+        Id(1),
+        None,
+        None,
+    )
+    .unwrap();
     let page_cmds = cache.first_page(Id(1), None).unwrap();
     let [HostCommand::ProvideSourcePage { page, .. }] = page_cmds.as_slice() else {
         panic!("expected ProvideSourcePage");
     };
+    assert_eq!(
+        cache
+            .page(Id(1), "nas", Some("/"), None, "1:1")
+            .unwrap_err(),
+        ErrorCode::StaleHandle,
+        "root cursor from None must not cross into Some(\"/\") browse identity"
+    );
     assert_eq!(page.entries.len(), 2);
     assert!(!page.entries[0].playable_folder);
     assert!(!page.entries[1].playable_folder);
@@ -534,13 +607,13 @@ fn xml_and_modal_reject_scope_escape_and_dtd() {
     // Subfolder listings emit clickable path breadcrumbs.
     let sub_url = conn.build_url("/Movies/4K", true).unwrap();
     let sub_folder_xml = "<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav/Movies/4K/film.mkv</d:href><d:prop/></d:response></d:multistatus>";
-    let sub_folder_listing =
-        protocol::parse_propfind_xml(sub_folder_xml, &sub_url, &root, "/Movies/4K").unwrap();
+    let sub_folder_listing = parse_listing(sub_folder_xml, &sub_url, "/Movies/4K").unwrap();
     let sub_cache = browse::Cache::new(
         conn.clone(),
         std::rc::Rc::new(sub_folder_listing),
         Id(2),
         None,
+        Some("/Movies/4K".into()),
     )
     .unwrap();
     let sub_cmds = sub_cache.first_page(Id(2), Some("/Movies/4K")).unwrap();
@@ -978,7 +1051,7 @@ fn probe_save_after_blocks_commit_and_reloads_when_lost_scope_invalidates_loaded
     plugin
         .event(HostEvent::WindowClosed { window: Id(1) }, &mut host)
         .unwrap();
-    assert!(!plugin.loaded);
+    assert!(!plugin.config.is_loaded());
 
     // Window 2's probe finishes with Ready, but must NOT persist stale servers over disk.
     host.blobs.insert(
@@ -998,7 +1071,7 @@ fn probe_save_after_blocks_commit_and_reloads_when_lost_scope_invalidates_loaded
         cmds.as_slice(),
         [HostCommand::ShowToast { message }] if message.contains("还在读取")
     ));
-    assert!(plugin.config_owner.is_none());
+    assert!(!plugin.config.is_saving());
     let (_, reload_task) = host.pop();
     assert!(
         matches!(reload_task, iris_plugin_sdk::api::v2::task::Task::StateRead { ref key } if key == "servers"),
@@ -1032,15 +1105,10 @@ fn stale_probe_seq_completion_preserves_active_probe() {
         )
         .unwrap();
     let (active_op, _) = host.pop();
-    assert!(plugin.windows.get(&Id(1)).unwrap().probe.is_some());
-    let active_seq = plugin
-        .windows
-        .get(&Id(1))
-        .unwrap()
-        .probe
-        .as_ref()
-        .unwrap()
-        .seq;
+    let ProbeState::Running(active_probe) = &plugin.windows.get(&Id(1)).unwrap().probe else {
+        panic!("expected running probe");
+    };
+    let active_seq = active_probe.seq;
 
     // Inject a stale WindowOp::Probe with an older seq and deliver its completion.
     let stale_op = Id(9999);
@@ -1062,13 +1130,10 @@ fn stale_probe_seq_completion_preserves_active_probe() {
         .unwrap();
     assert!(cmds.is_empty());
     assert!(
-        plugin
-            .windows
-            .get(&Id(1))
-            .unwrap()
-            .probe
-            .as_ref()
-            .is_some_and(|p| p.seq == active_seq),
+        matches!(
+            &plugin.windows.get(&Id(1)).unwrap().probe,
+            ProbeState::Running(p) if p.seq == active_seq
+        ),
         "stale probe completion must restore active probe instead of cancelling it"
     );
     assert!(
@@ -1078,7 +1143,7 @@ fn stale_probe_seq_completion_preserves_active_probe() {
 }
 
 #[test]
-fn manifest_and_declarative_modal_expose_0_0_2_contracts() {
+fn manifest_and_declarative_modal_expose_0_0_3_contracts() {
     use iris_plugin_sdk::api::{FieldCondition, ModalAction, Widget, v2::Manifest};
 
     let manifest: Manifest = serde_json::from_str(include_str!("../plugin.json")).unwrap();
@@ -1274,18 +1339,23 @@ fn structured_source_errors_emit_kinds_and_exact_focus_fields() {
         }
         let (http_op, task) = host.pop();
         assert!(matches!(task, Task::HttpStart { .. }));
-        plugin
+        let commands = plugin
             .event(
                 scoped(
                     1,
                     done(
                         http_op,
-                        json!({"ok":{"state":"response","stream_handle":"900","status":status,"url":url,"headers":headers,"written":null}}),
+                        json!({"ok":{"state":"response","stream_handle":(900 + req).to_string(),"status":status,"url":url,"headers":headers,"written":null}}),
                     ),
                 ),
                 host,
             )
-            .unwrap()
+            .unwrap();
+        assert!(
+            host.closed.contains(&Id(900 + req)),
+            "HTTP response handle must close on status {status}"
+        );
+        commands
     };
 
     // Basic auth 401 -> SourceErrorKind::Auth + focus_field = Some("password").
@@ -1468,6 +1538,45 @@ fn structured_source_errors_emit_kinds_and_exact_focus_fields() {
             ..
         }]
     ));
+
+    // Stale browse cursor (evicted cache / mismatched cursor serial) -> NotFound + focus_field = None.
+    let cmds = plugin
+        .event(
+            scoped(
+                1,
+                HostEvent::SourceBrowse {
+                    request_id: Id(18),
+                    source_id: "anon-nas".into(),
+                    folder_id: None,
+                    page: Some("999:128".into()),
+                    query: None,
+                    filters: BTreeMap::new(),
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(matches!(
+        cmds.as_slice(),
+        [HostCommand::SourceError {
+            request_id: Id(18),
+            kind: SourceErrorKind::NotFound,
+            focus_field: None,
+            ..
+        }]
+    ));
+
+    // Direct `browse::failure` mapping for `ErrorCode::StaleHandle`.
+    let cmds = browse::failure(Id(19), ErrorCode::StaleHandle, None);
+    assert!(matches!(
+        cmds.as_slice(),
+        [HostCommand::SourceError {
+            request_id: Id(19),
+            kind: SourceErrorKind::NotFound,
+            focus_field: None,
+            ..
+        }]
+    ));
 }
 
 #[test]
@@ -1495,5 +1604,803 @@ fn decode_servers_requires_cred_hex_keys_and_rejects_legacy_secret_keys() {
     assert_eq!(
         config::secret_key(&decoded[0]),
         Some("cred.0102030405060708090a0b0c0d0e0f10")
+    );
+}
+
+fn published_summaries(commands: &[HostCommand]) -> Vec<(String, String, Option<String>)> {
+    let summaries: Vec<_> = commands
+        .iter()
+        .filter_map(|c| match c {
+            HostCommand::PublishSourceSummaries {
+                source_id,
+                folder_id,
+                entries,
+            } => {
+                assert_eq!(source_id, modal::SUMMARY_SOURCE_ID);
+                assert_eq!(folder_id, &None);
+                assert!(
+                    iris_plugin_sdk::api::v2::SourceEntrySummary::validate_all(entries).is_ok()
+                );
+                let wire = serde_json::to_string(c).unwrap();
+                for leak in [
+                    "http",
+                    "nas.example",
+                    "5006",
+                    "/dav",
+                    "alice",
+                    "cred.",
+                    "secret",
+                    "password",
+                ] {
+                    assert!(!wire.contains(leak), "summary leaked `{leak}`: {wire}");
+                }
+                Some(entries.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        summaries.len(),
+        1,
+        "exactly one summary command: {commands:?}"
+    );
+    let set_sources = commands
+        .iter()
+        .position(|c| matches!(c, HostCommand::SetSources { .. }))
+        .expect("SetSources accompanies summaries");
+    let publish = commands
+        .iter()
+        .position(|c| matches!(c, HostCommand::PublishSourceSummaries { .. }))
+        .unwrap();
+    assert!(set_sources < publish);
+    summaries[0]
+        .iter()
+        .map(|e| (e.entry_id.clone(), e.display_name.clone(), e.icon.clone()))
+        .collect()
+}
+
+#[test]
+fn source_summaries_publish_only_opaque_connection_identity_on_load_save_and_remove() {
+    let mut plugin = WebDav::default();
+    let mut host = MockHost::with_random_fill(42);
+    plugin.event(init_event(Role::Control), &mut host).unwrap();
+    let (id, _) = host.pop();
+    let servers = json!([{
+        "id": "nas",
+        "name": "家庭 NAS",
+        "endpoint": "https://nas.example:5006/dav/",
+        "base_path": "/secret-movies",
+        "auth": {"kind": "basic", "username": "alice"},
+        "credential_key": FIXTURE_CRED_KEY
+    }])
+    .to_string();
+    let loaded = plugin
+        .event(
+            done(id, json!({"ok":{"store_value":servers,"revision":"1"}})),
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(
+        published_summaries(&loaded),
+        vec![("nas".into(), "家庭 NAS".into(), Some("globe".into()))]
+    );
+    for window in [1, 2] {
+        plugin
+            .event(
+                scoped(window, HostEvent::WindowOpened { snapshot: None }),
+                &mut host,
+            )
+            .unwrap();
+    }
+
+    // Save: adding an anonymous connection re-publishes both connections.
+    plugin
+        .event(
+            scoped(
+                1,
+                HostEvent::ModalSubmit {
+                    id: modal::ADD_MODAL_ID.into(),
+                    values: BTreeMap::from([
+                        ("name".into(), "Office".into()),
+                        ("endpoint".into(), "https://office.example/dav/".into()),
+                        ("auth".into(), "anonymous".into()),
+                    ]),
+                    action: None,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let probe = complete_probe(
+        &mut plugin,
+        &mut host,
+        1,
+        "https://office.example",
+        "https://office.example/dav/",
+        false,
+    );
+    assert!(probe.is_empty());
+    let (write, _) = host.pop();
+    let saved = plugin
+        .event(
+            scoped(1, done(write, json!({"ok":{"stored":true,"revision":"2"}}))),
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(
+        published_summaries(&saved),
+        vec![
+            ("nas".into(), "家庭 NAS".into(), Some("globe".into())),
+            ("office".into(), "Office".into(), Some("globe".into())),
+        ]
+    );
+
+    // Remove: the summary list shrinks without leaking the removed connection's endpoint.
+    plugin
+        .event(
+            scoped(
+                2,
+                HostEvent::SourceManage {
+                    source_id: "nas".into(),
+                    action: iris_plugin_sdk::api::SourceManageAction::Remove,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let (remove, _) = host.pop();
+    let removed = plugin
+        .event(
+            scoped(
+                2,
+                done(remove, json!({"ok":{"stored":true,"revision":"3"}})),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(
+        published_summaries(&removed),
+        vec![("office".into(), "Office".into(), Some("globe".into()))]
+    );
+}
+
+#[test]
+fn startup_race_queues_and_replays_add_server_without_toast_for_both_completion_orders() {
+    let saved_servers = json!([{
+        "id": "6pan",
+        "name": "6盘",
+        "endpoint": "https://dav.example/6pan/",
+        "auth": {"kind": "none"},
+    }])
+    .to_string();
+
+    // Order A: Window-scoped load completes before global Init's state_read.
+    {
+        let mut plugin = WebDav::default();
+        let mut host = MockHost::with_random_fill(7);
+        plugin.event(init_event(Role::Control), &mut host).unwrap();
+        let (init_op, init_task) = host.pop();
+        assert!(matches!(init_task, Task::StateRead { key } if key == "servers"));
+
+        let early = plugin
+            .event(
+                scoped(
+                    1,
+                    HostEvent::Command {
+                        id: "add_server".into(),
+                        snapshot: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(
+            early.is_empty(),
+            "add_server during startup state_read must queue silently, got {early:?}"
+        );
+        // Duplicate add_server while still loading coalesces into a single queued command.
+        let dup = plugin
+            .event(
+                scoped(
+                    1,
+                    HostEvent::Command {
+                        id: "add_server".into(),
+                        snapshot: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(dup.is_empty());
+        let (win_op, win_task) = host.pop();
+        assert!(matches!(win_task, Task::StateRead { key } if key == "servers"));
+        assert!(
+            host.tasks.is_empty(),
+            "duplicate add_server must not submit a second StateRead"
+        );
+
+        let replayed = plugin
+            .event(
+                scoped(
+                    1,
+                    done(
+                        win_op,
+                        json!({"ok":{"store_value":saved_servers,"revision":"1"}}),
+                    ),
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(matches!(
+            &replayed[0],
+            HostCommand::SetSources { sources } if sources.len() == 1 && sources[0].id == "6pan"
+        ));
+        assert!(matches!(
+            &replayed[1],
+            HostCommand::PublishSourceSummaries { entries, .. }
+                if entries.len() == 1 && entries[0].entry_id == "6pan"
+        ));
+        let modals: Vec<_> = replayed
+            .iter()
+            .filter(|c| matches!(c, HostCommand::OpenModal { modal } if modal.id == modal::ADD_MODAL_ID))
+            .collect();
+        assert_eq!(
+            modals.len(),
+            1,
+            "expected exactly one add modal: {replayed:?}"
+        );
+
+        // Late global Init completion is safely ignored once already loaded.
+        let late_init = plugin
+            .event(
+                done(
+                    init_op,
+                    json!({"ok":{"store_value":saved_servers,"revision":"1"}}),
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(late_init.is_empty());
+    }
+
+    // Order B: Global Init's state_read finishes first (emits ONLY global commands), then
+    // window-scoped completion replays the queued add_server inside Window 1's context.
+    {
+        let mut plugin = WebDav::default();
+        let mut host = MockHost::with_random_fill(7);
+        plugin.event(init_event(Role::Control), &mut host).unwrap();
+        let (init_op, _) = host.pop();
+
+        let early = plugin
+            .event(
+                scoped(
+                    1,
+                    HostEvent::Command {
+                        id: "add_server".into(),
+                        snapshot: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(early.is_empty());
+        let (win_op, _) = host.pop();
+
+        let global_cmds = plugin
+            .event(
+                done(
+                    init_op,
+                    json!({"ok":{"store_value":saved_servers,"revision":"1"}}),
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(
+            global_cmds.iter().all(|c| matches!(
+                c,
+                HostCommand::SetSources { .. } | HostCommand::PublishSourceSummaries { .. }
+            )),
+            "global Init completion must emit only global-safe commands: {global_cmds:?}"
+        );
+
+        let win_cmds = plugin
+            .event(
+                scoped(
+                    1,
+                    done(win_op, json!({"ok":{"store_value":"[]","revision":"0"}})),
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(
+            matches!(&win_cmds[..], [HostCommand::OpenModal { modal }] if modal.id == modal::ADD_MODAL_ID),
+            "window completion must replay queued add_server without overwriting loaded servers: {win_cmds:?}"
+        );
+        assert_eq!(plugin.servers.len(), 1);
+        assert_eq!(plugin.servers[0].id, "6pan");
+    }
+}
+
+#[test]
+fn startup_race_queues_and_replays_manage_browse_resolve_and_respects_cancellation() {
+    let saved_servers = json!([{
+        "id": "nas",
+        "name": "NAS",
+        "endpoint": "https://nas.example/dav/",
+        "auth": {"kind": "basic", "username": "test"},
+        "credential_key": FIXTURE_CRED_KEY,
+    }])
+    .to_string();
+
+    let mut plugin = WebDav::default();
+    let mut host = MockHost::with_random_fill(11);
+    plugin.event(init_event(Role::Control), &mut host).unwrap();
+    let (_init_op, _) = host.pop();
+
+    // Window 1 queues Configure, a cancelled Browse, a surviving Browse, and a Resolve.
+    assert!(
+        plugin
+            .event(
+                scoped(
+                    1,
+                    HostEvent::SourceManage {
+                        source_id: "nas".into(),
+                        action: iris_plugin_sdk::api::SourceManageAction::Configure,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        plugin
+            .event(scoped(1, browse(500)), &mut host)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        plugin
+            .event(scoped(1, browse(501)), &mut host)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        plugin
+            .event(
+                scoped(
+                    1,
+                    HostEvent::SourceResolve {
+                        request_id: Id(502),
+                        source_id: "nas".into(),
+                        folder_id: None,
+                        entry_id: "/ep1.mp4".into(),
+                        variant: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    // Cancel browse 500 before config finishes loading -> must never start.
+    assert!(
+        plugin
+            .event(
+                scoped(
+                    1,
+                    HostEvent::RequestCancelled {
+                        request_id: Id(500),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    let (win1_op, _) = host.pop();
+    assert!(host.tasks.is_empty());
+
+    // Window 2 independently queues Remove.
+    assert!(
+        plugin
+            .event(
+                scoped(
+                    2,
+                    HostEvent::SourceManage {
+                        source_id: "nas".into(),
+                        action: iris_plugin_sdk::api::SourceManageAction::Remove,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    let (win2_op, _) = host.pop();
+
+    // Completing Window 1's load opens Edit modal and starts browse 501 + resolve 502 (not 500).
+    let win1_cmds = plugin
+        .event(
+            scoped(
+                1,
+                done(
+                    win1_op,
+                    json!({"ok":{"store_value":saved_servers,"revision":"1"}}),
+                ),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(
+        win1_cmds.iter().any(
+            |c| matches!(c, HostCommand::OpenModal { modal } if modal.id == modal::EDIT_MODAL_ID)
+        ),
+        "queued Configure must open edit modal: {win1_cmds:?}"
+    );
+    assert_eq!(plugin.windows[&Id(1)].editing.as_deref(), Some("nas"));
+    assert!(!plugin.windows[&Id(1)].jobs.contains_key(&Id(500)));
+    assert!(plugin.windows[&Id(1)].jobs.contains_key(&Id(501)));
+    assert!(plugin.windows[&Id(1)].jobs.contains_key(&Id(502)));
+    let (_, t1) = host.pop();
+    let (_, t2) = host.pop();
+    assert!(matches!(t1, Task::OriginLookup { .. }));
+    assert!(matches!(t2, Task::OriginLookup { .. }));
+
+    // Completing Window 2's load replays its queued Remove -> submits StateWrite("[]").
+    let win2_cmds = plugin
+        .event(
+            scoped(
+                2,
+                done(
+                    win2_op,
+                    json!({"ok":{"store_value":saved_servers,"revision":"1"}}),
+                ),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(win2_cmds.is_empty());
+    let (_, rm_task) = host.pop();
+    assert!(matches!(
+        rm_task,
+        Task::StateWrite {
+            key,
+            value: Some(ref raw),
+        } if key == "servers" && raw == "[]"
+    ));
+}
+
+#[test]
+fn startup_load_failure_fails_queued_events_cleanly_without_wedging_and_allows_retry() {
+    let mut plugin = WebDav::default();
+    let mut host = MockHost::with_random_fill(13);
+    plugin.event(init_event(Role::Control), &mut host).unwrap();
+    let (init_op, _) = host.pop();
+
+    assert!(
+        plugin
+            .event(
+                scoped(
+                    1,
+                    HostEvent::Command {
+                        id: "add_server".into(),
+                        snapshot: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        plugin
+            .event(scoped(1, browse(600)), &mut host)
+            .unwrap()
+            .is_empty()
+    );
+    let (win_op, _) = host.pop();
+
+    // Global Init fails first, then window-scoped load also fails with IoError.
+    assert!(matches!(
+        plugin.event(
+            done(
+                init_op,
+                json!({"error":{"code": ErrorCode::IoError as i32, "message": "disk"}}),
+            ),
+            &mut host,
+        ),
+        Err(ErrorCode::IoError)
+    ));
+    let failed = plugin
+        .event(
+            scoped(
+                1,
+                done(
+                    win_op,
+                    json!({"error":{"code": ErrorCode::IoError as i32, "message": "disk"}}),
+                ),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(
+        failed.iter().any(|c| matches!(
+            c,
+            HostCommand::SourceError {
+                request_id: Id(600),
+                ..
+            }
+        )),
+        "queued browse must receive SourceError instead of wedging: {failed:?}"
+    );
+    assert!(
+        failed
+            .iter()
+            .any(|c| matches!(c, HostCommand::ShowToast { message } if message.contains("读取 WebDAV 设置失败"))),
+        "queued UI command must surface load failure toast: {failed:?}"
+    );
+    assert!(!plugin.config.is_loaded());
+
+    // Subsequent retry succeeds cleanly.
+    assert!(
+        plugin
+            .event(
+                scoped(
+                    1,
+                    HostEvent::Command {
+                        id: "add_server".into(),
+                        snapshot: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    let (retry_op, _) = host.pop();
+    let recovered = plugin
+        .event(
+            scoped(
+                1,
+                done(retry_op, json!({"ok":{"store_value":"[]","revision":"1"}})),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(recovered.iter().any(|c| matches!(
+        c,
+        HostCommand::OpenModal { modal } if modal.id == modal::ADD_MODAL_ID
+    )));
+}
+
+#[test]
+fn startup_queue_enforces_bounds_modal_cancel_fifo_drain_and_context_reset() {
+    let saved_servers = json!([{
+        "id": "nas",
+        "name": "NAS",
+        "endpoint": "https://nas.example/dav/",
+        "auth": {"kind": "none"},
+    }])
+    .to_string();
+
+    let mut plugin = WebDav::default();
+    let mut host = MockHost::with_random_fill(19);
+    plugin.event(init_event(Role::Control), &mut host).unwrap();
+    let (init_op, _) = host.pop();
+
+    // Queue up to MAX_PENDING_WINDOW_EVENTS unique browse requests on Window 1.
+    for req in 700..(700 + MAX_PENDING_WINDOW_EVENTS as u64) {
+        assert!(
+            plugin
+                .event(scoped(1, browse(req)), &mut host)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let (win1_load_op, _) = host.pop();
+    // Duplicate request_id and overflow beyond MAX_PENDING_WINDOW_EVENTS fail fast with Backpressure.
+    let dup = plugin.event(scoped(1, browse(700)), &mut host).unwrap();
+    assert!(matches!(
+        dup.as_slice(),
+        [HostCommand::SourceError {
+            request_id: Id(700),
+            ..
+        }]
+    ));
+    let overflow = plugin.event(scoped(1, browse(799)), &mut host).unwrap();
+    assert!(matches!(
+        overflow.as_slice(),
+        [HostCommand::SourceError {
+            request_id: Id(799),
+            ..
+        }]
+    ));
+
+    // Context generation advance on Window 1 discards all queued pending events cleanly.
+    let next_ctx = Generation {
+        media: Id(0),
+        seek: Id(0),
+        context: Id(1),
+    };
+    assert!(
+        plugin
+            .event(
+                scoped_event(
+                    1,
+                    next_ctx,
+                    HostEvent::StateChanged {
+                        generation: next_ctx,
+                        snapshot: Default::default(),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert!(plugin.windows[&Id(1)].pending_events.is_empty());
+
+    // Queue a ModalSubmit + Command on Window 2, then cancel the modal before load finishes.
+    assert!(
+        plugin
+            .event(
+                scoped(
+                    2,
+                    HostEvent::ModalSubmit {
+                        id: modal::ADD_MODAL_ID.into(),
+                        values: BTreeMap::new(),
+                        action: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        plugin
+            .event(
+                scoped(
+                    2,
+                    HostEvent::Command {
+                        id: "add_server".into(),
+                        snapshot: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        plugin
+            .event(
+                scoped(
+                    2,
+                    HostEvent::ModalCancel {
+                        id: modal::ADD_MODAL_ID.into(),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    let (win2_load_op, _) = host.pop();
+
+    // Global Init finishes first; then a new event arrives on Window 2 BEFORE win2_load_op returns.
+    // Window 2 must drain its surviving queued `add_server` in FIFO order and close win2_load_op.
+    let _ = plugin
+        .event(
+            done(
+                init_op,
+                json!({"ok":{"store_value":saved_servers,"revision":"1"}}),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let drained = plugin
+        .event(
+            scoped(
+                2,
+                HostEvent::SourceManage {
+                    source_id: "nas".into(),
+                    action: iris_plugin_sdk::api::SourceManageAction::Configure,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(host.closed.contains(&win2_load_op));
+    assert_eq!(drained.len(), 2);
+    assert!(
+        matches!(&drained[0], HostCommand::OpenModal { modal } if modal.id == modal::ADD_MODAL_ID)
+    );
+    assert!(
+        matches!(&drained[1], HostCommand::OpenModal { modal } if modal.id == modal::EDIT_MODAL_ID)
+    );
+
+    // Stale Window 1 load completion after context advance is a safe no-op.
+    assert!(
+        plugin
+            .event(
+                scoped_event(
+                    1,
+                    next_ctx,
+                    done(
+                        win1_load_op,
+                        json!({"ok":{"store_value":saved_servers,"revision":"1"}}),
+                    ),
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn large_cjk_directory_fits_cache_budget_and_clamps_long_subtitle_attachment_labels() {
+    use std::rc::Rc;
+
+    let conn = protocol::WebDavConnection {
+        id: "cd2".into(),
+        name: "CD2 115".into(),
+        endpoint: "https://nas.example/dav/".into(),
+        base_path: String::new(),
+        auth: protocol::WebDavAuth::None,
+        credential_key: None,
+    };
+    let long_stem = "超长中文影视资源合集文件名测试".repeat(9); // 126 chars = 378 UTF-8 bytes
+    let long_video = format!("{long_stem}.mp4");
+    let long_sub = format!("{long_stem}.chs.srt");
+    let mut entries = Vec::with_capacity(5_001);
+    entries.push(protocol::WebDavEntry {
+        path: format!("/115/{long_video}"),
+        name: long_video.clone(),
+        kind: media::Kind::Video,
+        size: 1024,
+        modified_secs: 0,
+    });
+    for i in 0..5_000 {
+        let name = format!("第{i:04}集_高清压制测试片源名称_{i:04}.mkv");
+        entries.push(protocol::WebDavEntry {
+            path: format!("/115/合集目录/{name}"),
+            name,
+            kind: media::Kind::Video,
+            size: 2048,
+            modified_secs: 0,
+        });
+    }
+    let listing = Rc::new(protocol::WebDavListResult {
+        path: "/115".into(),
+        parent_path: Some("/".into()),
+        subfolders: Vec::new(),
+        entries,
+        subtitles: vec![protocol::WebDavSubtitle {
+            path: format!("/115/{long_sub}"),
+            name: long_sub,
+        }],
+    });
+    let cache = browse::Cache::new(conn, listing, Id(1), None, Some("/115".into())).unwrap();
+    let page_cmds = cache.first_page(Id(1), Some("/115")).unwrap();
+    assert!(matches!(
+        page_cmds.as_slice(),
+        [HostCommand::ProvideSourcePage { .. }]
+    ));
+
+    let resolve_cmds = cache
+        .resolve(Id(2), &format!("/115/{long_video}"), &[], Some(Id(9)))
+        .unwrap();
+    let [HostCommand::ResolveStream { media, .. }] = resolve_cmds.as_slice() else {
+        panic!("expected ResolveStream, got {resolve_cmds:?}");
+    };
+    assert_eq!(media.stream.subtitles.len(), 1);
+    let label = &media.stream.subtitles[0].label;
+    assert!(
+        !label.is_empty() && label.len() <= 256,
+        "subtitle attachment label must be clamped to <= 256 bytes, got {}B",
+        label.len()
     );
 }

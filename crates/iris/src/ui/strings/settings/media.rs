@@ -3,8 +3,9 @@
 
 use iris_core::locale::UiLocale;
 use iris_core::settings::{
-    AssOverride, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, Hwdec, MouseAction, OnEof,
-    PhotoDefault, ScreenshotFormat, SideButtonsMode, SubLang, VideoWheel, WheelAction,
+    AssOverride, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, HoldSpeedBoostRate, Hwdec,
+    MouseAction, OnEof, PhotoDefault, ScreenshotFormat, SideButtonsMode, SubLang, VideoWheel,
+    WheelAction,
 };
 
 use crate::ui::state::{PlaybackView, TracksView};
@@ -26,12 +27,15 @@ pub(in crate::ui) const fn tracks_view_label(loc: UiLocale, view: TracksView) ->
     }
 }
 
-pub(in crate::ui) const fn video_playback_section(loc: UiLocale) -> &'static str {
-    loc.pick("播放行为", "Playback")
-}
-
-pub(in crate::ui) const fn folder_skip_title(loc: UiLocale) -> &'static str {
-    loc.pick("按文件夹跳过片头与片尾", "Skip Intro and Outro by Folder")
+l10n! {
+    pub(in crate::ui), {
+        video_playback_section => ("播放行为", "Playback");
+        video_equalizer_section => ("画面均衡器", "Video Equalizer");
+        video_equalizer_hint => ("保存为所有视频的画面默认值", "Saved as the default picture adjustment for all videos");
+        video_equalizer_original_value => ("保持原始值", "Keep source value");
+        video_equalizer_adjusted_value => ("相对画面默认值调整", "Adjust from the picture default");
+        folder_skip_title => ("按文件夹跳过片头与片尾", "Skip Intro and Outro by Folder");
+    }
 }
 
 pub(in crate::ui) fn folder_skip_value(loc: UiLocale, seconds: u16) -> String {
@@ -53,18 +57,11 @@ pub(in crate::ui) const fn folder_skip_unavailable(loc: UiLocale, private: bool)
     }
 }
 
-pub(in crate::ui) const fn folder_skip_blocked(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "无法读取此设置，已保留原文件。",
-        "Could not read these settings. The original file is unchanged.",
-    )
-}
-
-pub(in crate::ui) const fn folder_skip_save_failed(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "未能保存，请检查当前文件夹和设置文件。",
-        "Could not save. Check the current folder and settings file.",
-    )
+l10n! {
+    pub(in crate::ui), {
+        folder_skip_blocked => ("无法读取此设置，已保留原文件。", "Could not read these settings. The original file is unchanged.");
+        folder_skip_save_failed => ("未能保存，请检查当前文件夹和设置文件。", "Could not save. Check the current folder and settings file.");
+    }
 }
 
 pub(in crate::ui) const fn folder_skip_copy(
@@ -90,12 +87,11 @@ pub(in crate::ui) const fn folder_skip_copy(
     }
 }
 
-pub(in crate::ui) const fn video_decoding_section(loc: UiLocale) -> &'static str {
-    loc.pick("解码与画面", "Decoding")
-}
-
-pub(in crate::ui) const fn video_screenshots_section(loc: UiLocale) -> &'static str {
-    loc.pick("截图", "Screenshots")
+l10n! {
+    pub(in crate::ui), {
+        video_decoding_section => ("解码与画面", "Decoding");
+        video_screenshots_section => ("截图", "Screenshots");
+    }
 }
 
 pub(in crate::ui) const fn mouse_action_options(loc: UiLocale) -> [(&'static str, MouseAction); 7] {
@@ -371,6 +367,18 @@ pub(in crate::ui) const fn resume_playback_copy(loc: UiLocale) -> (&'static str,
     )
 }
 
+pub(in crate::ui) const fn simultaneous_playback_copy(
+    loc: UiLocale,
+) -> (&'static str, &'static str) {
+    (
+        loc.pick("允许多窗口同时播放", "Allow Simultaneous Multi-Window Playback"),
+        loc.pick(
+            "开启后多个窗口可同时播放视频或音频（默认仅单一窗口活跃播放）",
+            "When enabled, multiple windows can play video or audio simultaneously (by default, starting playback pauses other windows)",
+        ),
+    )
+}
+
 pub(in crate::ui) const fn remember_speed_copy(loc: UiLocale) -> (&'static str, &'static str) {
     (
         loc.pick("启动时恢复倍速", "Remember Playback Speed"),
@@ -381,6 +389,42 @@ pub(in crate::ui) const fn remember_speed_copy(loc: UiLocale) -> (&'static str, 
     )
 }
 
+pub(in crate::ui) const fn hold_right_speed_boost_copy(
+    loc: UiLocale,
+) -> (&'static str, &'static str) {
+    (
+        loc.pick("长按 → 临时倍速", "Hold Right Arrow for Temporary Speed"),
+        loc.pick(
+            "播放时长按 → 0.3 秒临时加速，松开恢复原速；短按松开仍快进（也可在快捷键页绑定独立按键）",
+            "Hold → for 0.3s while playing to temporarily boost speed and release to restore; short taps still seek forward (or bind a dedicated key in Shortcuts)",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn hold_speed_boost_rate_copy(
+    loc: UiLocale,
+) -> (&'static str, &'static str) {
+    (
+        loc.pick("长按倍速倍率", "Hold Speed Boost Rate"),
+        loc.pick(
+            "长按 → 或独立临时倍速快捷键触发的临时倍率，不覆盖默认倍速",
+            "Temporary rate for holding → or the Hold for Temporary Speed shortcut; never overwrites default speed",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn hold_speed_boost_rate_options() -> [(&'static str, HoldSpeedBoostRate); 3]
+{
+    [
+        (HoldSpeedBoostRate::Two.label(), HoldSpeedBoostRate::Two),
+        (
+            HoldSpeedBoostRate::TwoPointFive.label(),
+            HoldSpeedBoostRate::TwoPointFive,
+        ),
+        (HoldSpeedBoostRate::Three.label(), HoldSpeedBoostRate::Three),
+    ]
+}
+
 pub(in crate::ui) const fn screenshot_subs_copy(loc: UiLocale) -> (&'static str, &'static str) {
     (
         loc.pick("截图包含字幕", "Include Subtitles in Screenshots"),
@@ -388,6 +432,25 @@ pub(in crate::ui) const fn screenshot_subs_copy(loc: UiLocale) -> (&'static str,
             "关闭后截图仅保存原始视频帧画面",
             "When off, screenshots capture clean video frames only",
         ),
+    )
+}
+
+pub(in crate::ui) const fn screenshot_copy_clipboard_copy(
+    loc: UiLocale,
+) -> (&'static str, &'static str) {
+    (
+        loc.pick("截图同时复制到剪贴板", "Copy screenshot to clipboard"),
+        loc.pick(
+            "保存视频或照片截图后同步写入系统剪贴板，便于直接粘贴分享",
+            "Also copy saved video and photo screenshots to the system clipboard for instant pasting",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn screenshot_copy_clipboard_privacy_hint(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "无痕模式已开启，截图仅保存到磁盘，暂不写入系统剪贴板",
+        "Privacy Mode is active; screenshots save to disk without writing to the clipboard",
     )
 }
 
@@ -401,34 +464,18 @@ pub(in crate::ui) const fn screenshot_format_copy(loc: UiLocale) -> (&'static st
     )
 }
 
-pub(in crate::ui) const fn screenshot_dir_title(loc: UiLocale) -> &'static str {
-    loc.pick("截图保存目录", "Screenshot Folder")
-}
+l10n! {
+    pub(in crate::ui), {
+        screenshot_dir_title => ("截图保存目录", "Screenshot Folder");
+        choose_folder_btn => ("选择目录", "Choose Folder");
+        shot_dir_reset_toast => ("已恢复默认截图目录", "Restored default screenshot folder");
 
-pub(in crate::ui) const fn choose_folder_btn(loc: UiLocale) -> &'static str {
-    loc.pick("选择目录", "Choose Folder")
-}
-
-pub(in crate::ui) const fn shot_dir_reset_toast(loc: UiLocale) -> &'static str {
-    loc.pick("已恢复默认截图目录", "Restored default screenshot folder")
-}
-
-// ── Subtitles & Audio tab ─────────────────────────────────────────────────────
-
-pub(in crate::ui) const fn sub_font_applied_toast(loc: UiLocale) -> &'static str {
-    loc.pick("已应用字幕字体", "Applied subtitle font")
-}
-
-pub(in crate::ui) const fn sub_style_section_label(loc: UiLocale) -> &'static str {
-    loc.pick("字幕样式", "Subtitle Styling")
-}
-
-pub(in crate::ui) const fn reset_sub_style_all_btn(loc: UiLocale) -> &'static str {
-    loc.pick("重置全部样式", "Reset All Styles")
-}
-
-pub(in crate::ui) const fn sub_style_reset_toast(loc: UiLocale) -> &'static str {
-    loc.pick("已恢复默认字幕样式", "Restored default subtitle styling")
+        // ── Subtitles & Audio tab ─────────────────────────────────────────────────────
+        sub_font_applied_toast => ("已应用字幕字体", "Applied subtitle font");
+        sub_style_section_label => ("字幕样式", "Subtitle Styling");
+        reset_sub_style_all_btn => ("重置全部样式", "Reset All Styles");
+        sub_style_reset_toast => ("已恢复默认字幕样式", "Restored default subtitle styling");
+    }
 }
 
 pub(in crate::ui) const fn sub_font_copy(loc: UiLocale) -> (&'static str, &'static str) {
@@ -441,9 +488,7 @@ pub(in crate::ui) const fn sub_font_copy(loc: UiLocale) -> (&'static str, &'stat
     )
 }
 
-pub(in crate::ui) const fn sub_font_reset_toast(loc: UiLocale) -> &'static str {
-    loc.pick("已恢复默认字幕字体", "Restored default subtitle font")
-}
+l10n!(pub(in crate::ui) sub_font_reset_toast => ("已恢复默认字幕字体", "Restored default subtitle font"););
 
 pub(in crate::ui) const fn sub_font_placeholder(loc: UiLocale) -> &'static str {
     if crate::platform::IS_MACOS {
@@ -508,9 +553,7 @@ pub(in crate::ui) const fn ass_override_options(loc: UiLocale) -> [(&'static str
     ]
 }
 
-pub(in crate::ui) const fn audio_processing_section(loc: UiLocale) -> &'static str {
-    loc.pick("音频处理", "Audio Processing")
-}
+l10n!(pub(in crate::ui) audio_processing_section => ("音频处理", "Audio Processing"););
 
 pub(in crate::ui) const fn audio_channels_copy(loc: UiLocale) -> (&'static str, &'static str) {
     (
@@ -595,7 +638,10 @@ pub(in crate::ui) const fn sub_lang_options(loc: UiLocale) -> [(&'static str, Su
 pub(in crate::ui) const fn sub_scale_copy(loc: UiLocale) -> (&'static str, &'static str) {
     (
         loc.pick("字幕字号缩放", "Subtitle Scale"),
-        loc.pick("按比例放大或缩小视频字幕", "Scale video subtitle font size"),
+        loc.pick(
+            "按比例放大或缩小文字字幕；PGS/SUP 等图片字幕无法缩放。ASS/SSA 需在“ASS 特效样式覆盖”中选择“仅缩放”或“覆盖样式”",
+            "Scale text subtitle fonts. Image subtitles such as PGS/SUP cannot be scaled. For ASS/SSA, choose Scale Only or Force Style under ASS Style Override",
+        ),
     )
 }
 
@@ -603,18 +649,18 @@ pub(in crate::ui) const fn sub_pos_copy(loc: UiLocale) -> (&'static str, &'stati
     (
         loc.pick("字幕垂直位置", "Subtitle Vertical Position"),
         loc.pick(
-            "0% 为画面顶部，100% 为画面底部（默认 100%）",
-            "0% is top of frame, 100% is bottom of frame (default 100%)",
+            "0% 在顶部，100% 是字幕原始位置，超过 100% 可移入下方黑边；PGS/SUP 图片字幕无法调整。ASS/SSA 需开启样式覆盖",
+            "0% is the top, 100% is the subtitle's original position, and values above 100% move it into the lower letterbox. PGS/SUP image subtitles cannot be moved. ASS/SSA needs style override",
         ),
     )
 }
 
 pub(in crate::ui) const fn volume_boost_copy(loc: UiLocale) -> (&'static str, &'static str) {
     (
-        loc.pick("音量增益放大至 150%", "Boost Volume Up to 150%"),
+        loc.pick("音量增益放大至 200%", "Boost Volume Up to 200%"),
         loc.pick(
-            "开启软件增益以提升低音量片源响度（可能引入轻微削波失真）",
-            "Enable software amplification for quiet sources (may introduce mild clipping)",
+            "开启软件增益以提升低音量片源响度（超过 100% 可能引入轻微削波失真）",
+            "Enable software amplification for quiet sources (above 100% may introduce mild clipping)",
         ),
     )
 }

@@ -1,12 +1,10 @@
 //! Same-origin GitHub plugin upgrade evaluation, capability/network escalation
 //! gating, and persistent GitHub update policy mutations.
 
-use std::collections::BTreeSet;
-
 use iris_api::v2::{Capability, ErrorCode, MESSAGE_LIMIT};
 use iris_base::rt::CancelToken;
 
-use super::{Approval, INSTALL_LOCK_TIMEOUT, Installed, Installer, Review};
+use super::{INSTALL_LOCK_TIMEOUT, Installed, Installer, Review};
 use crate::{
     github::{GithubSourceRecord, is_strictly_newer_version},
     package::{Package, Provenance},
@@ -100,7 +98,8 @@ impl Installer {
         if !github.validate() {
             return Err((ErrorCode::InvalidArgument, None));
         }
-        let package = Package::from_zip(&bytes, Provenance::User).map_err(|err| (err, None))?;
+        let package = Package::from_zip_detailed(&bytes, Provenance::User)
+            .map_err(|err| (err.code, err.format_summary()))?;
         let plugin_id = package.manifest.id.clone();
         if self.is_bundled(&plugin_id) {
             return Err((ErrorCode::Denied, None));
@@ -145,21 +144,13 @@ impl Installer {
             return Err((ErrorCode::Unsupported, msg));
         }
 
-        let prior_declared: BTreeSet<Capability> = prior_manifest
-            .as_ref()
-            .map(|m| m.permissions.iter().copied().collect())
-            .unwrap_or_else(|| prior.grants.clone());
-        let new_permissions: Vec<Capability> = package
-            .manifest
-            .permissions
-            .iter()
-            .copied()
-            .filter(|cap| !prior.grants.contains(cap) && !prior_declared.contains(cap))
-            .collect();
-        let network_changed = prior.network != package.manifest.network;
+        let escalation =
+            Self::evaluate_upgrade_escalation(&prior, prior_manifest.as_ref(), &package.manifest)
+                .map_err(|err| (err, None))?;
+        let network_or_transfer_changed =
+            escalation.network_changed || escalation.subtitle_transfer_changed;
 
-        let prior_manifest_unavailable = prior_manifest.is_none();
-        if prior_manifest_unavailable || !new_permissions.is_empty() || network_changed {
+        if escalation.requires_review() {
             let version = package.manifest.version.clone();
             drop(package);
             // Only build and retain a compiled Review when the user explicitly opened
@@ -169,7 +160,7 @@ impl Installer {
                 let mut review =
                     Review::from_github_detailed(bytes, updated_github, self, resources, cancel)?;
                 // Bind the synthesized policy to the same snapshot checked at commit.
-                review.bind_github_upgrade_previous(prior);
+                review.bind_upgrade_previous(prior);
                 Some(Box::new(review))
             } else {
                 None
@@ -177,49 +168,22 @@ impl Installer {
             return Ok(GithubUpgradeDecision::Escalated {
                 plugin_id,
                 version,
-                new_permissions,
-                network_changed,
-                prior_manifest_unavailable,
+                new_permissions: escalation.new_permissions,
+                network_changed: network_or_transfer_changed,
+                prior_manifest_unavailable: escalation.prior_manifest_unavailable,
                 review,
             });
         }
 
-        // Compile and verify Wasm bytecode BEFORE modifying installation state on disk.
-        if let Some(wasm) = package.wasm() {
-            let _ = resources
-                .engine
-                .compile(wasm, cancel)
-                .map_err(|err| (err, None))?;
-        }
-        if cancel.is_cancelled() {
-            return Err((ErrorCode::Cancelled, None));
-        }
-
-        let grants: BTreeSet<Capability> = prior
-            .grants
-            .iter()
-            .copied()
-            .filter(|cap| package.manifest.permissions.contains(cap))
-            .collect();
         let version = package.manifest.version.clone();
-        let digest = package.digest;
-        let network = prior.network.clone();
-        let prev_pin = Some((prior.installation_id.clone(), prior.digest));
-        drop(package);
-
         let installed = self
-            .install_from(
+            .commit_in_place_upgrade(
                 &bytes,
-                Approval {
-                    digest,
-                    grants,
-                    network,
-                    previous: prev_pin,
-                },
-                Provenance::User,
+                package,
+                prior,
                 Some(updated_github),
-                Some(super::InstallationState::active(prior)),
-                |_| Err(ErrorCode::StaleHandle),
+                resources,
+                cancel,
             )
             .map_err(|error| {
                 // The locked commit detected a changed record; report Cancelled if policy now blocks automatic updates.

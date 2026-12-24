@@ -1,5 +1,6 @@
 """Headless regression checks for photo-harness.py and icc-report.py."""
 import json
+import ntpath
 from pathlib import Path
 import runpy
 import sys
@@ -14,6 +15,22 @@ import photo_frames as frames  # noqa: E402
 CODEC = runpy.run_path(str(SCRIPTS / "plugin-ui-harness.py"))
 REPORT = runpy.run_path(str(SCRIPTS / "icc-report.py"))
 ImageBuffer = CODEC["ImageBuffer"]
+
+
+class MediaPathTests(unittest.TestCase):
+    def test_windows_canonicalizes_local_media_but_never_probes_shares(self):
+        short = r"C:\Users\RUNNER~1\clip.mp4"
+        full = r"C:\Users\Runner Admin\clip.mp4"
+        local = {ntpath.normcase(short): full, ntpath.normcase(full): full}
+        windows = Mock(name="windows", path=Mock(wraps=ntpath))
+        windows.name = "nt"
+        windows.path.realpath.side_effect = local.__getitem__
+        with patch.object(frames, "os", windows), patch.object(frames.sys, "platform", "win32"):
+            self.assertEqual(frames.normalized_media_path(short),
+                             frames.normalized_media_path(r"\\?\C:\Users\Runner Admin\clip.mp4"))
+            self.assertEqual(frames.normalized_media_path(r"\\?\UNC\Server\Share\clip.mp4"),
+                             r"\\server\share\clip.mp4")
+        self.assertEqual(windows.path.realpath.call_count, 2)
 
 
 class OrientationTests(unittest.TestCase):

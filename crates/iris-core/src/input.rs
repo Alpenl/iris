@@ -93,6 +93,10 @@ fn map_wheel_action(
 }
 
 pub fn resolve_pointer_input(input: PointerInput, context: InputContext) -> Option<PointerCommand> {
+    if matches!(input, PointerInput::Wheel { delta, .. } | PointerInput::Pinch(delta) if !delta.is_finite())
+    {
+        return None;
+    }
     if context.overlay {
         return match input {
             PointerInput::SingleClick
@@ -435,6 +439,144 @@ mod tests {
         assert_eq!(
             resolve_pointer_input(PointerInput::DoubleClick, photo),
             Some(PointerCommand::OpenFile)
+        );
+    }
+
+    #[test]
+    fn non_finite_wheel_and_pinch_deltas_are_ignored() {
+        let context = ctx(Some(Kind::Video));
+        for input in [
+            PointerInput::Wheel {
+                delta: f64::NAN,
+                ctrl: false,
+                shift: false,
+            },
+            PointerInput::Wheel {
+                delta: f64::INFINITY,
+                ctrl: true,
+                shift: false,
+            },
+            PointerInput::Pinch(f64::NEG_INFINITY),
+        ] {
+            assert_eq!(resolve_pointer_input(input, context), None);
+        }
+    }
+
+    #[test]
+    fn modifier_wheel_bindings_cover_all_actions_and_media_kinds() {
+        for (action, video_pos, video_neg, audio_pos, photo_pos) in [
+            (
+                WheelAction::Zoom,
+                Some(PointerCommand::Zoom(0.25)),
+                Some(PointerCommand::Zoom(-0.25)),
+                None,
+                Some(PointerCommand::Zoom(0.25)),
+            ),
+            (
+                WheelAction::Volume,
+                Some(PointerCommand::VolumeBy(0.25)),
+                Some(PointerCommand::VolumeBy(-0.25)),
+                Some(PointerCommand::VolumeBy(0.25)),
+                None,
+            ),
+            (
+                WheelAction::Seek,
+                Some(PointerCommand::SeekStep(0.25)),
+                Some(PointerCommand::SeekStep(-0.25)),
+                Some(PointerCommand::SeekStep(0.25)),
+                None,
+            ),
+            (
+                WheelAction::Speed,
+                Some(PointerCommand::SpeedStep(1)),
+                Some(PointerCommand::SpeedStep(-1)),
+                Some(PointerCommand::SpeedStep(1)),
+                None,
+            ),
+            (WheelAction::None, None, None, None, None),
+        ] {
+            for (is_ctrl, is_shift) in [(true, false), (false, true)] {
+                let mut c = ctx(Some(Kind::Video));
+                if is_ctrl {
+                    c.ctrl_wheel = action;
+                } else {
+                    c.shift_wheel = action;
+                }
+                assert_eq!(
+                    resolve_pointer_input(
+                        PointerInput::Wheel {
+                            delta: 0.25,
+                            ctrl: is_ctrl,
+                            shift: is_shift,
+                        },
+                        c
+                    ),
+                    video_pos
+                );
+                assert_eq!(
+                    resolve_pointer_input(
+                        PointerInput::Wheel {
+                            delta: -0.25,
+                            ctrl: is_ctrl,
+                            shift: is_shift,
+                        },
+                        c
+                    ),
+                    video_neg
+                );
+                c.media = Some(Kind::Audio);
+                assert_eq!(
+                    resolve_pointer_input(
+                        PointerInput::Wheel {
+                            delta: 0.25,
+                            ctrl: is_ctrl,
+                            shift: is_shift,
+                        },
+                        c
+                    ),
+                    audio_pos
+                );
+                c.media = Some(Kind::Photo);
+                assert_eq!(
+                    resolve_pointer_input(
+                        PointerInput::Wheel {
+                            delta: 0.25,
+                            ctrl: is_ctrl,
+                            shift: is_shift,
+                        },
+                        c
+                    ),
+                    photo_pos
+                );
+                c.media = None;
+                assert_eq!(
+                    resolve_pointer_input(
+                        PointerInput::Wheel {
+                            delta: 0.25,
+                            ctrl: is_ctrl,
+                            shift: is_shift,
+                        },
+                        c
+                    ),
+                    None
+                );
+            }
+        }
+
+        // Ctrl takes precedence over Shift when both modifiers are held.
+        let mut both = ctx(Some(Kind::Video));
+        both.ctrl_wheel = WheelAction::Zoom;
+        both.shift_wheel = WheelAction::Volume;
+        assert_eq!(
+            resolve_pointer_input(
+                PointerInput::Wheel {
+                    delta: 0.25,
+                    ctrl: true,
+                    shift: true,
+                },
+                both
+            ),
+            Some(PointerCommand::Zoom(0.25))
         );
     }
 }

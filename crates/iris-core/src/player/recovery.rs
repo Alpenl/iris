@@ -9,6 +9,7 @@
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use iris_base::rt::CheckedIdCounter;
 use iris_mpv::{Error, Format, Mpv, Value};
 
 const ERR_INVALID_PARAMETER: i32 = -4;
@@ -26,30 +27,77 @@ struct VideoTrackRequest {
     wake: SyncSender<()>,
 }
 
-#[derive(Default)]
+/// A pending `vid` query whose drop cancels the request in the shared recovery
+/// state. A surface worker can time out or be stopped while mpv is still
+/// processing the property query. Keeping cancellation with the receiver
+/// prevents that abandoned query from blocking every later recovery attempt.
+pub struct ActiveVideoTrackRequest {
+    query_id: u64,
+    state: Arc<Mutex<VideoRecovery>>,
+    rx: Receiver<Option<ActiveVideoTrack>>,
+}
+
+impl ActiveVideoTrackRequest {
+    pub fn try_recv(&self) -> Result<Option<ActiveVideoTrack>, mpsc::TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    pub fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<ActiveVideoTrack>, mpsc::RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+}
+
+impl Drop for ActiveVideoTrackRequest {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.query_id == self.query_id)
+        {
+            state.cancel_pending();
+        }
+    }
+}
+
 struct VideoRecovery {
     entry: Option<i64>,
-    next_query_id: u64,
+    next_query_id: CheckedIdCounter,
     pending: Option<VideoTrackRequest>,
 }
 
+impl Default for VideoRecovery {
+    fn default() -> Self {
+        Self {
+            entry: None,
+            next_query_id: CheckedIdCounter::new(1),
+            pending: None,
+        }
+    }
+}
+
 impl VideoRecovery {
-    fn allocate_query_id(&mut self) -> iris_mpv::Result<u64> {
-        let id = self.next_query_id.checked_add(1).ok_or_else(|| Error {
+    fn allocate_query_id(&self) -> iris_mpv::Result<u64> {
+        self.next_query_id.next().ok_or_else(|| Error {
             code: ERR_INVALID_PARAMETER,
             context: "exhausted video recovery query IDs".into(),
-        })?;
-        self.next_query_id = id;
-        Ok(id)
+        })
     }
 
     fn on_start_file(&mut self, entry: i64) {
+        if self.entry != Some(entry) {
+            self.cancel_pending();
+        }
         self.entry = Some(entry);
     }
 
     fn on_end_file(&mut self, playlist_entry_id: i64) {
         if self.entry == Some(playlist_entry_id) {
             self.entry = None;
+            self.cancel_pending();
         }
     }
 
@@ -144,7 +192,7 @@ impl VideoRecoveryHandle {
     pub fn request_active_vid(
         &self,
         wake: SyncSender<()>,
-    ) -> iris_mpv::Result<Option<Receiver<Option<ActiveVideoTrack>>>> {
+    ) -> iris_mpv::Result<Option<ActiveVideoTrackRequest>> {
         let mut recovery = self.lock();
         let Some(entry) = recovery.entry else {
             return Ok(None);
@@ -164,7 +212,11 @@ impl VideoRecoveryHandle {
             tx,
             wake,
         });
-        Ok(Some(rx))
+        Ok(Some(ActiveVideoTrackRequest {
+            query_id,
+            state: Arc::clone(&self.state),
+            rx,
+        }))
     }
 
     /// Queues video reattachment after recreating the render context, provided
@@ -195,7 +247,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut recovery = VideoRecovery {
             entry: Some(7),
-            next_query_id: 1,
+            next_query_id: super::CheckedIdCounter::new(2),
             pending: Some(VideoTrackRequest {
                 query_id: 1,
                 entry: 7,
@@ -204,15 +256,15 @@ mod tests {
             }),
         };
         recovery.on_start_file(8);
-        recovery.reply(1, Some(3));
         woke.try_recv().expect("video worker notified");
         assert!(rx.try_recv().expect("query completed").is_none());
+        recovery.reply(1, Some(3));
 
         let (wake2, woke2) = mpsc::sync_channel(1);
         let (tx2, rx2) = mpsc::channel();
         let mut overflow = VideoRecovery {
             entry: Some(8),
-            next_query_id: 1,
+            next_query_id: super::CheckedIdCounter::new(2),
             pending: Some(VideoTrackRequest {
                 query_id: 1,
                 entry: 8,
@@ -295,5 +347,29 @@ mod tests {
                 .restore_vid(ActiveVideoTrack { entry: 7, id: 2 })
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn dropping_pending_request_unblocks_the_next_surface_recovery() {
+        let mut mpv = Mpv::create().unwrap();
+        mpv.set_option("vo", "null").unwrap();
+        mpv.set_option("ao", "null").unwrap();
+        mpv.set_option("idle", "yes").unwrap();
+        mpv.set_option("config", "no").unwrap();
+        mpv.initialize().unwrap();
+        let handle = VideoRecoveryHandle::new(Arc::new(mpv));
+        handle.on_start_file(11);
+
+        let (wake, woke) = mpsc::sync_channel(2);
+        let abandoned = handle
+            .request_active_vid(wake)
+            .unwrap()
+            .expect("active entry queries vid");
+        drop(abandoned);
+        woke.try_recv().expect("dropping query wakes the worker");
+
+        let (wake2, _woke2) = mpsc::sync_channel(1);
+        assert!(handle.request_active_vid(wake2).unwrap().is_some());
+        handle.on_shutdown();
     }
 }

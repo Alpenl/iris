@@ -14,9 +14,13 @@ use iris_plugin_sdk::{
 };
 use view::{GuideMode, GuidesView};
 
+struct PendingWrite {
+    value: String,
+    tries: u8,
+}
 enum Pending {
     Read { tries: u8 },
-    Write { value: String, tries: u8 },
+    Write(PendingWrite),
 }
 #[derive(Default)]
 struct WindowState {
@@ -24,7 +28,7 @@ struct WindowState {
     read_done: bool,
     changed: bool,
     ops: PendingOps<Pending>,
-    desired: Option<String>,
+    desired: Option<PendingWrite>,
 }
 #[derive(Default)]
 pub struct Guides {
@@ -46,14 +50,16 @@ impl Guides {
                 .route(
                     window,
                     generation,
-                    |state, _, _| {
-                        // The host has already revoked old scoped operations. Do not
-                        // call close in the new scope using an old scope's handles.
-                        for pending in state.ops.clear_revoked() {
-                            if let Pending::Write { value, .. } = pending
-                                && state.desired.is_none()
-                            {
-                                state.desired = Some(value);
+                    |state, old, next| {
+                        // Control storage tasks survive media/seek-only advances; the host
+                        // revokes them only when the window context generation changes.
+                        if old.context != next.context {
+                            for pending in state.ops.clear_revoked() {
+                                if let Pending::Write(PendingWrite { value, .. }) = pending
+                                    && state.desired.is_none()
+                                {
+                                    state.desired = Some(PendingWrite { value, tries: 0 });
+                                }
                             }
                         }
                     },
@@ -117,7 +123,10 @@ impl WindowState {
                 self.view.mode = mode;
                 self.changed = true;
                 self.read_done = true;
-                self.desired = Some(mode.as_key().into());
+                self.desired = Some(PendingWrite {
+                    value: mode.as_key().into(),
+                    tries: 0,
+                });
                 commands = self.view.sync_ui(true);
             }
             HostEvent::Completed {
@@ -153,50 +162,50 @@ impl WindowState {
                             commands.push(toast("辅助线配置未读取，当前使用关闭状态"));
                         }
                     },
-                    Pending::Write { value, tries } => match completed::<StoreWrite>(result) {
-                        Ok(_) => {}
-                        Err(ErrorCode::Backpressure) if tries < 3 && self.desired.is_none() => {
-                            let task = Task::StateWrite {
-                                key: "mode".into(),
-                                value: Some(value.clone()),
-                            };
-                            if self
-                                .ops
-                                .submit(
-                                    host,
-                                    &task,
-                                    Pending::Write {
-                                        value: value.clone(),
-                                        tries: tries + 1,
-                                    },
-                                )
-                                .is_err()
-                            {
-                                self.desired = Some(value);
+                    Pending::Write(PendingWrite { value, tries }) => {
+                        match completed::<StoreWrite>(result) {
+                            Ok(_) => {}
+                            Err(ErrorCode::Backpressure) if tries < 3 && self.desired.is_none() => {
+                                self.desired = Some(PendingWrite {
+                                    value,
+                                    tries: tries + 1,
+                                });
                             }
+                            Err(_) if self.desired.is_none() => {
+                                commands.push(toast("辅助线模式已切换，但配置尚未保存"))
+                            }
+                            Err(_) => {}
                         }
-                        Err(_) if self.desired.is_none() => {
-                            commands.push(toast("辅助线模式已切换，但配置尚未保存"))
-                        }
-                        Err(_) => {}
-                    },
+                    }
                 }
             }
             _ => self.queue_initial_read(host),
         }
         if self.ops.is_empty()
-            && let Some(value) = self.desired.take()
+            && let Some(desired) = self.desired.take()
         {
             let task = Task::StateWrite {
                 key: "mode".into(),
-                value: Some(value.clone()),
+                value: Some(desired.value.clone()),
             };
-            if self
-                .ops
-                .submit(host, &task, Pending::Write { value, tries: 0 })
-                .is_err()
-            {
-                commands.push(toast("辅助线模式已切换，但配置尚未保存"));
+            match self.ops.submit(
+                host,
+                &task,
+                Pending::Write(PendingWrite {
+                    value: desired.value.clone(),
+                    tries: desired.tries,
+                }),
+            ) {
+                Ok(_) => {}
+                Err(ErrorCode::Backpressure) if desired.tries < 3 => {
+                    self.desired = Some(PendingWrite {
+                        value: desired.value,
+                        tries: desired.tries + 1,
+                    });
+                }
+                Err(_) => {
+                    commands.push(toast("辅助线模式已切换，但配置尚未保存"));
+                }
             }
         }
         Ok(commands)

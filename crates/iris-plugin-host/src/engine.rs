@@ -1,5 +1,6 @@
 //! In-memory compilation only. Active modules are part of the cache budget.
 use super::{
+    diagnostics::PluginLifecycleTelemetry,
     imports::{self, State},
     package::WASM_LIMIT,
 };
@@ -75,6 +76,7 @@ struct Inner {
     cache: Mutex<Cache>,
     changed: Condvar,
     timer: Arc<Timer>,
+    telemetry: Arc<PluginLifecycleTelemetry>,
 }
 
 #[derive(Clone)]
@@ -85,10 +87,24 @@ impl RuntimeEngine {
     pub(crate) const TARGET: &'static str = "pulley64";
 
     pub(crate) fn new() -> Result<Self, ErrorCode> {
-        Self::with_pulley(true)
+        Self::with_telemetry(Arc::new(PluginLifecycleTelemetry::new(false)))
     }
 
+    pub(crate) fn with_telemetry(
+        telemetry: Arc<PluginLifecycleTelemetry>,
+    ) -> Result<Self, ErrorCode> {
+        Self::with_pulley_and_telemetry(true, telemetry)
+    }
+
+    #[cfg(test)]
     fn with_pulley(pulley: bool) -> Result<Self, ErrorCode> {
+        Self::with_pulley_and_telemetry(pulley, Arc::new(PluginLifecycleTelemetry::new(false)))
+    }
+
+    fn with_pulley_and_telemetry(
+        pulley: bool,
+        telemetry: Arc<PluginLifecycleTelemetry>,
+    ) -> Result<Self, ErrorCode> {
         let mut config = Config::new();
         if pulley {
             config
@@ -120,8 +136,13 @@ impl RuntimeEngine {
             }),
             changed: Condvar::new(),
             timer,
+            telemetry,
         });
         Ok(Self(inner))
+    }
+
+    pub(crate) fn telemetry(&self) -> &Arc<PluginLifecycleTelemetry> {
+        &self.0.telemetry
     }
 
     pub(crate) fn engine(&self) -> &Engine {
@@ -201,6 +222,10 @@ impl RuntimeEngine {
             return Err(ErrorCode::Cancelled);
         }
         if let Some(module) = cache.get_hit(&key) {
+            self.0
+                .telemetry
+                .module_cache_hits
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             return Ok(module);
         }
         if cache.in_flight.contains(&key) || cache.compiling >= 2 {
@@ -222,6 +247,10 @@ impl RuntimeEngine {
                 return Err(ErrorCode::Cancelled);
             }
             if let Some(module) = cache.get_hit(&key) {
+                self.0
+                    .telemetry
+                    .module_cache_hits
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 return Ok(module);
             }
         }
@@ -233,6 +262,10 @@ impl RuntimeEngine {
         cache.compiling += 1;
         cache.in_flight.insert(key);
         drop(cache);
+        self.0
+            .telemetry
+            .wasm_compiles
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let result = Module::from_binary(self.engine(), bytes)
             .map_err(|_| ErrorCode::InvalidArgument)
             .and_then(validate_module);

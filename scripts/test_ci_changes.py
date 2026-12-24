@@ -138,7 +138,8 @@ class GitChangesTests(unittest.TestCase):
         self.output.write_text(before, encoding="utf-8")
         result = subprocess.run(
             [sys.executable, "-B", "scripts/ci-changes.py", *args],
-            env=self.env, cwd=self.root, text=True, capture_output=True, check=True,
+            env=self.env, cwd=self.root, text=True, encoding="utf-8", errors="replace",
+            capture_output=True, check=True,
         )
         keys = ("docs_only", "scripts_only", "official_plugins_changed")
         outputs = "".join(f"{name}={str(value).lower()}\n" for name, value in zip(keys, expected))

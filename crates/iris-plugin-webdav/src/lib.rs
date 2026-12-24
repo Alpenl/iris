@@ -19,10 +19,44 @@ use protocol::WebDavConnection;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+const MAX_PENDING_WINDOW_EVENTS: usize = 8;
+
 enum WindowOp {
+    Load,
     Config,
     Job(Id),
     Probe(u64),
+}
+
+#[derive(Default)]
+enum ProbeState {
+    #[default]
+    Idle,
+    Running(Box<probe::ProbeJob>),
+    Verified(probe::ProbeReceipt),
+}
+
+#[derive(Default)]
+enum ConfigState {
+    #[default]
+    Unloaded,
+    Loading {
+        scope: Option<Id>,
+        op: Id,
+    },
+    Ready,
+    Saving {
+        owner: Id,
+        tx: config::Transaction,
+    },
+}
+impl ConfigState {
+    fn is_loaded(&self) -> bool {
+        matches!(self, Self::Ready | Self::Saving { .. })
+    }
+    fn is_saving(&self) -> bool {
+        matches!(self, Self::Saving { .. })
+    }
 }
 
 #[derive(Default)]
@@ -30,11 +64,10 @@ struct WindowState {
     jobs: BTreeMap<Id, browse::Job>,
     ops: PendingOps<WindowOp>,
     cache: Option<browse::Cache>,
-    config: Option<config::Transaction>,
     editing: Option<String>,
-    probe: Option<probe::ProbeJob>,
+    probe: ProbeState,
     probe_seq: u64,
-    last_probe: Option<probe::ProbeReceipt>,
+    pending_events: Vec<HostEvent<Value>>,
 }
 impl WindowState {
     fn cancel(&mut self, request: Id, host: &mut impl Host) {
@@ -44,8 +77,8 @@ impl WindowState {
             job.cancel(host);
         }
     }
-    fn cancel_probe(&mut self, host: &mut impl Host) {
-        if let Some(job) = self.probe.take() {
+    fn clear_probe(&mut self, host: &mut impl Host) {
+        if let ProbeState::Running(job) = std::mem::take(&mut self.probe) {
             let seq = job.seq;
             self.ops
                 .cancel_where(host, |op| matches!(op, WindowOp::Probe(s) if *s == seq));
@@ -56,9 +89,7 @@ impl WindowState {
 #[derive(Default)]
 pub struct WebDav {
     servers: Vec<WebDavConnection>,
-    loaded: bool,
-    loading: Option<(Option<Id>, Id)>,
-    config_owner: Option<Id>,
+    config: ConfigState,
     windows: WindowMap<WindowState>,
 }
 impl WebDav {
@@ -69,14 +100,14 @@ impl WebDav {
     ) -> Result<Vec<HostCommand>, ErrorCode> {
         match event {
             HostEvent::Init { .. } => {
-                let _ = self.reload(None, host);
+                let _ = self.reload_global(host);
                 Ok(Vec::new())
             }
             HostEvent::Completed {
                 operation_id,
                 result,
                 ..
-            } => self.loaded_result(None, operation_id, result),
+            } => self.global_load_completed(operation_id, result),
             HostEvent::Window {
                 window,
                 generation,
@@ -112,38 +143,198 @@ impl WebDav {
         }
     }
     fn lost_scope(&mut self, window: Id) {
-        if self.config_owner == Some(window) {
-            // A cancelled write may already have committed. Reload before any
-            // subsequent edit instead of guessing whether the disk was updated.
-            self.config_owner = None;
-            self.loaded = false;
-        }
-        if self.loading.is_some_and(|(scope, _)| scope == Some(window)) {
-            self.loading = None;
+        match &self.config {
+            ConfigState::Saving { owner, .. } if *owner == window => {
+                // A cancelled write may already have committed. Reload before any
+                // subsequent edit instead of guessing whether the disk was updated.
+                self.config = ConfigState::Unloaded;
+            }
+            ConfigState::Loading { scope, .. } if *scope == Some(window) => {
+                self.config = ConfigState::Unloaded;
+            }
+            _ => {}
         }
     }
-    fn reload(&mut self, scope: Option<Id>, host: &mut impl Host) -> Result<(), ErrorCode> {
-        if self.loading.is_none() {
-            self.loading = Some((scope, ops::state_read(host, "servers")?));
+    fn reload_global(&mut self, host: &mut impl Host) -> Result<(), ErrorCode> {
+        if matches!(self.config, ConfigState::Unloaded) {
+            self.config = ConfigState::Loading {
+                scope: None,
+                op: ops::state_read(host, "servers")?,
+            };
         }
         Ok(())
     }
-    fn loaded_result(
+    fn ensure_window_load(
         &mut self,
-        scope: Option<Id>,
+        window: Id,
+        state: &mut WindowState,
+        host: &mut impl Host,
+    ) -> Result<(), ErrorCode> {
+        if state.ops.values().any(|op| matches!(op, WindowOp::Load)) {
+            return Ok(());
+        }
+        let op = ops::state_read(host, "servers")?;
+        if let Err(code) = state.ops.track(op, WindowOp::Load) {
+            host.close(op);
+            return Err(code);
+        }
+        if matches!(self.config, ConfigState::Unloaded) {
+            self.config = ConfigState::Loading {
+                scope: Some(window),
+                op,
+            };
+        }
+        Ok(())
+    }
+    fn reconcile_windows_after_server_change(&mut self, current: Option<&mut WindowState>) {
+        let servers = &self.servers;
+        let reconcile = |win: &mut WindowState| {
+            win.cache = None;
+            if matches!(win.probe, ProbeState::Verified(_)) {
+                win.probe = ProbeState::Idle;
+            }
+            if win
+                .editing
+                .as_deref()
+                .is_some_and(|id| !servers.iter().any(|c| c.id == id))
+            {
+                win.editing = None;
+            }
+        };
+        if let Some(state) = current {
+            reconcile(state);
+        }
+        for win in self.windows.values_mut() {
+            reconcile(win);
+        }
+    }
+    fn global_load_completed(
+        &mut self,
         id: Id,
         value: Value,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
-        if self.loading != Some((scope, id)) {
+        if !matches!(self.config, ConfigState::Loading { scope: None, op } if op == id) {
             return Ok(Vec::new());
         }
-        self.loading = None;
+        self.config = ConfigState::Unloaded;
         let read: StoreRead = completed(value)?;
         self.servers = config::decode_servers(read.store_value.as_deref())?;
-        self.loaded = true;
-        Ok(vec![HostCommand::SetSources {
-            sources: modal::source_descriptors(&self.servers),
-        }])
+        self.config = ConfigState::Ready;
+        self.reconcile_windows_after_server_change(None);
+        Ok(modal::source_commands(&self.servers))
+    }
+    fn window_load_completed(
+        &mut self,
+        window: Id,
+        state: &mut WindowState,
+        op_id: Id,
+        value: Value,
+        host: &mut impl Host,
+    ) -> Result<Vec<HostCommand>, ErrorCode> {
+        let mut commands = Vec::new();
+        if !self.config.is_loaded() {
+            let decoded = completed::<StoreRead>(value)
+                .and_then(|read| config::decode_servers(read.store_value.as_deref()));
+            match decoded {
+                Ok(servers) => {
+                    self.servers = servers;
+                    self.config = ConfigState::Ready;
+                    self.reconcile_windows_after_server_change(Some(state));
+                    commands.extend(modal::source_commands(&self.servers));
+                }
+                Err(code) => {
+                    if matches!(
+                        self.config,
+                        ConfigState::Loading { scope: Some(w), op } if w == window && op == op_id
+                    ) {
+                        self.config = ConfigState::Unloaded;
+                    }
+                    let pending = std::mem::take(&mut state.pending_events);
+                    return Ok(fail_pending_window_events(pending, code));
+                }
+            }
+        }
+        commands.extend(self.drain_pending_window_events(window, state, host));
+        Ok(commands)
+    }
+    fn drain_pending_window_events(
+        &mut self,
+        window: Id,
+        state: &mut WindowState,
+        host: &mut impl Host,
+    ) -> Vec<HostCommand> {
+        let mut commands = Vec::new();
+        for pending in std::mem::take(&mut state.pending_events) {
+            commands.extend(self.dispatch_loaded_window_event(window, state, pending, host));
+        }
+        commands
+    }
+    fn queue_pending_window_event(
+        &mut self,
+        window: Id,
+        state: &mut WindowState,
+        event: HostEvent<Value>,
+        host: &mut impl Host,
+    ) -> Vec<HostCommand> {
+        let replace_idx = match &event {
+            HostEvent::Command { id, .. } | HostEvent::Action { id, .. } if id == "add_server" => {
+                state.pending_events.iter().position(|existing| {
+                    matches!(
+                        existing,
+                        HostEvent::Command { id, .. } | HostEvent::Action { id, .. }
+                            if id == "add_server"
+                    )
+                })
+            }
+            HostEvent::SourceManage { source_id, action } => {
+                state.pending_events.iter().position(|existing| {
+                    matches!(
+                        existing,
+                        HostEvent::SourceManage {
+                            source_id: s,
+                            action: a,
+                        } if s == source_id && a == action
+                    )
+                })
+            }
+            HostEvent::ModalSubmit { id, .. } => state.pending_events.iter().position(|existing| {
+                matches!(existing, HostEvent::ModalSubmit { id: existing_id, .. } if existing_id == id)
+            }),
+            HostEvent::SourceBrowse { request_id, .. }
+            | HostEvent::SourceResolve { request_id, .. } => {
+                let duplicate = state.pending_events.iter().any(|existing| {
+                    matches!(
+                        existing,
+                        HostEvent::SourceBrowse { request_id: r, .. }
+                        | HostEvent::SourceResolve { request_id: r, .. }
+                            if r == request_id
+                    )
+                });
+                if duplicate {
+                    return browse::failure(*request_id, ErrorCode::Backpressure, None);
+                }
+                None
+            }
+            _ => return Vec::new(),
+        };
+        if replace_idx.is_none() && state.pending_events.len() >= MAX_PENDING_WINDOW_EVENTS {
+            return match event {
+                HostEvent::SourceBrowse { request_id, .. }
+                | HostEvent::SourceResolve { request_id, .. } => {
+                    browse::failure(request_id, ErrorCode::Backpressure, None)
+                }
+                _ => modal::toast("WebDAV 的设置还在读取。稍等几秒再试。"),
+            };
+        }
+        if let Err(code) = self.ensure_window_load(window, state, host) {
+            return fail_pending_window_event(event, code);
+        }
+        if let Some(idx) = replace_idx {
+            state.pending_events[idx] = event;
+        } else {
+            state.pending_events.push(event);
+        }
+        Vec::new()
     }
     fn window(
         &mut self,
@@ -158,10 +349,10 @@ impl WebDav {
             ..
         } = event
         {
-            if self.loading == Some((Some(window), operation_id)) {
-                return self.loaded_result(Some(window), operation_id, result);
-            }
             let request = match state.ops.take(operation_id) {
+                Some(WindowOp::Load) => {
+                    return self.window_load_completed(window, state, operation_id, result, host);
+                }
                 Some(WindowOp::Config) => {
                     return self.config_completed(window, state, result, host);
                 }
@@ -187,7 +378,25 @@ impl WebDav {
             return Ok(self.advance_job(state, request, job, outcome, host));
         }
         if let HostEvent::RequestCancelled { request_id } = event {
+            state.pending_events.retain(|ev| {
+                !matches!(
+                    ev,
+                    HostEvent::SourceBrowse { request_id: r, .. }
+                    | HostEvent::SourceResolve { request_id: r, .. }
+                        if *r == request_id
+                )
+            });
             state.cancel(request_id, host);
+            return Ok(Vec::new());
+        }
+        if let HostEvent::ModalCancel { id } = event {
+            state.pending_events.retain(|ev| {
+                !matches!(ev, HostEvent::ModalSubmit { id: pending_id, .. } if pending_id == &id)
+            });
+            state.clear_probe(host);
+            if id == modal::EDIT_MODAL_ID {
+                state.editing = None;
+            }
             return Ok(Vec::new());
         }
         if let HostEvent::OriginGranted {
@@ -197,11 +406,10 @@ impl WebDav {
             insecure_auth,
         } = event
         {
-            if state
-                .probe
-                .as_ref()
-                .is_some_and(|p| p.origin_request_id == request_id && p.waiting_origin())
-            {
+            if matches!(
+                &state.probe,
+                ProbeState::Running(p) if p.origin_request_id == request_id && p.waiting_origin()
+            ) {
                 return Ok(self.probe_origin_granted(state, origin, grant, insecure_auth, host));
             }
             let Some(mut job) = state.jobs.remove(&request_id) else {
@@ -223,28 +431,29 @@ impl WebDav {
             let outcome = job.authorized(origin, grant, insecure_auth, host);
             return Ok(self.advance_job(state, request_id, job, outcome, host));
         }
-        if !self.loaded {
-            let _ = self.reload(Some(window), host);
-            return Ok(match event {
-                HostEvent::SourceBrowse { request_id, .. }
-                | HostEvent::SourceResolve { request_id, .. } => browse::error(
-                    request_id,
-                    "WebDAV 的设置还在读取。稍等几秒再试。",
-                    SourceErrorKind::Network,
-                    None,
-                ),
-                HostEvent::Command { .. }
-                | HostEvent::SourceManage { .. }
-                | HostEvent::ModalSubmit { .. } => {
-                    modal::toast("WebDAV 的设置还在读取。稍等几秒再试。")
-                }
-                _ => Vec::new(),
-            });
+        if !self.config.is_loaded() {
+            return Ok(self.queue_pending_window_event(window, state, event, host));
         }
-        let commands = match event {
+        let mut commands = Vec::new();
+        if !state.pending_events.is_empty() {
+            state
+                .ops
+                .cancel_where(host, |op| matches!(op, WindowOp::Load));
+            commands.extend(self.drain_pending_window_events(window, state, host));
+        }
+        commands.extend(self.dispatch_loaded_window_event(window, state, event, host));
+        Ok(commands)
+    }
+    fn dispatch_loaded_window_event(
+        &mut self,
+        window: Id,
+        state: &mut WindowState,
+        event: HostEvent<Value>,
+        host: &mut impl Host,
+    ) -> Vec<HostCommand> {
+        match event {
             HostEvent::Command { id, .. } | HostEvent::Action { id, .. } if id == "add_server" => {
-                state.cancel_probe(host);
-                state.last_probe = None;
+                state.clear_probe(host);
                 state.editing = None;
                 vec![HostCommand::OpenModal {
                     modal: Box::new(modal::build_modal(None, false)),
@@ -252,12 +461,11 @@ impl WebDav {
             }
             HostEvent::SourceManage { source_id, action } => {
                 let Some(conn) = self.servers.iter().find(|c| c.id == source_id) else {
-                    return Ok(modal::toast("找不到这个 WebDAV 位置，它可能已经被移除了。"));
+                    return modal::toast("找不到这个 WebDAV 位置，它可能已经被移除了。");
                 };
                 match action {
                     SourceManageAction::Configure => {
-                        state.cancel_probe(host);
-                        state.last_probe = None;
+                        state.clear_probe(host);
                         state.editing = Some(conn.id.clone());
                         vec![HostCommand::OpenModal {
                             modal: Box::new(modal::build_modal(
@@ -267,8 +475,6 @@ impl WebDav {
                         }]
                     }
                     SourceManageAction::Remove => {
-                        state.cancel_probe(host);
-                        state.last_probe = None;
                         self.remove_config(window, state, &source_id, host)
                     }
                 }
@@ -280,14 +486,6 @@ impl WebDav {
                 None => self.start_probe(window, state, &id, &values, true, host),
                 Some(_) => modal::toast("不支持这个表单操作。请重新打开表单后再试。"),
             },
-            HostEvent::ModalCancel { id } => {
-                state.cancel_probe(host);
-                state.last_probe = None;
-                if id == modal::EDIT_MODAL_ID {
-                    state.editing = None;
-                }
-                Vec::new()
-            }
             HostEvent::SourceBrowse {
                 request_id,
                 source_id,
@@ -297,16 +495,16 @@ impl WebDav {
                 filters,
             } => {
                 if !filters.is_empty() {
-                    return Ok(browse::error(
+                    return browse::error(
                         request_id,
                         browse::failure_message_for_auth(ErrorCode::InvalidArgument, None),
                         SourceErrorKind::Config,
                         None,
-                    ));
+                    );
                 }
                 let path = protocol::normalize_dav_path(folder_id.as_deref().unwrap_or("/"));
                 if let Some(cursor) = page {
-                    return Ok(state
+                    return state
                         .cache
                         .as_ref()
                         .ok_or(ErrorCode::StaleHandle)
@@ -319,7 +517,7 @@ impl WebDav {
                                 &cursor,
                             )
                         })
-                        .unwrap_or_else(|e| browse::failure(request_id, e, None)));
+                        .unwrap_or_else(|e| browse::failure(request_id, e, None));
                 }
                 self.start_job(
                     state,
@@ -341,7 +539,7 @@ impl WebDav {
                 ..
             } => {
                 if variant.is_some() {
-                    return Ok(browse::failure(request_id, ErrorCode::Unsupported, None));
+                    return browse::failure(request_id, ErrorCode::Unsupported, None);
                 }
                 self.start_job(
                     state,
@@ -354,8 +552,7 @@ impl WebDav {
                 )
             }
             _ => Vec::new(),
-        };
-        Ok(commands)
+        }
     }
     fn advance_job(
         &self,
@@ -399,7 +596,7 @@ impl WebDav {
         save_after: bool,
         host: &mut impl Host,
     ) -> Vec<HostCommand> {
-        if save_after && self.config_owner.is_some() {
+        if save_after && self.config.is_saving() {
             return modal::toast("另一个位置的设置正在保存。等它保存完再试。");
         }
         let validated = match modal::validate_modal_submit(
@@ -412,12 +609,11 @@ impl WebDav {
             Err(e) => return modal::toast(e),
         };
         if save_after
-            && let Some(receipt) = state.last_probe.as_ref()
+            && let ProbeState::Verified(receipt) = &state.probe
             && receipt.conn == validated.conn
             && receipt.secret == validated.secret
         {
             let count = receipt.item_count;
-            state.cancel_probe(host);
             return self.commit_validated_config(
                 window,
                 state,
@@ -428,8 +624,7 @@ impl WebDav {
                 host,
             );
         }
-        state.cancel_probe(host);
-        state.last_probe = None;
+        state.clear_probe(host);
         state.probe_seq = state.probe_seq.wrapping_add(1).max(1);
         let seq = state.probe_seq;
         let auth = validated.conn.auth.clone();
@@ -440,7 +635,7 @@ impl WebDav {
                     job.cancel(host);
                     return modal::toast(probe::error_message(code, Some(&auth)));
                 }
-                state.probe = Some(job);
+                state.probe = ProbeState::Running(Box::new(job));
                 Vec::new()
             }
             Err(code) => modal::toast(probe::error_message(code, Some(&auth))),
@@ -455,7 +650,7 @@ impl WebDav {
         insecure_auth: bool,
         host: &mut impl Host,
     ) -> Vec<HostCommand> {
-        let Some(mut job) = state.probe.take() else {
+        let ProbeState::Running(mut job) = std::mem::take(&mut state.probe) else {
             return Vec::new();
         };
         let seq = job.seq;
@@ -469,7 +664,7 @@ impl WebDav {
                     .inspect_err(|_| host.close(op))
             }) {
             Ok(()) => {
-                state.probe = Some(job);
+                state.probe = ProbeState::Running(job);
                 Vec::new()
             }
             Err(code) => {
@@ -525,13 +720,12 @@ impl WebDav {
         result: Value,
         host: &mut impl Host,
     ) -> Vec<HostCommand> {
-        let Some(mut job) = state.probe.take() else {
-            return Vec::new();
-        };
-        if job.seq != seq {
-            state.probe = Some(job);
+        if !matches!(&state.probe, ProbeState::Running(job) if job.seq == seq) {
             return Vec::new();
         }
+        let ProbeState::Running(mut job) = std::mem::take(&mut state.probe) else {
+            unreachable!();
+        };
         let auth = job.validated.conn.auth.clone();
         match job.complete(result, host) {
             Ok(probe::Progress::Pending { commands, next_op }) => {
@@ -542,22 +736,20 @@ impl WebDav {
                     job.cancel(host);
                     return modal::toast(probe::error_message(code, Some(&auth)));
                 }
-                state.probe = Some(job);
+                state.probe = ProbeState::Running(job);
                 commands
             }
             Ok(probe::Progress::Ready { item_count }) => {
-                if !self.loaded {
-                    state.last_probe = None;
-                    let _ = self.reload(Some(window), host);
+                if !self.config.is_loaded() {
+                    let _ = self.ensure_window_load(window, state, host);
                     return modal::toast("WebDAV 的设置还在读取。稍等几秒再试。");
                 }
                 if let Err(msg) =
                     self.revalidate_probed_server(state, &job.modal_id, &mut job.validated)
                 {
-                    state.last_probe = None;
                     return modal::toast(msg);
                 }
-                state.last_probe = Some(probe::ProbeReceipt {
+                state.probe = ProbeState::Verified(probe::ProbeReceipt {
                     conn: job.validated.conn.clone(),
                     secret: job.validated.secret.clone(),
                     item_count,
@@ -580,7 +772,7 @@ impl WebDav {
                             .filter(|id| *id == job.validated.conn.id)
                             .and_then(|id| self.servers.iter().find(|c| c.id == id))
                         else {
-                            state.last_probe = None;
+                            state.probe = ProbeState::Idle;
                             return modal::toast("这个位置已经被移除了。需要的话重新添加一次。");
                         };
                         Some(found)
@@ -648,6 +840,61 @@ impl WebDav {
 iris_plugin_sdk::export_typed_plugin!(WebDav, |plugin, event| {
     plugin.event(event, &mut iris_plugin_sdk::client::WasmHost)
 });
+
+fn config_load_failure_message(code: ErrorCode) -> String {
+    format!(
+        "读取 WebDAV 设置失败（{}）。请稍后再试。",
+        iris_plugin_sdk::error_message(code)
+    )
+}
+
+fn config_load_error_kind(code: ErrorCode) -> SourceErrorKind {
+    match code {
+        ErrorCode::InvalidArgument => SourceErrorKind::Config,
+        _ => SourceErrorKind::Network,
+    }
+}
+
+fn fail_pending_window_event(event: HostEvent<Value>, code: ErrorCode) -> Vec<HostCommand> {
+    let msg = config_load_failure_message(code);
+    match event {
+        HostEvent::SourceBrowse { request_id, .. }
+        | HostEvent::SourceResolve { request_id, .. } => {
+            browse::error(request_id, msg, config_load_error_kind(code), None)
+        }
+        HostEvent::Command { .. }
+        | HostEvent::Action { .. }
+        | HostEvent::SourceManage { .. }
+        | HostEvent::ModalSubmit { .. } => modal::toast(msg),
+        _ => Vec::new(),
+    }
+}
+
+fn fail_pending_window_events(pending: Vec<HostEvent<Value>>, code: ErrorCode) -> Vec<HostCommand> {
+    let mut commands = Vec::new();
+    let mut toasted = false;
+    let msg = config_load_failure_message(code);
+    let kind = config_load_error_kind(code);
+    for event in pending {
+        match event {
+            HostEvent::SourceBrowse { request_id, .. }
+            | HostEvent::SourceResolve { request_id, .. } => {
+                commands.extend(browse::error(request_id, msg.clone(), kind, None));
+            }
+            HostEvent::Command { .. }
+            | HostEvent::Action { .. }
+            | HostEvent::SourceManage { .. }
+            | HostEvent::ModalSubmit { .. }
+                if !toasted =>
+            {
+                commands.extend(modal::toast(msg.clone()));
+                toasted = true;
+            }
+            _ => {}
+        }
+    }
+    commands
+}
 
 #[cfg(test)]
 mod tests;

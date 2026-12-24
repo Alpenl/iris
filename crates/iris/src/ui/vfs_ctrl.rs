@@ -36,28 +36,37 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn clear_search_on_navigation(&mut self) {
-        self.catalog_ui.clear_pending_remote_search_clear();
         if !self.text_inputs.search_input.is_empty() || !self.catalog().search_query().is_empty() {
             self.text_inputs.search_input.clear();
             self.app.set_search_query(String::new());
         }
     }
 
+    fn auto_load_more_key(
+        &self,
+        plugin_id: &str,
+        source_id: &str,
+        folder_id: Option<String>,
+        next_page: String,
+    ) -> AutoLoadMoreKey {
+        AutoLoadMoreKey {
+            dir_generation: self.catalog().dir_generation(),
+            plugin_id: plugin_id.to_owned(),
+            source_id: source_id.to_owned(),
+            folder_id,
+            next_page,
+        }
+    }
+
     pub(super) fn browse_local_source(&mut self, cx: &mut Context<Self>) {
         self.clear_search_on_navigation();
+        self.cancel_inline_plugin_form(None, cx);
         self.catalog_ui.dir_focus_index = None;
         self.catalog_ui.auto_load_more_key = None;
         self.catalog_ui.source_tab_dropdown_open = false;
         self.reset_directory_scroll();
         let out = self.app.browse_local_source();
-        self.plugin_ui.browse_timeout = None;
-        if out
-            .effects
-            .contains(&iris_app::PluginSideEffect::ResetThumbnails)
-        {
-            self.plugin_ui.thumbnails.reset();
-        }
-        self.sync_view_timer(cx);
+        self.apply_plugin_outcome(out, None, cx);
         self.ensure_filmstrip_thumbnails(cx);
         self.notify_ui(cx);
     }
@@ -97,25 +106,65 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
+    pub(super) fn reset_item_progress(&mut self, uri: &MediaUri, cx: &mut Context<Self>) {
+        let loc = self.ui_locale();
+        match self.app.reset_progress(uri) {
+            Ok(true) => {
+                let wid = self.window_id;
+                cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
+                self.notify_ui(cx);
+                self.show_toast(loc.pick("已重置该项播放进度", "Item progress reset"), cx);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                log::warn!("resetting playback progress failed: {err}");
+                self.show_toast(
+                    loc.pick(
+                        "无法重置播放进度，请检查记录文件后重试",
+                        "Could not reset progress. Check the records file and retry.",
+                    ),
+                    cx,
+                );
+            }
+        }
+    }
+
     pub(super) fn toggle_current_location_bookmark(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self
             .catalog()
             .current_location_bookmark_id()
             .map(str::to_owned)
         {
-            self.app.remove_bookmark(&id);
-            let wid = self.window_id;
-            cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
-            self.notify_ui(cx);
-            let loc = self.ui_locale();
-            self.show_toast(loc.pick("已移除常驻书签", "Bookmark removed"), cx);
+            self.remove_bookmark(&id, cx);
         } else {
             self.pin_current_location(cx);
         }
     }
 
+    pub(super) fn remove_bookmark(&mut self, id: &str, cx: &mut Context<Self>) {
+        match self.app.remove_bookmark(id) {
+            Ok(true) => {
+                let wid = self.window_id;
+                cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
+                self.notify_ui(cx);
+                self.show_toast(self.ui_locale().pick("已移除书签", "Bookmark removed"), cx);
+            }
+            Ok(false) => {}
+            Err(msg) => self.show_toast(msg, cx),
+        }
+    }
+
     pub(super) fn pin_current_location(&mut self, cx: &mut Context<Self>) {
-        match self.app.pin_current_location() {
+        let result = self.app.pin_current_location();
+        self.finish_pin_bookmark(result, cx);
+    }
+
+    fn finish_pin_bookmark(
+        &mut self,
+        result: Result<PinnedBookmark, &'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
             Ok(bm) => {
                 let wid = self.window_id;
                 cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
@@ -134,16 +183,14 @@ impl WindowShell {
         folder_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.app.pin_bookmark(name.clone(), uri, folder_id);
-        let wid = self.window_id;
-        cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
-        self.notify_ui(cx);
-        let prefix = self.ui_locale().pick("已固定书签", "Pinned bookmark");
-        self.show_toast(format!("{prefix} · {name}"), cx);
+        let result = self.app.pin_bookmark(name, uri, folder_id);
+        self.finish_pin_bookmark(result, cx);
     }
 
     pub(super) fn open_bookmark(&mut self, bm: &PinnedBookmark, cx: &mut Context<Self>) {
-        match self.app.prepare_open_bookmark(bm) {
+        let (action, outcome) = self.app.prepare_open_bookmark(bm);
+        self.apply_plugin_outcome(outcome, None, cx);
+        match action {
             BookmarkAction::OpenLocal(path) => {
                 self.sync_view_timer(cx);
                 self.notify_ui(cx);
@@ -233,12 +280,11 @@ impl WindowShell {
         if is_new_view && query.is_none() {
             self.clear_search_on_navigation();
         }
-        let next_key = page.as_ref().map(|next_page| AutoLoadMoreKey {
-            dir_generation: self.catalog().dir_generation(),
-            plugin_id: plugin_id.to_owned(),
-            source_id: source_id.to_owned(),
-            folder_id: folder_id.clone(),
-            next_page: next_page.clone(),
+        if is_new_view {
+            self.cancel_inline_plugin_form(None, cx);
+        }
+        let next_key = page.as_ref().map(|next_page| {
+            self.auto_load_more_key(plugin_id, source_id, folder_id.clone(), next_page.clone())
         });
         let (_, out) = self.app.browse_plugin_source(
             plugin_id,
@@ -252,6 +298,7 @@ impl WindowShell {
             self.catalog_ui.dir_focus_index = None;
             self.catalog_ui.source_tab_dropdown_open = false;
             self.reset_directory_scroll();
+            self.refresh_gallery(cx);
         }
         self.catalog_ui.auto_load_more_key = next_key;
         self.apply_plugin_outcome(out, None, cx);
@@ -285,13 +332,8 @@ impl WindowShell {
         {
             return;
         }
-        let key = AutoLoadMoreKey {
-            dir_generation: self.catalog().dir_generation(),
-            plugin_id: plugin_id.clone(),
-            source_id: source_id.clone(),
-            folder_id: folder_id.clone(),
-            next_page: next_page.clone(),
-        };
+        let key =
+            self.auto_load_more_key(&plugin_id, &source_id, folder_id.clone(), next_page.clone());
         if self.catalog_ui.auto_load_more_key.as_ref() == Some(&key) {
             return;
         }
@@ -323,10 +365,8 @@ impl WindowShell {
         variant: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.catalog().has_remote_load() {
-            self.catalog_ui.remote_load = None;
-        }
-        let _ = self.app.cancel_remote_media_load();
+        self.cancel_media_loads();
+        self.end_photo_peek(None, cx);
         let out = self.app.resolve_plugin_entry(
             plugin_id,
             source_id,
@@ -367,13 +407,7 @@ impl WindowShell {
             }
             DirectStreamTarget::Remote(req) => {
                 let out = self.app.prepare_direct_remote_entry();
-                self.plugin_ui.browse_timeout = None;
-                if out
-                    .effects
-                    .contains(&iris_app::PluginSideEffect::ResetThumbnails)
-                {
-                    self.plugin_ui.thumbnails.reset();
-                }
+                self.apply_plugin_outcome(out, None, cx);
                 self.overlays.close_variants_popover();
                 self.sync_favorite_scan_handle();
                 self.open_remote_media(*req, cx);
@@ -383,6 +417,7 @@ impl WindowShell {
 
     fn open_remote_media(&mut self, mut req: RemoteMediaRequest, cx: &mut Context<Self>) {
         self.cancel_media_loads();
+        self.end_photo_peek(None, cx);
         self.save_progress_sync();
         if !self.advance_plugin_media(cx) {
             return;

@@ -93,15 +93,19 @@ pub(super) trait VideoSurfaceBackend: Sized {
 
     fn request_redraw(&self);
 
-    /// Keep GPUI's cover while a native photo is being replaced by the
-    /// first committed mpv buffer on a separately composed surface.
-    fn awaiting_photo_present(&self) -> bool {
+    /// Keep GPUI's cover until this load's first mpv photo buffer has
+    /// reached the separately composed surface.
+    fn awaiting_photo_present(&self, _generation: u64) -> bool {
         false
     }
 
-    fn set_frame(&self, x: f64, y: f64, w: f64, h: f64);
+    /// The logical rectangle and its backing scale come from the same layout.
+    /// An absent scale preserves the attachment's current backing scale.
+    /// Only centered, uncropped video supplies its rotated display dimensions.
+    fn set_frame(&mut self, rect: [f64; 4], scale: Option<f64>, video_size: Option<(f32, f32)>);
 
-    fn set_scale(&mut self, scale: f64);
+    /// Refresh display-dependent resources even when the viewport did not move.
+    fn sync_display(&mut self, scale: f64);
 
     fn set_photos(&mut self, planes: &[PhotoPlane]) -> bool;
 
@@ -120,6 +124,34 @@ mod mac;
 #[cfg(target_os = "macos")]
 type PlatformVideoSurface = mac::MacVideoSurface;
 
+// DXGI and the UI receive mpv's render callback and load event independently.
+// Keep this decision testable without a D3D device.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum SwapAction {
+    Idle,
+    Render,
+    Clear,
+    Confirm,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl SwapAction {
+    fn for_update(new_frame: bool, retained: bool, relayout: bool, handoff: bool) -> Self {
+        if new_frame || (retained && relayout) {
+            Self::Render
+        } else if relayout {
+            Self::Clear
+        } else if handoff && retained {
+            // A still submitted before the load notification may never get another
+            // render callback. Fence the submitted buffer before revealing it.
+            Self::Confirm
+        } else {
+            Self::Idle
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
@@ -128,8 +160,8 @@ type PlatformVideoSurface = windows::WinVideoSurface;
 pub(crate) struct VideoSurface(PlatformVideoSurface);
 
 impl VideoSurface {
-    pub(crate) fn awaiting_photo_present(&self) -> bool {
-        self.0.awaiting_photo_present()
+    pub(crate) fn awaiting_photo_present(&self, generation: u64) -> bool {
+        self.0.awaiting_photo_present(generation)
     }
 
     pub(crate) fn request_redraw(&self) {
@@ -144,12 +176,17 @@ impl VideoSurface {
         self.0.set_photos(planes)
     }
 
-    pub(crate) fn set_frame(&self, x: f64, y: f64, w: f64, h: f64) {
-        self.0.set_frame(x, y, w, h);
+    pub(crate) fn set_frame(
+        &mut self,
+        rect: [f64; 4],
+        scale: Option<f64>,
+        video_size: Option<(f32, f32)>,
+    ) {
+        self.0.set_frame(rect, scale, video_size);
     }
 
-    pub(crate) fn set_scale(&mut self, scale: f64) {
-        self.0.set_scale(scale);
+    pub(crate) fn sync_display(&mut self, scale: f64) {
+        self.0.sync_display(scale);
     }
 
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -181,6 +218,23 @@ mod tests {
     use iris_mpv::RenderHandle;
 
     use super::{PhotoPlane, VideoReset, VideoSurfaceBackend, photo_background_pixels};
+
+    #[test]
+    fn still_handoff_fences_an_early_frame_and_waits_for_a_late_one() {
+        use super::SwapAction::{self, *};
+        let update = SwapAction::for_update;
+        // The only frame may arrive before the UI requests a presentation fence.
+        assert_eq!(update(true, false, false, false), Render);
+        assert_eq!(update(false, true, false, true), Confirm);
+        // Native photo scenes discard the old mpv frame. The black backing
+        // cannot complete the handoff until the replacement arrives.
+        assert_eq!(update(false, false, true, true), Clear);
+        assert_eq!(update(false, false, false, true), Idle);
+        assert_eq!(update(true, false, false, true), Render);
+        // Restoration and DPI changes must redraw even a paused still.
+        assert_eq!(update(false, true, true, true), Render);
+        assert_eq!(update(false, true, false, false), Idle);
+    }
 
     #[test]
     fn backgrounds_share_photo_pixels_and_never_fill_the_letterbox_or_other_pane() {
@@ -265,15 +319,15 @@ mod tests {
             self.redraws.set(self.redraws.get() + 1);
         }
 
-        fn set_frame(&self, x: f64, y: f64, w: f64, h: f64) {
-            self.frame.set([x, y, w, h]);
+        fn set_frame(&mut self, rect: [f64; 4], scale: Option<f64>, _: Option<(f32, f32)>) {
+            self.frame.set(rect);
+            if let Some(scale) = scale {
+                self.scale = scale;
+            }
             self.request_redraw();
         }
 
-        fn set_scale(&mut self, scale: f64) {
-            self.scale = scale;
-            self.request_redraw();
-        }
+        fn sync_display(&mut self, _: f64) {}
 
         #[cfg(any(debug_assertions, feature = "devtools"))]
         fn debug_force_device_reset(&self) -> bool {
@@ -284,8 +338,7 @@ mod tests {
     #[test]
     fn video_surface_delegates_through_shared_backend_trait() {
         fn exercise<B: VideoSurfaceBackend>(surface: &mut B) -> bool {
-            surface.set_frame(10.0, 20.0, 1280.0, 720.0);
-            surface.set_scale(1.75);
+            surface.set_frame([10.0, 20.0, 1280.0, 720.0], Some(1.75), None);
             #[cfg(any(debug_assertions, feature = "devtools"))]
             {
                 surface.debug_force_device_reset()
@@ -300,6 +353,6 @@ mod tests {
         assert!(exercise(&mut backend));
         assert_eq!(backend.frame.get(), [10.0, 20.0, 1280.0, 720.0]);
         assert_eq!(backend.scale, 1.75);
-        assert_eq!(backend.redraws.get(), 2);
+        assert_eq!(backend.redraws.get(), 1);
     }
 }

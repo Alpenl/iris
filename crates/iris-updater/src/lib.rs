@@ -8,21 +8,24 @@ mod apply;
 mod delta;
 mod manifest;
 mod signature;
+mod windows_swap;
 
 use std::fs::OpenOptions;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use iris_base::rt::{CancelToken, ThreadRole, spawn_thread};
+use iris_base::rt::{CancelToken, CheckedIdCounter, ThreadRole, spawn_thread};
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "windows")]
+pub use apply::spawn_windows_swap_helper_with_pid;
 pub use apply::{
     InstallTargetKind, RelaunchError, cleanup_stale_updates, inspect_current_install_target,
-    spawn_in_place_relaunch,
+    spawn_in_place_relaunch, windows_swap_command,
 };
 pub use delta::{
     DELTA_MANIFEST_SCHEMA, DeltaEntry, DeltaManifestDoc, apply_binary_patch,
@@ -37,6 +40,92 @@ pub use signature::{
     MANIFEST_SIGNATURE_CONTEXT, embedded_manifest_keys, parse_public_keys,
     verify_manifest_signature,
 };
+pub use windows_swap::{WINDOWS_SWAP_APPLY_ARG, WINDOWS_SWAP_HELPER_EXE, run_windows_swap_helper};
+
+/// Opens an existing regular file without following a final symlink or reparse
+/// point. Update archives and staged payloads are untrusted filesystem inputs,
+/// so metadata checks alone are insufficient against a replace-after-check race.
+pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
+    let file = iris_base::fs_util::open_regular_file(path)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file not found"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path is a reparse point",
+            ));
+        }
+    }
+    Ok(file)
+}
+
+/// Creates a new regular file and refuses an existing destination. `create`
+/// would follow a symlink planted between preflight and extraction.
+pub(crate) fn create_new_regular_file(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Opens a regular file for truncating writes without following a final
+/// symlink or reparse point. Used for the helper log, which is intentionally
+/// replaced on each handoff.
+pub(crate) fn create_truncated_regular_file(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = options.open(path)?;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path is a reparse point",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(windows))]
+    {
+        let file = options.open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path is not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+}
 
 /// Kind of platform distribution archive selected for update staging.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,12 +189,14 @@ pub struct ReleaseUpdateInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StagedUpdate {
     pub version: String,
-    pub tag: String,
-    pub html_url: String,
     pub kind: TargetAssetKind,
     pub staging_dir: PathBuf,
     /// Extracted `Iris.app` (macOS), extracted `Iris` dir (Windows portable/delta), or verified `*-setup.exe`.
     pub payload_path: PathBuf,
+    /// Expected SHA-256 hex digest of the staged payload (installer file SHA-256 for
+    /// `WindowsSetupExe`, canonical tree SHA-256 for Windows directory payloads, or
+    /// verified package/tree digest for macOS bundles).
+    pub payload_sha256: String,
     /// True when this payload was reconstructed from a signed incremental `.delta.zip`.
     pub used_delta: bool,
     /// Validated relative POSIX paths to remove during Windows in-place directory delta swaps.
@@ -189,6 +280,37 @@ pub enum UpdaterErrorKind {
     DownloadOrVerifyFailed,
 }
 
+/// Whether the running installation supports automatic in-place replacement or
+/// requires manual download for a structured [`FallbackReason`].
+///
+/// Encoding this as a closed enum makes contradictory states (e.g. in-place
+/// enabled alongside a fallback reason) unrepresentable by construction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplacementCapability {
+    InPlace,
+    Manual(FallbackReason),
+}
+
+impl ReplacementCapability {
+    pub const fn can_replace_in_place(&self) -> bool {
+        matches!(self, Self::InPlace)
+    }
+
+    pub const fn fallback_reason(&self) -> Option<&FallbackReason> {
+        match self {
+            Self::InPlace => None,
+            Self::Manual(reason) => Some(reason),
+        }
+    }
+
+    fn require_manual(self, reason: FallbackReason) -> Self {
+        match self {
+            Self::InPlace => Self::Manual(reason),
+            manual @ Self::Manual(_) => manual,
+        }
+    }
+}
+
 /// Pure domain state of the client updater surfaced to `iris-app` and `iris`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum UpdaterState {
@@ -203,8 +325,7 @@ pub enum UpdaterState {
     },
     Available {
         info: ReleaseUpdateInfo,
-        can_replace_in_place: bool,
-        fallback_reason: Option<FallbackReason>,
+        replacement: ReplacementCapability,
     },
     Downloading {
         info: ReleaseUpdateInfo,
@@ -215,8 +336,7 @@ pub enum UpdaterState {
     ReadyToRestart {
         info: ReleaseUpdateInfo,
         staged: StagedUpdate,
-        can_replace_in_place: bool,
-        fallback_reason: Option<FallbackReason>,
+        replacement: ReplacementCapability,
     },
     Error {
         kind: UpdaterErrorKind,
@@ -229,7 +349,7 @@ pub enum UpdaterState {
 /// Asynchronous event emitted by the `iris-updater` background worker thread.
 #[derive(Clone, Debug)]
 pub enum UpdaterEvent {
-    StateChanged(UpdaterState),
+    StateChanged { job_id: u64, state: UpdaterState },
 }
 
 /// Endpoint and directory configuration for [`UpdaterHandle`].
@@ -271,12 +391,39 @@ struct ActiveJob {
     cancel: CancelToken,
 }
 
+/// Releases the `active` slot for `job_id` on normal completion or unwind so a
+/// panicking worker can never deadlock future updater requests.
+struct ActiveJobGuard {
+    job_id: u64,
+    active: Arc<Mutex<Option<ActiveJob>>>,
+}
+
+impl ActiveJobGuard {
+    fn release_if_current(&self) -> bool {
+        let mut guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let still_active = guard.as_ref().is_some_and(|job| job.id == self.job_id);
+        if still_active {
+            guard.take();
+        }
+        still_active
+    }
+}
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        self.release_if_current();
+    }
+}
+
 /// Thread-safe handle managing at most one active `ThreadRole::AppUpdater` background job.
 pub struct UpdaterHandle {
     config: UpdaterConfig,
     tx: UnboundedSender<UpdaterEvent>,
     active: Arc<Mutex<Option<ActiveJob>>>,
-    next_job_id: AtomicU64,
+    /// Serializes worker spawn/join lifecycle; always acquired before `active` and
+    /// never touched by the worker thread itself.
+    worker: Mutex<Option<JoinHandle<()>>>,
+    next_job_id: CheckedIdCounter,
 }
 
 impl UpdaterHandle {
@@ -287,7 +434,8 @@ impl UpdaterHandle {
                 config,
                 tx,
                 active: Arc::new(Mutex::new(None)),
-                next_job_id: AtomicU64::new(1),
+                worker: Mutex::new(None),
+                next_job_id: CheckedIdCounter::new(1),
             },
             rx,
         )
@@ -308,18 +456,51 @@ impl UpdaterHandle {
         &self,
         initial_state: UpdaterState,
         spawn_err_kind: UpdaterErrorKind,
+        spawn_err_retry: Option<ReleaseUpdateInfo>,
         manual: bool,
         run: F,
-    ) -> bool
+    ) -> Option<u64>
     where
         F: FnOnce(UpdaterConfig, CancelToken, JobEmitter) -> UpdaterState + Send + 'static,
     {
+        self.start_job_with_spawner(
+            initial_state,
+            spawn_err_kind,
+            spawn_err_retry,
+            manual,
+            run,
+            |task| spawn_thread(ThreadRole::AppUpdater, task).map(Some),
+        )
+    }
+
+    fn start_job_with_spawner<F, S>(
+        &self,
+        initial_state: UpdaterState,
+        spawn_err_kind: UpdaterErrorKind,
+        spawn_err_retry: Option<ReleaseUpdateInfo>,
+        manual: bool,
+        run: F,
+        spawner: S,
+    ) -> Option<u64>
+    where
+        F: FnOnce(UpdaterConfig, CancelToken, JobEmitter) -> UpdaterState + Send + 'static,
+        S: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<Option<JoinHandle<()>>>,
+    {
+        let mut worker_slot = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.is_busy() {
+            return None;
+        }
+        // Reap any already-completed worker thread before acquiring the singleton
+        // `ThreadRole::AppUpdater` slot so its `ThreadLease` drop cannot race respawn.
+        if let Some(prev) = worker_slot.take() {
+            let _ = prev.join();
+        }
+        let job_id = self.next_job_id.next()?;
         let cancel = CancelToken::new();
-        let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
         {
             let mut guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.is_some() {
-                return false;
+                return None;
             }
             *guard = Some(ActiveJob {
                 id: job_id,
@@ -332,10 +513,14 @@ impl UpdaterHandle {
 
         // Spawn before emitting `initial_state` (emitted first by the worker to keep FIFO order)
         // so `WouldBlock` never leaves the UI stuck in `Checking`/`Downloading`.
-        let spawned = spawn_thread(ThreadRole::AppUpdater, move || {
-            let emitter = JobEmitter {
+        let spawned = spawner(Box::new(move || {
+            let slot_guard = ActiveJobGuard {
                 job_id,
                 active: active_slot.clone(),
+            };
+            let emitter = JobEmitter {
+                job_id,
+                active: active_slot,
                 cancel: cancel.clone(),
                 tx: tx.clone(),
             };
@@ -345,47 +530,56 @@ impl UpdaterHandle {
             } else {
                 Some(run(config, cancel.clone(), emitter))
             };
-            let mut guard = active_slot.lock().unwrap_or_else(PoisonError::into_inner);
-            let still_active = guard.as_ref().is_some_and(|job| job.id == job_id);
-            if still_active {
-                guard.take();
-            }
+            let still_active = slot_guard.release_if_current();
             if let Some(outcome) = outcome
                 && still_active
                 && !cancel.is_cancelled()
             {
-                let _ = tx.unbounded_send(UpdaterEvent::StateChanged(outcome));
+                let _ = tx.unbounded_send(UpdaterEvent::StateChanged {
+                    job_id,
+                    state: outcome,
+                });
             }
-        });
+        }));
 
-        if let Err(err) = spawned {
-            {
-                let mut guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-                if guard.as_ref().is_some_and(|job| job.id == job_id) {
-                    guard.take();
+        match spawned {
+            Ok(handle) => {
+                *worker_slot = handle;
+                Some(job_id)
+            }
+            Err(err) => {
+                {
+                    let mut guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+                    if guard.as_ref().is_some_and(|job| job.id == job_id) {
+                        guard.take();
+                    }
                 }
+                if err.kind() != io::ErrorKind::WouldBlock {
+                    let _ = self.tx.unbounded_send(UpdaterEvent::StateChanged {
+                        job_id,
+                        state: UpdaterState::Error {
+                            kind: spawn_err_kind,
+                            message: err.to_string(),
+                            retry_info: spawn_err_retry,
+                            manual,
+                        },
+                    });
+                    return Some(job_id);
+                }
+                None
             }
-            if err.kind() != io::ErrorKind::WouldBlock {
-                let _ = self
-                    .tx
-                    .unbounded_send(UpdaterEvent::StateChanged(UpdaterState::Error {
-                        kind: spawn_err_kind,
-                        message: err.to_string(),
-                        retry_info: None,
-                        manual,
-                    }));
-            }
-            return false;
         }
-        true
     }
 
     /// Starts a non-blocking release check (and optional background download + staging).
-    /// Returns `false` if an update check or download is already in flight.
-    pub fn start_check(&self, manual: bool, auto_download: bool) -> bool {
+    /// Returns the monotonic `job_id` assigned to events for this request, or `None` if an
+    /// update check or download is already in flight (or the singleton worker slot returned
+    /// `WouldBlock`, in which case no event is emitted).
+    pub fn start_check(&self, manual: bool, auto_download: bool) -> Option<u64> {
         self.start_job(
             UpdaterState::Checking { manual },
             UpdaterErrorKind::SpawnCheckThread,
+            None,
             manual,
             move |config, cancel, emitter| {
                 run_check_and_optional_download(&config, auto_download, manual, &cancel, &emitter)
@@ -394,7 +588,9 @@ impl UpdaterHandle {
     }
 
     /// Starts downloading & staging an already-discovered [`ReleaseUpdateInfo`].
-    pub fn start_download(&self, info: ReleaseUpdateInfo) -> bool {
+    /// Returns the monotonic `job_id` assigned to events for this request, or `None` if another
+    /// update job is already active (or the singleton worker slot returned `WouldBlock`).
+    pub fn start_download(&self, info: ReleaseUpdateInfo) -> Option<u64> {
         let is_delta = info.delta.is_some();
         let total_bytes = info
             .delta
@@ -407,23 +603,30 @@ impl UpdaterHandle {
             total_bytes,
             is_delta,
         };
+        let retry_info = Some(info.clone());
         self.start_job(
             initial,
             UpdaterErrorKind::SpawnDownloadThread,
+            retry_info,
             true,
             move |config, cancel, emitter| run_download_job(&config, info, true, &cancel, &emitter),
         )
     }
 
-    /// Cancels any active check/download worker immediately.
+    /// Cancels any active check/download worker and joins it so the singleton
+    /// `ThreadRole::AppUpdater` slot is free before returning.
     pub fn shutdown(&self) {
-        if let Some(job) = self
+        let mut worker_slot = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
+        let active = self
             .active
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
+            .take();
+        if let Some(job) = active {
             job.cancel.cancel();
+        }
+        if let Some(handle) = worker_slot.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -443,7 +646,10 @@ impl JobEmitter {
         }
         let guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.cancel.is_cancelled() && guard.as_ref().is_some_and(|job| job.id == self.job_id) {
-            let _ = self.tx.unbounded_send(UpdaterEvent::StateChanged(state));
+            let _ = self.tx.unbounded_send(UpdaterEvent::StateChanged {
+                job_id: self.job_id,
+                state,
+            });
         }
     }
 }
@@ -494,16 +700,14 @@ fn run_check_and_optional_download(
         };
     }
 
-    let (can_replace, mut fallback_reason) = config.install_target.replacement_capability();
+    let replacement = config.install_target.replacement_capability();
     if discovered.asset.is_none() {
-        fallback_reason = fallback_reason.or(Some(FallbackReason::UnsignedRelease));
         return UpdaterState::Available {
             info: discovered,
-            can_replace_in_place: false,
-            fallback_reason,
+            replacement: replacement.require_manual(FallbackReason::UnsignedRelease),
         };
     }
-    if auto_download && can_replace {
+    if auto_download && replacement.can_replace_in_place() {
         let is_delta = discovered.delta.is_some();
         let total_bytes = discovered
             .delta
@@ -521,8 +725,35 @@ fn run_check_and_optional_download(
 
     UpdaterState::Available {
         info: discovered,
-        can_replace_in_place: can_replace,
-        fallback_reason,
+        replacement,
+    }
+}
+
+fn make_progress_callback<'a>(
+    info: &ReleaseUpdateInfo,
+    is_delta: bool,
+    cancel: &'a CancelToken,
+    emitter: &'a JobEmitter,
+) -> impl FnMut(u64, Option<u64>) + 'a {
+    let mut last_emit = Instant::now();
+    let progress_info = info.clone();
+    let progress_emitter = emitter.clone();
+    move |downloaded: u64, total: Option<u64>| {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let now = Instant::now();
+        if now.duration_since(last_emit) >= Duration::from_millis(120)
+            || total.is_some_and(|t| downloaded >= t)
+        {
+            last_emit = now;
+            progress_emitter.emit(UpdaterState::Downloading {
+                info: progress_info.clone(),
+                downloaded_bytes: downloaded,
+                total_bytes: total,
+                is_delta,
+            });
+        }
     }
 }
 
@@ -534,12 +765,11 @@ fn run_download_job(
     emitter: &JobEmitter,
 ) -> UpdaterState {
     let Some(ref asset) = info.asset else {
-        let (can_replace, fallback_reason) = config.install_target.replacement_capability();
-        return UpdaterState::Available {
-            info,
-            can_replace_in_place: can_replace,
-            fallback_reason: fallback_reason.or(Some(FallbackReason::NoPlatformAsset)),
-        };
+        let replacement = config
+            .install_target
+            .replacement_capability()
+            .require_manual(FallbackReason::NoPlatformAsset);
+        return UpdaterState::Available { info, replacement };
     };
     let Some(ref updates_root) = config.updates_root else {
         return UpdaterState::Error {
@@ -551,43 +781,24 @@ fn run_download_job(
     };
 
     if let Some(ref delta) = info.delta {
-        let mut last_emit = Instant::now();
-        let progress_info = info.clone();
-        let progress_emitter = emitter.clone();
-        let mut on_delta_progress = |downloaded: u64, total: Option<u64>| {
-            if cancel.is_cancelled() {
-                return;
-            }
-            let now = Instant::now();
-            if now.duration_since(last_emit) >= Duration::from_millis(120)
-                || total.is_some_and(|t| downloaded >= t)
-            {
-                last_emit = now;
-                progress_emitter.emit(UpdaterState::Downloading {
-                    info: progress_info.clone(),
-                    downloaded_bytes: downloaded,
-                    total_bytes: total,
-                    is_delta: true,
-                });
-            }
-        };
+        let mut on_delta_progress = make_progress_callback(&info, true, cancel, emitter);
         match apply::download_and_stage_delta_update(
-            updates_root,
-            &config.install_target,
-            &config.current_version,
-            &info,
-            delta,
-            config.allow_loopback_http,
+            &apply::DeltaStageRequest {
+                updates_root,
+                install_target: &config.install_target,
+                current_version: &config.current_version,
+                info: &info,
+                delta,
+                allow_loopback_http: config.allow_loopback_http,
+            },
             cancel,
             &mut on_delta_progress,
         ) {
             Ok(staged) => {
-                let (can_replace, fallback_reason) = config.install_target.replacement_capability();
                 return UpdaterState::ReadyToRestart {
                     info,
                     staged,
-                    can_replace_in_place: can_replace,
-                    fallback_reason,
+                    replacement: config.install_target.replacement_capability(),
                 };
             }
             Err(err) => {
@@ -615,26 +826,7 @@ fn run_download_job(
         }
     }
 
-    let mut last_emit = Instant::now();
-    let progress_info = info.clone();
-    let progress_emitter = emitter.clone();
-    let mut on_progress = |downloaded: u64, total: Option<u64>| {
-        if cancel.is_cancelled() {
-            return;
-        }
-        let now = Instant::now();
-        if now.duration_since(last_emit) >= Duration::from_millis(120)
-            || total.is_some_and(|t| downloaded >= t)
-        {
-            last_emit = now;
-            progress_emitter.emit(UpdaterState::Downloading {
-                info: progress_info.clone(),
-                downloaded_bytes: downloaded,
-                total_bytes: total,
-                is_delta: false,
-            });
-        }
-    };
+    let mut on_progress = make_progress_callback(&info, false, cancel, emitter);
 
     match apply::download_and_stage_update(
         updates_root,
@@ -644,15 +836,11 @@ fn run_download_job(
         cancel,
         &mut on_progress,
     ) {
-        Ok(staged) => {
-            let (can_replace, fallback_reason) = config.install_target.replacement_capability();
-            UpdaterState::ReadyToRestart {
-                info,
-                staged,
-                can_replace_in_place: can_replace,
-                fallback_reason,
-            }
-        }
+        Ok(staged) => UpdaterState::ReadyToRestart {
+            info,
+            staged,
+            replacement: config.install_target.replacement_capability(),
+        },
         Err(err) => {
             log::warn!("staging client update v{} failed: {err:#}", info.version);
             let kind = apply::classify_download_error(&err);
@@ -668,6 +856,7 @@ fn run_download_job(
 
 pub(crate) const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const MAX_ZIP_ENTRIES: usize = 4096;
+pub(crate) const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
 
 #[derive(Debug)]
 pub(crate) enum StageError {
@@ -726,9 +915,19 @@ pub(crate) fn validate_relative_zip_path(raw: &str) -> anyhow::Result<PathBuf> {
     for comp in Path::new(raw).components() {
         match comp {
             Component::Normal(seg) => {
-                if seg.is_empty() {
+                let Some(seg_str) = seg.to_str() else {
                     return Err(StageError::InvalidArchive(format!(
-                        "empty ZIP path segment: {raw}"
+                        "non-UTF-8 ZIP path segment: {raw}"
+                    ))
+                    .into());
+                };
+                if seg_str.is_empty()
+                    || seg_str.ends_with('.')
+                    || seg_str.ends_with(' ')
+                    || seg_str.contains(':')
+                {
+                    return Err(StageError::InvalidArchive(format!(
+                        "unsafe ZIP path segment: {raw}"
                     ))
                     .into());
                 }
@@ -746,14 +945,20 @@ pub(crate) fn validate_relative_zip_path(raw: &str) -> anyhow::Result<PathBuf> {
     Ok(clean)
 }
 
-#[cfg(unix)]
 pub(crate) fn validate_relative_symlink_target(
     entry_rel: &Path,
     raw_target: &str,
 ) -> anyhow::Result<PathBuf> {
+    if raw_target.len() as u64 > MAX_SYMLINK_TARGET_BYTES {
+        return Err(StageError::InvalidArchive(
+            "ZIP symlink target exceeds 4096 byte limit".into(),
+        )
+        .into());
+    }
     if raw_target.is_empty()
         || raw_target.contains('\0')
         || raw_target.contains('\\')
+        || raw_target.starts_with('/')
         || Path::new(raw_target).is_absolute()
     {
         return Err(

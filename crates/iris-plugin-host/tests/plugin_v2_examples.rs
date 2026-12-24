@@ -151,14 +151,24 @@ fn install_example_package(manager: &mut WindowSession, pkg_path: PathBuf, id: &
         }
         summary.is_some()
     });
-    let grants = summary
-        .unwrap()
-        .manifest
-        .permissions
-        .iter()
-        .copied()
-        .collect();
+    let summary = summary.unwrap();
+    let has_wasm = summary.manifest.entry.is_some();
+    let grants = summary.manifest.permissions.iter().copied().collect();
     manager.approve_review(review_id, grants, false).unwrap();
+    wait(|| {
+        manager.poll();
+        manager.list().iter().any(|p| {
+            p.id == id
+                && p.enabled
+                && matches!(
+                    p.status,
+                    PluginStatus::Dormant | PluginStatus::Loading | PluginStatus::Ready
+                )
+        })
+    });
+    if has_wasm {
+        manager.activate_plugin(id).unwrap();
+    }
     wait(|| {
         let ready = manager.is_ready(id);
         manager.poll();

@@ -1,9 +1,11 @@
 use super::{Control, LogDecision, events};
 use crate::{
-    actor::{Actor, Executor, Status, Update},
+    actor::{Actor, Executor, Status, Update, WindowSendOpts},
     diagnostics::DiagnosticSource,
     enhancement::AttachmentRegistry,
+    instance::Blob,
     json_error,
+    scope::{GenerationExt, event_scope},
 };
 use iris_api::v2::{ErrorCode, Generation, HostCommand, HostEvent, Id, LogLevel};
 use iris_base::net::http_client::HttpCancel;
@@ -24,10 +26,7 @@ impl Control {
         if generation == old {
             return Ok(());
         }
-        if generation.media < old.media
-            || (generation.media == old.media
-                && (generation.seek < old.seek || generation.context < old.context))
-        {
+        if !old.can_advance_to(generation) {
             return Err(ErrorCode::StaleHandle);
         }
         if let Some(actor) = &self.actor {
@@ -57,31 +56,25 @@ impl Control {
         window: Id,
         event: HostEvent<serde_json::Value>,
     ) -> Result<(), ErrorCode> {
-        self.send_scoped(window, event, None, false)
+        self.send_scoped_with_blob(window, event, None, false, None)
     }
-    pub(crate) fn send_user(
-        &self,
-        window: Id,
-        event: HostEvent<serde_json::Value>,
-        user_initiated: bool,
-    ) -> Result<(), ErrorCode> {
-        self.send_scoped(window, event, None, user_initiated)
-    }
-    /// SourceRequests owns this cancellation token independently of playback.
-    pub(crate) fn send_cancellable(
-        &self,
-        window: Id,
-        event: HostEvent<serde_json::Value>,
-        cancel: HttpCancel,
-    ) -> Result<(), ErrorCode> {
-        self.send_scoped(window, event, Some(cancel), false)
-    }
-    fn send_scoped(
+    pub(crate) fn send_with_blob(
         &self,
         window: Id,
         event: HostEvent<serde_json::Value>,
         cancel: Option<HttpCancel>,
         user_initiated: bool,
+        attachment: Option<(Id, Arc<Blob>)>,
+    ) -> Result<(), ErrorCode> {
+        self.send_scoped_with_blob(window, event, cancel, user_initiated, attachment)
+    }
+    fn send_scoped_with_blob(
+        &self,
+        window: Id,
+        event: HostEvent<serde_json::Value>,
+        cancel: Option<HttpCancel>,
+        user_initiated: bool,
+        attachment: Option<(Id, Arc<Blob>)>,
     ) -> Result<(), ErrorCode> {
         self.live()?;
         let state = self.windows.get(&window).ok_or(ErrorCode::StaleHandle)?;
@@ -107,9 +100,20 @@ impl Control {
                     | HostEvent::ModalSubmit { .. }
                     | HostEvent::SourceEntryAction { .. }
             );
+        let scope = event_scope(&event);
         let bytes = iris_core::bounded_json::encode(&event, iris_api::v2::MESSAGE_LIMIT - 512)
             .map_err(json_error)?;
-        actor.send_window_trusted(window, state.generation, bytes, cancel, user_initiated)
+        actor.send_window_trusted_with_blob(
+            window,
+            state.generation,
+            bytes,
+            WindowSendOpts {
+                request_cancel: cancel,
+                user_initiated,
+                scope,
+            },
+            attachment,
+        )
     }
     pub(crate) fn status(&self) -> Status {
         if let Some(error) = self.quarantined {
@@ -163,7 +167,9 @@ impl Control {
                 );
                 self.quarantine_with_detail(
                     ErrorCode::Denied,
-                    &format!("插件控制实例已隔离 (Denied): 非窗口上下文禁止返回指令 {names}"),
+                    &format!(
+                        "Plugin control instance quarantined (Denied): commands disallowed outside window context: {names}"
+                    ),
                 );
                 return None;
             }
@@ -172,6 +178,7 @@ impl Control {
             match command {
                 HostCommand::SetSources { sources } => {
                     self.sources = sources.clone();
+                    self.dynamic_sources = true;
                 }
                 HostCommand::Log { level, message } => {
                     let redacted = logging::redact_text(message);
@@ -240,7 +247,7 @@ impl Control {
             &self.installed.plugin_id,
             DiagnosticSource::HostError,
             error,
-            &format!("插件控制实例已隔离 ({error:?})"),
+            &format!("Plugin control instance quarantined ({error:?})"),
         );
         self.quarantined = Some(error);
         self.stop();
@@ -261,6 +268,14 @@ impl Control {
             return;
         }
         self.stopped = true;
+        self.standby_gate.mark_stopped();
+        if self.telemetry_counted {
+            self.telemetry_counted = false;
+            self.setup
+                .resources
+                .telemetry
+                .dec_active_control_instances();
+        }
         self.network.revoke();
         for (_, state) in std::mem::take(&mut self.windows) {
             state.media.cancel();
@@ -292,6 +307,10 @@ fn event_generation_stale(event: &HostEvent<serde_json::Value>, current: Generat
             generation.media != current.media
                 || generation.context != current.context
                 || generation.seek < current.seek
+        }
+        HostEvent::WorkbenchRegionRequest { generation, .. }
+        | HostEvent::SubtitleTranslateRequest { generation, .. } => {
+            generation.media != current.media || generation.context != current.context
         }
         _ => false,
     }

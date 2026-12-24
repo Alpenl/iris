@@ -19,7 +19,10 @@ use iris_api::{
 };
 use iris_core::media_uri::MediaUri;
 
-use super::{ActiveSource, PluginContext, PluginSideEffect, SOURCE_TIMEOUT};
+use super::{
+    ActiveSource, PluginContext, PluginSideEffect, ResolveEntryParams, SOURCE_TIMEOUT,
+    SourceBrowseParams,
+};
 use support::{AppRig, LoopbackMediaServer, RecordedOp, build_routed_wat, package_zip, wait_until};
 
 #[test]
@@ -40,14 +43,13 @@ fn late_decode_cannot_claim_media_opened_during_the_next_prepare() {
         false,
     )
     .unwrap();
-    let (plugins, _rx) = super::PluginController::open_window(host, &[], "graphite", vec![], now);
+    let (plugins, _rx) = super::PluginController::open_window(host, &[], "graphite", now);
     let catalog = CatalogController::with_stores(
         Default::default(),
         iris_core::store::Store::load_from_dir(&dir.0),
         SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
-        now,
     );
     let mut app = AppModel::from_parts(
         PlaybackOrchestrator::new(support::FakePlayer::default(), now),
@@ -57,13 +59,13 @@ fn late_decode_cannot_claim_media_opened_during_the_next_prepare() {
     );
     let [a, b] = ["a.jpg", "b.jpg"].map(|name| dir.0.join(name));
     let player = app.playback_mut().session_mut();
-    player.state.loaded = false;
+    player.loaded = false;
     player.uri = Some(MediaUri::Local(a));
     assert!(app.advance_plugin_media().0);
     let generation = app.begin_local_open(Some(b.clone()));
 
     // A finishes after the plugin generation has advanced for B.
-    app.playback_mut().session_mut().state.loaded = true;
+    app.playback_mut().session_mut().loaded = true;
     app.announce_plugin_media_if_loaded(now);
     assert!(app.plugins().last_state_media_uri.is_none());
 
@@ -175,12 +177,21 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
         &wat,
     );
 
-    // Deferred command `("demo.modal", "open_mdl")` fires automatically as soon as installation completes!
-    let mut rig = AppRig::new(
-        "modal-chain",
-        vec![("demo.modal".into(), "open_mdl".into())],
+    // Invoking `open_mdl` while `demo.modal` is Dormant wakes it via ScopedPendingIntent and opens the modal!
+    let mut rig = AppRig::new("modal-chain");
+    rig.install_zip_dormant("demo.modal", &zip);
+    let _ = rig.ctrl.invoke_command(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        "demo.modal",
+        "open_mdl",
+        Instant::now(),
     );
-    rig.install_zip("demo.modal", &zip);
 
     wait_until("deferred command opens modal", || {
         let _ = rig.poll(Instant::now());
@@ -204,6 +215,7 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         None,
         |_, _| user_fields.clone(),
@@ -218,6 +230,7 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         None,
         |_, _| user_fields.clone(),
@@ -258,6 +271,7 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         None,
         |_, _| user_fields.clone(),
@@ -480,7 +494,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         &wat,
     );
 
-    let mut rig = AppRig::new("stream-chain", Vec::new());
+    let mut rig = AppRig::new("stream-chain");
     rig.install_zip("demo.nas", &zip);
 
     // Install a MediaClosed observer plugin (`subscribe_events: ["media_closed"]`) to verify
@@ -499,7 +513,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         "version": "0.1.0",
         "protocol": 2,
         "abi": 2,
-        "api_version": "0.0.2",
+        "api_version": iris_api::PLUGIN_API_VERSION,
         "entry": "plugin.wasm",
         "permissions": [Capability::ReadState, Capability::Notifications],
         "subscribe_events": ["media_closed"],
@@ -528,11 +542,13 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     // Browse source (`request_id = Id(1)`).
     let (started, browse_out) = rig.ctrl.browse_source(
         &mut rig.active_source,
-        "demo.nas",
-        "nas",
-        None,
-        None,
-        None,
+        SourceBrowseParams {
+            plugin_id: "demo.nas",
+            source_id: "nas",
+            folder_id: None,
+            page: None,
+            query: None,
+        },
         Instant::now(),
     );
     assert!(started && browse_out.domain.catalog_changed);
@@ -575,12 +591,15 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
-        "demo.nas",
-        "nas",
-        "ep1",
-        Some("Fallback Ep1".into()),
-        Some("1080p".into()),
+        ResolveEntryParams {
+            plugin_id: "demo.nas",
+            source_id: "nas",
+            entry_id: "ep1",
+            title: Some("Fallback Ep1".into()),
+            variant: Some("1080p".into()),
+        },
         Instant::now(),
     );
     let mut saw_fail_effect = false;
@@ -603,12 +622,15 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
-        "demo.nas",
-        "nas",
-        "ep1",
-        Some("Fallback Ep1".into()),
-        Some("1080p".into()),
+        ResolveEntryParams {
+            plugin_id: "demo.nas",
+            source_id: "nas",
+            entry_id: "ep1",
+            title: Some("Fallback Ep1".into()),
+            variant: Some("1080p".into()),
+        },
         Instant::now(),
     );
     let mut saw_ok_effect = false;
@@ -627,7 +649,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     }));
     // `open_scoped` starts in `Opening` (`loaded == false`) and carries chapters on `ScopedPlayback`
     // rather than prematurely calling `set_plugin_timeline` before `Loaded`.
-    assert!(!rig.player.state.loaded);
+    assert!(!rig.player.loaded);
     assert!(
         !rig.player
             .ops
@@ -644,7 +666,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         Some(2)
     );
     rig.player.simulate_loaded();
-    assert!(rig.player.state.loaded);
+    assert!(rig.player.loaded);
     assert_eq!(rig.player.state.chapters.len(), 2);
     assert_eq!(rig.player.state.chapters[0].title, "Intro");
     assert_eq!(rig.player.state.chapters[1].title, "Main");
@@ -663,6 +685,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                 store: &mut rig.store,
                 settings: &rig.settings,
                 active_source: &mut rig.active_source,
+                ownership: None,
             },
             Some(&target_uri),
             1,
@@ -700,6 +723,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                 store: &mut rig.store,
                 settings: &rig.settings,
                 active_source: &mut rig.active_source,
+                ownership: None,
             },
             ep2_uri.as_ref(),
             1,
@@ -726,6 +750,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                 store: &mut rig.store,
                 settings: &rig.settings,
                 active_source: &mut rig.active_source,
+                ownership: None,
             },
             ep2_uri.as_ref(),
             1,
@@ -758,6 +783,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                 store: &mut rig.store,
                 settings: &rig.settings,
                 active_source: &mut rig.active_source,
+                ownership: None,
             },
             Some(&target_uri),
             1,
@@ -787,6 +813,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                 store: &mut rig.store,
                 settings: &rig.settings,
                 active_source: &mut rig.active_source,
+                ownership: None,
             },
             ep2_uri.as_ref(),
             1,
@@ -812,7 +839,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     // Single-item plugin playlist (`len == 1`) under RepeatAll / Shuffle replays in place
     // (`ReplayCurrent`) without calling `resolve_entry` or tearing down the active stream.
     rig.ctrl.stream.playlist.truncate(1);
-    rig.ctrl.stream.playlist_shuffle_plan.clear();
+    rig.ctrl.stream.playlist_shuffle.clear();
     assert!(!rig.ctrl.can_step_playlist(Some(&target_uri), 1));
     for shuffle in [false, true] {
         assert!(matches!(
@@ -822,6 +849,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                     store: &mut rig.store,
                     settings: &rig.settings,
                     active_source: &mut rig.active_source,
+                    ownership: None,
                 },
                 Some(&target_uri),
                 1,
@@ -841,6 +869,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                 store: &mut rig.store,
                 settings: &rig.settings,
                 active_source: &mut rig.active_source,
+                ownership: None,
             },
             Some(&target_uri),
             1,
@@ -871,6 +900,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         Instant::now(),
     );
@@ -884,6 +914,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "demo.nas",
         false,
@@ -922,12 +953,12 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
 fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets_flag() {
     use iris_core::player::{Chapter, Track, TrackKind};
 
-    let mut rig = AppRig::new("state-fast-path", Vec::new());
+    let mut rig = AppRig::new("state-fast-path");
     let now = Instant::now();
     let local_path = rig.dir.0.join("sample.mkv");
     rig.player.local_path = Some(local_path.clone());
     rig.player.uri = Some(MediaUri::Local(local_path));
-    rig.player.state.loaded = true;
+    rig.player.loaded = true;
     rig.player.state.duration = 600.0;
     rig.player.state.time_pos = 10.0;
     rig.player.state.cache_duration = 5.0;
@@ -940,6 +971,8 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
         codec: "srt".into(),
         selected: true,
         external: true,
+        external_path: None,
+        is_text_codec: true,
     }];
     rig.player.state.chapters = vec![Chapter {
         time: 0.0,
@@ -953,6 +986,7 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         now,
     );
@@ -968,6 +1002,7 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         now,
     );
@@ -983,6 +1018,7 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
                 store: &mut rig.store,
                 settings: &rig.settings,
                 active_source: &mut rig.active_source,
+                ownership: None,
             },
             now,
         );
@@ -1021,6 +1057,7 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         now,
     );
@@ -1039,6 +1076,7 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         uninstall_report,
         now,
@@ -1048,4 +1086,379 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
         e,
         PluginSideEffect::ShowToast { message, .. } if message == "Removed plugin vendor.gone"
     )));
+}
+
+#[test]
+fn stop_playback_advances_media_cancels_pending_resolve_and_clears_stream_meta() {
+    use crate::plugins::{ActiveStreamMeta, PendingIntentKind, ScopedPendingIntent};
+
+    let empty = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let stop_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::StopPlayback],
+    })
+    .unwrap();
+    let wat = build_routed_wat(&[(b"stop_now", &stop_reply)], &empty);
+    let zip = package_zip(
+        "demo.stopper",
+        &[Capability::ControlPlayback],
+        &[CommandSpec {
+            id: "stop_now".into(),
+            title: "Stop".into(),
+            subtitle: None,
+            shortcut_hint: None,
+            context_menu: false,
+        }],
+        &[],
+        None,
+        &wat,
+    );
+    let mut rig = AppRig::new("stop-playback-cleanup");
+    rig.install_zip("demo.stopper", &zip);
+    let stopped_clip = rig.dir.0.join("stopped_clip.mkv");
+    std::fs::write(&stopped_clip, b"video").unwrap();
+    rig.player.progress = Some(crate::plugins::PlayerProgress::Local {
+        path: stopped_clip.clone(),
+        pos: 77.0,
+        dur: 200.0,
+        eof: false,
+    });
+
+    let now = Instant::now();
+    let installed = rig
+        .ctrl
+        .list()
+        .iter()
+        .find(|p| p.id == "demo.stopper")
+        .unwrap()
+        .installed
+        .clone()
+        .unwrap();
+    let gen_before = rig.ctrl.generation();
+    rig.ctrl.stream.active_stream_meta = Some(ActiveStreamMeta {
+        plugin_id: Some("demo.stopper".into()),
+        source_id: Some("feed".into()),
+        entry_id: Some("ep1".into()),
+        variants: Vec::new(),
+        active_variant: None,
+    });
+    rig.ctrl.enqueue_pending_intent(ScopedPendingIntent {
+        plugin_id: "demo.stopper".into(),
+        installation_id: installed.installation_id.clone(),
+        content_digest: installed.digest,
+        generation: gen_before,
+        kind: PendingIntentKind::ResolveUrl {
+            url: "https://example.com/v/1".into(),
+        },
+        created_at: now,
+    });
+    assert!(!rig.ctrl.pending_intents().is_empty());
+
+    let _ = rig.ctrl.invoke_command(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        "demo.stopper",
+        "stop_now",
+        now,
+    );
+    let mut saw_stopped = false;
+    let mut saw_cancelled = false;
+    let mut saw_stream_meta_cleared = false;
+    wait_until("StopPlayback advances media and cleans up", || {
+        let out = rig.poll(Instant::now());
+        saw_stopped |= out.effects.contains(&PluginSideEffect::PlaybackStopped);
+        saw_cancelled |= out.effects.contains(&PluginSideEffect::MediaLoadCancelled);
+        saw_stream_meta_cleared |= out.domain.stream_meta_cleared;
+        saw_stopped
+    });
+    assert!(saw_cancelled);
+    assert!(saw_stream_meta_cleared);
+    assert!(rig.ctrl.generation().media.0 > gen_before.media.0);
+    assert!(rig.ctrl.pending_intents().is_empty());
+    assert!(rig.ctrl.active_stream_meta().is_none());
+    assert!(rig.player.ops.contains(&RecordedOp::Stop));
+    assert_eq!(
+        iris_core::store::Store::load_from_dir(&rig.dir.0).resume_path(&stopped_clip),
+        77.0,
+        "StopPlayback must flush playback progress to records.tsv before stopping"
+    );
+
+    // CORE-31: `sync_media_open_state` also clears stale `active_stream_meta` when no scoped stream exists.
+    rig.ctrl.stream.active_stream_meta = Some(ActiveStreamMeta {
+        plugin_id: Some("demo.stopper".into()),
+        source_id: None,
+        entry_id: None,
+        variants: Vec::new(),
+        active_variant: None,
+    });
+    rig.ctrl.sync_media_open_state(&rig.player);
+    assert!(rig.ctrl.active_stream_meta().is_none());
+
+    // CORE-31: `advance_media` clears `active_stream_meta` and flags `stream_meta_cleared`.
+    rig.ctrl.stream.active_stream_meta = Some(ActiveStreamMeta {
+        plugin_id: Some("demo.stopper".into()),
+        source_id: None,
+        entry_id: None,
+        variants: Vec::new(),
+        active_variant: None,
+    });
+    let (_, adv_out) = rig.ctrl.advance_media(&mut rig.player);
+    assert!(adv_out.domain.stream_meta_cleared);
+    assert!(rig.ctrl.active_stream_meta().is_none());
+}
+
+#[test]
+fn dormant_wasm_manifest_theme_preserves_mode_and_shell_hints_until_disabled() {
+    use iris_api::{ThemeMode, UiShellSpec, UiThemeSpec};
+    use iris_plugin_host::PluginStatus;
+
+    let empty = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let wat = build_routed_wat(&[], &empty);
+    let theme = UiThemeSpec {
+        name: Some("Paper Light".into()),
+        mode: Some(ThemeMode::Light),
+        accent: Some("#2563eb".into()),
+        shell: Some(UiShellSpec {
+            hide_dividers: Some(true),
+            floating_dock_max_width: Some(640.0),
+            dock_margin: Some(14.0),
+        }),
+        ..UiThemeSpec::default()
+    };
+    let zip = package_zip(
+        "demo.dormant_theme",
+        &[Capability::UiTheme],
+        &[],
+        &[],
+        Some(theme),
+        &wat,
+    );
+
+    let mut rig = AppRig::new("dormant-theme-hints");
+    rig.install_zip_dormant("demo.dormant_theme", &zip);
+
+    // Confirm the Wasm plugin is genuinely Dormant with `binding == None`.
+    let info = rig
+        .ctrl
+        .list()
+        .iter()
+        .find(|p| p.id == "demo.dormant_theme")
+        .unwrap();
+    assert_eq!(info.status, PluginStatus::Dormant);
+    assert!(info.binding.is_none());
+
+    let _ = rig.ctrl.select_theme("plugin:demo.dormant_theme");
+    let summary = rig
+        .ctrl
+        .active_theme_summary()
+        .expect("dormant manifest theme must populate active_theme_summary");
+    assert_eq!(summary.mode, Some(ThemeMode::Light));
+    let shell = summary.shell.as_ref().expect("shell hints preserved");
+    assert_eq!(shell.hide_dividers, Some(true));
+    assert_eq!(shell.floating_dock_max_width, Some(640.0));
+    assert_eq!(shell.dock_margin, Some(14.0));
+
+    // Disabling the plugin must immediately invalidate the cached manifest theme summary.
+    let _ = rig.ctrl.toggle_plugin_enabled(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        "demo.dormant_theme",
+        false,
+        Instant::now(),
+    );
+    wait_until("dormant theme disabled invalidates summary", || {
+        let _ = rig.poll(Instant::now());
+        rig.ctrl.active_theme_summary().is_none()
+    });
+}
+
+#[test]
+fn consent_error_propagates_modal_changed_busy_review_never_expires_and_reset_cancels_modal() {
+    use iris_plugin_host::ReviewSummary;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::plugins::consent::{ActiveReview, HostConsentState, REVIEW_EXPIRY};
+    use crate::plugins::modal::PluginModalState;
+
+    // 1. Busy review must NOT expire while `consent_busy` holds its id, and `on_request_error`
+    //    must report `modal_changed = true` when closing the active review sheet.
+    let mut rig = AppRig::new("consent-busy-and-modal-reset");
+    let empty = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let wat = build_routed_wat(&[], &empty);
+    let zip = package_zip(
+        "demo.consent_guard",
+        &[Capability::UiTheme],
+        &[],
+        &[],
+        None,
+        &wat,
+    );
+    let pkg_path = rig.dir.0.join("demo.consent_guard.irisplugin");
+    std::fs::write(&pkg_path, &zip).unwrap();
+    let _ = rig.ctrl.review_package_path(pkg_path);
+    wait_until("review summary arrives", || {
+        let _ = rig.poll(Instant::now());
+        rig.ctrl.review_summary().is_some()
+    });
+    let summary: Arc<ReviewSummary> = Arc::clone(rig.ctrl.review_summary().unwrap());
+    let created = Instant::now();
+    let mut consent = HostConsentState {
+        review: Some(ActiveReview {
+            summary: summary.clone(),
+            created_at: created,
+            keep_identity: false,
+        }),
+        ..Default::default()
+    };
+    consent.consent_busy.insert(summary.id);
+    let mut modal = PluginModalState::default();
+
+    // Even well past `REVIEW_EXPIRY`, busy approval must NOT auto-dismiss the review.
+    let reconcile_out = consent.reconcile(
+        rig.ctrl.window(),
+        rig.ctrl.generation(),
+        false,
+        &mut modal,
+        created + REVIEW_EXPIRY + Duration::from_secs(30),
+    );
+    assert!(!reconcile_out.domain.consent_changed && !reconcile_out.domain.modal_changed);
+    assert!(consent.review.is_some());
+
+    // RequestError for that review clears it and signals BOTH `consent_changed` and `modal_changed`.
+    let (err_consent, err_modal) = consent.on_request_error(
+        Some(summary.id),
+        iris_api::v2::ErrorCode::Internal,
+        true,
+        &mut modal,
+    );
+    assert!(err_consent && err_modal);
+    assert!(consent.review.is_none());
+    assert!(modal.take_focus_pending());
+
+    // 2. `reset_theme_plugins_and_modals` resets `modal` via `on_cancel()` (clearing owner/submitting/feedback).
+    let sample_modal = PluginModal {
+        id: "m1".into(),
+        title: "Settings".into(),
+        subtitle: None,
+        widgets: Vec::new(),
+        submit_label: Some("Save".into()),
+        cancel_label: None,
+        secondary_actions: Vec::new(),
+        status: None,
+        width: None,
+        max_height: None,
+        hide_footer: false,
+        timer: None,
+    };
+    let _ = rig
+        .ctrl
+        .modal
+        .begin_submit("demo.modal", &sample_modal, BTreeMap::new());
+    assert!(rig.ctrl.modal.is_submitting("demo.modal", "m1"));
+    assert!(
+        rig.ctrl
+            .modal
+            .fail_submission_for("demo.modal", Some("failed"))
+    );
+    assert_eq!(rig.ctrl.modal.error(), Some("failed"));
+    let _ = rig.ctrl.reset_theme_plugins_and_modals(
+        &mut rig.player,
+        &mut rig.store,
+        &mut rig.settings,
+        &mut rig.active_source,
+        Instant::now(),
+    );
+    assert!(!rig.ctrl.modal.is_submitting("demo.modal", "m1"));
+    assert!(rig.ctrl.modal.error().is_none());
+    assert!(rig.ctrl.modal.take_focus_pending());
+}
+
+#[test]
+fn annotation_media_changed_detaches_cancelled_read_so_next_media_edit_succeeds() {
+    use iris_core::store::AnnotationEdit;
+
+    let mut rig = AppRig::new("annotation-detach-read");
+    let photo_a = rig.dir.0.join("a.jpg");
+    let photo_b = rig.dir.0.join("b.jpg");
+    std::fs::write(&photo_a, b"a").unwrap();
+    std::fs::write(&photo_b, b"b").unwrap();
+
+    rig.player.local_path = Some(photo_a.clone());
+    rig.player.uri = Some(MediaUri::Local(photo_a));
+    rig.player.loaded = true;
+
+    // Start a read job on photo A.
+    let read_job = rig
+        .ctrl
+        .begin_host_annotation(&rig.player, &rig.store, None)
+        .expect("read starts")
+        .expect("pending read job");
+    let read_id = read_job.job_id;
+    assert!(!read_job.cancel.is_cancelled());
+
+    // Switch media -> `advance_media()` cancels AND detaches the in-flight read immediately.
+    let (ok, _) = rig.ctrl.advance_media(&mut rig.player);
+    assert!(ok);
+    assert!(read_job.cancel.is_cancelled());
+
+    // Immediate edit on photo B MUST succeed without failing as "Annotations are saving".
+    rig.player.local_path = Some(photo_b.clone());
+    rig.player.uri = Some(MediaUri::Local(photo_b));
+    let edit_job = rig
+        .ctrl
+        .begin_host_annotation(
+            &rig.player,
+            &rig.store,
+            Some(AnnotationEdit::Rating { rating: 5 }),
+        )
+        .expect("edit on next media must not be blocked by detached read")
+        .expect("pending edit job");
+    let edit_id = edit_job.job_id;
+    assert_ne!(read_id, edit_id);
+
+    // Late completion of the detached read's `read_id` is fenced out and does NOT clear `edit_job`.
+    let (stale_refresh, stale_out) = rig.ctrl.finish_host_annotation(
+        &mut rig.store,
+        read_id,
+        false,
+        Err(iris_api::v2::ErrorCode::Cancelled),
+    );
+    assert!(!stale_refresh);
+    assert!(stale_out.effects.is_empty());
+    // Edit slot is still occupied (`edit_job` protected from overlapping saves).
+    assert!(
+        rig.ctrl
+            .begin_host_annotation(
+                &rig.player,
+                &rig.store,
+                Some(AnnotationEdit::Rating { rating: 3 }),
+            )
+            .is_err()
+    );
+
+    // Completing the active edit settles cleanly.
+    let (res, _lease) = edit_job.host_job.run(
+        &edit_job.target,
+        &edit_job.uri,
+        edit_job.edit.as_ref(),
+        &edit_job.cancel,
+    );
+    let (_refresh, _out) = rig
+        .ctrl
+        .finish_host_annotation(&mut rig.store, edit_id, true, res);
+    assert!(
+        rig.ctrl
+            .begin_host_annotation(&rig.player, &rig.store, None)
+            .is_ok()
+    );
 }

@@ -1,6 +1,6 @@
 use super::{
-    DEFAULT_PROXY, ProxyEndpoint, ProxyProto, ProxyState, connect_via_proxy, matches_no_proxy,
-    parse_proxy_endpoint,
+    DEFAULT_PROXY, ProxyConnectOptions, ProxyEndpoint, ProxyProto, ProxyState, connect_via_proxy,
+    matches_no_proxy, parse_proxy_endpoint,
 };
 use crate::net::http_client::{HttpCancel, NetworkScope, Transport, connect_transport};
 use std::io::{Read, Write};
@@ -101,6 +101,8 @@ fn parses_normalizes_and_redacts_http_and_socks5_proxy_urls() {
         "http://127.0.0.1:0",
         "http://127.0.0.1:7890/pac",
         "http://127.0.0.1:7890?x=1",
+        "http://al\u{202e}ice:secret@proxy.example:8080",
+        "http://al%E2%80%AEice:secret@proxy.example:8080",
     ] {
         assert!(
             parse_proxy_endpoint(bad).is_none(),
@@ -244,19 +246,17 @@ fn closed_loopback_proxy_returns_none_for_direct_fallback_while_active_rejection
     let cancel = HttpCancel::default();
     let deadline = Some(Instant::now() + Duration::from_secs(3));
     let scope = NetworkScope::new(Url::parse("https://api.bilibili.com/").unwrap());
+    let opts = ProxyConnectOptions {
+        idle_timeout: Duration::from_secs(3),
+        cancel: &cancel,
+        connect_deadline: deadline,
+        body_deadline: deadline,
+        scope: &scope,
+    };
     assert!(
-        connect_via_proxy(
-            &closed_ep,
-            "api.bilibili.com",
-            443,
-            Duration::from_secs(3),
-            &cancel,
-            deadline,
-            deadline,
-            &scope,
-        )
-        .unwrap()
-        .is_none()
+        connect_via_proxy(&closed_ep, "api.bilibili.com", 443, &opts)
+            .unwrap()
+            .is_none()
     );
 
     let reject_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -273,19 +273,7 @@ fn closed_loopback_proxy_returns_none_for_direct_fallback_while_active_rejection
             .unwrap();
     });
     let reject_ep = parse_proxy_endpoint(&format!("http://127.0.0.1:{reject_port}")).unwrap();
-    assert!(
-        connect_via_proxy(
-            &reject_ep,
-            "api.bilibili.com",
-            443,
-            Duration::from_secs(3),
-            &cancel,
-            deadline,
-            deadline,
-            &scope,
-        )
-        .is_err()
-    );
+    assert!(connect_via_proxy(&reject_ep, "api.bilibili.com", 443, &opts).is_err());
     server.join().unwrap();
 }
 
@@ -334,11 +322,13 @@ fn socks5h_tunnel_sends_domain_atyp_03_with_rfc1929_auth_without_local_dns() {
         &ep,
         "unresolvable.invalid",
         443,
-        Duration::from_secs(5),
-        &cancel,
-        deadline,
-        deadline,
-        &scope,
+        &ProxyConnectOptions {
+            idle_timeout: Duration::from_secs(5),
+            cancel: &cancel,
+            connect_deadline: deadline,
+            body_deadline: deadline,
+            scope: &scope,
+        },
     )
     .unwrap()
     .unwrap();
@@ -438,8 +428,10 @@ fn policy_proxy_denies_loopback_mixed_and_empty_dns_before_any_connection() {
                 &scope,
                 &HttpCancel::default(),
                 None,
-                true,
-                false,
+                super::super::ConnectOptions {
+                    negotiate_tls: true,
+                    allow_http_forward_proxy: false,
+                },
                 &|host, _, _, _| resolver(host),
             )
             .err()
@@ -474,8 +466,10 @@ fn policy_proxy_preserves_dns_errors_without_connecting() {
             &scope,
             &HttpCancel::default(),
             None,
-            true,
-            false,
+            super::super::ConnectOptions {
+                negotiate_tls: true,
+                allow_http_forward_proxy: false,
+            },
             &|host, _, _, _| resolver(host),
         )
         .err()
@@ -544,8 +538,10 @@ fn policy_proxy_keeps_domain_and_unrestricted_proxy_skips_target_dns() {
                 &scope,
                 &HttpCancel::default(),
                 Some(Instant::now() + Duration::from_secs(5)),
-                true,
-                false,
+                super::super::ConnectOptions {
+                    negotiate_tls: true,
+                    allow_http_forward_proxy: false,
+                },
                 &|host, _, _, _| resolver(host),
             )
             .unwrap();
@@ -587,8 +583,10 @@ fn policy_proxy_fallback_reuses_checked_addresses() {
         &scope,
         &HttpCancel::default(),
         Some(Instant::now() + Duration::from_secs(5)),
-        true,
-        false,
+        super::super::ConnectOptions {
+            negotiate_tls: true,
+            allow_http_forward_proxy: false,
+        },
         &|host, _, _, _| resolver(host),
     )
     .unwrap();
@@ -789,6 +787,57 @@ fn scutil_ipv6_literal_proxy_is_bracketed_and_parsed() {
 }
 
 #[test]
+fn socks5_only_exposes_transport_replies_as_io_failures() {
+    use crate::net::http_client::HttpPhase;
+    use std::io::{Error, ErrorKind};
+
+    for (reply, expected) in [
+        (0x02, None), // Request denied by proxy rules.
+        (0x03, Some(ErrorKind::NetworkUnreachable)),
+        (0x04, Some(ErrorKind::HostUnreachable)),
+        (0x05, Some(ErrorKind::ConnectionRefused)),
+        (0x06, Some(ErrorKind::TimedOut)),
+        (0x07, None), // Unsupported command.
+    ] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let ep =
+            parse_proxy_endpoint(&format!("socks5://{}", listener.local_addr().unwrap())).unwrap();
+        let timeout = Duration::from_secs(5);
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(timeout)).unwrap();
+            sock.read_exact(&mut [0; 3]).unwrap();
+            sock.write_all(&[5, 0]).unwrap();
+            sock.read_exact(&mut [0; 10]).unwrap();
+            sock.write_all(&[5, reply, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+        });
+        let deadline = Some(Instant::now() + timeout);
+        let cancel = HttpCancel::default();
+        let scope = NetworkScope::new(Url::parse("https://93.184.216.34/").unwrap());
+        let error = connect_via_proxy(
+            &ep,
+            "93.184.216.34",
+            443,
+            &ProxyConnectOptions {
+                idle_timeout: timeout,
+                cancel: &cancel,
+                connect_deadline: deadline,
+                body_deadline: deadline,
+                scope: &scope,
+            },
+        )
+        .err()
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            error.downcast_ref::<HttpPhase>(),
+            Some(&HttpPhase::ProxyConnect)
+        );
+        assert_eq!(error.downcast_ref::<Error>().map(Error::kind), expected);
+    }
+}
+
+#[test]
 fn socks5_rfc1929_auth_rejects_invalid_subnegotiation_version() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let proxy_addr = listener.local_addr().unwrap();
@@ -815,11 +864,13 @@ fn socks5_rfc1929_auth_rejects_invalid_subnegotiation_version() {
             &ep,
             "example.com",
             443,
-            Duration::from_secs(5),
-            &cancel,
-            deadline,
-            deadline,
-            &scope,
+            &ProxyConnectOptions {
+                idle_timeout: Duration::from_secs(5),
+                cancel: &cancel,
+                connect_deadline: deadline,
+                body_deadline: deadline,
+                scope: &scope,
+            },
         )
         .is_err()
     );
@@ -828,7 +879,9 @@ fn socks5_rfc1929_auth_rejects_invalid_subnegotiation_version() {
 
 #[test]
 fn connect_http_transport_distinguishes_tunnel_route_from_loopback_proxy_direct_fallback() {
-    use super::super::{HttpProxyMode, connect_authorized_with_resolver, connect_http_transport};
+    use super::super::{
+        ConnectOptions, HttpProxyMode, connect_authorized_with_resolver, connect_http_transport,
+    };
     use super::route_key_for_url;
 
     struct ResetProxy;
@@ -900,8 +953,10 @@ fn connect_http_transport_distinguishes_tunnel_route_from_loopback_proxy_direct_
         &NetworkScope::new(fallback_url.clone()),
         &cancel,
         Some(Instant::now() + Duration::from_secs(5)),
-        false,
-        true,
+        ConnectOptions {
+            negotiate_tls: false,
+            allow_http_forward_proxy: true,
+        },
         &|_, _, _, _| Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
     )
     .unwrap();
@@ -909,4 +964,77 @@ fn connect_http_transport_distinguishes_tunnel_route_from_loopback_proxy_direct_
     assert_eq!(transport.peer_addr().unwrap(), origin_addr);
     drop(transport);
     origin_thread.join().unwrap();
+}
+
+#[test]
+fn windows_reg_exe_resolution_requires_absolute_system_root_file_with_no_bare_fallback() {
+    use super::os_probe::resolve_windows_reg_exe;
+    use std::ffi::OsStr;
+
+    assert!(resolve_windows_reg_exe(None).is_none());
+    assert!(resolve_windows_reg_exe(Some(OsStr::new(""))).is_none());
+    assert!(resolve_windows_reg_exe(Some(OsStr::new("relative/windows"))).is_none());
+
+    let unique = format!(
+        "iris-reg-probe-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let root = std::env::temp_dir().join(unique);
+    let sys32 = root.join("System32");
+    std::fs::create_dir_all(&sys32).unwrap();
+
+    // Missing file fails closed (no bare "reg.exe" fallback).
+    assert!(resolve_windows_reg_exe(Some(root.as_os_str())).is_none());
+
+    // Directory named reg.exe must be rejected.
+    let reg_path = sys32.join("reg.exe");
+    std::fs::create_dir(&reg_path).unwrap();
+    assert!(resolve_windows_reg_exe(Some(root.as_os_str())).is_none());
+    std::fs::remove_dir(&reg_path).unwrap();
+
+    // Regular file at %SystemRoot%\System32\reg.exe resolves to that exact path.
+    std::fs::write(&reg_path, b"MZ").unwrap();
+    assert_eq!(
+        resolve_windows_reg_exe(Some(root.as_os_str())).as_deref(),
+        Some(reg_path.as_path())
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn no_proxy_ipv4_mapped_ipv6_cidr_adjusts_prefix_length() {
+    let rules = "::ffff:203.0.114.0/120";
+    assert!(matches_no_proxy("203.0.114.5", 443, rules));
+    assert!(matches_no_proxy("::ffff:203.0.114.5", 443, rules));
+    assert!(!matches_no_proxy("203.0.115.5", 443, rules));
+    assert!(!matches_no_proxy("::ffff:203.0.115.5", 443, rules));
+
+    // Exact /128 host match and /96 full IPv4-mapped space.
+    assert!(matches_no_proxy(
+        "203.0.114.5",
+        443,
+        "::ffff:203.0.114.5/128"
+    ));
+    assert!(!matches_no_proxy(
+        "203.0.114.6",
+        443,
+        "::ffff:203.0.114.5/128"
+    ));
+    assert!(matches_no_proxy("203.0.114.5", 443, "::ffff:0.0.0.0/96"));
+
+    // Invalid IPv4-mapped CIDR prefixes (< 96 or > 128) must not match.
+    assert!(!matches_no_proxy(
+        "203.0.114.5",
+        443,
+        "::ffff:203.0.114.0/64"
+    ));
+    assert!(!matches_no_proxy(
+        "203.0.114.5",
+        443,
+        "::ffff:203.0.114.0/129"
+    ));
 }

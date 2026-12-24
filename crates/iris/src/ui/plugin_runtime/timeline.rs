@@ -1,12 +1,16 @@
-use std::time::Duration;
-
-use super::super::{WindowShell, views::model_listener};
+use super::super::{WindowShell, kit::stable_element_id, views::model_listener};
 use crate::theme::ThemeTokens;
 use gpui::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, div, px, relative,
 };
 use iris_app::can_seek_skip_range;
+
+// Plugin timeline ranges may be replaced while the track remains mounted.
+// Keep the hit target tied to the range identity instead of its current index.
+fn skip_range_id(start_ms: u64, end_ms: u64, label: &str) -> gpui::ElementId {
+    stable_element_id("plugin-skip", (start_ms, end_ms, label))
+}
 
 pub(in crate::ui) fn plugin_timeline_ranges(
     model: &Entity<WindowShell>,
@@ -47,7 +51,7 @@ pub(in crate::ui) fn plugin_timeline_ranges(
         );
     }
     let generation = m.plugins().generation();
-    for (index, range) in skip.iter().enumerate() {
+    for range in skip.iter() {
         let (start, end) = (ratio(range.start_ms.0), ratio(range.end_ms.0));
         if end <= start {
             continue;
@@ -57,7 +61,11 @@ pub(in crate::ui) fn plugin_timeline_ranges(
         let label = range.label.clone();
         marks.push(
             div()
-                .id(("plugin-skip", index))
+                .id(skip_range_id(
+                    range.start_ms.0,
+                    range.end_ms.0,
+                    &range.label,
+                ))
                 .absolute()
                 .top_0()
                 .left(relative(start))
@@ -81,25 +89,7 @@ pub(in crate::ui) fn plugin_timeline_ranges(
                             let ok = out.error.is_none();
                             this.apply_playback_action(out, cx);
                             if ok {
-                                this.chrome.scrub.seek_preview_ratio = Some(target_ratio);
-                                this.chrome.scrub.seek_preview_timeout =
-                                    Some(cx.spawn(async move |this, cx| {
-                                        cx.background_executor()
-                                            .timer(Duration::from_millis(350))
-                                            .await;
-                                        let _ = this.update(cx, |this, cx| {
-                                            if !this.chrome.scrub.seeking
-                                                && this
-                                                    .chrome
-                                                    .scrub
-                                                    .seek_preview_ratio
-                                                    .take()
-                                                    .is_some()
-                                            {
-                                                this.notify_ui(cx);
-                                            }
-                                        });
-                                    }));
+                                this.schedule_seek_preview_timeout(Some(target_ratio), cx);
                                 let loc = this.ui_locale();
                                 let ts = iris_core::player::format_time(target);
                                 let prefix = loc.pick("已跳过", "Skipped");
@@ -127,4 +117,21 @@ pub(in crate::ui) fn plugin_timeline_ranges(
         );
     }
     marks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::skip_range_id;
+
+    #[test]
+    fn skip_range_identity_follows_range_content() {
+        assert_eq!(
+            skip_range_id(1_000, 2_000, "intro"),
+            skip_range_id(1_000, 2_000, "intro")
+        );
+        assert_ne!(
+            skip_range_id(1_000, 2_000, "intro"),
+            skip_range_id(2_000, 3_000, "intro")
+        );
+    }
 }

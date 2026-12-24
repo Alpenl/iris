@@ -1,9 +1,16 @@
 use super::{Binding, Catalog, Command, Hub, Inbox, Notice, PluginStatus};
-use crate::requests::{BrowseTarget, RequestTarget, RequestTicket};
+use crate::{
+    diagnostics::DiagnosticsStore,
+    instance::Blob,
+    ledger::Ledger,
+    requests::{BrowseTarget, RequestTarget, RequestTicket},
+    scope::GenerationExt,
+    subtitle_transfer::SubtitleTransferRegistry,
+};
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use iris_api::v2::{Capability, ErrorCode, Generation, HostEvent, Id, source::PlaybackSnapshot};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -49,6 +56,24 @@ impl Client {
         )
     }
 
+    /// A silent permanently disconnected client used by Safe Mode (emits no startup error toast).
+    pub(crate) fn unavailable_silent() -> (Self, UnboundedReceiver<()>) {
+        let (_wake, rx) = unbounded();
+        let catalog = Arc::new(Catalog {
+            revision: 0,
+            plugins: Vec::new(),
+        });
+        (
+            Self {
+                state: ClientState::Unavailable {
+                    error: Mutex::new(None),
+                    catalog,
+                },
+            },
+            rx,
+        )
+    }
+
     pub(super) fn live(&self) -> Result<(&Hub, &Arc<Inbox>), ErrorCode> {
         match &self.state {
             ClientState::Connected { hub, inbox } => Ok((hub, inbox)),
@@ -79,10 +104,183 @@ impl Client {
         })
     }
 
+    pub(crate) fn sync_chapters(
+        &self,
+        duration: f64,
+        chapters: Vec<iris_api::v2::enhance::Chapter>,
+    ) -> Result<(), ErrorCode> {
+        let (_, inbox) = self.live()?;
+        crate::json_fits(&chapters, iris_api::v2::MESSAGE_LIMIT - 2048)?;
+        self.queue(Command::SyncChapters {
+            window: inbox.id,
+            duration,
+            chapters,
+        })
+    }
+
+    pub(crate) fn media_trigger(&self, info: &super::PluginInfo) -> Option<iris_api::MediaKind> {
+        if !info.allows_media_trigger() {
+            return None;
+        }
+        let installed = info.installed.as_ref()?;
+        self.live()
+            .ok()?
+            .1
+            .lock()
+            .media_triggers
+            .get(&info.id)
+            .filter(|grant| grant.matches(installed))
+            .map(|grant| grant.kind)
+    }
+
+    pub(crate) fn set_media_trigger(
+        &self,
+        plugin: &str,
+        installation: &str,
+        digest: [u8; 32],
+        kind: Option<iris_api::MediaKind>,
+    ) -> Result<(), ErrorCode> {
+        let (_, inbox) = self.live()?;
+        let mut state = inbox.lock();
+        let catalog = self.catalog();
+        let info = catalog
+            .plugins
+            .iter()
+            .find(|p| p.id == plugin)
+            .ok_or(ErrorCode::StaleHandle)?;
+        if state.closed {
+            return Err(ErrorCode::Cancelled);
+        }
+        if let Some(kind) = kind {
+            let grant = super::MediaTrigger {
+                installation: installation.to_owned(),
+                digest,
+                kind,
+            };
+            if !info.allows_media_trigger()
+                || !info.installed.as_ref().is_some_and(|i| grant.matches(i))
+            {
+                return Err(ErrorCode::Denied);
+            }
+            state.media_triggers.insert(plugin.to_owned(), grant);
+        } else {
+            state.media_triggers.remove(plugin);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_retained_session_owners(&self, owners: BTreeSet<String>) {
+        let ClientState::Connected { hub, inbox } = &self.state else {
+            return;
+        };
+        let changed = {
+            let mut state = inbox.lock();
+            if state.closed || state.retained_session_owners == owners {
+                false
+            } else {
+                state.retained_session_owners = owners;
+                true
+            }
+        };
+        if changed {
+            hub.0.0.signal();
+        }
+    }
+
     pub(crate) fn catalog(&self) -> Arc<Catalog> {
         match &self.state {
             ClientState::Connected { hub, .. } => hub.catalog(),
             ClientState::Unavailable { catalog, .. } => catalog.clone(),
+        }
+    }
+
+    pub(crate) fn load_package_asset(
+        &self,
+        installation_id: &str,
+        content_digest: [u8; 32],
+        normalized_path: &str,
+    ) -> Option<Arc<[u8]>> {
+        let ClientState::Connected { hub, .. } = &self.state else {
+            return None;
+        };
+        hub.load_package_asset(installation_id, content_digest, normalized_path)
+    }
+
+    pub(crate) fn subtitle_transfers(&self) -> Option<SubtitleTransferRegistry> {
+        let ClientState::Connected { hub, .. } = &self.state else {
+            return None;
+        };
+        Some(hub.subtitle_transfers())
+    }
+
+    pub(crate) fn ledger(&self) -> Option<Ledger> {
+        let ClientState::Connected { hub, .. } = &self.state else {
+            return None;
+        };
+        Some(hub.0.0.ledger.clone())
+    }
+
+    pub(crate) fn diagnostics_store(&self) -> Option<DiagnosticsStore> {
+        let ClientState::Connected { hub, .. } = &self.state else {
+            return None;
+        };
+        Some(
+            hub.0
+                .0
+                .gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .diagnostics
+                .clone(),
+        )
+    }
+
+    pub(crate) fn activate_plugin(&self, plugin: &str, hold_ui: bool) -> Result<(), ErrorCode> {
+        let (_, inbox) = self.live()?;
+        super::super::validation::identifier(plugin)?;
+        self.queue(Command::Activate {
+            window: inbox.id,
+            plugin: plugin.into(),
+            hold_ui,
+        })
+    }
+
+    pub(crate) fn release_plugin_ui(&self, plugin: &str) -> Result<(), ErrorCode> {
+        let (_, inbox) = self.live()?;
+        super::super::validation::identifier(plugin)?;
+        self.queue(Command::ReleaseUi {
+            window: inbox.id,
+            plugin: plugin.into(),
+        })
+    }
+
+    pub(crate) fn retry_suspended_plugin(&self, plugin: &str) -> Result<(), ErrorCode> {
+        let (_, inbox) = self.live()?;
+        super::super::validation::identifier(plugin)?;
+        self.queue(Command::RetrySuspended {
+            window: inbox.id,
+            plugin: plugin.into(),
+        })
+    }
+
+    pub(crate) fn sync_subtitle_window(
+        &self,
+        session_id: Id,
+        media_id: Id,
+        track_id: Option<i64>,
+        track_revisions: BTreeMap<i64, u64>,
+        alive_workbenches: BTreeSet<Id>,
+    ) {
+        let ClientState::Connected { inbox, .. } = &self.state else {
+            return;
+        };
+        let mut state = inbox.lock();
+        if !state.closed {
+            state.subtitle.session_id = session_id;
+            state.subtitle.media_id = media_id;
+            state.subtitle.track_id = track_id;
+            state.subtitle.track_revisions = track_revisions;
+            state.subtitle.alive_workbenches = alive_workbenches;
         }
     }
 
@@ -104,7 +302,9 @@ impl Client {
             .get(&binding.installed.installation_id)
             .cloned()
             .ok_or(ErrorCode::Backpressure)?;
-        if access.generation != snap.generation {
+        if access.generation.media != snap.generation.media
+            || access.generation.context != snap.generation.context
+        {
             return Err(ErrorCode::StaleHandle);
         }
         Ok(access)
@@ -159,8 +359,8 @@ impl Client {
     /// discarding stale-generation entries immediately while leaving unread notices in
     /// [`Inbox`] so backpressure (`notices.len() >= 32`) remains enforced.
     pub(crate) fn poll_bounded(&self, max_notices: usize, max_commands: usize) -> Vec<Notice> {
-        let inbox = match &self.state {
-            ClientState::Connected { inbox, .. } => inbox,
+        let (hub, inbox) = match &self.state {
+            ClientState::Connected { hub, inbox } => (hub, inbox),
             ClientState::Unavailable { error, .. } => {
                 if max_notices == 0 {
                     return Vec::new();
@@ -180,6 +380,7 @@ impl Client {
             }
         };
         let mut state = inbox.lock();
+        let had_notices = !state.notices.is_empty();
         state.wake_pending = false;
         if std::mem::take(&mut state.lifecycle_overflow) {
             log::warn!(
@@ -201,8 +402,18 @@ impl Client {
                     {
                         true
                     } else if batch.update.generation.context == generation.context {
+                        let same_media = batch.update.generation.media == generation.media;
                         batch.indices.retain(|&index| {
-                            super::dispatch::is_slot_command(&batch.update.commands[index])
+                            let cmd = &batch.update.commands[index];
+                            super::dispatch::is_slot_command(cmd)
+                                || (same_media
+                                    && matches!(
+                                        cmd,
+                                        iris_api::v2::HostCommand::SubmitTranslatedSubtitle { .. }
+                                            | iris_api::v2::HostCommand::UpdateManifest { .. }
+                                            | iris_api::v2::HostCommand::UpdateStreamContext { .. }
+                                            | iris_api::v2::HostCommand::SetWorkbenchRegion { .. }
+                                    ))
                         });
                         !batch.indices.is_empty()
                     } else {
@@ -264,10 +475,14 @@ impl Client {
             out.push(notice);
         }
         let rearm = !state.notices.is_empty() && !state.closed;
+        let drained_empty = had_notices && state.notices.is_empty() && !state.closed;
         if rearm {
             state.wake_pending = true;
         }
         drop(state);
+        if drained_empty {
+            hub.0.0.signal();
+        }
         // A slow window can drain an old uninstall after a sibling already
         // reinstalled the same plugin. Never tear down that new installation.
         out.retain(|notice| match notice {
@@ -285,7 +500,8 @@ impl Client {
         plugin: &str,
         event: HostEvent<serde_json::Value>,
     ) -> Result<(), ErrorCode> {
-        self.send_with_user_initiated(plugin, event, false)
+        let wake = is_wake_event(&event);
+        self.send_with_options(plugin, event, false, wake, None)
     }
 
     pub(crate) fn send_user_event(
@@ -300,14 +516,26 @@ impl Client {
                 | HostEvent::ModalSubmit { .. }
                 | HostEvent::SourceEntryAction { .. }
         );
-        self.send_with_user_initiated(plugin, event, user_initiated)
+        self.send_with_options(plugin, event, user_initiated, true, None)
     }
 
-    fn send_with_user_initiated(
+    pub(crate) fn send_wake_with_blob(
         &self,
         plugin: &str,
         event: HostEvent<serde_json::Value>,
         user_initiated: bool,
+        attachment: Option<(Id, Arc<Blob>)>,
+    ) -> Result<(), ErrorCode> {
+        self.send_with_options(plugin, event, user_initiated, true, attachment)
+    }
+
+    fn send_with_options(
+        &self,
+        plugin: &str,
+        event: HostEvent<serde_json::Value>,
+        user_initiated: bool,
+        wake_if_dormant: bool,
+        attachment: Option<(Id, Arc<Blob>)>,
     ) -> Result<(), ErrorCode> {
         if matches!(
             event,
@@ -318,7 +546,14 @@ impl Client {
         ) {
             return Err(ErrorCode::Denied);
         }
-        self.send_request(plugin, event, None, user_initiated)
+        self.send_request(
+            plugin,
+            event,
+            None,
+            user_initiated,
+            wake_if_dormant,
+            attachment,
+        )
     }
 
     fn send_request(
@@ -327,6 +562,8 @@ impl Client {
         event: HostEvent<serde_json::Value>,
         request: Option<Arc<RequestTicket>>,
         user_initiated: bool,
+        wake_if_dormant: bool,
+        attachment: Option<(Id, Arc<Blob>)>,
     ) -> Result<(), ErrorCode> {
         let (_, inbox) = self.live()?;
         super::super::validation::identifier(plugin)?;
@@ -345,6 +582,8 @@ impl Client {
             generation,
             request,
             user_initiated,
+            wake_if_dormant,
+            attachment,
         })
     }
 
@@ -358,6 +597,7 @@ impl Client {
                 p.binding
                     .as_ref()
                     .map(|b| b.installed.installation_id.clone())
+                    .or_else(|| p.installed.as_ref().map(|i| i.installation_id.clone()))
             })
             .collect();
         let mut gate = hub.0.0.gate.lock().unwrap_or_else(|e| e.into_inner());
@@ -370,10 +610,7 @@ impl Client {
                 return Err(ErrorCode::Cancelled);
             }
             let old = state.generation;
-            if generation.media < old.media
-                || (generation.media == old.media
-                    && (generation.seek < old.seek || generation.context < old.context))
-            {
+            if !old.can_stay_or_advance_to(generation) {
                 return Err(ErrorCode::StaleHandle);
             }
             if generation == old {
@@ -388,6 +625,11 @@ impl Client {
                 generation,
             });
             state.generation = generation;
+            if generation.media != old.media {
+                state.subtitle.media_id = generation.media;
+                state.subtitle.track_id = None;
+                state.subtitle.track_revisions.clear();
+            }
             for owner in &owners {
                 if generation.context != old.context {
                     state.requests.cancel_owner(owner);
@@ -423,7 +665,10 @@ impl Client {
                     && p.enabled
                     && !matches!(
                         p.status,
-                        PluginStatus::Failed(_) | PluginStatus::Stopping | PluginStatus::Disabled
+                        PluginStatus::Failed(_)
+                            | PluginStatus::FaultSuspended
+                            | PluginStatus::Stopping
+                            | PluginStatus::Disabled
                     )
             })
             .and_then(|p| p.binding.clone())
@@ -431,23 +676,45 @@ impl Client {
             .ok_or(ErrorCode::StaleHandle)
     }
 
+    /// Resolves an enabled plugin's installation ID even while `Dormant` or `Loading`
+    /// so user-driven requests (`browse`/`resolve`/`resolve_url`) can trigger lazy activation.
+    fn target_installation(&self, plugin: &str) -> Result<String, ErrorCode> {
+        let catalog = self.catalog();
+        let info = catalog
+            .plugins
+            .iter()
+            .find(|p| p.id == plugin && p.enabled)
+            .ok_or(ErrorCode::StaleHandle)?;
+        match info.status {
+            PluginStatus::Dormant | PluginStatus::Loading | PluginStatus::Ready => info
+                .binding
+                .as_ref()
+                .filter(|b| b.is_live())
+                .map(|b| b.installed.installation_id.clone())
+                .or_else(|| info.installed.as_ref().map(|i| i.installation_id.clone()))
+                .ok_or(ErrorCode::StaleHandle),
+            PluginStatus::FaultSuspended => Err(ErrorCode::Denied),
+            PluginStatus::Failed(_) | PluginStatus::Disabled | PluginStatus::Stopping => {
+                Err(ErrorCode::StaleHandle)
+            }
+        }
+    }
+
     pub(crate) fn browse(&self, plugin: &str, target: BrowseTarget) -> Result<(Id, Id), ErrorCode> {
         let (_, inbox) = match &self.state {
             ClientState::Connected { hub, inbox } => (hub, inbox),
             ClientState::Unavailable { .. } => return Err(ErrorCode::StaleHandle),
         };
-        let binding = self.binding(plugin)?;
+        let owner = self.target_installation(plugin)?;
         let (view, ticket) = {
             let mut state = inbox.lock();
             if state.closed {
                 return Err(ErrorCode::Cancelled);
             }
             let context_gen = state.generation.context;
-            state.requests.open_view(
-                &binding.installed.installation_id,
-                context_gen,
-                target.clone(),
-            )?
+            state
+                .requests
+                .open_view(&owner, context_gen, target.clone())?
         };
         let event = HostEvent::SourceBrowse {
             request_id: ticket.id,
@@ -458,11 +725,8 @@ impl Client {
             filters: target.filters,
         };
         let id = ticket.id;
-        if let Err(error) = self.send_request(plugin, event, Some(ticket), false) {
-            let _ = inbox
-                .lock()
-                .requests
-                .close_view(&binding.installed.installation_id, view);
+        if let Err(error) = self.send_request(plugin, event, Some(ticket), false, true, None) {
+            let _ = inbox.lock().requests.close_view(&owner, view);
             return Err(error);
         }
         Ok((view, id))
@@ -473,15 +737,14 @@ impl Client {
             ClientState::Connected { hub, inbox } => (hub, inbox),
             ClientState::Unavailable { .. } => return Err(ErrorCode::StaleHandle),
         };
-        let binding = self.binding(plugin)?;
-        let owner = &binding.installed.installation_id;
+        let owner = self.target_installation(plugin)?;
         let (ticket, target) = {
             let mut state = inbox.lock();
             if state.closed {
                 return Err(ErrorCode::Cancelled);
             }
-            let target = state.requests.target(owner, view)?.clone();
-            (state.requests.next_page(owner, view, cursor)?, target)
+            let target = state.requests.target(&owner, view)?.clone();
+            (state.requests.next_page(&owner, view, cursor)?, target)
         };
         let id = ticket.id;
         let result = self.send_request(
@@ -496,8 +759,10 @@ impl Client {
             },
             Some(ticket),
             false,
+            true,
+            None,
         );
-        self.finish_send(inbox, owner, id, result)?;
+        self.finish_send(inbox, &owner, id, result)?;
         Ok(id)
     }
 
@@ -545,19 +810,18 @@ impl Client {
             ClientState::Connected { hub, inbox } => (hub, inbox),
             ClientState::Unavailable { .. } => return Err(ErrorCode::StaleHandle),
         };
-        let binding = self.binding(plugin)?;
-        let owner = &binding.installed.installation_id;
+        let owner = self.target_installation(plugin)?;
         let ticket = {
             let mut state = inbox.lock();
             if state.closed {
                 return Err(ErrorCode::Cancelled);
             }
             let context_gen = state.generation.context;
-            state.requests.issue(owner, context_gen, target)?
+            state.requests.issue(&owner, context_gen, target)?
         };
         let id = ticket.id;
-        let result = self.send_request(plugin, event(id), Some(ticket), false);
-        self.finish_send(inbox, owner, id, result)?;
+        let result = self.send_request(plugin, event(id), Some(ticket), false, true, None);
+        self.finish_send(inbox, &owner, id, result)?;
         Ok(id)
     }
 
@@ -581,11 +845,8 @@ impl Client {
             ClientState::Connected { hub, inbox } => (hub, inbox),
             ClientState::Unavailable { .. } => return Err(ErrorCode::StaleHandle),
         };
-        let binding = self.binding(plugin)?;
-        let ids = inbox
-            .lock()
-            .requests
-            .close_view(&binding.installed.installation_id, view)?;
+        let owner = self.target_installation(plugin)?;
+        let ids = inbox.lock().requests.close_view(&owner, view)?;
         Self::cancel_notices(hub, inbox, plugin, ids);
         Ok(())
     }
@@ -595,11 +856,8 @@ impl Client {
             ClientState::Connected { hub, inbox } => (hub, inbox),
             ClientState::Unavailable { .. } => return Err(ErrorCode::StaleHandle),
         };
-        let binding = self.binding(plugin)?;
-        inbox
-            .lock()
-            .requests
-            .cancel_request(&binding.installed.installation_id, request)?;
+        let owner = self.target_installation(plugin)?;
+        inbox.lock().requests.cancel_request(&owner, request)?;
         Self::cancel_notices(hub, inbox, plugin, vec![request]);
         Ok(())
     }
@@ -775,6 +1033,7 @@ impl Client {
                         state.closed = true;
                         state.notices.clear();
                         state.access.clear();
+                        state.retained_session_owners.clear();
                         true
                     }
                 };
@@ -797,6 +1056,21 @@ impl Drop for Client {
     }
 }
 
+fn is_wake_event(event: &HostEvent<serde_json::Value>) -> bool {
+    matches!(
+        event,
+        HostEvent::Command { .. }
+            | HostEvent::Action { .. }
+            | HostEvent::ModalSubmit { .. }
+            | HostEvent::SourceEntryAction { .. }
+            | HostEvent::SourceManage { .. }
+            | HostEvent::PresetActivated
+            | HostEvent::SelectionGranted { .. }
+            | HostEvent::WorkbenchRegionRequest { .. }
+            | HostEvent::SubtitleTranslateRequest { .. }
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Client, Command, ErrorCode, Notice};
@@ -804,6 +1078,19 @@ mod tests {
     impl Client {
         pub(crate) fn poll(&self) -> Vec<Notice> {
             self.poll_bounded(usize::MAX, usize::MAX)
+        }
+
+        pub(crate) fn queued_commands(&self) -> usize {
+            let (_, inbox) = self.live().unwrap();
+            inbox
+                .lock()
+                .notices
+                .iter()
+                .filter_map(|notice| match notice {
+                    Notice::Commands(batch) => Some(batch.indices.len()),
+                    _ => None,
+                })
+                .sum()
         }
 
         pub(crate) fn reload(&self) -> Result<(), ErrorCode> {

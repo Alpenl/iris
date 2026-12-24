@@ -10,7 +10,11 @@ mod snapshot;
 mod stream_gate;
 use super::{
     hub::{Binding, Catalog, Client, Notice, PluginInfo, PluginStatus},
+    package::ValidatedWorkbenchBundle,
     requests::BrowseTarget,
+    subtitle_transfer::{
+        BeginSubtitleTranslationParams, SubtitlePluginIdentity, SubtitleTransferGrant,
+    },
 };
 pub use effects::{
     ActionKind, EnhancementOutcome, EnhancementRequest, OverlayStep, POLL_ACTION_LIMIT,
@@ -19,12 +23,14 @@ pub use effects::{
     ReadyStreamUpdate, RetainedThumbnail, RevokedEnhancements, TimelineLease, WindowAction,
 };
 use iris_api::v2::{
-    Capability, ErrorCode, Generation, HostCommand, HostEvent, Id,
+    Capability, ComponentSlotSpec, ErrorCode, Generation, HostCommand, HostEvent, Id,
+    SourceEntrySummary, SubtitleTransferSpec,
+    enhance::Chapter as ApiChapter,
     source::{PlaybackSnapshot, SourceDescriptor},
 };
 use iris_api::{
-    CommandSpec, OverlayNode, PluginModal, PresetSpec, SidebarPanel, SourceProviderSpec,
-    StatusBadge, ToolbarButton, UiThemeSpec,
+    CommandSpec, DecorNode, OverlayNode, PluginModal, PresetSpec, SidebarPanel, SourceProviderSpec,
+    StatusBadge, ToolbarButton, UiThemeSpec, WorkbenchSpec,
 };
 use iris_core::player::PlaybackSnapshotInput;
 pub use overlay_rt::ThumbnailReceiver;
@@ -70,6 +76,11 @@ pub struct WindowSession {
     catalog_synced: bool,
     ready: BTreeSet<String>,
     slots: BTreeMap<String, slots::Slots>,
+    active_workbench_regions: BTreeMap<(String, String), Id>,
+    pub(super) subtitle_session_id: Id,
+    pub(super) subtitle_track_revisions: BTreeMap<i64, u64>,
+    pub(super) active_subtitle_track_id: Option<i64>,
+    pub(super) alive_workbenches: BTreeSet<Id>,
     modal_order: u64,
     selected_theme: Option<String>,
     overrides: RefCell<Option<UiOverrides>>,
@@ -81,12 +92,18 @@ impl WindowSession {
     pub(crate) fn new(client: Client, selected_theme: Option<String>) -> Self {
         let catalog = client.catalog();
         let generation = client.generation();
+        let subtitle_session_id = client.window_id();
         Self {
             client,
             catalog,
             catalog_synced: false,
             ready: BTreeSet::new(),
             slots: BTreeMap::new(),
+            active_workbench_regions: BTreeMap::new(),
+            subtitle_session_id,
+            subtitle_track_revisions: BTreeMap::new(),
+            active_subtitle_track_id: None,
+            alive_workbenches: BTreeSet::new(),
             modal_order: 0,
             selected_theme,
             overrides: RefCell::new(None),
@@ -165,6 +182,7 @@ impl WindowSession {
         }
         match info.status {
             PluginStatus::Ready => {}
+            PluginStatus::FaultSuspended => return Err(ErrorCode::Denied),
             PluginStatus::Failed(code) => return Err(code),
             PluginStatus::Loading | PluginStatus::Dormant => return Err(ErrorCode::Backpressure),
             PluginStatus::Disabled | PluginStatus::Stopping => return Err(ErrorCode::StaleHandle),
@@ -182,9 +200,16 @@ impl WindowSession {
     }
 
     /// Advances the window's media generation, atomically clearing any registered
-    /// [`crate::stream::session::StreamSession`] and revoking prior-media enhancement state.
+    /// [`crate::stream::session::StreamSession`], dynamic workbench regions, and
+    /// revoking prior-media enhancement and subtitle translation state.
     pub fn advance_media(&mut self) -> Result<(), ErrorCode> {
         self.clear_active_stream();
+        self.active_subtitle_track_id = None;
+        self.subtitle_track_revisions.clear();
+        self.active_workbench_regions.clear();
+        for slots in self.slots.values_mut() {
+            slots.clear_workbench_regions();
+        }
         if !self.is_connected() {
             self.enhance.reset_for_media(self.generation());
             return Ok(());
@@ -196,9 +221,273 @@ impl WindowSession {
             seek: Id(0),
             context: old.context,
         };
+        if let Some(transfers) = self.client.subtitle_transfers() {
+            transfers.on_media_changed(self.subtitle_session_id, next.media);
+        }
         self.client.advance(next)?;
         self.enhance.reset_for_media(self.generation());
+        self.sync_subtitle_window_to_hub();
+        self.sync_retained_dependencies();
         Ok(())
+    }
+
+    /// Advances only the seek counter for the current media generation.
+    /// Does NOT invalidate active subtitle translation grants or active streams,
+    /// and synchronizes overlay/enhancement seek epochs cleanly.
+    pub fn advance_seek(&mut self) -> Result<(), ErrorCode> {
+        let old = self.overlay_generation();
+        let next_seek = old.seek.0.checked_add(1).ok_or(ErrorCode::QuotaExceeded)?;
+        let next = Generation {
+            media: old.media,
+            seek: Id(next_seek),
+            context: old.context,
+        };
+        if self.is_connected() {
+            self.client.advance(next)?;
+        }
+        self.enhance.on_seek(next);
+        self.sync_retained_dependencies();
+        Ok(())
+    }
+
+    /// Explicitly activates a dormant or standby plugin on demand for this window
+    /// (coalescing concurrent multi-window activations into one compile/instantiate).
+    pub fn activate_plugin(&self, plugin_id: &str) -> Result<(), ErrorCode> {
+        self.client.activate_plugin(plugin_id, true)
+    }
+
+    /// Attach for a single pending request. Only live content, tasks and grants
+    /// keep the instance running after delivery, so it can return to Standby.
+    pub fn wake_for_request(&self, plugin_id: &str) -> Result<(), ErrorCode> {
+        self.client.activate_plugin(plugin_id, false)
+    }
+
+    /// Releases this window's active UI dependency on `plugin_id` so the host
+    /// can transition the plugin to `Standby` once all other dependencies end.
+    pub fn release_plugin_ui(&self, plugin_id: &str) -> Result<(), ErrorCode> {
+        self.client.release_plugin_ui(plugin_id)
+    }
+
+    /// Requests a single explicit manual retry for a `FaultSuspended` or
+    /// `runtime_auto_paused` plugin in normal mode.
+    pub fn retry_suspended_plugin(&self, plugin_id: &str) -> Result<(), ErrorCode> {
+        self.client.retry_suspended_plugin(plugin_id)
+    }
+
+    /// Content-addressed immutable package asset lookup strictly keyed by
+    /// `(installation_id, content_digest, normalized_path)`.
+    pub fn load_package_asset(
+        &self,
+        installation_id: &str,
+        content_digest: [u8; 32],
+        normalized_path: &str,
+    ) -> Option<Arc<[u8]>> {
+        self.client
+            .load_package_asset(installation_id, content_digest, normalized_path)
+    }
+
+    /// Requests decorative [`DecorNode`] primitives for a declared workbench `ViewNode::Region`.
+    /// Enforces [`Capability::ReadChapters`] whenever `chapters` is non-empty.
+    pub fn request_workbench_region(
+        &mut self,
+        plugin_id: &str,
+        region_id: &str,
+        canvas_size: [f32; 2],
+        duration_secs: f64,
+        chapters: &[ApiChapter],
+    ) -> Result<(), ErrorCode> {
+        super::validation::identifier(plugin_id)?;
+        super::validation::identifier(region_id)?;
+        if !canvas_size[0].is_finite()
+            || !canvas_size[1].is_finite()
+            || canvas_size[0] <= 0.0
+            || canvas_size[1] <= 0.0
+            || !duration_secs.is_finite()
+            || duration_secs < 0.0
+        {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        let info = self
+            .catalog
+            .plugins
+            .iter()
+            .find(|p| p.id == plugin_id && self.is_info_available(p))
+            .ok_or(ErrorCode::StaleHandle)?;
+        let has_chapters_cap = info.has_capability(Capability::ReadChapters);
+        if !chapters.is_empty() && !has_chapters_cap {
+            return Err(ErrorCode::Denied);
+        }
+        let has_region = info
+            .workbench
+            .as_ref()
+            .is_some_and(|bundle| bundle.has_region(region_id));
+        if !has_region {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        if has_chapters_cap {
+            self.client
+                .sync_chapters(duration_secs, chapters.to_vec())?;
+        }
+        let generation = self.generation();
+        self.active_workbench_regions.insert(
+            (plugin_id.to_owned(), region_id.to_owned()),
+            generation.media,
+        );
+        self.sync_retained_dependencies();
+        self.client.send_wake_with_blob(
+            plugin_id,
+            HostEvent::WorkbenchRegionRequest {
+                region_id: region_id.to_owned(),
+                width: canvas_size[0],
+                height: canvas_size[1],
+                generation,
+                position: 0.0,
+                duration: duration_secs,
+                paused: false,
+            },
+            false,
+            None,
+        )
+    }
+
+    /// Returns the currently active decorative nodes for `(plugin_id, region_id)`,
+    /// or an empty slice if unset, cleared on media change, or revoked.
+    pub fn workbench_region_nodes(&self, plugin_id: &str, region_id: &str) -> &[DecorNode] {
+        if !self.enabled(plugin_id) {
+            return &[];
+        }
+        self.slots
+            .get(plugin_id)
+            .map_or(&[], |slots| slots.workbench_region(region_id))
+    }
+
+    /// Allocates and registers a live custom workbench instance identifier for
+    /// subtitle transfer lifetime binding.
+    pub fn open_workbench_instance(&mut self) -> Result<Id, ErrorCode> {
+        let id = Id(super::instance::next_id()?);
+        self.alive_workbenches.insert(id);
+        self.sync_subtitle_window_to_hub();
+        Ok(id)
+    }
+
+    /// Closes a custom workbench instance and immediately revokes any active
+    /// subtitle translation grants bound to it.
+    pub fn close_workbench_instance(&mut self, workbench_instance_id: Id) {
+        self.alive_workbenches.remove(&workbench_instance_id);
+        if let Some(transfers) = self.client.subtitle_transfers() {
+            transfers.revoke_workbench(workbench_instance_id);
+        }
+        self.sync_subtitle_window_to_hub();
+    }
+
+    /// Updates the current subtitle track revision; bumping the revision
+    /// immediately revokes grants bound to older revisions of `track_id`.
+    pub fn set_subtitle_track_revision(&mut self, track_id: i64, revision: u64) {
+        self.active_subtitle_track_id = Some(track_id);
+        self.subtitle_track_revisions.insert(track_id, revision);
+        if let Some(transfers) = self.client.subtitle_transfers() {
+            transfers.on_track_revision_changed(self.subtitle_session_id, track_id, revision);
+        }
+        self.sync_subtitle_window_to_hub();
+    }
+
+    /// Explicitly revokes an active subtitle translation grant.
+    pub fn revoke_subtitle_translation(&self, grant_id: Id) -> bool {
+        self.client
+            .subtitle_transfers()
+            .is_some_and(|t| t.revoke_grant(grant_id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_subtitle_loopback_target(
+        &self,
+        approved_endpoint: &str,
+        loopback_port: u16,
+    ) {
+        if let Some(transfers) = self.client.subtitle_transfers() {
+            transfers.set_test_loopback_target(approved_endpoint, loopback_port);
+        }
+    }
+
+    /// Starts a scoped, single-use subtitle translation request (`LocalOnly` or
+    /// `HostMediated`), waking a dormant translator plugin on demand.
+    pub fn begin_subtitle_translation(
+        &mut self,
+        mut params: BeginSubtitleTranslationParams,
+    ) -> Result<SubtitleTransferGrant, ErrorCode> {
+        if !self.is_connected() {
+            return Err(ErrorCode::Cancelled);
+        }
+        let registry = self
+            .client
+            .subtitle_transfers()
+            .ok_or(ErrorCode::Cancelled)?;
+        let ledger = self.client.ledger().ok_or(ErrorCode::Cancelled)?;
+        let diagnostics = self.client.diagnostics_store();
+        let info = self
+            .catalog
+            .plugins
+            .iter()
+            .find(|p| p.id == params.plugin_id && self.is_info_available(p))
+            .ok_or(ErrorCode::StaleHandle)?;
+        let installed = info
+            .binding
+            .as_ref()
+            .filter(|b| b.is_live())
+            .map(|b| &b.installed)
+            .or(info.installed.as_ref())
+            .ok_or(ErrorCode::StaleHandle)?;
+        if info.manifest.is_none() {
+            return Err(ErrorCode::StaleHandle);
+        }
+
+        // A delayed confirmation cannot rebind a grant to a different window,
+        // media item, subtitle revision or a workbench which has already closed.
+        let current = self.generation();
+        if (params.session_id != Id(0) && params.session_id != self.subtitle_session_id)
+            || params.generation.media != current.media
+            || params.media_id != current.media
+            || self.subtitle_track_revisions.get(&params.track_id) != Some(&params.track_revision)
+            || params
+                .workbench_instance_id
+                .is_some_and(|id| !self.alive_workbenches.contains(&id))
+        {
+            return Err(ErrorCode::Denied);
+        }
+        params.session_id = self.subtitle_session_id;
+        // Seeking within this item preserves a track-scoped authorization.
+        params.generation = current;
+        let plugin_id = params.plugin_id.clone();
+
+        let issued = registry.begin(
+            params,
+            SubtitlePluginIdentity {
+                installation_id: installed.installation_id.clone(),
+                content_digest: installed.digest,
+                grants: &installed.grants,
+                transfer_spec: installed.subtitle_transfer.as_ref(),
+            },
+            &ledger,
+            diagnostics.as_ref(),
+        )?;
+        if let Err(err) =
+            self.client
+                .send_wake_with_blob(&plugin_id, issued.event, true, issued.attachment)
+        {
+            registry.revoke_request(issued.grant.request_id);
+            return Err(err);
+        }
+        Ok(issued.grant)
+    }
+
+    fn sync_subtitle_window_to_hub(&self) {
+        self.client.sync_subtitle_window(
+            self.subtitle_session_id,
+            self.generation().media,
+            self.active_subtitle_track_id,
+            self.subtitle_track_revisions.clone(),
+            self.alive_workbenches.clone(),
+        );
     }
 
     pub fn browse(&self, plugin: &str, target: BrowseTarget) -> Result<(Id, Id), ErrorCode> {
@@ -296,6 +585,14 @@ impl WindowSession {
         self.client.confirm_origin(id, allow, insecure_auth)
     }
 
+    fn is_info_available(&self, info: &PluginInfo) -> bool {
+        info.enabled
+            && matches!(
+                info.status,
+                PluginStatus::Dormant | PluginStatus::Loading | PluginStatus::Ready
+            )
+    }
+
     fn is_info_enabled(&self, info: &PluginInfo) -> bool {
         info.enabled
             && info.status == PluginStatus::Ready
@@ -350,12 +647,22 @@ impl WindowSession {
                             .as_ref()
                             .is_none_or(|b| !Arc::ptr_eq(&slots.binding, b) || !b.is_live())
                 }) {
-                    removed.push(id.clone());
+                    let revoke_stream = current.is_none_or(|p| {
+                        !p.enabled
+                            || p.binding
+                                .as_ref()
+                                .is_none_or(|b| !Arc::ptr_eq(&slots.binding, b) || !b.is_live())
+                    });
+                    removed.push((id.clone(), revoke_stream));
                 }
             }
-            for id in removed {
+            for (id, revoke_stream) in removed {
                 self.slots.remove(&id);
-                self.clear_active_stream_for_plugin(&id);
+                self.active_workbench_regions
+                    .retain(|(plugin_id, _), _| plugin_id != &id);
+                if revoke_stream {
+                    self.clear_active_stream_for_plugin(&id);
+                }
                 report.dirty.merge(DirtySlots::all());
             }
             for info in &catalog.plugins {
@@ -374,6 +681,7 @@ impl WindowSession {
             self.catalog = catalog;
         }
         let current_generation = self.generation();
+        self.flush_pending_annotation_grants(current_generation.media, &mut report);
         for notice in self
             .client
             .poll_bounded(POLL_NOTICE_LIMIT, POLL_ACTION_LIMIT)
@@ -408,6 +716,12 @@ impl WindowSession {
                     self.modal_order,
                     is_selected_theme,
                     &mut report.dirty,
+                    |region_id, media_gen| {
+                        self.active_workbench_regions
+                            .get(&(id.clone(), region_id.to_owned()))
+                            == Some(&media_gen)
+                            && media_gen == current_generation.media
+                    },
                 ) && let Some(action) =
                     effects::classify_command(&batch.binding, &batch.update, index)
                     && action.is_live(current_generation)
@@ -423,7 +737,72 @@ impl WindowSession {
         if report.dirty.theme {
             self.overrides.borrow_mut().take();
         }
+        self.sync_retained_dependencies();
         report
+    }
+
+    pub(super) fn sync_retained_dependencies(&self) {
+        let mut owners = BTreeSet::new();
+        let resolve_owner = |plugin_id: &str| -> Option<String> {
+            self.catalog
+                .plugins
+                .iter()
+                .find(|p| p.id == plugin_id)
+                .and_then(|p| {
+                    p.binding
+                        .as_ref()
+                        .map(|b| b.installed.installation_id.clone())
+                        .or_else(|| p.installed.as_ref().map(|i| i.installation_id.clone()))
+                })
+        };
+        for slots in self.slots.values() {
+            if slots.has_active_content() {
+                owners.insert(slots.binding.installed.installation_id.clone());
+            }
+        }
+        for (plugin_id, _) in self.active_workbench_regions.keys() {
+            if let Some(owner) = resolve_owner(plugin_id) {
+                owners.insert(owner);
+            }
+        }
+        for (owner, grants) in &self.enhance.selections {
+            if grants.has_live_grants() {
+                owners.insert(owner.clone());
+            }
+        }
+        for plugin_id in self.enhance.pending_annotation_grants.keys() {
+            if let Some(owner) = resolve_owner(plugin_id) {
+                owners.insert(owner);
+            }
+        }
+        if let Some(owner) = &self.enhance.lut_owner {
+            owners.insert(owner.clone());
+        }
+        if let Some(lease) = &self.enhance.timeline {
+            owners.insert(lease.owner().to_owned());
+        }
+        if let Some(bank) = &self.enhance.bank {
+            if let Ok(guard) = bank.try_lock() {
+                owners.extend(guard.active_owners());
+            } else {
+                owners.extend(self.enhance.bindings.keys().cloned());
+                owners.extend(self.enhance.pending_overlay_revocations.iter().cloned());
+            }
+        }
+        {
+            let ready = self
+                .enhance
+                .ready
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (owner, _) in ready.pending.keys() {
+                owners.insert(owner.clone());
+            }
+            for item in &ready.items {
+                owners.insert(item.owner().to_owned());
+            }
+        }
+        self.client.set_retained_session_owners(owners);
     }
 
     fn sent(plugin: Option<&str>, result: Result<(), ErrorCode>) -> PollReport {
@@ -452,10 +831,14 @@ impl WindowSession {
     /// Dispatches `HostEvent::PresetActivated` exclusively to the owning plugin.
     /// Pure declarative plugins without `plugin.wasm` are silently skipped.
     pub fn send_preset_activated(&self, plugin: &str) -> PollReport {
-        if self
-            .binding(plugin)
-            .is_none_or(|b| b.manifest.entry.is_none())
-        {
+        let is_wasm = self
+            .catalog
+            .plugins
+            .iter()
+            .find(|p| p.id == plugin && self.is_info_available(p))
+            .and_then(|p| p.manifest.as_ref())
+            .is_some_and(|m| m.entry.is_some());
+        if !is_wasm {
             return PollReport::default();
         }
         self.send_to(plugin, HostEvent::PresetActivated)
@@ -473,6 +856,22 @@ impl WindowSession {
         self.send_to(plugin, HostEvent::PresetDeactivated)
     }
 
+    /// Media-open authorizations are window-local, opt-in and bound to installed bytes.
+    pub fn media_trigger(&self, info: &PluginInfo) -> Option<iris_api::MediaKind> {
+        self.client.media_trigger(info)
+    }
+
+    pub fn set_media_trigger(
+        &self,
+        plugin: &str,
+        installation: &str,
+        digest: [u8; 32],
+        kind: Option<iris_api::MediaKind>,
+    ) -> Result<(), ErrorCode> {
+        self.client
+            .set_media_trigger(plugin, installation, digest, kind)
+    }
+
     pub fn broadcast(&self, event: &HostEvent<serde_json::Value>) -> PollReport {
         let mut report = PollReport::default();
         if let HostEvent::MediaOpened { snapshot, .. } | HostEvent::StateChanged { snapshot, .. } =
@@ -483,6 +882,20 @@ impl WindowSession {
                 .extend(Self::sent(None, self.client.update_snapshot(snapshot.clone())).notices);
         }
         for info in &self.catalog.plugins {
+            if let HostEvent::MediaOpened { snapshot, .. } = event
+                && let Some(kind) = snapshot.kind
+                && self.client.media_trigger(info) == Some(kind)
+            {
+                // Send once, including when already attached. Never mark an
+                // automatic notification as a click or hold the UI open.
+                let sent = self
+                    .client
+                    .send_wake_with_blob(&info.id, event.clone(), false, None);
+                report
+                    .notices
+                    .extend(Self::sent(Some(&info.id), sent).notices);
+                continue;
+            }
             if !self.is_info_enabled(info) {
                 continue;
             }
@@ -552,6 +965,12 @@ impl WindowSession {
     }
 
     pub fn shutdown(&self) {
+        if let Some(transfers) = self.client.subtitle_transfers() {
+            transfers.revoke_session(self.subtitle_session_id);
+            for &wb_id in &self.alive_workbenches {
+                transfers.revoke_workbench(wb_id);
+            }
+        }
         if let Some(active) = self
             .active_stream
             .lock()
@@ -565,6 +984,7 @@ impl WindowSession {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .shutdown();
+        self.client.set_retained_session_owners(BTreeSet::new());
         self.client.shutdown();
     }
 
@@ -578,6 +998,7 @@ impl WindowSession {
                     b.manifest.entry.is_some()
                         && [
                             Capability::ReadState,
+                            Capability::ReadChapters,
                             Capability::UiOverlay,
                             Capability::MediaEnhance,
                         ]
@@ -591,14 +1012,10 @@ impl WindowSession {
         self.catalog
             .plugins
             .iter()
-            .filter(|p| self.enabled(&p.id))
+            .filter(|p| self.is_info_available(p) && p.has_capability(Capability::MediaSource))
             .filter_map(|p| {
-                let binding = p.binding.as_ref()?;
-                if !binding.installed.grants.contains(&Capability::MediaSource) {
-                    return None;
-                }
-                binding
-                    .manifest
+                let manifest = p.manifest.as_ref()?;
+                manifest
                     .source_provider
                     .clone()
                     .map(|provider| (p.id.clone(), provider))
@@ -610,16 +1027,36 @@ impl WindowSession {
         self.catalog
             .plugins
             .iter()
-            .filter(|p| self.enabled(&p.id))
+            .filter(|p| self.is_info_available(p) && p.has_capability(Capability::MediaSource))
             .flat_map(|p| {
-                p.sources.iter().flat_map(|s| &s.sources).map(move |s| {
-                    (
-                        p.id.as_str(),
-                        p.binding
-                            .as_ref()
-                            .map_or(p.id.as_str(), |b| b.manifest.name.as_str()),
-                        s,
-                    )
+                let name = p
+                    .manifest
+                    .as_ref()
+                    .map_or(p.id.as_str(), |m| m.name.as_str());
+                let slice: &[SourceDescriptor] = if self.is_info_enabled(p)
+                    && let Some(dynamic) = p.sources.as_ref()
+                {
+                    &dynamic.sources
+                } else if let Some(manifest) = p.manifest.as_ref() {
+                    &manifest.sources
+                } else {
+                    &[]
+                };
+                slice.iter().map(move |s| (p.id.as_str(), name, s))
+            })
+            .collect()
+    }
+
+    /// Returns persisted or live [`SourceEntrySummary`] collections for enabled
+    /// `MediaSource` plugins without waking dormant Wasm modules.
+    pub fn source_summaries(&self) -> Vec<(&str, &str, &[SourceEntrySummary])> {
+        self.catalog
+            .plugins
+            .iter()
+            .filter(|p| self.is_info_available(p) && p.has_capability(Capability::MediaSource))
+            .flat_map(|p| {
+                p.source_summaries.iter().map(move |(source_id, entries)| {
+                    (p.id.as_str(), source_id.as_str(), entries.as_slice())
                 })
             })
             .collect()
@@ -629,36 +1066,35 @@ impl WindowSession {
         self.catalog
             .plugins
             .iter()
-            .filter(|p| self.enabled(&p.id))
+            .filter(|p| self.is_info_available(p))
             .flat_map(|p| {
-                p.binding.iter().flat_map(move |b| {
-                    b.manifest
-                        .commands
+                p.manifest.iter().flat_map(move |m| {
+                    m.commands
                         .iter()
-                        .map(move |c| (p.id.as_str(), b.manifest.name.as_str(), c))
+                        .map(move |c| (p.id.as_str(), m.name.as_str(), c))
                 })
             })
             .collect()
     }
 
-    /// Lists active presets contributed by enabled plugins (at most one per plugin; runtime
-    /// `SetPreset` overrides static `Manifest.preset`; declarative-only packages work without `plugin.wasm`).
+    /// Lists active presets contributed by enabled plugins (visible while
+    /// `Dormant | Loading | Ready`; dynamic `Ready` `SetPreset` overrides static `Manifest.preset`).
     pub fn presets(&self) -> Vec<(&str, &str, &PresetSpec)> {
         self.catalog
             .plugins
             .iter()
-            .filter(|p| self.enabled(&p.id))
+            .filter(|p| self.is_info_available(p))
             .filter_map(|p| {
                 let plugin_name = p
-                    .binding
+                    .manifest
                     .as_ref()
-                    .map_or(p.id.as_str(), |b| b.manifest.name.as_str());
-                let spec = if let Some(slot) = self.slots.get(&p.id) {
+                    .map_or(p.id.as_str(), |m| m.name.as_str());
+                let spec = if self.is_info_enabled(p)
+                    && let Some(slot) = self.slots.get(&p.id)
+                {
                     slot.preset()
-                } else if let Some(binding) = p.binding.as_ref() {
-                    binding.manifest.preset.as_ref()
                 } else {
-                    None
+                    p.manifest.as_ref()?.preset.as_ref()
                 }?;
                 Some((p.id.as_str(), plugin_name, spec))
             })
@@ -671,33 +1107,107 @@ impl WindowSession {
             .catalog
             .plugins
             .iter()
-            .find(|p| p.id == plugin && self.is_info_enabled(p))?;
-        if let Some(slot) = self.slots.get(&info.id) {
+            .find(|p| p.id == plugin && self.is_info_available(p))?;
+        if self.is_info_enabled(info)
+            && let Some(slot) = self.slots.get(&info.id)
+        {
             slot.preset()
         } else {
-            info.binding.as_ref()?.manifest.preset.as_ref()
+            info.manifest.as_ref()?.preset.as_ref()
         }
+    }
+
+    /// Lists custom declarative workbenches contributed by available plugins
+    /// (`Dormant | Loading | Ready`) without instantiating Wasm.
+    pub fn workbenches(&self) -> Vec<(&str, &str, &WorkbenchSpec)> {
+        self.catalog
+            .plugins
+            .iter()
+            .filter(|p| self.is_info_available(p))
+            .filter_map(|p| {
+                let manifest = p.manifest.as_ref()?;
+                let wb = manifest.workbench.as_ref()?;
+                Some((p.id.as_str(), manifest.name.as_str(), wb))
+            })
+            .collect()
+    }
+
+    /// Returns the pre-validated immutable [`ValidatedWorkbenchBundle`] for `plugin`.
+    pub fn workbench_bundle(&self, plugin: &str) -> Option<Arc<ValidatedWorkbenchBundle>> {
+        self.catalog
+            .plugins
+            .iter()
+            .find(|p| p.id == plugin && self.is_info_available(p))
+            .and_then(|p| p.workbench.clone())
+    }
+
+    /// Lists enabled plugins capable of scoped subtitle translation (`SubtitleTranslate`
+    /// granted, zero raw network capabilities, persisted approved `subtitle_transfer`).
+    pub fn subtitle_translators(&self) -> Vec<(&str, &str, &SubtitleTransferSpec)> {
+        self.catalog
+            .plugins
+            .iter()
+            .filter(|p| {
+                self.is_info_available(p)
+                    && p.has_capability(Capability::SubtitleTranslate)
+                    && !p.has_capability(Capability::NetHttp)
+                    && !p.has_capability(Capability::NetWs)
+                    && !p.has_capability(Capability::NetTcp)
+            })
+            .filter_map(|p| {
+                let manifest = p.manifest.as_ref()?;
+                let installed = p
+                    .binding
+                    .as_ref()
+                    .filter(|b| b.is_live())
+                    .map(|b| &b.installed)
+                    .or(p.installed.as_ref())?;
+                let transfer = installed.subtitle_transfer.as_ref()?;
+                Some((p.id.as_str(), manifest.name.as_str(), transfer))
+            })
+            .collect()
+    }
+
+    /// Lists declarative component-slot contributions (optionally filtered by `slot_kind`).
+    pub fn component_slots(
+        &self,
+        slot_kind: Option<&str>,
+    ) -> Vec<(&str, &ComponentSlotSpec, Arc<ValidatedWorkbenchBundle>)> {
+        self.catalog
+            .plugins
+            .iter()
+            .filter(|p| self.is_info_available(p))
+            .flat_map(|p| {
+                let bundle = p.workbench.clone();
+                p.manifest.iter().flat_map(move |m| {
+                    let bundle = bundle.clone();
+                    m.component_slots.iter().filter_map(move |slot| {
+                        if slot_kind.is_some_and(|kind| slot.slot_kind != kind) {
+                            return None;
+                        }
+                        Some((p.id.as_str(), slot, bundle.clone()?))
+                    })
+                })
+            })
+            .collect()
     }
 
     pub fn url_resolvers(&self, url: Option<&str>) -> Vec<(String, String)> {
         self.catalog
             .plugins
             .iter()
-            .filter(|p| self.enabled(&p.id))
+            .filter(|p| self.is_info_available(p) && p.has_capability(Capability::UrlResolver))
             .filter_map(|p| {
-                let binding = p.binding.as_ref()?;
-                if !binding.installed.grants.contains(&Capability::UrlResolver)
-                    || url.is_some_and(|url| {
-                        !binding
-                            .manifest
-                            .url_patterns
-                            .iter()
-                            .any(|pattern| super::url_resolver::matches(pattern, url))
-                    })
-                {
+                let manifest = p.manifest.as_ref()?;
+                if url.is_some_and(|url| {
+                    !manifest
+                        .url_patterns
+                        .iter()
+                        .any(|pattern| super::url_resolver::matches(pattern, url))
+                }) {
                     return None;
                 }
-                Some((p.id.clone(), binding.manifest.name.clone()))
+                Some((p.id.clone(), manifest.name.clone()))
             })
             .collect()
     }
@@ -743,6 +1253,7 @@ impl WindowSession {
             cleared = true;
         }
         self.enhance.reset_overlays();
+        self.sync_retained_dependencies();
         cleared
     }
 
@@ -819,6 +1330,7 @@ impl WindowSession {
         if let Some(slot) = self.slots.get_mut(id) {
             slot.dismiss_modal();
         }
+        self.sync_retained_dependencies();
     }
 
     /// Submits a plugin modal form (`action: None` for the primary submit button,
@@ -867,22 +1379,25 @@ impl WindowSession {
     }
 
     pub fn active_theme(&self) -> Option<UiThemeSpec> {
-        if self
-            .selected_theme
-            .as_ref()
-            .is_none_or(|id| !self.enabled(id))
-        {
+        let selected_id = self.selected_theme.as_deref()?;
+        let info = self
+            .catalog
+            .plugins
+            .iter()
+            .find(|p| p.id == selected_id && self.is_info_available(p))?;
+        if !info.has_ui_theme_grant() {
             return None;
         }
         if let Some(cached) = self.overrides.borrow().as_ref() {
             return cached.clone();
         }
-        let value = self
-            .selected_theme
-            .as_ref()
-            .filter(|id| self.enabled(id))
-            .and_then(|id| self.slots.get(id))
-            .and_then(|s| s.theme().cloned());
+        let value = if self.is_info_enabled(info)
+            && let Some(slot) = self.slots.get(selected_id)
+        {
+            slot.theme().cloned()
+        } else {
+            info.manifest.as_ref().and_then(|m| m.theme.clone())
+        };
         *self.overrides.borrow_mut() = Some(value.clone());
         value
     }

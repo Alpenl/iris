@@ -79,6 +79,17 @@ fn playlist_routes_bind_urls_extensions_and_playback_keys() {
         ]
     );
     assert!(rewrite_playlist("#EXTM3U\nfile:///local/file.ts\n", &base, &key).is_err());
+    for bidi in ['\u{061c}', '\u{200e}', '\u{202e}', '\u{2066}'] {
+        assert!(
+            rewrite_playlist(
+                &format!("#EXTM3U\n#EXT-X-MEDIA:NAME=\"bad{bidi}\",URI=\"sub.m3u8\"\n"),
+                &base,
+                &key,
+            )
+            .is_err(),
+            "bidi format control {bidi:?} must not reach the HLS relay"
+        );
+    }
     assert!(valid_range("bytes=0-"));
     assert!(valid_range("bytes=128-255"));
     assert!(!valid_range("bytes=3-4,10-20"));
@@ -194,6 +205,9 @@ fn silent_mp3() -> Vec<u8> {
 
 #[test]
 fn release_scoped_preserves_direct_http_transport_and_pending_subtitles() {
+    let _hls_guard = crate::player::backend::HLS_PROBE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let origin = Fixture::new(|_| {
         (
             "200 OK",
@@ -274,6 +288,9 @@ fn release_scoped_preserves_direct_http_transport_and_pending_subtitles() {
 
 #[test]
 fn authenticated_hls_plays_through_native_session() {
+    let _hls_guard = crate::player::backend::HLS_PROBE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let origin = Fixture::new(|path| {
         match path {
         "/start" => ("302 Found", "Location: /hls/master.m3u8\r\n".into(), Vec::new()),
@@ -830,6 +847,9 @@ fn media_route_rejects_whitespace_prefixed_adaptive_manifests_while_key_route_al
 
 #[test]
 fn hls_hook_contract_pins_mpv_version_restores_reference_policy_and_keeps_segments_readable() {
+    let _hls_guard = crate::player::backend::HLS_PROBE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let origin = Fixture::new(|path| match path {
         "/hls/index.m3u8" => (
             "200 OK",
@@ -918,13 +938,13 @@ fn hls_hook_contract_pins_mpv_version_restores_reference_policy_and_keeps_segmen
             hits.iter().any(|(p, auth)| p == "/hls/seg0.mp3" && *auth)
                 && hits.iter().any(|(p, auth)| p == "/hls/seg1.mp3" && *auth)
         };
-        if session.state().loaded && saw_both_segments {
+        if session.is_loaded() && saw_both_segments {
             break;
         }
         thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        session.state().loaded,
+        session.is_loaded(),
         "HLS stream never reached Loaded (requests: {:?})",
         origin.seen.lock().unwrap()
     );

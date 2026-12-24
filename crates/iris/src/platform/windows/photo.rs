@@ -1,19 +1,22 @@
-//! Bounded WIC and transparent WebP decoding. No COM object or borrowed memory crosses to the render thread.
+//! Bounded WIC and WebP decoding. No COM object or borrowed memory crosses to the render thread.
 
 use std::fs::File;
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
+use image::ImageFormat;
 use iris_core::geometry::OrientationTransform;
+use iris_core::photo::BmpLayout;
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
-    GUID_WICPixelFormat8bppGray, GUID_WICPixelFormat8bppIndexed, GUID_WICPixelFormat24bppBGR,
-    GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppPBGRA, IWICBitmapFrameDecode,
-    IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
-    WICBitmapPaletteTypeCustom, WICColorContextExifColorSpace, WICColorContextProfile,
-    WICDecodeMetadataCacheOnDemand,
+    CLSID_WICImagingFactory, GUID_ContainerFormatBmp, GUID_ContainerFormatJpeg,
+    GUID_ContainerFormatPng, GUID_ContainerFormatTiff, GUID_WICPixelFormat8bppGray,
+    GUID_WICPixelFormat8bppIndexed, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat24bppRGB,
+    GUID_WICPixelFormat32bppBGR, GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppPBGRA,
+    IWICBitmapFrameDecode, IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone,
+    WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICColorContextExifColorSpace,
+    WICColorContextProfile, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -21,11 +24,11 @@ use windows::Win32::System::Com::{
 use windows::core::{Interface, PCWSTR};
 
 use super::ComScope;
-use crate::platform::{
-    ComInitAction, MAX_SOURCE_DIM, classify_com_init_hr, valid_thumbnail_source,
-};
+use crate::platform::photo::Charge;
+use crate::platform::{ComInitAction, classify_com_init_hr, valid_thumbnail_source};
 
 const MAX_BYTES: u32 = 200 << 20;
+const MAX_PHOTO_DIM: u32 = u16::MAX as u32;
 
 pub(crate) struct PhotoPixels {
     /// Original and scaled dimensions in display order, before user transforms.
@@ -44,10 +47,18 @@ impl PhotoPixels {
 }
 
 fn scaled_size((w, h): (u32, u32), max_edge: u32) -> Option<(u32, u32)> {
-    if max_edge == 0 || !valid_thumbnail_source(w.into(), h.into()) {
+    // A long, narrow raster can exceed the thumbnail dimension limit but
+    // still fit in one bounded BGRA plane. Keep the same budget for all
+    // formats, including the header check before WIC sees a PNG.
+    let long = w.max(h);
+    if max_edge == 0 || w.min(h) == 0 || long > MAX_PHOTO_DIM {
         return None;
     }
-    let long = w.max(h);
+    if !valid_thumbnail_source(w.into(), h.into())
+        && u64::from(w) * u64::from(h) * 4 > u64::from(MAX_BYTES)
+    {
+        return None;
+    }
     let edge = max_edge.min(8192).min(long);
     let scale = |n: u32| ((n * edge + long / 2) / long).max(1);
     let size = (scale(w), scale(h));
@@ -56,7 +67,7 @@ fn scaled_size((w, h): (u32, u32), max_edge: u32) -> Option<(u32, u32)> {
 
 /// WIC's PNG decoder can expose an APNG as just its first frame. Check the container
 /// before entering WIC, with the same bounded header reader used by the image crate.
-fn still_format(path: &Path) -> Option<image::ImageFormat> {
+fn still_format(path: &Path) -> Option<ImageFormat> {
     let mut file = File::open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > 256 << 20 {
@@ -65,13 +76,15 @@ fn still_format(path: &Path) -> Option<image::ImageFormat> {
     let mut signature = [0; 12];
     file.read_exact(&mut signature).ok()?;
     match image::guess_format(&signature).ok()? {
-        format @ (image::ImageFormat::Jpeg | image::ImageFormat::WebP) => Some(format),
-        image::ImageFormat::Png => {
+        format @ (ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Bmp | ImageFormat::Tiff) => {
+            Some(format)
+        }
+        ImageFormat::Png => {
             file.rewind().ok()?;
             let mut limits = image::Limits::default();
             limits.max_alloc = Some(8 << 20);
-            limits.max_image_width = Some(MAX_SOURCE_DIM);
-            limits.max_image_height = Some(MAX_SOURCE_DIM);
+            limits.max_image_width = Some(MAX_PHOTO_DIM);
+            limits.max_image_height = Some(MAX_PHOTO_DIM);
             let png =
                 image::codecs::png::PngDecoder::with_limits(BufReader::new(file), limits).ok()?;
             if png.is_apng().ok()?
@@ -82,7 +95,7 @@ fn still_format(path: &Path) -> Option<image::ImageFormat> {
             {
                 return None;
             }
-            Some(image::ImageFormat::Png)
+            Some(ImageFormat::Png)
         }
         _ => None,
     }
@@ -101,7 +114,9 @@ fn srgb(
             GUID_WICPixelFormat8bppGray,
             GUID_WICPixelFormat8bppIndexed,
             GUID_WICPixelFormat24bppBGR,
+            GUID_WICPixelFormat24bppRGB,
             GUID_WICPixelFormat32bppBGRA,
+            GUID_WICPixelFormat32bppPBGRA,
         ]
         .contains(&format)
         {
@@ -135,81 +150,93 @@ fn srgb(
     }
 }
 
-/// WIC's WebP extension is optional. The mpv YUVA fallback also darkens
-/// partially transparent colours. Use the bundled codec for bounded, untagged
-/// alpha stills and premultiply *before* scaling, just as WIC does for PNG.
-fn transparent_webp(
-    path: &Path,
-    original: (u32, u32),
-    size: (u32, u32),
-    exif: OrientationTransform,
-) -> Option<PhotoPixels> {
-    use image::{ColorType, ImageDecoder, RgbaImage, codecs::webp::WebPDecoder};
-    let file = File::open(path).ok()?;
-    let length = file.metadata().ok()?.len();
-    let mut input = BufReader::new(file);
-    // Reject even unrecognized profiles. No need to allocate an ICC payload
-    // just to discover that a colour-managed fallback is required.
-    if length > 256 << 20 || crate::platform::webp_metadata(&mut input, length)?.has_icc {
+/// Windows need not have a system WebP codec. Decode at the requested
+/// size so a fit preview never copies a full-resolution RGB plane to WIC.
+fn webp_pixels(path: &Path, (sw, sh): (u32, u32), (w, h): (u32, u32)) -> Option<Box<[u8]>> {
+    use libwebp_sys::{
+        VP8StatusCode::VP8_STATUS_OK,
+        WEBP_CSP_MODE::{MODE_BGRA, MODE_RGBA},
+        WebPDecode, WebPDecoderConfig, WebPFreeDecBuffer, WebPGetFeatures, WebPRGBABuffer,
+    };
+
+    // The output has its own reservation. Lossless WebP can still need
+    // a full RGBA working plane even when the requested image is small.
+    let _workspace = Charge::workspace(sw.checked_mul(sh)?.checked_mul(4)?.into())?;
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let _input = Charge::workspace(len)?;
+    let mut bytes = Vec::new();
+    let n = usize::try_from(len).ok()?;
+    bytes.try_reserve_exact(n).ok()?;
+    bytes.resize(n, 0);
+    file.read_exact(&mut bytes).ok()?;
+    // Check the same immutable bytes we decode, including ICC chunks
+    // without a corresponding VP8X flag.
+    if crate::platform::webp_metadata(std::io::Cursor::new(&bytes), len)?.has_icc {
         return None;
     }
-    input.rewind().ok()?;
-    let decoder = WebPDecoder::new(input).ok()?;
-    if decoder.has_animation()
-        || decoder.color_type() != ColorType::Rgba8
-        || decoder.dimensions() != original
-        // Unlike the WIC scaler, this decoder needs the full image first.
-        || decoder.total_bytes() > 32 << 20
+
+    let mut config = WebPDecoderConfig::new().ok()?;
+    // SAFETY: Only the immutable, length-checked bitstream and a live
+    // decoder-owned features struct are used for this synchronous probe.
+    let status = unsafe { WebPGetFeatures(bytes.as_ptr(), bytes.len(), &mut config.input) };
+    if status != VP8_STATUS_OK
+        || config.input.has_animation != 0
+        || u32::try_from(config.input.width).ok()? != sw
+        || u32::try_from(config.input.height).ok()? != sh
     {
         return None;
     }
-    let mut bytes = vec![0; decoder.total_bytes() as usize];
-    decoder.read_image(&mut bytes).ok()?;
-    crate::platform::photo::premultiply_bgra(&mut bytes);
-    if original != size {
-        let pixels = RgbaImage::from_raw(original.0, original.1, bytes)?;
-        bytes = image::imageops::thumbnail(&pixels, size.0, size.1).into_raw();
+    let pitch = w.checked_mul(4)?;
+    let length = usize::try_from(pitch.checked_mul(h)?).ok()?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(length).ok()?;
+    pixels.resize(length, 0);
+    config.options.use_scaling = i32::from((w, h) != (sw, sh));
+    config.options.scaled_width = w.try_into().ok()?;
+    config.options.scaled_height = h.try_into().ok()?;
+    // Request the final byte order for opaque pictures. For alpha, use
+    // the shared rounded premultiply on just the scaled output.
+    let alpha = config.input.has_alpha != 0;
+    config.output.colorspace = if alpha { MODE_RGBA } else { MODE_BGRA };
+    config.output.is_external_memory = 1;
+    config.output.u.RGBA = WebPRGBABuffer {
+        rgba: pixels.as_mut_ptr(),
+        stride: pitch.try_into().ok()?,
+        size: length,
+    };
+    // SAFETY: Both formats write four bytes per pixel to the checked stride
+    // and capacity. Both buffers live until decode and cleanup complete.
+    // With external storage the decoder frees only its own allocations.
+    let status = unsafe {
+        let status = WebPDecode(bytes.as_ptr(), bytes.len(), &mut config);
+        WebPFreeDecBuffer(&mut config.output);
+        status
+    };
+    if status != VP8_STATUS_OK {
+        return None;
     }
-    Some(PhotoPixels {
-        source: exif.transformed_dimensions(original.0, original.1),
-        size: exif.transformed_dimensions(size.0, size.1),
-        bytes: bytes.len() as u64,
-        exif,
-        bgra: bytes.into_boxed_slice(),
-    })
+    if alpha {
+        crate::platform::photo::premultiply_bgra(&mut pixels);
+    }
+    Some(pixels.into_boxed_slice())
 }
 
-pub(crate) fn decode_photo(path: &Path, max_edge: u32) -> Option<PhotoPixels> {
-    let format = still_format(path)?;
-    let header = iris_core::photo::probe(path);
-    let original = header.size?;
-    let (w, h) = scaled_size(original, max_edge)?;
-    let exif = header.normalized_orientation();
-    let container = match format {
-        image::ImageFormat::Jpeg => GUID_ContainerFormatJpeg,
-        image::ImageFormat::Png => GUID_ContainerFormatPng,
-        image::ImageFormat::WebP if header.colour.is_none() => {
-            return transparent_webp(path, original, (w, h), exif);
-        }
-        _ => return None,
-    };
+fn file_source(
+    factory: &IWICImagingFactory,
+    path: &Path,
+    container: windows::core::GUID,
+    original: (u32, u32),
+    tagged: bool,
+) -> Option<IWICBitmapSource> {
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     if wide.contains(&0) {
         return None;
     }
     wide.push(0);
-    // SAFETY: Balance only successful initializations. All interfaces drop before the scope.
-    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let _scope = ComScope(match classify_com_init_hr(hr.0) {
-        ComInitAction::ProceedAndUninit => true,
-        ComInitAction::ProceedWithoutUninit => false,
-        ComInitAction::Abort => return None,
-    });
-    // SAFETY: The filename stays alive and NUL-terminated. Both the frame and output
-    // buffer sizes are checked before CopyPixels, whose byte count must fit in a UINT.
+    // SAFETY: The filename stays alive and NUL-terminated. All interfaces
+    // stay on this thread within the caller's COM scope.
     unsafe {
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let decoder = factory
             .CreateDecoderFromFilename(
                 PCWSTR(wide.as_ptr()),
@@ -227,18 +254,27 @@ pub(crate) fn decode_photo(path: &Path, max_edge: u32) -> Option<PhotoPixels> {
         if (sw, sh) != original {
             return None;
         }
-        let mut source = srgb(&factory, &frame, header.colour.is_some())?;
-        if (w, h) != original {
-            let scaler = factory.CreateBitmapScaler().ok()?;
-            scaler
-                .Initialize(&source, w, h, WICBitmapInterpolationModeFant)
-                .ok()?;
-            source = scaler.cast().ok()?;
+        // The accepted BI_RGB header cannot contain a profile and the BMP
+        // codec need not expose WIC colour contexts. Indexed palettes still
+        // go through the same scaler and PBGRA conversion as other sources.
+        if container == GUID_ContainerFormatBmp {
+            frame.cast().ok()
+        } else {
+            srgb(factory, &frame, tagged)
         }
+    }
+}
+
+fn premultiplied(
+    factory: &IWICImagingFactory,
+    source: &IWICBitmapSource,
+) -> Option<IWICBitmapSource> {
+    // SAFETY: WIC retains the source for the lifetime of the converter.
+    unsafe {
         let converter = factory.CreateFormatConverter().ok()?;
         converter
             .Initialize(
-                &source,
+                source,
                 &GUID_WICPixelFormat32bppPBGRA,
                 WICBitmapDitherTypeNone,
                 None,
@@ -246,16 +282,126 @@ pub(crate) fn decode_photo(path: &Path, max_edge: u32) -> Option<PhotoPixels> {
                 WICBitmapPaletteTypeCustom,
             )
             .ok()?;
+        converter.cast().ok()
+    }
+}
+
+/// WIC's BMP decoder discards BI_RGB's fourth byte. Supply straight BGRA
+/// directly, preserving mpv's convention that an entirely zero plane is
+/// unused. Convert before scaling so transparent colours cannot bleed.
+fn bmp_source(
+    factory: &IWICImagingFactory,
+    path: &Path,
+    (w, h): (u32, u32),
+    offset: u32,
+    output_bytes: u32,
+) -> Option<(IWICBitmapSource, Charge<'static>)> {
+    let pitch = w.checked_mul(4)?;
+    let total = pitch.checked_mul(h)?;
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len > 256 << 20 || u64::from(offset) + u64::from(total) > len {
+        return None;
+    }
+    file.seek(SeekFrom::Start(offset.into())).ok()?;
+    // WIC copies the bytes. The input is dropped before allocating the
+    // output, so only charge the excess over the reserved output buffer.
+    let bitmap = Charge::workspace(total.into())?;
+    let extra = total.checked_sub(output_bytes)?;
+    let _scratch = if extra > 0 {
+        Some(Charge::workspace(extra.into())?)
+    } else {
+        None
+    };
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(total as usize).ok()?;
+    file.take(total.into()).read_to_end(&mut pixels).ok()?;
+    if pixels.len() != total as usize {
+        return None;
+    }
+    let format = if pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 0) {
+        GUID_WICPixelFormat32bppBGRA
+    } else {
+        GUID_WICPixelFormat32bppBGR
+    };
+    // SAFETY: The checked pitch and height cover exactly the owned buffer.
+    let source = unsafe {
+        factory
+            .CreateBitmapFromMemory(w, h, &format, pitch, &pixels)
+            .ok()?
+    };
+    Some((premultiplied(factory, &source)?, bitmap))
+}
+
+pub(crate) fn decode_photo(path: &Path, max_edge: u32) -> Option<PhotoPixels> {
+    let format = still_format(path)?;
+    let header = iris_core::photo::probe(path);
+    let original = header.size?;
+    let (w, h) = scaled_size(original, max_edge)?;
+    let mut exif = header.normalized_orientation();
+    let container = match format {
+        ImageFormat::Bmp
+            if matches!(header.bmp, Some(BmpLayout::Opaque | BmpLayout::Bgra { .. })) =>
+        {
+            GUID_ContainerFormatBmp
+        }
+        ImageFormat::Tiff if header.primary_tiff => GUID_ContainerFormatTiff,
+        ImageFormat::Jpeg => GUID_ContainerFormatJpeg,
+        ImageFormat::Png => GUID_ContainerFormatPng,
+        ImageFormat::WebP if header.colour.is_none() => {
+            let bgra = webp_pixels(path, original, (w, h))?;
+            return Some(PhotoPixels {
+                source: exif.transformed_dimensions(original.0, original.1),
+                size: exif.transformed_dimensions(w, h),
+                bytes: bgra.len() as u64,
+                exif,
+                bgra,
+            });
+        }
+        _ => return None,
+    };
+    // SAFETY: Balance only successful initializations. All interfaces drop before the scope.
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _scope = ComScope(match classify_com_init_hr(hr.0) {
+        ComInitAction::ProceedAndUninit => true,
+        ComInitAction::ProceedWithoutUninit => false,
+        ComInitAction::Abort => return None,
+    });
+    // SAFETY: All interfaces belong to this COM scope. Output length and
+    // stride are checked before CopyPixels.
+    unsafe {
+        let _bitmap;
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let pitch = w.checked_mul(4)?;
         let total = pitch.checked_mul(h)?;
+        let mut source = if let Some(BmpLayout::Bgra { offset, bottom_up }) = header.bmp {
+            let (source, charge) = bmp_source(&factory, path, original, offset, total)?;
+            _bitmap = charge;
+            if bottom_up {
+                // Fold scanline order into the existing GPU transform.
+                exif = OrientationTransform::from_exif_orientation(4);
+            }
+            source
+        } else {
+            file_source(&factory, path, container, original, header.colour.is_some())?
+        };
+        if (w, h) != original {
+            let scaler = factory.CreateBitmapScaler().ok()?;
+            scaler
+                .Initialize(&source, w, h, WICBitmapInterpolationModeFant)
+                .ok()?;
+            source = scaler.cast().ok()?;
+        }
+        if source.GetPixelFormat().ok()? != GUID_WICPixelFormat32bppPBGRA {
+            source = premultiplied(&factory, &source)?;
+        }
         let mut bgra = Vec::new();
         bgra.try_reserve_exact(total as usize).ok()?;
         bgra.resize(total as usize, 0);
-        converter
-            .CopyPixels(std::ptr::null(), pitch, &mut bgra)
-            .ok()?;
+        source.CopyPixels(std::ptr::null(), pitch, &mut bgra).ok()?;
         Some(PhotoPixels {
-            source: exif.transformed_dimensions(sw, sh),
+            source: exif.transformed_dimensions(original.0, original.1),
             size: exif.transformed_dimensions(w, h),
             bytes: total.into(),
             exif,
@@ -274,7 +420,7 @@ mod tests {
         codecs::{jpeg::JpegEncoder, png::PngEncoder},
     };
 
-    use super::{File, PhotoPixels, decode_photo, scaled_size};
+    use super::{File, OrientationTransform, PhotoPixels, decode_photo, scaled_size};
 
     fn decode(bytes: &[u8], edge: u32) -> Option<PhotoPixels> {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -296,8 +442,13 @@ mod tests {
         assert_eq!(scaled_size((8064, 6048), 8192), Some((8064, 6048)));
         assert_eq!(scaled_size((3000, 2000), 160), Some((160, 107)));
         assert_eq!(scaled_size((16_384, 1), 1), Some((1, 1)));
+        assert_eq!(scaled_size((17000, 1024), 1024), Some((1024, 62)));
+        assert_eq!(scaled_size((2400, 17000), 8192), Some((1157, 8192)));
+        assert_eq!(scaled_size((65535, 1), 1024), Some((1024, 1)));
         for (size, edge) in [
             ((0, 1), 1),
+            ((17000, 4096), 1024),
+            ((65536, 1), 1024),
             ((1, 1), 0),
             ((u32::MAX, 2), 1),
             ((8192, 8192), 8192),
@@ -307,6 +458,52 @@ mod tests {
         }
         assert!(decode(b"GIF89a\x01\x00\x01\x00", 1).is_none());
         assert!(decode(b"\x89PNG\r\n\x1a\n", 1).is_none());
+    }
+
+    #[test]
+    fn wic_tiff_uses_the_primary_raster_and_rejects_camera_previews() {
+        use image::codecs::tiff::TiffEncoder;
+        use std::io::Cursor;
+
+        let mut data = Cursor::new(Vec::new());
+        TiffEncoder::new(&mut data)
+            .write_image(&[255, 0, 0, 0, 0, 255], 2, 1, ExtendedColorType::Rgb8)
+            .unwrap();
+        let frame = decode(data.get_ref(), 2).expect("single-page TIFF");
+        assert_eq!(frame.source, (2, 1));
+        assert_eq!(&*frame.bgra, &[0, 0, 255, 255, 255, 0, 0, 255]);
+
+        let mut wide = Cursor::new(Vec::new());
+        TiffEncoder::new(&mut wide)
+            .write_image(&vec![255; 17000 * 3], 17000, 1, ExtendedColorType::Rgb8)
+            .unwrap();
+        let fit = decode(wide.get_ref(), 1024).expect("bounded TIFF panorama");
+        assert_eq!(fit.source, (17000, 1));
+        assert_eq!(fit.size, (1024, 1));
+
+        let dng = include_bytes!("../../../../../tests/fixtures/preview/right.dng");
+        assert!(decode(dng, 1024).is_none());
+    }
+
+    #[test]
+    fn photo_wic_png_and_jpeg_admit_long_strips_in_both_directions() {
+        for (w, h, expected) in [(40000, 4, (1024, 1)), (4, 40000, (1, 1024))] {
+            let pixels = vec![255; (w * h * 3) as usize];
+            let mut png = Vec::new();
+            PngEncoder::new(&mut png)
+                .write_image(&pixels, w, h, ExtendedColorType::Rgb8)
+                .unwrap();
+            let mut jpeg = Vec::new();
+            JpegEncoder::new(&mut jpeg)
+                .write_image(&pixels, w, h, ExtendedColorType::Rgb8)
+                .unwrap();
+            for data in [png, jpeg] {
+                let frame = decode(&data, 1024).expect("bounded panorama");
+                assert_eq!(frame.source, (w, h));
+                assert_eq!(frame.size, expected);
+                assert_eq!(frame.bgra.len(), 1024 * 4);
+            }
+        }
     }
 
     #[test]
@@ -325,6 +522,97 @@ mod tests {
         assert_eq!(frame.size, (2, 1));
         assert_eq!(frame.bytes, 8);
         assert_eq!(&*frame.bgra, &[0, 0, 255, 255, 128, 0, 0, 128]);
+    }
+
+    #[test]
+    fn photo_wic_bmp_respects_row_order_and_padding() {
+        // 1 × 2, 24-bit BI_RGB. Padding bytes must never become alpha.
+        let mut bmp = [0_u8; 62];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2] = 62;
+        bmp[10] = 54;
+        bmp[14] = 40;
+        bmp[18] = 1;
+        bmp[26] = 1;
+        bmp[28] = 24;
+        bmp[34] = 8;
+        bmp[54..].copy_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
+        for height in [2_i32, -2] {
+            bmp[22..26].copy_from_slice(&height.to_le_bytes());
+            let frame = decode(&bmp, 32).expect("opaque WIC BMP");
+            assert_eq!(frame.source, (1, 2));
+            let top = if height < 0 { 0 } else { 255 };
+            assert_eq!(
+                &*frame.bgra,
+                &[top, 0, 255 - top, 255, 255 - top, 0, top, 255]
+            );
+        }
+        bmp[30] = 3;
+        assert!(decode(&bmp, 32).is_none());
+    }
+
+    #[test]
+    fn bmp_bgra_uses_scanline_order_and_premultiplies_before_scaling() {
+        // The two bytes between the header and the pixels are not image data.
+        let mut bmp = [0_u8; 64];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2] = 64;
+        bmp[10] = 56;
+        bmp[14] = 40;
+        bmp[18] = 1;
+        bmp[26] = 1;
+        bmp[28] = 32;
+        bmp[56..].copy_from_slice(&[0, 0, 255, 0, 0, 255, 0, 128]);
+        for (height, orientation) in [(2_i32, 4), (-2, 1)] {
+            bmp[22..26].copy_from_slice(&height.to_le_bytes());
+            let frame = decode(&bmp, 2).unwrap();
+            assert_eq!(
+                frame.exif,
+                OrientationTransform::from_exif_orientation(orientation)
+            );
+            assert_eq!(&*frame.bgra, &[0, 0, 0, 0, 0, 128, 0, 128]);
+            let fit = decode(&bmp, 1).unwrap();
+            assert_eq!(fit.size, (1, 1));
+            assert_eq!(&*fit.bgra, &[0, 64, 0, 64]);
+        }
+        bmp[63] = 0;
+        assert_eq!(
+            &*decode(&bmp, 2).unwrap().bgra,
+            &[0, 0, 255, 255, 0, 255, 0, 255]
+        );
+        assert!(decode(&bmp[..63], 2).is_none());
+        bmp[10..14].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode(&bmp, 2).is_none());
+    }
+
+    #[test]
+    fn opaque_webp_uses_the_native_plane_and_bounds_expanded_pixels() {
+        // The animation suite's opaque yellow VP8L still. Its single-symbol
+        // Huffman tables encode the same colour for any canvas dimensions.
+        let mut data =
+            *b"RIFF\x18\0\0\0WEBPVP8L\x0b\0\0\0\x2f\xbf\xc0\x1f\0\xe8\x7f\xff\xa3\xff\x01\0";
+        let frame = decode(&data, 96).expect("opaque RGB WebP should stay native");
+        assert_eq!(frame.source, (192, 128));
+        assert_eq!(frame.size, (96, 64));
+        assert_eq!(frame.bytes, 96 * 64 * 4);
+        let (pixels, remainder) = frame.bgra.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        assert_eq!(pixels.len(), 96 * 64);
+        assert!(pixels.iter().all(|&p| p == [0, 255, 255, 255]));
+
+        // Fit previews must remain native above eight megapixels.
+        data[21..25].copy_from_slice(&(4095_u32 | (2048 << 14)).to_le_bytes());
+        let preview = decode(&data, 96).unwrap();
+        assert_eq!(preview.source, (4096, 2049));
+        assert_eq!(preview.size, (96, 48));
+        let (pixels, remainder) = preview.bgra.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        assert_eq!(pixels.len(), 96 * 48);
+        assert!(pixels.iter().all(|&p| p == [0, 255, 255, 255]));
+
+        // RGB fits in 200 MiB at 8192 x 6401, but VP8L's RGBA workspace does not.
+        data[21..25].copy_from_slice(&(8191_u32 | (6400 << 14)).to_le_bytes());
+        assert!(decode(&data, 96).is_none());
     }
 
     #[test]

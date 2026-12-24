@@ -162,20 +162,16 @@ impl RegistryEntry {
     }
 }
 
-fn is_bidi_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
 fn validate_text_field(
     field: &str,
     raw: &str,
     max_bytes: usize,
     locale: UiLocale,
 ) -> Result<String, String> {
-    if raw.chars().any(|c| c.is_control() || is_bidi_format(c)) {
+    if raw
+        .chars()
+        .any(|c| c.is_control() || iris_api::is_bidi_control(c))
+    {
         return Err(match locale {
             UiLocale::ZhHans => format!("目录字段 `{field}` 包含不允许的控制或双向格式字符"),
             UiLocale::En => {
@@ -308,7 +304,11 @@ fn parse_registry_json_for(bytes: &[u8], locale: UiLocale) -> Result<PluginRegis
             UiLocale::ZhHans => format!("目录条目 `{id}` 的 GitHub 地址无效：{e}"),
             UiLocale::En => format!("entry `{id}` has invalid github_spec: {e}"),
         })?;
-        if !seen_ids.insert(id.clone()) {
+        // Installation records are named `{plugin_id}.json` and must behave identically
+        // on case-sensitive and case-insensitive filesystems. Treat IDs that differ only
+        // by ASCII case as the same directory entry before exposing either one to the UI.
+        let id_key = id.to_ascii_lowercase();
+        if !seen_ids.insert(id_key) {
             return Err(match locale {
                 UiLocale::ZhHans => format!("插件目录包含重复的插件 ID `{id}`"),
                 UiLocale::En => format!("duplicate plugin id `{id}` in registry"),
@@ -347,12 +347,16 @@ fn parse_registry_json_for(bytes: &[u8], locale: UiLocale) -> Result<PluginRegis
             });
         }
         let api_version = validate_optional_text("api_version", entry.api_version, 32, locale)?;
-        if let Some(ref api_ver) = api_version
-            && iris_api::ApiVersion::parse(api_ver).is_none()
-        {
+        let Some(api_version) = api_version else {
             return Err(match locale {
-                UiLocale::ZhHans => format!("目录条目 `{id}` 的插件接口版本 `{api_ver}` 无效"),
-                UiLocale::En => format!("entry `{id}` has invalid api_version `{api_ver}`"),
+                UiLocale::ZhHans => format!("目录条目 `{id}` 缺少必填插件接口版本 api_version"),
+                UiLocale::En => format!("entry `{id}` is missing required api_version"),
+            });
+        };
+        if iris_api::ApiVersion::parse(&api_version).is_none() {
+            return Err(match locale {
+                UiLocale::ZhHans => format!("目录条目 `{id}` 的插件接口版本 `{api_version}` 无效"),
+                UiLocale::En => format!("entry `{id}` has invalid api_version `{api_version}`"),
             });
         }
 
@@ -375,7 +379,7 @@ fn parse_registry_json_for(bytes: &[u8], locale: UiLocale) -> Result<PluginRegis
             tags,
             homepage,
             min_iris_version,
-            api_version,
+            api_version: Some(api_version),
             permissions_hint,
         });
     }
@@ -400,48 +404,33 @@ fn parse_trusted_registry_url_for(
     allow_loopback_http: bool,
     locale: UiLocale,
 ) -> Result<Url, String> {
-    let parsed = Url::parse(raw).map_err(|_| match locale {
-        UiLocale::ZhHans => format!("无效的插件目录地址：{raw}"),
-        UiLocale::En => format!("invalid registry URL: {raw}"),
-    })?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(locale
-            .pick(
-                "插件目录地址不允许包含凭据信息",
-                "registry URL must not contain credentials",
-            )
-            .into());
-    }
-    let host = parsed.host_str().ok_or_else(|| {
-        locale
-            .pick("插件目录地址缺少主机名", "registry URL is missing a host")
-            .to_owned()
-    })?;
-    if allow_loopback_http
-        && parsed.scheme() == "http"
-        && (host == "127.0.0.1" || host == "localhost" || host == "[::1]")
-    {
-        return Ok(parsed);
-    }
-    if parsed.scheme() != "https" {
-        return Err(match locale {
-            UiLocale::ZhHans => format!(
-                "插件目录地址必须使用 HTTPS（当前协议：`{}`）",
-                parsed.scheme()
-            ),
-            UiLocale::En => format!("registry URL must use HTTPS (got `{}`)", parsed.scheme()),
-        });
-    }
-    let trusted = ALLOWED_REGISTRY_HOSTS
-        .iter()
-        .any(|allowed| host.eq_ignore_ascii_case(allowed));
-    if !trusted {
-        return Err(match locale {
-            UiLocale::ZhHans => format!("不受信任的插件目录域名：{host}"),
-            UiLocale::En => format!("untrusted registry host: {host}"),
-        });
-    }
-    Ok(parsed)
+    super::parse_trusted_https_url(raw, ALLOWED_REGISTRY_HOSTS, allow_loopback_http).map_err(
+        |err| match err {
+            super::TrustedUrlError::InvalidUrl => match locale {
+                UiLocale::ZhHans => format!("无效的插件目录地址：{raw}"),
+                UiLocale::En => format!("invalid registry URL: {raw}"),
+            },
+            super::TrustedUrlError::HasCredentials => locale
+                .pick(
+                    "插件目录地址不允许包含凭据信息",
+                    "registry URL must not contain credentials",
+                )
+                .into(),
+            super::TrustedUrlError::MissingHost => locale
+                .pick("插件目录地址缺少主机名", "registry URL is missing a host")
+                .into(),
+            super::TrustedUrlError::InsecureScheme(scheme) => match locale {
+                UiLocale::ZhHans => {
+                    format!("插件目录地址必须使用 HTTPS（当前协议：`{scheme}`）")
+                }
+                UiLocale::En => format!("registry URL must use HTTPS (got `{scheme}`)"),
+            },
+            super::TrustedUrlError::UntrustedHost(host) => match locale {
+                UiLocale::ZhHans => format!("不受信任的插件目录域名：{host}"),
+                UiLocale::En => format!("untrusted registry host: {host}"),
+            },
+        },
+    )
 }
 
 /// Fetches and validates a read-only community [`PluginRegistry`] over HTTPS from trusted
@@ -529,24 +518,20 @@ mod tests {
                 .count(),
             4
         );
-        assert!(reg.entries.iter().all(|e| {
-            e.api_compatibility()
-                == iris_api::check_api_compatibility(e.api_version.as_deref(), PLUGIN_API_VERSION)
-        }));
         assert!(
             reg.entries
                 .iter()
-                .all(|e| e.is_compatible_with_host("0.0.11"))
+                .all(|e| e.api_compatibility().is_compatible())
         );
         assert!(
             reg.entries
                 .iter()
-                .all(|e| e.is_compatible_with_host("0.0.7"))
+                .all(|e| e.is_compatible_with_host(env!("CARGO_PKG_VERSION")))
         );
         assert!(
             reg.entries
                 .iter()
-                .all(|e| !e.is_compatible_with_host("0.0.6"))
+                .all(|e| !e.is_compatible_with_host("0.0.42"))
         );
     }
 
@@ -556,7 +541,7 @@ mod tests {
             r#"{{
                 "schema_version": 1,
                 "entries": [
-                    {{"id":"third.party","name":"Third","summary":"Third-party repo","kind":"tool","github_spec":"Alpenl/iris-plugin-third"}},
+                    {{"id":"third.party","name":"Third","summary":"Third-party repo","kind":"tool","github_spec":"Alpenl/iris-plugin-third","api_version":"{PLUGIN_API_VERSION}"}},
                     {{"id":"community.ok","name":"OK","summary":"Org plugin","kind":"tool","github_spec":"IRIS-PLUGINS/iris-plugin-ok","api_version":"{PLUGIN_API_VERSION}","min_iris_version":"2.10.0"}},
                     {{"id":"community.old","name":"Old","summary":"Old API","kind":"tool","github_spec":"iris-plugins/iris-plugin-old","api_version":"0.0.1","min_iris_version":"2.0.0"}},
                     {{"id":"community.future","name":"Future","summary":"New API","kind":"tool","github_spec":"iris-plugins/iris-plugin-future","api_version":"9.0.0","min_iris_version":"2.0.0"}}
@@ -571,7 +556,7 @@ mod tests {
         assert_eq!(reg.entries[0].github_owner().as_deref(), Some("Alpenl"));
         assert_eq!(
             reg.entries[0].api_compatibility(),
-            ApiCompatibility::MissingApiVersion
+            ApiCompatibility::Compatible
         );
         // Either gate can reject a directory entry even when the other is satisfied.
         assert_eq!(reg.entries[1].id, "community.ok");
@@ -601,6 +586,8 @@ mod tests {
 
         let invalid_api = br#"{"schema_version":1,"entries":[{"id":"community.badapi","name":"BadApi","summary":"Desc","kind":"tool","github_spec":"iris-plugins/demo","api_version":"not-semver"}]}"#;
         assert!(parse_registry_json(invalid_api).is_err());
+        let missing_api = br#"{"schema_version":1,"entries":[{"id":"community.missing","name":"Missing","summary":"Desc","kind":"tool","github_spec":"iris-plugins/demo"}]}"#;
+        assert!(parse_registry_json(missing_api).is_err());
     }
 
     #[test]
@@ -624,6 +611,10 @@ mod tests {
         // Unknown field
         let unknown = br#"{"schema_version":1,"extra":true,"entries":[]}"#;
         assert!(parse_registry_json(unknown).is_err());
+
+        // IDs map to case-insensitive installation record filenames on macOS/Windows.
+        let case_collision = br#"{"schema_version":1,"entries":[{"id":"acme.demo","name":"One","summary":"Desc","kind":"tool","github_spec":"acme/one"},{"id":"ACME.DEMO","name":"Two","summary":"Desc","kind":"tool","github_spec":"acme/two"}]}"#;
+        assert!(parse_registry_json(case_collision).is_err());
 
         // Unicode bidi override
         let bidi = "{\"schema_version\":1,\"entries\":[{\"id\":\"acme.bidi\",\"name\":\"Hi\\u202e\",\"summary\":\"Desc\",\"kind\":\"tool\",\"github_spec\":\"iris-plugins/demo\"}]}";

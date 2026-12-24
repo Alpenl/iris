@@ -22,11 +22,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from threading import Event, Thread
 import time
 
 SCRIPTS = Path(__file__).resolve().parent
 ui = runpy.run_path(str(SCRIPTS / "plugin-ui-harness.py"))
+subtitle_fixtures = runpy.run_path(str(SCRIPTS / "tests" / "subtitle_fixtures.py"))
 IrisHarnessSession = ui["IrisHarnessSession"]
 MOD = "cmd" if sys.platform == "darwin" else "ctrl"
 DURATION = 100
@@ -55,6 +57,18 @@ def reply(session, command):
     return session.wait_for(prefix)[1][len(prefix):]
 
 
+def close_last_window(session, case, *, timeout=12, shortcut=None):
+    if shortcut:
+        key(session, shortcut)
+    else:
+        check(reply(session, "close-window") == "ok", f"{case} close-window failed")
+    try:
+        code = session.proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise AssertionError(f"{case} shutdown timed out after {timeout}s") from None
+    check(code == 0, f"{case} shutdown failed: exit code {code} (0x{code & 0xffffffff:08X})")
+
+
 def interaction(session):
     return json.loads(reply(session, "interaction"))
 
@@ -72,11 +86,17 @@ def open_private_photo(session, path):
     check(reply(session, f"photo-path-matches {path}") == "false", "private path exposed")
 
 
-def show_test_window(session):
+def focus_test_window(session):
     # An occluded macOS window can change model state without painting a new frame.
-    reply(session, "focus-window 0")
-    wait(lambda: reply(session, "window-visibility"), lambda v: v in ("visible", "shown"),
-         "visible test window")
+    def activate():
+        reply(session, "focus-window 0")
+        return reply(session, "window-visibility")
+
+    wait(activate, lambda v: v in ("visible", "shown"), "visible test window", interval=0.4)
+
+
+def show_test_window(session):
+    focus_test_window(session)
     if " top=true " not in session.query_ui_line():
         key(session, "t")
     check(" top=true " in session.query_ui_line(), "test window is not pinned")
@@ -216,10 +236,25 @@ def check_search_focus(session):
     return {"search_text": "abcdefg", "pause_commands_typing": 0}
 
 
+def check_rapid_window_turnover(session):
+    """Queue real shortcuts without waiting for the async open between them."""
+    reply(session, "focus-window 0")
+    wait(lambda: interaction(session), lambda s: s["viewport_focus"], "initial keyboard focus")
+    session.send("key cmd-n")
+    session.send("key cmd-w")
+    for stroke in ("cmd-n", "cmd-w"):
+        _, line = session.wait_for(f"[iris/control] key {stroke} ")
+        check("handled=true" in line, line)
+    # Either window can win the race. A missing window or a stopped plugin host is a failure.
+    remaining = wait(lambda: json.loads(reply(session, "windows")), lambda r: len(r) == 1,
+                     "one window after concurrent open and close")
+    return remaining[0]["id"]
+
+
 def check_inline_focus(session):
     """Exercise a real inline plugin form without submitting it or inspecting any field text."""
-    reply(session, "focus-window 0")
-    reply(session, "resize 1100 720")
+    session.resize(1100, 720)
+    focus_test_window(session)
     home = wait(session.query_ui_json, lambda s: (
         abs(s["window"]["w"] - 1100) <= 2 and abs(s["window"]["h"] - 720) <= 2
         and "iris.webdav" in s["installed_plugins"] and s["bounds"]["sidebar_toggle"]
@@ -444,13 +479,44 @@ def check_frameless(session):
     wait(session.query_ui_json, lambda s: s["window_frame"] == "standard", "return to standard")
     header("docked")
     session.resize(1200, 660)
-    return {"video_rect": first, "drawer_window": small["window"]}
+    report = {"video_rect": first, "drawer_window": small["window"]}
+    if sys.platform == "win32":
+        # The standard frame becomes a client-side hover strip in fullscreen.
+        # Win32 non-client caption areas no longer receive clicks in this mode.
+        key(session, "f")
+        wait(lambda: reply(session, "state"), lambda r: " fullscreen=true " in r, "fullscreen")
+        full_rect = wait(lambda: video_rect(session), lambda r: r and r[0] == r[1] == 0,
+                         "video filling the fullscreen viewport")
+        # A state change can precede the native resize. Send the gesture only
+        # once the fullscreen viewport has painted, in its new coordinates.
+        session.move_mouse(380, 220)
+        hidden = header("overlay_hover", False)
+        check(not hidden["shell"]["viewport_drag_window"], "fullscreen can drag the window")
+        session.move_mouse(380, 0)
+        header("overlay_hover")
+        check(video_rect(session) == full_rect, "fullscreen header moved the video")
+        session.move_mouse(380, 220)
+        header("overlay_hover", False)
+        # Exit is the centre of the three 40px caption buttons at the right edge.
+        exit_x = hidden["window"]["w"] - 60
+        session.move_mouse(exit_x, 8)
+        header("overlay_hover")
+        reply(session, f"click {exit_x:.1f} 8")
+        wait(lambda: reply(session, "state"), lambda r: " fullscreen=false " in r,
+             "exit via the fullscreen caption button")
+        wait(lambda: video_rect(session), lambda r: r and r[1] > 0,
+             "restored video below the docked header")
+        header("docked")
+        report["fullscreen_hover_exit"] = True
+    return report
 
 
 def check_toolbar(session):
     build = runpy.run_path(str(SCRIPTS / "tests" / "toolbar_fixture.py"))["build_toolbar_fixture"]
     plugin = build(session.private_dir / "fixtures")
     session.install_dev_plugin(plugin, expected_plugin_id="test.toolbar")
+    check(not session.query_ui_json()["plugins"]["toolbar_buttons"], "toolbar ran before first use")
+    session.start_plugin("test.toolbar")
     results = []
 
     def visible_dock():
@@ -466,15 +532,21 @@ def check_toolbar(session):
         (1440, "large", "=", 4), (1440, "xlarge", "=", 2),
         (960, "standard", "0", 2),
     ]:
-        before = session.resize(width, 700)["renders"]
+        before = session.query_ui_json()["renders"]
         key(session, f"{MOD}-{shortcut}")
+        # The setting changes synchronously. Let resize wait for the resulting
+        # paint before comparing the measured titlebar and toolbar to that size.
+        session.resize(width, 700)
         session.reveal_dock()
         snap = wait(visible_dock, lambda s: (
             s["renders"] > before and s["ui_size"] == size
             and abs(s["window"]["w"] - width) <= 2
+            # Layout probes are published on paint, one frame after the size setting.
+            and len(s["plugins"]["toolbar_buttons"]) == s["plugins"]["toolbar_visible"]
             and s["plugins"]["toolbar_buttons"] and s["bounds"]["plugin_overflow"]
         ), f"measured toolbar at width {width} and size {size}")
-        errors = ui["validate_ui_snapshot"](snap, expect_dock_visible=True)
+        # Independently rounded logical bounds at fractional display scales.
+        errors = ui["validate_ui_snapshot"](snap, expect_dock_visible=True, bounds_tolerance=0.5)
         check(not errors, errors)
         buttons = snap["plugins"]["toolbar_buttons"]
         check(len(buttons) == expected and snap["plugins"]["toolbar_total"] == 10, buttons)
@@ -853,46 +925,969 @@ def perf_cycles(session, movie, count, sample_rss, row):
         row["values"]["window." + metric] = [step[field] for step in row["cycles"]]
 
 
-def main():
+def plugin_counters(session):
+    reason, safe, *values = reply(session, "plugin-lifecycle").split()
+    fields = ("discovered", "compiles", "instances", "calls", "active", "standby")
+    return dict(reason=reason, safe=safe, **dict(zip(fields, map(int, values), strict=True)))
+
+
+def check_plugin_lifecycle(binary, package):
+    """Install through native review, then exercise fresh processes on the same disposable profile."""
+    report = {}
+    profile = tempfile.TemporaryDirectory(prefix="iris-lifecycle-")
+
+    def observe(session, label, *, safe=False, triggered=False):
+        image = ui["write_synthetic_test_png"](session.private_dir / f"{label}.png")
+        session.open_and_wait(image)
+        check(interaction(session)["photo_native"], "expected a native photo")
+        # Let the initial media fit finish before opening a menu. A window
+        # resize dismisses overlays even when the pointer hit was correct.
+        session.resize(960, 640)
+        show_test_window(session)
+        x, y, width, height = wait(lambda: video_rect(session), lambda r: r and min(r[2:]) > 0,
+                                   "photo viewport")
+        reply(session, f"right-click {x + width / 2:.1f} {y + height / 2:.1f}")
+        wait(lambda: interaction(session), lambda r: r["context_menu_scene"], "photo menu")
+        key(session, "escape")
+        wait(lambda: interaction(session), lambda r: not r["context_menu_scene"], "dismiss photo menu")
+        if triggered:
+            wait(lambda: plugin_counters(session), lambda c: c["calls"] > 0, "matched automation")
+        time.sleep(0.5)
+        snapshot = plugin_counters(session)
+        report[label] = snapshot
+        check(snapshot["safe"] == str(safe).lower(), snapshot)
+        check(snapshot["reason"] == ("Some(CliFlag)" if safe else "None"), snapshot)
+        check(snapshot["compiles"] == snapshot["instances"] == int(triggered), snapshot)
+        check(bool(snapshot["calls"]) == triggered, snapshot)
+        if safe:
+            check(snapshot["active"] == snapshot["standby"] == 0, snapshot)
+
+    with profile as folder, zipfile.ZipFile(package) as source:
+        manifest = json.loads(source.read("plugin.json"))
+        check(manifest["id"] == "example.watch-stats", "expected the watch-stats example")
+        manifest["auto_rules"] = [dict(id="speed", title="Speed", controls=["playback_speed"],
+                                       default_enabled=True)]
+        with IrisHarnessSession(binary, profile=profile) as session:
+            observe(session, "empty")
+            for index in range(50):
+                manifest["id"] = f"sample.auto{index:02}"
+                path = Path(folder) / (manifest["id"] + ".irisplugin")
+                with zipfile.ZipFile(path, "w") as archive:
+                    archive.writestr("plugin.json", json.dumps(manifest))
+                    archive.writestr("plugin.wasm", source.read("plugin.wasm"))
+                session.install_dev_plugin(path, settle_s=0)
+        with IrisHarnessSession(binary, profile=profile) as session:
+            wait(lambda: plugin_counters(session), lambda c: c["discovered"] == report["empty"]["discovered"] + 50,
+                 "50 discovered plugins")
+            observe(session, "unrelated")
+            check(reply(session, "plugin-photo-trigger sample.auto02") == "true", "photo opt-in rejected")
+            observe(session, "one_match", triggered=True)
+        with IrisHarnessSession(binary, profile=profile, safe_mode=True) as session:
+            observe(session, "safe", safe=True)
+            check(reply(session, "safe-disable-plugin sample.auto02") == "true",
+                  "safe recovery failed to disable the installed automation")
+            primary = interaction(session)["window_id"]
+            check(reply(session, "new-window") == "ok", "new window failed")
+            wait(lambda: interaction(session), lambda r: r["window_id"] != primary, "safe second window")
+            observe(session, "safe_second", safe=True)
+        with IrisHarnessSession(binary, profile=profile) as session:
+            observe(session, "reopened")
+            check(report["reopened"]["discovered"] == report["unrelated"]["discovered"], report)
+            check(reply(session, "plugin-photo-trigger sample.auto02") == "false",
+                  "disabled plugin accepted a trigger on restart")
+            check(reply(session, "plugin-photo-trigger sample.auto03") == "true",
+                  "recovery disabled an unrelated plugin")
+            report["disabled_after_restart"] = "sample.auto02"
+    return report
+
+
+def set_windows_slider(session, movie, seconds):
+    """Keep a native UIA reference across a media change, then acquire the new slider."""
+    script = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$element = [System.Windows.Automation.AutomationElement]
+$scope = [System.Windows.Automation.TreeScope]
+$property = 'System.Windows.Automation.PropertyCondition'
+$process = New-Object $property($element::ProcessIdProperty, [int]$env:IRIS_SLIDER_PID)
+$slider = New-Object $property($element::ControlTypeProperty, [System.Windows.Automation.ControlType]::Slider)
+$window = $element::RootElement.FindFirst($scope::Children, $process)
+$target = [double]$env:IRIS_SLIDER_TARGET
+# AccessKit creates the tree on the first native query.
+for ($i = 0; $i -lt 40; $i++) {
+    $control = $window.FindFirst($scope::Descendants, $slider)
+    if ($control) { break }
+    Start-Sleep -Milliseconds 100
+}
+if (!$control -or !$control.Current.Name) { throw 'Missing labelled slider' }
+$range = $control.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
+if ($range.Current.IsReadOnly -or $range.Current.Minimum -ne 0 -or $range.Current.Maximum -lt $target) {
+    throw 'Incorrect slider bounds or permission'
+}
+[IO.File]::WriteAllText($env:IRIS_SLIDER_READY, 'ready')
+if ([Console]::ReadLine() -ne 'changed') { throw 'Media change failed' }
+try {
+    $range.SetValue($target)
+    throw 'Old slider still accepted SetValue'
+} catch [System.Windows.Automation.ElementNotAvailableException] {}
+$control = $window.FindFirst($scope::Descendants, $slider)
+if (!$control -or !$control.Current.Name) { throw 'Missing replacement slider' }
+$range = $control.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
+$control.SetFocus()
+$range.SetValue($target)
+for ($i = 0; $i -lt 40; $i++) {
+    if ($control.Current.HasKeyboardFocus -and [Math]::Abs($range.Current.Value - $target) -lt 0.4) { exit 0 }
+    Start-Sleep -Milliseconds 100
+}
+throw 'Slider focus or value was not updated'
+"""
+    # Opening a console would steal focus and cancel the next GPUI drag.
+    ready = session.private_dir / "slider.ready"
+    other = movie.with_name("other.mp4")
+    shutil.copyfile(movie, other)
+    env = dict(os.environ, IRIS_SLIDER_PID=str(session.proc.pid), IRIS_SLIDER_TARGET=str(seconds),
+               IRIS_SLIDER_READY=str(ready))
+    with subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                          creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.PIPE,
+                          env=env) as provider:
+        try:
+            wait(ready.exists, bool, "native slider", timeout=12)
+            session.open_and_wait(other)
+            check(session.pause_playback(), "pause replacement media")
+            wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "replacement pause")
+            provider.communicate(input=b"changed\r\n", timeout=12)
+            check(provider.returncode == 0, "UI Automation slider replacement failed")
+        finally:
+            if provider.poll() is None:
+                provider.kill()
+
+
+def check_workbench_video(session, package, movie):
+    """Use the unmodified cinema home and a fresh local open, without a network account."""
+    plugin = "example.deep-cinema"
+    session.install_dev_plugin(package.resolve(), expected_plugin_id=plugin)
+    show_test_window(session)
+    reply(session, f"workbench open {plugin}")
+    wait(lambda: reply(session, "workbench"), lambda v: v == "- true 1", "cinema consent")
+    key(session, "enter")
+    wait(lambda: reply(session, "workbench"), lambda v: v == f"{plugin} false 1", "cinema home")
+    session.resize(1140, 700)
+    wait(lambda: video_rect(session), lambda rect: not rect, "home without viewport")
+    local = session.private_dir / "cinema-local.mp4"
+    shutil.copyfile(movie, local)
+    session.open_and_wait(local)
+    rect = wait(lambda: video_rect(session), bool, "local file opens on the player page")
+    check(session.pause_playback(), "pause local playback")
+    wait(lambda: session.get_prop("pause"), lambda value: value == "yes", "paused local clip")
+    wait(lambda: interaction(session), lambda state: state["viewport_focus"], "local open keyboard focus")
+    # The host history controls sit above the viewport in a 34-point bar.
+    bar_y = rect[1] - 17
+    reply(session, f"click 28 {bar_y}")
+    wait(lambda: video_rect(session), lambda r: not r, "back to cinema home")
+    reply(session, f"click 76 {bar_y}")
+    wait(lambda: video_rect(session), bool, "forward to player")
+    check(session.media_is_ready(local) and session.get_prop("pause") == "yes",
+          "page history restarted or replaced the movie")
+    wait(lambda: interaction(session), lambda state: state["viewport_focus"], "player keyboard focus")
+    for expected in ("no", "yes"):
+        key(session, "space")
+        wait(lambda: session.get_prop("pause"), lambda value: value == expected, "player shortcut")
+
+    frame = session.private_dir / "cinema.png"
+    heights = []
+    for width, height in ((1140, 700), (564, 700), (450, 330), (1140, 700)):
+        size = session.resize(width, height)["window"]
+        x, y, w, h = wait(lambda: video_rect(session), lambda rect: (
+            rect and abs(rect[2] - size["w"]) < 2 and rect[3] > 0
+        ), "resized cinema viewport")
+        heights.append(h)
+
+        def red_frame():
+            if not session.snap(frame):
+                return False
+            image = ui["load_image_rgb"](frame)
+            col = int((x + w / 2) * image.width / size["w"])
+            row = int((y + h / 2) * image.height / size["h"])
+            offset = 3 * (row * image.width + col)
+            red, green, blue = image.rgb[offset:offset + 3]
+            return red > 160 and green < 80 and blue < 80
+
+        wait(red_frame, bool, "native red frame through the workbench background", interval=0.1)
+    check(min(heights[0], heights[-1]) > 700 * 0.7, "control row took over the video area")
+    check(0 < heights[2] < heights[1] < heights[0], "narrow layout lost its viewport")
+    reply(session, "workbench exit")
+    check(session.get_prop("pause") == "yes", "workbench changed playback")
+    return {"local_open": True, "history_preserved": True, "red_frames": len(heights),
+            "viewport_heights": heights}
+
+
+def concentric_dial_fixture(session, package):
+    """Keep the original arc last so the probe reports its full radius."""
+    fixture = session.private_dir / "example.concentric.irisplugin"
+    with zipfile.ZipFile(package) as source, zipfile.ZipFile(fixture, "w") as out:
+        manifest = json.loads(source.read("plugin.json"))
+        check(not manifest["permissions"] and not manifest["entry"], "expected declarative dial")
+        manifest["id"] = fixture.stem
+        for entry in source.namelist():
+            data = source.read(entry)
+            if entry == "plugin.json":
+                data = json.dumps(manifest).encode()
+            elif entry == manifest["workbench"]["view"]:
+                view = json.loads(data)
+                canvas = next(n for n in view["children"] if n["kind"] == "canvas")
+                outer = next(n for n in canvas["children"] if n.get("id") == "position")
+                shape = outer["shape"]
+                inner = {**outer, "id": "inner", "shape": {**shape, "radius": shape["radius"] / 2}}
+                canvas["children"] = [inner, outer]
+                data = json.dumps(view).encode()
+            out.writestr(entry, data)
+    return fixture
+
+
+def check_workbench_dial(session, package, movie):
+    """Exercise the installed declarative arc through GPUI, with a paused real mpv session."""
+    plugin = ui["read_plugin_manifest"](package)["id"]
+    check(plugin in ("example.amber-dial", "example.amber-dial-marks"), "expected Amber Dial")
+    session.install_dev_plugin(package.resolve(), expected_plugin_id=plugin)
+    primary = interaction(session)["window_id"]
+    normal = session.resize(960, 640)["window"]
+
+    def dial():
+        return tuple(map(float, reply(session, "workbench-dial").split()))
+
+    def position():
+        return float(session.get_prop("time-pos"))
+
+    def normal_size(w):
+        return all(abs(w[k] - normal[k]) <= 2 for k in ("w", "h"))
+
+    def mouse(command, ratio, radius=1):
+        angle = math.radians(start + sweep * ratio)
+        x, y = cx + radius * r * math.cos(angle), cy + radius * r * math.sin(angle)
+        check(reply(session, f"{command} {x:.3f} {y:.3f}") != "failed", f"{command} failed")
+
+    def open_dial(plugin_id):
+        reply(session, f"workbench open {plugin_id}")
+        wait(lambda: reply(session, "workbench"), lambda s: s == "- true 1", "workbench consent")
+        key(session, "enter")
+        # Applying the workbench window size is asynchronous. Wait for the new
+        # geometry before interpreting pointer coordinates from the render probe.
+        size = wait(lambda: session.query_ui_json()["window"],
+                    lambda w: abs(w["w"] - 680) <= 2 and abs(w["h"] - 360) <= 2,
+                    "workbench size")
+        # The first paint can still be centered in the previous window.
+        return wait(dial, lambda d: d[4] > 0 and abs(d[3] - size["h"] / 2) <= 2,
+                    "dial centered in resized window")
+
+    seeks, _, cx, cy, r, start, sweep = open_dial(plugin)
+    if plugin == "example.amber-dial-marks":
+        wait(lambda: plugin_counters(session),
+             lambda c: c["instances"] == 1 and c["calls"] > 0, "chapter marks guest", timeout=60, interval=0.1)
+    # A normal secondary window must not inherit the temporary workbench size.
+    check(reply(session, "new-window") == "ok", "new window failed")
+    wait(lambda: interaction(session), lambda r: r["window_id"] != primary, "second primary")
+    wait(lambda: session.query_ui_json()["window"], normal_size, "independent secondary size")
+    check(reply(session, "workbench") == "- false 2", "workbench leaked to new window")
+    # Windows closes through the system menu. Ctrl+W is not an Iris binding.
+    check(reply(session, "close-window") == "ok", "close secondary window")
+    wait(lambda: json.loads(reply(session, "windows")),
+         lambda ws: len(ws) == 1 and ws[0]["id"] == primary, "primary survives")
+    focus_window(session, primary)
+    before = position()
+    # Use the same ordered input path for both gestures. A Win32 click only
+    # acknowledges posting, so its move/up could arrive during the next drag.
+    mouse("drag-start", 0.5, 0.60)
+    check(dial()[:2] == (seeks, -1), "miss outside ring started a seek")
+    mouse("drag-end", 0.5, 0.60)
+    check(dial()[:2] == (seeks, -1), "miss outside ring committed a seek")
+    mouse("drag-start", 0.20)
+    wait(dial, lambda d: abs(d[1] - 0.20) < 0.01, "arc press")
+    mouse("drag-move", 0.50)
+    wait(dial, lambda d: abs(d[1] - 0.50) < 0.01, "arc preview")
+    check(dial()[0] == seeks and abs(position() - before) < 0.3, "preview changed playback")
+    # A release can differ from the last pointer move. The release position wins.
+    mouse("drag-end", 0.75)
+    wait(dial, lambda d: d[:2] == (seeks + 1, -1), "one commit")
+    landed = wait(position, lambda p: abs(p - DURATION * 0.75) < 0.4, "actual mpv landing")
+    # A focused slider must consume the arrow exactly once. Moving focus
+    # away and back must not turn this into a global playback shortcut.
+    key(session, "right")
+    wait(position, lambda p: abs(p - (landed + 5)) < 0.4, "one keyboard step")
+    check(dial()[0] == seeks + 2, "right arrow did not dispatch exactly once")
+    key(session, "tab")
+    key(session, "shift-tab")
+    key(session, "left")
+    wait(position, lambda p: abs(p - landed) < 0.4, "slider focus restored")
+    check(dial()[0] == seeks + 3, "left arrow did not dispatch exactly once")
+    for expected in ("no", "yes"):
+        key(session, "space")
+        wait(lambda: session.get_prop("pause"), lambda value: value == expected, "focused dial shortcut")
+    target = position()
+    dispatched = seeks + 3
+    if sys.platform == "win32":
+        target = 12.5
+        set_windows_slider(session, movie, target)
+        wait(position, lambda p: abs(p - target) < 0.4, "UI Automation seek")
+        dispatched += 1
+        check(dial()[0] == dispatched, "SetValue did not dispatch exactly once")
+    session.move_mouse(320, 8)
+    wait(session.query_ui_json, lambda s: s["shell"]["titlebar_visible"] and s["bounds"]["presets"],
+         "exit controls reachable without a video viewport")
+    session.move_mouse(320, 200)
+    wait(session.query_ui_json, lambda s: not s["shell"]["titlebar_visible"],
+         "pointer left the header before the next drag")
+    for cancel in ("escape", "resize", "exit"):
+        _, _, cx, cy, r, start, sweep = dial()
+        mouse("drag-start", 0.5)
+        wait(dial, lambda d: d[1] >= 0, "second press")
+        mouse("drag-move", 0.25)
+        wait(dial, lambda d: abs(d[1] - 0.25) < 0.01, "second preview")
+        if cancel == "escape":
+            key(session, "escape")
+        elif cancel == "resize":
+            session.resize(800, 500)
+        else:
+            reply(session, "workbench exit")
+        wait(dial, lambda d: d[1] < 0, cancel)
+        mouse("drag-end", 0.4)
+        check(dial()[:2] == (dispatched, -1), f"late release after {cancel} committed")
+        check(abs(position() - target) < 0.4 and session.get_prop("pause") == "yes",
+              f"playback changed after {cancel}")
+    wait(lambda: session.query_ui_json()["window"], normal_size, "restored normal size")
+    report = {"normal_window": normal, "pointer_seeks": 1, "keyboard_steps": 2,
+              "focused_space": True, "hover_header": True,
+              "dispatches": int(dial()[0] - seeks), "time_pos": landed, "duration": DURATION,
+              "uia_set_value": target if sys.platform == "win32" else None,
+              "cancelled": ["escape", "resize", "exit"]}
+    if plugin == "example.amber-dial":
+        fixture = concentric_dial_fixture(session, package)
+        session.install_dev_plugin(fixture, expected_plugin_id=fixture.stem)
+        count, _, cx, cy, r, start, sweep = open_dial(fixture.stem)
+        report["concentric_landings"] = {}
+        for ring, radius, end in (("inner", 0.5, 0.8), ("outer", 1, 0.4)):
+            before = position()
+            mouse("drag-start", 0.2, radius)
+            wait(dial, lambda d: abs(d[1] - 0.2) < 0.01, f"{ring} press")
+            mouse("drag-move", 0.6, radius)
+            wait(dial, lambda d: abs(d[1] - 0.6) < 0.01, f"{ring} preview")
+            check(dial()[0] == count and abs(position() - before) < 0.3, "premature seek")
+            mouse("drag-end", end, radius)
+            count += 1
+            wait(dial, lambda d: d[:2] == (count, -1), f"{ring} single commit")
+            report["concentric_landings"][ring] = wait(
+                position, lambda p: abs(p - DURATION * end) < 0.4, f"{ring} landing")
+        reply(session, "workbench exit")
+        wait(lambda: session.query_ui_json()["window"], normal_size, "restored after two rings")
+    return report
+
+
+def make_movie(movie, source):
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
+        f"{source}duration={DURATION}:size=256x144:rate=4", "-an", "-c:v", "libx264",
+        "-g", "4", "-crf", "28", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart", str(movie),
+    ], check=True)
+
+
+def check_startup_recovery(binary):
+    """Exercise the real profile lock and noninteractive crash-loop choice."""
+    results = {}
+    for mode in ("normal", "explicit", "crash_loop", "damaged"):
+        profile = tempfile.TemporaryDirectory(prefix="iris-recovery-")
+        with profile as folder:
+            root = Path(folder)
+            health = root / "startup-health.json"
+            damaged = b'{"version":1,'
+            if mode == "crash_loop":
+                health.write_text(json.dumps(dict(version=1, consecutive_incomplete_starts=1,
+                                                  in_progress=True, in_progress_pid=999999,
+                                                  in_progress_started_ms=1, last_success_ms=None)),
+                                  encoding="utf-8")
+            elif mode == "damaged":
+                health.write_bytes(damaged)
+            with IrisHarnessSession(binary, profile=profile, safe_mode=mode == "explicit") as session:
+                reason = {"crash_loop": "Some(CrashLoopPrompt)", "explicit": "Some(CliFlag)"}.get(mode, "None")
+                before = plugin_counters(session)
+                check(before["reason"] == reason, before)
+                codes = []
+                if mode in ("normal", "explicit"):
+                    env = {k: v for k, v in os.environ.items() if not k.startswith("IRIS_")}
+                    env.update(IRIS_HEADLESS="1", IRIS_SETTINGS=str(root / "settings.conf"),
+                               IRIS_PLUGINS_V2=str(root / "plugins-v2"), IRIS_LOG_DIR=str(root / "logs"),
+                               IRIS_TEST_VAULT=str(root / "vault.json"))
+                    for flags in ([], ["--safe-mode"]):
+                        code = subprocess.run([binary, *flags], env=env, capture_output=True, timeout=15).returncode
+                        check(code == (0 if flags else 1), f"unexpected second launch status {code}")
+                        codes.append(code)
+                session.open_and_wait(ui["write_synthetic_test_png"](root / "local.png"))
+                check(interaction(session)["photo_native"], "local playback after recovery")
+                after = plugin_counters(session)
+                check(after["reason"] == reason, "secondary launch changed primary mode")
+                if reason != "None":
+                    check(after["safe"] == "true" and not any(
+                        after[k] for k in ("compiles", "instances", "calls", "active", "standby")
+                    ), after)
+                results[mode] = dict(counters=after, second_launch_exit_codes=codes)
+                close_last_window(session, f"recovery/{mode}")
+            if mode == "damaged":
+                check(health.read_bytes() == damaged, "startup overwrote damaged health data")
+    return results
+
+
+def check_workbench_windows(session, examples, movie):
+    """Real mpv sessions with independent workbenches and a single timed playback owner."""
+    dial, cinema = "example.amber-dial", "example.deep-cinema"
+    for plugin in (dial, cinema):
+        session.install_dev_plugin(examples / (plugin + ".irisplugin"), expected_plugin_id=plugin)
+
+    def workbench(plugin, count):
+        wait(lambda: reply(session, "workbench"), lambda r: r == f"{plugin} false {count}",
+             f"{plugin} with {count} native windows")
+
+    def enter(plugin, count):
+        reply(session, "workbench open " + plugin)
+        wait(lambda: reply(session, "workbench"), lambda r: r == f"- true {count}", "consent")
+        key(session, "enter")
+        workbench(plugin, count)
+
+    def paused(expected):
+        wait(lambda: session.get_prop("pause"), lambda p: p == ("yes" if expected else "no"),
+             "paused" if expected else "playing")
+
+    def position():
+        return number(session, "time-pos")
+
+    def advancing(seconds=0.25):
+        paused(False)
+        start = wait(position, lambda t: t is not None, "initial playback position")
+        wait(position, lambda t: t is not None and t > start + seconds, "playback advancing")
+
+    def new_window(previous):
+        check(reply(session, "new-window") == "ok", "new window failed")
+        return wait(lambda: interaction(session)["window_id"], lambda w: w != previous, "new window")
+
+    def close_to(count):
+        check(reply(session, "close-window") == "ok", "close window failed")
+        wait(lambda: json.loads(reply(session, "windows")), lambda ws: len(ws) == count, "primary count")
+
+    primary = interaction(session)["window_id"]
+    session.open_and_wait(movie)
+    session.resize(1000, 672)
+    enter(dial, 1)
+    advancing()
+    secondary = new_window(primary)
+    other = movie.with_name("second.mp4")
+    shutil.copyfile(movie, other)
+    session.open_and_wait(other)
+    session.send("mpv seek 15 absolute+exact")
+    wait(position, lambda p: p is not None and p >= 14.6, "second media seek")
+    enter(cinema, 2)
+    advancing()
+    focus_window(session, primary)
+    workbench(dial, 2)
+    paused(True)
+    at_pause = position()
+    for _ in range(2):
+        reply(session, "workbench aux lyrics")
+        workbench(dial, 3)
+    focus_window(session, secondary)
+    workbench(cinema, 3)
+    for fullscreen in ("true", "false"):
+        key(session, "f")
+        wait(lambda: reply(session, "state"), lambda r: f" fullscreen={fullscreen} " in r,
+             "fullscreen " + fullscreen)
+        # AppKit updates the flag before the Space transition finishes.
+        # Check sustained playback across the animation before toggling again.
+        advancing(1.25)
+    focus_window(session, primary)
+    workbench(dial, 3)
+    check(abs(position() - at_pause) < 0.4, "paused media advanced in the background")
+    key(session, "space")
+    advancing()
+    focus_window(session, secondary)
+    paused(True)
+    other_pause = position()
+    check(other_pause >= 14.6, "second window lost its media")
+    # A native photo must not claim playback, even in a newly focused window.
+    new_window(secondary)
+    session.open_and_wait(ui["write_synthetic_test_png"](session.private_dir / "photo.png"))
+    check(interaction(session)["photo_native"], "expected native photo")
+    close_to(2)
+    focus_window(session, primary)
+    workbench(dial, 3)
+    advancing()
+    reply(session, "workbench exit")
+    workbench("-", 2)
+    advancing()
+    focus_window(session, secondary)
+    workbench(cinema, 2)
+    paused(True)
+    check(abs(position() - other_pause) < 0.4, "photo or workbench exit changed sibling playback")
+    close_to(1)
+    focus_window(session, primary)
+    workbench("-", 1)
+    advancing()
+    close_last_window(session, "workbench/windows")
+    return dict(first_paused_s=at_pause, second_paused_s=other_pause, photo_kept_playback=True,
+                fullscreen_roundtrip=True, lyrics_closed=True, last_window_exit=True)
+
+
+def check_workbench_subtitle(session, examples, movie):
+    """Contract 3 E2E: deep-cinema + component_slots + subtitle-translator + LocalOnly submit."""
+    cinema_id = "example.deep-cinema"
+    remote_id = "example.subtitle-translator"
+    slot_id = subtitle_fixtures["SLOT_PLUGIN_ID"]
+    local_id = subtitle_fixtures["LOCAL_TRANSLATOR_PLUGIN_ID"]
+    local_label = subtitle_fixtures["LOCAL_TRANSLATOR_LABEL"]
+    local_disclosure = subtitle_fixtures["LOCAL_TRANSLATOR_DISCLOSURE"]
+    remote_endpoint = "https://translate-a.example.invalid/v1/translate"
+    secret_line = "IRIS-E2E-SUBTITLE-PLAINTEXT-SENTINEL-90731"
+
+    def state():
+        return json.loads(reply(session, "workbench-subtitle"))
+
+    def find_button(snap, *, plugin_id, node_id, in_slot):
+        for btn in snap["buttons"]:
+            if (btn["plugin_id"] == plugin_id and btn["id"] == node_id
+                    and btn["in_slot"] == in_slot and btn["bounds"]):
+                return btn
+        return None
+
+    def zero_wasm(counters):
+        return (counters["compiles"] == 0 and counters["instances"] == 0
+                and counters["calls"] == 0 and counters["active"] == 0
+                and counters["standby"] == 0)
+
+    def dormant_wasm(counters):
+        # Package review validates Wasm before install approval, so `compiles`
+        # may be non-zero in the install session while runtime stays Dormant.
+        return (counters["instances"] == 0 and counters["calls"] == 0
+                and counters["active"] == 0 and counters["standby"] == 0)
+
+    def assert_no_plaintext_leaked():
+        for path in [session.log_path, *(session.private_dir / "logs").glob("*")]:
+            if path.is_file():
+                text = path.read_text(encoding="utf-8", errors="replace")
+                check(secret_line not in text, f"subtitle plaintext leaked to {path.name}")
+
+    # Capture built-in "graphite" theme hex before switching the window to "daylight"
+    # so fixed-theme modal isolation is checked against the live host theme palette.
+    show_test_window(session)
+    session.resize(1140, 720)
+    graphite = state()
+    graphite_colors = (graphite["window_theme_bg"], graphite["window_panel_bg"])
+    check(reply(session, "set_theme daylight") == "daylight ok", "switch to daylight theme")
+    daylight = wait(
+        state,
+        lambda s: (s["window_theme_bg"], s["window_panel_bg"]) != graphite_colors,
+        "daylight window theme tokens",
+    )
+
+    # Stage isolated media files (with sidecar SRT for sub_video, none for other_video)
+    # and pure-Python temp-dir plugin fixtures (never touching Resources/Plugins/).
+    fixtures_dir = session.private_dir / "subtitle-fixtures"
+    slot_pkg = subtitle_fixtures["build_component_slot_fixture"](fixtures_dir)
+    local_pkg = subtitle_fixtures["build_local_only_translator_fixture"](fixtures_dir)
+
+    sub_dir = session.private_dir / "subtitle-media"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    sub_video = sub_dir / "clip-sub.mp4"
+    shutil.copyfile(movie, sub_video)
+    (sub_dir / "clip-sub.en.srt").write_text(
+        f"1\n00:00:00,500 --> 00:00:04,500\n{secret_line}\n",
+        encoding="utf-8",
+    )
+    other_dir = session.private_dir / "other-media"
+    other_dir.mkdir(parents=True, exist_ok=True)
+    other_video = other_dir / "clip-other.mp4"
+    shutil.copyfile(movie, other_video)
+
+    # 1. Install declarative deep-cinema + component_slots plugin (zero Wasm executed).
+    session.install_dev_plugin((examples / f"{cinema_id}.irisplugin").resolve(), expected_plugin_id=cinema_id)
+    session.install_dev_plugin(slot_pkg, expected_plugin_id=slot_id)
+    check(zero_wasm(plugin_counters(session)), "declarative install must execute zero Wasm")
+
+    # 2. Enter deep-cinema (approve first-entry consent) and open local video with SRT.
+    reply(session, f"workbench open {cinema_id}")
+    wait(lambda: reply(session, "workbench"), lambda v: v == "- true 1", "cinema consent")
+    key(session, "enter")
+    wait(lambda: reply(session, "workbench"), lambda v: v == f"{cinema_id} false 1", "cinema active")
+    session.open_and_wait(sub_video)
+    check(session.pause_playback(), "pause subtitle clip")
+    wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "subtitle clip paused")
+
+    # 3. Verify player page, readable SRT track, disabled translate buttons before any
+    # translator is installed, and compact inline mounting of the media.tools slot.
+    ready = wait(state, lambda s: (
+        s["active_workbench"] == cinema_id
+        and s["page"] == "player"
+        and any(t["external"] and t["is_text_codec"] and t["readable"] and t["selected"]
+                for t in s["subtitle_tracks"])
+        and find_button(s, plugin_id=cinema_id, node_id="translate", in_slot=False) is not None
+        and find_button(s, plugin_id=slot_id, node_id="transport", in_slot=True) is not None
+        and find_button(s, plugin_id=slot_id, node_id="slot-translate", in_slot=True) is not None
+    ), "deep-cinema player with SRT track and mounted media.tools component slot")
+    source_track = next(
+        t for t in ready["subtitle_tracks"]
+        if t["external"] and t["is_text_codec"] and t["readable"] and t["selected"]
+    )
+    translate_btn = find_button(ready, plugin_id=cinema_id, node_id="translate", in_slot=False)
+    cinema_transport = find_button(ready, plugin_id=cinema_id, node_id="transport", in_slot=False)
+    slot_transport = find_button(ready, plugin_id=slot_id, node_id="transport", in_slot=True)
+    slot_translate = find_button(ready, plugin_id=slot_id, node_id="slot-translate", in_slot=True)
+    check(cinema_transport is not None, "deep-cinema transport button missing")
+    check(translate_btn["disabled"] and slot_translate["disabled"],
+          "translate buttons must be disabled before installing any translator")
+    check(not slot_transport["disabled"], "slot transport button should be enabled")
+    # Inline component slot must stay compact beside deep-cinema controls (not w_full).
+    check(slot_transport["bounds"]["w"] < 300
+          and slot_transport["bounds"]["x"] >= translate_btn["bounds"]["x"] + translate_btn["bounds"]["w"] - 1,
+          f"component slot layout overlapped or stretched: {slot_transport} vs {translate_btn}")
+
+    # Clicking the mounted component-slot button must toggle real playback cleanly.
+    for expected in ("no", "yes"):
+        click(session, slot_transport["bounds"])
+        wait(lambda: session.get_prop("pause"), lambda p: p == expected,
+             f"slot transport click -> pause={expected}")
+
+    # Clicking disabled translate button must NOT open a modal.
+    click(session, translate_btn["bounds"])
+    check(state()["modal"] is None, "disabled translate button opened a modal")
+
+    # 4. Install HostMediated example.subtitle-translator (stays Dormant: 0 instances/calls).
+    session.install_dev_plugin((examples / f"{remote_id}.irisplugin").resolve(), expected_plugin_id=remote_id)
+    counters = plugin_counters(session)
+    check(dormant_wasm(counters), f"subtitle-translator must stay Dormant on install: {counters}")
+    enabled_snap = wait(state, lambda s: (
+        any(tr["plugin_id"] == remote_id for tr in s["translators"])
+        and (tb := find_button(s, plugin_id=cinema_id, node_id="translate", in_slot=False)) is not None
+        and not tb["disabled"]
+        and (sb := find_button(s, plugin_id=slot_id, node_id="slot-translate", in_slot=True)) is not None
+        and not sb["disabled"]
+    ), "translate buttons enabled after installing subtitle-translator")
+    translate_btn = find_button(enabled_snap, plugin_id=cinema_id, node_id="translate", in_slot=False)
+
+    # 5. Click deep-cinema's translate button -> verify fixed-theme "graphite" modal,
+    # endpoint & disclosure, single-route selection, required target_lang, and Esc cancel.
+    click(session, translate_btn["bounds"])
+    modal_snap = wait(state, lambda s: (
+        s["modal"] is not None
+        and s["modal"]["theme_window_bg"] is not None
+        and s["modal"]["cancel_bounds"] is not None
+        and s["modal"]["submit_bounds"] is not None
+        and any(lang["code"] == "zh-Hans" and lang["bounds"] for lang in s["modal"]["languages"])
+    ), "host-trusted subtitle transfer modal")
+    modal = modal_snap["modal"]
+    check((modal["theme_window_bg"], modal["theme_panel"]) == graphite_colors,
+          f"modal did not use fixed graphite theme: {modal['theme_window_bg']} vs {graphite_colors}")
+    check(modal["theme_window_bg"] != daylight["window_theme_bg"],
+          "fixed graphite modal matched active daylight window theme")
+    check(modal["track_id"] == source_track["id"] and modal["track_revision"] == source_track["revision"],
+          f"modal track binding mismatch: {modal} vs {source_track}")
+    check(len(modal["routes"]) == 1 and modal["selected"] == 0, modal["routes"])
+    route0 = modal["routes"][0]
+    check(route0["plugin_id"] == remote_id
+          and route0["mode"] == "host_mediated"
+          and route0["destination"] == remote_endpoint
+          and route0["disclosure"] and "translate-a.example.invalid" in route0["disclosure"],
+          f"unexpected HostMediated route disclosure: {route0}")
+    check(modal["target_lang"] is None and not modal["can_submit"],
+          "modal must require explicit target language before submit")
+
+    # Pressing Enter before picking a target language must NOT submit or close the modal.
+    key(session, "enter")
+    after_empty_enter = state()
+    check(after_empty_enter["modal"] is not None and not after_empty_enter["modal"]["can_submit"],
+          "Enter without target_lang dismissed or submitted modal")
+    counters = plugin_counters(session)
+    check(dormant_wasm(counters), f"Enter without target_lang woke translator: {counters}")
+
+    # Select target language, then cancel with Escape -> 0 transfers, 0 Wasm calls.
+    zh_chip = next(lang for lang in modal["languages"] if lang["code"] == "zh-Hans")
+    click(session, zh_chip["bounds"])
+    wait(state, lambda s: (
+        s["modal"] is not None and s["modal"]["target_lang"] == "zh-Hans" and s["modal"]["can_submit"]
+    ), "target_lang zh-Hans selected")
+    key(session, "escape")
+    wait(state, lambda s: s["modal"] is None and not s["modal_scene"], "modal dismissed by Escape")
+    counters = plugin_counters(session)
+    check(dormant_wasm(counters), f"cancelled modal must execute 0 Wasm calls: {counters}")
+
+    # 6. Click Cancel button from modal opened via component slot -> 0 transfers, 0 Wasm calls;
+    # then Stale-context guard A: reopen via component slot, select language, switch media ->
+    # automatically dismisses the stale modal with 0 transfers.
+    slot_btn = find_button(state(), plugin_id=slot_id, node_id="slot-translate", in_slot=True)
+    click(session, slot_btn["bounds"])
+    modal_cancel = wait(state, lambda s: (
+        s["modal"] is not None and s["modal_scene"] and s["modal"]["cancel_bounds"] is not None
+    ), "subtitle modal opened via component slot for cancel button")["modal"]
+    click(session, modal_cancel["cancel_bounds"])
+    wait(state, lambda s: s["modal"] is None and not s["modal_scene"],
+         "modal dismissed by Cancel button")
+    counters = plugin_counters(session)
+    check(dormant_wasm(counters), f"Cancel button click woke translator: {counters}")
+
+    slot_btn = find_button(state(), plugin_id=slot_id, node_id="slot-translate", in_slot=True)
+    click(session, slot_btn["bounds"])
+    modal_slot = wait(state, lambda s: (
+        s["modal"] is not None and s["modal_scene"]
+        and any(lang["code"] == "zh-Hans" and lang["bounds"] for lang in s["modal"]["languages"])
+    ), "subtitle modal opened via component slot")["modal"]
+    click(session, next(lang["bounds"] for lang in modal_slot["languages"] if lang["code"] == "zh-Hans"))
+    wait(state, lambda s: s["modal"] is not None and s["modal"]["can_submit"], "slot modal armed")
+    session.open_and_wait(other_video)
+    check(session.pause_playback(), "pause other clip")
+    wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "other clip paused")
+    wait(state, lambda s: s["modal"] is None and not s["modal_scene"],
+         "media switch dismissed stale subtitle modal")
+    counters = plugin_counters(session)
+    check(dormant_wasm(counters), f"media switch guard leaked transfer: {counters}")
+
+    # 7. Stale-context guard B: open sub_video again, open modal, select language, then
+    # exit workbench -> modal is dismissed with 0 transfers.
+    session.open_and_wait(sub_video)
+    check(session.pause_playback(), "pause sub clip before workbench exit guard")
+    wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "sub clip paused again")
+    ready2 = wait(state, lambda s: (
+        s["page"] == "player"
+        and not s["modal_scene"]
+        and (tb := find_button(s, plugin_id=cinema_id, node_id="translate", in_slot=False)) is not None
+        and not tb["disabled"]
+    ), "translate button ready for workbench exit guard")
+    click(session, find_button(ready2, plugin_id=cinema_id, node_id="translate", in_slot=False)["bounds"])
+    modal_wb = wait(state, lambda s: (
+        s["modal"] is not None and s["modal_scene"]
+        and any(lang["code"] == "zh-Hans" and lang["bounds"] for lang in s["modal"]["languages"])
+    ), "subtitle modal before workbench exit")["modal"]
+    click(session, next(lang["bounds"] for lang in modal_wb["languages"] if lang["code"] == "zh-Hans"))
+    wait(state, lambda s: s["modal"] is not None and s["modal"]["can_submit"], "modal armed before exit")
+    reply(session, "workbench exit")
+    wait(state, lambda s: s["active_workbench"] is None and s["modal"] is None and not s["modal_scene"],
+         "workbench exit dismissed stale subtitle modal")
+    counters = plugin_counters(session)
+    check(dormant_wasm(counters), f"workbench exit guard leaked transfer: {counters}")
+
+    # 8. Real end-to-end confirm/submit flow via safe LocalOnly fixture (never weakening
+    # HostMediated HTTPS/pinned-endpoint checks): re-enter deep-cinema (already consented),
+    # install test.local-translator, verify 2 routes -> selected is None, select LocalOnly
+    # route + target language "ja", click Submit, and verify independent translated track!
+    reply(session, f"workbench open {cinema_id}")
+    wait(lambda: reply(session, "workbench"), lambda v: v == f"{cinema_id} false 1",
+         "re-enter consented cinema workbench")
+    session.open_and_wait(sub_video)
+    check(session.pause_playback(), "pause sub clip for LocalOnly submit")
+    wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "sub clip paused for submit")
+    session.install_dev_plugin(local_pkg, expected_plugin_id=local_id)
+    counters = plugin_counters(session)
+    check(dormant_wasm(counters), f"LocalOnly translator must stay Dormant until submit: {counters}")
+
+    two_route_ready = wait(state, lambda s: (
+        s["page"] == "player"
+        and len(s["translators"]) == 2
+        and (tb := find_button(s, plugin_id=cinema_id, node_id="translate", in_slot=False)) is not None
+        and not tb["disabled"]
+    ), "two subtitle translators ready")
+    before_tracks = list(two_route_ready["subtitle_tracks"])
+    before_ids = {t["id"] for t in before_tracks}
+    click(session, find_button(two_route_ready, plugin_id=cinema_id, node_id="translate", in_slot=False)["bounds"])
+    multi_modal = wait(state, lambda s: (
+        s["modal"] is not None
+        and len(s["modal"]["routes"]) == 2
+        and all(r["bounds"] for r in s["modal"]["routes"])
+        and any(lang["code"] == "ja" and lang["bounds"] for lang in s["modal"]["languages"])
+        and s["modal"]["submit_bounds"] is not None
+    ), "multi-route subtitle modal")["modal"]
+    # Security invariant: when 2+ routes exist, host NEVER pre-selects a translator!
+    check(multi_modal["selected"] is None and not multi_modal["can_submit"],
+          f"multi-route modal pre-selected a route: {multi_modal}")
+    local_route = next(r for r in multi_modal["routes"] if r["plugin_id"] == local_id)
+    check(local_route["mode"] == "local_only"
+          and local_route["destination"] is None
+          and local_route["disclosure"] == local_disclosure,
+          f"unexpected LocalOnly route metadata: {local_route}")
+
+    # Pick LocalOnly route (wait for painted reflow with summary card; still cannot submit).
+    click(session, local_route["bounds"])
+    after_route = wait(state, lambda s: (
+        s["modal"] is not None
+        and s["modal"]["selected"] == local_route["index"]
+        and any(r["index"] == local_route["index"] and r["painted_selected"]
+                for r in s["modal"]["routes"])
+        and any(lang["code"] == "ja" and lang["bounds"] for lang in s["modal"]["languages"])
+    ), "LocalOnly route painted selected")["modal"]
+    check(not after_route["can_submit"] and not after_route["submit_painted_enabled"],
+          "submit enabled before choosing target_lang")
+
+    # Pick target language "ja", wait for painted enabled Submit button, then click Submit.
+    ja_chip = next(lang for lang in after_route["languages"] if lang["code"] == "ja")
+    click(session, ja_chip["bounds"])
+    armed = wait(state, lambda s: (
+        s["modal"] is not None
+        and s["modal"]["selected"] == local_route["index"]
+        and s["modal"]["target_lang"] == "ja"
+        and s["modal"]["can_submit"]
+        and s["modal"]["submit_painted_enabled"]
+        and s["modal"]["submit_bounds"] is not None
+    ), "LocalOnly route + ja target painted armed")["modal"]
+    click(session, armed["submit_bounds"])
+
+    # Wait for modal close, on-demand Wasm activation of ONLY the chosen LocalOnly translator,
+    # and independent translated subtitle track attachment alongside the original track.
+    wait(state, lambda s: s["modal"] is None and not s["modal_scene"], "modal closed after submit")
+    counters_after = wait(
+        lambda: plugin_counters(session),
+        lambda c: c["instances"] == 1 and c["calls"] >= 1,
+        "LocalOnly translator on-demand execution",
+        timeout=30,
+        interval=0.05,
+    )
+    attached = wait(state, lambda s: any(
+        t["id"] not in before_ids and t["lang"] == "ja" and local_label in t["title"]
+        for t in s["subtitle_tracks"]
+    ), "independent translated subtitle track attached", timeout=15, interval=0.05)
+    new_tracks = [t for t in attached["subtitle_tracks"] if t["id"] not in before_ids]
+    check(len(new_tracks) == 1, f"expected 1 translated track, got {new_tracks}")
+    check(any(t["id"] == source_track["id"] for t in attached["subtitle_tracks"]),
+          "original source subtitle track was replaced instead of preserved")
+    assert_no_plaintext_leaked()
+
+    reply(session, "workbench exit")
+    wait(state, lambda s: s["active_workbench"] is None, "clean exit from deep-cinema")
+    return {
+        "fixed_graphite_modal": True,
+        "component_slot_mounted": True,
+        "component_slot_toggle_playback": True,
+        "disabled_without_translator": True,
+        "host_mediated_endpoint_disclosed": remote_endpoint,
+        "escape_cancel_zero_transfers": True,
+        "cancel_button_zero_transfers": True,
+        "media_switch_dismissed_stale_modal": True,
+        "workbench_exit_dismissed_stale_modal": True,
+        "multi_route_unselected_by_default": True,
+        "local_only_submit_attached_track": {
+            "id": new_tracks[0]["id"],
+            "lang": new_tracks[0]["lang"],
+            "title": new_tracks[0]["title"],
+            "total_sub_tracks": len(attached["subtitle_tracks"]),
+        },
+        "translator_counters": counters_after,
+        "plaintext_leaked": False,
+    }
+
+
+def check_workbench_suite(binary, examples, movie):
+    """Run the desktop contracts in fresh profiles. Preserve only structured observations."""
+    results = {}
+    with tempfile.TemporaryDirectory(prefix="iris-workbench-") as folder:
+        clip = Path(folder) / "clip.mp4"
+        if movie:
+            shutil.copyfile(movie, clip)
+        else:
+            make_movie(clip, "color=c=red:")
+        for case in ("recovery", "lifecycle", "amber-dial", "amber-dial-marks", "deep-cinema", "subtitle", "windows"):
+            print(f"Checking workbench {case}", flush=True)
+            if case == "recovery":
+                results[case] = check_startup_recovery(binary)
+            elif case == "lifecycle":
+                results[case] = check_plugin_lifecycle(binary, examples / "example.watch-stats.irisplugin")
+            else:
+                with IrisHarnessSession(binary) as session:
+                    focus_test_window(session)
+                    if case == "windows":
+                        results[case] = check_workbench_windows(session, examples, clip)
+                    elif case == "subtitle":
+                        results[case] = check_workbench_subtitle(session, examples, clip)
+                    else:
+                        fixture = examples / f"example.{case}.irisplugin"
+                        local = session.private_dir / clip.name
+                        shutil.copyfile(clip, local)
+                        session.open_and_wait(local)
+                        check(session.pause_playback(), "pause failed")
+                        wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "initial pause")
+                        if case == "deep-cinema":
+                            results[case] = check_workbench_video(session, fixture, local)
+                        else:
+                            results[case] = check_workbench_dial(session, fixture, local)
+    return results
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--sweep", type=int, default=0, help="Only run N oversubscribed timeline passes")
     mode.add_argument("--covers", type=int, default=0, help="Only run N full directory passes")
+    mode.add_argument("--workbench-suite", type=Path, metavar="EXAMPLES", help="Run all desktop workbench contracts")
+    mode.add_argument("--workbench-subtitle", type=Path, metavar="EXAMPLES", help="Run Contract 3 multi-plugin cinema + component slot + subtitle translation E2E")
+    parser.add_argument("--movie", type=Path, help="Use a prebuilt clip for --workbench-suite or --workbench-subtitle")
+    mode.add_argument("--workbench-video", type=Path, metavar="PACKAGE", help="Check Deep Cinema native pixels on an unobstructed test desktop")
+    mode.add_argument("--workbench-dial", type=Path, metavar="PACKAGE", help="Test the Amber Dial .irisplugin with real playback")
+    mode.add_argument("--plugin-lifecycle", type=Path, metavar="WATCH_STATS", help="Test lazy activation and safe launch with 50 copies of the watch-stats example")
     mode.add_argument("--inline-focus", action="store_true", help="Only test inline WebDAV field focus")
     mode.add_argument("--close-first", action="store_true", help="On macOS, close the older window first")
     parser.add_argument("--output-report", type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.sweep < 0 or args.covers < 0:
         parser.error("pass counts must be nonnegative")
+    if args.movie and not (args.workbench_suite or args.workbench_subtitle):
+        parser.error("--movie requires --workbench-suite or --workbench-subtitle")
+    return args
+
+
+def main():
+    args = parse_args()
     log = args.output_report.with_suffix(".log") if args.output_report else None
+    if args.workbench_suite:
+        report = check_workbench_suite(args.bin.resolve(), args.workbench_suite.resolve(), args.movie)
+        return write_report(report, args.output_report)
+    if args.workbench_subtitle:
+        with tempfile.TemporaryDirectory(prefix="iris-workbench-subtitle-") as folder:
+            clip = Path(folder) / "clip.mp4"
+            if args.movie:
+                shutil.copyfile(args.movie, clip)
+            else:
+                make_movie(clip, "color=c=red:")
+            with IrisHarnessSession(args.bin.resolve(), log_path=log) as session:
+                report = check_workbench_subtitle(session, args.workbench_subtitle.resolve(), clip)
+                close_last_window(session, "workbench/subtitle")
+        return write_report(report, args.output_report)
+    if args.plugin_lifecycle:
+        return write_report(check_plugin_lifecycle(args.bin.resolve(), args.plugin_lifecycle), args.output_report)
     if args.inline_focus:
         profile = tempfile.TemporaryDirectory(prefix="iris-inline-focus-")
         with profile as folder:
             (Path(folder) / "settings.conf").write_text(
                 "locale=zh-CN\nui_size=standard\nauto_update=off\n", encoding="utf-8")
             with IrisHarnessSession(args.bin.resolve(), profile=profile, log_path=log) as session:
-                report = {"inline_focus": check_inline_focus(session)}
+                report = {}
+                if sys.platform == "darwin":
+                    report["surviving_window"] = check_rapid_window_turnover(session)
+                report["inline_focus"] = check_inline_focus(session)
+                close_last_window(session, "inline-focus", timeout=8,
+                                  shortcut="cmd-w" if sys.platform == "darwin" else None)
+                report["last_window_exit"] = True
         return write_report(report, args.output_report)
 
     with IrisHarnessSession(args.bin.resolve(), log_path=log) as session:
         folder = session.private_dir / "media"
         folder.mkdir()
         movie = folder / "clip-000.mp4"
-        subprocess.run([
-            "ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
-            f"testsrc2=duration={DURATION}:size=256x144:rate=4", "-an", "-c:v", "libx264",
-            "-g", "4", "-crf", "28", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart", str(movie),
-        ], check=True)
+        source = "color=c=red:" if args.workbench_video else "testsrc2="
+        make_movie(movie, source)
         if args.covers:
             for i in range(1, COVERS):
                 os.link(movie, folder / f"clip-{i:03}.mp4")
-        if not (args.sweep or args.covers):
+        if not (args.sweep or args.covers or args.workbench_dial or args.workbench_video):
             pending_fit = check_frameless_during_load(session, movie)
         session.open_and_wait(movie)
         check(session.pause_playback(), "pause failed")
         wait(lambda: session.get_prop("pause"), lambda value: value == "yes", "initial pause")
+        if args.workbench_video:
+            return write_report(check_workbench_video(session, args.workbench_video, movie), args.output_report)
+        if args.workbench_dial:
+            return write_report(check_workbench_dial(session, args.workbench_dial, movie), args.output_report)
         show_test_window(session)
         session.resize(1200, 660)
         if args.sweep:

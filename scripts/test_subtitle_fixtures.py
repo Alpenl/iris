@@ -1,0 +1,157 @@
+"""Unit tests for pure-Python Contract 3 subtitle & component-slot fixtures and CLI wiring."""
+
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import tempfile
+import unittest
+import zipfile
+
+SCRIPTS = Path(__file__).resolve().parent
+FIXTURES = runpy.run_path(str(SCRIPTS / "tests" / "subtitle_fixtures.py"))
+INTERACTIONS = runpy.run_path(str(SCRIPTS / "test-window-interactions.py"))
+
+
+def _read_uleb128(data: bytes, offset: int) -> tuple[int, int]:
+    value = 0
+    shift = 0
+    while True:
+        byte = data[offset]
+        offset += 1
+        value |= (byte & 0x7F) << shift
+        if (byte & 0x80) == 0:
+            return value, offset
+        shift += 7
+
+
+def _parse_wasm_sections(wasm: bytes) -> dict[int, bytes]:
+    assert wasm[:8] == b"\x00asm\x01\x00\x00\x00"
+    sections: dict[int, bytes] = {}
+    pos = 8
+    while pos < len(wasm):
+        sec_id = wasm[pos]
+        pos += 1
+        size, pos = _read_uleb128(wasm, pos)
+        sections[sec_id] = wasm[pos : pos + size]
+        pos += size
+    assert pos == len(wasm)
+    return sections
+
+
+def _parse_wasm_exports(export_section: bytes) -> dict[str, tuple[int, int]]:
+    count, pos = _read_uleb128(export_section, 0)
+    exports: dict[str, tuple[int, int]] = {}
+    for _ in range(count):
+        nlen, pos = _read_uleb128(export_section, pos)
+        name = export_section[pos : pos + nlen].decode("utf-8")
+        pos += nlen
+        kind = export_section[pos]
+        pos += 1
+        idx, pos = _read_uleb128(export_section, pos)
+        exports[name] = (kind, idx)
+    assert pos == len(export_section)
+    return exports
+
+
+def _parse_wasm_imports(import_section: bytes) -> list[tuple[str, str]]:
+    count, pos = _read_uleb128(import_section, 0)
+    imports: list[tuple[str, str]] = []
+    for _ in range(count):
+        mlen, pos = _read_uleb128(import_section, pos)
+        mod = import_section[pos : pos + mlen].decode("utf-8")
+        pos += mlen
+        nlen, pos = _read_uleb128(import_section, pos)
+        name = import_section[pos : pos + nlen].decode("utf-8")
+        pos += nlen
+        kind = import_section[pos]
+        pos += 1
+        assert kind == 0  # function import
+        _, pos = _read_uleb128(import_section, pos)
+        imports.append((mod, name))
+    assert pos == len(import_section)
+    return imports
+
+
+class SubtitleFixturesTests(unittest.TestCase):
+    def test_component_slot_fixture_is_declarative_and_deterministic(self):
+        with tempfile.TemporaryDirectory(prefix="iris-slot-fixture-") as tmp:
+            a = FIXTURES["build_component_slot_fixture"](Path(tmp) / "a")
+            b = FIXTURES["build_component_slot_fixture"](Path(tmp) / "b")
+            self.assertEqual(
+                hashlib.sha256(a.read_bytes()).hexdigest(),
+                hashlib.sha256(b.read_bytes()).hexdigest(),
+            )
+            with zipfile.ZipFile(a) as archive:
+                for info in archive.infolist():
+                    self.assertEqual(info.compress_type, zipfile.ZIP_STORED)
+                    self.assertEqual(info.date_time, (1980, 1, 1, 0, 0, 0))
+                manifest = json.loads(archive.read("plugin.json"))
+                self.assertEqual(manifest["id"], FIXTURES["SLOT_PLUGIN_ID"])
+                self.assertIsNone(manifest["entry"])
+                self.assertEqual(manifest["permissions"], [])
+                self.assertEqual(len(manifest["component_slots"]), 1)
+                slot = manifest["component_slots"][0]
+                self.assertEqual(slot["slot_kind"], "media.tools")
+                view = json.loads(archive.read(slot["view"]))
+                self.assertEqual(view["kind"], "flow")
+                self.assertEqual(view["id"], "controls")
+                actions = {child["action"] for child in view["children"]}
+                self.assertEqual(actions, {"toggle_playback", "translate_track"})
+
+    def test_local_only_translator_fixture_has_valid_wasm_and_zero_network_caps(self):
+        with tempfile.TemporaryDirectory(prefix="iris-local-tr-fixture-") as tmp:
+            a = FIXTURES["build_local_only_translator_fixture"](Path(tmp) / "a")
+            b = FIXTURES["build_local_only_translator_fixture"](Path(tmp) / "b")
+            self.assertEqual(
+                hashlib.sha256(a.read_bytes()).hexdigest(),
+                hashlib.sha256(b.read_bytes()).hexdigest(),
+            )
+            with zipfile.ZipFile(a) as archive:
+                manifest = json.loads(archive.read("plugin.json"))
+                self.assertEqual(manifest["id"], FIXTURES["LOCAL_TRANSLATOR_PLUGIN_ID"])
+                self.assertEqual(manifest["entry"], "plugin.wasm")
+                self.assertEqual(manifest["permissions"], ["subtitle_translate"])
+                self.assertEqual(manifest["subtitle_transfer"]["mode"], "local_only")
+                self.assertEqual(manifest["subtitle_transfer"]["endpoints"], [])
+                wasm = archive.read("plugin.wasm")
+
+            sections = _parse_wasm_sections(wasm)
+            self.assertEqual(list(sections.keys()), [1, 2, 3, 5, 6, 7, 10, 11])
+            self.assertEqual(
+                _parse_wasm_imports(sections[2]),
+                [("iris_v2", "host_blob_new"), ("iris_v2", "host_blob_len")],
+            )
+            exports = _parse_wasm_exports(sections[7])
+            self.assertEqual(
+                set(exports.keys()),
+                {"memory", "iris_abi_version", "iris_alloc", "iris_dealloc", "iris_on_event"},
+            )
+            self.assertEqual(exports["memory"][0], 2)
+            for fn in ("iris_abi_version", "iris_alloc", "iris_dealloc", "iris_on_event"):
+                self.assertEqual(exports[fn][0], 0)
+
+    def test_window_interactions_cli_accepts_workbench_subtitle_and_movie(self):
+        parse_args = INTERACTIONS["parse_args"]
+        parsed = parse_args([
+            "--bin", "target/debug/iris",
+            "--workbench-subtitle", "target/plugin-v2/examples",
+            "--movie", "clip.mp4",
+        ])
+        self.assertEqual(parsed.workbench_subtitle, Path("target/plugin-v2/examples"))
+        self.assertEqual(parsed.movie, Path("clip.mp4"))
+
+        suite = parse_args([
+            "--bin", "target/debug/iris",
+            "--workbench-suite", "target/plugin-v2/examples",
+            "--movie", "clip.mp4",
+        ])
+        self.assertEqual(suite.workbench_suite, Path("target/plugin-v2/examples"))
+        self.assertEqual(suite.movie, Path("clip.mp4"))
+
+        with self.assertRaises(SystemExit):
+            parse_args(["--bin", "target/debug/iris", "--movie", "clip.mp4"])
+
+
+if __name__ == "__main__":
+    unittest.main()

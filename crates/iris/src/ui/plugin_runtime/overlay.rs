@@ -5,7 +5,7 @@ use super::super::{
 use crate::theme::ThemeTokens;
 use gpui::{
     AnyElement, App, ContentMask, Context, Entity, FontWeight, IntoElement, ParentElement, Rgba,
-    ShapedLine, SharedString, Styled, TextRun, Window, canvas, div, point, px, relative,
+    ShapedLine, SharedString, Styled, TextAlign, TextRun, Window, canvas, div, point, px, relative,
 };
 use iris_api::v2::enhance::{CueContent, CueLayout};
 use iris_plugin_host::{OverlayFrame, OverlayGlyphLease};
@@ -224,9 +224,23 @@ pub(in crate::ui) fn render_timed_overlay(
                                     bounds.origin.y + bounds.size.height * cue.y,
                                 );
                                 if has_bg {
-                                    let _ = line.paint_background(point, line_height, window, cx);
+                                    let _ = line.paint_background(
+                                        point,
+                                        line_height,
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
                                 }
-                                let _ = line.paint(point, line_height, window, cx);
+                                let _ = line.paint(
+                                    point,
+                                    line_height,
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
                             }
                         });
                     },

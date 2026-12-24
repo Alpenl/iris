@@ -115,7 +115,7 @@ impl TextInputState {
         }
     }
 
-    pub(super) fn mark_secret(&self) {
+    pub(in crate::ui) fn mark_secret(&self) {
         self.secret.set(true);
     }
 
@@ -214,7 +214,7 @@ impl TextInputState {
         self.selection_reversed = false;
     }
 
-    pub(super) fn select_word_at_display(&mut self, display_byte: usize) {
+    pub(in crate::ui) fn select_word_at_display(&mut self, display_byte: usize) {
         self.marked_range = None;
         if self.content.is_empty() {
             self.selected_range = 0..0;
@@ -310,7 +310,7 @@ impl TextInputState {
     }
 
     /// Copy without a selection copies the whole field. Cut requires a selection.
-    pub(super) fn clipboard_text(&self, whole_if_unselected: bool) -> Option<&str> {
+    pub(in crate::ui) fn clipboard_text(&self, whole_if_unselected: bool) -> Option<&str> {
         if self.secret.get() {
             return None;
         }
@@ -323,7 +323,7 @@ impl TextInputState {
         (!text.is_empty()).then_some(text)
     }
 
-    pub(super) fn native_text_for_range(
+    pub(in crate::ui) fn native_text_for_range(
         &self,
         requested: Range<usize>,
         adjusted: &mut Option<Range<usize>>,
@@ -401,8 +401,11 @@ impl TextInputState {
         let r = if !self.selected_range.is_empty() {
             self.clamped_range(self.selected_range.clone())
         } else {
-            let pos = self.selected_range.end;
-            self.grapheme_start(pos)..self.next_grapheme_boundary(pos)
+            let pos = self.clamped_boundary(self.selected_range.end);
+            if pos >= self.content.len() {
+                return;
+            }
+            pos..self.next_grapheme_boundary(pos)
         };
         self.replace_utf8(r, "");
     }
@@ -492,7 +495,7 @@ impl TextInputState {
         }
     }
 
-    pub(super) fn display_range(&self, content_range: &Range<usize>) -> Range<usize> {
+    pub(in crate::ui) fn display_range(&self, content_range: &Range<usize>) -> Range<usize> {
         let range = self.clamped_range(content_range.clone());
         self.display_offset(range.start)..self.display_offset(range.end)
     }
@@ -503,7 +506,7 @@ impl TextInputState {
 
     /// Maps a UTF-8 byte index in [`Self::display_text`] back to a grapheme boundary
     /// in `self.content`.
-    pub(super) fn content_offset_from_display(&self, display_byte: usize) -> usize {
+    pub(in crate::ui) fn content_offset_from_display(&self, display_byte: usize) -> usize {
         if self.secret.get() {
             let mask_len = '•'.len_utf8();
             let target_grapheme = display_byte.saturating_add(mask_len / 2) / mask_len;
@@ -533,7 +536,7 @@ impl TextInputState {
         }
     }
 
-    pub(super) fn set_cursor_from_display(&mut self, display_byte: usize, extend: bool) {
+    pub(in crate::ui) fn set_cursor_from_display(&mut self, display_byte: usize, extend: bool) {
         let pos = self.content_offset_from_display(display_byte);
         self.move_to(pos, extend);
     }
@@ -644,10 +647,6 @@ impl TextInputState {
     fn clamped_range(&self, r: Range<usize>) -> Range<usize> {
         let s = self.clamped_boundary(r.start);
         s..self.clamped_boundary(r.end).max(s)
-    }
-
-    fn grapheme_start(&self, pos: usize) -> usize {
-        self.prev_grapheme_boundary(pos.saturating_add(1))
     }
 
     fn prev_grapheme_boundary(&self, pos: usize) -> usize {
@@ -762,12 +761,19 @@ pub(in crate::ui) struct TextInputBuffers {
     pub(in crate::ui) form_fields: HashMap<String, TextInputState>,
     pub(in crate::ui) active_form_key: Option<String>,
     active_modal_tag: Option<(String, String)>,
+    /// Monotonic counter bumped whenever the plugin modal closes or switches identity
+    /// so closing and reopening the same `(plugin_id, modal_id)` resets modal scroll.
+    modal_session_gen: u64,
     // Last presented order lets a replacement field inherit the hidden input's
     // position even after the values controlling visibility have changed.
     modal_input_order: Vec<String>,
 }
 
 impl TextInputBuffers {
+    pub(in crate::ui) fn modal_session_gen(&self) -> u64 {
+        self.modal_session_gen
+    }
+
     pub(in crate::ui) fn is_focused_given(
         &self,
         search_focused: bool,
@@ -782,6 +788,7 @@ impl TextInputBuffers {
     pub(in crate::ui) fn clear_modal_fields(&mut self) {
         self.form_fields.retain(|k, _| !k.starts_with("modal:"));
         self.active_modal_tag = None;
+        self.modal_session_gen = self.modal_session_gen.wrapping_add(1);
         self.modal_input_order.clear();
         if self
             .active_form_key
@@ -945,6 +952,7 @@ impl TextInputBuffers {
         if !same {
             self.form_fields.retain(|k, _| !k.starts_with("modal:"));
             self.active_modal_tag = Some((pid.to_string(), modal.id.clone()));
+            self.modal_session_gen = self.modal_session_gen.wrapping_add(1);
         }
         let modal_prefix = format!("modal:{pid}:{}:", modal.id);
         let was_empty = self.active_form_key.is_none()
@@ -1202,6 +1210,15 @@ mod tests {
         input.replace_and_mark_utf16(None, "你\n🎬\t好", Some(2..4));
         assert_eq!(input.text(), "你🎬好");
         assert_eq!(input.range_to_utf16(&input.selected_range), 1..3);
+    }
+
+    #[test]
+    fn delete_forward_at_end_is_a_noop() {
+        let mut input = TextInputState::with_text("abc🎬");
+        input.move_end(false);
+        input.delete_forward();
+        assert_eq!(input.text(), "abc🎬");
+        assert_eq!(input.selected_range, input.text().len()..input.text().len());
     }
 
     #[test]

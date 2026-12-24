@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       photo_desktop:
-        description: Exercise isolated photo windows on the hosted desktops (requires working graphics)
+        description: Exercise isolated photo and workbench windows on the hosted desktops (requires working graphics)
         required: false
         type: boolean
         default: false
@@ -16,7 +16,9 @@ permissions:
   contents: read
 concurrency:
   group: checks-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && format('push-{0}', github.ref_name) || format('{0}-{1}', github.event_name, github.sha)) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+  # Keep every main push run complete so release gates can wait for a trusted
+  # result. PR runs still cancel when a newer commit supersedes them.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   IRIS_FUZZ_ITERATIONS: ${{ github.event_name == 'schedule' && '200000' || '2000' }}
   IRIS_FUZZ_SEED: ${{ github.run_id }}
@@ -137,6 +139,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: verified-official-plugins
+          overwrite: true
           path: |
             ${{ runner.temp }}/official-plugins/index.json
             ${{ runner.temp }}/official-plugins/*.irisplugin
@@ -216,10 +219,23 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B scripts/run-plugin-v2-ci.py --build-fixtures-only "$RUNNER_TEMP/wasm-fixtures"
+      - name: Generate a shared seekable clip for real workbench playback
+        if: github.event_name == 'workflow_dispatch' && inputs.photo_desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg > /dev/null; then
+            sudo apt-get update -q
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -y -v error -nostdin -f lavfi -i color=c=red:duration=100:size=256x144:rate=4 \
+            -an -c:v libx264 -g 4 -crf 28 -preset veryfast -pix_fmt yuv420p -movflags +faststart \
+            "$RUNNER_TEMP/wasm-fixtures/workbench.mp4"
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: v2-wasm-fixtures
+          overwrite: true
           path: ${{ runner.temp }}/wasm-fixtures
           if-no-files-found: error
           compression-level: 0
@@ -407,7 +423,7 @@ jobs:
           IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}/verified-official-plugins
           IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}/v2-wasm-fixtures
         run: python3 -B scripts/dev.py report --require-plugins --github-summary --format json --output target/v2-ci/acceptance.json
-      - name: Exercise real photo windows (manual only)
+      - name: Exercise real photo and workbench windows (manual only)
         if: github.event_name == 'workflow_dispatch' && inputs.photo_desktop
         timeout-minutes: 10
         uses: ./.github/actions/photo-desktop
@@ -598,14 +614,25 @@ jobs:
 
           sdk = Path(os.environ["RUNNER_TEMP"]) / "media-sdk"
           manifest = json.loads((sdk / "compliance/build-manifest.json").read_bytes())
-          exe = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug/iris.exe"
+          target_dir = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
+          exe = target_dir / "debug/iris.exe"
+          updater = target_dir / "debug/iris-updater.exe"
           with tempfile.TemporaryDirectory() as stage:
               try:
-                  graph = windows_dependencies(exe, sdk / "prefix", manifest, Path(stage), debug_executable=True)
+                  graph = windows_dependencies(
+                      exe,
+                      sdk / "prefix",
+                      manifest,
+                      Path(stage),
+                      debug_executable=True,
+                      standalone_executables=(updater,),
+                  )
               except RuntimeError:
                   print("Debug executable imports:", sorted(set(imports_pe(exe))))
+                  if updater.is_file():
+                      print("Debug updater imports:", sorted(set(imports_pe(updater))))
                   raise
-              print(f"Checked {len(graph)} Windows binaries, including the dynamically linked debug host.")
+              print(f"Checked {len(graph)} Windows binaries, including the dynamically linked debug host and iris-updater.exe.")
           PYTHON
       - name: Report acceptance coverage for this build
         if: ${{ !cancelled() && (steps.plugin_runtime.outcome == 'success' || steps.plugin_runtime.outcome == 'failure') }}
@@ -613,7 +640,7 @@ jobs:
           IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}\verified-official-plugins
           IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}\v2-wasm-fixtures
         run: python -B scripts/dev.py report --require-plugins --github-summary --format json --output target/v2-ci/acceptance.json
-      - name: Exercise real photo windows (manual only)
+      - name: Exercise real photo and workbench windows (manual only)
         if: github.event_name == 'workflow_dispatch' && inputs.photo_desktop
         timeout-minutes: 10
         uses: ./.github/actions/photo-desktop
@@ -636,7 +663,7 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_LTO: 'off'
           CARGO_PROFILE_RELEASE_DEBUG: '0'
-        run: cargo check --locked --release -p iris
+        run: cargo check --locked --release -p iris -p iris-updater
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         run: python -B scripts/check-project.py --future-incompat-report target/.future-incompat-report.json
       - name: Prune workspace artifacts before cache save

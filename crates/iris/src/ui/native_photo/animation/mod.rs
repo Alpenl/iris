@@ -13,7 +13,10 @@ use iris_core::photo::{FileVersion, Photo};
 use iris_core::player::Prepared;
 
 use super::{DecodeScope, Frame, PhotoRequest, WindowShell, platform};
-use crate::platform::{PhotoCharge, PhotoPixels};
+use crate::platform::{PhotoAllocError, PhotoCharge, PhotoPixels};
+
+const BUDGET_RETRY_LIMIT: u32 = 20;
+const BUDGET_RETRY_DELAY: Duration = Duration::from_millis(150);
 
 struct Stream {
     frames: decode::Frames,
@@ -68,12 +71,15 @@ impl Stream {
             // Unknown ICC data must not be silently retagged as sRGB.
             return None;
         }
-        let first = stream.advance(scope)?;
+        let (rgba, hold, stream) = stream.decode_next(scope)?;
+        let PublishOutcome::Ready(first) = stream.publish_rgba(rgba, hold) else {
+            return None;
+        };
         (scope.live() && version.matches_file(&file) && FileVersion::read(path)? == *version)
             .then_some(first)
     }
 
-    fn advance(mut self, scope: &DecodeScope) -> Option<Next> {
+    fn decode_next(mut self, scope: &DecodeScope) -> Option<(image::RgbaImage, Duration, Self)> {
         if !scope.live() {
             return None;
         }
@@ -85,21 +91,41 @@ impl Stream {
             image::DynamicImage::ImageRgba8(rgba),
             self.orientation,
         );
-        let pixels = platform::photo_from_rgba(image.into_rgba8())?;
+        Some((image.into_rgba8(), hold, self))
+    }
+
+    fn publish_rgba(self, rgba: image::RgbaImage, hold: Duration) -> PublishOutcome {
+        let pixels = match platform::try_photo_from_rgba(rgba) {
+            Ok(pixels) => pixels,
+            Err(PhotoAllocError::BudgetExhausted(rgba)) => {
+                return PublishOutcome::BudgetExhausted { stream: self, rgba };
+            }
+            Err(PhotoAllocError::Failed) => return PublishOutcome::Failed,
+        };
         #[cfg(windows)]
         let pixels = {
             let mut pixels = pixels;
-            Arc::get_mut(&mut pixels)?
-                .source_id
-                .clone_from(&self.source_id);
+            let Some(inner) = Arc::get_mut(&mut pixels) else {
+                return PublishOutcome::Failed;
+            };
+            inner.source_id.clone_from(&self.source_id);
             pixels
         };
-        Some(Next {
+        PublishOutcome::Ready(Next {
             pixels,
             hold,
             stream: self,
         })
     }
+}
+
+enum PublishOutcome {
+    Ready(Next),
+    BudgetExhausted {
+        stream: Stream,
+        rgba: image::RgbaImage,
+    },
+    Failed,
 }
 
 pub(in crate::ui) struct Decoded {
@@ -159,11 +185,22 @@ impl Clock {
     }
 }
 
+/// Explicit two-phase animation pipeline so toggling pause or hiding the
+/// surface can cancel a presentation timer without ever dropping the off-thread
+/// decoder task that owns [`Stream`].
+enum Stage {
+    /// Background task owns [`Stream`] and is decoding the next frame (kept alive for RAII cancellation).
+    Decoding { _task: Task<()> },
+    /// Next frame is decoded and awaiting presentation (`timer` is `None` when paused or covered).
+    Ready { next: Next, timer: Option<Task<()>> },
+    /// Transient handoff while presenting a frame before spawning the next decode.
+    Presenting,
+}
+
 pub(super) struct Animation {
     scope: DecodeScope,
     clock: Clock,
-    ready: Option<Next>,
-    task: Option<Task<()>>,
+    stage: Stage,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) shown: u64,
 }
@@ -181,10 +218,20 @@ impl Animation {
                 deadline: Instant::now() + hold,
                 remaining: None,
             },
-            ready: None,
-            task: None,
+            stage: Stage::Presenting,
             #[cfg(any(debug_assertions, feature = "devtools"))]
             shown: 1,
+        }
+    }
+
+    pub(super) fn is_paused(&self) -> bool {
+        self.clock.remaining.is_some()
+    }
+
+    /// Cancels any armed presentation timer without touching an in-flight background decode.
+    pub(super) fn pause_timer(&mut self) {
+        if let Stage::Ready { timer, .. } = &mut self.stage {
+            *timer = None;
         }
     }
 }
@@ -197,67 +244,94 @@ impl Drop for Animation {
 
 impl WindowShell {
     pub(in crate::ui) fn photo_animated(&self) -> bool {
-        self.photos.animation.is_some()
+        self.photos.animation().is_some()
     }
 
     pub(in crate::ui) fn photo_animation_paused(&self) -> bool {
-        self.photos
-            .animation
-            .as_ref()
-            .is_some_and(|a| a.clock.remaining.is_some())
+        self.photos.animation().is_some_and(Animation::is_paused)
     }
 
     pub(in crate::ui) fn install_native_photo(
         &mut self,
         decoded: Decoded,
         reusable: bool,
+        generation: Option<u64>,
         cx: &mut Context<Self>,
     ) {
-        self.photos.install((decoded.frame, decoded.hit), reusable);
+        self.photos
+            .install_for_generation((decoded.frame, decoded.hit), reusable, generation);
         if let Some((stream, hold)) = decoded.stream {
-            self.photos.animation = Some(Animation::new(&self.photos.scope, hold));
+            let animation = Animation::new(&self.photos.scope, hold);
+            self.photos.set_animation(Some(animation));
             self.decode_next_frame(stream, cx);
         }
     }
 
     pub(in crate::ui) fn toggle_photo_animation(&mut self, cx: &mut Context<Self>) {
-        let Some(animation) = &mut self.photos.animation else {
-            return;
+        let should_schedule = {
+            let Some(animation) = self.photos.animation_mut() else {
+                return;
+            };
+            animation.clock.toggle(Instant::now());
+            animation.pause_timer();
+            matches!(animation.stage, Stage::Ready { .. })
         };
-        animation.clock.toggle(Instant::now());
-        if animation.ready.is_some() {
-            // Discard only a pending timer, never the in-flight decoder.
-            animation.task = None;
+        if should_schedule {
             self.schedule_next_frame(cx);
         }
         self.notify_ui(cx);
     }
 
     fn decode_next_frame(&mut self, stream: Stream, cx: &mut Context<Self>) {
-        let Some(animation) = &mut self.photos.animation else {
+        let Some(scope) = self.photos.animation().map(|a| a.scope.clone()) else {
             return;
         };
-        let scope = animation.scope.clone();
-        animation.task = Some(cx.spawn(async move |this, cx| {
+        let bg = cx.background_executor().clone();
+        let task = cx.spawn(async move |this, cx| {
             let worker = scope.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let _guard = worker.lock.lock().await;
-                    stream.advance(&worker)
+                    let decoded = {
+                        let _guard = worker.lock.lock().await;
+                        stream.decode_next(&worker)
+                    };
+                    let (mut rgba, hold, mut stream) = decoded?;
+                    let mut attempts = 0;
+                    loop {
+                        if !worker.live() {
+                            return None;
+                        }
+                        match stream.publish_rgba(rgba, hold) {
+                            PublishOutcome::Ready(next) => return Some(next),
+                            PublishOutcome::BudgetExhausted {
+                                stream: returned_stream,
+                                rgba: returned,
+                            } if attempts < BUDGET_RETRY_LIMIT => {
+                                stream = returned_stream;
+                                rgba = returned;
+                                attempts += 1;
+                                // Wait outside `worker.lock` so other decodes and teardown proceed.
+                                bg.timer(BUDGET_RETRY_DELAY).await;
+                            }
+                            PublishOutcome::BudgetExhausted { .. } | PublishOutcome::Failed => {
+                                return None;
+                            }
+                        }
+                    }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if !scope.live() {
                     return;
                 }
-                let Some(animation) = &mut this.photos.animation else {
+                if this.photos.animation().is_none() {
                     return;
-                };
+                }
                 let Some(next) = result else {
                     // Retain the last valid frame. Reopening a damaged sequence
                     // on every tick would hide the error and spin the decoder.
-                    this.photos.animation = None;
+                    this.photos.stop_animation();
                     this.show_toast(
                         this.ui_locale().pick(
                             "动图解码中断，已保留最后一帧",
@@ -268,58 +342,82 @@ impl WindowShell {
                     this.notify_ui(cx);
                     return;
                 };
-                animation.ready = Some(next);
-                animation.task = None;
+                if let Some(animation) = this.photos.animation_mut() {
+                    animation.stage = Stage::Ready { next, timer: None };
+                }
                 this.schedule_next_frame(cx);
             });
-        }));
+        });
+        if let Some(animation) = self.photos.animation_mut() {
+            animation.stage = Stage::Decoding { _task: task };
+        }
     }
 
     pub(super) fn schedule_next_frame(&mut self, cx: &mut Context<Self>) {
-        let Some(animation) = &mut self.photos.animation else {
-            return;
-        };
-        if animation.task.is_some()
-            || animation.clock.remaining.is_some()
-            || animation.ready.is_none()
-        {
+        if self.photo_surface_covered() {
+            self.photos.pause_animation_timer();
             return;
         }
-        let delay = animation
-            .clock
-            .deadline
-            .saturating_duration_since(Instant::now());
-        let scope = animation.scope.clone();
-        animation.task = Some(cx.spawn(async move |this, cx| {
+        let (delay, scope) = {
+            let Some(animation) = self.photos.animation() else {
+                return;
+            };
+            if animation.is_paused() {
+                return;
+            }
+            let Stage::Ready { timer: None, .. } = &animation.stage else {
+                return;
+            };
+            (
+                animation
+                    .clock
+                    .deadline
+                    .saturating_duration_since(Instant::now()),
+                animation.scope.clone(),
+            )
+        };
+        let timer_task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |this, cx| {
                 if !scope.live() {
                     return;
                 }
-                let covered = this.photo_open_failed();
-                let Some(animation) = &mut this.photos.animation else {
-                    return;
+                let covered = this.photo_surface_covered();
+                let next = {
+                    let Some(animation) = this.photos.animation_mut() else {
+                        return;
+                    };
+                    animation.pause_timer();
+                    if covered || animation.is_paused() {
+                        return;
+                    }
+                    match std::mem::replace(&mut animation.stage, Stage::Presenting) {
+                        Stage::Ready { next, .. } => next,
+                        other => {
+                            animation.stage = other;
+                            return;
+                        }
+                    }
                 };
-                animation.task = None;
-                if covered || animation.clock.remaining.is_some() {
+                if !this.photos.replace_active_pixels(next.pixels) {
                     return;
                 }
-                let Some(next) = animation.ready.take() else {
-                    return;
-                };
-                let Some(frame) = &mut this.photos.current else {
-                    return;
-                };
-                frame.pixels = next.pixels;
-                animation.clock.present(Instant::now(), next.hold);
-                #[cfg(any(debug_assertions, feature = "devtools"))]
-                {
-                    animation.shown += 1;
+                if let Some(animation) = this.photos.animation_mut() {
+                    animation.clock.present(Instant::now(), next.hold);
+                    #[cfg(any(debug_assertions, feature = "devtools"))]
+                    {
+                        animation.shown += 1;
+                    }
                 }
                 this.sync_native_photo(cx);
                 this.decode_next_frame(next.stream, cx);
             });
-        }));
+        });
+        if let Some(animation) = self.photos.animation_mut()
+            && let Stage::Ready { timer, .. } = &mut animation.stage
+        {
+            *timer = Some(timer_task);
+        }
     }
 }
 
@@ -331,18 +429,26 @@ mod tests {
     fn clearing_history_cancels_only_uncommitted_work() {
         let mut photos = super::super::NativePhotos::default();
         let pending = photos.scope.clone();
+        let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/preview/plain.jxl");
+        let frame = Frame {
+            path: std::path::PathBuf::from("anim.gif"),
+            version: FileVersion::read(&sample).unwrap(),
+            pixels: platform::photo_from_rgba(image::RgbaImage::new(1, 1)).unwrap(),
+            animated: true,
+        };
+        photos.install((frame, false), true);
         let mut animation = Animation::new(&pending, Duration::from_secs(1));
         animation.clock.toggle(Instant::now());
         let paused = animation.clock.remaining;
         let foreground = animation.scope.clone();
         assert!(Arc::ptr_eq(&pending.lock, &foreground.lock));
-        photos.animation = Some(animation);
-        photos.reusable = true;
+        photos.set_animation(Some(animation));
         photos.clear_history();
         assert!(!pending.live());
-        assert!(!photos.reusable);
+        assert!(!photos.is_reusable());
         assert!(foreground.live());
-        assert_eq!(photos.animation.as_ref().unwrap().clock.remaining, paused);
+        assert_eq!(photos.animation().unwrap().clock.remaining, paused);
 
         let replacement = photos.scope.clone();
         photos.cancel();
@@ -350,7 +456,7 @@ mod tests {
         assert!(foreground.live());
         photos.clear_viewer();
         assert!(!foreground.live());
-        assert!(photos.animation.is_none());
+        assert!(photos.animation().is_none());
     }
 
     #[test]

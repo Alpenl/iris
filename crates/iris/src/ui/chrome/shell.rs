@@ -6,7 +6,7 @@ use iris_app::{
     resolve_responsive_sidebar_width, resolve_sidebar_layout_mode, sidebar_is_narrow_at,
 };
 use iris_core::library::Kind;
-use iris_core::settings::{DEFAULT_WINDOW_SIZE, DockStyle, WindowFrame};
+use iris_core::settings::{DEFAULT_WINDOW_SIZE, DockStyle, TimelineVisibility, WindowFrame};
 
 use crate::ui::WindowShell;
 use crate::ui::controls::FLOATING_DOCK_MAX_W;
@@ -17,6 +17,20 @@ pub(in crate::ui) enum TitlebarState {
     Docked,
     OverlayHover,
     Hidden,
+}
+
+/// Runtime bottom playback dock placement derived from [`EffectiveShellConfig`]
+/// and live media / overlay suppression state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum DockState {
+    /// No active media (or suppressed by custom workbench, photo gallery, or bottom drawer).
+    Hidden,
+    /// Flex-docked sibling below `#video` (`DockStyle::Standard` + `TimelineVisibility::Always`
+    /// while windowed), reserving layout height so media scales above the bar with zero overlap.
+    /// In fullscreen, the dock switches to [`DockState::Overlay`] so video fills the screen.
+    Docked,
+    /// Overlaid on top of `#video` (fullscreen, `DockStyle::Floating`, or `TimelineVisibility::Auto`/`Never`).
+    Overlay,
 }
 
 /// Resolved outer geometry of a floating / hover playback dock overlay.
@@ -30,11 +44,22 @@ pub(in crate::ui) struct FloatingDockGeometry {
     pub(in crate::ui) capsule: bool,
 }
 
+impl FloatingDockGeometry {
+    /// Edge-flush full-width geometry used when the Standard bar is flow-docked below `#video`.
+    pub(in crate::ui) const EDGE_FLUSH: Self = Self {
+        margin_bottom: 0.0,
+        margin_x: 0.0,
+        max_width: None,
+        capsule: false,
+    };
+}
+
 /// Orthogonal runtime presentation flags derived from [`EffectiveShellConfig`] plus
-/// live window state (`fullscreen`, `has_media`, `sidebar_docked`).
+/// live window state (`fullscreen`, `has_media`, `sidebar_docked`, `dock_suppressed`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::ui) struct ShellPresentation {
     pub(in crate::ui) titlebar: TitlebarState,
+    pub(in crate::ui) dock: DockState,
     pub(in crate::ui) has_media: bool,
     pub(in crate::ui) floating_dock: FloatingDockGeometry,
     pub(in crate::ui) viewport_drag_window: bool,
@@ -42,6 +67,15 @@ pub(in crate::ui) struct ShellPresentation {
 }
 
 impl ShellPresentation {
+    /// The hidden macOS fullscreen header reveals the filename chip instead.
+    pub(super) fn top_hover_height(self, t: &crate::theme::ThemeTokens) -> gpui::Pixels {
+        if self.titlebar == TitlebarState::Hidden {
+            t.control_h_md + gpui::px(crate::theme::FLOAT_GAP + 12.)
+        } else {
+            t.titlebar_h + gpui::px(8.)
+        }
+    }
+
     /// Relative to the video. A docked titlebar has already moved the video down.
     /// Reserve the entire hover area so the inspector never moves under the pointer.
     pub(in crate::ui) fn inspector_top(
@@ -49,12 +83,15 @@ impl ShellPresentation {
         fullscreen: bool,
         t: &crate::theme::ThemeTokens,
     ) -> f32 {
-        if fullscreen {
-            crate::theme::FLOAT_GAP + (f32::from(t.control_h_md) + 8.).max(36.)
-        } else if self.titlebar == TitlebarState::OverlayHover {
+        let top = if self.titlebar == TitlebarState::OverlayHover {
             f32::from(t.titlebar_h) + 12.
         } else {
             12.
+        };
+        if fullscreen {
+            top.max(crate::theme::FLOAT_GAP + (f32::from(t.control_h_md) + 8.).max(36.))
+        } else {
+            top
         }
     }
 }
@@ -84,37 +121,96 @@ pub(in crate::ui) fn resolve_floating_dock_geometry(
     }
 }
 
+/// Single-source-of-truth placement rule for the bottom playback bar:
+/// - Hidden on empty home state or when suppressed by a custom plugin workbench, photo gallery,
+///   or bottom sidebar drawer.
+/// - Flex-docked below `#video` iff windowed AND `DockStyle::Standard` AND
+///   `TimelineVisibility::Always`.
+/// - Overlaid on `#video` in fullscreen (auto-hide on bottom-edge hover), for
+///   `DockStyle::Floating` (any visibility), and for `TimelineVisibility::Auto`/`Never`.
+pub(in crate::ui) const fn resolve_dock_state(
+    shell: EffectiveShellConfig,
+    fullscreen: bool,
+    has_media: bool,
+    dock_suppressed: bool,
+) -> DockState {
+    if !has_media || dock_suppressed {
+        DockState::Hidden
+    } else if !fullscreen
+        && matches!(shell.dock_style, DockStyle::Standard)
+        && matches!(shell.timeline_visibility, TimelineVisibility::Always)
+    {
+        DockState::Docked
+    } else {
+        DockState::Overlay
+    }
+}
+
 /// Resolves orthogonal titlebar, dock, divider, and drag-window presentation flags.
 pub(in crate::ui) fn resolve_shell_presentation(
     shell: EffectiveShellConfig,
     fullscreen: bool,
     has_media: bool,
     sidebar_docked: bool,
+    dock_suppressed: bool,
 ) -> ShellPresentation {
     // While browsing, the same header spans the sidebar and the player. Over media
     // alone it is an overlay, so revealing it never changes the video surface.
-    let titlebar = if fullscreen {
+    // macOS provides its own fullscreen controls. Windows needs the Iris header
+    // even for the standard frame, without reserving any video layout height.
+    let titlebar = if fullscreen && !crate::platform::IS_WINDOWS {
         TitlebarState::Hidden
-    } else if shell.frame == WindowFrame::Frameless && has_media && !sidebar_docked {
+    } else if fullscreen || (shell.frame == WindowFrame::Frameless && has_media && !sidebar_docked)
+    {
         TitlebarState::OverlayHover
     } else {
         TitlebarState::Docked
     };
+    let dock = resolve_dock_state(shell, fullscreen, has_media, dock_suppressed);
+    let floating_dock = if dock == DockState::Docked {
+        FloatingDockGeometry::EDGE_FLUSH
+    } else {
+        resolve_floating_dock_geometry(shell)
+    };
     ShellPresentation {
         titlebar,
+        dock,
         has_media,
-        floating_dock: resolve_floating_dock_geometry(shell),
-        viewport_drag_window: !fullscreen && shell.frame == WindowFrame::Frameless,
+        floating_dock,
+        viewport_drag_window: !fullscreen,
         hide_dividers: shell.hide_dividers,
     }
 }
 
+/// Computes `(chrome_w, chrome_h)` consumed by docked host chrome (docked sidebar,
+/// docked titlebar, and flow-docked bottom bar) for Fit-to-Video window sizing.
+pub(in crate::ui) fn compute_fit_chrome_insets(
+    pres: ShellPresentation,
+    docked_sidebar: bool,
+    sidebar_w: f32,
+    titlebar_h: f32,
+    dock_h: f32,
+) -> (f32, f32) {
+    let width = if docked_sidebar { sidebar_w } else { 0. };
+    let mut height = if pres.titlebar == TitlebarState::Docked {
+        titlebar_h
+    } else {
+        0.
+    };
+    if pres.dock == DockState::Docked && dock_h.is_finite() && dock_h > 0. {
+        height += dock_h;
+    }
+    (width, height)
+}
+
 /// Returns whether `hide_check` needs to keep polling `platform::is_cursor_inside_window` while
 /// `titlebar_hover` is active in an overlay or the macOS window control group:
-/// - macOS: GPUI 0.2.2 normal `NSWindow` has no `NSTrackingArea` for `mouseExited:`.
+/// - macOS: GPUI 0.3.0 installs an `NSTrackingArea` on `contentView` for live `MouseExitEvent`,
+///   while native screen coordinates also cover exits through the traffic-light/pin group
+///   and a pointer on a different display when the fullscreen window remains active.
 /// - Windows: `WindowControlArea` caption buttons are Win32 non-client areas (`HTMINBUTTON` /
-///   `HTMAXBUTTON` / `HTCLOSE`), and GPUI 0.2.2's single `hovered` flag flips on client↔NC
-///   transitions without dispatching `MouseExitEvent`, so exiting through the top or right
+///   `HTMAXBUTTON` / `HTCLOSE`), and GPUI 0.3.0's `WM_MOUSELEAVE` / `WM_NCMOUSELEAVE` handler
+///   updates `hovered` without dispatching `MouseExitEvent`, so exiting through the top or right
 ///   window edge relies on polling live cursor bounds via `platform::is_cursor_inside_window`.
 pub(super) fn should_poll_titlebar_hover(
     presentation: ShellPresentation,
@@ -147,10 +243,48 @@ impl WindowShell {
         )
     }
 
+    #[inline]
+    fn dock_suppressed(&self) -> bool {
+        self.app.active_custom_workbench().is_some()
+            || self.gallery_open()
+            || self.bottom_drawer_open()
+    }
+
+    /// True when the bottom control bar is mounted as a flex-docked sibling below `#video`
+    /// (windowed `DockStyle::Standard` + `TimelineVisibility::Always` with active media, outside
+    /// custom workbenches, photo gallery, and bottom drawer).
+    pub(in crate::ui) fn dock_is_flow_docked(&self) -> bool {
+        self.shell_presentation().dock == DockState::Docked
+    }
+
     pub(in crate::ui) fn visible_dock_kind(&self) -> Option<Kind> {
-        self.playback_view().kind().filter(|_| {
-            self.chrome.dock_revealed && !self.gallery_open() && !self.bottom_drawer_open()
-        })
+        let pres = self.shell_presentation();
+        match pres.dock {
+            DockState::Hidden => None,
+            DockState::Docked => self.playback_view().kind(),
+            DockState::Overlay => self.playback_view().kind().filter(|_| {
+                self.chrome.dock_revealed
+                    || (!self.is_fullscreen()
+                        && self.effective_shell_config().timeline_visibility
+                            == TimelineVisibility::Always)
+            }),
+        }
+    }
+
+    /// Media kind rendered in the flex-docked bottom bar below `#video`.
+    /// Strictly mutually exclusive with [`Self::overlay_dock_kind`].
+    pub(in crate::ui) fn flow_docked_dock_kind(&self) -> Option<Kind> {
+        (self.shell_presentation().dock == DockState::Docked)
+            .then(|| self.playback_view().kind())
+            .flatten()
+    }
+
+    /// Media kind rendered in the overlaid bottom bar inside `#video`.
+    /// Strictly mutually exclusive with [`Self::flow_docked_dock_kind`].
+    pub(in crate::ui) fn overlay_dock_kind(&self) -> Option<Kind> {
+        (self.shell_presentation().dock == DockState::Overlay)
+            .then(|| self.visible_dock_kind())
+            .flatten()
     }
 
     pub(in crate::ui) fn dock_is_visible(&self) -> bool {
@@ -158,15 +292,20 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn bottom_drawer_open(&self) -> bool {
-        self.sidebar_is_bottom_drawer() && self.overlays.dir_popup.is_open()
+        self.app.active_custom_workbench().is_none()
+            && self.sidebar_is_bottom_drawer()
+            && self.overlays.dir_popup.is_open()
+    }
+
+    /// True when the sidebar is currently open as a floating overlay (`dir_popup`) rather than docked.
+    pub(in crate::ui) fn floating_sidebar_open(&self) -> bool {
+        self.app.active_custom_workbench().is_none()
+            && !self.docked_sidebar_open()
+            && self.overlays.dir_popup.is_open()
     }
 
     pub(in crate::ui) fn sidebar_is_visible(&self) -> bool {
-        if self.sidebar_floats() {
-            self.overlays.dir_popup.is_open()
-        } else {
-            self.settings().directory_open
-        }
+        self.docked_sidebar_open() || self.floating_sidebar_open()
     }
 
     pub(in crate::ui) fn docked_sidebar_width(&self, viewport_w: f32) -> f32 {
@@ -192,6 +331,7 @@ impl WindowShell {
             self.is_fullscreen(),
             self.playback_view().kind().is_some(),
             self.docked_sidebar_open(),
+            self.dock_suppressed(),
         )
     }
 
@@ -217,19 +357,19 @@ impl WindowShell {
 
     /// Dismisses an open floating / bottom drawer sidebar (e.g. on scrim click or starting playback).
     pub(in crate::ui) fn dismiss_floating_sidebar_if_open(&mut self, cx: &mut Context<Self>) {
-        if self.sidebar_floats() && self.overlays.dir_popup.is_open() {
-            self.cancel_inline_plugin_form(None, cx);
+        if self.floating_sidebar_open() {
             self.overlays.dir_popup = super::DirectoryPopup::Hidden;
-            self.catalog_ui.sidebar_kb_active = false;
-            self.catalog_ui.source_tab_dropdown_open = false;
-            self.sync_view_timer(cx);
+            self.cancel_edge_hover_dwell();
+            self.on_sidebar_hidden(None, cx);
             self.notify_ui(cx);
         }
     }
 
     /// The sidebar is open and docked beside the video, taking layout width.
     pub(in crate::ui) fn docked_sidebar_open(&self) -> bool {
-        !self.sidebar_floats() && self.settings().directory_open
+        self.app.active_custom_workbench().is_none()
+            && !self.sidebar_floats()
+            && self.settings().directory_open
     }
 
     /// Rendered logical width of the sidebar body (full viewport width for bottom drawer).
@@ -244,7 +384,10 @@ impl WindowShell {
         if mode.is_bottom_drawer() {
             live_vw
         } else {
-            self.effective_sidebar_width_for(live_vw, mode.is_floating())
+            self.effective_sidebar_width_for(
+                live_vw,
+                mode.is_floating() || self.floating_sidebar_open(),
+            )
         }
     }
 
@@ -343,12 +486,14 @@ mod tests {
     use iris_api::{UiShellSpec, UiThemeSpec};
     use iris_app::{EffectiveShellConfig, SidebarWidthParams, resolve_responsive_sidebar_width};
     use iris_core::settings::{
-        DockStyle, FitWindowToVideoPreference, Settings, SidebarRowDensity, WindowFrame,
+        DockStyle, FitWindowToVideoPreference, Settings, SidebarRowDensity, TimelineVisibility,
+        WindowFrame,
     };
 
     use super::{
-        FloatingDockGeometry, TitlebarState, compute_dock_available_width,
-        resolve_floating_dock_geometry, resolve_shell_presentation, should_poll_titlebar_hover,
+        DockState, FloatingDockGeometry, TitlebarState, compute_dock_available_width,
+        compute_fit_chrome_insets, resolve_dock_state, resolve_floating_dock_geometry,
+        resolve_shell_presentation, should_poll_titlebar_hover,
     };
     use crate::ui::controls::FLOATING_DOCK_MAX_W;
 
@@ -365,7 +510,7 @@ mod tests {
             for open in [false, true] {
                 for frame in [WindowFrame::Frameless, WindowFrame::Standard] {
                     let config = EffectiveShellConfig::preset(frame, DockStyle::Floating);
-                    let pres = resolve_shell_presentation(config, false, true, open);
+                    let pres = resolve_shell_presentation(config, false, true, open, false);
                     let video_y = if pres.titlebar == TitlebarState::Docked {
                         caption_bottom
                     } else {
@@ -377,6 +522,18 @@ mod tests {
                         caption_bottom + 24.,
                         "{size:?} {frame:?} sidebar={open}"
                     );
+                    let fullscreen = resolve_shell_presentation(config, true, true, open, false);
+                    if crate::platform::IS_WINDOWS {
+                        assert!(
+                            fullscreen.inspector_top(true, &tokens) * 2. >= caption_bottom + 24.
+                        );
+                        assert!(fullscreen.top_hover_height(&tokens) >= tokens.titlebar_h);
+                    } else {
+                        assert_eq!(
+                            fullscreen.top_hover_height(&tokens),
+                            tokens.control_h_md + gpui::px(crate::theme::FLOAT_GAP + 12.)
+                        );
+                    }
                 }
             }
         }
@@ -389,7 +546,7 @@ mod tests {
                 let config = EffectiveShellConfig::preset(frame, dock);
                 for media in [false, true] {
                     for sidebar in [false, true] {
-                        let pres = resolve_shell_presentation(config, false, media, sidebar);
+                        let pres = resolve_shell_presentation(config, false, media, sidebar, false);
                         let overlay = frame == WindowFrame::Frameless && media && !sidebar;
                         assert_eq!(
                             pres.titlebar,
@@ -399,7 +556,7 @@ mod tests {
                                 TitlebarState::Docked
                             }
                         );
-                        assert_eq!(pres.viewport_drag_window, frame == WindowFrame::Frameless);
+                        assert!(pres.viewport_drag_window);
                         assert_eq!(pres.has_media, media);
                         assert_eq!(pres.floating_dock.capsule, dock == DockStyle::Floating);
                         assert_eq!(
@@ -407,10 +564,22 @@ mod tests {
                             overlay || crate::platform::IS_MACOS
                         );
                         assert!(!should_poll_titlebar_hover(pres, false));
-                        let fullscreen = resolve_shell_presentation(config, true, media, sidebar);
-                        assert_eq!(fullscreen.titlebar, TitlebarState::Hidden);
+                        let fullscreen =
+                            resolve_shell_presentation(config, true, media, sidebar, false);
+                        assert_eq!(
+                            fullscreen.titlebar,
+                            if crate::platform::IS_WINDOWS {
+                                TitlebarState::OverlayHover
+                            } else {
+                                TitlebarState::Hidden
+                            }
+                        );
                         assert!(!fullscreen.viewport_drag_window);
-                        assert!(!should_poll_titlebar_hover(fullscreen, true));
+                        assert_eq!(
+                            should_poll_titlebar_hover(fullscreen, true),
+                            crate::platform::IS_WINDOWS
+                        );
+                        assert!(!should_poll_titlebar_hover(fullscreen, false));
                     }
                 }
             }
@@ -501,5 +670,179 @@ mod tests {
         assert_eq!(base(280.0, false, 1280.0), 280.0);
         assert_eq!(base(280.0, true, 1280.0), 301.0);
         assert_eq!(base(310.0, false, 1280.0), 310.0);
+    }
+
+    #[test]
+    fn dock_flow_docks_only_for_standard_always_with_active_unsuppressed_media() {
+        for frame in [WindowFrame::Standard, WindowFrame::Frameless] {
+            for dock_style in [DockStyle::Standard, DockStyle::Floating] {
+                for vis in [
+                    TimelineVisibility::Auto,
+                    TimelineVisibility::Always,
+                    TimelineVisibility::Never,
+                ] {
+                    let mut config = EffectiveShellConfig::preset(frame, dock_style);
+                    config.timeline_visibility = vis;
+                    for fullscreen in [false, true] {
+                        for has_media in [false, true] {
+                            for sidebar_docked in [false, true] {
+                                for dock_suppressed in [false, true] {
+                                    let expected = if !has_media || dock_suppressed {
+                                        DockState::Hidden
+                                    } else if !fullscreen
+                                        && dock_style == DockStyle::Standard
+                                        && vis == TimelineVisibility::Always
+                                    {
+                                        DockState::Docked
+                                    } else {
+                                        DockState::Overlay
+                                    };
+                                    assert_eq!(
+                                        resolve_dock_state(
+                                            config,
+                                            fullscreen,
+                                            has_media,
+                                            dock_suppressed
+                                        ),
+                                        expected,
+                                        "frame={frame:?} dock={dock_style:?} vis={vis:?} fs={fullscreen} media={has_media} sup={dock_suppressed}"
+                                    );
+                                    let pres = resolve_shell_presentation(
+                                        config,
+                                        fullscreen,
+                                        has_media,
+                                        sidebar_docked,
+                                        dock_suppressed,
+                                    );
+                                    assert_eq!(pres.dock, expected);
+                                    if expected == DockState::Docked {
+                                        assert_eq!(
+                                            pres.floating_dock,
+                                            FloatingDockGeometry::EDGE_FLUSH
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flow_docked_bar_ignores_plugin_capsule_hints_and_uses_full_player_width() {
+        let capsule_spec = UiThemeSpec {
+            shell: Some(UiShellSpec {
+                floating_dock_max_width: Some(720.0),
+                dock_margin: Some(16.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let always_std = Settings {
+            dock_style: DockStyle::Standard,
+            timeline_visibility: TimelineVisibility::Always,
+            ..Settings::default()
+        };
+        let cfg = EffectiveShellConfig::resolve(&always_std, Some(&capsule_spec));
+        let pres = resolve_shell_presentation(cfg, false, true, false, false);
+        assert_eq!(pres.dock, DockState::Docked);
+        assert_eq!(pres.floating_dock, FloatingDockGeometry::EDGE_FLUSH);
+        assert_eq!(
+            compute_dock_available_width(1400.0, 260.0, pres.floating_dock),
+            1140.0
+        );
+
+        // Switching to `Auto` restores the theme's floating overlay capsule geometry.
+        let auto_std = Settings {
+            dock_style: DockStyle::Standard,
+            timeline_visibility: TimelineVisibility::Auto,
+            ..Settings::default()
+        };
+        let auto_cfg = EffectiveShellConfig::resolve(&auto_std, Some(&capsule_spec));
+        let auto_pres = resolve_shell_presentation(auto_cfg, false, true, false, false);
+        assert_eq!(auto_pres.dock, DockState::Overlay);
+        assert!(auto_pres.floating_dock.capsule);
+        assert_eq!(auto_pres.floating_dock.margin_bottom, 16.0);
+        assert_eq!(auto_pres.floating_dock.max_width, Some(720.0));
+    }
+
+    #[test]
+    fn fit_chrome_insets_include_flow_docked_bar_and_omit_overlaid_or_hidden_docks() {
+        let titlebar_h = 32.0;
+        let dock_h = 58.0;
+        let sidebar_w = 260.0;
+
+        let make_cfg = |frame, dock_style, vis| {
+            let mut cfg = EffectiveShellConfig::preset(frame, dock_style);
+            cfg.timeline_visibility = vis;
+            cfg
+        };
+
+        // 1. Standard + Always + active media: adds docked bar height in both Standard & Frameless.
+        let std_always = make_cfg(
+            WindowFrame::Standard,
+            DockStyle::Standard,
+            TimelineVisibility::Always,
+        );
+        let pres = resolve_shell_presentation(std_always, false, true, false, false);
+        assert_eq!(
+            compute_fit_chrome_insets(pres, false, sidebar_w, titlebar_h, dock_h),
+            (0.0, titlebar_h + dock_h)
+        );
+        let pres_sb = resolve_shell_presentation(std_always, false, true, true, false);
+        assert_eq!(
+            compute_fit_chrome_insets(pres_sb, true, sidebar_w, titlebar_h, dock_h),
+            (sidebar_w, titlebar_h + dock_h)
+        );
+
+        let frameless_always = make_cfg(
+            WindowFrame::Frameless,
+            DockStyle::Standard,
+            TimelineVisibility::Always,
+        );
+        let pres_fl = resolve_shell_presentation(frameless_always, false, true, false, false);
+        assert_eq!(pres_fl.titlebar, TitlebarState::OverlayHover);
+        assert_eq!(pres_fl.dock, DockState::Docked);
+        assert_eq!(
+            compute_fit_chrome_insets(pres_fl, false, sidebar_w, titlebar_h, dock_h),
+            (0.0, dock_h)
+        );
+
+        // 2. Empty home state (`has_media = false`) or suppressed (custom workbench): omits dock_h.
+        let pres_empty = resolve_shell_presentation(std_always, false, false, false, false);
+        assert_eq!(
+            compute_fit_chrome_insets(pres_empty, false, sidebar_w, titlebar_h, dock_h),
+            (0.0, titlebar_h)
+        );
+        let pres_wb = resolve_shell_presentation(std_always, false, true, false, true);
+        assert_eq!(
+            compute_fit_chrome_insets(pres_wb, false, sidebar_w, titlebar_h, dock_h),
+            (0.0, titlebar_h)
+        );
+
+        // 3. Overlaid configurations (`Standard + Auto`, `Standard + Never`, `Floating + Always/Auto`): omit dock_h.
+        for (dock_style, vis) in [
+            (DockStyle::Standard, TimelineVisibility::Auto),
+            (DockStyle::Standard, TimelineVisibility::Never),
+            (DockStyle::Floating, TimelineVisibility::Always),
+            (DockStyle::Floating, TimelineVisibility::Auto),
+        ] {
+            let cfg = make_cfg(WindowFrame::Standard, dock_style, vis);
+            let pres_ov = resolve_shell_presentation(cfg, false, true, false, false);
+            assert_eq!(pres_ov.dock, DockState::Overlay);
+            assert_eq!(
+                compute_fit_chrome_insets(pres_ov, false, sidebar_w, titlebar_h, dock_h),
+                (0.0, titlebar_h)
+            );
+
+            let fl_cfg = make_cfg(WindowFrame::Frameless, dock_style, vis);
+            let pres_fl_ov = resolve_shell_presentation(fl_cfg, false, true, false, false);
+            assert_eq!(
+                compute_fit_chrome_insets(pres_fl_ov, false, sidebar_w, titlebar_h, dock_h),
+                (0.0, 0.0)
+            );
+        }
     }
 }

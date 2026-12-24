@@ -88,11 +88,25 @@ fn probe_macos_scutil() -> Option<OsProxySnapshot> {
     Some(parse_macos_scutil_output(&text))
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn resolve_windows_reg_exe(
+    system_root: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    let root = system_root.filter(|raw| !raw.is_empty())?;
+    let root_path = std::path::Path::new(root);
+    if !root_path.is_absolute() {
+        return None;
+    }
+    let candidate = root_path.join("System32").join("reg.exe");
+    candidate.is_file().then_some(candidate)
+}
+
 #[cfg(target_os = "windows")]
 fn probe_windows_registry() -> Option<OsProxySnapshot> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("reg.exe")
+    let reg_exe = resolve_windows_reg_exe(std::env::var_os("SystemRoot").as_deref())?;
+    let out = std::process::Command::new(reg_exe)
         .args([
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
@@ -152,12 +166,20 @@ fn probe_windows_registry() -> Option<OsProxySnapshot> {
 
 #[cfg(target_os = "linux")]
 fn probe_linux_kioslaverc() -> Option<OsProxySnapshot> {
+    // KDE's proxy file is user-controlled configuration. Keep malformed or
+    // unexpectedly large files from turning proxy discovery into an unbounded
+    // allocation, while preserving the best-effort probe semantics.
+    const MAX_KIOSLAVERC_BYTES: usize = 1024 * 1024;
     let config_dir = std::env::var_os("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
         })?;
-    let text = std::fs::read_to_string(config_dir.join("kioslaverc")).ok()?;
+    let text = crate::fs_util::read_regular_utf8_bounded(
+        &config_dir.join("kioslaverc"),
+        MAX_KIOSLAVERC_BYTES,
+    )
+    .ok()??;
     let mut in_section = false;
     let mut proxy_type = 0u8;
     let mut https = None;

@@ -9,6 +9,34 @@ use crate::media_uri::MediaUri;
 use super::Session;
 use super::model::{AudioDevice, BackendDiagnostics, Chapter, MediaStats, Track, TrackKind};
 
+const MAX_MPV_JSON_BYTES: usize = 1 << 20;
+/// Bound individual strings copied from mpv metadata so one malformed track or
+/// device cannot retain the entire JSON budget in UI state.
+const MAX_METADATA_FIELD_BYTES: usize = 4 * 1024;
+
+fn bounded_metadata_string(raw: &str) -> String {
+    if has_forbidden_metadata_char(raw) {
+        return String::new();
+    }
+    if raw.len() <= MAX_METADATA_FIELD_BYTES {
+        return raw.to_owned();
+    }
+    raw[..raw.floor_char_boundary(MAX_METADATA_FIELD_BYTES)].to_owned()
+}
+
+fn has_forbidden_metadata_char(raw: &str) -> bool {
+    crate::text::has_control_or_bidi(raw)
+}
+
+fn parse_mpv_json_array(raw: &str) -> Option<Vec<serde_json::Value>> {
+    if raw.len() > MAX_MPV_JSON_BYTES {
+        return None;
+    }
+    let value: serde_json::Value =
+        crate::bounded_json::decode(raw.as_bytes(), MAX_MPV_JSON_BYTES).ok()?;
+    value.as_array().cloned()
+}
+
 /// Pure-data query snapshot of [`Session`] state and raw identity metadata,
 /// containing zero plugin or protocol (`iris-api`) dependencies. Identity-sharing
 /// and `ReadState` privacy filtering belong to the plugin host facade.
@@ -193,7 +221,333 @@ impl VideoColorSummary {
     }
 }
 
+/// Normalized display classification for a photo's container format or image encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhotoFormat {
+    Container(&'static str),
+    Codec(&'static str),
+}
+
+fn normalized_file_extension(name: &str) -> Option<String> {
+    let clean = if name.contains("://") {
+        let no_frag = name.split('#').next().unwrap_or(name);
+        no_frag.split('?').next().unwrap_or(no_frag)
+    } else {
+        name
+    };
+    let base = clean.rsplit(['/', '\\']).next()?;
+    let (_, ext) = base.rsplit_once('.')?;
+    let ext = ext.trim();
+    if ext.is_empty() || ext.len() > 16 || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(ext.to_ascii_lowercase())
+}
+
+fn known_photo_demuxer_label(demuxer: &str) -> Option<&'static str> {
+    match demuxer.strip_suffix("_pipe").unwrap_or(demuxer) {
+        "jpeg" | "jpg" => Some("JPEG"),
+        "png" => Some("PNG"),
+        "apng" => Some("APNG"),
+        "jxl" => Some("JPEG XL"),
+        "dng" => Some("DNG"),
+        "cr2" => Some("Canon CR2"),
+        "arw" => Some("Sony ARW"),
+        "nef" => Some("Nikon NEF"),
+        "gif" => Some("GIF"),
+        "webp" => Some("WebP"),
+        "tiff" | "tif" => Some("TIFF"),
+        "bmp" => Some("BMP"),
+        "heic" => Some("HEIC"),
+        "heif" => Some("HEIF"),
+        "avif" => Some("AVIF"),
+        _ => None,
+    }
+}
+
+/// Normalizes a photo's demuxer or fallback codec into a concise display classification.
+///
+/// Specific image demuxers (such as `jpeg_pipe` or `avif`) identify the file format
+/// directly. Generic containers (`image2`, `mov,mp4,...`) do not, so only the image
+/// encoding is reported when recognized.
+pub fn format_photo_label(file_format: &str, video_codec: &str) -> Option<PhotoFormat> {
+    let demuxer = file_format.trim().to_ascii_lowercase();
+    if let Some(name) = known_photo_demuxer_label(&demuxer) {
+        return Some(PhotoFormat::Container(name));
+    }
+    let encoding = match video_codec.trim().to_ascii_lowercase().as_str() {
+        "av1" | "av01" | "alliance for open media av1" => "AV1",
+        "hevc" | "h265" | "hvc1" | "hev1" | "hevc (high efficiency video coding)" => "HEVC",
+        "mjpeg" | "motion jpeg" => "Motion JPEG",
+        "png" | "png (portable network graphics) image" => "PNG",
+        "webp" | "webp image" => "WebP",
+        _ => return None,
+    };
+    Some(PhotoFormat::Codec(encoding))
+}
+
+fn format_container_token(token: &str) -> String {
+    let base = token.strip_suffix("_pipe").unwrap_or(token);
+    if let Some(photo) = known_photo_demuxer_label(token) {
+        return photo.into();
+    }
+    match base {
+        "mp4" => "MP4".into(),
+        "mov" | "qt" => "MOV".into(),
+        "m4a" => "M4A".into(),
+        "m4v" => "M4V".into(),
+        "m4b" => "M4B".into(),
+        "3gp" => "3GP".into(),
+        "3g2" => "3G2".into(),
+        "mj2" => "MJ2".into(),
+        "f4v" => "F4V".into(),
+        "matroska" | "mkv" | "mk3d" => "MKV".into(),
+        "mka" => "MKA".into(),
+        "webm" => "WebM".into(),
+        "mpegts" | "m2ts" | "mts" => "MPEG-TS".into(),
+        "mpeg" | "mpegvideo" => "MPEG".into(),
+        "vob" => "VOB".into(),
+        "flv" | "live_flv" => "FLV".into(),
+        "avi" => "AVI".into(),
+        "asf" | "asf_o" => "ASF".into(),
+        "wmv" => "WMV".into(),
+        "wma" => "WMA".into(),
+        "rm" => "RM".into(),
+        "rmvb" => "RMVB".into(),
+        "ogg" => "OGG".into(),
+        "flac" => "FLAC".into(),
+        "mp3" => "MP3".into(),
+        "wav" => "WAV".into(),
+        "aiff" | "aif" | "aifc" => "AIFF".into(),
+        "aac" => "AAC".into(),
+        "ac3" => "AC-3".into(),
+        "eac3" => "E-AC-3".into(),
+        "dts" => "DTS".into(),
+        "ape" => "APE".into(),
+        "wv" | "wavpack" => "WavPack".into(),
+        "tta" => "TTA".into(),
+        "tak" => "TAK".into(),
+        "dsf" => "DSF".into(),
+        "dff" | "dsdiff" => "DSDIFF".into(),
+        "mxf" => "MXF".into(),
+        "nut" => "NUT".into(),
+        "ivf" => "IVF".into(),
+        "yuv4mpegpipe" | "y4m" => "Y4M".into(),
+        "hls" | "applehttp" => "HLS".into(),
+        "dash" => "DASH".into(),
+        "mjpeg" | "mpjpeg" => "MJPEG".into(),
+        _ if !base.is_empty() && base.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') => {
+            base.to_ascii_uppercase()
+        }
+        _ => token.to_owned(),
+    }
+}
+
+/// Normalizes mpv's raw `file-format` (which FFmpeg often emits as comma-separated
+/// demuxer alias lists like `mov,mp4,m4a,3gp,3g2,mj2` or `matroska,webm`) into a
+/// single concise container name, using `file_name`'s extension when it belongs to
+/// the demuxer family.
+pub fn format_container_label(raw_format: &str, file_name: &str) -> Option<String> {
+    let trimmed = raw_format.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let tokens: Vec<String> = trimmed
+        .split(',')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let ext = normalized_file_extension(file_name);
+    let has = |needle: &str| tokens.iter().any(|t| t == needle);
+
+    // ISO BMFF / QuickTime family (`mov,mp4,m4a,3gp,3g2,mj2`)
+    if has("mov") && has("mp4") {
+        if let Some(ext) = ext.as_deref()
+            && matches!(
+                ext,
+                "mp4" | "mov" | "qt" | "m4a" | "m4v" | "m4b" | "3gp" | "3g2" | "mj2" | "f4v"
+            )
+        {
+            return Some(format_container_token(ext));
+        }
+        return Some("MP4".into());
+    }
+
+    // Matroska / WebM family (`matroska,webm`)
+    if has("matroska") {
+        return Some(match ext.as_deref() {
+            Some("webm") if has("webm") => "WebM".into(),
+            Some("mka") => "MKA".into(),
+            _ => "MKV".into(),
+        });
+    }
+
+    // HLS playlist demuxer (`hls,applehttp` / `hls`)
+    if has("hls") || has("applehttp") {
+        return Some("HLS".into());
+    }
+
+    // Single-token demuxers with well-known extension specializations
+    if tokens.len() == 1 {
+        let only = tokens[0].as_str();
+        if matches!(only, "asf" | "asf_o") {
+            return Some(match ext.as_deref() {
+                Some("wmv") => "WMV".into(),
+                Some("wma") => "WMA".into(),
+                _ => "ASF".into(),
+            });
+        }
+        if only == "rm" && ext.as_deref() == Some("rmvb") {
+            return Some("RMVB".into());
+        }
+        if only == "mpeg" && ext.as_deref() == Some("vob") {
+            return Some("VOB".into());
+        }
+        return Some(format_container_token(only));
+    }
+
+    // Generic multi-alias demuxer: prefer the extension when it is in the alias list.
+    if let Some(ext) = ext.as_deref()
+        && tokens.iter().any(|t| t == ext)
+    {
+        return Some(format_container_token(ext));
+    }
+
+    Some(format_container_token(&tokens[0]))
+}
+
+/// Normalizes a raw mpv video codec identifier (`video-format`, with fallback to
+/// verbose `video-codec` descriptions) into a concise display label.
+pub fn format_video_codec_label(raw_codec: &str) -> Option<String> {
+    let trimmed = raw_codec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let known = match lower.as_str() {
+        "h264" | "avc" | "avc1" | "h.264 / avc / mpeg-4 avc / mpeg-4 part 10" => Some("H.264"),
+        "hevc" | "h265" | "hvc1" | "hev1" | "hevc (high efficiency video coding)" => {
+            Some("H.265 (HEVC)")
+        }
+        "vvc" | "h266" | "vvc (versatile video coding)" => Some("H.266 (VVC)"),
+        "av1" | "av01" | "alliance for open media av1" => Some("AV1"),
+        "vp9" | "google vp9" => Some("VP9"),
+        "vp8" | "on2 vp8" => Some("VP8"),
+        "mpeg4" | "mpeg-4 part 2" => Some("MPEG-4"),
+        "mpeg2video" | "mpeg-2 video" => Some("MPEG-2"),
+        "mpeg1video" | "mpeg-1 video" => Some("MPEG-1"),
+        "prores" | "apple prores" | "apple prores (icpf)" => Some("ProRes"),
+        "dnxhd" => Some("DNxHD"),
+        "mjpeg" | "motion jpeg" => Some("MJPEG"),
+        "vc1" | "smpte vc-1" => Some("VC-1"),
+        "wmv3" => Some("WMV3"),
+        "wmv2" => Some("WMV2"),
+        "wmv1" => Some("WMV1"),
+        "theora" => Some("Theora"),
+        "flv1" => Some("FLV1"),
+        "h263" | "h263p" | "h263i" => Some("H.263"),
+        "msmpeg4v3" | "msmpeg4v2" | "msmpeg4v1" => Some("MS-MPEG4"),
+        "rv40" | "rv30" => Some("RealVideo"),
+        "ffv1" => Some("FFV1"),
+        "huffyuv" => Some("HuffYUV"),
+        "utvideo" => Some("UtVideo"),
+        "cfhd" | "cineform" => Some("CineForm"),
+        "png" | "png (portable network graphics) image" => Some("PNG"),
+        "webp" | "webp image" => Some("WebP"),
+        "gif" => Some("GIF"),
+        "apng" => Some("APNG"),
+        "rawvideo" => Some("Raw Video"),
+        _ if lower.starts_with("h.264") => Some("H.264"),
+        _ if lower.starts_with("hevc") => Some("H.265 (HEVC)"),
+        _ => None,
+    };
+    if let Some(label) = known {
+        return Some(label.into());
+    }
+    if let Some((first, _)) = trimmed.split_once(" / ") {
+        let concise = first.trim();
+        if !concise.is_empty() {
+            return Some(concise.to_owned());
+        }
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        Some(trimmed.to_ascii_uppercase())
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Compact video codec badge for narrow titlebars (`H.264`, `HEVC`, `AV1`, `VP9`, etc.) (#311).
+pub fn format_video_codec_badge(raw_codec: &str) -> Option<String> {
+    let label = format_video_codec_label(raw_codec)?;
+    Some(match label.as_str() {
+        "H.265 (HEVC)" => "HEVC".into(),
+        "H.266 (VVC)" => "VVC".into(),
+        _ => label,
+    })
+}
+
+/// Normalizes a raw mpv audio codec identifier (`audio-codec-name`) into a concise display label.
+pub fn format_audio_codec_label(raw_codec: &str) -> Option<String> {
+    let trimmed = raw_codec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let known = match lower.as_str() {
+        "aac" | "aac_latm" => Some("AAC"),
+        "opus" => Some("Opus"),
+        "flac" => Some("FLAC"),
+        "mp3" => Some("MP3"),
+        "mp2" => Some("MP2"),
+        "vorbis" => Some("Vorbis"),
+        "ac3" => Some("AC-3"),
+        "eac3" => Some("E-AC-3"),
+        "truehd" => Some("TrueHD"),
+        "dts" => Some("DTS"),
+        "alac" => Some("ALAC"),
+        "ape" => Some("APE"),
+        "wavpack" => Some("WavPack"),
+        "wmav1" | "wmav2" => Some("WMA"),
+        "wmapro" => Some("WMA Pro"),
+        "wmalossless" => Some("WMA Lossless"),
+        _ if lower.starts_with("pcm_") => Some("PCM"),
+        _ => None,
+    };
+    Some(match known {
+        Some(label) => label.into(),
+        None => trimmed.to_ascii_uppercase(),
+    })
+}
+
 impl MediaStats {
+    /// Returns a normalized container display label for video/audio media.
+    pub fn container_label(&self) -> Option<String> {
+        format_container_label(&self.file_format, &self.file_name)
+    }
+
+    /// Returns a normalized concise video codec label (e.g. `"H.264"`, `"H.265 (HEVC)"`, `"AV1"`).
+    pub fn video_codec_label(&self) -> Option<String> {
+        format_video_codec_label(&self.video_codec)
+    }
+
+    /// Returns a normalized concise audio codec label (e.g. `"AAC"`, `"Opus"`, `"FLAC"`).
+    pub fn audio_codec_label(&self) -> Option<String> {
+        format_audio_codec_label(&self.audio_codec)
+    }
+
+    /// Returns a normalized photo format or fallback image encoding classification.
+    pub fn photo_format(&self) -> Option<PhotoFormat> {
+        format_photo_label(&self.file_format, &self.video_codec)
+    }
+
     /// Formats a read-only HDR / color space label from mpv `video-params/*`, or `None` if absent.
     pub fn video_color_summary_text(&self) -> Option<String> {
         VideoColorSummary::from_mpv_params(
@@ -295,10 +649,11 @@ impl Session {
             .and_then(|p| std::fs::metadata(p).ok())
             .map_or(0, |m| m.len());
         if self.is_native_photo() {
+            let (w, h) = self.display_size();
             return MediaStats {
                 file_name,
                 file_size,
-                resolution: Some(self.source_pixel_size()),
+                resolution: (w > 0 && h > 0).then_some((w, h)),
                 photo_colour: self.machine.state.photo_colour,
                 photo_exif: self.machine.state.photo_exif.clone(),
                 file_format: path
@@ -310,12 +665,19 @@ impl Session {
             };
         }
         let prop_str = |name: &str| self.mpv.get_property_string(name).unwrap_or_default();
+        let prop_non_empty = |name: &str| {
+            self.mpv
+                .get_property_string(name)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        };
         let prop_f64 = |name: &str| {
             self.mpv
                 .get_property_f64(name)
                 .ok()
                 .filter(|v| v.is_finite())
         };
+        let prop_pos_f64 = |name: &str| prop_f64(name).filter(|v| *v > 0.0);
         let prop_i64 = |name: &str| {
             self.mpv
                 .get_property_string(name)
@@ -328,9 +690,12 @@ impl Session {
             file_size,
             file_format: prop_str("file-format"),
             resolution: (w > 0 && h > 0).then_some((w, h)),
-            video_codec: prop_str("video-codec"),
+            video_codec: prop_non_empty("video-format")
+                .or_else(|| prop_non_empty("video-codec"))
+                .unwrap_or_default(),
             video_fps: prop_f64("estimated-vf-fps").or_else(|| prop_f64("container-fps")),
-            video_bitrate: prop_f64("video-bitrate"),
+            video_stream_bitrate: prop_pos_f64("current-tracks/video/demux-bitrate"),
+            video_bitrate: prop_pos_f64("video-bitrate"),
             pixel_format: prop_str("video-params/pixelformat"),
             video_primaries: prop_str("video-params/primaries"),
             video_gamma: prop_str("video-params/gamma"),
@@ -338,10 +703,11 @@ impl Session {
             video_colormatrix: prop_str("video-params/colormatrix"),
             hwdec: self.machine.state.hwdec.clone(),
             dropped_frames: prop_i64("frame-drop-count"),
+            decoder_dropped_frames: prop_i64("decoder-frame-drop-count"),
             audio_codec: prop_str("audio-codec-name"),
             audio_channels: prop_str("audio-params/channels"),
             audio_sample_rate: prop_i64("audio-params/samplerate"),
-            audio_bitrate: prop_f64("audio-bitrate"),
+            audio_bitrate: prop_pos_f64("audio-bitrate"),
             photo_colour: self.machine.state.photo_colour,
             photo_exif: self.machine.state.photo_exif.clone(),
         }
@@ -358,6 +724,7 @@ impl Session {
                 .ok()
                 .filter(|v| v.is_finite())
         };
+        let prop_pos_f64 = |name: &str| prop_f64(name).filter(|v| *v > 0.0);
         let prop_i64 = |name: &str| {
             self.mpv
                 .get_property_string(name)
@@ -371,8 +738,21 @@ impl Session {
             Some(Kind::Video) => {
                 stats.video_fps =
                     prop_f64("estimated-vf-fps").or_else(|| prop_f64("container-fps"));
-                stats.video_bitrate = prop_f64("video-bitrate");
+                if stats.video_codec.is_empty() {
+                    stats.video_codec = self
+                        .mpv
+                        .get_property_string("video-format")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| self.mpv.get_property_string("video-codec").ok())
+                        .unwrap_or_default();
+                }
+                if stats.video_stream_bitrate.is_none() {
+                    stats.video_stream_bitrate = prop_pos_f64("current-tracks/video/demux-bitrate");
+                }
+                stats.video_bitrate = prop_pos_f64("video-bitrate");
                 stats.dropped_frames = prop_i64("frame-drop-count");
+                stats.decoder_dropped_frames = prop_i64("decoder-frame-drop-count");
                 if stats.video_primaries.is_empty() && stats.video_gamma.is_empty() {
                     let prop_str =
                         |name: &str| self.mpv.get_property_string(name).unwrap_or_default();
@@ -383,13 +763,16 @@ impl Session {
                 }
             }
             Some(Kind::Audio) => {
-                stats.audio_bitrate = prop_f64("audio-bitrate");
+                stats.audio_bitrate = prop_pos_f64("audio-bitrate");
             }
             _ => {}
         }
     }
 
     fn source_pixel_size(&self) -> (i64, i64) {
+        if self.is_native_photo() {
+            return self.display_size();
+        }
         let prop_i64 = |name: &str| {
             self.mpv
                 .get_property_string(name)
@@ -428,12 +811,75 @@ impl Session {
     }
 }
 
+fn external_subtitle_extension(path: &str) -> Option<&str> {
+    let without_fragment = path.split('#').next().unwrap_or(path);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    let file_name = without_query.rsplit(['/', '\\']).next()?;
+    let (_, ext) = file_name.rsplit_once('.')?;
+    (!ext.is_empty()).then_some(ext)
+}
+
+fn is_text_subtitle_codec(codec: &str, external: bool, external_path: Option<&str>) -> bool {
+    let norm = codec.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        // Explicit bitmap / image subtitle codecs are never readable as text,
+        // even if attached from an external path.
+        "hdmv_pgs_subtitle" | "pgssub" | "pgs" | "dvd_subtitle" | "dvdsub" | "vobsub"
+        | "dvb_subtitle" | "dvbsub" | "xsub" | "bitmap" => false,
+        "subrip" | "srt" | "webvtt" | "vtt" | "ass" | "ssa" | "mov_text" | "tx3g" | "text"
+        | "utf8" | "utf-8" | "ttml" | "sami" | "smi" | "microdvd" | "subviewer" | "subviewer1"
+        | "mpl2" | "jacosub" | "pjs" | "realtext" | "stl" | "vplayer" | "eia_608" | "cc_dec"
+        | "hdmv_text_subtitle" | "lrc" => true,
+        _ if external => external_path.is_some_and(|path| {
+            path.get(..9)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("memory://"))
+                || external_subtitle_extension(path).is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "srt"
+                            | "vtt"
+                            | "ass"
+                            | "ssa"
+                            | "lrc"
+                            | "ttml"
+                            | "sbv"
+                            | "smi"
+                            | "sami"
+                            | "txt"
+                    )
+                })
+        }),
+        _ => false,
+    }
+}
+
+fn valid_external_filename(path: &str) -> bool {
+    if path.is_empty() || path.len() > MAX_METADATA_FIELD_BYTES {
+        return false;
+    }
+    let memory_payload = path
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("memory://"));
+    if memory_payload {
+        // Inline subtitle payloads intentionally contain line breaks. NUL and
+        // bidi controls remain forbidden because they can corrupt parsing or UI.
+        !path
+            .chars()
+            .any(|ch| ch == '\0' || crate::text::is_bidi_format(ch))
+    } else {
+        !crate::text::has_control_or_bidi(path)
+    }
+}
+
 pub(super) fn parse_track_list_json(raw: &str) -> Vec<Track> {
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
+    let Some(items) = parse_mpv_json_array(raw) else {
         return Vec::new();
     };
     let mut tracks = Vec::with_capacity(items.len().min(64));
-    for (i, item) in items.iter().take(64).enumerate() {
+    for item in items.iter().take(64) {
         let Some(obj) = item.as_object() else {
             continue;
         };
@@ -442,50 +888,72 @@ pub(super) fn parse_track_list_json(raw: &str) -> Vec<Track> {
             Some("sub") => TrackKind::Sub,
             _ => continue,
         };
-        let id = obj
-            .get("id")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(i as i64 + 1);
+        let Some(id) = obj.get("id").and_then(|v| v.as_i64()).filter(|id| *id > 0) else {
+            // Track commands address mpv tracks by this id. Inventing an id for
+            // malformed metadata can target a different track after selection.
+            continue;
+        };
         let str_field = |k: &str| {
             obj.get(k)
                 .and_then(|v| v.as_str())
+                .map(bounded_metadata_string)
                 .unwrap_or_default()
-                .to_string()
         };
         let bool_field = |k: &str| obj.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+        let codec = str_field("codec");
+        let external = bool_field("external");
+        let external_path = obj
+            .get("external-filename")
+            .and_then(|v| v.as_str())
+            .filter(|s| valid_external_filename(s))
+            .map(str::to_owned);
+        let is_text_codec = kind == TrackKind::Sub
+            && is_text_subtitle_codec(&codec, external, external_path.as_deref());
         tracks.push(Track {
             id,
             kind,
             title: str_field("title"),
             lang: str_field("lang"),
-            codec: str_field("codec"),
+            codec,
             selected: bool_field("selected"),
-            external: bool_field("external"),
+            external,
+            external_path,
+            is_text_codec,
         });
     }
     tracks
 }
 
 pub(super) fn parse_chapter_list_json(raw: &str) -> Vec<Chapter> {
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
+    let Some(items) = parse_mpv_json_array(raw) else {
         return Vec::new();
     };
-    let mut chapters = Vec::with_capacity(items.len().min(128));
+    let mut chapters: Vec<Chapter> = Vec::with_capacity(items.len().min(128));
     for item in items.iter().take(128) {
         let Some(obj) = item.as_object() else {
             continue;
         };
-        let time = obj
+        let Some(time) = obj
             .get("time")
             .and_then(|v| v.as_f64())
-            .filter(|t| t.is_finite())
-            .unwrap_or(0.);
+            .filter(|t| t.is_finite() && *t >= 0.)
+        else {
+            // A missing, negative, or non-finite timestamp cannot identify a
+            // chapter safely. Drop the malformed entry instead of turning it
+            // into chapter zero and corrupting chapter navigation.
+            continue;
+        };
         let title = obj
             .get("title")
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .unwrap_or_default()
-            .to_string();
+            .map(bounded_metadata_string)
+            .unwrap_or_default();
+        // mpv reports chapter-list in timeline order. Keep the invariant used
+        // by chapter_index_at even when a malformed backend response is not.
+        if chapters.last().is_some_and(|previous| time < previous.time) {
+            continue;
+        }
         chapters.push(Chapter { title, time });
     }
     chapters
@@ -504,7 +972,7 @@ pub(super) fn audio_devices_or_auto(parsed: Vec<AudioDevice>) -> Vec<AudioDevice
 }
 
 pub(super) fn parse_audio_device_list_json(raw: &str) -> Vec<AudioDevice> {
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
+    let Some(items) = parse_mpv_json_array(raw) else {
         return Vec::new();
     };
     let mut devices = Vec::with_capacity(items.len().min(64));
@@ -515,19 +983,20 @@ pub(super) fn parse_audio_device_list_json(raw: &str) -> Vec<AudioDevice> {
         let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
             continue;
         };
-        if name.trim().is_empty() {
+        if name.trim().is_empty()
+            || has_forbidden_metadata_char(name)
+            || name.len() > MAX_METADATA_FIELD_BYTES
+        {
             continue;
         }
+        let name = name.to_owned();
         let description = obj
             .get("description")
             .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(name)
-            .to_string();
-        devices.push(AudioDevice {
-            name: name.to_string(),
-            description,
-        });
+            .filter(|s| !s.trim().is_empty() && !has_forbidden_metadata_char(s))
+            .map(bounded_metadata_string)
+            .unwrap_or_else(|| name.clone());
+        devices.push(AudioDevice { name, description });
     }
     devices
 }
@@ -538,8 +1007,9 @@ mod tests {
     use crate::player::machine::{MediaIdentity, OpeningTransport};
 
     use super::{
-        MediaStats, Session, TrackKind, VideoColorSummary, audio_devices_or_auto,
-        parse_audio_device_list_json, parse_chapter_list_json, parse_track_list_json,
+        MAX_MPV_JSON_BYTES, MediaStats, Session, TrackKind, VideoColorSummary,
+        audio_devices_or_auto, parse_audio_device_list_json, parse_chapter_list_json,
+        parse_track_list_json,
     };
 
     #[test]
@@ -583,7 +1053,7 @@ mod tests {
                 private_identity: false,
                 kind: Kind::Photo,
                 photo: Some(crate::photo::Photo {
-                    heif: true,
+                    heif: Some(crate::photo::HeifKind::Generic),
                     rotate_cw: 90,
                     ..Default::default()
                 }),
@@ -608,6 +1078,51 @@ mod tests {
     }
 
     #[test]
+    fn native_photo_media_stats_uses_display_size_without_querying_mpv_video_params() {
+        let mut session = Session::new_headless(true).unwrap();
+        let dir = crate::test_util::TestDir::new("native-photo-stats");
+        let y4m_path = dir.join("tiny.y4m");
+        std::fs::write(
+            &y4m_path,
+            format!(
+                "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
+                "FRAME\nxxxxxx".repeat(20)
+            ),
+        )
+        .unwrap();
+        let mut events = session.events().unwrap();
+        session
+            .load(&y4m_path, Some(Kind::Video), None, 0.0, false)
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.is_loaded() && std::time::Instant::now() < deadline {
+            if let Ok(update) = events.try_recv() {
+                session.apply_update(&update);
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(session.is_loaded());
+
+        // Immediately switch to NativePhoto while mpv still holds the 2x2 video-params.
+        session.machine.show_native_photo(
+            MediaIdentity {
+                local_path: None,
+                uri: "file:///photo.png".into(),
+                title: None,
+                private_identity: false,
+                kind: Kind::Photo,
+                photo: None,
+            },
+            (1200, 800),
+        );
+        assert_eq!(session.media_stats().resolution, Some((1200, 800)));
+        session.visual.extra_rotate = 90;
+        assert_eq!(session.media_stats().resolution, Some((800, 1200)));
+        session.shutdown();
+    }
+
+    #[test]
     fn parses_mpv_track_chapter_and_audio_device_json() {
         let tracks = parse_track_list_json(
             r#"[
@@ -619,8 +1134,12 @@ mod tests {
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[0].kind, TrackKind::Audio);
         assert!(tracks[0].selected);
+        assert!(!tracks[0].is_text_codec);
+        assert!(!tracks[0].is_readable_text_subtitle());
         assert_eq!(tracks[1].kind, TrackKind::Sub);
         assert!(tracks[1].external);
+        assert!(tracks[1].is_text_codec);
+        assert!(tracks[1].is_readable_text_subtitle());
 
         let chapters =
             parse_chapter_list_json(r#"[{"title":"Intro","time":0.0},{"title":"","time":42.5}]"#);
@@ -636,6 +1155,78 @@ mod tests {
         let fallback = audio_devices_or_auto(parse_audio_device_list_json("not json"));
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].name, "auto");
+    }
+
+    #[test]
+    fn mpv_json_parsers_bound_input_and_reject_duplicate_or_deep_values() {
+        let oversized = format!("[{{\"name\":\"{}\"}}]", "x".repeat(MAX_MPV_JSON_BYTES));
+        assert!(parse_track_list_json(&oversized).is_empty());
+        assert!(parse_chapter_list_json(&oversized).is_empty());
+        assert!(parse_audio_device_list_json(&oversized).is_empty());
+
+        let duplicate = r#"[{"type":"audio","type":"sub"}]"#;
+        assert!(parse_track_list_json(duplicate).is_empty());
+
+        let deep = format!(
+            "{}0{}",
+            "[".repeat(crate::bounded_json::JSON_DEPTH_LIMIT + 1),
+            "]".repeat(crate::bounded_json::JSON_DEPTH_LIMIT + 1)
+        );
+        assert!(parse_chapter_list_json(&deep).is_empty());
+    }
+
+    #[test]
+    fn mpv_metadata_parsers_drop_invalid_timeline_ids_and_bound_fields() {
+        let tracks = parse_track_list_json(&format!(
+            r#"[
+                {{"type":"audio","codec":"aac"}},
+                {{"id":0,"type":"audio","codec":"aac"}},
+                {{"id":1,"type":"audio","title":"{}","external-filename":"{}"}},
+                {{"id":2,"type":"sub","title":"bad\u202e","external":true,"external-filename":"memory://ok\u202e"}},
+                {{"id":3,"type":"sub","title":"control path","external":true,"external-filename":"/tmp/sub\n.srt"}},
+                {{"id":4,"type":"sub","title":"memory cue","external":true,"external-filename":"memory://WEBVTT\n\n00:00.000 --> 00:01.000\nHi"}}
+            ]"#,
+            "title".repeat(2_000),
+            "subtitle.srt".repeat(1_000),
+        ));
+        assert_eq!(tracks.len(), 4);
+        assert_eq!(tracks[0].id, 1);
+        assert!(tracks[0].title.len() <= 4 * 1024);
+        assert!(tracks[0].external_path.is_none());
+        assert_eq!(tracks[1].title, "");
+        assert!(tracks[1].external_path.is_none());
+        assert!(tracks[2].external_path.is_none());
+        assert_eq!(
+            tracks[3].external_path.as_deref(),
+            Some("memory://WEBVTT\n\n00:00.000 --> 00:01.000\nHi")
+        );
+
+        let chapters = parse_chapter_list_json(
+            r#"[
+                {"title":"bad","time":-1},
+                {"title":"ok","time":5},
+                {"title":"bad","time":3},
+                {"title":"nan","time":null},
+                {"title":"later","time":9}
+            ]"#,
+        );
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].title, "ok");
+        assert_eq!(chapters[1].title, "later");
+        assert_eq!(chapters[1].time, 9.);
+
+        let devices = parse_audio_device_list_json(
+            r#"[
+                {"name":"\n","description":"bad"},
+                {"name":"dac","description":"ok"},
+                {"name":"bidi\u202e","description":"hidden"},
+                {"name":"clean","description":"shown\u202e"}
+            ]"#,
+        );
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].name, "dac");
+        assert_eq!(devices[1].name, "clean");
+        assert_eq!(devices[1].description, "clean");
     }
 
     #[test]
@@ -761,5 +1352,274 @@ mod tests {
         );
         assert!(!MediaStats::default().is_video_hdr());
         assert_eq!(MediaStats::default().video_color_summary_text(), None);
+    }
+
+    #[test]
+    fn subtitle_track_readability_distinguishes_text_external_and_bitmap_codecs() {
+        let tracks = parse_track_list_json(
+            r#"[
+                {"id":1,"type":"audio","codec":"aac","selected":true,"external":false},
+                {"id":2,"type":"sub","codec":"hdmv_pgs_subtitle","selected":false,"external":false},
+                {"id":3,"type":"sub","codec":"dvd_subtitle","selected":false,"external":false},
+                {"id":4,"type":"sub","codec":"dvb_subtitle","selected":false,"external":false},
+                {"id":5,"type":"sub","codec":"xsub","selected":false,"external":false},
+                {"id":6,"type":"sub","codec":"vobsub","selected":false,"external":true,"external-filename":"/subs/fake.srt"},
+                {"id":7,"type":"sub","codec":"subrip","selected":true,"external":false},
+                {"id":8,"type":"sub","codec":"webvtt","selected":false,"external":false},
+                {"id":9,"type":"sub","codec":"ASS","selected":false,"external":false},
+                {"id":10,"type":"sub","codec":"ssa","selected":false,"external":false},
+                {"id":11,"type":"sub","codec":"mov_text","selected":false,"external":false},
+                {"id":12,"type":"sub","codec":"srt","selected":false,"external":false},
+                {"id":13,"type":"sub","codec":"text","selected":false,"external":false},
+                {"id":14,"type":"sub","codec":"ttml","selected":false,"external":false},
+                {"id":15,"type":"sub","codec":"","selected":false,"external":true,"external-filename":"/movies/ep01.zh.srt"},
+                {"id":16,"type":"sub","codec":"","selected":false,"external":true,"external-filename":"http://127.0.0.1:9000/sub/ep01.vtt?token=abc"},
+                {"id":17,"type":"sub","codec":"","selected":false,"external":true,"external-filename":"C:\\movies\\ep01.ASS"},
+                {"id":18,"type":"sub","codec":"","selected":false,"external":true,"external-filename":"memory://WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi"},
+                {"id":19,"type":"sub","codec":"","selected":false,"external":true,"external-filename":"/movies/ep01.sup"},
+                {"id":20,"type":"sub","codec":"","selected":false,"external":false}
+            ]"#,
+        );
+        assert_eq!(tracks.len(), 20);
+
+        let by_id = |id: i64| tracks.iter().find(|t| t.id == id).expect("track present");
+
+        // Audio and bitmap subtitle tracks are NOT readable text subtitles.
+        for id in [1, 2, 3, 4, 5, 6, 19, 20] {
+            let t = by_id(id);
+            assert!(
+                !t.is_text_codec && !t.is_readable_text_subtitle(),
+                "track {id} ({}) must not be readable text",
+                t.codec
+            );
+        }
+
+        // Known text codecs and text external tracks ARE readable text subtitles.
+        for id in [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18] {
+            let t = by_id(id);
+            assert!(
+                t.is_text_codec && t.is_readable_text_subtitle(),
+                "track {id} ({}, {:?}) must be readable text",
+                t.codec,
+                t.external_path
+            );
+        }
+
+        assert_eq!(by_id(7).external_path, None);
+        assert_eq!(
+            by_id(15).external_path.as_deref(),
+            Some("/movies/ep01.zh.srt")
+        );
+        assert_eq!(
+            by_id(16).external_path.as_deref(),
+            Some("http://127.0.0.1:9000/sub/ep01.vtt?token=abc")
+        );
+    }
+
+    #[test]
+    fn container_label_normalizes_ffmpeg_demuxer_lists_and_single_names() {
+        use super::format_container_label;
+
+        let iso = "mov,mp4,m4a,3gp,3g2,mj2";
+        assert_eq!(
+            format_container_label(iso, "NARAKA  BLADEPOINT 2024.10.24 - 14.27.26.01.mp4")
+                .as_deref(),
+            Some("MP4")
+        );
+        assert_eq!(
+            format_container_label(iso, "clip #1.MOV").as_deref(),
+            Some("MOV")
+        );
+        assert_eq!(
+            format_container_label(iso, "track.m4a").as_deref(),
+            Some("M4A")
+        );
+        assert_eq!(
+            format_container_label(iso, "movie.m4v").as_deref(),
+            Some("M4V")
+        );
+        assert_eq!(
+            format_container_label(iso, "quicktime.qt").as_deref(),
+            Some("MOV")
+        );
+        assert_eq!(
+            format_container_label(iso, "phone.3gp").as_deref(),
+            Some("3GP")
+        );
+        assert_eq!(
+            format_container_label(iso, "https://cdn.example.test/v/demo.mp4?token=1#t=2")
+                .as_deref(),
+            Some("MP4")
+        );
+        // Unrelated or missing extension never leaks raw demuxer alias list or wrong extension.
+        assert_eq!(format_container_label(iso, "").as_deref(), Some("MP4"));
+        assert_eq!(
+            format_container_label(iso, "disguised.mkv").as_deref(),
+            Some("MP4")
+        );
+
+        assert_eq!(
+            format_container_label("matroska,webm", "movie.mkv").as_deref(),
+            Some("MKV")
+        );
+        assert_eq!(
+            format_container_label("matroska,webm", "audio.mka").as_deref(),
+            Some("MKA")
+        );
+        assert_eq!(
+            format_container_label("matroska,webm", "clip.WEBM").as_deref(),
+            Some("WebM")
+        );
+        assert_eq!(
+            format_container_label("matroska,webm", "stream").as_deref(),
+            Some("MKV")
+        );
+
+        for (raw, name, expected) in [
+            ("mpegts", "live.ts", "MPEG-TS"),
+            ("mpegts", "disc.m2ts", "MPEG-TS"),
+            ("flv", "clip.flv", "FLV"),
+            ("live_flv", "stream", "FLV"),
+            ("avi", "old.avi", "AVI"),
+            ("asf", "clip.wmv", "WMV"),
+            ("asf", "song.wma", "WMA"),
+            ("asf", "stream", "ASF"),
+            ("rm", "movie.rmvb", "RMVB"),
+            ("ogg", "song.ogg", "OGG"),
+            ("flac", "lossless.flac", "FLAC"),
+            ("mp3", "song.mp3", "MP3"),
+            ("wav", "audio.wav", "WAV"),
+            ("hls,applehttp", "index.m3u8", "HLS"),
+            ("yuv4mpegpipe", "tiny.y4m", "Y4M"),
+            ("foo,bar,baz", "sample.bar", "BAR"),
+            ("foo,bar,baz", "sample.other", "FOO"),
+        ] {
+            assert_eq!(
+                format_container_label(raw, name).as_deref(),
+                Some(expected),
+                "raw={raw} name={name}"
+            );
+        }
+        assert_eq!(format_container_label("", "clip.mp4"), None);
+        assert_eq!(format_container_label("  ,  ", "clip.mp4"), None);
+    }
+
+    #[test]
+    fn video_and_audio_codec_formatters_produce_concise_labels_and_preserve_photo_format() {
+        use super::{
+            PhotoFormat, format_audio_codec_label, format_photo_label, format_video_codec_label,
+        };
+
+        for (raw, expected) in [
+            ("h264", "H.264"),
+            ("H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10", "H.264"),
+            ("hevc", "H.265 (HEVC)"),
+            ("HEVC (High Efficiency Video Coding)", "H.265 (HEVC)"),
+            ("av1", "AV1"),
+            ("Alliance for Open Media AV1", "AV1"),
+            ("vp9", "VP9"),
+            ("vp8", "VP8"),
+            ("mpeg4", "MPEG-4"),
+            ("mpeg2video", "MPEG-2"),
+            ("prores", "ProRes"),
+            ("mjpeg", "MJPEG"),
+            ("vc1", "VC-1"),
+            ("vvc", "H.266 (VVC)"),
+            ("CustomCodec / Verbose Alias / Extra", "CustomCodec"),
+            ("dirac", "DIRAC"),
+        ] {
+            assert_eq!(
+                format_video_codec_label(raw).as_deref(),
+                Some(expected),
+                "video raw={raw}"
+            );
+        }
+        assert_eq!(format_video_codec_label("  "), None);
+
+        for (raw, expected) in [
+            ("aac", "AAC"),
+            ("opus", "Opus"),
+            ("flac", "FLAC"),
+            ("mp3", "MP3"),
+            ("vorbis", "Vorbis"),
+            ("ac3", "AC-3"),
+            ("eac3", "E-AC-3"),
+            ("truehd", "TrueHD"),
+            ("pcm_s16le", "PCM"),
+            ("unknown_codec", "UNKNOWN_CODEC"),
+        ] {
+            assert_eq!(
+                format_audio_codec_label(raw).as_deref(),
+                Some(expected),
+                "audio raw={raw}"
+            );
+        }
+        assert_eq!(format_audio_codec_label(""), None);
+
+        // Unified photo format keeps specific demuxers vs fallback image encoding intact.
+        assert_eq!(
+            format_photo_label("jpeg_pipe", "mjpeg"),
+            Some(PhotoFormat::Container("JPEG"))
+        );
+        assert_eq!(
+            format_photo_label("mov,mp4,m4a,3gp,3g2,mj2", "hevc"),
+            Some(PhotoFormat::Codec("HEVC"))
+        );
+        assert_eq!(
+            format_photo_label("image2", "av1"),
+            Some(PhotoFormat::Codec("AV1"))
+        );
+        assert_eq!(format_photo_label("image2", ""), None);
+
+        let stats = MediaStats {
+            file_name: "demo.mp4".into(),
+            file_format: "mov,mp4,m4a,3gp,3g2,mj2".into(),
+            video_codec: "h264".into(),
+            audio_codec: "opus".into(),
+            ..Default::default()
+        };
+        assert_eq!(stats.container_label().as_deref(), Some("MP4"));
+        assert_eq!(stats.video_codec_label().as_deref(), Some("H.264"));
+        assert_eq!(stats.audio_codec_label().as_deref(), Some("Opus"));
+    }
+
+    #[test]
+    fn headless_video_media_stats_queries_short_codec_and_drop_counters() {
+        let mut session = Session::new_headless(true).unwrap();
+        let dir = crate::test_util::TestDir::new("video-stats-inspect");
+        let y4m_path = dir.join("tiny.y4m");
+        std::fs::write(
+            &y4m_path,
+            format!(
+                "YUV4MPEG2 W16 H16 F10:1 Ip A1:1 C420jpeg\n{}",
+                format!("FRAME\n{}", "x".repeat(16 * 16 * 3 / 2)).repeat(20)
+            ),
+        )
+        .unwrap();
+        let mut events = session.events().unwrap();
+        session
+            .load(&y4m_path, Some(Kind::Video), None, 0.0, false)
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.is_loaded() && std::time::Instant::now() < deadline {
+            if let Ok(update) = events.try_recv() {
+                session.apply_update(&update);
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(session.is_loaded());
+
+        let mut stats = session.media_stats();
+        assert_eq!(stats.container_label().as_deref(), Some("Y4M"));
+        assert_eq!(stats.video_codec, "rawvideo");
+        assert_eq!(stats.video_codec_label().as_deref(), Some("Raw Video"));
+        assert!(stats.dropped_frames.is_some());
+        assert!(stats.decoder_dropped_frames.is_some());
+
+        session.refresh_dynamic_stats(&mut stats);
+        assert!(stats.dropped_frames.is_some());
+        assert!(stats.decoder_dropped_frames.is_some());
+        session.shutdown();
     }
 }

@@ -52,10 +52,7 @@ fn rejects_redirect(package: bool) {
     let error = fetch(&url, package).unwrap_err();
     worker.join().unwrap();
     assert!(error.contains("HTTP destination denied"), "{error}");
-    assert!(
-        error.contains("不在受信任的 GitHub 域名白名单中"),
-        "{error}"
-    );
+    assert!(error.contains("trusted GitHub domain allowlist"), "{error}");
     destination.set_nonblocking(true).unwrap();
     assert_eq!(
         destination.accept().unwrap_err().kind(),

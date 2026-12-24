@@ -5,9 +5,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    px,
+    AnyElement, App, ClipboardItem, Context, Entity, IntoElement, ParentElement, Pixels, Point,
+    SharedString, StatefulInteractiveElement, Styled, Window, prelude::FluentBuilder, px,
 };
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::QueueItem;
@@ -18,15 +17,15 @@ use iris_core::settings::{OnEof, Side, SidebarRowDensity, WindowFrame};
 
 use super::WindowShell;
 use super::actions::{
-    ClearAbLoop, CycleAbLoop, CycleAspect, CyclePlaybackMode, OpenCommandPalette, OpenFile,
+    ClearAbLoop, CycleAbLoop, CycleAspect, FrameBack, FrameForward, OpenCommandPalette, OpenFile,
     OpenFolder, OpenSettings, RefreshDirectory, RotateCw, TakeScreenshot, ToggleAlwaysOnTop,
-    ToggleInfo, ToggleLoop, TogglePause, TogglePrivacyMode, ToggleWindowFrame,
+    ToggleInfo, TogglePause, TogglePrivacyMode, ToggleWindowFrame,
 };
 use super::controls::playback_mode_icon;
 use super::kit::list_row::with_kb_focus_ring;
-use super::kit::modal::{menu_divider, menu_panel, menu_row};
-use super::kit::{ellipsis_text, hstack};
-use super::nav::ListCursor;
+use super::kit::modal::{menu_backdrop, menu_divider, menu_panel, menu_row};
+use super::kit::{IconSize, ellipsis_text, hstack, icon};
+use super::nav::{ListCursor, MenuKeyAction};
 use super::photo_transfer::CopyPhoto;
 use super::state::{BuiltinDialog, PopoverKind};
 use super::strings::settings::media::on_eof_label;
@@ -36,38 +35,16 @@ use crate::assets::Icon;
 use crate::platform::{self, reveal_in_file_manager_label};
 use crate::theme::ThemeTokens;
 
-#[derive(Clone, Debug)]
-pub(super) enum ContextTarget {
-    Viewport,
-    SidebarFolder,
-    PluginSource {
-        plugin_id: String,
-        source_id: String,
-        source_name: String,
-        configurable: bool,
-        removable: bool,
-    },
-    Media {
-        uri: MediaUri,
-        title: String,
-        kind: Option<Kind>,
-        folder_id: Option<String>,
-    },
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct ContextMenu {
-    pub(super) pos: Point<Pixels>,
-    pub(super) target: ContextTarget,
-}
+pub(super) use super::state::{ContextMenu, ContextTarget};
 
 #[derive(Clone, Debug)]
 enum ContextAction {
     TogglePause,
-    CyclePlaybackMode,
-    ToggleLoop,
+    SetPlaybackMode(OnEof),
     CycleAbLoop,
     ClearAbLoop,
+    FrameBack,
+    FrameForward,
     CycleAspect,
     Photo(&'static str),
     CopyPhoto(CopyPhoto, u64),
@@ -151,6 +128,7 @@ enum ContextEntry {
         label: SharedString,
         shortcut: Option<SharedString>,
         active_accent: bool,
+        checked: bool,
         action: ContextAction,
     },
 }
@@ -170,6 +148,25 @@ impl ContextEntry {
             label: label.into(),
             shortcut,
             active_accent,
+            checked: false,
+            action,
+        }
+    }
+
+    fn checked_item(
+        id: impl Into<SharedString>,
+        glyph: Option<Icon>,
+        label: impl Into<SharedString>,
+        checked: bool,
+        action: ContextAction,
+    ) -> Self {
+        Self::Item {
+            id: id.into(),
+            glyph,
+            label: label.into(),
+            shortcut: None,
+            active_accent: checked,
+            checked,
             action,
         }
     }
@@ -194,7 +191,7 @@ pub(super) fn render_context_menu(
         m,
         &menu.target,
         cx.can_select_mixed_files_and_dirs(),
-        platform::is_window_maximized(window),
+        WindowShell::is_window_maximized(window),
         window.scale_factor() as f64,
     );
     let focused_ix = m
@@ -209,6 +206,7 @@ pub(super) fn render_context_menu(
             ContextEntry::Divider => menu_divider(t).into_any_element(),
             ContextEntry::Header(name) => hstack(0.)
                 .w_full()
+                .flex_none()
                 .px(px(8.))
                 .py(px(3.))
                 .child(
@@ -224,18 +222,19 @@ pub(super) fn render_context_menu(
                 label,
                 shortcut,
                 active_accent,
+                checked,
                 action,
             } => {
                 let kb_focused = focused_ix == Some(ix);
-                with_kb_focus_ring(
-                    menu_row(id, glyph, label, shortcut, active_accent, t, cx),
-                    kb_focused,
-                    t,
-                )
-                .on_click(model_listener(model, move |this, _, w, cx| {
-                    this.execute_context_action(action.clone(), w, cx);
-                }))
-                .into_any_element()
+                let row = menu_row(id, glyph, label, shortcut, active_accent, t, cx)
+                    .when(checked, |d| {
+                        d.child(icon(Icon::Check, IconSize::Sm, t.accent, t))
+                    });
+                with_kb_focus_ring(row, kb_focused, t)
+                    .on_click(model_listener(model, move |this, _, w, cx| {
+                        this.execute_context_action(action.clone(), w, cx);
+                    }))
+                    .into_any_element()
             }
         })
         .collect();
@@ -248,39 +247,22 @@ pub(super) fn render_context_menu(
     let x = f32::from(menu.pos.x).clamp(8., (vw - menu_w - 8.).max(8.));
     let y = f32::from(menu.pos.y).clamp(8., (vh - est_h - 8.).max(8.));
 
-    div()
-        .id("context-backdrop")
-        .absolute()
-        .inset_0()
-        .on_mouse_down(
-            MouseButton::Left,
-            model_listener(model, |this, _, window, cx| {
-                this.dismiss_context_menu(cx);
-                this.reconcile_input_focus(window, cx);
-                cx.stop_propagation();
-                this.notify_ui(cx);
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            model_listener(model, |this, _, window, cx| {
-                this.dismiss_context_menu(cx);
-                this.reconcile_input_focus(window, cx);
-                cx.stop_propagation();
-                this.notify_ui(cx);
-            }),
-        )
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-        .child(
-            menu_panel("context-menu", menu_w, max_h, &m.overlays.menu_scroll, t)
-                .left(px(x))
-                .top(px(y))
-                .children(items),
-        )
-        .child(super::kit::list_row::scroll_indicator(
-            m.overlays.menu_scroll.clone(),
-            t,
-        ))
+    menu_backdrop("context-backdrop", model, |this, window, cx| {
+        this.dismiss_context_menu(cx);
+        this.reconcile_input_focus(window, cx);
+        this.reconcile_dock_hover(window, cx);
+        this.notify_ui(cx);
+    })
+    .child(
+        menu_panel("context-menu", menu_w, max_h, &m.overlays.menu_scroll, t)
+            .left(px(x))
+            .top(px(y))
+            .children(items),
+    )
+    .child(super::kit::list_row::scroll_indicator(
+        m.overlays.menu_scroll.clone(),
+        t,
+    ))
 }
 
 fn build_context_entries(
@@ -501,6 +483,125 @@ fn photo_context_entries(
     entries
 }
 
+struct ViewportPlaybackMenuState {
+    kind: Option<Kind>,
+    paused: bool,
+    is_live: bool,
+    ab_start: Option<f64>,
+    ab_end: Option<f64>,
+    effective_mode: OnEof,
+    in_queue: bool,
+}
+
+fn after_playback_entry_id(mode: OnEof) -> &'static str {
+    match mode {
+        OnEof::Pause => "cm-vp-eof-pause",
+        OnEof::Next => "cm-vp-eof-next",
+        OnEof::RepeatAll => "cm-vp-eof-repeat-all",
+        OnEof::Loop => "cm-vp-eof-loop",
+        OnEof::Shuffle => "cm-vp-eof-shuffle",
+    }
+}
+
+fn after_playback_context_entries(
+    loc: UiLocale,
+    current: OnEof,
+    in_queue: bool,
+) -> Vec<ContextEntry> {
+    let mut out = Vec::with_capacity(OnEof::ALL.len() + 1);
+    out.push(ContextEntry::Header(
+        loc.pick("播完后", "After Playback").to_string(),
+    ));
+    for mode in OnEof::ALL {
+        let label = if in_queue && mode == OnEof::Pause {
+            loc.pick("本曲播完暂停", "Pause After Current")
+        } else {
+            on_eof_label(loc, mode)
+        };
+        out.push(ContextEntry::checked_item(
+            after_playback_entry_id(mode),
+            Some(playback_mode_icon(mode)),
+            label,
+            current == mode,
+            ContextAction::SetPlaybackMode(mode),
+        ));
+    }
+    out
+}
+
+fn viewport_playback_context_entries(
+    loc: UiLocale,
+    state: ViewportPlaybackMenuState,
+    key_hint: impl Fn(&str) -> Option<SharedString>,
+) -> Vec<ContextEntry> {
+    if !matches!(state.kind, Some(Kind::Video | Kind::Audio)) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    out.push(ContextEntry::item(
+        "cm-vp-play",
+        Some(if state.paused {
+            Icon::Play
+        } else {
+            Icon::Pause
+        }),
+        if state.paused {
+            loc.pick("播放", "Play")
+        } else {
+            loc.pick("暂停", "Pause")
+        },
+        key_hint("toggle_pause"),
+        false,
+        ContextAction::TogglePause,
+    ));
+    if !state.is_live {
+        out.push(ContextEntry::item(
+            "cm-vp-ab",
+            Some(Icon::Repeat),
+            super::strings::actions::action_title(loc, "cycle_ab_loop"),
+            key_hint("cycle_ab_loop"),
+            state.ab_start.is_some(),
+            ContextAction::CycleAbLoop,
+        ));
+        if state.ab_start.is_some() || state.ab_end.is_some() {
+            out.push(ContextEntry::item(
+                "cm-vp-ab-clear",
+                None,
+                super::strings::actions::action_title(loc, "clear_ab_loop"),
+                key_hint("clear_ab_loop"),
+                false,
+                ContextAction::ClearAbLoop,
+            ));
+        }
+        if state.kind == Some(Kind::Video) {
+            out.push(ContextEntry::item(
+                "cm-vp-frame-back",
+                None,
+                super::strings::actions::action_title(loc, "frame_back"),
+                key_hint("frame_back"),
+                false,
+                ContextAction::FrameBack,
+            ));
+            out.push(ContextEntry::item(
+                "cm-vp-frame-forward",
+                None,
+                super::strings::actions::action_title(loc, "frame_forward"),
+                key_hint("frame_forward"),
+                false,
+                ContextAction::FrameForward,
+            ));
+        }
+        out.push(ContextEntry::Divider);
+        out.extend(after_playback_context_entries(
+            loc,
+            state.effective_mode,
+            state.in_queue,
+        ));
+    }
+    out.push(ContextEntry::Divider);
+    out
+}
+
 fn viewport_context_entries(
     m: &WindowShell,
     can_select_mixed: bool,
@@ -512,69 +613,21 @@ fn viewport_context_entries(
     let st = session.state();
     let cur_uri = session.current_media_uri();
     let cur_local = session.current().map(std::path::Path::to_path_buf);
-    let pinned = m.settings().always_on_top;
+    let pinned = m.always_on_top_target();
 
-    let mut out = Vec::new();
-    if matches!(kind, Some(Kind::Video | Kind::Audio)) {
-        out.push(ContextEntry::item(
-            "cm-vp-play",
-            Some(if st.paused { Icon::Play } else { Icon::Pause }),
-            if st.paused {
-                loc.pick("播放", "Play")
-            } else {
-                loc.pick("暂停", "Pause")
-            },
-            m.key_hint("toggle_pause"),
-            false,
-            ContextAction::TogglePause,
-        ));
-        if !st.is_live {
-            let mode = m.app.effective_playback_mode();
-            out.push(ContextEntry::item(
-                "cm-vp-playback-mode",
-                Some(playback_mode_icon(mode)),
-                format!(
-                    "{} · {}",
-                    loc.pick("播放模式", "Playback Mode"),
-                    on_eof_label(loc, mode),
-                ),
-                m.key_hint("cycle_playback_mode"),
-                mode != OnEof::Pause,
-                ContextAction::CyclePlaybackMode,
-            ));
-            out.push(ContextEntry::item(
-                "cm-vp-loop",
-                Some(Icon::RepeatOne),
-                if mode == OnEof::Loop {
-                    loc.pick("取消单曲循环", "Disable Repeat One")
-                } else {
-                    loc.pick("开启单曲循环", "Enable Repeat One")
-                },
-                m.key_hint("toggle_loop"),
-                mode == OnEof::Loop,
-                ContextAction::ToggleLoop,
-            ));
-            out.push(ContextEntry::item(
-                "cm-vp-ab",
-                Some(Icon::Repeat),
-                super::strings::actions::action_title(loc, "cycle_ab_loop"),
-                m.key_hint("cycle_ab_loop"),
-                st.ab_start.is_some(),
-                ContextAction::CycleAbLoop,
-            ));
-            if st.ab_start.is_some() || st.ab_end.is_some() {
-                out.push(ContextEntry::item(
-                    "cm-vp-ab-clear",
-                    None,
-                    super::strings::actions::action_title(loc, "clear_ab_loop"),
-                    m.key_hint("clear_ab_loop"),
-                    false,
-                    ContextAction::ClearAbLoop,
-                ));
-            }
-        }
-        out.push(ContextEntry::Divider);
-    }
+    let mut out = viewport_playback_context_entries(
+        loc,
+        ViewportPlaybackMenuState {
+            kind,
+            paused: st.paused,
+            is_live: st.is_live,
+            ab_start: st.ab_start,
+            ab_end: st.ab_end,
+            effective_mode: m.app.effective_playback_mode(),
+            in_queue: m.app.is_queue_active_for_current(),
+        },
+        |id| m.key_hint(id),
+    );
 
     if m.can_copy_photo() {
         for (id, icon, label, action) in [
@@ -605,12 +658,17 @@ fn viewport_context_entries(
         }
     }
     if m.photo_transfer.exporting() {
+        let cancelling = m.photo_transfer.export_cancelling();
         out.push(ContextEntry::item(
             "cm-vp-cancel-export",
             Some(Icon::Close),
-            loc.pick("取消复制照片", "Cancel Photo Export"),
+            if cancelling {
+                loc.pick("正在取消复制照片…", "Cancelling Photo Export…")
+            } else {
+                loc.pick("取消复制照片", "Cancel Photo Export")
+            },
             None,
-            false,
+            cancelling,
             ContextAction::CancelPhotoExport,
         ));
     } else if (kind == Some(Kind::Photo) || m.gallery_open()) && m.can_export_photos() {
@@ -1136,7 +1194,7 @@ impl WindowShell {
             self,
             &menu.target,
             cx.can_select_mixed_files_and_dirs(),
-            platform::is_window_maximized(window),
+            WindowShell::is_window_maximized(window),
             window.scale_factor() as f64,
         );
         let Some(ContextEntry::Item { action, .. }) = entries.get(index) else {
@@ -1150,6 +1208,50 @@ impl WindowShell {
             ContextAction::TakeScreenshot => "screenshot",
             _ => "other",
         }
+    }
+
+    pub(in crate::ui) fn open_context_menu_at(
+        &mut self,
+        pos: Point<Pixels>,
+        target: ContextTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_open_anchored_menu() {
+            return;
+        }
+        self.overlays
+            .open_context_menu_with_inputs(ContextMenu { pos, target }, &mut self.text_inputs);
+        self.reconcile_input_focus(window, cx);
+        cx.stop_propagation();
+        self.notify_ui(cx);
+    }
+
+    pub(in crate::ui) fn toggle_context_menu_at(
+        &mut self,
+        pos: Point<Pixels>,
+        target: ContextTarget,
+        same_target: impl FnOnce(&ContextTarget) -> bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_open_anchored_menu() {
+            return;
+        }
+        if self
+            .overlays
+            .context_menu
+            .as_ref()
+            .is_some_and(|menu| same_target(&menu.target))
+        {
+            self.dismiss_context_menu(cx);
+            self.reconcile_input_focus(window, cx);
+            self.reconcile_dock_hover(window, cx);
+            cx.stop_propagation();
+            self.notify_ui(cx);
+            return;
+        }
+        self.open_context_menu_at(pos, target, window, cx);
     }
 
     fn dismiss_context_menu(&mut self, cx: &mut Context<Self>) {
@@ -1172,49 +1274,28 @@ impl WindowShell {
             self,
             &menu.target,
             can_select_mixed,
-            platform::is_window_maximized(window),
+            WindowShell::is_window_maximized(window),
             window.scale_factor() as f64,
         );
         let len = entries.len();
-        match key {
-            "up" | "down" => {
-                let delta = if key == "down" { 1 } else { -1 };
-                let next = ListCursor::skip_non_selectable(
-                    self.overlays.context_menu_index,
-                    delta,
-                    len,
-                    |i| entries[i].is_selectable(),
-                );
-                if let Some(idx) = next {
-                    self.overlays.context_menu_index = Some(idx);
-                    self.overlays.menu_scroll.scroll_to_item(idx);
-                    self.notify_ui(cx);
-                    return true;
-                }
-                false
+        match ListCursor::handle_menu_key(key, self.overlays.context_menu_index, len, false, |i| {
+            entries[i].is_selectable()
+        }) {
+            Some(MenuKeyAction::Move(idx)) => {
+                self.overlays.context_menu_index = Some(idx);
+                self.overlays.menu_scroll.scroll_to_item(idx);
+                self.notify_ui(cx);
+                true
             }
-            "home" | "end" => {
-                let next =
-                    ListCursor::edge_selectable(key == "end", len, |i| entries[i].is_selectable());
-                if let Some(idx) = next {
-                    self.overlays.context_menu_index = Some(idx);
-                    self.overlays.menu_scroll.scroll_to_item(idx);
-                    self.notify_ui(cx);
-                    return true;
-                }
-                false
-            }
-            "enter" => {
-                let Some(idx) = self.overlays.context_menu_index else {
-                    return false;
-                };
+            Some(MenuKeyAction::Activate(idx)) => {
                 if let Some(ContextEntry::Item { action, .. }) = entries.into_iter().nth(idx) {
                     self.execute_context_action(action, window, cx);
-                    return true;
+                    true
+                } else {
+                    false
                 }
-                false
             }
-            _ => false,
+            None => false,
         }
     }
 
@@ -1226,17 +1307,58 @@ impl WindowShell {
     ) {
         self.dismiss_context_menu(cx);
         match action {
+            ContextAction::TogglePause
+            | ContextAction::SetPlaybackMode(_)
+            | ContextAction::CycleAbLoop
+            | ContextAction::ClearAbLoop
+            | ContextAction::FrameBack
+            | ContextAction::FrameForward
+            | ContextAction::CycleAspect
+            | ContextAction::Photo(_)
+            | ContextAction::CopyPhoto(..)
+            | ContextAction::ExportPhotos
+            | ContextAction::CancelPhotoExport
+            | ContextAction::RotateCw
+            | ContextAction::TakeScreenshot
+            | ContextAction::ToggleInfo => {
+                self.execute_playback_context_action(action, w, cx);
+            }
+            ContextAction::PluginCommand { .. }
+            | ContextAction::PluginSourceRefresh { .. }
+            | ContextAction::PluginSourceEdit { .. }
+            | ContextAction::PluginSourceRemove { .. } => {
+                self.execute_plugin_context_action(action, w, cx);
+            }
+            ContextAction::MediaOpen { .. }
+            | ContextAction::MediaOpenInNewWindow { .. }
+            | ContextAction::MediaToggleQueue { .. }
+            | ContextAction::MediaPinBookmark { .. }
+            | ContextAction::MediaToggleFavorite(_)
+            | ContextAction::MediaResetProgress(_)
+            | ContextAction::CopyText(_) => {
+                self.execute_media_context_action(action, w, cx);
+            }
+            other => {
+                self.execute_workspace_context_action(other, w, cx);
+            }
+        }
+        self.reconcile_input_focus(w, cx);
+    }
+
+    fn execute_playback_context_action(
+        &mut self,
+        action: ContextAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
             ContextAction::TogglePause => {
                 self.notify_ui(cx);
                 self.toggle_pause(&TogglePause, w, cx);
             }
-            ContextAction::CyclePlaybackMode => {
+            ContextAction::SetPlaybackMode(mode) => {
                 self.notify_ui(cx);
-                self.cycle_playback_mode(&CyclePlaybackMode, w, cx);
-            }
-            ContextAction::ToggleLoop => {
-                self.notify_ui(cx);
-                self.toggle_loop(&ToggleLoop, w, cx);
+                self.apply_playback_mode_selection(mode, Some(w), cx);
             }
             ContextAction::CycleAbLoop => {
                 self.notify_ui(cx);
@@ -1245,6 +1367,14 @@ impl WindowShell {
             ContextAction::ClearAbLoop => {
                 self.notify_ui(cx);
                 self.clear_ab_loop(&ClearAbLoop, w, cx);
+            }
+            ContextAction::FrameBack => {
+                self.notify_ui(cx);
+                self.frame_back(&FrameBack, w, cx);
+            }
+            ContextAction::FrameForward => {
+                self.notify_ui(cx);
+                self.frame_forward(&FrameForward, w, cx);
             }
             ContextAction::CycleAspect => {
                 self.notify_ui(cx);
@@ -1267,7 +1397,7 @@ impl WindowShell {
                 self.export_filtered_photos(cx);
             }
             ContextAction::CancelPhotoExport => {
-                self.photo_transfer.cancel_export();
+                let _ = self.photo_transfer.cancel_export();
                 self.notify_ui(cx);
             }
             ContextAction::RotateCw => {
@@ -1282,6 +1412,17 @@ impl WindowShell {
                 self.notify_ui(cx);
                 self.toggle_info(&ToggleInfo, w, cx);
             }
+            _ => unreachable!("non-playback context action"),
+        }
+    }
+
+    fn execute_workspace_context_action(
+        &mut self,
+        action: ContextAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
             ContextAction::OpenFile => {
                 self.notify_ui(cx);
                 self.open_file(&OpenFile, w, cx);
@@ -1309,60 +1450,7 @@ impl WindowShell {
                 self.show_queue_update(msg, cx);
             }
             ContextAction::QueueLocalFolder(dir_path) => {
-                let epoch = self.app.privacy_epoch();
-                cx.spawn(async move |this, cx| {
-                    let items: Vec<QueueItem> = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let resolved = library::safe_resolve_path(&dir_path);
-                            library::scan_local_or_share(&resolved)
-                                .entries
-                                .into_iter()
-                                .map(|e| QueueItem::from_local_entry(&e))
-                                .collect()
-                        })
-                        .await;
-                    let _ = this.update(cx, |this, cx| {
-                        if this.app.privacy_epoch() != epoch {
-                            return;
-                        }
-                        let loc = this.ui_locale();
-                        if items.is_empty() {
-                            this.show_toast(
-                                loc.pick(
-                                    "该文件夹内没有可加入队列的媒体",
-                                    "No playable media found in folder",
-                                ),
-                                cx,
-                            );
-                            return;
-                        }
-                        let idle = this.playback_view().current_media_uri().is_none()
-                            && !this.media_load_pending();
-                        let (added, auto_open) = this.app.extend_queue_with_idle_check(items, idle);
-                        this.broadcast_queue_changed_now(None, cx);
-                        if let Some(q) = auto_open {
-                            this.open_media_uri(&q.uri, Some(q.title), cx);
-                        }
-                        this.notify_ui(cx);
-                        let msg = if added == 0 {
-                            loc.pick(
-                                "该目录媒体已在播放队列中",
-                                "Folder items are already in queue",
-                            )
-                            .to_owned()
-                        } else {
-                            match loc {
-                                UiLocale::ZhHans => {
-                                    format!("已追加 {added} 个目录媒体到播放队列")
-                                }
-                                UiLocale::En => format!("Added {added} folder item(s) to queue"),
-                            }
-                        };
-                        this.show_queue_update(msg, cx);
-                    });
-                })
-                .detach();
+                self.queue_local_folder_async(dir_path, cx);
             }
             ContextAction::OpenBookmark(bm) => {
                 self.notify_ui(cx);
@@ -1403,6 +1491,102 @@ impl WindowShell {
                 cx.reveal_path(&p);
                 self.notify_ui(cx);
             }
+            ContextAction::ReturnDefaultPreset => {
+                self.activate_preset("default", Some(w), cx);
+            }
+            ContextAction::OpenPresetsPopover => {
+                self.toggle_popover(PopoverKind::Presets, w, cx);
+            }
+            ContextAction::OpenSettings => {
+                self.open_settings(&OpenSettings, w, cx);
+            }
+            ContextAction::ResetAppearance => {
+                self.reset_appearance(w, cx);
+            }
+            ContextAction::MinimizeWindow => {
+                self.minimize_window(w, cx);
+            }
+            ContextAction::ToggleMaximize => {
+                platform::toggle_maximize(w);
+                self.notify_ui(cx);
+            }
+            ContextAction::Quit => {
+                cx.quit();
+            }
+            _ => unreachable!("non-workspace context action"),
+        }
+    }
+
+    fn queue_local_folder_async(&mut self, dir_path: PathBuf, cx: &mut Context<Self>) {
+        let epoch = self.app.privacy_epoch();
+        cx.spawn(async move |this, cx| {
+            let items: Vec<QueueItem> = cx
+                .background_executor()
+                .spawn(async move {
+                    let resolved = library::safe_resolve_path(&dir_path);
+                    library::scan_local_or_share(&resolved)
+                        .entries
+                        .into_iter()
+                        .map(|e| QueueItem::from_local_entry(&e))
+                        .collect()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_queue_local_folder(epoch, items, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_queue_local_folder(
+        &mut self,
+        epoch: u64,
+        items: Vec<QueueItem>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app.privacy_epoch() != epoch {
+            return;
+        }
+        let loc = self.ui_locale();
+        if items.is_empty() {
+            self.show_toast(
+                loc.pick(
+                    "该文件夹内没有可加入队列的媒体",
+                    "No playable media found in folder",
+                ),
+                cx,
+            );
+            return;
+        }
+        let idle = self.playback_view().current_media_uri().is_none() && !self.media_load_pending();
+        let (added, auto_open) = self.app.extend_queue_with_idle_check(items, idle);
+        self.broadcast_queue_changed_now(None, cx);
+        if let Some(q) = auto_open {
+            self.open_media_uri(&q.uri, Some(q.title), cx);
+        }
+        self.notify_ui(cx);
+        let msg = if added == 0 {
+            loc.pick(
+                "该目录媒体已在播放队列中",
+                "Folder items are already in queue",
+            )
+            .to_owned()
+        } else {
+            match loc {
+                UiLocale::ZhHans => format!("已追加 {added} 个目录媒体到播放队列"),
+                UiLocale::En => format!("Added {added} folder item(s) to queue"),
+            }
+        };
+        self.show_queue_update(msg, cx);
+    }
+
+    fn execute_plugin_context_action(
+        &mut self,
+        action: ContextAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
             ContextAction::PluginCommand {
                 plugin_id,
                 command_id,
@@ -1443,29 +1627,17 @@ impl WindowShell {
                     self.show_browse_page(super::state::BrowsePage::Home, cx);
                 }
             }
-            ContextAction::ReturnDefaultPreset => {
-                self.activate_preset("default", Some(w), cx);
-            }
-            ContextAction::OpenPresetsPopover => {
-                self.toggle_popover(PopoverKind::Presets, w, cx);
-            }
-            ContextAction::OpenSettings => {
-                self.open_settings(&OpenSettings, w, cx);
-            }
-            ContextAction::ResetAppearance => {
-                self.reset_appearance(w, cx);
-            }
-            ContextAction::MinimizeWindow => {
-                w.minimize_window();
-                self.notify_ui(cx);
-            }
-            ContextAction::ToggleMaximize => {
-                platform::toggle_maximize(w);
-                self.notify_ui(cx);
-            }
-            ContextAction::Quit => {
-                cx.quit();
-            }
+            _ => unreachable!("non-plugin context action"),
+        }
+    }
+
+    fn execute_media_context_action(
+        &mut self,
+        action: ContextAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
             ContextAction::MediaOpen {
                 uri,
                 title,
@@ -1534,7 +1706,6 @@ impl WindowShell {
                 folder_id,
             } => {
                 self.pin_bookmark(title, uri, folder_id, cx);
-                self.notify_ui(cx);
             }
             ContextAction::MediaToggleFavorite(uri) => {
                 self.app.toggle_favorite(&uri);
@@ -1547,28 +1718,222 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             ContextAction::MediaResetProgress(uri) => {
-                self.app.reset_progress(&uri);
-                let wid = self.window_id;
-                cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
-                self.notify_ui(cx);
+                self.reset_item_progress(&uri, cx);
             }
             ContextAction::CopyText(copy_str) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy_str));
                 let loc = self.ui_locale();
                 self.show_toast(loc.pick("已复制到剪贴板", "Copied to clipboard"), cx);
             }
+            _ => unreachable!("non-media context action"),
         }
-        self.reconcile_input_focus(w, cx);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use iris_core::library::Kind;
     use iris_core::locale::UiLocale;
+    use iris_core::settings::OnEof;
 
     use super::{
-        ContextAction, ContextEntry, photo_context_entries, viewport_preset_escape_entries,
+        ContextAction, ContextEntry, ViewportPlaybackMenuState, after_playback_entry_id,
+        photo_context_entries, viewport_playback_context_entries, viewport_preset_escape_entries,
     };
+    use crate::ui::controls::playback_mode_icon;
+    use crate::ui::nav::{ListCursor, MenuKeyAction};
+    use crate::ui::strings::settings::media::on_eof_label;
+
+    #[test]
+    fn viewport_playback_menu_lists_all_five_after_playback_modes_with_active_check() {
+        for loc in [UiLocale::ZhHans, UiLocale::En] {
+            let expected_header = loc.pick("播完后", "After Playback");
+            for active_mode in OnEof::ALL {
+                let entries = viewport_playback_context_entries(
+                    loc,
+                    ViewportPlaybackMenuState {
+                        kind: Some(Kind::Video),
+                        paused: false,
+                        is_live: false,
+                        ab_start: None,
+                        ab_end: None,
+                        effective_mode: active_mode,
+                        in_queue: false,
+                    },
+                    |_| None,
+                );
+                assert!(
+                    entries
+                        .iter()
+                        .any(|e| matches!(e, ContextEntry::Header(h) if h == expected_header)),
+                    "missing after-playback header for {loc:?}"
+                );
+                // Legacy redundant cycle/loop items must not reappear.
+                assert!(!entries.iter().any(|e| matches!(
+                    e,
+                    ContextEntry::Item { id, .. }
+                        if matches!(id.as_ref(), "cm-vp-playback-mode" | "cm-vp-loop")
+                )));
+                let mode_items: Vec<_> = entries
+                    .iter()
+                    .filter_map(|e| match e {
+                        ContextEntry::Item {
+                            id,
+                            glyph,
+                            label,
+                            shortcut,
+                            active_accent,
+                            checked,
+                            action: ContextAction::SetPlaybackMode(mode),
+                        } => Some((
+                            id.as_ref(),
+                            *glyph,
+                            label.as_ref(),
+                            shortcut.as_ref(),
+                            *active_accent,
+                            *checked,
+                            *mode,
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(mode_items.len(), OnEof::ALL.len());
+                for ((id, glyph, label, shortcut, active_accent, checked, mode), expected) in
+                    mode_items.into_iter().zip(OnEof::ALL)
+                {
+                    assert_eq!(mode, expected);
+                    assert_eq!(id, after_playback_entry_id(expected));
+                    assert_eq!(glyph, Some(playback_mode_icon(expected)));
+                    assert_eq!(label, on_eof_label(loc, expected));
+                    assert!(shortcut.is_none());
+                    assert_eq!(checked, expected == active_mode);
+                    assert_eq!(active_accent, expected == active_mode);
+                }
+            }
+        }
+
+        // Keyboard navigation skips the Divider and Header straight onto all 5 modes.
+        let entries = viewport_playback_context_entries(
+            UiLocale::ZhHans,
+            ViewportPlaybackMenuState {
+                kind: Some(Kind::Audio),
+                paused: true,
+                is_live: false,
+                ab_start: None,
+                ab_end: None,
+                effective_mode: OnEof::RepeatAll,
+                in_queue: false,
+            },
+            |_| None,
+        );
+        // Audio omits video-only frame stepping but retains all 5 after-playback modes.
+        assert!(!entries.iter().any(|e| matches!(
+            e,
+            ContextEntry::Item { id, .. }
+                if matches!(id.as_ref(), "cm-vp-frame-back" | "cm-vp-frame-forward")
+        )));
+        let selectable: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| e.is_selectable().then_some(i))
+            .collect();
+        // Play, A-B Loop, then the 5 OnEof modes.
+        assert_eq!(selectable.len(), 2 + OnEof::ALL.len());
+        let after_ab =
+            ListCursor::handle_menu_key("down", Some(selectable[1]), entries.len(), false, |i| {
+                entries[i].is_selectable()
+            });
+        assert_eq!(after_ab, Some(MenuKeyAction::Move(selectable[2])));
+        assert!(matches!(
+            &entries[selectable[2]],
+            ContextEntry::Item {
+                action: ContextAction::SetPlaybackMode(OnEof::Pause),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn viewport_playback_menu_supports_active_queue_pause_after_current_and_skips_live_and_photo() {
+        for loc in [UiLocale::ZhHans, UiLocale::En] {
+            let pause_after_current = loc.pick("本曲播完暂停", "Pause After Current");
+            for active_mode in [OnEof::Pause, OnEof::RepeatAll] {
+                let entries = viewport_playback_context_entries(
+                    loc,
+                    ViewportPlaybackMenuState {
+                        kind: Some(Kind::Video),
+                        paused: false,
+                        is_live: false,
+                        ab_start: None,
+                        ab_end: None,
+                        effective_mode: active_mode,
+                        in_queue: true,
+                    },
+                    |_| None,
+                );
+                let pause_item = entries
+                    .iter()
+                    .find_map(|e| match e {
+                        ContextEntry::Item {
+                            id,
+                            label,
+                            active_accent,
+                            checked,
+                            action: ContextAction::SetPlaybackMode(OnEof::Pause),
+                            ..
+                        } => Some((id.as_ref(), label.as_ref(), *active_accent, *checked)),
+                        _ => None,
+                    })
+                    .expect("Pause entry present");
+                assert_eq!(pause_item.0, "cm-vp-eof-pause");
+                assert_eq!(pause_item.1, pause_after_current);
+                assert_eq!(pause_item.2, active_mode == OnEof::Pause);
+                assert_eq!(pause_item.3, active_mode == OnEof::Pause);
+            }
+        }
+
+        // Live streams expose only Play/Pause + trailing divider, no after-playback modes.
+        let live = viewport_playback_context_entries(
+            UiLocale::ZhHans,
+            ViewportPlaybackMenuState {
+                kind: Some(Kind::Video),
+                paused: false,
+                is_live: true,
+                ab_start: None,
+                ab_end: None,
+                effective_mode: OnEof::Pause,
+                in_queue: false,
+            },
+            |_| None,
+        );
+        assert!(!live.iter().any(|e| matches!(
+            e,
+            ContextEntry::Item {
+                action: ContextAction::SetPlaybackMode(_),
+                ..
+            } | ContextEntry::Header(_)
+        )));
+
+        // Photos and idle viewports are completely unaffected.
+        for kind in [Some(Kind::Photo), None] {
+            assert!(
+                viewport_playback_context_entries(
+                    UiLocale::ZhHans,
+                    ViewportPlaybackMenuState {
+                        kind,
+                        paused: false,
+                        is_live: false,
+                        ab_start: None,
+                        ab_end: None,
+                        effective_mode: OnEof::Next,
+                        in_queue: false,
+                    },
+                    |_| None,
+                )
+                .is_empty()
+            );
+        }
+    }
 
     #[test]
     fn photo_menu_uses_current_view_and_live_bindings_and_omits_unavailable_actions() {

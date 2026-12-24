@@ -19,6 +19,10 @@ def normalized_media_path(path):
             path = "\\\\" + path[8:]
         elif path.startswith("\\\\?\\"):
             path = path[4:]
+        # The Windows runner's TEMP can contain an 8.3 alias. Iris opens
+        # canonical local paths, while network shares stay lexical.
+        if os.path.isabs(path) and not path.startswith("\\\\"):
+            return os.path.normcase(os.path.realpath(path))
     return path
 
 

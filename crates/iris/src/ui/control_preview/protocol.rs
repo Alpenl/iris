@@ -23,7 +23,7 @@ impl WindowShell {
                     return r#"{"open":false,"ready":false,"error":"requires_idle_window"}"#.into();
                 }
                 let preview = Preview::new(cx);
-                preview.root_focus.focus(window);
+                preview.root_focus.focus(window, cx);
                 self.chrome.probes.reset_frame_anchors();
                 self.chrome.render.context_menu_scene.set(false);
                 self.control_preview = Some(Box::new(preview));

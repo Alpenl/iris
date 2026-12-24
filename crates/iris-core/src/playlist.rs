@@ -390,26 +390,38 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-fn is_bidi_control(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
 fn is_forbidden_char(ch: char) -> bool {
-    (ch.is_control() && !matches!(ch, '\r' | '\n' | '\t')) || is_bidi_control(ch)
+    crate::text::is_disallowed_multiline_char(ch)
 }
 
-fn is_forbidden_export_char(ch: char) -> bool {
-    ch.is_control() || is_bidi_control(ch)
+pub(crate) fn is_forbidden_export_char(ch: char) -> bool {
+    crate::text::is_control_or_bidi(ch)
 }
 
-fn sanitize_title(raw: &str) -> Option<String> {
-    let mut out = String::with_capacity(raw.len().min(MAX_TITLE_BYTES));
+pub(crate) fn sanitize_single_line_title(raw: &str, max_bytes: usize) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if !bytes.is_empty()
+        && bytes.len() <= max_bytes
+        && bytes[0] != b' '
+        && *bytes.last().unwrap() != b' '
+    {
+        let mut prev_space = false;
+        let mut clean_ascii = true;
+        for &b in bytes {
+            if !(0x20..0x7f).contains(&b) || (b == b' ' && prev_space) {
+                clean_ascii = false;
+                break;
+            }
+            prev_space = b == b' ';
+        }
+        if clean_ascii {
+            return Some(raw.to_owned());
+        }
+    }
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
     let mut pending_space = false;
     for ch in raw.chars() {
-        if ch.is_control() || is_bidi_control(ch) {
+        if is_forbidden_export_char(ch) {
             if matches!(ch, '\t' | '\n' | '\r') && !out.is_empty() {
                 pending_space = true;
             }
@@ -422,7 +434,7 @@ fn sanitize_title(raw: &str) -> Option<String> {
             continue;
         }
         let extra = usize::from(pending_space) + ch.len_utf8();
-        if out.len() + extra > MAX_TITLE_BYTES {
+        if out.len() + extra > max_bytes {
             break;
         }
         if pending_space {
@@ -432,6 +444,10 @@ fn sanitize_title(raw: &str) -> Option<String> {
         out.push(ch);
     }
     (!out.is_empty()).then_some(out)
+}
+
+fn sanitize_title(raw: &str) -> Option<String> {
+    sanitize_single_line_title(raw, MAX_TITLE_BYTES)
 }
 
 #[cfg(test)]

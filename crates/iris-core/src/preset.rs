@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::SidebarMode;
 use crate::fs_util;
+use crate::locale::UiLocale;
 use crate::player::AspectMode;
 use crate::settings::{
     AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_DIRECTORY_WIDTH, DeinterlaceMode,
@@ -23,6 +24,7 @@ use crate::settings::{
     MIN_SUB_SHADOW_OFFSET, OnEof, OsdAnchor, PhotoDefault, Settings, Side, UiSize, WindowFrame,
     sanitize_sub_font,
 };
+use crate::write_guard::{WriteGuard, commit_shadow_write, save_fail_closed_json};
 
 pub use runtime::PresetRuntime;
 
@@ -96,6 +98,7 @@ pub struct LayoutPatch {
     pub theme_id: Option<String>,
     pub window_frame: Option<WindowFrame>,
     pub dock_style: Option<DockStyle>,
+    pub dock_precision_controls: Option<bool>,
     pub fit_window_to_video: Option<FitWindowToVideoPreference>,
     pub directory_side: Option<Side>,
     pub directory_width: Option<f32>,
@@ -184,6 +187,56 @@ impl WorkspacePreset {
             _ => None,
         }
     }
+
+    /// Returns the display name for `locale`, localizing built-in presets while
+    /// preserving user-defined custom and plugin preset names verbatim.
+    pub fn localized_name(&self, locale: UiLocale) -> &str {
+        if self.is_builtin() {
+            match self.id.as_str() {
+                "default" => return locale.pick("默认工作区", "Default Workspace"),
+                "cinema" => return locale.pick("沉浸观影", "Cinema"),
+                "study" => return locale.pick("精听学习", "Study"),
+                "compact" => return locale.pick("小窗置顶", "Compact Pin"),
+                _ => {}
+            }
+        }
+        &self.name
+    }
+
+    /// Returns the description for `locale`, localizing built-in presets while
+    /// preserving user-defined custom and plugin preset descriptions verbatim.
+    pub fn localized_description(&self, locale: UiLocale) -> &str {
+        if self.is_builtin() {
+            match self.id.as_str() {
+                "default" => {
+                    return locale.pick(
+                        "恢复你的个人日常基线配置",
+                        "Restore your personal baseline configuration",
+                    );
+                }
+                "cinema" => {
+                    return locale.pick(
+                        "纯黑 OLED 主题 · 无边框 · 悬浮胶囊控制栏 · 收起侧栏",
+                        "Pure black OLED theme · Frameless · Floating capsule dock · Collapsed sidebar",
+                    );
+                }
+                "study" => {
+                    return locale.pick(
+                        "控制栏逐帧与 A-B 按钮 · 3 秒快进步长 · 放大字幕 · 变速不变调",
+                        "Frame-step & A-B loop controls · 3s seek step · Larger subtitles · Pitch-preserving speed",
+                    );
+                }
+                "compact" => {
+                    return locale.pick(
+                        "640×360 无边框窗口置顶 · 贴合画面比例",
+                        "640×360 frameless always-on-top window · Fit window to video",
+                    );
+                }
+                _ => {}
+            }
+        }
+        &self.description
+    }
 }
 
 /// Live transient window/playback state captured before entering a preset so switching back
@@ -256,7 +309,7 @@ def_preset_bits! {
     (1, DIR_WIDTH, |a, b| (a.directory_width - b.directory_width).abs() <= 0.5 && a.directory_width_auto == b.directory_width_auto, |d, s| { d.directory_width = s.directory_width; d.directory_width_auto = s.directory_width_auto; }),
     (2, DIR_OPEN, |a, b| a.directory_open == b.directory_open, |d, s| d.directory_open = s.directory_open),
     (3, WIN_SIZE, |a, b| opt_f32_matches(a.window_width, b.window_width, 1.0) && opt_f32_matches(a.window_height, b.window_height, 1.0), |d, s| { d.window_width = s.window_width; d.window_height = s.window_height; }),
-    (4, ON_TOP, |a, b| a.always_on_top == b.always_on_top, |d, s| d.always_on_top = s.always_on_top),
+    (4, ON_TOP, |a, b| a.always_on_top_mode == b.always_on_top_mode, |d, s| d.always_on_top_mode = s.always_on_top_mode),
     (5, FILMSTRIP, |a, b| a.photo_filmstrip == b.photo_filmstrip, |d, s| d.photo_filmstrip = s.photo_filmstrip),
     (6, THEME, |a, b| a.theme_id == b.theme_id, |d, s| d.theme_id.clone_from(&s.theme_id)),
     (7, WINDOW_FRAME, |a, b| a.window_frame == b.window_frame, |d, s| d.window_frame = s.window_frame),
@@ -281,6 +334,7 @@ def_preset_bits! {
     (26, PHOTO_DEFAULT, |a, b| a.photo_default == b.photo_default, |d, s| d.photo_default = s.photo_default),
     (27, SINGLE_CLICK_PAUSE, |a, b| a.single_click_pause == b.single_click_pause, |d, s| d.single_click_pause = s.single_click_pause),
     (28, DOCK_STYLE, |a, b| a.dock_style == b.dock_style, |d, s| d.dock_style = s.dock_style),
+    (29, DOCK_PRECISION_CONTROLS, |a, b| a.dock_precision_controls == b.dock_precision_controls, |d, s| d.dock_precision_controls = s.dock_precision_controls),
 }
 
 pub(super) fn set_plugin_disabled(list: &mut Vec<String>, id: &str, disabled: bool) {
@@ -419,7 +473,7 @@ pub fn presets_path() -> Option<PathBuf> {
 pub struct PresetManager {
     presets: Vec<WorkspacePreset>,
     backing_path: Option<PathBuf>,
-    write_blocked: bool,
+    write_guard: WriteGuard,
 }
 
 impl Default for PresetManager {
@@ -433,7 +487,7 @@ impl PresetManager {
         Self {
             presets: Self::builtin_presets(),
             backing_path: None,
-            write_blocked: false,
+            write_guard: WriteGuard::default(),
         }
     }
 
@@ -441,7 +495,7 @@ impl PresetManager {
         match presets_path() {
             Some(path) => Self::load_from(&path),
             None => Self {
-                write_blocked: true,
+                write_guard: WriteGuard::load_error(),
                 ..Self::in_memory()
             },
         }
@@ -449,13 +503,20 @@ impl PresetManager {
 
     pub fn load_from(path: &Path) -> Self {
         let mut presets = Self::builtin_presets();
-        let text = match fs_util::retry_sharing_violation(|| std::fs::read_to_string(path)) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        if crate::profile_restore::is_restore_pending(path) {
+            return Self {
+                presets,
+                backing_path: Some(path.to_path_buf()),
+                write_guard: WriteGuard::restore_conflict(),
+            };
+        }
+        let bytes = match fs_util::read_regular_file_bounded(path, MAX_PRESETS_FILE_BYTES) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
                 return Self {
                     presets,
                     backing_path: Some(path.to_path_buf()),
-                    write_blocked: false,
+                    write_guard: WriteGuard::default(),
                 };
             }
             Err(e) => {
@@ -466,21 +527,24 @@ impl PresetManager {
                 return Self {
                     presets,
                     backing_path: Some(path.to_path_buf()),
-                    write_blocked: true,
+                    write_guard: WriteGuard::load_error(),
                 };
             }
         };
-        let read = read_custom_presets(text.as_bytes(), &mut presets);
-        if let Err(err) = &read {
+        let read = read_custom_presets(&bytes, &mut presets);
+        let write_guard = if let Err(err) = &read {
             log::warn!(
                 "cannot read all presets from {} ({err}); keeping file intact and blocking writes",
                 path.display()
             );
-        }
+            WriteGuard::load_error()
+        } else {
+            WriteGuard::default()
+        };
         Self {
             presets,
             backing_path: Some(path.to_path_buf()),
-            write_blocked: read.is_err(),
+            write_guard,
         }
     }
 
@@ -520,9 +584,12 @@ impl PresetManager {
             WorkspacePreset {
                 id: "study".into(),
                 name: "精听学习".into(),
-                description: "3 秒快进步长 · 放大字幕 · 变速不变调".into(),
+                description: "控制栏逐帧与 A-B 按钮 · 3 秒快进步长 · 放大字幕 · 变速不变调".into(),
                 origin: PresetOrigin::Builtin,
-                layout: None,
+                layout: Some(LayoutPatch {
+                    dock_precision_controls: Some(true),
+                    ..Default::default()
+                }),
                 playback: Some(PlaybackPatch {
                     seek_step: Some(3.0),
                     on_eof: Some(OnEof::Pause),
@@ -556,11 +623,15 @@ impl PresetManager {
     }
 
     pub fn is_write_blocked(&self) -> bool {
-        self.write_blocked
+        self.write_guard.is_blocked()
     }
 
     pub fn block_writes(&mut self) {
-        self.write_blocked = true;
+        self.write_guard.mark_restore_conflict();
+    }
+
+    pub fn has_restore_conflict(&self) -> bool {
+        self.write_guard.has_restore_conflict()
     }
 
     pub fn persistence_path(&self) -> Option<PathBuf> {
@@ -626,6 +697,7 @@ impl PresetManager {
                 lp.theme_id = Some(active.theme_id.clone());
                 lp.window_frame = Some(active.window_frame);
                 lp.dock_style = Some(active.dock_style);
+                lp.dock_precision_controls = Some(active.dock_precision_controls);
                 lp.fit_window_to_video = Some(active.fit_window_to_video);
                 lp.directory_side = Some(active.directory_side);
                 lp.directory_width = (!active.directory_width_auto).then(|| {
@@ -635,7 +707,8 @@ impl PresetManager {
                 });
                 lp.directory_open = Some(active.directory_open);
                 lp.sidebar_mode = Some(layout_snap.sidebar_mode);
-                lp.always_on_top = Some(active.always_on_top);
+                lp.always_on_top =
+                    Some(active.always_on_top_mode == crate::settings::AlwaysOnTopMode::Always);
                 lp.photo_filmstrip = Some(active.photo_filmstrip);
                 lp.osd_anchor = Some(active.osd_anchor);
                 lp.ui_size = Some(active.ui_size);
@@ -706,7 +779,7 @@ impl PresetManager {
 
     /// Saves a new custom preset and persists `presets.json`. Returns the assigned slug ID.
     pub fn save_custom(&mut self, mut preset: WorkspacePreset) -> Result<String, String> {
-        if self.write_blocked {
+        if self.is_write_blocked() {
             return Err("presets.json is write-blocked".into());
         }
         if self.presets.iter().filter(|p| p.is_custom()).count() >= MAX_CUSTOM_PRESETS {
@@ -735,7 +808,7 @@ impl PresetManager {
         runtime: &PresetRuntime,
         layout_snap: &PresetLayout,
     ) -> Result<bool, String> {
-        if self.write_blocked {
+        if self.is_write_blocked() {
             return Err("presets.json is write-blocked".into());
         }
         let Some(ix) = self
@@ -772,7 +845,7 @@ impl PresetManager {
         name: &str,
         description: &str,
     ) -> Result<bool, String> {
-        if self.write_blocked {
+        if self.is_write_blocked() {
             return Err("presets.json is write-blocked".into());
         }
         let clean_name = sanitize_preset_text(name, 64);
@@ -812,7 +885,7 @@ impl PresetManager {
 
     /// Deletes a custom preset by ID. Built-in presets cannot be deleted.
     pub fn delete_custom(&mut self, id: &str) -> Result<bool, String> {
-        if self.write_blocked {
+        if self.is_write_blocked() {
             return Err("presets.json is write-blocked".into());
         }
         let Some(ix) = self
@@ -832,7 +905,7 @@ impl PresetManager {
 
     /// Prepare the replacement without changing the live manager or writing to disk.
     pub fn with_custom_presets(&self, incoming: Vec<WorkspacePreset>) -> Result<Self, String> {
-        if self.write_blocked {
+        if self.is_write_blocked() {
             return Err("presets.json is write-blocked".into());
         }
         let mut presets = Self::builtin_presets();
@@ -840,7 +913,7 @@ impl PresetManager {
         Ok(Self {
             presets,
             backing_path: self.backing_path.clone(),
-            write_blocked: false,
+            write_guard: WriteGuard::default(),
         })
     }
 
@@ -850,22 +923,33 @@ impl PresetManager {
         incoming: Vec<WorkspacePreset>,
     ) -> Result<usize, String> {
         let count = incoming.len();
-        let candidate = self.with_custom_presets(incoming)?;
-        candidate.save()?;
+        let candidate = commit_shadow_write(&self.write_guard, |candidate_guard| {
+            let candidate = self.with_custom_presets(incoming)?;
+            if let Err(err) = candidate.save() {
+                candidate_guard.merge_from(&candidate.write_guard);
+                return Err(err);
+            }
+            Ok(candidate)
+        })?;
         *self = candidate;
         Ok(count)
     }
 
     pub fn save(&self) -> Result<(), String> {
-        if self.write_blocked {
+        if self.is_write_blocked() {
             return Err("presets.json is write-blocked".into());
         }
         let Some(ref path) = self.backing_path else {
             return Ok(());
         };
-        let _guard = crate::profile_restore::guard_save(path).map_err(|e| e.to_string())?;
-        let json = self.to_persisted_json(None).map_err(|e| e.to_string())?;
-        fs_util::atomic_write(path, json).map_err(|e| e.to_string())
+        save_fail_closed_json(
+            path,
+            &self.write_guard,
+            "presets.json",
+            MAX_PRESETS_FILE_BYTES,
+            |existing| self.to_persisted_json(existing),
+        )
+        .map_err(|e| e.to_string())
     }
 
     /// Validate a restore's original file with the same parser used at startup.
@@ -1012,7 +1096,11 @@ mod tests {
         };
         settings.save_to(&settings_path).unwrap();
 
-        let mut rt = PresetRuntime::new(settings.clone(), Some(settings_path.clone()), false);
+        let mut rt = PresetRuntime::new(
+            settings.clone(),
+            Some(settings_path.clone()),
+            crate::write_guard::WriteBlock::None,
+        );
 
         // 1. Activate plugin preset ("B站模式").
         let bili_id = plugin_preset_id("community.bilibili");
@@ -1145,7 +1233,7 @@ mod tests {
             audio_eq_preset: AudioEqPreset::BassBoost,
             ..Settings::default()
         };
-        let rt = PresetRuntime::new(settings.clone(), None, false);
+        let rt = PresetRuntime::new(settings.clone(), None, crate::write_guard::WriteBlock::None);
         let snap = PresetLayout {
             window_size: Some((900., 600.)),
             ..PresetLayout::default()
@@ -1168,7 +1256,7 @@ mod tests {
         assert_eq!(pb.sub_border_size, Some(6.0));
         assert_eq!(pb.sub_shadow_offset, Some(0.0));
         assert_eq!(pb.sub_back_opacity, Some(100));
-        assert_eq!(pb.sub_pos, Some(100));
+        assert_eq!(pb.sub_pos, Some(150));
 
         // Opt-in window_size records clamped dimensions.
         let with_win = PresetManager::capture_from_current(
@@ -1244,7 +1332,7 @@ mod tests {
         let mut failing = PresetManager {
             presets: mgr.presets.clone(),
             backing_path: Some(bad_dir),
-            write_blocked: false,
+            write_guard: super::WriteGuard::default(),
         };
         let before = failing.presets.clone();
         assert!(failing.save_custom(mk("third", "Third")).is_err());
@@ -1257,7 +1345,11 @@ mod tests {
         );
         assert_eq!(failing.presets, before);
 
-        let rt = PresetRuntime::new(Settings::default(), None, false);
+        let rt = PresetRuntime::new(
+            Settings::default(),
+            None,
+            crate::write_guard::WriteBlock::None,
+        );
         assert!(
             failing
                 .update_from_current(
@@ -1318,7 +1410,11 @@ mod tests {
             ..Settings::default()
         };
         settings.save_to(&settings_path).unwrap();
-        let mut rt = PresetRuntime::new(settings.clone(), Some(settings_path.clone()), false);
+        let mut rt = PresetRuntime::new(
+            settings.clone(),
+            Some(settings_path.clone()),
+            crate::write_guard::WriteBlock::None,
+        );
         let preset = WorkspacePreset {
             id: "themed-custom".into(),
             name: "Themed".into(),
@@ -1407,7 +1503,11 @@ mod tests {
             Some(OnEof::Shuffle)
         );
 
-        let mut rt = PresetRuntime::new(settings.clone(), Some(settings_path.clone()), false);
+        let mut rt = PresetRuntime::new(
+            settings.clone(),
+            Some(settings_path.clone()),
+            crate::write_guard::WriteBlock::None,
+        );
         rt.switch_to_preset(
             "music-shuffle",
             reloaded.get("music-shuffle"),
@@ -1418,5 +1518,180 @@ mod tests {
         rt.switch_to_preset("default", None, &mut settings, PresetLayout::default());
         assert_eq!(settings.on_eof, OnEof::Next);
         assert_eq!(Settings::load_from(&settings_path).on_eof, OnEof::Next);
+    }
+
+    #[test]
+    fn study_preset_toggles_dock_precision_controls_with_baseline_isolation_and_capture() {
+        let dir = TestDir::new("presets-study-precision");
+        let settings_path = dir.join("settings.conf");
+        let mut settings = Settings::default();
+        settings.save_to(&settings_path).unwrap();
+
+        let mgr = PresetManager::in_memory();
+        let study = mgr.get("study").expect("builtin study preset");
+        let mut rt = PresetRuntime::new(
+            settings.clone(),
+            Some(settings_path.clone()),
+            crate::write_guard::WriteBlock::None,
+        );
+
+        rt.switch_to_preset("study", Some(study), &mut settings, PresetLayout::default());
+        assert!(settings.dock_precision_controls);
+        assert!(!rt.is_modified(&settings));
+        assert!(!Settings::load_from(&settings_path).dock_precision_controls);
+
+        let captured = PresetManager::capture_from_current(
+            "",
+            "StudyCopy",
+            String::new(),
+            PresetCaptureScope::default(),
+            &settings,
+            &rt,
+            &PresetLayout::default(),
+            None,
+        );
+        assert_eq!(
+            captured.layout.as_ref().unwrap().dock_precision_controls,
+            Some(true)
+        );
+
+        rt.switch_to_preset("default", None, &mut settings, PresetLayout::default());
+        assert!(!settings.dock_precision_controls);
+        assert!(!Settings::load_from(&settings_path).dock_precision_controls);
+    }
+
+    #[test]
+    fn preset_manager_save_fails_closed_on_late_disk_corruption_or_future_unknown_field() {
+        let dir = TestDir::new("presets-late-corrupt");
+        let path = dir.join("presets.json");
+        let mut mgr = PresetManager::load_from(&path);
+        let first = WorkspacePreset {
+            id: "alpha".into(),
+            name: "Alpha".into(),
+            description: String::new(),
+            origin: PresetOrigin::Custom,
+            layout: None,
+            playback: None,
+            plugins: None,
+            open_source: None,
+        };
+        mgr.save_custom(first).unwrap();
+        assert!(!mgr.is_write_blocked());
+
+        // Replace presets.json on disk with a newer-schema entry containing an unknown field.
+        let future_json = r#"[{"id":"alpha","name":"Alpha","description":"","future_v2":true}]"#;
+        std::fs::write(&path, future_json).unwrap();
+        let second = WorkspacePreset {
+            id: "beta".into(),
+            name: "Beta".into(),
+            description: String::new(),
+            origin: PresetOrigin::Custom,
+            layout: None,
+            playback: None,
+            plugins: None,
+            open_source: None,
+        };
+        assert!(mgr.save_custom(second.clone()).is_err());
+        assert!(mgr.is_write_blocked());
+        assert!(mgr.get("beta").is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), future_json);
+
+        // Replacing presets.json with a directory fails the save without latching write_blocked,
+        // and recovers once the directory obstruction is removed.
+        let io_path = dir.join("presets-io.json");
+        let mut io_mgr = PresetManager::load_from(&io_path);
+        std::fs::create_dir_all(&io_path).unwrap();
+        assert!(io_mgr.save_custom(second.clone()).is_err());
+        assert!(!io_mgr.is_write_blocked());
+        assert!(io_mgr.get("beta").is_none());
+        std::fs::remove_dir_all(&io_path).unwrap();
+        assert_eq!(io_mgr.save_custom(second).unwrap(), "beta");
+    }
+
+    #[test]
+    fn builtin_presets_provide_localized_names_and_descriptions() {
+        use crate::locale::UiLocale;
+
+        for preset in PresetManager::builtin_presets() {
+            assert_eq!(preset.localized_name(UiLocale::ZhHans), preset.name);
+            assert_eq!(
+                preset.localized_description(UiLocale::ZhHans),
+                preset.description
+            );
+            let en_name = preset.localized_name(UiLocale::En);
+            let en_desc = preset.localized_description(UiLocale::En);
+            assert!(!en_name.is_empty() && en_name != preset.name);
+            assert!(!en_desc.is_empty() && en_desc != preset.description);
+        }
+
+        let custom = WorkspacePreset {
+            id: "default".into(),
+            name: "My Custom".into(),
+            description: "Custom desc".into(),
+            origin: PresetOrigin::Custom,
+            layout: None,
+            playback: None,
+            plugins: None,
+            open_source: None,
+        };
+        assert_eq!(custom.localized_name(UiLocale::En), "My Custom");
+        assert_eq!(custom.localized_description(UiLocale::En), "Custom desc");
+    }
+
+    #[test]
+    fn profile_restore_pending_arms_restore_conflict_on_load_and_runtime_save() {
+        use crate::write_guard::WriteBlock;
+
+        let dir = TestDir::new("presets-restore-pending");
+        let settings_path = dir.join("settings.conf");
+        let presets_path = dir.join("presets.json");
+        let keymap_path = dir.join("keymap.json");
+        std::fs::write(&settings_path, "volume = 70\n").unwrap();
+        std::fs::write(&presets_path, "[]").unwrap();
+        std::fs::write(&keymap_path, r#"{"scheme":"iris","overrides":{}}"#).unwrap();
+
+        // Plant a pending restore journal in the profile directory.
+        let journal = crate::profile_restore::journal_path(&settings_path);
+        std::fs::write(&journal, b"pending").unwrap();
+
+        let loaded_settings = Settings::load_from_checked(&settings_path);
+        assert!(loaded_settings.is_write_blocked());
+        assert_eq!(loaded_settings.write_block(), WriteBlock::RestoreConflict);
+
+        let loaded_presets = PresetManager::load_from(&presets_path);
+        assert!(loaded_presets.is_write_blocked());
+        assert!(loaded_presets.has_restore_conflict());
+
+        let loaded_keymap = crate::keymap::Keymap::load_from(&keymap_path);
+        assert!(loaded_keymap.is_write_blocked());
+        assert!(loaded_keymap.has_restore_conflict());
+
+        // A live PresetRuntime encountering a pending restore journal during save
+        // must latch RestoreConflict instead of treating WouldBlock as a plain retry.
+        let mut rt = PresetRuntime::new(
+            Settings::default(),
+            Some(settings_path.clone()),
+            WriteBlock::None,
+        );
+        let active = Settings {
+            volume: Some(45.0),
+            ..Settings::default()
+        };
+        rt.record_user_edit(&active);
+        assert!(rt.is_settings_write_blocked());
+        assert!(rt.has_restore_conflict());
+        assert!(!rt.settings_save_pending());
+
+        // Calling reset_baseline_from_import while the journal is still pending must
+        // NOT clear RestoreConflict.
+        rt.reset_baseline_from_import(&active);
+        assert!(rt.is_settings_write_blocked());
+        assert!(rt.has_restore_conflict());
+
+        // Removing the journal allows a committed import to clear the write block.
+        std::fs::remove_file(&journal).unwrap();
+        rt.reset_baseline_from_import(&active);
+        assert!(!rt.is_settings_write_blocked());
+        assert!(!rt.has_restore_conflict());
     }
 }

@@ -2,7 +2,7 @@
 //! fullscreen sidebar edge hover, window geometry / Fit-to-Video coordination, and
 //! toast/OSD feedback timers.
 
-mod geometry;
+pub(in crate::ui) mod geometry;
 mod pointer;
 mod shell;
 
@@ -21,29 +21,78 @@ use iris_core::settings::{DEFAULT_WINDOW_SIZE, Side};
 
 use self::geometry::{
     ActiveVideoFit, FullscreenExitContext, FullscreenTransitionAction, PresetResizeInput,
-    WindowCycleInput, WindowCyclePlan, WindowFitInput, WindowGeometryState, WindowRect,
-    WindowSnapshotInput,
+    WindowCyclePlan, WindowFitInput, WindowGeometryState, WindowRect, WindowSnapshotInput,
+    rect_approx_eq_within, rect_has_positive_geometry,
 };
 pub(super) use self::pointer::render_top_pill;
 use self::shell::should_poll_titlebar_hover;
-pub(in crate::ui) use self::shell::{FloatingDockGeometry, TitlebarState};
+pub(in crate::ui) use self::shell::{DockState, FloatingDockGeometry, TitlebarState};
 use super::WindowShell;
 use super::state::{PopoverKind, ScrubState};
 use crate::platform;
-use crate::theme::{FLOAT_GAP, ThemeTokens};
+use crate::theme::ThemeTokens;
 
 const FULLSCREEN_WAKE_DISTANCE: f32 = 2.0;
+/// Fullscreen inner edge hotzone width in logical pixels (screen edge stops the pointer).
+pub(super) const FULLSCREEN_DIRECTORY_EDGE_W: f32 = 4.0;
+/// Windowed inner edge hotzone width in logical pixels (wider target inside window border).
+pub(super) const WINDOWED_DIRECTORY_EDGE_W: f32 = 8.0;
+/// Dwell duration required inside the windowed edge hotzone before revealing `DirectoryPopup::Hover`.
+pub(super) const WINDOWED_EDGE_HOVER_DWELL: Duration = Duration::from_millis(180);
 /// Extra trigger margin above the bottom dock height so moving toward the bottom edge
 /// reveals the dock comfortably without having to hit the exact bottom pixel row.
 pub(super) const DOCK_REVEAL_MARGIN: f32 = 24.0;
 
-fn bounds_to_window_rect(bounds: Bounds<Pixels>) -> WindowRect {
+pub(in crate::ui) fn bounds_to_window_rect(bounds: Bounds<Pixels>) -> WindowRect {
     WindowRect {
         x: f32::from(bounds.origin.x),
         y: f32::from(bounds.origin.y),
         w: f32::from(bounds.size.width),
         h: f32::from(bounds.size.height),
     }
+}
+
+#[inline]
+pub(in crate::ui) fn is_window_maximized(window: &Window) -> bool {
+    !window.is_fullscreen()
+        && (window.is_maximized()
+            || matches!(window.window_bounds(), gpui::WindowBounds::Maximized(_)))
+}
+
+#[inline]
+pub(in crate::ui) fn is_normal_window(window: &Window) -> bool {
+    !window.is_fullscreen() && !is_window_maximized(window)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum NormalWindowResizePlan {
+    ApplyNow,
+    DeferCheckLiveWindow,
+    Skip,
+}
+
+pub(in crate::ui) fn plan_normal_window_resize(
+    window_is_normal: Option<bool>,
+) -> NormalWindowResizePlan {
+    match window_is_normal {
+        Some(true) => NormalWindowResizePlan::ApplyNow,
+        Some(false) => NormalWindowResizePlan::Skip,
+        None => NormalWindowResizePlan::DeferCheckLiveWindow,
+    }
+}
+
+fn should_restart_chrome_hide_timer(
+    armed: bool,
+    has_task: bool,
+    current_deadline: Option<Instant>,
+    desired_max_wait: Duration,
+    now: Instant,
+) -> bool {
+    if !armed || !has_task {
+        return true;
+    }
+    let desired_deadline = now + desired_max_wait;
+    current_deadline.is_none_or(|cur| cur > desired_deadline)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -117,31 +166,28 @@ pub(super) fn pointer_in_dock_reveal_zone(input: DockRevealZoneInput) -> bool {
     y >= vp_h - zone_h
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DirectoryPopup {
-    Hidden,
-    Hover,
-    Manual,
-}
+pub(super) use super::state::DirectoryPopup;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DirectoryZone {
+pub(super) enum DirectoryZone {
     Outside,
     Edge,
     Panel,
 }
 
 impl DirectoryZone {
-    fn at(
+    pub(super) fn at(
         position: Point<Pixels>,
         viewport: Size<Pixels>,
+        top_inset: Pixels,
         dock_h: Pixels,
         side: Side,
+        edge_w: Pixels,
         panel_w: Pixels,
     ) -> Self {
         if position.x < px(0.)
             || position.x >= viewport.width
-            || position.y < px(0.)
+            || position.y < top_inset
             || position.y >= viewport.height - dock_h
         {
             return Self::Outside;
@@ -150,7 +196,7 @@ impl DirectoryZone {
             Side::Left => position.x,
             Side::Right => viewport.width - position.x,
         };
-        if distance <= px(4.) {
+        if distance <= edge_w {
             Self::Edge
         } else if distance <= panel_w {
             Self::Panel
@@ -161,10 +207,6 @@ impl DirectoryZone {
 }
 
 impl DirectoryPopup {
-    pub(super) fn is_open(self) -> bool {
-        self != Self::Hidden
-    }
-
     fn on_pointer(self, previous: DirectoryZone, current: DirectoryZone) -> Self {
         match self {
             Self::Hidden if current == DirectoryZone::Edge && previous != DirectoryZone::Edge => {
@@ -174,6 +216,199 @@ impl DirectoryPopup {
             _ => self,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DirectoryEdgeHoverMode {
+    Disabled,
+    /// Fullscreen: immediate reveal on fresh edge entry (`4px` hotzone).
+    Immediate,
+    /// Windowed opt-in: `8px` hotzone with a 180ms dwell debounce before revealing.
+    WindowedDwell,
+}
+
+impl DirectoryEdgeHoverMode {
+    pub(super) fn edge_width(self) -> Pixels {
+        match self {
+            Self::WindowedDwell => px(WINDOWED_DIRECTORY_EDGE_W),
+            Self::Immediate | Self::Disabled => px(FULLSCREEN_DIRECTORY_EDGE_W),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DirectoryEdgeHoverEligibility {
+    pub(super) fullscreen: bool,
+    pub(super) windowed_edge_hover_sidebar: bool,
+    pub(super) docked_sidebar_open: bool,
+    pub(super) custom_workbench_active: bool,
+    pub(super) has_blocking_overlay: bool,
+    pub(super) any_input_focused: bool,
+    pub(super) bottom_drawer: bool,
+    pub(super) window_active: bool,
+    pub(super) pointer_pressed_or_dragging: bool,
+    pub(super) window_resizing: bool,
+}
+
+impl DirectoryEdgeHoverEligibility {
+    pub(super) const fn mode(self) -> DirectoryEdgeHoverMode {
+        if self.custom_workbench_active
+            || self.has_blocking_overlay
+            || self.any_input_focused
+            || self.bottom_drawer
+            || self.pointer_pressed_or_dragging
+        {
+            return DirectoryEdgeHoverMode::Disabled;
+        }
+        if self.fullscreen {
+            return DirectoryEdgeHoverMode::Immediate;
+        }
+        if self.windowed_edge_hover_sidebar
+            && !self.docked_sidebar_open
+            && self.window_active
+            && !self.window_resizing
+        {
+            DirectoryEdgeHoverMode::WindowedDwell
+        } else {
+            DirectoryEdgeHoverMode::Disabled
+        }
+    }
+}
+
+/// Generation-tokenized dwell state for windowed sidebar edge-hover debounce.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct EdgeHoverDwell {
+    armed: bool,
+    seq: u64,
+}
+
+impl EdgeHoverDwell {
+    pub(super) const fn is_pending(&self) -> bool {
+        self.armed
+    }
+
+    pub(super) const fn is_current(&self, seq: u64) -> bool {
+        self.armed && self.seq == seq
+    }
+
+    /// Arms a fresh dwell token if not already pending. Keeping an armed dwell
+    /// intact lets small pointer jitter inside the edge hotzone finish cleanly.
+    pub(super) fn arm(&mut self) -> Option<u64> {
+        if self.armed {
+            return None;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.armed = true;
+        Some(self.seq)
+    }
+
+    /// Cancels any pending dwell and invalidates its token.
+    pub(super) fn cancel(&mut self) -> bool {
+        let was_armed = std::mem::take(&mut self.armed);
+        if was_armed {
+            self.seq = self.seq.wrapping_add(1);
+        }
+        was_armed
+    }
+
+    /// Consumes a fired timer token if it still matches the active pending dwell.
+    pub(super) fn complete(&mut self, seq: u64) -> bool {
+        if self.armed && self.seq == seq {
+            self.armed = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DirectoryHoverAction {
+    None,
+    SetPopup(DirectoryPopup),
+    ArmDwell(u64),
+    CancelDwell,
+}
+
+pub(super) fn step_directory_hover(
+    mode: DirectoryEdgeHoverMode,
+    popup: DirectoryPopup,
+    dwell: &mut EdgeHoverDwell,
+    previous: DirectoryZone,
+    current: DirectoryZone,
+) -> DirectoryHoverAction {
+    match mode {
+        DirectoryEdgeHoverMode::Disabled => {
+            if dwell.cancel() {
+                DirectoryHoverAction::CancelDwell
+            } else {
+                DirectoryHoverAction::None
+            }
+        }
+        DirectoryEdgeHoverMode::Immediate => {
+            let cancelled = dwell.cancel();
+            let next = popup.on_pointer(previous, current);
+            if next != popup {
+                DirectoryHoverAction::SetPopup(next)
+            } else if cancelled {
+                DirectoryHoverAction::CancelDwell
+            } else {
+                DirectoryHoverAction::None
+            }
+        }
+        DirectoryEdgeHoverMode::WindowedDwell => match popup {
+            DirectoryPopup::Hidden => {
+                if current == DirectoryZone::Edge {
+                    if previous != DirectoryZone::Edge
+                        && let Some(seq) = dwell.arm()
+                    {
+                        DirectoryHoverAction::ArmDwell(seq)
+                    } else {
+                        DirectoryHoverAction::None
+                    }
+                } else if dwell.cancel() {
+                    DirectoryHoverAction::CancelDwell
+                } else {
+                    DirectoryHoverAction::None
+                }
+            }
+            DirectoryPopup::Hover => {
+                let cancelled = dwell.cancel();
+                let next = popup.on_pointer(previous, current);
+                if next != popup {
+                    DirectoryHoverAction::SetPopup(next)
+                } else if cancelled {
+                    DirectoryHoverAction::CancelDwell
+                } else {
+                    DirectoryHoverAction::None
+                }
+            }
+            DirectoryPopup::Manual => {
+                if dwell.cancel() {
+                    DirectoryHoverAction::CancelDwell
+                } else {
+                    DirectoryHoverAction::None
+                }
+            }
+        },
+    }
+}
+
+pub(super) fn finish_directory_hover_dwell(
+    mode: DirectoryEdgeHoverMode,
+    popup: DirectoryPopup,
+    dwell: &mut EdgeHoverDwell,
+    seq: u64,
+    pointer_inside_window: bool,
+    current_zone: DirectoryZone,
+) -> bool {
+    if !dwell.complete(seq) {
+        return false;
+    }
+    mode == DirectoryEdgeHoverMode::WindowedDwell
+        && popup == DirectoryPopup::Hidden
+        && pointer_inside_window
+        && current_zone == DirectoryZone::Edge
 }
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -366,6 +601,11 @@ impl FeedbackState {
         self.osd_seq
     }
 
+    pub(super) fn clear_osd(&mut self) {
+        self.osd = None;
+        self.osd_seq = self.osd_seq.wrapping_add(1);
+    }
+
     pub(super) fn clear_osd_if_seq(&mut self, seq: u64) -> bool {
         if self.osd_seq == seq {
             self.osd = None;
@@ -375,13 +615,23 @@ impl FeedbackState {
         }
     }
 
-    /// Active feedback banner to render: `(message, is_toast, is_error)`.
-    /// Toast takes priority over transient OSD.
-    pub(super) fn active_banner(&self) -> Option<(SharedString, bool, bool)> {
+    /// Active toast banner (`(message, is_toast=true, is_error)`), if any.
+    pub(super) fn active_toast(&self) -> Option<(SharedString, bool, bool)> {
         self.toast
             .clone()
             .map(|msg| (msg, true, self.toast_is_error))
-            .or_else(|| self.osd.clone().map(|msg| (msg, false, false)))
+    }
+
+    /// Active transient OSD banner (`(message, is_toast=false, is_error=false)`), if any.
+    pub(super) fn active_osd(&self) -> Option<(SharedString, bool, bool)> {
+        self.osd.clone().map(|msg| (msg, false, false))
+    }
+
+    /// Active feedback banner to render: `(message, is_toast, is_error)`.
+    /// Toast takes priority over transient OSD.
+    #[cfg(test)]
+    pub(super) fn active_banner(&self) -> Option<(SharedString, bool, bool)> {
+        self.active_toast().or_else(|| self.active_osd())
     }
 
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -508,13 +758,21 @@ pub(super) struct WindowChromeState {
     pub(super) show_remaining: bool,
     pub(super) resizing_dir: Option<(f32, f32)>,
     pub(super) last_cursor_activity: Instant,
-    pub(super) hide_armed: bool,
+    hide_armed: bool,
+    hide_seq: u64,
+    hide_deadline: Option<Instant>,
+    hide_task: Option<gpui::Task<()>>,
+    pub(super) edge_hover_dwell: EdgeHoverDwell,
+    pub(super) edge_hover_dwell_task: Option<gpui::Task<()>>,
+    pub(in crate::ui) display_move_task: Option<gpui::Task<()>>,
+    /// Operator display that initiated cross-screen fullscreen presentation (#324).
+    pub(in crate::ui) presenter_origin_display: Option<gpui::DisplayId>,
+    /// 1-based audience display number shown in the Presenter Control Window badge.
+    pub(in crate::ui) presenter_target_display_num: Option<usize>,
     pub(super) mouse_pos: Option<Point<Pixels>>,
     pub(super) last_pointer_pos: Option<Point<Pixels>>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(in crate::ui) synth_pointer_active: bool,
-    pub(super) traffic_lights_epoch: u64,
-    pub(super) _traffic_lights_resync: Option<gpui::Task<()>>,
     pub(super) pending_focus_reconcile: bool,
     pub(in crate::ui) last_viewport_w: f32,
     pub(in crate::ui) last_viewport_h: f32,
@@ -552,20 +810,55 @@ impl WindowChromeState {
             resizing_dir: None,
             last_cursor_activity: now,
             hide_armed: false,
+            hide_seq: 0,
+            hide_deadline: None,
+            hide_task: None,
+            edge_hover_dwell: EdgeHoverDwell::default(),
+            edge_hover_dwell_task: None,
+            display_move_task: None,
+            presenter_origin_display: None,
+            presenter_target_display_num: None,
             mouse_pos: None,
             last_pointer_pos: None,
             #[cfg(any(debug_assertions, feature = "devtools"))]
             synth_pointer_active: false,
-            traffic_lights_epoch: 0,
-            _traffic_lights_resync: None,
             pending_focus_reconcile: false,
             last_viewport_w,
             last_viewport_h,
         }
     }
+
+    /// Disarms the chrome/cursor auto-hide polling task and invalidates any in-flight tick.
+    pub(in crate::ui) fn cancel_chrome_hide(&mut self) {
+        self.hide_seq = self.hide_seq.wrapping_add(1);
+        self.hide_armed = false;
+        self.hide_deadline = None;
+        self.hide_task = None;
+    }
+
+    /// Cancels any pending windowed edge-hover dwell timer and invalidates its token.
+    pub(in crate::ui) fn cancel_edge_hover_dwell(&mut self) {
+        let _ = self.edge_hover_dwell.cancel();
+        self.edge_hover_dwell_task = None;
+    }
 }
 
 impl WindowShell {
+    #[inline]
+    pub(in crate::ui) fn bounds_to_window_rect(bounds: Bounds<Pixels>) -> WindowRect {
+        bounds_to_window_rect(bounds)
+    }
+
+    #[inline]
+    pub(in crate::ui) fn is_window_maximized(window: &Window) -> bool {
+        is_window_maximized(window)
+    }
+
+    #[inline]
+    pub(in crate::ui) fn is_normal_window(window: &Window) -> bool {
+        is_normal_window(window)
+    }
+
     #[inline]
     pub(in crate::ui) fn is_fullscreen(&self) -> bool {
         self.chrome.geometry.is_fullscreen()
@@ -581,6 +874,9 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.overlays.popover != Some(kind) && !self.can_open_anchored_menu() {
+            return;
+        }
         self.overlays.toggle_popover(kind);
         self.reconcile_input_focus(window, cx);
         match self.overlays.popover {
@@ -609,7 +905,8 @@ impl WindowShell {
     }
 
     pub(super) fn close_overlays(&mut self, cx: &mut Context<Self>) {
-        self.overlays.close_all();
+        self.close_all_overlays(None, cx);
+        self.clear_plugin_slider_drag();
         self.catalog_ui.sidebar_kb_active = false;
         self.catalog_ui.source_tab_dropdown_open = false;
         self.sync_view_timer(cx);
@@ -633,10 +930,11 @@ impl WindowShell {
     }
 
     /// True when the fullscreen filename chip at the top corner should be rendered
-    /// (revealed either alongside the bottom dock or on top-edge hover).
+    /// (the overlay header already contains the filename and media info).
     pub(in crate::ui) fn fullscreen_name_chip_visible(&self) -> bool {
         self.is_fullscreen()
             && (self.chrome.dock_revealed || self.chrome.titlebar_hover)
+            && !self.show_overlay_titlebar()
             && (self.playback_view().current().is_some()
                 || self.playback_view().current_title().is_some())
     }
@@ -648,11 +946,14 @@ impl WindowShell {
         t: ThemeTokens,
     ) -> bool {
         let pres = self.shell_presentation();
-        if !pres.has_media || self.bottom_drawer_open() {
+        if pres.dock != DockState::Overlay {
             return false;
         }
         let excluded_sidebar_w = if self.sidebar_is_visible() {
-            self.effective_sidebar_width_for(f32::from(viewport.width), self.sidebar_floats())
+            self.effective_sidebar_width_for(
+                f32::from(viewport.width),
+                self.floating_sidebar_open(),
+            )
         } else {
             0.
         };
@@ -720,26 +1021,27 @@ impl WindowShell {
     /// never teleports the OS window or sidebar under the pointer; closing the sidebar resumes it.
     #[inline]
     fn fit_window_to_video_active(&self) -> bool {
-        self.effective_shell_config().fit_window_to_video && !self.docked_sidebar_open()
+        self.effective_shell_config().fit_window_to_video
+            && !self.docked_sidebar_open()
+            && self.app.active_custom_workbench().is_none()
     }
 
     fn fit_insets_resolver(&self, cx: &App) -> impl Fn(f32, f32) -> (f32, f32) + use<> {
         let shell = self.effective_shell_config();
         let fs = self.is_fullscreen();
         let has_media = self.playback_view().kind().is_some();
-        let titlebar_h = f32::from(ThemeTokens::of(cx).titlebar_h);
+        let custom_workbench = self.app.active_custom_workbench().is_some();
+        let t = ThemeTokens::of(cx);
+        let titlebar_h = f32::from(t.titlebar_h);
+        let dock_h = self.effective_dock_height(t);
         let sidebar_width = self.sidebar_width_resolver(false);
         move |w, h| {
-            let docked =
-                shell.directory_open && !resolve_sidebar_layout_mode(w, h, fs).is_floating();
-            let pres = shell::resolve_shell_presentation(shell, fs, has_media, docked);
-            let width = if docked { sidebar_width(w) } else { 0. };
-            let height = if pres.titlebar == TitlebarState::Docked {
-                titlebar_h
-            } else {
-                0.
-            };
-            (width, height)
+            let docked = !custom_workbench
+                && shell.directory_open
+                && !resolve_sidebar_layout_mode(w, h, fs).is_floating();
+            let pres =
+                shell::resolve_shell_presentation(shell, fs, has_media, docked, custom_workbench);
+            shell::compute_fit_chrome_insets(pres, docked, sidebar_width(w), titlebar_h, dock_h)
         }
     }
 
@@ -775,7 +1077,56 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if !desired.0.is_finite() || !desired.1.is_finite() || desired.0 < 480. || desired.1 < 300.
+        self.apply_window_resize_with_min(desired, MIN_WINDOW_SIZE, window, cx);
+    }
+
+    /// Restores a saved normal-window size strictly when the live window is neither
+    /// fullscreen nor maximized. When `window` is `None`, defers to the live `Window`
+    /// and checks `is_normal_window` there instead of assuming `true`.
+    pub(in crate::ui) fn restore_normal_window_size(
+        &mut self,
+        desired: (f32, f32),
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = (
+            desired.0.max(MIN_WINDOW_SIZE.0),
+            desired.1.max(MIN_WINDOW_SIZE.1),
+        );
+        match plan_normal_window_resize(window.as_deref().map(is_normal_window)) {
+            NormalWindowResizePlan::ApplyNow => {
+                self.apply_preset_window_resize(clamped, window, cx);
+            }
+            NormalWindowResizePlan::Skip => {}
+            NormalWindowResizePlan::DeferCheckLiveWindow => {
+                let window_handle = self.window_handle;
+                cx.spawn(async move |this, cx| {
+                    let _ = window_handle.update(cx, |_, window, app| {
+                        let _ = this.update(app, |this, cx| {
+                            if is_normal_window(window) {
+                                this.apply_preset_window_resize(clamped, Some(window), cx);
+                            }
+                        });
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    pub(in crate::ui) fn apply_window_resize_with_min(
+        &mut self,
+        desired: (f32, f32),
+        min_size: (f32, f32),
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let min_w = min_size.0.max(1.0);
+        let min_h = min_size.1.max(1.0);
+        if !desired.0.is_finite()
+            || !desired.1.is_finite()
+            || desired.0 < min_w
+            || desired.1 < min_h
         {
             return;
         }
@@ -784,7 +1135,7 @@ impl WindowShell {
             cx.spawn(async move |this, cx| {
                 let _ = window_handle.update(cx, |_, window, app| {
                     let _ = this.update(app, |this, cx| {
-                        this.apply_preset_window_resize(desired, Some(window), cx);
+                        this.apply_window_resize_with_min(desired, min_size, Some(window), cx);
                     });
                 });
             })
@@ -792,9 +1143,7 @@ impl WindowShell {
             return;
         };
         let fs = window.is_fullscreen();
-        let max = !fs
-            && (platform::is_window_maximized(window)
-                || matches!(window.window_bounds(), gpui::WindowBounds::Maximized(_)));
+        let max = is_window_maximized(window);
         let input = PresetResizeInput {
             desired,
             fullscreen: fs,
@@ -805,10 +1154,10 @@ impl WindowShell {
             active_video: self.active_video_with_key(),
             chrome_insets: self.fit_chrome_insets(window, cx),
         };
-        let plan = self
-            .chrome
-            .geometry
-            .plan_preset_resize(input, Instant::now());
+        let plan =
+            self.chrome
+                .geometry
+                .plan_window_resize_with_min(input, (min_w, min_h), Instant::now());
         if let Some(lock) = plan.aspect_lock {
             platform::sync_window_aspect_lock(window, lock);
         }
@@ -825,10 +1174,16 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn sync_window_fit(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // Native live resizing owns each intermediate frame. A fit-to-video
+        // correction would compete with AppKit/Win32 while the border is still
+        // moving, so wait for the settled resize event before planning bounds.
+        if platform::is_window_resizing(window) {
+            self.schedule_sync_window_fit_after_resize(cx);
+            return;
+        }
+        self.chrome.geometry.clear_resize_settle_task();
         let fs = window.is_fullscreen();
-        let max = !fs
-            && (platform::is_window_maximized(window)
-                || matches!(window.window_bounds(), gpui::WindowBounds::Maximized(_)));
+        let max = is_window_maximized(window);
         let insets = self.fit_insets_resolver(cx);
         let size = window.viewport_size();
         let input = WindowFitInput {
@@ -859,6 +1214,28 @@ impl WindowShell {
         }
     }
 
+    /// Retries Fit-to-Video after native live resize ends. On both platforms the
+    /// final layout callback can run while the native resize flag is still set,
+    /// leaving the last correction without a later bounds notification.
+    fn schedule_sync_window_fit_after_resize(&mut self, cx: &mut Context<Self>) {
+        if self.chrome.geometry.has_resize_settle_task() {
+            return;
+        }
+        let window_handle = self.window_handle;
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(32))
+                .await;
+            let _ = window_handle.update(cx, |_, window, app| {
+                let _ = this.update(app, |this, cx| {
+                    this.chrome.geometry.clear_resize_settle_task();
+                    this.sync_window_fit(window, cx);
+                });
+            });
+        });
+        self.chrome.geometry.set_resize_settle_task(task);
+    }
+
     /// On macOS, when non-zero chrome insets (docked sidebar or docked titlebar/dock) prevent
     /// locking `NSWindow.contentAspectRatio` directly, gently snaps the window height to eliminate
     /// black bars shortly after an interactive drag resize finishes.
@@ -873,8 +1250,7 @@ impl WindowShell {
         let enabled = self.fit_window_to_video_active();
         let (chrome_w, chrome_h) = self.fit_chrome_insets(window, cx);
         if !enabled
-            || window.is_fullscreen()
-            || platform::is_window_maximized(window)
+            || !is_normal_window(window)
             || (chrome_w <= 0.5 && chrome_h <= 0.5)
             || self.active_video_display_size().is_none()
         {
@@ -890,8 +1266,7 @@ impl WindowShell {
                 let _ = this.update(app, |this, cx| {
                     this.chrome.geometry.clear_settle_task();
                     if !this.fit_window_to_video_active()
-                        || window.is_fullscreen()
-                        || platform::is_window_maximized(window)
+                        || !is_normal_window(window)
                         || this.chrome.resizing_dir.is_some()
                     {
                         return;
@@ -904,7 +1279,7 @@ impl WindowShell {
                         return;
                     }
                     let current = bounds_to_window_rect(window.bounds());
-                    if !current.has_positive_geometry() {
+                    if !rect_has_positive_geometry(current) {
                         return;
                     }
                     let raw = active_display_work_bounds(window, cx);
@@ -919,15 +1294,15 @@ impl WindowShell {
                         return;
                     }
                     let cur_vh = (cur_vw / (video.0 / video.1)).max(1.0);
-                    let target = WindowRect::from_fit(compute_fitted_window_rect(
+                    let target = compute_fitted_window_rect(
                         video,
                         Some((cur_vw, cur_vh)),
                         (cw, ch),
                         work,
                         MIN_WINDOW_SIZE,
-                        WindowFitAnchor::KeepCenter(current.to_fit()),
-                    ));
-                    if !current.approx_eq_within(target, 1.0) {
+                        WindowFitAnchor::KeepCenter(current),
+                    );
+                    if !rect_approx_eq_within(current, target, 1.0) {
                         this.schedule_set_window_bounds(window, target, cx);
                     }
                 });
@@ -942,6 +1317,14 @@ impl WindowShell {
         target: WindowRect,
         cx: &mut Context<Self>,
     ) {
+        // Native live resize owns every intermediate frame. A fit-to-video task
+        // queued before the gesture can otherwise snap the border while GPUI is
+        // still laying out the old viewport, leaving the native video surface
+        // one frame behind the shell.
+        if platform::is_window_resizing(window) {
+            self.chrome.geometry.cancel_pending_bounds_apply();
+            return;
+        }
         if self
             .chrome
             .geometry
@@ -985,21 +1368,12 @@ impl WindowShell {
         if self.has_blocking_overlay() {
             return;
         }
-        let fs = window.is_fullscreen();
-        let input = WindowCycleInput {
-            fullscreen: fs,
-            maximized: !fs && platform::is_window_maximized(window),
-            bounds: bounds_to_window_rect(window.bounds()),
-            raw_display: active_display_work_bounds(window, cx),
-            fit_enabled: self.fit_window_to_video_active(),
-            active_video: self.active_video_display_size(),
-            chrome_insets: self.fit_chrome_insets(window, cx),
-        };
-        match self
-            .chrome
-            .geometry
-            .plan_window_cycle(input, Instant::now())
-        {
+        let input = self.window_snapshot_input(window, cx);
+        match self.chrome.geometry.plan_window_cycle(
+            input,
+            active_display_work_bounds(window, cx),
+            Instant::now(),
+        ) {
             WindowCyclePlan::Noop => {}
             WindowCyclePlan::ScheduleBounds(target) => {
                 self.schedule_set_window_bounds(window, target, cx);
@@ -1009,18 +1383,16 @@ impl WindowShell {
             }
             WindowCyclePlan::EnterFullscreen => {
                 platform::sync_window_aspect_lock(window, None);
-                platform::toggle_fullscreen(window, self.settings().always_on_top);
+                platform::toggle_fullscreen(window, self.always_on_top_target());
             }
         }
     }
 
-    pub(super) fn snapshot_window_state(&mut self, window: &Window, cx: &App) -> bool {
+    fn window_snapshot_input(&self, window: &Window, cx: &App) -> WindowSnapshotInput {
         let wb = window.window_bounds();
         let fs = window.is_fullscreen();
-        let max = !fs
-            && (platform::is_window_maximized(window)
-                || matches!(wb, gpui::WindowBounds::Maximized(_)));
-        let input = WindowSnapshotInput {
+        let max = is_window_maximized(window);
+        WindowSnapshotInput {
             fullscreen: fs,
             maximized: max,
             bounds: bounds_to_window_rect(window.bounds()),
@@ -1028,7 +1400,11 @@ impl WindowShell {
             fit_enabled: self.fit_window_to_video_active(),
             active_video: self.active_video_display_size(),
             chrome_insets: self.fit_chrome_insets(window, cx),
-        };
+        }
+    }
+
+    pub(super) fn snapshot_window_state(&mut self, window: &Window, cx: &App) -> bool {
+        let input = self.window_snapshot_input(window, cx);
         self.chrome.geometry.record_window_snapshot(
             input,
             || active_display_work_bounds(window, cx),
@@ -1048,17 +1424,21 @@ impl WindowShell {
         let fs_out = self.app.broadcast_plugin_state_changed(Instant::now());
         self.apply_plugin_outcome(fs_out, Some(window), cx);
         self.broadcast_workspace_changed_now(Some(window), cx);
-        if fs {
-            self.cancel_inline_plugin_form(Some(window), cx);
-        }
         self.overlays.dir_popup = DirectoryPopup::Hidden;
-        self.catalog_ui.sidebar_kb_active = false;
-        self.sync_view_timer(cx);
+        self.cancel_edge_hover_dwell();
+        if fs {
+            self.on_sidebar_hidden(Some(window), cx);
+        } else {
+            self.clear_plugin_slider_drag();
+            self.catalog_ui.sidebar_kb_active = false;
+            self.catalog_ui.source_tab_dropdown_open = false;
+            self.sync_view_timer(cx);
+        }
         let pos = window.mouse_position();
         self.chrome.mouse_pos = Some(pos);
         self.chrome.last_pointer_pos = Some(pos);
         if !self.sidebar_is_visible() && self.text_inputs.search_focus.is_focused(window) {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         self.overlays.close_menus();
         let t = ThemeTokens::of(cx);
@@ -1068,7 +1448,7 @@ impl WindowShell {
             && pos.x >= px(0.)
             && pos.x < vp.width
             && pos.y >= px(0.)
-            && pos.y <= px(f32::from(t.control_h_md) + FLOAT_GAP + 12.);
+            && pos.y <= self.shell_presentation().top_hover_height(&t);
         self.chrome.titlebar_hover = in_top_hot;
         // Clear `dock_revealed` before probing so stale pre-transition `dock_bounds`
         // cannot hold the bottom dock open upon entering fullscreen.
@@ -1078,15 +1458,26 @@ impl WindowShell {
         self.chrome.cursor_visible = true;
         let now = Instant::now();
         self.chrome.last_cursor_activity = now;
-        platform::sync_fullscreen_shell(window, fs, self.settings().always_on_top);
+        let always_on_top = self.always_on_top_target();
+        platform::sync_fullscreen_shell(window, fs, always_on_top);
         if platform::IS_MACOS {
-            self.chrome.traffic_lights_epoch = self.chrome.traffic_lights_epoch.wrapping_add(1);
+            if fs {
+                if self.native_always_on_top {
+                    platform::set_always_on_top(window, false);
+                    self.native_always_on_top = false;
+                }
+            } else {
+                if !always_on_top && self.native_always_on_top {
+                    platform::set_always_on_top(window, false);
+                }
+                self.native_always_on_top = always_on_top;
+            }
             self.sync_macos_traffic_lights(window, cx);
         }
         let fit_enabled = self.fit_window_to_video_active();
         let active_video = self.active_video_with_key();
         let chrome_insets = self.fit_chrome_insets(window, cx);
-        match self.chrome.geometry.finish_fullscreen_sync(
+        let fs_action = self.chrome.geometry.finish_fullscreen_sync(
             || FullscreenExitContext {
                 raw_display: active_display_work_bounds(window, cx),
                 fit_enabled,
@@ -1094,16 +1485,22 @@ impl WindowShell {
                 chrome_insets,
             },
             now,
-        ) {
+        );
+        let presenter_moving_back = self.on_presenter_fullscreen_changed(fs, window, cx);
+        match fs_action {
             FullscreenTransitionAction::EnteredFullscreen => {
                 self.arm_chrome_hide(cx);
                 self.sync_window_fit(window, cx);
             }
             FullscreenTransitionAction::ExitedScheduleBounds(target) => {
-                self.schedule_set_window_bounds(window, target, cx);
+                if !presenter_moving_back {
+                    self.schedule_set_window_bounds(window, target, cx);
+                }
             }
             FullscreenTransitionAction::ExitedSyncWindowFit => {
-                self.sync_window_fit(window, cx);
+                if !presenter_moving_back {
+                    self.sync_window_fit(window, cx);
+                }
             }
         }
         self.sync_viewport_effects(cx);
@@ -1112,6 +1509,10 @@ impl WindowShell {
 
     /// Hover, an open transport menu and drag gestures share one playback dock.
     pub(in crate::ui) fn reveal_dock(&mut self, cx: &mut Context<Self>) {
+        if self.dock_is_flow_docked() {
+            self.wake_cursor(cx);
+            return;
+        }
         self.chrome.last_cursor_activity = Instant::now();
         let revealed = !std::mem::replace(&mut self.chrome.dock_revealed, true);
         let woke = !std::mem::replace(&mut self.chrome.cursor_visible, true);
@@ -1196,33 +1597,88 @@ impl WindowShell {
     }
 
     pub(super) fn arm_chrome_hide(&mut self, cx: &mut Context<Self>) {
-        let needs_timer = self.chrome.dock_revealed
-            || (self.is_fullscreen() && self.chrome.cursor_visible)
-            || self.titlebar_hover_poll_active();
-        if needs_timer && !self.chrome.hide_armed {
-            self.chrome.hide_armed = true;
-            let window_handle = self.window_handle;
-            cx.spawn(async move |this, cx| {
-                loop {
-                    let wait = window_handle
-                        .update(cx, |_, window, app| {
-                            this.update(app, |this, cx| this.hide_check(window, cx))
-                                .ok()
-                                .flatten()
+        let dock_pinned = !self.is_fullscreen()
+            && self.effective_shell_config().timeline_visibility
+                == iris_core::settings::TimelineVisibility::Always;
+        let mut desired_wait: Option<Duration> = None;
+        let mut want = |wait: Duration| {
+            desired_wait = Some(match desired_wait {
+                Some(cur) => cur.min(wait),
+                None => wait,
+            });
+        };
+        if self.chrome.dock_revealed && !dock_pinned && !self.dock_is_flow_docked() {
+            want(Duration::from_millis(100));
+        }
+        if self.titlebar_hover_poll_active() || self.overlays.dir_popup == DirectoryPopup::Hover {
+            want(Duration::from_millis(120));
+        }
+        if self.is_fullscreen() && self.chrome.cursor_visible {
+            let delay = Duration::from_millis(self.settings().fullscreen_hide_ms);
+            let remaining = delay.saturating_sub(self.chrome.last_cursor_activity.elapsed());
+            want(remaining);
+        }
+        let Some(max_wait) = desired_wait else {
+            return;
+        };
+        let now = Instant::now();
+        if !should_restart_chrome_hide_timer(
+            self.chrome.hide_armed,
+            self.chrome.hide_task.is_some(),
+            self.chrome.hide_deadline,
+            max_wait,
+            now,
+        ) {
+            return;
+        }
+        let seq = self.chrome.hide_seq.wrapping_add(1);
+        self.chrome.hide_seq = seq;
+        self.chrome.hide_armed = true;
+        self.chrome.hide_deadline = Some(now);
+        let window_handle = self.window_handle;
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                let wait = window_handle
+                    .update(cx, |_, window, app| {
+                        this.update(app, |this, cx| {
+                            if this.chrome.hide_seq != seq || !this.chrome.hide_armed {
+                                return None;
+                            }
+                            let next = this.hide_check(window, cx);
+                            if this.chrome.hide_seq == seq {
+                                this.chrome.hide_deadline = next.map(|d| Instant::now() + d);
+                            }
+                            next
                         })
                         .ok()
-                        .flatten();
-                    let Some(wait) = wait else {
-                        break;
-                    };
-                    cx.background_executor().timer(wait).await;
-                }
-            })
-            .detach();
-        }
+                        .flatten()
+                    })
+                    .ok()
+                    .flatten();
+                let Some(wait) = wait else {
+                    break;
+                };
+                cx.background_executor().timer(wait).await;
+            }
+        });
+        self.chrome.hide_task = Some(task);
     }
 
     fn hide_check(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Duration> {
+        // Activation changes can race the polling task and do not always
+        // deliver a pointer-exit event. Never auto-hide fullscreen chrome while this
+        // window is inactive. The activation observer restores the visible state and
+        // native cursor before the next active frame.
+        if !window.is_window_active() {
+            let changed = std::mem::take(&mut self.chrome.titlebar_hover)
+                || !std::mem::replace(&mut self.chrome.cursor_visible, true);
+            self.chrome.cancel_chrome_hide();
+            self.chrome.cancel_edge_hover_dwell();
+            if changed {
+                self.notify_ui(cx);
+            }
+            return None;
+        }
         self.reconcile_pointer_inside_window(window, cx);
         let over_dock = match (self.chrome.mouse_pos, self.chrome.probes.dock_bounds.get()) {
             (Some(p), Some(b)) => b.contains(&p),
@@ -1256,12 +1712,12 @@ impl WindowShell {
             });
         };
         // A modal or a drag re-arms the check on dismissal. Native edge exits
-        // and plugin slider drags still need a live pointer check.
+        // still need a live pointer check.
         if self.chrome.dock_revealed {
-            if self.dock_held_by_interaction() {
-                if self.plugin_ui.active_slider_drag.is_some() {
-                    schedule(Duration::from_millis(100));
-                }
+            if self.dock_is_flow_docked() {
+                self.chrome.dock_revealed = false;
+            } else if self.dock_held_by_interaction() {
+                // Re-armed explicitly when the popover or drag finishes.
             } else if self.pointer_holds_dock(window, cx) {
                 schedule(Duration::from_millis(100));
             } else {
@@ -1276,17 +1732,14 @@ impl WindowShell {
                 || self.chrome.resizing_dir.is_some()
                 || self.chrome.scrub.seeking
                 || self.chrome.scrub.dragging_volume
-                || self.chrome.scrub.scrollbar_drag.is_some();
-            let cursor_held_by_pointer = self.plugin_ui.active_slider_drag.is_some()
-                || over_dock
-                || over_filmstrip
-                || over_info;
+                || self.chrome.scrub.scrollbar_drag.is_some()
+                || self.plugin_ui.active_slider_drag.is_some();
+            let cursor_held_by_pointer =
+                self.show_overlay_titlebar() || over_dock || over_filmstrip || over_info;
             if cursor_held_by_interaction {
                 // Re-armed explicitly when the overlay, sidebar popup, or drag ends.
             } else if cursor_held_by_pointer {
-                if platform::IS_MACOS || self.plugin_ui.active_slider_drag.is_some() {
-                    schedule(Duration::from_millis(250));
-                }
+                schedule(Duration::from_millis(250));
             } else {
                 let idle = self.chrome.last_cursor_activity.elapsed();
                 if idle < delay {
@@ -1301,12 +1754,12 @@ impl WindowShell {
             }
         }
 
-        if self.titlebar_hover_poll_active() {
+        if self.titlebar_hover_poll_active() || self.overlays.dir_popup == DirectoryPopup::Hover {
             schedule(Duration::from_millis(120));
         }
 
         if next_wait.is_none() {
-            self.chrome.hide_armed = false;
+            self.chrome.cancel_chrome_hide();
         }
         next_wait
     }
@@ -1397,22 +1850,33 @@ impl WindowShell {
     }
 }
 
-fn active_display_work_bounds(window: &Window, cx: &App) -> platform::DisplayWorkBounds {
-    if let Some(bounds) = platform::active_display_bounds(window) {
-        return bounds;
+fn display_work_bounds(
+    full: Bounds<Pixels>,
+    visible: Bounds<Pixels>,
+) -> platform::DisplayWorkBounds {
+    let x = f32::from(full.origin.x);
+    let y = f32::from(full.origin.y);
+    let w = f32::from(full.size.width);
+    let h = f32::from(full.size.height);
+    let vx = f32::from(visible.origin.x);
+    let vy = f32::from(visible.origin.y);
+    let vw = f32::from(visible.size.width);
+    let vh = f32::from(visible.size.height);
+    platform::DisplayWorkBounds {
+        x,
+        y,
+        w,
+        h,
+        top_inset: (vy - y).max(0.),
+        left_inset: (vx - x).max(0.),
+        right_inset: ((x + w) - (vx + vw)).max(0.),
+        bottom_inset: ((y + h) - (vy + vh)).max(0.),
     }
+}
+
+fn active_display_work_bounds(window: &Window, cx: &App) -> platform::DisplayWorkBounds {
     if let Some(display) = window.display(cx) {
-        let b = display.bounds();
-        return platform::DisplayWorkBounds {
-            x: f32::from(b.origin.x),
-            y: f32::from(b.origin.y),
-            w: f32::from(b.size.width),
-            h: f32::from(b.size.height),
-            top_inset: 0.,
-            left_inset: 0.,
-            right_inset: 0.,
-            bottom_inset: 0.,
-        };
+        return display_work_bounds(display.bounds(), display.visible_bounds());
     }
     platform::DisplayWorkBounds {
         x: 0.,
@@ -1440,9 +1904,67 @@ mod tests {
     use iris_core::settings::Side;
 
     use super::{
-        DOCK_REVEAL_MARGIN, DirectoryPopup, DirectoryZone, DockRevealZoneInput, FeedbackState,
-        RenderThrottleState, pointer_in_dock_reveal_zone, should_wake_chrome,
+        DOCK_REVEAL_MARGIN, DirectoryEdgeHoverEligibility, DirectoryEdgeHoverMode,
+        DirectoryHoverAction, DirectoryPopup, DirectoryZone, DockRevealZoneInput, EdgeHoverDwell,
+        FULLSCREEN_DIRECTORY_EDGE_W, FeedbackState, NormalWindowResizePlan, RenderThrottleState,
+        WINDOWED_DIRECTORY_EDGE_W, WINDOWED_EDGE_HOVER_DWELL, display_work_bounds,
+        finish_directory_hover_dwell, plan_normal_window_resize, pointer_in_dock_reveal_zone,
+        should_restart_chrome_hide_timer, should_wake_chrome, step_directory_hover,
     };
+
+    #[test]
+    fn normal_window_resize_plan_never_assumes_true_when_window_is_absent() {
+        assert_eq!(
+            plan_normal_window_resize(Some(true)),
+            NormalWindowResizePlan::ApplyNow
+        );
+        assert_eq!(
+            plan_normal_window_resize(Some(false)),
+            NormalWindowResizePlan::Skip
+        );
+        assert_eq!(
+            plan_normal_window_resize(None),
+            NormalWindowResizePlan::DeferCheckLiveWindow
+        );
+    }
+
+    #[test]
+    fn chrome_hide_timer_restarts_when_shorter_poll_becomes_needed() {
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        // Unarmed or dropped task always starts.
+        assert!(should_restart_chrome_hide_timer(
+            false,
+            false,
+            None,
+            Duration::from_millis(2000),
+            now
+        ));
+        assert!(should_restart_chrome_hide_timer(
+            true,
+            false,
+            Some(now + Duration::from_millis(100)),
+            Duration::from_millis(120),
+            now
+        ));
+        // Sleeping for 2000ms fullscreen cursor hide -> moving onto overlay titlebar (120ms) preempts.
+        assert!(should_restart_chrome_hide_timer(
+            true,
+            true,
+            Some(now + Duration::from_millis(2000)),
+            Duration::from_millis(120),
+            now
+        ));
+        // Already waking in 100ms -> 2000ms cursor check does not need restart.
+        assert!(!should_restart_chrome_hide_timer(
+            true,
+            true,
+            Some(now + Duration::from_millis(100)),
+            Duration::from_millis(2000),
+            now
+        ));
+    }
 
     #[test]
     fn dock_reveal_zone_gates_bottom_edge_and_excludes_open_sidebar() {
@@ -1543,15 +2065,27 @@ mod tests {
         for width in [960., 1920.] {
             let viewport = gpui::size(px(width), px(720.));
             for side in [Side::Left, Side::Right] {
-                let zone = |distance: f32, y: f32| {
+                let zone_with_header = |distance: f32, y: f32, header_h: f32| {
                     let x = if side == Side::Left {
                         distance
                     } else {
                         width - distance
                     };
-                    DirectoryZone::at(gpui::point(px(x), px(y)), viewport, px(44.), side, px(280.))
+                    DirectoryZone::at(
+                        gpui::point(px(x), px(y)),
+                        viewport,
+                        px(header_h),
+                        px(44.),
+                        side,
+                        px(FULLSCREEN_DIRECTORY_EDGE_W),
+                        px(280.),
+                    )
                 };
+                let zone = |distance, y| zone_with_header(distance, y, 0.);
                 assert_eq!(zone(1., 0.), Edge);
+                assert_eq!(zone_with_header(1., 0., 36.), Outside);
+                assert_eq!(zone_with_header(1., 35., 36.), Outside);
+                assert_eq!(zone_with_header(1., 36., 36.), Edge);
                 assert_eq!(zone(4., 675.), Edge);
                 assert_eq!(zone(5., 360.), Panel);
                 assert_eq!(zone(279., 360.), Panel);
@@ -1575,6 +2109,325 @@ mod tests {
         assert_eq!(Hidden.on_pointer(Edge, Edge), Hidden);
         assert_eq!(Hidden.on_pointer(Panel, Edge), Hover);
         assert_eq!(Manual.on_pointer(Panel, Outside), Manual);
+    }
+
+    fn base_edge_eligibility() -> DirectoryEdgeHoverEligibility {
+        DirectoryEdgeHoverEligibility {
+            fullscreen: false,
+            windowed_edge_hover_sidebar: true,
+            docked_sidebar_open: false,
+            custom_workbench_active: false,
+            has_blocking_overlay: false,
+            any_input_focused: false,
+            bottom_drawer: false,
+            window_active: true,
+            pointer_pressed_or_dragging: false,
+            window_resizing: false,
+        }
+    }
+
+    #[test]
+    fn fullscreen_edge_hover_stays_immediate_regardless_of_windowed_setting() {
+        use DirectoryPopup::{Hidden, Hover};
+        use DirectoryZone::{Edge, Outside, Panel};
+
+        for setting in [false, true] {
+            let mode = DirectoryEdgeHoverEligibility {
+                fullscreen: true,
+                windowed_edge_hover_sidebar: setting,
+                docked_sidebar_open: true,
+                window_active: false,
+                ..base_edge_eligibility()
+            }
+            .mode();
+            assert_eq!(mode, DirectoryEdgeHoverMode::Immediate);
+            assert_eq!(mode.edge_width(), px(FULLSCREEN_DIRECTORY_EDGE_W));
+
+            let mut dwell = EdgeHoverDwell::default();
+            assert_eq!(
+                step_directory_hover(mode, Hidden, &mut dwell, Outside, Edge),
+                DirectoryHoverAction::SetPopup(Hover)
+            );
+            assert!(!dwell.is_pending());
+            assert_eq!(
+                step_directory_hover(mode, Hover, &mut dwell, Edge, Panel),
+                DirectoryHoverAction::None
+            );
+            assert_eq!(
+                step_directory_hover(mode, Hover, &mut dwell, Panel, Outside),
+                DirectoryHoverAction::SetPopup(Hidden)
+            );
+        }
+    }
+
+    #[test]
+    fn windowed_edge_hover_disabled_when_setting_off_or_pinned_or_suppressed() {
+        use DirectoryPopup::Hidden;
+        use DirectoryZone::{Edge, Outside};
+
+        let off = DirectoryEdgeHoverEligibility {
+            windowed_edge_hover_sidebar: false,
+            ..base_edge_eligibility()
+        };
+        assert_eq!(off.mode(), DirectoryEdgeHoverMode::Disabled);
+        let mut dwell = EdgeHoverDwell::default();
+        assert_eq!(
+            step_directory_hover(off.mode(), Hidden, &mut dwell, Outside, Edge),
+            DirectoryHoverAction::None
+        );
+        assert!(!dwell.is_pending());
+
+        for suppressed in [
+            DirectoryEdgeHoverEligibility {
+                docked_sidebar_open: true,
+                ..base_edge_eligibility()
+            },
+            DirectoryEdgeHoverEligibility {
+                custom_workbench_active: true,
+                ..base_edge_eligibility()
+            },
+            DirectoryEdgeHoverEligibility {
+                has_blocking_overlay: true,
+                ..base_edge_eligibility()
+            },
+            DirectoryEdgeHoverEligibility {
+                any_input_focused: true,
+                ..base_edge_eligibility()
+            },
+            DirectoryEdgeHoverEligibility {
+                bottom_drawer: true,
+                ..base_edge_eligibility()
+            },
+            DirectoryEdgeHoverEligibility {
+                window_active: false,
+                ..base_edge_eligibility()
+            },
+            DirectoryEdgeHoverEligibility {
+                pointer_pressed_or_dragging: true,
+                ..base_edge_eligibility()
+            },
+            DirectoryEdgeHoverEligibility {
+                window_resizing: true,
+                ..base_edge_eligibility()
+            },
+        ] {
+            assert_eq!(suppressed.mode(), DirectoryEdgeHoverMode::Disabled);
+        }
+    }
+
+    #[test]
+    fn windowed_edge_hover_waits_180ms_dwell_and_opens_then_hides_on_leave_both_sides() {
+        use DirectoryPopup::{Hidden, Hover, Manual};
+        use DirectoryZone::{Edge, Outside, Panel};
+
+        assert_eq!(
+            WINDOWED_EDGE_HOVER_DWELL,
+            std::time::Duration::from_millis(180)
+        );
+        let mode = base_edge_eligibility().mode();
+        assert_eq!(mode, DirectoryEdgeHoverMode::WindowedDwell);
+        assert_eq!(mode.edge_width(), px(WINDOWED_DIRECTORY_EDGE_W));
+
+        let viewport = gpui::size(px(1280.), px(720.));
+        for side in [Side::Left, Side::Right] {
+            let zone_at = |distance: f32, y: f32| {
+                let x = if side == Side::Left {
+                    distance
+                } else {
+                    1280. - distance
+                };
+                DirectoryZone::at(
+                    gpui::point(px(x), px(y)),
+                    viewport,
+                    px(36.),
+                    px(58.),
+                    side,
+                    mode.edge_width(),
+                    px(300.),
+                )
+            };
+
+            // Titlebar (`y < 36`) and bottom dock (`y >= 720 - 58`) are excluded symmetrically.
+            assert_eq!(zone_at(4., 10.), Outside);
+            assert_eq!(zone_at(4., 662.), Outside);
+            // 8px windowed inner edge hotzone is symmetric for Left and Right.
+            assert_eq!(zone_at(1., 300.), Edge);
+            assert_eq!(zone_at(8., 300.), Edge);
+            assert_eq!(zone_at(9., 300.), Panel);
+            assert_eq!(zone_at(300., 300.), Panel);
+            assert_eq!(zone_at(301., 300.), Outside);
+
+            // Entering edge arms dwell (does NOT open immediately).
+            let mut dwell = EdgeHoverDwell::default();
+            let seq =
+                match step_directory_hover(mode, Hidden, &mut dwell, Outside, zone_at(6., 300.)) {
+                    DirectoryHoverAction::ArmDwell(seq) => seq,
+                    other => panic!("expected ArmDwell for {side:?}, got {other:?}"),
+                };
+            assert!(dwell.is_pending());
+
+            // Small pointer jitter inside the edge keeps the same dwell timer running.
+            assert_eq!(
+                step_directory_hover(
+                    mode,
+                    Hidden,
+                    &mut dwell,
+                    zone_at(6., 300.),
+                    zone_at(4., 305.)
+                ),
+                DirectoryHoverAction::None
+            );
+            assert!(dwell.is_current(seq));
+
+            // After 180ms dwell fires while cursor is still inside the window & edge, opens Hover.
+            assert!(finish_directory_hover_dwell(
+                mode,
+                Hidden,
+                &mut dwell,
+                seq,
+                true,
+                zone_at(4., 305.),
+            ));
+            assert!(!dwell.is_pending());
+
+            // Moving into sidebar panel keeps Hover open; leaving into viewport auto-hides it.
+            assert_eq!(
+                step_directory_hover(
+                    mode,
+                    Hover,
+                    &mut dwell,
+                    zone_at(4., 305.),
+                    zone_at(150., 305.)
+                ),
+                DirectoryHoverAction::None
+            );
+            assert_eq!(
+                step_directory_hover(
+                    mode,
+                    Hover,
+                    &mut dwell,
+                    zone_at(150., 305.),
+                    zone_at(350., 305.),
+                ),
+                DirectoryHoverAction::SetPopup(Hidden)
+            );
+            // Manual drawer stays open on leave.
+            assert_eq!(
+                step_directory_hover(
+                    mode,
+                    Manual,
+                    &mut dwell,
+                    zone_at(150., 305.),
+                    zone_at(350., 305.),
+                ),
+                DirectoryHoverAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn windowed_edge_hover_dwell_is_cancelled_by_leave_drag_press_blur_modal_and_window_exit() {
+        use DirectoryPopup::Hidden;
+        use DirectoryZone::{Edge, Outside, Panel};
+
+        let mode = base_edge_eligibility().mode();
+        let mut dwell = EdgeHoverDwell::default();
+
+        // 1. Leaving the hotzone before 180ms cancels the dwell timer.
+        let seq1 = match step_directory_hover(mode, Hidden, &mut dwell, Outside, Edge) {
+            DirectoryHoverAction::ArmDwell(seq) => seq,
+            other => panic!("expected ArmDwell, got {other:?}"),
+        };
+        assert_eq!(
+            step_directory_hover(mode, Hidden, &mut dwell, Edge, Panel),
+            DirectoryHoverAction::CancelDwell
+        );
+        assert!(!dwell.is_pending());
+        assert!(!finish_directory_hover_dwell(
+            mode, Hidden, &mut dwell, seq1, true, Edge
+        ));
+
+        // 2. Starting drag / mouse press cancels pending dwell.
+        let seq2 = match step_directory_hover(mode, Hidden, &mut dwell, Panel, Edge) {
+            DirectoryHoverAction::ArmDwell(seq) => seq,
+            other => panic!("expected ArmDwell, got {other:?}"),
+        };
+        let drag_mode = DirectoryEdgeHoverEligibility {
+            pointer_pressed_or_dragging: true,
+            ..base_edge_eligibility()
+        }
+        .mode();
+        assert_eq!(
+            step_directory_hover(drag_mode, Hidden, &mut dwell, Edge, Edge),
+            DirectoryHoverAction::CancelDwell
+        );
+        assert!(!finish_directory_hover_dwell(
+            mode, Hidden, &mut dwell, seq2, true, Edge
+        ));
+
+        // 3. Blur (window inactive) or modal opening before timer fires blocks opening.
+        let seq3 = match step_directory_hover(mode, Hidden, &mut dwell, Outside, Edge) {
+            DirectoryHoverAction::ArmDwell(seq) => seq,
+            other => panic!("expected ArmDwell, got {other:?}"),
+        };
+        let blurred = DirectoryEdgeHoverEligibility {
+            window_active: false,
+            ..base_edge_eligibility()
+        }
+        .mode();
+        assert!(!finish_directory_hover_dwell(
+            blurred, Hidden, &mut dwell, seq3, true, Edge
+        ));
+        assert!(!dwell.is_pending());
+
+        let seq4 = match step_directory_hover(mode, Hidden, &mut dwell, Outside, Edge) {
+            DirectoryHoverAction::ArmDwell(seq) => seq,
+            other => panic!("expected ArmDwell, got {other:?}"),
+        };
+        let modal_open = DirectoryEdgeHoverEligibility {
+            has_blocking_overlay: true,
+            ..base_edge_eligibility()
+        }
+        .mode();
+        assert!(!finish_directory_hover_dwell(
+            modal_open, Hidden, &mut dwell, seq4, true, Edge
+        ));
+
+        // 4. Cursor leaving the window before 180ms (e.g. Windows without MouseExitEvent) blocks opening.
+        let seq5 = match step_directory_hover(mode, Hidden, &mut dwell, Outside, Edge) {
+            DirectoryHoverAction::ArmDwell(seq) => seq,
+            other => panic!("expected ArmDwell, got {other:?}"),
+        };
+        assert!(!finish_directory_hover_dwell(
+            mode, Hidden, &mut dwell, seq5, false, Edge
+        ));
+
+        // 5. Explicit cancel (mouse down, sidebar toggle, fullscreen transition, blur) invalidates
+        //    pending token so a late timer callback is ignored even after re-arming.
+        let seq6 = match step_directory_hover(mode, Hidden, &mut dwell, Outside, Edge) {
+            DirectoryHoverAction::ArmDwell(seq) => seq,
+            other => panic!("expected ArmDwell, got {other:?}"),
+        };
+        assert!(dwell.cancel());
+        let seq7 = match step_directory_hover(mode, Hidden, &mut dwell, Outside, Edge) {
+            DirectoryHoverAction::ArmDwell(seq) => seq,
+            other => panic!("expected ArmDwell, got {other:?}"),
+        };
+        assert_ne!(seq6, seq7);
+        assert!(!finish_directory_hover_dwell(
+            mode, Hidden, &mut dwell, seq6, true, Edge
+        ));
+        assert!(dwell.is_current(seq7));
+        assert!(finish_directory_hover_dwell(
+            mode, Hidden, &mut dwell, seq7, true, Edge
+        ));
+
+        // 6. After closing while pointer rests in Edge, jitter in Edge does NOT re-arm until fresh entry.
+        assert_eq!(
+            step_directory_hover(mode, Hidden, &mut dwell, Edge, Edge),
+            DirectoryHoverAction::None
+        );
+        assert!(!dwell.is_pending());
     }
 
     #[test]
@@ -1676,6 +2529,114 @@ mod tests {
             11,
             t0 + Duration::from_millis(125),
             min_interval
+        ));
+    }
+
+    #[test]
+    fn display_work_bounds_extracts_system_insets_on_macos_and_windows() {
+        let mac_full = Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(1470.), px(956.)));
+        let mac_visible = Bounds::new(
+            gpui::point(px(64.), px(34.)),
+            gpui::size(px(1406.), px(846.)),
+        );
+        let mac = display_work_bounds(mac_full, mac_visible);
+        assert_eq!(mac.x, 0.);
+        assert_eq!(mac.y, 0.);
+        assert_eq!(mac.w, 1470.);
+        assert_eq!(mac.h, 956.);
+        assert_eq!(mac.left_inset, 64.);
+        assert_eq!(mac.top_inset, 34.);
+        assert_eq!(mac.right_inset, 0.);
+        assert_eq!(mac.bottom_inset, 76.);
+        assert_eq!(
+            mac.usable_work_rect(),
+            iris_app::WorkRect {
+                x: 64.,
+                y: 34.,
+                w: 1406.,
+                h: 846.,
+            }
+        );
+
+        let win_full = Bounds::new(
+            gpui::point(px(-1920.), px(0.)),
+            gpui::size(px(1920.), px(1080.)),
+        );
+        let win_visible = Bounds::new(
+            gpui::point(px(-1920.), px(0.)),
+            gpui::size(px(1860.), px(1032.)),
+        );
+        let win = display_work_bounds(win_full, win_visible);
+        assert_eq!(win.x, -1920.);
+        assert_eq!(win.y, 0.);
+        assert_eq!(win.left_inset, 0.);
+        assert_eq!(win.top_inset, 0.);
+        assert_eq!(win.right_inset, 60.);
+        assert_eq!(win.bottom_inset, 48.);
+        assert_eq!(
+            win.usable_work_rect(),
+            iris_app::WorkRect {
+                x: -1920.,
+                y: 0.,
+                w: 1860.,
+                h: 1032.,
+            }
+        );
+    }
+
+    #[test]
+    fn cancel_chrome_hide_disarms_task_bumps_seq_and_allows_rearm() {
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let mut chrome = super::WindowChromeState::new(
+            now,
+            1.0,
+            iris_app::InitialWindowState {
+                size: (1280., 720.),
+                origin: None,
+                mode: iris_app::InitialWindowMode::Windowed,
+            },
+            false,
+            iris_app::EffectiveShellConfig::preset(
+                iris_core::settings::WindowFrame::default(),
+                iris_core::settings::DockStyle::default(),
+            ),
+        );
+        chrome.hide_armed = true;
+        chrome.hide_seq = 7;
+        chrome.hide_deadline = Some(now + Duration::from_secs(2));
+
+        // While armed on a 2000ms cursor-hide deadline, entering the overlay titlebar
+        // (120ms poll) must preempt the timer when `arm_chrome_hide` is called unconditionally.
+        assert!(super::should_restart_chrome_hide_timer(
+            chrome.hide_armed,
+            true,
+            chrome.hide_deadline,
+            Duration::from_millis(120),
+            now,
+        ));
+
+        chrome.cancel_chrome_hide();
+        assert!(!chrome.hide_armed);
+        assert_eq!(chrome.hide_seq, 8);
+        assert!(chrome.hide_deadline.is_none());
+        assert!(chrome.hide_task.is_none());
+        let dwell_seq = chrome.edge_hover_dwell.arm().unwrap();
+        assert!(chrome.edge_hover_dwell.is_current(dwell_seq));
+        // Finishing unrelated chrome-hide polling must not cancel an armed edge-hover dwell.
+        chrome.cancel_chrome_hide();
+        assert!(chrome.edge_hover_dwell.is_current(dwell_seq));
+        chrome.cancel_edge_hover_dwell();
+        assert!(!chrome.edge_hover_dwell.is_pending());
+        assert!(!chrome.edge_hover_dwell.is_current(dwell_seq));
+        assert!(chrome.edge_hover_dwell_task.is_none());
+        assert!(super::should_restart_chrome_hide_timer(
+            chrome.hide_armed,
+            chrome.hide_task.is_some(),
+            chrome.hide_deadline,
+            Duration::from_secs(2),
+            now,
         ));
     }
 }

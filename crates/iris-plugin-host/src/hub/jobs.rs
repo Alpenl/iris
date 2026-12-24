@@ -1,24 +1,36 @@
 use super::{
-    Binding, Notice, PluginStatus, ReviewSummary,
-    worker::{PendingReview, Plugin, Worker},
+    Binding, Notice, ReviewSummary,
+    review_slots::ReviewPhase,
+    worker::{
+        FailureKind, FaultState, PackageReviewMeta, Plugin, RunningRuntime, RuntimeSlot,
+        StandbyState, Worker,
+    },
 };
 use crate::{
     diagnostics::DiagnosticSource,
-    installation::{GithubUpgradeDecision, Installed, Review},
+    installation::{
+        GithubUpgradeDecision, InitFailureCause, Installed, Installer,
+        NORMAL_INIT_FAILURE_THRESHOLD, PackageMetadata, Review, SourceSummaryStore,
+        UpdateCommitState,
+    },
+    instance::{Blob, next_id},
     ledger::{Reservation, Resource},
-    runtime::{Control, Setup},
+    runtime::{Control, Resources, Setup},
+    subtitle_transfer::ExecutedSubtitleTransfer,
 };
-use iris_api::v2::{ErrorCode, Id, Manifest};
-use iris_base::rt::{CancelToken, Deadline};
+use iris_api::v2::{Capability, ErrorCode, HostEvent, Id};
+use iris_base::rt::CancelToken;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 
+const PACKAGE_REVIEW_TTL: Duration = Duration::from_secs(300);
+
 pub(super) type DetailedError = (ErrorCode, Option<String>);
-pub(super) type DecisionResult<T> = Result<(T, Option<Arc<Manifest>>), DetailedError>;
+pub(super) type DecisionResult<T> = Result<(T, Option<PackageMetadata>), DetailedError>;
 
 pub(super) struct Completed {
     pub work: Work,
@@ -47,11 +59,17 @@ pub(super) enum Work {
         window: Id,
         id: Id,
         dev_source: Option<PathBuf>,
-        result: Result<(Installed, Option<Arc<Manifest>>), ErrorCode>,
+        result: Result<(Installed, Option<PackageMetadata>), ErrorCode>,
     },
     Uninstalled {
         plugin: String,
         result: Result<(), ErrorCode>,
+    },
+    SubtitleTransferDone {
+        window: Id,
+        plugin: String,
+        binding: Arc<Binding>,
+        outcome: ExecutedSubtitleTransfer,
     },
     GithubUpgraded {
         job_id: Id,
@@ -122,7 +140,7 @@ impl Worker {
         self.submit_reserved(compile, owner, lease, job)
     }
     pub(crate) fn start_load(&mut self, id: &str) {
-        let Ok(installed) = self.plugins[id].record.clone() else {
+        let Some(Ok(installed)) = self.plugins.get(id).map(|p| p.record.clone()) else {
             return;
         };
         let Ok(ticket) = super::super::instance::next_id().map(Id) else {
@@ -141,20 +159,21 @@ impl Worker {
                     .map(Box::new),
             })
             .is_ok()
+            && let Some(plugin) = self.plugins.get_mut(id)
         {
-            let plugin = self.plugins.get_mut(id).unwrap();
-            plugin.loading = Some((ticket, cancel));
+            plugin.runtime = RuntimeSlot::Loading { ticket, cancel };
             plugin.restart = false;
-            plugin.status = PluginStatus::Loading;
             self.dirty = true;
         }
     }
     pub(crate) fn attach_window(&mut self, plugin: &str, window: Id) {
-        let state = &self.plugins[plugin];
-        if state.attached.contains(&window) {
+        let Some(state) = self.plugins.get(plugin) else {
+            return;
+        };
+        if state.windows.attached.contains(&window) {
             return;
         }
-        let Some(binding) = state.binding.clone().filter(|b| b.is_live()) else {
+        let Some(binding) = state.binding().filter(|b| b.is_live()).cloned() else {
             return;
         };
         let Some(win_state) = self.active_window(window) else {
@@ -178,15 +197,15 @@ impl Worker {
         let Some(state) = self.plugins.get_mut(plugin) else {
             return;
         };
-        let Some(control) = &mut state.control else {
+        let Some(control) = state.control_mut() else {
             return;
         };
         match control.attach_window(window, generation, snapshot, browser) {
             Ok(()) => {
-                state.attached.insert(window);
                 let access = control.window_access(window).ok();
                 let installation_id = control.installed().installation_id.clone();
-                let replay = state.global_updates.clone();
+                state.windows.attached.insert(window);
+                let replay = state.windows.global_updates.clone();
                 // Enqueue replayed global UI updates (`SetTheme`, `SetPreset`, etc.) BEFORE
                 // publishing `ready`, so any `WindowSession::poll()` observing `ready` is
                 // guaranteed to drain all replayed commands in the same poll cycle.
@@ -201,6 +220,9 @@ impl Worker {
                     inbox_state.ready.insert(installation_id);
                 }
                 inbox.notify();
+                if !state.windows.pending_sends.is_empty() {
+                    self.shared.signal();
+                }
             }
             Err(
                 ErrorCode::StaleHandle
@@ -214,20 +236,17 @@ impl Worker {
     pub(super) fn pump_uninstalls(&mut self) {
         // A scan started before an uninstall must not later resurrect its
         // snapshot. Outstanding load and retiring control jobs can still write.
-        if self.scanning || self.uninstalling.is_empty() {
+        if self.scan_state.is_running() || !self.has_uninstalling() {
             return;
         }
         let mut ready = Vec::new();
-        for (id, pending) in &mut self.uninstalling {
-            if self
-                .plugins
-                .get(id)
-                .is_some_and(|p| p.loading.is_some() || p.control.is_some())
-                || self.retiring.iter().any(|c| c.installed().plugin_id == *id)
-            {
+        for (id, plugin) in &mut self.plugins {
+            if !plugin.is_idle() || self.retiring.iter().any(|c| c.installed().plugin_id == *id) {
                 continue;
             }
-            if let Some(record) = pending.record.take() {
+            if let Some(pending) = plugin.uninstalling.as_mut()
+                && let Some(record) = pending.record.take()
+            {
                 ready.push((record, pending.keep_data));
             }
         }
@@ -264,13 +283,14 @@ impl Worker {
                 result,
             } => self.loaded(&plugin, ticket, result.map(|control| *control)),
             Work::Reviewed { id, result } => {
-                let Some(pending) = self.reviews.get_mut(&id) else {
-                    self.review_slots.remove(&id);
-                    self.dev_review_sources.remove(&id);
+                let pending_window = self.reviews.get(&id).map(|slot| slot.window);
+                let active_inbox = pending_window
+                    .and_then(|win_id| self.windows.get(&win_id))
+                    .map(|w| w.inbox.clone());
+                let Some(slot) = self.reviews.finish_preparing(id) else {
                     return;
                 };
-                let window = pending.window;
-                let active_inbox = self.windows.get(&window).map(|w| w.inbox.clone());
+                let window = slot.window;
                 match result {
                     Ok(review) => {
                         let summary = self
@@ -288,25 +308,18 @@ impl Worker {
                                     _lease: lease,
                                 })
                             });
-                        pending.review = Some(*review);
-                        match summary.and_then(|summary| {
+                        slot.phase = ReviewPhase::AwaitingConfirm(*review);
+                        if let Err(error) = summary.and_then(|summary| {
                             active_inbox
                                 .ok_or(ErrorCode::Cancelled)?
                                 .push(Notice::Review(summary))
                         }) {
-                            Ok(()) => {}
-                            Err(error) => {
-                                self.reviews.remove(&id);
-                                self.review_slots.remove(&id);
-                                self.dev_review_sources.remove(&id);
-                                self.error(window, None, Some(id), error, None);
-                            }
+                            self.reviews.remove(id);
+                            self.error(window, None, Some(id), error, None);
                         }
                     }
                     Err((error, message)) => {
-                        self.reviews.remove(&id);
-                        self.review_slots.remove(&id);
-                        self.dev_review_sources.remove(&id);
+                        self.reviews.remove(id);
                         self.error(window, None, Some(id), error, message);
                     }
                 }
@@ -317,56 +330,11 @@ impl Worker {
                 dev_source,
                 result,
             } => {
-                self.review_slots.remove(&id);
+                self.reviews.remove(id);
                 match result {
-                    Ok((record, manifest)) => {
+                    Ok((record, meta)) => {
                         self.set_dev_source(&record.plugin_id, dev_source);
-                        let mut old_installation_id = None;
-                        if let Some(state) = self.plugins.get_mut(&record.plugin_id) {
-                            old_installation_id = state
-                                .record
-                                .as_ref()
-                                .ok()
-                                .map(|r| r.installation_id.clone());
-                            state.stop();
-                            if let Some(control) = state.control.take()
-                                && !control.is_quiescent()
-                            {
-                                self.retiring.push(control);
-                            }
-                            state.record = Ok(record.clone());
-                            state.manifest = manifest;
-                            state.enabled = true;
-                            state.failure = None;
-                            state.restart = true;
-                        } else {
-                            self.plugins.insert(
-                                record.plugin_id.clone(),
-                                Plugin {
-                                    record: Ok(record.clone()),
-                                    manifest,
-                                    enabled: true,
-                                    status: PluginStatus::Dormant,
-                                    failure: None,
-                                    binding: None,
-                                    sources: None,
-                                    control: None,
-                                    loading: None,
-                                    restart: true,
-                                    attached: BTreeSet::new(),
-                                    global_updates: Vec::new(),
-                                },
-                            );
-                        }
-                        if let Some(old_id) = old_installation_id {
-                            self.fail_plugin_requests(
-                                &record.plugin_id,
-                                &old_id,
-                                ErrorCode::Cancelled,
-                            );
-                        }
-                        self.config.disabled.remove(&record.plugin_id);
-                        self.dirty = true;
+                        self.apply_installed_record(&record, meta, true, true);
                         self.publish();
                         if let Some(window) = self.active_window(window)
                             && let Err(err) = window.inbox.push(Notice::Installed(record))
@@ -378,12 +346,25 @@ impl Worker {
                 }
             }
             Work::Uninstalled { plugin, result } => {
-                let Some(pending) = self.uninstalling.remove(&plugin) else {
+                let Some(pending) = self
+                    .plugins
+                    .get_mut(&plugin)
+                    .and_then(|state| state.uninstalling.take())
+                else {
                     return;
                 };
                 let notice = match result {
                     Ok(()) => {
-                        self.plugins.remove(&plugin);
+                        if let Some(removed) = self.plugins.remove(&plugin)
+                            && let Ok(rec) = removed.record
+                        {
+                            self.shared
+                                .assets
+                                .invalidate_installation(&rec.installation_id);
+                            self.shared
+                                .subtitle_transfers
+                                .revoke_installation(&rec.installation_id);
+                        }
                         self.config.disabled.remove(&plugin);
                         self.config.runtime.resources.diagnostics.remove(&plugin);
                         self.set_dev_source(&plugin, None);
@@ -392,7 +373,8 @@ impl Worker {
                         Notice::Uninstalled(plugin)
                     }
                     Err(code) => {
-                        self.rescan = true;
+                        self.scan_state.request_rescan();
+                        self.dirty = true;
                         Notice::UninstallFailed {
                             plugin,
                             keep_data: pending.keep_data,
@@ -407,6 +389,56 @@ impl Worker {
                 {
                     log::warn!("failed to deliver uninstall result: {err:?}");
                 }
+            }
+            Work::SubtitleTransferDone {
+                window,
+                plugin,
+                binding,
+                outcome,
+            } => {
+                if let Some(state) = self.plugins.get_mut(&plugin) {
+                    state.windows.in_flight_transfers =
+                        state.windows.in_flight_transfers.saturating_sub(1);
+                }
+                if !binding.is_live() || self.active_window(window).is_none() {
+                    return;
+                }
+                let Some(control) = self.plugins.get(&plugin).and_then(Plugin::control) else {
+                    return;
+                };
+                let (response_blob, attachment, error_code, error_message) = match outcome
+                    .response_body
+                {
+                    Some(bytes) => match next_id().and_then(|raw_id| {
+                        Blob::new(
+                            &self.shared.ledger,
+                            &binding.installed.installation_id,
+                            bytes,
+                        )
+                        .map(|blob| (Id(raw_id), Arc::new(blob)))
+                    }) {
+                        Ok((blob_id, blob)) => (Some(blob_id), Some((blob_id, blob)), None, None),
+                        Err(code) => (None, None, Some(code as i32), Some(format!("{code:?}"))),
+                    },
+                    None => {
+                        let code = outcome.error_code.unwrap_or(ErrorCode::IoError);
+                        (None, None, Some(code as i32), Some(format!("{code:?}")))
+                    }
+                };
+                let _ = control.send_with_blob(
+                    window,
+                    HostEvent::SubtitleTransferCompleted {
+                        request_id: outcome.request_id,
+                        transfer_id: outcome.transfer_id,
+                        status: outcome.status,
+                        response_blob,
+                        error_code,
+                        error_message,
+                    },
+                    None,
+                    false,
+                    attachment,
+                );
             }
             Work::GithubUpgraded {
                 job_id,
@@ -429,7 +461,7 @@ impl Worker {
         }
     }
     fn scanned(&mut self, result: Result<super::super::official::BootstrapScan, ErrorCode>) {
-        self.scanning = false;
+        self.scan_state.mark_finished();
         let scan = match result {
             Ok(scan) => scan,
             Err(error) => {
@@ -440,69 +472,161 @@ impl Worker {
             }
         };
         let entries = scan.entries;
+        self.config
+            .runtime
+            .resources
+            .telemetry
+            .set_discovered_count(entries.len());
+        let telemetry = self.config.runtime.resources.telemetry.clone();
         let seen: BTreeSet<_> = entries.iter().map(|e| e.plugin_id.clone()).collect();
         let removed_ids: Vec<_> = self
             .plugins
-            .keys()
-            .filter(|id| !seen.contains(*id) && !self.uninstalling.contains_key(*id))
-            .cloned()
+            .iter()
+            .filter(|(id, plugin)| !seen.contains(*id) && !plugin.is_uninstalling())
+            .map(|(id, _)| id.clone())
             .collect();
         for id in removed_ids {
             self.set_dev_source(&id, None);
             if let Some(mut plugin) = self.plugins.remove(&id) {
-                plugin.stop();
-                if let Some(control) = plugin.control.take()
-                    && !control.is_quiescent()
-                {
-                    self.retiring.push(control);
+                plugin.stop_and_retire(&telemetry, &mut self.retiring);
+                if let Ok(rec) = &plugin.record {
+                    self.shared
+                        .assets
+                        .invalidate_installation(&rec.installation_id);
+                    self.shared
+                        .subtitle_transfers
+                        .revoke_installation(&rec.installation_id);
+                    self.fail_plugin_requests(&id, &rec.installation_id, ErrorCode::Cancelled);
                 }
             }
         }
         for entry in entries {
-            if self.uninstalling.contains_key(&entry.plugin_id) {
+            if self.is_uninstalling(&entry.plugin_id) {
                 continue;
             }
             let enabled = !self.config.disabled.contains(&entry.plugin_id);
-            if let Some(plugin) = self.plugins.get_mut(&entry.plugin_id) {
-                plugin.enabled = enabled;
-                if plugin.record != entry.record || !enabled {
-                    plugin.stop();
-                    plugin.record = entry.record;
+            // Keep a valid installation record for explicit repair, but never advertise
+            // a missing or unverified package as a dormant, activatable plugin.
+            let scan_error = entry.record.as_ref().err().copied().or_else(|| {
+                entry
+                    .manifest
+                    .is_none()
+                    .then_some(ErrorCode::InvalidArgument)
+            });
+            let is_declarative = entry.manifest.as_ref().is_some_and(|m| m.entry.is_none());
+            if let (Ok(rec), Some(assets)) = (&entry.record, &entry.assets) {
+                self.shared
+                    .assets
+                    .insert(&rec.installation_id, rec.digest, assets.clone());
+            }
+            let summaries = match &entry.record {
+                Ok(rec)
+                    if rec.grants.contains(&Capability::MediaSource)
+                        && rec.commit_state != UpdateCommitState::PendingFirstUse =>
+                {
+                    self.summary_store
+                        .load_for_version(&rec.installation_id, rec.digest)
                 }
-                plugin.manifest = entry.manifest;
-                // Explicit reload is allowed to restart a failed module.
-                plugin.restart = enabled;
-                plugin.failure = plugin.record.as_ref().err().copied();
-            } else {
-                let status = entry
+                _ => BTreeMap::new(),
+            };
+            let (fault_suspended, consecutive_init_failures, last_fault_error) = match &entry.record
+            {
+                Ok(rec) => match self.fault_store.version_state(
+                    &rec.installation_id,
+                    entry.manifest.as_ref().map(|m| m.version.as_str()),
+                    rec.digest,
+                ) {
+                    Ok(Some(f)) => (f.suspended, f.consecutive_init_failures, f.last_error),
+                    Ok(None) => (false, 0, None),
+                    Err(fault_err) => {
+                        log::warn!(
+                            "fault store read failed for `{}` ({fault_err:?}); failing closed as suspended while preserving corrupt file",
+                            entry.plugin_id
+                        );
+                        (true, NORMAL_INIT_FAILURE_THRESHOLD, Some(fault_err as i32))
+                    }
+                },
+                Err(_) => (false, 0, None),
+            };
+            let pending_corrupt_rollback = !fault_suspended
+                && entry.manifest.is_none()
+                && entry
                     .record
                     .as_ref()
-                    .map_or_else(|e| PluginStatus::Failed(*e), |_| PluginStatus::Dormant);
+                    .is_ok_and(|rec| rec.commit_state == UpdateCommitState::PendingFirstUse);
+
+            let scan_fault = if fault_suspended {
+                FaultState::Suspended {
+                    consecutive_init_failures,
+                    last_error: last_fault_error,
+                }
+            } else if let Some(code) = scan_error {
+                FaultState::Failed {
+                    code,
+                    kind: if pending_corrupt_rollback {
+                        FailureKind::InitRetryable
+                    } else {
+                        FailureKind::Hard
+                    },
+                }
+            } else {
+                FaultState::Clear
+            };
+
+            if let Some(plugin) = self.plugins.get_mut(&entry.plugin_id) {
+                plugin.enabled = enabled;
+                let record_changed = plugin.record != entry.record
+                    || plugin.manifest.is_some() != entry.manifest.is_some();
+                let stopped_inst = if record_changed || !enabled {
+                    let old_inst = plugin
+                        .record
+                        .as_ref()
+                        .ok()
+                        .map(|r| r.installation_id.clone());
+                    plugin.stop_with_telemetry(&telemetry);
+                    plugin.record = entry.record;
+                    old_inst
+                } else {
+                    None
+                };
+                plugin.manifest = entry.manifest;
+                plugin.workbench = entry.workbench;
+                plugin.source_summaries = summaries;
+                if record_changed || !enabled || !matches!(scan_fault, FaultState::Clear) {
+                    plugin.fault = scan_fault;
+                } else if plugin.fault.is_suspended() {
+                    plugin.fault = FaultState::Clear;
+                }
+                // Static discovery NEVER starts Wasm plugins unconditionally.
+                // Pure declarative packages apply immediately with 0 Wasm.
+                plugin.restart = enabled && is_declarative && !plugin.fault.blocks_auto_start();
+                if let Some(old_inst) = stopped_inst {
+                    let plugin_id = entry.plugin_id.clone();
+                    if plugin.manifest.is_none() || !enabled {
+                        self.shared.assets.invalidate_installation(&old_inst);
+                    }
+                    self.shared
+                        .subtitle_transfers
+                        .revoke_installation(&old_inst);
+                    self.fail_plugin_requests(&plugin_id, &old_inst, ErrorCode::Cancelled);
+                }
+            } else {
                 self.plugins.insert(
                     entry.plugin_id,
-                    Plugin {
-                        failure: entry.record.as_ref().err().copied(),
-                        record: entry.record,
-                        manifest: entry.manifest,
+                    Plugin::new(
+                        entry.record,
+                        entry.manifest,
+                        entry.workbench,
+                        summaries,
                         enabled,
-                        status,
-                        binding: None,
-                        sources: None,
-                        control: None,
-                        loading: None,
-                        restart: enabled,
-                        attached: BTreeSet::new(),
-                        global_updates: Vec::new(),
-                    },
+                        scan_fault,
+                    ),
                 );
             }
         }
         for upgrade in scan.pending_reviews {
-            let active = self.reviews.values().any(|pending| {
-                pending
-                    .review
-                    .as_ref()
-                    .is_some_and(|r| r.manifest().id == upgrade.plugin_id)
+            let active = self.reviews.active_values().any(|slot| {
+                matches!(&slot.phase, ReviewPhase::AwaitingConfirm(r) if r.manifest().id == upgrade.plugin_id)
             });
             if !active {
                 self.official_reviews
@@ -513,133 +637,162 @@ impl Worker {
         self.dirty = true;
     }
     pub(crate) fn surface_official_reviews(&mut self) {
-        let Some((window, inbox)) = self
-            .windows
-            .values()
-            .next()
-            .map(|w| (w.inbox.id, w.inbox.clone()))
-        else {
+        let Some(&window) = self.windows.keys().next() else {
             return;
         };
         let keys: Vec<String> = self.official_reviews.keys().cloned().collect();
         for plugin_id in keys {
-            if self.review_slots.len() >= 2 {
+            if self.reviews.is_full() {
                 break;
             }
-            let Some(mut review) = self.official_reviews.remove(&plugin_id) else {
+            let Some(review) = self.official_reviews.remove(&plugin_id) else {
                 continue;
             };
-            let Ok(id) = super::super::instance::next_id().map(Id) else {
-                self.official_reviews.insert(plugin_id, review);
-                break;
-            };
-            let summary = self
-                .shared
-                .ledger
-                .reserve("host-coordinator", &[(Resource::HostBytes, 2 << 20)])
-                .map(|lease| {
-                    Arc::new(ReviewSummary {
-                        id,
-                        manifest: review.manifest().clone(),
-                        digest: review.digest(),
-                        previous: review.previous().cloned(),
-                        archived: review.archived().cloned(),
-                        github: review.github().cloned(),
-                        _lease: lease,
-                    })
-                });
-            let pushed = summary.and_then(|summary| inbox.push(Notice::Review(summary)));
-            if pushed.is_ok() {
-                review.refresh_expiry();
-                self.reviews.insert(
-                    id,
-                    PendingReview {
-                        window,
-                        cancel: CancelToken::new(),
-                        expires: Deadline::after(Duration::from_secs(300)),
-                        review: Some(review),
-                    },
-                );
-                self.review_slots.insert(id);
-            } else {
-                self.official_reviews.insert(plugin_id, review);
+            if let Err((review, _)) = self.try_present_package_review(window, review, None) {
+                self.official_reviews.insert(plugin_id, *review);
                 break;
             }
         }
     }
     fn loaded(&mut self, id: &str, ticket: Id, result: Result<Control, ErrorCode>) {
         let has_window = !self.windows.is_empty();
-        let Some(state) = self.plugins.get_mut(id) else {
-            return;
+        let cancel = {
+            let Some(state) = self.plugins.get_mut(id) else {
+                if let Ok(control) = result {
+                    retire_control(&mut self.retiring, control);
+                }
+                return;
+            };
+            match &state.runtime {
+                RuntimeSlot::Loading {
+                    ticket: current, ..
+                } if *current == ticket => {}
+                _ => {
+                    if let Ok(control) = result {
+                        retire_control(&mut self.retiring, control);
+                    }
+                    return;
+                }
+            }
+            let RuntimeSlot::Loading { cancel, .. } =
+                std::mem::replace(&mut state.runtime, RuntimeSlot::Idle)
+            else {
+                return;
+            };
+            cancel
         };
-        if state.loading.as_ref().is_none_or(|(t, _)| *t != ticket) {
-            return;
-        }
-        let (_, cancel) = state.loading.take().unwrap();
         match result {
-            Ok(mut control) => {
-                if cancel.is_cancelled()
-                    || !state.enabled
-                    || !has_window
-                    || state.record.as_ref().ok() != Some(control.installed())
-                {
-                    control.stop();
-                    state.control = Some(control);
+            Ok(control) => {
+                let valid = self.plugins.get(id).is_some_and(|state| {
+                    !cancel.is_cancelled()
+                        && state.enabled
+                        && !state.is_uninstalling()
+                        && has_window
+                        && state.record.as_ref().ok() == Some(control.installed())
+                });
+                if !valid {
+                    retire_control(&mut self.retiring, control);
+                    self.dirty = true;
                     return;
                 }
                 let lease = self.shared.ledger.reserve(
                     &control.installed().installation_id,
                     &[(Resource::HostBytes, 2 << 20)],
                 );
+                let inst_id = control.installed().installation_id.clone();
+                let digest = control.installed().digest;
+                let assets = control.assets();
+                self.shared.assets.insert(&inst_id, digest, assets);
+                let Some(state) = self.plugins.get_mut(id) else {
+                    retire_control(&mut self.retiring, control);
+                    return;
+                };
                 match lease {
                     Ok(lease) => {
-                        state.binding = Some(Arc::new(Binding {
+                        let workbench = control.shared_workbench();
+                        let manifest = control.shared_manifest();
+                        state.manifest = Some(manifest.clone());
+                        state.workbench = workbench.clone();
+                        let binding = Arc::new(Binding {
                             installed: control.installed().clone(),
-                            manifest: control.shared_manifest(),
+                            manifest,
+                            workbench,
                             alive: AtomicBool::new(true),
                             _lease: lease,
+                        });
+                        let is_declarative = !control.has_wasm();
+                        state.runtime = RuntimeSlot::Running(Box::new(RunningRuntime {
+                            control,
+                            binding: Some(binding),
+                            sources: None,
+                            init_confirmed: is_declarative,
+                            standby: StandbyState::Active,
                         }));
-                        state.control = Some(control);
-                        state.status = PluginStatus::Loading;
-                        state.failure = None;
+                        state.fault = FaultState::Clear;
                     }
                     Err(error) => {
-                        control.stop();
-                        state.control = Some(control);
-                        state.status = PluginStatus::Failed(error);
-                        state.failure = Some(error);
+                        retire_control(&mut self.retiring, control);
                         self.config.runtime.resources.diagnostics.record_error(
                             id,
                             DiagnosticSource::HostError,
                             error,
-                            &format!("插件绑定预留配额失败 ({error:?})"),
+                            &format!("Failed to reserve plugin binding quota ({error:?})"),
                         );
+                        self.handle_init_failure(id, InitFailureCause::ExternalOrHost(error));
+                        return;
                     }
                 }
             }
             Err(error) => {
                 if cancel.is_cancelled() {
-                    state.restart = state.enabled;
+                    if let Some(state) = self.plugins.get_mut(id) {
+                        state.restart = state.enabled && state.is_declarative();
+                    }
                 } else {
-                    state.status = PluginStatus::Failed(error);
-                    state.failure = Some(error);
-                    self.config
-                        .runtime
-                        .resources
-                        .diagnostics
-                        .record_fallback_error(
-                            id,
-                            DiagnosticSource::HostError,
-                            error,
-                            &format!("插件加载失败 ({error:?})"),
-                        );
+                    let cause = if matches!(
+                        error,
+                        ErrorCode::Unsupported
+                            | ErrorCode::Cancelled
+                            | ErrorCode::IoError
+                            | ErrorCode::Backpressure
+                            | ErrorCode::QuotaExceeded
+                            | ErrorCode::StaleHandle
+                            | ErrorCode::AuthFailed
+                    ) {
+                        InitFailureCause::ExternalOrHost(error)
+                    } else {
+                        InitFailureCause::WasmFault(error)
+                    };
+                    self.handle_init_failure(id, cause);
+                    return;
                 }
             }
         }
         self.dirty = true;
     }
     pub(crate) fn review(&mut self, window: Id, id: Id, path: PathBuf) -> Result<(), ErrorCode> {
-        if self.review_slots.len() >= 2 {
+        self.submit_package_review(
+            window,
+            id,
+            "review",
+            None,
+            move |installer, resources, cancel| {
+                Review::read_detailed(&path, &installer, &resources, &cancel)
+            },
+        )
+    }
+
+    pub(super) fn submit_package_review(
+        &mut self,
+        window: Id,
+        id: Id,
+        owner: &'static str,
+        dev_source: Option<PathBuf>,
+        build: impl FnOnce(Installer, Resources, CancelToken) -> Result<Review, DetailedError>
+        + Send
+        + 'static,
+    ) -> Result<(), ErrorCode> {
+        if self.reviews.is_full() {
             return Err(ErrorCode::Backpressure);
         }
         if self.active_window(window).is_none() {
@@ -649,59 +802,189 @@ impl Worker {
         let worker_cancel = cancel.clone();
         let installer = self.config.installer.clone();
         let resources = self.config.runtime.resources.clone();
-        self.submit(true, "review", move || Work::Reviewed {
+        self.submit(true, owner, move || Work::Reviewed {
             id,
-            result: guarded_detailed(|| {
-                Review::read_detailed(&path, &installer, &resources, &worker_cancel)
-            })
-            .map(Box::new),
+            result: guarded_detailed(|| build(installer, resources, worker_cancel)).map(Box::new),
         })?;
-        self.reviews.insert(
+        self.reviews.insert_preparing(
             id,
-            PendingReview {
-                window,
-                cancel,
-                expires: Deadline::after(Duration::from_secs(300)),
-                review: None,
-            },
+            window,
+            PACKAGE_REVIEW_TTL,
+            PackageReviewMeta { cancel, dev_source },
         );
-        self.review_slots.insert(id);
         Ok(())
+    }
+
+    pub(super) fn present_package_review(
+        &mut self,
+        window: Id,
+        review: Review,
+        dev_source: Option<PathBuf>,
+    ) -> Result<(), ErrorCode> {
+        self.try_present_package_review(window, review, dev_source)
+            .map_err(|(_, err)| err)
+    }
+
+    fn try_present_package_review(
+        &mut self,
+        window: Id,
+        mut review: Review,
+        dev_source: Option<PathBuf>,
+    ) -> Result<(), (Box<Review>, ErrorCode)> {
+        if self.reviews.is_full() {
+            return Err((Box::new(review), ErrorCode::Backpressure));
+        }
+        let Some(win) = self.active_window(window) else {
+            return Err((Box::new(review), ErrorCode::Cancelled));
+        };
+        let inbox = win.inbox.clone();
+        let id = match next_id().map(Id) {
+            Ok(id) => id,
+            Err(err) => return Err((Box::new(review), err)),
+        };
+        let lease = match self
+            .shared
+            .ledger
+            .reserve("host-coordinator", &[(Resource::HostBytes, 2 << 20)])
+        {
+            Ok(lease) => lease,
+            Err(err) => return Err((Box::new(review), err)),
+        };
+        let summary = Arc::new(ReviewSummary {
+            id,
+            manifest: review.manifest().clone(),
+            digest: review.digest(),
+            previous: review.previous().cloned(),
+            archived: review.archived().cloned(),
+            github: review.github().cloned(),
+            _lease: lease,
+        });
+        if let Err(err) = inbox.push(Notice::Review(summary)) {
+            return Err((Box::new(review), err));
+        }
+        review.refresh_expiry();
+        self.reviews.insert_ready(
+            id,
+            window,
+            PACKAGE_REVIEW_TTL,
+            PackageReviewMeta {
+                cancel: CancelToken::new(),
+                dev_source,
+            },
+            review,
+        );
+        Ok(())
+    }
+
+    /// Unified installation/upgrade application onto a coordinator plugin slot.
+    /// Tears down the prior runtime, refreshes assets & digest-pinned summaries,
+    /// and revokes prior subtitle transfers & in-flight requests.
+    /// Returns `false` if `create_if_missing` is `false` and the slot no longer
+    /// exists or is currently uninstalling.
+    pub(super) fn apply_installed_record(
+        &mut self,
+        installed: &Installed,
+        meta: Option<PackageMetadata>,
+        create_if_missing: bool,
+        force_enable: bool,
+    ) -> bool {
+        if self.is_uninstalling(&installed.plugin_id) {
+            return false;
+        }
+        if !create_if_missing && !self.plugins.contains_key(&installed.plugin_id) {
+            return false;
+        }
+        let telemetry = self.config.runtime.resources.telemetry.clone();
+        let manifest = meta.as_ref().map(|m| m.manifest.clone());
+        let workbench = meta.as_ref().and_then(|m| m.workbench.clone());
+        if let Some(m) = &meta {
+            self.shared.assets.insert(
+                &installed.installation_id,
+                installed.digest,
+                m.assets.clone(),
+            );
+        }
+        let is_declarative = manifest.as_ref().is_some_and(|m| m.entry.is_none());
+        if force_enable {
+            self.config.disabled.remove(&installed.plugin_id);
+        }
+        let enabled = force_enable || !self.config.disabled.contains(&installed.plugin_id);
+        let summaries = if !installed.grants.contains(&Capability::MediaSource) {
+            let _ = SourceSummaryStore::invalidate(
+                &self.config.runtime.state_directory,
+                &installed.installation_id,
+            );
+            BTreeMap::new()
+        } else if installed.commit_state == UpdateCommitState::PendingFirstUse {
+            // Keep `previous_good`'s digest-pinned summary file intact on disk
+            // until the update is confirmed or rolled back.
+            BTreeMap::new()
+        } else {
+            self.summary_store
+                .load_for_version(&installed.installation_id, installed.digest)
+        };
+        let mut old_identity = None;
+        if let Some(state) = self.plugins.get_mut(&installed.plugin_id) {
+            old_identity = state
+                .record
+                .as_ref()
+                .ok()
+                .map(|r| (r.installation_id.clone(), r.digest));
+            let prev_ui = state.windows.ui.clone();
+            state.stop_and_retire(&telemetry, &mut self.retiring);
+            state.record = Ok(installed.clone());
+            state.manifest = manifest;
+            state.workbench = workbench;
+            state.source_summaries = summaries;
+            state.enabled = enabled;
+            state.fault = FaultState::Clear;
+            state.restart = enabled && is_declarative;
+            if enabled && !is_declarative && !prev_ui.is_empty() {
+                state.windows.want = prev_ui.clone();
+                state.windows.ui = prev_ui;
+            }
+        } else {
+            self.plugins.insert(
+                installed.plugin_id.clone(),
+                Plugin::new(
+                    Ok(installed.clone()),
+                    manifest,
+                    workbench,
+                    summaries,
+                    enabled,
+                    FaultState::Clear,
+                ),
+            );
+        }
+        if let Some((old_id, old_digest)) = old_identity {
+            if old_id != installed.installation_id {
+                self.shared.assets.invalidate_installation(&old_id);
+            } else if old_digest != installed.digest {
+                self.shared.assets.invalidate_version(&old_id, old_digest);
+            }
+            self.shared.subtitle_transfers.revoke_installation(&old_id);
+            self.fail_plugin_requests(&installed.plugin_id, &old_id, ErrorCode::Cancelled);
+        }
+        self.dirty = true;
+        true
+    }
+}
+fn retire_control(retiring: &mut Vec<Control>, mut control: Control) {
+    control.stop();
+    if !control.is_quiescent() {
+        retiring.push(control);
     }
 }
 pub(super) fn remove_installation_data(
     setup: &Setup,
     installation_id: &str,
 ) -> Result<(), ErrorCode> {
-    fn removed(result: std::io::Result<()>) -> Result<(), ErrorCode> {
-        match result {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err(ErrorCode::IoError),
-        }
-    }
-    let origins = setup.state_directory.join("origins");
-    for dir in [&setup.state_directory, &origins] {
-        let path = dir.join(format!("{installation_id}.json"));
-        let lock_path = path.with_extension("lock");
-        let guard = iris_core::fs_util::lock_file(&lock_path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::WouldBlock {
-                ErrorCode::Backpressure
-            } else {
-                ErrorCode::IoError
-            }
-        })?;
-        removed(std::fs::remove_file(path))?;
-        drop(guard);
-        removed(std::fs::remove_file(lock_path))?;
-    }
-    removed(std::fs::remove_dir_all(
-        setup.temporary_directory.join(installation_id),
-    ))?;
-    setup
-        .vault
-        .delete_scope(&format!("plugin-v2.{installation_id}"))
-        .map_err(|_| ErrorCode::IoError)
+    crate::installation::remove_installation_data(
+        &setup.state_directory,
+        &setup.temporary_directory,
+        Some(&setup.vault),
+        installation_id,
+    )
 }
 pub(super) fn guarded<T>(f: impl FnOnce() -> Result<T, ErrorCode>) -> Result<T, ErrorCode> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(Err(ErrorCode::Internal))

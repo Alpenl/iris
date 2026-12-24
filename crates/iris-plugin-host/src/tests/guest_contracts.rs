@@ -154,7 +154,16 @@ fn control_io_and_dead_loop_do_not_block_four_stream_reads() {
     };
     let control = Actor::spawn(config(Role::Control)).unwrap();
     let stream = Actor::spawn(config(Role::Stream)).unwrap();
-    control.send(br#"{"event":"slow"}"#.to_vec()).unwrap();
+    // The async completion displays a toast, which requires a live window.
+    let window = Id(1);
+    control.open_window(window, Generation::default()).unwrap();
+    control
+        .send_window(
+            window,
+            Generation::default(),
+            br#"{"event":"command","id":"slow"}"#.to_vec(),
+        )
+        .unwrap();
     until(|| started.load(Ordering::Acquire), Duration::from_secs(2));
     let start = Instant::now();
     let reads: Vec<_> = (0..4)
@@ -187,7 +196,13 @@ fn control_io_and_dead_loop_do_not_block_four_stream_reads() {
     drop(result);
     assert_eq!(control.status(), Status::Ready);
     until(|| control.poll().is_some(), Duration::from_secs(6));
-    control.send(br#"{"event":"spin"}"#.to_vec()).unwrap();
+    control
+        .send_window(
+            window,
+            Generation::default(),
+            br#"{"event":"command","id":"spin"}"#.to_vec(),
+        )
+        .unwrap();
     assert!(
         stream
             .read("av".into(), 256, 64, None)

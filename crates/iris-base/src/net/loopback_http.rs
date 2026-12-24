@@ -378,10 +378,12 @@ pub fn read_request(
     loop {
         let left = deadline
             .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
             .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "relay request timeout"))?;
         socket.set_read_timeout(Some(left))?;
         let n = match socket.read(&mut buf) {
             Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err)
                 if matches!(
                     err.kind(),
@@ -839,5 +841,21 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(3));
         let _ = client.read(&mut probe);
+    }
+
+    #[test]
+    fn read_request_zero_timeout_returns_timed_out_not_invalid_input() {
+        use super::read_request;
+        use std::io::ErrorKind;
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        use std::time::Duration;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+
+        let err = read_request(&mut server, Duration::ZERO, 4096).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
     }
 }

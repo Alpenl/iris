@@ -21,6 +21,7 @@ use iris_plugin_host::{
 use super::ports::{
     OpenUrlOutcome, PlayerProgress, PluginBatchOutcome, PluginSideEffect, SessionPort,
 };
+use crate::state_util::ShufflePlan;
 
 pub const SOURCE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -48,6 +49,39 @@ pub struct PluginSourceView {
     pub stale_listing: bool,
     /// Trimmed remote search query that produced the current server-side page set, if any.
     pub remote_search_query: Option<String>,
+}
+
+impl PluginSourceView {
+    /// Synchronizes live descriptor metadata onto an active view and reports whether any field changed.
+    pub(super) fn sync_metadata(
+        &mut self,
+        plugin_name: &str,
+        source_name: &str,
+        supports_search: bool,
+        auth_command_id: Option<&str>,
+    ) -> bool {
+        let mut updated = false;
+        if self.plugin_name != plugin_name {
+            self.plugin_name = plugin_name.to_owned();
+            updated = true;
+        }
+        if self.source_name != source_name {
+            if self.folder_id.is_none() || self.folder_id.as_deref() == Some("/") {
+                self.title = source_name.to_owned();
+            }
+            self.source_name = source_name.to_owned();
+            updated = true;
+        }
+        if self.supports_search != supports_search {
+            self.supports_search = supports_search;
+            updated = true;
+        }
+        if self.auth_command_id.as_deref() != auth_command_id {
+            self.auth_command_id = auth_command_id.map(str::to_owned);
+            updated = true;
+        }
+        updated
+    }
 }
 
 /// Tracks which media source is currently browsed in the catalog Files view.
@@ -447,8 +481,7 @@ pub(super) struct StreamPlaybackState {
     pub playlist: Vec<PlaylistEntry>,
     pub playlist_binding: Option<Arc<Binding>>,
     pub playlist_current: Option<(String, String)>,
-    pub playlist_shuffle_seed: u64,
-    pub playlist_shuffle_plan: Vec<usize>,
+    pub playlist_shuffle: ShufflePlan,
     pub active_stream_meta: Option<ActiveStreamMeta>,
     pub resolved_timeline: Option<(Arc<Binding>, Vec<HeatRange>, Vec<SkipRange>)>,
 }
@@ -470,7 +503,7 @@ impl StreamPlaybackState {
         self.playlist.clear();
         self.playlist_binding = None;
         self.playlist_current = None;
-        self.playlist_shuffle_plan.clear();
+        self.playlist_shuffle.clear();
     }
 
     pub fn clear_resolved_timeline(&mut self) {
@@ -737,11 +770,23 @@ pub(super) fn select_url_resolver(
             ));
         }
         if let Err(error) = window.precheck_capability(&plugin, Capability::UrlResolver) {
-            let prefix = locale.pick("解析请求未能提交", "Resolve request rejected");
-            return Err(OpenUrlOutcome::ValidationError(format!(
-                "{prefix} · {}",
-                crate::i18n::error_code_label(locale, error)
-            )));
+            let can_lazy_activate = error == ErrorCode::Backpressure
+                && window.list().iter().any(|info| {
+                    info.id == plugin
+                        && info.enabled
+                        && matches!(
+                            info.status,
+                            PluginStatus::Dormant | PluginStatus::Loading | PluginStatus::Ready
+                        )
+                        && info.has_capability(Capability::UrlResolver)
+                });
+            if !can_lazy_activate {
+                let prefix = locale.pick("解析请求未能提交", "Resolve request rejected");
+                return Err(OpenUrlOutcome::ValidationError(format!(
+                    "{prefix} · {}",
+                    crate::i18n::error_code_label(locale, error)
+                )));
+            }
         }
         Ok(Some((plugin, parsed.to_string())))
     } else {

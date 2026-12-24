@@ -1,4 +1,4 @@
-//! Small native window, power, gesture, media-key and thumbnail helpers,
+//! Small native window, power, media-key and thumbnail helpers,
 //! isolated by operating system.
 
 mod file_associations;
@@ -6,8 +6,8 @@ mod photo;
 pub(crate) mod photo_transfer;
 mod preview;
 pub(crate) use photo::{
-    Charge as PhotoCharge, PhotoPixels, decode_photo, forecast_bytes as photo_forecast_bytes,
-    photo_from_rgba,
+    Charge as PhotoCharge, PhotoAllocError, PhotoPixels, decode_photo,
+    forecast_bytes as photo_forecast_bytes, photo_from_rgba, try_photo_from_rgba,
 };
 pub(crate) use preview::{PreviewInfo, decode_preview};
 #[cfg(target_os = "macos")]
@@ -35,11 +35,32 @@ pub(crate) use file_associations::{
     unregister_file_associations,
 };
 
+/// Prepares a main-thread closure that moves a native window to the requested display while
+/// preserving its current presentation. Run outside GPUI's `App`/`Window` borrow on
+/// `foreground_executor` so synchronous Win32 `WM_MOVE`/`WM_SIZE`/`WM_DPICHANGED` callbacks never
+/// re-enter GPUI. Windows uses this for display-targeted fullscreen controls; other platforms keep
+/// their existing fullscreen behavior and return `None`.
+pub(crate) fn prepare_move_window_to_display(
+    window: &gpui::Window,
+    display_id: gpui::DisplayId,
+    always_on_top: bool,
+) -> Option<Box<dyn FnOnce() -> bool>> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::prepare_move_window_to_display(window, display_id, always_on_top)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, display_id, always_on_top);
+        None
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
-    MediaKeyBridge, PinchMonitor, SleepPreventer, active_display_bounds, begin_window_drag,
-    exit_fullscreen_unmaximized, is_cursor_inside_window, is_window_maximized,
-    mark_app_menus_dirty, next_traffic_light_slot, prepare_set_window_bounds, set_always_on_top,
+    MediaKeyBridge, SleepPreventer, begin_window_drag, exit_fullscreen_unmaximized,
+    hide_window_for_close, is_cursor_inside_window, is_window_resizing, mark_app_menus_dirty,
+    next_traffic_light_slot, prepare_set_window_bounds, set_always_on_top, set_cursor_hidden,
     sync_app_menus, sync_fullscreen_shell, sync_pin_hover, sync_traffic_lights,
     sync_window_appearance, sync_window_aspect_lock, sync_window_icon, titlebar_double_click,
     toggle_fullscreen, toggle_maximize,
@@ -51,12 +72,12 @@ pub(crate) use macos::{
 };
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{
-    MediaKeyBridge, PinchMonitor, SleepPreventer, active_display_bounds, begin_window_drag,
-    exit_fullscreen_unmaximized, is_cursor_inside_window, is_window_maximized,
-    mark_app_menus_dirty, next_traffic_light_slot, pipe, prepare_set_window_bounds,
-    set_always_on_top, sync_app_menus, sync_fullscreen_shell, sync_pin_hover, sync_traffic_lights,
+    MediaKeyBridge, SleepPreventer, WinVideoHost, begin_window_drag, exit_fullscreen_unmaximized,
+    hide_window_for_close, is_cursor_inside_window, is_window_resizing, mark_app_menus_dirty,
+    next_traffic_light_slot, pipe, prepare_set_window_bounds, set_always_on_top, set_cursor_hidden,
+    sync_app_menus, sync_fullscreen_shell, sync_pin_hover, sync_traffic_lights,
     sync_window_appearance, sync_window_aspect_lock, sync_window_icon, titlebar_double_click,
-    toggle_fullscreen, toggle_maximize,
+    toggle_fullscreen, toggle_maximize, touchscreen_pinches,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "windows")]
@@ -77,12 +98,77 @@ pub(crate) fn snapshot_window(
 }
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gpui::RenderImage;
 use image::ImageDecoder as _;
 use iris_core::locale::UiLocale;
+
+/// Construct the native backend directly so GPUI does not embed a second Windows manifest.
+pub(crate) fn application() -> gpui::Application {
+    #[cfg(target_os = "macos")]
+    let platform: Rc<dyn gpui::Platform> = Rc::new(gpui_platform_macos::MacPlatform::new(false));
+    #[cfg(target_os = "windows")]
+    let platform: Rc<dyn gpui::Platform> = Rc::new(
+        gpui_platform_windows::WindowsPlatform::new(false)
+            .expect("failed to initialize Windows platform"),
+    );
+    gpui::Application::with_platform(platform)
+}
+
+// AppKit already delivers all supported pinch input through GPUI.
+#[cfg(target_os = "macos")]
+pub(crate) fn touchscreen_pinches(
+    _window: &gpui::Window,
+) -> Option<futures::channel::mpsc::Receiver<gpui::PinchEvent>> {
+    None
+}
+
+/// Win32 touchscreens give absolute finger distance, GPUI consumes per-update scale changes.
+/// Keep the baseline per window and gesture. A dropped sample must not lose the next delta.
+#[cfg(any(target_os = "windows", test))]
+struct TouchZoom {
+    baseline: Option<(u32, u32)>,
+    tx: futures::channel::mpsc::Sender<gpui::PinchEvent>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl TouchZoom {
+    fn sample(
+        &mut self,
+        sequence: u32,
+        distance: u32,
+        phase: gpui::TouchPhase,
+        position: gpui::Point<gpui::Pixels>,
+    ) {
+        let previous = self.baseline.take();
+        if distance == 0 || phase == gpui::TouchPhase::Cancelled {
+            return;
+        }
+        if phase != gpui::TouchPhase::Ended {
+            self.baseline = Some((sequence, distance));
+        }
+        if phase == gpui::TouchPhase::Started {
+            return;
+        }
+        if let Some((id, last)) = previous
+            && id == sequence
+            && last != distance
+        {
+            let event = gpui::PinchEvent {
+                delta: distance as f32 / last as f32 - 1.0,
+                position,
+                phase,
+                ..Default::default()
+            };
+            if self.tx.try_send(event).is_err() && phase != gpui::TouchPhase::Ended {
+                self.baseline = previous;
+            }
+        }
+    }
+}
 
 /// Native traffic-light slot right after the zoom button, in window points (top-left origin).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -96,7 +182,27 @@ pub(crate) struct NativeLightSlot {
     pub(crate) flat: bool,
 }
 
+/// Shared bounds sanity gate for native `prepare_set_window_bounds` (macOS + Windows).
+/// Allows compact custom workbench initial sizes down to `WORKBENCH_MIN_WIDTH × WORKBENCH_MIN_HEIGHT`
+/// while standard `480×300` floors stay enforced in `ui/chrome/geometry.rs`.
+pub(super) fn valid_window_bounds_request(
+    is_fullscreen: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> bool {
+    !is_fullscreen
+        && x.is_finite()
+        && y.is_finite()
+        && w.is_finite()
+        && h.is_finite()
+        && w >= iris_api::workbench_view::WORKBENCH_MIN_WIDTH as f32
+        && h >= iris_api::workbench_view::WORKBENCH_MIN_HEIGHT as f32
+}
+
 pub(crate) const IS_MACOS: bool = cfg!(target_os = "macos");
+pub(crate) const IS_WINDOWS: bool = cfg!(target_os = "windows");
 
 pub(crate) const fn reveal_in_file_manager_label(locale: UiLocale) -> &'static str {
     if IS_MACOS {
@@ -107,7 +213,7 @@ pub(crate) const fn reveal_in_file_manager_label(locale: UiLocale) -> &'static s
 }
 
 #[cfg(any(test, debug_assertions, feature = "devtools"))]
-fn is_disposable_devtools_profile(has: impl Fn(&str) -> bool) -> bool {
+pub(crate) fn is_disposable_devtools_profile(has: impl Fn(&str) -> bool) -> bool {
     has("IRIS_CONTROL") && has("IRIS_TEST_VAULT") && has("IRIS_SETTINGS")
 }
 
@@ -132,6 +238,254 @@ pub(crate) fn show_profile_error(message: &'static str) {
     macos::show_profile_error(message);
     #[cfg(target_os = "windows")]
     windows::show_profile_error(message);
+}
+
+/// User choice returned by the native startup crash-loop recovery prompt
+/// ([`prompt_safe_mode_choice`]), displayed before creating `PluginHost`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SafeModePromptChoice {
+    SafeMode,
+    NormalRetry,
+    Quit,
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+struct SafeModePromptCopy {
+    title: &'static str,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    macos_body: String,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    windows_body: String,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    safe_mode_btn: &'static str,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    normal_retry_btn: &'static str,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    quit_btn: &'static str,
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+fn safe_mode_prompt_copy(consecutive_failures: u32, locale: UiLocale) -> SafeModePromptCopy {
+    let count = consecutive_failures.max(1);
+    match locale {
+        UiLocale::ZhHans => SafeModePromptCopy {
+            title: "Iris 上次未能正常启动",
+            macos_body: format!(
+                "Iris 已连续 {count} 次未能完成正常启动，可能是已安装的插件或自定义工作台导致的。\n\n安全模式不会加载或运行任何插件，并保留你的媒体库与配置数据，便于你禁用或卸载问题插件。\n\n你也可以在启动时按住 Shift 键，或使用 --safe-mode 参数进入安全模式。"
+            ),
+            windows_body: format!(
+                "Iris 已连续 {count} 次未能完成正常启动，可能是已安装的插件或自定义工作台导致的。\n\n安全模式不会加载或运行任何插件，并保留你的媒体库与配置数据，便于你禁用或卸载问题插件。\n\n• 选择“是(Y)”：以安全模式打开（默认）\n• 选择“否(N)”：正常启动\n• 选择“取消”：退出\n\n提示：启动时按住 Shift 键或使用 --safe-mode 参数也可直接进入安全模式。"
+            ),
+            safe_mode_btn: "以安全模式打开",
+            normal_retry_btn: "正常启动",
+            quit_btn: "退出",
+        },
+        UiLocale::En => SafeModePromptCopy {
+            title: "Iris Did Not Start Normally",
+            macos_body: format!(
+                "Iris failed to finish starting normally {count} times in a row. An installed plugin or custom workbench may be causing the issue.\n\nSafe Mode skips loading all plugins while keeping your library and settings intact so you can disable or uninstall problematic plugins.\n\nYou can also enter Safe Mode anytime by holding Shift at launch or passing --safe-mode."
+            ),
+            windows_body: format!(
+                "Iris failed to finish starting normally {count} times in a row. An installed plugin or custom workbench may be causing the issue.\n\nSafe Mode skips loading all plugins while keeping your library and settings intact so you can disable or uninstall problematic plugins.\n\n• Yes: Open in Safe Mode (default)\n• No: Start Normally\n• Cancel: Quit\n\nTip: You can also hold Shift at launch or pass --safe-mode to enter Safe Mode directly."
+            ),
+            safe_mode_btn: "Open in Safe Mode",
+            normal_retry_btn: "Start Normally",
+            quit_btn: "Quit",
+        },
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+struct SafeModeConflictCopy {
+    title: &'static str,
+    body: &'static str,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    ok_btn: &'static str,
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+const fn safe_mode_conflict_copy(locale: UiLocale) -> SafeModeConflictCopy {
+    match locale {
+        UiLocale::ZhHans => SafeModeConflictCopy {
+            title: "无法以安全模式启动 Iris",
+            body: if IS_MACOS {
+                "检测到另一个 Iris 实例正在运行，本次未进入安全模式，也不会向正在运行的实例转发请求。\n\n请先退出正在运行的 Iris（若已无响应，请使用“强制退出”或“活动监视器”结束该进程），然后再以安全模式重新启动 Iris。"
+            } else {
+                "检测到另一个 Iris 实例正在运行，本次未进入安全模式，也不会向正在运行的实例转发请求。\n\n请先退出正在运行的 Iris（若已无响应，请使用“任务管理器”结束该进程），然后再以安全模式重新启动 Iris。"
+            },
+            ok_btn: "好",
+        },
+        UiLocale::En => SafeModeConflictCopy {
+            title: "Cannot Start Iris in Safe Mode",
+            body: if IS_MACOS {
+                "Another Iris instance is already running, so Safe Mode was not entered and no request was forwarded.\n\nQuit the running Iris instance first (or Force Quit it if unresponsive), then relaunch Iris in Safe Mode."
+            } else {
+                "Another Iris instance is already running, so Safe Mode was not entered and no request was forwarded.\n\nQuit the running Iris instance first (or end it in Task Manager if unresponsive), then relaunch Iris in Safe Mode."
+            },
+            ok_btn: "OK",
+        },
+    }
+}
+
+/// Maps macOS `NSAlert runModal` return codes (`NSAlertFirstButtonReturn = 1000`, etc.)
+/// to [`SafeModePromptChoice`].
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) const fn macos_alert_response_to_choice(response: isize) -> SafeModePromptChoice {
+    const NS_ALERT_FIRST_BUTTON_RETURN: isize = 1000;
+    const NS_ALERT_SECOND_BUTTON_RETURN: isize = 1001;
+    match response {
+        NS_ALERT_FIRST_BUTTON_RETURN => SafeModePromptChoice::SafeMode,
+        NS_ALERT_SECOND_BUTTON_RETURN => SafeModePromptChoice::NormalRetry,
+        _ => SafeModePromptChoice::Quit,
+    }
+}
+
+/// Maps Win32 `MessageBoxW` return codes (`IDYES = 6`, `IDNO = 7`, `IDCANCEL = 2`)
+/// to [`SafeModePromptChoice`].
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) const fn win32_messagebox_result_to_choice(result: i32) -> SafeModePromptChoice {
+    const IDYES_RAW: i32 = 6;
+    const IDNO_RAW: i32 = 7;
+    match result {
+        IDYES_RAW => SafeModePromptChoice::SafeMode,
+        IDNO_RAW => SafeModePromptChoice::NormalRetry,
+        _ => SafeModePromptChoice::Quit,
+    }
+}
+
+/// Returns `true` when the Shift modifier key is currently held during an interactive launch.
+///
+/// Safe to call before `Application::run` / GPUI event loop initialization.
+pub(crate) fn is_safe_mode_shift_held() -> bool {
+    if !interactive_startup(cfg!(test), |key| std::env::var_os(key).is_some()) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_safe_mode_shift_held()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_safe_mode_shift_held()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// Displays a native modal dialog before creating `PluginHost` when consecutive incomplete
+/// normal launches reach the crash-loop threshold.
+///
+/// Non-interactive environments (CI, headless, SSH, tests) default safely to
+/// [`SafeModePromptChoice::SafeMode`] without blocking.
+pub(crate) fn prompt_safe_mode_choice(
+    consecutive_failures: u32,
+    locale: UiLocale,
+) -> SafeModePromptChoice {
+    if !interactive_startup(cfg!(test), |key| std::env::var_os(key).is_some()) {
+        return SafeModePromptChoice::SafeMode;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let copy = safe_mode_prompt_copy(consecutive_failures, locale);
+        macos::prompt_safe_mode_choice(
+            copy.title,
+            &copy.macos_body,
+            copy.safe_mode_btn,
+            copy.normal_retry_btn,
+            copy.quit_btn,
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let copy = safe_mode_prompt_copy(consecutive_failures, locale);
+        windows::prompt_safe_mode_choice(copy.title, &copy.windows_body)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (consecutive_failures, locale);
+        SafeModePromptChoice::SafeMode
+    }
+}
+
+/// Displays a native modal alert explaining that another Iris instance is already running,
+/// so Safe Mode was not entered and nothing was forwarded. Never terminates the running instance.
+pub(crate) fn show_safe_mode_instance_conflict(locale: UiLocale) {
+    if !interactive_startup(cfg!(test), |key| std::env::var_os(key).is_some()) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let copy = safe_mode_conflict_copy(locale);
+        macos::show_safe_mode_instance_conflict(copy.title, copy.body, copy.ok_btn);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let copy = safe_mode_conflict_copy(locale);
+        windows::show_safe_mode_instance_conflict(copy.title, copy.body);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = locale;
+    }
+}
+
+/// Filters process launch arguments for a clean normal-mode relaunch: strips `--safe-mode`
+/// option flags before `--` while preserving positional paths and literal args after `--`.
+pub(super) fn filter_relaunch_args(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    let mut out = Vec::new();
+    let mut literal = false;
+    for arg in args {
+        if !literal && arg == "--" {
+            literal = true;
+            out.push(arg);
+            continue;
+        }
+        if !literal && arg == "--safe-mode" {
+            continue;
+        }
+        out.push(arg);
+    }
+    if out.last().is_some_and(|a| a == "--") {
+        out.pop();
+    }
+    out
+}
+
+/// Spawns a fresh detached normal-mode Iris process (`std::env::current_exe()`)
+/// with `--safe-mode` stripped from the inherited arguments.
+///
+/// Callers exiting a Safe Mode process should release their single-instance lock
+/// (`crate::instance::release_primary_instance_lock()`) right before calling this helper.
+pub(crate) fn relaunch_normal() -> anyhow::Result<()> {
+    use std::process::{Command, Stdio};
+
+    let exe = std::env::current_exe()?;
+    let args = filter_relaunch_args(std::env::args_os().skip(1));
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+
+    let _child = cmd.spawn()?;
+    Ok(())
 }
 
 /// Clears only Iris's own OS-level recent documents / taskbar Jump List entries.
@@ -239,17 +593,54 @@ pub(crate) struct DisplayWorkBounds {
 }
 
 impl DisplayWorkBounds {
+    /// Replaces transient invalid display metrics with a safe window-sized fallback before any
+    /// geometry arithmetic or `clamp` calls. GPUI can briefly report non-finite bounds while a
+    /// window crosses displays or the compositor is rebuilding a surface.
+    pub(crate) fn sanitized(self) -> Self {
+        let finite_positive = |value: f32, fallback: f32| {
+            if value.is_finite() && value > 0.0 {
+                value
+            } else {
+                fallback
+            }
+        };
+        let nonnegative = |value: f32| {
+            if value.is_finite() && value >= 0.0 {
+                value
+            } else {
+                0.0
+            }
+        };
+        Self {
+            x: if self.x.is_finite() { self.x } else { 0.0 },
+            y: if self.y.is_finite() { self.y } else { 0.0 },
+            w: finite_positive(self.w, iris_app::MIN_WINDOW_SIZE.0),
+            h: finite_positive(self.h, iris_app::MIN_WINDOW_SIZE.1),
+            top_inset: nonnegative(self.top_inset),
+            left_inset: nonnegative(self.left_inset),
+            right_inset: nonnegative(self.right_inset),
+            bottom_inset: nonnegative(self.bottom_inset),
+        }
+    }
+
     /// Returns the usable screen work rectangle excluding system bars (menu bar / Dock / taskbar).
     pub(crate) fn usable_work_rect(self) -> iris_app::WorkRect {
-        let left = self.left_inset.max(0.0);
-        let top = self.top_inset.max(0.0);
-        let right = self.right_inset.max(0.0);
-        let bottom = self.bottom_inset.max(0.0);
+        let display = self.sanitized();
+        let left = display.left_inset;
+        let top = display.top_inset;
+        let right = display.right_inset;
+        let bottom = display.bottom_inset;
+        let x = display.x + left;
+        let y = display.y + top;
+        let usable_w = display.w - left - right;
+        let usable_h = display.h - top - bottom;
         iris_app::WorkRect {
-            x: self.x + left,
-            y: self.y + top,
-            w: (self.w - left - right).max(iris_app::MIN_WINDOW_SIZE.0),
-            h: (self.h - top - bottom).max(iris_app::MIN_WINDOW_SIZE.1),
+            // Display APIs can briefly report extreme finite coordinates while a window
+            // crosses displays. Never let the inset arithmetic turn those into infinity.
+            x: if x.is_finite() { x } else { display.x },
+            y: if y.is_finite() { y } else { display.y },
+            w: usable_w.max(iris_app::MIN_WINDOW_SIZE.0),
+            h: usable_h.max(iris_app::MIN_WINDOW_SIZE.1),
         }
     }
 }
@@ -275,11 +666,15 @@ pub(super) fn macos_cocoa_frame(
 ) -> (f64, f64, f64, f64) {
     let (screen_x, screen_y, screen_h) = screen_frame;
     let (x, y, w, h) = rect;
+    let cx = screen_x + f64::from(x);
+    let cy = screen_y + screen_h - f64::from(y) - f64::from(h);
+    let width = f64::from(w);
+    let height = f64::from(h);
     (
-        screen_x + f64::from(x),
-        screen_y + screen_h - f64::from(y) - f64::from(h),
-        f64::from(w),
-        f64::from(h),
+        if cx.is_finite() { cx } else { screen_x },
+        if cy.is_finite() { cy } else { screen_y },
+        if width.is_finite() { width } else { 0.0 },
+        if height.is_finite() { height } else { 0.0 },
     )
 }
 
@@ -299,42 +694,45 @@ pub(super) fn win32_outer_rect_for_client(
     } else {
         1.0
     };
-    let left_off = cli_origin.0 - win_rc.0;
-    let top_off = cli_origin.1 - win_rc.1;
-    let w_off = (win_rc.2 - win_rc.0) - (cli_rc.2 - cli_rc.0);
-    let h_off = (win_rc.3 - win_rc.1) - (cli_rc.3 - cli_rc.1);
+    let left_off = cli_origin.0.saturating_sub(win_rc.0);
+    let top_off = cli_origin.1.saturating_sub(win_rc.1);
+    let w_off = win_rc
+        .2
+        .saturating_sub(win_rc.0)
+        .saturating_sub(cli_rc.2.saturating_sub(cli_rc.0));
+    let h_off = win_rc
+        .3
+        .saturating_sub(win_rc.1)
+        .saturating_sub(cli_rc.3.saturating_sub(cli_rc.1));
     let target_cli_x = (x * s).round() as i32;
     let target_cli_y = (y * s).round() as i32;
     let target_cli_w = (w * s).round() as i32;
     let target_cli_h = (h * s).round() as i32;
     (
-        target_cli_x - left_off,
-        target_cli_y - top_off,
-        (target_cli_w + w_off).max(1),
-        (target_cli_h + h_off).max(1),
+        target_cli_x.saturating_sub(left_off),
+        target_cli_y.saturating_sub(top_off),
+        target_cli_w.saturating_add(w_off).max(1),
+        target_cli_h.saturating_add(h_off).max(1),
     )
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PinchEvent {
-    pub(crate) delta: f64,
-    pub(crate) position: [f64; 2],
-}
-
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum MediaKey {
     Play,
     Pause,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Toggle,
     Next,
     Prev,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     Seek(f64),
 }
 
 pub(crate) struct NowPlaying<'a> {
     pub(crate) title: std::borrow::Cow<'a, str>,
     pub(crate) is_video: bool,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) loaded: bool,
     pub(crate) state: &'a iris_core::player::PlaybackState,
 }
 
@@ -461,15 +859,15 @@ pub(crate) fn decode_remote_thumbnail(bytes: &[u8]) -> Option<Arc<RenderImage>> 
 }
 
 #[derive(Default)]
-struct WebpMetadata {
-    exif: std::ops::Range<usize>,
-    has_icc: bool,
+pub(crate) struct WebpMetadata {
+    pub(crate) exif: std::ops::Range<usize>,
+    pub(crate) has_icc: bool,
 }
 
 /// image 0.25 does not pass allocation limits to image-webp's metadata
 /// readers. Inspect only top-level RIFF headers, without copying payloads or
 /// trusting VP8X flags. Use the same caps as iris-core's WebP header probe.
-fn webp_metadata(
+pub(crate) fn webp_metadata(
     mut input: impl std::io::Read + std::io::Seek,
     length: u64,
 ) -> Option<WebpMetadata> {
@@ -669,6 +1067,25 @@ mod tests {
     }
 
     #[test]
+    fn native_geometry_helpers_bound_extreme_arithmetic() {
+        let frame = macos_cocoa_frame(
+            (f64::MAX, f64::MAX, f64::MAX),
+            (f32::MAX, f32::MAX, f32::MAX, f32::MAX),
+        );
+        let (fx, fy, fw, fh) = frame;
+        assert!([fx, fy, fw, fh].into_iter().all(|value| value.is_finite()));
+
+        let outer = win32_outer_rect_for_client(
+            (f32::MAX, f32::MAX, f32::MAX, f32::MAX),
+            f32::MAX,
+            (i32::MIN, i32::MIN, i32::MAX, i32::MAX),
+            (i32::MIN, i32::MIN, i32::MAX, i32::MAX),
+            (i32::MAX, i32::MAX),
+        );
+        assert!(outer.2 > 0 && outer.3 > 0);
+    }
+
+    #[test]
     fn win32_outer_rect_roundtrips_client_bounds_across_dpi_and_asymmetric_frames() {
         for scale in [1.0_f32, 1.25, 1.5, 2.0] {
             // Custom-titlebar Win32 window: 0px top border, scaled left/right/bottom resize border.
@@ -811,5 +1228,171 @@ mod tests {
         let sz = img.size(0);
         assert_eq!((i32::from(sz.width), i32::from(sz.height)), (2, 1));
         assert_eq!(img.as_bytes(0).expect("bgra bytes"), bgra.as_slice());
+    }
+
+    #[test]
+    fn touchscreen_pinch_tracks_distance_without_crossing_gestures() {
+        use gpui::TouchPhase::{Ended, Moved, Started};
+        let (tx, mut rx) = futures::channel::mpsc::channel(0);
+        let mut zoom = super::TouchZoom { baseline: None, tx };
+        let at = gpui::point(gpui::px(12.), gpui::px(36.));
+        zoom.sample(1, 120, Started, at);
+        zoom.sample(1, 180, Moved, at);
+        zoom.sample(1, 160, Moved, at); // queue full
+        let first = rx.try_recv().unwrap();
+        assert_eq!((first.position, first.delta), (at, 0.5));
+        zoom.sample(1, 90, Ended, at);
+        assert_eq!(rx.try_recv().unwrap().delta, -0.5);
+        zoom.sample(1, 100, Moved, at);
+        zoom.sample(2, 300, Moved, at);
+        zoom.sample(2, 0, Moved, at);
+        zoom.sample(2, 150, Moved, at);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn safe_mode_dialog_response_mappings_cover_all_buttons() {
+        use super::SafeModePromptChoice;
+
+        assert_eq!(
+            super::macos_alert_response_to_choice(1000),
+            SafeModePromptChoice::SafeMode
+        );
+        assert_eq!(
+            super::macos_alert_response_to_choice(1001),
+            SafeModePromptChoice::NormalRetry
+        );
+        assert_eq!(
+            super::macos_alert_response_to_choice(1002),
+            SafeModePromptChoice::Quit
+        );
+        assert_eq!(
+            super::macos_alert_response_to_choice(-1000),
+            SafeModePromptChoice::Quit
+        );
+
+        assert_eq!(
+            super::win32_messagebox_result_to_choice(6),
+            SafeModePromptChoice::SafeMode
+        );
+        assert_eq!(
+            super::win32_messagebox_result_to_choice(7),
+            SafeModePromptChoice::NormalRetry
+        );
+        assert_eq!(
+            super::win32_messagebox_result_to_choice(2),
+            SafeModePromptChoice::Quit
+        );
+        assert_eq!(
+            super::win32_messagebox_result_to_choice(0),
+            SafeModePromptChoice::Quit
+        );
+    }
+
+    #[test]
+    fn safe_mode_prompt_and_conflict_copy_include_required_guidance() {
+        use iris_core::locale::UiLocale;
+
+        for locale in [UiLocale::ZhHans, UiLocale::En] {
+            let prompt = super::safe_mode_prompt_copy(2, locale);
+            assert!(prompt.macos_body.contains("Shift"));
+            assert!(prompt.macos_body.contains("--safe-mode"));
+            assert!(prompt.macos_body.contains('2'));
+            assert!(prompt.windows_body.contains("Shift"));
+            assert!(prompt.windows_body.contains("--safe-mode"));
+            assert!(prompt.windows_body.contains('2'));
+            assert!(!prompt.safe_mode_btn.is_empty());
+            assert!(!prompt.normal_retry_btn.is_empty());
+            assert!(!prompt.quit_btn.is_empty());
+
+            let conflict = super::safe_mode_conflict_copy(locale);
+            assert!(!conflict.title.is_empty());
+            assert!(!conflict.body.is_empty());
+            assert!(!conflict.ok_btn.is_empty());
+        }
+        let zh = super::safe_mode_prompt_copy(3, UiLocale::ZhHans);
+        assert_eq!(zh.safe_mode_btn, "以安全模式打开");
+        assert_eq!(zh.normal_retry_btn, "正常启动");
+        assert_eq!(zh.quit_btn, "退出");
+        let en = super::safe_mode_prompt_copy(3, UiLocale::En);
+        assert_eq!(en.safe_mode_btn, "Open in Safe Mode");
+        assert_eq!(en.normal_retry_btn, "Start Normally");
+        assert_eq!(en.quit_btn, "Quit");
+    }
+
+    #[test]
+    fn filter_relaunch_args_strips_safe_mode_flag_only_before_double_dash() {
+        use std::ffi::OsString;
+
+        let filter = |items: &[&str]| -> Vec<String> {
+            super::filter_relaunch_args(items.iter().map(OsString::from))
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        assert_eq!(filter(&[]), Vec::<String>::new());
+        assert_eq!(filter(&["--safe-mode"]), Vec::<String>::new());
+        assert_eq!(
+            filter(&["--safe-mode", "/tmp/video.mkv"]),
+            vec!["/tmp/video.mkv"]
+        );
+        assert_eq!(
+            filter(&["/tmp/a.mp4", "--safe-mode", "/tmp/b.mp4"]),
+            vec!["/tmp/a.mp4", "/tmp/b.mp4"]
+        );
+        assert_eq!(
+            filter(&["--safe-mode", "--", "--safe-mode"]),
+            vec!["--", "--safe-mode"]
+        );
+        assert_eq!(filter(&["--safe-mode", "--"]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn valid_window_bounds_request_accepts_compact_workbench_sizes_and_rejects_under_min() {
+        let min_w = iris_api::workbench_view::WORKBENCH_MIN_WIDTH as f32;
+        let min_h = iris_api::workbench_view::WORKBENCH_MIN_HEIGHT as f32;
+        // Compact custom workbench initial_size (e.g. 240x120, 240x240, 360x220) must be allowed.
+        assert!(super::valid_window_bounds_request(
+            false, 100., 100., min_w, min_h
+        ));
+        assert!(super::valid_window_bounds_request(
+            false, 100., 100., 240., 240.
+        ));
+        assert!(super::valid_window_bounds_request(
+            false, -1600., 80., 360., 220.
+        ));
+        // Below workbench minimum, fullscreen, or non-finite bounds must be rejected.
+        assert!(!super::valid_window_bounds_request(
+            false,
+            100.,
+            100.,
+            min_w - 1.,
+            min_h
+        ));
+        assert!(!super::valid_window_bounds_request(
+            false,
+            100.,
+            100.,
+            min_w,
+            min_h - 1.
+        ));
+        assert!(!super::valid_window_bounds_request(
+            true, 100., 100., 640., 480.
+        ));
+        assert!(!super::valid_window_bounds_request(
+            false,
+            f32::NAN,
+            100.,
+            640.,
+            480.
+        ));
+        assert!(!super::valid_window_bounds_request(
+            false,
+            100.,
+            100.,
+            f32::INFINITY,
+            480.
+        ));
     }
 }

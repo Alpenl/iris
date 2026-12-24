@@ -9,16 +9,14 @@ use crate::{
     actor::{Executor, IoOutcome, Operation, TaskContext},
     instance::{Blob, next_id},
     ledger::{Activity, Ledger, Reservation, Resource},
+    scope::{AtomicBusy, BusyGuard, SingleScopeTracker},
 };
 use iris_api::v2::{CHUNK_LIMIT, ErrorCode, Generation, Id, Role, task::Task};
 use iris_base::net::http_client::HttpCancel;
 use iris_base::rt::CancelCallbackRegistration;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -26,20 +24,13 @@ struct HttpHandle {
     instance: Id,
     generation: Generation,
     cancel: HttpCancel,
-    busy: AtomicBool,
+    busy: AtomicBusy,
     state: Mutex<RawState>,
     _cancel_reg: CancelCallbackRegistration,
     _reservation: Reservation,
 }
-struct Busy(Arc<HttpHandle>);
-impl Drop for Busy {
-    fn drop(&mut self) {
-        self.0.busy.store(false, Ordering::Release);
-    }
-}
 struct Handles {
-    instance: Option<Id>,
-    generation: Option<Generation>,
+    scope: SingleScopeTracker,
     http: BTreeMap<u64, Arc<HttpHandle>>,
     sockets: BTreeMap<u64, socket_tasks::SocketHandle>,
 }
@@ -50,7 +41,6 @@ struct Inner {
     handles: Mutex<Handles>,
     stream_origins: BTreeSet<Id>,
     http_context_scoped: bool,
-    stopped: AtomicBool,
     activity: Activity,
 }
 
@@ -91,11 +81,9 @@ impl NetworkExecutor {
             cookies,
             stream_origins,
             http_context_scoped,
-            stopped: AtomicBool::new(false),
             activity: Activity::default(),
             handles: Mutex::new(Handles {
-                instance: None,
-                generation: None,
+                scope: SingleScopeTracker::new(),
                 http: BTreeMap::new(),
                 sockets: BTreeMap::new(),
             }),
@@ -111,28 +99,24 @@ impl NetworkExecutor {
     }
 
     fn bind(&self, context: &TaskContext, http: bool) -> Result<(), ErrorCode> {
-        if context.owner != self.0.grant.owner()
-            || self.0.stopped.load(Ordering::Acquire)
-            || context.cancel.is_cancelled()
-        {
+        if context.owner != self.0.grant.owner() {
             return Err(ErrorCode::Cancelled);
         }
         let mut handles = self.0.handles.lock().unwrap_or_else(|e| e.into_inner());
-        if handles.instance.is_some_and(|id| id != context.instance_id) {
-            return Err(ErrorCode::Denied);
-        }
-        if handles
-            .generation
-            .is_some_and(|g| self.generation_stale(g, context.generation, http))
-        {
-            return Err(ErrorCode::StaleHandle);
-        }
-        handles.instance = Some(context.instance_id);
-        handles.generation.get_or_insert(context.generation);
-        Ok(())
+        handles.scope.bind_with(
+            context.instance_id,
+            context.generation,
+            &context.cancel,
+            false,
+            |cur, expected| !self.generation_stale(cur, expected, http),
+        )
     }
 
-    fn handle(&self, id: Id, context: &TaskContext) -> Result<(Arc<HttpHandle>, Busy), ErrorCode> {
+    fn handle(
+        &self,
+        id: Id,
+        context: &TaskContext,
+    ) -> Result<(Arc<HttpHandle>, BusyGuard), ErrorCode> {
         self.bind(context, true)?;
         let handle = {
             let handles = self.0.handles.lock().unwrap_or_else(|e| e.into_inner());
@@ -150,11 +134,7 @@ impl NetworkExecutor {
         if handle.cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
         }
-        handle
-            .busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| ErrorCode::BadState)?;
-        let busy = Busy(handle.clone());
+        let busy = handle.busy.try_acquire()?;
         // Cancelling a read/write also closes its underlying response socket.
         context
             .cancel
@@ -307,7 +287,9 @@ impl Executor for NetworkExecutor {
                     cookies: Some(cookies),
                 };
                 let this = self.clone();
+                let activity = self.0.activity.start();
                 Ok(Operation::blocking(move || {
+                    let _activity = activity;
                     let state = raw::open(
                         request,
                         body.as_ref().map(|b| b.bytes.as_slice()),
@@ -336,16 +318,17 @@ impl Executor for NetworkExecutor {
                         instance: context.instance_id,
                         generation: context.generation,
                         cancel: context.cancel.clone(),
-                        busy: AtomicBool::new(false),
+                        busy: AtomicBusy::default(),
                         state: Mutex::new(state),
                         _cancel_reg: cancel_reg,
                         _reservation: reservation,
                     });
                     let mut handles = this.0.handles.lock().unwrap_or_else(|e| e.into_inner());
-                    if this.0.stopped.load(Ordering::Acquire)
+                    if handles.scope.is_stopped()
                         || context.cancel.is_cancelled()
                         || handles
-                            .generation
+                            .scope
+                            .generation()
                             .is_some_and(|g| this.generation_stale(g, context.generation, true))
                     {
                         drop(handles);
@@ -365,7 +348,9 @@ impl Executor for NetworkExecutor {
                     self.0.grant.owner(),
                     &[(Resource::HostBytes, u64::from(len))],
                 )?;
+                let activity = self.0.activity.start();
                 Ok(Operation::blocking(move || {
+                    let _activity = activity;
                     let _scratch = scratch;
                     let mut bytes = vec![0; len as usize];
                     let mut state = handle.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -391,7 +376,9 @@ impl Executor for NetworkExecutor {
                 let blob = blobs.get(&blob.0).cloned().ok_or(ErrorCode::StaleHandle)?;
                 let id = handle.0;
                 let (handle, busy) = self.handle(handle, &context)?;
+                let activity = self.0.activity.start();
                 Ok(Operation::blocking(move || {
+                    let _activity = activity;
                     let mut state = handle.state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Err(error) = state.write(&blob.bytes, finish) {
                         *state = RawState::Closed;
@@ -433,26 +420,19 @@ impl Executor for NetworkExecutor {
         Ok(())
     }
     fn stop(&self) {
-        self.0.stopped.store(true, Ordering::Release);
-        let sockets = std::mem::take(
-            &mut self
-                .0
-                .handles
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .sockets,
-        );
+        let (stop_cancel, sockets, handles) = {
+            let mut handles = self.0.handles.lock().unwrap_or_else(|e| e.into_inner());
+            let stop_cancel = handles.scope.stop();
+            let sockets = std::mem::take(&mut handles.sockets);
+            let http = std::mem::take(&mut handles.http);
+            (stop_cancel, sockets, http)
+        };
+        if let Some(cancel) = stop_cancel {
+            cancel.cancel();
+        }
         for (_, handle) in sockets {
             handle.socket.close();
         }
-        let handles = std::mem::take(
-            &mut self
-                .0
-                .handles
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .http,
-        );
         for (_, handle) in handles {
             handle.cancel.cancel();
         }
@@ -461,9 +441,9 @@ impl Executor for NetworkExecutor {
         let (sockets, old) = {
             let mut handles = self.0.handles.lock().unwrap_or_else(|e| e.into_inner());
             let context_changed = handles
-                .generation
+                .scope
+                .set_generation(generation)
                 .is_some_and(|old| old.context != generation.context);
-            handles.generation = Some(generation);
             let sockets = std::mem::take(&mut handles.sockets);
             let http: Vec<Arc<HttpHandle>> = if !self.0.http_context_scoped || context_changed {
                 std::mem::take(&mut handles.http).into_values().collect()
@@ -511,4 +491,70 @@ fn metadata(id: u64, state: &RawState) -> Result<serde_json::Value, ErrorCode> {
     }?;
     crate::json_fits(&value, iris_api::v2::MESSAGE_LIMIT - 1024)?;
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actor::Executor;
+    use crate::ledger::Ledger;
+    use iris_api::v2::{Capability, NetworkDeclaration, Role};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn network_executor_is_quiescent_tracks_in_flight_http_jobs() {
+        let ledger = Ledger::default();
+        let owner = "net-quiescent-test";
+        let grant = NetworkGrant::new(
+            owner.into(),
+            BTreeSet::from([Capability::NetHttp]),
+            NetworkDeclaration::default(),
+            &ledger,
+        )
+        .unwrap();
+        let origin_grant = grant
+            .confirm_origin(
+                "http://127.0.0.1:1",
+                crate::network::TransportKind::Http,
+                &["127.0.0.1".parse().unwrap()],
+            )
+            .unwrap();
+        let executor = NetworkExecutor::new(grant, ledger.clone(), BTreeSet::new()).unwrap();
+        assert!(executor.is_quiescent());
+
+        let cancel = HttpCancel::default();
+        let op = executor
+            .prepare(
+                Task::HttpStart {
+                    method: "GET".into(),
+                    url: "http://127.0.0.1:1/test".into(),
+                    headers: Vec::new(),
+                    body_handle: None,
+                    stream_body: false,
+                    follow_redirects: false,
+                    timeout_ms: Some(100),
+                    origin_grant: Some(origin_grant),
+                },
+                &BTreeMap::new(),
+                TaskContext {
+                    instance_id: Id(1),
+                    window: None,
+                    owner: owner.into(),
+                    role: Role::Control,
+                    generation: Generation::default(),
+                    cancel: cancel.clone(),
+                    ledger: ledger.clone(),
+                },
+            )
+            .unwrap();
+        // While the prepared HTTP operation is still live/in-flight, executor must NOT report quiescent.
+        assert!(!executor.is_quiescent());
+        cancel.cancel();
+        let Operation::Blocking(work) = op else {
+            panic!("expected blocking HttpStart operation");
+        };
+        let _ = work();
+        // Once the operation finishes and drops its activity lease, executor is quiescent again.
+        assert!(executor.is_quiescent());
+    }
 }

@@ -10,10 +10,12 @@ import os
 from pathlib import Path
 import platform
 import re
+import runpy
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -514,6 +516,64 @@ def main(argv: list[str] | None = None):
         run_checks(directory, evidence)
 
 
+def check_archives(iris: Path, examples: Path, official: Path, env: dict[str, str]):
+    """Compare the installed host, SDK and author CLI on the same built artifacts."""
+    subprocess.run(["cargo", "build", "--locked", "-p", "iris-plugin-sdk", "--example", "validate-manifest"],
+                   cwd=ROOT, check=True, env=env)
+    validator = cargo_target_dir(env) / "debug/examples" / ("validate-manifest" + iris.suffix)
+    tool = ROOT / "scripts/iris-plugin.py"
+    extract = runpy.run_path(str(tool))["extract_archive_safely"]
+    cli = [sys.executable, "-X", "utf8", "-B", str(tool), "check",
+           "--require-verified", "--validator", str(validator)]
+
+    def check(path: Path, *, bundled=False, valid=True):
+        flags = ["--allow-official"] if bundled else []
+        with tempfile.TemporaryDirectory() as folder:
+            # These are the repository's built fixtures. The SDK checks their
+            # contents, while the CLI and host also validate the ZIP container.
+            extract(path, Path(folder))
+            for name, command in (
+                ("host", [iris, "--check-plugin-archive", *flags, path]),
+                ("sdk", [validator, "--dir", folder, *flags]),
+                ("cli", [*cli, *flags, path]),
+            ):
+                result = subprocess.run(command, env=env, cwd=ROOT, capture_output=True,
+                                        encoding="utf-8", timeout=60)
+                if result.returncode != (0 if valid else 1):
+                    raise RuntimeError(f"{path.name}: {name} exited {result.returncode}, "
+                                       f"expected valid={valid}: {result.stdout} {result.stderr}")
+                report = json.loads(result.stdout)
+                if name == "cli":
+                    if report["validation"] != ("VERIFIED" if valid else "REJECTED"):
+                        raise RuntimeError(f"{path.name}: incomplete CLI validation: {report}")
+                    report = report["report"]
+                if report["ok"] is not valid:
+                    raise RuntimeError(f"{path.name}: inconsistent {name} verdict: {report}")
+        print(f"Archive {path.name}: host, SDK and CLI agree (valid={valid})", flush=True)
+
+    for manifest in sorted((ROOT / "examples/plugins").glob("*/plugin.json")):
+        plugin_id = json.loads(manifest.read_text(encoding="utf-8"))["id"]
+        check(examples / f"{plugin_id}.irisplugin")
+    for package in json.loads((ROOT / "Resources/Plugins/index.json").read_text())["packages"]:
+        check(official / package["file"], bundled=True)
+
+    with tempfile.TemporaryDirectory() as folder:
+        for label, plugin, changes in (
+            ("dangling", "amber-dial", {"settings_command_id": "missing"}),
+            ("permissions", "subtitle-translator", {"permissions": ["subtitle_translate", "net_http"]}),
+            ("budget", "watch-stats", {"settings_command_id": "cmd0",
+                                       "commands": [{"id": f"cmd{i}", "title": "Test"} for i in range(300)]}),
+        ):
+            bad = Path(folder) / f"{label}.irisplugin"
+            with zipfile.ZipFile(examples / f"example.{plugin}.irisplugin") as source, zipfile.ZipFile(bad, "w") as out:
+                for entry in source.namelist():
+                    data = source.read(entry)
+                    if entry == "plugin.json":
+                        data = json.dumps({**json.loads(data), **changes}).encode()
+                    out.writestr(entry, data)
+            check(bad, valid=False)
+
+
 def run_checks(directory: Path, evidence: RunEvidence):
     env = configure_mpv_env(os.environ.copy())
     prebuilt_raw = os.environ.get("IRIS_V2_PREBUILT_FIXTURES", "").strip()
@@ -546,6 +606,7 @@ def run_checks(directory: Path, evidence: RunEvidence):
     subprocess.run(build_official_cmd, cwd=ROOT, env=env, check=True)
 
     iris_built = False
+    examples_dir = ROOT / "target/plugin-v2/examples"
     if prebuilt_raw:
         prebuilt = Path(prebuilt_raw).resolve()
         examples_dir = prebuilt / "examples"
@@ -571,7 +632,7 @@ def run_checks(directory: Path, evidence: RunEvidence):
             env,
             c_guest,
             rust_guest,
-            ROOT / "target/plugin-v2/examples",
+            examples_dir,
             official_dir=official_dir,
             build_iris_binary=True,
             evidence=evidence,
@@ -596,6 +657,7 @@ def run_checks(directory: Path, evidence: RunEvidence):
         evidence.skip_inventory()
         subprocess.run(iris_build_command(env), cwd=ROOT, env=env, check=True)
     executable = cargo_target_dir(env) / "debug" / ("iris.exe" if os.name == "nt" else "iris")
+    check_archives(executable, examples_dir, official_dir, env)
     executable_digest = evidence.watch(executable)
     result = subprocess.run([str(executable), "--check-plugin-runtime"], cwd=ROOT, env=env, check=True, capture_output=True, text=True, timeout=180)
     receipt = json.loads(result.stdout)

@@ -70,6 +70,13 @@ impl SourceRequests {
             views: BTreeMap::new(),
         }
     }
+    pub(crate) fn in_flight_count(&self, owner: &str) -> usize {
+        self.active
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter(|ticket| ticket.owner == owner && !ticket.cancel.is_cancelled())
+            .count()
+    }
     /// One table belongs to a host window. Source membership is checked by the
     /// manager before this method; plugins never allocate their own request IDs.
     pub(crate) fn open_view(
@@ -148,7 +155,10 @@ impl SourceRequests {
                 cursor: Some(cursor.into()),
             },
         )?;
-        self.views.get_mut(&view).unwrap().pending = Some(request.id);
+        self.views
+            .get_mut(&view)
+            .ok_or(ErrorCode::StaleHandle)?
+            .pending = Some(request.id);
         Ok(request)
     }
     pub(crate) fn issue(
@@ -296,7 +306,7 @@ impl SourceRequests {
         if matches!(self.pending[&id].target, RequestTarget::Browse { .. }) {
             return Err(ErrorCode::BadState);
         }
-        Ok(self.pending.remove(&id).unwrap())
+        self.pending.remove(&id).ok_or(ErrorCode::StaleHandle)
     }
     pub(crate) fn fail(&mut self, owner: &str, id: Id, generation: Id) -> Result<(), ErrorCode> {
         self.checked(owner, id, generation)?;

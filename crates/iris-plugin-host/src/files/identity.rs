@@ -53,6 +53,8 @@ fn windows_reparse_tag(file: &File) -> Option<u32> {
         FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo, GetFileInformationByHandleEx,
     };
     let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: `file` is a valid open handle, `info` is a stack-allocated output struct,
+    // and its exact byte size is passed as `dwBufferSize`.
     let ok = unsafe {
         GetFileInformationByHandleEx(
             file.as_raw_handle(),

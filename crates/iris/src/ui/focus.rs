@@ -1,115 +1,59 @@
 //! Keyboard focus lent to blocking overlays. OverlayState remains the sole source
 //! of which surface is open and which one Esc dismisses.
 
-use gpui::{Context, Window};
+use std::ops::Range;
+
+use gpui::{
+    App, Bounds, ClipboardItem, Context, Div, Entity, EntityInputHandler, FocusHandle,
+    InteractiveElement, KeyContext, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    Pixels, Point, Stateful, UTF16Selection, Window, point, px, size,
+};
 use iris_core::catalog::SidebarMode;
 
 use super::WindowShell;
-use super::kit::text_buffer::TextInputBuffers;
-use super::state::{BrowsePage, settings_keys};
-
-#[derive(Debug, PartialEq, Eq)]
-enum FocusTarget {
-    Viewport,
-    Search,
-    Form(String),
-}
-
-#[derive(Default)]
-pub(super) struct OverlayFocus {
-    origin: Option<FocusTarget>,
-    // Settings inputs can be covered by a dialog or the shortcut recorder.
-    // Host consent can similarly suspend a plugin field within the overlay.
-    covered_field: Option<String>,
-}
-
-impl OverlayFocus {
-    pub(super) fn active(&self) -> bool {
-        self.origin.is_some()
-    }
-
-    fn capture(&mut self, inputs: &mut TextInputBuffers, search: bool, form: bool) {
-        let target = if search && inputs.search_open {
-            inputs.search_input.marked_range = None;
-            FocusTarget::Search
-        } else if form && let Some(key) = inputs.active_form_key.take() {
-            if let Some(field) = inputs.form_fields.get_mut(&key) {
-                field.marked_range = None;
-            }
-            FocusTarget::Form(key)
-        } else {
-            FocusTarget::Viewport
-        };
-        if self.origin.is_none() {
-            self.origin = Some(target);
-        } else if let FocusTarget::Form(key) = target
-            && (key.starts_with(settings_keys::PREFIX) || key.starts_with("modal:"))
-        {
-            self.covered_field = Some(key);
-        }
-    }
-
-    fn release(
-        &mut self,
-        blocking: bool,
-        covering_form: bool,
-        owns_handle: bool,
-        focused_field: Option<&str>,
-    ) -> Option<FocusTarget> {
-        let target = if !blocking {
-            self.covered_field = None;
-            self.origin.take()
-        } else if !covering_form {
-            self.covered_field.take().map(FocusTarget::Form)
-        } else {
-            None
-        };
-        target.filter(|_| owns_handle && focused_field.is_none())
-    }
-}
-
-impl FocusTarget {
-    fn validated(
-        self,
-        inputs: &TextInputBuffers,
-        search_visible: bool,
-        field_visible: impl FnOnce(&str) -> bool,
-    ) -> Self {
-        match &self {
-            Self::Search if inputs.search_open && search_visible => self,
-            Self::Form(key) if inputs.form_fields.contains_key(key) && field_visible(key) => self,
-            _ => Self::Viewport,
-        }
-    }
-}
+use super::actions::{OsCopy, OsCut, OsPaste, OsSelectAll};
+use super::kit::text_buffer::{TextInputBuffers, TextInputState};
+use super::kit::text_field::{ActiveSlot, TextFieldDrag, TextFieldKind, TextFieldMouseDown};
+pub(super) use super::state::FocusTarget;
+use super::state::{BrowsePage, FormKeyScope, classify_form_key, dialog_keys, settings_keys};
+use super::views::model_listener;
+use crate::platform::IS_MACOS;
+use crate::theme::ThemeTokens;
 
 impl WindowShell {
     // Called before assigning a new dialog's field key. Ordinary menus do not
     // assign a field, so reconcile_input_focus can do this at their open sites.
-    pub(super) fn begin_overlay_focus(&mut self, window: &mut Window) {
+    pub(super) fn begin_overlay_focus(&mut self, window: &mut Window, cx: &mut App) {
+        self.app
+            .playback_mut()
+            .cancel_temporary_speed_boost(iris_app::SpeedBoostCancelReason::SuppressUntilRelease);
+        let for_trusted = self.has_trusted_modal();
         let ti = &mut self.text_inputs;
         self.overlays.focus.capture(
             &mut ti.buffers,
             ti.search_focus.is_focused(window),
+            ti.palette_focus.is_focused(window),
             ti.form_focus.is_focused(window),
+            for_trusted,
         );
         ti.reset_text_interaction();
-        ti.overlay_focus.focus(window);
+        ti.overlay_focus.focus(window, cx);
     }
 
     pub(super) fn search_visible(&self) -> bool {
         self.text_inputs.search_open
+            && self.app.active_custom_workbench().is_none()
             && self.sidebar_is_visible()
             && self.app.sidebar_mode() == SidebarMode::Browse
             && self.effective_browse_page() == BrowsePage::Location
             && !self.has_blocking_overlay()
     }
 
-    pub(super) fn focus_surface(&self, window: &mut Window) {
+    pub(super) fn focus_surface(&self, window: &mut Window, cx: &mut App) {
         if self.has_blocking_overlay() {
-            self.text_inputs.overlay_focus.focus(window);
+            self.text_inputs.overlay_focus.focus(window, cx);
         } else {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
     }
 
@@ -119,9 +63,19 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let blocking = self.has_blocking_overlay();
-        if blocking && !self.overlays.focus.active() {
-            self.begin_overlay_focus(window);
+        if blocking {
+            self.cancel_edge_hover_dwell();
         }
+        let trusted = self.has_trusted_modal();
+        if self.overlays.focus.needs_capture(
+            blocking,
+            trusted,
+            self.text_inputs.overlay_focus.is_focused(window),
+        ) {
+            self.begin_overlay_focus(window, cx);
+        }
+        self.overlays
+            .sync_closed_overlay_inputs(&mut self.text_inputs.buffers);
         let ti = &self.text_inputs;
         let form_focused = ti.form_focus.is_focused(window);
         let form_visible = form_focused
@@ -129,43 +83,54 @@ impl WindowShell {
                 ti.form_fields.contains_key(key) && self.is_form_key_visible(key)
             });
         let recorder_focused = ti.recorder_focus.is_focused(window);
-        let recording = self.overlays.is_recording(recorder_focused);
-        let palette_closed = ti.palette_focus.is_focused(window) && !self.overlays.palette_open;
+        let recording = !trusted && self.overlays.is_recording(recorder_focused);
+        let palette_visible = self.overlays.palette_open && !trusted;
+        let palette_invalid = ti.palette_focus.is_focused(window) && !palette_visible;
         let invalid = (ti.search_focus.is_focused(window) && !self.search_visible())
-            || palette_closed
+            || palette_invalid
             || (form_focused && !form_visible)
             || (recorder_focused && !recording);
         // The closing surface clears only its own field key. A different
         // field can already be using the very same form_focus handle.
         let owns_handle = ti.overlay_focus.is_focused(window)
-            || palette_closed
+            || palette_invalid
             || form_focused
             || (recorder_focused && !recording);
-        let covering_form = self.has_host_consent() || self.overlays.dialog.is_some() || recording;
+        let covering_settings = self.overlays.dialog.is_some() || recording;
         let focused_field = if form_focused {
             ti.active_form_key.as_deref()
         } else {
             None
         };
-        let target =
-            self.overlays
-                .focus
-                .release(blocking, covering_form, owns_handle, focused_field);
+        let target = self.overlays.focus.release(
+            blocking,
+            trusted,
+            covering_settings,
+            owns_handle,
+            focused_field,
+        );
         let mut dirty = !form_visible && self.text_inputs.active_form_key.take().is_some();
-        dirty |= !recording && self.overlays.recording_shortcut.take().is_some();
+        if !recording && self.overlays.recording_shortcut.take().is_some() {
+            self.overlays.shortcut_conflict = None;
+            dirty = true;
+        }
         if invalid || target.is_some() {
             self.text_inputs.reset_text_interaction();
             match target.map(|target| {
-                target.validated(&self.text_inputs, self.search_visible(), |key| {
-                    self.is_form_key_visible(key)
-                })
+                target.validated(
+                    &self.text_inputs,
+                    self.search_visible(),
+                    palette_visible,
+                    |key| self.is_form_key_visible(key),
+                )
             }) {
-                Some(FocusTarget::Search) => self.text_inputs.search_focus.focus(window),
+                Some(FocusTarget::Search) => self.text_inputs.search_focus.focus(window, cx),
+                Some(FocusTarget::Palette) => self.text_inputs.palette_focus.focus(window, cx),
                 Some(FocusTarget::Form(key)) => {
                     self.text_inputs.active_form_key = Some(key);
-                    self.text_inputs.form_focus.focus(window);
+                    self.text_inputs.form_focus.focus(window, cx);
                 }
-                _ => self.focus_surface(window),
+                _ => self.focus_surface(window, cx),
             }
             dirty = true;
         }
@@ -173,16 +138,814 @@ impl WindowShell {
             self.notify_ui(cx);
         }
     }
+
+    pub(in crate::ui) fn text_field_min_height(
+        &self,
+        kind: &TextFieldKind,
+        t: ThemeTokens,
+    ) -> Pixels {
+        match kind {
+            TextFieldKind::Search | TextFieldKind::Palette => t.control_h_sm,
+            TextFieldKind::Form { key, .. } if settings_keys::is_transient(key) => t.control_h_sm,
+            TextFieldKind::Form { .. } => t.control_h_md,
+        }
+    }
+
+    pub(in crate::ui) fn text_field_supports_clear(&self, kind: &TextFieldKind) -> bool {
+        match kind {
+            TextFieldKind::Palette | TextFieldKind::Search => true,
+            TextFieldKind::Form { key, .. } => matches!(
+                key.as_str(),
+                settings_keys::GLOBAL_SEARCH | settings_keys::PLUGIN_DIR_SEARCH | dialog_keys::URL
+            ),
+        }
+    }
+
+    pub(in crate::ui) fn text_field_can_dismiss_menu(&self) -> bool {
+        self.overlays.has_menu_or_modal() && !self.has_active_modal()
+    }
+
+    // Input can be hit via the previous frame while an anchored menu is
+    // changing. A deliberate field selection supersedes its saved focus.
+    fn claim_text_input(&mut self, kind: &TextFieldKind, cx: &mut Context<Self>) -> bool {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        if let Some(preview) = self.control_preview.as_mut() {
+            return matches!(kind, TextFieldKind::Form { key, .. } if preview.claim_field(key));
+        }
+        if self.text_field_can_dismiss_menu() {
+            self.overlays.close_menus();
+            self.wake_cursor(cx);
+            self.notify_ui(cx);
+        }
+        match kind {
+            TextFieldKind::Form { key, .. } => self.is_form_key_visible(key),
+            TextFieldKind::Search => self.search_visible(),
+            TextFieldKind::Palette => self.overlays.palette_open && !self.has_trusted_modal(),
+        }
+    }
+
+    pub(in crate::ui) fn is_form_key_visible(&self, key: &str) -> bool {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        if let Some(preview) = &self.control_preview {
+            return preview.field_visible(key);
+        }
+        let modal_visible = self.has_trusted_modal() || self.has_floating_plugin_modal();
+        match classify_form_key(key) {
+            FormKeyScope::PluginModal(_) => {
+                let blocked_by_overlay =
+                    self.is_active_plugin_modal_inline() && self.overlays.has_menu_or_modal();
+                !self.has_trusted_modal()
+                    && !blocked_by_overlay
+                    && self.plugins().active_modal().is_some_and(|(pid, modal)| {
+                        self.text_inputs.is_current_modal(pid, modal)
+                            && self
+                                .text_inputs
+                                .modal_has_visible_input_key(pid, modal, key)
+                    })
+            }
+            FormKeyScope::SidebarPlugin {
+                plugin_id,
+                input_id,
+            } => {
+                let Some(pid) = self.visible_plugin_panel() else {
+                    return false;
+                };
+                if pid != plugin_id {
+                    return false;
+                }
+                !modal_visible
+                    && !self.overlays.has_menu_or_modal()
+                    && self
+                        .visible_sidebar_panels()
+                        .into_iter()
+                        .any(|(owner, panel)| {
+                            owner == pid
+                                && panel.sections.iter().enumerate().any(|(si, section)| {
+                                    let collapsed = section.collapsible
+                                        && self.is_plugin_section_collapsed(
+                                            &format!(
+                                                "{}:{pid}:{si}:{}",
+                                                pid.len(),
+                                                section.heading
+                                            ),
+                                            section.collapsed,
+                                        );
+                                    !collapsed
+                                        && TextInputBuffers::has_input(&section.widgets, input_id)
+                                })
+                        })
+            }
+            FormKeyScope::Settings(_) => {
+                self.overlays.settings_open
+                    && !modal_visible
+                    && self.overlays.dialog.is_none()
+                    && self.overlays.is_settings_form_key_visible(
+                        key,
+                        !self
+                            .form_value(settings_keys::GLOBAL_SEARCH)
+                            .trim()
+                            .is_empty(),
+                    )
+            }
+            FormKeyScope::BuiltinDialog(_) => {
+                !modal_visible
+                    && self
+                        .overlays
+                        .dialog
+                        .as_ref()
+                        .is_some_and(|dialog| dialog.has_input(key))
+            }
+            FormKeyScope::Other(_) => false,
+        }
+    }
+
+    pub(in crate::ui) fn handle_text_field_drag_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((slot_id, form_key, fallback_painted)) = self
+            .text_inputs
+            .active_drag
+            .as_ref()
+            .map(|drag| (drag.slot, drag.form_key.clone(), drag.painted.clone()))
+        else {
+            return false;
+        };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.text_inputs.active_drag = None;
+            return false;
+        }
+        // Prefer the freshest painted layout (updated when horizontal scroll shifts
+        // during drag), falling back to the layout captured on mouse-down.
+        let drag_painted = self
+            .text_inputs
+            .active_layout
+            .borrow()
+            .as_ref()
+            .filter(|layout| layout.matches(slot_id, form_key.as_deref()))
+            .map_or(fallback_painted, |layout| layout.painted.clone());
+        let local_x = (ev.position.x - drag_painted.origin.x).max(px(0.));
+        let display_idx = drag_painted.line.closest_index_for_x(local_x);
+        if let Some(state) = slot_mut(self, slot_id) {
+            let prev_sel = state.selected_range.clone();
+            let prev_rev = state.selection_reversed;
+            state.set_cursor_from_display(display_idx, true);
+            let sel_changed =
+                state.selected_range != prev_sel || state.selection_reversed != prev_rev;
+            let outside_x = ev.position.x < drag_painted.bounds.origin.x
+                || ev.position.x > drag_painted.bounds.origin.x + drag_painted.bounds.size.width;
+            if sel_changed {
+                window.notify_text_selection_changed(slot_focus_handle(self, slot_id));
+            }
+            if sel_changed || outside_x {
+                self.notify_ui(cx);
+            }
+        }
+        true
+    }
+
+    pub(in crate::ui) fn handle_text_field_drag_up(&mut self) -> bool {
+        self.text_inputs.clear_drag()
+    }
+
+    pub(in crate::ui) fn handle_text_field_clear_click(
+        &mut self,
+        kind: &TextFieldKind,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.claim_text_input(kind, cx) {
+            return;
+        }
+        self.text_inputs.active_drag = None;
+        match kind {
+            TextFieldKind::Search => {
+                self.text_inputs.search_input.clear();
+                self.text_inputs.search_focus.focus(w, cx);
+                w.notify_text_input_changed(&self.text_inputs.search_focus);
+                self.clear_directory_search(cx);
+            }
+            TextFieldKind::Palette => {
+                self.text_inputs.palette_input.clear();
+                self.text_inputs.palette_focus.focus(w, cx);
+                w.notify_text_input_changed(&self.text_inputs.palette_focus);
+                on_slot_edited(self, ActiveSlot::Palette, cx);
+            }
+            TextFieldKind::Form {
+                key, seed, secret, ..
+            } => {
+                focus_form_field(self, key.clone(), seed.as_deref(), *secret, w, cx);
+                if let Some(state) = self.text_inputs.form_fields.get_mut(key) {
+                    state.clear();
+                }
+                w.notify_text_input_changed(&self.text_inputs.form_focus);
+                on_slot_edited(self, ActiveSlot::Form, cx);
+            }
+        }
+    }
+
+    pub(in crate::ui) fn handle_text_field_mouse_down(
+        &mut self,
+        click: TextFieldMouseDown<'_>,
+        ev: &MouseDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.claim_text_input(click.kind, cx) {
+            return;
+        }
+        let slot = match click.kind {
+            TextFieldKind::Search => {
+                self.catalog_ui.dir_focus_index = None;
+                self.text_inputs.search_focus.focus(w, cx);
+                ActiveSlot::Search
+            }
+            TextFieldKind::Palette => {
+                self.text_inputs.palette_focus.focus(w, cx);
+                ActiveSlot::Palette
+            }
+            TextFieldKind::Form {
+                key, seed, secret, ..
+            } => {
+                focus_form_field(self, key.clone(), seed.as_deref(), *secret, w, cx);
+                ActiveSlot::Form
+            }
+        };
+        if let Some(state) = slot_mut(self, slot) {
+            if ev.click_count >= 3 {
+                state.select_all();
+                self.text_inputs.active_drag = None;
+            } else if ev.click_count == 2 {
+                if let Some(painted) = click.layout {
+                    let local_x = (ev.position.x - painted.origin.x).max(px(0.));
+                    let display_idx = painted.line.closest_index_for_x(local_x);
+                    state.select_word_at_display(display_idx);
+                } else {
+                    state.select_all();
+                }
+                self.text_inputs.active_drag = None;
+            } else if let Some(painted) = click.layout {
+                let local_x = (ev.position.x - painted.origin.x).max(px(0.));
+                let display_idx = painted.line.closest_index_for_x(local_x);
+                state.set_cursor_from_display(display_idx, ev.modifiers.shift);
+                self.text_inputs.active_drag = Some(TextFieldDrag {
+                    slot: click.drag_target.0,
+                    form_key: click.drag_target.1.clone(),
+                    painted: painted.clone(),
+                });
+            } else {
+                self.text_inputs.active_drag = None;
+            }
+        }
+        w.notify_text_selection_changed(slot_focus_handle(self, slot));
+        if click.dismiss_menu {
+            self.reconcile_input_focus(w, cx);
+            self.reconcile_dock_hover(w, cx);
+        }
+        self.notify_ui(cx);
+    }
+
+    pub(in crate::ui) fn attach_focused_text_field_handlers(
+        el: Stateful<Div>,
+        model: &Entity<Self>,
+        focus_handle: &FocusHandle,
+        ctx_tag: &'static str,
+        slot_id: ActiveSlot,
+        kind_key: TextFieldKind,
+    ) -> Stateful<Div> {
+        let mut kc = KeyContext::default();
+        kc.add(ctx_tag);
+        kc.add("TextInput");
+        let weak_key = model.downgrade();
+        el.track_focus(focus_handle)
+            .key_context(kc)
+            .on_action(model_listener(model, move |this, _: &OsCut, w, cx| {
+                exec_cut(this, slot_id, w, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(model_listener(model, move |this, _: &OsCopy, _, cx| {
+                exec_copy(this, slot_id, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(model_listener(model, move |this, _: &OsPaste, w, cx| {
+                exec_paste(this, slot_id, w, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(model_listener(
+                model,
+                move |this, _: &OsSelectAll, w, cx| {
+                    exec_select_all(this, slot_id, w, cx);
+                    cx.stop_propagation();
+                },
+            ))
+            .on_key_down(move |ev: &KeyDownEvent, w, cx| {
+                let _ = weak_key.update(cx, |this, cx| {
+                    handle_text_field_key(this, &kind_key, ev, w, cx);
+                });
+            })
+    }
+}
+
+fn active_slot(shell: &WindowShell, window: &Window) -> Option<ActiveSlot> {
+    let ti = &shell.text_inputs;
+    if shell.overlays.palette_open && ti.palette_focus.is_focused(window) {
+        Some(ActiveSlot::Palette)
+    } else if ti.search_open && ti.search_focus.is_focused(window) {
+        Some(ActiveSlot::Search)
+    } else if ti.form_focus.is_focused(window) && ti.active_form_key.is_some() {
+        Some(ActiveSlot::Form)
+    } else {
+        None
+    }
+}
+
+fn slot_ref(shell: &WindowShell, slot: ActiveSlot) -> Option<&TextInputState> {
+    let ti = &shell.text_inputs;
+    match slot {
+        ActiveSlot::Search => Some(&ti.search_input),
+        ActiveSlot::Palette => Some(&ti.palette_input),
+        ActiveSlot::Form => ti.form_fields.get(ti.active_form_key.as_deref()?),
+    }
+}
+
+fn slot_mut(shell: &mut WindowShell, slot: ActiveSlot) -> Option<&mut TextInputState> {
+    let buffers = &mut shell.text_inputs.buffers;
+    match slot {
+        ActiveSlot::Search => Some(&mut buffers.search_input),
+        ActiveSlot::Palette => Some(&mut buffers.palette_input),
+        ActiveSlot::Form => buffers
+            .form_fields
+            .get_mut(buffers.active_form_key.as_deref()?),
+    }
+}
+
+fn slot_focus_handle(shell: &WindowShell, slot: ActiveSlot) -> &FocusHandle {
+    match slot {
+        ActiveSlot::Search => &shell.text_inputs.search_focus,
+        ActiveSlot::Palette => &shell.text_inputs.palette_focus,
+        ActiveSlot::Form => &shell.text_inputs.form_focus,
+    }
+}
+
+fn focus_form_field(
+    shell: &mut WindowShell,
+    key: String,
+    seed: Option<&str>,
+    secret: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    shell.overlays.recording_shortcut = None;
+    shell.overlays.shortcut_conflict = None;
+    let ti = &mut shell.text_inputs;
+    let state = ti
+        .form_fields
+        .entry(key.clone())
+        .or_insert_with(|| TextInputState::with_text(seed.unwrap_or("")));
+    if secret {
+        state.mark_secret();
+    }
+    ti.active_form_key = Some(key);
+    ti.form_focus.focus(window, cx);
+}
+
+fn on_slot_edited(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<WindowShell>) {
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    if let Some(preview) = shell.control_preview.as_mut() {
+        preview.record("field");
+        shell.notify_ui(cx);
+        return;
+    }
+    match slot {
+        ActiveSlot::Search => {
+            shell.catalog_ui.dir_focus_index = None;
+            shell.filter_directory_rows(cx);
+        }
+        ActiveSlot::Palette => {
+            shell.overlays.palette_index = 0;
+            shell.overlays.palette_scroll.scroll_to_item(0);
+        }
+        ActiveSlot::Form => {
+            if shell.text_inputs.active_form_key.as_deref() == Some(settings_keys::GLOBAL_SEARCH) {
+                shell.overlays.settings_search_index = None;
+            }
+            if shell
+                .text_inputs
+                .active_form_key
+                .as_deref()
+                .is_some_and(|key| matches!(classify_form_key(key), FormKeyScope::PluginModal(_)))
+            {
+                shell.plugin_modal_draft_changed();
+            }
+            shell.overlays.dialog_error = None;
+        }
+    }
+    shell.notify_ui(cx);
+}
+
+fn exec_select_all(
+    shell: &mut WindowShell,
+    slot: ActiveSlot,
+    w: &Window,
+    cx: &mut Context<WindowShell>,
+) {
+    if let Some(i) = slot_mut(shell, slot) {
+        i.select_all();
+    }
+    w.notify_text_selection_changed(slot_focus_handle(shell, slot));
+    shell.notify_ui(cx);
+}
+
+fn clipboard_slot(shell: &mut WindowShell, slot: ActiveSlot) -> Option<&mut TextInputState> {
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    if shell.control_preview.is_some() {
+        return None;
+    }
+    slot_mut(shell, slot).filter(|state| state.marked_range.is_none())
+}
+
+fn exec_copy(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<WindowShell>) {
+    if let Some(state) = clipboard_slot(shell, slot)
+        && let Some(text) = state.clipboard_text(true)
+    {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+    }
+}
+
+fn exec_cut(shell: &mut WindowShell, slot: ActiveSlot, w: &Window, cx: &mut Context<WindowShell>) {
+    if let Some(state) = clipboard_slot(shell, slot)
+        && let Some(text) = state.clipboard_text(false)
+    {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        state.backspace();
+        w.notify_text_input_changed(slot_focus_handle(shell, slot));
+        on_slot_edited(shell, slot, cx);
+    }
+}
+
+fn exec_paste(
+    shell: &mut WindowShell,
+    slot: ActiveSlot,
+    w: &Window,
+    cx: &mut Context<WindowShell>,
+) {
+    if let Some(state) = clipboard_slot(shell, slot)
+        && let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text())
+    {
+        state.insert_paste(&clip);
+        w.notify_text_input_changed(slot_focus_handle(shell, slot));
+        on_slot_edited(shell, slot, cx);
+    }
+}
+
+fn handle_text_field_key(
+    shell: &mut WindowShell,
+    kind: &TextFieldKind,
+    ev: &KeyDownEvent,
+    w: &mut Window,
+    cx: &mut Context<WindowShell>,
+) {
+    let slot = match kind {
+        TextFieldKind::Search => ActiveSlot::Search,
+        TextFieldKind::Palette => ActiveSlot::Palette,
+        TextFieldKind::Form { key, .. }
+            if shell.text_inputs.active_form_key.as_deref() == Some(key.as_str()) =>
+        {
+            ActiveSlot::Form
+        }
+        TextFieldKind::Form { .. } => return,
+    };
+    if active_slot(shell, w) != Some(slot) {
+        return;
+    }
+    let ime_marked = slot_ref(shell, slot).is_some_and(|s| s.marked_range.is_some());
+    if ime_marked || ev.prefer_character_input {
+        return;
+    }
+    let mods = ev.keystroke.modifiers;
+    let key = ev.keystroke.key.as_str();
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    if shell.control_preview.is_some() && matches!(key, "escape" | "tab" | "enter" | "up" | "down")
+    {
+        // The preview root navigates its own examples, outside the workspace.
+        return;
+    }
+    let secondary = mods.secondary(cx);
+    let edit = match key {
+        "a" | "c" | "x" if secondary && !mods.alt && !mods.shift => Some(key),
+        "v" if secondary && !mods.alt => Some("v"),
+        "z" if secondary && !mods.alt && !mods.shift => Some("undo"),
+        "z" if secondary && !mods.alt && mods.shift => Some("redo"),
+        "y" if !IS_MACOS && mods.control && !mods.alt && !mods.platform && !mods.shift => {
+            Some("redo")
+        }
+        "insert" if !IS_MACOS && !mods.alt && !mods.platform && mods.control && !mods.shift => {
+            Some("c")
+        }
+        "insert" if !IS_MACOS && !mods.alt && !mods.platform && !mods.control && mods.shift => {
+            Some("v")
+        }
+        "delete" if !IS_MACOS && !mods.alt && !mods.platform && !mods.control && mods.shift => {
+            Some("x")
+        }
+        _ => None,
+    };
+    if let Some(edit) = edit {
+        match edit {
+            "a" => exec_select_all(shell, slot, w, cx),
+            "c" => exec_copy(shell, slot, cx),
+            "x" => exec_cut(shell, slot, w, cx),
+            "v" => exec_paste(shell, slot, w, cx),
+            "undo" => {
+                if slot_mut(shell, slot).is_some_and(TextInputState::undo) {
+                    w.notify_text_input_changed(slot_focus_handle(shell, slot));
+                    on_slot_edited(shell, slot, cx);
+                }
+            }
+            "redo" => {
+                if slot_mut(shell, slot).is_some_and(TextInputState::redo) {
+                    w.notify_text_input_changed(slot_focus_handle(shell, slot));
+                    on_slot_edited(shell, slot, cx);
+                }
+            }
+            _ => unreachable!("unknown text editing shortcut"),
+        }
+        cx.stop_propagation();
+        return;
+    }
+    let mac_line_mod = IS_MACOS && mods.platform && !mods.alt && !mods.control;
+    let word_mod = if IS_MACOS {
+        mods.alt && !mods.platform && !mods.control
+    } else {
+        mods.control && !mods.alt && !mods.platform
+    };
+    if mac_line_mod || word_mod {
+        let handled = match key {
+            "left" => {
+                if let Some(i) = slot_mut(shell, slot) {
+                    if mac_line_mod {
+                        i.move_home(mods.shift);
+                    } else {
+                        i.move_word_left(mods.shift);
+                    }
+                    w.notify_text_selection_changed(slot_focus_handle(shell, slot));
+                    shell.notify_ui(cx);
+                }
+                true
+            }
+            "right" => {
+                if let Some(i) = slot_mut(shell, slot) {
+                    if mac_line_mod {
+                        i.move_end(mods.shift);
+                    } else {
+                        i.move_word_right(mods.shift);
+                    }
+                    w.notify_text_selection_changed(slot_focus_handle(shell, slot));
+                    shell.notify_ui(cx);
+                }
+                true
+            }
+            "backspace" => {
+                if let Some(i) = slot_mut(shell, slot) {
+                    if mac_line_mod {
+                        i.delete_to_start();
+                    } else {
+                        i.delete_word_back();
+                    }
+                    w.notify_text_input_changed(slot_focus_handle(shell, slot));
+                    on_slot_edited(shell, slot, cx);
+                }
+                true
+            }
+            "delete" if word_mod => {
+                if let Some(i) = slot_mut(shell, slot) {
+                    i.delete_word_forward();
+                    w.notify_text_input_changed(slot_focus_handle(shell, slot));
+                    on_slot_edited(shell, slot, cx);
+                }
+                true
+            }
+            _ => false,
+        };
+        if handled {
+            cx.stop_propagation();
+            return;
+        }
+    }
+    if mods.alt || mods.control || mods.platform {
+        return;
+    }
+    match ev.keystroke.key.as_str() {
+        "escape" => {
+            shell.handle_escape(w, cx);
+            cx.stop_propagation();
+        }
+        "enter" => {
+            match kind {
+                TextFieldKind::Search => shell.submit_or_open_directory_search(cx),
+                TextFieldKind::Palette => shell.execute_palette_selected(w, cx),
+                TextFieldKind::Form {
+                    on_enter: Some(cb), ..
+                } => cb(shell, w, cx),
+                TextFieldKind::Form { on_enter: None, .. } => {
+                    shell.text_inputs.active_form_key = None;
+                    shell.focus_surface(w, cx);
+                    shell.notify_ui(cx);
+                }
+            }
+            cx.stop_propagation();
+        }
+        "up" | "down" => {
+            if super::nav::should_intercept_text_field_nav(
+                ime_marked,
+                mods.alt,
+                mods.control,
+                mods.platform,
+                key,
+            ) && shell.handle_text_field_vertical_nav(
+                kind,
+                if key == "down" { 1 } else { -1 },
+                cx,
+            ) {
+                cx.stop_propagation();
+            }
+        }
+        "tab" if matches!(kind, TextFieldKind::Form { .. }) => {
+            shell.cycle_form_field(mods.shift, w, cx);
+            cx.stop_propagation();
+        }
+        "backspace" | "delete" => {
+            if let Some(i) = slot_mut(shell, slot) {
+                if ev.keystroke.key == "backspace" {
+                    i.backspace();
+                } else {
+                    i.delete_forward();
+                }
+                w.notify_text_input_changed(slot_focus_handle(shell, slot));
+                on_slot_edited(shell, slot, cx);
+            }
+            cx.stop_propagation();
+        }
+        "left" | "right" | "home" | "end" => {
+            if let Some(i) = slot_mut(shell, slot) {
+                match ev.keystroke.key.as_str() {
+                    "left" => i.move_left(mods.shift),
+                    "right" => i.move_right(mods.shift),
+                    "home" => i.move_home(mods.shift),
+                    _ => i.move_end(mods.shift),
+                }
+                w.notify_text_selection_changed(slot_focus_handle(shell, slot));
+                shell.notify_ui(cx);
+            }
+            cx.stop_propagation();
+        }
+        _ => {}
+    }
+}
+
+impl EntityInputHandler for WindowShell {
+    fn text_for_range(
+        &mut self,
+        r16: Range<usize>,
+        adj: &mut Option<Range<usize>>,
+        w: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let i = slot_ref(self, active_slot(self, w)?)?;
+        i.native_text_for_range(r16, adj)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        w: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let i = slot_ref(self, active_slot(self, w)?)?;
+        Some(UTF16Selection {
+            range: i.range_to_utf16(&i.selected_range),
+            reversed: i.selection_reversed,
+        })
+    }
+
+    fn marked_text_range(&self, w: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        let i = slot_ref(self, active_slot(self, w)?)?;
+        i.marked_range.as_ref().map(|r| i.range_to_utf16(r))
+    }
+
+    fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(s) = active_slot(self, w)
+            && let Some(i) = slot_mut(self, s)
+        {
+            i.marked_range = None;
+            self.notify_ui(cx);
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(s) = active_slot(self, w) else {
+            return;
+        };
+        let clean: String = text
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .filter(|c| !c.is_control())
+            .collect();
+        if let Some(i) = slot_mut(self, s) {
+            i.replace_utf16(range, &clean);
+        }
+        on_slot_edited(self, s, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        sel: Option<Range<usize>>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(s) = active_slot(self, w) else {
+            return;
+        };
+        if let Some(i) = slot_mut(self, s) {
+            i.replace_and_mark_utf16(range, text, sel);
+        }
+        on_slot_edited(self, s, cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        bounds: Bounds<Pixels>,
+        w: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let slot = active_slot(self, w)?;
+        let state = slot_ref(self, slot)?;
+        let layout = self.text_inputs.active_layout.borrow();
+        let Some(layout) = layout
+            .as_ref()
+            .filter(|l| l.matches(slot, self.text_inputs.active_form_key.as_deref()))
+        else {
+            return Some(bounds);
+        };
+        let range_u8 = state.range_from_utf16(&range_utf16);
+        let display_range = state.display_range(&range_u8);
+        let x0 = layout.painted.origin.x + layout.painted.line.x_for_index(display_range.start);
+        let x1 = layout.painted.origin.x + layout.painted.line.x_for_index(display_range.end);
+        let min_x = layout.painted.bounds.origin.x;
+        let max_x = (min_x + layout.painted.bounds.size.width).max(min_x);
+        let start_x = x0.clamp(min_x, max_x);
+        let end_x = x1.clamp(start_x, max_x);
+        Some(Bounds::new(
+            point(start_x, layout.painted.origin.y),
+            size((end_x - start_x).max(px(1.5)), layout.painted.line_height),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point_px: Point<Pixels>,
+        w: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        let slot = active_slot(self, w)?;
+        let state = slot_ref(self, slot)?;
+        let layout = self.text_inputs.active_layout.borrow();
+        if let Some(layout) = layout
+            .as_ref()
+            .filter(|l| l.matches(slot, self.text_inputs.active_form_key.as_deref()))
+        {
+            let local_x = (point_px.x - layout.painted.origin.x).max(px(0.));
+            let display_idx = layout.painted.line.closest_index_for_x(local_x);
+            let content_idx = state.content_offset_from_display(display_idx);
+            return Some(state.offset_to_utf16(content_idx));
+        }
+        Some(state.offset_to_utf16(state.text().len()))
+    }
+
+    fn accepts_text_input(&self, w: &mut Window, _: &mut Context<Self>) -> bool {
+        active_slot(self, w).is_some()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ui::{
-        context_menu::{ContextMenu, ContextTarget},
         kit::text_buffer::TextInputState,
         state::{
-            BuiltinDialog, EscapeStep, OverlayState, PluginModalLayer, PopoverKind, SettingsTab,
+            BuiltinDialog, ContextMenu, ContextTarget, EscapeStep, OverlayFocus, OverlayState,
+            PluginModalLayer, PopoverKind, SettingsTab,
         },
     };
 
@@ -196,29 +959,33 @@ mod tests {
             pos: Default::default(),
             target: ContextTarget::Viewport,
         });
-        overlays.focus.capture(&mut inputs, true, false);
+        overlays
+            .focus
+            .capture(&mut inputs, true, false, false, false);
         assert!(inputs.search_input.marked_range.is_none());
         overlays.toggle_popover(PopoverKind::More);
         overlays.toggle_popover(PopoverKind::Speed);
         assert_eq!(
             overlays
                 .focus
-                .release(overlays.has_menu_or_modal(), false, true, None),
+                .release(overlays.has_menu_or_modal(), false, false, true, None),
             None
         );
         assert!(overlays.toggle_palette());
-        overlays.focus.capture(&mut inputs, false, false);
+        overlays
+            .focus
+            .capture(&mut inputs, false, false, false, false);
         assert!(!inputs.sync_plugin_modal(None));
         assert_eq!(
-            overlays.dismiss_next_escape(&mut inputs, PluginModalLayer::None, true),
+            overlays.dismiss_next_escape(&mut inputs, PluginModalLayer::None, false, true),
             EscapeStep::ClosePalette
         );
         let target = overlays
             .focus
-            .release(overlays.has_menu_or_modal(), false, true, None)
+            .release(overlays.has_menu_or_modal(), false, false, true, None)
             .unwrap();
         assert_eq!(
-            target.validated(&inputs, true, |_| false),
+            target.validated(&inputs, true, false, |_| false),
             FocusTarget::Search
         );
         inputs.search_input.replace_utf16(None, "文");
@@ -237,17 +1004,20 @@ mod tests {
                     .insert(field.into(), TextInputState::default());
             }
             inputs.active_form_key = Some("sb:demo:a".into());
-            overlays.focus.capture(&mut inputs, false, true);
+            overlays
+                .focus
+                .capture(&mut inputs, false, false, true, false);
             overlays.open_dialog(BuiltinDialog::OpenUrl);
             inputs.active_form_key = key.map(str::to_owned);
             assert!(!inputs.sync_plugin_modal(None));
             assert_eq!(
-                overlays.dismiss_next_escape(&mut inputs, PluginModalLayer::None, false),
+                overlays.dismiss_next_escape(&mut inputs, PluginModalLayer::None, false, false),
                 EscapeStep::CloseBuiltinDialog
             );
             assert_eq!(inputs.active_form_key.as_deref(), key);
             assert_eq!(
                 overlays.focus.release(
+                    false,
                     false,
                     false,
                     owns_handle,
@@ -268,22 +1038,30 @@ mod tests {
                 ..Default::default()
             };
             let mut inputs = TextInputBuffers::default();
-            overlays.focus.capture(&mut inputs, false, false);
+            overlays
+                .focus
+                .capture(&mut inputs, false, false, false, false);
             let key = settings_keys::SHORTCUT_FILTER;
             inputs
                 .form_fields
                 .insert(key.into(), TextInputState::with_text("pause"));
             inputs.active_form_key = Some(key.into());
-            overlays.focus.capture(&mut inputs, false, true);
-            overlays.recording_shortcut = Some(("toggle_pause".into(), String::new()));
+            overlays
+                .focus
+                .capture(&mut inputs, false, false, true, false);
+            overlays.recording_shortcut = Some(crate::ui::state::RecordingShortcut {
+                target_id: "toggle_pause".into(),
+                context_pred: String::new(),
+                mode: iris_app::ShortcutRecordMode::Replace(None),
+            });
             assert!(
                 overlays
                     .focus
-                    .release(true, overlays.is_recording(true), false, None)
+                    .release(true, false, overlays.is_recording(true), false, None)
                     .is_none()
             );
             assert_eq!(
-                overlays.dismiss_next_escape(&mut inputs, PluginModalLayer::None, false),
+                overlays.dismiss_next_escape(&mut inputs, PluginModalLayer::None, false, false),
                 EscapeStep::CancelRecording
             );
             overlays.settings_tab = tab;
@@ -291,13 +1069,14 @@ mod tests {
                 .focus
                 .release(
                     overlays.has_menu_or_modal(),
+                    false,
                     overlays.is_recording(true),
                     true,
                     None,
                 )
                 .unwrap();
             assert_eq!(
-                target.validated(&inputs, false, |key| overlays
+                target.validated(&inputs, false, false, |key| overlays
                     .is_settings_form_key_visible(key, false)),
                 if tab == SettingsTab::Shortcuts {
                     FocusTarget::Form(key.into())
@@ -339,19 +1118,19 @@ mod tests {
         };
         let mut inputs = TextInputBuffers::default();
         let mut focus = OverlayFocus::default();
-        focus.capture(&mut inputs, false, false);
+        focus.capture(&mut inputs, false, false, false, false);
         assert!(inputs.sync_plugin_modal(Some(("demo", &modal))));
         let account = inputs.active_form_key.take().unwrap();
         let server = "modal:demo:login:server";
         for moved in [false, true] {
             inputs.active_form_key = Some(server.into());
-            focus.capture(&mut inputs, false, true);
-            assert_eq!(focus.release(true, true, true, None), None);
+            focus.capture(&mut inputs, false, false, true, true);
+            assert_eq!(focus.release(true, true, false, true, None), None);
             if moved {
                 inputs.active_form_key = Some(account.clone());
             }
             assert!(!inputs.sync_plugin_modal(Some(("demo", &modal))));
-            let target = focus.release(true, false, true, inputs.active_form_key.as_deref());
+            let target = focus.release(true, false, false, true, inputs.active_form_key.as_deref());
             assert_eq!(target, (!moved).then(|| FocusTarget::Form(server.into())));
             assert_eq!(inputs.active_form_key.as_ref(), moved.then_some(&account));
         }
@@ -363,46 +1142,230 @@ mod tests {
         let mut inputs = TextInputBuffers::default();
         inputs.search_open = true;
         overlays.settings_open = true;
-        overlays.focus.capture(&mut inputs, true, false);
+        overlays
+            .focus
+            .capture(&mut inputs, true, false, false, false);
         let field = settings_keys::GLOBAL_SEARCH;
         inputs
             .form_fields
             .insert(field.into(), TextInputState::with_text("keep"));
         inputs.active_form_key = Some(field.into());
-        overlays.focus.capture(&mut inputs, false, true);
+        overlays
+            .focus
+            .capture(&mut inputs, false, false, true, false);
         overlays.open_dialog_over_settings(BuiltinDialog::InstallGithubPlugin);
-        inputs.active_form_key = Some("github_plugin_spec".into());
+        inputs.active_form_key = Some(dialog_keys::GITHUB_PLUGIN_SPEC.into());
         assert_eq!(
-            overlays.dismiss_next_escape(&mut inputs, PluginModalLayer::None, false),
+            overlays.dismiss_next_escape(&mut inputs, PluginModalLayer::None, false, false),
             EscapeStep::CloseBuiltinDialog
         );
         let target = overlays
             .focus
             .release(
                 overlays.has_menu_or_modal(),
+                false,
                 overlays.dialog.is_some(),
                 true,
                 inputs.active_form_key.as_deref(),
             )
             .unwrap();
         assert_eq!(
-            target.validated(&inputs, false, |key| overlays
+            target.validated(&inputs, false, false, |key| overlays
                 .is_settings_form_key_visible(key, true)),
             FocusTarget::Form(field.into())
         );
         overlays.close_settings();
         let target = overlays
             .focus
-            .release(overlays.has_menu_or_modal(), false, true, None)
+            .release(overlays.has_menu_or_modal(), false, false, true, None)
             .unwrap();
         assert_eq!(
-            target.validated(&inputs, false, |_| true),
+            target.validated(&inputs, false, false, |_| true),
             FocusTarget::Viewport
         );
         inputs.form_fields.remove(field);
         assert_eq!(
-            FocusTarget::Form(field.into()).validated(&inputs, true, |_| true),
+            FocusTarget::Form(field.into()).validated(&inputs, true, false, |_| true),
             FocusTarget::Viewport
+        );
+    }
+
+    #[test]
+    fn trusted_workbench_modal_keeps_covered_settings_field_parked_until_dismissed() {
+        let mut overlays = OverlayState {
+            settings_open: true,
+            ..Default::default()
+        };
+        let mut inputs = TextInputBuffers::default();
+        // 1. Settings opens (establishing `origin`), then user focuses Global Search.
+        overlays
+            .focus
+            .capture(&mut inputs, false, false, false, false);
+        let field = settings_keys::GLOBAL_SEARCH;
+        inputs
+            .form_fields
+            .insert(field.into(), TextInputState::with_text("query"));
+        inputs.active_form_key = Some(field.into());
+
+        // 2. The workbench can reconcile focus before any plugin focus sync.
+        // Capture the search field once, before visibility checks clear its key.
+        let has_trusted_modal = true;
+        let blocking = overlays.has_menu_or_modal() || has_trusted_modal;
+        assert!(!overlays.focus.needs_capture(blocking, false, false));
+        assert!(
+            overlays
+                .focus
+                .needs_capture(blocking, has_trusted_modal, false)
+        );
+        overlays
+            .focus
+            .capture(&mut inputs, false, false, true, has_trusted_modal);
+        assert!(inputs.active_form_key.is_none());
+        assert!(
+            !overlays
+                .focus
+                .needs_capture(blocking, has_trusted_modal, true)
+        );
+        assert_eq!(
+            overlays.focus.release(
+                blocking,
+                has_trusted_modal,
+                overlays.dialog.is_some(),
+                true,
+                None
+            ),
+            None
+        );
+        assert!(overlays.focus.active());
+
+        // 3. Once the trusted workbench modal closes, focus returns cleanly to Settings search.
+        let has_trusted_modal = false;
+        let blocking = overlays.has_menu_or_modal() || has_trusted_modal;
+        let target = overlays
+            .focus
+            .release(
+                blocking,
+                has_trusted_modal,
+                overlays.dialog.is_some(),
+                true,
+                None,
+            )
+            .expect("restores covered settings field");
+        assert_eq!(
+            target.validated(&inputs, false, false, |key| {
+                !has_trusted_modal && overlays.is_settings_form_key_visible(key, true)
+            }),
+            FocusTarget::Form(field.into())
+        );
+    }
+
+    #[test]
+    fn trusted_modal_preserves_and_restores_builtin_dialog_and_palette_focus() {
+        // 1. BuiltinDialog unprefixed keys (`url`, `preset_name`, etc.) survive TrustedModal.
+        for key in [
+            dialog_keys::URL,
+            dialog_keys::JUMP_TIME,
+            dialog_keys::MARKER_LABEL,
+            dialog_keys::GITHUB_PLUGIN_SPEC,
+            dialog_keys::PRESET_NAME,
+            dialog_keys::PRESET_DESC,
+        ] {
+            let mut overlays = OverlayState::default();
+            let mut inputs = TextInputBuffers::default();
+            overlays.open_dialog(BuiltinDialog::OpenUrl);
+            overlays
+                .focus
+                .capture(&mut inputs, false, false, false, false);
+            inputs
+                .form_fields
+                .insert(key.into(), TextInputState::with_text("draft"));
+            inputs.active_form_key = Some(key.into());
+
+            // Trusted modal arrives over the BuiltinDialog.
+            overlays
+                .focus
+                .capture(&mut inputs, false, false, true, true);
+            assert!(inputs.active_form_key.is_none());
+            assert_eq!(overlays.focus.release(true, true, true, true, None), None);
+
+            // Trusted modal closes while BuiltinDialog is still open -> restores dialog key!
+            let restored = overlays
+                .focus
+                .release(true, false, true, true, None)
+                .expect("restores covered dialog input");
+            assert_eq!(restored, FocusTarget::Form(key.into()));
+        }
+
+        // 2. Command Palette focus survives TrustedModal arrival & dismissal.
+        let mut overlays = OverlayState::default();
+        let mut inputs = TextInputBuffers::default();
+        assert!(overlays.toggle_palette());
+        overlays
+            .focus
+            .capture(&mut inputs, false, false, false, false);
+        inputs
+            .palette_input
+            .replace_and_mark_utf16(None, "zh", None);
+
+        overlays
+            .focus
+            .capture(&mut inputs, false, true, false, true);
+        assert!(inputs.palette_input.marked_range.is_none());
+        assert_eq!(overlays.focus.release(true, true, false, true, None), None);
+
+        let restored = overlays
+            .focus
+            .release(true, false, false, true, None)
+            .expect("restores covered palette focus");
+        assert_eq!(
+            restored.validated(&inputs, false, overlays.palette_open, |_| false),
+            FocusTarget::Palette
+        );
+
+        // 3. 3-level stack: Settings -> BuiltinDialog -> TrustedModal unwinds step-by-step.
+        let mut overlays = OverlayState {
+            settings_open: true,
+            ..Default::default()
+        };
+        let mut inputs = TextInputBuffers::default();
+        overlays
+            .focus
+            .capture(&mut inputs, false, false, false, false);
+        inputs.form_fields.insert(
+            settings_keys::GLOBAL_SEARCH.into(),
+            TextInputState::with_text("q"),
+        );
+        inputs.active_form_key = Some(settings_keys::GLOBAL_SEARCH.into());
+        overlays
+            .focus
+            .capture(&mut inputs, false, false, true, false);
+        overlays.open_dialog_over_settings(BuiltinDialog::InstallGithubPlugin);
+        inputs.form_fields.insert(
+            dialog_keys::GITHUB_PLUGIN_SPEC.into(),
+            TextInputState::with_text("owner/repo"),
+        );
+        inputs.active_form_key = Some(dialog_keys::GITHUB_PLUGIN_SPEC.into());
+
+        // TrustedModal covers BuiltinDialog.
+        overlays
+            .focus
+            .capture(&mut inputs, false, false, true, true);
+        // TrustedModal closes -> restores BuiltinDialog field while dialog is open.
+        assert_eq!(
+            overlays.focus.release(true, false, true, true, None),
+            Some(FocusTarget::Form(dialog_keys::GITHUB_PLUGIN_SPEC.into()))
+        );
+        // BuiltinDialog closes -> restores Settings search field!
+        assert!(overlays.close_dialog(&mut inputs));
+        assert_eq!(
+            overlays.focus.release(true, false, false, true, None),
+            Some(FocusTarget::Form(settings_keys::GLOBAL_SEARCH.into()))
+        );
+        // Settings closes -> restores Viewport origin!
+        overlays.close_settings();
+        assert_eq!(
+            overlays.focus.release(false, false, false, true, None),
+            Some(FocusTarget::Viewport)
         );
     }
 }

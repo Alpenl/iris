@@ -8,15 +8,20 @@ use anyhow::Result;
 use iris_mpv::{Format, Mpv};
 
 use crate::library::Kind;
+use crate::photo::MAX_SIDE;
 use crate::settings::{Hwdec, MAX_SUB_SCALE, MIN_SUB_SCALE, OnEof, Settings, SubLang};
 
 use super::machine::{FailedTransport, LoadedTransport, MediaSourceState, OpeningTransport};
-use super::model::{AspectMode, Command, PlayerActionError, RemoteMediaRequest};
+use super::model::{
+    AspectMode, Command, PlayerActionError, RemoteMediaRequest, SessionEvent, sanitize_audio_device,
+};
 use super::scoped::ScopedPlayback;
-use super::{MonitorLutFilter, Session};
+use super::{MonitorLutFilter, PhotoResolution, RefitDims, Session};
 mod commands;
 mod pump;
 mod references;
+#[cfg(test)]
+pub(in crate::player) use pump::HLS_PROBE_TEST_LOCK;
 pub(super) use pump::{EventPump, active_playlist_entry_id, spawn_event_pump};
 use pump::{HOOK_LOAD, HOOK_PRELOADED, prop};
 
@@ -88,35 +93,9 @@ pub(super) fn create_headless(paused: bool) -> Result<Arc<Mpv>> {
     create_with_options(true, paused)
 }
 
-fn create_with_options(headless: bool, paused: bool) -> Result<Arc<Mpv>> {
-    let mut mpv = Mpv::create()?;
-    for (k, v) in [
-        ("vo", if headless { "null" } else { "libmpv" }),
-        ("hwdec", "auto-safe"),
-        ("keep-open", "yes"),
-        ("idle", "yes"),
-        ("image-display-duration", "inf"),
-        ("input-default-bindings", "no"),
-        ("input-vo-keyboard", "no"),
-        ("config", "no"),
-        ("volume-max", "100"),
-        ("terminal", "no"),
-        ("access-references", "no"),
-        ("sub-auto", "fuzzy"),
-        (
-            "slang",
-            "zh-Hans,zh-CN,chs,sc,zh,chi,zho,zh-Hant,zh-TW,cht,tc,en,eng",
-        ),
-        ("subs-fallback", "yes"),
-    ] {
-        mpv.set_option(k, v)?;
-    }
-    if headless {
-        mpv.set_option("ao", "null")?;
-        if paused {
-            mpv.set_option("pause", "yes")?;
-        }
-    }
+/// Disables mpv's optional built-in scripts and UI overlays, ignoring `-5`
+/// (`MPV_ERROR_OPTION_NOT_FOUND`) for options absent in older/minimal libmpv builds.
+pub(super) fn disable_optional_mpv_scripts(mpv: &mut Mpv) -> Result<()> {
     for option in [
         "load-scripts",
         "osc",
@@ -135,6 +114,50 @@ fn create_with_options(headless: bool, paused: bool) -> Result<Arc<Mpv>> {
             Err(e) => return Err(e.into()),
         }
     }
+    Ok(())
+}
+
+/// Lightweight in-memory read-ahead cache applied per-file to local video/audio
+/// loads so `libmpv` batches disk reads instead of issuing ~128 KiB reads every
+/// second (`cache=auto` disables caching for local files by default).
+pub(super) const LOCAL_MEDIA_CACHE_OPTIONS: [(&str, &str); 4] = [
+    ("cache", "yes"),
+    ("cache-on-disk", "no"),
+    ("demuxer-max-bytes", "32MiB"),
+    ("demuxer-readahead-secs", "20"),
+];
+
+fn create_with_options(headless: bool, paused: bool) -> Result<Arc<Mpv>> {
+    let mut mpv = Mpv::create()?;
+    for (k, v) in [
+        ("vo", if headless { "null" } else { "libmpv" }),
+        ("hwdec", "auto-safe"),
+        ("keep-open", "yes"),
+        ("idle", "yes"),
+        ("image-display-duration", "inf"),
+        ("input-default-bindings", "no"),
+        ("input-vo-keyboard", "no"),
+        ("config", "no"),
+        ("cache-on-disk", "no"),
+        ("volume-max", "100"),
+        ("terminal", "no"),
+        ("access-references", "no"),
+        ("sub-auto", "fuzzy"),
+        (
+            "slang",
+            "zh-Hans,zh-CN,chs,sc,zh,chi,zho,zh-Hant,zh-TW,cht,tc,en,eng",
+        ),
+        ("subs-fallback", "yes"),
+    ] {
+        mpv.set_option(k, v)?;
+    }
+    if headless {
+        mpv.set_option("ao", "null")?;
+        if paused {
+            mpv.set_option("pause", "yes")?;
+        }
+    }
+    disable_optional_mpv_scripts(&mut mpv)?;
     mpv.initialize()?;
     mpv.request_log_messages("warn")?;
     for (id, name, format) in [
@@ -145,6 +168,7 @@ fn create_with_options(headless: bool, paused: bool) -> Result<Arc<Mpv>> {
         (prop::SPEED, "speed", Format::Double),
         (prop::VIDEO_W, "video-out-params/dw", Format::Int),
         (prop::VIDEO_H, "video-out-params/dh", Format::Int),
+        (prop::VIDEO_FORMAT, "video-format", Format::Str),
         (prop::HWDEC, "hwdec-current", Format::Str),
         (prop::SUB_VISIBLE, "sub-visibility", Format::Flag),
         (prop::EOF, "eof-reached", Format::Flag),
@@ -180,6 +204,7 @@ fn create_with_options(headless: bool, paused: bool) -> Result<Arc<Mpv>> {
         (prop::AUDIO_DELAY, "audio-delay", Format::Double),
         (prop::SUB_POS, "sub-pos", Format::Int),
         (prop::SEEKABLE, "seekable", Format::Flag),
+        (prop::SUB_TEXT, "sub-text", Format::Str),
     ] {
         mpv.observe_property(id, name, format)?;
     }
@@ -221,11 +246,34 @@ impl Session {
     }
 
     pub fn set_sub_scale(&mut self, scale: f64) {
+        self.subtitle_scale = if scale.is_finite() {
+            scale.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE)
+        } else {
+            crate::settings::DEFAULT_SUB_SCALE
+        };
         Self::log_mpv_err(
             "set sub-scale",
             self.mpv
-                .set_property_f64_async("sub-scale", scale.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE)),
+                .set_property_f64_async("sub-scale", self.subtitle_scale),
         );
+    }
+
+    /// Re-apply subtitle geometry after a file load. mpv may restore an ASS or
+    /// bitmap subtitle's file-local defaults after `loadfile`, which otherwise
+    /// makes the same UI setting appear ineffective for some containers.
+    pub(super) fn restore_subtitle_options_after_load(&mut self) {
+        self.set_sub_scale(self.subtitle_scale);
+        let _ = self.execute(Command::SetSubPos(self.machine.state.sub_pos));
+    }
+
+    /// Re-applies the user's audio processing after a file transition. mpv may
+    /// rebuild the per-file filter chain when `loadfile` promotes a new media
+    /// entry, which otherwise makes a persisted EQ preset appear to reset until
+    /// the user selects it again.
+    pub(super) fn restore_audio_processing_after_load(&mut self) {
+        let _ = self.execute(Command::SetAudioEqPreset(
+            self.machine.state.audio_eq_preset,
+        ));
     }
 
     pub fn set_on_eof_loop(&mut self, on_eof: OnEof) {
@@ -254,17 +302,43 @@ impl Session {
         let _ = self.execute(Command::SetDeinterlace(settings.deinterlace));
         let _ = self.execute(Command::SetAudioChannels(settings.audio_channels));
         let _ = self.execute(Command::SetAudioEqPreset(settings.audio_eq_preset));
+        let _ = self.execute(Command::SetVideoEq {
+            brightness: settings.video_eq_brightness,
+            contrast: settings.video_eq_contrast,
+            saturation: settings.video_eq_saturation,
+            gamma: settings.video_eq_gamma,
+        });
         let _ = self.execute(Command::SetVolumeBoost(settings.volume_boost));
         let _ = self.execute(Command::SetAudioPitchCorrection(
             settings.audio_pitch_correction,
         ));
-        let dev = settings.audio_device.trim();
-        if !dev.is_empty() && !dev.chars().any(char::is_control) {
-            Self::log_mpv_err(
-                "set audio-device",
-                self.mpv.command_async(&["set", "audio-device", dev]),
-            );
-        }
+        let dev = sanitize_audio_device(&settings.audio_device);
+        Self::log_mpv_err(
+            "set audio-device",
+            self.mpv.command_async(&["set", "audio-device", &dev]),
+        );
+    }
+
+    /// Re-applies the session's persistent video EQ after `loadfile` resets mpv's
+    /// file-local colour properties. The machine keeps the values across media
+    /// transitions, so this is the single restoration point for local, remote,
+    /// and plugin-scoped loads.
+    pub(super) fn restore_video_eq_after_load(&mut self) {
+        let (brightness, contrast, saturation, gamma) = {
+            let state = &self.machine.state;
+            (
+                state.eq_brightness,
+                state.eq_contrast,
+                state.eq_saturation,
+                state.eq_gamma,
+            )
+        };
+        let _ = self.execute(Command::SetVideoEq {
+            brightness,
+            contrast,
+            saturation,
+            gamma,
+        });
     }
 
     pub(super) fn retire_active_lut(&mut self) {
@@ -296,7 +370,8 @@ impl Session {
     pub(super) fn reset_backend_for_load(&mut self) -> Result<()> {
         self.mpv.command_async(&["set", "ab-loop-b", "no"])?;
         self.mpv.command_async(&["set", "ab-loop-a", "no"])?;
-        self.transform(0., [0., 0.])?;
+        // A replacement must not reconfigure the outgoing photo's filters.
+        self.set_mpv_transform(0., [0., 0.])?;
         Self::log_mpv_err(
             "reset video-rotate",
             self.mpv.command_async(&["set", "video-rotate", "0"]),
@@ -341,6 +416,78 @@ impl Session {
         if self.is_native_photo() {
             return Ok(());
         }
+        let previous = self.visual.photo_resolution;
+        let detail = zoom > 0.;
+        if detail != matches!(previous, PhotoResolution::Detail)
+            && self.kind() == Some(Kind::Photo)
+            && let Some(edge) = self.machine.photo_meta().map(|photo| photo.mpv_fit_side())
+            && edge < MAX_SIDE
+        {
+            let (w, h) = self.machine.state.video_size;
+            let loaded = self.is_loaded();
+            self.visual.photo_resolution = if detail {
+                PhotoResolution::Detail
+            } else if loaded && w.max(h) > i64::from(edge) {
+                PhotoResolution::Refitting {
+                    detail_edge: w.max(h),
+                    zoom,
+                    pan,
+                    dims: RefitDims::Pending,
+                }
+            } else {
+                PhotoResolution::Fit
+            };
+            if loaded && let Err(err) = self.apply_vf_filters() {
+                self.visual.photo_resolution = previous;
+                return Err(err);
+            }
+        }
+        if let PhotoResolution::Refitting {
+            zoom: target_zoom,
+            pan: target_pan,
+            ..
+        } = &mut self.visual.photo_resolution
+        {
+            *target_zoom = zoom;
+            *target_pan = pan;
+            return Ok(());
+        }
+        self.set_mpv_transform(zoom, pan)?;
+        Ok(())
+    }
+
+    pub(super) fn finish_photo_refit(&mut self, event: Option<&SessionEvent>) {
+        // VIDEO_RECONFIG can still report the previous output. Wait for
+        // a smaller valid surface. The two dimension events arrive separately.
+        let PhotoResolution::Refitting {
+            detail_edge,
+            zoom,
+            pan,
+            dims,
+        } = &mut self.visual.photo_resolution
+        else {
+            return;
+        };
+        match event {
+            Some(SessionEvent::Width(value)) if *value > 0 => dims.mark_width(),
+            Some(SessionEvent::Height(value)) if *value > 0 => dims.mark_height(),
+            // Queue overflow is followed by `resync_after_overflow`, which reads
+            // the complete output-parameter pair in one pass. Treat that snapshot
+            // as both dimension notifications so a pending refit cannot remain
+            // stuck after the event stream recovers.
+            None => *dims = RefitDims::Ready,
+            Some(_) => {}
+        }
+        let (w, h) = self.machine.state.video_size;
+        if dims.is_ready() && w > 0 && h > 0 && w.max(h) < *detail_edge {
+            let zoom = *zoom;
+            let pan = *pan;
+            self.visual.photo_resolution = PhotoResolution::Fit;
+            Self::log_mpv_err("fit photo", self.set_mpv_transform(zoom, pan));
+        }
+    }
+
+    fn set_mpv_transform(&self, zoom: f64, pan: [f64; 2]) -> iris_mpv::Result<()> {
         self.mpv.set_property_f64_async("video-zoom", zoom)?;
         self.mpv.set_property_f64_async("video-pan-x", pan[0])?;
         self.mpv.set_property_f64_async("video-pan-y", pan[1])?;
@@ -348,11 +495,13 @@ impl Session {
     }
 
     pub fn subtitle_inset(&mut self, logical_inset: f64, viewport_height: f64) {
-        let offset = if viewport_height > 0. {
-            logical_inset * 720. / viewport_height
-        } else {
-            0.
-        };
+        let offset =
+            if logical_inset.is_finite() && viewport_height.is_finite() && viewport_height > 0. {
+                let scaled = logical_inset * 720. / viewport_height;
+                if scaled.is_finite() { scaled } else { 0. }
+            } else {
+                0.
+            };
         if (offset - self.visual.subtitle_inset).abs() < 0.1 {
             return;
         }
@@ -465,7 +614,7 @@ impl Session {
     pub fn set_monitor_lut(&mut self, lut: Option<Arc<dyn MonitorLutFilter>>) -> Result<()> {
         if lut.is_some()
             && (self.is_native_photo()
-                || !self.machine.state.loaded
+                || !self.is_loaded()
                 || !matches!(self.kind(), Some(Kind::Photo | Kind::Video)))
         {
             return Err(PlayerActionError::NoVisualMedia.into());
@@ -493,7 +642,8 @@ impl Session {
 
     pub(super) fn apply_restored_photo_vf_if_needed(&self) {
         if self.kind() == Some(Kind::Photo)
-            && (self.machine.state.hflip
+            && (matches!(self.visual.photo_resolution, PhotoResolution::Detail)
+                || self.machine.state.hflip
                 || self.machine.state.vflip
                 || self.enhancements.monitor_lut.is_some()
                 || (self.uses_filter_orientation() && self.visual.extra_rotate != 0))
@@ -517,6 +667,11 @@ impl Session {
                 self.machine.state.hflip,
                 self.machine.state.vflip,
                 filter_rot,
+                if matches!(self.visual.photo_resolution, PhotoResolution::Detail) {
+                    MAX_SIDE
+                } else {
+                    meta.mpv_fit_side()
+                },
             )
             .unwrap_or_default()
         } else {
@@ -617,22 +772,47 @@ impl Session {
                 .collect();
         }
         let private_identity = self.machine.private_identity();
-        let (ab_start, ab_end, loop_file) = (
-            self.machine.state.ab_start,
-            self.machine.state.ab_end,
-            self.machine.state.loop_file,
-        );
-        let (hflip, vflip, extra_rotate, aspect, sub_delay, audio_delay, paused, eof_paused, pos) = (
-            self.machine.state.hflip,
-            self.machine.state.vflip,
-            self.visual.extra_rotate,
-            self.machine.state.aspect,
-            self.machine.state.sub_delay,
-            self.machine.state.audio_delay,
-            self.machine.state.paused,
-            self.machine.source.eof_paused(),
-            self.machine.state.time_pos,
-        );
+        let (
+            pos,
+            was_live,
+            loop_file,
+            ab_start,
+            ab_end,
+            hflip,
+            vflip,
+            extra_rotate,
+            aspect,
+            sub_delay,
+            audio_delay,
+        ) = match &self.machine.source {
+            MediaSourceState::Failed { recovery, .. } => (
+                recovery.time_pos,
+                recovery.is_live,
+                recovery.loop_file,
+                recovery.ab_start,
+                recovery.ab_end,
+                recovery.hflip,
+                recovery.vflip,
+                recovery.extra_rotate,
+                recovery.aspect,
+                recovery.sub_delay,
+                recovery.audio_delay,
+            ),
+            _ => (
+                self.machine.state.time_pos,
+                self.machine.state.is_live,
+                self.machine.state.loop_file,
+                self.machine.state.ab_start,
+                self.machine.state.ab_end,
+                self.machine.state.hflip,
+                self.machine.state.vflip,
+                self.visual.extra_rotate,
+                self.machine.state.aspect,
+                self.machine.state.sub_delay,
+                self.machine.state.audio_delay,
+            ),
+        };
+        let (paused, eof_paused) = (self.machine.state.paused, self.machine.eof_paused());
         enum ReloadSource {
             Local {
                 path: std::path::PathBuf,
@@ -670,9 +850,9 @@ impl Session {
             }
         };
         let saved_on_eof = self.machine.on_eof;
-        let reload_on_eof = if !self.machine.state.is_live && loop_file {
+        let reload_on_eof = if !was_live && loop_file {
             OnEof::Loop
-        } else if !self.machine.state.is_live && !loop_file && settings.on_eof.is_loop_file() {
+        } else if !was_live && !loop_file && settings.on_eof.is_loop_file() {
             OnEof::Pause
         } else {
             settings.on_eof
@@ -690,7 +870,6 @@ impl Session {
             ReloadSource::Scoped(playback) => {
                 if playback.stream.is_cancelled() {
                     self.discard_scoped();
-                    self.machine.state.loaded = false;
                     false
                 } else {
                     self.current_media_uri().is_some_and(|uri| {
@@ -704,7 +883,7 @@ impl Session {
         self.machine.on_eof = saved_on_eof;
         if !reloaded {
             if let Some(failed) = taken_failed {
-                self.machine.attach_failed_enhancements(failed);
+                self.machine.restore_failed_enhancements(failed);
             }
             return;
         }
@@ -760,7 +939,7 @@ impl Session {
                 self.machine.state.ab_end = Some(end);
             }
             self.machine.state.paused = paused;
-            self.machine.source.set_eof_paused(eof_paused);
+            self.machine.set_eof_paused(eof_paused);
             let _ = self
                 .mpv
                 .command_async(&["set", "pause", if paused { "yes" } else { "no" }]);
@@ -783,6 +962,66 @@ mod tests {
     use crate::library::Kind;
     use crate::player::machine::{MediaIdentity, OpeningTransport};
     use crate::player::{Command, MonitorLutFilter, Session};
+
+    #[test]
+    fn photo_refit_tracks_the_latest_view_and_is_cancelled_on_replacement() {
+        use crate::player::{PhotoResolution, RefitDims, SessionEvent};
+
+        let mut session = Session::new_headless(true).unwrap();
+        let from = (8000, 6000);
+        session.machine.state.video_size = from;
+        let pending = PhotoResolution::Refitting {
+            detail_edge: from.0,
+            zoom: 0.,
+            pan: [0.; 2],
+            dims: RefitDims::Pending,
+        };
+        session.visual.photo_resolution = pending;
+        session.transform(-0.5, [0.; 2]).unwrap();
+        assert!(matches!(
+            session.visual.photo_resolution,
+            PhotoResolution::Refitting { zoom: -0.5, .. }
+        ));
+        session.apply(&SessionEvent::Reconfigured);
+        // A width notification can arrive while height still describes the old
+        // detail surface. It must not complete the refit by itself.
+        session.apply(&SessionEvent::Width(2364));
+        assert!(matches!(
+            session.visual.photo_resolution,
+            PhotoResolution::Refitting { .. }
+        ));
+        session.apply(&SessionEvent::Height(0));
+        session.apply(&SessionEvent::Width(2364));
+        assert!(matches!(
+            session.visual.photo_resolution,
+            PhotoResolution::Refitting { .. }
+        ));
+        session.apply(&SessionEvent::Height(1774));
+        assert!(matches!(
+            session.visual.photo_resolution,
+            PhotoResolution::Fit
+        ));
+
+        session.visual.photo_resolution = pending;
+        session.prepare_enhancements_for_load();
+        assert!(matches!(
+            session.visual.photo_resolution,
+            PhotoResolution::Fit
+        ));
+
+        session.machine.state.video_size = (2364, 1774);
+        session.visual.photo_resolution = PhotoResolution::Refitting {
+            detail_edge: from.0,
+            zoom: -0.5,
+            pan: [0.; 2],
+            dims: RefitDims::Pending,
+        };
+        session.finish_photo_refit(None);
+        assert!(matches!(
+            session.visual.photo_resolution,
+            PhotoResolution::Fit
+        ));
+    }
 
     struct StubMonitorLut(PathBuf);
 
@@ -854,7 +1093,7 @@ mod tests {
             OpeningTransport::Local,
             false,
         );
-        session.machine.state.loaded = true;
+        let _ = session.machine.promote_opening_to_loaded();
         session.set_monitor_lut(Some(Arc::clone(&lut))).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -879,6 +1118,16 @@ mod tests {
         assert_eq!(session.effective_hwdec_str(), "auto-copy");
         session.stop().unwrap();
         assert_eq!(session.effective_hwdec_str(), "auto-safe");
+        session.shutdown();
+    }
+
+    #[test]
+    fn subtitle_inset_rejects_non_finite_viewport_inputs() {
+        let mut session = Session::new_headless(true).unwrap();
+        session.subtitle_inset(f64::NAN, 900.);
+        session.subtitle_inset(132., f64::INFINITY);
+        session.subtitle_inset(f64::INFINITY, 900.);
+        assert_eq!(session.visual.subtitle_inset, 0.);
         session.shutdown();
     }
 
@@ -1167,13 +1416,13 @@ mod tests {
                 session.flush_deferred();
                 let subs = session.tracks_of(crate::player::TrackKind::Sub);
                 let text = session.mpv.get_property_string("sub-text").ok();
-                if session.state().loaded && subs.len() == 2 && text.as_deref() == Some(utf8_cue) {
+                if session.is_loaded() && subs.len() == 2 && text.as_deref() == Some(utf8_cue) {
                     break;
                 }
                 assert!(
                     Instant::now() < deadline,
                     "force_lavf={force_lavf_fallback}: expected 2 embedded sub tracks and cue {utf8_cue:?}, got loaded={} tracks={subs:?} sub-text={text:?} demuxer={:?}",
-                    session.state().loaded,
+                    session.is_loaded(),
                     session.mpv.get_property_string("current-demuxer")
                 );
                 thread::sleep(Duration::from_millis(10));
@@ -1231,7 +1480,7 @@ mod tests {
                 .load(&y4m_path, Some(Kind::Video), None, 0.0, true)
                 .unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
-            while !session.state().loaded {
+            while !session.is_loaded() {
                 while let Ok(update) = events.try_recv() {
                     session.apply_update(&update);
                 }
@@ -1316,7 +1565,7 @@ mod tests {
                     }],
                 )),
             },
-            eof_paused: false,
+            recovery: Default::default(),
         };
         session.recover_unloaded_after_gpu_reset(&Settings::default(), 0.0, [0.0, 0.0]);
         match &session.machine.source {
@@ -1365,7 +1614,7 @@ mod tests {
             .load(&photo_path, Some(Kind::Photo), Some(photo_meta), 0.0, true)
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !session.state().loaded {
+        while !session.is_loaded() {
             while let Ok(update) = events.try_recv() {
                 session.apply_update(&update);
             }
@@ -1390,7 +1639,7 @@ mod tests {
         }
         session.recover_unloaded_after_gpu_reset(&Settings::default(), 0.0, [0.0, 0.0]);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !session.state().loaded {
+        while !session.is_loaded() {
             while let Ok(update) = events.try_recv() {
                 session.apply_update(&update);
             }
@@ -1410,5 +1659,266 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         session.shutdown();
+    }
+
+    #[test]
+    fn local_media_enables_in_memory_readahead_without_clobbering_photos_or_network_streams() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::media_uri::MediaUri;
+        use crate::player::{ScopedPlayback, ScopedStream};
+        use crate::settings::Settings;
+
+        struct StubScopedStream {
+            url: String,
+            stopped: AtomicBool,
+        }
+
+        impl ScopedStream for StubScopedStream {
+            fn root_url(&self) -> anyhow::Result<String> {
+                Ok(self.url.clone())
+            }
+            fn is_cancelled(&self) -> bool {
+                self.stopped.load(Ordering::Acquire)
+            }
+            fn advance_seek(&self) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn stop(&self) {
+                self.stopped.store(true, Ordering::Release);
+            }
+        }
+
+        let dir = crate::test_util::TestDir::new("local-readahead-cache");
+        let y4m_body = format!(
+            "YUV4MPEG2 W16 H16 F10:1 Ip A1:1 C420jpeg\n{}",
+            format!("FRAME\n{}", "x".repeat(384)).repeat(10)
+        );
+        let video_path = dir.join("clip.y4m");
+        let audio_path = dir.join("track.mkv");
+        let photo_path = dir.join("still.y4m");
+        std::fs::write(&video_path, &y4m_body).unwrap();
+        std::fs::write(&audio_path, build_zlib_subtitle_mkv("hi", "hi")).unwrap();
+        std::fs::write(&photo_path, &y4m_body).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_done = Arc::new(AtomicBool::new(false));
+        let done_flag = Arc::clone(&server_done);
+        let server_bytes = y4m_body.into_bytes();
+        let server_thread = thread::spawn(move || {
+            while !done_flag.load(Ordering::Acquire) {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = socket.set_nonblocking(false);
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req = Vec::new();
+                let mut byte = [0u8; 1];
+                while !req.ends_with(b"\r\n\r\n") && req.len() < 8192 {
+                    if socket.read_exact(&mut byte).is_err() {
+                        break;
+                    }
+                    req.push(byte[0]);
+                }
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    server_bytes.len()
+                );
+                let _ = socket.write_all(&server_bytes);
+            }
+        });
+
+        let mut session = Session::new_headless(true).unwrap();
+        let mut events = session.events().unwrap();
+        let wait_loaded = |session: &mut Session,
+                           events: &mut futures::channel::mpsc::UnboundedReceiver<
+            crate::player::SessionUpdate,
+        >,
+                           label: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !session.is_loaded() {
+                while let Ok(update) = events.try_recv() {
+                    session.apply_update(&update);
+                }
+                session.flush_deferred();
+                assert!(Instant::now() < deadline, "{label} load timed out");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // Baseline defaults before any load: disk cache is globally disabled, `cache=auto`.
+        let default_cache = session.mpv.get_property_string("cache").unwrap();
+        let default_max_bytes = session
+            .mpv
+            .get_property_string("demuxer-max-bytes")
+            .unwrap();
+        let default_readahead = session
+            .mpv
+            .get_property_f64("demuxer-readahead-secs")
+            .unwrap();
+        assert_eq!(default_cache, "auto");
+        assert_eq!(
+            session.mpv.get_property_string("cache-on-disk").unwrap(),
+            "no"
+        );
+        let expected_local_max_bytes = (32u64 * 1024 * 1024).to_string();
+        assert_ne!(default_max_bytes, expected_local_max_bytes);
+        assert!((default_readahead - 20.0).abs() > 1.0);
+
+        // 1. Local video enables in-memory 32MiB / 20s read-ahead cache (`cache-on-disk=no`).
+        session
+            .load(&video_path, Some(Kind::Video), None, 0.0, true)
+            .unwrap();
+        wait_loaded(&mut session, &mut events, "local video");
+        assert_eq!(session.mpv.get_property_string("cache").unwrap(), "yes");
+        assert_eq!(
+            session.mpv.get_property_string("cache-on-disk").unwrap(),
+            "no"
+        );
+        assert_eq!(
+            session
+                .mpv
+                .get_property_string("demuxer-max-bytes")
+                .unwrap(),
+            expected_local_max_bytes
+        );
+        assert!(
+            (session
+                .mpv
+                .get_property_f64("demuxer-readahead-secs")
+                .unwrap()
+                - 20.0)
+                .abs()
+                < 0.01
+        );
+
+        // 2. Local audio enables the exact same in-memory read-ahead cache.
+        session
+            .load(&audio_path, Some(Kind::Audio), None, 0.0, true)
+            .unwrap();
+        wait_loaded(&mut session, &mut events, "local audio");
+        assert_eq!(session.mpv.get_property_string("cache").unwrap(), "yes");
+        assert_eq!(
+            session.mpv.get_property_string("cache-on-disk").unwrap(),
+            "no"
+        );
+        assert_eq!(
+            session
+                .mpv
+                .get_property_string("demuxer-max-bytes")
+                .unwrap(),
+            expected_local_max_bytes
+        );
+        assert!(
+            (session
+                .mpv
+                .get_property_f64("demuxer-readahead-secs")
+                .unwrap()
+                - 20.0)
+                .abs()
+                < 0.01
+        );
+
+        // 3. Switching to a local photo restores baseline cache defaults (no read-ahead leak).
+        session
+            .load(&photo_path, Some(Kind::Photo), None, 0.0, true)
+            .unwrap();
+        wait_loaded(&mut session, &mut events, "local photo");
+        assert_eq!(
+            session.mpv.get_property_string("cache").unwrap(),
+            default_cache
+        );
+        assert_eq!(
+            session.mpv.get_property_string("cache-on-disk").unwrap(),
+            "no"
+        );
+        assert_eq!(
+            session
+                .mpv
+                .get_property_string("demuxer-max-bytes")
+                .unwrap(),
+            default_max_bytes
+        );
+        assert!(
+            (session
+                .mpv
+                .get_property_f64("demuxer-readahead-secs")
+                .unwrap()
+                - default_readahead)
+                .abs()
+                < 0.01
+        );
+
+        // 4. Local video -> WebDAV / plugin scoped network stream restores mpv's network cache
+        //    defaults without leaking or downgrading `demuxer-max-bytes` / `demuxer-readahead-secs`.
+        session
+            .load(&video_path, Some(Kind::Video), None, 0.0, true)
+            .unwrap();
+        wait_loaded(&mut session, &mut events, "local video before scoped");
+        assert_eq!(session.mpv.get_property_string("cache").unwrap(), "yes");
+
+        let scoped_url = format!("http://{addr}/clip.y4m");
+        let stream = Arc::new(StubScopedStream {
+            url: scoped_url.clone(),
+            stopped: AtomicBool::new(false),
+        });
+        let playback = Arc::new(ScopedPlayback {
+            url: scoped_url,
+            profile: None,
+            kind: Kind::Video,
+            title: "WebDAV Clip".into(),
+            is_live: false,
+            photo: None,
+            attachments: Vec::new(),
+            chapters: None,
+            stream,
+        });
+        session
+            .open_scoped(
+                playback,
+                MediaUri::Plugin {
+                    plugin_id: "iris.webdav".into(),
+                    source_id: "nas".into(),
+                    entry_id: "/clip.y4m".into(),
+                },
+                &Settings::default(),
+                0.0,
+            )
+            .unwrap();
+        wait_loaded(&mut session, &mut events, "scoped webdav stream");
+        assert_eq!(
+            session.mpv.get_property_string("cache").unwrap(),
+            default_cache
+        );
+        assert_eq!(
+            session.mpv.get_property_string("cache-on-disk").unwrap(),
+            "no"
+        );
+        assert_eq!(
+            session
+                .mpv
+                .get_property_string("demuxer-max-bytes")
+                .unwrap(),
+            default_max_bytes
+        );
+        assert!(
+            (session
+                .mpv
+                .get_property_f64("demuxer-readahead-secs")
+                .unwrap()
+                - default_readahead)
+                .abs()
+                < 0.01
+        );
+
+        session.shutdown();
+        server_done.store(true, Ordering::Release);
+        let _ = server_thread.join();
     }
 }

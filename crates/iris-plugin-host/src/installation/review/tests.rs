@@ -33,7 +33,7 @@ fn review_compiles_without_executing_and_approval_uses_the_reviewed_bytes() {
     let root = std::env::temp_dir().join(format!("iris-v2-review-{}", random_identity().unwrap()));
     std::fs::create_dir_all(&root).unwrap();
     let resources = Resources::new().unwrap();
-    let mut installer = Installer::new(root.join("packages"), resources.ledger.clone());
+    let mut installer = Installer::for_test_dir(&root, resources.ledger.clone());
     let path = root.join("candidate.irisplugin");
     std::fs::write(&path, package(b"invalid-module", "Invalid")).unwrap();
     assert!(Review::read(&path, &installer, &resources, &CancelToken::new()).is_err());
@@ -92,7 +92,7 @@ fn review_rejects_missing_and_incompatible_api_version_while_preserving_prior_ma
         std::env::temp_dir().join(format!("iris-v2-review-api-{}", random_identity().unwrap()));
     std::fs::create_dir_all(&root).unwrap();
     let resources = Resources::new().unwrap();
-    let mut installer = Installer::new(root.join("packages"), resources.ledger.clone());
+    let mut installer = Installer::for_test_dir(&root, resources.ledger.clone());
     let path = root.join("candidate.irisplugin");
 
     // Wasm that traps if compiled/executed is not needed; use a small valid module so
@@ -126,6 +126,7 @@ fn review_rejects_missing_and_incompatible_api_version_while_preserving_prior_ma
                 digest,
                 grants: BTreeSet::new(),
                 network: iris_api::v2::NetworkDeclaration::default(),
+                subtitle_transfer: None,
                 previous: None,
             },
         )

@@ -1,19 +1,51 @@
 //! System DNS lookup deduplication and bounded worker slots.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, ToSocketAddrs};
+use std::io;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::rt::{ThreadRole, budget, spawn_thread};
 
-use super::super::CONNECT_TIMEOUT;
+use super::super::{CONNECT_TIMEOUT, HttpPhase};
 use super::{HttpCancel, NetworkScope, remaining_timeout};
 
-type LookupResult = std::result::Result<Vec<IpAddr>, String>;
+enum LookupResult {
+    Addresses(Vec<IpAddr>),
+    Failed(io::ErrorKind),
+    AddressLimit,
+}
+
+impl LookupResult {
+    fn new(result: io::Result<impl Iterator<Item = SocketAddr>>) -> Self {
+        const MAX_ADDRESSES: usize = 64;
+        let addrs = match result {
+            Ok(addrs) => addrs,
+            Err(err) => return Self::Failed(err.kind()),
+        };
+        let ips: Vec<_> = addrs
+            .take(MAX_ADDRESSES + 1)
+            .map(|addr| addr.ip())
+            .collect();
+        if ips.len() > MAX_ADDRESSES {
+            Self::AddressLimit
+        } else {
+            Self::Addresses(ips)
+        }
+    }
+
+    fn for_waiter(&self) -> Result<Vec<IpAddr>> {
+        match self {
+            Self::Addresses(ips) => Ok(ips.clone()),
+            Self::Failed(kind) => Err(io::Error::from(*kind)).context(HttpPhase::DnsLookup),
+            Self::AddressLimit => bail!("system DNS result exceeds address limit"),
+        }
+    }
+}
 
 struct LookupState {
     result: Option<LookupResult>,
@@ -123,9 +155,7 @@ pub(super) fn resolve_system(
     let mut state = lookup.state.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
         if let Some(result) = state.result.as_ref() {
-            return result
-                .clone()
-                .map_err(|err| anyhow!("system DNS lookup failed: {err}"));
+            return result.for_waiter();
         }
         let left = remaining_timeout(cancel, Some(end), CONNECT_TIMEOUT)?;
         state = lookup
@@ -169,17 +199,7 @@ fn spawn_dns_lookup(
     spawn_thread(ThreadRole::SystemDnsWorker, move || {
         let _thread_guard = thread_guard;
         let _dns_reservation = dns_reservation;
-        let result = (hostname.as_str(), 0)
-            .to_socket_addrs()
-            .map_err(|err| err.to_string())
-            .and_then(|addrs| {
-                let ips: Vec<_> = addrs.take(65).map(|addr| addr.ip()).collect();
-                if ips.len() > 64 {
-                    Err("system DNS result exceeds address limit".into())
-                } else {
-                    Ok(ips)
-                }
-            });
+        let result = LookupResult::new((hostname.as_str(), 0).to_socket_addrs());
         {
             let mut state = worker.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.result = Some(result);
@@ -196,9 +216,37 @@ fn spawn_dns_lookup(
 
 #[cfg(test)]
 mod tests {
-    use super::{Lookup, LookupState, LookupWaiter};
+    use super::{HttpPhase, Lookup, LookupResult, LookupState, LookupWaiter};
+    use std::io;
+    use std::net::SocketAddr;
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn shared_lookup_preserves_resolver_error_kind_without_private_message() {
+        let error = io::Error::new(io::ErrorKind::TimedOut, "private.proxy.example");
+        let result = LookupResult::new(Err::<std::iter::Empty<SocketAddr>, _>(error));
+        for _ in 0..2 {
+            let err = result.for_waiter().unwrap_err();
+            assert_eq!(err.downcast_ref::<HttpPhase>(), Some(&HttpPhase::DnsLookup));
+            assert_eq!(
+                err.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::TimedOut
+            );
+            assert!(!format!("{err:#}").contains("private.proxy.example"));
+        }
+    }
+
+    #[test]
+    fn address_limit_is_not_a_resolver_failure() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        let valid = LookupResult::new(Ok(std::iter::repeat_n(addr, 64)));
+        assert_eq!(valid.for_waiter().unwrap().len(), 64);
+        let oversized = LookupResult::new(Ok(std::iter::repeat(addr)));
+        let err = oversized.for_waiter().unwrap_err();
+        assert!(err.downcast_ref::<HttpPhase>().is_none());
+        assert!(err.downcast_ref::<io::Error>().is_none());
+    }
 
     impl Lookup {
         fn current_deadline(&self) -> Instant {

@@ -3,19 +3,19 @@
 //! (click/wheel/side-button actions), and `Photo` (view defaults & filmstrip).
 
 use gpui::{
-    AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
+    AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
-use iris_app::WorkbenchDomainChanges;
+use iris_app::EqChannel;
 use iris_core::locale::UiLocale;
-use iris_core::settings::Settings;
+use iris_core::settings::{MAX_VIDEO_EQ, Settings};
 use iris_core::store::FolderSkip;
 
 use super::super::WindowShell;
 use super::super::kit::form::{
-    StepAvailability, chip_button, segmented, setting_row, stepper_box, toggle,
+    StepAvailability, chip_button, segmented, setting_row, stepper_box, stepper_for, toggle,
 };
-use super::super::kit::{hstack, section_label, tab_strip_item, vstack};
+use super::super::kit::{hstack, section_label, vstack};
 use super::super::state::PlaybackView;
 use super::super::strings::settings::{self as s_str, media as s_media};
 use super::super::views::model_listener;
@@ -43,40 +43,7 @@ impl WindowShell {
     }
 }
 
-// These commands toggle the latest setting, even when a second click arrives
-// before the previous change has been painted.
-fn wb_listener(
-    model: &Entity<WindowShell>,
-    mutate: impl Fn(&mut WindowShell) -> WorkbenchDomainChanges + 'static,
-) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
-    model_listener(model, move |this, _, _, cx| {
-        let wb = mutate(this);
-        this.apply_workbench_changes(wb, None, cx);
-    })
-}
-
-fn render_view_tabs(
-    model: &Entity<WindowShell>,
-    current: PlaybackView,
-    loc: UiLocale,
-    t: ThemeTokens,
-    cx: &App,
-) -> Div {
-    super::sub_view_strip_container(t).children(VIEWS.into_iter().map(|view| {
-        tab_strip_item(
-            ("playback-view", view as usize),
-            s_media::playback_view_label(loc, view),
-            None,
-            view == current,
-            t,
-            cx,
-        )
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(model_listener(model, move |this, _, w, cx| {
-            this.show_playback_view(view, w, cx);
-        }))
-    }))
-}
+use super::wb_listener;
 
 fn folder_skip_controls(
     model: &Entity<WindowShell>,
@@ -167,6 +134,86 @@ fn folder_skip_controls(
         }))
 }
 
+fn video_equalizer_section(
+    model: &Entity<WindowShell>,
+    s: &Settings,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) -> AnyElement {
+    let values = [
+        s.video_eq_brightness,
+        s.video_eq_contrast,
+        s.video_eq_saturation,
+        s.video_eq_gamma,
+    ];
+    let channels = EqChannel::ALL;
+    let rows = channels
+        .into_iter()
+        .zip(values)
+        .enumerate()
+        .map(|(index, (channel, value))| {
+            let id = [
+                "settings-eq-brightness",
+                "settings-eq-contrast",
+                "settings-eq-saturation",
+                "settings-eq-gamma",
+            ][index];
+            setting_row(
+                channel.label(loc),
+                if value == 0 {
+                    s_media::video_equalizer_original_value(loc)
+                } else {
+                    s_media::video_equalizer_adjusted_value(loc)
+                },
+                stepper_for(
+                    id,
+                    if value == 0 {
+                        "0".into()
+                    } else {
+                        format!("{value:+}")
+                    },
+                    StepAvailability::between(value, -MAX_VIDEO_EQ, MAX_VIDEO_EQ),
+                    value != 0,
+                    loc,
+                    t,
+                    cx,
+                    model_listener(model, move |this, _, _, cx| {
+                        let (out, changes) = this.app.step_video_eq(channel, -5);
+                        this.apply_playback_action(out, cx);
+                        this.apply_workbench_changes(changes, None, cx);
+                    }),
+                    model_listener(model, move |this, _, _, cx| {
+                        let (out, changes) = this.app.step_video_eq(channel, 5);
+                        this.apply_playback_action(out, cx);
+                        this.apply_workbench_changes(changes, None, cx);
+                    }),
+                    model_listener(model, move |this, _, _, cx| {
+                        let (out, changes) = this.app.set_video_eq(channel, 0);
+                        this.apply_playback_action(out, cx);
+                        this.apply_workbench_changes(changes, None, cx);
+                    }),
+                ),
+                t,
+            )
+        });
+
+    vstack(10.)
+        .w_full()
+        .pt(px(8.))
+        .border_t_1()
+        .border_color(t.line)
+        .child(section_label(s_media::video_equalizer_section(loc), t))
+        .child(
+            div()
+                .text_size(t.text_sm)
+                .text_color(t.text_faint)
+                .child(s_media::video_equalizer_hint(loc)),
+        )
+        .children(rows)
+        .into_any_element()
+}
+
 fn render_video_page(
     model: &Entity<WindowShell>,
     s: &Settings,
@@ -181,8 +228,12 @@ fn render_video_page(
     let (hw_t, hw_h) = s_media::hwdec_copy(loc);
     let (deint_t, deint_h) = s_media::deinterlace_copy(loc);
     let (res_t, res_h) = s_media::resume_playback_copy(loc);
+    let (simul_t, simul_h) = s_media::simultaneous_playback_copy(loc);
     let (spd_t, spd_h) = s_media::remember_speed_copy(loc);
+    let (hold_spd_t, hold_spd_h) = s_media::hold_right_speed_boost_copy(loc);
+    let (hold_rate_t, hold_rate_h) = s_media::hold_speed_boost_rate_copy(loc);
     let (subs_t, subs_h) = s_media::screenshot_subs_copy(loc);
+    let (clip_t, clip_h) = s_media::screenshot_copy_clipboard_copy(loc);
     let (fmt_t, fmt_h) = s_media::screenshot_format_copy(loc);
 
     vstack(14.)
@@ -239,6 +290,20 @@ fn render_video_page(
             t,
         ))
         .child(setting_row(
+            simul_t,
+            simul_h,
+            toggle(
+                "set-simultaneous-playback",
+                s.simultaneous_playback,
+                t,
+                None,
+                wb_listener(model, |this| {
+                    this.app.workbench_mut().toggle_simultaneous_playback()
+                }),
+            ),
+            t,
+        ))
+        .child(setting_row(
             spd_t,
             spd_h,
             toggle(
@@ -249,6 +314,36 @@ fn render_video_page(
                 wb_listener(model, |this| {
                     this.app.workbench_mut().toggle_remember_speed()
                 }),
+            ),
+            t,
+        ))
+        .child(setting_row(
+            hold_spd_t,
+            hold_spd_h,
+            toggle(
+                "set-hold-right-speed",
+                s.hold_right_speed_boost,
+                t,
+                None,
+                wb_listener(model, |this| {
+                    this.app.workbench_mut().toggle_hold_right_speed_boost()
+                }),
+            ),
+            t,
+        ))
+        .child(setting_row(
+            hold_rate_t,
+            hold_rate_h,
+            segmented(
+                "set-hold-speed-rate",
+                &s_media::hold_speed_boost_rate_options(),
+                s.hold_speed_boost_rate,
+                t,
+                model,
+                |this, val, _, cx| {
+                    let wb = this.app.workbench_mut().set_hold_speed_boost_rate(val);
+                    this.apply_workbench_changes(wb, None, cx);
+                },
             ),
             t,
         ))
@@ -287,6 +382,7 @@ fn render_video_page(
             ),
             t,
         ))
+        .child(video_equalizer_section(model, s, loc, t, cx))
         .child(section_label(s_media::video_screenshots_section(loc), t))
         .child(setting_row(
             subs_t,
@@ -298,6 +394,24 @@ fn render_video_page(
                 None,
                 wb_listener(model, |this| {
                     this.app.workbench_mut().toggle_screenshot_subs()
+                }),
+            ),
+            t,
+        ))
+        .child(setting_row(
+            clip_t,
+            if s.privacy_mode {
+                s_media::screenshot_copy_clipboard_privacy_hint(loc)
+            } else {
+                clip_h
+            },
+            toggle(
+                "set-shot-copy-clipboard",
+                s.screenshot_copy_clipboard,
+                t,
+                None,
+                wb_listener(model, |this| {
+                    this.app.workbench_mut().toggle_screenshot_copy_clipboard()
                 }),
             ),
             t,
@@ -558,6 +672,19 @@ pub(super) fn settings_playback(
 
     vstack(14.)
         .w_full()
-        .child(render_view_tabs(model, view, loc, t, cx))
+        .child(super::render_sub_view_tabs(
+            model,
+            super::SubViewTabStrip {
+                id_prefix: "playback-view",
+                views: &VIEWS,
+                current: view,
+                view_ix: |v| v as usize,
+                on_select: WindowShell::show_playback_view,
+            },
+            |v| s_media::playback_view_label(loc, v),
+            |_| None,
+            t,
+            cx,
+        ))
         .child(page)
 }

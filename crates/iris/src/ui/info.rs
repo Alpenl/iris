@@ -1,60 +1,61 @@
-//! Media details & playback stats inspector overlay (`I` / `⌘I`).
+//! Media details card (`I` / `⌘I`) and transparent on-screen Stats HUD (`Shift+I` / `⇧I`).
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, canvas, div, px,
+    App, CursorStyle, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px, rgba,
 };
 use iris_core::library::{Kind, format_size};
 use iris_core::locale::UiLocale;
 use iris_core::photo::ExifSummary;
-use iris_core::settings::Side;
+use iris_core::player::{MediaStats, PhotoFormat, format_photo_label};
+use iris_core::settings::{OsdAnchor, Side};
 
 use super::WindowShell;
-use super::kit::{Button, ellipsis_text, panel_header, tip, vstack};
+use super::kit::{Button, ellipsis_text, hstack, panel_header, tip, vstack};
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
 
 const MAX_PANEL_WIDTH: f32 = 330.;
+const MAX_STATS_HUD_WIDTH: f32 = 460.;
+const STATS_HUD_SCRIM: u32 = 0x090A0D6E;
+const STATS_HUD_LABEL: u32 = 0xC9D1D9CC;
+const STATS_HUD_VALUE: u32 = 0xF5F7FAFF;
 
-// A demuxer like jpeg_pipe identifies the format. Generic image2 and MOV
-// containers do not, so only name the encoding when the codec is all we know.
 fn photo_format(
     loc: UiLocale,
     file_format: &str,
     codec: &str,
 ) -> Option<(&'static str, &'static str)> {
-    let demuxer = file_format.trim().to_ascii_lowercase();
-    let name = match demuxer.strip_suffix("_pipe").unwrap_or(&demuxer) {
-        "jpeg" | "jpg" => "JPEG",
-        "png" => "PNG",
-        "apng" => "APNG",
-        "jxl" => "JPEG XL",
-        "dng" => "DNG",
-        "cr2" => "Canon CR2",
-        "arw" => "Sony ARW",
-        "nef" => "Nikon NEF",
-        "gif" => "GIF",
-        "webp" => "WebP",
-        "tiff" | "tif" => "TIFF",
-        "bmp" => "BMP",
-        "heic" => "HEIC",
-        "heif" => "HEIF",
-        "avif" => "AVIF",
-        _ => {
-            let encoding = match codec.trim().to_ascii_lowercase().as_str() {
-                "av1" | "alliance for open media av1" => "AV1",
-                "hevc" | "hevc (high efficiency video coding)" => "HEVC",
-                "mjpeg" | "motion jpeg" => "Motion JPEG",
-                "png" | "png (portable network graphics) image" => "PNG",
-                "webp" | "webp image" => "WebP",
-                _ => return None,
-            };
-            return Some((loc.pick("图像编码", "Image Codec"), encoding));
-        }
-    };
-    Some((loc.pick("格式", "Format"), name))
+    match format_photo_label(file_format, codec)? {
+        PhotoFormat::Container(name) => Some((loc.pick("格式", "Format"), name)),
+        PhotoFormat::Codec(encoding) => Some((loc.pick("图像编码", "Image Codec"), encoding)),
+    }
+}
+
+fn format_video_bitrate(bps: f64) -> String {
+    if bps >= 1_000_000. {
+        format!("{:.2} Mbps", bps / 1_000_000.)
+    } else {
+        format!("{:.0} kbps", bps / 1_000.)
+    }
+}
+
+fn format_dropped_frames(
+    loc: UiLocale,
+    vo_drops: Option<i64>,
+    decoder_drops: Option<i64>,
+) -> Option<String> {
+    if vo_drops.is_none() && decoder_drops.is_none() {
+        return None;
+    }
+    let vo = vo_drops.unwrap_or(0).max(0);
+    let dec = decoder_drops.unwrap_or(0).max(0);
+    Some(match loc {
+        UiLocale::ZhHans => format!("VO {vo} / 解码 {dec}"),
+        UiLocale::En => format!("VO {vo} / Decoder {dec}"),
+    })
 }
 
 fn reduced_photo_preview((w, h): (i64, i64), (pw, ph): (i64, i64)) -> bool {
@@ -137,29 +138,586 @@ fn stack_photo_details(panel_w: f32, font_size: f32) -> bool {
     panel_w - 22. < 18. * font_size
 }
 
-fn panel_on_left(side: Side, fullscreen: bool) -> bool {
-    (side == Side::Left) != fullscreen
+fn panel_on_left(side: Side) -> bool {
+    side == Side::Left
 }
 
-/// Space occupied by the inspector and any docked sidebar, in window coordinates.
-/// In a very narrow window leave feedback below the header instead of clipping it.
-pub(super) fn feedback_insets(m: &WindowShell, fullscreen: bool) -> Option<(f32, f32)> {
-    let width = m.chrome.last_viewport_w;
-    let sidebar = if m.docked_sidebar_open() {
-        m.effective_sidebar_width_for(width, false)
+/// Resolved anchor and optional horizontal insets `(left, right)` for top OSD/Toast pills
+/// so centered feedback (`+5s`, volume, etc.) stays truly centered across the viewport
+/// unless the Media Info card physically overlaps the pill zone (#319).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct FeedbackPlacement {
+    pub(super) anchor: OsdAnchor,
+    pub(super) insets: Option<(f32, f32)>,
+}
+
+fn resolve_feedback_placement(
+    preferred: OsdAnchor,
+    window_w: f32,
+    pill_top: f32,
+    pill_h: f32,
+    info_rect: Option<(f32, f32, f32, f32)>,
+) -> FeedbackPlacement {
+    let Some((ix, iy, iw, ih)) = info_rect else {
+        return FeedbackPlacement {
+            anchor: preferred,
+            insets: None,
+        };
+    };
+    let top_band_overlaps = iy < pill_top + pill_h + 6. && iy + ih > pill_top - 6.;
+    if !top_band_overlaps {
+        return FeedbackPlacement {
+            anchor: preferred,
+            insets: None,
+        };
+    }
+    const CENTER_HALF_RESERVE: f32 = 152.;
+    const CORNER_RESERVE: f32 = 280.;
+    const GAP: f32 = 12.;
+    const MIN_CLEAR_W: f32 = 192.;
+    match preferred {
+        OsdAnchor::TopCenter => {
+            let center_l = window_w * 0.5 - CENTER_HALF_RESERVE;
+            let center_r = window_w * 0.5 + CENTER_HALF_RESERVE;
+            if ix + iw > center_l && ix < center_r {
+                FeedbackPlacement {
+                    anchor: OsdAnchor::BottomCenter,
+                    insets: None,
+                }
+            } else {
+                FeedbackPlacement {
+                    anchor: OsdAnchor::TopCenter,
+                    insets: None,
+                }
+            }
+        }
+        OsdAnchor::TopLeft => {
+            if ix < 16. + CORNER_RESERVE && ix + iw > 16. {
+                let left = (ix + iw + GAP).max(16.);
+                if window_w - left - 16. >= MIN_CLEAR_W {
+                    FeedbackPlacement {
+                        anchor: OsdAnchor::TopLeft,
+                        insets: Some((left, 16.)),
+                    }
+                } else {
+                    FeedbackPlacement {
+                        anchor: OsdAnchor::BottomCenter,
+                        insets: None,
+                    }
+                }
+            } else {
+                FeedbackPlacement {
+                    anchor: OsdAnchor::TopLeft,
+                    insets: None,
+                }
+            }
+        }
+        OsdAnchor::TopRight => {
+            let corner_l = (window_w - 16. - CORNER_RESERVE).max(16.);
+            if ix + iw > corner_l && ix < window_w - 16. {
+                let right = (window_w - ix + GAP).max(16.);
+                if window_w - 16. - right >= MIN_CLEAR_W {
+                    FeedbackPlacement {
+                        anchor: OsdAnchor::TopRight,
+                        insets: Some((16., right)),
+                    }
+                } else {
+                    FeedbackPlacement {
+                        anchor: OsdAnchor::BottomCenter,
+                        insets: None,
+                    }
+                }
+            } else {
+                FeedbackPlacement {
+                    anchor: OsdAnchor::TopRight,
+                    insets: None,
+                }
+            }
+        }
+        OsdAnchor::BottomCenter => FeedbackPlacement {
+            anchor: OsdAnchor::BottomCenter,
+            insets: None,
+        },
+    }
+}
+
+pub(super) fn feedback_placement(
+    m: &WindowShell,
+    fullscreen: bool,
+    window: &Window,
+    pill_top: f32,
+    t: ThemeTokens,
+) -> FeedbackPlacement {
+    let preferred = m.app.effective_osd_anchor();
+    let inspecting = m.overlays.info_open
+        && m.playback_view().current_media_uri().is_some()
+        && !m.gallery_open()
+        && !(m.photo_open_failed() && !m.media_load_pending());
+    let window_w = f32::from(window.viewport_size().width);
+    if !inspecting {
+        return FeedbackPlacement {
+            anchor: preferred,
+            insets: None,
+        };
+    }
+    let info_rect = if let Some(b) = m.chrome.probes.info_bounds.get() {
+        let w = f32::from(b.size.width);
+        let h = f32::from(b.size.height);
+        (w > 0. && h > 0.).then_some((f32::from(b.origin.x), f32::from(b.origin.y), w, h))
+    } else {
+        let geom = compute_info_panel_geometry(m, fullscreen, window, t);
+        let pres = m.shell_presentation();
+        let left_sidebar = if m.docked_sidebar_open() && m.settings().directory_side == Side::Left {
+            m.docked_sidebar_width(window_w)
+        } else {
+            0.
+        };
+        let top_titlebar = if pres.titlebar == super::chrome::TitlebarState::Docked {
+            f32::from(t.titlebar_h)
+        } else {
+            0.
+        };
+        Some((
+            left_sidebar + geom.left,
+            top_titlebar + geom.top,
+            geom.panel_w,
+            geom.panel_h,
+        ))
+    };
+    resolve_feedback_placement(
+        preferred,
+        window_w,
+        pill_top,
+        f32::from(t.control_h_md),
+        info_rect,
+    )
+}
+
+const INFO_PANEL_PAD: f32 = 10.;
+const INFO_STACKED_GAP: f32 = 1.;
+
+struct InfoPanelData {
+    rows: Vec<(&'static str, String)>,
+    exif_rows: Vec<(&'static str, String)>,
+    is_photo: bool,
+    video_hdr: bool,
+    has_cached: bool,
+}
+
+fn build_media_info_rows(
+    stats: &MediaStats,
+    kind: Option<Kind>,
+    resolution: (i64, i64),
+    chapters: usize,
+    is_local: bool,
+    loc: UiLocale,
+) -> Vec<(&'static str, String)> {
+    let is_photo = kind == Some(Kind::Photo);
+    let mut rows: Vec<(&'static str, String)> = Vec::new();
+
+    if !stats.file_name.is_empty() && (!is_photo || show_photo_filename(&stats.file_name, is_local))
+    {
+        rows.push((loc.pick("文件", "File"), stats.file_name.clone()));
+    }
+    if stats.file_size > 0 {
+        rows.push((loc.pick("大小", "Size"), format_size(stats.file_size)));
+    }
+    if is_photo {
+        if let Some((label, format)) = photo_format(loc, &stats.file_format, &stats.video_codec) {
+            rows.push((label, format.into()));
+        }
+    } else if let Some(container) = stats.container_label() {
+        rows.push((loc.pick("容器", "Container"), container));
+    }
+    let (w, h) = resolution;
+    if w > 0 && h > 0 && kind != Some(Kind::Audio) {
+        let res_label = if is_photo {
+            photo_resolution(w, h)
+        } else {
+            format!("{w} × {h}")
+        };
+        rows.push((loc.pick("分辨率", "Resolution"), res_label));
+    }
+
+    match kind {
+        Some(Kind::Video) => {
+            append_video_info_rows(
+                &mut rows,
+                stats,
+                chapters,
+                stats.video_color_summary_text(),
+                loc,
+            );
+        }
+        Some(Kind::Audio) => {
+            append_audio_info_rows(&mut rows, stats, loc);
+        }
+        Some(Kind::Photo) | None => {}
+    }
+    rows
+}
+
+fn collect_info_panel_data(m: &WindowShell, loc: UiLocale) -> InfoPanelData {
+    let cached = m.playback().cached_stats();
+    let stats = cached.cloned().unwrap_or_default();
+    let kind = m.playback_view().kind();
+    let is_photo = kind == Some(Kind::Photo);
+    let mut exif_rows = Vec::new();
+    let video_hdr = kind == Some(Kind::Video) && stats.is_video_hdr();
+    let photo_size = is_photo
+        .then(|| m.playback_view().display_size())
+        .filter(|&(w, h)| w > 0 && h > 0);
+    let (w, h) = photo_size
+        .or(stats.resolution.filter(|&(w, h)| w > 0 && h > 0))
+        .unwrap_or_else(|| m.playback_view().display_size());
+    let chapters = m.playback_view().state().chapters.len();
+    let is_local = m.playback_view().current().is_some();
+    let mut rows = build_media_info_rows(&stats, kind, (w, h), chapters, is_local, loc);
+
+    if is_photo {
+        if reduced_photo_preview(
+            (w, h),
+            m.photos
+                .output_size()
+                .unwrap_or(m.playback_view().state().video_size),
+        ) {
+            rows.push((
+                loc.pick("显示", "Display"),
+                loc.pick(
+                    "缩小预览 · 按原图尺寸缩放",
+                    "Reduced preview · Zoom uses original dimensions",
+                )
+                .into(),
+            ));
+        }
+        if cached.is_some() {
+            rows.push((
+                loc.pick("色彩空间", "Color Space"),
+                stats
+                    .photo_colour
+                    .unwrap_or_else(|| loc.pick("sRGB (默认)", "sRGB (Default)"))
+                    .into(),
+            ));
+        }
+        if let Some(exif) = stats.photo_exif {
+            exif_rows = photo_exif_rows(loc, exif);
+        }
+    }
+
+    InfoPanelData {
+        rows,
+        exif_rows,
+        is_photo,
+        video_hdr,
+        has_cached: cached.is_some(),
+    }
+}
+
+fn append_video_info_rows(
+    rows: &mut Vec<(&'static str, String)>,
+    stats: &MediaStats,
+    chapters: usize,
+    video_color: Option<String>,
+    loc: UiLocale,
+) {
+    if let Some(codec) = stats.video_codec_label() {
+        rows.push((loc.pick("视频编码", "Video Codec"), codec));
+    }
+    if !stats.pixel_format.is_empty() {
+        rows.push((
+            loc.pick("像素格式", "Pixel Format"),
+            stats.pixel_format.clone(),
+        ));
+    }
+    if let Some(color) = video_color {
+        rows.push((loc.pick("色彩 / 动态范围", "Color / HDR"), color));
+    }
+    if let Some(fps) = stats.video_fps.filter(|v| v.is_finite() && *v > 0.) {
+        rows.push((loc.pick("帧率", "Frame Rate"), format!("{fps:.2} fps")));
+    }
+    if let Some(br) = stats
+        .video_stream_bitrate
+        .filter(|v| v.is_finite() && *v > 0.)
+    {
+        rows.push((
+            loc.pick("视频码率", "Video Bitrate"),
+            format_video_bitrate(br),
+        ));
+    }
+    if let Some(br) = stats.video_bitrate.filter(|v| v.is_finite() && *v > 0.) {
+        rows.push((
+            loc.pick("实时码率", "Live Bitrate"),
+            format_video_bitrate(br),
+        ));
+    }
+    rows.push((
+        loc.pick("解码器", "Decoder"),
+        if stats.hwdec.is_empty() || stats.hwdec == "no" {
+            loc.pick("软件解码", "Software").into()
+        } else {
+            match loc {
+                UiLocale::ZhHans => format!("硬件解码 ({})", stats.hwdec),
+                UiLocale::En => format!("Hardware ({})", stats.hwdec),
+            }
+        },
+    ));
+    if let Some(drops) =
+        format_dropped_frames(loc, stats.dropped_frames, stats.decoder_dropped_frames)
+    {
+        rows.push((loc.pick("丢帧", "Dropped Frames"), drops));
+    }
+    if let Some(mut audio) = stats.audio_codec_label() {
+        if !stats.audio_channels.is_empty() {
+            audio.push_str(&format!(" · {}", stats.audio_channels));
+        }
+        if let Some(sr) = stats.audio_sample_rate.filter(|v| *v > 0) {
+            audio.push_str(&format!(" · {:.1} kHz", sr as f64 / 1000.));
+        }
+        rows.push((loc.pick("音频", "Audio"), audio));
+    }
+    if chapters > 0 {
+        let ch_val = match loc {
+            UiLocale::ZhHans => format!("{chapters} 个"),
+            UiLocale::En => chapters.to_string(),
+        };
+        rows.push((loc.pick("章节", "Chapters"), ch_val));
+    }
+}
+
+fn append_audio_info_rows(
+    rows: &mut Vec<(&'static str, String)>,
+    stats: &MediaStats,
+    loc: UiLocale,
+) {
+    if let Some(codec) = stats.audio_codec_label() {
+        rows.push((loc.pick("音频编码", "Audio Codec"), codec));
+    }
+    if !stats.audio_channels.is_empty() {
+        rows.push((loc.pick("声道", "Channels"), stats.audio_channels.clone()));
+    }
+    if let Some(sr) = stats.audio_sample_rate.filter(|v| *v > 0) {
+        rows.push((
+            loc.pick("采样率", "Sample Rate"),
+            format!("{:.1} kHz", sr as f64 / 1000.),
+        ));
+    }
+    if let Some(br) = stats.audio_bitrate.filter(|v| v.is_finite() && *v > 0.) {
+        rows.push((
+            loc.pick("码率", "Bitrate"),
+            format!("{:.0} kbps", br / 1000.),
+        ));
+    }
+}
+
+struct InfoPanelGeometry {
+    side_margin: f32,
+    default_top: f32,
+    left: f32,
+    top: f32,
+    panel_w: f32,
+    panel_h: f32,
+    hud_max_w: f32,
+    max_h: f32,
+}
+
+fn clamp_info_panel_position(
+    raw: (f32, f32),
+    video_w: f32,
+    video_h: f32,
+    panel_w: f32,
+    panel_h: f32,
+    min_top: f32,
+    margin: f32,
+) -> (f32, f32) {
+    let max_x = (video_w - panel_w - margin).max(0.);
+    let min_x = margin.min(max_x);
+    let x = raw.0.clamp(min_x, max_x);
+    let clamped_h = panel_h.clamp(48., (video_h - min_top - margin).max(48.));
+    let max_y = (video_h - clamped_h - margin).max(min_top);
+    let y = raw.1.clamp(min_top, max_y);
+    (x, y)
+}
+
+struct InfoPanelViewportMetrics {
+    side_margin: f32,
+    video_w: f32,
+    video_h: f32,
+    panel_w: f32,
+    hud_max_w: f32,
+    measured_h: f32,
+    drag_min_top: f32,
+    default_top: f32,
+    bottom_reserve: f32,
+}
+
+fn info_panel_viewport_metrics(
+    m: &WindowShell,
+    fullscreen: bool,
+    window: &Window,
+    t: ThemeTokens,
+) -> InfoPanelViewportMetrics {
+    let vp = window.viewport_size();
+    let pres = m.shell_presentation();
+    let side_margin = if fullscreen {
+        FLOAT_GAP
+    } else {
+        crate::theme::SPACE_MD
+    };
+    let sidebar_w = m.docked_sidebar_width(f32::from(vp.width));
+    let video_w = (f32::from(vp.width) - sidebar_w).max(0.);
+    let docked_tb_h = if pres.titlebar == super::chrome::TitlebarState::Docked {
+        f32::from(t.titlebar_h)
     } else {
         0.
     };
-    let margin = if fullscreen { FLOAT_GAP } else { 12. };
-    let inset = sidebar + MAX_PANEL_WIDTH + 2. * margin;
-    if width - inset < 192. {
-        return None;
-    }
-    Some(if panel_on_left(m.settings().directory_side, fullscreen) {
-        (inset, 12.)
+    let dock_h = m.effective_dock_height(t);
+    let docked_dock_h = if pres.dock == super::chrome::DockState::Docked {
+        dock_h
     } else {
-        (12., inset)
-    })
+        0.
+    };
+    let video_h = (f32::from(vp.height) - docked_tb_h - docked_dock_h).max(0.);
+    let mut bottom_reserve = if pres.dock == super::chrome::DockState::Overlay {
+        dock_h + pres.floating_dock.margin_bottom
+    } else {
+        0.
+    };
+    if m.photo_filmstrip_visible() {
+        bottom_reserve += 52.;
+    }
+    let default_top = pres.inspector_top(fullscreen, &t);
+    let avail_w = (video_w - side_margin * 2.).max(0.);
+    let panel_w = avail_w.clamp(140., MAX_PANEL_WIDTH).min(video_w);
+    let hud_max_w = avail_w.clamp(160., MAX_STATS_HUD_WIDTH).min(video_w);
+    let measured_h = m
+        .chrome
+        .probes
+        .info_bounds
+        .get()
+        .map(|b| f32::from(b.size.height))
+        .filter(|h| h.is_finite() && *h > 0.)
+        .unwrap_or(260.);
+    let drag_min_top = if pres.titlebar == super::chrome::TitlebarState::OverlayHover {
+        f32::from(t.titlebar_h) + 4.
+    } else {
+        side_margin
+    };
+    InfoPanelViewportMetrics {
+        side_margin,
+        video_w,
+        video_h,
+        panel_w,
+        hud_max_w,
+        measured_h,
+        drag_min_top,
+        default_top,
+        bottom_reserve,
+    }
+}
+
+fn compute_info_panel_geometry(
+    m: &WindowShell,
+    fullscreen: bool,
+    window: &Window,
+    t: ThemeTokens,
+) -> InfoPanelGeometry {
+    let vp = info_panel_viewport_metrics(m, fullscreen, window, t);
+    let default_left = if panel_on_left(m.settings().directory_side) {
+        vp.side_margin.min((vp.video_w - vp.panel_w).max(0.))
+    } else {
+        (vp.video_w - vp.side_margin - vp.panel_w).max(0.)
+    };
+    let (left, top) = match m.overlays.info_pos {
+        Some(pos) => clamp_info_panel_position(
+            pos,
+            vp.video_w,
+            vp.video_h,
+            vp.panel_w,
+            vp.measured_h,
+            vp.drag_min_top,
+            vp.side_margin,
+        ),
+        None => (default_left, vp.default_top),
+    };
+    let upper_h = (vp.video_h - top - 4.).max(80.);
+    let reserve = if m.overlays.info_pos.is_some() {
+        vp.side_margin
+    } else {
+        vp.bottom_reserve + 12.
+    };
+    let max_h = (vp.video_h - top - reserve).clamp(80., upper_h);
+    let panel_h = vp.measured_h.min(max_h);
+    InfoPanelGeometry {
+        side_margin: vp.side_margin,
+        default_top: vp.default_top,
+        left,
+        top,
+        panel_w: vp.panel_w,
+        panel_h,
+        hud_max_w: vp.hud_max_w,
+        max_h,
+    }
+}
+
+pub(super) fn clamp_dragged_info_pos(
+    m: &WindowShell,
+    raw: (f32, f32),
+    window: &Window,
+    t: ThemeTokens,
+) -> (f32, f32) {
+    let vp = info_panel_viewport_metrics(m, m.is_fullscreen(), window, t);
+    clamp_info_panel_position(
+        raw,
+        vp.video_w,
+        vp.video_h,
+        vp.panel_w,
+        vp.measured_h,
+        vp.drag_min_top,
+        vp.side_margin,
+    )
+}
+
+fn render_info_detail_row(
+    (key, value): (&'static str, String),
+    is_photo: bool,
+    stacked: bool,
+    mono_font: SharedString,
+    t: ThemeTokens,
+) -> gpui::Div {
+    let value = if is_photo {
+        // Let GPUI wrap long filenames and metadata, including unbroken lens IDs.
+        div()
+            .min_w_0()
+            .overflow_hidden()
+            .child(value.replace(['\n', '\r', '\u{2028}', '\u{2029}'], " "))
+    } else {
+        ellipsis_text(value)
+    };
+    div()
+        .w_full()
+        .flex()
+        .when(stacked, |d| d.flex_col().gap(px(INFO_STACKED_GAP)))
+        .when(!stacked, |d| {
+            d.when(is_photo, |d| d.items_start())
+                .when(!is_photo, |d| d.items_baseline())
+                .justify_between()
+                .gap(px(crate::theme::SPACE_MD))
+        })
+        .text_size(t.text_sm)
+        .child(
+            div()
+                .flex_none()
+                .when(!stacked, |d| d.whitespace_nowrap())
+                .text_color(t.text_dim)
+                .child(key),
+        )
+        .child(
+            value
+                .when(stacked, |d| d.w_full())
+                .when(!stacked, |d| d.flex_1().text_right())
+                .font_family(mono_font)
+                .text_color(t.text),
+        )
 }
 
 pub(super) fn render_info_overlay(
@@ -172,218 +730,38 @@ pub(super) fn render_info_overlay(
     let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
     let mono_font = ThemeFonts::of(cx).mono;
-    let cached = m.playback().cached_stats();
-    let stats = cached.cloned().unwrap_or_default();
-    let kind = m.playback_view().kind();
-    let is_photo = kind == Some(Kind::Photo);
-    let mut exif_rows = Vec::new();
-    let video_color = stats.video_color_summary_text();
-    let video_hdr = kind == Some(Kind::Video) && stats.is_video_hdr();
-    let mut rows: Vec<(&'static str, String)> = Vec::new();
-
-    if !stats.file_name.is_empty()
-        && (!is_photo
-            || show_photo_filename(&stats.file_name, m.playback_view().current().is_some()))
-    {
-        rows.push((loc.pick("文件", "File"), stats.file_name));
-    }
-    if stats.file_size > 0 {
-        rows.push((loc.pick("大小", "Size"), format_size(stats.file_size)));
-    }
-    if is_photo {
-        if let Some((label, format)) = photo_format(loc, &stats.file_format, &stats.video_codec) {
-            rows.push((label, format.into()));
-        }
-    } else if !stats.file_format.is_empty() {
-        rows.push((loc.pick("容器", "Container"), stats.file_format));
-    }
-    let photo_size = is_photo
-        .then(|| m.playback_view().display_size())
-        .filter(|&(w, h)| w > 0 && h > 0);
-    let (w, h) = photo_size
-        .or(stats.resolution.filter(|&(w, h)| w > 0 && h > 0))
-        .unwrap_or_else(|| m.playback_view().display_size());
-    if w > 0 && h > 0 && kind != Some(Kind::Audio) {
-        let resolution = if is_photo {
-            photo_resolution(w, h)
-        } else {
-            format!("{w} × {h}")
-        };
-        rows.push((loc.pick("分辨率", "Resolution"), resolution));
-    }
-    match kind {
-        Some(Kind::Video) => {
-            if !stats.video_codec.is_empty() {
-                rows.push((loc.pick("视频编码", "Video Codec"), stats.video_codec));
-            }
-            if !stats.pixel_format.is_empty() {
-                rows.push((loc.pick("像素格式", "Pixel Format"), stats.pixel_format));
-            }
-            if let Some(color) = video_color {
-                rows.push((loc.pick("色彩 / 动态范围", "Color / HDR"), color));
-            }
-            if let Some(fps) = stats.video_fps.filter(|v| *v > 0.) {
-                rows.push((loc.pick("帧率", "Frame Rate"), format!("{fps:.2} fps")));
-            }
-            if let Some(br) = stats.video_bitrate.filter(|v| *v > 0.) {
-                rows.push((
-                    loc.pick("视频码率", "Video Bitrate"),
-                    format!("{:.2} Mbps", br / 1_000_000.),
-                ));
-            }
-            rows.push((
-                loc.pick("解码器", "Decoder"),
-                if stats.hwdec.is_empty() || stats.hwdec == "no" {
-                    loc.pick("软件解码", "Software").into()
-                } else {
-                    match loc {
-                        UiLocale::ZhHans => format!("硬件解码 ({})", stats.hwdec),
-                        UiLocale::En => format!("Hardware ({})", stats.hwdec),
-                    }
-                },
-            ));
-            if let Some(drops) = stats.dropped_frames {
-                rows.push((loc.pick("丢帧", "Dropped Frames"), drops.to_string()));
-            }
-            if !stats.audio_codec.is_empty() {
-                let mut audio = stats.audio_codec.to_ascii_uppercase();
-                if !stats.audio_channels.is_empty() {
-                    audio.push_str(&format!(" · {}", stats.audio_channels));
-                }
-                if let Some(sr) = stats.audio_sample_rate.filter(|v| *v > 0) {
-                    audio.push_str(&format!(" · {:.1} kHz", sr as f64 / 1000.));
-                }
-                rows.push((loc.pick("音频", "Audio"), audio));
-            }
-            let chapters = m.playback_view().state().chapters.len();
-            if chapters > 0 {
-                let ch_val = match loc {
-                    UiLocale::ZhHans => format!("{chapters} 个"),
-                    UiLocale::En => chapters.to_string(),
-                };
-                rows.push((loc.pick("章节", "Chapters"), ch_val));
-            }
-        }
-        Some(Kind::Audio) => {
-            if !stats.audio_codec.is_empty() {
-                rows.push((
-                    loc.pick("音频编码", "Audio Codec"),
-                    stats.audio_codec.to_ascii_uppercase(),
-                ));
-            }
-            if !stats.audio_channels.is_empty() {
-                rows.push((loc.pick("声道", "Channels"), stats.audio_channels));
-            }
-            if let Some(sr) = stats.audio_sample_rate.filter(|v| *v > 0) {
-                rows.push((
-                    loc.pick("采样率", "Sample Rate"),
-                    format!("{:.1} kHz", sr as f64 / 1000.),
-                ));
-            }
-            if let Some(br) = stats.audio_bitrate.filter(|v| *v > 0.) {
-                rows.push((
-                    loc.pick("码率", "Bitrate"),
-                    format!("{:.0} kbps", br / 1000.),
-                ));
-            }
-        }
-        Some(Kind::Photo) => {
-            if reduced_photo_preview(
-                (w, h),
-                m.photos
-                    .output_size()
-                    .unwrap_or(m.playback_view().state().video_size),
-            ) {
-                rows.push((
-                    loc.pick("显示", "Display"),
-                    loc.pick(
-                        "缩小预览 · 按原图尺寸缩放",
-                        "Reduced preview · Zoom uses original dimensions",
-                    )
-                    .into(),
-                ));
-            }
-            if cached.is_some() {
-                rows.push((
-                    loc.pick("色彩空间", "Color Space"),
-                    stats
-                        .photo_colour
-                        .unwrap_or_else(|| loc.pick("sRGB (默认)", "sRGB (Default)"))
-                        .into(),
-                ));
-            }
-            if let Some(exif) = stats.photo_exif {
-                exif_rows = photo_exif_rows(loc, exif);
-            }
-        }
-        None => {}
-    }
-
-    let vp = window.viewport_size();
-    let pres = m.shell_presentation();
-    let side_margin = if fullscreen { FLOAT_GAP } else { 12. };
-    let sidebar_w = m.docked_sidebar_width(f32::from(vp.width));
-    let video_w = (f32::from(vp.width) - sidebar_w).max(0.);
-    let docked_tb_h = if pres.titlebar == super::chrome::TitlebarState::Docked {
-        f32::from(t.titlebar_h)
-    } else {
-        0.
-    };
-    let dock_h = m.effective_dock_height(t);
-    let video_h = (f32::from(vp.height) - docked_tb_h).max(0.);
-    let mut bottom_reserve = if pres.has_media {
-        dock_h + pres.floating_dock.margin_bottom
-    } else {
-        0.
-    };
-    if m.photo_filmstrip_visible() {
-        bottom_reserve += 52.;
-    }
-    let top = pres.inspector_top(fullscreen, &t);
-    let panel_w = (video_w - side_margin * 2.)
-        .clamp(140., MAX_PANEL_WIDTH)
-        .min(video_w);
-    let upper_h = (video_h - top - 4.).max(80.);
-    let max_h = (video_h - top - bottom_reserve - 12.).clamp(80., upper_h);
-    let stacked = is_photo && stack_photo_details(panel_w, f32::from(t.text_sm));
-    let row_gap = if is_photo { 4. } else { 6. };
-    let detail_row = |(key, value): (&'static str, String)| {
-        let value = if is_photo {
-            // Let GPUI wrap long filenames and metadata, including unbroken lens IDs.
-            div()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .child(value.replace(['\n', '\r', '\u{2028}', '\u{2029}'], " "))
-        } else {
-            ellipsis_text(value)
-        };
-        div()
-            .w_full()
-            .flex()
-            .when(stacked, |d| d.flex_col().gap(px(1.)))
-            .when(!stacked, |d| {
-                d.when(is_photo, |d| d.items_start())
-                    .when(!is_photo, |d| d.items_baseline())
-                    .justify_between()
-                    .gap(px(12.))
-            })
-            .text_size(t.text_sm)
-            .child(
-                div()
-                    .flex_none()
-                    .when(!stacked, |d| d.whitespace_nowrap())
-                    .text_color(t.text_dim)
-                    .child(key),
-            )
-            .child(
-                value
-                    .when(stacked, |d| d.w_full())
-                    .when(!stacked, |d| d.flex_1().text_right())
-                    .font_family(mono_font.clone())
-                    .text_color(t.text),
-            )
-    };
+    let data = collect_info_panel_data(m, loc);
+    let geom = compute_info_panel_geometry(m, fullscreen, window, t);
+    let stacked = data.is_photo && stack_photo_details(geom.panel_w, f32::from(t.text_sm));
+    let row_gap = if data.is_photo { 4. } else { 6. };
     let info_slot = m.chrome.probes.info_bounds.clone();
+    let pinned = m.overlays.info_pinned;
+    let dragging = m.overlays.info_drag.is_some();
+    let cur_left = geom.left;
+    let cur_top = geom.top;
+    let pin_btn = Button::icon(
+        "info-pin",
+        if pinned { Icon::PinFill } else { Icon::Pin },
+        t,
+    )
+    .selected(pinned)
+    .accent_when_selected(true)
+    .tooltip(tip(
+        if pinned {
+            loc.pick(
+                "取消固定（按 Esc 可关闭）",
+                "Unpin Panel (Allow Esc to Close)",
+            )
+        } else {
+            loc.pick("固定面板（按 Esc 不关闭）", "Pin Panel (Keep Open on Esc)")
+        },
+        None,
+    ))
+    .on_click(model_listener(model, |this, _, _, cx| {
+        this.overlays.info_pinned = !this.overlays.info_pinned;
+        this.wake_cursor(cx);
+        this.notify_ui(cx);
+    }));
     let close_btn = Button::icon("info-close", Icon::Close, t)
         .tooltip(tip(
             loc.pick("关闭详情", "Close Info"),
@@ -391,17 +769,64 @@ pub(super) fn render_info_overlay(
         ))
         .on_click(model_listener(model, |this, _, _, cx| {
             this.overlays.info_open = false;
+            this.overlays.info_drag = None;
             this.wake_cursor(cx);
             this.notify_ui(cx);
         }));
-    let place_left = panel_on_left(m.settings().directory_side, fullscreen);
-    let panel_box = div()
+    let header_actions = hstack(2.)
+        .child(pin_btn)
+        .child(close_btn)
+        .into_any_element();
+    let is_photo = data.is_photo;
+    let exif_rows = data.exif_rows;
+    let has_cached = data.has_cached;
+
+    let header = panel_header(
+        m.info_label(),
+        if is_photo && !stacked && m.image_geometry_ready() {
+            Some(m.photo_zoom_label(window.scale_factor() as f64).into())
+        } else {
+            data.video_hdr.then(|| SharedString::from("HDR"))
+        },
+        Some(header_actions),
+        t,
+        cx,
+    )
+    .id("media-info-header")
+    .cursor(if dragging {
+        CursorStyle::ClosedHand
+    } else {
+        CursorStyle::OpenHand
+    })
+    .on_mouse_down(
+        MouseButton::Left,
+        model_listener(model, move |this, ev: &gpui::MouseDownEvent, _, cx| {
+            cx.stop_propagation();
+            if ev.click_count >= 2 {
+                this.overlays.info_pos = None;
+                this.overlays.info_drag = None;
+                this.wake_cursor(cx);
+                this.notify_ui(cx);
+                return;
+            }
+            this.overlays.info_drag = Some((
+                f32::from(ev.position.x),
+                f32::from(ev.position.y),
+                cur_left,
+                cur_top,
+            ));
+            this.notify_ui(cx);
+        }),
+    );
+
+    div()
         .id("media-info")
         .absolute()
-        .top(px(top))
-        .w(px(panel_w))
-        .max_w(px(panel_w))
-        .max_h(px(max_h))
+        .left(px(geom.left))
+        .top(px(geom.top))
+        .w(px(geom.panel_w))
+        .max_w(px(geom.panel_w))
+        .max_h(px(geom.max_h))
         .flex()
         .flex_col()
         .rounded(t.radius_lg)
@@ -411,24 +836,14 @@ pub(super) fn render_info_overlay(
         .border_color(t.line_strong)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-        .child(panel_header(
-            m.info_label(),
-            if is_photo && !stacked && m.image_geometry_ready() {
-                Some(m.photo_zoom_label(window.scale_factor() as f64).into())
-            } else {
-                video_hdr.then(|| SharedString::from("HDR"))
-            },
-            Some(close_btn),
-            t,
-            cx,
-        ))
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .child(header)
         .child(
             div()
                 .id("media-info-scroll")
                 .track_scroll(&m.overlays.info_scroll)
                 .flex_1()
-                .min_h(px(0.))
+                .min_h_0()
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
@@ -436,13 +851,15 @@ pub(super) fn render_info_overlay(
                     vstack(row_gap)
                         .w_full()
                         .flex_none()
-                        .p(px(10.))
-                        .children(rows.into_iter().map(detail_row)),
+                        .p(px(INFO_PANEL_PAD))
+                        .children(data.rows.into_iter().map(|r| {
+                            render_info_detail_row(r, is_photo, stacked, mono_font.clone(), t)
+                        })),
                 )
                 .when(is_photo, |d| {
                     let heading = if !exif_rows.is_empty() {
                         "EXIF"
-                    } else if cached.is_none() && !m.playback_view().is_failed() {
+                    } else if !has_cached && !m.playback_view().is_failed() {
                         loc.pick("正在读取照片信息…", "Reading photo info…")
                     } else {
                         loc.pick("没有可用的 EXIF 信息", "No EXIF details available")
@@ -451,7 +868,7 @@ pub(super) fn render_info_overlay(
                         vstack(row_gap)
                             .w_full()
                             .flex_none()
-                            .p(px(10.))
+                            .p(px(INFO_PANEL_PAD))
                             .border_t_1()
                             .border_color(t.line)
                             .child(
@@ -460,7 +877,9 @@ pub(super) fn render_info_overlay(
                                     .text_size(t.text_sm)
                                     .child(heading),
                             )
-                            .children(exif_rows.into_iter().map(detail_row)),
+                            .children(exif_rows.into_iter().map(|r| {
+                                render_info_detail_row(r, is_photo, stacked, mono_font.clone(), t)
+                            })),
                     )
                 })
                 .when_some(
@@ -477,13 +896,62 @@ pub(super) fn render_info_overlay(
                 .absolute()
                 .inset_0()
                 .size_full(),
-        );
+        )
+}
 
-    if place_left {
-        panel_box.left(px(side_margin))
-    } else {
-        panel_box.right(px(side_margin))
+/// Renders a lightweight, non-interactive, click-through top-left text-only stats HUD
+/// directly over the media viewport, sharing the single-source `MediaStats` formatter.
+pub(super) fn render_stats_hud_overlay(
+    model: &Entity<WindowShell>,
+    fullscreen: bool,
+    window: &Window,
+    cx: &App,
+) -> Option<impl IntoElement> {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let t = ThemeTokens::of(cx);
+    let mono_font = ThemeFonts::of(cx).mono;
+    let data = collect_info_panel_data(m, loc);
+    if data.rows.is_empty() {
+        return None;
     }
+    let geom = compute_info_panel_geometry(m, fullscreen, window, t);
+    let label_color = rgba(STATS_HUD_LABEL);
+    let value_color = rgba(STATS_HUD_VALUE);
+
+    // Intentionally omit `.occlude()`, mouse listeners, and scroll handlers so all
+    // clicks, drags, right-clicks, and wheel events pass straight through to `#video`.
+    Some(
+        vstack(3.)
+            .absolute()
+            .top(px(geom.default_top))
+            .left(px(geom.side_margin))
+            .max_w(px(geom.hud_max_w))
+            .max_h(px(geom.max_h))
+            .overflow_hidden()
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(t.radius_md)
+            .bg(rgba(STATS_HUD_SCRIM))
+            .font_family(mono_font)
+            .text_size(t.text_xs)
+            .children(data.rows.into_iter().map(move |(key, value)| {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_color(label_color)
+                            .child(key),
+                    )
+                    .child(ellipsis_text(value).text_color(value_color))
+            })),
+    )
 }
 
 #[cfg(test)]
@@ -614,5 +1082,209 @@ mod tests {
         }
         assert!(!stack_photo_details(260., 12.));
         assert!(stack_photo_details(260., 15.));
+    }
+
+    #[test]
+    fn video_info_rows_normalize_container_codec_bitrate_split_and_drop_split() {
+        use super::{build_media_info_rows, format_dropped_frames, format_video_bitrate};
+        use iris_core::library::Kind;
+        use iris_core::player::MediaStats;
+
+        assert_eq!(format_video_bitrate(47_600_000.), "47.60 Mbps");
+        assert_eq!(format_video_bitrate(850_000.), "850 kbps");
+
+        let mp4_stats = MediaStats {
+            file_name: "NARAKA  BLADEPOINT 2024.10.24 - 14.27.26.01.mp4".into(),
+            file_size: 534 * 1024 * 1024,
+            file_format: "mov,mp4,m4a,3gp,3g2,mj2".into(),
+            resolution: Some((1920, 1080)),
+            video_codec: "h264".into(),
+            video_fps: Some(60.0),
+            video_stream_bitrate: Some(47_600_000.),
+            video_bitrate: Some(50_870_000.),
+            pixel_format: "d3d11".into(),
+            video_primaries: "bt.601-625".into(),
+            video_gamma: "bt.1886".into(),
+            hwdec: "d3d11va".into(),
+            dropped_frames: Some(12),
+            decoder_dropped_frames: Some(0),
+            audio_codec: "aac".into(),
+            audio_channels: "stereo".into(),
+            audio_sample_rate: Some(48_000),
+            ..Default::default()
+        };
+
+        for loc in [UiLocale::ZhHans, UiLocale::En] {
+            let rows =
+                build_media_info_rows(&mp4_stats, Some(Kind::Video), (1920, 1080), 0, true, loc);
+            let get = |zh: &'static str, en: &'static str| {
+                let key = loc.pick(zh, en);
+                rows.iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.as_str())
+            };
+            assert_eq!(get("容器", "Container"), Some("MP4"));
+            assert_eq!(get("视频编码", "Video Codec"), Some("H.264"));
+            assert_eq!(get("视频码率", "Video Bitrate"), Some("47.60 Mbps"));
+            assert_eq!(get("实时码率", "Live Bitrate"), Some("50.87 Mbps"));
+            assert_eq!(
+                get("丢帧", "Dropped Frames"),
+                Some(loc.pick("VO 12 / 解码 0", "VO 12 / Decoder 0"))
+            );
+            assert_eq!(get("音频", "Audio"), Some("AAC · stereo · 48.0 kHz"));
+        }
+
+        // MKV without static container track bitrate must label live packet bitrate explicitly
+        // as Live Bitrate (never generic Video Bitrate).
+        let mkv_stats = MediaStats {
+            file_name: "movie.mkv".into(),
+            file_format: "matroska,webm".into(),
+            video_codec: "hevc".into(),
+            video_stream_bitrate: None,
+            video_bitrate: Some(12_340_000.),
+            dropped_frames: Some(0),
+            decoder_dropped_frames: Some(0),
+            audio_codec: "opus".into(),
+            audio_channels: "5.1".into(),
+            audio_sample_rate: Some(48_000),
+            ..Default::default()
+        };
+        for loc in [UiLocale::ZhHans, UiLocale::En] {
+            let rows =
+                build_media_info_rows(&mkv_stats, Some(Kind::Video), (3840, 2160), 2, true, loc);
+            let get = |zh: &'static str, en: &'static str| {
+                let key = loc.pick(zh, en);
+                rows.iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.as_str())
+            };
+            assert_eq!(get("容器", "Container"), Some("MKV"));
+            assert_eq!(get("视频编码", "Video Codec"), Some("H.265 (HEVC)"));
+            assert_eq!(get("视频码率", "Video Bitrate"), None);
+            assert_eq!(get("实时码率", "Live Bitrate"), Some("12.34 Mbps"));
+            assert_eq!(
+                get("丢帧", "Dropped Frames"),
+                Some(loc.pick("VO 0 / 解码 0", "VO 0 / Decoder 0"))
+            );
+            assert_eq!(get("音频", "Audio"), Some("Opus · 5.1 · 48.0 kHz"));
+        }
+
+        // Dropped frames omitted when neither VO nor decoder counter is available.
+        assert_eq!(format_dropped_frames(UiLocale::ZhHans, None, None), None);
+        assert_eq!(
+            format_dropped_frames(UiLocale::ZhHans, Some(3), Some(2)).as_deref(),
+            Some("VO 3 / 解码 2")
+        );
+        assert_eq!(
+            format_dropped_frames(UiLocale::En, Some(-1), Some(4)).as_deref(),
+            Some("VO 0 / Decoder 4")
+        );
+    }
+
+    #[test]
+    fn info_panel_stays_on_same_side_in_fullscreen_and_clamps_dragged_position() {
+        use super::{clamp_info_panel_position, panel_on_left};
+        use iris_core::settings::Side;
+
+        // Default side matches windowed & fullscreen consistently (#319).
+        assert!(panel_on_left(Side::Left));
+        assert!(!panel_on_left(Side::Right));
+
+        // Dragging outside the viewport clamps cleanly inside margins.
+        assert_eq!(
+            clamp_info_panel_position((-100., -50.), 1920., 1080., 330., 300., 48., 12.),
+            (12., 48.)
+        );
+        assert_eq!(
+            clamp_info_panel_position((3000., 2000.), 1920., 1080., 330., 300., 48., 12.),
+            (1578., 768.)
+        );
+        assert_eq!(
+            clamp_info_panel_position((600., 320.), 1920., 1080., 330., 300., 48., 12.),
+            (600., 320.)
+        );
+    }
+
+    #[test]
+    fn top_center_osd_stays_centered_when_info_card_does_not_overlap_center() {
+        use super::{FeedbackPlacement, resolve_feedback_placement};
+        use iris_core::settings::OsdAnchor;
+
+        // 2560px fullscreen & 1654px windowed with top-left 330px card: TopCenter stays
+        // truly centered with symmetric margins (no crooked inset).
+        for (window_w, info_x) in [(2560., 20.), (1654., 12.), (1280., 12.)] {
+            assert_eq!(
+                resolve_feedback_placement(
+                    OsdAnchor::TopCenter,
+                    window_w,
+                    50.,
+                    28.,
+                    Some((info_x, 56., 330., 340.)),
+                ),
+                FeedbackPlacement {
+                    anchor: OsdAnchor::TopCenter,
+                    insets: None,
+                },
+                "window_w={window_w} must keep TopCenter OSD truly centered"
+            );
+        }
+
+        // Narrow window or card dragged onto top-center drops cleanly to BottomCenter (still centered).
+        assert_eq!(
+            resolve_feedback_placement(
+                OsdAnchor::TopCenter,
+                800.,
+                50.,
+                28.,
+                Some((12., 56., 330., 340.)),
+            ),
+            FeedbackPlacement {
+                anchor: OsdAnchor::BottomCenter,
+                insets: None,
+            }
+        );
+        assert_eq!(
+            resolve_feedback_placement(
+                OsdAnchor::TopCenter,
+                1920.,
+                50.,
+                28.,
+                Some((800., 48., 330., 340.)),
+            ),
+            FeedbackPlacement {
+                anchor: OsdAnchor::BottomCenter,
+                insets: None,
+            }
+        );
+
+        // Card dragged lower than the top pill band never displaces TopCenter.
+        assert_eq!(
+            resolve_feedback_placement(
+                OsdAnchor::TopCenter,
+                800.,
+                50.,
+                28.,
+                Some((200., 200., 330., 340.)),
+            ),
+            FeedbackPlacement {
+                anchor: OsdAnchor::TopCenter,
+                insets: None,
+            }
+        );
+
+        // TopLeft anchor clears a top-left card cleanly when room permits.
+        assert_eq!(
+            resolve_feedback_placement(
+                OsdAnchor::TopLeft,
+                1280.,
+                50.,
+                28.,
+                Some((12., 56., 330., 340.)),
+            ),
+            FeedbackPlacement {
+                anchor: OsdAnchor::TopLeft,
+                insets: Some((354., 16.)),
+            }
+        );
     }
 }

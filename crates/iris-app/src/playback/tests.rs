@@ -13,22 +13,24 @@ use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{
     AspectMode, AudioDevice, Chapter, Command, MediaStats, PlaybackState, PlayerActionError,
-    SessionEvent, Track, TrackKind,
+    ScreenshotCompletion, SessionEvent, Track, TrackKind,
 };
 use iris_core::settings::{
-    AssOverride, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, OnEof, PhotoDefault, Settings,
-    VideoEqProfile,
+    AssOverride, AudioChannelsMode, AudioEqPreset, BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME,
+    DeinterlaceMode, OnEof, PhotoDefault, Settings, VideoEqProfile,
 };
 
 use super::{
-    EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PendingSubtitles,
-    PlaybackDomainChanges, PlaybackOrchestrator, STATS_REFRESH_INTERVAL, SessionPort,
-    SubtitleFlushOutcome, VOLUME_ANNOUNCE_WINDOW, WindowShutdownCoordinator,
-    should_prevent_display_sleep, should_recover_after_gpu_reset, split_open_paths,
+    CompletedScreenshot, EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot,
+    PendingSubtitles, PlaybackClaimState, PlaybackDomainChanges, PlaybackOrchestrator,
+    STATS_REFRESH_INTERVAL, SessionPort, SubtitleFlushOutcome, VOLUME_ANNOUNCE_WINDOW,
+    WindowShutdownCoordinator, is_actively_playing, should_prevent_display_sleep,
+    should_recover_after_gpu_reset, split_open_paths,
 };
 
 struct FakeSession {
     state: PlaybackState,
+    loaded: bool,
     kind: Option<Kind>,
     local_path: Option<PathBuf>,
     uri: Option<String>,
@@ -45,14 +47,17 @@ struct FakeSession {
     fail_next: Option<PlayerActionError>,
     fail_subtitle_name: Option<String>,
     failed: bool,
+    async_pause: bool,
     shutdowns: Cell<usize>,
+    next_screenshot_id: u64,
+    pending_screenshots: Vec<(u64, PathBuf)>,
+    completed_screenshots: Vec<ScreenshotCompletion>,
 }
 
 impl Default for FakeSession {
     fn default() -> Self {
         Self {
             state: PlaybackState {
-                loaded: true,
                 duration: 180.0,
                 time_pos: 20.0,
                 volume: 80.0,
@@ -61,6 +66,7 @@ impl Default for FakeSession {
                 hwdec: "d3d11va".into(),
                 ..Default::default()
             },
+            loaded: true,
             kind: Some(Kind::Video),
             local_path: None,
             uri: None,
@@ -81,7 +87,11 @@ impl Default for FakeSession {
             fail_next: None,
             fail_subtitle_name: None,
             failed: false,
+            async_pause: false,
             shutdowns: Cell::new(0),
+            next_screenshot_id: 0,
+            pending_screenshots: Vec::new(),
+            completed_screenshots: Vec::new(),
         }
     }
 }
@@ -95,6 +105,10 @@ impl SessionPort for FakeSession {
 
     fn state(&self) -> &PlaybackState {
         &self.state
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded
     }
 
     fn kind(&self) -> Option<Kind> {
@@ -161,7 +175,7 @@ impl SessionPort for FakeSession {
     fn apply_update<'a>(&mut self, ev: &'a SessionEvent) -> Option<&'a SessionEvent> {
         match ev {
             SessionEvent::Loaded => {
-                self.state.loaded = true;
+                self.loaded = true;
                 self.state.ended = false;
             }
             SessionEvent::Paused(p) => self.state.paused = *p,
@@ -198,6 +212,20 @@ impl SessionPort for FakeSession {
             SessionEvent::SecondarySubtitles(vis) => self.state.secondary_subs_visible = *vis,
             SessionEvent::AudioDelay(d) => self.state.audio_delay = *d,
             SessionEvent::SubPos(pos) => self.state.sub_pos = *pos,
+            SessionEvent::CommandReply { id, error } => {
+                if let Some(pos) = self
+                    .pending_screenshots
+                    .iter()
+                    .position(|(rid, _)| rid == id)
+                {
+                    let (rid, path) = self.pending_screenshots.remove(pos);
+                    self.completed_screenshots.push(ScreenshotCompletion {
+                        id: rid,
+                        path,
+                        error: (*error < 0).then_some(*error),
+                    });
+                }
+            }
             _ => {}
         }
         Some(ev)
@@ -213,16 +241,24 @@ impl SessionPort for FakeSession {
         }
         match &command {
             Command::CycleAbLoop => self.commands.push("CycleAbLoop".into()),
+            Command::SetAbLoop { start, end } => {
+                self.commands
+                    .push(format!("SetAbLoop({start:.3},{end:.3})"));
+            }
             Command::ClearAbLoop => self.commands.push("ClearAbLoop".into()),
             Command::TogglePlayback => {
-                self.state.paused = !self.state.paused;
-                self.state.ended = false;
+                if !self.async_pause {
+                    self.state.paused = !self.state.paused;
+                    self.state.ended = false;
+                }
                 self.commands.push("TogglePlayback".into());
             }
             Command::SetPaused(p) => {
-                self.state.paused = *p;
-                if !*p {
-                    self.state.ended = false;
+                if !self.async_pause {
+                    self.state.paused = *p;
+                    if !*p {
+                        self.state.ended = false;
+                    }
                 }
                 self.commands.push(format!("SetPaused({p})"));
             }
@@ -297,8 +333,8 @@ impl SessionPort for FakeSession {
                 ));
             }
             Command::SetVolume(v) => {
-                self.state.volume = *v;
-                if *v > 0. && self.state.muted {
+                self.state.volume = v.clamp(0., self.state.max_volume.max(DEFAULT_MAX_VOLUME));
+                if self.state.volume > 0. && self.state.muted {
                     self.state.muted = false;
                 }
                 self.commands.push(format!("SetVolume({v})"));
@@ -353,7 +389,14 @@ impl SessionPort for FakeSession {
                 self.commands.push(format!("AudioDelayBy({d:.2})"));
             }
             Command::SetVolumeBoost(en) => {
-                self.state.max_volume = if *en { 150. } else { 100. };
+                self.state.max_volume = if *en {
+                    BOOST_MAX_VOLUME
+                } else {
+                    DEFAULT_MAX_VOLUME
+                };
+                if !*en && self.state.volume > DEFAULT_MAX_VOLUME {
+                    self.state.volume = DEFAULT_MAX_VOLUME;
+                }
                 self.commands.push(format!("SetVolumeBoost({en})"));
             }
             Command::SetAudioPitchCorrection(en) => {
@@ -393,6 +436,21 @@ impl SessionPort for FakeSession {
 
     fn recover_unloaded_after_gpu_reset(&mut self, _settings: &Settings, zoom: f64, pan: [f64; 2]) {
         self.recovered.push((zoom, pan));
+    }
+
+    fn request_screenshot(&mut self, path: PathBuf, with_subs: bool) -> Result<u64> {
+        self.execute(Command::Screenshot {
+            path: path.clone(),
+            with_subs,
+        })?;
+        self.next_screenshot_id += 1;
+        let id = self.next_screenshot_id;
+        self.pending_screenshots.push((id, path));
+        Ok(id)
+    }
+
+    fn take_completed_screenshots(&mut self) -> Vec<ScreenshotCompletion> {
+        std::mem::take(&mut self.completed_screenshots)
     }
 
     fn shutdown(&self) {
@@ -474,7 +532,7 @@ fn speed_ab_loop_seek_sub_delay_and_transform_actions_cover_success_and_failure_
     // 7. Command failure path surfaces `error` cleanly without mutating deferred announce flags
     ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
     assert!(ctrl.adjust_volume_by(5.0, t0).is_err());
-    assert!(ctrl.announce_volume.is_none());
+    assert!(ctrl.deferred_osd.volume.is_none());
 }
 
 #[test]
@@ -530,7 +588,7 @@ fn photo_repeats_skip_stale_preparation_without_delaying_first_or_mixed_opens() 
     assert_eq!(ctrl.pending_path_for(last), Some(next));
     assert!(ctrl.accept_prepared_load(last));
     assert!(ctrl.pending_path_for(last).is_none());
-    ctrl.session_mut().state.loaded = false;
+    ctrl.session_mut().loaded = false;
     assert!(ctrl.should_coalesce_photo_open(next));
     assert!(!ctrl.should_coalesce_photo_open(video));
     ctrl.session_mut().local_path = None;
@@ -556,7 +614,7 @@ fn photo_loading_indicator_survives_decode_and_cannot_leak_between_generations()
     );
     let prepare = ctrl.begin_local_load(Some("a.heic".into()));
     assert!(ctrl.accept_prepared_load(prepare));
-    ctrl.session_mut().state.loaded = false;
+    ctrl.session_mut().loaded = false;
     let opening = ctrl.load_generation();
     assert!(!ctrl.maybe_show_loading_indicator(prepare));
     assert!(!ctrl.loading_visible());
@@ -575,7 +633,7 @@ fn photo_loading_indicator_survives_decode_and_cannot_leak_between_generations()
     deliver(&mut ctrl, SessionEvent::Loaded, true);
     assert!(ctrl.loading_visible());
     assert!(ctrl.accept_prepared_load(next));
-    ctrl.session_mut().state.loaded = false;
+    ctrl.session_mut().loaded = false;
     assert!(!ctrl.maybe_show_loading_indicator(opening));
     assert!(ctrl.maybe_show_loading_indicator(ctrl.load_generation()));
     ctrl.session_mut().failed = true;
@@ -590,8 +648,9 @@ fn photo_slideshow_holds_through_decode_but_can_pass_a_failed_photo() {
 
     let mut slides = SlideshowState::new();
     assert!(slides.toggle());
+    let empty_revs = std::collections::BTreeMap::new();
     let mut tick = |session: &FakeSession| {
-        let view = super::PlaybackView::new(session, UiLocale::En);
+        let view = super::PlaybackView::new(session, UiLocale::En, false, &empty_revs);
         slides.on_tick(
             slides.generation(),
             SlideshowContext {
@@ -607,11 +666,11 @@ fn photo_slideshow_holds_through_decode_but_can_pass_a_failed_photo() {
         kind: Some(Kind::Photo),
         ..Default::default()
     };
-    session.state.loaded = false;
+    session.loaded = false;
     assert_eq!(tick(&session), SlideshowTick::Hold(Duration::from_secs(5)));
-    session.state.loaded = true;
+    session.loaded = true;
     assert_eq!(tick(&session), SlideshowTick::Advance);
-    session.state.loaded = false;
+    session.loaded = false;
     session.failed = true;
     assert_eq!(tick(&session), SlideshowTick::Advance);
 }
@@ -626,7 +685,7 @@ fn photo_stats_wait_for_the_new_local_image_and_discard_the_old_cache() {
     let session = ctrl.session_mut();
     session.kind = Some(Kind::Photo);
     session.local_path = Some("large.jpg".into());
-    session.state.loaded = false;
+    session.loaded = false;
     session.stats.video_codec = "mjpeg".into();
     ctrl.refresh_cached_stats(true, now);
     assert!(ctrl.cached_stats().is_none());
@@ -634,7 +693,7 @@ fn photo_stats_wait_for_the_new_local_image_and_discard_the_old_cache() {
     assert!(ctrl.cached_stats().is_none());
     assert_eq!(ctrl.session().full_refreshes.get(), 1);
 
-    ctrl.session_mut().state.loaded = true;
+    ctrl.session_mut().loaded = true;
     ctrl.refresh_cached_stats(true, now + STATS_REFRESH_INTERVAL);
     assert_eq!(ctrl.cached_stats().unwrap().video_codec, "mjpeg");
     assert_eq!(ctrl.session().full_refreshes.get(), 2);
@@ -693,6 +752,8 @@ fn explicit_track_speed_volume_and_screenshot_commands_resolve_osd_in_the_app_la
                 codec: "aac".into(),
                 external: false,
                 selected: false,
+                external_path: None,
+                is_text_codec: false,
             },
             Track {
                 id: 3,
@@ -702,6 +763,8 @@ fn explicit_track_speed_volume_and_screenshot_commands_resolve_osd_in_the_app_la
                 codec: "ass".into(),
                 external: true,
                 selected: true,
+                external_path: None,
+                is_text_codec: true,
             },
         ],
         ..Default::default()
@@ -714,7 +777,7 @@ fn explicit_track_speed_volume_and_screenshot_commands_resolve_osd_in_the_app_la
     assert_eq!(sub.osd.as_deref(), Some("字幕 · CHS · zh · ASS [外挂]"));
     let audio = ctrl.select_audio(2);
     assert_eq!(audio.osd.as_deref(), Some("音轨 · Commentary · eng · AAC"));
-    assert!(!ctrl.announce_sub && !ctrl.announce_audio);
+    assert!(!ctrl.deferred_osd.sub && !ctrl.deferred_osd.audio);
     // Unknown id (track list raced away): command still goes out, OSD stays quiet.
     assert!(ctrl.select_audio(9).osd.is_none());
 
@@ -733,8 +796,10 @@ fn explicit_track_speed_volume_and_screenshot_commands_resolve_osd_in_the_app_la
     );
     assert_eq!(r_vol.osd_messages, vec!["音量 · 42%"]);
 
-    let shot = ctrl.screenshot(PathBuf::from("/tmp/Iris-x.png"), true);
-    assert!(shot.osd.is_none() && shot.error.is_none());
+    let shot_id = ctrl
+        .screenshot(PathBuf::from("/tmp/Iris-x.png"), true, true)
+        .unwrap();
+    assert_ne!(shot_id, 0);
     assert_eq!(
         ctrl.session().commands,
         vec![
@@ -748,15 +813,14 @@ fn explicit_track_speed_volume_and_screenshot_commands_resolve_osd_in_the_app_la
     );
 
     // Failures surface as `error` and leave the volume announcement unset.
-    ctrl.announce_volume = None;
+    ctrl.deferred_osd.volume = None;
     ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
     assert!(ctrl.set_volume(10.0, t0).error.is_some());
-    assert!(ctrl.announce_volume.is_none());
+    assert!(ctrl.deferred_osd.volume.is_none());
     ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
     assert!(
-        ctrl.screenshot(PathBuf::from("/tmp/x.png"), false)
-            .error
-            .is_some()
+        ctrl.screenshot(PathBuf::from("/tmp/x.png"), false, false)
+            .is_err()
     );
     // A failed command drops its OSD instead of relying on the caller to
     // check `error` first.
@@ -876,8 +940,10 @@ fn video_eq_extreme_steps_clamp_and_preserve_other_channels() {
 #[test]
 fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_targets() {
     let t0 = Instant::now();
-    let mut session = FakeSession::default();
-    session.state.loaded = false;
+    let mut session = FakeSession {
+        loaded: false,
+        ..Default::default()
+    };
     session.state.paused = true;
     session.tracks = vec![
         Track {
@@ -888,6 +954,8 @@ fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_tar
             codec: "aac".into(),
             external: false,
             selected: true,
+            external_path: None,
+            is_text_codec: false,
         },
         Track {
             id: 2,
@@ -897,6 +965,8 @@ fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_tar
             codec: "aac".into(),
             external: false,
             selected: false,
+            external_path: None,
+            is_text_codec: false,
         },
         Track {
             id: 1,
@@ -906,6 +976,8 @@ fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_tar
             codec: "ass".into(),
             external: true,
             selected: false,
+            external_path: None,
+            is_text_codec: true,
         },
     ];
     let mut ctrl = PlaybackOrchestrator::new(session, t0);
@@ -1187,8 +1259,20 @@ fn media_keys_sleep_preventer_and_media_info_badges_follow_session_state() {
         ctrl.media_info().as_deref(),
         Some("1920×1080 · 硬解 d3d11va")
     );
+    ctrl.session_mut().state.video_codec = "h264".into();
+    assert_eq!(
+        ctrl.media_info().as_deref(),
+        Some("1920×1080 · H.264 · 硬解 d3d11va")
+    );
+    ctrl.session_mut().state.video_codec = "hevc".into();
+    assert_eq!(
+        ctrl.media_info().as_deref(),
+        Some("1920×1080 · HEVC · 硬解 d3d11va")
+    );
+    ctrl.session_mut().state.video_codec.clear();
     assert!(should_prevent_display_sleep(
         Some(Kind::Video),
+        ctrl.session().is_loaded(),
         ctrl.session().state()
     ));
     assert!(matches!(
@@ -1197,7 +1281,9 @@ fn media_keys_sleep_preventer_and_media_info_badges_follow_session_state() {
     ));
     assert!(matches!(
         ctrl.handle_media_key(MediaKeyInput::Pause),
-        MediaKeyOutcome::Executed
+        MediaKeyOutcome::Executed {
+            claimed_playback: false
+        }
     ));
     assert!(!ctrl.should_prevent_sleep());
     assert!(matches!(
@@ -1206,7 +1292,9 @@ fn media_keys_sleep_preventer_and_media_info_badges_follow_session_state() {
     ));
     assert!(matches!(
         ctrl.handle_media_key(MediaKeyInput::Play),
-        MediaKeyOutcome::Executed
+        MediaKeyOutcome::Executed {
+            claimed_playback: true
+        }
     ));
     assert!(matches!(
         ctrl.handle_media_key(MediaKeyInput::Next),
@@ -1282,11 +1370,19 @@ fn window_shutdown_coordinator_enforces_video_surface_before_session_across_clos
         let log: Rc<RefCell<Vec<&'static str>>> = Rc::default();
         let surface_alive = Rc::new(Cell::new(true));
         let mut coord = WindowShutdownCoordinator::default();
+        let registration = coord.clone();
+        assert!(!registration.is_done());
         let ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
 
         let mut invoke = || {
             coord.run_once(
-                || log.borrow_mut().push("1:sleep_preventer_off"),
+                || {
+                    assert!(
+                        registration.is_done(),
+                        "window must be excluded before teardown"
+                    );
+                    log.borrow_mut().push("1:sleep_preventer_off");
+                },
                 || log.borrow_mut().push("2:media_keys_released"),
                 || log.borrow_mut().push("3:plugins_and_host_shutdown"),
                 || log.borrow_mut().push("4:state_persisted"),
@@ -1328,6 +1424,8 @@ fn dual_subtitles_audio_delay_sub_pos_and_audio_fidelity_actions_work_end_to_end
                 codec: "ass".into(),
                 external: false,
                 selected: true,
+                external_path: None,
+                is_text_codec: true,
             },
             Track {
                 id: 2,
@@ -1337,6 +1435,8 @@ fn dual_subtitles_audio_delay_sub_pos_and_audio_fidelity_actions_work_end_to_end
                 codec: "srt".into(),
                 external: true,
                 selected: false,
+                external_path: None,
+                is_text_codec: true,
             },
         ],
         ..Default::default()
@@ -1372,12 +1472,14 @@ fn dual_subtitles_audio_delay_sub_pos_and_audio_fidelity_actions_work_end_to_end
 
     assert_eq!(
         ctrl.set_sub_pos(120).osd.as_deref(),
-        Some("字幕位置 · 100%")
+        Some("字幕位置 · 120%")
     );
     assert_eq!(ctrl.set_sub_pos(85).osd.as_deref(), Some("字幕位置 · 85%"));
 
-    assert!(ctrl.set_volume_boost(true).error.is_none());
-    assert_eq!(ctrl.session().state().max_volume, 150.0);
+    let boost_on = ctrl.set_volume_boost(true);
+    assert!(boost_on.error.is_none());
+    assert_eq!(boost_on.osd.as_deref(), Some("音量增益 · 200%"));
+    assert_eq!(ctrl.session().state().max_volume, BOOST_MAX_VOLUME);
     assert!(ctrl.set_audio_pitch_correction(false).error.is_none());
     assert_eq!(
         ctrl.session().commands,
@@ -1391,7 +1493,7 @@ fn dual_subtitles_audio_delay_sub_pos_and_audio_fidelity_actions_work_end_to_end
             "SetAudioDelay(0.10)",
             "SetAudioDelay(10.00)",
             "SetAudioDelay(0.00)",
-            "SetSubPos(100)",
+            "SetSubPos(120)",
             "SetSubPos(85)",
             "SetVolumeBoost(true)",
             "SetAudioPitchCorrection(false)",
@@ -1503,7 +1605,7 @@ fn unmute_zero_volume_ab_osd_sub_delay_clamp_live_guards_and_is_failed_view() {
     assert_eq!(ctrl.session().state().volume, 72.0);
     assert!(!ctrl.session().state().muted);
 
-    // 3. A-B loop OSD feedback across Set A, Set B, and Clear in both locales.
+    // 3. A-B loop OSD feedback across Set A, Set B, endpoint adjustment, and Clear.
     ctrl.session_mut().state.time_pos = 15.0;
     assert_eq!(
         ctrl.cycle_ab_loop().osd.as_deref(),
@@ -1516,7 +1618,16 @@ fn unmute_zero_volume_ab_osd_sub_delay_clamp_live_guards_and_is_failed_view() {
         Some("A-B 循环 · 00:15 – 00:45")
     );
     ctrl.session_mut().state.ab_end = Some(45.0);
-    assert_eq!(ctrl.cycle_ab_loop().osd.as_deref(), Some("A-B 循环已清除"));
+    ctrl.session_mut().state.time_pos = 42.0;
+    assert_eq!(
+        ctrl.cycle_ab_loop().osd.as_deref(),
+        Some("A-B 已调整 · 00:15 – 00:42")
+    );
+    assert!(
+        ctrl.session()
+            .commands
+            .contains(&"SetAbLoop(15.000,42.000)".to_owned())
+    );
     ctrl.set_locale(UiLocale::En);
     assert_eq!(
         ctrl.clear_ab_loop().osd.as_deref(),
@@ -1535,7 +1646,7 @@ fn unmute_zero_volume_ab_osd_sub_delay_clamp_live_guards_and_is_failed_view() {
     assert!(ctrl.seek_relative_step(5.0, true).osd.is_none());
     assert!(ctrl.toggle_loop().osd.is_none());
     ctrl.session_mut().state.is_live = false;
-    ctrl.session_mut().state.loaded = false;
+    ctrl.session_mut().loaded = false;
     assert!(ctrl.seek_relative_step(5.0, true).osd.is_none());
     assert!(ctrl.toggle_loop().osd.is_none());
     assert!(ctrl.session().commands.is_empty());
@@ -1630,8 +1741,8 @@ fn media_open_clears_stale_track_announcements_and_speed_ramp() {
     let t0 = Instant::now();
     let session = FakeSession {
         kind: Some(Kind::Video),
+        loaded: true,
         state: PlaybackState {
-            loaded: true,
             speed: 1.0,
             ..Default::default()
         },
@@ -1644,6 +1755,8 @@ fn media_open_clears_stale_track_announcements_and_speed_ramp() {
                 codec: "aac".into(),
                 external: false,
                 selected: true,
+                external_path: None,
+                is_text_codec: false,
             },
             Track {
                 id: 2,
@@ -1653,6 +1766,8 @@ fn media_open_clears_stale_track_announcements_and_speed_ramp() {
                 codec: "aac".into(),
                 external: false,
                 selected: false,
+                external_path: None,
+                is_text_codec: false,
             },
             Track {
                 id: 1,
@@ -1662,6 +1777,8 @@ fn media_open_clears_stale_track_announcements_and_speed_ramp() {
                 codec: "srt".into(),
                 external: false,
                 selected: true,
+                external_path: None,
+                is_text_codec: true,
             },
         ],
         ..Default::default()
@@ -1673,11 +1790,11 @@ fn media_open_clears_stale_track_announcements_and_speed_ramp() {
     let _ = ctrl.cycle_subtitle_track();
     let _ = ctrl.step_speed_shortcut(1, t0);
     let _ = ctrl.step_speed_shortcut(1, t0 + Duration::from_millis(450));
-    assert!(ctrl.announce_audio && ctrl.announce_sub && ctrl.speed_ramp.is_some());
+    assert!(ctrl.deferred_osd.audio && ctrl.deferred_osd.sub && ctrl.speed_ramp.is_some());
 
     // Switching to file B clears all transient per-file OSD/ramp flags.
     ctrl.on_media_open_succeeded(PhotoDefault::Fit);
-    assert!(!ctrl.announce_audio && !ctrl.announce_sub && ctrl.speed_ramp.is_none());
+    assert!(!ctrl.deferred_osd.audio && !ctrl.deferred_osd.sub && ctrl.speed_ramp.is_none());
 
     // Initial mpv track events on file B must NOT flash stale OSDs.
     let report = ctrl.process_session_updates(
@@ -1698,7 +1815,7 @@ fn media_open_clears_stale_track_announcements_and_speed_ramp() {
     let _ = ctrl.cycle_subtitle_track();
     let _ = ctrl.step_speed_shortcut(1, t0 + Duration::from_millis(600));
     let _ = ctrl.on_media_open_failed(t0 + Duration::from_millis(650));
-    assert!(!ctrl.announce_audio && !ctrl.announce_sub && ctrl.speed_ramp.is_none());
+    assert!(!ctrl.deferred_osd.audio && !ctrl.deferred_osd.sub && ctrl.speed_ramp.is_none());
 }
 
 #[test]
@@ -1842,7 +1959,7 @@ fn eof_outcome_covers_all_five_modes_scrub_seek_live_duration_guards_and_replay_
     for setup in [
         &(|s: &mut FakeSession| s.state.is_live = true) as &dyn Fn(&mut FakeSession),
         &|s: &mut FakeSession| s.kind = Some(Kind::Photo),
-        &|s: &mut FakeSession| s.state.loaded = false,
+        &|s: &mut FakeSession| s.loaded = false,
     ] {
         let mut s = FakeSession::default();
         setup(&mut s);
@@ -2144,7 +2261,7 @@ fn folder_skip_adjacent_episodes_do_not_share_crossings_or_late_positions() {
     assert!(ctrl.session().commands.is_empty());
     assert!(ctrl.accept_prepared_load(generation));
     ctrl.session_mut().local_path = Some(next.clone());
-    ctrl.session_mut().state.loaded = false;
+    ctrl.session_mut().loaded = false;
     ctrl.on_media_open_succeeded(PhotoDefault::Fit);
     ctrl.bind_folder_skip(0., |folder| {
         assert_eq!(Some(folder), next.parent());
@@ -2198,4 +2315,1762 @@ fn folder_skip_waits_for_seek_barrier_before_accepting_new_crossings() {
             "SeekAbsolute(180)"
         ]
     );
+}
+
+#[test]
+fn exclusive_playback_became_actively_playing_edge_detection_and_guards() {
+    let now = Instant::now();
+
+    // Pure predicate covers Video/Audio vs Photo/Idle/Unloaded/Paused/Ended.
+    let active_state = PlaybackState {
+        paused: false,
+        ended: false,
+        ..Default::default()
+    };
+    assert!(is_actively_playing(Some(Kind::Video), true, &active_state));
+    assert!(is_actively_playing(Some(Kind::Audio), true, &active_state));
+    assert!(!is_actively_playing(Some(Kind::Photo), true, &active_state));
+    assert!(!is_actively_playing(None, true, &active_state));
+    assert!(!is_actively_playing(
+        Some(Kind::Video),
+        false,
+        &active_state
+    ));
+    assert!(!is_actively_playing(
+        Some(Kind::Video),
+        true,
+        &PlaybackState {
+            paused: true,
+            ..active_state.clone()
+        }
+    ));
+    assert!(!is_actively_playing(
+        Some(Kind::Audio),
+        true,
+        &PlaybackState {
+            ended: true,
+            ..active_state
+        }
+    ));
+
+    // Edge-triggered on Opening -> Loaded for Video and Audio; does not re-fire while playing.
+    for kind in [Kind::Video, Kind::Audio] {
+        let mut session = FakeSession {
+            kind: Some(kind),
+            ..Default::default()
+        };
+        session.loaded = false;
+        session.state.paused = false;
+        let mut ctrl = PlaybackOrchestrator::new(session, now);
+        assert!(!ctrl.is_actively_playing());
+
+        let loaded = ctrl.process_session_updates(
+            vec![SessionEvent::Loaded],
+            false,
+            false,
+            false,
+            OnEof::Pause,
+            now,
+        );
+        assert!(loaded.became_actively_playing);
+        assert!(ctrl.is_actively_playing());
+        assert!(ctrl.view().is_actively_playing());
+
+        let tick = ctrl.process_session_updates(
+            vec![SessionEvent::Position(25.0), SessionEvent::Volume(70.0)],
+            false,
+            false,
+            false,
+            OnEof::Pause,
+            now,
+        );
+        assert!(!tick.became_actively_playing);
+
+        // Paused -> Unpaused fires edge exactly once.
+        let paused = ctrl.process_session_updates(
+            vec![SessionEvent::Paused(true)],
+            false,
+            false,
+            false,
+            OnEof::Pause,
+            now,
+        );
+        assert!(!paused.became_actively_playing);
+
+        let resumed = ctrl.process_session_updates(
+            vec![SessionEvent::Paused(false)],
+            false,
+            false,
+            false,
+            OnEof::Pause,
+            now,
+        );
+        assert!(resumed.became_actively_playing);
+
+        let redundant_unpause = ctrl.process_session_updates(
+            vec![SessionEvent::Paused(false)],
+            false,
+            false,
+            false,
+            OnEof::Pause,
+            now,
+        );
+        assert!(!redundant_unpause.became_actively_playing);
+    }
+
+    // Photo, paused-on-open, Ended, and media_load_pending never fire became_actively_playing.
+    let mut photo_session = FakeSession {
+        kind: Some(Kind::Photo),
+        ..Default::default()
+    };
+    photo_session.loaded = false;
+    let mut photo_ctrl = PlaybackOrchestrator::new(photo_session, now);
+    assert!(
+        !photo_ctrl
+            .process_session_updates(
+                vec![SessionEvent::Loaded],
+                false,
+                false,
+                false,
+                OnEof::Pause,
+                now,
+            )
+            .became_actively_playing
+    );
+
+    let mut paused_open = FakeSession {
+        loaded: false,
+        ..Default::default()
+    };
+    paused_open.state.paused = true;
+    let mut paused_ctrl = PlaybackOrchestrator::new(paused_open, now);
+    assert!(!paused_ctrl.should_claim_playback_after_open(false));
+    assert!(
+        !paused_ctrl
+            .process_session_updates(
+                vec![SessionEvent::Loaded],
+                false,
+                false,
+                false,
+                OnEof::Pause,
+                now,
+            )
+            .became_actively_playing
+    );
+
+    let mut ended_session = FakeSession::default();
+    ended_session.state.ended = true;
+    ended_session.state.paused = true;
+    let mut ended_ctrl = PlaybackOrchestrator::new(ended_session, now);
+    assert!(
+        !ended_ctrl
+            .process_session_updates(
+                vec![SessionEvent::Paused(false)],
+                false,
+                false,
+                false,
+                OnEof::Pause,
+                now,
+            )
+            .became_actively_playing
+    );
+
+    let mut pending_session = FakeSession::default();
+    pending_session.state.paused = true;
+    let mut pending_ctrl = PlaybackOrchestrator::new(pending_session, now);
+    assert!(
+        !pending_ctrl
+            .process_session_updates(
+                vec![SessionEvent::Paused(false)],
+                true,
+                false,
+                false,
+                OnEof::Pause,
+                now,
+            )
+            .became_actively_playing
+    );
+}
+
+#[test]
+fn exclusive_playback_yield_silently_pauses_timed_media_and_ignores_non_playable() {
+    let now = Instant::now();
+
+    for kind in [Kind::Video, Kind::Audio] {
+        let mut ctrl = PlaybackOrchestrator::new(
+            FakeSession {
+                kind: Some(kind),
+                async_pause: true,
+                ..Default::default()
+            },
+            now,
+        );
+        assert!(ctrl.holds_active_playback_claim());
+        assert!(ctrl.yield_playback(false));
+        assert_eq!(ctrl.session().commands, ["SetPaused(true)"]);
+        assert!(!ctrl.holds_active_playback_claim());
+        // Calling yield again while already yielded is an idempotent no-op.
+        assert!(!ctrl.yield_playback(false));
+        assert_eq!(ctrl.session().commands, ["SetPaused(true)"]);
+    }
+
+    // Photo, Idle, Failed, Paused, and Ended are strict no-ops.
+    for setup in [
+        &(|s: &mut FakeSession| s.kind = Some(Kind::Photo)) as &dyn Fn(&mut FakeSession),
+        &|s: &mut FakeSession| s.kind = None,
+        &|s: &mut FakeSession| s.failed = true,
+        &|s: &mut FakeSession| s.state.paused = true,
+        &|s: &mut FakeSession| s.state.ended = true,
+    ] {
+        let mut session = FakeSession {
+            async_pause: true,
+            ..Default::default()
+        };
+        setup(&mut session);
+        let mut ctrl = PlaybackOrchestrator::new(session, now);
+        assert!(!ctrl.yield_playback(false));
+        assert!(ctrl.session().commands.is_empty());
+    }
+
+    // Pending still photo preparation is also ignored when current media is a photo.
+    let mut photo_ctrl = PlaybackOrchestrator::new(
+        FakeSession {
+            kind: Some(Kind::Photo),
+            ..Default::default()
+        },
+        now,
+    );
+    let _ = photo_ctrl.begin_local_load(Some(PathBuf::from("still.jpg")));
+    assert!(!photo_ctrl.yield_playback(true));
+    assert!(photo_ctrl.session().commands.is_empty());
+}
+
+#[test]
+fn exclusive_playback_slow_load_and_opening_yield_prevent_hijack() {
+    let now = Instant::now();
+
+    // Race A1: yielded while local media preparation is still pending (`media_load_pending == true`).
+    let mut ctrl = PlaybackOrchestrator::new(
+        FakeSession {
+            kind: None,
+            async_pause: true,
+            ..Default::default()
+        },
+        now,
+    );
+    ctrl.session_mut().loaded = false;
+    let gen1 = ctrl.begin_local_load(Some(PathBuf::from("slow.mp4")));
+    assert!(ctrl.yield_playback(true));
+    assert!(!ctrl.yield_playback(true));
+    assert!(ctrl.accept_prepared_load(gen1));
+    // Simulate `Session::open` moving to `Opening` with `pause = no`.
+    ctrl.session_mut().kind = Some(Kind::Video);
+    ctrl.session_mut().loaded = false;
+    ctrl.session_mut().state.paused = false;
+    ctrl.on_media_open_succeeded(PhotoDefault::Fit);
+    assert_eq!(ctrl.session().commands, ["SetPaused(true)"]);
+    assert!(!ctrl.should_claim_playback_after_open(false));
+    assert!(!ctrl.holds_active_playback_claim());
+
+    // Even if `Loaded` arrives before mpv's `Paused(true)` ack, it must NOT claim playback.
+    let loaded = ctrl.process_session_updates(
+        vec![SessionEvent::Loaded],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        now,
+    );
+    assert!(!loaded.became_actively_playing);
+    let paused = ctrl.process_session_updates(
+        vec![SessionEvent::Paused(true)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        now,
+    );
+    assert!(!paused.became_actively_playing);
+
+    // Race A2: yielded while `Opening` (`media_load_pending == false`, `loaded == false`).
+    let gen2 = ctrl.begin_remote_load();
+    assert!(ctrl.accept_prepared_load(gen2));
+    ctrl.session_mut().kind = Some(Kind::Audio);
+    ctrl.session_mut().loaded = false;
+    ctrl.session_mut().state.paused = false;
+    ctrl.session_mut().commands.clear();
+    ctrl.on_media_open_succeeded(PhotoDefault::Fit);
+    assert!(ctrl.should_claim_playback_after_open(false));
+    assert!(ctrl.yield_playback(false));
+    assert_eq!(ctrl.session().commands, ["SetPaused(true)"]);
+    assert!(!ctrl.should_claim_playback_after_open(false));
+    assert!(
+        !ctrl
+            .process_session_updates(
+                vec![SessionEvent::Loaded],
+                false,
+                false,
+                false,
+                OnEof::Pause,
+                now,
+            )
+            .became_actively_playing
+    );
+    let _ = ctrl.process_session_updates(
+        vec![SessionEvent::Paused(true)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        now,
+    );
+
+    // Race A3: a brand-new user open clears stale yield state and claims playback cleanly.
+    let gen3 = ctrl.begin_local_load(Some(PathBuf::from("fresh.mp4")));
+    assert!(ctrl.accept_prepared_load(gen3));
+    ctrl.session_mut().kind = Some(Kind::Video);
+    ctrl.session_mut().loaded = false;
+    ctrl.session_mut().state.paused = false;
+    ctrl.session_mut().commands.clear();
+    ctrl.on_media_open_succeeded(PhotoDefault::Fit);
+    assert!(ctrl.session().commands.is_empty());
+    assert!(ctrl.should_claim_playback_after_open(false));
+    assert!(
+        ctrl.process_session_updates(
+            vec![SessionEvent::Loaded],
+            false,
+            false,
+            false,
+            OnEof::Pause,
+            now,
+        )
+        .became_actively_playing
+    );
+
+    // Race A4: GPU reset recovery while yielded re-asserts pause if backend reloaded unpaused.
+    assert!(ctrl.yield_playback(false));
+    ctrl.session_mut().commands.clear();
+    assert!(ctrl.recover_after_gpu_reset(
+        ctrl.load_generation(),
+        false,
+        &Settings::default(),
+        0.0,
+        [0.0, 0.0],
+    ));
+    assert_eq!(ctrl.session().commands, ["SetPaused(true)"]);
+}
+
+#[test]
+fn exclusive_playback_rapid_unpause_yield_and_explicit_resume_reclaim() {
+    let now = Instant::now();
+    let mut session = FakeSession {
+        async_pause: true,
+        ..Default::default()
+    };
+    session.state.paused = true;
+    let mut ctrl = PlaybackOrchestrator::new(session, now);
+
+    // Race B: Window 1 sends unpause (`TogglePlayback`), then before mpv emits `Paused(false)`,
+    // Window 2 yields Window 1 (`SetPaused(true)`). Stale `Paused(false)` must NOT claim back!
+    let unpause = ctrl.toggle_pause();
+    assert!(unpause.error.is_none());
+    assert!(unpause.claimed_playback);
+    assert_eq!(unpause.osd.as_deref(), Some("播放"));
+    assert!(ctrl.holds_active_playback_claim());
+    assert!(ctrl.session().state().paused); // async mpv hasn't acked yet
+
+    assert!(ctrl.yield_playback(false));
+    assert_eq!(
+        ctrl.session().commands,
+        ["TogglePlayback", "SetPaused(true)"]
+    );
+    assert!(!ctrl.holds_active_playback_claim());
+
+    // Unrelated events before `Paused(false)` must NOT clear yield suppression.
+    let _ = ctrl.process_session_updates(
+        vec![SessionEvent::Volume(65.0)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        now,
+    );
+    // Stale `Paused(false)` arrives first -> suppressed!
+    let stale_unpause = ctrl.process_session_updates(
+        vec![SessionEvent::Paused(false)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        now,
+    );
+    assert!(!stale_unpause.became_actively_playing);
+    // Matching `Paused(true)` arrives -> clears yield state cleanly.
+    let ack_pause = ctrl.process_session_updates(
+        vec![SessionEvent::Paused(true)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        now,
+    );
+    assert!(!ack_pause.became_actively_playing);
+
+    // Rapid double-tap Space (unpause then pause before mpv acks) suppresses stale `Paused(false)`.
+    ctrl.session_mut().commands.clear();
+    assert!(ctrl.toggle_pause().claimed_playback);
+    let pause_tap = ctrl.toggle_pause();
+    assert!(!pause_tap.claimed_playback);
+    assert_eq!(pause_tap.osd.as_deref(), Some("暂停"));
+    assert_eq!(
+        ctrl.session().commands,
+        ["TogglePlayback", "SetPaused(true)"]
+    );
+    assert!(
+        !ctrl
+            .process_session_updates(
+                vec![SessionEvent::Paused(false)],
+                false,
+                false,
+                false,
+                OnEof::Pause,
+                now,
+            )
+            .became_actively_playing
+    );
+    let _ = ctrl.process_session_updates(
+        vec![SessionEvent::Paused(true)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        now,
+    );
+
+    // Explicit `toggle_pause` while a yield `SetPaused(true)` is still in flight uses idempotent
+    // `SetPaused(false)`, clears yield state, and claims playback immediately.
+    let _ = ctrl.process_session_updates(
+        vec![SessionEvent::Paused(false)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        now,
+    );
+    assert!(ctrl.yield_playback(false));
+    ctrl.session_mut().commands.clear();
+    let reclaim = ctrl.toggle_pause();
+    assert!(reclaim.claimed_playback);
+    assert_eq!(reclaim.osd.as_deref(), Some("播放"));
+    assert_eq!(ctrl.session().commands, ["SetPaused(false)"]);
+    assert!(ctrl.holds_active_playback_claim());
+    // Stale `Paused(true)` from the prior yield must not drop `unpause_pending`, so a new sibling
+    // yield arriving before `Paused(false)` still sends `SetPaused(true)`.
+    let _ = ctrl.process_session_updates(
+        vec![SessionEvent::Paused(true)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        now,
+    );
+    assert!(ctrl.holds_active_playback_claim());
+    assert!(ctrl.yield_playback(false));
+    assert_eq!(
+        ctrl.session().commands,
+        ["SetPaused(false)", "SetPaused(true)"]
+    );
+    let _ = ctrl.process_session_updates(
+        vec![SessionEvent::Paused(false), SessionEvent::Paused(true)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        now,
+    );
+
+    // `replay_current` from EOF clears yield and claims playback; mid-track seek does not claim.
+    ctrl.session_mut().state.ended = true;
+    ctrl.session_mut().commands.clear();
+    let replay_eof = ctrl.replay_current();
+    assert!(replay_eof.claimed_playback);
+    assert_eq!(ctrl.session().commands, ["SetPaused(false)"]);
+    let _ = ctrl.process_session_updates(
+        vec![SessionEvent::Ended(false), SessionEvent::Paused(false)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        now,
+    );
+    let replay_mid = ctrl.replay_current();
+    assert!(!replay_mid.claimed_playback);
+
+    // Media keys: Play / Toggle unpausing claims playback and clears yield; Pause / Seek / Photo do not.
+    assert!(ctrl.yield_playback(false));
+    assert!(matches!(
+        ctrl.handle_media_key(MediaKeyInput::Play),
+        MediaKeyOutcome::Executed {
+            claimed_playback: true
+        }
+    ));
+    assert!(matches!(
+        ctrl.handle_media_key(MediaKeyInput::Seek(10.0)),
+        MediaKeyOutcome::Executed {
+            claimed_playback: false
+        }
+    ));
+    assert!(matches!(
+        ctrl.handle_media_key(MediaKeyInput::Toggle),
+        MediaKeyOutcome::Executed {
+            claimed_playback: false
+        }
+    ));
+    let _ = ctrl.process_session_updates(
+        vec![SessionEvent::Paused(true)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        now,
+    );
+    assert!(matches!(
+        ctrl.handle_media_key(MediaKeyInput::Toggle),
+        MediaKeyOutcome::Executed {
+            claimed_playback: true
+        }
+    ));
+
+    // Photo never claims playback from `toggle_pause` or media keys.
+    let mut photo_ctrl = PlaybackOrchestrator::new(
+        FakeSession {
+            kind: Some(Kind::Photo),
+            ..Default::default()
+        },
+        now,
+    );
+    photo_ctrl.session_mut().state.paused = true;
+    assert!(!photo_ctrl.toggle_pause().claimed_playback);
+    photo_ctrl.session_mut().state.paused = true;
+    assert!(matches!(
+        photo_ctrl.handle_media_key(MediaKeyInput::Play),
+        MediaKeyOutcome::Executed {
+            claimed_playback: false
+        }
+    ));
+}
+
+#[test]
+fn on_media_open_failed_symmetrically_clears_playback_claim_state() {
+    let now = Instant::now();
+
+    // Case 1: Yielded with `awaiting_pause_ack: true` (e.g. sibling yielded while prior video
+    // was active, then a new media open fails before `Paused(true)` arrives).
+    let mut ctrl = PlaybackOrchestrator::new(
+        FakeSession {
+            kind: Some(Kind::Video),
+            async_pause: true,
+            ..Default::default()
+        },
+        now,
+    );
+    assert!(ctrl.yield_playback(false));
+    assert!(matches!(
+        ctrl.playback_claim_state(),
+        PlaybackClaimState::Yielded {
+            awaiting_pause_ack: true,
+            ..
+        }
+    ));
+    let _ = ctrl.on_media_open_failed(now);
+    assert_eq!(
+        ctrl.playback_claim_state(),
+        PlaybackClaimState::Active,
+        "on_media_open_failed must clear Yielded awaiting_pause_ack symmetrically"
+    );
+    // Subsequent Loaded on a fresh timed session must NOT be suppressed by stale yield state.
+    ctrl.session_mut().loaded = false;
+    ctrl.session_mut().state.paused = false;
+    let loaded = ctrl.process_session_updates(
+        vec![SessionEvent::Loaded],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        now,
+    );
+    assert!(loaded.became_actively_playing);
+
+    // Case 2: `UnpausePending` must also be cleared symmetrically on `on_media_open_failed`.
+    let mut session2 = FakeSession {
+        kind: Some(Kind::Video),
+        async_pause: true,
+        ..Default::default()
+    };
+    session2.state.paused = true;
+    let mut ctrl2 = PlaybackOrchestrator::new(session2, now);
+    assert!(ctrl2.toggle_pause().claimed_playback);
+    assert_eq!(
+        ctrl2.playback_claim_state(),
+        PlaybackClaimState::UnpausePending
+    );
+    let _ = ctrl2.on_media_open_failed(now);
+    assert_eq!(
+        ctrl2.playback_claim_state(),
+        PlaybackClaimState::Active,
+        "on_media_open_failed must clear UnpausePending symmetrically"
+    );
+    assert!(!ctrl2.holds_active_playback_claim());
+}
+
+#[test]
+fn canonical_effectively_paused_matches_across_toggle_media_key_and_plugin_toggle() {
+    let now = Instant::now();
+    let mut session = FakeSession {
+        kind: Some(Kind::Video),
+        async_pause: true,
+        ..Default::default()
+    };
+    session.state.paused = true;
+    let mut ctrl = PlaybackOrchestrator::new(session, now);
+
+    // Arm `UnpausePending`, then mark `ended = true`.
+    assert!(ctrl.toggle_pause().claimed_playback);
+    assert_eq!(
+        ctrl.playback_claim_state(),
+        PlaybackClaimState::UnpausePending
+    );
+    ctrl.session_mut().state.ended = true;
+
+    // Under `UnpausePending` with `ended = true`, canonical `is_effectively_paused(true, true)`
+    // is `true` across `reconcile_plugin_toggle`, `toggle_pause`, and `handle_media_key`.
+    assert!(ctrl.reconcile_plugin_toggle(true, true));
+    assert_eq!(
+        ctrl.playback_claim_state(),
+        PlaybackClaimState::UnpausePending
+    );
+
+    ctrl.session_mut().commands.clear();
+    let key_out = ctrl.handle_media_key(MediaKeyInput::Play);
+    assert!(matches!(
+        key_out,
+        MediaKeyOutcome::Executed {
+            claimed_playback: true
+        }
+    ));
+    assert_eq!(ctrl.session().commands, ["SetPaused(false)"]);
+}
+
+#[test]
+fn yield_on_in_flight_load_survives_old_video_paused_ack_pre_loaded_pause_and_explicit_pause() {
+    let now = Instant::now();
+    // Case 1: Window A plays Video 1 and starts preparing Video 2 -> sibling claims playback ->
+    // Video 1's Paused(true) ack arrives BEFORE Video 2 commits -> Video 2 must still stay paused!
+    let mut ctrl = PlaybackOrchestrator::new(
+        FakeSession {
+            kind: Some(Kind::Video),
+            loaded: true,
+            async_pause: true,
+            ..Default::default()
+        },
+        now,
+    );
+    let gen2 = ctrl.begin_local_load(Some(PathBuf::from("video2.mp4")));
+    assert!(ctrl.yield_playback(true));
+    assert_eq!(
+        ctrl.playback_claim_state(),
+        PlaybackClaimState::Yielded {
+            load_generation: Some(gen2),
+            awaiting_pause_ack: true,
+        }
+    );
+    // Video 1's Paused(true) arrives before Video 2 commits.
+    let _ = ctrl.process_session_updates(
+        vec![SessionEvent::Paused(true)],
+        true,
+        false,
+        false,
+        OnEof::Pause,
+        now,
+    );
+    // Only `awaiting_pause_ack` clears; `load_generation: Some(gen2)` MUST survive!
+    assert_eq!(
+        ctrl.playback_claim_state(),
+        PlaybackClaimState::Yielded {
+            load_generation: Some(gen2),
+            awaiting_pause_ack: false,
+        }
+    );
+    // Video 2 commits -> `accept_prepared_load` carries yield forward onto committed generation,
+    // and `on_media_open_succeeded` pauses Video 2 instead of stealing playback back.
+    assert!(ctrl.accept_prepared_load(gen2));
+    ctrl.session_mut().commands.clear();
+    ctrl.session_mut().loaded = false;
+    ctrl.session_mut().state.paused = false;
+    ctrl.on_media_open_succeeded(PhotoDefault::Fit);
+    assert_eq!(ctrl.session().commands, ["SetPaused(true)"]);
+    assert!(!ctrl.should_claim_playback_after_open(false));
+    assert!(!ctrl.holds_active_playback_claim());
+
+    // Case 2: Pre-`Loaded` `Paused(true)` on the yielded new video clears only `awaiting_pause_ack`,
+    // keeping `load_generation` intact so the subsequent `Loaded` event still suppresses claim.
+    let committed_gen = ctrl.load_generation();
+    let _ = ctrl.process_session_updates(
+        vec![SessionEvent::Paused(true)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        now,
+    );
+    assert_eq!(
+        ctrl.playback_claim_state(),
+        PlaybackClaimState::Yielded {
+            load_generation: Some(committed_gen),
+            awaiting_pause_ack: false,
+        }
+    );
+    // Case 3: `note_explicit_pause_sent` also preserves `load_generation`.
+    ctrl.note_explicit_pause_sent(true);
+    assert_eq!(
+        ctrl.playback_claim_state(),
+        PlaybackClaimState::Yielded {
+            load_generation: Some(committed_gen),
+            awaiting_pause_ack: true,
+        }
+    );
+    ctrl.note_explicit_pause_sent(false);
+    assert_eq!(
+        ctrl.playback_claim_state(),
+        PlaybackClaimState::Yielded {
+            load_generation: Some(committed_gen),
+            awaiting_pause_ack: true,
+        }
+    );
+    // Simulate a late unpaused Loaded event -> still suppressed by preserved `load_generation`!
+    ctrl.session_mut().state.paused = false;
+    let loaded = ctrl.process_session_updates(
+        vec![SessionEvent::Loaded],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        now,
+    );
+    assert!(!loaded.became_actively_playing);
+}
+
+#[test]
+fn sticky_osd_flags_error_stop_resets_and_cancelled_load_folder_skip() {
+    let t0 = Instant::now();
+    // 1. Failed cycle_subtitle_track / cycle_audio_track never latch deferred OSD flags.
+    let mut ctrl = PlaybackOrchestrator::new(
+        FakeSession {
+            tracks: vec![
+                Track {
+                    id: 1,
+                    kind: TrackKind::Audio,
+                    title: "Main".into(),
+                    lang: "en".into(),
+                    codec: "aac".into(),
+                    external: false,
+                    selected: true,
+                    external_path: None,
+                    is_text_codec: false,
+                },
+                Track {
+                    id: 2,
+                    kind: TrackKind::Audio,
+                    title: "Alt".into(),
+                    lang: "ja".into(),
+                    codec: "aac".into(),
+                    external: false,
+                    selected: false,
+                    external_path: None,
+                    is_text_codec: false,
+                },
+                Track {
+                    id: 1,
+                    kind: TrackKind::Sub,
+                    title: "EN".into(),
+                    lang: "en".into(),
+                    codec: "srt".into(),
+                    external: false,
+                    selected: true,
+                    external_path: None,
+                    is_text_codec: true,
+                },
+            ],
+            ..Default::default()
+        },
+        t0,
+    );
+    ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
+    assert!(ctrl.cycle_subtitle_track().error.is_some());
+    assert!(!ctrl.deferred_osd.sub);
+    ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
+    assert!(ctrl.cycle_audio_track().error.is_some());
+    assert!(!ctrl.deferred_osd.audio);
+
+    // 2. `deferred_osd.volume` is cleared on open_succeeded, open_failed, stopped, and Error.
+    ctrl.set_volume(65.0, t0);
+    assert!(ctrl.deferred_osd.volume.is_some());
+    ctrl.on_media_open_succeeded(PhotoDefault::Actual);
+    assert!(ctrl.deferred_osd.volume.is_none());
+
+    // 3. `on_media_open_failed` symmetrically clears pending_photo_actual, cached_stats,
+    //    subtitle_track_revisions, and deferred_osd.volume.
+    ctrl.session_mut().kind = Some(Kind::Photo);
+    ctrl.on_media_open_succeeded(PhotoDefault::Actual);
+    ctrl.refresh_cached_stats(true, t0);
+    ctrl.set_volume(55.0, t0);
+    let base_rev = ctrl.subtitle_track_revision(1);
+    let bumped_rev = ctrl.bump_subtitle_track_revision(1);
+    assert!(bumped_rev > base_rev);
+    assert!(ctrl.cached_stats().is_some());
+    let _ = ctrl.on_media_open_failed(t0);
+    assert!(!ctrl.take_pending_photo_actual());
+    assert!(ctrl.cached_stats().is_none());
+    assert_eq!(ctrl.subtitle_track_revision(1), 1);
+    assert!(ctrl.deferred_osd.volume.is_none());
+
+    // 4. Runtime `SessionEvent::Error` clears deferred OSD, speed_ramp, eof_advance_guard, and folder_playback.
+    let mut err_ctrl = episode(0.);
+    err_ctrl.session_mut().tracks = vec![
+        Track {
+            id: 1,
+            kind: TrackKind::Audio,
+            title: "Main".into(),
+            lang: "ja".into(),
+            codec: "aac".into(),
+            external: false,
+            selected: true,
+            external_path: None,
+            is_text_codec: false,
+        },
+        Track {
+            id: 3,
+            kind: TrackKind::Audio,
+            title: "Alt".into(),
+            lang: "en".into(),
+            codec: "aac".into(),
+            external: false,
+            selected: false,
+            external_path: None,
+            is_text_codec: false,
+        },
+        Track {
+            id: 2,
+            kind: TrackKind::Sub,
+            title: "EN".into(),
+            lang: "en".into(),
+            codec: "srt".into(),
+            external: false,
+            selected: true,
+            external_path: None,
+            is_text_codec: true,
+        },
+    ];
+    let _ = err_ctrl.cycle_audio_track();
+    let _ = err_ctrl.cycle_subtitle_track();
+    let _ = err_ctrl.set_volume(50.0, t0);
+    let _ = err_ctrl.step_speed_shortcut(1, t0);
+    assert!(err_ctrl.current_folder_skip().is_some());
+    assert!(err_ctrl.deferred_osd.audio && err_ctrl.deferred_osd.sub);
+    assert!(err_ctrl.deferred_osd.volume.is_some() && err_ctrl.speed_ramp.is_some());
+    let _ = err_ctrl.process_session_updates(
+        vec![SessionEvent::Error(-13)],
+        false,
+        false,
+        false,
+        OnEof::Next,
+        t0,
+    );
+    assert!(!err_ctrl.deferred_osd.audio && !err_ctrl.deferred_osd.sub);
+    assert!(err_ctrl.deferred_osd.volume.is_none());
+    assert!(err_ctrl.speed_ramp.is_none());
+    assert!(err_ctrl.current_folder_skip().is_none());
+
+    // 5. Starting a load for Video B and cancelling it MUST keep FolderPlayback alive for Video A!
+    let mut skip_ctrl = episode(0.);
+    episode_tick(
+        &mut skip_ctrl,
+        OnEof::Next,
+        vec![SessionEvent::Position(164.8)],
+    );
+    let _pending_b = skip_ctrl.begin_local_load(Some(std::env::temp_dir().join("season/02.mp4")));
+    // While Video B is loading, outro skip is paused.
+    episode_tick(
+        &mut skip_ctrl,
+        OnEof::Next,
+        vec![SessionEvent::Position(165.1)],
+    );
+    assert!(skip_ctrl.session().commands.is_empty());
+    // Cancel Video B -> Video A is still playing and FolderPlayback stays bound!
+    assert!(skip_ctrl.cancel_in_flight_load(false));
+    assert!(skip_ctrl.current_folder_skip().is_some());
+    episode_tick(
+        &mut skip_ctrl,
+        OnEof::Next,
+        vec![SessionEvent::Position(164.9)],
+    );
+    episode_tick(
+        &mut skip_ctrl,
+        OnEof::Next,
+        vec![SessionEvent::Position(165.1)],
+    );
+    assert_eq!(skip_ctrl.session().commands, ["SeekAbsolute(180)"]);
+}
+
+#[test]
+fn event_driven_progress_flush_triggers_on_pause_and_settled_seek_only() {
+    let t0 = Instant::now();
+    let mut sess = FakeSession {
+        local_path: Some(PathBuf::from("/tmp/movie.mkv")),
+        ..Default::default()
+    };
+    sess.state.duration = 200.0;
+    sess.state.paused = false;
+    let mut ctrl = PlaybackOrchestrator::new(sess, t0);
+
+    // 1. Steady-state playback ticks across 60 seconds never request a progress flush.
+    for step in 1..=60 {
+        let now = t0 + Duration::from_secs(step);
+        let report = ctrl.process_session_updates(
+            vec![
+                SessionEvent::Position(step as f64),
+                SessionEvent::CacheDuration(18.0),
+            ],
+            false,
+            false,
+            false,
+            OnEof::Pause,
+            now,
+        );
+        assert!(
+            !report.should_flush_progress,
+            "steady playback tick at {step}s must not trigger records.tsv flush"
+        );
+    }
+
+    // 2. Transitioning playing -> paused flushes once; redundant Paused(true) and unpause do not.
+    let paused = ctrl.process_session_updates(
+        vec![SessionEvent::Paused(true)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(61),
+    );
+    assert!(paused.should_flush_progress);
+    let redundant_pause = ctrl.process_session_updates(
+        vec![SessionEvent::Paused(true)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(62),
+    );
+    assert!(!redundant_pause.should_flush_progress);
+    let unpaused = ctrl.process_session_updates(
+        vec![SessionEvent::Paused(false)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(63),
+    );
+    assert!(!unpaused.should_flush_progress);
+
+    // 3. Split seek batches: `[Position(old), Seek]` waits for post-seek `Position`, then flushes once.
+    let pre_seek = ctrl.process_session_updates(
+        vec![SessionEvent::Position(63.5), SessionEvent::Seek],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(64),
+    );
+    assert!(
+        !pre_seek.should_flush_progress,
+        "pre-seek position before Seek must not flush stale timestamp"
+    );
+    let post_seek = ctrl.process_session_updates(
+        vec![SessionEvent::Position(110.0)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(65),
+    );
+    assert!(post_seek.should_flush_progress);
+    let after_seek = ctrl.process_session_updates(
+        vec![SessionEvent::Position(110.5)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(66),
+    );
+    assert!(!after_seek.should_flush_progress);
+
+    // 4. Same-batch `[Seek, Position(new)]` flushes immediately.
+    let same_batch_seek = ctrl.process_session_updates(
+        vec![SessionEvent::Seek, SessionEvent::Position(125.0)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(67),
+    );
+    assert!(same_batch_seek.should_flush_progress);
+
+    // 5. Timeline scrub drag (`scrub_seeking == true`) suppresses flushes during drag,
+    //    then flushes once on release (either via final exact seek or next settled tick).
+    for pos in [130.0, 140.0, 150.0] {
+        let drag = ctrl.process_session_updates(
+            vec![SessionEvent::Seek, SessionEvent::Position(pos)],
+            false,
+            false,
+            true,
+            OnEof::Pause,
+            t0 + Duration::from_secs(68),
+        );
+        assert!(
+            !drag.should_flush_progress,
+            "scrub drag at {pos}s must not write records.tsv"
+        );
+    }
+    let settled_after_drag = ctrl.process_session_updates(
+        vec![SessionEvent::Position(150.1)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(69),
+    );
+    assert!(settled_after_drag.should_flush_progress);
+    assert!(
+        !ctrl
+            .process_session_updates(
+                vec![SessionEvent::Position(150.5)],
+                false,
+                false,
+                false,
+                OnEof::Pause,
+                t0 + Duration::from_secs(70),
+            )
+            .should_flush_progress
+    );
+
+    // Explicit flush on non-drag scrub release consumes `Ready` without double-flushing later.
+    let _ = ctrl.process_session_updates(
+        vec![SessionEvent::Seek, SessionEvent::Position(155.0)],
+        false,
+        false,
+        true,
+        OnEof::Pause,
+        t0 + Duration::from_secs(71),
+    );
+    ctrl.clear_ready_seek_progress_flush();
+    assert!(
+        !ctrl
+            .process_session_updates(
+                vec![SessionEvent::Position(155.2)],
+                false,
+                false,
+                false,
+                OnEof::Pause,
+                t0 + Duration::from_secs(72),
+            )
+            .should_flush_progress
+    );
+
+    // 6. EOF uses sync save (`eof_outcome != None`), so `should_flush_progress` stays false
+    //    even if `Paused(true)` arrives alongside `Ended(true)`.
+    let eof = ctrl.process_session_updates(
+        vec![SessionEvent::Ended(true), SessionEvent::Paused(true)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(73),
+    );
+    assert_eq!(eof.eof_outcome, EofOutcome::SaveAndSettle);
+    assert!(!eof.should_flush_progress);
+
+    // 7. Pending media load or media switch resets any stale armed seek flush.
+    let _ = ctrl.process_session_updates(
+        vec![SessionEvent::Ended(false), SessionEvent::Paused(false)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(74),
+    );
+    let _ = ctrl.process_session_updates(
+        vec![SessionEvent::Seek],
+        true,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(75),
+    );
+    ctrl.on_media_open_succeeded(PhotoDefault::Fit);
+    assert!(
+        !ctrl
+            .process_session_updates(
+                vec![SessionEvent::Position(10.0)],
+                false,
+                false,
+                false,
+                OnEof::Pause,
+                t0 + Duration::from_secs(76),
+            )
+            .should_flush_progress
+    );
+}
+
+#[test]
+fn hold_right_speed_boost_disabled_and_non_playing_preserve_immediate_seek() {
+    use super::{HeldBoostKey, SpeedBoostInputOutcome};
+
+    let t0 = Instant::now();
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
+    let right = || Some(HeldBoostKey::right_arrow());
+
+    // 1. Default (`hold_right_speed_boost = false`): every Right press (including OS repeats)
+    //    dispatches immediate `SeekForward` with 0ms delay and never arms a hold timer.
+    for _ in 0..4 {
+        assert_eq!(
+            ctrl.on_seek_forward_key_down(false, right()),
+            SpeedBoostInputOutcome::SeekForward
+        );
+        assert!(!ctrl.has_pending_right_speed_boost());
+        assert!(!ctrl.is_temporary_speed_boost_active());
+    }
+
+    // 2. When `seek_forward` is a modified chord (`hold_key = None`), enabling the setting
+    //    does not hijack the modified shortcut.
+    assert_eq!(
+        ctrl.on_seek_forward_key_down(true, None),
+        SpeedBoostInputOutcome::SeekForward
+    );
+    assert!(!ctrl.has_pending_right_speed_boost());
+
+    // 3. When paused, live, photo, or unloaded, Right still seeks immediately instead of
+    //    waiting 300ms for a boost that cannot engage.
+    ctrl.session_mut().state.paused = true;
+    assert_eq!(
+        ctrl.on_seek_forward_key_down(true, right()),
+        SpeedBoostInputOutcome::SeekForward
+    );
+    ctrl.session_mut().state.paused = false;
+
+    ctrl.session_mut().state.is_live = true;
+    assert_eq!(
+        ctrl.on_seek_forward_key_down(true, right()),
+        SpeedBoostInputOutcome::SeekForward
+    );
+    ctrl.session_mut().state.is_live = false;
+
+    ctrl.session_mut().kind = Some(Kind::Photo);
+    assert_eq!(
+        ctrl.on_seek_forward_key_down(true, right()),
+        SpeedBoostInputOutcome::SeekForward
+    );
+    ctrl.session_mut().kind = Some(Kind::Video);
+
+    ctrl.session_mut().loaded = false;
+    assert_eq!(
+        ctrl.on_seek_forward_key_down(true, right()),
+        SpeedBoostInputOutcome::SeekForward
+    );
+}
+
+#[test]
+fn hold_right_speed_boost_tap_seeks_on_release_and_hold_boosts_then_restores_across_interrupts() {
+    use super::{
+        HOLD_RIGHT_SPEED_BOOST_DELAY, HeldBoostKey, SpeedBoostCancelReason, SpeedBoostInputOutcome,
+        SpeedBoostTrigger,
+    };
+    use iris_core::ownership::ControlledStateKey;
+    use iris_core::settings::HoldSpeedBoostRate;
+
+    assert_eq!(HOLD_RIGHT_SPEED_BOOST_DELAY, Duration::from_millis(300));
+    let assert_boost_res = |(out, err): (SpeedBoostInputOutcome, Option<anyhow::Error>),
+                            expected: SpeedBoostInputOutcome| {
+        assert!(err.is_none(), "unexpected boost error: {err:?}");
+        assert_eq!(out, expected);
+    };
+    let t0 = Instant::now();
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
+    ctrl.session_mut().state.speed = 1.25;
+    let right = || Some(HeldBoostKey::right_arrow());
+
+    // 1. Short tap (< 300ms): KeyDown arms timer without seeking; OS repeats are ignored;
+    //    KeyUp before timeout cancels timer and emits `SeekForward`; stale timer is ignored.
+    let token_tap = match ctrl.on_seek_forward_key_down(true, right()) {
+        SpeedBoostInputOutcome::ArmRightHoldTimer { token } => token,
+        other => panic!("expected ArmRightHoldTimer, got {other:?}"),
+    };
+    assert!(ctrl.has_pending_right_speed_boost());
+    assert!(!ctrl.is_temporary_speed_boost_active());
+    assert!(ctrl.session().commands.is_empty());
+    // OS key-repeats during pending window must neither re-arm nor trigger seek.
+    assert_eq!(
+        ctrl.on_seek_forward_key_down(true, right()),
+        SpeedBoostInputOutcome::Ignored
+    );
+    // Unrelated key-up does not cancel pending right-arrow hold.
+    assert_boost_res(
+        ctrl.on_speed_boost_key_up("left"),
+        SpeedBoostInputOutcome::Ignored,
+    );
+    assert!(ctrl.has_pending_right_speed_boost());
+    // Release Right Arrow before 300ms -> normal seek_forward!
+    assert_boost_res(
+        ctrl.on_speed_boost_key_up("right"),
+        SpeedBoostInputOutcome::SeekForward,
+    );
+    assert!(!ctrl.has_pending_right_speed_boost());
+    // Stale timer callback for the already-released tap must be ignored.
+    assert_boost_res(
+        ctrl.on_hold_right_timeout(token_tap, HoldSpeedBoostRate::Three, true),
+        SpeedBoostInputOutcome::Ignored,
+    );
+    assert_eq!(ctrl.session().state().speed, 1.25);
+
+    // 2. Long hold (>= 300ms) across all configured rates (2x / 2.5x / 3x): engages boost,
+    //    ignores OS repeats during hold/boost, preserves `effective_baseline_speed` & ownership,
+    //    and restores exact pre-boost speed on release.
+    for rate in HoldSpeedBoostRate::ALL {
+        ctrl.session_mut().commands.clear();
+        let token = match ctrl.on_seek_forward_key_down(true, right()) {
+            SpeedBoostInputOutcome::ArmRightHoldTimer { token } => token,
+            other => panic!("expected ArmRightHoldTimer for {rate:?}, got {other:?}"),
+        };
+        assert_eq!(
+            ctrl.on_seek_forward_key_down(true, right()),
+            SpeedBoostInputOutcome::Ignored
+        );
+        assert_boost_res(
+            ctrl.on_hold_right_timeout(token, rate, true),
+            SpeedBoostInputOutcome::BoostEngaged { rate },
+        );
+        assert_eq!(ctrl.temporary_speed_boost_rate(), Some(rate));
+        assert_eq!(
+            ctrl.temporary_speed_boost_trigger(),
+            Some(SpeedBoostTrigger::HoldRight)
+        );
+        assert_eq!(ctrl.session().state().speed, rate.multiplier());
+        assert_eq!(ctrl.effective_baseline_speed(), 1.25);
+        assert!(
+            ctrl.ownership()
+                .active_owner(ControlledStateKey::PlaybackSpeed)
+                .is_none()
+        );
+        // OS key-repeats while boosting must be completely ignored.
+        assert_eq!(
+            ctrl.on_seek_forward_key_down(true, right()),
+            SpeedBoostInputOutcome::Ignored
+        );
+        // KeyUp restores exact pre-boost speed without emitting a seek.
+        assert_boost_res(
+            ctrl.on_speed_boost_key_up("right"),
+            SpeedBoostInputOutcome::BoostEnded,
+        );
+        assert!(!ctrl.is_temporary_speed_boost_active());
+        assert_eq!(ctrl.session().state().speed, 1.25);
+        assert_eq!(
+            ctrl.session().commands,
+            vec![
+                format!("SetSpeed({:.2})", rate.multiplier()),
+                "SetSpeed(1.25)".to_owned(),
+            ]
+        );
+    }
+
+    // 3. Window blur (`ResetToIdle`) restores pre-boost speed immediately and allows fresh press.
+    let token = match ctrl.on_seek_forward_key_down(true, right()) {
+        SpeedBoostInputOutcome::ArmRightHoldTimer { token } => token,
+        other => panic!("expected ArmRightHoldTimer, got {other:?}"),
+    };
+    let _ = ctrl.on_hold_right_timeout(token, HoldSpeedBoostRate::Three, true);
+    assert_eq!(ctrl.session().state().speed, 3.0);
+    assert!(ctrl.cancel_temporary_speed_boost(SpeedBoostCancelReason::ResetToIdle));
+    assert!(!ctrl.is_temporary_speed_boost_active());
+    assert_eq!(ctrl.session().state().speed, 1.25);
+    assert!(matches!(
+        ctrl.on_seek_forward_key_down(true, right()),
+        SpeedBoostInputOutcome::ArmRightHoldTimer { .. }
+    ));
+    let _ = ctrl.on_speed_boost_key_up("right");
+
+    // 4. EOF, Pause, Media switch, and Modal (`SuppressUntilRelease`) restore pre-boost speed
+    //    AND suppress subsequent OS repeats of the still-held key until KeyUp without phantom seek!
+    let engage_right = |ctrl: &mut PlaybackOrchestrator<FakeSession>| {
+        let tok = match ctrl.on_seek_forward_key_down(true, Some(HeldBoostKey::right_arrow())) {
+            SpeedBoostInputOutcome::ArmRightHoldTimer { token } => token,
+            other => panic!("expected ArmRightHoldTimer, got {other:?}"),
+        };
+        assert_boost_res(
+            ctrl.on_hold_right_timeout(tok, HoldSpeedBoostRate::Three, true),
+            SpeedBoostInputOutcome::BoostEngaged {
+                rate: HoldSpeedBoostRate::Three,
+            },
+        );
+    };
+
+    // 4a. EOF restores speed and suppresses OS repeats until KeyUp.
+    engage_right(&mut ctrl);
+    let eof_rep = ctrl.process_session_updates(
+        vec![SessionEvent::Ended(true)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0,
+    );
+    assert!(eof_rep.changes.pause_or_speed_changed);
+    assert!(!ctrl.is_temporary_speed_boost_active());
+    assert_eq!(ctrl.session().state().speed, 1.25);
+    assert_eq!(
+        ctrl.on_seek_forward_key_down(true, right()),
+        SpeedBoostInputOutcome::Ignored
+    );
+    assert_boost_res(
+        ctrl.on_speed_boost_key_up("right"),
+        SpeedBoostInputOutcome::Ignored,
+    );
+    ctrl.session_mut().state.ended = false;
+
+    // 4b. Session Paused(true) restores speed and suppresses OS repeats until KeyUp.
+    engage_right(&mut ctrl);
+    let pause_rep = ctrl.process_session_updates(
+        vec![SessionEvent::Paused(true)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0,
+    );
+    assert!(pause_rep.changes.pause_or_speed_changed);
+    assert!(!ctrl.is_temporary_speed_boost_active());
+    assert_eq!(ctrl.session().state().speed, 1.25);
+    assert_eq!(
+        ctrl.on_seek_forward_key_down(true, right()),
+        SpeedBoostInputOutcome::Ignored
+    );
+    let _ = ctrl.on_speed_boost_key_up("right");
+    ctrl.session_mut().state.paused = false;
+
+    // 4c. Media change (`begin_local_load`) restores speed and suppresses repeats until KeyUp.
+    engage_right(&mut ctrl);
+    let _ = ctrl.begin_local_load(Some(PathBuf::from("next_episode.mp4")));
+    assert!(!ctrl.is_temporary_speed_boost_active());
+    assert_eq!(ctrl.session().state().speed, 1.25);
+    assert_eq!(
+        ctrl.on_seek_forward_key_down(true, right()),
+        SpeedBoostInputOutcome::Ignored
+    );
+    assert_boost_res(
+        ctrl.on_speed_boost_key_up("right"),
+        SpeedBoostInputOutcome::Ignored,
+    );
+
+    // 4d. Disabling setting mid-hold (`reconcile_temporary_speed_boost`) restores speed cleanly.
+    engage_right(&mut ctrl);
+    assert!(ctrl.reconcile_temporary_speed_boost(false, true, false));
+    assert!(!ctrl.is_temporary_speed_boost_active());
+    assert_eq!(ctrl.session().state().speed, 1.25);
+}
+
+#[test]
+fn direct_hold_speed_boost_shortcut_engages_immediately_and_cooperates_with_speed_controls() {
+    use super::{HeldBoostKey, SpeedBoostCancelReason, SpeedBoostInputOutcome, SpeedBoostTrigger};
+    use iris_core::ownership::AutomationOwner;
+    use iris_core::settings::HoldSpeedBoostRate;
+
+    let assert_boost_res = |(out, err): (SpeedBoostInputOutcome, Option<anyhow::Error>),
+                            expected: SpeedBoostInputOutcome| {
+        assert!(err.is_none(), "unexpected boost error: {err:?}");
+        assert_eq!(out, expected);
+    };
+    let t0 = Instant::now();
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
+    ctrl.session_mut().state.speed = 1.5;
+
+    // 1. Direct `hold_speed_boost` key (`d`) engages at 0ms, ignores OS repeats,
+    //    and restores exact pre-boost speed on release.
+    let key_d = HeldBoostKey::from_parts("d", false, false, false, false);
+    assert_boost_res(
+        ctrl.on_hold_speed_boost_key_down(key_d.clone(), HoldSpeedBoostRate::TwoPointFive),
+        SpeedBoostInputOutcome::BoostEngaged {
+            rate: HoldSpeedBoostRate::TwoPointFive,
+        },
+    );
+    assert_eq!(
+        ctrl.temporary_speed_boost_trigger(),
+        Some(SpeedBoostTrigger::HoldShortcut)
+    );
+    assert_eq!(ctrl.session().state().speed, 2.5);
+    assert_eq!(ctrl.effective_baseline_speed(), 1.5);
+    // OS key-repeats must not re-snapshot pre-boost speed as 2.5x!
+    assert_boost_res(
+        ctrl.on_hold_speed_boost_key_down(key_d.clone(), HoldSpeedBoostRate::TwoPointFive),
+        SpeedBoostInputOutcome::Ignored,
+    );
+    assert_eq!(ctrl.effective_baseline_speed(), 1.5);
+    assert_boost_res(
+        ctrl.on_speed_boost_key_up("d"),
+        SpeedBoostInputOutcome::BoostEnded,
+    );
+    assert_eq!(ctrl.session().state().speed, 1.5);
+
+    // 2. Modified binding (`shift-d`): releasing Shift modifier first ends boost via
+    //    `on_speed_boost_modifiers_changed`, and blur (`ResetToIdle`) also restores cleanly.
+    let shift_d = HeldBoostKey::from_parts("d", true, false, false, false);
+    assert_boost_res(
+        ctrl.on_hold_speed_boost_key_down(shift_d.clone(), HoldSpeedBoostRate::Three),
+        SpeedBoostInputOutcome::BoostEngaged {
+            rate: HoldSpeedBoostRate::Three,
+        },
+    );
+    assert_eq!(ctrl.session().state().speed, 3.0);
+    // Holding Shift still keeps boost active.
+    assert_boost_res(
+        ctrl.on_speed_boost_modifiers_changed(true, false, false, false),
+        SpeedBoostInputOutcome::Ignored,
+    );
+    assert!(ctrl.is_temporary_speed_boost_active());
+    // Releasing Shift restores 1.5x immediately.
+    assert_boost_res(
+        ctrl.on_speed_boost_modifiers_changed(false, false, false, false),
+        SpeedBoostInputOutcome::BoostEnded,
+    );
+    assert_eq!(ctrl.session().state().speed, 1.5);
+
+    // Blur while holding `d` restores 1.5x cleanly.
+    let _ = ctrl.on_hold_speed_boost_key_down(key_d.clone(), HoldSpeedBoostRate::Two);
+    assert_eq!(ctrl.session().state().speed, 2.0);
+    assert!(ctrl.cancel_temporary_speed_boost(SpeedBoostCancelReason::ResetToIdle));
+    assert_eq!(ctrl.session().state().speed, 1.5);
+
+    // 3. Ineligible states (paused, photo, live, unloaded) never engage boost; audio DOES engage.
+    ctrl.session_mut().kind = Some(Kind::Audio);
+    assert_boost_res(
+        ctrl.on_hold_speed_boost_key_down(key_d.clone(), HoldSpeedBoostRate::Two),
+        SpeedBoostInputOutcome::BoostEngaged {
+            rate: HoldSpeedBoostRate::Two,
+        },
+    );
+    let _ = ctrl.on_speed_boost_key_up("d");
+    assert_eq!(ctrl.session().state().speed, 1.5);
+
+    ctrl.session_mut().kind = Some(Kind::Photo);
+    assert_boost_res(
+        ctrl.on_hold_speed_boost_key_down(key_d.clone(), HoldSpeedBoostRate::Three),
+        SpeedBoostInputOutcome::Ignored,
+    );
+    assert_boost_res(
+        ctrl.on_speed_boost_key_up("d"),
+        SpeedBoostInputOutcome::Ignored,
+    );
+    ctrl.session_mut().kind = Some(Kind::Video);
+    ctrl.session_mut().state.paused = true;
+    assert_boost_res(
+        ctrl.on_hold_speed_boost_key_down(key_d.clone(), HoldSpeedBoostRate::Three),
+        SpeedBoostInputOutcome::Ignored,
+    );
+    // Unpausing while `d` is still physically held from the paused press must not jump
+    // into 3x on OS key-repeat until `d` is released and freshly pressed.
+    ctrl.session_mut().state.paused = false;
+    assert_boost_res(
+        ctrl.on_hold_speed_boost_key_down(key_d.clone(), HoldSpeedBoostRate::Three),
+        SpeedBoostInputOutcome::Ignored,
+    );
+    assert_boost_res(
+        ctrl.on_speed_boost_key_up("d"),
+        SpeedBoostInputOutcome::Ignored,
+    );
+
+    // 4. Pressing `]` (`step_speed_shortcut`) while holding temporary 3x boost steps from the
+    //    1.50x pre-boost speed (`1.51x`), never from `3.00x`, and releasing `d` preserves `1.51x`!
+    let _ = ctrl.on_hold_speed_boost_key_down(key_d.clone(), HoldSpeedBoostRate::Three);
+    assert_eq!(ctrl.session().state().speed, 3.0);
+    let stepped = ctrl.step_speed_shortcut(1, t0);
+    assert!(stepped.error.is_none());
+    assert!(!ctrl.is_temporary_speed_boost_active());
+    assert!((ctrl.session().state().speed - 1.51).abs() < 1e-6);
+    // Releasing the still-held boost key must NOT revert the user's explicit `1.51x`.
+    assert_boost_res(
+        ctrl.on_speed_boost_key_up("d"),
+        SpeedBoostInputOutcome::Ignored,
+    );
+    assert!((ctrl.session().state().speed - 1.51).abs() < 1e-6);
+
+    // 5. Explicit `set_speed` / `reset_speed` supersede active boost and win over release.
+    let _ = ctrl.on_hold_speed_boost_key_down(key_d.clone(), HoldSpeedBoostRate::Three);
+    assert_eq!(ctrl.session().state().speed, 3.0);
+    assert!(ctrl.reset_speed().error.is_none());
+    assert!(!ctrl.is_temporary_speed_boost_active());
+    assert_eq!(ctrl.session().state().speed, 1.0);
+    assert_boost_res(
+        ctrl.on_speed_boost_key_up("d"),
+        SpeedBoostInputOutcome::Ignored,
+    );
+    assert_eq!(ctrl.session().state().speed, 1.0);
+
+    // 6. On a fresh media item (no manual speed takeover), temporary boost does NOT claim
+    //    manual ownership, so automation `Command::SetSpeed` while boosting updates saved
+    //    `pre_boost_speed` without breaking the held boost, and release restores `1.75x`.
+    ctrl.on_media_open_succeeded(PhotoDefault::Fit);
+    let _ = ctrl.on_hold_speed_boost_key_down(key_d.clone(), HoldSpeedBoostRate::Three);
+    assert_eq!(ctrl.session().state().speed, 3.0);
+    let (auto_out, _) = ctrl.request_automation_command(
+        AutomationOwner::new("vendor.auto", "rule1"),
+        Command::SetSpeed(1.75),
+    );
+    assert!(auto_out.is_applied());
+    assert!(ctrl.is_temporary_speed_boost_active());
+    assert_eq!(ctrl.session().state().speed, 3.0);
+    assert_eq!(ctrl.effective_baseline_speed(), 1.75);
+    assert_boost_res(
+        ctrl.on_speed_boost_key_up("d"),
+        SpeedBoostInputOutcome::BoostEnded,
+    );
+    assert_eq!(ctrl.session().state().speed, 1.75);
+
+    // 7. Pressing `hold_speed_boost` while already boosting via `HoldRight` must not corrupt
+    //    `pre_boost_speed`.
+    let tok = match ctrl.on_seek_forward_key_down(true, Some(HeldBoostKey::right_arrow())) {
+        SpeedBoostInputOutcome::ArmRightHoldTimer { token } => token,
+        other => panic!("expected ArmRightHoldTimer, got {other:?}"),
+    };
+    let _ = ctrl.on_hold_right_timeout(tok, HoldSpeedBoostRate::Three, true);
+    assert_eq!(ctrl.session().state().speed, 3.0);
+    assert_boost_res(
+        ctrl.on_hold_speed_boost_key_down(key_d, HoldSpeedBoostRate::Three),
+        SpeedBoostInputOutcome::Ignored,
+    );
+    let _ = ctrl.on_speed_boost_key_up("right");
+    assert_eq!(ctrl.session().state().speed, 1.75);
+}
+
+#[test]
+fn reset_volume_restores_100_when_muted_quiet_or_boosted_and_emits_osd() {
+    assert_eq!(BOOST_MAX_VOLUME, 200.0);
+    let t0 = Instant::now();
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
+
+    // 1. Boosted above 100% -> reset_volume restores 100% cleanly without losing boost ceiling.
+    assert!(ctrl.set_volume_boost(true).error.is_none());
+    assert_eq!(ctrl.session().state().max_volume, BOOST_MAX_VOLUME);
+    assert!(ctrl.set_volume(175.0, t0).error.is_none());
+    assert_eq!(ctrl.session().state().volume, 175.0);
+    let from_boost = ctrl.reset_volume();
+    assert!(from_boost.error.is_none());
+    assert_eq!(from_boost.osd.as_deref(), Some("音量 · 100%"));
+    assert_eq!(ctrl.session().state().volume, DEFAULT_MAX_VOLUME);
+    assert!(!ctrl.session().state().muted);
+    assert!(ctrl.deferred_osd.volume.is_none());
+
+    // 2. Muted at low volume -> reset_volume both unmutes and restores 100%.
+    assert!(ctrl.set_volume(25.0, t0).error.is_none());
+    ctrl.session_mut().state.muted = true;
+    ctrl.set_locale(UiLocale::En);
+    let from_muted = ctrl.reset_volume();
+    assert!(from_muted.error.is_none());
+    assert_eq!(from_muted.osd.as_deref(), Some("Volume · 100%"));
+    assert_eq!(ctrl.session().state().volume, DEFAULT_MAX_VOLUME);
+    assert!(!ctrl.session().state().muted);
+
+    // 3. Disabling volume boost clamps any >100% volume back to 100% and reports Off OSD.
+    assert!(ctrl.set_volume(195.0, t0).error.is_none());
+    assert_eq!(ctrl.session().state().volume, 195.0);
+    let boost_off = ctrl.set_volume_boost(false);
+    assert!(boost_off.error.is_none());
+    assert_eq!(boost_off.osd.as_deref(), Some("Volume Boost · Off"));
+    assert_eq!(ctrl.session().state().max_volume, DEFAULT_MAX_VOLUME);
+    assert_eq!(ctrl.session().state().volume, DEFAULT_MAX_VOLUME);
+}
+
+#[test]
+fn screenshot_completion_propagates_clipboard_flag_and_errors_via_command_reply() {
+    let t0 = Instant::now();
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
+
+    let path_copy = PathBuf::from("/tmp/Iris-copy.png");
+    let path_disk = PathBuf::from("/tmp/Iris-disk.jpg");
+    let path_fail = PathBuf::from("/tmp/Iris-fail.webp");
+
+    let id_copy = ctrl.screenshot(path_copy.clone(), true, true).unwrap();
+    let id_disk = ctrl.screenshot(path_disk.clone(), false, false).unwrap();
+    let id_fail = ctrl.screenshot(path_fail.clone(), true, true).unwrap();
+
+    // Synchronous failure does not record a pending clipboard entry.
+    ctrl.session_mut().fail_next = Some(PlayerActionError::NoVisualMedia);
+    assert!(
+        ctrl.screenshot(PathBuf::from("/tmp/Iris-err.png"), false, true)
+            .is_err()
+    );
+    assert_eq!(ctrl.pending_screenshot_clipboard.len(), 3);
+
+    // Out-of-order mpv CommandReply events resolve each screenshot with its own clipboard flag.
+    let report = ctrl.process_session_updates(
+        vec![
+            SessionEvent::CommandReply {
+                id: id_disk,
+                error: 0,
+            },
+            SessionEvent::CommandReply {
+                id: id_fail,
+                error: -13,
+            },
+            SessionEvent::CommandReply {
+                id: id_copy,
+                error: 0,
+            },
+        ],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_millis(50),
+    );
+    assert_eq!(
+        report.completed_screenshots,
+        vec![
+            CompletedScreenshot {
+                id: id_disk,
+                path: path_disk,
+                copy_to_clipboard: false,
+                error: None,
+            },
+            CompletedScreenshot {
+                id: id_fail,
+                path: path_fail,
+                copy_to_clipboard: true,
+                error: Some(-13),
+            },
+            CompletedScreenshot {
+                id: id_copy,
+                path: path_copy,
+                copy_to_clipboard: true,
+                error: None,
+            },
+        ]
+    );
+    assert!(ctrl.pending_screenshot_clipboard.is_empty());
+
+    // Subsequent batch has no stale completions.
+    let next = ctrl.process_session_updates(
+        Vec::new(),
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_millis(100),
+    );
+    assert!(next.completed_screenshots.is_empty());
+}
+
+#[test]
+fn hold_right_speed_boost_works_on_secondary_seek_forward_key_d_alongside_right() {
+    use super::{HeldBoostKey, SpeedBoostInputOutcome, SpeedBoostTrigger};
+    use iris_core::settings::HoldSpeedBoostRate;
+
+    let t0 = Instant::now();
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
+    ctrl.session_mut().state.speed = 1.25;
+
+    // 1. Short tap on secondary `seek_forward` key `d` seeks on `d` key-up (ignoring unrelated `right` release).
+    let tap_tok = match ctrl.on_seek_forward_key_down(true, Some(HeldBoostKey::bare("d"))) {
+        SpeedBoostInputOutcome::ArmRightHoldTimer { token } => token,
+        other => panic!("expected ArmRightHoldTimer for d, got {other:?}"),
+    };
+    assert_eq!(
+        ctrl.pending_hold_right_key().map(|k| k.key.as_str()),
+        Some("d")
+    );
+    assert_eq!(
+        ctrl.on_speed_boost_key_up("right").0,
+        SpeedBoostInputOutcome::Ignored
+    );
+    assert_eq!(
+        ctrl.on_speed_boost_key_up("d").0,
+        SpeedBoostInputOutcome::SeekForward
+    );
+    assert_eq!(
+        ctrl.on_hold_right_timeout(tap_tok, HoldSpeedBoostRate::Three, true)
+            .0,
+        SpeedBoostInputOutcome::Ignored
+    );
+
+    // 2. Holding `d` >= 300ms engages boost and restores exact pre-boost speed on `d` release only.
+    let hold_tok = match ctrl.on_seek_forward_key_down(true, Some(HeldBoostKey::bare("d"))) {
+        SpeedBoostInputOutcome::ArmRightHoldTimer { token } => token,
+        other => panic!("expected ArmRightHoldTimer for d hold, got {other:?}"),
+    };
+    assert_eq!(
+        ctrl.on_hold_right_timeout(hold_tok, HoldSpeedBoostRate::TwoPointFive, true)
+            .0,
+        SpeedBoostInputOutcome::BoostEngaged {
+            rate: HoldSpeedBoostRate::TwoPointFive
+        }
+    );
+    assert_eq!(
+        ctrl.temporary_speed_boost_trigger(),
+        Some(SpeedBoostTrigger::HoldRight)
+    );
+    assert_eq!(ctrl.hold_right_key().map(|k| k.key.as_str()), Some("d"));
+    assert_eq!(ctrl.session().state().speed, 2.5);
+    // Releasing `right` while `d` is held must NOT prematurely end the `d` boost.
+    assert_eq!(
+        ctrl.on_speed_boost_key_up("right").0,
+        SpeedBoostInputOutcome::Ignored
+    );
+    assert!(ctrl.is_temporary_speed_boost_active());
+    // Releasing `d` restores exact pre-boost speed cleanly.
+    assert_eq!(
+        ctrl.on_speed_boost_key_up("d").0,
+        SpeedBoostInputOutcome::BoostEnded
+    );
+    assert!(!ctrl.is_temporary_speed_boost_active());
+    assert_eq!(ctrl.session().state().speed, 1.25);
+
+    // 3. Immediately afterwards, holding `right` still works symmetrically!
+    let right_tok = match ctrl.on_seek_forward_key_down(true, Some(HeldBoostKey::right_arrow())) {
+        SpeedBoostInputOutcome::ArmRightHoldTimer { token } => token,
+        other => panic!("expected ArmRightHoldTimer for right, got {other:?}"),
+    };
+    assert_eq!(
+        ctrl.on_hold_right_timeout(right_tok, HoldSpeedBoostRate::Three, true)
+            .0,
+        SpeedBoostInputOutcome::BoostEngaged {
+            rate: HoldSpeedBoostRate::Three
+        }
+    );
+    assert_eq!(ctrl.session().state().speed, 3.0);
+    assert_eq!(
+        ctrl.on_speed_boost_key_up("d").0,
+        SpeedBoostInputOutcome::Ignored
+    );
+    assert_eq!(
+        ctrl.on_speed_boost_key_up("right").0,
+        SpeedBoostInputOutcome::BoostEnded
+    );
+    assert_eq!(ctrl.session().state().speed, 1.25);
+
+    // 4. Removing `d` from `seek_forward` mid-hold cancels active `d` boost cleanly via reconcile.
+    let tok3 = match ctrl.on_seek_forward_key_down(true, Some(HeldBoostKey::bare("d"))) {
+        SpeedBoostInputOutcome::ArmRightHoldTimer { token } => token,
+        other => panic!("expected ArmRightHoldTimer, got {other:?}"),
+    };
+    let _ = ctrl.on_hold_right_timeout(tok3, HoldSpeedBoostRate::Two, true);
+    assert_eq!(ctrl.session().state().speed, 2.0);
+    assert!(ctrl.reconcile_temporary_speed_boost(true, false, true));
+    assert!(!ctrl.is_temporary_speed_boost_active());
+    assert_eq!(ctrl.session().state().speed, 1.25);
 }

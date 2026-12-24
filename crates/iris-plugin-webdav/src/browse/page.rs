@@ -1,5 +1,6 @@
 use super::super::{
     media::Kind,
+    modal,
     protocol::{self, WebDavConnection, WebDavEntry, WebDavFolder, WebDavListResult},
 };
 use iris_plugin_sdk::{
@@ -7,7 +8,7 @@ use iris_plugin_sdk::{
         RemoteResource, SourceEntryKind,
         v2::{
             ErrorCode, HostCommand, Id,
-            source::{PlaylistEntry, SourceEntry},
+            source::{BreadcrumbItem, PlaylistEntry, SourceEntry},
             stream::Attachment,
         },
     },
@@ -15,11 +16,15 @@ use iris_plugin_sdk::{
 };
 use std::rc::Rc;
 
+const MAX_BREADCRUMBS: usize = 16;
+const MAX_BREADCRUMB_JSON_BYTES: usize = 16 * 1024;
+
 pub(crate) struct Cache {
     pub conn: WebDavConnection,
     pub listing: Rc<WebDavListResult>,
     serial: Id,
     query: Option<String>,
+    folder_id: Option<String>,
 }
 impl Cache {
     pub fn new(
@@ -27,6 +32,7 @@ impl Cache {
         listing: Rc<WebDavListResult>,
         serial: Id,
         query: Option<String>,
+        folder_id: Option<String>,
     ) -> Result<Self, ErrorCode> {
         let bytes = listing
             .subfolders
@@ -43,7 +49,7 @@ impl Cache {
                 .iter()
                 .map(|e| e.path.len() + e.name.len() + 128)
                 .sum::<usize>();
-        if bytes > 2 * 1024 * 1024 {
+        if bytes > 8 * 1024 * 1024 {
             return Err(ErrorCode::QuotaExceeded);
         }
         Ok(Self {
@@ -51,6 +57,7 @@ impl Cache {
             listing,
             serial,
             query,
+            folder_id,
         })
     }
     pub fn page(
@@ -62,7 +69,11 @@ impl Cache {
         cursor: &str,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
         let path = protocol::normalize_dav_path(folder_id.unwrap_or("/"));
-        if source != self.conn.id || path != self.listing.path || query != self.query.as_deref() {
+        if source != self.conn.id
+            || path != self.listing.path
+            || query != self.query.as_deref()
+            || folder_id != self.folder_id.as_deref()
+        {
             return Err(ErrorCode::StaleHandle);
         }
         let (serial, offset) = cursor.split_once(':').ok_or(ErrorCode::InvalidArgument)?;
@@ -125,14 +136,16 @@ impl Cache {
             items.next().ok_or(ErrorCode::StaleHandle)?;
         }
         let title = if self.listing.path == "/" {
-            self.conn.name.clone()
+            modal::display_name(&self.conn)
         } else {
-            self.listing
+            let seg = self
+                .listing
                 .path
                 .rsplit('/')
                 .next()
-                .unwrap_or(&self.conn.name)
-                .into()
+                .map(|s| modal::clean_descriptor_text(s, 256))
+                .filter(|s| !s.trim().is_empty());
+            seg.unwrap_or_else(|| modal::display_name(&self.conn))
         };
         let serial = self.serial.0;
         let mut page = PageBuilder::new(&self.conn.id, title)
@@ -142,11 +155,38 @@ impl Cache {
             .parent_id(self.listing.parent_path.clone());
         if self.listing.path != "/" {
             let mut acc = String::new();
+            let mut crumbs = Vec::new();
             for seg in self.listing.path.split('/').filter(|s| !s.is_empty()) {
                 acc.push('/');
                 acc.push_str(seg);
-                page = page.breadcrumb(Some(acc.clone()), seg);
+                let label = modal::clean_descriptor_text(seg, 256);
+                if acc.len() <= 4096 && !label.trim().is_empty() {
+                    crumbs.push(BreadcrumbItem {
+                        folder_id: Some(acc.clone()),
+                        label,
+                    });
+                }
             }
+            if crumbs.len() > MAX_BREADCRUMBS {
+                crumbs.drain(..crumbs.len() - MAX_BREADCRUMBS);
+            }
+            let mut keep_bytes = 0usize;
+            let mut keep_start = crumbs.len();
+            while keep_start > 0 {
+                let item = &crumbs[keep_start - 1];
+                let item_bytes = serde_json::to_vec(item)
+                    .map(|v| v.len() + 1)
+                    .unwrap_or(usize::MAX);
+                if keep_bytes.saturating_add(item_bytes) > MAX_BREADCRUMB_JSON_BYTES {
+                    break;
+                }
+                keep_bytes = keep_bytes.saturating_add(item_bytes);
+                keep_start -= 1;
+            }
+            if keep_start > 0 {
+                crumbs.drain(..keep_start);
+            }
+            page = page.breadcrumbs(crumbs);
         }
         let page = page.push_paged(items.map(PageItem::into_source_entry), offset, |next| {
             format!("{serial}:{next}")
@@ -189,7 +229,7 @@ impl Cache {
             {
                 let attachment = Attachment {
                     id: format!("subtitle-{i}"),
-                    label: sub.name.clone(),
+                    label: modal::clean_descriptor_text(&sub.name, 256),
                     lang: None,
                     resource: resource(&sub.path)?,
                     default: i == 0,
@@ -207,7 +247,10 @@ impl Cache {
             .iter()
             .filter(|e| e.kind == found.kind)
             .collect();
-        let index = siblings.iter().position(|e| e.path == entry).unwrap();
+        let index = siblings
+            .iter()
+            .position(|e| e.path == entry)
+            .ok_or(ErrorCode::Internal)?;
         let start = index.saturating_sub(16);
         for item in siblings.into_iter().skip(start).take(64) {
             let entry = PlaylistEntry {

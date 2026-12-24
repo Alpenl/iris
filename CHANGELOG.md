@@ -2,7 +2,180 @@
 
 All notable changes to Iris are documented in this file.
 
+## [v0.0.59] — 2026-12-23
+
+- Add a dual-screen fullscreen Presenter Control Window (`投屏控制台`): throwing fullscreen onto another display (e.g. `F12` or titlebar display `2`) opens a lightweight companion console on the original operator screen for play/pause, timeline scrubbing with live remaining time, mute/volume/speed control, silent file/list switching without flashing OSD on the audience screen, and clean fullscreen exit that returns the windowed player to the operator screen (#324).
+- Protect photo windows (`WindowOccupancy::Photo`) in multi-window routing so double-clicking or externally opening another photo cascades into a new window instead of replacing the current photo, and let external empty launches (e.g. Windows desktop/Start Menu shortcut) reuse an idle background window or open a new cascaded empty window when the focused window is busy (#326, #327).
+- Keep the pinned Media Info card border neutral (`line_strong`) instead of highlighting the entire card outline in accent orange, relying on the accented Pin button to indicate pinned state (#328).
+
+## [v0.0.58] — 2026-12-23
+
+- Add an optional `simultaneous_playback` setting (Settings → Playback → Allow Simultaneous Multi-Window Playback, off by default) synced across windows so multiple windows can play video or audio at the same time while keeping exclusive active playback as the default (#277, #321).
+- Fix macOS 1-frame solid-red flashes during live window resize by setting an opaque black backdrop on `IrisVideoLayer` and keeping the layer drawable (with `force` armed upfront) across `set_frame` and reveal Core Animation transactions (#320).
+- Keep the Media Info card on the same default side in fullscreen as windowed mode, make it draggable via its header (double-click to reset) with a Pin toggle that resists `Esc`, keep `TopCenter` OSD pills (such as `+5s`) truly centered across the viewport unless overlapped, and let fullscreen `Esc` exit fullscreen directly while keeping Media Info open (#319).
+- Upgrade bundled `iris.webdav` to `0.1.3`: filter unsupported non-media files before filename/capacity checks, raise filename limit from `256` to `1,024` UTF-8 bytes (covering full CJK filenames and clamping subtitle attachment labels to `256` bytes), and raise directory `PROPFIND` limits to `32 MiB` / `524,288` XML nodes / `8 MiB` cache / `60s` timeout so large folders load reliably (#317).
+
+## [v0.0.57] — 2026-12-23
+
+- Sync Windows viewport sizing, DPI, and restore bounds cleanly across multi-monitor fullscreen switches.
+- Fix custom plugin workbench component slot scoping and horizontal toolbar layout width.
+- Cloak Windows windows via DWM before video-surface teardown on close so the video frame and window chrome vanish together without empty-frame residue.
+- Switch the bottom control bar to an auto-hiding hover overlay during fullscreen playback (including `Standard` + `Always`) so video fills the entire screen without pillarboxing.
+- Add standard bottom-up `CF_DIB` alongside `PNG` and `CF_DIBV5` on Windows screenshot clipboard copies for broad Windows 11 Clipboard History (`Win+V`) and desktop app compatibility, allow shared read access while decoding freshly saved screenshots, and surface clear feedback when Privacy Mode pauses clipboard writes or when 100% volume reaches the default ceiling before enabling 200% boost.
+- Map `0–100%` volume linearly in amplitude (`20%` ≈ `-14 dB`, matching browser and mainstream media players) while preserving the `100–200%` boost ceiling.
+- Display the normalized video codec badge (such as `H.264`, `HEVC`, `AV1`, `VP9`) alongside resolution and decode mode in the title bar.
+- Allow dragging any unzoomed non-fullscreen viewport area to move the window in both standard and frameless modes, and add DPI-aware Windows magnetic window edge snapping to monitor work areas and sibling Iris windows (hold `Shift` to bypass).
+- Snap centered 1:1 Windows native photo rendering to whole physical pixels under fractional DPI scaling so 1 px details stay crisp.
+
+## [v0.0.56] — 2026-12-22
+
+- Add an inline After Playback mode picker directly to the viewport right-click menu.
+- Copy saved video and photo screenshots to the clipboard by default, with a setting to toggle clipboard copy under Playback → Screenshots.
+- Support multiple keyboard shortcuts per action in Settings → Shortcuts (`extra_bindings`), and allow hold-to-boost on any unmodified key bound to seek forward.
+- Add hold-to-boost toggle and speed-rate controls directly inside the playback dock Speed popover while keeping mouse-wheel speed scrolling unchanged.
+- Normalize container and short video codec names in Media Info, distinguish stream average bitrate from live bitrate, split dropped frames into VO and decoder counts, and add a transparent text-only Stats HUD toggled with `Shift+I`.
+- Raise the safe volume boost ceiling to 200% with piecewise volume-bar precision, surface the Volume Boost toggle in the Audio popover, and support right-clicking the volume control to reset to 100%.
+
+## [v0.0.55] — 2026-12-22
+
+- Replace the Windows PowerShell update swap script with a native Rust swap helper for faster, self-contained updates.
+- Dock the `Standard` + `Always` bottom control bar below the video viewport so controls stay visible without covering video content.
+- Fix `Shift` + mouse wheel shortcuts on Windows and macOS when the system remaps shifted vertical scrolling to horizontal deltas.
+- Add opt-in hold-`→` temporary playback speed boost (`2×`, `2.5×`, `3×`) alongside an unbound-by-default `hold_speed_boost` shortcut.
+- Surface dormant plugin source summaries (including saved WebDAV servers) immediately in Browse Home, the sidebar, and the command palette, and queue early plugin commands while plugins finish loading at startup.
+- Add opt-in windowed edge-hover sidebar reveal with a 180 ms dwell debounce.
+- Eliminate the 1 px transparent gap below the bottom control bar at fractional DPI scaling (such as 125%).
+- Reduce playback disk I/O with event-driven progress persistence, local in-memory read-ahead caching, rate-limited mpv warnings, buffered log writes, and skipped no-op record rewrites.
+- Harden UI overlay stacking, modal guards, focus and drag teardown, D3D11/Win32/photo/plugin state machines, and official plugin state handling.
+
+## [v0.0.54] — 2026-12-21
+
+- Unify modal stacking order so Enter, Escape, and focus handling stay locked to the visible top dialog or prompt.
+- Synchronize plugin playback-stop notifications and subtitle revision tracking so active plugins stay aligned with playback state.
+- Keep multi-window playback yield symmetric when starting or resuming media across windows.
+- Apply consistent bidirectional text and path sanitization across dialogs, logs, and plugins, alongside unified fail-closed write guards for persisted state.
+- Localize built-in workbench preset labels and descriptions and unify workbench bar drag behavior.
+- Advance the plugin API and bundled official plugins to `0.1.1` while remaining compatible with `0.0.3` and `0.1.0` plugins.
+- Bound decoded UI image and SVG caches and harden Windows updater test reliability.
+
+## [v0.0.53] — 2026-12-21
+
+- Build the bundled macOS libmpv without the standalone Swift UI so older macOS runtimes can load it. Keep native subtitle language discovery and VideoToolbox playback.
+- Keep the displayed video frame during Windows window resizing and restore the saved position across launches. Hide the video surface when its desktop is inactive.
+- Reveal the title bar at the top of full-screen playback on Windows, with minimize, exit full screen and close controls.
+- Release the Windows virtual desktop interface before shutdown to prevent a crash when closing a photo.
+- Reduce dark edges on small Windows icons against light backgrounds.
+- Keep split-view photos visible when restoring a smaller window on Windows.
+- Continue shuffled slideshows past unreadable photos across album boundaries.
+- Preserve confirmed plugin state during recovery, uninstall and the first run after reinstalling. Report cleanup failures and retain the installation record for a retry.
+- Report which part of an update check failed and retry temporary DNS, proxy and connection errors without exposing signed URLs.
+
+## [v0.0.52] — 2026-12-21
+
+### Updates
+
+- Accept complete fixed-length HTTPS responses when a CDN closes without a TLS `close_notify`.
+- Keep genuinely truncated update manifests fail-closed.
+
+## [v0.0.51] — 2026-12-21
+
+### Windows playback
+
+- Synchronize the video underlay with the window during resize, restore, virtual desktop return, and pure window moves.
+- Avoid detaching the video layer during a pure drag, removing the repeated black flashes.
+
+## [v0.0.50] — 2026-12-21
+
+### Maintenance
+
+- Rebuild the Windows package after the updater transport hardening for end-to-end incremental-update verification.
+
+## [v0.0.49] — 2026-12-21
+
+### Update transport
+
+- Identify manifest, signature, and GitHub API requests with an Iris updater `User-Agent`.
+- Allow five bounded manifest attempts within a 45-second deadline so transient Windows CDN connection closures do not fall back to an unusable API response.
+
+## [v0.0.48] — 2026-12-21
+
+### Windows playback and updates
+
+- Reveal the Windows video underlay only after the matching shell frame is presented, and flush DWM after resize presents to keep borders and video aligned after sustained playback.
+- Retry transient release-manifest and signature transport failures within a bounded budget while preserving fail-closed behavior for limits, cancellations, client errors, and integrity failures.
+
+## [v0.0.47] — 2026-12-20
+
+### Updates
+
+- Retry transiently truncated release-asset downloads within a bounded time budget before reporting failure.
+- Discard each incomplete package before retrying and keep integrity verification fail-closed.
+
+## [v0.0.46] — 2026-12-20
+
+### Windows playback and media
+
+- Synchronize the native video underlay with the shell frame during resize, maximize, restore, and virtual-desktop transitions.
+- Persist video and audio equalizer adjustments across media changes and restarts.
+- Clarify subtitle scaling limits for bitmap and ASS/SSA subtitles.
+
+### Release safety
+
+- Run the live community-plugin compatibility gate for every packaged build, including local or ad-hoc releases.
+
 > **Release note:** Version **v0.0.11** consolidates the continuous `v0.0.8`–`v0.0.11` development milestones (skipping intermediate `v0.0.8`–`v0.0.10` release tags).
+
+---
+
+## Unreleased
+
+- Iris accepts plugins built for API 0.0.3 throughout the 0.1 series. Source errors identify whether Iris or the plugin needs an update.
+- Release builds check the current community directory and published plugin archives against the packaged app.
+
+## [v0.0.45] — 2026-12-20
+
+### Windows playback and window state
+
+- Keep the video underlay aligned with the Iris frame during minimize, restore, maximize, and resize transitions.
+- Hide and re-home the video underlay when Windows Virtual Desktop changes, so an inactive desktop cannot leave an unusable overlay behind.
+
+### Updates
+
+- Clear obsolete update packages, staging directories, and partial downloads after a successful installation and relaunch while preserving the swap audit log and recovery material on failure.
+
+## [v0.0.44] — 2026-12-20
+
+### Reliability and privacy
+
+- Prevented private media progress and queue-return anchors from becoming public after leaving privacy mode.
+- Hardened fail-closed persistence when source summaries, queues, or history records are malformed or changed concurrently.
+- Propagated cancellation through updater staging, ZIP extraction, and delta reconstruction.
+
+### UI and playback
+
+- Stabilized UI identities for filmstrips, galleries, sidebar rows, menus, presets, plugin controls, and timeline ranges so refreshes cannot retarget stale clicks.
+- Bounded extreme window geometry and mpv FFI decoding, including defensive cleanup for malformed node payloads.
+
+### Plugins and release safety
+
+- Rejected case-colliding plugin IDs, duplicate official permissions, and unsafe media SDK archive paths.
+- Added release provenance checks, pinned workflow linting, package startup smoke tests, and retry-safe artifact handling.
+
+## [v0.0.43] — 2026-12-17
+
+**Iris now requires plugin API `0.0.3`.** Third-party plugins and themes built for earlier versions need an update before they can load. Check for compatible versions in **Settings → Plugins**. The bundled WebDAV and Guides plugins are ready to use. Plugin authors can see the [updated plugin guide](https://github.com/Alpenl/iris/blob/v0.0.43/docs/PLUGINS.md).
+
+### Playback and photos
+
+- Starting or resuming audio or video pauses playback in other Iris windows. You can still browse photos and animations while listening to music.
+- Turn on **Dock Precision Controls** in **Settings → Appearance → Window & Controls** to step through video one frame at a time or loop a section of audio or video. The **Study** preset enables these controls by default. Frame stepping is also available from **More** and the video’s right-click menu.
+- Local files start loading while Iris prepares a new window. On Windows, large static WebP, BMP and single-page TIFF images open faster, and very wide or tall images fit the window more reliably.
+
+### Workbenches and recovery
+
+- Plugins can provide a custom workbench for each window. Review the workbench before switching, then move the pointer to the top of the window to exit. Playback keeps its position.
+- You can add a media source from an empty source list. In workbenches with a single playback page, opening a local video takes you straight to that page. Going back to the catalog and returning preserves playback.
+- If a plugin prevents startup, quit Iris and launch it with `--safe-mode`. You can disable or remove the plugin, then restart normally. Local photo viewing and ratings remain available in Safe Mode.
 
 ---
 

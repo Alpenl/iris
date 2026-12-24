@@ -97,15 +97,15 @@ fn photo_load_waits_for_its_own_restart_before_reading_backend_properties() {
             assert!(deliver(&mut machine, Some(id), event).is_none());
         }
         assert!(machine.opening_local_photo());
-        assert!(!machine.state.loaded);
+        assert!(!machine.is_loaded());
         assert!(machine.take_deferred_refresh_ops().is_empty());
     }
     for id in [None, Some(4)] {
         assert!(deliver(&mut machine, id, SessionEvent::PlaybackRestart).is_none());
-        assert!(!machine.state.loaded);
+        assert!(!machine.is_loaded());
     }
     let (ops, _) = deliver(&mut machine, Some(5), SessionEvent::PlaybackRestart).unwrap();
-    assert!(machine.state.loaded);
+    assert!(machine.is_loaded());
     assert!(!machine.opening_local_photo());
     assert!(ops.contains(&MpvOp::SyncVideoParams));
     assert!(ops.contains(&MpvOp::LogLoaded));
@@ -171,7 +171,7 @@ fn reduce_update_fences_scoped_properties_and_effects_but_keeps_session_events()
         assert!(deliver(&mut machine, Some(4), stale).is_none());
     }
     assert_eq!(machine.source.entry_id(), Some(5));
-    assert!(machine.state.loaded);
+    assert!(machine.is_loaded());
     assert_eq!(machine.state.time_pos, 8.);
     assert!(machine.take_deferred_refresh_ops().is_empty());
     assert!(deliver(&mut machine, None, SessionEvent::Muted(false)).is_some());
@@ -272,7 +272,7 @@ fn load_and_rapid_switch_fence_stale_events_and_promote_scoped_tracks() {
                 .is_none()
         );
     }
-    assert!(!machine.state.loaded);
+    assert!(!machine.is_loaded());
     assert!(!machine.state.ended);
 
     // Entry 11 Loaded promotes Opening -> Loaded and emits RestoreAttachmentPolicy + 2 tracked adds.
@@ -286,7 +286,7 @@ fn load_and_rapid_switch_fence_stale_events_and_promote_scoped_tracks() {
         )
         .expect("entry 11 accepted");
     assert!(reattach.is_empty());
-    assert!(machine.state.loaded);
+    assert!(machine.is_loaded());
     assert!(ops.contains(&MpvOp::RestoreAttachmentPolicy));
     assert!(ops.contains(&MpvOp::cmd_reply(
         1,
@@ -325,7 +325,7 @@ fn eof_stop_toggle_and_subsequent_open_unpause_without_libmpv() {
     machine.reduce_event(&SessionEvent::Loaded, EnhancementView::default());
     machine.reduce_event(&SessionEvent::Ended(true), EnhancementView::default());
     assert!(machine.state.ended);
-    assert!(machine.source.eof_paused());
+    assert!(machine.eof_paused());
 
     // TogglePlayback at EOF seeks to 0 and unpauses.
     let toggle_ops = machine
@@ -378,22 +378,20 @@ fn eof_stop_toggle_and_subsequent_open_unpause_without_libmpv() {
         vec![MpvOp::cmd_async(&["set", "pause", "yes"])]
     );
 
-    // Explicit stop at EOF retains eof_paused in MediaSourceState::Idle so the next load unpauses.
+    // Explicit stop at EOF retains eof_paused on PlayerMachine so the next load unpauses.
     machine.transition_to_idle(false);
-    assert!(matches!(
-        machine.source,
-        MediaSourceState::Idle { eof_paused: true }
-    ));
+    assert!(matches!(machine.source, MediaSourceState::Idle));
+    assert!(machine.eof_paused());
 
     let reopen_ops = machine.begin_load(
         2,
         identity("file:///b.mp4", Kind::Video),
         false,
         OpeningTransport::Local,
-        machine.source.eof_paused(),
+        machine.eof_paused(),
     );
     assert!(!machine.state.paused);
-    assert!(!machine.source.eof_paused());
+    assert!(!machine.eof_paused());
     assert_eq!(
         reopen_ops,
         vec![MpvOp::SetPropertyString {
@@ -559,7 +557,7 @@ fn ab_loop_failure_snapshot_and_event_batch_coalescing_preserve_invariants() {
     // Error event directly transitions PlayerMachine into Failed and emits LogError.
     let (err_ops, _) = machine.reduce_event(&SessionEvent::Error(-13), EnhancementView::default());
     assert_eq!(err_ops, vec![MpvOp::LogError(-13)]);
-    assert!(!machine.state.loaded);
+    assert!(!machine.is_loaded());
     assert!(matches!(
         &machine.source,
         MediaSourceState::Failed {
@@ -583,7 +581,7 @@ fn ab_loop_failure_snapshot_and_event_batch_coalescing_preserve_invariants() {
             MpvOp::cmd_async(&["set", "mute", "no"]),
             MpvOp::SetPropertyF64Async {
                 name: "volume".into(),
-                value: 65.0,
+                value: crate::player::ui_volume_to_mpv(65.0),
             },
         ]
     );
@@ -720,13 +718,13 @@ fn dual_subtitles_audio_delay_sub_pos_volume_boost_and_pitch_correction_reduce_c
             .is_empty()
     );
 
-    // 3. Sub-pos clamping [0, 100].
+    // 3. Sub-pos clamping [0, 150], matching mpv's lower-letterbox range.
     let sp_ops = machine
         .reduce_pure_command(&Command::SetSubPos(140))
         .unwrap()
         .unwrap();
-    assert_eq!(machine.state.sub_pos, 100);
-    assert_eq!(sp_ops, vec![MpvOp::cmd_async(&["set", "sub-pos", "100"])]);
+    assert_eq!(machine.state.sub_pos, 140);
+    assert_eq!(sp_ops, vec![MpvOp::cmd_async(&["set", "sub-pos", "140"])]);
     let sp_ops_2 = machine
         .reduce_pure_command(&Command::SetSubPos(-5))
         .unwrap()
@@ -734,29 +732,61 @@ fn dual_subtitles_audio_delay_sub_pos_volume_boost_and_pitch_correction_reduce_c
     assert_eq!(machine.state.sub_pos, 0);
     assert_eq!(sp_ops_2, vec![MpvOp::cmd_async(&["set", "sub-pos", "0"])]);
 
-    // 4. Softvol volume boost expands max_volume to 150% and clamps back to 100% on disable.
+    // 4. Softvol volume boost expands max_volume to 200% and clamps back to 100% on disable.
     let boost_on = machine
         .reduce_pure_command(&Command::SetVolumeBoost(true))
         .unwrap()
         .unwrap();
-    assert_eq!(machine.state.max_volume, 150.0);
+    assert_eq!(machine.state.max_volume, crate::settings::BOOST_MAX_VOLUME);
     assert_eq!(
         boost_on,
-        vec![MpvOp::cmd_async(&["set", "volume-max", "150"])]
+        vec![MpvOp::cmd_async(&["set", "volume-max", "200"])]
     );
     machine.state.volume = 100.0;
     let boosted_vol = machine
-        .reduce_pure_command(&Command::VolumeBy(40.0))
+        .reduce_pure_command(&Command::VolumeBy(85.0))
         .unwrap()
         .unwrap();
-    assert_eq!(machine.state.volume, 140.0);
+    assert_eq!(machine.state.volume, 185.0);
     assert_eq!(
         boosted_vol,
         vec![MpvOp::SetPropertyF64Async {
             name: "volume".into(),
-            value: 140.0,
+            value: 185.0,
         }]
     );
+    let clamped_boost = machine
+        .reduce_pure_command(&Command::SetVolume(260.0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.volume, 200.0);
+    assert_eq!(
+        clamped_boost,
+        vec![MpvOp::SetPropertyF64Async {
+            name: "volume".into(),
+            value: 200.0,
+        }]
+    );
+    // Resetting to 100% while muted and boosted clears mute and restores 100% cleanly.
+    machine.state.muted = true;
+    let reset_from_boost_muted = machine
+        .reduce_pure_command(&Command::SetVolume(100.0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.volume, 100.0);
+    assert!(!machine.state.muted);
+    assert_eq!(
+        reset_from_boost_muted,
+        vec![
+            MpvOp::cmd_async(&["set", "mute", "no"]),
+            MpvOp::SetPropertyF64Async {
+                name: "volume".into(),
+                value: 100.0,
+            },
+        ]
+    );
+    // Re-boost above 100% before disabling so disable clamps back down to 100%.
+    machine.state.volume = 185.0;
     let boost_off = machine
         .reduce_pure_command(&Command::SetVolumeBoost(false))
         .unwrap()
@@ -784,7 +814,12 @@ fn dual_subtitles_audio_delay_sub_pos_volume_boost_and_pitch_correction_reduce_c
         vec![MpvOp::cmd_async(&["set", "audio-pitch-correction", "no"])]
     );
 
-    // 6. New load resets per-file audio_delay and secondary_sub.
+    // 6. New load resets per-file audio_delay and secondary_sub while keeping
+    // the session-wide video EQ tuple for restoration after mpv's loadfile.
+    machine.state.eq_brightness = 12;
+    machine.state.eq_contrast = -8;
+    machine.state.eq_saturation = 25;
+    machine.state.eq_gamma = -4;
     machine.state.secondary_sub = "2".into();
     machine.state.audio_delay = 0.5;
     machine.begin_load(
@@ -796,6 +831,15 @@ fn dual_subtitles_audio_delay_sub_pos_volume_boost_and_pitch_correction_reduce_c
     );
     assert!(machine.state.secondary_sub.is_empty());
     assert_eq!(machine.state.audio_delay, 0.0);
+    assert_eq!(
+        (
+            machine.state.eq_brightness,
+            machine.state.eq_contrast,
+            machine.state.eq_saturation,
+            machine.state.eq_gamma,
+        ),
+        (12, -8, 25, -4)
+    );
 }
 
 #[test]
@@ -1053,10 +1097,27 @@ fn direct_remote_live_derivation_and_optimistic_volume_sub_delay_seek_reduce_cle
             MpvOp::cmd_async(&["set", "mute", "no"]),
             MpvOp::SetPropertyF64Async {
                 name: "volume".into(),
-                value: 42.5,
+                value: crate::player::ui_volume_to_mpv(42.5),
             },
         ]
     );
+    // 4a. Volume curve maps 0..=100% linearly in amplitude (20% -> ~58.48 mpv volume -> -14 dB)
+    //     and round-trips mpv property echoes back to UI volume without drift (#314).
+    let mpv_20 = crate::player::ui_volume_to_mpv(20.0);
+    assert!((mpv_20 - 58.480_354_764).abs() < 1e-6);
+    assert!(((mpv_20 / 100.0).powi(3) - 0.20).abs() < 1e-12);
+    assert_eq!(crate::player::mpv_volume_to_ui(mpv_20), 20.0);
+    assert_eq!(crate::player::ui_volume_to_mpv(0.0), 0.0);
+    assert_eq!(crate::player::mpv_volume_to_ui(0.0), 0.0);
+    assert_eq!(crate::player::ui_volume_to_mpv(100.0), 100.0);
+    assert_eq!(crate::player::mpv_volume_to_ui(100.0), 100.0);
+    assert_eq!(crate::player::ui_volume_to_mpv(200.0), 200.0);
+    assert_eq!(crate::player::mpv_volume_to_ui(200.0), 200.0);
+    let _ = machine.reduce_event(
+        &SessionEvent::Volume(crate::player::mpv_volume_to_ui(mpv_20)),
+        EnhancementView::default(),
+    );
+    assert_eq!(machine.state.volume, 20.0);
     assert!(
         machine
             .reduce_pure_command(&Command::SetVolume(f64::NAN))
@@ -1091,6 +1152,16 @@ fn direct_remote_live_derivation_and_optimistic_volume_sub_delay_seek_reduce_cle
             .is_empty()
     );
     assert_eq!(machine.state.speed, 4.0);
+
+    let audio_device = machine
+        .reduce_pure_command(&Command::SetAudioDevice("BuiltIn\u{202e}Speaker".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.audio_device, "auto");
+    assert_eq!(
+        audio_device,
+        vec![MpvOp::cmd_async(&["set", "audio-device", "auto"])]
+    );
 
     // 5. Command::SubDelayBy & SetSubDelay synchronously update, clamp [-60, 60], and reject NaN.
     let sub_ops_1 = machine
@@ -1162,6 +1233,17 @@ fn direct_remote_live_derivation_and_optimistic_volume_sub_delay_seek_reduce_cle
             .is_empty()
     );
 
+    machine.state.duration = 0.;
+    machine.state.time_pos = f64::MAX;
+    assert!(
+        machine
+            .reduce_pure_command(&Command::SeekRelative(1e308))
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(machine.state.time_pos, f64::MAX);
+
     // 7. MediaSourceState::is_failed() reflects Failed transition and clears on Idle.
     assert!(!machine.source.is_failed());
     machine.reduce_event(&SessionEvent::Error(-13), EnhancementView::default());
@@ -1198,11 +1280,11 @@ fn scoped_pending_chapters_promote_on_loaded_enforce_cap_and_survive_opening_err
         },
         false,
     );
-    assert!(!machine.state.loaded);
+    assert!(!machine.is_loaded());
     assert!(machine.state.chapters.is_empty());
 
     let (ops, _) = machine.reduce_event(&SessionEvent::Loaded, EnhancementView::default());
-    assert!(machine.state.loaded);
+    assert!(machine.is_loaded());
     assert_eq!(machine.state.chapters, chapters);
     assert_eq!(machine.state.current_chapter, 0);
     assert!(ops.contains(&MpvOp::InstallTimelineOwner("inst-a".into())));
@@ -1223,7 +1305,7 @@ fn scoped_pending_chapters_promote_on_loaded_enforce_cap_and_survive_opening_err
         false,
     );
     machine.reduce_event(&SessionEvent::Error(-13), EnhancementView::default());
-    machine.attach_failed_enhancements(Default::default());
+    machine.restore_failed_enhancements(Default::default());
     assert!(matches!(
         &machine.source,
         MediaSourceState::Failed { enhancements, .. }
@@ -1258,9 +1340,55 @@ fn scoped_pending_chapters_promote_on_loaded_enforce_cap_and_survive_opening_err
 }
 
 #[test]
+fn backend_property_events_keep_numeric_state_finite_and_bounded() {
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    machine.state.volume = 42.0;
+    machine.state.max_volume = crate::settings::BOOST_MAX_VOLUME;
+    machine.state.speed = 1.0;
+    machine.state.video_size = (640, 360);
+    machine.state.sub_delay = 2.0;
+    machine.state.audio_delay = 1.0;
+
+    machine.reduce_event(&SessionEvent::Duration(-5.0), EnhancementView::default());
+    assert_eq!(machine.state.duration, 0.0);
+    machine.reduce_event(&SessionEvent::Volume(f64::NAN), EnhancementView::default());
+    assert_eq!(machine.state.volume, 42.0);
+    machine.reduce_event(&SessionEvent::Volume(999.0), EnhancementView::default());
+    assert_eq!(machine.state.volume, crate::settings::BOOST_MAX_VOLUME);
+    machine.reduce_event(
+        &SessionEvent::Speed(f64::INFINITY),
+        EnhancementView::default(),
+    );
+    assert_eq!(machine.state.speed, 1.0);
+    machine.reduce_event(&SessionEvent::Speed(-1.0), EnhancementView::default());
+    assert_eq!(machine.state.speed, 0.25);
+    machine.reduce_event(&SessionEvent::Speed(99.0), EnhancementView::default());
+    assert_eq!(machine.state.speed, 4.0);
+    machine.reduce_event(&SessionEvent::Width(-1), EnhancementView::default());
+    machine.reduce_event(&SessionEvent::Height(0), EnhancementView::default());
+    assert_eq!(machine.state.video_size, (640, 360));
+    machine.reduce_event(&SessionEvent::SubDelay(999.0), EnhancementView::default());
+    machine.reduce_event(
+        &SessionEvent::AudioDelay(-999.0),
+        EnhancementView::default(),
+    );
+    assert_eq!(machine.state.sub_delay, 60.0);
+    assert_eq!(machine.state.audio_delay, -10.0);
+    machine.reduce_event(&SessionEvent::Chapter(-99), EnhancementView::default());
+    assert_eq!(machine.state.current_chapter, -1);
+}
+
+#[test]
 fn timeline_seeks_compose_with_relative_keys_once_duration_is_known() {
     let mut machine = PlayerMachine::new(CommandReceipts::new());
-    machine.state.loaded = true;
+    machine.begin_load(
+        1,
+        identity("file:///seek.mp4", Kind::Video),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    let _ = machine.promote_opening_to_loaded();
     for (duration, live, cmd, value, flags) in [
         (
             16.,
@@ -1455,8 +1583,8 @@ fn promote_opening_to_loaded_is_noop_when_idle_or_failed() {
     let (idle_ops, idle_reattach) = machine.promote_opening_to_loaded();
     assert!(idle_ops.is_empty());
     assert!(idle_reattach.is_empty());
-    assert!(!machine.state.loaded);
-    assert!(matches!(machine.source, MediaSourceState::Idle { .. }));
+    assert!(!machine.is_loaded());
+    assert!(matches!(machine.source, MediaSourceState::Idle));
 
     machine.begin_load(
         7,
@@ -1465,13 +1593,398 @@ fn promote_opening_to_loaded_is_noop_when_idle_or_failed() {
         OpeningTransport::Local,
         false,
     );
-    machine.transition_to_failed(Default::default());
+    machine.transition_to_failed(Default::default(), 0);
     assert!(machine.source.is_failed());
-    assert!(!machine.state.loaded);
+    assert!(!machine.is_loaded());
 
     let (failed_ops, failed_reattach) = machine.promote_opening_to_loaded();
     assert!(failed_ops.is_empty());
     assert!(failed_reattach.is_empty());
-    assert!(!machine.state.loaded);
+    assert!(!machine.is_loaded());
     assert!(machine.source.is_failed());
+}
+
+#[test]
+fn current_sub_text_updates_on_active_entry_and_clears_on_load_stop_and_error() {
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    let deliver = |machine: &mut PlayerMachine, id, event| {
+        machine.reduce_update(
+            &SessionUpdate {
+                playlist_entry_id: id,
+                event,
+            },
+            EnhancementView::default(),
+        )
+    };
+
+    machine.begin_load(
+        10,
+        identity("file:///ep01.mkv", Kind::Video),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    let _ = deliver(&mut machine, Some(10), SessionEvent::Loaded);
+    assert_eq!(machine.state.current_sub_text, None);
+
+    // Active entry updates current_sub_text; stale entry is ignored.
+    let _ = deliver(
+        &mut machine,
+        Some(10),
+        SessionEvent::SubTextChanged(Some("First cue".into())),
+    );
+    assert_eq!(machine.state.current_sub_text.as_deref(), Some("First cue"));
+    assert!(
+        deliver(
+            &mut machine,
+            Some(9),
+            SessionEvent::SubTextChanged(Some("Stale cue".into())),
+        )
+        .is_none()
+    );
+    assert_eq!(machine.state.current_sub_text.as_deref(), Some("First cue"));
+
+    // Loading new media clears current_sub_text immediately.
+    machine.begin_load(
+        11,
+        identity("file:///ep02.mkv", Kind::Video),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    assert_eq!(machine.state.current_sub_text, None);
+
+    // Transition to idle (stop) clears current_sub_text.
+    let _ = deliver(
+        &mut machine,
+        Some(11),
+        SessionEvent::SubTextChanged(Some("Second cue".into())),
+    );
+    assert_eq!(
+        machine.state.current_sub_text.as_deref(),
+        Some("Second cue")
+    );
+    machine.transition_to_idle(false);
+    assert_eq!(machine.state.current_sub_text, None);
+
+    // Error transition also clears current_sub_text.
+    machine.begin_load(
+        12,
+        identity("file:///ep03.mkv", Kind::Video),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    let _ = deliver(
+        &mut machine,
+        Some(12),
+        SessionEvent::SubTextChanged(Some("Third cue".into())),
+    );
+    let _ = deliver(&mut machine, Some(12), SessionEvent::Error(-13));
+    assert_eq!(machine.state.current_sub_text, None);
+}
+
+#[test]
+fn exit_transitions_reset_all_per_media_fields_symmetrically_and_capture_failed_recovery() {
+    use crate::player::model::{AspectMode, Chapter, Track, TrackKind};
+
+    let populate = |machine: &mut PlayerMachine, id: i64| {
+        machine.begin_load(
+            id,
+            identity("file:///media.mkv", Kind::Video),
+            true,
+            OpeningTransport::Local,
+            false,
+        );
+        let _ = machine.promote_opening_to_loaded();
+        machine.state.time_pos = 42.5;
+        machine.state.duration = 120.0;
+        machine.state.loop_file = true;
+        machine.state.buffering = true;
+        machine.state.cache_duration = 7.5;
+        machine.state.ended = true;
+        machine.state.ab_start = Some(10.0);
+        machine.state.ab_end = Some(50.0);
+        machine.state.hflip = true;
+        machine.state.vflip = true;
+        machine.state.aspect = AspectMode::Ratio16x9;
+        machine.state.sub_delay = 1.25;
+        machine.state.audio_delay = -0.5;
+        machine.state.secondary_sub = "2".into();
+        machine.state.current_sub_text = Some("Hello".into());
+        machine.state.video_size = (1920, 1080);
+        machine.state.rotation = 90;
+        machine.state.tracks.push(Track {
+            id: 1,
+            kind: TrackKind::Sub,
+            title: "EN".into(),
+            lang: "en".into(),
+            codec: "subrip".into(),
+            selected: true,
+            external: false,
+            external_path: None,
+            is_text_codec: true,
+        });
+        machine.state.chapters.push(Chapter {
+            title: "Ch1".into(),
+            time: 0.0,
+        });
+        machine.state.current_chapter = 0;
+        machine.state.photo_colour = Some("Display P3");
+        machine.reduce_event(&SessionEvent::Seekable(true), EnhancementView::default());
+        // Session-wide settings that must survive exit transitions.
+        machine.state.volume = 73.0;
+        machine.state.speed = 1.5;
+        machine.state.eq_brightness = 9;
+    };
+
+    let assert_clean_per_media = |machine: &PlayerMachine| {
+        assert!(!machine.is_loaded());
+        assert_eq!(machine.state.time_pos, 0.0);
+        assert_eq!(machine.state.duration, 0.0);
+        assert!(!machine.state.is_live);
+        assert!(!machine.state.loop_file);
+        assert!(!machine.state.buffering);
+        assert_eq!(machine.state.cache_duration, 0.0);
+        assert!(!machine.state.ended);
+        assert_eq!(machine.seekable(), None);
+        assert_eq!(machine.state.ab_start, None);
+        assert_eq!(machine.state.ab_end, None);
+        assert!(!machine.state.hflip);
+        assert!(!machine.state.vflip);
+        assert_eq!(machine.state.aspect, AspectMode::Original);
+        assert_eq!(machine.state.sub_delay, 0.0);
+        assert_eq!(machine.state.audio_delay, 0.0);
+        assert!(machine.state.secondary_sub.is_empty());
+        assert_eq!(machine.state.current_sub_text, None);
+        assert_eq!(machine.state.video_size, (0, 0));
+        assert_eq!(machine.state.rotation, 0);
+        assert!(machine.state.tracks.is_empty());
+        assert!(machine.state.chapters.is_empty());
+        assert_eq!(machine.state.current_chapter, -1);
+        assert_eq!(machine.state.photo_colour, None);
+        assert_eq!(machine.state.photo_exif, None);
+        // Session-wide settings preserved.
+        assert_eq!(machine.state.volume, 73.0);
+        assert_eq!(machine.state.speed, 1.5);
+        assert_eq!(machine.state.eq_brightness, 9);
+    };
+
+    let mut idle_machine = PlayerMachine::new(CommandReceipts::new());
+    populate(&mut idle_machine, 1);
+    idle_machine.transition_to_idle(false);
+    assert!(matches!(idle_machine.source, MediaSourceState::Idle));
+    assert_clean_per_media(&idle_machine);
+
+    let mut failed_machine = PlayerMachine::new(CommandReceipts::new());
+    populate(&mut failed_machine, 2);
+    failed_machine.transition_to_failed(Default::default(), 90);
+    assert_clean_per_media(&failed_machine);
+    match &failed_machine.source {
+        MediaSourceState::Failed { recovery, .. } => {
+            assert_eq!(recovery.time_pos, 42.5);
+            assert!(recovery.is_live);
+            assert!(recovery.loop_file);
+            assert_eq!(recovery.ab_start, Some(10.0));
+            assert_eq!(recovery.ab_end, Some(50.0));
+            assert!(recovery.hflip);
+            assert!(recovery.vflip);
+            assert_eq!(recovery.extra_rotate, 90);
+            assert_eq!(recovery.aspect, AspectMode::Ratio16x9);
+            assert_eq!(recovery.sub_delay, 1.25);
+            assert_eq!(recovery.audio_delay, -0.5);
+        }
+        _ => panic!("expected Failed variant"),
+    }
+}
+
+#[test]
+fn screenshot_command_tracks_receipt_completion_errors_and_overflow_barriers() {
+    use crate::player::model::ScreenshotCompletion;
+
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    machine.begin_load(
+        1,
+        identity("file:///clip.mkv", Kind::Video),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    let _ = machine.promote_opening_to_loaded();
+    if let MediaSourceState::Loaded { dirty, .. } = &mut machine.source {
+        dirty.tracks = false;
+    }
+
+    // 1. With subtitles (`subtitles` flag) and without subtitles (`video` flag) allocate distinct receipts.
+    let path_a = PathBuf::from("/tmp/Iris-a.png");
+    let ops_a = machine
+        .reduce_pure_command(&Command::Screenshot {
+            path: path_a.clone(),
+            with_subs: true,
+        })
+        .unwrap()
+        .unwrap();
+    let receipt_a = machine.take_last_screenshot_receipt().unwrap();
+    assert_eq!(
+        ops_a,
+        vec![MpvOp::ScreenshotWithReply {
+            receipt: receipt_a,
+            path: "/tmp/Iris-a.png".into(),
+            flags: "subtitles",
+        }]
+    );
+
+    let path_b = PathBuf::from("/tmp/Iris-b.jpg");
+    let ops_b = machine
+        .reduce_pure_command(&Command::Screenshot {
+            path: path_b.clone(),
+            with_subs: false,
+        })
+        .unwrap()
+        .unwrap();
+    let receipt_b = machine.take_last_screenshot_receipt().unwrap();
+    assert_ne!(receipt_a, receipt_b);
+    assert_eq!(
+        ops_b,
+        vec![MpvOp::ScreenshotWithReply {
+            receipt: receipt_b,
+            path: "/tmp/Iris-b.jpg".into(),
+            flags: "video",
+        }]
+    );
+
+    // 2. Successful CommandReply completes only its matching screenshot and leaves track dirty flag clean.
+    let (ops, _) = machine.reduce_event(
+        &SessionEvent::CommandReply {
+            id: receipt_a,
+            error: 0,
+        },
+        EnhancementView::default(),
+    );
+    assert!(ops.is_empty());
+    if let MediaSourceState::Loaded { dirty, .. } = &machine.source {
+        assert!(!dirty.tracks);
+    } else {
+        panic!("expected Loaded state");
+    }
+    assert_eq!(
+        machine.take_completed_screenshots(),
+        vec![ScreenshotCompletion {
+            id: receipt_a,
+            path: path_a,
+            error: None,
+        }]
+    );
+    assert!(machine.take_completed_screenshots().is_empty());
+
+    // 3. Negative mpv CommandReply error surfaces verbatim on completion.
+    let _ = machine.reduce_event(
+        &SessionEvent::CommandReply {
+            id: receipt_b,
+            error: -13,
+        },
+        EnhancementView::default(),
+    );
+    assert_eq!(
+        machine.take_completed_screenshots(),
+        vec![ScreenshotCompletion {
+            id: receipt_b,
+            path: path_b,
+            error: Some(-13),
+        }]
+    );
+    assert!(!machine.has_pending_screenshots());
+
+    // 4. Rollback removes a failed synchronous dispatch without completing it.
+    let path_c = PathBuf::from("/tmp/Iris-c.png");
+    let _ = machine
+        .reduce_pure_command(&Command::Screenshot {
+            path: path_c,
+            with_subs: false,
+        })
+        .unwrap();
+    let receipt_c = machine.last_screenshot_receipt.unwrap();
+    machine.rollback_pending_screenshot(receipt_c);
+    assert!(!machine.has_pending_screenshots());
+    assert_eq!(machine.take_last_screenshot_receipt(), None);
+
+    // 5. Overflow barrier rebinds pending screenshots so direct reply is ignored and barrier drains them.
+    let path_d = PathBuf::from("/tmp/Iris-d.webp");
+    let _ = machine
+        .reduce_pure_command(&Command::Screenshot {
+            path: path_d.clone(),
+            with_subs: true,
+        })
+        .unwrap();
+    let receipt_d = machine.take_last_screenshot_receipt().unwrap();
+    machine.rebind_pending_screenshots_to_barrier(999);
+    let _ = machine.reduce_event(
+        &SessionEvent::CommandReply {
+            id: receipt_d,
+            error: 0,
+        },
+        EnhancementView::default(),
+    );
+    assert!(machine.take_completed_screenshots().is_empty());
+    let drained = machine.take_barrier_screenshots(999);
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].id, receipt_d);
+    assert_eq!(drained[0].path, path_d);
+    assert!(!machine.has_pending_screenshots());
+
+    // 6. Fallback failure resolves all pending screenshots when barrier cannot be queued.
+    let path_e = PathBuf::from("/tmp/Iris-e.png");
+    let _ = machine
+        .reduce_pure_command(&Command::Screenshot {
+            path: path_e.clone(),
+            with_subs: false,
+        })
+        .unwrap();
+    let receipt_e = machine.take_last_screenshot_receipt().unwrap();
+    machine.fail_all_pending_screenshots(-1);
+    assert!(!machine.has_pending_screenshots());
+    assert_eq!(
+        machine.take_completed_screenshots(),
+        vec![ScreenshotCompletion {
+            id: receipt_e,
+            path: path_e,
+            error: Some(-1),
+        }]
+    );
+
+    // 7. In-flight bound rejects bursts beyond MAX_PENDING_SCREENSHOTS.
+    for i in 0..super::MAX_PENDING_SCREENSHOTS {
+        machine
+            .reduce_pure_command(&Command::Screenshot {
+                path: PathBuf::from(format!("/tmp/Iris-{i}.png")),
+                with_subs: false,
+            })
+            .unwrap()
+            .unwrap();
+    }
+    assert!(
+        machine
+            .reduce_pure_command(&Command::Screenshot {
+                path: PathBuf::from("/tmp/Iris-overflow.png"),
+                with_subs: false,
+            })
+            .unwrap()
+            .is_err()
+    );
+    machine.fail_all_pending_screenshots(-1);
+    let _ = machine.take_completed_screenshots();
+
+    // 8. NativePhoto rejects mpv screenshot commands.
+    machine.source = MediaSourceState::NativePhoto {
+        identity: identity("file:///photo.png", Kind::Photo),
+    };
+    assert!(
+        machine
+            .reduce_pure_command(&Command::Screenshot {
+                path: PathBuf::from("/tmp/Iris-native.png"),
+                with_subs: false,
+            })
+            .unwrap()
+            .is_err()
+    );
 }

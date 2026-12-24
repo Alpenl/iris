@@ -6,7 +6,6 @@
 //! `annotations.json`, or `queue.json`), bounded JSON decoding (`<= 2 MiB`),
 //! and control/bidi character validation.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bookmarks::PinnedBookmark;
 use crate::bounded_json::{self, BoundedJsonError};
-use crate::keymap::{Keymap, KeymapScheme};
+use crate::keymap::{Keymap, ValidatedKeymap};
 use crate::preset::{WorkspacePreset, validate_custom_presets_list};
 use crate::settings::Settings;
 
@@ -25,7 +24,7 @@ pub const BACKUP_SCHEMA_VERSION: u32 = 1;
 pub const MAX_BACKUP_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum pinned bookmarks allowed inside a single backup bundle.
-pub const MAX_BACKUP_BOOKMARKS: usize = 256;
+pub const MAX_BACKUP_BOOKMARKS: usize = crate::bookmarks::MAX_LOCATIONS_BOOKMARKS;
 
 /// Section selection mask for exporting or importing a [`ProfileBundle`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,7 +118,7 @@ impl BackupSummary {
 pub struct ValidatedBundle {
     pub bundle: ProfileBundle,
     pub settings: Option<Settings>,
-    pub keymap: Option<(KeymapScheme, BTreeMap<String, String>)>,
+    pub keymap: Option<ValidatedKeymap>,
     pub bookmarks: Option<Vec<PinnedBookmark>>,
     pub presets: Option<Vec<WorkspacePreset>>,
     pub summary: BackupSummary,
@@ -172,21 +171,7 @@ impl fmt::Display for BackupError {
 
 impl std::error::Error for BackupError {}
 
-fn is_bidi_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
-fn has_control_or_bidi(text: &str) -> bool {
-    text.chars().any(|c| c.is_control() || is_bidi_format(c))
-}
-
-fn has_conf_forbidden_chars(text: &str) -> bool {
-    text.chars()
-        .any(|c| (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || is_bidi_format(c))
-}
+use crate::text::{has_control_or_bidi, has_disallowed_multiline_char as has_conf_forbidden_chars};
 
 /// Builds a sanitized portable [`ProfileBundle`] from the caller's clean personal baseline.
 ///
@@ -203,6 +188,10 @@ pub fn export_profile_bundle(
 ) -> Result<ProfileBundle, BackupError> {
     if !selection.any() {
         return Err(BackupError::EmptyBundle);
+    }
+    let app_version = app_version.trim();
+    if app_version.is_empty() || app_version.len() > 64 || has_control_or_bidi(app_version) {
+        return Err(BackupError::InvalidJson);
     }
     let settings_conf = if selection.settings {
         let mut portable = baseline_settings.clone();
@@ -226,10 +215,9 @@ pub fn export_profile_bundle(
         let list: Vec<PinnedBookmark> = bookmarks
             .iter()
             .filter(|bm| bm.uri.may_share_identity())
-            .take(MAX_BACKUP_BOOKMARKS)
             .cloned()
             .collect();
-        Some(list)
+        Some(validate_bookmarks(&list)?)
     } else {
         None
     };
@@ -240,7 +228,7 @@ pub fn export_profile_bundle(
             .filter(|p| p.is_custom())
             .cloned()
             .collect();
-        Some(list)
+        Some(validate_custom_presets_list(list).map_err(BackupError::InvalidPresets)?)
     } else {
         None
     };
@@ -262,7 +250,7 @@ pub fn export_profile_bundle(
 
     Ok(ProfileBundle {
         schema_version: BACKUP_SCHEMA_VERSION,
-        app_version: app_version.trim().to_owned(),
+        app_version: app_version.to_owned(),
         exported_unix_secs,
         sections,
     })
@@ -278,53 +266,8 @@ pub fn serialize_profile_bundle(bundle: &ProfileBundle) -> Result<String, Backup
 }
 
 fn validate_bookmarks(raw: &[PinnedBookmark]) -> Result<Vec<PinnedBookmark>, BackupError> {
-    if raw.len() > MAX_BACKUP_BOOKMARKS {
-        return Err(BackupError::InvalidBookmarks(format!(
-            "bookmark count {} exceeds limit {MAX_BACKUP_BOOKMARKS}",
-            raw.len()
-        )));
-    }
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::with_capacity(raw.len());
-    for bm in raw {
-        let id = bm.id.trim();
-        let name = bm.name.trim();
-        if id.is_empty() || id.len() > 64 || has_control_or_bidi(&bm.id) {
-            return Err(BackupError::InvalidBookmarks(format!(
-                "invalid bookmark id {:?}",
-                bm.id
-            )));
-        }
-        if !seen.insert(id.to_owned()) {
-            return Err(BackupError::InvalidBookmarks(format!(
-                "duplicate bookmark id {id:?}"
-            )));
-        }
-        if name.is_empty() || name.len() > 256 || has_control_or_bidi(&bm.name) {
-            return Err(BackupError::InvalidBookmarks(format!(
-                "invalid bookmark name for {id:?}"
-            )));
-        }
-        if let Some(folder_id) = &bm.folder_id
-            && (folder_id.len() > 512 || has_control_or_bidi(folder_id))
-        {
-            return Err(BackupError::InvalidBookmarks(format!(
-                "invalid bookmark folder_id for {id:?}"
-            )));
-        }
-        if !bm.uri.may_share_identity() || has_control_or_bidi(&bm.uri.to_uri_string()) {
-            return Err(BackupError::InvalidBookmarks(format!(
-                "bookmark {id:?} URI is private or contains disallowed characters"
-            )));
-        }
-        out.push(PinnedBookmark {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            uri: bm.uri.clone(),
-            folder_id: bm.folder_id.clone(),
-        });
-    }
-    Ok(out)
+    crate::bookmarks::validate_and_normalize_bookmarks(raw, true)
+        .map_err(BackupError::InvalidBookmarks)
 }
 
 /// Decodes and validates a [`ProfileBundle`] from raw UTF-8 JSON bytes without mutating disk or stores.
@@ -365,7 +308,10 @@ pub fn inspect_selected_backup(
     if bundle.schema_version != BACKUP_SCHEMA_VERSION {
         return Err(BackupError::UnsupportedSchemaVersion(bundle.schema_version));
     }
-    if has_control_or_bidi(&bundle.app_version) || bundle.app_version.len() > 64 {
+    if bundle.app_version.is_empty()
+        || has_control_or_bidi(&bundle.app_version)
+        || bundle.app_version.len() > 64
+    {
         return Err(BackupError::InvalidJson);
     }
     if selection.presets
@@ -417,7 +363,7 @@ pub fn inspect_selected_backup(
 
     let summary = BackupSummary {
         has_settings: settings.is_some(),
-        keymap_override_count: keymap.as_ref().map(|(_, ovr)| ovr.len()),
+        keymap_override_count: keymap.as_ref().map(ValidatedKeymap::custom_target_count),
         bookmark_count: bookmarks.as_ref().map(Vec::len),
         preset_count: presets.as_ref().map(Vec::len),
     };
@@ -458,6 +404,9 @@ mod tests {
         let mut keymap = Keymap::default();
         keymap.scheme = KeymapScheme::Iina;
         keymap.overrides.insert("play_pause".into(), "p".into());
+        keymap
+            .extra_bindings
+            .insert("seek_forward".into(), vec!["d".into()]);
 
         let bookmarks = vec![
             PinnedBookmark {
@@ -492,7 +441,16 @@ mod tests {
         let parsed = inspect_backup_bundle(json.as_bytes()).expect("inspect");
         assert_eq!(parsed.settings.as_ref().unwrap().theme_id, "daylight");
         assert!(parsed.settings.as_ref().unwrap().screenshot_dir.is_empty());
-        assert_eq!(parsed.summary.keymap_override_count, Some(1));
+        assert_eq!(parsed.summary.keymap_override_count, Some(2));
+        assert_eq!(
+            parsed
+                .keymap
+                .as_ref()
+                .unwrap()
+                .extra_bindings
+                .get("seek_forward"),
+            Some(&vec!["d".to_string()])
+        );
         assert_eq!(parsed.summary.bookmark_count, None);
         assert_eq!(parsed.summary.preset_count, Some(0));
         assert_eq!(parsed.summary.section_count(), 3);
@@ -614,6 +572,50 @@ mod tests {
         let priv_bm = br#"{"schema_version":1,"app_version":"0.0.40","sections":{"bookmarks":[{"id":"bm-1","name":"Secret","uri":"https://a.test/v.mp4?token=123"}]}}"#;
         assert!(matches!(
             inspect_backup_bundle(priv_bm),
+            Err(BackupError::InvalidBookmarks(_))
+        ));
+    }
+
+    #[test]
+    fn export_rejects_metadata_and_sections_that_import_would_reject() {
+        let settings = Settings::default();
+        let keymap = Keymap::default();
+        let selection = BackupSelection {
+            settings: false,
+            keymap: false,
+            bookmarks: true,
+            presets: false,
+        };
+        let bookmark = |id: String, name: String| PinnedBookmark {
+            id,
+            name,
+            uri: MediaUri::Local(PathBuf::from("/media/movies")),
+            folder_id: None,
+        };
+
+        assert_eq!(
+            export_profile_bundle(
+                "0.0.11\u{202e}",
+                selection,
+                &settings,
+                &keymap,
+                &[bookmark("bm-1".into(), "Movies".into())],
+                &[],
+            ),
+            Err(BackupError::InvalidJson)
+        );
+
+        let too_many = (0..=super::MAX_BACKUP_BOOKMARKS)
+            .map(|ix| bookmark(format!("bm-{ix}"), "Movies".into()))
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            export_profile_bundle("0.0.11", selection, &settings, &keymap, &too_many, &[],),
+            Err(BackupError::InvalidBookmarks(_))
+        ));
+
+        let invalid_name = [bookmark("bm-1".into(), "Movies\n".into())];
+        assert!(matches!(
+            export_profile_bundle("0.0.11", selection, &settings, &keymap, &invalid_name, &[],),
             Err(BackupError::InvalidBookmarks(_))
         ));
     }

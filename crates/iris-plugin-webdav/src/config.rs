@@ -1,5 +1,5 @@
 use super::{
-    WebDav, WindowOp, WindowState, modal,
+    ConfigState, WebDav, WindowOp, WindowState, modal,
     protocol::{WebDavAuth, WebDavConnection},
 };
 use iris_plugin_sdk::{
@@ -100,11 +100,11 @@ impl WebDav {
         open_after_save: bool,
         host: &mut impl Host,
     ) -> Vec<HostCommand> {
-        if !self.loaded {
-            let _ = self.reload(Some(window), host);
+        if !self.config.is_loaded() {
+            let _ = self.ensure_window_load(window, state, host);
             return modal::toast("WebDAV 的设置还在读取。稍等几秒再试。");
         }
-        if self.config_owner.is_some() {
+        if self.config.is_saving() {
             return modal::toast("另一个位置的设置正在保存。等它保存完再试。");
         }
         let mut servers = self.servers.clone();
@@ -154,7 +154,9 @@ impl WebDav {
             servers.push(validated.conn);
         }
         // Validate size before any credential mutation.
-        let encoded = serde_json::to_string(&servers).unwrap();
+        let Ok(encoded) = serde_json::to_string(&servers) else {
+            return modal::toast("WebDAV 设置序列化失败，设置没有改动。");
+        };
         if decode_servers(Some(&encoded)).is_err() {
             return modal::toast("WebDAV 设置太多，存不下了。先移除不用的位置再保存。");
         }
@@ -178,17 +180,19 @@ impl WebDav {
                 .inspect_err(|_| host.close(id))
         }) {
             Ok(()) => {
-                self.config_owner = Some(window);
-                state.config = Some(Transaction {
-                    phase,
-                    servers,
-                    new_key,
-                    old_key,
-                    modal: Some(modal.into()),
-                    saved_id: Some(saved_id),
-                    probe_items,
-                    open_after_save,
-                });
+                self.config = ConfigState::Saving {
+                    owner: window,
+                    tx: Transaction {
+                        phase,
+                        servers,
+                        new_key,
+                        old_key,
+                        modal: Some(modal.into()),
+                        saved_id: Some(saved_id),
+                        probe_items,
+                        open_after_save,
+                    },
+                };
                 Vec::new()
             }
             Err(e) => modal::toast(format!(
@@ -204,20 +208,16 @@ impl WebDav {
         source: &str,
         host: &mut impl Host,
     ) -> Vec<HostCommand> {
-        if self.config_owner.is_some() {
+        if !self.config.is_loaded() {
+            let _ = self.ensure_window_load(window, state, host);
+            return modal::toast("WebDAV 的设置还在读取。稍等几秒再试。");
+        }
+        if self.config.is_saving() {
             return modal::toast("设置正在保存。等它保存完再移除。");
         }
         let Some(conn) = self.servers.iter().find(|c| c.id == source) else {
             return Vec::new();
         };
-        if state.editing.as_deref() == Some(source) {
-            state.editing = None;
-        }
-        for win in self.windows.values_mut() {
-            if win.editing.as_deref() == Some(source) {
-                win.editing = None;
-            }
-        }
         let old_key = secret_key(conn).map(str::to_owned);
         let servers: Vec<_> = self
             .servers
@@ -232,17 +232,20 @@ impl WebDav {
                 .inspect_err(|_| host.close(id))
         }) {
             Ok(()) => {
-                self.config_owner = Some(window);
-                state.config = Some(Transaction {
-                    phase: Phase::State,
-                    servers,
-                    new_key: None,
-                    old_key,
-                    modal: None,
-                    saved_id: None,
-                    probe_items: None,
-                    open_after_save: false,
-                });
+                state.clear_probe(host);
+                self.config = ConfigState::Saving {
+                    owner: window,
+                    tx: Transaction {
+                        phase: Phase::State,
+                        servers,
+                        new_key: None,
+                        old_key,
+                        modal: None,
+                        saved_id: None,
+                        probe_items: None,
+                        open_after_save: false,
+                    },
+                };
                 Vec::new()
             }
             Err(e) => modal::toast(format!(
@@ -258,11 +261,13 @@ impl WebDav {
         result: Value,
         host: &mut impl Host,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
-        let mut tx = state.config.take().ok_or(ErrorCode::StaleHandle)?;
-        if self.config_owner != Some(window) {
-            return Err(ErrorCode::StaleHandle);
-        }
-        self.config_owner = None;
+        let mut tx = match std::mem::replace(&mut self.config, ConfigState::Ready) {
+            ConfigState::Saving { owner, tx } if owner == window => tx,
+            other => {
+                self.config = other;
+                return Err(ErrorCode::StaleHandle);
+            }
+        };
         if !completed::<StoreWrite>(result).is_ok_and(|v| v.stored) {
             if matches!(tx.phase, Phase::Secret) {
                 Transaction::cleanup(tx.new_key, host);
@@ -272,8 +277,8 @@ impl WebDav {
             }
             // A failed StateWrite has no commit receipt. Keep both versions: a
             // cancelled atomic write may already be durable. Reload to reconcile.
-            self.loaded = false;
-            let _ = self.reload(Some(window), host);
+            self.config = ConfigState::Unloaded;
+            let _ = self.ensure_window_load(window, state, host);
             return Ok(modal::toast(
                 "没收到保存成功的确认，正在重新读取设置，原来的密码还在。读完后看一下改动有没有生效。",
             ));
@@ -288,8 +293,7 @@ impl WebDav {
                 }) {
                     Ok(()) => {
                         tx.phase = Phase::State;
-                        state.config = Some(tx);
-                        self.config_owner = Some(window);
+                        self.config = ConfigState::Saving { owner: window, tx };
                     }
                     Err(e) => {
                         Transaction::cleanup(tx.new_key, host);
@@ -303,35 +307,13 @@ impl WebDav {
             }
             Phase::State => {
                 self.servers = tx.servers;
-                state.cache = None;
-                state.last_probe = None;
-                if state
-                    .editing
-                    .as_deref()
-                    .is_some_and(|id| !self.servers.iter().any(|c| c.id == id))
-                {
-                    state.editing = None;
-                }
-                for win in self.windows.values_mut() {
-                    win.cache = None;
-                    win.last_probe = None;
-                    if win
-                        .editing
-                        .as_deref()
-                        .is_some_and(|id| !self.servers.iter().any(|c| c.id == id))
-                    {
-                        win.editing = None;
-                    }
-                }
+                self.reconcile_windows_after_server_change(Some(state));
                 Transaction::cleanup(tx.old_key, host);
-                let mut commands = vec![HostCommand::SetSources {
-                    sources: modal::source_descriptors(&self.servers),
-                }];
+                let mut commands = modal::source_commands(&self.servers);
                 if let Some(id) = tx.modal {
                     if id == modal::EDIT_MODAL_ID {
                         state.editing = None;
                     }
-                    state.last_probe = None;
                     commands.push(ui::close_modal(Some(id)));
                 }
                 if tx.open_after_save

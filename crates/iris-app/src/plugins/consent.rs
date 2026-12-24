@@ -15,13 +15,21 @@ use super::ports::PluginBatchOutcome;
 /// Maximum duration an unapproved package installation review remains open before auto-dismissal.
 pub const REVIEW_EXPIRY: Duration = Duration::from_secs(300);
 
+pub(super) struct ActiveReview {
+    pub summary: Arc<ReviewSummary>,
+    pub created_at: Instant,
+    pub keep_identity: bool,
+}
+
+pub(super) struct ActiveOrigin {
+    pub summary: Arc<OriginSummary>,
+    pub insecure_auth: bool,
+}
+
 #[derive(Default)]
 pub(super) struct HostConsentState {
-    pub review: Option<Arc<ReviewSummary>>,
-    pub review_created: Option<Instant>,
-    pub origin: Option<Arc<OriginSummary>>,
-    pub insecure_auth: bool,
-    pub keep_identity: bool,
+    pub review: Option<ActiveReview>,
+    pub origin: Option<ActiveOrigin>,
     pub consent_busy: BTreeSet<Id>,
 }
 
@@ -33,19 +41,30 @@ impl HostConsentState {
     pub fn active_id(&self) -> Option<Id> {
         self.origin
             .as_ref()
-            .map(|o| o.id)
-            .or_else(|| self.review.as_ref().map(|r| r.id))
+            .map(|o| o.summary.id)
+            .or_else(|| self.review.as_ref().map(|r| r.summary.id))
     }
 
     pub fn is_busy(&self, id: Id) -> bool {
         self.consent_busy.contains(&id)
     }
 
+    pub fn insecure_auth(&self) -> bool {
+        self.origin.as_ref().is_some_and(|o| o.insecure_auth)
+    }
+
+    pub fn keep_identity(&self) -> bool {
+        self.review.as_ref().is_some_and(|r| r.keep_identity)
+    }
+
     pub fn toggle_insecure_auth(&mut self, origin_id: Id) -> bool {
         if self.consent_busy.contains(&origin_id) {
             return false;
         }
-        self.insecure_auth = !self.insecure_auth;
+        let Some(origin) = self.origin.as_mut().filter(|o| o.summary.id == origin_id) else {
+            return false;
+        };
+        origin.insecure_auth = !origin.insecure_auth;
         true
     }
 
@@ -53,7 +72,10 @@ impl HostConsentState {
         if self.consent_busy.contains(&review_id) {
             return false;
         }
-        self.keep_identity = !self.keep_identity;
+        let Some(review) = self.review.as_mut().filter(|r| r.summary.id == review_id) else {
+            return false;
+        };
+        review.keep_identity = !review.keep_identity;
         true
     }
 
@@ -113,13 +135,15 @@ impl HostConsentState {
             _ => false,
         };
         let new_id = review.id;
-        if let Some(old) = self.review.replace(review) {
-            let _ = window.dismiss_review(old.id);
-            self.consent_busy.remove(&old.id);
+        if let Some(old) = self.review.replace(ActiveReview {
+            summary: review,
+            created_at: now,
+            keep_identity: same_github_origin,
+        }) {
+            let _ = window.dismiss_review(old.summary.id);
+            self.consent_busy.remove(&old.summary.id);
         }
         self.consent_busy.remove(&new_id);
-        self.review_created = Some(now);
-        self.keep_identity = same_github_origin;
         let mut out = PluginBatchOutcome::default();
         out.domain.consent_changed = true;
         out.domain.close_overlays = true;
@@ -132,12 +156,14 @@ impl HostConsentState {
         origin: Arc<OriginSummary>,
     ) -> PluginBatchOutcome {
         let new_id = origin.id;
-        if let Some(old) = self.origin.replace(origin) {
-            let _ = window.confirm_origin(old.id, false, false);
-            self.consent_busy.remove(&old.id);
+        if let Some(old) = self.origin.replace(ActiveOrigin {
+            summary: origin,
+            insecure_auth: false,
+        }) {
+            let _ = window.confirm_origin(old.summary.id, false, false);
+            self.consent_busy.remove(&old.summary.id);
         }
         self.consent_busy.remove(&new_id);
-        self.insecure_auth = false;
         let mut out = PluginBatchOutcome::default();
         out.domain.consent_changed = true;
         out.domain.close_overlays = true;
@@ -152,7 +178,7 @@ impl HostConsentState {
     ) -> PluginBatchOutcome {
         self.consent_busy.remove(&id);
         let mut out = PluginBatchOutcome::default();
-        if self.origin.as_ref().is_some_and(|o| o.id == id) {
+        if self.origin.as_ref().is_some_and(|o| o.summary.id == id) {
             self.origin = None;
             out.domain.consent_changed = true;
             if !self.has_active() && has_active_modal {
@@ -166,50 +192,62 @@ impl HostConsentState {
     pub fn on_installed(
         &mut self,
         plugin_id: &str,
+        digest: [u8; 32],
+        display_name: &str,
         has_active_modal: bool,
         modal: &mut PluginModalState,
         locale: iris_core::locale::UiLocale,
     ) -> PluginBatchOutcome {
-        if let Some(old) = self.review.take() {
-            self.consent_busy.remove(&old.id);
-        }
-        self.review_created = None;
         let mut out = PluginBatchOutcome::default();
-        out.domain.consent_changed = true;
-        if !self.has_active() && has_active_modal {
-            modal.mark_focus_pending();
-            out.domain.modal_changed = true;
+        if self
+            .review
+            .as_ref()
+            .is_some_and(|r| r.summary.manifest.id == plugin_id && r.summary.digest == digest)
+        {
+            if let Some(old) = self.review.take() {
+                self.consent_busy.remove(&old.summary.id);
+            }
+            out.domain.consent_changed = true;
+            if !self.has_active() && has_active_modal {
+                modal.mark_focus_pending();
+                out.domain.modal_changed = true;
+            }
         }
         let msg = match locale {
-            iris_core::locale::UiLocale::ZhHans => format!("已安装 {plugin_id}"),
-            iris_core::locale::UiLocale::En => format!("Installed {plugin_id}"),
+            iris_core::locale::UiLocale::ZhHans => format!("已安装 {display_name}"),
+            iris_core::locale::UiLocale::En => format!("Installed {display_name}"),
         };
         out.push_toast(msg, false);
         out
     }
 
+    /// Returns `(consent_changed, modal_changed)` so callers propagate `modal_changed`
+    /// whenever dismissing a review restores focus to an underlying plugin modal.
     pub fn on_request_error(
         &mut self,
         request: Option<Id>,
         code: ErrorCode,
         has_active_modal: bool,
         modal: &mut PluginModalState,
-    ) -> bool {
-        let mut changed = false;
+    ) -> (bool, bool) {
+        let mut consent_changed = false;
+        let mut modal_changed = false;
         if let Some(id) = request {
             if self.consent_busy.remove(&id) {
-                changed = true;
+                consent_changed = true;
             }
-            if code != ErrorCode::Backpressure && self.review.as_ref().is_some_and(|r| r.id == id) {
+            if code != ErrorCode::Backpressure
+                && self.review.as_ref().is_some_and(|r| r.summary.id == id)
+            {
                 self.review = None;
-                self.review_created = None;
-                changed = true;
+                consent_changed = true;
                 if !self.has_active() && has_active_modal {
                     modal.mark_focus_pending();
+                    modal_changed = true;
                 }
             }
         }
-        changed
+        (consent_changed, modal_changed)
     }
 
     pub fn cancel_front(
@@ -220,13 +258,12 @@ impl HostConsentState {
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         if let Some(origin) = self.origin.take() {
-            let _ = window.confirm_origin(origin.id, false, false);
-            self.consent_busy.remove(&origin.id);
+            let _ = window.confirm_origin(origin.summary.id, false, false);
+            self.consent_busy.remove(&origin.summary.id);
             out.domain.consent_changed = true;
         } else if let Some(review) = self.review.take() {
-            let _ = window.dismiss_review(review.id);
-            self.review_created = None;
-            self.consent_busy.remove(&review.id);
+            let _ = window.dismiss_review(review.summary.id);
+            self.consent_busy.remove(&review.summary.id);
             out.domain.consent_changed = true;
         }
         if !self.has_active() && has_active_modal {
@@ -243,23 +280,29 @@ impl HostConsentState {
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         let (target_id, result) = if let Some(origin) = &self.origin {
-            if self.consent_busy.contains(&origin.id) {
+            if self.consent_busy.contains(&origin.summary.id) {
                 return out;
             }
             (
-                origin.id,
-                window.confirm_origin(origin.id, true, self.insecure_auth),
+                origin.summary.id,
+                window.confirm_origin(origin.summary.id, true, origin.insecure_auth),
             )
         } else if let Some(review) = &self.review {
-            if self.consent_busy.contains(&review.id) {
+            if self.consent_busy.contains(&review.summary.id) {
                 return out;
             }
             (
-                review.id,
+                review.summary.id,
                 window.approve_review(
-                    review.id,
-                    review.manifest.permissions.iter().copied().collect(),
-                    self.keep_identity,
+                    review.summary.id,
+                    review
+                        .summary
+                        .manifest
+                        .permissions
+                        .iter()
+                        .copied()
+                        .collect(),
+                    review.keep_identity,
                 ),
             )
         } else {
@@ -295,32 +338,24 @@ impl HostConsentState {
         now: Instant,
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
-        if let Some(review) = self
-            .review
-            .as_ref()
-            .filter(|_| {
-                self.review_created
-                    .is_some_and(|t| now.saturating_duration_since(t) >= REVIEW_EXPIRY)
-            })
-            .cloned()
-        {
-            let _ = window.dismiss_review(review.id);
+        if let Some(review_id) = self.review.as_ref().and_then(|review| {
+            (!self.consent_busy.contains(&review.summary.id)
+                && now.saturating_duration_since(review.created_at) >= REVIEW_EXPIRY)
+                .then_some(review.summary.id)
+        }) {
+            let _ = window.dismiss_review(review_id);
             self.review = None;
-            self.review_created = None;
-            self.consent_busy.remove(&review.id);
             out.domain.consent_changed = true;
             if !self.has_active() && has_active_modal {
                 modal.mark_focus_pending();
                 out.domain.modal_changed = true;
             }
         }
-        if self
-            .origin
-            .as_ref()
-            .is_some_and(|r| !r.binding.is_live() || r.generation.context != current_gen.context)
-        {
+        if self.origin.as_ref().is_some_and(|o| {
+            !o.summary.binding.is_live() || o.summary.generation.context != current_gen.context
+        }) {
             if let Some(origin) = self.origin.take() {
-                self.consent_busy.remove(&origin.id);
+                self.consent_busy.remove(&origin.summary.id);
             }
             out.domain.consent_changed = true;
             if !self.has_active() && has_active_modal {

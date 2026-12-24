@@ -1,14 +1,50 @@
 use super::{
-    Binding, Command, Commands, Notice, PluginStatus, SourceError,
+    Binding, Command, Commands, Notice, SourceError,
     jobs::{Work, guarded},
-    worker::{PendingUninstall, Window, Worker},
+    review_slots::ReviewPhase,
+    worker::{FaultState, PendingSend, PendingUninstall, Plugin, Window, Worker},
 };
-use crate::actor::Update;
+use crate::actor::{Status, Update};
 use crate::diagnostics::DiagnosticSource;
+use crate::installation::UpdateCommitState;
+use crate::instance::Blob;
 use crate::ledger::Resource;
 use crate::requests::RequestTicket;
+use crate::scope::event_scope;
+use crate::subtitle_transfer::{
+    ExecutedSubtitleTransfer, ScopedTransferRequest, SubtitleBindingContext,
+    execute_scoped_transfer_http,
+};
 use iris_api::v2::{Capability, ErrorCode, Generation, HostCommand, HostEvent, Id, Role};
 use std::{collections::BTreeSet, sync::Arc};
+
+struct WindowSend {
+    window: Id,
+    event: HostEvent<serde_json::Value>,
+    generation: Generation,
+    request: Option<Arc<RequestTicket>>,
+    user_initiated: bool,
+    wake_if_dormant: bool,
+    attachment: Option<(Id, Arc<Blob>)>,
+}
+
+pub(super) struct AttachedSend<'a> {
+    pub window: Id,
+    pub event: HostEvent<serde_json::Value>,
+    pub generation: Generation,
+    pub request: Option<&'a Arc<RequestTicket>>,
+    pub user_initiated: bool,
+    pub attachment: Option<(Id, Arc<Blob>)>,
+}
+
+struct SubtitleTransferCommand<'a> {
+    request_id: Id,
+    transfer_id: Id,
+    endpoint: &'a str,
+    content_type: Option<&'a str>,
+    headers: &'a [(String, String)],
+    payload_blob: Id,
+}
 
 impl Worker {
     pub(crate) fn command(&mut self, command: Command) {
@@ -19,6 +55,21 @@ impl Worker {
             Command::Snapshot { window, snapshot } => {
                 if let Some(window) = self.active_window_mut(window) {
                     window.snapshot = Some(snapshot);
+                }
+            }
+            Command::SyncChapters {
+                window,
+                duration,
+                chapters,
+            } => {
+                if let Some(window) = self.active_window_mut(window) {
+                    let snap = window
+                        .snapshot
+                        .get_or_insert_with(iris_api::v2::source::PlaybackSnapshot::default);
+                    snap.duration = duration;
+                    if !chapters.is_empty() {
+                        snap.chapters = chapters;
+                    }
                 }
             }
             Command::Open { inbox, snapshot } => {
@@ -41,28 +92,51 @@ impl Worker {
                 self.dirty = true;
             }
             Command::Advance { window, generation } => {
-                let Some(state) = self.active_window_mut(window) else {
-                    return;
+                let (old_generation, subtitle_session, inbox) = {
+                    let Some(state) = self.active_window_mut(window) else {
+                        return;
+                    };
+                    let old_generation = state.generation;
+                    state.generation = generation;
+                    if generation.media != old_generation.media {
+                        state.snapshot = None;
+                    }
+                    let inbox = state.inbox.clone();
+                    let subtitle_session = {
+                        let mut inbox_state = inbox.lock();
+                        if generation.media != old_generation.media {
+                            inbox_state.subtitle.media_id = generation.media;
+                        }
+                        inbox_state.subtitle.session_id
+                    };
+                    (old_generation, subtitle_session, inbox)
                 };
-                let old_generation = state.generation;
-                state.generation = generation;
-                let inbox = state.inbox.clone();
+                if generation.media != old_generation.media {
+                    self.shared
+                        .subtitle_transfers
+                        .on_media_changed(subtitle_session, generation.media);
+                }
                 let mut failed = Vec::new();
                 let mut refreshed_access = Vec::new();
                 for (id, plugin) in &mut self.plugins {
-                    if plugin.attached.contains(&window)
-                        && let Some(control) = &mut plugin.control
+                    let has_failure = plugin.fault.failure_code().is_some();
+                    if plugin.windows.attached.contains(&window)
+                        && let Some(running) = plugin.running_mut()
                     {
-                        if plugin.failure.is_some() {
+                        if generation.media != old_generation.media {
+                            running.standby.mark_missed_snapshot(window);
+                        }
+                        if has_failure {
                             if generation.media != old_generation.media {
-                                let _ = control.close_window(window);
-                                plugin.attached.remove(&window);
+                                let _ = running.control.close_window(window);
+                                plugin.windows.attached.remove(&window);
                             }
                             continue;
                         }
-                        match control
+                        match running
+                            .control
                             .advance_window(window, generation)
-                            .and_then(|_| control.window_access(window))
+                            .and_then(|_| running.control.window_access(window))
                         {
                             Ok(access) => refreshed_access.push(access),
                             Err(error) => failed.push((id.clone(), error)),
@@ -89,51 +163,140 @@ impl Worker {
                 generation,
                 request,
                 user_initiated,
+                wake_if_dormant,
+                attachment,
             } => {
-                let request_id = request.as_ref().map(|r| r.id);
                 let result = self.send(
-                    window,
                     &plugin,
-                    event,
-                    generation,
-                    request.as_ref(),
-                    user_initiated,
+                    WindowSend {
+                        window,
+                        event,
+                        generation,
+                        request,
+                        user_initiated,
+                        wake_if_dormant,
+                        attachment,
+                    },
                 );
-                if let Err(error) = result {
-                    let was_cancelled = request.as_ref().is_some_and(|r| r.cancel.is_cancelled());
-                    if let Some(request) = request {
-                        request.cancel.cancel();
-                        if let Some(window) = self.active_window(window) {
-                            let _ = window.inbox.lock().requests.fail(
-                                &request.owner,
-                                request.id,
-                                request.generation,
-                            );
-                        }
-                    }
+                if let Err((error, req_back)) = result {
                     // Stale/cancelled non-request events (e.g. a Tick or StateChanged
                     // racing with Advance) are expected and should not toast errors.
-                    if !(matches!(error, ErrorCode::StaleHandle | ErrorCode::Cancelled)
-                        && (request_id.is_none() || was_cancelled))
-                    {
-                        self.error(window, Some(plugin), request_id, error, None);
-                    }
+                    self.fail_pending_request(window, &plugin, req_back, error, true);
                 }
             }
-            Command::Enabled { plugin, enabled } => {
+            Command::Activate {
+                window,
+                plugin,
+                hold_ui,
+            } => {
+                if !self.windows.contains_key(&window) {
+                    return;
+                }
+                let Some(state) = self.plugins.get_mut(&plugin) else {
+                    self.error(window, Some(plugin), None, ErrorCode::StaleHandle, None);
+                    return;
+                };
+                if !state.enabled || state.is_uninstalling() {
+                    self.error(window, Some(plugin), None, ErrorCode::StaleHandle, None);
+                    return;
+                }
+                if state.fault.is_suspended() {
+                    self.error(window, Some(plugin), None, ErrorCode::Denied, None);
+                    return;
+                }
+                if state.fault.is_runtime_auto_paused() {
+                    self.error(window, Some(plugin), None, ErrorCode::BadState, None);
+                    return;
+                }
+                if state.record.is_ok() {
+                    state.fault.clear_if_retryable();
+                }
+                if let Some(err) = state.fault.failure_code() {
+                    self.error(window, Some(plugin), None, err, None);
+                    return;
+                }
+                state.windows.want.insert(window);
+                if hold_ui {
+                    state.windows.ui.insert(window);
+                }
+                self.leave_standby_and_replay(&plugin);
+                self.dirty = true;
+            }
+            Command::ReleaseUi { window, plugin } => {
                 if let Some(state) = self.plugins.get_mut(&plugin) {
-                    state.enabled = enabled;
-                    state.restart = enabled;
-                    if enabled {
-                        state.failure = None;
-                    }
-                    if !enabled {
-                        state.stop();
-                        self.config.disabled.insert(plugin);
-                    } else {
-                        self.config.disabled.remove(&plugin);
-                    }
+                    state.windows.ui.remove(&window);
                     self.dirty = true;
+                }
+            }
+            Command::RetrySuspended { window, plugin } => {
+                if !self.windows.contains_key(&window) {
+                    return;
+                }
+                let telemetry = self.config.runtime.resources.telemetry.clone();
+                let precheck = {
+                    let Some(state) = self.plugins.get(&plugin) else {
+                        self.error(window, Some(plugin), None, ErrorCode::StaleHandle, None);
+                        return;
+                    };
+                    if !state.enabled || state.is_uninstalling() {
+                        self.error(window, Some(plugin), None, ErrorCode::StaleHandle, None);
+                        return;
+                    }
+                    if !state.fault.is_suspended() && !state.fault.is_runtime_auto_paused() {
+                        self.error(window, Some(plugin), None, ErrorCode::BadState, None);
+                        return;
+                    }
+                    (
+                        state.record.as_ref().ok().cloned(),
+                        state.manifest.as_ref().map(|m| m.version.clone()),
+                        state.fault.is_suspended(),
+                    )
+                };
+                if let (Some(rec), ver, true) = precheck
+                    && let Err(err) = self.fault_store.prepare_manual_retry(
+                        &rec.installation_id,
+                        ver.as_deref(),
+                        rec.digest,
+                    )
+                {
+                    log::warn!(
+                        "fault store manual retry failed for `{plugin}` ({err:?}); staying suspended Fail-Closed"
+                    );
+                    self.error(window, Some(plugin), None, err, None);
+                    return;
+                }
+                let pending_sends = if let Some(state) = self.plugins.get_mut(&plugin) {
+                    let pending = std::mem::take(&mut state.windows.pending_sends);
+                    state.stop_and_retire(&telemetry, &mut self.retiring);
+                    state.fault = FaultState::Clear;
+                    state.windows.want.insert(window);
+                    state.windows.ui.insert(window);
+                    pending
+                } else {
+                    std::collections::VecDeque::new()
+                };
+                for send in pending_sends {
+                    self.fail_pending_request(
+                        send.window,
+                        &plugin,
+                        send.request,
+                        ErrorCode::Cancelled,
+                        false,
+                    );
+                }
+                self.dirty = true;
+            }
+            #[cfg(test)]
+            Command::SetStandbyTtl(ttl) => {
+                self.standby_ttl = ttl;
+            }
+            Command::Enabled { plugin, enabled } => {
+                if self.apply_plugin_enabled(&plugin, enabled) {
+                    if enabled {
+                        self.config.disabled.remove(&plugin);
+                    } else {
+                        self.config.disabled.insert(plugin);
+                    }
                 }
             }
             Command::Uninstall {
@@ -146,7 +309,7 @@ impl Worker {
                     self.error(window, Some(plugin), None, ErrorCode::Denied, None);
                     return;
                 }
-                if self.uninstalling.contains_key(&plugin) {
+                if self.is_uninstalling(&plugin) {
                     self.error(window, Some(plugin), None, ErrorCode::Backpressure, None);
                     return;
                 }
@@ -161,55 +324,67 @@ impl Worker {
                     return;
                 };
                 self.cancel_upgrade_jobs(&plugin);
-                let state = self.plugins.get_mut(&plugin).unwrap();
-                state.stop();
+                let telemetry = self.config.runtime.resources.telemetry.clone();
+                let Some(state) = self.plugins.get_mut(&plugin) else {
+                    self.error(window, Some(plugin), None, ErrorCode::StaleHandle, None);
+                    return;
+                };
+                state.stop_with_telemetry(&telemetry);
                 state.restart = false;
-                state.status = PluginStatus::Stopping;
+                state.uninstalling = Some(PendingUninstall {
+                    window,
+                    keep_data,
+                    record: Some(record.clone()),
+                });
+                self.shared
+                    .assets
+                    .invalidate_installation(&record.installation_id);
+                self.shared
+                    .subtitle_transfers
+                    .revoke_installation(&record.installation_id);
                 for win in self.windows.values() {
                     win.inbox
                         .lock()
                         .requests
                         .cancel_owner(&record.installation_id);
                 }
-                self.uninstalling.insert(
-                    plugin,
-                    PendingUninstall {
-                        window,
-                        keep_data,
-                        record: Some(record),
-                    },
-                );
                 self.dirty = true;
             }
             Command::Reload { disabled } => {
                 if let Some(disabled) = disabled {
                     self.config.disabled = disabled;
                 }
+                let telemetry = self.config.runtime.resources.telemetry.clone();
+                let mut stopped_targets = Vec::new();
                 for (id, plugin) in &mut self.plugins {
+                    if plugin.is_uninstalling() {
+                        continue;
+                    }
                     let enabled = !self.config.disabled.contains(id);
                     plugin.enabled = enabled;
-                    plugin.stop();
-                    plugin.restart = enabled;
+                    plugin.stop_with_telemetry(&telemetry);
+                    plugin.restart = enabled && plugin.is_declarative();
                     if !enabled {
-                        plugin.failure = None;
+                        plugin.fault.clear_non_suspended();
+                    }
+                    if let Ok(rec) = &plugin.record {
+                        stopped_targets.push((id.clone(), rec.installation_id.clone()));
                     }
                 }
-                self.rescan = true;
+                for (id, inst_id) in stopped_targets {
+                    self.shared.subtitle_transfers.revoke_installation(&inst_id);
+                    self.fail_plugin_requests(&id, &inst_id, ErrorCode::Cancelled);
+                }
+                self.scan_state.request_rescan();
                 self.dirty = true;
             }
             Command::SyncDisabled { disabled } => {
                 self.config.disabled = disabled;
-                for (id, plugin) in &mut self.plugins {
-                    let enabled = !self.config.disabled.contains(id);
-                    if plugin.enabled != enabled {
-                        plugin.enabled = enabled;
-                        plugin.restart = enabled;
-                        if enabled {
-                            plugin.failure = None;
-                        } else {
-                            plugin.stop();
-                        }
-                        self.dirty = true;
+                let ids: Vec<String> = self.plugins.keys().cloned().collect();
+                for id in ids {
+                    let enabled = !self.config.disabled.contains(&id);
+                    if self.plugins.get(&id).is_some_and(|p| p.enabled != enabled) {
+                        self.apply_plugin_enabled(&id, enabled);
                     }
                 }
             }
@@ -263,14 +438,8 @@ impl Worker {
                 }
             }
             Command::DismissReview { window, id } => {
-                if self.reviews.get(&id).is_some_and(|r| r.window == window)
-                    && let Some(review) = self.reviews.remove(&id)
-                {
-                    if review.review.is_some() {
-                        self.review_slots.remove(&id);
-                    }
-                    self.dev_review_sources.remove(&id);
-                    review.cancel.cancel();
+                if let Some(slot) = self.reviews.dismiss(id, window) {
+                    slot.meta.cancel.cancel();
                 }
             }
             Command::ConfirmOrigin {
@@ -300,46 +469,243 @@ impl Worker {
         }
     }
 
+    fn apply_plugin_enabled(&mut self, plugin: &str, enabled: bool) -> bool {
+        let telemetry = self.config.runtime.resources.telemetry.clone();
+        let mut disabled_target = None;
+        let mut enabled_asset = None;
+        let Some(state) = self.plugins.get_mut(plugin) else {
+            return false;
+        };
+        if state.is_uninstalling() {
+            return false;
+        }
+        state.enabled = enabled;
+        if enabled {
+            state.fault.clear_non_suspended();
+            state.restart = state.is_declarative();
+            if state.manifest.is_some()
+                && let Ok(rec) = &state.record
+            {
+                enabled_asset = Some((rec.installation_id.clone(), rec.digest));
+            }
+        } else {
+            disabled_target = state
+                .record
+                .as_ref()
+                .ok()
+                .map(|r| (plugin.to_owned(), r.installation_id.clone()));
+            state.restart = false;
+            state.stop_with_telemetry(&telemetry);
+        }
+        self.dirty = true;
+        if let Some((inst_id, digest)) = enabled_asset {
+            self.shared.assets.allow_version(&inst_id, digest);
+        }
+        if let Some((plugin_id, inst_id)) = disabled_target {
+            self.shared.subtitle_transfers.revoke_installation(&inst_id);
+            self.fail_plugin_requests(&plugin_id, &inst_id, ErrorCode::Cancelled);
+        }
+        true
+    }
+
     fn send(
         &mut self,
-        window: Id,
         plugin: &str,
-        event: HostEvent<serde_json::Value>,
-        generation: Generation,
-        request: Option<&Arc<RequestTicket>>,
-        user_initiated: bool,
-    ) -> Result<(), ErrorCode> {
-        let state = self
-            .active_window_mut(window)
-            .ok_or(ErrorCode::StaleHandle)?;
-        let (closed, inbox_gen) = {
-            let s = state.inbox.lock();
-            (s.closed, s.generation)
+        send: WindowSend,
+    ) -> Result<(), (ErrorCode, Option<Arc<RequestTicket>>)> {
+        let WindowSend {
+            window,
+            event,
+            generation,
+            request,
+            user_initiated,
+            wake_if_dormant,
+            attachment,
+        } = send;
+        let scope = event_scope(&event);
+        let state = match self.active_window_mut(window) {
+            Some(w) => w,
+            None => return Err((ErrorCode::StaleHandle, request)),
         };
-        if closed || generation != state.generation || generation != inbox_gen {
-            return Err(ErrorCode::StaleHandle);
+        let (closed, inbox_gen, media_trigger) = {
+            let s = state.inbox.lock();
+            let trigger = match &event {
+                HostEvent::MediaOpened { snapshot, .. } if wake_if_dormant => {
+                    let Some(grant) = s
+                        .media_triggers
+                        .get(plugin)
+                        .filter(|g| Some(g.kind) == snapshot.kind)
+                    else {
+                        return Err((ErrorCode::Denied, request));
+                    };
+                    Some(grant.clone())
+                }
+                _ => None,
+            };
+            (s.closed, s.generation, trigger)
+        };
+        let gen_ok =
+            scope.matches(generation, state.generation) && scope.matches(generation, inbox_gen);
+        if closed || !gen_ok {
+            return Err((ErrorCode::StaleHandle, request));
         }
         if let HostEvent::MediaOpened { snapshot, .. } | HostEvent::StateChanged { snapshot, .. } =
             &event
         {
             state.snapshot = Some(snapshot.clone());
         }
-        let plugin = self.plugins.get(plugin).ok_or(ErrorCode::StaleHandle)?;
-        if let Some(error) = plugin.failure {
-            return Err(error);
+        // Observe idleness BEFORE queueing passive work. If the last callback
+        // finished between two ticks, sampling only after dispatch can see a
+        // busy mailbox forever. Keep the same lease and pending-work checks as
+        // the normal poll, and never evict in front of a foreground request.
+        if !wake_if_dormant
+            && self.plugins.get(plugin).is_some_and(|entry| {
+                entry.init_confirmed()
+                    && entry.standby_since().is_none()
+                    && entry.windows.ui.is_empty()
+                    && entry.windows.attached.contains(&window)
+                    && entry.control().is_some_and(|c| c.status() == Status::Ready)
+            })
+        {
+            self.evaluate_standby(plugin);
         }
-        if !plugin.enabled || !plugin.attached.contains(&window) {
-            return Err(ErrorCode::Backpressure);
+        let Some(entry) = self.plugins.get_mut(plugin) else {
+            return Err((ErrorCode::StaleHandle, request));
+        };
+        if entry.is_uninstalling() {
+            return Err((ErrorCode::StaleHandle, request));
         }
-        let control = plugin.control.as_ref().ok_or(ErrorCode::Backpressure)?;
+        if media_trigger
+            .as_ref()
+            .is_some_and(|grant| !entry.record.as_ref().is_ok_and(|i| grant.matches(i)))
+        {
+            return Err((ErrorCode::StaleHandle, request));
+        }
+        if entry.fault.is_suspended() {
+            return Err((ErrorCode::Denied, request));
+        }
+        if entry.fault.is_runtime_auto_paused() {
+            return Err((ErrorCode::BadState, request));
+        }
+        if wake_if_dormant && entry.record.is_ok() {
+            entry.fault.clear_if_retryable();
+        }
+        if let Some(error) = entry.fault.failure_code() {
+            return Err((error, request));
+        }
+        if !entry.enabled {
+            return Err((ErrorCode::Backpressure, request));
+        }
+        let is_ready_attached = entry.init_confirmed()
+            && entry.windows.attached.contains(&window)
+            && (!wake_if_dormant || entry.windows.pending_sends.is_empty())
+            && entry.control().is_some_and(|c| {
+                c.status() == Status::Ready
+                    && !Self::is_waiting_for_source(c, &event, request.as_ref())
+            });
+        if is_ready_attached {
+            let is_standby = entry.running().is_some_and(|r| r.standby.is_standby());
+            if is_standby {
+                if !wake_if_dormant {
+                    // Never deliver passive broadcasts/ticks to a Standby plugin
+                    // (otherwise `pending_actor_work` resets `standby_since` every tick).
+                    if let Some(running) = entry.running_mut() {
+                        running.standby.mark_missed_snapshot(window);
+                    }
+                    return Ok(());
+                }
+                self.leave_standby_and_replay(plugin);
+            }
+            return self
+                .send_attached(
+                    plugin,
+                    AttachedSend {
+                        window,
+                        event,
+                        generation,
+                        request: request.as_ref(),
+                        user_initiated,
+                        attachment,
+                    },
+                )
+                .map_err(|err| (err, request));
+        }
+        if !wake_if_dormant {
+            // Ordinary broadcasts/ticks NEVER wake Dormant plugins or extend standby.
+            return Ok(());
+        }
+        if entry.windows.pending_sends.len() >= 16 {
+            return Err((ErrorCode::Backpressure, request));
+        }
+        entry.windows.want.insert(window);
+        entry.windows.pending_sends.push_back(PendingSend {
+            media_trigger,
+            window,
+            event,
+            generation,
+            request,
+            user_initiated,
+            attachment,
+        });
+        self.leave_standby_and_replay(plugin);
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn send_attached(
+        &mut self,
+        plugin: &str,
+        send: AttachedSend<'_>,
+    ) -> Result<(), ErrorCode> {
+        let AttachedSend {
+            window,
+            event,
+            generation,
+            request,
+            user_initiated,
+            attachment,
+        } = send;
+        let state = self.active_window(window).ok_or(ErrorCode::StaleHandle)?;
+        let scope = event_scope(&event);
+        if !scope.matches(generation, state.generation) {
+            return Err(ErrorCode::StaleHandle);
+        }
+        let latest_snapshot = state.snapshot.clone();
+        let current_generation = state.generation;
+        let plugin_entry = self.plugins.get(plugin).ok_or(ErrorCode::StaleHandle)?;
+        let control = plugin_entry.control().ok_or(ErrorCode::Backpressure)?;
+        if let HostEvent::WorkbenchRegionRequest { duration, .. } = &event
+            && control
+                .installed()
+                .grants
+                .contains(&Capability::ReadChapters)
+        {
+            let snap = latest_snapshot.unwrap_or_else(|| iris_api::v2::source::PlaybackSnapshot {
+                duration: *duration,
+                ..Default::default()
+            });
+            let _ = control.send(
+                window,
+                HostEvent::StateChanged {
+                    generation: current_generation,
+                    snapshot: snap,
+                },
+            );
+        }
         if let Some(request) = request {
             if request.owner != control.installed().installation_id || request.cancel.is_cancelled()
             {
                 return Err(ErrorCode::StaleHandle);
             }
-            control.send_cancellable(window, event, request.cancel.clone())
+            control.send_with_blob(
+                window,
+                event,
+                Some(request.cancel.clone()),
+                user_initiated,
+                attachment,
+            )
         } else {
-            control.send_user(window, event, user_initiated)
+            control.send_with_blob(window, event, None, user_initiated, attachment)
         }
     }
 
@@ -350,23 +716,24 @@ impl Worker {
         grants: BTreeSet<Capability>,
         keep: bool,
     ) -> Result<(), ErrorCode> {
-        let pending = self.reviews.get(&id).ok_or(ErrorCode::StaleHandle)?;
-        if pending.window != window {
+        let slot = self.reviews.get(&id).ok_or(ErrorCode::StaleHandle)?;
+        if slot.window != window {
             return Err(ErrorCode::Denied);
         }
-        if pending.expires.is_expired() || self.active_window(window).is_none() {
+        if slot.expires.is_expired() || self.active_window(window).is_none() {
             return Err(ErrorCode::StaleHandle);
         }
-        if pending
-            .review
-            .as_ref()
-            .is_none_or(|review| self.uninstalling.contains_key(&review.manifest().id))
-        {
-            return Err(ErrorCode::Backpressure);
+        match &slot.phase {
+            ReviewPhase::AwaitingConfirm(review)
+                if !self.is_uninstalling(&review.manifest().id) => {}
+            _ => return Err(ErrorCode::Backpressure),
         }
         let lease = self.reserve_job_lease()?;
-        let review = self.reviews.remove(&id).unwrap().review.unwrap();
-        let dev_source = self.dev_review_sources.remove(&id);
+        let (meta, review) = self
+            .reviews
+            .begin_applying(id)
+            .ok_or(ErrorCode::StaleHandle)?;
+        let dev_source = meta.dev_source.take();
         let mut installer = self.config.installer.clone();
         let setup = self.config.runtime.clone();
         let result = self.submit_reserved(false, "install", lease, move || Work::Installed {
@@ -378,12 +745,12 @@ impl Worker {
                     review.approve_with_cleanup(&mut installer, grants, keep, |id| {
                         super::jobs::remove_installation_data(&setup, id)
                     })?;
-                let manifest = installer.read_manifest(&installed).map(Arc::new);
-                Ok((installed, manifest))
+                let meta = installer.read_package_meta(&installed, None);
+                Ok((installed, meta))
             }),
         });
         if result.is_err() {
-            self.review_slots.remove(&id);
+            self.reviews.remove(id);
         }
         result
     }
@@ -403,10 +770,10 @@ impl Worker {
                 let Some(plugin) = self.plugins.get(&plugin_id) else {
                     continue;
                 };
-                let Some(control) = &plugin.control else {
+                let Some(control) = plugin.control() else {
                     continue;
                 };
-                if !plugin.attached.contains(&window_id) {
+                if !plugin.windows.attached.contains(&window_id) {
                     continue;
                 }
                 for id in ids {
@@ -431,7 +798,13 @@ impl Worker {
         if update.is_cancelled() {
             return;
         }
-        let Some(binding) = self.plugins[plugin].binding.clone().filter(|b| b.is_live()) else {
+        let Some(binding) = self
+            .plugins
+            .get(plugin)
+            .and_then(Plugin::binding)
+            .filter(|b| b.is_live())
+            .cloned()
+        else {
             return;
         };
         if let Some(window) = update.window {
@@ -442,11 +815,44 @@ impl Worker {
                 return;
             }
             let update = Arc::new(update);
-            let same_media = update.generation == current_gen;
+            let exact_gen = update.generation == current_gen;
             let mut indices = Vec::new();
             for (index, command) in update.commands.iter().enumerate() {
                 let result = match command {
                     HostCommand::SetSources { .. } | HostCommand::Log { .. } => Ok(()), // shared catalog / host logging owns these commands
+                    HostCommand::PublishSourceSummaries {
+                        source_id, entries, ..
+                    } => self.publish_source_summaries(plugin, &binding, source_id, entries),
+                    HostCommand::ExecuteScopedSubtitleTransfer {
+                        request_id,
+                        transfer_id,
+                        endpoint,
+                        content_type,
+                        headers,
+                        payload_blob,
+                    } => self.execute_subtitle_transfer(
+                        window,
+                        plugin,
+                        binding.clone(),
+                        &update,
+                        SubtitleTransferCommand {
+                            request_id: *request_id,
+                            transfer_id: *transfer_id,
+                            endpoint,
+                            content_type: content_type.as_deref(),
+                            headers,
+                            payload_blob: *payload_blob,
+                        },
+                    ),
+                    HostCommand::SubmitTranslatedSubtitle { .. }
+                    | HostCommand::SetWorkbenchRegion { .. }
+                    | HostCommand::UpdateManifest { .. }
+                    | HostCommand::UpdateStreamContext { .. } => {
+                        if update.generation.media == current_gen.media {
+                            indices.push(index);
+                        }
+                        Ok(())
+                    }
                     HostCommand::RequestOrigin { request_id, origin } => self.request_origin(
                         window,
                         binding.clone(),
@@ -462,7 +868,7 @@ impl Worker {
                         (**page).clone(),
                     ),
                     HostCommand::ResolveStream { request_id, media } => {
-                        if !same_media {
+                        if !exact_gen {
                             Err(ErrorCode::StaleHandle)
                         } else {
                             self.playback(
@@ -493,7 +899,10 @@ impl Worker {
                                 plugin,
                                 DiagnosticSource::HostError,
                                 ErrorCode::IoError,
-                                &format!("数据源请求 #{} ({kind:?}): {message}", request_id.0),
+                                &format!(
+                                    "Media source request #{} ({kind:?}): {message}",
+                                    request_id.0
+                                ),
                             );
                             self.source_error(
                                 window,
@@ -509,7 +918,7 @@ impl Worker {
                         result
                     }
                     _ => {
-                        if same_media || is_slot_command(command) {
+                        if exact_gen || is_slot_command(command) {
                             indices.push(index);
                         }
                         Ok(())
@@ -530,7 +939,7 @@ impl Worker {
                             let notified = self
                                 .plugins
                                 .get(plugin)
-                                .and_then(|p| p.control.as_ref())
+                                .and_then(Plugin::control)
                                 .is_some_and(|control| {
                                     control
                                         .send(
@@ -583,6 +992,16 @@ impl Worker {
         // Global (`window == None`) update (e.g. from `Init`): retain a bounded replay copy
         // for late-joining windows and fan out to all currently open windows.
         let update = Arc::new(update);
+        for cmd in &update.commands {
+            if let HostCommand::PublishSourceSummaries {
+                source_id, entries, ..
+            } = cmd
+                && let Err(err) =
+                    self.publish_source_summaries(plugin, &binding, source_id, entries)
+            {
+                log::warn!("failed to persist source summaries for {plugin}: {err:?}");
+            }
+        }
         let indices: Vec<usize> = update
             .commands
             .iter()
@@ -590,7 +1009,9 @@ impl Worker {
             .filter_map(|(ix, cmd)| {
                 (!matches!(
                     cmd,
-                    HostCommand::SetSources { .. } | HostCommand::Log { .. }
+                    HostCommand::SetSources { .. }
+                        | HostCommand::PublishSourceSummaries { .. }
+                        | HostCommand::Log { .. }
                 ))
                 .then_some(ix)
             })
@@ -604,14 +1025,21 @@ impl Worker {
             indices,
         };
         if let Some(state) = self.plugins.get_mut(plugin) {
-            if state.global_updates.len() >= 8 {
-                state.global_updates.remove(0);
+            if state.windows.global_updates.len() >= 8 {
+                state.windows.global_updates.remove(0);
             }
-            state.global_updates.push(commands.clone());
+            state.windows.global_updates.push(commands.clone());
         }
+        let attached_windows = self
+            .plugins
+            .get(plugin)
+            .map(|state| state.windows.attached.clone())
+            .unwrap_or_default();
         let mut backpressured = false;
-        for win in self.windows.values() {
-            if win.inbox.push(Notice::Commands(commands.clone())).is_err() {
+        for win_id in attached_windows {
+            if let Some(win) = self.windows.get(&win_id)
+                && win.inbox.push(Notice::Commands(commands.clone())).is_err()
+            {
                 backpressured = true;
             }
         }
@@ -671,9 +1099,10 @@ impl Worker {
         ) {
             return Err(ErrorCode::Denied);
         }
-        let control = self.plugins[&binding.installed.plugin_id]
-            .control
-            .as_ref()
+        let control = self
+            .plugins
+            .get(&binding.installed.plugin_id)
+            .and_then(Plugin::control)
             .ok_or(ErrorCode::StaleHandle)?;
         let permit = control.playback_permit(window, update.generation)?;
         let memory = self.shared.ledger.reserve(
@@ -747,6 +1176,183 @@ impl Worker {
             }),
         )
     }
+
+    pub(super) fn publish_source_summaries(
+        &mut self,
+        plugin: &str,
+        binding: &Binding,
+        source_id: &str,
+        entries: &[iris_api::v2::SourceEntrySummary],
+    ) -> Result<(), ErrorCode> {
+        if !binding.installed.grants.contains(&Capability::MediaSource) {
+            return Err(ErrorCode::Denied);
+        }
+        // Never overwrite `previous_good`'s digest-pinned summary store on disk while
+        // an update candidate is still awaiting first-use confirmation.
+        let pending_first_use = self.plugins.get(plugin).is_some_and(|state| {
+            state
+                .record
+                .as_ref()
+                .ok()
+                .is_some_and(|r| r.commit_state == UpdateCommitState::PendingFirstUse)
+                || state.control().is_some_and(|c| {
+                    c.installed().commit_state == UpdateCommitState::PendingFirstUse
+                })
+        });
+        if pending_first_use {
+            return Ok(());
+        }
+        let updated = self.summary_store.save_source(
+            &binding.installed.installation_id,
+            binding.installed.digest,
+            source_id,
+            entries.to_vec(),
+        )?;
+        if let Some(state) = self.plugins.get_mut(plugin) {
+            state.source_summaries = updated;
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    fn execute_subtitle_transfer(
+        &mut self,
+        window: Id,
+        plugin: &str,
+        binding: Arc<Binding>,
+        update: &Update,
+        cmd: SubtitleTransferCommand<'_>,
+    ) -> Result<(), ErrorCode> {
+        let SubtitleTransferCommand {
+            request_id,
+            transfer_id,
+            endpoint,
+            content_type,
+            headers,
+            payload_blob,
+        } = cmd;
+        let Some(win) = self.active_window(window) else {
+            return Ok(());
+        };
+        let Some(detached) = update.blobs.get(&payload_blob) else {
+            self.send_transfer_error(
+                window,
+                plugin,
+                request_id,
+                transfer_id,
+                ErrorCode::StaleHandle,
+            );
+            return Ok(());
+        };
+        let grant_track_wb = self.shared.subtitle_transfers.get_grant(request_id);
+        let ctx = {
+            let inbox_state = win.inbox.lock();
+            let sub = &inbox_state.subtitle;
+            SubtitleBindingContext::for_window_grant(
+                grant_track_wb.as_ref(),
+                sub.session_id,
+                sub.media_id,
+                inbox_state.generation.media,
+                sub.track_id,
+                &sub.track_revisions,
+                &sub.alive_workbenches,
+                binding.installed.installation_id.clone(),
+                binding.installed.digest,
+            )
+        };
+        let lease = match self.reserve_job_lease() {
+            Ok(lease) => lease,
+            Err(code) => {
+                self.send_transfer_error(window, plugin, request_id, transfer_id, code);
+                return Ok(());
+            }
+        };
+        let diagnostics = self.config.runtime.resources.diagnostics.clone();
+        let plan = match self.shared.subtitle_transfers.prepare_scoped_transfer(
+            ScopedTransferRequest {
+                plugin_id: plugin,
+                request_id,
+                transfer_id,
+                endpoint,
+                content_type,
+                headers,
+                payload_template: &detached.data.bytes,
+            },
+            &ctx,
+            Some(&diagnostics),
+        ) {
+            Ok(plan) => plan,
+            Err(code) => {
+                self.send_transfer_error(window, plugin, request_id, transfer_id, code);
+                return Ok(());
+            }
+        };
+        let shared = self.shared.clone();
+        let plugin_owned = plugin.to_owned();
+        let owner = binding.installed.installation_id.clone();
+        if let Err(code) = self.config.runtime.resources.io.submit(
+            Role::Control,
+            &owner,
+            Box::new(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    execute_scoped_transfer_http(plan)
+                }))
+                .unwrap_or(ExecutedSubtitleTransfer {
+                    request_id,
+                    transfer_id,
+                    status: None,
+                    response_body: None,
+                    error_code: Some(ErrorCode::Internal),
+                });
+                let mut gate = shared.gate.lock().unwrap_or_else(|e| e.into_inner());
+                gate.completed.push_back(super::jobs::Completed {
+                    work: Work::SubtitleTransferDone {
+                        window,
+                        plugin: plugin_owned,
+                        binding,
+                        outcome,
+                    },
+                    _lease: lease,
+                });
+                gate.wake = true;
+                shared.changed.notify_one();
+            }),
+        ) {
+            self.shared
+                .subtitle_transfers
+                .release_unstarted_transfer(request_id, transfer_id);
+            self.send_transfer_error(window, plugin, request_id, transfer_id, code);
+            return Ok(());
+        }
+        self.jobs += 1;
+        if let Some(state) = self.plugins.get_mut(plugin) {
+            state.windows.in_flight_transfers = state.windows.in_flight_transfers.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn send_transfer_error(
+        &self,
+        window: Id,
+        plugin: &str,
+        request_id: Id,
+        transfer_id: Id,
+        code: ErrorCode,
+    ) {
+        if let Some(control) = self.plugins.get(plugin).and_then(Plugin::control) {
+            let _ = control.send(
+                window,
+                HostEvent::SubtitleTransferCompleted {
+                    request_id,
+                    transfer_id,
+                    status: None,
+                    response_blob: None,
+                    error_code: Some(code as i32),
+                    error_message: Some(format!("{code:?}")),
+                },
+            );
+        }
+    }
 }
 
 fn binding_id(notice: &Notice) -> Option<String> {
@@ -768,5 +1374,6 @@ pub(super) fn is_slot_command(command: &HostCommand) -> bool {
             | HostCommand::CloseModal { .. }
             | HostCommand::SetTheme { .. }
             | HostCommand::SetPreset { .. }
+            | HostCommand::SetWorkbenchRegion { .. }
     )
 }

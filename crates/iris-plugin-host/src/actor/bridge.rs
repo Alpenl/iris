@@ -111,6 +111,8 @@ impl Bridge {
         let window = self.window;
         let request_cancel = self.request_cancel.clone();
         if cancel.is_cancelled() {
+            // `TaskLease::drop` owns removing `id` from `operations`, releasing
+            // reservations, and decrementing `shared.outstanding` exactly once.
             return Err(ErrorCode::Cancelled);
         }
         operation.dispatch(

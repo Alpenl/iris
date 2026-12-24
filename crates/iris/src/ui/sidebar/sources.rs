@@ -2,6 +2,7 @@
 //! or from a plugin location's settings gear.
 
 use crate::ui::kit::IconSize;
+
 use gpui::{
     App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, div,
@@ -15,23 +16,47 @@ use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 
 use super::super::WindowShell;
-use super::super::context_menu::{ContextMenu, ContextTarget};
+use super::super::context_menu::ContextTarget;
 use super::super::kit::list_row::{
     media_row_id, middle_ellipsis_title, row_action_icon, with_hover_actions,
 };
 use super::super::kit::{
     Button, ButtonSize, ButtonVariant, badge_pill, ellipsis_text, hbetween, hstack, icon,
-    section_label, tip, vstack,
+    section_label, stable_element_id, tip, vstack,
 };
 use super::super::state::{BrowsePage, BuiltinDialog, SettingsTab};
 use super::super::views::model_listener;
 use super::super::window_manager::WindowManager;
 use crate::assets::Icon;
-use crate::theme::{ThemeFonts, ThemeTokens};
+use crate::theme::{SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
+
+const HOME_PAD: f32 = 10.;
+const HOME_SECTION_GAP: f32 = 14.;
+const PANEL_CRUMB_PAD_X: f32 = 3.;
+const PANEL_HEADER_PAD_Y_COMPACT: f32 = 3.;
+const MANAGE_ROW_GAP: f32 = 5.;
+const HEALTH_DOT_SIZE: f32 = 6.;
+const RECENT_SECTION_GAP: f32 = 6.;
+const RECENT_EMPTY_PAD_X: f32 = 2.;
+const RECENT_BADGE_MAX_W: f32 = 56.;
+const RECENT_BADGE_PAD_X: f32 = 5.;
+const RECENT_BADGE_PAD_Y: f32 = 1.;
+const RECENT_ROW_PAD_X: f32 = 7.;
+const RECENT_ROW_PAD_Y: f32 = 3.;
+const RECENT_CARD_PAD: f32 = 3.;
+const RECENT_CARD_GAP: f32 = 2.;
+const BOOKMARK_PAD_Y: f32 = 2.;
+
+// Dynamic home rows must keep their identity when a plugin/bookmark is inserted or removed.
+// GPUI keeps pending pointer state by ElementId, so an index-only id can deliver a press meant
+// for the previous row to whichever item moves into that slot after a rescan.
+fn stable_home_row_id(prefix: &'static str, key: &str) -> gpui::ElementId {
+    stable_element_id(prefix, key)
+}
 
 /// Formats `+ 添加 <Provider>` with proper CJK–ASCII word spacing (e.g. `+ 添加 WebDAV 远程存储`
 /// vs `+ 添加百度网盘`).
-fn format_add_provider_label(loc: UiLocale, provider_label: &str) -> String {
+pub(in crate::ui) fn format_add_provider_label(loc: UiLocale, provider_label: &str) -> String {
     let trimmed = provider_label.trim();
     match loc {
         UiLocale::ZhHans => {
@@ -61,7 +86,7 @@ pub(super) fn render_browse_home(
         .id("sidebar-browse-home")
         .w_full()
         .flex_1()
-        .min_h(px(0.))
+        .min_h_0()
         .overflow_y_scroll()
         .flex()
         .flex_col()
@@ -69,11 +94,15 @@ pub(super) fn render_browse_home(
             div()
                 .w_full()
                 .flex_none()
-                .px(px(10.))
-                .pb(px(10.))
+                .px(px(HOME_PAD))
+                .pb(px(HOME_PAD))
                 .flex()
                 .flex_col()
-                .gap(px(if compact_header { 8. } else { 14. }))
+                .gap(px(if compact_header {
+                    SPACE_SM
+                } else {
+                    HOME_SECTION_GAP
+                }))
                 .when(!privacy_mode, |d| {
                     d.child(recent_history_section(model, t, cx))
                 })
@@ -98,10 +127,10 @@ pub(super) fn render_plugin_panel_page(
     let has_sources = m.plugin_has_sources(plugin_id);
     let name = m
         .plugins()
-        .media_sources()
+        .browsable_media_sources()
         .into_iter()
-        .find(|(p, _, _)| *p == plugin_id)
-        .map(|(_, n, _)| n.to_owned())
+        .find(|s| s.plugin_id == plugin_id)
+        .map(|s| s.plugin_name.to_owned())
         .or_else(|| {
             m.plugins()
                 .sidebar_panels()
@@ -111,9 +140,9 @@ pub(super) fn render_plugin_panel_page(
                 .filter(|t| !t.trim().is_empty())
         })
         .unwrap_or_else(|| plugin_id.to_owned());
-    let mut crumbs = hstack(4.)
+    let mut crumbs = hstack(SPACE_XS)
         .flex_1()
-        .min_w(px(0.))
+        .min_w_0()
         .when(!exclusive, |d| d.child(super::home_crumb(model, loc, t)));
     if has_sources {
         let pid = plugin_id.to_owned();
@@ -121,8 +150,8 @@ pub(super) fn render_plugin_panel_page(
             .child(
                 div()
                     .id("sb-panel-crumb-plugin")
-                    .min_w(px(0.))
-                    .px(px(3.))
+                    .min_w_0()
+                    .px(px(PANEL_CRUMB_PAD_X))
                     .rounded(t.radius_sm)
                     .cursor_pointer()
                     .text_size(t.text_sm)
@@ -152,15 +181,19 @@ pub(super) fn render_plugin_panel_page(
     div()
         .w_full()
         .flex_1()
-        .min_h(px(0.))
+        .min_h_0()
         .flex()
         .flex_col()
         .child(
             div()
                 .w_full()
                 .flex_none()
-                .px(px(10.))
-                .py(px(if compact_header { 3. } else { 6. }))
+                .px(px(HOME_PAD))
+                .py(px(if compact_header {
+                    PANEL_HEADER_PAD_Y_COMPACT
+                } else {
+                    RECENT_SECTION_GAP
+                }))
                 .flex()
                 .items_center()
                 .when(!m.hide_shell_dividers(), |d| {
@@ -208,10 +241,10 @@ impl WindowShell {
         }
         let first = self
             .plugins()
-            .media_sources()
+            .browsable_media_sources()
             .into_iter()
-            .find(|(p, _, _)| *p == plugin_id)
-            .map(|(_, _, d)| d.id.clone());
+            .find(|s| s.plugin_id == plugin_id)
+            .map(|s| s.id.to_owned());
         if let Some(sid) = first {
             self.browse_plugin_source(plugin_id, &sid, None, None, None, cx);
         }
@@ -228,11 +261,11 @@ fn manage_plugins_row(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> 
                 .id("sb-pl-manage")
                 .flex_1()
                 .h(t.control_h_sm)
-                .px(px(6.))
-                .min_w(px(0.))
+                .px(px(RECENT_SECTION_GAP))
+                .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(5.))
+                .gap(px(MANAGE_ROW_GAP))
                 .rounded(t.radius_sm)
                 .cursor_pointer()
                 .text_size(t.text_xs)
@@ -270,10 +303,10 @@ fn home_row(
         .id(id)
         .w_full()
         .h(px(row_h))
-        .px(px(8.))
+        .px(px(SPACE_SM))
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(px(SPACE_SM))
         .rounded(t.radius_sm)
         .cursor_pointer()
         .when(active, |d| d.bg(t.selected))
@@ -327,68 +360,69 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
             }
         }));
 
-    let media_sources = m.plugins().media_sources();
+    let media_sources = m.plugins().browsable_media_sources();
     let locations = iris_app::sidebar_pages::browse_locations(&media_sources);
     let plugin_rows: Vec<Stateful<Div>> = locations
         .into_iter()
-        .filter(|loc_item| match loc_item {
-            BrowseLocation::Standalone { plugin_id, .. } => m.app.plugin_surface_visible(plugin_id),
-            BrowseLocation::PluginGroup(g) => m.app.plugin_surface_visible(g.plugin_id),
-        })
-        .enumerate()
-        .map(|(i, loc_item)| match loc_item {
-            BrowseLocation::Standalone {
-                plugin_id,
-                source: descriptor,
-                ..
-            } => {
-                let pid = plugin_id.to_owned();
-                let sid = descriptor.id.clone();
-                let sname = descriptor.name.clone();
-                let configurable = descriptor.configurable;
-                let removable = descriptor.removable;
-                let glyph =
-                    super::super::plugin_runtime::source_icon_for_name(descriptor.icon.as_deref());
+        .filter(|loc_item| m.app.plugin_surface_visible(loc_item.plugin_id()))
+        .map(|loc_item| match loc_item {
+            BrowseLocation::Standalone(source) => {
+                let pid = source.plugin_id.to_owned();
+                let sid = source.id.to_owned();
+                let sname = source.name.to_owned();
+                let configurable = source.configurable;
+                let removable = source.removable;
+                let glyph = super::super::plugin_runtime::source_icon_for_name(source.icon);
                 let is_active = active_source
                     .as_ref()
-                    .is_some_and(|(p, s)| p == plugin_id && s == &descriptor.id);
+                    .is_some_and(|(p, s)| p == source.plugin_id && s == source.id);
                 let health_dot = m
                     .plugins()
-                    .source_health(plugin_id, &descriptor.id)
+                    .source_health(source.plugin_id, source.id)
                     .map(|h| {
                         let col = match h {
                             SourceHealth::Connected => super::super::plugin_ui::connected_green(t),
                             SourceHealth::Failed => t.danger,
                         };
-                        div().flex_none().size(px(6.)).rounded_full().bg(col)
+                        div()
+                            .flex_none()
+                            .size(px(HEALTH_DOT_SIZE))
+                            .rounded_full()
+                            .bg(col)
                     });
                 let pid_menu = pid.clone();
                 let sid_menu = sid.clone();
                 let sname_menu = sname.clone();
-                home_row(("home-loc-src", i), glyph, sname, is_active, row_h, t)
-                    .children(health_dot)
-                    .child(chevron(t))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
-                            this.overlays.open_context_menu(ContextMenu {
-                                pos: ev.position,
-                                target: ContextTarget::PluginSource {
-                                    plugin_id: pid_menu.clone(),
-                                    source_id: sid_menu.clone(),
-                                    source_name: sname_menu.clone(),
-                                    configurable,
-                                    removable,
-                                },
-                            });
-                            this.reconcile_input_focus(w, cx);
-                            cx.stop_propagation();
-                            this.notify_ui(cx);
-                        }),
-                    )
-                    .on_click(model_listener(model, move |this, _, _, cx| {
-                        this.open_plugin_source(&pid, &sid, cx);
-                    }))
+                home_row(
+                    stable_home_row_id("home-loc-src", &format!("{pid}:{sid}")),
+                    glyph,
+                    sname,
+                    is_active,
+                    row_h,
+                    t,
+                )
+                .children(health_dot)
+                .child(chevron(t))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
+                        this.open_context_menu_at(
+                            ev.position,
+                            ContextTarget::PluginSource {
+                                plugin_id: pid_menu.clone(),
+                                source_id: sid_menu.clone(),
+                                source_name: sname_menu.clone(),
+                                configurable,
+                                removable,
+                            },
+                            w,
+                            cx,
+                        );
+                    }),
+                )
+                .on_click(model_listener(model, move |this, _, _, cx| {
+                    this.open_plugin_source(&pid, &sid, cx);
+                }))
             }
             BrowseLocation::PluginGroup(g) => {
                 let pid = g.plugin_id.to_owned();
@@ -397,7 +431,7 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
                     .as_ref()
                     .is_some_and(|(p, _)| p == g.plugin_id);
                 home_row(
-                    ("home-loc-plugin", i),
+                    stable_home_row_id("home-loc-plugin", &pid),
                     glyph,
                     g.plugin_name.to_owned(),
                     is_active,
@@ -422,7 +456,7 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
         .collect();
 
     let bookmarks: Vec<PinnedBookmark> = m.catalog().bookmarks().to_vec();
-    let bookmark_rows = bookmarks.into_iter().enumerate().map(|(i, bm)| {
+    let bookmark_rows = bookmarks.into_iter().map(|bm| {
         let confirming = m.is_confirming_parts(&["rm-bm:", &bm.id]);
         let glyph = match &bm.uri {
             MediaUri::Local(_) => Icon::Bookmark,
@@ -433,18 +467,18 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
             } => m.plugin_source_icon(plugin_id, source_id),
             MediaUri::HttpUrl(_) => Icon::Link,
         };
-        bookmark_card(model, i, bm, glyph, confirming, loc, t)
+        bookmark_card(model, bm, glyph, confirming, loc, t)
     });
 
     let providers = m.plugins().source_providers();
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let single_provider = providers.len() == 1;
-    let provider_buttons = providers.into_iter().enumerate().map(|(i, (pid, spec))| {
+    let provider_buttons = providers.into_iter().map(|(pid, spec)| {
         let short_name = spec.display_short_name().to_owned();
         let cmd = spec.add_command_id;
         let label = format_add_provider_label(loc, &short_name);
         let add = Button::text(
-            ("src-provider-add", i),
+            stable_home_row_id("src-provider-add", &pid),
             label,
             ButtonVariant::Secondary,
             ButtonSize::Sm,
@@ -468,7 +502,7 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
         .w_full()
         .flex()
         .flex_wrap()
-        .gap(px(6.))
+        .gap(px(RECENT_SECTION_GAP))
         .children(provider_buttons)
         .child(
             Button::text(
@@ -509,19 +543,25 @@ fn panels_section(
         .visible_sidebar_panels()
         .into_iter()
         .filter(|(pid, _)| !m.plugin_has_sources(pid))
-        .enumerate()
-        .map(|(i, (pid, panel))| {
+        .map(|(pid, panel)| {
             let pid = pid.to_owned();
             let title = if panel.title.trim().is_empty() {
                 pid.clone()
             } else {
                 panel.title.clone()
             };
-            home_row(("home-panel", i), Icon::Puzzle, title, false, row_h, t)
-                .child(chevron(t))
-                .on_click(model_listener(model, move |this, _, _, cx| {
-                    this.show_browse_page(BrowsePage::PluginPanel(pid.clone()), cx);
-                }))
+            home_row(
+                stable_home_row_id("home-panel", &pid),
+                Icon::Puzzle,
+                title,
+                false,
+                row_h,
+                t,
+            )
+            .child(chevron(t))
+            .on_click(model_listener(model, move |this, _, _, cx| {
+                this.show_browse_page(BrowsePage::PluginPanel(pid.clone()), cx);
+            }))
         })
         .collect();
     (!rows.is_empty()).then(|| {
@@ -535,10 +575,10 @@ fn panels_section(
 fn icon_title_row(glyph: Icon, title: String, t: ThemeTokens) -> Div {
     div()
         .flex_1()
-        .min_w(px(0.))
+        .min_w_0()
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(px(RECENT_SECTION_GAP))
         .child(icon(glyph, IconSize::Sm, t.accent, t))
         .child(
             ellipsis_text(title)
@@ -604,15 +644,7 @@ fn recent_row_actions(
                         {
                             return;
                         }
-                        this.app.reset_progress(&reset_uri);
-                        let wid = this.window_id;
-                        cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
-                        this.notify_ui(cx);
-                        this.show_toast(
-                            this.ui_locale()
-                                .pick("已重置该项播放进度", "Item progress reset"),
-                            cx,
-                        );
+                        this.reset_item_progress(&reset_uri, cx);
                     })),
             )
         })
@@ -632,30 +664,55 @@ fn recent_row_actions(
         )
 }
 
-/// Collapsible 20-item Recent History drawer (expanded by default; destructive actions hidden when collapsed).
-fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
-    let m = model.read(cx);
-    let loc = m.ui_locale();
-    let collapsed = m.catalog_ui.recent_history_collapsed;
-    let recents = m.app.browse_home_recent_items(20);
-    let count = recents.len();
-    let confirm_clear = !collapsed && count > 0 && m.is_confirming("clear-recent");
-    let confirm_prune = !collapsed && count > 0 && m.is_confirming("prune-missing");
+struct RecentHeaderState {
+    collapsed: bool,
+    count: usize,
+    confirm_prune: bool,
+    confirm_clear: bool,
+}
 
-    let header = div()
+fn format_prune_toast(loc: UiLocale, pruned: usize) -> String {
+    if pruned == 0 {
+        return loc
+            .pick(
+                "未发现失效的本地媒体记录",
+                "No missing local media records found",
+            )
+            .to_owned();
+    }
+    match loc {
+        UiLocale::ZhHans => format!("已清理 {pruned} 条失效的本地媒体记录"),
+        UiLocale::En => format!("Pruned {pruned} missing local record(s)"),
+    }
+}
+
+fn render_recent_history_header(
+    model: &Entity<WindowShell>,
+    state: RecentHeaderState,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) -> Div {
+    let RecentHeaderState {
+        collapsed,
+        count,
+        confirm_prune,
+        confirm_clear,
+    } = state;
+    div()
         .w_full()
         .flex()
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(6.))
+        .gap(px(RECENT_SECTION_GAP))
         .child(
             div()
                 .id("src-recent-toggle")
-                .min_w(px(0.))
+                .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(RECENT_SECTION_GAP))
                 .cursor_pointer()
                 .hover(|s| s.text_color(t.text))
                 .child(
@@ -680,12 +737,12 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(RECENT_SECTION_GAP))
                     .child(
                         div()
                             .id("src-recent-prune")
                             .whitespace_nowrap()
-                            .px(px(4.))
+                            .px(px(SPACE_XS))
                             .text_size(t.text_xs)
                             .text_color(if confirm_prune {
                                 t.danger
@@ -701,41 +758,26 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(model_listener(model, |this, _, _, cx| {
-                                if this.confirm_destructive("prune-missing", cx) {
-                                    let loc = this.ui_locale();
-                                    let pruned = this.app.prune_missing_local_records();
-                                    if pruned > 0 {
-                                        let wid = this.window_id;
-                                        cx.defer(move |cx| {
-                                            super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
-                                        });
-                                    }
-                                    this.notify_ui(cx);
-                                    let msg = if pruned == 0 {
-                                        loc.pick(
-                                            "未发现失效的本地媒体记录",
-                                            "No missing local media records found",
-                                        )
-                                        .to_owned()
-                                    } else {
-                                        match loc {
-                                            UiLocale::ZhHans => {
-                                                format!("已清理 {pruned} 条失效的本地媒体记录")
-                                            }
-                                            UiLocale::En => {
-                                                format!("Pruned {pruned} missing local record(s)")
-                                            }
-                                        }
-                                    };
-                                    this.show_toast(msg, cx);
+                                if !this.confirm_destructive("prune-missing", cx) {
+                                    return;
                                 }
+                                let loc = this.ui_locale();
+                                let pruned = this.app.prune_missing_local_records();
+                                if pruned > 0 {
+                                    let wid = this.window_id;
+                                    cx.defer(move |cx| {
+                                        WindowManager::broadcast_store_sync(wid, cx);
+                                    });
+                                }
+                                this.notify_ui(cx);
+                                this.show_toast(format_prune_toast(loc, pruned), cx);
                             })),
                     )
                     .child(
                         div()
                             .id("src-recent-clear")
                             .whitespace_nowrap()
-                            .px(px(4.))
+                            .px(px(SPACE_XS))
                             .text_size(t.text_xs)
                             .text_color(if confirm_clear {
                                 t.danger
@@ -757,16 +799,215 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
                             })),
                     ),
             )
-        });
+        })
+}
 
-    let mut sec = div().w_full().flex().flex_col().gap(px(6.)).child(header);
+struct RecentRowCtx<'a> {
+    m: &'a WindowShell,
+    cur_uri: Option<&'a MediaUri>,
+    mono_font: &'a SharedString,
+    loc: UiLocale,
+    t: ThemeTokens,
+}
+
+fn render_recent_history_row(
+    model: &Entity<WindowShell>,
+    ctx: &RecentRowCtx<'_>,
+    index: usize,
+    item: iris_app::BrowseRecentItem,
+) -> Stateful<Div> {
+    let m = ctx.m;
+    let loc = ctx.loc;
+    let t = ctx.t;
+    let uri = item.uri;
+    let stored_title = item.title;
+    let label = SharedString::from(item.display_name);
+    let progress = item.progress_ratio;
+    let is_current = ctx.cur_uri == Some(&uri);
+    let setup = match &uri {
+        MediaUri::Plugin { plugin_id, .. } => m.plugins().source_setup_action(plugin_id),
+        _ => None,
+    };
+    let (glyph, kind, badge, remote) = match &uri {
+        MediaUri::Local(p) => {
+            let k = library::kind_of(p);
+            let g = match k {
+                Some(Kind::Video) => Icon::Video,
+                Some(Kind::Photo) => Icon::Photo,
+                Some(Kind::Audio) => Icon::Music,
+                None => Icon::Folder,
+            };
+            (g, k, None::<SharedString>, false)
+        }
+        MediaUri::Plugin {
+            plugin_id,
+            source_id,
+            ..
+        } => (
+            m.plugin_source_icon(plugin_id, source_id),
+            Some(Kind::Video),
+            Some(
+                setup
+                    .map(SharedString::from)
+                    .unwrap_or_else(|| m.plugin_source_badge(plugin_id, source_id)),
+            ),
+            true,
+        ),
+        MediaUri::HttpUrl(_) => (Icon::Link, Some(Kind::Video), Some("URL".into()), true),
+    };
+    let pct_label = progress
+        .filter(|r| r.is_finite() && *r > 0.01)
+        .map(|r| format!("{}%", (r.clamp(0., 1.) * 100.).round() as u32));
+    let uri_menu = uri.clone();
+    let actions = recent_row_actions(model, index, &uri, progress.is_some(), loc, t);
+    let metadata = (pct_label.is_some() || badge.is_some()).then(|| {
+        hstack(SPACE_XS)
+            .flex_none()
+            .when_some(pct_label, |d, pct| {
+                d.child(
+                    div()
+                        .whitespace_nowrap()
+                        .font_family(ctx.mono_font.clone())
+                        .text_size(t.text_xs)
+                        .text_color(t.text_faint)
+                        .child(pct),
+                )
+            })
+            .when_some(badge, |d, b| {
+                d.child(
+                    div()
+                        .max_w(px(RECENT_BADGE_MAX_W))
+                        .min_w_0()
+                        .px(px(RECENT_BADGE_PAD_X))
+                        .py(px(RECENT_BADGE_PAD_Y))
+                        .flex()
+                        .items_center()
+                        .rounded(t.radius_sm)
+                        .border_1()
+                        .border_color(t.line)
+                        .bg(t.window_bg)
+                        .child(
+                            ellipsis_text(b)
+                                .font_family(ctx.mono_font.clone())
+                                .text_size(t.text_xs)
+                                .text_color(t.text_dim),
+                        ),
+                )
+            })
+    });
+    let row = div()
+        .id(media_row_id("src-recent-row", &uri))
+        .w_full()
+        .min_h(t.row_h)
+        .px(px(RECENT_ROW_PAD_X))
+        .py(px(RECENT_ROW_PAD_Y))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(RECENT_SECTION_GAP))
+        .rounded(t.radius_sm)
+        .cursor_pointer()
+        .when(is_current, |d| d.bg(t.selected))
+        .when(!is_current, |d| d.hover(|s| s.bg(t.hover)))
+        .child(icon(
+            glyph,
+            IconSize::Sm,
+            if is_current || remote {
+                t.accent
+            } else {
+                t.text_faint
+            },
+            t,
+        ));
+    with_hover_actions(
+        row,
+        RECENT_SECTION_GAP,
+        || {
+            middle_ellipsis_title(label.clone(), t.text_sm).text_color(if is_current {
+                t.text
+            } else {
+                t.text_muted
+            })
+        },
+        metadata,
+        actions,
+    )
+    .on_mouse_down(
+        MouseButton::Right,
+        model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
+            this.open_context_menu_at(
+                ev.position,
+                ContextTarget::Media {
+                    uri: uri_menu.clone(),
+                    title: label.to_string(),
+                    kind,
+                    folder_id: None,
+                },
+                w,
+                cx,
+            );
+        }),
+    )
+    .when(setup.is_some(), |row| {
+        row.tooltip(tip(loc.pick("管理插件", "Manage plugins"), None))
+    })
+    .on_click(model_listener(model, move |this, _, w, cx| {
+        if setup.is_some()
+            && let MediaUri::Plugin { plugin_id, .. } = &uri
+        {
+            this.open_recent_plugin_settings(plugin_id, w, cx);
+            return;
+        }
+        let wid = this.window_id;
+        let target_uri = uri.clone();
+        let target_title = stored_title.clone();
+        this.dismiss_floating_sidebar_if_open(cx);
+        cx.defer(move |cx| {
+            WindowManager::route_open_media_uri_from_window(
+                wid,
+                iris_app::OpenOrigin::InAppExplicit,
+                target_uri,
+                target_title,
+                cx,
+            );
+        });
+        this.notify_ui(cx);
+    }))
+}
+
+/// Collapsible 20-item Recent History drawer (expanded by default; destructive actions hidden when collapsed).
+fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let collapsed = m.catalog_ui.recent_history_collapsed;
+    let recents = m.app.browse_home_recent_items(20);
+    let count = recents.len();
+    let header = render_recent_history_header(
+        model,
+        RecentHeaderState {
+            collapsed,
+            count,
+            confirm_prune: !collapsed && count > 0 && m.is_confirming("prune-missing"),
+            confirm_clear: !collapsed && count > 0 && m.is_confirming("clear-recent"),
+        },
+        loc,
+        t,
+        cx,
+    );
+
+    let sec = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(RECENT_SECTION_GAP))
+        .child(header);
     if collapsed {
         return sec;
     }
     if count == 0 {
         return sec.child(
             div()
-                .px(px(2.))
+                .px(px(RECENT_EMPTY_PAD_X))
                 .text_size(t.text_xs)
                 .text_color(t.text_faint)
                 .child(loc.pick(
@@ -778,180 +1019,32 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
 
     let cur_uri = m.playback_view().current_media_uri();
     let mono_font = ThemeFonts::of(cx).mono;
-    let rows = recents.into_iter().enumerate().map(|(i, item)| {
-        let uri = item.uri;
-        let stored_title = item.title;
-        let label = SharedString::from(item.display_name);
-        let progress = item.progress_ratio;
-        let is_current = cur_uri.as_ref() == Some(&uri);
-        let setup = match &uri {
-            MediaUri::Plugin { plugin_id, .. } => m.plugins().source_setup_action(plugin_id),
-            _ => None,
-        };
-        let (glyph, kind, badge, remote) = match &uri {
-            MediaUri::Local(p) => {
-                let k = library::kind_of(p);
-                let g = match k {
-                    Some(Kind::Video) => Icon::Video,
-                    Some(Kind::Photo) => Icon::Photo,
-                    Some(Kind::Audio) => Icon::Music,
-                    None => Icon::Folder,
-                };
-                (g, k, None::<SharedString>, false)
-            }
-            MediaUri::Plugin {
-                plugin_id,
-                source_id,
-                ..
-            } => (
-                m.plugin_source_icon(plugin_id, source_id),
-                Some(Kind::Video),
-                Some(
-                    setup
-                        .map(SharedString::from)
-                        .unwrap_or_else(|| m.plugin_source_badge(plugin_id, source_id)),
-                ),
-                true,
-            ),
-            MediaUri::HttpUrl(_) => (Icon::Link, Some(Kind::Video), Some("URL".into()), true),
-        };
-        let pct_label = progress
-            .filter(|r| r.is_finite() && *r > 0.01)
-            .map(|r| format!("{}%", (r.clamp(0., 1.) * 100.).round() as u32));
-        let uri_menu = uri.clone();
-        let actions = recent_row_actions(model, i, &uri, progress.is_some(), loc, t);
-        let metadata = (pct_label.is_some() || badge.is_some()).then(|| {
-            hstack(4.)
-                .flex_none()
-                .when_some(pct_label, |d, pct| {
-                    d.child(
-                        div()
-                            .whitespace_nowrap()
-                            .font_family(mono_font.clone())
-                            .text_size(t.text_xs)
-                            .text_color(t.text_faint)
-                            .child(pct),
-                    )
-                })
-                .when_some(badge, |d, b| {
-                    d.child(
-                        div()
-                            .max_w(px(56.))
-                            .min_w(px(0.))
-                            .px(px(5.))
-                            .py(px(1.))
-                            .flex()
-                            .items_center()
-                            .rounded(t.radius_sm)
-                            .border_1()
-                            .border_color(t.line)
-                            .bg(t.window_bg)
-                            .child(
-                                ellipsis_text(b)
-                                    .font_family(mono_font.clone())
-                                    .text_size(t.text_xs)
-                                    .text_color(t.text_dim),
-                            ),
-                    )
-                })
-        });
-        let row = div()
-            .id(media_row_id("src-recent-row", &uri))
-            .w_full()
-            .min_h(t.row_h)
-            .px(px(7.))
-            .py(px(3.))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(6.))
-            .rounded(t.radius_sm)
-            .cursor_pointer()
-            .when(is_current, |d| d.bg(t.selected))
-            .when(!is_current, |d| d.hover(|s| s.bg(t.hover)))
-            .child(icon(
-                glyph,
-                IconSize::Sm,
-                if is_current || remote {
-                    t.accent
-                } else {
-                    t.text_faint
-                },
-                t,
-            ));
-        with_hover_actions(
-            row,
-            6.,
-            || {
-                middle_ellipsis_title(label.clone(), t.text_sm).text_color(if is_current {
-                    t.text
-                } else {
-                    t.text_muted
-                })
-            },
-            metadata,
-            actions,
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
-                this.overlays.open_context_menu(ContextMenu {
-                    pos: ev.position,
-                    target: ContextTarget::Media {
-                        uri: uri_menu.clone(),
-                        title: label.to_string(),
-                        kind,
-                        folder_id: None,
-                    },
-                });
-                this.reconcile_input_focus(w, cx);
-                cx.stop_propagation();
-                this.notify_ui(cx);
-            }),
-        )
-        .when(setup.is_some(), |row| {
-            row.tooltip(tip(loc.pick("管理插件", "Manage plugins"), None))
-        })
-        .on_click(model_listener(model, move |this, _, w, cx| {
-            if setup.is_some()
-                && let MediaUri::Plugin { plugin_id, .. } = &uri
-            {
-                this.open_recent_plugin_settings(plugin_id, w, cx);
-                return;
-            }
-            let wid = this.window_id;
-            let target_uri = uri.clone();
-            let target_title = stored_title.clone();
-            this.dismiss_floating_sidebar_if_open(cx);
-            cx.defer(move |cx| {
-                super::super::window_manager::WindowManager::route_open_media_uri_from_window(
-                    wid,
-                    iris_app::OpenOrigin::InAppExplicit,
-                    target_uri,
-                    target_title,
-                    cx,
-                );
-            });
-            this.notify_ui(cx);
-        }))
-    });
+    let row_ctx = RecentRowCtx {
+        m,
+        cur_uri: cur_uri.as_ref(),
+        mono_font: &mono_font,
+        loc,
+        t,
+    };
+    let rows = recents
+        .into_iter()
+        .enumerate()
+        .map(|(i, item)| render_recent_history_row(model, &row_ctx, i, item));
 
-    sec = sec.child(
-        vstack(2.)
+    sec.child(
+        vstack(RECENT_CARD_GAP)
             .w_full()
-            .p(px(3.))
+            .p(px(RECENT_CARD_PAD))
             .rounded(t.radius_md)
             .bg(t.card_bg)
             .border_1()
             .border_color(t.line)
             .children(rows),
-    );
-    sec
+    )
 }
 
 fn bookmark_card(
     model: &Entity<WindowShell>,
-    i: usize,
     bm: PinnedBookmark,
     glyph: Icon,
     confirming: bool,
@@ -959,22 +1052,17 @@ fn bookmark_card(
     t: ThemeTokens,
 ) -> Stateful<Div> {
     let confirm_key = format!("rm-bm:{}", bm.id);
+    let row_id = stable_home_row_id("bm-card", &bm.id);
+    let remove_id = stable_home_row_id("bm-del", &bm.id);
     let bm_id = bm.id.clone();
     let on_remove = model_listener(model, move |this, _, _, cx| {
         if this.confirm_destructive(confirm_key.clone(), cx) {
-            let loc = this.ui_locale();
-            this.app.remove_bookmark(&bm_id);
-            let wid = this.window_id;
-            cx.defer(move |cx| {
-                super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
-            });
-            this.notify_ui(cx);
-            this.show_toast(loc.pick("已移除书签", "Bookmark removed"), cx);
+            this.remove_bookmark(&bm_id, cx);
         }
     });
     let remove_el = if confirming {
         Button::text(
-            ("bm-del", i),
+            remove_id.clone(),
             loc.pick("确认移除", "Confirm"),
             ButtonVariant::Danger,
             ButtonSize::Xs,
@@ -982,22 +1070,22 @@ fn bookmark_card(
         )
         .on_click_in_row(on_remove)
     } else {
-        Button::compact_icon(("bm-del", i), Icon::Close, t)
+        Button::compact_icon(remove_id, Icon::Close, t)
             .tooltip(tip(loc.pick("移除书签", "Remove Bookmark"), None))
             .stop_mouse_down(MouseButton::Left)
             .on_click_in_row(on_remove)
     };
     let title = bm.name.clone();
     div()
-        .id(("bm-card", i))
+        .id(row_id)
         .w_full()
         .min_h(t.row_h)
-        .px(px(8.))
-        .py(px(2.))
+        .px(px(SPACE_SM))
+        .py(px(BOOKMARK_PAD_Y))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(6.))
+        .gap(px(RECENT_SECTION_GAP))
         .rounded(t.radius_md)
         .bg(t.window_bg)
         .border_1()
@@ -1051,5 +1139,16 @@ mod tests {
             format_add_provider_label(UiLocale::En, "WebDAV Storage"),
             "+ Add WebDAV Storage"
         );
+    }
+
+    #[test]
+    fn dynamic_home_row_ids_follow_stable_keys_instead_of_positions() {
+        let first = super::stable_home_row_id("home-loc-src", "plugin:source-a");
+        let same = super::stable_home_row_id("home-loc-src", "plugin:source-a");
+        let moved = super::stable_home_row_id("home-loc-src", "plugin:source-b");
+        let other_kind = super::stable_home_row_id("home-panel", "plugin:source-a");
+        assert_eq!(first, same);
+        assert_ne!(first, moved);
+        assert_ne!(first, other_kind);
     }
 }

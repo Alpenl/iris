@@ -4,9 +4,10 @@
 use serde_json::json;
 
 use crate::logging;
+use crate::settings::{DEFAULT_MAX_VOLUME, MAX_SPEED, MIN_SPEED};
 
 use super::machine::{EnhancementView, LoadedTransport, MediaSourceState, MpvOp};
-use super::model::SessionEvent;
+use super::model::{ScreenshotCompletion, SessionEvent};
 use super::{Session, backend, scoped};
 
 // Property-change notifications can still describe the previous file at FILE_LOADED.
@@ -34,17 +35,36 @@ impl Session {
     pub fn apply(&mut self, event: &SessionEvent) {
         let prev_hwdec =
             matches!(event, SessionEvent::Hardware(_)).then(|| self.machine.state.hwdec.clone());
-        let was_loaded = self.machine.state.loaded;
+        let was_loaded = self.is_loaded();
 
         let mut plugin_reply_done = false;
         if let SessionEvent::CommandReply { id, error } = event {
+            for item in self.machine.take_barrier_screenshots(*id) {
+                let resolved_err = if *error < 0 {
+                    Some(*error)
+                } else if item
+                    .path
+                    .metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+                {
+                    None
+                } else {
+                    Some(-1)
+                };
+                self.machine
+                    .push_completed_screenshot(ScreenshotCompletion {
+                        id: item.id,
+                        path: item.path,
+                        error: resolved_err,
+                    });
+            }
             self.enhancements
                 .retired_luts
                 .retain(|(rid, _)| *rid != *id);
             plugin_reply_done = self.enhancements.tracks.reply(
                 &self.mpv,
                 self.machine.source.entry_id(),
-                self.machine.state.loaded,
+                was_loaded,
                 *id,
                 *error,
             );
@@ -59,6 +79,11 @@ impl Session {
         }
         if matches!(event, SessionEvent::QueueOverflow) {
             self.resync_after_overflow();
+            self.finish_photo_refit(None);
+            return;
+        }
+        if let SessionEvent::Error(code) = event {
+            self.fail_current_playback(Some(*code));
             return;
         }
 
@@ -90,7 +115,20 @@ impl Session {
         }
 
         let _ = self.run_ops(ops);
-        if matches!(event, SessionEvent::Loaded) && self.machine.state.loaded {
+        if matches!(
+            event,
+            SessionEvent::Reconfigured | SessionEvent::Width(_) | SessionEvent::Height(_)
+        ) {
+            self.finish_photo_refit(Some(event));
+        }
+        if matches!(event, SessionEvent::Loaded) && self.is_loaded() {
+            // mpv applies per-file defaults after `loadfile` returns. Restore
+            // the global processing settings only after the corresponding
+            // Loaded event so the new media cannot overwrite them during the
+            // handoff.
+            self.restore_audio_processing_after_load();
+            self.restore_video_eq_after_load();
+            self.restore_subtitle_options_after_load();
             self.apply_restored_photo_vf_if_needed();
         }
         for track in reattach {
@@ -127,6 +165,20 @@ impl Session {
                         }
                     }
                 }
+                MpvOp::ScreenshotWithReply {
+                    receipt,
+                    path,
+                    flags,
+                } => match self
+                    .mpv
+                    .command_with_reply(receipt, &["screenshot-to-file", &path, flags])
+                {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        self.machine.rollback_pending_screenshot(receipt);
+                        Err(err.into())
+                    }
+                },
                 MpvOp::CommandSync(args) => {
                     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                     self.mpv.command(&refs).map_err(Into::into)
@@ -195,7 +247,10 @@ impl Session {
                 MpvOp::LogLoaded => {
                     let video_codec = self
                         .mpv
-                        .get_property_string("video-codec")
+                        .get_property_string("video-format")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| self.mpv.get_property_string("video-codec").ok())
                         .unwrap_or_default();
                     let audio_codec = self
                         .mpv
@@ -221,20 +276,7 @@ impl Session {
                     Ok(())
                 }
                 MpvOp::LogError(code) => {
-                    logging::event(
-                        logging::EventLevel::Error,
-                        "player",
-                        "media_error",
-                        json!({
-                            "code": code,
-                            "kind": self.kind().map(|k| format!("{k:?}")),
-                            "time_pos_s": self.machine.state.time_pos,
-                            "duration_s": self.machine.state.duration,
-                            "hwdec": self.machine.state.hwdec,
-                            "is_live": self.machine.state.is_live,
-                        }),
-                    );
-                    self.cleanup_failed_playback();
+                    self.log_media_error(code);
                     Ok(())
                 }
             };
@@ -250,17 +292,33 @@ impl Session {
         }
     }
 
-    fn fail_current_playback(&mut self) {
-        self.machine.transition_to_failed(Default::default());
-        self.cleanup_failed_playback();
+    fn log_media_error(&self, code: i32) {
+        logging::event(
+            logging::EventLevel::Error,
+            "player",
+            "media_error",
+            json!({
+                "code": code,
+                "kind": self.kind().map(|k| format!("{k:?}")),
+                "time_pos_s": self.machine.state.time_pos,
+                "duration_s": self.machine.state.duration,
+                "hwdec": self.machine.state.hwdec,
+                "is_live": self.machine.state.is_live,
+            }),
+        );
     }
 
-    fn cleanup_failed_playback(&mut self) {
+    fn fail_current_playback(&mut self, error_code: Option<i32>) {
+        if let Some(code) = error_code {
+            self.log_media_error(code);
+        }
         let snapshot = self.snapshot_failed_enhancements();
+        let extra_rotate = self.visual.extra_rotate;
         self.retire_active_lut();
         self.enhancements.loading_luts.clear();
         self.enhancements.tracks.on_end_file();
-        self.machine.attach_failed_enhancements(snapshot);
+        self.visual.reset_media();
+        self.machine.transition_to_failed(snapshot, extra_rotate);
         match &self.machine.source {
             MediaSourceState::Failed {
                 transport: super::machine::FailedTransport::StoppedRemote { .. },
@@ -268,7 +326,7 @@ impl Session {
             } => {
                 self.event_pump.set_relay(Default::default());
             }
-            MediaSourceState::Idle { .. } => {
+            MediaSourceState::Idle => {
                 self.event_pump.set_relay(Default::default());
                 self.event_pump.set_scoped(scoped::empty_scoped());
             }
@@ -302,10 +360,73 @@ impl Session {
         if let Ok(hw) = self.mpv.get_property_string("hwdec-current") {
             self.machine.state.hwdec = hw;
         }
+        if let Some(codec) = self
+            .mpv
+            .get_property_string("video-format")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.mpv
+                    .get_property_string("video-codec")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+        {
+            self.machine.state.video_codec = codec;
+        }
+    }
+
+    fn reconcile_retired_luts_after_overflow(&mut self) {
+        if self.enhancements.retired_luts.is_empty() {
+            return;
+        }
+        match self.receipts.next().and_then(|receipt| {
+            self.mpv
+                .command_with_reply(receipt, &["ignore"])
+                .map(|()| receipt)
+                .map_err(anyhow::Error::from)
+        }) {
+            Ok(barrier) => {
+                for (receipt, _) in &mut self.enhancements.retired_luts {
+                    *receipt = barrier;
+                }
+            }
+            Err(err) => {
+                log::debug!("mpv overflow lut barrier fallback: {err}");
+                for (_, lut) in self.enhancements.retired_luts.drain(..) {
+                    self.enhancements.loading_luts.push(lut);
+                }
+            }
+        }
+    }
+
+    fn reconcile_pending_screenshots_after_overflow(&mut self) {
+        if !self.machine.has_pending_screenshots() {
+            return;
+        }
+        match self.receipts.next().and_then(|receipt| {
+            self.mpv
+                .command_with_reply(receipt, &["ignore"])
+                .map(|()| receipt)
+                .map_err(anyhow::Error::from)
+        }) {
+            Ok(barrier) => {
+                self.machine.rebind_pending_screenshots_to_barrier(barrier);
+            }
+            Err(err) => {
+                log::debug!("mpv overflow screenshot barrier fallback: {err}");
+                self.machine.fail_all_pending_screenshots(-1);
+            }
+        }
     }
 
     fn resync_after_overflow(&mut self) {
+        self.reconcile_retired_luts_after_overflow();
+        self.reconcile_pending_screenshots_after_overflow();
         let Some(expected_id) = self.machine.source.entry_id() else {
+            self.enhancements
+                .tracks
+                .reconcile_after_overflow(&self.mpv, None);
             return;
         };
         let active_id = backend::active_playlist_entry_id(&self.mpv);
@@ -315,10 +436,16 @@ impl Session {
                 .get_property_string("idle-active")
                 .is_ok_and(|s| s == "yes")
             {
-                self.fail_current_playback();
+                self.fail_current_playback(None);
             }
+            self.enhancements
+                .tracks
+                .reconcile_after_overflow(&self.mpv, None);
             return;
         }
+        self.enhancements
+            .tracks
+            .reconcile_after_overflow(&self.mpv, Some(expected_id));
         if let MediaSourceState::Loaded {
             transport: LoadedTransport::PluginScoped { in_flight_adds, .. },
             ..
@@ -340,32 +467,33 @@ impl Session {
                 .map(|s| s == "yes" || s == "true")
         };
         if let Some(v) = f64_prop("time-pos") {
-            self.machine.state.time_pos = v;
+            self.machine.state.time_pos = v.max(0.);
         }
         if let Some(v) = f64_prop("duration") {
-            self.machine.state.duration = v;
+            self.machine.state.duration = v.max(0.);
         }
         let queried_seekable = flag_prop("seekable");
         if let Some(v) = flag_prop("pause") {
             self.machine.state.paused = v;
             if !v {
-                self.machine.source.set_eof_paused(false);
+                self.machine.set_eof_paused(false);
             }
         }
         if let Some(v) = flag_prop("eof-reached") {
             self.machine.state.ended = v;
             if v {
-                self.machine.source.set_eof_paused(true);
+                self.machine.set_eof_paused(true);
             }
         }
         if let Some(v) = f64_prop("volume") {
-            self.machine.state.volume = v;
+            let max = self.machine.state.max_volume.max(DEFAULT_MAX_VOLUME);
+            self.machine.state.volume = super::model::mpv_volume_to_ui(v).clamp(0., max);
         }
         if let Some(v) = flag_prop("mute") {
             self.machine.state.muted = v;
         }
         if let Some(v) = f64_prop("speed") {
-            self.machine.state.speed = v;
+            self.machine.state.speed = v.clamp(MIN_SPEED, MAX_SPEED);
         }
         if let Some(v) = flag_prop("paused-for-cache") {
             self.machine.state.buffering = v;
@@ -375,7 +503,12 @@ impl Session {
         }
         self.machine.state.ab_start = f64_prop("ab-loop-a").filter(|v| *v >= 0.);
         self.machine.state.ab_end = f64_prop("ab-loop-b").filter(|v| *v >= 0.);
-        if !self.machine.state.loaded
+        self.machine.state.current_sub_text = self
+            .mpv
+            .get_property_string("sub-text")
+            .ok()
+            .and_then(|s| super::model::bound_sub_text(&s));
+        if !self.is_loaded()
             && active_id.is_some()
             && (self.machine.state.duration > 0.
                 || self.machine.state.video_size.0 > 0
@@ -385,7 +518,10 @@ impl Session {
             self.enhancements.loading_luts.clear();
             let (ops, reattach) = self.machine.promote_opening_to_loaded();
             let _ = self.run_ops(ops);
-            if self.machine.state.loaded {
+            if self.is_loaded() {
+                self.restore_audio_processing_after_load();
+                self.restore_video_eq_after_load();
+                self.restore_subtitle_options_after_load();
                 self.apply_restored_photo_vf_if_needed();
             }
             for track in reattach {
@@ -432,4 +568,233 @@ fn loaded_dimensions_never_mix_partial_or_invalid_properties() {
         (540, 960)
     );
     assert_eq!(loaded_dimensions(|_| None), (0, 0));
+}
+
+#[test]
+fn loaded_event_restores_global_video_eq_after_media_promotion() {
+    use std::time::{Duration, Instant};
+
+    use crate::library::Kind;
+    use crate::player::machine::{MediaIdentity, OpeningTransport};
+
+    let mut session = Session::new_headless(true).unwrap();
+    session.machine.begin_load(
+        1,
+        MediaIdentity {
+            local_path: None,
+            uri: "file:///eq-regression.mp4".into(),
+            title: None,
+            private_identity: false,
+            kind: Kind::Video,
+            photo: None,
+        },
+        false,
+        OpeningTransport::Local,
+        true,
+    );
+    session.machine.state.eq_brightness = 12;
+    session.machine.state.eq_contrast = -8;
+    session.machine.state.eq_saturation = 25;
+    session.machine.state.eq_gamma = -4;
+
+    session.apply(&SessionEvent::Loaded);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let values = [
+            session.mpv.get_property_f64("brightness").ok(),
+            session.mpv.get_property_f64("contrast").ok(),
+            session.mpv.get_property_f64("saturation").ok(),
+            session.mpv.get_property_f64("gamma").ok(),
+        ];
+        if values == [Some(12.), Some(-8.), Some(25.), Some(-4.)] {
+            session.shutdown();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let values = [
+        session.mpv.get_property_f64("brightness").ok(),
+        session.mpv.get_property_f64("contrast").ok(),
+        session.mpv.get_property_f64("saturation").ok(),
+        session.mpv.get_property_f64("gamma").ok(),
+    ];
+    session.shutdown();
+    assert_eq!(values, [Some(12.), Some(-8.), Some(25.), Some(-4.)]);
+}
+
+#[test]
+fn loaded_event_restores_persistent_audio_eq_after_media_promotion() {
+    use std::time::{Duration, Instant};
+
+    use crate::library::Kind;
+    use crate::player::machine::{MediaIdentity, OpeningTransport};
+    use crate::settings::AudioEqPreset;
+
+    let mut session = Session::new_headless(true).unwrap();
+    session.machine.begin_load(
+        1,
+        MediaIdentity {
+            local_path: None,
+            uri: "file:///audio-eq-regression.mp4".into(),
+            title: None,
+            private_identity: false,
+            kind: Kind::Video,
+            photo: None,
+        },
+        false,
+        OpeningTransport::Local,
+        true,
+    );
+    session.machine.state.audio_eq_preset = AudioEqPreset::Voice;
+
+    session.apply(&SessionEvent::Loaded);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if session
+            .mpv
+            .get_property_string("af")
+            .is_ok_and(|value| value.contains("equalizer"))
+        {
+            session.shutdown();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let filter = session.mpv.get_property_string("af").ok();
+    session.shutdown();
+    assert!(filter.is_some_and(|value| value.contains("equalizer")));
+}
+
+#[test]
+fn loaded_event_restores_subtitle_scale_and_position_after_media_promotion() {
+    use std::time::{Duration, Instant};
+
+    use crate::library::Kind;
+    use crate::player::machine::{MediaIdentity, OpeningTransport};
+
+    let mut session = Session::new_headless(true).unwrap();
+    session.machine.begin_load(
+        1,
+        MediaIdentity {
+            local_path: None,
+            uri: "file:///subtitle-regression.mkv".into(),
+            title: None,
+            private_identity: false,
+            kind: Kind::Video,
+            photo: None,
+        },
+        false,
+        OpeningTransport::Local,
+        true,
+    );
+    session.set_sub_scale(1.4);
+    session.machine.state.sub_pos = 135;
+    session.apply(&SessionEvent::Loaded);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let scale = session.mpv.get_property_f64("sub-scale").ok();
+        let position = session.mpv.get_property_f64("sub-pos").ok();
+        if scale.is_some_and(|value| (value - 1.4).abs() < 0.001)
+            && position.is_some_and(|value| (value - 135.).abs() < 0.5)
+        {
+            session.shutdown();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let scale = session.mpv.get_property_f64("sub-scale").ok();
+    let position = session.mpv.get_property_f64("sub-pos").ok();
+    session.shutdown();
+    assert!(scale.is_some_and(|value| (value - 1.4).abs() < 0.001));
+    assert!(position.is_some_and(|value| (value - 135.).abs() < 0.5));
+}
+
+#[test]
+fn request_screenshot_waits_for_mpv_command_reply_before_reporting_completion() {
+    use std::time::{Duration, Instant};
+
+    use crate::library::Kind;
+
+    let dir = crate::test_util::TestDir::new("screenshot-reply");
+    let clip_path = dir.join("clip.y4m");
+    std::fs::write(
+        &clip_path,
+        format!(
+            "YUV4MPEG2 W16 H16 F10:1 Ip A1:1 C420jpeg\n{}",
+            format!("FRAME\n{}", "x".repeat(384)).repeat(5)
+        ),
+    )
+    .unwrap();
+
+    let mut session = Session::new_headless(true).unwrap();
+    let mut events = session.events().unwrap();
+    session
+        .load(&clip_path, Some(Kind::Video), None, 0.0, true)
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !session.is_loaded() {
+        while let Ok(update) = events.try_recv() {
+            session.apply_update(&update);
+        }
+        session.flush_deferred();
+        assert!(Instant::now() < deadline, "clip load timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let out_path = dir.join("frame.png");
+    let receipt = session.request_screenshot(out_path.clone(), false).unwrap();
+    assert_ne!(receipt, 0);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let completion = loop {
+        while let Ok(update) = events.try_recv() {
+            session.apply_update(&update);
+        }
+        session.flush_deferred();
+        if let Some(done) = session.take_completed_screenshots().into_iter().next() {
+            break done;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "screenshot CommandReply timed out"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    assert_eq!(completion.id, receipt);
+    assert_eq!(completion.path, out_path);
+    // With `vo=null` (headless), mpv either writes a valid file (error == None) or
+    // reports an explicit mpv command error (error == Some(code < 0)) — never hangs.
+    if completion.error.is_none() {
+        let bytes = std::fs::read(&out_path).unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    // Invalid destination directory must complete with a negative mpv error code.
+    let bad_path = dir.join("missing-dir").join("frame.png");
+    let bad_receipt = session.request_screenshot(bad_path.clone(), false).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let bad_completion = loop {
+        while let Ok(update) = events.try_recv() {
+            session.apply_update(&update);
+        }
+        session.flush_deferred();
+        if let Some(done) = session.take_completed_screenshots().into_iter().next() {
+            break done;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "bad screenshot CommandReply timed out"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(bad_completion.id, bad_receipt);
+    assert_eq!(bad_completion.path, bad_path);
+    assert!(bad_completion.error.is_some_and(|code| code < 0));
+
+    session.shutdown();
 }

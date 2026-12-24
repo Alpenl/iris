@@ -18,13 +18,23 @@ use super::{
     popover_header,
 };
 use crate::assets::{Icon, custom_icon_path};
-use crate::theme::{ThemeFonts, ThemeTokens};
+use crate::theme::{SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 use crate::ui::WindowShell;
 use crate::ui::kit::list_row::with_kb_focus_ring;
 use crate::ui::kit::modal::menu_divider;
 use crate::ui::kit::{badge_pill, ellipsis_text, hstack, icon};
 use crate::ui::strings::presets as p_str;
 use crate::ui::views::model_listener;
+
+const SECTION_HEADER_PT: f32 = 5.;
+const SECTION_HEADER_PB: f32 = 2.;
+const PRESET_ROW_PAD_Y: f32 = 5.;
+const PRESET_ROW_GAP_TIGHT: f32 = 1.;
+const PLUGIN_BADGE_MAX_W: f32 = 96.;
+
+fn preset_row_id(preset_id: &str) -> gpui::ElementId {
+    crate::ui::kit::stable_element_id("preset-pop-row", preset_id)
+}
 
 pub(super) enum PresetsStatic {
     Header(&'static str),
@@ -33,7 +43,6 @@ pub(super) enum PresetsStatic {
 
 pub(super) enum PresetsRow {
     Preset {
-        index: usize,
         preset: Box<WorkspacePreset>,
         active: bool,
         modified: bool,
@@ -102,7 +111,6 @@ fn build_presets_model_from_parts(
     }
 
     let mut scroll_nodes: Vec<ScrollNode<PresetsStatic, PresetsRow>> = Vec::new();
-    let mut row_ix = 0usize;
     let sections = [
         (p_str::section_builtin(loc), builtin),
         (p_str::section_plugins(loc), plugins),
@@ -125,14 +133,12 @@ fn build_presets_model_from_parts(
                 label,
                 action,
                 row: PresetsRow::Preset {
-                    index: row_ix,
                     preset: Box::new(preset),
                     active,
                     modified,
                     shortcut,
                 },
             });
-            row_ix += 1;
         }
     }
 
@@ -182,9 +188,9 @@ pub(super) fn build_presets_model(m: &WindowShell) -> PopoverModel<PresetsStatic
 fn section_header_row(label: &'static str, t: ThemeTokens) -> AnyElement {
     div()
         .w_full()
-        .px(px(8.))
-        .pt(px(5.))
-        .pb(px(2.))
+        .px(px(SPACE_SM))
+        .pt(px(SECTION_HEADER_PT))
+        .pb(px(SECTION_HEADER_PB))
         .text_size(t.text_xs)
         .text_color(t.text_faint)
         .child(label)
@@ -203,8 +209,8 @@ fn footer_action_row(
             .id(id.into())
             .w_full()
             .min_h(t.row_h)
-            .px(px(8.))
-            .py(px(4.))
+            .px(px(SPACE_SM))
+            .py(px(SPACE_XS))
             .rounded(t.radius_sm)
             .flex()
             .items_center()
@@ -223,20 +229,30 @@ fn footer_action_row(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_preset_row(
-    model: &Entity<WindowShell>,
-    loc: UiLocale,
+struct PresetRowView<'a> {
     label: SharedString,
-    preset: &WorkspacePreset,
-    entry_ix: usize,
+    preset: &'a WorkspacePreset,
     active: bool,
     modified: bool,
     shortcut: Option<SharedString>,
     kb_focused: bool,
+}
+
+fn render_preset_row(
+    model: &Entity<WindowShell>,
+    loc: UiLocale,
+    row: PresetRowView<'_>,
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
+    let PresetRowView {
+        label,
+        preset,
+        active,
+        modified,
+        shortcut,
+        kb_focused,
+    } = row;
     let mono_font = ThemeFonts::of(cx).mono;
     let desc = p_str::preset_display_description(loc, preset);
     let plugin_badge = match &preset.origin {
@@ -250,14 +266,14 @@ fn render_preset_row(
 
     with_kb_focus_ring(
         div()
-            .id(("preset-pop-row", entry_ix))
+            .id(preset_row_id(&target_id))
             .w_full()
-            .px(px(8.))
-            .py(px(5.))
+            .px(px(SPACE_SM))
+            .py(px(PRESET_ROW_PAD_Y))
             .rounded(t.radius_sm)
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(SPACE_SM))
             .cursor_pointer()
             .when(!active, |d| d.hover(move |s| s.bg(t.hover)))
             .active(move |s| s.bg(t.selected))
@@ -275,10 +291,10 @@ fn render_preset_row(
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(0.))
+                    .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(1.))
+                    .gap(px(PRESET_ROW_GAP_TIGHT))
                     .child(
                         hstack(5.)
                             .w_full()
@@ -290,7 +306,7 @@ fn render_preset_row(
                             .when_some(plugin_badge, |d, pname| {
                                 d.child(
                                     badge_pill(pname, false, t, cx)
-                                        .max_w(px(96.))
+                                        .max_w(px(PLUGIN_BADGE_MAX_W))
                                         .overflow_hidden(),
                                 )
                             })
@@ -398,15 +414,26 @@ pub(super) fn render_presets_popover(
                 kb_focused,
                 row:
                     PresetsRow::Preset {
-                        index,
                         preset,
                         active,
                         modified,
                         shortcut,
+                        ..
                     },
                 ..
             }) => render_preset_row(
-                model, loc, label, &preset, index, active, modified, shortcut, kb_focused, t, cx,
+                model,
+                loc,
+                PresetRowView {
+                    label,
+                    preset: &preset,
+                    active,
+                    modified,
+                    shortcut,
+                    kb_focused,
+                },
+                t,
+                cx,
             ),
             RenderScrollNode::Action(other) => render_footer_row(model, other, t),
         })
@@ -421,7 +448,7 @@ pub(super) fn render_presets_popover(
     div()
         .w_full()
         .flex_1()
-        .min_h(px(0.))
+        .min_h_0()
         .flex()
         .flex_col()
         .child(popover_header(p_str::popover_title(loc), cycle_hint, t, cx))
@@ -430,25 +457,25 @@ pub(super) fn render_presets_popover(
                 .id("presets-popover-scroll")
                 .w_full()
                 .flex_1()
-                .min_h(px(0.))
+                .min_h_0()
                 .overflow_y_scroll()
                 .track_scroll(&m.overlays.menu_scroll)
-                .p(px(4.))
+                .p(px(SPACE_XS))
                 .flex()
                 .flex_col()
-                .gap(px(1.))
+                .gap(px(PRESET_ROW_GAP_TIGHT))
                 .children(scroll_children),
         )
         .child(
             div()
                 .w_full()
                 .flex_none()
-                .p(px(4.))
+                .p(px(SPACE_XS))
                 .border_t_1()
                 .border_color(t.line)
                 .flex()
                 .flex_col()
-                .gap(px(1.))
+                .gap(px(PRESET_ROW_GAP_TIGHT))
                 .children(footer_rows),
         )
 }
@@ -458,7 +485,7 @@ mod tests {
     use iris_core::locale::UiLocale;
     use iris_core::preset::{PresetManager, PresetOrigin, WorkspacePreset};
 
-    use super::{PresetsRow, PresetsStatic, build_presets_model_from_parts};
+    use super::{PresetsRow, PresetsStatic, build_presets_model_from_parts, preset_row_id};
     use crate::ui::popover::{PopoverAction, RenderScrollNode};
 
     #[test]
@@ -538,5 +565,11 @@ mod tests {
         assert_eq!(focused_scroll, 0);
         assert_eq!(parts.trailing.len(), 4);
         assert!(parts.trailing.last().unwrap().kb_focused);
+    }
+
+    #[test]
+    fn preset_row_ids_follow_preset_identity_across_reordering() {
+        assert_eq!(preset_row_id("night-watch"), preset_row_id("night-watch"));
+        assert_ne!(preset_row_id("night-watch"), preset_row_id("plugin:demo"));
     }
 }

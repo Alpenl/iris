@@ -23,6 +23,14 @@ fn poll(session: &mut WindowSession) -> PollReport {
 /// Host readiness can precede WebDAV's asynchronous read of the server list.
 /// Only an open add dialog acknowledges that the guest can accept a submission.
 pub(super) fn open_add_dialog(session: &mut WindowSession) -> String {
+    wait(|| {
+        poll(session);
+        session
+            .list()
+            .iter()
+            .any(|p| p.id == "iris.webdav" && p.enabled)
+    });
+    session.activate_plugin("iris.webdav").unwrap();
     let mut opening = false;
     wait(|| {
         let report = poll(session);

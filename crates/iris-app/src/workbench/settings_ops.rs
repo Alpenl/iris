@@ -3,11 +3,12 @@
 
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::settings::{
-    AutoUpdateMode, DEFAULT_DIRECTORY_WIDTH, DEFAULT_SUB_SCALE, DEFAULT_WINDOW_SIZE, DockStyle,
-    FitWindowToVideoPreference, Hwdec, MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SUB_SCALE,
-    MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SUB_SCALE, MouseAction, OnEof, OsdAnchor,
-    PhotoDefault, Settings, Side, SideButtonsMode, SidebarRowDensity, SubLang, UiSize, VideoWheel,
-    WheelAction, WindowFrame,
+    AlwaysOnTopMode, AutoUpdateMode, DEFAULT_DIRECTORY_WIDTH, DEFAULT_SUB_SCALE,
+    DEFAULT_WINDOW_SIZE, DockStyle, FitWindowToVideoPreference, HoldSpeedBoostRate, Hwdec,
+    MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SUB_SCALE, MIN_DIRECTORY_WIDTH,
+    MIN_FULLSCREEN_HIDE_MS, MIN_SUB_SCALE, MouseAction, OnEof, OsdAnchor, PhotoDefault, Settings,
+    Side, SideButtonsMode, SidebarRowDensity, SubLang, UiSize, VideoWheel, WheelAction,
+    WindowFrame,
 };
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
@@ -164,7 +165,7 @@ pub fn compute_side_drawer_width(base_width: f32, viewport_w: f32, fullscreen: b
         return base;
     }
     let max_w = max_sidebar_width(viewport_w, true);
-    if fullscreen {
+    if fullscreen || viewport_w >= MIN_DOCKED_SIDEBAR_WINDOW_W {
         base.min(max_w)
     } else {
         base.min(SIDE_DRAWER_MAX_W.min(max_w))
@@ -259,9 +260,11 @@ pub fn apply_appearance_reset_defaults(settings: &mut Settings) {
     settings.theme_id = "graphite".into();
     settings.window_frame = WindowFrame::Standard;
     settings.dock_style = DockStyle::Standard;
+    settings.timeline_visibility = iris_core::settings::TimelineVisibility::Auto;
+    settings.dock_precision_controls = false;
     settings.fit_window_to_video = FitWindowToVideoPreference::Off;
     settings.osd_anchor = OsdAnchor::TopCenter;
-    settings.always_on_top = false;
+    settings.always_on_top_mode = AlwaysOnTopMode::Never;
     settings.ui_size = UiSize::Standard;
     settings.ui_font.clear();
     settings.mono_font.clear();
@@ -296,6 +299,29 @@ impl WorkbenchController {
         WorkbenchDomainChanges::layout()
     }
 
+    /// Updates persisted `settings.timeline_visibility`.
+    pub fn set_timeline_visibility(
+        &mut self,
+        visibility: iris_core::settings::TimelineVisibility,
+    ) -> WorkbenchDomainChanges {
+        if self.settings.timeline_visibility == visibility {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.timeline_visibility = visibility;
+        self.save_settings();
+        WorkbenchDomainChanges::layout()
+    }
+
+    /// Updates persisted `settings.dock_precision_controls`.
+    pub fn set_dock_precision_controls(&mut self, enabled: bool) -> WorkbenchDomainChanges {
+        if self.settings.dock_precision_controls == enabled {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.dock_precision_controls = enabled;
+        self.save_settings();
+        WorkbenchDomainChanges::layout()
+    }
+
     /// Atomically updates persisted `settings.window_frame` and `settings.dock_style`.
     pub fn set_window_layout(
         &mut self,
@@ -325,7 +351,8 @@ impl WorkbenchController {
     }
 
     /// Resets all appearance fields (`theme_id`, `window_frame`, `dock_style`,
-    /// `fit_window_to_video`, `osd_anchor`, `always_on_top`, `ui_size`, `ui_font`, `mono_font`)
+    /// `dock_precision_controls`, `fit_window_to_video`, `osd_anchor`, `always_on_top`,
+    /// `ui_size`, `ui_font`, `mono_font`)
     /// back to Graphite defaults, resets `active_preset` to `"default"`, and persists `settings.conf`.
     pub fn reset_appearance(&mut self) -> WorkbenchDomainChanges {
         self.finish_appearance_reset(None)
@@ -375,6 +402,16 @@ impl WorkbenchController {
         let next = self.settings.sidebar_row_density.toggle();
         let changes = self.set_sidebar_row_density(next);
         (next, changes)
+    }
+
+    /// Updates persisted `settings.windowed_edge_hover_sidebar`.
+    pub fn set_windowed_edge_hover_sidebar(&mut self, enabled: bool) -> WorkbenchDomainChanges {
+        if self.settings.windowed_edge_hover_sidebar == enabled {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.windowed_edge_hover_sidebar = enabled;
+        self.save_settings();
+        WorkbenchDomainChanges::layout()
     }
 
     /// Sets a manual custom `directory_width`, disabling automatic responsive width, and persists.
@@ -449,6 +486,9 @@ impl WorkbenchController {
         start_x: f32,
         start_w: f32,
     ) -> WorkbenchDomainChanges {
+        if !pointer_x.is_finite() || !start_x.is_finite() || !start_w.is_finite() {
+            return WorkbenchDomainChanges::empty();
+        }
         let dx = pointer_x - start_x;
         let signed = if self.settings.directory_side == Side::Left {
             dx
@@ -523,7 +563,7 @@ impl WorkbenchController {
     }
 
     pub fn toggle_always_on_top(&mut self) -> (bool, WorkbenchDomainChanges) {
-        let next = !self.settings.always_on_top;
+        let next = self.settings.always_on_top_mode != AlwaysOnTopMode::Always;
         let changes = self
             .set_always_on_top(next)
             .unwrap_or_else(WorkbenchDomainChanges::empty);
@@ -531,16 +571,40 @@ impl WorkbenchController {
     }
 
     pub fn set_always_on_top(&mut self, pinned: bool) -> Option<WorkbenchDomainChanges> {
-        if self.settings.always_on_top == pinned {
+        let mode = if pinned {
+            AlwaysOnTopMode::Always
+        } else {
+            AlwaysOnTopMode::Never
+        };
+        if self.settings.always_on_top_mode == mode {
             return None;
         }
-        self.settings.always_on_top = pinned;
+        self.settings.always_on_top_mode = mode;
         self.save_settings();
         Some(WorkbenchDomainChanges {
             changed: true,
             always_on_top_changed: Some(pinned),
             ..WorkbenchDomainChanges::empty()
         })
+    }
+
+    pub fn set_always_on_top_mode(&mut self, mode: AlwaysOnTopMode) -> WorkbenchDomainChanges {
+        if self.settings.always_on_top_mode == mode {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.always_on_top_mode = mode;
+        self.save_settings();
+        WorkbenchDomainChanges {
+            changed: true,
+            always_on_top_changed: Some(mode.should_pin(false)),
+            ..WorkbenchDomainChanges::empty()
+        }
+    }
+
+    pub fn always_on_top_for_playback(&self, actively_playing: bool) -> bool {
+        self.settings
+            .always_on_top_mode
+            .should_pin(actively_playing)
     }
 
     pub fn set_osd_anchor(&mut self, anchor: OsdAnchor) -> WorkbenchDomainChanges {
@@ -579,8 +643,32 @@ impl WorkbenchController {
         WorkbenchDomainChanges::changed()
     }
 
+    pub fn toggle_simultaneous_playback(&mut self) -> WorkbenchDomainChanges {
+        self.settings.simultaneous_playback = !self.settings.simultaneous_playback;
+        self.save_settings();
+        WorkbenchDomainChanges::changed()
+    }
+
     pub fn toggle_remember_speed(&mut self) -> WorkbenchDomainChanges {
         self.settings.remember_speed = !self.settings.remember_speed;
+        self.save_settings();
+        WorkbenchDomainChanges::changed()
+    }
+
+    pub fn toggle_hold_right_speed_boost(&mut self) -> WorkbenchDomainChanges {
+        self.settings.hold_right_speed_boost = !self.settings.hold_right_speed_boost;
+        self.save_settings();
+        WorkbenchDomainChanges::changed()
+    }
+
+    pub fn set_hold_speed_boost_rate(
+        &mut self,
+        rate: HoldSpeedBoostRate,
+    ) -> WorkbenchDomainChanges {
+        if self.settings.hold_speed_boost_rate == rate {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.hold_speed_boost_rate = rate;
         self.save_settings();
         WorkbenchDomainChanges::changed()
     }
@@ -595,6 +683,20 @@ impl WorkbenchController {
         self.settings.screenshot_subs = !self.settings.screenshot_subs;
         self.save_settings();
         WorkbenchDomainChanges::changed()
+    }
+
+    pub fn set_screenshot_copy_clipboard(&mut self, enabled: bool) -> WorkbenchDomainChanges {
+        if self.settings.screenshot_copy_clipboard == enabled {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.screenshot_copy_clipboard = enabled;
+        self.save_settings();
+        WorkbenchDomainChanges::changed()
+    }
+
+    pub fn toggle_screenshot_copy_clipboard(&mut self) -> WorkbenchDomainChanges {
+        let next = !self.settings.screenshot_copy_clipboard;
+        self.set_screenshot_copy_clipboard(next)
     }
 
     pub(crate) fn set_sub_lang(&mut self, val: SubLang) -> WorkbenchDomainChanges {
@@ -725,24 +827,40 @@ impl WorkbenchController {
         }
     }
 
+    fn fallback_plugin_theme_preserving_baseline(
+        &mut self,
+        is_valid_plugin: impl Fn(&str) -> bool,
+    ) -> bool {
+        let Some(pid) = self.settings.theme_id.strip_prefix("plugin:") else {
+            return false;
+        };
+        if is_valid_plugin(pid) {
+            return false;
+        }
+        if self.preset_rt.owns_theme(&self.settings) {
+            let base_theme = self.preset_rt.baseline().theme_id.clone();
+            let base_valid = base_theme
+                .strip_prefix("plugin:")
+                .is_none_or(&is_valid_plugin);
+            let target = if base_valid {
+                base_theme
+            } else {
+                "graphite".to_owned()
+            };
+            self.preset_rt
+                .fallback_rejected_theme(&mut self.settings, &target);
+        } else {
+            self.settings.theme_id = "graphite".into();
+            self.save_settings();
+        }
+        true
+    }
+
     /// Clears a plugin's disabled entry and falls back if that plugin owned `theme_id`.
     /// When the active preset owned `theme_id`, avoids clobbering `baseline.theme_id`.
     pub(crate) fn on_plugin_uninstalled(&mut self, id: &str) -> WorkbenchDomainChanges {
         self.set_plugin_enabled_preference(id, true);
-        if self.settings.theme_id == format!("plugin:{id}") {
-            if self.preset_rt.owns_theme(&self.settings) {
-                let fallback = self.preset_rt.baseline().theme_id.clone();
-                let target = if fallback == format!("plugin:{id}") {
-                    "graphite".to_owned()
-                } else {
-                    fallback
-                };
-                self.preset_rt
-                    .fallback_rejected_theme(&mut self.settings, &target);
-            } else {
-                self.settings.theme_id = "graphite".into();
-                self.save_settings();
-            }
+        if self.fallback_plugin_theme_preserving_baseline(|pid| pid != id) {
             return WorkbenchDomainChanges::theme();
         }
         WorkbenchDomainChanges::changed()
@@ -751,25 +869,6 @@ impl WorkbenchController {
     /// Ensures `settings.theme_id` falls back if its backing `plugin:<id>` is missing.
     /// Preserves `baseline.theme_id` when the missing theme came from an active preset overlay.
     pub(crate) fn ensure_valid_plugin_theme(&mut self, has_plugin: impl Fn(&str) -> bool) -> bool {
-        if let Some(pid) = self.settings.theme_id.strip_prefix("plugin:")
-            && !has_plugin(pid)
-        {
-            if self.preset_rt.owns_theme(&self.settings) {
-                let base_theme = self.preset_rt.baseline().theme_id.clone();
-                let base_valid = base_theme.strip_prefix("plugin:").is_none_or(&has_plugin);
-                let target = if base_valid {
-                    base_theme
-                } else {
-                    "graphite".to_owned()
-                };
-                self.preset_rt
-                    .fallback_rejected_theme(&mut self.settings, &target);
-            } else {
-                self.settings.theme_id = "graphite".into();
-                self.save_settings();
-            }
-            return true;
-        }
-        false
+        self.fallback_plugin_theme_preserving_baseline(has_plugin)
     }
 }

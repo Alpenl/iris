@@ -370,7 +370,7 @@ fn multiple_plugin_hosts_run_isolated_artifact_cleanup_workers_without_residue()
 
     let make_host = |res: &Resources, root: &PathBuf| {
         let hub = Hub::new(HubConfig {
-            installer: Installer::new(root.join("pkgs"), res.ledger.clone()),
+            installer: Installer::new(root.join("pkgs"), root.join("state"), res.ledger.clone()),
             bootstrap: None,
             runtime: Setup {
                 resources: res.clone(),
@@ -681,5 +681,91 @@ fn post_shutdown_late_artifacts_delete_synchronously_and_retain_quota_on_failure
     ));
 
     drop((root, cleaner));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_executor_preserves_current_local_file_across_seek_and_clears_on_media_change() {
+    let ledger = Ledger::default();
+    let owner = "seek-hash-test";
+    let dir = directory();
+    let media_file = dir.join("sample.mkv");
+    std::fs::write(&media_file, b"hello media payload").unwrap();
+    let capabilities = BTreeSet::from([Capability::ReadState, Capability::MediaEnhance]);
+    let executor = FileExecutor::new(FileSetup {
+        network: NetworkGrant::new(
+            owner.into(),
+            capabilities.clone(),
+            NetworkDeclaration::default(),
+            &ledger,
+        )
+        .unwrap(),
+        ledger: ledger.clone(),
+        capabilities,
+        temporary_directory: dir.join("temp"),
+    })
+    .unwrap();
+
+    let gen0 = Generation {
+        media: Id(1),
+        seek: Id(0),
+        context: Id(1),
+    };
+    let gen_seek = Generation {
+        media: Id(1),
+        seek: Id(3),
+        context: Id(1),
+    };
+    let gen_next_media = Generation {
+        media: Id(2),
+        seek: Id(0),
+        context: Id(1),
+    };
+    executor
+        .set_current_path(Id(1), gen0, Some(media_file))
+        .unwrap();
+
+    // Seek-only advance must keep `current` local media path intact.
+    executor.generation_changed(gen_seek);
+    let make_ctx = |generation| TaskContext {
+        instance_id: Id(1),
+        window: None,
+        owner: owner.into(),
+        role: Role::Control,
+        generation,
+        cancel: HttpCancel::default(),
+        ledger: ledger.clone(),
+    };
+    let op = executor
+        .prepare(
+            Task::HashCurrentMedia {
+                media: Id(1),
+                algorithm: FileHash::FullSha256,
+            },
+            &BTreeMap::new(),
+            make_ctx(gen_seek),
+        )
+        .unwrap();
+    let outcome = execute(op).unwrap();
+    assert!(
+        outcome.value["digest"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64)
+    );
+
+    // Media advance clears `current`, so hashing fails closed with Denied.
+    executor.generation_changed(gen_next_media);
+    let op_after_media = executor.prepare(
+        Task::HashCurrentMedia {
+            media: Id(1),
+            algorithm: FileHash::FullSha256,
+        },
+        &BTreeMap::new(),
+        make_ctx(gen_next_media),
+    );
+    assert_eq!(op_after_media.err(), Some(ErrorCode::Denied));
+
+    executor.stop();
+    drop(executor);
     let _ = std::fs::remove_dir_all(&dir);
 }

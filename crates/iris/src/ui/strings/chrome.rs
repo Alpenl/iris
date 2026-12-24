@@ -4,6 +4,7 @@ use iris_api::v2::Capability;
 pub(in crate::ui) use iris_app::{aspect_label, track_label};
 use iris_core::catalog::SidebarMode;
 use iris_core::locale::UiLocale;
+
 use iris_core::player::AudioDevice;
 
 pub(in crate::ui) const fn sidebar_mode_label(locale: UiLocale, mode: SidebarMode) -> &'static str {
@@ -13,16 +14,10 @@ pub(in crate::ui) const fn sidebar_mode_label(locale: UiLocale, mode: SidebarMod
     }
 }
 
-pub(crate) const fn open_stream_label(locale: UiLocale) -> &'static str {
-    locale.pick("打开网络流…", "Open Network Stream…")
-}
-
-pub(in crate::ui) const fn open_stream_dialog_title(locale: UiLocale) -> &'static str {
-    locale.pick("打开网络流", "Open Network Stream")
-}
-
-pub(crate) const fn media_info_label(locale: UiLocale) -> &'static str {
-    locale.pick("媒体详情", "Media Info")
+l10n! {
+    pub(crate) open_stream_label => ("打开网络流…", "Open Network Stream…");
+    pub(in crate::ui) open_stream_dialog_title => ("打开网络流", "Open Network Stream");
+    pub(crate) media_info_label => ("媒体详情", "Media Info");
 }
 
 pub(in crate::ui) const fn frame_toggle_label(locale: UiLocale, frameless: bool) -> &'static str {
@@ -33,9 +28,7 @@ pub(in crate::ui) const fn frame_toggle_label(locale: UiLocale, frameless: bool)
     }
 }
 
-pub(crate) const fn reset_appearance_label(locale: UiLocale) -> &'static str {
-    locale.pick("恢复默认外观", "Reset Default Appearance")
-}
+l10n!(pub(crate) reset_appearance_label => ("恢复默认外观", "Reset Default Appearance"););
 
 pub(in crate::ui) fn audio_device_label(
     locale: UiLocale,
@@ -92,5 +85,63 @@ pub(in crate::ui) const fn capability_label(locale: UiLocale, cap: Capability) -
         Capability::NetHttp => locale.pick("HTTP 网络", "HTTP Network"),
         Capability::NetWs => locale.pick("WebSocket 网络", "WebSocket Network"),
         Capability::NetTcp => locale.pick("TCP 网络", "TCP Network"),
+        Capability::ReadChapters => locale.pick("读取章节列表", "Read Chapters"),
+        Capability::SubtitleTranslate => locale.pick("受限字幕翻译", "Scoped Subtitle Translation"),
+    }
+}
+
+pub(in crate::ui) fn temp_speed_boost_hud(
+    locale: UiLocale,
+    rate: iris_core::settings::HoldSpeedBoostRate,
+) -> String {
+    format!(
+        "{} · {}",
+        locale.pick("临时倍速", "Speed Boost"),
+        rate.label()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use iris_api::v2::Capability;
+    use iris_core::locale::UiLocale;
+
+    use super::capability_label;
+
+    fn has_cjk(s: &str) -> bool {
+        s.chars().any(|c| {
+            ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3000}'..='\u{303F}').contains(&c)
+        })
+    }
+
+    #[test]
+    fn capability_labels_cover_all_variants_bilingually() {
+        let all = [
+            Capability::ReadState,
+            Capability::ControlPlayback,
+            Capability::MediaSource,
+            Capability::UrlResolver,
+            Capability::MediaEnhance,
+            Capability::Annotations,
+            Capability::Secrets,
+            Capability::Notifications,
+            Capability::UiSidebar,
+            Capability::UiStatus,
+            Capability::UiOverlay,
+            Capability::UiToolbar,
+            Capability::UiModal,
+            Capability::UiTheme,
+            Capability::NetHttp,
+            Capability::NetWs,
+            Capability::NetTcp,
+            Capability::ReadChapters,
+            Capability::SubtitleTranslate,
+        ];
+        for cap in all {
+            let zh = capability_label(UiLocale::ZhHans, cap);
+            let en = capability_label(UiLocale::En, cap);
+            assert!(!zh.is_empty() && !en.is_empty() && zh != en);
+            assert!(!has_cjk(en), "unexpected CJK in EN capability label: {en}");
+        }
     }
 }

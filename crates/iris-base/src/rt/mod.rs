@@ -11,8 +11,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -211,13 +212,24 @@ impl CancelToken {
         for wake in connects.into_values() {
             let _ = wake.wake();
         }
+        let mut first_panic = None;
         for wake in callbacks.into_values() {
-            wake();
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| wake()))
+                && first_panic.is_none()
+            {
+                first_panic = Some(payload);
+            }
         }
         for child in children {
-            if let Some(arc) = child.upgrade() {
-                Self(arc).cancel();
+            if let Some(arc) = child.upgrade()
+                && let Err(payload) = catch_unwind(AssertUnwindSafe(|| Self(arc).cancel()))
+                && first_panic.is_none()
+            {
+                first_panic = Some(payload);
             }
+        }
+        if let Some(payload) = first_panic {
+            resume_unwind(payload);
         }
         true
     }
@@ -310,6 +322,108 @@ impl CancelToken {
         let id = state.next_id;
         state.callbacks.insert(id, wake);
         Ok(CancelCallbackRegistration(self.clone(), id))
+    }
+
+    /// Sleeps until `target` unless cancelled first, waking immediately on [`Self::cancel`].
+    pub fn sleep_until(&self, target: Deadline) -> std::result::Result<(), WaitError> {
+        if self.is_cancelled() {
+            return Err(WaitError::Cancelled);
+        }
+        if target.remaining().is_err() {
+            return Ok(());
+        }
+        let pair = Arc::new((Mutex::new(false), Condvar::new()));
+        let wake_pair = Arc::clone(&pair);
+        let Ok(_reg) = self.register_callback(Arc::new(move || {
+            let (lock, cv) = &*wake_pair;
+            *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            cv.notify_all();
+        })) else {
+            return Err(WaitError::Cancelled);
+        };
+        let (lock, cv) = &*pair;
+        let mut cancelled = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if *cancelled || self.is_cancelled() {
+                return Err(WaitError::Cancelled);
+            }
+            let Ok(remaining) = target.remaining() else {
+                return Ok(());
+            };
+            let (guard, _) = cv
+                .wait_timeout(cancelled, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            cancelled = guard;
+        }
+    }
+}
+
+/// Overflow-checked monotonic `u64` identifier counter shared across runtime subsystems.
+#[derive(Debug)]
+pub struct CheckedIdCounter(AtomicU64);
+
+impl CheckedIdCounter {
+    pub const fn new(start: u64) -> Self {
+        Self(AtomicU64::new(start))
+    }
+
+    /// Allocates the next monotonic identifier, returning `None` if exhausted.
+    pub fn next(&self) -> Option<u64> {
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .ok()
+    }
+}
+
+/// Bounded retry configuration enforced against one shared wall-clock [`Deadline`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryPolicy {
+    pub max_attempts: u32,
+    pub timeout: Duration,
+    pub backoff: Duration,
+}
+
+/// Failure returned by [`retry_with_deadline`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum RetryError<E> {
+    Cancelled,
+    Failed { error: E, attempt: u32 },
+}
+
+/// Runs `op` up to `policy.max_attempts` times within a single [`Deadline`], sleeping
+/// `policy.backoff` with immediate cancellation between retryable failures. Never retries
+/// once `Instant::now() + policy.backoff >= deadline`.
+pub fn retry_with_deadline<T, E>(
+    cancel: &CancelToken,
+    policy: RetryPolicy,
+    mut op: impl FnMut(u32, Deadline) -> std::result::Result<T, E>,
+    mut is_retryable: impl FnMut(&E) -> bool,
+) -> std::result::Result<T, RetryError<E>> {
+    let deadline = Deadline::after(policy.timeout);
+    let max_attempts = policy.max_attempts.max(1);
+    let mut attempt = 1u32;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(RetryError::Cancelled);
+        }
+        let err = match op(attempt, deadline) {
+            Ok(value) => return Ok(value),
+            Err(err) => err,
+        };
+        if cancel.is_cancelled() {
+            return Err(RetryError::Cancelled);
+        }
+        let backoff_until = Deadline::after(policy.backoff);
+        if !is_retryable(&err) || attempt >= max_attempts || backoff_until >= deadline {
+            return Err(RetryError::Failed {
+                error: err,
+                attempt,
+            });
+        }
+        if cancel.sleep_until(backoff_until).is_err() {
+            return Err(RetryError::Cancelled);
+        }
+        attempt += 1;
     }
 }
 
@@ -600,6 +714,27 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_drains_callbacks_and_children_before_rethrowing_callback_panic() {
+        let root = CancelToken::new();
+        let child = root.child().unwrap();
+        let callback_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let callback_ran_clone = callback_ran.clone();
+        let _panic_reg = root
+            .register_callback(Arc::new(|| panic!("callback fixture")))
+            .unwrap();
+        let _normal_reg = root
+            .register_callback(Arc::new(move || {
+                callback_ran_clone.store(true, std::sync::atomic::Ordering::Release);
+            }))
+            .unwrap();
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| root.cancel()));
+        assert!(result.is_err());
+        assert!(callback_ran.load(std::sync::atomic::Ordering::Acquire));
+        assert!(child.is_cancelled());
+    }
+
+    #[test]
     fn thread_registry_tracks_live_threads_and_enforces_singleton_caps() {
         let barrier = Arc::new(Barrier::new(2));
         let worker_barrier = barrier.clone();
@@ -618,5 +753,122 @@ mod tests {
         barrier.wait();
         handle.join().unwrap();
         assert_eq!(live_threads(ThreadRole::ControlPipe), 0);
+    }
+
+    #[test]
+    fn checked_id_counter_increments_and_stops_at_max() {
+        let counter = super::CheckedIdCounter::new(1);
+        assert_eq!(counter.next(), Some(1));
+        assert_eq!(counter.next(), Some(2));
+
+        let saturated = super::CheckedIdCounter::new(u64::MAX - 1);
+        assert_eq!(saturated.next(), Some(u64::MAX - 1));
+        assert_eq!(saturated.next(), None);
+        assert_eq!(saturated.next(), None);
+    }
+
+    #[test]
+    fn retry_with_deadline_respects_retryability_deadline_and_immediate_cancel() {
+        use super::{RetryError, RetryPolicy, retry_with_deadline};
+        use std::time::Instant;
+
+        // 1. Retries transient failure within budget and keeps one shared deadline.
+        let mut seen_deadlines = Vec::new();
+        let value = retry_with_deadline(
+            &CancelToken::new(),
+            RetryPolicy {
+                max_attempts: 3,
+                timeout: Duration::from_secs(5),
+                backoff: Duration::from_millis(5),
+            },
+            |attempt, deadline| {
+                seen_deadlines.push(deadline);
+                if attempt < 2 {
+                    Err("transient")
+                } else {
+                    Ok(42)
+                }
+            },
+            |err| *err == "transient",
+        )
+        .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(seen_deadlines.len(), 2);
+        assert_eq!(seen_deadlines[0], seen_deadlines[1]);
+
+        // 2. Non-retryable error fails immediately on attempt 1.
+        let mut calls = 0u32;
+        let err = retry_with_deadline(
+            &CancelToken::new(),
+            RetryPolicy {
+                max_attempts: 4,
+                timeout: Duration::from_secs(5),
+                backoff: Duration::from_millis(50),
+            },
+            |_, _| -> Result<(), &'static str> {
+                calls += 1;
+                Err("fatal")
+            },
+            |err| *err == "transient",
+        )
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(
+            err,
+            RetryError::Failed {
+                error: "fatal",
+                attempt: 1
+            }
+        );
+
+        // 3. Never sleeps or retries when backoff_until >= deadline.
+        let started = Instant::now();
+        let mut attempts = 0u32;
+        let err = retry_with_deadline(
+            &CancelToken::new(),
+            RetryPolicy {
+                max_attempts: 5,
+                timeout: Duration::from_millis(20),
+                backoff: Duration::from_millis(500),
+            },
+            |_, _| -> Result<(), &'static str> {
+                attempts += 1;
+                Err("transient")
+            },
+            |_| true,
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert!(started.elapsed() < Duration::from_millis(250));
+        assert_eq!(
+            err,
+            RetryError::Failed {
+                error: "transient",
+                attempt: 1
+            }
+        );
+
+        // 4. Cancellation wakes backoff sleep promptly without waiting for full backoff.
+        let cancel = CancelToken::new();
+        let cancel_bg = cancel.clone();
+        let started = Instant::now();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            cancel_bg.cancel();
+        });
+        let err = retry_with_deadline(
+            &cancel,
+            RetryPolicy {
+                max_attempts: 3,
+                timeout: Duration::from_secs(10),
+                backoff: Duration::from_secs(5),
+            },
+            |_, _| -> Result<(), &'static str> { Err("transient") },
+            |_| true,
+        )
+        .unwrap_err();
+        canceller.join().unwrap();
+        assert_eq!(err, RetryError::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

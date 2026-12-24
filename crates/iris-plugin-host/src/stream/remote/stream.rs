@@ -7,7 +7,10 @@ use super::{
 };
 use crate::{
     network::raw::RawState,
-    stream::reader::{OpenedStream, StreamSlice},
+    stream::{
+        prepare::Probe,
+        reader::{OpenedStream, StreamSlice},
+    },
 };
 use iris_api::v2::ErrorCode;
 use iris_base::net::http_client::HttpCancel;
@@ -66,11 +69,13 @@ impl RemoteStream {
         let known_total = self.total.or(self.target.expected);
         let host = logging::url_host(&self.target.resource.url);
         let (resp, retried) = self.target.open_range_with_fallback(
-            Some((self.offset, Some(end))),
-            known_total,
-            true,
-            true,
-            STREAM_RESERVATION,
+            RangeFallbackOpts {
+                range: Some((self.offset, Some(end))),
+                known_total,
+                allow_if_range: true,
+                retry_on_200: true,
+                host_bytes: STREAM_RESERVATION,
+            },
             &self.cancel,
             || Instant::now() + STREAM_IDLE_TIMEOUT,
         )?;
@@ -216,12 +221,19 @@ impl RemoteReader {
         self: &Arc<Self>,
         sniff_limit: usize,
         session_cancel: &HttpCancel,
-    ) -> Result<(Vec<u8>, bool), ErrorCode> {
+    ) -> Result<Probe, ErrorCode> {
         if self.target.grant.prefers_bounded_probe(&self.target.url) {
             return super::super::prepare::probe_prefix_eof(self, sniff_limit, session_cancel);
         }
         let stream_cancel = session_cancel.child().map_err(|_| ErrorCode::Cancelled)?;
-        let stream = match self.open_continuous_inner(0, None, sniff_limit, true, &stream_cancel) {
+        let mut probe = Probe::default();
+        let stream = match self.open_continuous_inner(
+            0,
+            None,
+            sniff_limit,
+            Some(&mut probe),
+            &stream_cancel,
+        ) {
             Ok(stream) => stream,
             Err(first_err @ (ErrorCode::AuthFailed | ErrorCode::RangeInvalid)) => {
                 match super::super::prepare::probe_prefix_eof(self, sniff_limit, session_cancel) {
@@ -238,14 +250,14 @@ impl RemoteReader {
             Err(err) => return Err(err),
         };
         let sniff_len = stream.first.len().min(sniff_limit);
-        let prefix = stream.first[..sniff_len].to_vec();
-        let resource_eof = stream.eof
+        probe.prefix = stream.first[..sniff_len].to_vec();
+        probe.eof = stream.eof
             && stream.first.len() <= sniff_limit
             && stream
                 .total
                 .is_some_and(|total| stream.first.len() as u64 >= total);
-        let non_adaptive = !super::super::prepare::adaptive(&prefix)
-            && (resource_eof || !super::super::prepare::adaptive_undecided(&prefix));
+        let non_adaptive = !super::super::prepare::adaptive(&probe.prefix)
+            && (probe.eof || !super::super::prepare::adaptive_undecided(&probe.prefix));
         let covers_full_stream = stream.total.is_none() || stream.remaining == stream.total;
         if non_adaptive && covers_full_stream {
             let weak = Arc::downgrade(&self.stashed);
@@ -270,7 +282,7 @@ impl RemoteReader {
                 return Err(ErrorCode::Cancelled);
             }
         }
-        Ok((prefix, resource_eof))
+        Ok(probe)
     }
 
     pub(super) fn open_continuous(
@@ -279,7 +291,7 @@ impl RemoteReader {
         len: Option<u64>,
         cancel: &HttpCancel,
     ) -> Result<OpenedStream, ErrorCode> {
-        self.open_continuous_inner(offset, len, 64, false, cancel)
+        self.open_continuous_inner(offset, len, 64, None, cancel)
     }
 
     fn open_continuous_inner(
@@ -287,7 +299,7 @@ impl RemoteReader {
         offset: u64,
         len: Option<u64>,
         min_first: usize,
-        stop_when_decided: bool,
+        probe: Option<&mut Probe>,
         cancel: &HttpCancel,
     ) -> Result<OpenedStream, ErrorCode> {
         self.target.grant.check_live()?;
@@ -330,16 +342,18 @@ impl RemoteReader {
             // gate media URLs on an explicit Range header (e.g. DASH CDNs)
             // return 206 with exact total size, while non-range servers still
             // answer cleanly with 200 OK.
-            None if offset > 0 || stop_when_decided => Some((offset, None)),
+            None if offset > 0 || probe.is_some() => Some((offset, None)),
             None => None,
         };
 
         let (mut response, retried) = self.target.open_range_with_fallback(
-            range,
-            known,
-            offset > 0,
-            offset > 0,
-            STREAM_RESERVATION,
+            RangeFallbackOpts {
+                range,
+                known_total: known,
+                allow_if_range: offset > 0,
+                retry_on_200: offset > 0,
+                host_bytes: STREAM_RESERVATION,
+            },
             cancel,
             || Instant::now() + STREAM_IDLE_TIMEOUT,
         )?;
@@ -422,6 +436,11 @@ impl RemoteReader {
             self.target.remember_stream(&raw.headers, total, true)?;
         }
 
+        let probing = probe.is_some();
+        if let Some(probe) = probe {
+            probe.final_url = Some(raw.url.clone());
+        }
+
         // Pre-read the first chunk before committing loopback HTTP headers so
         // immediate upstream failures still yield a clean HTTP error status.
         let initial_cap = expected.map_or(STREAM_CHUNK, |n| (n as usize).min(STREAM_CHUNK));
@@ -437,7 +456,7 @@ impl RemoteReader {
                 break;
             }
             used += n;
-            if stop_when_decided
+            if probing
                 && used >= 64.min(probe_min)
                 && !super::super::prepare::adaptive_undecided(&first[..used])
             {
@@ -489,21 +508,31 @@ impl RemoteReader {
     }
 }
 
+pub(super) struct RangeFallbackOpts {
+    pub range: Option<(u64, Option<u64>)>,
+    pub known_total: Option<u64>,
+    pub allow_if_range: bool,
+    pub retry_on_200: bool,
+    pub host_bytes: u64,
+}
+
 impl RemoteTarget {
     /// Opens a GET range request, retrying once without `If-Range` if a
     /// multi-edge CDN rejects the pinned edge ETag with `412` or `200` (with
     /// matching byte length).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_range_with_fallback(
         &self,
-        range: Option<(u64, Option<u64>)>,
-        known_total: Option<u64>,
-        allow_if_range: bool,
-        retry_on_200: bool,
-        host_bytes: u64,
+        opts: RangeFallbackOpts,
         cancel: &HttpCancel,
         deadline: impl Fn() -> Instant,
     ) -> Result<(Response, bool), ErrorCode> {
+        let RangeFallbackOpts {
+            range,
+            known_total,
+            allow_if_range,
+            retry_on_200,
+            host_bytes,
+        } = opts;
         let mut send_if_range = range.is_some() && allow_if_range && self.has_etag();
         let mut retried = false;
         loop {

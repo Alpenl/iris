@@ -12,23 +12,30 @@ use iris_core::settings::{MAX_VIDEO_EQ, OnEof, VideoEqProfile};
 
 use super::{MoreAction, MoreActionRow, MoreStatic};
 use crate::assets::Icon;
-use crate::theme::ThemeTokens;
+use crate::theme::{SPACE_SM, SPACE_XS, ThemeTokens};
 use crate::ui::WindowShell;
 use crate::ui::actions::ToggleMute;
 use crate::ui::controls::{DockOverflowControl, playback_mode_icon};
 use crate::ui::kit::form::{StepAvailability, chip_button, stepper_for};
 use crate::ui::kit::list_row::with_kb_focus_ring;
 use crate::ui::kit::{ellipsis_text, hbetween, hstack, icon, vstack};
-use crate::ui::popover::{PluginStatusRow, PopoverAction, ScrollNode};
+use crate::ui::popover::{POPOVER_ROW_PAD_X, PluginStatusRow, PopoverAction, ScrollNode};
 use crate::ui::state::PopoverKind;
 use crate::ui::strings::settings::media::on_eof_label;
 use crate::ui::views::model_listener;
 
+const WRAP_ROW_PAD_Y: f32 = 1.;
+const VOL_ROW_PAD_X: f32 = 6.;
+const VOL_ROW_PAD_Y: f32 = 3.;
+const VOL_LABEL_MIN_W: f32 = 64.;
+const EQ_CHIP_PAD_X: f32 = 6.;
+const EQ_LABEL_MIN_W: f32 = 72.;
+
 pub(super) fn wrap_row(row: impl IntoElement) -> AnyElement {
     div()
         .w_full()
-        .px(px(4.))
-        .py(px(1.))
+        .px(px(SPACE_XS))
+        .py(px(WRAP_ROW_PAD_Y))
         .child(row)
         .into_any_element()
 }
@@ -316,17 +323,17 @@ pub(super) fn render_overflow_volume_row(
         format!("{volume:.0}%")
     };
     wrap_row(with_kb_focus_ring(
-        hbetween(8.)
+        hbetween(SPACE_SM)
             .id("ov-vol-row")
             .w_full()
             .flex_wrap()
             .rounded(t.radius_sm)
-            .px(px(6.))
-            .py(px(3.))
+            .px(px(VOL_ROW_PAD_X))
+            .py(px(VOL_ROW_PAD_Y))
             .child(
-                hstack(6.)
+                hstack(VOL_ROW_PAD_X)
                     .flex_1()
-                    .min_w(px(64.))
+                    .min_w(px(VOL_LABEL_MIN_W))
                     .text_size(t.text_sm)
                     .text_color(t.text_muted)
                     .child(icon(
@@ -376,9 +383,9 @@ pub(super) fn render_eq_section(
     let header = hbetween(6.)
         .w_full()
         .child(
-            hstack(6.)
+            hstack(VOL_ROW_PAD_X)
                 .flex_1()
-                .min_w(px(0.))
+                .min_w_0()
                 .text_size(t.text_xs)
                 .text_color(t.text_dim)
                 .child(icon(Icon::Sliders, IconSize::Sm, t.text_faint, t))
@@ -395,12 +402,13 @@ pub(super) fn render_eq_section(
                 .hover(|s| s.text_color(t.text))
                 .child(loc.pick("重置均衡", "Reset EQ"))
                 .on_click(model_listener(model, |this, _, _, cx| {
-                    let out = this.app.playback_mut().reset_video_eq();
+                    let (out, changes) = this.app.reset_video_eq();
+                    this.apply_workbench_changes(changes, None, cx);
                     this.apply_video_eq(out, cx);
                 })),
         );
 
-    let profile_chips = div().flex().flex_wrap().gap(px(4.)).children(
+    let profile_chips = div().flex().flex_wrap().gap(px(SPACE_XS)).children(
         VideoEqProfile::ALL
             .into_iter()
             .enumerate()
@@ -412,10 +420,11 @@ pub(super) fn render_eq_section(
                     active,
                     t,
                 )
-                .px(px(6.))
+                .px(px(EQ_CHIP_PAD_X))
                 .text_size(t.text_xs)
                 .on_click(model_listener(model, move |this, _, _, cx| {
-                    let out = this.app.playback_mut().apply_video_eq_profile(profile);
+                    let (out, changes) = this.app.apply_video_eq_profile(profile);
+                    this.apply_workbench_changes(changes, None, cx);
                     this.apply_video_eq(out, cx);
                 }))
             }),
@@ -429,14 +438,14 @@ pub(super) fn render_eq_section(
             } else {
                 format!("{val:+}")
             };
-            hbetween(8.)
+            hbetween(SPACE_SM)
                 .w_full()
                 .flex_wrap()
                 .min_h(t.control_h_sm)
                 .child(
                     ellipsis_text(ch.label(loc))
                         .flex_1()
-                        .min_w(px(72.))
+                        .min_w(px(EQ_LABEL_MIN_W))
                         .text_size(t.text_sm)
                         .text_color(if val != 0 { t.text } else { t.text_muted }),
                 )
@@ -449,15 +458,18 @@ pub(super) fn render_eq_section(
                     t,
                     cx,
                     model_listener(model, move |this, _, _, cx| {
-                        let out = this.app.playback_mut().step_video_eq(ch, -5);
+                        let (out, changes) = this.app.step_video_eq(ch, -5);
+                        this.apply_workbench_changes(changes, None, cx);
                         this.apply_video_eq(out, cx);
                     }),
                     model_listener(model, move |this, _, _, cx| {
-                        let out = this.app.playback_mut().step_video_eq(ch, 5);
+                        let (out, changes) = this.app.step_video_eq(ch, 5);
+                        this.apply_workbench_changes(changes, None, cx);
                         this.apply_video_eq(out, cx);
                     }),
                     model_listener(model, move |this, _, _, cx| {
-                        let out = this.app.playback_mut().set_video_eq(ch, 0);
+                        let (out, changes) = this.app.set_video_eq(ch, 0);
+                        this.apply_workbench_changes(changes, None, cx);
                         this.apply_video_eq(out, cx);
                     }),
                 ))
@@ -467,8 +479,8 @@ pub(super) fn render_eq_section(
 
     vstack(5.)
         .w_full()
-        .px(px(10.))
-        .py(px(8.))
+        .px(px(POPOVER_ROW_PAD_X))
+        .py(px(SPACE_SM))
         .border_b_1()
         .border_color(t.line)
         .child(header)

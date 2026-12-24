@@ -1,10 +1,11 @@
 use crate::actor::Update;
 use crate::hub::Binding;
 use iris_api::{
-    Color, OverlayNode, PluginModal, PresetSpec, SidebarPanel, StatusBadge, ToolbarButton,
-    UiThemeSpec,
+    Color, DecorNode, OverlayNode, PluginModal, PresetSpec, SidebarPanel, StatusBadge,
+    ToolbarButton, UiThemeSpec,
     v2::{Capability, HostCommand},
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,7 @@ pub struct DirtySlots {
     pub preset: bool,
     pub modal: bool,
     pub sources: bool,
+    pub workbench_region: bool,
 }
 impl DirtySlots {
     pub const fn all() -> Self {
@@ -32,6 +34,7 @@ impl DirtySlots {
             preset: true,
             modal: true,
             sources: true,
+            workbench_region: true,
         }
     }
     pub fn merge(&mut self, o: Self) {
@@ -43,10 +46,11 @@ impl DirtySlots {
         self.preset |= o.preset;
         self.modal |= o.modal;
         self.sources |= o.sources;
+        self.workbench_region |= o.workbench_region;
     }
     pub const fn should_notify_ui(self, fullscreen: bool, chrome: bool, sidebar: bool) -> bool {
         if fullscreen && !chrome && !sidebar {
-            self.overlay || self.modal || self.theme
+            self.overlay || self.modal || self.theme || self.workbench_region
         } else {
             self.overlay
                 || self.modal
@@ -55,6 +59,7 @@ impl DirtySlots {
                 || self.sources
                 || self.status
                 || self.toolbar
+                || self.workbench_region
                 || (self.sidebar && sidebar)
         }
     }
@@ -136,6 +141,7 @@ pub(super) struct Slots {
     modal: Option<Slot>,
     theme: OverrideSlot<UiThemeSpec>,
     preset: OverrideSlot<PresetSpec>,
+    workbench_regions: BTreeMap<String, Vec<DecorNode>>,
     pub modal_order: u64,
 }
 impl Slots {
@@ -149,8 +155,19 @@ impl Slots {
             modal: None,
             theme: OverrideSlot::new(),
             preset: OverrideSlot::new(),
+            workbench_regions: BTreeMap::new(),
             modal_order: 0,
         }
+    }
+    pub(crate) fn workbench_region(&self, region_id: &str) -> &[DecorNode] {
+        self.workbench_regions
+            .get(region_id)
+            .map_or(&[], Vec::as_slice)
+    }
+    pub(crate) fn clear_workbench_regions(&mut self) -> bool {
+        let had = !self.workbench_regions.is_empty();
+        self.workbench_regions.clear();
+        had
     }
     pub(crate) fn sidebar(&self) -> Option<&SidebarPanel> {
         match self.sidebar.as_ref()?.command() {
@@ -208,6 +225,20 @@ impl Slots {
     pub(crate) fn dismiss_modal(&mut self) {
         self.modal = None;
     }
+    /// Returns `true` when this plugin currently retains live UI presentation state
+    /// (open modal, sidebar, status badges, toolbar buttons, viewport overlay, dynamic
+    /// runtime theme/preset override, or populated workbench regions) that requires the
+    /// plugin binding to stay live across standby windows.
+    pub(crate) fn has_active_content(&self) -> bool {
+        self.sidebar.is_some()
+            || self.status.is_some()
+            || self.toolbar.is_some()
+            || self.overlay.is_some()
+            || self.modal.is_some()
+            || matches!(self.theme.state, SlotState::Runtime(_))
+            || matches!(self.preset.state, SlotState::Runtime(_))
+            || !self.workbench_regions.is_empty()
+    }
     pub(crate) fn apply(
         &mut self,
         update: &Arc<Update>,
@@ -215,6 +246,7 @@ impl Slots {
         order: u64,
         is_selected_theme: bool,
         dirty: &mut DirtySlots,
+        region_allowed: impl FnOnce(&str, iris_api::v2::Id) -> bool,
     ) -> bool {
         let slot = || Slot {
             update: update.clone(),
@@ -288,6 +320,33 @@ impl Slots {
                     plugin_id,
                     || dirty.preset = true,
                 );
+            }
+            HostCommand::SetWorkbenchRegion {
+                region_id,
+                generation,
+                nodes,
+            } => {
+                let declared = self
+                    .binding
+                    .workbench
+                    .as_ref()
+                    .is_some_and(|b| b.has_region(region_id));
+                if declared
+                    && generation.media == update.generation.media
+                    && region_allowed(region_id, generation.media)
+                    && iris_api::validate_decor_nodes(nodes).is_ok()
+                {
+                    let changed = self.workbench_region(region_id) != nodes.as_slice();
+                    if changed {
+                        dirty.workbench_region = true;
+                        if nodes.is_empty() {
+                            self.workbench_regions.remove(region_id);
+                        } else {
+                            self.workbench_regions
+                                .insert(region_id.clone(), nodes.clone());
+                        }
+                    }
+                }
             }
             // Not a UI slot: `effects::classify_command` routes it, or the runtime / hub
             // consumed it upstream. Listed explicitly so a new command must pick a route.
@@ -364,6 +423,9 @@ impl Slots {
             | HostCommand::RequestOrigin { .. }
             | HostCommand::CopyToClipboard { .. }
             | HostCommand::ActivatePreset { .. }
+            | HostCommand::PublishSourceSummaries { .. }
+            | HostCommand::ExecuteScopedSubtitleTransfer { .. }
+            | HostCommand::SubmitTranslatedSubtitle { .. }
             | HostCommand::Log { .. } => return false,
         }
         true
@@ -527,6 +589,116 @@ pub(crate) fn has_opaque_cover_node_refs(nodes: &[&OverlayNode]) -> bool {
     has_opaque_cover_iter(nodes.iter().copied())
 }
 
+fn composite_circle(
+    transmittance: &mut [f32; OPAQUE_COVER_GRID_N * OPAQUE_COVER_GRID_N],
+    x: f32,
+    y: f32,
+    r: f32,
+    alpha: f32,
+) {
+    let rn = clamp01(r);
+    if alpha <= 0.0 || rn <= 0.0 {
+        return;
+    }
+    let n = OPAQUE_COVER_GRID_N as f32;
+    let cx0 = clamp01(x);
+    let cy0 = clamp01(y);
+    let r2 = rn * rn;
+    let keep = 1.0 - alpha;
+    for row in 0..OPAQUE_COVER_GRID_N {
+        let dy = (row as f32 + 0.5) / n - cy0;
+        let dy2 = dy * dy;
+        if dy2 > r2 {
+            continue;
+        }
+        let base = row * OPAQUE_COVER_GRID_N;
+        for col in 0..OPAQUE_COVER_GRID_N {
+            let dx = (col as f32 + 0.5) / n - cx0;
+            if dx * dx + dy2 <= r2 {
+                transmittance[base + col] *= keep;
+            }
+        }
+    }
+}
+
+fn composite_polyline(
+    transmittance: &mut [f32; OPAQUE_COVER_GRID_N * OPAQUE_COVER_GRID_N],
+    points: &[(f32, f32)],
+    alpha: f32,
+) {
+    if alpha <= 0.0 {
+        return;
+    }
+    let pts: Vec<(f32, f32)> = points
+        .iter()
+        .take(256)
+        .map(|&(px, py)| (clamp01(px), clamp01(py)))
+        .collect();
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (1.0_f32, 0.0_f32, 1.0_f32, 0.0_f32);
+    for &(px, py) in &pts {
+        min_x = min_x.min(px);
+        max_x = max_x.max(px);
+        min_y = min_y.min(py);
+        max_y = max_y.max(py);
+    }
+    let n = OPAQUE_COVER_GRID_N as f32;
+    let keep = 1.0 - alpha;
+    for row in 0..OPAQUE_COVER_GRID_N {
+        let cy = (row as f32 + 0.5) / n;
+        if cy < min_y || cy > max_y {
+            continue;
+        }
+        let base = row * OPAQUE_COVER_GRID_N;
+        for col in 0..OPAQUE_COVER_GRID_N {
+            let cx = (col as f32 + 0.5) / n;
+            if cx >= min_x && cx <= max_x && point_in_polygon(cx, cy, &pts) {
+                transmittance[base + col] *= keep;
+            }
+        }
+    }
+}
+
+fn composite_bars(
+    transmittance: &mut [f32; OPAQUE_COVER_GRID_N * OPAQUE_COVER_GRID_N],
+    rect: (f32, f32, f32, f32),
+    values: &[f32],
+    color: &Color,
+    bg: Option<&Color>,
+    opacity: f32,
+) {
+    let x0 = clamp01(rect.0);
+    let y0 = clamp01(rect.1);
+    let x1 = clamp01(x0 + clamp01(rect.2));
+    let y1 = clamp01(y0 + clamp01(rect.3));
+    if let Some(bg_col) = bg {
+        composite_rect(
+            transmittance,
+            x0,
+            y0,
+            x1,
+            y1,
+            effective_fill_alpha(bg_col, opacity),
+        );
+    }
+    let bar_alpha = effective_fill_alpha(color, opacity);
+    if values.is_empty() || x1 <= x0 || y1 <= y0 || bar_alpha <= 0.0 {
+        return;
+    }
+    let count = values.len().min(256);
+    let span_x = x1 - x0;
+    let span_y = y1 - y0;
+    for (idx, &val) in values.iter().take(count).enumerate() {
+        let ratio = clamp01(val);
+        if ratio <= 0.0 {
+            continue;
+        }
+        let bx0 = x0 + span_x * (idx as f32 / count as f32);
+        let bx1 = x0 + span_x * ((idx + 1) as f32 / count as f32);
+        let by0 = y1 - span_y * ratio;
+        composite_rect(transmittance, bx0, by0, bx1, y1, bar_alpha);
+    }
+}
+
 fn has_opaque_cover_iter<'a>(nodes: impl Iterator<Item = &'a OverlayNode> + Clone) -> bool {
     let mut has_filled = false;
     for node in nodes.clone() {
@@ -550,7 +722,6 @@ fn has_opaque_cover_iter<'a>(nodes: impl Iterator<Item = &'a OverlayNode> + Clon
     }
 
     let mut transmittance = [1.0_f32; OPAQUE_COVER_GRID_N * OPAQUE_COVER_GRID_N];
-    let n = OPAQUE_COVER_GRID_N as f32;
     for node in nodes {
         match node {
             OverlayNode::Box {
@@ -562,12 +733,18 @@ fn has_opaque_cover_iter<'a>(nodes: impl Iterator<Item = &'a OverlayNode> + Clon
                 opacity,
                 ..
             } => {
-                let alpha = effective_fill_alpha(fill, *opacity);
                 let x0 = clamp01(*x);
                 let y0 = clamp01(*y);
                 let x1 = clamp01(x0 + clamp01(*w));
                 let y1 = clamp01(y0 + clamp01(*h));
-                composite_rect(&mut transmittance, x0, y0, x1, y1, alpha);
+                composite_rect(
+                    &mut transmittance,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    effective_fill_alpha(fill, *opacity),
+                );
             }
             OverlayNode::Circle {
                 x,
@@ -576,70 +753,24 @@ fn has_opaque_cover_iter<'a>(nodes: impl Iterator<Item = &'a OverlayNode> + Clon
                 fill: Some(fill),
                 opacity,
                 ..
-            } => {
-                let alpha = effective_fill_alpha(fill, *opacity);
-                let rn = clamp01(*r);
-                if alpha <= 0.0 || rn <= 0.0 {
-                    continue;
-                }
-                let cx0 = clamp01(*x);
-                let cy0 = clamp01(*y);
-                let r2 = rn * rn;
-                let keep = 1.0 - alpha;
-                for row in 0..OPAQUE_COVER_GRID_N {
-                    let cy = (row as f32 + 0.5) / n;
-                    let dy = cy - cy0;
-                    let dy2 = dy * dy;
-                    if dy2 > r2 {
-                        continue;
-                    }
-                    let base = row * OPAQUE_COVER_GRID_N;
-                    for col in 0..OPAQUE_COVER_GRID_N {
-                        let cx = (col as f32 + 0.5) / n;
-                        let dx = cx - cx0;
-                        if dx * dx + dy2 <= r2 {
-                            transmittance[base + col] *= keep;
-                        }
-                    }
-                }
-            }
+            } => composite_circle(
+                &mut transmittance,
+                *x,
+                *y,
+                *r,
+                effective_fill_alpha(fill, *opacity),
+            ),
             OverlayNode::Polyline {
                 points,
                 fill: Some(fill),
                 opacity,
                 ..
             } if points.len() >= 3 => {
-                let alpha = effective_fill_alpha(fill, *opacity);
-                if alpha <= 0.0 {
-                    continue;
-                }
-                let pts: Vec<(f32, f32)> = points
-                    .iter()
-                    .take(256)
-                    .map(|&(px, py)| (clamp01(px), clamp01(py)))
-                    .collect();
-                let (mut min_x, mut max_x, mut min_y, mut max_y) =
-                    (1.0_f32, 0.0_f32, 1.0_f32, 0.0_f32);
-                for &(px, py) in &pts {
-                    min_x = min_x.min(px);
-                    max_x = max_x.max(px);
-                    min_y = min_y.min(py);
-                    max_y = max_y.max(py);
-                }
-                let keep = 1.0 - alpha;
-                for row in 0..OPAQUE_COVER_GRID_N {
-                    let cy = (row as f32 + 0.5) / n;
-                    if cy < min_y || cy > max_y {
-                        continue;
-                    }
-                    let base = row * OPAQUE_COVER_GRID_N;
-                    for col in 0..OPAQUE_COVER_GRID_N {
-                        let cx = (col as f32 + 0.5) / n;
-                        if cx >= min_x && cx <= max_x && point_in_polygon(cx, cy, &pts) {
-                            transmittance[base + col] *= keep;
-                        }
-                    }
-                }
+                composite_polyline(
+                    &mut transmittance,
+                    points,
+                    effective_fill_alpha(fill, *opacity),
+                );
             }
             OverlayNode::Bars {
                 x,
@@ -651,40 +782,14 @@ fn has_opaque_cover_iter<'a>(nodes: impl Iterator<Item = &'a OverlayNode> + Clon
                 bg,
                 opacity,
                 ..
-            } => {
-                let x0 = clamp01(*x);
-                let y0 = clamp01(*y);
-                let x1 = clamp01(x0 + clamp01(*w));
-                let y1 = clamp01(y0 + clamp01(*h));
-                if let Some(bg_col) = bg {
-                    composite_rect(
-                        &mut transmittance,
-                        x0,
-                        y0,
-                        x1,
-                        y1,
-                        effective_fill_alpha(bg_col, *opacity),
-                    );
-                }
-                if !values.is_empty() && x1 > x0 && y1 > y0 {
-                    let bar_alpha = effective_fill_alpha(color, *opacity);
-                    if bar_alpha > 0.0 {
-                        let count = values.len().min(256);
-                        let span_x = x1 - x0;
-                        let span_y = y1 - y0;
-                        for (idx, &val) in values.iter().take(count).enumerate() {
-                            let ratio = clamp01(val);
-                            if ratio <= 0.0 {
-                                continue;
-                            }
-                            let bx0 = x0 + span_x * (idx as f32 / count as f32);
-                            let bx1 = x0 + span_x * ((idx + 1) as f32 / count as f32);
-                            let by0 = y1 - span_y * ratio;
-                            composite_rect(&mut transmittance, bx0, by0, bx1, y1, bar_alpha);
-                        }
-                    }
-                }
-            }
+            } => composite_bars(
+                &mut transmittance,
+                (*x, *y, *w, *h),
+                values,
+                color,
+                bg.as_ref(),
+                *opacity,
+            ),
             _ => {}
         }
     }

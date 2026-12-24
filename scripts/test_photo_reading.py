@@ -1,14 +1,14 @@
 """Cross-check the photo reading receipt without launching a desktop or trusting action acknowledgements."""
 import copy
-from pathlib import Path
-import runpy
-import sys
 import unittest
 from unittest.mock import patch
 
-SCRIPTS = Path(__file__).resolve().parent
-with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
-    reader = runpy.run_path(str(SCRIPTS / "test-photo-reading.py"))
+if __package__:
+    from ._script_loader import load_script
+else:
+    from _script_loader import load_script
+
+reader = load_script("test-photo-reading.py")
 
 
 def observations():

@@ -2,6 +2,98 @@ use super::*;
 use iris_plugin_sdk::api::{SourceManageAction, is_valid_id};
 
 #[test]
+fn propfind_closes_response_handle_on_url_and_read_errors() {
+    let (mut plugin, mut host) = fixture("https://nas.example/dav/");
+
+    plugin.event(scoped(1, browse(210)), &mut host).unwrap();
+    let http = authorize(&mut plugin, &mut host, 1, "https://nas.example");
+    let commands = plugin
+        .event(
+            scoped(
+                1,
+                done(
+                    http,
+                    json!({
+                        "ok": {
+                            "state": "response",
+                            "stream_handle": "2101",
+                            "status": 207,
+                            "url": "https://evil.example/dav/",
+                            "headers": [],
+                            "written": null
+                        }
+                    }),
+                ),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(matches!(
+        commands.as_slice(),
+        [HostCommand::SourceError { .. }]
+    ));
+    assert!(host.closed.contains(&Id(2101)));
+
+    plugin.event(scoped(1, browse(211)), &mut host).unwrap();
+    let http = authorize(&mut plugin, &mut host, 1, "https://nas.example");
+    let (read_op, task) = {
+        let commands = plugin
+            .event(
+                scoped(
+                    1,
+                    done(
+                        http,
+                        json!({
+                            "ok": {
+                                "state": "response",
+                                "stream_handle": "2102",
+                                "status": 207,
+                                "url": "https://nas.example/dav/",
+                                "headers": [],
+                                "written": null
+                            }
+                        }),
+                    ),
+                ),
+                &mut host,
+            )
+            .unwrap();
+        let (read_op, task) = host.pop();
+        assert!(commands.is_empty());
+        (read_op, task)
+    };
+    assert!(matches!(
+        task,
+        Task::HttpRead {
+            handle: Id(2102),
+            ..
+        }
+    ));
+    let commands = plugin
+        .event(
+            scoped(
+                1,
+                done(
+                    read_op,
+                    json!({
+                        "error": {
+                            "code": iris_plugin_sdk::api::v2::ErrorCode::IoError as i32,
+                            "message": "read failed"
+                        }
+                    }),
+                ),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(matches!(
+        commands.as_slice(),
+        [HostCommand::SourceError { .. }]
+    ));
+    assert!(host.closed.contains(&Id(2102)));
+}
+
+#[test]
 fn browse_pages_echo_implicit_explicit_and_normalized_folder_identities() {
     for folder in [None, Some("/"), Some("/folder/")] {
         let (mut plugin, mut host) = fixture("https://nas.example/dav/");
@@ -337,7 +429,7 @@ fn removing_connection_clears_editing_target_across_all_open_windows() {
         .unwrap();
     assert_eq!(plugin.windows[&Id(1)].editing.as_deref(), Some("nas"));
 
-    // Window 2 removes `nas` and commits StateWrite.
+    // Window 2 removes `nas`; editing target stays intact until StateWrite commits.
     plugin
         .event(
             scoped(
@@ -350,7 +442,7 @@ fn removing_connection_clears_editing_target_across_all_open_windows() {
             &mut host,
         )
         .unwrap();
-    assert_eq!(plugin.windows[&Id(1)].editing, None);
+    assert_eq!(plugin.windows[&Id(1)].editing.as_deref(), Some("nas"));
     let (rm_state_op, _) = host.pop();
     plugin
         .event(
@@ -361,6 +453,7 @@ fn removing_connection_clears_editing_target_across_all_open_windows() {
             &mut host,
         )
         .unwrap();
+    assert_eq!(plugin.windows[&Id(1)].editing, None);
     let _ = host.pop(); // old secret cleanup
 
     // Window 2 adds a fresh connection whose slug is also `nas`.
@@ -554,4 +647,387 @@ fn media_only_generation_advance_preserves_browse_http_job_without_leaking_handl
         .unwrap();
     assert!(plugin.windows[&Id(1)].jobs.is_empty());
     assert!(plugin.windows[&Id(1)].cache.is_none());
+}
+
+#[test]
+fn bidi_controls_modal_title_cap_breadcrumbs_and_percent_decoded_names_stay_host_valid() {
+    use iris_plugin_sdk::api::{
+        v2::source::{SourceDescriptor, SourceEntrySummary},
+        validate_single_line,
+    };
+
+    // 1. Modal submit rejects Unicode bidi controls in name, base_path, and username.
+    for (field, bad_val) in [
+        ("name", "Home\u{202E}NAS"),
+        ("name", "Home\u{2066}NAS"),
+        ("base_path", "/Movies/\u{202E}4K"),
+        ("username", "alice\u{202E}"),
+    ] {
+        let mut values = BTreeMap::from([
+            ("name".into(), "Home NAS".into()),
+            ("endpoint".into(), "https://nas.example/dav/".into()),
+            ("auth".into(), "basic".into()),
+            ("username".into(), "alice".into()),
+            ("password".into(), "pw".into()),
+            ("base_path".into(), "/Movies".into()),
+        ]);
+        values.insert(field.into(), bad_val.into());
+        assert!(
+            modal::validate_modal_submit(&[], modal::ADD_MODAL_ID, None, &values).is_err(),
+            "expected bidi rejection for field `{field}`"
+        );
+    }
+
+    // 2. Persisted legacy server with bidi controls self-heals in SetSources, summaries,
+    //    and Edit modal (and Edit modal title is clamped <= 256 UTF-8 bytes on char boundaries).
+    let bidi_conn = protocol::WebDavConnection {
+        id: "nas-bidi".into(),
+        name: format!("家庭\u{202E}NAS\u{2066}{}", "影".repeat(85)),
+        endpoint: "https://nas.example/dav/".into(),
+        base_path: "/Movies\u{202E}".into(),
+        auth: protocol::WebDavAuth::None,
+        credential_key: None,
+    };
+    let descriptors = modal::source_descriptors(std::slice::from_ref(&bidi_conn));
+    assert!(SourceDescriptor::validate_all(&descriptors).is_ok());
+    let HostCommand::PublishSourceSummaries { entries, .. } =
+        modal::source_summaries(std::slice::from_ref(&bidi_conn))
+    else {
+        panic!("expected PublishSourceSummaries");
+    };
+    assert!(SourceEntrySummary::validate_all(&entries).is_ok());
+
+    let max_name_conn = protocol::WebDavConnection {
+        id: "nas-long".into(),
+        name: "a".repeat(256),
+        endpoint: "https://nas.example/dav/".into(),
+        base_path: "/".into(),
+        auth: protocol::WebDavAuth::None,
+        credential_key: None,
+    };
+    for conn in [&bidi_conn, &max_name_conn] {
+        let m = modal::build_modal(Some(conn), false);
+        assert!(
+            m.title.len() <= 256 && validate_single_line(&m.title, 256).is_ok(),
+            "edit modal title must stay valid single-line <= 256 bytes, got {}B",
+            m.title.len()
+        );
+    }
+
+    // 3. Breadcrumbs are capped at 16 for >16-level deep paths, and deep long paths leave
+    //    sufficient envelope budget for entries within DEFAULT_PAGE_JSON_BUDGET.
+    let (plugin, _) = fixture("https://nas.example/dav/");
+    let conn = &plugin.servers[0];
+    let deep_path: String = (1..=20).map(|i| format!("/d{i}")).collect();
+    let deep_url = conn.build_url(&deep_path, true).unwrap();
+    let deep_xml = format!(
+        "<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav{deep_path}/ep1.mp4</d:href><d:prop/></d:response></d:multistatus>"
+    );
+    let deep_listing = parse_listing(&deep_xml, &deep_url, &deep_path).unwrap();
+    let deep_cache = browse::Cache::new(
+        conn.clone(),
+        std::rc::Rc::new(deep_listing),
+        Id(10),
+        None,
+        None,
+    )
+    .unwrap();
+    let deep_cmds = deep_cache.first_page(Id(10), Some(&deep_path)).unwrap();
+    let [HostCommand::ProvideSourcePage { page, .. }] = deep_cmds.as_slice() else {
+        panic!("expected ProvideSourcePage");
+    };
+    assert_eq!(page.breadcrumbs.len(), 16);
+    assert_eq!(page.breadcrumbs.first().unwrap().label, "d5");
+    assert_eq!(page.breadcrumbs.last().unwrap().label, "d20");
+    assert_eq!(
+        page.breadcrumbs.last().unwrap().folder_id.as_deref(),
+        Some(deep_path.as_str())
+    );
+    assert_eq!(page.entries.len(), 1);
+
+    let wide_path: String = (1..=20)
+        .map(|i| format!("/s{i:02}_{}", "x".repeat(180)))
+        .collect();
+    let wide_url = conn.build_url(&wide_path, true).unwrap();
+    let wide_xml = format!(
+        "<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav{wide_path}/ep1.mp4</d:href><d:prop/></d:response></d:multistatus>"
+    );
+    let wide_listing = parse_listing(&wide_xml, &wide_url, &wide_path).unwrap();
+    let wide_cache = browse::Cache::new(
+        conn.clone(),
+        std::rc::Rc::new(wide_listing),
+        Id(11),
+        None,
+        None,
+    )
+    .unwrap();
+    let wide_cmds = wide_cache.first_page(Id(11), Some(&wide_path)).unwrap();
+    let [
+        HostCommand::ProvideSourcePage {
+            page: wide_page, ..
+        },
+    ] = wide_cmds.as_slice()
+    else {
+        panic!("expected ProvideSourcePage for wide path");
+    };
+    assert!(wide_page.breadcrumbs.len() <= 16);
+    assert_eq!(wide_page.entries.len(), 1);
+    assert!(
+        serde_json::to_vec(&wide_page).unwrap().len()
+            <= iris_plugin_sdk::source::DEFAULT_PAGE_JSON_BUDGET
+    );
+
+    // 4. Post-percent-decode controls & Unicode bidi chars are rejected in hrefs and stripped
+    //    from displayname fallbacks.
+    let (root_url, _) = conn.root_segments().unwrap();
+    let evil_xml = concat!(
+        "<d:multistatus xmlns:d='DAV:'>",
+        "<d:response><d:href>/dav/bad%0Aline.mp4</d:href><d:prop/></d:response>",
+        "<d:response><d:href>/dav/bad%09tab.mp4</d:href><d:prop/></d:response>",
+        "<d:response><d:href>/dav/bad%7Fdel.mp4</d:href><d:prop/></d:response>",
+        "<d:response><d:href>/dav/bad%E2%80%AEbidi.mp4</d:href><d:prop/></d:response>",
+        "<d:response><d:href>/dav/bad%E2%81%A6iso.mp4</d:href><d:prop/></d:response>",
+        "<d:response><d:href>/dav/opaque123</d:href><d:prop><d:displayname>Clean\u{202E}\u{2066}\t\u{007F}Title.mp4</d:displayname></d:prop></d:response>",
+        "<d:response><d:href>/dav/ok.mp4</d:href><d:prop/></d:response>",
+        "</d:multistatus>"
+    );
+    let parsed = parse_listing(evil_xml, &root_url, "/").unwrap();
+    assert_eq!(
+        parsed
+            .entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.name.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("/opaque123", "CleanTitle.mp4"), ("/ok.mp4", "ok.mp4"),]
+    );
+}
+
+struct FailingSubmitHost {
+    inner: Mock,
+    fail_state_write: Option<ErrorCode>,
+}
+
+impl iris_plugin_sdk::client::Host for FailingSubmitHost {
+    fn submit(&mut self, task: &Task) -> Result<Id, ErrorCode> {
+        if matches!(task, Task::StateWrite { .. })
+            && let Some(err) = self.fail_state_write.take()
+        {
+            return Err(err);
+        }
+        self.inner.submit(task)
+    }
+
+    fn blob(&mut self, bytes: &[u8]) -> Result<Id, ErrorCode> {
+        self.inner.blob(bytes)
+    }
+
+    fn take_blob(&mut self, id: Id) -> Result<Vec<u8>, ErrorCode> {
+        self.inner.take_blob(id)
+    }
+
+    fn close(&mut self, id: Id) {
+        self.inner.close(id);
+    }
+
+    fn random(&mut self, bytes: &mut [u8]) -> Result<(), ErrorCode> {
+        self.inner.random(bytes)
+    }
+
+    fn clock(&mut self, monotonic: bool) -> Result<Id, ErrorCode> {
+        self.inner.clock(monotonic)
+    }
+}
+
+#[test]
+fn failed_remove_preserves_editing_target_and_reload_reconciles_deleted_targets() {
+    // 1. Immediate StateWrite submission failure must keep Window 1's Edit target intact.
+    let (mut plugin, host) = fixture("https://nas.example/dav/");
+    let mut host = FailingSubmitHost {
+        inner: host,
+        fail_state_write: Some(ErrorCode::Backpressure),
+    };
+    plugin
+        .event(
+            scoped(
+                1,
+                HostEvent::SourceManage {
+                    source_id: "nas".into(),
+                    action: SourceManageAction::Configure,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(plugin.windows[&Id(1)].editing.as_deref(), Some("nas"));
+
+    let failed_remove = plugin
+        .event(
+            scoped(
+                2,
+                HostEvent::SourceManage {
+                    source_id: "nas".into(),
+                    action: SourceManageAction::Remove,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(matches!(
+        failed_remove.as_slice(),
+        [HostCommand::ShowToast { message }] if message.contains("位置还没移除")
+    ));
+    assert_eq!(plugin.windows[&Id(1)].editing.as_deref(), Some("nas"));
+    assert!(!plugin.config.is_saving());
+
+    // 2. Async StateWrite failure in config_completed reloads from disk; if `nas` is still
+    //    present on disk, Window 1's Edit modal remains valid and submittable.
+    let mut host = host.inner;
+    let saved_json = serde_json::to_string(&plugin.servers).unwrap();
+    plugin
+        .event(
+            scoped(
+                2,
+                HostEvent::SourceManage {
+                    source_id: "nas".into(),
+                    action: SourceManageAction::Remove,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let (rm_op, _) = host.pop();
+    assert_eq!(plugin.windows[&Id(1)].editing.as_deref(), Some("nas"));
+
+    let fail_cmds = plugin
+        .event(
+            scoped(
+                2,
+                done(rm_op, json!({"ok":{"stored":false,"revision":null}})),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(matches!(
+        fail_cmds.as_slice(),
+        [HostCommand::ShowToast { message }] if message.contains("重新读取设置")
+    ));
+    let (reload_op, task) = host.pop();
+    assert!(matches!(task, Task::StateRead { .. }));
+    plugin
+        .event(
+            scoped(
+                2,
+                done(
+                    reload_op,
+                    json!({"ok":{"store_value":saved_json,"revision":"2"}}),
+                ),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(plugin.windows[&Id(1)].editing.as_deref(), Some("nas"));
+
+    // Window 1 can still submit its open Edit modal cleanly.
+    let edit_values = BTreeMap::from([
+        ("name".into(), "NAS Still Here".into()),
+        ("endpoint".into(), "https://nas.example/dav/".into()),
+        ("auth".into(), "basic".into()),
+        ("username".into(), "test".into()),
+        ("password".into(), String::new()),
+    ]);
+    let submit_cmds = plugin
+        .event(
+            scoped(
+                1,
+                HostEvent::ModalSubmit {
+                    id: modal::EDIT_MODAL_ID.into(),
+                    values: edit_values,
+                    action: None,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(submit_cmds.is_empty());
+    let probe_cmds = complete_probe(
+        &mut plugin,
+        &mut host,
+        1,
+        "https://nas.example",
+        "https://nas.example/dav/",
+        true,
+    );
+    assert!(probe_cmds.is_empty());
+    let (edit_write_op, _) = host.pop();
+    plugin
+        .event(
+            scoped(
+                1,
+                done(edit_write_op, json!({"ok":{"stored":true,"revision":"3"}})),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(plugin.servers[0].name, "NAS Still Here");
+
+    // 3. Uncertain Remove whose disk write actually succeeded clears `editing` upon reload.
+    plugin
+        .event(
+            scoped(
+                1,
+                HostEvent::SourceManage {
+                    source_id: "nas".into(),
+                    action: SourceManageAction::Configure,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(plugin.windows[&Id(1)].editing.as_deref(), Some("nas"));
+    plugin
+        .event(
+            scoped(
+                2,
+                HostEvent::SourceManage {
+                    source_id: "nas".into(),
+                    action: SourceManageAction::Remove,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let (_rm_op2, _) = host.pop();
+    plugin
+        .event(HostEvent::WindowClosed { window: Id(2) }, &mut host)
+        .unwrap();
+    assert!(!plugin.config.is_loaded());
+
+    // Window 1 triggers reload; disk now has empty server list -> editing is cleared.
+    let _ = plugin
+        .event(
+            scoped(
+                1,
+                HostEvent::Command {
+                    id: "add_server".into(),
+                    snapshot: None,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let (reload_op2, _) = host.pop();
+    plugin
+        .event(
+            scoped(
+                1,
+                done(
+                    reload_op2,
+                    json!({"ok":{"store_value":"[]","revision":"4"}}),
+                ),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(plugin.servers.is_empty());
+    assert_eq!(plugin.windows[&Id(1)].editing, None);
 }

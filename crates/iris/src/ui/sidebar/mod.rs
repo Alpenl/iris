@@ -7,6 +7,7 @@ mod files;
 mod playlist;
 mod queue;
 mod sources;
+pub(in crate::ui) use sources::format_add_provider_label;
 
 use crate::ui::kit::IconSize;
 pub(in crate::ui) use playlist::{
@@ -25,16 +26,27 @@ use iris_core::library::{SortBy, SortOrder};
 use iris_core::locale::UiLocale;
 use iris_core::settings::Side;
 
-use super::context_menu::{ContextMenu, ContextTarget};
+use super::context_menu::ContextTarget;
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::kit::{Button, ellipsis_text, icon, tip};
 use super::state::BrowsePage;
 use super::views::model_listener;
 use super::{IrisWindow, WindowShell};
 use crate::assets::Icon;
-use crate::theme::ThemeTokens;
+use crate::theme::{SPACE_XS, ThemeTokens};
 
 const SIDEBAR_RESIZE_HANDLE_W: f32 = 4.;
+const SIDEBAR_RESIZE_LINE_W: f32 = 1.;
+const FILES_BAR_PAD_X: f32 = 6.;
+const FOLDER_SWITCHER_PAD_X: f32 = 5.;
+const FOLDER_SWITCHER_GAP: f32 = 5.;
+const BAR_TOOLS_GAP: f32 = 2.;
+const PAGE_SWITCH_PAD: f32 = 2.;
+const PAGE_SWITCH_GAP: f32 = 2.;
+const PAGE_TAB_GAP: f32 = 5.;
+const DRAWER_HANDLE_PT: f32 = 6.;
+const DRAWER_HANDLE_PB: f32 = 2.;
+const DRAWER_PILL_W: f32 = 32.;
 
 fn open_sidebar_folder_menu(
     this: &mut WindowShell,
@@ -42,21 +54,13 @@ fn open_sidebar_folder_menu(
     w: &mut Window,
     cx: &mut Context<WindowShell>,
 ) {
-    if matches!(
-        this.overlays.context_menu.as_ref().map(|m| &m.target),
-        Some(ContextTarget::SidebarFolder)
-    ) {
-        this.overlays.context_menu = None;
-        this.overlays.context_menu_index = None;
-    } else {
-        this.overlays.open_context_menu(ContextMenu {
-            pos: ev.position,
-            target: ContextTarget::SidebarFolder,
-        });
-    }
-    this.reconcile_input_focus(w, cx);
-    cx.stop_propagation();
-    this.notify_ui(cx);
+    this.toggle_context_menu_at(
+        ev.position,
+        ContextTarget::SidebarFolder,
+        |target| matches!(target, ContextTarget::SidebarFolder),
+        w,
+        cx,
+    );
 }
 
 fn files_action_bar(
@@ -90,13 +94,13 @@ fn files_action_bar(
                 .w_full()
                 .min_h(px(bar_h))
                 .flex_none()
-                .px(px(6.))
+                .px(px(FILES_BAR_PAD_X))
                 .py(px(metrics.files_bar_pad_y))
                 .flex()
                 .items_center()
-                .gap(px(4.))
+                .gap(px(SPACE_XS))
                 .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
-                .child(div().flex_1().min_w(px(0.)).child(render_text_field(
+                .child(div().flex_1().min_w_0().child(render_text_field(
                     model,
                     TextFieldSpec {
                         id: "sidebar-search-input".into(),
@@ -190,25 +194,25 @@ fn files_action_bar(
             .w_full()
             .min_h(px(bar_h))
             .flex_none()
-            .pl(px(6.))
-            .pr(px(6.))
+            .pl(px(FILES_BAR_PAD_X))
+            .pr(px(FILES_BAR_PAD_X))
             .py(px(metrics.files_bar_pad_y))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(4.))
+            .gap(px(SPACE_XS))
             .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
             .when(show_home_crumb, |d| d.child(home_crumb(model, loc, t)))
             .child(
                 div()
                     .id("sb-folder-switcher")
                     .flex_1()
-                    .min_w(px(0.))
+                    .min_w_0()
                     .h(t.control_h_sm)
-                    .px(px(5.))
+                    .px(px(FOLDER_SWITCHER_PAD_X))
                     .flex()
                     .items_center()
-                    .gap(px(5.))
+                    .gap(px(FOLDER_SWITCHER_GAP))
                     .rounded(t.radius_sm)
                     .cursor_pointer()
                     .when(folder_menu_open, |d| d.bg(t.selected))
@@ -250,7 +254,7 @@ fn files_action_bar(
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(2.))
+                    .gap(px(BAR_TOOLS_GAP))
                     .child(
                         Button::compact_icon("sb-search", Icon::Search, t)
                             .tooltip(tip(
@@ -332,11 +336,11 @@ pub(in crate::ui) fn home_crumb(model: &Entity<WindowShell>, loc: UiLocale, t: T
         .flex_none()
         .flex()
         .items_center()
-        .gap(px(4.))
+        .gap(px(SPACE_XS))
         .child(
             div()
                 .id("sb-crumb-home")
-                .px(px(4.))
+                .px(px(SPACE_XS))
                 .h(t.control_h_sm)
                 .flex()
                 .items_center()
@@ -348,10 +352,7 @@ pub(in crate::ui) fn home_crumb(model: &Entity<WindowShell>, loc: UiLocale, t: T
                 .child(loc.pick("首页", "Home"))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(model_listener(model, |this, _, w, cx| {
-                    if this.is_active_plugin_modal_inline() || this.catalog_ui.inline_form.is_some()
-                    {
-                        this.cancel_active_plugin_modal(Some(w), cx);
-                    }
+                    this.cancel_inline_plugin_form(Some(w), cx);
                     this.show_browse_page(BrowsePage::Home, cx);
                 })),
         )
@@ -416,10 +417,10 @@ fn page_switch(
         .mx(px(metrics.page_switch_margin_x))
         .my(px(metrics.page_switch_margin_y))
         .h(px(metrics.page_switch_h))
-        .p(px(2.))
+        .p(px(PAGE_SWITCH_PAD))
         .flex()
         .items_center()
-        .gap(px(2.))
+        .gap(px(PAGE_SWITCH_GAP))
         .rounded(t.radius_md)
         .bg(t.window_bg)
         .border_1()
@@ -430,12 +431,12 @@ fn page_switch(
             div()
                 .id(("sb-page", i))
                 .flex_1()
-                .min_w(px(0.))
+                .min_w_0()
                 .h_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(5.))
+                .gap(px(PAGE_TAB_GAP))
                 .rounded(t.radius_sm)
                 .cursor_pointer()
                 .text_size(t.text_sm)
@@ -455,25 +456,7 @@ fn page_switch(
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(model_listener(model, move |this, _, w, cx| {
-                    this.catalog_ui.source_tab_dropdown_open = false;
-                    this.plugin_ui.active_slider_drag = None;
-                    if this.is_active_plugin_modal_inline() || this.catalog_ui.inline_form.is_some()
-                    {
-                        this.cancel_active_plugin_modal(Some(w), cx);
-                    }
-                    if target == SidebarMode::Browse && this.app.sidebar_mode() == target {
-                        // Clicking 浏览 again goes back to its root.
-                        this.catalog_ui.browse_page = BrowsePage::Home;
-                        this.catalog_ui.browse_page_gen = this.catalog().dir_generation();
-                    }
-                    this.app.set_sidebar_mode(target);
-                    if this.catalog_ui.sidebar_kb_active {
-                        this.sync_sidebar_kb_cursor();
-                    }
-                    this.sync_view_timer(cx);
-                    this.reconcile_input_focus(w, cx);
-                    this.broadcast_workspace_changed_now(Some(w), cx);
-                    this.notify_ui(cx);
+                    this.switch_visible_sidebar_mode(target, true, w, cx);
                 }))
         }))
 }
@@ -507,9 +490,9 @@ impl WindowShell {
 
     pub(in crate::ui) fn plugin_has_sources(&self, plugin_id: &str) -> bool {
         self.plugins()
-            .media_sources()
+            .browsable_media_sources()
             .iter()
-            .any(|(p, _, _)| *p == plugin_id)
+            .any(|s| s.plugin_id == plugin_id)
     }
 
     /// Plugin whose sidebar panel is on screen, if any.
@@ -530,6 +513,7 @@ impl WindowShell {
         self.catalog_ui.source_tab_dropdown_open = false;
         self.plugin_ui.active_slider_drag = None;
         self.app.set_sidebar_mode(SidebarMode::Browse);
+        self.sync_exclusive_sidebar_location(cx);
         self.sync_view_timer(cx);
         self.notify_ui(cx);
     }
@@ -561,12 +545,18 @@ pub(in crate::ui) fn render_sidebar(
         div()
             .w_full()
             .flex_none()
-            .pt(px(6.))
-            .pb(px(2.))
+            .pt(px(DRAWER_HANDLE_PT))
+            .pb(px(DRAWER_HANDLE_PB))
             .flex()
             .items_center()
             .justify_center()
-            .child(div().w(px(32.)).h(px(4.)).rounded_full().bg(t.line_strong))
+            .child(
+                div()
+                    .w(px(DRAWER_PILL_W))
+                    .h(px(SPACE_XS))
+                    .rounded_full()
+                    .bg(t.line_strong),
+            )
     });
     let mode_strip = page_switch(model, mode, queue_len, compact_header, loc, t);
 
@@ -577,37 +567,6 @@ pub(in crate::ui) fn render_sidebar(
     };
 
     let browse_page = m.effective_browse_page();
-    // 刷剧模式 locks 浏览 to the preset's plugin: pull its first source in if another
-    // location is still active.
-    if mode == SidebarMode::Browse
-        && browse_page == BrowsePage::Location
-        && let Some(pid) = m.app.exclusive_sidebar_plugin()
-        && !matches!(m.catalog().active_source(), ActiveSource::Plugin(ps) if ps.plugin_id == pid)
-    {
-        let pid = pid.to_owned();
-        let weak = model.downgrade();
-        window.on_next_frame(move |_, cx| {
-            let _ = weak.update(cx, |this, cx| {
-                let still_needed = this.app.exclusive_sidebar_plugin() == Some(pid.as_str())
-                    && !matches!(
-                        this.catalog().active_source(),
-                        ActiveSource::Plugin(ps) if ps.plugin_id == pid
-                    );
-                let gen_now = this.catalog().dir_generation();
-                let retried = this
-                    .catalog_ui
-                    .exclusive_pull
-                    .as_ref()
-                    .is_some_and(|(p, g)| *p == pid && *g == gen_now);
-                if still_needed && !retried {
-                    this.open_plugin_location(&pid, cx);
-                    // A browse that never starts must not retry every frame.
-                    this.catalog_ui.exclusive_pull =
-                        Some((pid.clone(), this.catalog().dir_generation()));
-                }
-            });
-        });
-    }
     let mode_actions = match (mode, &browse_page) {
         (SidebarMode::Browse, BrowsePage::Location) if m.catalog().active_source().is_local() => {
             files_action_bar(model, window, hide_dividers, compact_header, t, cx)
@@ -697,7 +656,7 @@ pub(in crate::ui) fn render_sidebar(
                     };
                     h.child(
                         div()
-                            .w(px(1.))
+                            .w(px(SIDEBAR_RESIZE_LINE_W))
                             .h_full()
                             .group_hover("sidebar-resize", move |s| s.bg(resize_hover_line)),
                     )

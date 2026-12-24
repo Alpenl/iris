@@ -152,3 +152,29 @@ fn invalid_lengths_dimensions_and_frame_counts_never_rewind() {
     frames.index = MAX_FRAMES;
     assert!(frames.advance().is_none());
 }
+
+#[test]
+fn animated_webp_detects_iccp_chunk_even_without_vp8x_icc_flag() {
+    let base = webp_file();
+    assert!(
+        !Frames::new(base.clone().into(), (4, 1))
+            .unwrap()
+            .has_profile()
+    );
+
+    // Splice an `ICCP` chunk before `ANIM` while leaving VP8X's ICC flag (0x20) cleared.
+    let anim_pos = base.windows(4).position(|w| w == b"ANIM").unwrap();
+    let mut with_iccp = Vec::with_capacity(base.len() + 12);
+    with_iccp.extend_from_slice(&base[..anim_pos]);
+    with_iccp.extend_from_slice(b"ICCP\x03\0\0\0\x01\x02\x03\0"); // 3 bytes + 1 pad byte
+    with_iccp.extend_from_slice(&base[anim_pos..]);
+    let riff_len = (with_iccp.len() - 8) as u32;
+    with_iccp[4..8].copy_from_slice(&riff_len.to_le_bytes());
+    assert_eq!(with_iccp[20] & 0x20, 0);
+
+    let frames = Frames::new(with_iccp.into(), (4, 1)).unwrap();
+    assert!(
+        frames.has_profile(),
+        "unflagged ICCP chunk must be detected via shared platform::webp_metadata"
+    );
+}

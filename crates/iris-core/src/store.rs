@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use crate::fs_util;
 use crate::media_uri::MediaUri;
-use iris_base::rt::CancelToken;
+use crate::write_guard::WriteGuard;
+use iris_base::rt::{CancelToken, CheckedIdCounter};
 mod annotations;
 mod folder_skip;
 mod queue;
@@ -53,6 +54,28 @@ fn valid_extra_tail(tail: &str) -> bool {
     tail.len() <= MAX_EXTRA_COLUMNS_BYTES && !tail.chars().any(|c| c.is_control() && c != '\t')
 }
 
+fn record_matches_progress(old: Option<Record>, (pos, dur): (f64, f64)) -> bool {
+    old.is_some_and(|record| {
+        (record.position - pos).abs() <= 0.000_501 && (record.duration - dur).abs() <= 0.000_501
+    })
+}
+
+fn tsv_f64_eq(a: f64, b: f64) -> bool {
+    if a == b {
+        return true;
+    }
+    if (a - b).abs() > 0.0011 {
+        return false;
+    }
+    format!("{a:.3}") == format!("{b:.3}")
+}
+
+fn records_serialize_equal(a: Record, b: Record) -> bool {
+    a.favorite == b.favorite
+        && tsv_f64_eq(a.position, b.position)
+        && tsv_f64_eq(a.duration, b.duration)
+}
+
 #[derive(Clone, Debug, Default)]
 struct RecordEdit {
     favorite: Option<bool>,
@@ -61,58 +84,121 @@ struct RecordEdit {
 }
 
 pub struct ProgressFlush {
+    flush_id: u64,
     dir: PathBuf,
     edits: BTreeMap<String, RecordEdit>,
+    prior_in_flight: BTreeMap<String, Vec<(f64, f64)>>,
     cancel: CancelToken,
 }
 
+/// Fenced result returned by [`ProgressFlush::run`] and passed to [`Store::finish_progress_flush`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProgressFlushReceipt {
+    pub flush_id: u64,
+    pub outcome: ProgressFlushOutcome,
+}
+
+impl ProgressFlushReceipt {
+    pub const fn is_committed(&self) -> bool {
+        matches!(self.outcome, ProgressFlushOutcome::Committed { .. })
+    }
+}
+
+/// A completed transaction may have skipped keys changed by a sibling window.
+/// Keep the disk snapshot for just those keys, including explicit removals.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProgressFlushOutcome {
+    Committed {
+        conflicts: BTreeMap<String, Option<Record>>,
+    },
+    Cancelled,
+    Retry,
+    Blocked,
+}
+
 impl ProgressFlush {
-    pub fn run(self) -> Option<BTreeMap<String, (f64, f64)>> {
+    pub const fn id(&self) -> u64 {
+        self.flush_id
+    }
+
+    pub fn run(self) -> ProgressFlushReceipt {
+        let flush_id = self.flush_id;
+        let outcome = match self.commit() {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                log::warn!("background progress save failed: {err}");
+                ProgressFlushOutcome::Retry
+            }
+        };
+        ProgressFlushReceipt { flush_id, outcome }
+    }
+
+    fn commit(self) -> io::Result<ProgressFlushOutcome> {
         if self.cancel.is_cancelled() {
-            return None;
+            return Ok(ProgressFlushOutcome::Cancelled);
         }
-        let _lock = fs_util::lock_file(&self.dir.join("records.lock")).ok()?;
+        let _lock = fs_util::lock_file(&self.dir.join("records.lock"))?;
         if self.cancel.is_cancelled() {
-            return None;
+            return Ok(ProgressFlushOutcome::Cancelled);
         }
         let path = self.dir.join("records.tsv");
         let mut records = Records::new();
         let mut extras = ExtraColumns::new();
-        let outcome = Store::read_records(&path, &mut records, &mut extras).ok()?;
+        let outcome = Store::read_records(&path, &mut records, &mut extras)?;
         if outcome.corrupt {
             log::warn!("refusing to overwrite corrupt records.tsv during background flush");
-            return None;
+            return Ok(ProgressFlushOutcome::Blocked);
         }
         let mut changed = outcome.needs_rewrite;
-        let mut applied = BTreeMap::new();
+        let mut conflicts = BTreeMap::new();
         for (key, edit) in &self.edits {
             let Some((position, duration)) = edit.progress else {
                 continue;
             };
             let old = records.get(key).copied();
-            let mut record = old.unwrap_or_default();
-            if edit.matches_progress(old) {
-                record.position = position;
-                record.duration = duration;
-                applied.insert(key.clone(), (position, duration));
+            let matches_prior = self
+                .prior_in_flight
+                .get(key)
+                .is_some_and(|sent| sent.iter().any(|&p| record_matches_progress(old, p)));
+            if !edit.matches_progress(old) && !matches_prior {
+                conflicts.insert(key.clone(), old);
+                continue;
             }
+            let mut record = old.unwrap_or_default();
+            record.position = position;
+            record.duration = duration;
             if record == Record::default() {
                 changed |= records.remove(key).is_some();
-            } else if old != Some(record) {
+            } else if !old.is_some_and(|prev| records_serialize_equal(prev, record)) {
                 records.insert(key.clone(), record);
                 changed = true;
             }
         }
         changed |= prune_records(&mut records, &self.edits);
-        if changed {
-            // Cancelled while holding the lock: the store keeps these edits for its next
-            // save, so skip the write and release the lock sooner.
-            if self.cancel.is_cancelled() {
-                return None;
-            }
-            Store::write_records(&path, &records, &extras).ok()?;
+        if self.cancel.is_cancelled() {
+            return Ok(ProgressFlushOutcome::Cancelled);
         }
-        Some(applied)
+        if changed {
+            Store::write_records(&path, &records, &extras)?;
+        }
+        Ok(ProgressFlushOutcome::Committed { conflicts })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RecordSync<'a> {
+    Save,
+    Reset(&'a str),
+    ClearAll,
+}
+
+impl RecordSync<'_> {
+    fn clears(self, key: &str) -> bool {
+        match self {
+            Self::Save => false,
+            Self::Reset(target) => key == target,
+            Self::ClearAll => true,
+        }
     }
 }
 
@@ -124,6 +210,16 @@ impl RecordEdit {
         self.progress = Some(after);
     }
 
+    fn is_progress_noop(&self) -> bool {
+        let (Some(before), Some((pos, dur))) = (self.progress_before, self.progress) else {
+            return false;
+        };
+        match before {
+            None => tsv_f64_eq(pos, 0.) && tsv_f64_eq(dur, 0.),
+            Some((old_pos, old_dur)) => tsv_f64_eq(old_pos, pos) && tsv_f64_eq(old_dur, dur),
+        }
+    }
+
     fn matches_progress(&self, old: Option<Record>) -> bool {
         // TSV rounds to milliseconds. A conflicting on-disk edit, including a
         // reset by another window while this save was pending, takes precedence.
@@ -132,11 +228,148 @@ impl RecordEdit {
             Some(None) => old.is_none_or(|record| {
                 record.position.abs() <= 0.000_501 && record.duration.abs() <= 0.000_501
             }),
-            Some(Some((pos, dur))) => old.is_some_and(|record| {
-                (record.position - pos).abs() <= 0.000_501
-                    && (record.duration - dur).abs() <= 0.000_501
-            }),
+            Some(Some(expected)) => record_matches_progress(old, expected),
         }
+    }
+}
+
+#[derive(Debug)]
+struct ActiveProgressFlush {
+    id: u64,
+    sent: BTreeMap<String, (f64, f64)>,
+    cancel: CancelToken,
+    aborted: bool,
+}
+
+#[derive(Debug)]
+struct RecordsStore {
+    records: Records,
+    /// O(1) lookup mirror of `records` for zero-alloc `is_favorite` / `progress_ratio` / `resume`.
+    fast: HashMap<String, Record>,
+    edits: BTreeMap<String, RecordEdit>,
+    active_flush: Option<ActiveProgressFlush>,
+    /// Values sent by previously aborted flushes whose disk commits may have raced
+    /// ahead of cancellation, kept until a subsequent flush/sync succeeds.
+    prior_in_flight: BTreeMap<String, Vec<(f64, f64)>>,
+    next_flush_id: CheckedIdCounter,
+    refresh: bool,
+    write_guard: WriteGuard,
+}
+
+impl Default for RecordsStore {
+    fn default() -> Self {
+        Self {
+            records: Records::new(),
+            fast: HashMap::new(),
+            edits: BTreeMap::new(),
+            active_flush: None,
+            prior_in_flight: BTreeMap::new(),
+            next_flush_id: CheckedIdCounter::new(1),
+            refresh: false,
+            write_guard: WriteGuard::default(),
+        }
+    }
+}
+
+impl RecordsStore {
+    fn is_dirty(&self) -> bool {
+        self.refresh || (!self.write_guard.is_blocked() && !self.edits.is_empty())
+    }
+
+    fn rebuild_fast(&mut self) {
+        self.fast.clear();
+        self.fast.reserve(self.records.len());
+        for (k, &v) in &self.records {
+            self.fast.insert(k.clone(), v);
+        }
+    }
+
+    fn set(&mut self, key: String, record: Record) {
+        self.fast.insert(key.clone(), record);
+        self.records.insert(key, record);
+    }
+
+    fn remove(&mut self, key: &str) -> Option<Record> {
+        self.fast.remove(key);
+        self.records.remove(key)
+    }
+
+    fn abort_active_flush(&mut self) {
+        if let Some(active) = self.active_flush.as_mut() {
+            active.cancel.cancel();
+            active.aborted = true;
+        }
+    }
+
+    fn clear_in_flight(&mut self) {
+        self.abort_active_flush();
+        self.active_flush = None;
+        self.prior_in_flight.clear();
+    }
+
+    fn retire_aborted_into_prior(&mut self) {
+        if let Some(active) = self.active_flush.take() {
+            debug_assert!(active.aborted);
+            for (key, prog) in active.sent {
+                let entry = self.prior_in_flight.entry(key).or_default();
+                if !entry.contains(&prog) {
+                    entry.push(prog);
+                }
+            }
+        }
+    }
+
+    fn has_in_flight_for(&self, key: &str) -> bool {
+        self.active_flush
+            .as_ref()
+            .is_some_and(|active| active.sent.contains_key(key))
+            || self.prior_in_flight.contains_key(key)
+    }
+
+    fn record_progress_edit(&mut self, key: &str, before: Option<(f64, f64)>, after: (f64, f64)) {
+        let in_flight = self.has_in_flight_for(key);
+        let edit = self.edits.entry(key.to_owned()).or_default();
+        edit.remember_progress(before, after);
+        if !in_flight && edit.is_progress_noop() {
+            if edit.favorite.is_none() {
+                self.edits.remove(key);
+            } else {
+                edit.progress = None;
+                edit.progress_before = None;
+            }
+        }
+    }
+
+    fn matches_in_flight_progress(&self, key: &str, old: Option<Record>) -> bool {
+        self.active_flush
+            .as_ref()
+            .and_then(|active| active.sent.get(key))
+            .is_some_and(|&prog| record_matches_progress(old, prog))
+            || self
+                .prior_in_flight
+                .get(key)
+                .is_some_and(|sent| sent.iter().any(|&prog| record_matches_progress(old, prog)))
+    }
+}
+
+#[derive(Default, Debug)]
+pub(super) struct RecentStore {
+    pub(super) items: Vec<MediaUri>,
+    pub(super) titles: BTreeMap<String, String>,
+    pub(super) pushes: Vec<(MediaUri, Option<String>)>,
+    pub(super) removals: HashSet<MediaUri>,
+    pub(super) title_updates: BTreeMap<String, String>,
+    pub(super) refresh: bool,
+    pub(super) write_guard: WriteGuard,
+}
+
+impl RecentStore {
+    fn has_pending_edits(&self) -> bool {
+        !self.pushes.is_empty() || !self.removals.is_empty() || !self.title_updates.is_empty()
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.refresh || (!self.write_guard.is_blocked() && self.has_pending_edits())
     }
 }
 
@@ -144,22 +377,8 @@ impl RecordEdit {
 pub struct Store {
     suppress_playback_progress: bool,
     annotations: annotations::AnnotationStore,
-    records: BTreeMap<String, Record>,
-    /// O(1) lookup mirror of `records` for zero-alloc `is_favorite` / `progress_ratio` / `resume`.
-    fast_records: HashMap<String, Record>,
-    recent: Vec<MediaUri>,
-    recent_titles: BTreeMap<String, String>,
-    edits: BTreeMap<String, RecordEdit>,
-    in_flight: BTreeMap<String, (f64, f64)>,
-    in_flight_abort: Option<CancelToken>,
-    recent_pushes: Vec<(MediaUri, Option<String>)>,
-    recent_removals: HashSet<MediaUri>,
-    recent_title_updates: BTreeMap<String, String>,
-    clear_all_progress: bool,
-    refresh_records: bool,
-    refresh_recent: bool,
-    records_write_blocked: bool,
-    recent_write_blocked: bool,
+    records: RecordsStore,
+    pub(super) recent: RecentStore,
     backing_dir: Option<PathBuf>,
 }
 
@@ -175,8 +394,14 @@ impl Store {
         let mut store = Self {
             annotations: annotations::AnnotationStore::load(dir),
             backing_dir: Some(dir.to_path_buf()),
-            refresh_records: true,
-            refresh_recent: true,
+            records: RecordsStore {
+                refresh: true,
+                ..RecordsStore::default()
+            },
+            recent: RecentStore {
+                refresh: true,
+                ..RecentStore::default()
+            },
             ..Self::default()
         };
         match fs_util::lock_file(&dir.join("records.lock")) {
@@ -187,34 +412,34 @@ impl Store {
                 let mut ignored_extras = ExtraColumns::new();
                 match Self::read_records(
                     &dir.join("records.tsv"),
-                    &mut store.records,
+                    &mut store.records.records,
                     &mut ignored_extras,
                 ) {
                     Ok(outcome) => {
                         if outcome.corrupt {
-                            store.records_write_blocked = true;
+                            store.records.write_guard.mark_load_error();
                         }
                     }
                     Err(e) => {
-                        store.records_write_blocked = true;
+                        store.records.write_guard.mark_load_error();
                         log::error!("reading records during lock contention: {e}");
                     }
                 }
-                store.rebuild_fast_records();
+                store.records.rebuild_fast();
                 let mut ignored_recent_extras = ExtraColumns::new();
                 match read_recent(
                     &dir.join("recent.tsv"),
-                    &mut store.recent,
-                    &mut store.recent_titles,
+                    &mut store.recent.items,
+                    &mut store.recent.titles,
                     &mut ignored_recent_extras,
                 ) {
                     Ok(outcome) => {
                         if outcome.corrupt {
-                            store.recent_write_blocked = true;
+                            store.recent.write_guard.mark_load_error();
                         }
                     }
                     Err(e) => {
-                        store.recent_write_blocked = true;
+                        store.recent.write_guard.mark_load_error();
                         log::error!("reading recent list during lock contention: {e}");
                     }
                 }
@@ -229,25 +454,37 @@ impl Store {
     }
 
     pub fn records(&self) -> &BTreeMap<String, Record> {
-        &self.records
+        &self.records.records
     }
     pub fn is_records_write_blocked(&self) -> bool {
-        self.records_write_blocked
+        self.records.write_guard.is_blocked()
     }
     pub fn is_recent_write_blocked(&self) -> bool {
-        self.recent_write_blocked
+        self.recent.write_guard.is_blocked()
+    }
+    #[cfg(test)]
+    pub(super) fn has_in_flight_flush(&self) -> bool {
+        self.records.active_flush.is_some()
     }
     pub fn annotations(&self, uri: &MediaUri) -> Option<&Annotations> {
         self.annotations.get(uri)
     }
     /// Failed reads cannot be interpreted as an album full of unrated photos.
     pub fn annotations_available(&self) -> bool {
-        self.annotations.loaded
+        self.annotations.loaded && !self.annotations.is_write_blocked()
     }
     pub fn annotation_target(&self) -> Result<AnnotationTarget, AnnotationError> {
+        if self.annotations.is_write_blocked() {
+            return Err(AnnotationError::Io);
+        }
         Ok(AnnotationTarget::new(
             self.target_dir().ok_or(AnnotationError::Io)?,
         ))
+    }
+    /// Fences annotation operations after a background transaction reports a
+    /// canonical-file I/O failure. A later successful refresh can clear it.
+    pub fn block_annotation_writes(&mut self) {
+        self.annotations.block_writes();
     }
     pub fn apply_annotation_snapshot(
         &mut self,
@@ -261,6 +498,7 @@ impl Store {
 
     pub fn favorites(&self) -> Vec<MediaUri> {
         self.records
+            .records
             .iter()
             .filter(|(_, r)| r.favorite)
             .map(|(k, _)| MediaUri::parse(k))
@@ -296,6 +534,9 @@ impl Store {
             }
             let key = uri.to_uri_string();
             if key.is_empty() || key.len() > MAX_RECORD_KEY {
+                return RowStatus::Corrupt;
+            }
+            if uri.has_forbidden_non_local_char() {
                 return RowStatus::Corrupt;
             }
             if !uri.may_share_identity() {
@@ -338,9 +579,7 @@ impl Store {
     }
 
     fn abort_in_flight_flush(&mut self) {
-        if let Some(abort) = self.in_flight_abort.take() {
-            abort.cancel();
-        }
+        self.records.abort_active_flush();
     }
 
     pub fn save(&mut self) {
@@ -355,8 +594,8 @@ impl Store {
         let Some(dir) = self.target_dir() else {
             return;
         };
-        self.refresh_records = true;
-        self.refresh_recent = true;
+        self.records.refresh = true;
+        self.recent.refresh = true;
         self.save();
         self.annotations.refresh(&dir);
     }
@@ -393,70 +632,115 @@ impl Store {
     }
 
     pub fn prepare_progress_flush(&mut self) -> Option<ProgressFlush> {
-        if self.records_write_blocked
-            || self.refresh_records
-            || self.refresh_recent
-            || self.clear_all_progress
-            || !self.recent_pushes.is_empty()
-            || !self.recent_removals.is_empty()
-            || !self.recent_title_updates.is_empty()
-            || self.edits.is_empty()
-            || self.edits.values().any(|e| e.favorite.is_some())
+        if self.records.write_guard.is_blocked()
+            || self.records.refresh
+            || self.recent.refresh
+            // A caller must finish a live (un-aborted) transaction before preparing
+            // another one. Aborted transactions may be superseded because each
+            // flush carries a monotonic `flush_id` fencing stale receipts.
+            || self
+                .records
+                .active_flush
+                .as_ref()
+                .is_some_and(|active| !active.aborted)
+            || self.recent.has_pending_edits()
+            || self.records.edits.is_empty()
+            || self.records.edits.values().any(|e| e.favorite.is_some())
         {
             return None;
         }
         let dir = self.target_dir()?;
-        self.abort_in_flight_flush();
-        for (k, e) in &self.edits {
+        let flush_id = self.records.next_flush_id.next()?;
+        self.records.retire_aborted_into_prior();
+        let mut sent = BTreeMap::new();
+        for (k, e) in &self.records.edits {
             if let Some(prog) = e.progress {
-                self.in_flight.insert(k.clone(), prog);
+                sent.insert(k.clone(), prog);
             }
         }
         let cancel = CancelToken::new();
-        self.in_flight_abort = Some(cancel.clone());
+        self.records.active_flush = Some(ActiveProgressFlush {
+            id: flush_id,
+            sent,
+            cancel: cancel.clone(),
+            aborted: false,
+        });
         Some(ProgressFlush {
+            flush_id,
             dir,
-            edits: self.edits.clone(),
+            edits: self.records.edits.clone(),
+            prior_in_flight: self.records.prior_in_flight.clone(),
             cancel,
         })
     }
 
-    pub fn finish_progress_flush(&mut self, applied: Option<BTreeMap<String, (f64, f64)>>) {
-        self.in_flight_abort = None;
-        let Some(applied) = applied else {
-            self.in_flight.clear();
+    pub fn finish_progress_flush(&mut self, receipt: ProgressFlushReceipt) {
+        if self
+            .records
+            .active_flush
+            .as_ref()
+            .is_none_or(|active| active.id != receipt.flush_id)
+        {
             return;
+        }
+        let pending = self
+            .records
+            .active_flush
+            .take()
+            .map_or_else(BTreeMap::new, |active| active.sent);
+        let conflicts = match receipt.outcome {
+            ProgressFlushOutcome::Committed { conflicts } => {
+                self.records.prior_in_flight.clear();
+                conflicts
+            }
+            ProgressFlushOutcome::Blocked => {
+                self.records.write_guard.mark_load_error();
+                return;
+            }
+            ProgressFlushOutcome::Retry | ProgressFlushOutcome::Cancelled => return,
         };
-        for (key, done) in applied {
-            self.in_flight.remove(&key);
-            let remove = if let Some(edit) = self.edits.get_mut(&key) {
-                if edit.favorite.is_none() && edit.progress == Some(done) {
-                    true
-                } else {
-                    edit.progress_before = Some(Some(done));
-                    false
-                }
-            } else {
-                false
+        for (key, sent) in pending {
+            let Some(edit) = self.records.edits.get_mut(&key) else {
+                continue;
             };
-            if remove {
-                self.edits.remove(&key);
+            let disk = conflicts.get(&key);
+            // A sibling reset supersedes even samples queued before we observed
+            // it. A later playback tick starts a fresh edit from the disk state.
+            let reset =
+                disk.is_some_and(|r| r.is_none_or(|r| r.duration == 0. && r.position == 0.));
+            if edit.progress != Some(sent) && !reset {
+                edit.progress_before =
+                    Some(disk.map_or(Some(sent), |r| r.map(|r| (r.position, r.duration))));
+                continue;
+            }
+            let favorite = edit.favorite;
+            if favorite.is_none() {
+                self.records.edits.remove(&key);
+            } else {
+                edit.progress = None;
+                edit.progress_before = None;
+            }
+            if let Some(disk) = disk {
+                let mut record = disk.unwrap_or_default();
+                if let Some(favorite) = favorite {
+                    record.favorite = favorite;
+                }
+                if record == Record::default() {
+                    self.records.remove(&key);
+                } else {
+                    self.records.set(key, record);
+                }
             }
         }
     }
 
     fn sync(&mut self, dir: &Path) {
-        if (self.refresh_records
-            || (!self.records_write_blocked && (self.clear_all_progress || !self.edits.is_empty())))
-            && let Err(e) = self.sync_records(dir)
+        if self.records.is_dirty()
+            && let Err(e) = self.sync_records(dir, RecordSync::Save)
         {
             log::error!("synchronizing records failed: {e}");
         }
-        if (self.refresh_recent
-            || (!self.recent_write_blocked
-                && (!self.recent_pushes.is_empty()
-                    || !self.recent_removals.is_empty()
-                    || !self.recent_title_updates.is_empty())))
+        if self.recent.is_dirty()
             && let Err(e) = self.sync_recent(dir)
         {
             log::error!("synchronizing recent list failed: {e}");
@@ -464,19 +748,17 @@ impl Store {
     }
 
     pub fn is_dirty(&self) -> bool {
-        let records_dirty = self.refresh_records
-            || (!self.records_write_blocked && (self.clear_all_progress || !self.edits.is_empty()));
-        let recent_dirty = self.refresh_recent
-            || (!self.recent_write_blocked
-                && (!self.recent_pushes.is_empty()
-                    || !self.recent_removals.is_empty()
-                    || !self.recent_title_updates.is_empty()));
-        records_dirty || recent_dirty
+        self.records.is_dirty() || self.recent.is_dirty()
     }
 
-    fn sync_records(&mut self, dir: &Path) -> io::Result<()> {
-        if self.records_write_blocked && !self.refresh_records {
-            return Ok(());
+    fn sync_records(&mut self, dir: &Path, op: RecordSync<'_>) -> io::Result<usize> {
+        if self.records.write_guard.is_blocked()
+            && (!self.records.refresh || !matches!(op, RecordSync::Save))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "records.tsv is write-blocked",
+            ));
         }
         let path = dir.join("records.tsv");
         let mut records = Records::new();
@@ -484,9 +766,9 @@ impl Store {
         let current_outcome = match Self::read_records(&path, &mut records, &mut extras) {
             Ok(outcome) => outcome,
             Err(e) => {
-                if self.refresh_records {
-                    self.records_write_blocked = true;
-                    self.refresh_records = false;
+                if self.records.refresh && matches!(op, RecordSync::Save) {
+                    self.records.write_guard.mark_load_error();
+                    self.records.refresh = false;
                 }
                 return Err(e);
             }
@@ -496,55 +778,63 @@ impl Store {
                 "parsing records from {} failed; keeping file intact and blocking writes",
                 path.display()
             );
-            self.records_write_blocked = true;
-            if self.refresh_records {
-                self.records = records;
-                self.rebuild_fast_records();
-                self.refresh_records = false;
+            self.records.write_guard.mark_load_error();
+            if self.records.refresh && matches!(op, RecordSync::Save) {
+                self.records.records = records;
+                self.records.rebuild_fast();
+                self.records.refresh = false;
             }
-            return Ok(());
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt records.tsv",
+            ));
         }
-        self.records_write_blocked = false;
+        self.records.write_guard.clear();
         let mut changed = current_outcome.needs_rewrite;
-        if self.clear_all_progress {
-            changed |= clear_record_progress(&mut records) > 0;
-        }
-        for (key, edit) in &self.edits {
+        for (key, edit) in &self.records.edits {
             let old = records.get(key).copied();
             let mut record = old.unwrap_or_default();
             if let Some(favorite) = edit.favorite {
                 record.favorite = favorite;
             }
-            if let Some((position, duration)) = edit.progress
-                && (edit.matches_progress(old)
-                    || self.in_flight.get(key).is_some_and(|&(pos, dur)| {
-                        old.is_some_and(|r| {
-                            (r.position - pos).abs() <= 0.000_501
-                                && (r.duration - dur).abs() <= 0.000_501
-                        })
-                    }))
+            if !op.clears(key)
+                && let Some((position, duration)) = edit.progress
+                && (edit.matches_progress(old) || self.records.matches_in_flight_progress(key, old))
             {
                 record.position = position;
                 record.duration = duration;
             }
             if record == Record::default() {
                 changed |= records.remove(key).is_some();
-            } else if old != Some(record) {
+            } else if !old.is_some_and(|prev| records_serialize_equal(prev, record)) {
                 records.insert(key.clone(), record);
                 changed = true;
             }
         }
-        changed |= prune_records(&mut records, &self.edits);
+        let mut cleared = 0;
+        if !matches!(op, RecordSync::Save) {
+            // Count what the window showed, including unsaved first plays but
+            // excluding progress already retired by EOF.
+            let visible = self
+                .records
+                .records
+                .iter()
+                .filter(|(k, r)| op.clears(k) && (r.position > 0. || r.duration > 0.))
+                .count();
+            let disk_cleared = clear_record_progress(&mut records, op);
+            cleared = if visible > 0 { visible } else { disk_cleared };
+            changed |= disk_cleared > 0;
+        }
+        changed |= prune_records(&mut records, &self.records.edits);
         if changed {
             Self::write_records(&path, &records, &extras)?;
         }
-        self.records = records;
-        self.rebuild_fast_records();
-        self.edits.clear();
-        self.in_flight.clear();
-        self.clear_all_progress = false;
-        self.refresh_records = false;
-        Ok(())
+        self.records.clear_in_flight();
+        self.records.records = records;
+        self.records.rebuild_fast();
+        self.records.edits.clear();
+        self.records.refresh = false;
+        Ok(cleared)
     }
 
     fn write_records(path: &Path, records: &Records, extras: &ExtraColumns) -> io::Result<()> {
@@ -567,27 +857,9 @@ impl Store {
         fs_util::atomic_write(path, text)
     }
 
-    fn rebuild_fast_records(&mut self) {
-        self.fast_records.clear();
-        self.fast_records.reserve(self.records.len());
-        for (k, &v) in &self.records {
-            self.fast_records.insert(k.clone(), v);
-        }
-    }
-
-    fn set_record(&mut self, key: String, record: Record) {
-        self.fast_records.insert(key.clone(), record);
-        self.records.insert(key, record);
-    }
-
-    fn remove_record(&mut self, key: &str) -> Option<Record> {
-        self.fast_records.remove(key);
-        self.records.remove(key)
-    }
-
     #[inline]
     fn record_for(&self, uri: &MediaUri) -> Option<Record> {
-        uri.with_uri_str(|key| self.fast_records.get(key).copied())
+        uri.with_uri_str(|key| self.records.fast.get(key).copied())
     }
 
     pub fn is_favorite(&self, uri: &MediaUri) -> bool {
@@ -595,38 +867,41 @@ impl Store {
     }
 
     pub fn toggle_favorite(&mut self, uri: &MediaUri) -> bool {
-        if !uri.may_share_identity() {
+        if uri.has_forbidden_non_local_char() || !uri.may_share_identity() {
             return false;
         }
         let key = uri.to_uri_string();
         if key.is_empty() || key.len() > MAX_RECORD_KEY {
             return false;
         }
-        let mut r = self.fast_records.get(&key).copied().unwrap_or_default();
+        let mut r = self.records.fast.get(&key).copied().unwrap_or_default();
         r.favorite = !r.favorite;
         let fav = r.favorite;
         if !fav && r.position <= 0. && r.duration <= 0. {
-            self.remove_record(&key);
+            self.records.remove(&key);
         } else {
-            self.set_record(key.clone(), r);
+            self.records.set(key.clone(), r);
         }
-        self.edits.entry(key).or_default().favorite = Some(fav);
+        self.records.edits.entry(key).or_default().favorite = Some(fav);
         self.save();
         fav
     }
 
     pub fn remove_favorite(&mut self, uri: &MediaUri) -> bool {
+        if uri.has_forbidden_non_local_char() || !uri.may_share_identity() {
+            return false;
+        }
         let key = uri.to_uri_string();
-        if let Some(mut r) = self.fast_records.get(&key).copied()
+        if let Some(mut r) = self.records.fast.get(&key).copied()
             && r.favorite
         {
             r.favorite = false;
             if r.position <= 0. && r.duration <= 0. {
-                self.remove_record(&key);
+                self.records.remove(&key);
             } else {
-                self.set_record(key.clone(), r);
+                self.records.set(key.clone(), r);
             }
-            self.edits.entry(key).or_default().favorite = Some(false);
+            self.records.edits.entry(key).or_default().favorite = Some(false);
             self.save();
             return true;
         }
@@ -670,7 +945,8 @@ impl Store {
             buf[7..7 + raw.len()].copy_from_slice(raw.as_bytes());
             let key = std::str::from_utf8(&buf[..7 + raw.len()]).expect("ASCII file URI");
             return self
-                .fast_records
+                .records
+                .fast
                 .get(key)
                 .filter(|r| r.position >= 5. && r.position < r.duration - 5.)
                 .map_or(0., |r| r.position);
@@ -690,6 +966,7 @@ impl Store {
 
     pub fn remember(&mut self, uri: &MediaUri, position: f64, duration: f64, eof: bool) -> bool {
         if self.suppress_playback_progress
+            || uri.has_forbidden_non_local_char()
             || !uri.may_share_identity()
             || !position.is_finite()
             || !duration.is_finite()
@@ -701,7 +978,7 @@ impl Store {
         if key.is_empty() || key.len() > MAX_RECORD_KEY {
             return false;
         }
-        let previous = self.fast_records.get(&key).copied();
+        let previous = self.records.fast.get(&key).copied();
         let before = previous.map(|r| (r.position, r.duration));
         if eof {
             let Some(r) = previous else { return false };
@@ -709,12 +986,9 @@ impl Store {
                 return false;
             }
             self.abort_in_flight_flush();
-            self.edits
-                .entry(key.clone())
-                .or_default()
-                .remember_progress(before, (0., 0.));
+            self.records.record_progress_edit(&key, before, (0., 0.));
             if r.favorite {
-                self.set_record(
+                self.records.set(
                     key,
                     Record {
                         position: 0.,
@@ -723,23 +997,27 @@ impl Store {
                     },
                 );
             } else {
-                self.remove_record(&key);
+                self.records.remove(&key);
             }
             return true;
         }
         let next_pos = position.max(0.);
-        if let Some(r) = previous {
-            if (r.position - next_pos).abs() < 0.25 && (r.duration - duration).abs() < 0.01 {
-                return false;
-            }
-        } else if next_pos < 5. || next_pos >= duration - 5. {
+        // A sample at or beyond the final five seconds is an EOF-adjacent
+        // tick, even when a prior record exists. Applying this guard to both
+        // first-play and existing records prevents stale progress from being
+        // advanced past the reported duration.
+        if next_pos < 5. || next_pos >= duration - 5. {
             return false;
         }
-        self.edits
-            .entry(key.clone())
-            .or_default()
-            .remember_progress(before, (next_pos, duration));
-        self.set_record(
+        if let Some(r) = previous
+            && (r.position - next_pos).abs() < 0.25
+            && (r.duration - duration).abs() < 0.01
+        {
+            return false;
+        }
+        self.records
+            .record_progress_edit(&key, before, (next_pos, duration));
+        self.records.set(
             key,
             Record {
                 favorite: previous.is_some_and(|r| r.favorite),
@@ -754,46 +1032,47 @@ impl Store {
         self.remember(&MediaUri::from(path), position, duration, eof)
     }
 
-    pub fn reset_progress(&mut self, uri: &MediaUri) -> bool {
-        let key = uri.to_uri_string();
-        let Some(r) = self.fast_records.get(&key).copied() else {
-            return false;
-        };
-        if r.position <= 0. && r.duration <= 0. {
-            return false;
+    pub fn reset_progress(&mut self, uri: &MediaUri) -> io::Result<bool> {
+        if !self
+            .record_for(uri)
+            .is_some_and(|r| r.position > 0. || r.duration > 0.)
+        {
+            return Ok(false);
         }
-        self.abort_in_flight_flush();
-        if r.favorite {
-            self.set_record(
-                key.clone(),
-                Record {
-                    position: 0.,
-                    duration: 0.,
-                    ..r
-                },
-            );
-        } else {
-            self.remove_record(&key);
-        }
-        let edit = self.edits.entry(key).or_default();
-        edit.progress = Some((0., 0.));
-        edit.progress_before = None;
-        self.save();
-        true
+        uri.with_uri_str(|key| {
+            self.clear_progress_matching(RecordSync::Reset(key))
+                .map(|n| n > 0)
+        })
     }
 
-    pub fn clear_progress(&mut self) -> usize {
-        self.abort_in_flight_flush();
-        let cleared = clear_record_progress(&mut self.records);
-        self.rebuild_fast_records();
-        self.edits.retain(|_, edit| {
+    pub fn clear_progress(&mut self) -> io::Result<usize> {
+        self.clear_progress_matching(RecordSync::ClearAll)
+    }
+
+    fn clear_progress_in_memory(&mut self, op: RecordSync<'_>) -> usize {
+        let cleared = clear_record_progress(&mut self.records.records, op);
+        self.records.rebuild_fast();
+        self.records.edits.retain(|key, edit| {
+            if !op.clears(key) {
+                return true;
+            }
             edit.progress = None;
             edit.progress_before = None;
             edit.favorite.is_some()
         });
-        self.clear_all_progress = true;
-        self.save();
+        self.records.clear_in_flight();
         cleared
+    }
+
+    /// A user-requested clear exists only for this locked transaction. Never
+    /// leave an unconditional deletion queued for a later save or shutdown.
+    fn clear_progress_matching(&mut self, op: RecordSync<'_>) -> io::Result<usize> {
+        self.abort_in_flight_flush();
+        let Some(dir) = self.target_dir() else {
+            return Ok(self.clear_progress_in_memory(op));
+        };
+        let _lock = fs_util::lock_file(&dir.join("records.lock"))?;
+        self.sync_records(&dir, op)
     }
 
     /// Removes records and recent entries for local files confirmed missing (`ErrorKind::NotFound`).
@@ -803,13 +1082,13 @@ impl Store {
     pub fn prune_missing_local_records(&mut self) -> usize {
         let mut candidates: Vec<MediaUri> = Vec::new();
         let mut seen: HashSet<MediaUri> = HashSet::new();
-        for key in self.records.keys() {
+        for key in self.records.records.keys() {
             let uri = MediaUri::parse(key);
             if matches!(uri, MediaUri::Local(_)) && seen.insert(uri.clone()) {
                 candidates.push(uri);
             }
         }
-        for uri in &self.recent {
+        for uri in &self.recent.items {
             if matches!(uri, MediaUri::Local(_)) && seen.insert(uri.clone()) {
                 candidates.push(uri.clone());
             }
@@ -834,17 +1113,17 @@ impl Store {
         self.abort_in_flight_flush();
         for uri in &missing {
             let key = uri.to_uri_string();
-            if self.remove_record(&key).is_some() {
-                let edit = self.edits.entry(key.clone()).or_default();
+            if self.records.remove(&key).is_some() {
+                let edit = self.records.edits.entry(key.clone()).or_default();
                 edit.favorite = Some(false);
                 edit.progress = Some((0., 0.));
                 edit.progress_before = None;
             }
-            self.recent.retain(|u| u != uri);
-            self.recent_titles.remove(&key);
-            self.recent_pushes.retain(|(u, _)| u != uri);
-            self.recent_title_updates.remove(&key);
-            self.recent_removals.insert(uri.clone());
+            self.recent.items.retain(|u| u != uri);
+            self.recent.titles.remove(&key);
+            self.recent.pushes.retain(|(u, _)| u != uri);
+            self.recent.title_updates.remove(&key);
+            self.recent.removals.insert(uri.clone());
         }
         self.save();
         missing.len()
@@ -886,9 +1165,12 @@ fn prune_records(records: &mut Records, edits: &BTreeMap<String, RecordEdit>) ->
     true
 }
 
-fn clear_record_progress(records: &mut Records) -> usize {
+fn clear_record_progress(records: &mut Records, op: RecordSync<'_>) -> usize {
     let mut cleared = 0;
-    records.retain(|_, r| {
+    records.retain(|key, r| {
+        if !op.clears(key) {
+            return true;
+        }
         if r.position > 0. || r.duration > 0. {
             cleared += 1;
             r.position = 0.;

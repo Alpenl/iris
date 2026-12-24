@@ -119,7 +119,11 @@ impl WatFixture {
         }
         let bytes = zip.finish().unwrap().into_inner();
         let digest = Package::from_zip(&bytes, Provenance::User).unwrap().digest;
-        let mut installer = Installer::new(root.join("installed"), resources.ledger.clone());
+        let mut installer = Installer::new(
+            root.join("installed"),
+            root.join("state"),
+            resources.ledger.clone(),
+        );
         let installed = installer
             .install(
                 &bytes,
@@ -127,6 +131,7 @@ impl WatFixture {
                     digest,
                     grants: grants.into_iter().collect(),
                     network: NetworkDeclaration::default(),
+                    subtitle_transfer: None,
                     previous: None,
                 },
             )

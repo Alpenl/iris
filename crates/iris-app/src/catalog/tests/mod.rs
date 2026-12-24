@@ -20,8 +20,10 @@ use iris_core::vault::CredentialVault;
 use iris_plugin_host::{PluginHost, PluginStatus};
 
 use self::support::{FakePlayer, TempDir, build_routed_wat, package_zip, wait_until};
-use super::{CatalogController, CatalogCounts, DirRow};
-use crate::plugins::{ActiveSource, PluginBatchOutcome, PluginContext, PluginController};
+use super::{CatalogController, CatalogCounts, DirRow, StepOptions};
+use crate::plugins::{
+    ActiveSource, PluginBatchOutcome, PluginContext, PluginController, SourceBrowseParams,
+};
 
 pub(super) struct CatalogRig {
     dir: TempDir,
@@ -39,7 +41,7 @@ impl CatalogRig {
         let host = PluginHost::open_in(&data_dir, CredentialVault::in_memory(), &[], false)
             .expect("open test PluginHost");
         let now = Instant::now();
-        let (plugins, _wake_rx) = PluginController::open_window(host, &[], "graphite", vec![], now);
+        let (plugins, _wake_rx) = PluginController::open_window(host, &[], "graphite", now);
         let locations = LocationStore::load_from(&data_dir.join("locations.json"));
         let store = Store::load_from_dir(&data_dir);
         let catalog = CatalogController::with_stores(
@@ -48,7 +50,6 @@ impl CatalogRig {
             SidebarMode::Browse,
             SortBy::Name,
             SortOrder::Asc,
-            now,
         );
         Self {
             dir,
@@ -78,6 +79,7 @@ impl CatalogRig {
                     store,
                     settings,
                     active_source,
+                    ownership: None,
                 },
                 now,
             )
@@ -109,6 +111,16 @@ impl CatalogRig {
             self.plugins.review_summary().is_some()
         });
         let _ = self.plugins.approve_host_consent();
+        wait_until("plugin installed", || {
+            let _ = self.poll(Instant::now());
+            !self.plugins.has_host_consent()
+                && self.plugins.list().iter().any(|p| {
+                    p.id == id && matches!(p.status, PluginStatus::Dormant | PluginStatus::Ready)
+                })
+        });
+        if !self.plugins.is_ready(id) {
+            let _ = self.plugins.activate_plugin(id);
+        }
         wait_until("plugin ready", || {
             let ready = self.plugins.is_ready(id);
             let _ = self.poll(Instant::now());
@@ -872,11 +884,13 @@ fn open_cloud_root(label: &str) -> CatalogRig {
     rig.catalog.set_sidebar_mode(SidebarMode::Browse);
     let (started, _) = rig.catalog.browse_plugin_source(
         &mut rig.plugins,
-        "demo.cloud",
-        "drive",
-        None,
-        None,
-        None,
+        SourceBrowseParams {
+            plugin_id: "demo.cloud",
+            source_id: "drive",
+            folder_id: None,
+            page: None,
+            query: None,
+        },
         Instant::now(),
     );
     assert!(started);
@@ -946,11 +960,13 @@ fn photo_queue_filter_does_not_hide_plugin_entries_or_navigation() {
 
     let (started, _) = rig.catalog.browse_plugin_source(
         &mut rig.plugins,
-        "demo.cloud",
-        "drive",
-        Some("sub1".into()),
-        None,
-        None,
+        SourceBrowseParams {
+            plugin_id: "demo.cloud",
+            source_id: "drive",
+            folder_id: Some("sub1".into()),
+            page: None,
+            query: None,
+        },
         Instant::now(),
     );
     assert!(started);
@@ -981,11 +997,13 @@ fn plugin_page_timeout_is_a_pagination_update_only_for_the_matching_request() {
     let mut rig = open_cloud_root("catalog-page-timeout");
     let (started, out) = rig.catalog.browse_plugin_source(
         &mut rig.plugins,
-        "demo.cloud",
-        "drive",
-        None,
-        Some("token_p2".into()),
-        None,
+        SourceBrowseParams {
+            plugin_id: "demo.cloud",
+            source_id: "drive",
+            folder_id: None,
+            page: Some("token_p2".into()),
+            query: None,
+        },
         Instant::now(),
     );
     assert!(started);
@@ -1021,11 +1039,13 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
     ] {
         let (started_next, request) = rig.catalog.browse_plugin_source(
             &mut rig.plugins,
-            "demo.cloud",
-            "drive",
-            None,
-            Some(token.into()),
-            None,
+            SourceBrowseParams {
+                plugin_id: "demo.cloud",
+                source_id: "drive",
+                folder_id: None,
+                page: Some(token.into()),
+                query: None,
+            },
             Instant::now(),
         );
         assert!(started_next, "pagination token {token} should start");
@@ -1122,11 +1142,13 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
     // Navigate into plugin subfolder: row 0 becomes `DirRow::Up` with `parent_plugin`.
     let (_, request) = rig.catalog.browse_plugin_source(
         &mut rig.plugins,
-        "demo.cloud",
-        "drive",
-        Some("sub1".into()),
-        None,
-        None,
+        SourceBrowseParams {
+            plugin_id: "demo.cloud",
+            source_id: "drive",
+            folder_id: Some("sub1".into()),
+            page: None,
+            query: None,
+        },
         Instant::now(),
     );
     assert!(request.domain.catalog_changed && !request.domain.catalog_pagination);
@@ -1151,11 +1173,13 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
     // Source filter selection triggers remote browse with `"genre":"movie"`.
     let _ = rig.catalog.browse_plugin_source(
         &mut rig.plugins,
-        "demo.cloud",
-        "drive",
-        None,
-        None,
-        None,
+        SourceBrowseParams {
+            plugin_id: "demo.cloud",
+            source_id: "drive",
+            folder_id: None,
+            page: None,
+            query: None,
+        },
         Instant::now(),
     );
     wait_until("back at root", || {
@@ -1265,8 +1289,7 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
     let dir = TempDir::new("cache-coherence");
     let now = Instant::now();
     let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-    let (mut plugins, _wake) =
-        PluginController::open_window(host, &[], "graphite", Vec::new(), now);
+    let (mut plugins, _wake) = PluginController::open_window(host, &[], "graphite", now);
     let mut player = support::FakePlayer::default();
     let settings = Settings::default();
     let mut catalog = CatalogController::with_stores(
@@ -1275,7 +1298,6 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
         SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
-        now,
     );
 
     let folder = dir.0.join("media");
@@ -1321,9 +1343,11 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
         &mut player,
         &settings,
         Some(&alpha_uri),
-        1,
-        true,
-        false,
+        StepOptions {
+            delta: 1,
+            wrap: true,
+            shuffle: false,
+        },
         now,
     ) {
         StepAction::OpenCatalogItem(it) => assert_ne!(it.uri, alpha_uri),
@@ -1332,10 +1356,10 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
 
     // Local UI navigation closes any plugin browse before preparing the file.
     // This must still cancel stale work without dropping the lazy row index.
-    let generation = catalog.dir_generation;
+    let generation = catalog.dir_generation();
     let _ = catalog.close_plugin_browse(&mut plugins);
-    assert_ne!(catalog.dir_generation, generation);
-    assert!(catalog.built_rows_key.is_some());
+    assert_ne!(catalog.dir_generation(), generation);
+    assert!(catalog.cache.built_rows_key.is_some());
     catalog.set_local_directory(local_dir, &plugins, Some(&sigma_uri), None);
     assert_eq!(catalog.filmstrip_index(), 0);
     assert_eq!(
@@ -1365,9 +1389,11 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
         &mut player,
         &settings,
         Some(&alpha_uri),
-        1,
-        true,
-        false,
+        StepOptions {
+            delta: 1,
+            wrap: true,
+            shuffle: false,
+        },
         now,
     ) {
         StepAction::OpenCatalogItem(it) => assert_eq!(it.name, "中文影片_Mix.mp4"),
@@ -1396,4 +1422,144 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
     }
 
     plugins.shutdown();
+}
+
+#[test]
+fn name_sort_flip_in_place_matches_full_sort_with_case_ties_and_photos() {
+    use iris_core::catalog::CatalogItem;
+    use iris_core::library::{FolderEntry, Kind};
+
+    let mut rig = CatalogRig::new("name-flip-parity");
+    let folder = rig.dir.0.join("album");
+    std::fs::create_dir_all(folder.join("sub_b")).unwrap();
+    std::fs::create_dir_all(folder.join("sub_a")).unwrap();
+    // Deliberately include case-insensitive natural-name ties plus mixed media kinds.
+    let raw_entries = vec![
+        library::Entry {
+            path: folder.join("b_2.jpg"),
+            name: "b_2.jpg".into(),
+            kind: Kind::Photo,
+            size: 20,
+            modified_secs: 20,
+        },
+        library::Entry {
+            path: folder.join("a.mp4"),
+            name: "a.mp4".into(),
+            kind: Kind::Video,
+            size: 10,
+            modified_secs: 10,
+        },
+        library::Entry {
+            path: folder.join("A.mp4"),
+            name: "A.mp4".into(),
+            kind: Kind::Video,
+            size: 11,
+            modified_secs: 11,
+        },
+        library::Entry {
+            path: folder.join("b_10.jpg"),
+            name: "b_10.jpg".into(),
+            kind: Kind::Photo,
+            size: 30,
+            modified_secs: 30,
+        },
+        library::Entry {
+            path: folder.join("c.png"),
+            name: "c.png".into(),
+            kind: Kind::Photo,
+            size: 40,
+            modified_secs: 40,
+        },
+    ];
+    let local_dir = LocalDirectory {
+        folder: Some(folder.clone()),
+        entries: raw_entries,
+        subfolders: vec![
+            FolderEntry {
+                path: folder.join("sub_b"),
+                name: "sub_b".into(),
+            },
+            FolderEntry {
+                path: folder.join("sub_a"),
+                name: "sub_a".into(),
+            },
+        ],
+    };
+    let cur = MediaUri::Local(folder.join("b_10.jpg"));
+    rig.catalog
+        .set_local_directory(local_dir, &rig.plugins, Some(&cur), cur.as_local_path());
+
+    let mut expected_asc: Vec<CatalogItem> = rig.catalog.items().to_vec();
+    let mut expected_desc = expected_asc.clone();
+    iris_core::catalog::sort_catalog_items_with_order(
+        &mut expected_asc,
+        SortBy::Name,
+        SortOrder::Asc,
+    );
+    iris_core::catalog::sort_catalog_items_with_order(
+        &mut expected_desc,
+        SortBy::Name,
+        SortOrder::Desc,
+    );
+
+    assert_eq!(rig.catalog.items(), expected_asc.as_slice());
+
+    // Flip Name Asc -> Desc (hits O(N) tie-stable reverse path).
+    rig.catalog.set_sort(
+        SortBy::Name,
+        SortOrder::Desc,
+        &rig.plugins,
+        Some(&cur),
+        cur.as_local_path(),
+    );
+    assert_eq!(
+        rig.catalog.items(),
+        expected_desc.as_slice(),
+        "Name Desc in-place reverse must match full sort including case-insensitive tie order"
+    );
+    let desc_row_items: Vec<&CatalogItem> = rig
+        .catalog
+        .rows()
+        .iter()
+        .filter_map(|r| match r {
+            DirRow::Item(it) => Some(it),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(desc_row_items, expected_desc.iter().collect::<Vec<_>>());
+    assert_eq!(
+        rig.catalog.photo_paths(),
+        &[
+            folder.join("c.png"),
+            folder.join("b_10.jpg"),
+            folder.join("b_2.jpg"),
+        ]
+    );
+    assert_eq!(rig.catalog.filmstrip_index(), 1);
+    assert_eq!(
+        rig.catalog.current_row_index(Some(&cur)),
+        rig.catalog
+            .rows()
+            .iter()
+            .position(|r| matches!(r, DirRow::Item(it) if it.uri == cur))
+    );
+
+    // Flip Name Desc -> Asc (returns bit-for-bit to expected_asc).
+    rig.catalog.set_sort(
+        SortBy::Name,
+        SortOrder::Asc,
+        &rig.plugins,
+        Some(&cur),
+        cur.as_local_path(),
+    );
+    assert_eq!(rig.catalog.items(), expected_asc.as_slice());
+    assert_eq!(
+        rig.catalog.photo_paths(),
+        &[
+            folder.join("b_2.jpg"),
+            folder.join("b_10.jpg"),
+            folder.join("c.png"),
+        ]
+    );
+    assert_eq!(rig.catalog.filmstrip_index(), 1);
 }

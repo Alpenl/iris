@@ -10,13 +10,13 @@ use std::time::{Duration, Instant};
 use futures::channel::mpsc::UnboundedReceiver;
 use iris_core::locale::UiLocale;
 use iris_core::settings::AutoUpdateMode;
+pub use iris_updater::{
+    FallbackReason as UpdaterFallbackReason, RelaunchError as UpdaterRelaunchError,
+    ReplacementCapability as UpdaterReplacementCapability, UpdaterErrorKind as UpdaterFailureKind,
+};
 use iris_updater::{
     FallbackReason, RelaunchError, StagedUpdate, UpdaterConfig, UpdaterErrorKind, UpdaterEvent,
     UpdaterHandle, UpdaterState, spawn_in_place_relaunch,
-};
-pub use iris_updater::{
-    FallbackReason as UpdaterFallbackReason, RelaunchError as UpdaterRelaunchError,
-    UpdaterErrorKind as UpdaterFailureKind,
 };
 
 pub const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 3600);
@@ -226,14 +226,22 @@ pub struct RelaunchCheck {
     result: Result<(), (UpdaterErrorKind, String)>,
 }
 
+enum RelaunchState {
+    Idle,
+    Verifying(Arc<StagedUpdate>),
+    /// Detached OS swapper has already been spawned; latch stays held until app exit
+    /// (or explicit `cancel_and_reset`) so a second click cannot launch a duplicate swapper.
+    Relaunching,
+}
+
 pub struct UpdaterController {
     state: UpdaterState,
-    pending_relaunch: Option<Arc<StagedUpdate>>,
+    relaunch: RelaunchState,
     handle: Option<UpdaterHandle>,
     rx: Option<UnboundedReceiver<UpdaterEvent>>,
     last_auto_check: Option<Instant>,
     locale: UiLocale,
-    ignore_events_until_started: bool,
+    active_job_id: Option<u64>,
 }
 
 impl UpdaterController {
@@ -241,12 +249,12 @@ impl UpdaterController {
     pub fn disabled() -> Self {
         Self {
             state: UpdaterState::Idle,
-            pending_relaunch: None,
+            relaunch: RelaunchState::Idle,
             handle: None,
             rx: None,
             last_auto_check: None,
             locale: UiLocale::default(),
-            ignore_events_until_started: false,
+            active_job_id: None,
         }
     }
 
@@ -260,12 +268,12 @@ impl UpdaterController {
         let (handle, rx) = UpdaterHandle::new(config);
         Self {
             state: UpdaterState::Idle,
-            pending_relaunch: None,
+            relaunch: RelaunchState::Idle,
             handle: Some(handle),
             rx: Some(rx),
             last_auto_check: None,
             locale: UiLocale::default(),
-            ignore_events_until_started: false,
+            active_job_id: None,
         }
     }
 
@@ -282,13 +290,14 @@ impl UpdaterController {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.pending_relaunch.is_some() || self.handle.as_ref().is_some_and(UpdaterHandle::is_busy)
+        !matches!(self.relaunch, RelaunchState::Idle)
+            || self.handle.as_ref().is_some_and(UpdaterHandle::is_busy)
     }
 
     /// Triggers an update check when `manual` is true or when `mode != Off` and at least
     /// [`AUTO_CHECK_INTERVAL`] has elapsed since the previous automatic check.
     pub fn check_for_updates(&mut self, manual: bool, mode: AutoUpdateMode, now: Instant) -> bool {
-        if self.pending_relaunch.is_some() {
+        if !matches!(self.relaunch, RelaunchState::Idle) {
             return false;
         }
         let Some(ref handle) = self.handle else {
@@ -309,18 +318,21 @@ impl UpdaterController {
             }
         }
         let auto_download = mode == AutoUpdateMode::AutoDownload;
-        let started = handle.start_check(manual, auto_download);
-        if started {
-            self.ignore_events_until_started = false;
-            if !manual {
-                self.last_auto_check = Some(now);
-            }
+        let Some(job_id) = handle.start_check(manual, auto_download) else {
+            return false;
+        };
+        self.active_job_id = Some(job_id);
+        if !manual {
+            self.last_auto_check = Some(now);
         }
-        started
+        true
     }
 
     /// Starts downloading & staging a previously discovered update (`Available` or retryable `Error`).
     pub fn download_available(&mut self) -> bool {
+        if !matches!(self.relaunch, RelaunchState::Idle) {
+            return false;
+        }
         let Some(ref handle) = self.handle else {
             return false;
         };
@@ -335,22 +347,25 @@ impl UpdaterController {
         let Some(info) = candidate else {
             return false;
         };
-        let started = handle.start_download(info);
-        if started {
-            self.ignore_events_until_started = false;
-        }
-        started
+        let Some(job_id) = handle.start_download(info) else {
+            return false;
+        };
+        self.active_job_id = Some(job_id);
+        true
     }
 
     /// Applies an incoming worker event onto `self.state` and computes minimal UI invalidations.
     pub fn apply_event(&mut self, event: UpdaterEvent) -> UpdaterTransition {
-        if self.ignore_events_until_started {
+        let UpdaterEvent::StateChanged {
+            job_id,
+            state: next,
+        } = event;
+        if self.active_job_id != Some(job_id) {
             return UpdaterTransition::default();
         }
-        let UpdaterEvent::StateChanged(next) = event;
         let state_changed = self.state != next;
-        if state_changed {
-            self.pending_relaunch = None;
+        if state_changed && matches!(self.relaunch, RelaunchState::Verifying(_)) {
+            self.relaunch = RelaunchState::Idle;
         }
         let titlebar_visible_changed =
             state_changed && (shows_in_titlebar(&self.state) || shows_in_titlebar(&next));
@@ -367,13 +382,9 @@ impl UpdaterController {
                 },
                 false,
             )),
-            UpdaterState::Available {
-                info,
-                can_replace_in_place,
-                ..
-            } => {
+            UpdaterState::Available { info, replacement } => {
                 let ver = &info.version;
-                let msg = if *can_replace_in_place {
+                let msg = if replacement.can_replace_in_place() {
                     match loc {
                         UiLocale::ZhHans => {
                             format!("发现新版本 v{ver}，可在标题栏或设置中一键下载更新")
@@ -395,11 +406,10 @@ impl UpdaterController {
             UpdaterState::ReadyToRestart {
                 info,
                 staged,
-                can_replace_in_place,
-                ..
+                replacement,
             } => {
                 let ver = &info.version;
-                let msg = if *can_replace_in_place {
+                let msg = if replacement.can_replace_in_place() {
                     if staged.used_delta {
                         match loc {
                             UiLocale::ZhHans => {
@@ -454,8 +464,8 @@ impl UpdaterController {
     /// without emitting duplicate toasts.
     pub fn mirror_state(&mut self, next: UpdaterState) -> UpdaterTransition {
         let state_changed = self.state != next;
-        if state_changed {
-            self.pending_relaunch = None;
+        if state_changed && matches!(self.relaunch, RelaunchState::Verifying(_)) {
+            self.relaunch = RelaunchState::Idle;
         }
         let titlebar_visible_changed =
             state_changed && (shows_in_titlebar(&self.state) || shows_in_titlebar(&next));
@@ -485,7 +495,7 @@ impl UpdaterController {
                 .into());
         };
         let staged = Arc::new(staged.clone());
-        self.pending_relaunch = Some(staged.clone());
+        self.relaunch = RelaunchState::Verifying(staged.clone());
         Ok(move || RelaunchCheck {
             result: staged.verify_for_handoff(),
             staged,
@@ -493,63 +503,96 @@ impl UpdaterController {
     }
 
     /// A cancelled or superseded request must never reveal a path or quit.
-    pub fn finish_relaunch(&mut self, checked: RelaunchCheck) -> Option<UpdateApplyAction> {
-        if !Arc::ptr_eq(self.pending_relaunch.as_ref()?, &checked.staged) {
-            return None;
+    pub fn finish_relaunch(
+        &mut self,
+        checked: RelaunchCheck,
+    ) -> Option<(UpdateApplyAction, UpdaterTransition)> {
+        match &self.relaunch {
+            RelaunchState::Verifying(expected) if Arc::ptr_eq(expected, &checked.staged) => {}
+            _ => return None,
         }
-        self.pending_relaunch = None;
         let loc = self.locale;
         let UpdaterState::ReadyToRestart {
             info,
             staged,
-            can_replace_in_place,
-            fallback_reason,
+            replacement,
         } = &self.state
         else {
+            self.relaunch = RelaunchState::Idle;
             return None;
         };
         if let Err((kind, message)) = checked.result {
+            self.relaunch = RelaunchState::Idle;
+            self.active_job_id = None;
             let toast = loc.pick(
                 "已下载的更新包未通过复核，请重新下载。当前应用未更改。",
                 "The downloaded update failed verification. Download it again. The current app is unchanged.",
             );
-            self.state = UpdaterState::Error {
+            let next = UpdaterState::Error {
                 kind,
                 message,
                 retry_info: Some(info.clone()),
                 manual: true,
             };
-            return Some(UpdateApplyAction::Unavailable(toast.into()));
+            let titlebar_visible_changed =
+                shows_in_titlebar(&self.state) || shows_in_titlebar(&next);
+            self.state = next;
+            return Some((
+                UpdateApplyAction::Unavailable(toast.into()),
+                UpdaterTransition {
+                    titlebar_visible_changed,
+                    state_changed: true,
+                    toast: None,
+                },
+            ));
         }
-        if !can_replace_in_place {
-            return Some(UpdateApplyAction::RevealStaged {
-                path: staged.payload_path.clone(),
-                reason: fallback_reason
-                    .as_ref()
-                    .map(|r| format_fallback_reason(loc, r))
-                    .unwrap_or_else(|| {
-                        loc.pick(
-                            "已定位下载完成的更新包，请手动完成替换",
-                            "Update package revealed; please replace the app manually",
-                        )
-                        .into()
-                    }),
-            });
+        if !replacement.can_replace_in_place() {
+            self.relaunch = RelaunchState::Idle;
+            return Some((
+                UpdateApplyAction::RevealStaged {
+                    path: staged.payload_path.clone(),
+                    reason: replacement
+                        .fallback_reason()
+                        .map(|r| format_fallback_reason(loc, r))
+                        .unwrap_or_else(|| {
+                            loc.pick(
+                                "已定位下载完成的更新包，请手动完成替换",
+                                "Update package revealed; please replace the app manually",
+                            )
+                            .into()
+                        }),
+                },
+                UpdaterTransition::default(),
+            ));
         }
         let Some(ref handle) = self.handle else {
-            return Some(UpdateApplyAction::Unavailable(
-                loc.pick("更新服务未启用", "Update service is disabled")
-                    .into(),
+            self.relaunch = RelaunchState::Idle;
+            return Some((
+                UpdateApplyAction::Unavailable(
+                    loc.pick("更新服务未启用", "Update service is disabled")
+                        .into(),
+                ),
+                UpdaterTransition::default(),
             ));
         };
-        Some(
-            match spawn_in_place_relaunch(&handle.config().install_target, staged) {
-                Ok(()) => UpdateApplyAction::SpawnedInPlace {
-                    version: info.version.clone(),
-                },
-                Err(err) => UpdateApplyAction::Unavailable(format_relaunch_error(loc, &err)),
-            },
-        )
+        match spawn_in_place_relaunch(&handle.config().install_target, staged) {
+            Ok(()) => {
+                self.relaunch = RelaunchState::Relaunching;
+                Some((
+                    UpdateApplyAction::SpawnedInPlace {
+                        version: info.version.clone(),
+                    },
+                    UpdaterTransition::default(),
+                ))
+            }
+            Err(err) => {
+                self.relaunch = RelaunchState::Idle;
+                Some((
+                    UpdateApplyAction::Unavailable(format_relaunch_error(loc, &err)),
+                    UpdaterTransition::default(),
+                ))
+            }
+        }
     }
 
     pub fn shutdown(&self) {
@@ -559,15 +602,20 @@ impl UpdaterController {
     }
 
     /// Cancels any active check/download worker and synchronously resets updater state to `Idle`,
-    /// ignoring any stale in-flight events already queued before cancellation. Returns whether the
-    /// visible updater state changed.
+    /// fencing out any stale in-flight events already queued before cancellation. Returns whether
+    /// the visible updater state changed.
     pub fn cancel_and_reset(&mut self) -> bool {
         self.shutdown();
-        self.pending_relaunch = None;
-        self.ignore_events_until_started = true;
+        self.relaunch = RelaunchState::Idle;
+        self.active_job_id = None;
         let dirty = !matches!(self.state, UpdaterState::Idle);
         self.state = UpdaterState::Idle;
         dirty
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_active_job_id_for_test(&mut self, job_id: Option<u64>) {
+        self.active_job_id = job_id;
     }
 }
 
@@ -587,11 +635,13 @@ mod tests {
 
     use iris_core::settings::AutoUpdateMode;
     use iris_updater::{
-        InstallTargetKind, ReleaseUpdateInfo, StagedUpdate, TargetAssetKind, UpdaterConfig,
-        UpdaterEvent, UpdaterState,
+        FallbackReason, InstallTargetKind, ReleaseUpdateInfo, ReplacementCapability, StagedUpdate,
+        TargetAssetKind, UpdaterConfig, UpdaterEvent, UpdaterState,
     };
 
-    use super::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterController};
+    use super::{
+        AUTO_CHECK_INTERVAL, RelaunchState, UpdateApplyAction, UpdaterController, UpdaterTransition,
+    };
 
     static APP_UPDATER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -647,29 +697,35 @@ mod tests {
         std::fs::create_dir(&staging_dir).unwrap();
         let mut staged = StagedUpdate {
             version: "0.0.5".into(),
-            tag: "v0.0.5".into(),
-            html_url: info.html_url.clone(),
             kind: TargetAssetKind::WindowsSetupExe,
             staging_dir: staging_dir.clone(),
             payload_path: staging_dir.join("installer.exe"),
+            payload_sha256: "9b8db510ef42b8ed54a3712636fda55a4f8cfcd5493e20b74ab00cd4f3979f2d"
+                .into(),
             used_delta: false,
             deleted_rel_paths: Vec::new(),
         };
         std::fs::write(&staged.payload_path, b"MZ").unwrap();
+        let active_job_id = ctrl.active_job_id.expect("check started job 1");
         // Background check transitions that never appear in the titlebar must not trigger titlebar repaints.
-        let hidden = ctrl.apply_event(UpdaterEvent::StateChanged(UpdaterState::Checking {
-            manual: false,
-        }));
+        let hidden = ctrl.apply_event(UpdaterEvent::StateChanged {
+            job_id: active_job_id,
+            state: UpdaterState::Checking { manual: false },
+        });
         assert!(!hidden.titlebar_visible_changed);
         assert!(hidden.state_changed);
 
         let ready = UpdaterState::ReadyToRestart {
             info: info.clone(),
             staged: staged.clone(),
-            can_replace_in_place: false,
-            fallback_reason: Some("只读测试目录".into()),
+            replacement: ReplacementCapability::Manual(FallbackReason::Custom(
+                "只读测试目录".into(),
+            )),
         };
-        let delta = ctrl.apply_event(UpdaterEvent::StateChanged(ready.clone()));
+        let delta = ctrl.apply_event(UpdaterEvent::StateChanged {
+            job_id: active_job_id,
+            state: ready.clone(),
+        });
         assert!(delta.titlebar_visible_changed);
         assert!(delta.state_changed);
         assert!(delta.toast.is_some());
@@ -683,10 +739,13 @@ mod tests {
         assert!(ctrl.is_busy());
         assert_eq!(
             ctrl.finish_relaunch(verify()),
-            Some(UpdateApplyAction::RevealStaged {
-                path: staged.payload_path.clone(),
-                reason: "只读测试目录".into(),
-            })
+            Some((
+                UpdateApplyAction::RevealStaged {
+                    path: staged.payload_path.clone(),
+                    reason: "只读测试目录".into(),
+                },
+                UpdaterTransition::default(),
+            ))
         );
         assert!(!ctrl.is_busy());
 
@@ -695,18 +754,31 @@ mod tests {
         staged.kind = TargetAssetKind::MacAppZip;
         staged.payload_path = staging_dir.join("extracted/Iris.app");
         std::fs::create_dir_all(&staged.payload_path).unwrap();
-        for can_replace_in_place in [false, true] {
+        for replacement in [
+            ReplacementCapability::Manual(FallbackReason::UnsupportedPlatform),
+            ReplacementCapability::InPlace,
+        ] {
+            ctrl.set_active_job_id_for_test(Some(99));
             ctrl.mirror_state(UpdaterState::ReadyToRestart {
                 info: info.clone(),
                 staged: staged.clone(),
-                can_replace_in_place,
-                fallback_reason: None,
+                replacement,
             });
             let verify = ctrl.prepare_relaunch().unwrap();
+            let (action, tr) = ctrl.finish_relaunch(verify()).expect("relaunch outcome");
             assert!(matches!(
-                ctrl.finish_relaunch(verify()),
-                Some(UpdateApplyAction::Unavailable(msg)) if !msg.is_empty()
+                action,
+                UpdateApplyAction::Unavailable(msg) if !msg.is_empty()
             ));
+            assert_eq!(
+                tr,
+                UpdaterTransition {
+                    titlebar_visible_changed: true,
+                    state_changed: true,
+                    toast: None,
+                }
+            );
+            assert_eq!(ctrl.active_job_id, None);
             assert!(matches!(
                 ctrl.state(),
                 UpdaterState::Error {
@@ -723,6 +795,15 @@ mod tests {
             ctrl.download_available(),
             "retry must schedule a new download"
         );
+        // Once a swapper is spawned (`Relaunching`), `is_busy()` remains latched and duplicate
+        // relaunch/check/download requests are blocked until `cancel_and_reset()`.
+        ctrl.relaunch = RelaunchState::Relaunching;
+        assert!(ctrl.is_busy());
+        assert!(ctrl.prepare_relaunch().is_err());
+        assert!(!ctrl.check_for_updates(true, AutoUpdateMode::AutoDownload, t0));
+        assert!(!ctrl.download_available());
+        assert!(ctrl.cancel_and_reset());
+        assert!(!ctrl.is_busy());
         ctrl.shutdown();
         std::fs::remove_dir_all(staging_dir).unwrap();
         wait_for_app_updater_idle();
@@ -749,50 +830,182 @@ mod tests {
         assert!(!ctrl.cancel_and_reset());
         let t0 = Instant::now();
         assert!(ctrl.check_for_updates(true, AutoUpdateMode::Off, t0));
-        let delta = ctrl.apply_event(UpdaterEvent::StateChanged(UpdaterState::Downloading {
-            info: ReleaseUpdateInfo {
-                version: "0.0.5".into(),
-                tag: "v0.0.5".into(),
-                html_url: "https://example.invalid/v0.0.5".into(),
-                notes: String::new(),
-                published_at: None,
-                asset: None,
-                delta: None,
+        let job1 = ctrl.active_job_id.expect("job 1 active");
+        let delta = ctrl.apply_event(UpdaterEvent::StateChanged {
+            job_id: job1,
+            state: UpdaterState::Downloading {
+                info: ReleaseUpdateInfo {
+                    version: "0.0.5".into(),
+                    tag: "v0.0.5".into(),
+                    html_url: "https://example.invalid/v0.0.5".into(),
+                    notes: String::new(),
+                    published_at: None,
+                    asset: None,
+                    delta: None,
+                },
+                downloaded_bytes: 512,
+                total_bytes: Some(1024),
+                is_delta: false,
             },
-            downloaded_bytes: 512,
-            total_bytes: Some(1024),
-            is_delta: false,
-        }));
+        });
         assert!(delta.state_changed);
         assert!(delta.titlebar_visible_changed);
 
         // Turning auto-update off cancels the active job and resets to Idle immediately.
         assert!(ctrl.cancel_and_reset());
         assert_eq!(*ctrl.state(), UpdaterState::Idle);
+        assert_eq!(ctrl.active_job_id, None);
         assert!(!ctrl.cancel_and_reset());
 
-        // Any stale progress event queued before cancellation is ignored until next check starts.
-        let stale = ctrl.apply_event(UpdaterEvent::StateChanged(UpdaterState::Checking {
-            manual: true,
-        }));
+        // Any stale progress event queued before cancellation is dropped while idle.
+        let stale = ctrl.apply_event(UpdaterEvent::StateChanged {
+            job_id: job1,
+            state: UpdaterState::Checking { manual: true },
+        });
         assert!(!stale.state_changed);
         assert_eq!(*ctrl.state(), UpdaterState::Idle);
 
         // Wait for the cancelled singleton AppUpdater worker thread to unwind before re-checking.
         wait_for_app_updater_idle();
 
-        // Starting a new manual check re-enables state transitions.
+        // Starting Job #2 advances active_job_id; stale Job #1 UpToDate/Error buffered in `rx`
+        // BEFORE draining must still be dropped instead of overwriting Job #2.
         assert!(ctrl.check_for_updates(true, AutoUpdateMode::Off, t0));
-        let fresh = ctrl.apply_event(UpdaterEvent::StateChanged(UpdaterState::Checking {
-            manual: true,
-        }));
+        let job2 = ctrl.active_job_id.expect("job 2 active");
+        assert!(job2 > job1);
+
+        let stale_up_to_date = ctrl.apply_event(UpdaterEvent::StateChanged {
+            job_id: job1,
+            state: UpdaterState::UpToDate {
+                current_version: "0.0.4".into(),
+                manual: true,
+            },
+        });
+        assert!(!stale_up_to_date.state_changed);
+        assert!(stale_up_to_date.toast.is_none());
+        assert_eq!(*ctrl.state(), UpdaterState::Idle);
+
+        let stale_err = ctrl.apply_event(UpdaterEvent::StateChanged {
+            job_id: job1,
+            state: UpdaterState::Error {
+                kind: iris_updater::UpdaterErrorKind::CheckFailed,
+                message: "stale failure".into(),
+                retry_info: None,
+                manual: true,
+            },
+        });
+        assert!(!stale_err.state_changed);
+        assert!(stale_err.toast.is_none());
+        assert_eq!(*ctrl.state(), UpdaterState::Idle);
+
+        let fresh = ctrl.apply_event(UpdaterEvent::StateChanged {
+            job_id: job2,
+            state: UpdaterState::Checking { manual: true },
+        });
         assert!(fresh.state_changed);
         assert!(matches!(
             ctrl.state(),
             UpdaterState::Checking { manual: true }
         ));
+
+        // Non-WouldBlock spawn failure tagged with the active job_id is delivered (not swallowed).
+        let spawn_err = ctrl.apply_event(UpdaterEvent::StateChanged {
+            job_id: job2,
+            state: UpdaterState::Error {
+                kind: iris_updater::UpdaterErrorKind::SpawnCheckThread,
+                message: "os thread limit".into(),
+                retry_info: None,
+                manual: true,
+            },
+        });
+        assert!(spawn_err.state_changed);
+        assert!(matches!(spawn_err.toast, Some((_, true))));
+        assert!(matches!(
+            ctrl.state(),
+            UpdaterState::Error {
+                kind: iris_updater::UpdaterErrorKind::SpawnCheckThread,
+                ..
+            }
+        ));
         ctrl.shutdown();
         wait_for_app_updater_idle();
+    }
+
+    #[test]
+    fn buffered_job1_events_in_rx_are_dropped_after_cancel_and_job2_start() {
+        let _serial = APP_UPDATER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        wait_for_app_updater_idle();
+        let mut ctrl = UpdaterController::with_config(UpdaterConfig {
+            current_version: "invalid-semver".into(),
+            latest_json_url: String::new(),
+            github_api_latest_url: String::new(),
+            updates_root: None,
+            install_target: InstallTargetKind::Unsupported {
+                reason: iris_updater::FallbackReason::UnsupportedPlatform,
+            },
+            platform_target: None,
+            allow_loopback_http: false,
+            manifest_keys: Vec::new(),
+        });
+        let mut rx = ctrl.take_receiver().expect("receiver");
+        let t0 = Instant::now();
+
+        // Job #1 runs to completion and buffers Checking + Error(InvalidCurrentVersion) in `rx`,
+        // without the UI having drained `rx` yet.
+        assert!(ctrl.check_for_updates(true, AutoUpdateMode::Off, t0));
+        let job1 = ctrl.active_job_id.expect("job 1 active");
+        wait_for_app_updater_idle();
+
+        // User resets (e.g. AutoUpdateMode::Off) and immediately starts manual Job #2 before `rx` drains.
+        assert!(!ctrl.cancel_and_reset());
+        assert!(ctrl.check_for_updates(true, AutoUpdateMode::Off, t0));
+        let job2 = ctrl.active_job_id.expect("job 2 active");
+        assert!(job2 > job1);
+        wait_for_app_updater_idle();
+
+        let mut dropped_job1 = 0usize;
+        let mut applied_job2 = 0usize;
+        while let Ok(event) = rx.try_recv() {
+            let UpdaterEvent::StateChanged { job_id, .. } = &event;
+            let id = *job_id;
+            let tr = ctrl.apply_event(event);
+            if id == job1 {
+                assert!(
+                    !tr.state_changed && tr.toast.is_none(),
+                    "buffered job 1 event must be dropped after job 2 starts"
+                );
+                dropped_job1 += 1;
+            } else {
+                assert_eq!(id, job2);
+                assert!(tr.state_changed);
+                applied_job2 += 1;
+            }
+        }
+        assert!(dropped_job1 >= 2, "expected buffered job 1 events in rx");
+        assert!(applied_job2 >= 2, "expected job 2 events in rx");
+        assert!(matches!(
+            ctrl.state(),
+            UpdaterState::Error {
+                kind: iris_updater::UpdaterErrorKind::InvalidCurrentVersion,
+                manual: true,
+                ..
+            }
+        ));
+
+        // Disabled controller with no active job drops stray events cleanly.
+        let mut disabled = UpdaterController::disabled();
+        let ignored = disabled.apply_event(UpdaterEvent::StateChanged {
+            job_id: 1,
+            state: UpdaterState::UpToDate {
+                current_version: "0.0.4".into(),
+                manual: true,
+            },
+        });
+        assert!(!ignored.state_changed);
+        assert!(ignored.toast.is_none());
+        assert_eq!(*disabled.state(), UpdaterState::Idle);
     }
 
     #[test]

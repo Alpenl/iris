@@ -59,6 +59,20 @@ impl FileVersion {
         }
     }
 
+    /// Match any local regular file (without photo-extension filtering) against a cached snapshot.
+    pub(crate) fn read_any(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            Self::from_metadata(&std::fs::symlink_metadata(path).ok()?)
+        }
+        #[cfg(not(unix))]
+        {
+            let file =
+                crate::fs_util::retry_sharing_violation(|| std::fs::File::open(path)).ok()?;
+            Self::from_file(&file, &file.metadata().ok()?)
+        }
+    }
+
     /// Verify the open handle itself. Checking only the pathname before
     /// and after a read would miss a temporary replacement during the open.
     pub fn matches_file(&self, file: &std::fs::File) -> bool {
@@ -67,6 +81,12 @@ impl FileVersion {
             .and_then(|meta| Self::from_file(file, &meta))
             .as_ref()
             == Some(self)
+    }
+
+    /// Take identity from the same handle that supplies file contents, not a second
+    /// lookup of a path which may have been replaced in the meantime.
+    pub(crate) fn from_file_any(file: &std::fs::File, meta: &std::fs::Metadata) -> Option<Self> {
+        Self::from_file(file, meta)
     }
 
     /// Take identity from the same handle that supplies EXIF, not a second

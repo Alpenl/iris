@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::logging;
@@ -16,7 +16,7 @@ use super::super::WindowShell;
 use super::super::kit::form::{segmented, setting_row};
 use super::super::kit::{
     Button, ButtonSize, ButtonVariant, bordered_button, ellipsis_text, hbetween, hstack,
-    section_label, tab_strip_item, vstack,
+    section_label, vstack,
 };
 use super::super::state::GeneralView;
 use super::super::strings::settings as s_str;
@@ -44,29 +44,6 @@ impl WindowShell {
         }
         self.notify_ui(cx);
     }
-}
-
-fn render_view_tabs(
-    model: &Entity<WindowShell>,
-    current: GeneralView,
-    loc: UiLocale,
-    t: ThemeTokens,
-    cx: &App,
-) -> Div {
-    super::sub_view_strip_container(t).children(VIEWS.into_iter().map(|view| {
-        tab_strip_item(
-            ("general-view", view as usize),
-            s_str::general_view_label(loc, view),
-            None,
-            view == current,
-            t,
-            cx,
-        )
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(model_listener(model, move |this, _, w, cx| {
-            this.show_general_view(view, w, cx);
-        }))
-    }))
 }
 
 fn language_section(
@@ -172,6 +149,7 @@ fn reveal_path_row(
     btn_id: &'static str,
     title: &'static str,
     target: Option<PathBuf>,
+    flush_logs: bool,
     loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
@@ -200,6 +178,9 @@ fn reveal_path_row(
                     d.child(
                         bordered_button(btn_id, reveal_in_file_manager_label(loc), false, t)
                             .on_click(move |_, _, cx| {
+                                if flush_logs {
+                                    logging::flush();
+                                }
                                 if p.exists() {
                                     cx.reveal_path(&p);
                                 } else if let Some(parent) = p.parent() {
@@ -265,7 +246,7 @@ fn data_section(
         .into_iter()
         .filter_map(|(id, title, path, status)| {
             let path = path?;
-            let row = reveal_path_row(id, title, Some(path), loc, t, cx);
+            let row = reveal_path_row(id, title, Some(path), true, loc, t, cx);
             let notice = s_str::log_write_notice(loc, status);
             Some(row.when_some(notice, |row, message| {
                 let active = status.is_none_or(|s| s.last_write_failed);
@@ -320,7 +301,14 @@ fn data_section(
     )
     .on_click(model_listener(model, |this, _, _, cx| {
         if this.confirm_destructive("clear-progress", cx) {
-            let n = this.app.clear_progress();
+            let n = match this.app.clear_progress() {
+                Ok(n) => n,
+                Err(err) => {
+                    log::warn!("clearing playback progress failed: {err}");
+                    this.show_toast(s_str::clear_progress_failed(this.ui_locale()), cx);
+                    return;
+                }
+            };
             if n > 0 {
                 let wid = this.window_id;
                 cx.defer(move |cx| {
@@ -346,6 +334,7 @@ fn data_section(
                     "reveal-cfg",
                     s_str::config_dir_title(loc),
                     settings_path(),
+                    false,
                     loc,
                     t,
                     cx,
@@ -426,6 +415,19 @@ pub(super) fn settings_general(
 
     vstack(14.)
         .w_full()
-        .child(render_view_tabs(model, view, loc, t, cx))
+        .child(super::render_sub_view_tabs(
+            model,
+            super::SubViewTabStrip {
+                id_prefix: "general-view",
+                views: &VIEWS,
+                current: view,
+                view_ix: |v| v as usize,
+                on_select: WindowShell::show_general_view,
+            },
+            |v| s_str::general_view_label(loc, v),
+            |_| None,
+            t,
+            cx,
+        ))
         .child(page)
 }

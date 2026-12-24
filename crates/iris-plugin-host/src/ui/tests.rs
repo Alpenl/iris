@@ -62,6 +62,23 @@ fn wait(mut check: impl FnMut() -> bool) {
     }
 }
 
+fn activate_ws(ws: &mut WindowSession, id: &str) {
+    wait(|| {
+        ws.poll();
+        ws.list().iter().any(|p| {
+            p.id == id
+                && p.enabled
+                && matches!(
+                    p.status,
+                    crate::hub::PluginStatus::Dormant
+                        | crate::hub::PluginStatus::Loading
+                        | crate::hub::PluginStatus::Ready
+                )
+        })
+    });
+    ws.activate_plugin(id).unwrap();
+}
+
 fn build_plugin_zip(id: &str, perms: &[Capability], wat_src: &str) -> Vec<u8> {
     let wasm = wat::parse_str(wat_src).expect("valid WAT");
     let manifest = serde_json::json!({
@@ -126,19 +143,22 @@ fn clearing_lut_rejects_late_preparation_with_or_without_an_applied_filter() {
         let key = ("plugin".into(), "lut".into());
         let other = ("other".into(), "lut".into());
         let track = ("plugin".into(), "track:subtitle".into());
-        state.pending.insert(key.clone(), Id(1));
-        state.pending.insert(other.clone(), Id(2));
-        state.pending.insert(track.clone(), Id(3));
+        {
+            let mut ready = state.ready.lock().unwrap();
+            ready.insert_pending_for_test(key.clone(), Id(1), false);
+            ready.insert_pending_for_test(other.clone(), Id(2), false);
+            ready.insert_pending_for_test(track.clone(), Id(3), false);
+        }
 
         assert_eq!(state.cancel_lut("plugin"), applied_owner == Some("plugin"));
         assert!(
-            !state.finish_job(&key, Id(1)),
+            !state.ready.lock().unwrap().finish_job(&key, Id(1)),
             "cleared LUT must never apply"
         );
         // Keep native ownership until the caller successfully clears the filter.
         assert_eq!(state.lut_owner.as_deref(), applied_owner);
-        assert!(state.finish_job(&other, Id(2)));
-        assert!(state.finish_job(&track, Id(3)));
+        assert!(state.ready.lock().unwrap().finish_job(&other, Id(2)));
+        assert!(state.ready.lock().unwrap().finish_job(&track, Id(3)));
     }
 }
 
@@ -146,12 +166,20 @@ fn clearing_lut_rejects_late_preparation_with_or_without_an_applied_filter() {
 fn a_late_cleared_lut_cannot_consume_a_newer_preparation() {
     let mut state = EnhancementState::new(Generation::default());
     let key = ("plugin".into(), "lut".into());
-    state.pending.insert(key.clone(), Id(1));
+    state
+        .ready
+        .lock()
+        .unwrap()
+        .insert_pending_for_test(key.clone(), Id(1), false);
     assert!(!state.cancel_lut("plugin"));
-    state.pending.insert(key.clone(), Id(2));
-    assert!(!state.finish_job(&key, Id(1)));
-    assert!(state.finish_job(&key, Id(2)));
-    assert!(!state.finish_job(&key, Id(2)));
+    state
+        .ready
+        .lock()
+        .unwrap()
+        .insert_pending_for_test(key.clone(), Id(2), false);
+    assert!(!state.ready.lock().unwrap().finish_job(&key, Id(1)));
+    assert!(state.ready.lock().unwrap().finish_job(&key, Id(2)));
+    assert!(!state.ready.lock().unwrap().finish_job(&key, Id(2)));
 }
 
 #[test]
@@ -180,7 +208,7 @@ fn retained_thumbnail_releases_lease_on_none_and_holds_until_drop_on_some() {
 fn bounded_poll_enforces_action_limits_rearms_wake_and_drops_stale_generations() {
     let dir = TestDir::new("bounded-poll");
     let resources = Resources::new().unwrap();
-    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+    let mut installer = Installer::for_test_dir(&dir.0, resources.ledger.clone());
 
     // Emit 40 `TogglePlayback` commands in one guest response (> POLL_ACTION_LIMIT = 32).
     let reply = serde_json::to_string(&iris_api::v2::Reply::Ok {
@@ -200,6 +228,7 @@ fn bounded_poll_enforces_action_limits_rearms_wake_and_drops_stale_generations()
                 digest: pkg.digest,
                 grants: pkg.manifest.permissions.into_iter().collect(),
                 network: pkg.manifest.network,
+                subtitle_transfer: None,
                 previous: None,
             },
         )
@@ -220,19 +249,14 @@ fn bounded_poll_enforces_action_limits_rearms_wake_and_drops_stale_generations()
     .unwrap();
     let (client, mut wake_rx) = hub.open_window(Generation::default(), None).unwrap();
     let mut session = WindowSession::new(client, None);
+    activate_ws(&mut session, "test.burst");
 
     // `WindowOpened` emits 40 `toggle_playback` commands (> POLL_ACTION_LIMIT = 32).
-    let mut first_batch = 0;
-    wait(|| {
-        let r = session.poll();
-        if !r.actions.is_empty() {
-            first_batch = r.actions.len();
-            true
-        } else {
-            false
-        }
-    });
-    assert_eq!(first_batch, POLL_ACTION_LIMIT);
+    wait(|| session.client.queued_commands() == 40);
+    while wake_rx.try_recv().is_ok() {}
+    let first = session.poll();
+    assert_eq!(first.actions.len(), POLL_ACTION_LIMIT);
+    drop(first);
     // Remaining 8 commands stayed in Inbox and re-armed `wake_rx`!
     assert!(
         futures::executor::block_on(async { futures::poll!(wake_rx.next()) }).is_ready(),
@@ -244,10 +268,10 @@ fn bounded_poll_enforces_action_limits_rearms_wake_and_drops_stale_generations()
         a.kind,
         ActionKind::Player(iris_core::player::Command::TogglePlayback)
     )));
-    while wake_rx.try_recv().is_ok() {}
 
-    // Trigger another burst, wait for wake notification (commands queued in Inbox),
-    // then advance media BEFORE polling -> stale generation must be dropped!
+    // Lifecycle and command notifications share a coalescing wake. Draining
+    // the channel does not clear the inbox's wake_pending bit. Wait for the
+    // actual batch before invalidating its generation.
     let sent = session.send_to(
         "test.burst",
         HostEvent::Command {
@@ -256,7 +280,7 @@ fn bounded_poll_enforces_action_limits_rearms_wake_and_drops_stale_generations()
         },
     );
     assert!(sent.notices.is_empty());
-    wait(|| wake_rx.try_recv().is_ok());
+    wait(|| session.client.queued_commands() == 40);
     session.advance_media().unwrap();
     let after_advance = session.poll();
     assert!(
@@ -272,7 +296,7 @@ fn bounded_poll_enforces_action_limits_rearms_wake_and_drops_stale_generations()
 fn window_session_registers_and_clears_active_stream_on_open_failure_switch_stop_and_close() {
     let dir = TestDir::new("stream-lifecycle");
     let resources = Resources::new().unwrap();
-    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+    let mut installer = Installer::for_test_dir(&dir.0, resources.ledger.clone());
 
     let timeline_reply = serde_json::to_string(&iris_api::v2::Reply::Ok {
         ok: vec![iris_api::v2::HostCommand::SetTimelineMeta {
@@ -301,6 +325,7 @@ fn window_session_registers_and_clears_active_stream_on_open_failure_switch_stop
                 digest: pkg.digest,
                 grants: pkg.manifest.permissions.into_iter().collect(),
                 network: pkg.manifest.network,
+                subtitle_transfer: None,
                 previous: None,
             },
         )
@@ -321,6 +346,7 @@ fn window_session_registers_and_clears_active_stream_on_open_failure_switch_stop
     .unwrap();
     let (client, _) = hub.open_window(Generation::default(), None).unwrap();
     let mut ws = WindowSession::new(client, None);
+    activate_ws(&mut ws, "test.stream");
     let mut timeline_req = None;
     wait(|| {
         let r = ws.poll();
@@ -528,6 +554,7 @@ fn attachment_preparation_enforces_format_owner_quota_and_holds_ledger_until_ext
         resources,
         cancel: HttpCancel::default(),
         attachments: Arc::new(AttachmentRegistry::default()),
+        standby_gate: Arc::new(crate::runtime::StandbyGate::default()),
     };
     let run = |task, blobs: &BTreeMap<u64, Arc<Blob>>| {
         let context = TaskContext {
@@ -922,6 +949,7 @@ fn install_approved(installer: &mut Installer, zip_bytes: &[u8]) {
                 digest: pkg.digest,
                 grants: pkg.manifest.permissions.into_iter().collect(),
                 network: pkg.manifest.network,
+                subtitle_transfer: None,
                 previous: None,
             },
         )
@@ -934,7 +962,7 @@ fn non_selected_set_theme_is_not_dirty_and_selected_clear_does_not_fallback_to_m
 
     let dir = TestDir::new("theme-slot-isolation");
     let resources = Resources::new().unwrap();
-    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+    let mut installer = Installer::for_test_dir(&dir.0, resources.ledger.clone());
 
     let theme_a0 = UiThemeSpec {
         name: Some("Alpha Manifest".into()),
@@ -1010,6 +1038,9 @@ fn non_selected_set_theme_is_not_dirty_and_selected_clear_does_not_fallback_to_m
     .unwrap();
     let (client, mut wake_rx) = hub.open_window(Generation::default(), None).unwrap();
     let mut ws = WindowSession::new(client, Some("test.theme-a".into()));
+    for id in ["test.theme-a", "test.theme-b", "test.no-theme"] {
+        activate_ws(&mut ws, id);
+    }
 
     wait(|| {
         ws.poll();
@@ -1051,12 +1082,18 @@ fn non_selected_set_theme_is_not_dirty_and_selected_clear_does_not_fallback_to_m
         .notices
         .is_empty()
     );
-    wait(|| wake_rx.try_recv().is_ok());
-    let report = ws.poll();
-    assert!(
-        !report.dirty.theme,
-        "non-selected plugin SetTheme must not set dirty.theme"
-    );
+    // The same wake channel also carries lifecycle updates. Observe the
+    // report which actually applies this command, checking every prior poll.
+    wait(|| {
+        if wake_rx.try_recv().is_err() {
+            return false;
+        }
+        assert!(
+            !ws.poll().dirty.theme,
+            "non-selected plugin SetTheme must not set dirty.theme"
+        );
+        ws.slots.get("test.theme-b").and_then(|slot| slot.theme()) == Some(&theme_b1)
+    });
     assert_eq!(ws.active_theme(), Some(theme_a0));
 
     // Selecting `test.theme-b` immediately exposes its cached runtime theme B1.
@@ -1066,7 +1103,10 @@ fn non_selected_set_theme_is_not_dirty_and_selected_clear_does_not_fallback_to_m
     // Respect the 500ms SetTheme rate limit, then have selected `test.theme-b` emit
     // `SetTheme { theme: None }` -> must mark dirty.theme and clear to `None` (NOT manifest B0).
     std::thread::sleep(Duration::from_millis(520));
-    while wake_rx.try_recv().is_ok() {}
+    // Acknowledging a coalesced wake requires polling the client.
+    while wake_rx.try_recv().is_ok() {
+        ws.poll();
+    }
     assert!(
         ws.send_to(
             "test.theme-b",
@@ -1078,12 +1118,21 @@ fn non_selected_set_theme_is_not_dirty_and_selected_clear_does_not_fallback_to_m
         .notices
         .is_empty()
     );
-    wait(|| wake_rx.try_recv().is_ok());
-    let clear_report = ws.poll();
-    assert!(
-        clear_report.dirty.theme,
-        "selected plugin SetTheme(None) must set dirty.theme"
-    );
+    wait(|| {
+        if wake_rx.try_recv().is_err() {
+            return false;
+        }
+        let report = ws.poll();
+        let cleared = ws
+            .slots
+            .get("test.theme-b")
+            .is_some_and(|slot| slot.theme().is_none());
+        assert_eq!(
+            report.dirty.theme, cleared,
+            "only clearing the selected slot must dirty the theme"
+        );
+        cleared
+    });
     assert_eq!(
         ws.active_theme(),
         None,
@@ -1104,7 +1153,7 @@ fn multi_plugin_ui_slots_aggregate_themes_toolbars_status_and_overlays_determini
 
     let dir = TestDir::new("multi-plugin-ui-slots");
     let resources = Resources::new().unwrap();
-    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+    let mut installer = Installer::for_test_dir(&dir.0, resources.ledger.clone());
 
     let theme_1 = UiThemeSpec {
         name: Some("Theme One".into()),
@@ -1231,6 +1280,17 @@ fn multi_plugin_ui_slots_aggregate_themes_toolbars_status_and_overlays_determini
     .unwrap();
     let (client, _) = hub.open_window(Generation::default(), None).unwrap();
     let mut ws = WindowSession::new(client, Some("test.t1".into()));
+    for id in [
+        "test.tb-1",
+        "test.tb-2",
+        "test.tb-3",
+        "test.st-1",
+        "test.st-2",
+        "test.ov-1",
+        "test.ov-2",
+    ] {
+        activate_ws(&mut ws, id);
+    }
 
     wait(|| {
         ws.poll();
@@ -1307,7 +1367,7 @@ fn set_statuses_and_clear_all_overlays_detect_opaque_cover_without_flagging_beni
 
     let dir = TestDir::new("p2-statuses-overlays");
     let resources = Resources::new().unwrap();
-    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+    let mut installer = Installer::for_test_dir(&dir.0, resources.ledger.clone());
 
     let install_approved = |installer: &mut Installer, bytes: &[u8]| {
         let pkg = Package::from_zip(bytes, Provenance::User).unwrap();
@@ -1318,6 +1378,7 @@ fn set_statuses_and_clear_all_overlays_detect_opaque_cover_without_flagging_beni
                     digest: pkg.digest,
                     grants: pkg.manifest.permissions.into_iter().collect(),
                     network: pkg.manifest.network,
+                    subtitle_transfer: None,
                     previous: None,
                 },
             )
@@ -1429,6 +1490,13 @@ fn set_statuses_and_clear_all_overlays_detect_opaque_cover_without_flagging_beni
     .unwrap();
     let (client, _) = hub.open_window(Generation::default(), None).unwrap();
     let mut ws = WindowSession::new(client, None);
+    for id in [
+        "test.multi_status",
+        "test.benign_guide",
+        "test.opaque_cover",
+    ] {
+        activate_ws(&mut ws, id);
+    }
 
     wait(|| {
         ws.poll();
@@ -1469,7 +1537,11 @@ fn opaque_overlay_plugin_ids_detects_polyline_tiled_stacked_and_timed_vector_cov
 
     let dir = TestDir::new("opaque-escape-net-all");
     let resources = Resources::new().unwrap();
-    let mut installer = Installer::new(dir.0.join("plugins"), resources.ledger.clone());
+    let mut installer = Installer::new(
+        dir.0.join("plugins"),
+        dir.0.join("state"),
+        resources.ledger.clone(),
+    );
 
     let filled_poly = serde_json::to_string(&Reply::Ok {
         ok: vec![HostCommand::SetOverlay {
@@ -1589,6 +1661,15 @@ fn opaque_overlay_plugin_ids_detects_polyline_tiled_stacked_and_timed_vector_cov
     .unwrap();
     let (client, _) = hub.open_window(Generation::default(), None).unwrap();
     let mut ws = WindowSession::new(client, None);
+    for id in [
+        "test.poly_cover",
+        "test.tiled_cover",
+        "test.stacked_cover",
+        "test.timed_cover",
+        "test.timed_benign",
+    ] {
+        activate_ws(&mut ws, id);
+    }
 
     wait(|| {
         ws.poll();
@@ -1643,15 +1724,15 @@ fn opaque_overlay_plugin_ids_detects_polyline_tiled_stacked_and_timed_vector_cov
     .unwrap();
     let cover_blob =
         Arc::new(Blob::new(&resources.ledger, &timed_cover_owner, cover_cues).unwrap());
-    bank.submit(
-        &timed_cover_owner,
-        generation.media,
+    bank.submit(crate::overlay::CueSubmission {
+        owner: &timed_cover_owner,
+        media: generation.media,
         generation,
-        "hijack",
-        rev,
-        &cover_blob,
-        false,
-    )
+        name: "hijack",
+        revision: rev,
+        blob: &cover_blob,
+        append: false,
+    })
     .unwrap();
 
     let benign_cues = serde_json::to_vec(&vec![TimedCue {
@@ -1671,15 +1752,15 @@ fn opaque_overlay_plugin_ids_detects_polyline_tiled_stacked_and_timed_vector_cov
     .unwrap();
     let benign_blob =
         Arc::new(Blob::new(&resources.ledger, &timed_benign_owner, benign_cues).unwrap());
-    bank.submit(
-        &timed_benign_owner,
-        generation.media,
+    bank.submit(crate::overlay::CueSubmission {
+        owner: &timed_benign_owner,
+        media: generation.media,
         generation,
-        "danmaku",
-        rev,
-        &benign_blob,
-        false,
-    )
+        name: "danmaku",
+        revision: rev,
+        blob: &benign_blob,
+        append: false,
+    })
     .unwrap();
     ws.enhance.bank = Some(Arc::new(Mutex::new(bank)));
 
@@ -1715,7 +1796,7 @@ fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiat
 
     let dir = TestDir::new("plugin-presets-slots");
     let resources = Resources::new().unwrap();
-    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+    let mut installer = Installer::for_test_dir(&dir.0, resources.ledger.clone());
 
     let decl_preset = PresetSpec {
         name: "Zen Mode".into(),
@@ -1837,6 +1918,7 @@ fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiat
     .unwrap();
     let (client, mut wake_rx) = hub.open_window(Generation::default(), None).unwrap();
     let mut ws = WindowSession::new(client, None);
+    activate_ws(&mut ws, "test.bili-preset");
 
     wait(|| {
         ws.poll();
@@ -1943,7 +2025,7 @@ fn grant_annotations_reports_exact_uri_count_in_selection_granted_event() {
 
     let dir = TestDir::new("grant-annotations-count");
     let resources = Resources::new().unwrap();
-    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+    let mut installer = Installer::for_test_dir(&dir.0, resources.ledger.clone());
 
     let reply = serde_json::to_string(&Reply::Ok {
         ok: vec![HostCommand::ShowToast {
@@ -2003,6 +2085,7 @@ fn grant_annotations_reports_exact_uri_count_in_selection_granted_event() {
     .unwrap();
     let (client, _wake_rx) = hub.open_window(Generation::default(), None).unwrap();
     let mut ws = WindowSession::new(client, None);
+    activate_ws(&mut ws, "test.ann-count");
 
     wait(|| {
         ws.poll();
@@ -2047,7 +2130,7 @@ fn api_0_0_2_modal_actions_conditional_widgets_provider_short_name_and_structure
 
     let dir = TestDir::new("api-0-0-2-e2e");
     let resources = Resources::new().unwrap();
-    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+    let mut installer = Installer::for_test_dir(&dir.0, resources.ledger.clone());
 
     let modal_initial = PluginModal {
         id: "conn.add".into(),
@@ -2242,6 +2325,7 @@ fn api_0_0_2_modal_actions_conditional_widgets_provider_short_name_and_structure
     .unwrap();
     let (client, _wake_rx) = hub.open_window(Generation::default(), None).unwrap();
     let mut ws = WindowSession::new(client, None);
+    activate_ws(&mut ws, "test.api002");
     wait(|| {
         ws.poll();
         ws.is_synced("test.api002") && ws.is_ready("test.api002")
@@ -2346,5 +2430,294 @@ fn api_0_0_2_modal_actions_conditional_widgets_provider_short_name_and_structure
 
     ws.shutdown();
     drop((ws, hub));
+    wait(|| resources.ledger.used(None, Resource::HostBytes) == 0);
+}
+
+#[test]
+fn overlay_revocation_survives_bank_lock_contention_during_same_id_reload() {
+    use iris_api::v2::{
+        HostCommand, Reply,
+        enhance::{CueContent, CueLayout, TimedCue},
+    };
+
+    let dir = TestDir::new("overlay-revocation-contention");
+    let resources = Resources::new().unwrap();
+    let mut installer = Installer::for_test_dir(&dir.0, resources.ledger.clone());
+    let noop = serde_json::to_string(&Reply::<HostCommand>::Ok { ok: Vec::new() }).unwrap();
+    let pkg = build_plugin_zip_with_theme(
+        "test.ov_reload",
+        &[Capability::UiOverlay],
+        None,
+        &command_two_reply_wat(&noop, &noop),
+    );
+    install_approved(&mut installer, &pkg);
+    let rec = installer.record("test.ov_reload").unwrap().unwrap();
+    let owner = rec.installation_id.clone();
+
+    let hub = Hub::new(Config {
+        installer,
+        bootstrap: None,
+        disabled: BTreeSet::new(),
+        runtime: Setup {
+            resources: resources.clone(),
+            state_directory: dir.0.join("state"),
+            temporary_directory: dir.0.join("temp"),
+            vault: CredentialVault::in_memory(),
+            wake: Arc::new(|| {}),
+        },
+    })
+    .unwrap();
+    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let mut ws = WindowSession::new(client, None);
+    activate_ws(&mut ws, "test.ov_reload");
+    wait(|| {
+        ws.poll();
+        ws.list()
+            .iter()
+            .any(|p| p.id == "test.ov_reload" && p.status == crate::hub::PluginStatus::Ready)
+    });
+
+    let now = Instant::now();
+    ws.update_overlay_clock(0.5, 1.0, false, false, 60.0, now);
+    let _ = ws.reconcile_enhancements(true, 500, now);
+    let bank = ws
+        .enhance
+        .bank
+        .clone()
+        .expect("reconcile_enhancements must allocate OverlayBank for ready UiOverlay plugin");
+
+    // Seed an active cue owned by v1 binding into OverlayBank.
+    let old_binding = ws.enhance.bindings.get(&owner).unwrap().clone();
+    {
+        let mut guard = bank.lock().unwrap();
+        let revision = guard.window().revision;
+        let cues = vec![TimedCue {
+            id: "stale-cue-1".into(),
+            start_ms: 0.into(),
+            duration_ms: 10_000.into(),
+            layout: CueLayout::Top,
+            content: CueContent::Text {
+                text: "STALE".into(),
+                size: 16,
+                color: iris_api::Color::Accent,
+                bold: false,
+                opacity: None,
+                bg: None,
+            },
+        }];
+        let blob_bytes = serde_json::to_vec(&cues).unwrap();
+        let blob =
+            Arc::new(crate::instance::Blob::new(&resources.ledger, &owner, blob_bytes).unwrap());
+        guard
+            .submit(crate::overlay::CueSubmission {
+                owner: &owner,
+                media: ws.generation().media,
+                generation: ws.generation(),
+                name: "danmaku",
+                revision,
+                blob: &blob,
+                append: false,
+            })
+            .unwrap();
+    }
+    assert!(
+        matches!(
+            ws.step_overlay_frame(true, now),
+            super::effects::OverlayStep::Updated {
+                frame: Some(ref f),
+                ..
+            } if !f.cues.is_empty()
+        ),
+        "seeded cue must be visible before reload"
+    );
+
+    // Disable & re-enable `test.ov_reload` so the same `installation_id` gets a fresh live
+    // Binding while `old_binding` (retained in `ws.enhance.bindings`) is now dead!
+    ws.client.set_enabled("test.ov_reload", false).unwrap();
+    wait(|| {
+        ws.poll();
+        !old_binding.is_live()
+    });
+    ws.client.set_enabled("test.ov_reload", true).unwrap();
+    activate_ws(&mut ws, "test.ov_reload");
+    wait(|| {
+        ws.poll();
+        ws.list().iter().any(|p| {
+            p.id == "test.ov_reload"
+                && p.status == crate::hub::PluginStatus::Ready
+                && p.binding
+                    .as_ref()
+                    .is_some_and(|b| b.is_live() && !Arc::ptr_eq(b, &old_binding))
+        })
+    });
+
+    // Simulate background worker holding `bank.lock()` right when `reconcile_enhancements` runs.
+    let held_lock = bank.lock().unwrap();
+    let (revoked, _) = ws.reconcile_enhancements(true, 500, now);
+    assert!(revoked.revoked_owners.contains(&owner));
+    assert!(
+        ws.enhance.pending_overlay_revocations.contains(&owner),
+        "contended revocation must be recorded in pending_overlay_revocations"
+    );
+    assert!(
+        !ws.enhance.bindings.contains_key(&owner),
+        "same-id reloaded binding must NOT be inserted while revocation is still pending"
+    );
+    drop(held_lock);
+
+    // Once lock is released, reconciling drains pending revocation, removes stale cues,
+    // and registers the reloaded live binding.
+    let _ = ws.reconcile_enhancements(true, 500, now);
+    assert!(ws.enhance.pending_overlay_revocations.is_empty());
+    assert!(
+        ws.enhance
+            .bindings
+            .get(&owner)
+            .is_some_and(|b| b.is_live() && !Arc::ptr_eq(b, &old_binding))
+    );
+    let step = ws.step_overlay_frame(true, now);
+    assert!(
+        match step {
+            super::effects::OverlayStep::Empty => true,
+            super::effects::OverlayStep::Updated { frame, .. } => {
+                frame.is_none_or(|f| f.cues.is_empty())
+            }
+            super::effects::OverlayStep::Busy { .. } => false,
+        },
+        "stale v1 overlay cues must be completely revoked before v2 renders"
+    );
+
+    drop(old_binding);
+    ws.shutdown();
+    drop((ws, hub));
+    wait(|| resources.ledger.used(None, Resource::HostBytes) == 0);
+}
+
+#[test]
+fn advance_seek_preserves_active_stream_syncs_overlay_generation_and_cleans_pending_jobs() {
+    let dir = TestDir::new("seek-active-stream");
+    let resources = Resources::new().unwrap();
+    let mut installer = Installer::new(
+        dir.0.join("plugins"),
+        dir.0.join("state"),
+        resources.ledger.clone(),
+    );
+    let empty_ok = r#"{"ok":[]}"#;
+    install_approved(
+        &mut installer,
+        &build_plugin_zip(
+            "test.seek_stream",
+            &[Capability::MediaSource, Capability::MediaEnhance],
+            &single_reply_wat(empty_ok),
+        ),
+    );
+    let hub = Hub::new(Config {
+        installer,
+        bootstrap: None,
+        disabled: BTreeSet::new(),
+        runtime: Setup {
+            resources: resources.clone(),
+            state_directory: dir.0.join("state"),
+            temporary_directory: dir.0.join("temp"),
+            vault: CredentialVault::in_memory(),
+            wake: Arc::new(|| {}),
+        },
+    })
+    .unwrap();
+    let (client, _rx) = hub.open_window(Generation::default(), None).unwrap();
+    let mut ws = WindowSession::new(client, None);
+    activate_ws(&mut ws, "test.seek_stream");
+    wait(|| {
+        ws.poll();
+        ws.is_ready("test.seek_stream")
+    });
+    let binding = ws.binding("test.seek_stream").unwrap().clone();
+    let owner = binding.installed.installation_id.clone();
+
+    // Register a live ActiveStream at the current generation.
+    let grant = crate::network::NetworkGrant::new(
+        owner.clone(),
+        BTreeSet::from([Capability::MediaSource]),
+        iris_api::v2::NetworkDeclaration::default(),
+        &resources.ledger,
+    )
+    .unwrap();
+    let factory =
+        crate::stream::remote::RemoteFactory::new(grant, resources.ledger.clone()).unwrap();
+    let session = crate::stream::session::StreamSession::new(
+        Id(77),
+        ws.generation(),
+        "127.0.0.1:43211".parse().unwrap(),
+        factory,
+        None,
+    )
+    .unwrap();
+    {
+        let mut slot = ws.active_stream.lock().unwrap();
+        *slot = Some(super::stream_gate::ActiveStream {
+            plugin_id: "test.seek_stream".into(),
+            owner: owner.clone(),
+            admitted_generation: ws.generation(),
+            binding: binding.clone(),
+            session: session.clone(),
+        });
+    }
+
+    // Seed both a non-seek-tolerant pending job (`overlay:main`) and a seek-tolerant job (`stream-manifest`).
+    {
+        let mut ready = ws.enhance.ready.lock().unwrap();
+        ready.insert_pending_for_test((owner.clone(), "overlay:main".into()), Id(10), false);
+        ready.insert_pending_for_test((owner.clone(), "stream-manifest".into()), Id(11), true);
+    }
+
+    let before = ws.generation();
+    assert_eq!(ws.overlay_generation(), before);
+
+    // 1. advance_seek() must preserve ActiveStream, advance overlay_generation in lockstep,
+    //    evict non-seek-tolerant pending jobs, and retain seek-tolerant jobs.
+    ws.advance_seek().unwrap();
+    let after_seek = ws.generation();
+    assert_eq!(after_seek.seek.0, before.seek.0 + 1);
+    assert_eq!(ws.overlay_generation(), after_seek);
+    assert!(
+        ws.has_active_stream_for(Some("test.seek_stream")),
+        "ActiveStream must survive seek advances within the same media"
+    );
+    assert!(!session.cancellation().is_cancelled());
+    {
+        let ready = ws.enhance.ready.lock().unwrap();
+        assert!(
+            !ready
+                .pending
+                .contains_key(&(owner.clone(), "overlay:main".into())),
+            "non-seek-tolerant pending key must be released on seek to avoid permanent Backpressure"
+        );
+        assert!(
+            ready
+                .pending
+                .contains_key(&(owner.clone(), "stream-manifest".into())),
+            "seek-tolerant pending key must survive seek"
+        );
+    }
+
+    // 2. Calling advance_overlay_seek() immediately after advance_seek() must NOT double-increment.
+    let _ = ws.advance_overlay_seek();
+    assert_eq!(ws.overlay_generation(), after_seek);
+    assert_eq!(ws.generation(), after_seek);
+
+    // 3. Calling advance_overlay_seek() standalone advances the unified seek counter by +1.
+    let _ = ws.advance_overlay_seek();
+    let standalone = ws.generation();
+    assert_eq!(standalone.seek.0, after_seek.seek.0 + 1);
+    assert_eq!(ws.overlay_generation(), standalone);
+    assert!(ws.has_active_stream_for(Some("test.seek_stream")));
+
+    // 4. Advancing media DOES evict and cancel ActiveStream.
+    ws.advance_media().unwrap();
+    assert!(!ws.has_active_stream_for(Some("test.seek_stream")));
+    assert!(session.cancellation().is_cancelled());
+
+    ws.shutdown();
+    drop((binding, session, ws, hub));
     wait(|| resources.ledger.used(None, Resource::HostBytes) == 0);
 }

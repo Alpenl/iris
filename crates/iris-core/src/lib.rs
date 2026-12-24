@@ -3,7 +3,7 @@
 //! unified media URIs, credential vault, catalog & play queue,
 //! keymaps, settings, and URI-keyed records. No GPUI or native windowing types.
 
-pub use iris_base::{bounded_json, fs_util, semver};
+pub use iris_base::{bounded_json, fs_util, semver, text};
 
 pub mod backup;
 pub mod bookmarks;
@@ -15,15 +15,18 @@ pub mod library;
 pub mod locale;
 pub mod logging;
 pub mod media_uri;
+pub mod ownership;
 pub mod photo;
 pub mod player;
 pub mod playlist;
 pub mod plugin_ids;
 pub mod preset;
 pub mod profile_restore;
+pub mod safe_mode;
 pub mod settings;
 pub mod store;
 pub mod vault;
+pub mod write_guard;
 
 #[cfg(test)]
 mod test_util;

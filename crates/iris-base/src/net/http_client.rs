@@ -20,13 +20,37 @@ pub use connection::{
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use url::Url;
+use url::{Host, Url};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_REDIRECTS: usize = 5;
 const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
+
+/// Stable, URL-free context for reporting which part of an HTTP exchange failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpPhase {
+    Request,
+    DnsLookup,
+    ProxyConnect,
+    TlsHandshake,
+    ResponseHeaders,
+    ResponseBody,
+}
+
+impl std::fmt::Display for HttpPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Request => "HTTP request",
+            Self::DnsLookup => "system DNS lookup",
+            Self::ProxyConnect => "system proxy connection",
+            Self::TlsHandshake => "TLS handshake",
+            Self::ResponseHeaders => "HTTP response headers",
+            Self::ResponseBody => "HTTP response body",
+        })
+    }
+}
 
 pub fn is_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
@@ -77,6 +101,13 @@ fn is_managed_wire_header(name: &str) -> bool {
         17 => name.eq_ignore_ascii_case("transfer-encoding"),
         19 => name.eq_ignore_ascii_case("proxy-authorization"),
         _ => false,
+    }
+}
+
+fn host_header(url: &Url) -> String {
+    match url.host() {
+        Some(Host::Ipv6(address)) => format!("[{address}]"),
+        _ => url.host_str().unwrap_or("localhost").to_owned(),
     }
 }
 
@@ -571,7 +602,7 @@ fn open_stream_with_credentials(
         let (mut transport, registration, proxy_mode) =
             connect_http_transport(&cur_url, scope, cancel, Some(header_deadline))?;
         let target = http_request_target(&cur_url, &proxy_mode);
-        let host = cur_url.host_str().unwrap_or("localhost");
+        let host = host_header(&cur_url);
         let mut wire = String::with_capacity(256 + target.len());
         let _ = write!(wire, "{cur_method} {target} HTTP/1.1\r\nHost: {host}");
         match (cur_url.scheme(), cur_url.port()) {
@@ -636,10 +667,12 @@ fn open_stream_with_credentials(
             if raw.len() >= MAX_RESPONSE_HEADER_BYTES {
                 bail!("HTTP response headers exceed limit");
             }
-            let n =
-                transport.read(&mut tmp[..(MAX_RESPONSE_HEADER_BYTES - raw.len()).min(4096)])?;
+            let n = transport
+                .read(&mut tmp[..(MAX_RESPONSE_HEADER_BYTES - raw.len()).min(4096)])
+                .context(HttpPhase::ResponseHeaders)?;
             if n == 0 {
-                bail!("unexpected EOF reading HTTP response headers");
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+                    .context(HttpPhase::ResponseHeaders);
             }
             raw.extend_from_slice(&tmp[..n]);
         };
@@ -709,9 +742,9 @@ fn open_stream_with_credentials(
     bail!("HTTP redirect loop")
 }
 
-/// Reads at most `max` bytes from an open [`HttpStream`] under `cancel` and `deadline`.
-/// Enforces `Content-Encoding: identity` (or absent), validates any declared `Content-Length`,
-/// and when `truncate` is `false` fails if the body exceeds `max`.
+/// Reads at most `max` remaining bytes from an open [`HttpStream`] under `cancel` and `deadline`.
+/// Enforces `Content-Encoding: identity` (or absent) and relies on [`HttpBody`] for framing.
+/// When `truncate` is `false`, fails if the remaining body exceeds `max`.
 pub fn read_bounded(
     stream: &mut HttpStream,
     max: usize,
@@ -720,26 +753,23 @@ pub fn read_bounded(
     deadline: Instant,
 ) -> Result<Vec<u8>> {
     ensure_identity_headers(&stream.headers)?;
-    let declared = stream
-        .headers
-        .get("content-length")
-        .and_then(|v| parse_decimal_u64(v));
-    if !truncate && declared.is_some_and(|n| n > max as u64) {
+    // Framing is determined once in open_stream. Content-Length on HEAD/304
+    // describes a representation, and a caller may have consumed a prefix.
+    let remaining_len = match &stream.body {
+        HttpBody::Fixed(_, remaining) => Some(*remaining),
+        _ => None,
+    };
+    if !truncate && remaining_len.is_some_and(|n| n > max as u64) {
         bail!("HTTP body exceeds byte limit");
     }
     let limit = if truncate { max } else { max.saturating_add(1) };
-    let initial_cap = declared
+    let initial_cap = remaining_len
         .and_then(|n| usize::try_from(n).ok())
         .map_or(0, |n| n.min(limit).min(256 * 1024));
     let mut out = Vec::with_capacity(initial_cap);
     let mut buf = [0u8; 64 * 1024];
     while out.len() < limit {
-        if cancel.is_cancelled() {
-            bail!("HTTP request cancelled");
-        }
-        if Instant::now() >= deadline {
-            bail!("HTTP request deadline exceeded");
-        }
+        remaining_timeout(cancel, Some(deadline), IO_TIMEOUT)?;
         let cap = (limit - out.len()).min(buf.len());
         let n = stream.body.read(&mut buf[..cap])?;
         if n == 0 {
@@ -749,9 +779,6 @@ pub fn read_bounded(
     }
     if out.len() > max {
         bail!("HTTP body exceeds byte limit");
-    }
-    if declared.is_some_and(|n| (out.len() as u64) < n.min(limit as u64)) {
-        bail!("truncated HTTP body");
     }
     Ok(out)
 }
@@ -849,8 +876,9 @@ mod tests {
     mod url_check;
 
     use super::{
-        CONNECT_TIMEOUT, HttpCancel, IO_TIMEOUT, NetworkScope, Request, fetch_range, open_stream,
-        origin_headers, read_bounded, validate_request_headers, validate_stream_url,
+        CONNECT_TIMEOUT, HttpCancel, IO_TIMEOUT, NetworkScope, Request, fetch_range, host_header,
+        open_stream, origin_headers, read_bounded, validate_parsed_stream_url,
+        validate_request_headers, validate_stream_url,
     };
     use anyhow::{Result, bail};
     use std::collections::BTreeMap;
@@ -859,6 +887,38 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Instant;
+    use url::Url;
+
+    #[test]
+    fn host_header_brackets_ipv6_literals() {
+        assert_eq!(
+            host_header(&Url::parse("http://[::1]:9010/video").unwrap()),
+            "[::1]"
+        );
+        assert_eq!(
+            host_header(&Url::parse("https://media.example/video").unwrap()),
+            "media.example"
+        );
+    }
+
+    #[test]
+    fn stream_urls_reject_literal_and_percent_encoded_controls_and_bidi() {
+        for raw in [
+            "https://example.com/clip\u{202e}.mp4",
+            "https://example.com/clip%E2%80%AE.mp4",
+            "https://example.com/clip%0a.mp4",
+            "https://example.com/clip%ZZ.mp4",
+            "https://example.com/clip%0.mp4",
+        ] {
+            assert!(
+                validate_stream_url(raw).is_err(),
+                "accepted forbidden URL: {raw:?}"
+            );
+        }
+
+        let encoded = Url::parse("https://example.com/clip%E2%80%AE.mp4").unwrap();
+        assert!(validate_parsed_stream_url(encoded).is_err());
+    }
 
     #[test]
     fn request_headers_are_rejected_instead_of_rewritten() {
@@ -943,6 +1003,93 @@ mod tests {
             200 | 206 => read_bounded(&mut resp, max_bytes, true, &cancel, deadline),
             416 => Ok(Vec::new()),
             s => bail!("upstream HTTP status {s}"),
+        }
+    }
+
+    fn bounded_response(method: &str, reply: &[u8], keep_open: bool) -> Result<Vec<u8>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = Url::parse(&format!("http://{}/latest.json", listener.local_addr()?))?;
+        let cancel = HttpCancel::default();
+        let deadline = Instant::now() + IO_TIMEOUT;
+        thread::scope(|scope| {
+            let server = scope.spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut request).unwrap(), 0);
+                }
+                socket.write_all(reply).unwrap();
+                keep_open.then_some(socket)
+            });
+            let mut stream = open_stream(
+                Request {
+                    method,
+                    url: url.clone(),
+                    headers: &BTreeMap::new(),
+                    body: None,
+                    range: None,
+                },
+                &NetworkScope::new(url),
+                &cancel,
+                Some(deadline),
+            )?;
+            let _peer = server.join().unwrap();
+            read_bounded(&mut stream, 8, false, &cancel, deadline)
+        })
+    }
+
+    #[test]
+    fn bounded_reader_finishes_framed_responses_without_transport_eof() {
+        for reply in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nmanifest"[..],
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nmanifest\r\n0\r\n\r\n",
+        ] {
+            assert_eq!(bounded_response("GET", reply, true).unwrap(), b"manifest");
+        }
+    }
+
+    #[test]
+    fn bounded_reader_rejects_premature_eof_in_headers_and_body() {
+        for reply in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n"[..],
+            b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nshort",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nmanifest\r\n",
+        ] {
+            let error = bounded_response("GET", reply, false).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_reader_rejects_oversized_fixed_and_streaming_bodies() {
+        for reply in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n"[..],
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nmanifest!\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\n\r\nmanifest!",
+        ] {
+            let error = bounded_response("GET", reply, true).unwrap_err();
+            assert_eq!(error.to_string(), "HTTP body exceeds byte limit");
+        }
+    }
+
+    #[test]
+    fn bounded_reader_uses_message_framing_for_bodyless_responses() {
+        for (method, reply) in [
+            (
+                "HEAD",
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n"[..],
+            ),
+            (
+                "GET",
+                b"HTTP/1.1 304 Not Modified\r\nContent-Length: 12\r\n\r\n",
+            ),
+        ] {
+            assert!(bounded_response(method, reply, true).unwrap().is_empty());
         }
     }
 

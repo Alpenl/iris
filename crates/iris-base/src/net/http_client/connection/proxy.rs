@@ -24,19 +24,20 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use percent_encoding::percent_decode_str;
 use url::{Host, Url};
 
-use super::super::CONNECT_TIMEOUT;
 use super::super::address::{AddressKind, address_kind};
+use super::super::{CONNECT_TIMEOUT, HttpPhase};
 use super::{
     HttpCancel, NetworkScope, SocketRegistration, TimedSocket, connect_tcp, remaining_timeout,
 };
 
+/// CONNECT response status without the proxy address, credentials, or reason phrase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct HttpConnectRejected {
+pub struct HttpConnectRejected {
     pub status: u16,
 }
 
@@ -279,7 +280,7 @@ pub fn route_key_for_url(url: &Url, bypass_proxy: bool) -> ProxyRouteKey {
 
 pub(crate) fn parse_proxy_endpoint(raw: &str) -> Option<ProxyEndpoint> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if trimmed.is_empty() || trimmed.len() > 256 || contains_forbidden_proxy_char(trimmed) {
         return None;
     }
     let with_scheme = if trimmed.contains("://") {
@@ -357,6 +358,13 @@ pub(crate) fn parse_proxy_endpoint(raw: &str) -> Option<ProxyEndpoint> {
         port,
         auth,
     })
+}
+
+fn contains_forbidden_proxy_char(raw: &str) -> bool {
+    crate::text::has_control_or_bidi(raw)
+        || percent_decode_str(raw)
+            .decode_utf8()
+            .is_ok_and(|decoded| crate::text::has_control_or_bidi(&decoded))
 }
 
 #[inline]
@@ -442,7 +450,8 @@ fn matches_no_proxy_rules(host: &str, port: u16, no_proxy: &str) -> bool {
                 net_str.trim().parse::<IpAddr>(),
                 prefix_str.trim().parse::<u32>(),
             )
-            && ip_in_cidr(ip, net_ip.to_canonical(), prefix)
+            && let Some((canon_net, canon_prefix)) = canonicalize_cidr(net_ip, prefix)
+            && ip_in_cidr(ip, canon_net, canon_prefix)
         {
             return true;
         }
@@ -480,6 +489,22 @@ fn split_rule_host_port(rule: &str) -> (&str, Option<u16>) {
         return (h, Some(port));
     }
     (rule, None)
+}
+
+fn canonicalize_cidr(net_ip: IpAddr, prefix: u32) -> Option<(IpAddr, u32)> {
+    match net_ip {
+        IpAddr::V4(_) if prefix <= 32 => Some((net_ip, prefix)),
+        IpAddr::V6(v6) if prefix <= 128 => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                prefix
+                    .checked_sub(96)
+                    .map(|v4_prefix| (IpAddr::V4(v4), v4_prefix))
+            } else {
+                Some((IpAddr::V6(v6), prefix))
+            }
+        }
+        _ => None,
+    }
 }
 
 fn ip_in_cidr(ip: IpAddr, net: IpAddr, prefix: u32) -> bool {
@@ -525,6 +550,7 @@ fn connect_proxy_socket(
     let proxy_addrs = resolve_proxy_addrs(proxy, cancel, connect_deadline, scope)?;
     let mut connected = None;
     let mut all_refused = true;
+    let mut last_error = None;
     for addr in proxy_addrs {
         match connect_tcp(addr, cancel, connect_deadline) {
             Ok(tcp) => {
@@ -546,6 +572,7 @@ fn connect_proxy_socket(
                 if !refused {
                     all_refused = false;
                 }
+                last_error = Some(err);
             }
         }
     }
@@ -557,10 +584,8 @@ fn connect_proxy_socket(
             );
             return Ok(None);
         }
-        bail!(
-            "failed to connect to system proxy {}",
-            proxy.redacted_string()
-        );
+        return Err(last_error.unwrap_or_else(|| anyhow!("no usable proxy addresses")))
+            .context(HttpPhase::ProxyConnect);
     };
     let registration = cancel.register(&tcp)?;
     let handshake_end =
@@ -573,49 +598,60 @@ fn connect_proxy_socket(
     Ok(Some((timed, registration)))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Shared timing, cancellation, and policy options for proxy transport connections.
+pub(crate) struct ProxyConnectOptions<'a> {
+    pub(crate) idle_timeout: Duration,
+    pub(crate) cancel: &'a HttpCancel,
+    pub(crate) connect_deadline: Option<Instant>,
+    pub(crate) body_deadline: Option<Instant>,
+    pub(crate) scope: &'a NetworkScope,
+}
+
 pub(crate) fn connect_via_proxy(
     proxy: &ProxyEndpoint,
     target_host: &str,
     target_port: u16,
-    idle_timeout: Duration,
-    cancel: &HttpCancel,
-    connect_deadline: Option<Instant>,
-    body_deadline: Option<Instant>,
-    scope: &NetworkScope,
+    opts: &ProxyConnectOptions<'_>,
 ) -> Result<Option<(TimedSocket, SocketRegistration)>> {
-    let Some((mut timed, registration)) =
-        connect_proxy_socket(proxy, idle_timeout, cancel, connect_deadline, scope)?
+    let Some((mut timed, registration)) = connect_proxy_socket(
+        proxy,
+        opts.idle_timeout,
+        opts.cancel,
+        opts.connect_deadline,
+        opts.scope,
+    )?
     else {
         return Ok(None);
     };
 
     match proxy.proto {
         ProxyProto::HttpConnect => {
-            handshake_http_connect(&mut timed, proxy, target_host, target_port, cancel)?;
+            handshake_http_connect(&mut timed, proxy, target_host, target_port, opts.cancel)
         }
         ProxyProto::Socks5 => {
-            handshake_socks5(&mut timed, proxy, target_host, target_port, cancel)?;
+            handshake_socks5(&mut timed, proxy, target_host, target_port, opts.cancel)
         }
     }
-    timed.restore_deadline(cancel, body_deadline)?;
+    .context(HttpPhase::ProxyConnect)?;
+    timed.restore_deadline(opts.cancel, opts.body_deadline)?;
     Ok(Some((timed, registration)))
 }
 
 pub(super) fn connect_http_forward_proxy(
     proxy: &ProxyEndpoint,
-    idle_timeout: Duration,
-    cancel: &HttpCancel,
-    connect_deadline: Option<Instant>,
-    body_deadline: Option<Instant>,
-    scope: &NetworkScope,
+    opts: &ProxyConnectOptions<'_>,
 ) -> Result<Option<(TimedSocket, SocketRegistration)>> {
-    let Some((mut timed, registration)) =
-        connect_proxy_socket(proxy, idle_timeout, cancel, connect_deadline, scope)?
+    let Some((mut timed, registration)) = connect_proxy_socket(
+        proxy,
+        opts.idle_timeout,
+        opts.cancel,
+        opts.connect_deadline,
+        opts.scope,
+    )?
     else {
         return Ok(None);
     };
-    timed.restore_deadline(cancel, body_deadline)?;
+    timed.restore_deadline(opts.cancel, opts.body_deadline)?;
     Ok(Some((timed, registration)))
 }
 
@@ -714,7 +750,10 @@ fn handshake_http_connect(
         .next()
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| anyhow!("malformed HTTP CONNECT status line"))?;
-    if !proto.starts_with("HTTP/1.") || !(200..300).contains(&code) {
+    if !proto.starts_with("HTTP/1.") {
+        bail!("malformed HTTP CONNECT status line");
+    }
+    if !(200..300).contains(&code) {
         return Err(anyhow::Error::new(HttpConnectRejected { status: code }));
     }
     Ok(())
@@ -795,8 +834,19 @@ fn handshake_socks5(
 
     let mut head = [0u8; 4];
     stream.read_exact(&mut head)?;
-    if head[0] != 0x05 || head[1] != 0x00 {
-        bail!("SOCKS5 CONNECT failed with reply code 0x{:02x}", head[1]);
+    if head[0] != 0x05 {
+        bail!("invalid SOCKS5 CONNECT reply version");
+    }
+    if head[1] != 0x00 {
+        // RFC 1928 §6 exposes transport failures as reply codes, not socket errors.
+        let kind = match head[1] {
+            0x03 => io::ErrorKind::NetworkUnreachable,
+            0x04 => io::ErrorKind::HostUnreachable,
+            0x05 => io::ErrorKind::ConnectionRefused,
+            0x06 => io::ErrorKind::TimedOut,
+            code => bail!("SOCKS5 CONNECT failed with reply code 0x{code:02x}"),
+        };
+        return Err(io::Error::from(kind).into());
     }
     match head[3] {
         0x01 => {

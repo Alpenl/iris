@@ -15,6 +15,7 @@ python3 -B scripts/dev.py test photo
 
 - `doctor` 显示平台、架构、提交、Rust 版本和工具状态。环境变量只显示是否设置。可选的 FFmpeg、ffprobe、libx264 和 cargo-deny 缺失会单列。libmpv 只检查开发库和 Windows 运行库文件，实际链接和加载还需编译测试。构建插件另需 `wasm32-unknown-unknown` 目标。
 - `check` 复用 `ci-changes.py --local`，检查暂存区、未暂存改动和未被忽略的未跟踪文件。`--base` 同时考虑本地已有基准与 HEAD 的差异，不执行 fetch。无变更或无法判定范围时选择完整检查。`--dry-run` 只打印分类与命令。
+- **Windows 运行 `cargo test` 的 `PATH` 说明**：在 Windows 上，链接 `libmpv` 的测试可执行文件（如 `iris-core`、`iris-plugin-host`、`iris-app`、`iris`）需要运行期 `mpv-2.dll` / `libmpv-2.dll` 位于 `PATH` 中；未配置时裸跑 `cargo test --locked --workspace` 会立即以 `0xc0000135` (`STATUS_DLL_NOT_FOUND`) 失败。通过 `python -B scripts/dev.py check` 或 `python -B scripts/dev.py test playback|photo` 运行会自动把 `MPV_LIB_DIR`（默认 `target/deps/mpv`）前置加入 `PATH`；若需手动直接执行 `cargo test`，先在当前 PowerShell 会话执行 `$env:PATH = "$PWD\target\deps\mpv;$env:PATH"`。
 - 所有范围都执行 `check-project.py`，包含 Python 单测、分层约束和已提交官方包校验。需要平台构建时加跑格式、锁定依赖的工作区测试和严格 Clippy。官方包重新构建和双平台专项仍由各自流程验证。
 - `test playback` 串行运行核心状态机、目录跳过设置、应用播放编排、窗口隔离和无头会话测试。任一组零命中、进程失败或测试输出不完整时返回非零。可加 `--dry-run` 看过滤条件。
 - `test photo` 检查照片头、方向与缩放、快捷键、翻页、幻灯片、缩略图和评分事务。每个过滤条件都要有通过的测试。这个命令无需桌面，也不会生成[实窗验收记录](TESTING.md#照片实测脚本)。

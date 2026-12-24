@@ -50,6 +50,7 @@ pub(super) fn wait_until(label: &str, mut check: impl FnMut() -> bool) {
 
 pub(super) struct FakePlayer {
     pub state: PlaybackState,
+    pub loaded: bool,
     pub local_path: Option<PathBuf>,
     pub uri: Option<MediaUri>,
     pub title: Option<String>,
@@ -62,11 +63,11 @@ impl Default for FakePlayer {
     fn default() -> Self {
         Self {
             state: PlaybackState {
-                loaded: true,
                 duration: 120.0,
                 time_pos: 12.5,
                 ..Default::default()
             },
+            loaded: true,
             local_path: None,
             uri: None,
             title: None,
@@ -102,6 +103,10 @@ impl SessionPort for FakePlayer {
 
     fn state(&self) -> &PlaybackState {
         &self.state
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded
     }
 
     fn has_scoped_stream(&self) -> bool {
@@ -348,7 +353,7 @@ pub(super) fn package_zip(
         "version": "0.1.0",
         "protocol": 2,
         "abi": 2,
-        "api_version": "0.0.2",
+        "api_version": iris_api::PLUGIN_API_VERSION,
         "entry": "plugin.wasm",
         "permissions": perms,
         "commands": commands,

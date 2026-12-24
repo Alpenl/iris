@@ -6,7 +6,10 @@ use iris_core::logging;
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt::Write as _,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -50,6 +53,94 @@ pub(crate) const fn error_code_display(code: ErrorCode) -> &'static str {
         ErrorCode::BadState => "Invalid state",
         ErrorCode::Internal => "Internal error",
         ErrorCode::OutOfWindow => "Out of window",
+    }
+}
+
+/// Immutable snapshot of atomic plugin host lifecycle counters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginLifecycleSnapshot {
+    pub discovered_count: u64,
+    pub manifest_reads: u64,
+    pub wasm_compiles: u64,
+    pub module_cache_hits: u64,
+    pub wasm_instantiations: u64,
+    pub guest_entry_calls: u64,
+    pub active_control_instances: u64,
+    pub standby_instances: u64,
+    pub safe_mode_active: bool,
+}
+
+/// Atomic host-level lifecycle counters enabling zero-Wasm startup and standby assertions.
+#[derive(Debug, Default)]
+pub struct PluginLifecycleTelemetry {
+    pub discovered_count: AtomicU64,
+    pub manifest_reads: AtomicU64,
+    pub wasm_compiles: AtomicU64,
+    pub module_cache_hits: AtomicU64,
+    pub wasm_instantiations: AtomicU64,
+    pub guest_entry_calls: AtomicU64,
+    pub active_control_instances: AtomicU64,
+    pub standby_instances: AtomicU64,
+    pub safe_mode_active: AtomicBool,
+}
+
+impl PluginLifecycleTelemetry {
+    pub fn new(safe_mode: bool) -> Self {
+        Self {
+            safe_mode_active: AtomicBool::new(safe_mode),
+            ..Self::default()
+        }
+    }
+
+    pub fn snapshot(&self) -> PluginLifecycleSnapshot {
+        PluginLifecycleSnapshot {
+            discovered_count: self.discovered_count.load(Ordering::Acquire),
+            manifest_reads: self.manifest_reads.load(Ordering::Acquire),
+            wasm_compiles: self.wasm_compiles.load(Ordering::Acquire),
+            module_cache_hits: self.module_cache_hits.load(Ordering::Acquire),
+            wasm_instantiations: self.wasm_instantiations.load(Ordering::Acquire),
+            guest_entry_calls: self.guest_entry_calls.load(Ordering::Acquire),
+            active_control_instances: self.active_control_instances.load(Ordering::Acquire),
+            standby_instances: self.standby_instances.load(Ordering::Acquire),
+            safe_mode_active: self.safe_mode_active.load(Ordering::Acquire),
+        }
+    }
+
+    pub(crate) fn set_discovered_count(&self, count: usize) {
+        self.discovered_count.store(count as u64, Ordering::Release);
+    }
+
+    pub(crate) fn inc_manifest_reads(&self) {
+        self.manifest_reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn inc_active_control_instances(&self) {
+        self.active_control_instances
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn dec_active_control_instances(&self) {
+        let _ =
+            self.active_control_instances
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_sub(1))
+                });
+    }
+
+    pub(crate) fn inc_standby_instances(&self) {
+        self.standby_instances.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn dec_standby_instances(&self) {
+        let _ = self
+            .standby_instances
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                Some(v.saturating_sub(1))
+            });
+    }
+
+    pub(crate) fn set_safe_mode_active(&self, active: bool) {
+        self.safe_mode_active.store(active, Ordering::Release);
     }
 }
 
@@ -368,10 +459,6 @@ impl DiagnosticsStore {
     }
 }
 
-fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-}
-
 /// Redacts secrets via `iris_core::logging::redact_text`, collapses line breaks,
 /// strips control/bidi characters, and clamps to `<= MAX_DIAGNOSTIC_MESSAGE_BYTES`.
 pub(crate) fn sanitize_diagnostic_message(raw: &str) -> String {
@@ -381,7 +468,7 @@ pub(crate) fn sanitize_diagnostic_message(raw: &str) -> String {
     for ch in redacted.chars() {
         let mapped = match ch {
             '\r' | '\n' | '\t' => ' ',
-            c if c.is_control() || is_bidi_control(c) => continue,
+            c if c.is_control() || iris_api::is_bidi_control(c) => continue,
             c => c,
         };
         if cleaned.len() + mapped.len_utf8() > MAX_DIAGNOSTIC_MESSAGE_BYTES {

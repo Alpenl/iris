@@ -14,35 +14,33 @@ use std::path::PathBuf;
 use iris_core::locale::UiLocale;
 
 /// Structured error returned by OS file-association registration and settings deep-link helpers.
-#[allow(dead_code)] // Platform-specific variants are constructed conditionally by target OS.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FileAssociationError {
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     FinderManaged,
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     FinderGetInfoOnly,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     CurrentExeUnavailable(String),
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     InvalidExePathUtf8,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     InvalidExePathChars,
-    CreateRegKey {
-        subkey: String,
-        error: String,
-    },
-    OpenRegKey {
-        subkey: String,
-        error: String,
-    },
-    WriteRegValue {
-        subkey: String,
-        error: String,
-    },
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    CreateRegKey { subkey: String, error: String },
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    OpenRegKey { subkey: String, error: String },
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    WriteRegValue { subkey: String, error: String },
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     DeleteRegValue {
         subkey: String,
         name: String,
         error: String,
     },
-    DeleteRegTree {
-        subkey: String,
-        error: String,
-    },
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    DeleteRegTree { subkey: String, error: String },
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     OpenSettingsFailed(usize),
 }
 
@@ -127,12 +125,13 @@ pub(crate) enum FileAssociationSupport {
 }
 
 /// Current per-user (`HKCU`) file-association registration state.
-#[allow(dead_code)] // Constructed by Windows HKCU queries and cross-platform unit tests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FileAssociationStatus {
     /// Registered in `HKCU` and pointing to the currently running executable.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     Registered,
     /// Registered in `HKCU`, but pointing to a different executable path.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     RegisteredOtherPath(PathBuf),
     /// Not registered (or incomplete registration).
     NotRegistered,

@@ -65,7 +65,7 @@ impl ActionEntry {
 
     /// Bitmask of media scopes (`bit 0 = video`, `bit 1 = audio`, `bit 2 = image`, `0b1111 = all`)
     /// matching [`Self::gpui_contexts`] without invoking keystroke canonicalization.
-    pub(super) fn scope_mask(&self) -> u8 {
+    pub fn scope_mask(&self) -> u8 {
         match self.id {
             "toggle_pause"
             | "seek_back"
@@ -78,6 +78,7 @@ impl ActionEntry {
             | "speed_down"
             | "speed_up"
             | "reset_speed"
+            | "hold_speed_boost"
             | "toggle_loop"
             | "cycle_playback_mode"
             | "cycle_ab_loop"
@@ -118,6 +119,7 @@ impl ActionEntry {
             | "speed_down"
             | "speed_up"
             | "reset_speed"
+            | "hold_speed_boost"
             | "toggle_loop"
             | "cycle_playback_mode"
             | "cycle_ab_loop"
@@ -158,7 +160,6 @@ impl ActionEntry {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 const fn act(
     id: &'static str,
     category: ActionCategory,
@@ -267,6 +268,7 @@ pub const ACTIONS: &[ActionEntry] = &[
         "z",
         "backspace",
     ),
+    act("hold_speed_boost", C_PLAY, CTX_VID, "", "", "", ""),
     act(
         "toggle_loop",
         C_PLAY,
@@ -642,6 +644,24 @@ pub const ACTIONS: &[ActionEntry] = &[
         "f",
     ),
     act(
+        "fullscreen_display_1",
+        C_WIN,
+        CTX_WS_SAFE,
+        "f11",
+        "f11",
+        "f11",
+        "f11",
+    ),
+    act(
+        "fullscreen_display_2",
+        C_WIN,
+        CTX_WS_SAFE,
+        "f12",
+        "f12",
+        "f12",
+        "f12",
+    ),
+    act(
         "ui_size_up",
         C_WIN,
         CTX_WS,
@@ -696,6 +716,15 @@ pub const ACTIONS: &[ActionEntry] = &[
         "secondary-shift-b",
     ),
     act("toggle_info", C_WIN, CTX_VP, "i", "i", "tab", "i"),
+    act(
+        "toggle_stats_hud",
+        C_WIN,
+        CTX_VP,
+        "shift-i",
+        "shift-i",
+        "shift-i",
+        "shift-i",
+    ),
     act(
         "open_palette",
         C_WIN,

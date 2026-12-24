@@ -5,16 +5,26 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use iris_core::library::{self, Kind};
+use iris_core::ownership::{AutomationOutcome, AutomationOwner, ControlledStateKey};
 use iris_core::player::{
     AspectMode, Command, TrackKind, format_time, step_speed, step_speed_by_cents,
 };
 use iris_core::settings::{
-    AudioChannelsMode, AudioEqPreset, DEFAULT_MAX_VOLUME, DeinterlaceMode, MAX_AUDIO_DELAY,
-    MAX_SUB_DELAY, MAX_SUB_POS, MAX_VIDEO_EQ, MIN_SUB_POS, Settings, VideoEqProfile,
+    AudioChannelsMode, AudioEqPreset, BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME, DeinterlaceMode,
+    HoldSpeedBoostRate, MAX_AUDIO_DELAY, MAX_SPEED, MAX_SUB_DELAY, MAX_SUB_POS, MAX_VIDEO_EQ,
+    MIN_SPEED, MIN_SUB_POS, Settings, VideoEqProfile,
 };
 
-use super::ports::{EqChannel, MediaKeyInput, MediaKeyOutcome, PlaybackActionOutcome, SessionPort};
-use super::state::{PlaybackOrchestrator, SpeedShortcutRamp};
+use super::ports::{
+    EqChannel, MediaKeyInput, MediaKeyOutcome, PlaybackActionOutcome, SessionPort,
+    controlled_state_key_for_command,
+};
+use super::speed_boost::{
+    HeldBoostKey, SpeedBoostCancelReason, SpeedBoostInputOutcome, SpeedBoostState,
+    SpeedBoostTrigger,
+};
+use super::state::{PlaybackClaimState, PlaybackOrchestrator, SpeedShortcutRamp};
 
 /// Maximum gap between an initial key press and the first OS key repeat
 /// (covers macOS & Windows "Long" 1000ms repeat-delay settings without false resets).
@@ -26,6 +36,34 @@ const SPEED_REPEAT_CONTINUE_MAX_GAP: Duration = Duration::from_millis(600);
 impl<S: SessionPort> PlaybackOrchestrator<S> {
     pub(crate) fn execute_command(&mut self, command: Command) -> PlaybackActionOutcome {
         self.execute_with_osd(command, None)
+    }
+
+    /// Executes an automation-originated command subject to [`iris_core::ownership::SessionOwnership`].
+    /// Suppresses execution on manual takeover, preference override, or unresolved conflict.
+    pub fn request_automation_command(
+        &mut self,
+        owner: AutomationOwner,
+        command: Command,
+    ) -> (AutomationOutcome, Option<PlaybackActionOutcome>) {
+        let Some(key) = controlled_state_key_for_command(&command) else {
+            let out = self.execute_command(command);
+            return (AutomationOutcome::Applied, Some(out));
+        };
+        let outcome = self.ownership.request_automation(key, owner);
+        if outcome.is_applied() {
+            if let Command::SetSpeed(speed) = command
+                && speed.is_finite()
+                && self
+                    .temp_speed_boost
+                    .update_pre_boost_speed(speed.clamp(MIN_SPEED, MAX_SPEED))
+            {
+                return (outcome, Some(PlaybackActionOutcome::default()));
+            }
+            let out = self.execute_command(command);
+            (outcome, Some(out))
+        } else {
+            (outcome, None)
+        }
     }
 
     fn execute_transport(&mut self, command: Command) -> anyhow::Result<()> {
@@ -73,10 +111,13 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     pub fn cycle_ab_loop(&mut self) -> PlaybackActionOutcome {
         let st = self.session.state();
-        let osd = match (st.ab_start, st.ab_end) {
+        let (command, osd) = match (st.ab_start, st.ab_end) {
             (None, _) => {
                 let label = self.locale.pick("A-B 起点", "A-B Set A");
-                format!("{label} · {}", format_time(st.time_pos))
+                (
+                    Command::CycleAbLoop,
+                    format!("{label} · {}", format_time(st.time_pos)),
+                )
             }
             (Some(a), None) => {
                 let (start, end) = if a <= st.time_pos {
@@ -85,14 +126,48 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                     (st.time_pos, a)
                 };
                 let label = self.locale.pick("A-B 循环", "A-B Loop");
-                format!("{label} · {} – {}", format_time(start), format_time(end))
+                (
+                    Command::CycleAbLoop,
+                    format!("{label} · {} – {}", format_time(start), format_time(end)),
+                )
             }
-            (Some(_), Some(_)) => self
-                .locale
-                .pick("A-B 循环已清除", "A-B Loop Cleared")
-                .into(),
+            (Some(a), Some(b)) => {
+                // Once a loop exists, the same shortcut is an endpoint adjustment.  This
+                // keeps a seek followed by the shortcut from destroying a carefully selected
+                // loop.  `clear_ab_loop` remains the explicit way to remove the range.
+                let position = st.time_pos;
+                let finite_position = position.is_finite()
+                    && position >= 0.
+                    && (st.duration <= 0. || position <= st.duration);
+                if finite_position && a.is_finite() && b.is_finite() {
+                    let (start, end) = if (position - a).abs() <= (position - b).abs() {
+                        (position.min(b), position.max(b))
+                    } else {
+                        (a.min(position), a.max(position))
+                    };
+                    if start < end {
+                        let label = self.locale.pick("A-B 已调整", "A-B Adjusted");
+                        (
+                            Command::SetAbLoop { start, end },
+                            format!("{label} · {} – {}", format_time(start), format_time(end)),
+                        )
+                    } else {
+                        let label = self.locale.pick("A-B 未改变", "A-B Unchanged");
+                        return PlaybackActionOutcome {
+                            osd: Some(format!("{label} · {}", format_time(position))),
+                            ..Default::default()
+                        };
+                    }
+                } else {
+                    let label = self.locale.pick("A-B 未改变", "A-B Unchanged");
+                    return PlaybackActionOutcome {
+                        osd: Some(label.into()),
+                        ..Default::default()
+                    };
+                }
+            }
         };
-        self.execute_with_osd(Command::CycleAbLoop, Some(osd))
+        self.execute_with_osd(command, Some(osd))
     }
 
     pub fn clear_ab_loop(&mut self) -> PlaybackActionOutcome {
@@ -100,20 +175,138 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.execute_with_osd(Command::ClearAbLoop, Some(osd.into()))
     }
 
-    pub fn toggle_pause(&mut self) -> PlaybackActionOutcome {
+    pub(crate) fn note_explicit_unpause_sent(&mut self, was_awaiting_pause_ack: bool) -> bool {
+        if !self.is_timed_media() {
+            self.clear_playback_claim();
+            return false;
+        }
         let st = self.session.state();
-        let next_paused = !st.paused && !st.ended;
+        self.playback_claim = if st.paused || st.ended || was_awaiting_pause_ack {
+            PlaybackClaimState::UnpausePending
+        } else {
+            PlaybackClaimState::Active
+        };
+        true
+    }
+
+    pub(crate) fn note_explicit_pause_sent(&mut self, superseded_unpause: bool) {
+        let had_unpause_in_flight = self.is_unpause_pending() || superseded_unpause;
+        let preserved_gen = self.yielded_load_generation();
+        if had_unpause_in_flight && self.is_timed_media() {
+            // Suppress any stale `Paused(false)` ack from the superseded unpause until
+            // mpv delivers `Paused(true)` for this pause command, while preserving any
+            // in-flight load yield generation.
+            self.playback_claim = PlaybackClaimState::Yielded {
+                load_generation: preserved_gen,
+                awaiting_pause_ack: true,
+            };
+        } else if self.is_unpause_pending() {
+            self.playback_claim = PlaybackClaimState::Active;
+        }
+    }
+
+    fn pause_command_for_target(&self, target_paused: bool) -> Command {
+        if self.is_awaiting_pause_ack() || self.is_unpause_pending() {
+            Command::SetPaused(target_paused)
+        } else {
+            Command::TogglePlayback
+        }
+    }
+
+    fn apply_pause_intent_claim(
+        &mut self,
+        target_paused: bool,
+        was_awaiting_pause_ack: bool,
+    ) -> bool {
+        if target_paused {
+            self.note_explicit_pause_sent(false);
+            false
+        } else {
+            self.note_explicit_unpause_sent(was_awaiting_pause_ack)
+        }
+    }
+
+    pub(crate) fn reconcile_plugin_resume(&mut self) -> bool {
+        let was_awaiting_pause_ack = self.is_awaiting_pause_ack();
+        self.note_explicit_unpause_sent(was_awaiting_pause_ack)
+    }
+
+    pub(crate) fn reconcile_plugin_toggle(&mut self, was_paused: bool, was_ended: bool) -> bool {
+        let was_awaiting_pause_ack = self.is_awaiting_pause_ack();
+        let target_paused = !self.is_effectively_paused(was_paused, was_ended);
+        self.apply_pause_intent_claim(target_paused, was_awaiting_pause_ack)
+    }
+
+    /// Silently yields active, opening, or pending timed (`Video` / `Audio`) playback to a
+    /// sibling window without showing any OSD.
+    ///
+    /// Returns `true` when this window paused an active/opening/unpausing timed session or
+    /// marked an in-flight timed media load to open paused; returns `false` and does nothing
+    /// for still photos, idle/failed/ended sessions, or already-paused/already-yielded windows.
+    pub fn yield_playback(&mut self, media_load_pending: bool) -> bool {
+        let mut yielded_any = false;
+        let mut next_gen = self.yielded_load_generation();
+        let mut awaiting_ack = self.is_awaiting_pause_ack();
+        let unpause_pending = self.is_unpause_pending();
+
+        if media_load_pending
+            && !self
+                .load
+                .pending_path
+                .as_deref()
+                .is_some_and(|p| library::kind_of(p) == Some(Kind::Photo))
+            && next_gen != Some(self.load.generation)
+        {
+            next_gen = Some(self.load.generation);
+            yielded_any = true;
+        }
+        if self.is_timed_media() {
+            let st = self.session.state();
+            let active_or_starting = (!st.paused && !st.ended && !awaiting_ack) || unpause_pending;
+            if active_or_starting {
+                let was_loaded = self.session.is_loaded();
+                if self.session.execute(Command::SetPaused(true)).is_ok() {
+                    awaiting_ack = true;
+                    if !was_loaded {
+                        next_gen = Some(self.load.generation);
+                    }
+                    yielded_any = true;
+                }
+            }
+        }
+        if yielded_any {
+            self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
+            self.playback_claim = PlaybackClaimState::Yielded {
+                load_generation: next_gen,
+                awaiting_pause_ack: awaiting_ack,
+            };
+        }
+        yielded_any
+    }
+
+    pub fn toggle_pause(&mut self) -> PlaybackActionOutcome {
+        let was_awaiting_pause_ack = self.is_awaiting_pause_ack();
+        let next_paused = !self.session_effectively_paused();
+        if next_paused {
+            self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
+        }
         let label = if next_paused {
             self.locale.pick("暂停", "Paused")
         } else {
             self.locale.pick("播放", "Playing")
         };
-        self.execute_with_osd(Command::TogglePlayback, Some(label.into()))
+        let cmd = self.pause_command_for_target(next_paused);
+        let mut out = self.execute_with_osd(cmd, Some(label.into()));
+        if out.error.is_none() {
+            out.claimed_playback =
+                self.apply_pause_intent_claim(next_paused, was_awaiting_pause_ack);
+        }
+        out
     }
 
     pub fn seek_relative_step(&mut self, step: f64, forward: bool) -> PlaybackActionOutcome {
         let st = self.session.state();
-        if !st.loaded || st.is_live {
+        if !self.session.is_loaded() || st.is_live {
             return PlaybackActionOutcome::default();
         }
         let (delta, prefix, target) = if forward {
@@ -142,26 +335,26 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Replays the active track from `0` without reopening the stream.
     pub fn replay_current(&mut self) -> PlaybackActionOutcome {
         let st = self.session.state();
-        if !st.loaded
-            || st.is_live
-            || !matches!(
-                self.session.kind(),
-                Some(iris_core::library::Kind::Video | iris_core::library::Kind::Audio)
-            )
-        {
+        if !self.session.is_loaded() || st.is_live || !self.is_timed_media() {
             return PlaybackActionOutcome::default();
         }
-        self.scrub_seek_pending = false;
-        self.frame_step_pending = false;
-        let cmd = if st.ended {
+        self.eof_advance_guard.reset();
+        let was_ended = st.ended;
+        let was_awaiting_pause_ack = self.is_awaiting_pause_ack();
+        let cmd = if was_ended {
             Command::SetPaused(false)
         } else {
             Command::SeekAbsolute(0.0)
         };
-        self.execute_with_osd(cmd, None)
+        let mut out = self.execute_with_osd(cmd, None);
+        if out.error.is_none() && was_ended {
+            out.claimed_playback = self.note_explicit_unpause_sent(was_awaiting_pause_ack);
+        }
+        out
     }
 
     pub fn frame_step(&mut self, forward: bool) -> PlaybackActionOutcome {
+        self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
         let (cmd, label) = if forward {
             (Command::FrameStep, self.locale.pick("下一帧", "Next Frame"))
         } else {
@@ -172,7 +365,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         };
         let out = self.execute_with_osd(cmd, Some(label.into()));
         if forward && out.error.is_none() {
-            self.frame_step_pending = true;
+            self.eof_advance_guard.arm_frame_step();
         }
         out
     }
@@ -189,7 +382,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.session.execute(Command::VolumeBy(delta))?;
         let next = self.session.state().volume;
         self.remember_nonzero_volume(next);
-        self.announce_volume = Some(now);
+        self.deferred_osd.volume = Some(now);
         Ok(())
     }
 
@@ -202,7 +395,20 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         if out.error.is_none() {
             let next = self.session.state().volume;
             self.remember_nonzero_volume(next);
-            self.announce_volume = Some(now);
+            self.deferred_osd.volume = Some(now);
+        }
+        out
+    }
+
+    /// Resets playback volume to `100%` (unmuting if muted) and announces via immediate OSD.
+    pub fn reset_volume(&mut self) -> PlaybackActionOutcome {
+        let prev = self.session.state().volume;
+        self.remember_nonzero_volume(prev);
+        self.deferred_osd.volume = None;
+        let osd = self.locale.pick("音量 · 100%", "Volume · 100%");
+        let out = self.execute_with_osd(Command::SetVolume(DEFAULT_MAX_VOLUME), Some(osd.into()));
+        if out.error.is_none() {
+            self.remember_nonzero_volume(self.session.state().volume);
         }
         out
     }
@@ -233,8 +439,13 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn step_speed(&mut self, direction: isize) -> PlaybackActionOutcome {
+        let base = self
+            .supersede_temporary_speed_boost()
+            .unwrap_or(self.session.state().speed);
+        self.ownership
+            .record_user_change(ControlledStateKey::PlaybackSpeed);
         self.speed_ramp = None;
-        let next = step_speed(self.session.state().speed, direction);
+        let next = step_speed(base, direction);
         let prefix = self.locale.pick("倍速", "Speed");
         self.execute_with_osd(
             Command::SetSpeed(next),
@@ -245,13 +456,18 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Nudges playback speed by a single fine `±0.01×` step and resets any held
     /// shortcut ramp (for Command Palette, custom toolbar buttons, or mouse triggers).
     pub fn step_speed_fine(&mut self, direction: isize) -> PlaybackActionOutcome {
+        let base = self
+            .supersede_temporary_speed_boost()
+            .unwrap_or(self.session.state().speed);
+        self.ownership
+            .record_user_change(ControlledStateKey::PlaybackSpeed);
         self.speed_ramp = None;
         let delta = match direction.cmp(&0) {
             std::cmp::Ordering::Greater => 1,
             std::cmp::Ordering::Less => -1,
             std::cmp::Ordering::Equal => return PlaybackActionOutcome::default(),
         };
-        let next = step_speed_by_cents(self.session.state().speed, delta);
+        let next = step_speed_by_cents(base, delta);
         let prefix = self.locale.pick("倍速", "Speed");
         self.execute_with_osd(
             Command::SetSpeed(next),
@@ -267,28 +483,36 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// - Releasing the key (via [`Self::reset_speed_shortcut_ramp`]) immediately
     ///   returns the next press to an exact `±0.01×` tap.
     pub fn step_speed_shortcut(&mut self, direction: isize, now: Instant) -> PlaybackActionOutcome {
+        let superseded_baseline = self.supersede_temporary_speed_boost();
+        self.ownership
+            .record_user_change(ControlledStateKey::PlaybackSpeed);
         let dir = match direction.cmp(&0) {
             std::cmp::Ordering::Greater => 1_i8,
             std::cmp::Ordering::Less => -1_i8,
             std::cmp::Ordering::Equal => return PlaybackActionOutcome::default(),
         };
 
-        let continuing = self.speed_ramp.filter(|ramp| {
-            let max_gap = if ramp.repeat_started_at.is_some() {
-                SPEED_REPEAT_CONTINUE_MAX_GAP
-            } else {
-                SPEED_INITIAL_REPEAT_MAX_GAP
-            };
-            ramp.direction == dir
-                && now
-                    .checked_duration_since(ramp.last_event_at)
-                    .is_some_and(|gap| gap <= max_gap)
-        });
+        let continuing = if superseded_baseline.is_some() {
+            None
+        } else {
+            self.speed_ramp.filter(|ramp| {
+                let max_gap = if ramp.repeat_started_at.is_some() {
+                    SPEED_REPEAT_CONTINUE_MAX_GAP
+                } else {
+                    SPEED_INITIAL_REPEAT_MAX_GAP
+                };
+                ramp.direction == dir
+                    && now
+                        .checked_duration_since(ramp.last_event_at)
+                        .is_some_and(|gap| gap <= max_gap)
+            })
+        };
 
         let (delta_cents, next_ramp) = match continuing {
             None => {
                 let delta = i32::from(dir);
-                let next = step_speed_by_cents(self.session.state().speed, delta);
+                let base = superseded_baseline.unwrap_or(self.session.state().speed);
+                let next = step_speed_by_cents(base, delta);
                 (
                     delta,
                     SpeedShortcutRamp {
@@ -356,6 +580,10 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn set_speed(&mut self, speed: f64) -> PlaybackActionOutcome {
+        let _ = self.supersede_temporary_speed_boost();
+        // Always record manual takeover even when the user picks the exact same numeric speed.
+        self.ownership
+            .record_user_change(ControlledStateKey::PlaybackSpeed);
         self.speed_ramp = None;
         let prefix = self.locale.pick("倍速", "Speed");
         self.execute_with_osd(
@@ -365,14 +593,247 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn reset_speed(&mut self) -> PlaybackActionOutcome {
+        let _ = self.supersede_temporary_speed_boost();
+        self.ownership
+            .record_user_change(ControlledStateKey::PlaybackSpeed);
         self.speed_ramp = None;
         let osd = self.locale.pick("倍速 · 1.00×", "Speed · 1.00×");
         self.execute_with_osd(Command::SetSpeed(1.), Some(osd.into()))
     }
 
+    /// Detaches any active/pending temporary speed boost because an explicit user or preset
+    /// speed mutation is taking over. Returns the saved pre-boost baseline speed if a boost
+    /// was active, without reverting mpv speed.
+    pub(crate) fn supersede_temporary_speed_boost(&mut self) -> Option<f64> {
+        let (pre_boost, _) = self
+            .temp_speed_boost
+            .cancel(SpeedBoostCancelReason::SupersededByExplicitSpeedChange);
+        pre_boost
+    }
+
+    fn engage_temporary_speed_boost(
+        &mut self,
+        trigger: SpeedBoostTrigger,
+        key: HeldBoostKey,
+        rate: HoldSpeedBoostRate,
+    ) -> (SpeedBoostInputOutcome, Option<anyhow::Error>) {
+        self.speed_ramp = None;
+        let pre_boost_speed = self.sanitized_current_speed();
+        match self.session.execute(Command::SetSpeed(rate.multiplier())) {
+            Ok(()) => {
+                self.temp_speed_boost
+                    .enter_active(trigger, key, pre_boost_speed, rate);
+                (SpeedBoostInputOutcome::BoostEngaged { rate }, None)
+            }
+            Err(error) => {
+                self.temp_speed_boost.enter_suppressed(trigger, key);
+                (SpeedBoostInputOutcome::Ignored, Some(error))
+            }
+        }
+    }
+
+    /// Handles a keyboard `seek_forward` press (`SeekForwardExact`).
+    ///
+    /// - When `hold_right_enabled` is `false` or `hold_key` is `None` (a modified binding):
+    ///   immediately requests a normal seek (preserving 100% original immediate & OS key-repeat seeking).
+    /// - When enabled on any unmodified single-key `seek_forward` binding (e.g. `Right` or `D`)
+    ///   during active non-live playback: arms a 300ms hold timer tracked on that exact key and
+    ///   ignores OS key-repeats until either key-up (< 300ms -> seek) or timeout (>= 300ms -> boost).
+    pub fn on_seek_forward_key_down(
+        &mut self,
+        hold_right_enabled: bool,
+        hold_key: Option<HeldBoostKey>,
+    ) -> SpeedBoostInputOutcome {
+        let Some(key) = hold_key.filter(|_| hold_right_enabled) else {
+            if !hold_right_enabled
+                && matches!(
+                    self.temp_speed_boost.state(),
+                    SpeedBoostState::SuppressedUntilRelease {
+                        trigger: SpeedBoostTrigger::HoldRight,
+                        ..
+                    }
+                )
+            {
+                self.temp_speed_boost.reset_idle();
+            }
+            return SpeedBoostInputOutcome::SeekForward;
+        };
+        match self.temp_speed_boost.state() {
+            SpeedBoostState::PendingRightHold { .. }
+            | SpeedBoostState::Active {
+                trigger: SpeedBoostTrigger::HoldRight,
+                ..
+            }
+            | SpeedBoostState::SuppressedUntilRelease {
+                trigger: SpeedBoostTrigger::HoldRight,
+                ..
+            } => SpeedBoostInputOutcome::Ignored,
+            SpeedBoostState::Active {
+                trigger: SpeedBoostTrigger::HoldShortcut,
+                ..
+            } => SpeedBoostInputOutcome::SeekForward,
+            SpeedBoostState::Idle
+            | SpeedBoostState::SuppressedUntilRelease {
+                trigger: SpeedBoostTrigger::HoldShortcut,
+                ..
+            } => {
+                if !self.can_engage_temporary_speed_boost() {
+                    return SpeedBoostInputOutcome::SeekForward;
+                }
+                let token = self.temp_speed_boost.arm_right_hold(key);
+                SpeedBoostInputOutcome::ArmRightHoldTimer { token }
+            }
+        }
+    }
+
+    /// Fires when the 300ms Right Arrow hold timer expires.
+    pub fn on_hold_right_timeout(
+        &mut self,
+        token: u64,
+        rate: HoldSpeedBoostRate,
+        ui_allows_boost: bool,
+    ) -> (SpeedBoostInputOutcome, Option<anyhow::Error>) {
+        let key = match self.temp_speed_boost.state() {
+            SpeedBoostState::PendingRightHold {
+                token: active_token,
+                key,
+            } if *active_token == token => key.clone(),
+            _ => return (SpeedBoostInputOutcome::Ignored, None),
+        };
+        if !ui_allows_boost || !self.can_engage_temporary_speed_boost() {
+            self.temp_speed_boost
+                .enter_suppressed(SpeedBoostTrigger::HoldRight, key);
+            return (SpeedBoostInputOutcome::Ignored, None);
+        }
+        self.engage_temporary_speed_boost(SpeedBoostTrigger::HoldRight, key, rate)
+    }
+
+    /// Handles a keyboard `hold_speed_boost` press (0ms immediate engage when actively playing).
+    pub fn on_hold_speed_boost_key_down(
+        &mut self,
+        key: HeldBoostKey,
+        rate: HoldSpeedBoostRate,
+    ) -> (SpeedBoostInputOutcome, Option<anyhow::Error>) {
+        match self.temp_speed_boost.state() {
+            SpeedBoostState::Active { .. }
+            | SpeedBoostState::SuppressedUntilRelease {
+                trigger: SpeedBoostTrigger::HoldShortcut,
+                ..
+            } => (SpeedBoostInputOutcome::Ignored, None),
+            SpeedBoostState::Idle
+            | SpeedBoostState::PendingRightHold { .. }
+            | SpeedBoostState::SuppressedUntilRelease {
+                trigger: SpeedBoostTrigger::HoldRight,
+                ..
+            } => {
+                if !self.can_engage_temporary_speed_boost() {
+                    self.temp_speed_boost
+                        .enter_suppressed(SpeedBoostTrigger::HoldShortcut, key);
+                    return (SpeedBoostInputOutcome::Ignored, None);
+                }
+                self.engage_temporary_speed_boost(SpeedBoostTrigger::HoldShortcut, key, rate)
+            }
+        }
+    }
+
+    /// Handles a root `KeyUpEvent`, either executing a short-tap Right Arrow seek,
+    /// ending an active temporary speed boost and restoring exact pre-boost speed, or
+    /// clearing post-cancel repeat suppression.
+    pub fn on_speed_boost_key_up(
+        &mut self,
+        released_key: &str,
+    ) -> (SpeedBoostInputOutcome, Option<anyhow::Error>) {
+        match self.temp_speed_boost.state() {
+            SpeedBoostState::Idle => (SpeedBoostInputOutcome::Ignored, None),
+            SpeedBoostState::PendingRightHold { key, .. } if key.matches_key_up(released_key) => {
+                self.temp_speed_boost.reset_idle();
+                (SpeedBoostInputOutcome::SeekForward, None)
+            }
+            SpeedBoostState::Active {
+                key,
+                pre_boost_speed,
+                ..
+            } if key.matches_key_up(released_key) => {
+                let restore = *pre_boost_speed;
+                self.temp_speed_boost.reset_idle();
+                let err = self.session.execute(Command::SetSpeed(restore)).err();
+                (SpeedBoostInputOutcome::BoostEnded, err)
+            }
+            SpeedBoostState::SuppressedUntilRelease { key, .. }
+                if key.matches_key_up(released_key) =>
+            {
+                self.temp_speed_boost.reset_idle();
+                (SpeedBoostInputOutcome::Ignored, None)
+            }
+            _ => (SpeedBoostInputOutcome::Ignored, None),
+        }
+    }
+
+    /// Handles modifier-key releases (`ModifiersChangedEvent`) for modified `hold_speed_boost`
+    /// bindings (e.g. `shift-d` when Shift is released before `d`).
+    pub fn on_speed_boost_modifiers_changed(
+        &mut self,
+        shift: bool,
+        control: bool,
+        alt: bool,
+        platform: bool,
+    ) -> (SpeedBoostInputOutcome, Option<anyhow::Error>) {
+        match self.temp_speed_boost.state() {
+            SpeedBoostState::Active {
+                key,
+                pre_boost_speed,
+                ..
+            } if key.matches_modifiers_released(shift, control, alt, platform) => {
+                let restore = *pre_boost_speed;
+                self.temp_speed_boost.reset_idle();
+                let err = self.session.execute(Command::SetSpeed(restore)).err();
+                (SpeedBoostInputOutcome::BoostEnded, err)
+            }
+            SpeedBoostState::SuppressedUntilRelease { key, .. }
+                if key.matches_modifiers_released(shift, control, alt, platform) =>
+            {
+                self.temp_speed_boost.reset_idle();
+                (SpeedBoostInputOutcome::Ignored, None)
+            }
+            _ => (SpeedBoostInputOutcome::Ignored, None),
+        }
+    }
+
+    /// Cancels any pending/active temporary speed boost and restores `pre_boost_speed`
+    /// (except under [`SpeedBoostCancelReason::SupersededByExplicitSpeedChange`]).
+    /// Returns `true` when an active boost HUD was cleared.
+    pub fn cancel_temporary_speed_boost(&mut self, reason: SpeedBoostCancelReason) -> bool {
+        let (restore_speed, was_active) = self.temp_speed_boost.cancel(reason);
+        if reason != SpeedBoostCancelReason::SupersededByExplicitSpeedChange
+            && let Some(restore) = restore_speed
+        {
+            let _ = self.session.execute(Command::SetSpeed(restore));
+        }
+        was_active
+    }
+
+    /// Reconciles active/pending boost state after settings or keymap changes.
+    /// Returns `true` when an active boost HUD was cleared.
+    pub fn reconcile_temporary_speed_boost(
+        &mut self,
+        hold_right_enabled: bool,
+        seek_forward_allows_hold: bool,
+        keymap_changed: bool,
+    ) -> bool {
+        let (restore_speed, was_active) = self.temp_speed_boost.reconcile(
+            hold_right_enabled,
+            seek_forward_allows_hold,
+            keymap_changed,
+        );
+        if let Some(restore) = restore_speed {
+            let _ = self.session.execute(Command::SetSpeed(restore));
+        }
+        was_active
+    }
+
     pub fn toggle_loop(&mut self) -> PlaybackActionOutcome {
         let st = self.session.state();
-        if !st.loaded || st.is_live {
+        if !self.session.is_loaded() || st.is_live {
             return PlaybackActionOutcome::default();
         }
         let next = !st.loop_file;
@@ -385,6 +846,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn toggle_subtitles(&mut self) -> PlaybackActionOutcome {
+        self.ownership
+            .record_user_change(ControlledStateKey::SubtitleSelection);
         let next = !self.session.state().subs_visible;
         let label = if next {
             self.locale.pick("字幕已显示", "Subtitles Shown")
@@ -395,6 +858,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn cycle_subtitle_track(&mut self) -> PlaybackActionOutcome {
+        self.ownership
+            .record_user_change(ControlledStateKey::SubtitleSelection);
         if self.session.tracks_of(TrackKind::Sub).is_empty() {
             return PlaybackActionOutcome {
                 osd: Some(
@@ -405,20 +870,27 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 ..Default::default()
             };
         }
-        self.announce_sub = true;
-        self.execute_with_osd(Command::NextSubtitle, None)
+        let out = self.execute_with_osd(Command::NextSubtitle, None);
+        if out.error.is_none() {
+            self.deferred_osd.sub = true;
+        }
+        out
     }
 
     /// Explicit subtitle pick. The OSD is resolved now (not via `announce_sub`):
     /// re-picking the active track emits no change event, so a deferred flag
     /// would latch and fire on some later unrelated track change.
     pub fn select_subtitle(&mut self, id: i64) -> PlaybackActionOutcome {
+        self.ownership
+            .record_user_change(ControlledStateKey::SubtitleSelection);
         let osd = self.track_osd(TrackKind::Sub, id, self.locale.pick("字幕", "Subtitle"));
         self.execute_with_osd(Command::SelectSubtitle(Some(id)), osd)
     }
 
     /// Selects or clears the secondary subtitle track (`mpv secondary-sid`).
     pub fn select_secondary_subtitle(&mut self, id: Option<i64>) -> PlaybackActionOutcome {
+        self.ownership
+            .record_user_change(ControlledStateKey::SubtitleSelection);
         match id {
             Some(track_id) => {
                 let osd = self.track_osd(
@@ -436,6 +908,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn toggle_secondary_subtitles(&mut self) -> PlaybackActionOutcome {
+        self.ownership
+            .record_user_change(ControlledStateKey::SubtitleSelection);
         let next = !self.session.state().secondary_subs_visible;
         let label = if next {
             self.locale.pick("副字幕已显示", "Secondary Sub Shown")
@@ -519,7 +993,15 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn set_volume_boost(&mut self, enable: bool) -> PlaybackActionOutcome {
-        self.execute_with_osd(Command::SetVolumeBoost(enable), None)
+        let osd = if enable {
+            let prefix = self.locale.pick("音量增益", "Volume Boost");
+            format!("{prefix} · {:.0}%", BOOST_MAX_VOLUME)
+        } else {
+            self.locale
+                .pick("音量增益 · 关闭", "Volume Boost · Off")
+                .into()
+        };
+        self.execute_with_osd(Command::SetVolumeBoost(enable), Some(osd))
     }
 
     pub fn set_audio_pitch_correction(&mut self, enable: bool) -> PlaybackActionOutcome {
@@ -527,6 +1009,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn set_deinterlace(&mut self, mode: DeinterlaceMode) -> PlaybackActionOutcome {
+        self.ownership
+            .record_user_change(ControlledStateKey::Deinterlace);
         let prefix = self.locale.pick("去隔行", "Deinterlace");
         let val = crate::i18n::deinterlace_label(self.locale, mode);
         self.execute_with_osd(
@@ -545,6 +1029,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn set_audio_eq_preset(&mut self, preset: AudioEqPreset) -> PlaybackActionOutcome {
+        self.ownership
+            .record_user_change(ControlledStateKey::AudioEq);
         let prefix = self.locale.pick("音效", "Audio EQ");
         let val = crate::i18n::audio_eq_preset_label(self.locale, preset);
         self.execute_with_osd(
@@ -581,8 +1067,11 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 ..Default::default()
             };
         }
-        self.announce_audio = true;
-        self.execute_with_osd(Command::NextAudio, None)
+        let out = self.execute_with_osd(Command::NextAudio, None);
+        if out.error.is_none() {
+            self.deferred_osd.audio = true;
+        }
+        out
     }
 
     pub fn step_chapter(&mut self, next: bool) -> PlaybackActionOutcome {
@@ -607,6 +1096,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn set_aspect(&mut self, mode: AspectMode) -> PlaybackActionOutcome {
+        self.ownership
+            .record_user_change(ControlledStateKey::AspectRatio);
         let prefix = self.locale.pick("画面比例", "Aspect");
         let val = crate::i18n::aspect_label(self.locale, mode);
         self.execute_with_osd(Command::SetAspect(mode), Some(format!("{prefix} · {val}")))
@@ -654,6 +1145,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn cycle_aspect(&mut self) -> PlaybackActionOutcome {
+        self.ownership
+            .record_user_change(ControlledStateKey::AspectRatio);
         let next = self.session.state().aspect.next();
         let prefix = self.locale.pick("画面比例", "Aspect");
         let val = crate::i18n::aspect_label(self.locale, next);
@@ -707,9 +1200,21 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         }
     }
 
-    /// Requests an mpv screenshot. No OSD: the shell reports the outcome as a toast.
-    pub fn screenshot(&mut self, path: PathBuf, with_subs: bool) -> PlaybackActionOutcome {
-        self.execute_with_osd(Command::Screenshot { path, with_subs }, None)
+    /// Requests a tracked mpv screenshot and returns its command receipt id.
+    /// Completion arrives on [`super::PlaybackEventReport::completed_screenshots`]
+    /// once mpv finishes writing and flushing the file.
+    pub fn screenshot(
+        &mut self,
+        path: PathBuf,
+        with_subs: bool,
+        copy_to_clipboard: bool,
+    ) -> anyhow::Result<u64> {
+        let receipt = self.session.request_screenshot(path, with_subs)?;
+        if receipt != 0 {
+            self.pending_screenshot_clipboard
+                .insert(receipt, copy_to_clipboard);
+        }
+        Ok(receipt)
     }
 
     pub fn seek_percent(&mut self, pct: f64, exact: bool) -> anyhow::Result<()> {
@@ -720,7 +1225,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         };
         let res = self.execute_transport(cmd);
         if res.is_ok() {
-            self.scrub_seek_pending = true;
+            self.eof_advance_guard.arm_scrub_seek();
         }
         res
     }
@@ -735,22 +1240,41 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     /// Resolves a platform [`MediaKeyInput`] against current session state.
     pub fn handle_media_key(&mut self, key: MediaKeyInput) -> MediaKeyOutcome {
-        let state = self.session.state();
-        let cmd = match key {
-            MediaKeyInput::Play if state.paused || state.ended => Some(Command::TogglePlayback),
-            MediaKeyInput::Play => None,
-            MediaKeyInput::Pause if !state.paused && !state.ended => Some(Command::TogglePlayback),
-            MediaKeyInput::Pause => None,
-            MediaKeyInput::Toggle => Some(Command::TogglePlayback),
+        let was_awaiting_pause_ack = self.is_awaiting_pause_ack();
+        let effectively_paused = self.session_effectively_paused();
+        let (cmd, pause_intent) = match key {
+            MediaKeyInput::Play if effectively_paused => {
+                (Some(self.pause_command_for_target(false)), Some(false))
+            }
+            MediaKeyInput::Play => (None, None),
+            MediaKeyInput::Pause if !effectively_paused => {
+                (Some(self.pause_command_for_target(true)), Some(true))
+            }
+            MediaKeyInput::Pause => (None, None),
+            MediaKeyInput::Toggle => {
+                let next_paused = !effectively_paused;
+                (
+                    Some(self.pause_command_for_target(next_paused)),
+                    Some(next_paused),
+                )
+            }
             MediaKeyInput::Next => return MediaKeyOutcome::StepQueue { delta: 1 },
             MediaKeyInput::Prev => return MediaKeyOutcome::StepQueue { delta: -1 },
-            MediaKeyInput::Seek(seconds) => Some(Command::SeekAbsolute(seconds)),
+            MediaKeyInput::Seek(seconds) => (Some(Command::SeekAbsolute(seconds)), None),
         };
         let Some(command) = cmd else {
             return MediaKeyOutcome::Ignored;
         };
+        if pause_intent == Some(true) {
+            self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
+        }
         match self.execute_transport(command) {
-            Ok(()) => MediaKeyOutcome::Executed,
+            Ok(()) => {
+                let claimed_playback = pause_intent.is_some_and(|target_paused| {
+                    self.apply_pause_intent_claim(target_paused, was_awaiting_pause_ack)
+                });
+                MediaKeyOutcome::Executed { claimed_playback }
+            }
             Err(err) => MediaKeyOutcome::Failed(err),
         }
     }

@@ -1,0 +1,22 @@
+{
+  "id": "example.subtitle-translator",
+  "name": "字幕翻译示例",
+  "version": "0.1.0",
+  "api_version": "0.1.1",
+  "protocol": 2,
+  "abi": 2,
+  "author": "Iris Examples",
+  "description": "宿主中介字幕翻译契约示例：仅在用户请求翻译某条可读文本字幕时，经宿主向声明的唯一 HTTPS 端点发起一次受限传输，解析返回的 WebVTT 后作为独立翻译字幕提交；不申请任何原始网络能力。",
+  "entry": "plugin.wasm",
+  "permissions": [
+    "subtitle_translate"
+  ],
+  "subtitle_transfer": {
+    "mode": "host_mediated",
+    "endpoints": [
+      "https://translate-a.example.invalid/v1/translate"
+    ],
+    "max_payload_bytes": 1048576,
+    "disclosure": "所选字幕轨道的文本会经 Iris 发送到 translate-a.example.invalid 进行翻译；不会发送媒体文件、路径或账户信息。"
+  }
+}
