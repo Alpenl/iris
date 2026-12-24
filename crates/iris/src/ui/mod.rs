@@ -943,6 +943,7 @@ impl WindowShell {
                 cx.activate(true);
                 let wid = self.window_id;
                 cx.defer(move |cx| match payload {
+                    #[cfg(target_os = "windows")]
                     platform::ExternalDropPayload::Files(paths) => {
                         WindowManager::route_open_paths_from_window(
                             wid,

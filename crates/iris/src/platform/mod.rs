@@ -122,6 +122,9 @@ pub(crate) fn application() -> gpui::Application {
 /// Payload released on a window by a native (non-GPUI) drop target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ExternalDropPayload {
+    /// Local file paths; only produced by the Windows OLE target because macOS
+    /// file drags stay inside GPUI's native `ExternalPaths` pipeline.
+    #[cfg(target_os = "windows")]
     Files(Vec<PathBuf>),
     /// A validated `http(s)` media URL (browser image or link drags).
     Url(String),
