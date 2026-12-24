@@ -22,7 +22,8 @@ use crate::ui::WindowShell;
 use crate::ui::context_menu::ContextTarget;
 use crate::ui::kit::IconSize;
 use crate::ui::kit::list_row::{
-    MediaRowSpec, folder_row, media_row, media_row_id, row_action_icon, with_kb_focus_ring,
+    FolderCover, FolderRowSpec, MediaRowSpec, folder_row, media_row, media_row_id, row_action_icon,
+    with_kb_focus_ring,
 };
 use crate::ui::kit::{Button, badge_pill, ellipsis_text, hstack, icon, stable_element_id, tip};
 use crate::ui::views::model_listener;
@@ -229,11 +230,13 @@ fn context_menu_listener(
     })
 }
 
+/// Folder row; pushes the item's URI onto `missing_thumbs` when its plugin cover must be fetched.
 fn folder_item_row(
     model: &Entity<WindowShell>,
+    ix: usize,
     item: CatalogItem,
-    kb_focused: bool,
     ctx: &DirRowCtx<'_>,
+    missing_thumbs: &mut Vec<MediaUri>,
     cx: &App,
 ) -> AnyElement {
     let t = ctx.t;
@@ -246,6 +249,19 @@ fn folder_item_row(
     };
     let m = model.read(cx);
     let entry = source_entry(m, &item.uri);
+    let cover = if entry.is_some_and(|e| e.thumbnail.is_some()) {
+        match m.cached_plugin_thumbnail(&item.uri) {
+            Some(image) => FolderCover::Ready(image),
+            None => {
+                if m.needs_plugin_thumbnail(&item.uri) {
+                    missing_thumbs.push(item.uri.clone());
+                }
+                FolderCover::Loading
+            }
+        }
+    } else {
+        FolderCover::None
+    };
     let entry_desc = entry.and_then(|e| entry_text(e.description.as_deref()));
     let entry_badge = entry.and_then(|e| entry_text(e.badge.as_deref()));
     let sub = item
@@ -289,42 +305,57 @@ fn folder_item_row(
     } else {
         None
     };
-    let action_btns = entry_action_buttons(model, "dir-folder-act", &item.uri, m, entry, t);
+    let actions = play_btn
+        .into_iter()
+        .chain(entry_action_buttons(
+            model,
+            "dir-folder-act",
+            &item.uri,
+            m,
+            entry,
+            t,
+        ))
+        .collect();
     let on_menu = context_menu_listener(model, item.uri.clone(), title.clone(), None, fid_menu);
     let row_uri = item.uri.clone();
-    folder_row(
-        media_row_id("dir-folder", &item.uri),
-        false,
-        title,
-        sub,
-        kb_focused,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let cover_id = match &cover {
+        FolderCover::Ready(image) => Some(image.id.0),
+        FolderCover::None | FolderCover::Loading => None,
+    };
+    let spec = FolderRowSpec {
+        is_up: false,
+        title: title.into(),
+        subtitle: sub,
+        cover,
+        badge: badge_el,
+        actions,
+        kb_focused: ctx.focused_ix == Some(ix),
         density,
-        t,
-        cx,
-    )
-    .when_some(entry_desc, |d, desc| d.tooltip(tip(desc, None)))
-    .children(badge_el)
-    .children(play_btn)
-    .children(action_btns)
-    .when(density.is_comfortable(), |d| {
-        d.child(
-            div()
-                .flex_none()
-                .text_size(t.text_sm)
-                .text_color(t.text_faint)
-                .child("›"),
-        )
-    })
-    .on_mouse_down(MouseButton::Right, on_menu)
-    .on_click(model_listener(model, move |this, _, _, cx| {
-        if !directory_row_present(this.catalog().rows(), &row_uri) {
-            return;
-        }
-        this.catalog_ui.sidebar_kb_active = false;
-        this.catalog_ui.dir_focus_index = None;
-        this.open_catalog_item(item.clone(), cx);
-    }))
-    .into_any_element()
+    };
+    let row = folder_row(media_row_id("dir-folder", &item.uri), spec, t, cx);
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let row = with_cover_probe(row, m, ix, cover_id);
+    row.when_some(entry_desc, |d, desc| d.tooltip(tip(desc, None)))
+        .when(density.is_comfortable(), |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .text_size(t.text_sm)
+                    .text_color(t.text_faint)
+                    .child("›"),
+            )
+        })
+        .on_mouse_down(MouseButton::Right, on_menu)
+        .on_click(model_listener(model, move |this, _, _, cx| {
+            if !directory_row_present(this.catalog().rows(), &row_uri) {
+                return;
+            }
+            this.catalog_ui.sidebar_kb_active = false;
+            this.catalog_ui.dir_focus_index = None;
+            this.open_catalog_item(item.clone(), cx);
+        }))
+        .into_any_element()
 }
 
 fn favorite_star(
@@ -357,6 +388,34 @@ fn favorite_star(
         this.notify_ui(cx);
     }))
     .into_any_element()
+}
+
+/// Records painted directory covers for the `interaction` debug probe. A virtualized list can
+/// prepare rows outside its viewport, so count only rows that intersect the scroll mask.
+#[cfg(any(debug_assertions, feature = "devtools"))]
+fn with_cover_probe(
+    row: gpui::Stateful<gpui::Div>,
+    m: &WindowShell,
+    ix: usize,
+    cover_id: Option<usize>,
+) -> gpui::Stateful<gpui::Div> {
+    row.when_some(cover_id, |row, id| {
+        let covers = m.chrome.probes.directory_covers.clone();
+        row.child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let visible = bounds.intersect(&window.content_mask().bounds);
+                    if f32::from(visible.size.width) > 0. && f32::from(visible.size.height) > 0. {
+                        covers.borrow_mut().push((ix, id));
+                    }
+                },
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        )
+    })
 }
 
 /// Media row; pushes the item's URI onto `missing_thumbs` when a plugin thumbnail must be fetched,
@@ -428,26 +487,8 @@ fn media_item_row(
     let on_menu =
         context_menu_listener(model, item.uri.clone(), item.name.clone(), Some(kind), None);
     let row = media_row(media_row_id("dir-media", &item.uri), spec, ctx.t, cx);
-    // A virtualized list can prepare rows outside its viewport. Count only
-    // painted rows that intersect the scroll mask and have a decoded image.
     #[cfg(any(debug_assertions, feature = "devtools"))]
-    let row = row.when_some(cover, |row, id| {
-        let covers = m.chrome.probes.directory_covers.clone();
-        row.child(
-            gpui::canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| {
-                    let visible = bounds.intersect(&window.content_mask().bounds);
-                    if f32::from(visible.size.width) > 0. && f32::from(visible.size.height) > 0. {
-                        covers.borrow_mut().push((ix, id));
-                    }
-                },
-            )
-            .absolute()
-            .inset_0()
-            .size_full(),
-        )
-    });
+    let row = with_cover_probe(row, m, ix, cover);
     row.when_some(
         iris_core::catalog::QueueItem::from_catalog_item(&item),
         |row, q| super::super::queue::draggable(row, q, m),
@@ -487,11 +528,16 @@ pub(super) fn render_dir_row(
             let row_id = parent_row_id(parent_local.as_ref(), parent_plugin.as_ref());
             folder_row(
                 row_id,
-                true,
-                ctx.loc.pick(".. 返回上级", ".. Parent Folder"),
-                None,
-                kb_focused,
-                ctx.density,
+                FolderRowSpec {
+                    is_up: true,
+                    title: ctx.loc.pick(".. 返回上级", ".. Parent Folder").into(),
+                    subtitle: None,
+                    cover: FolderCover::None,
+                    badge: None,
+                    actions: Vec::new(),
+                    kb_focused,
+                    density: ctx.density,
+                },
                 ctx.t,
                 cx,
             )
@@ -593,7 +639,9 @@ pub(super) fn render_dir_row(
                 },
             ))
         }
-        DirRow::Item(item) if item.is_folder() => folder_item_row(model, item, kb_focused, ctx, cx),
+        DirRow::Item(item) if item.is_folder() => {
+            folder_item_row(model, ix, item, ctx, missing_thumbs, cx)
+        }
         DirRow::Item(item) => media_item_row(
             model,
             ix,

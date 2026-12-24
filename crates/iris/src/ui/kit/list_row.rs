@@ -13,7 +13,7 @@ use iris_core::settings::SidebarRowDensity;
 
 use super::{badge_pill, ellipsis_text, ellipsis_text_lines, hstack, icon};
 use crate::assets::Icon;
-use crate::theme::{ThemeFonts, ThemeTokens};
+use crate::theme::{SPACE_XS, ThemeFonts, ThemeTokens};
 
 const ROW_GROUP: &str = "media-list-row";
 const SCROLLBAR_GROUP: &str = "iris-vscroll";
@@ -187,28 +187,60 @@ pub(in crate::ui) fn comfortable_cover_size(row_h: f32) -> (f32, f32) {
     (thumb_w, thumb_h)
 }
 
+/// Folder cover `(width, height)`: portrait art gets a 3:4 slot so posters stay readable,
+/// landscape art keeps the 16:9 media slot. `None` means the image is still loading.
+fn comfortable_folder_cover_size(row_h: f32, image: Option<(i32, i32)>) -> (f32, f32) {
+    let (cover_w, cover_h) = comfortable_cover_size(row_h);
+    match image {
+        Some((w, h)) if w > h => (cover_w, cover_h),
+        _ => ((cover_h * 3. / 4.).round(), cover_h),
+    }
+}
+
 /// Square icon tile edge length in logical pixels for 2x `Comfortable` rows without cover art.
 pub(in crate::ui) fn comfortable_icon_tile_size(row_h: f32) -> f32 {
     (row_h - 20.).clamp(28., 44.).round()
 }
 
+/// Keeps the badge outline clear of the subtitle above it.
+const FOLDER_ACTION_LINE_GAP: f32 = 2.;
+
+/// Cover state of a folder row. `Loading` reserves the slot so titles do not shift.
+pub(in crate::ui) enum FolderCover {
+    None,
+    Loading,
+    Ready(std::sync::Arc<gpui::RenderImage>),
+}
+
+pub(in crate::ui) struct FolderRowSpec {
+    pub(in crate::ui) is_up: bool,
+    pub(in crate::ui) title: SharedString,
+    pub(in crate::ui) subtitle: Option<SharedString>,
+    pub(in crate::ui) cover: FolderCover,
+    pub(in crate::ui) badge: Option<AnyElement>,
+    pub(in crate::ui) actions: Vec<AnyElement>,
+    pub(in crate::ui) kb_focused: bool,
+    pub(in crate::ui) density: SidebarRowDensity,
+}
+
 /// Renders a parent (`..`) or child folder row sized for the active sidebar `density`.
-#[allow(clippy::too_many_arguments)]
+/// Comfortable rows keep badge and actions below the title so they never squeeze it.
 pub(in crate::ui) fn folder_row(
     id: impl Into<ElementId>,
-    is_up: bool,
-    title: impl Into<SharedString>,
-    subtitle: Option<SharedString>,
-    kb_focused: bool,
-    density: SidebarRowDensity,
+    spec: FolderRowSpec,
     t: ThemeTokens,
     cx: &App,
 ) -> Stateful<Div> {
-    let glyph = if is_up { Icon::ArrowUp } else { Icon::Folder };
-    let glyph_color = if is_up { t.text_dim } else { t.accent };
+    let glyph = if spec.is_up {
+        Icon::ArrowUp
+    } else {
+        Icon::Folder
+    };
+    let glyph_color = if spec.is_up { t.text_dim } else { t.accent };
     let mono_font = ThemeFonts::of(cx).mono;
-    let row_h = sidebar_row_height(t, density);
-    let sub_text = subtitle.filter(|s| !s.is_empty());
+    let row_h = sidebar_row_height(t, spec.density);
+    let sub_text = spec.subtitle.filter(|s| !s.is_empty());
+    let has_trailing = spec.badge.is_some() || !spec.actions.is_empty();
 
     let base = div()
         .id(id)
@@ -219,19 +251,29 @@ pub(in crate::ui) fn folder_row(
         .items_center()
         .rounded(t.radius_sm)
         .cursor_pointer()
-        .when(kb_focused, |d| {
+        .when(spec.kb_focused, |d| {
             d.bg(t.hover)
                 .text_color(t.text)
                 .child(kb_focus_ring_overlay(t))
         })
-        .when(!kb_focused, |d| {
+        .when(!spec.kb_focused, |d| {
             d.text_color(t.text_muted)
                 .hover(|s| s.bg(t.hover).text_color(t.text))
         })
         .active(|s| s.bg(t.selected));
 
-    if density.is_comfortable() {
-        let tile_sz = comfortable_icon_tile_size(row_h);
+    if spec.density.is_comfortable() {
+        let (slot_w, slot_h) = match &spec.cover {
+            FolderCover::None => {
+                let tile = comfortable_icon_tile_size(row_h);
+                (tile, tile)
+            }
+            FolderCover::Loading => comfortable_folder_cover_size(row_h, None),
+            FolderCover::Ready(image) => {
+                let size = image.size(0);
+                comfortable_folder_cover_size(row_h, Some((size.width.0, size.height.0)))
+            }
+        };
         let title_lines = if sub_text.is_some() { 1 } else { 2 };
         base.pl(px(8.))
             .pr(px(12.))
@@ -240,15 +282,25 @@ pub(in crate::ui) fn folder_row(
             .child(
                 div()
                     .flex_none()
-                    .size(px(tile_sz))
+                    .w(px(slot_w))
+                    .h(px(slot_h))
                     .flex()
                     .items_center()
                     .justify_center()
                     .rounded(t.radius_sm)
+                    .overflow_hidden()
                     .bg(t.window_bg)
                     .border_1()
                     .border_color(t.line)
-                    .child(icon(glyph, IconSize::Md, glyph_color, t)),
+                    .child(match spec.cover {
+                        FolderCover::Ready(image) => gpui::img(image)
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::Cover)
+                            .into_any_element(),
+                        FolderCover::None | FolderCover::Loading => {
+                            icon(glyph, IconSize::Md, glyph_color, t).into_any_element()
+                        }
+                    }),
             )
             .child(
                 div()
@@ -258,9 +310,10 @@ pub(in crate::ui) fn folder_row(
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .gap(px(2.))
+                    // The action line brings its own gap; three lines leave no room for more.
+                    .when(!has_trailing, |d| d.gap(px(2.)))
                     .child(
-                        ellipsis_text_lines(title, title_lines)
+                        ellipsis_text_lines(spec.title, title_lines)
                             .w_full()
                             .text_size(t.text_md)
                             .line_height(relative(1.25)),
@@ -271,7 +324,23 @@ pub(in crate::ui) fn folder_row(
                                 .w_full()
                                 .font_family(mono_font)
                                 .text_size(t.text_xs)
-                                .text_color(t.text_faint),
+                                .text_color(t.text_faint)
+                                .when(has_trailing, |d| {
+                                    d.line_height(px(comfortable_meta_line_h(t)))
+                                }),
+                        )
+                    })
+                    .when(has_trailing, |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .mt(px(FOLDER_ACTION_LINE_GAP))
+                                .h(px(comfortable_meta_line_h(t)))
+                                .flex()
+                                .items_center()
+                                .children(spec.badge)
+                                .child(div().flex_1().min_w(px(0.)))
+                                .child(hstack(SPACE_XS).flex_none().children(spec.actions)),
                         )
                     }),
             )
@@ -279,9 +348,25 @@ pub(in crate::ui) fn folder_row(
         base.pl(px(10.))
             .pr(px(14.))
             .gap(px(8.))
-            .child(icon(glyph, IconSize::Sm, glyph_color, t))
-            .child(ellipsis_text(title).flex_1().text_size(t.text_md))
-            .when_some(sub_text, |d, sub| {
+            .child(match spec.cover {
+                FolderCover::Ready(image) => gpui::img(image)
+                    .flex_none()
+                    .size(px(24.))
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .into_any_element(),
+                FolderCover::Loading => div()
+                    .flex_none()
+                    .size(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(glyph, IconSize::Sm, glyph_color, t))
+                    .into_any_element(),
+                FolderCover::None => icon(glyph, IconSize::Sm, glyph_color, t).into_any_element(),
+            })
+            .child(ellipsis_text(spec.title).flex_1().text_size(t.text_md))
+            // One line cannot hold the subtitle next to badge and actions; the title wins.
+            .when_some(sub_text.filter(|_| !has_trailing), |d, sub| {
                 d.child(
                     ellipsis_text(sub)
                         .flex_shrink_1()
@@ -289,6 +374,14 @@ pub(in crate::ui) fn folder_row(
                         .font_family(mono_font)
                         .text_size(t.text_xs)
                         .text_color(t.text_faint),
+                )
+            })
+            .when(has_trailing, |d| {
+                d.child(
+                    hstack(SPACE_XS)
+                        .flex_none()
+                        .children(spec.badge)
+                        .children(spec.actions),
                 )
             })
     }
@@ -817,7 +910,8 @@ mod tests {
     use iris_core::settings::SidebarRowDensity;
 
     use super::{
-        ThumbHit, comfortable_cover_size, comfortable_icon_tile_size, kind_glyph, media_row_id,
+        FOLDER_ACTION_LINE_GAP, ThumbHit, comfortable_cover_size, comfortable_folder_cover_size,
+        comfortable_icon_tile_size, comfortable_meta_line_h, kind_glyph, media_row_id,
         row_action_icon, scrollbar_geometry, scrollbar_offset_for_pointer, sidebar_row_height,
         split_filename_tail, thumb_hit_test,
     };
@@ -863,6 +957,17 @@ mod tests {
         assert_eq!(f32::from(t.row_h), 28.);
         assert_eq!(comfortable_cover_size(comfortable_h), (92., 52.));
         assert_eq!(comfortable_icon_tile_size(comfortable_h), 44.);
+        // Posters and still-loading covers share one slot; landscape art keeps 16:9.
+        for portrait in [None, Some((640, 853)), Some((500, 500))] {
+            assert_eq!(
+                comfortable_folder_cover_size(comfortable_h, portrait),
+                (39., 52.)
+            );
+        }
+        assert_eq!(
+            comfortable_folder_cover_size(comfortable_h, Some((1280, 720))),
+            (92., 52.)
+        );
 
         let scaled =
             ThemeTokens::resolve_scaled("graphite", None, iris_core::settings::UiSize::XLarge);
@@ -872,6 +977,16 @@ mod tests {
         assert!(sw > sh && sh >= 24.);
         let tile = comfortable_icon_tile_size(scaled_h);
         assert!((28.0..=44.0).contains(&tile));
+
+        // One title line, the subtitle, and the action line fit inside the padded row.
+        for size in iris_core::settings::UiSize::ALL {
+            let t = ThemeTokens::resolve_scaled("graphite", None, size);
+            let content = f32::from(t.text_md) * 1.25
+                + comfortable_meta_line_h(t) * 2.
+                + FOLDER_ACTION_LINE_GAP;
+            let row_h = sidebar_row_height(t, SidebarRowDensity::Comfortable);
+            assert!(content <= row_h - 8., "{size:?}: {content} > {row_h} - 8");
+        }
     }
 
     #[test]
