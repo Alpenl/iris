@@ -939,6 +939,7 @@ fn render_recent_history_row(
                 ev.position,
                 ContextTarget::Media {
                     uri: uri_menu.clone(),
+                    catalog_row: None,
                     title: label.to_string(),
                     kind,
                     folder_id: None,

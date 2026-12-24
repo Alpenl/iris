@@ -38,7 +38,7 @@ pub const PENDING_INTENT_TTL: Duration = Duration::from_secs(30);
 pub const MAX_PENDING_INTENTS: usize = 32;
 
 /// Typed payload carried by a [`ScopedPendingIntent`] while waiting for on-demand plugin activation.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum PendingIntentKind {
     Command {
         command_id: String,
@@ -57,6 +57,7 @@ pub enum PendingIntentKind {
         url: String,
     },
     ResolveEntry {
+        intent: Box<super::ResolveIntent>,
         source_id: String,
         folder_id: Option<String>,
         entry_id: String,
@@ -74,7 +75,7 @@ pub enum PendingIntentKind {
 /// Revalidated against `(installation_id, content_digest, generation, capability, TTL)`
 /// before at-most-once delivery on `Ready`; silently dropped on cancel, media change,
 /// digest change, disable/uninstall, or capability revocation.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ScopedPendingIntent {
     pub plugin_id: String,
     pub installation_id: String,
@@ -1022,6 +1023,7 @@ impl PluginController {
                 false
             }
             PendingIntentKind::ResolveEntry {
+                intent: resolve_intent,
                 source_id,
                 folder_id,
                 entry_id,
@@ -1037,6 +1039,7 @@ impl PluginController {
                         variant,
                     },
                     folder_id,
+                    *resolve_intent,
                     now,
                 ));
                 false

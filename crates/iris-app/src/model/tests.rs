@@ -74,6 +74,7 @@ impl Drop for TempAppDir {
 }
 
 struct MockAppSession {
+    analysis: iris_core::player::AudioAnalysisMode,
     state: PlaybackState,
     loaded: bool,
     kind: Option<Kind>,
@@ -91,6 +92,7 @@ struct MockAppSession {
 impl MockAppSession {
     fn new(local_path: PathBuf, trace: Rc<RefCell<Vec<&'static str>>>) -> Self {
         Self {
+            analysis: Default::default(),
             state: PlaybackState {
                 duration: 240.0,
                 time_pos: 64.5,
@@ -116,6 +118,10 @@ impl MockAppSession {
 }
 
 impl SessionPort for MockAppSession {
+    fn set_audio_analysis_mode(&mut self, mode: iris_core::player::AudioAnalysisMode) {
+        self.analysis = mode;
+    }
+
     type Update = SessionEvent;
 
     fn coalesce_updates(batch: Vec<SessionEvent>) -> Vec<SessionEvent> {
@@ -391,7 +397,7 @@ impl SessionPort for MockAppSession {
         _scoped: Arc<ScopedPlayback>,
         _uri: MediaUri,
         _settings: &Settings,
-        _resume: f64,
+        _start: iris_core::player::ScopedStart,
     ) -> Result<()> {
         self.has_scoped = true;
         Ok(())
@@ -1080,6 +1086,8 @@ fn plugin_modal_async_submit_debounces_and_clears_on_error_or_cancel() {
 fn stream_meta_playlist_search_scoped_guards_and_consent_isolation_contracts() {
     // 1. ActiveStreamMeta source/plugin matching
     let meta = ActiveStreamMeta {
+        folder_id: None,
+        details: None,
         plugin_id: Some("plugin.demo".into()),
         source_id: Some("srv-a".into()),
         entry_id: Some("ep-1".into()),
@@ -1098,6 +1106,8 @@ fn stream_meta_playlist_search_scoped_guards_and_consent_isolation_contracts() {
     // 2. Plugin playlist resolution & stepping (cross-platform temp path)
     let playlist = vec![
         PlaylistEntry {
+            details: None,
+            variants: Vec::new(),
             source_id: "recommend".into(),
             entry_id: "ugc:BV1xx:101".into(),
             title: "P1".into(),
@@ -1106,6 +1116,8 @@ fn stream_meta_playlist_search_scoped_guards_and_consent_isolation_contracts() {
             subtitle: None,
         },
         PlaylistEntry {
+            details: None,
+            variants: Vec::new(),
             source_id: "recommend".into(),
             entry_id: "ugc:BV1xx:102".into(),
             title: "P2".into(),
@@ -1114,6 +1126,8 @@ fn stream_meta_playlist_search_scoped_guards_and_consent_isolation_contracts() {
             subtitle: None,
         },
         PlaylistEntry {
+            details: None,
+            variants: Vec::new(),
             source_id: "recommend".into(),
             entry_id: "ugc:BV1xx:103".into(),
             title: "P3".into(),
@@ -1130,7 +1144,7 @@ fn stream_meta_playlist_search_scoped_guards_and_consent_isolation_contracts() {
             &playlist,
             "community.bilibili",
             Some("community.bilibili"),
-            cur_p2.as_ref(),
+            cur_p2,
             Some(&private_uri),
         ),
         Some(1)
@@ -1146,7 +1160,7 @@ fn stream_meta_playlist_search_scoped_guards_and_consent_isolation_contracts() {
             &playlist,
             "community.bilibili",
             Some("community.bilibili"),
-            cur_p1.as_ref(),
+            cur_p1,
             Some(&parent_uri),
         ),
         Some(0)
@@ -1157,7 +1171,7 @@ fn stream_meta_playlist_search_scoped_guards_and_consent_isolation_contracts() {
             &playlist,
             "community.bilibili",
             None,
-            cur_p1.as_ref(),
+            cur_p1,
             Some(&local_uri),
         ),
         None
@@ -3184,7 +3198,7 @@ fn missing_source_suggests_install_without_interrupting_playback() {
     let pid = "example.uninstalled";
     let action = app.plugins().source_setup_action(pid).unwrap();
     assert!(matches!(action, "安装插件" | "Install plugin"));
-    let out = app.resolve_plugin_entry(pid, "videos", "a", None, None, Instant::now());
+    let out = app.resolve_plugin_uri(pid, "videos", "a", None, Instant::now());
     assert!(out.effects.iter().any(|effect| matches!(effect,
         crate::plugins::PluginSideEffect::ShowToast { message, is_error: true } if message.contains(action) && message.contains(pid)
     )));
@@ -3222,6 +3236,23 @@ fn queue_drop_uses_live_anchor_deduplicates_and_preserves_order() {
         (0, None)
     );
     assert_eq!(app.queue_items_snapshot(), expected);
+    app.set_queue_order(QueueOrder::Shuffle);
+    let anchor_slot = app.playlist_view().queue_slot(1).unwrap();
+    let [e, f] = ["e", "f"].map(item);
+    assert_eq!(
+        app.insert_queue_items(
+            vec![e.clone(), expected[0].clone(), f.clone()],
+            Some(&expected[1].uri),
+            false
+        ),
+        (2, None)
+    );
+    let view = app.playlist_view();
+    for (offset, expected_row) in [&e, &f, &expected[1]].into_iter().enumerate() {
+        let index = view.queue_index(anchor_slot + offset).unwrap();
+        assert_eq!(view.queue_item_by_index(index), Some(expected_row));
+    }
+    assert_eq!(app.queue_items_snapshot()[1..=2], [e, f]);
 }
 
 #[test]

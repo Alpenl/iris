@@ -4,17 +4,25 @@
 use iris_api::{
     RemoteResource, SourceEntryKind, SourceErrorKind, StreamVariant,
     v2::{
-        ErrorCode, HostCommand, Id, WireU64,
+        ErrorCode, HostCommand, Id, MESSAGE_LIMIT, Reply, WireU64,
         enhance::{Chapter, HeatRange, SkipRange},
         source::{
-            BreadcrumbItem, EntryActionSpec, PlaylistEntry, ResolvedMedia, SourceEntry,
-            SourceEntrySummary, SourceFilter, SourcePage,
+            BreadcrumbItem, EntryActionSpec, MediaDetails, PlaybackStart, PlaylistEntry,
+            ResolvedMedia, SourceEntry, SourceEntrySummary, SourceFilter, SourcePage,
         },
         stream::{
             Attachment, ByteIdentity, ManifestFormat, StreamContext, StreamSource, StreamSpec,
         },
     },
 };
+
+// Include the command tag, request id and outer { "ok": [...] } in all
+// batching decisions. A batch is sent alone in its own event reply.
+pub(crate) fn reply_len(command: HostCommand) -> Result<usize, ErrorCode> {
+    serde_json::to_vec(&Reply::Ok { ok: vec![command] })
+        .map(|bytes| bytes.len())
+        .map_err(|_| ErrorCode::Internal)
+}
 
 /// Constructs a structured [`HostCommand::SourceError`] with recovery metadata.
 pub fn source_error(
@@ -126,6 +134,8 @@ impl SourceEntryBuilder {
     pub fn media(id: impl Into<String>, name: impl Into<String>, kind: SourceEntryKind) -> Self {
         Self {
             entry: SourceEntry {
+                playback_id: None,
+                details: None,
                 id: id.into(),
                 name: name.into(),
                 kind,
@@ -142,6 +152,17 @@ impl SourceEntryBuilder {
                 playable_folder: false,
             },
         }
+    }
+
+    /// Resolve this directory occurrence through another item in the same source.
+    pub fn playback_id(mut self, id: impl Into<String>) -> Self {
+        self.entry.playback_id = Some(id.into());
+        self
+    }
+
+    pub fn details(mut self, details: MediaDetails) -> Self {
+        self.entry.details = Some(details);
+        self
     }
 
     pub fn size(mut self, bytes: u64) -> Self {
@@ -240,6 +261,7 @@ impl PageBuilder {
     pub fn new(source_id: impl Into<String>, title: impl Into<String>) -> Self {
         Self {
             page: SourcePage {
+                revision: None,
                 source_id: source_id.into(),
                 folder_id: None,
                 parent_id: None,
@@ -260,6 +282,13 @@ impl PageBuilder {
 
     pub fn folder_id(mut self, folder_id: Option<String>) -> Self {
         self.page.folder_id = folder_id;
+        self.envelope_bytes = None;
+        self
+    }
+
+    /// Use the same revision for every page of one immutable snapshot.
+    pub fn revision(mut self, revision: impl Into<String>) -> Self {
+        self.page.revision = Some(revision.into());
         self.envelope_bytes = None;
         self
     }
@@ -305,12 +334,12 @@ impl PageBuilder {
     }
 
     pub fn max_entries(mut self, max_entries: usize) -> Self {
-        self.max_entries = max_entries;
+        self.max_entries = max_entries.min(2000);
         self
     }
 
     pub fn byte_budget(mut self, byte_budget: usize) -> Self {
-        self.byte_budget = byte_budget;
+        self.byte_budget = byte_budget.min(MESSAGE_LIMIT);
         self
     }
 
@@ -327,9 +356,12 @@ impl PageBuilder {
             return Ok(len);
         }
         let entries = std::mem::take(&mut self.page.entries);
-        let res = serde_json::to_vec(&self.page).map(|v| v.len());
+        let res = reply_len(HostCommand::ProvideSourcePage {
+            request_id: Id(u64::MAX),
+            page: Box::new(self.page.clone()),
+        });
         self.page.entries = entries;
-        let len = res.map_err(|_| ErrorCode::Internal)?;
+        let len = res?;
         self.envelope_bytes = Some(len);
         Ok(len)
     }
@@ -360,13 +392,14 @@ impl PageBuilder {
     }
 
     /// Fill entries starting at logical `offset`, setting `next_page` via
-    /// `next_cursor(next_offset)` if additional entries remain. Returns
+    /// `next_cursor(next_offset)` if additional entries remain. The callback may
+    /// run again with a smaller offset to make room for its own encoded cursor. Returns
     /// `Err(ErrorCode::QuotaExceeded)` if a single entry alone exceeds the budget.
     pub fn push_paged(
         mut self,
         entries: impl IntoIterator<Item = SourceEntry>,
         offset: usize,
-        next_cursor: impl FnOnce(usize) -> String,
+        next_cursor: impl Fn(usize) -> String,
     ) -> Result<Self, ErrorCode> {
         let mut more = false;
         for entry in entries {
@@ -375,11 +408,25 @@ impl PageBuilder {
                 break;
             }
         }
-        if more && self.page.entries.is_empty() {
-            return Err(ErrorCode::QuotaExceeded);
-        }
-        if more {
-            self.page.next_page = Some(next_cursor(offset + self.page.entries.len()));
+        loop {
+            if more {
+                if self.is_empty() {
+                    return Err(ErrorCode::QuotaExceeded);
+                }
+                let next = offset
+                    .checked_add(self.len())
+                    .ok_or(ErrorCode::QuotaExceeded)?;
+                self = self.next_page(Some(next_cursor(next)));
+            }
+            if self.envelope_len()?.saturating_add(self.bytes) <= self.byte_budget {
+                break;
+            }
+            let last = self.page.entries.pop().ok_or(ErrorCode::QuotaExceeded)?;
+            let len = serde_json::to_vec(&last)
+                .map_err(|_| ErrorCode::Internal)?
+                .len();
+            self.bytes -= len + usize::from(!self.is_empty());
+            more = true;
         }
         Ok(self)
     }
@@ -405,6 +452,9 @@ impl StreamBuilder {
     fn from_source(source: StreamSource) -> Self {
         Self {
             media: ResolvedMedia {
+                playlist_index: None,
+                details: None,
+                default_start: None,
                 stream: StreamSpec {
                     source_id: None,
                     entry_id: None,
@@ -521,6 +571,22 @@ impl StreamBuilder {
         self
     }
 
+    pub fn details(mut self, details: MediaDetails) -> Self {
+        self.media.details = Some(details);
+        self
+    }
+
+    /// Zero-based occurrence selected in the accompanying playlist.
+    pub fn playlist_index(mut self, index: u32) -> Self {
+        self.media.playlist_index = Some(index);
+        self
+    }
+
+    pub fn default_start(mut self, start: PlaybackStart) -> Self {
+        self.media.default_start = Some(start);
+        self
+    }
+
     pub fn start_position(mut self, seconds: f64) -> Self {
         self.media.start_position_secs = Some(seconds);
         self
@@ -541,40 +607,48 @@ impl StreamBuilder {
         self
     }
 
-    /// Append a subtitle attachment only if the encoded [`ResolvedMedia`] stays
+    fn reply_fits(&self, max_json_bytes: usize) -> Result<bool, ErrorCode> {
+        let len = reply_len(HostCommand::ResolveStream {
+            request_id: Id(u64::MAX),
+            media: Box::new(self.media.clone()),
+        })?;
+        Ok(len <= max_json_bytes.min(MESSAGE_LIMIT))
+    }
+
+    /// Append a subtitle attachment only if the complete reply stays
     /// within `max_json_bytes`.
     pub fn try_push_subtitle(
         &mut self,
         sub: Attachment,
         max_json_bytes: usize,
     ) -> Result<bool, ErrorCode> {
-        self.media.stream.subtitles.push(sub);
-        if serde_json::to_vec(&self.media)
-            .map_err(|_| ErrorCode::Internal)?
-            .len()
-            > max_json_bytes
-        {
-            self.media.stream.subtitles.pop();
+        if self.media.stream.subtitles.len() >= 32 {
             return Ok(false);
+        }
+        self.media.stream.subtitles.push(sub);
+        let fits = self.reply_fits(max_json_bytes);
+        if fits != Ok(true) {
+            self.media.stream.subtitles.pop();
+            return fits;
         }
         Ok(true)
     }
 
-    /// Append a [`PlaylistEntry`] only if the encoded [`ResolvedMedia`] stays
+    /// Append a [`PlaylistEntry`] only if the complete reply stays
     /// within `max_json_bytes`.
     pub fn try_push_playlist_entry(
         &mut self,
         entry: PlaylistEntry,
         max_json_bytes: usize,
     ) -> Result<bool, ErrorCode> {
-        self.media.playlist.push(entry);
-        if serde_json::to_vec(&self.media)
-            .map_err(|_| ErrorCode::Internal)?
-            .len()
-            > max_json_bytes
-        {
-            self.media.playlist.pop();
+        if self.media.playlist.len() >= 1000 {
             return Ok(false);
+        }
+        self.media.playlist.push(entry);
+        let fits = self.reply_fits(max_json_bytes);
+        if fits != Ok(true) {
+            self.media.playlist.pop();
+            return fits;
         }
         Ok(true)
     }
@@ -673,6 +747,117 @@ mod tests {
             encoded_len <= 3072,
             "full serialized SourcePage ({encoded_len}B) must not exceed byte_budget (3072B)"
         );
+    }
+
+    #[test]
+    fn paged_replies_reserve_the_actual_escaped_cursor_and_command() {
+        let row = SourceEntryBuilder::media("one", "Track", SourceEntryKind::Audio)
+            .playback_id("shared")
+            .build();
+        let page = || {
+            PageBuilder::new("album", "Album")
+                .revision("stable")
+                .max_entries(2)
+        };
+        let without_cursor = page()
+            .push_paged([row.clone(), row.clone()], 0, |_| unreachable!())
+            .unwrap()
+            .into_command(Id(u64::MAX));
+        let limit = super::reply_len(without_cursor).unwrap();
+        let cursor = |n| format!("{n}{}", "\"".repeat(32));
+        let limited = page()
+            .byte_budget(limit)
+            .push_paged([row.clone(), row.clone(), row.clone()], 17, cursor)
+            .unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited.page.next_page, Some(cursor(18)));
+        assert!(super::reply_len(limited.into_command(Id(u64::MAX))).unwrap() <= limit);
+        assert_eq!(
+            page()
+                .byte_budget(limit)
+                .push_paged([row.clone(), row.clone(), row], 17, |_| "x".repeat(limit))
+                .err(),
+            Some(ErrorCode::QuotaExceeded)
+        );
+    }
+
+    #[test]
+    fn queue_batches_fit_individual_replies_and_preserve_next_up_order() {
+        use crate::ui::playback::queue_add_batches;
+        use iris_api::v2::MESSAGE_LIMIT;
+        let item = |n: usize, len: usize| {
+            SourceEntryBuilder::media(n.to_string(), "曲".repeat(len), SourceEntryKind::Audio)
+                .build()
+                .as_playlist_entry("album")
+        };
+        for (play_next, len) in [(false, 8), (true, 300)] {
+            let mut commands =
+                queue_add_batches((0..479).map(|n| item(n, len)), play_next).unwrap();
+            assert!(commands.len() >= 3);
+            if play_next {
+                commands.reverse();
+            }
+            let mut seen = 0;
+            for cmd in commands {
+                assert!(super::reply_len(cmd.clone()).unwrap() <= MESSAGE_LIMIT);
+                let HostCommand::QueueAdd { items, .. } = cmd else {
+                    unreachable!()
+                };
+                assert!((1..=200).contains(&items.len()));
+                for entry in items {
+                    assert_eq!(entry.entry_id, seen.to_string());
+                    seen += 1;
+                }
+            }
+            assert_eq!(seen, 479);
+        }
+        assert_eq!(
+            queue_add_batches([item(0, MESSAGE_LIMIT)], false).err(),
+            Some(ErrorCode::QuotaExceeded)
+        );
+    }
+
+    #[test]
+    fn stream_budget_includes_reply_and_occurrence_and_rolls_back_on_overflow() {
+        use iris_api::v2::source::{MediaDetails, PlaybackStart};
+        let details = MediaDetails {
+            creator: Some("歌手".into()),
+            ..Default::default()
+        };
+        let entry = SourceEntryBuilder::media("row", "Track", SourceEntryKind::Audio)
+            .details(details.clone())
+            .playback_id("song")
+            .build()
+            .as_playlist_entry("src");
+        let stream = || {
+            StreamBuilder::direct_http(iris_api::RemoteResource {
+                url: "https://example.org/song".into(),
+                headers: Vec::new(),
+                origin_grant: None,
+            })
+            .details(details.clone())
+            .playlist_index(0)
+            .default_start(PlaybackStart::Beginning)
+        };
+        let mut full = stream();
+        assert!(
+            full.try_push_playlist_entry(entry.clone(), usize::MAX)
+                .unwrap()
+        );
+        let limit = super::reply_len(full.into_command(Id(u64::MAX))).unwrap();
+        let mut checked = stream();
+        assert!(
+            !checked
+                .try_push_playlist_entry(entry.clone(), limit - 1)
+                .unwrap()
+        );
+        assert!(checked.try_push_playlist_entry(entry, limit).unwrap());
+        let media = checked.build();
+        assert_eq!(media.playlist.len(), 1);
+        assert_eq!(media.playlist[0].entry_id, "song");
+        assert_eq!(media.playlist[0].details, Some(details));
+        assert_eq!(media.playlist_index, Some(0));
+        assert_eq!(media.default_start, Some(PlaybackStart::Beginning));
     }
 
     #[test]

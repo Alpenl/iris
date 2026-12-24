@@ -90,6 +90,8 @@ pub(super) fn render_flow(
             c,
             ViewNode::Viewport { .. }
                 | ViewNode::List { .. }
+                | ViewNode::TimedText { .. }
+                | ViewNode::PlaybackList { .. }
                 | ViewNode::Grid { .. }
                 | ViewNode::Pages { .. }
         )
@@ -198,9 +200,11 @@ pub(super) fn render_flow(
             let cw = match child {
                 ViewNode::Slot { .. } => inner_w,
                 ViewNode::Canvas { size, .. } => size[0].min(inner_w),
-                ViewNode::Grid { .. } | ViewNode::List { .. } | ViewNode::Viewport { .. } => {
-                    inner_w
-                }
+                ViewNode::TimedText { .. }
+                | ViewNode::PlaybackList { .. }
+                | ViewNode::Grid { .. }
+                | ViewNode::List { .. }
+                | ViewNode::Viewport { .. } => inner_w,
                 _ => child_w,
             };
             let ch = match child {

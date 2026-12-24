@@ -312,8 +312,7 @@ impl Control {
 
 fn event_generation_stale(event: &HostEvent<serde_json::Value>, current: Generation) -> bool {
     match event {
-        HostEvent::MediaOpened { generation, .. }
-        | HostEvent::StateChanged { generation, .. }
+        HostEvent::StateChanged { generation, .. }
         | HostEvent::MediaClosed { generation, .. }
         | HostEvent::MediaEnded { generation, .. }
         | HostEvent::Seeked { generation, .. }
@@ -325,6 +324,9 @@ fn event_generation_stale(event: &HostEvent<serde_json::Value>, current: Generat
             generation.media != current.media
                 || generation.context != current.context
                 || generation.seek < current.seek
+        }
+        HostEvent::MediaOpened { generation, .. } => {
+            generation.seek > current.seek || !event_scope(event).matches(*generation, current)
         }
         HostEvent::WorkbenchRegionRequest { generation, .. }
         | HostEvent::SubtitleTranslateRequest { generation, .. } => {
@@ -338,6 +340,42 @@ fn event_generation_stale(event: &HostEvent<serde_json::Value>, current: Generat
 mod tests {
     use super::*;
     use iris_api::v2::{WireU64, enhance::OverlayWindow};
+
+    #[test]
+    fn opened_describes_the_media_even_if_the_backend_just_restored_position() {
+        let current = Generation {
+            media: Id(9),
+            seek: Id(3),
+            context: Id(4),
+        };
+        let opened = |generation| HostEvent::MediaOpened {
+            generation,
+            snapshot: Default::default(),
+        };
+        assert!(!event_generation_stale(
+            &opened(Generation {
+                seek: Id(2),
+                ..current
+            }),
+            current
+        ));
+        for other in [
+            Generation {
+                seek: Id(4),
+                ..current
+            },
+            Generation {
+                media: Id(8),
+                ..current
+            },
+            Generation {
+                context: Id(3),
+                ..current
+            },
+        ] {
+            assert!(event_generation_stale(&opened(other), current));
+        }
+    }
 
     #[test]
     fn overlay_window_accepts_inner_seek_advance_without_stale_handle() {

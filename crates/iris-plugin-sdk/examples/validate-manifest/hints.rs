@@ -116,6 +116,14 @@ pub(crate) fn view_hint(code: &str) -> &'static str {
         "playback_control_context" => {
             "place the control outside repeated items in the main view or a component"
         }
+        "playlist_context" => "declare a single `playback_list` in the main view",
+        "cover_size" => "choose a `media_cover` size between 16 and 160 logical pixels",
+        "playback_node_context" => {
+            "move this playback node to a flow outside item templates, canvases and regions"
+        }
+        "media_view_context" => {
+            "use each timed text or audio view once per main or auxiliary layout, outside item templates"
+        }
         "playback_api_version" => {
             "raise `api_version` in plugin.json or remove the new playback controls"
         }

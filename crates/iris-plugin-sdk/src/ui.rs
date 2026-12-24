@@ -1117,7 +1117,19 @@ pub mod playback {
         variant: Option<String>,
         title: Option<String>,
     ) -> HostCommand {
+        open_with_start(source_id, entry_id, variant, title, None)
+    }
+
+    /// Opens an owned media item with an explicit policy. Requires manifest 0.1.3.
+    pub fn open_with_start(
+        source_id: impl Into<String>,
+        entry_id: impl Into<String>,
+        variant: Option<String>,
+        title: Option<String>,
+        start: Option<iris_api::v2::source::PlaybackStart>,
+    ) -> HostCommand {
         HostCommand::OpenSourceEntry {
+            start,
             source_id: source_id.into(),
             entry_id: entry_id.into(),
             variant,
@@ -1137,6 +1149,41 @@ pub mod playback {
 
     pub fn queue_add(items: Vec<PlaylistEntry>, play_next: bool) -> HostCommand {
         HostCommand::QueueAdd { items, play_next }
+    }
+
+    /// Split additions into independent event replies, each with one command.
+    /// Send them in the returned order (next-up inserts prepend each batch).
+    /// This does not atomically replace the queue.
+    pub fn queue_add_batches(
+        items: impl IntoIterator<Item = PlaylistEntry>,
+        play_next: bool,
+    ) -> Result<Vec<HostCommand>, ErrorCode> {
+        use iris_api::v2::MESSAGE_LIMIT;
+        let envelope = crate::source::reply_len(queue_add(Vec::new(), play_next))?;
+        let mut batches = Vec::new();
+        let mut batch = Vec::new();
+        let mut bytes = envelope;
+        for item in items {
+            let len = serde_json::to_vec(&item)
+                .map_err(|_| ErrorCode::Internal)?
+                .len();
+            if envelope.saturating_add(len) > MESSAGE_LIMIT {
+                return Err(ErrorCode::QuotaExceeded);
+            }
+            if batch.len() == 200 || bytes + 1 + len > MESSAGE_LIMIT && !batch.is_empty() {
+                batches.push(queue_add(std::mem::take(&mut batch), play_next));
+                bytes = envelope;
+            }
+            bytes += usize::from(!batch.is_empty()) + len;
+            batch.push(item);
+        }
+        if !batch.is_empty() {
+            batches.push(queue_add(batch, play_next));
+        }
+        if play_next {
+            batches.reverse();
+        }
+        Ok(batches)
     }
 
     pub fn queue_remove(index: u32) -> HostCommand {
@@ -1159,6 +1206,40 @@ pub mod playback {
         HostCommand::SwitchVariant {
             variant_id: variant_id.into(),
         }
+    }
+
+    /// Transfer a complete track to the host, without requesting access to any other text.
+    pub fn set_timed_text(
+        host: &mut impl Host,
+        media: Id,
+        generation: Generation,
+        track: impl Into<String>,
+        revision: Id,
+        rows: &[iris_api::v2::enhance::TimedTextSegment],
+    ) -> Result<HostCommand, ErrorCode> {
+        use iris_api::v2::enhance::{TIMED_TEXT_MAX_BYTES, TIMED_TEXT_MAX_SEGMENTS};
+        let track = track.into();
+        if rows.is_empty()
+            || revision.0 == 0
+            || !iris_api::is_valid_id(&track)
+            || generation.media != media
+        {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        if rows.len() > TIMED_TEXT_MAX_SEGMENTS {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        let bytes = serde_json::to_vec(rows).map_err(|_| ErrorCode::InvalidArgument)?;
+        if bytes.len() > TIMED_TEXT_MAX_BYTES {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        Ok(HostCommand::SetTimedText {
+            media,
+            generation,
+            track,
+            revision,
+            segments: host.blob(&bytes)?,
+        })
     }
 
     /// Allocates an inline UTF-8 subtitle blob and returns `HostCommand::AttachSubtitle`.

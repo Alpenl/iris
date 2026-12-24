@@ -9,7 +9,7 @@
 //!   (clamped to `0.0..=duration`)
 
 /// Maximum absolute or relative span accepted by the parser (1 billion seconds, ~31.7 years).
-const MAX_JUMP_SECONDS: f64 = 1_000_000_000.0;
+pub(super) const MAX_JUMP_SECONDS: f64 = 1_000_000_000.0;
 const MAX_INPUT_BYTES: usize = 64;
 
 /// Parses a user-entered jump timestamp against `current_pos` and `duration` (both in seconds).

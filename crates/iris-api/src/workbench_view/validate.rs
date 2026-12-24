@@ -127,6 +127,24 @@ fn is_extended_playback_binding(binding: &ViewBinding) -> bool {
             | ViewBinding::PlaybackVolume
             | ViewBinding::PlaybackMuted
             | ViewBinding::PlaybackMode
+            | ViewBinding::AudioCodec
+            | ViewBinding::AudioSampleRate
+            | ViewBinding::AudioChannels
+            | ViewBinding::AudioBitDepth
+            | ViewBinding::AudioBitrate
+            | ViewBinding::AudioFormat
+            | ViewBinding::AudioLevels
+            | ViewBinding::AudioSpectrum
+            | ViewBinding::TimedText
+            | ViewBinding::PlaybackVariant
+            | ViewBinding::PlaybackList
+            | ViewBinding::MediaCreator
+            | ViewBinding::MediaCollection
+            | ViewBinding::MediaCover
+            | ViewBinding::ItemCreator
+            | ViewBinding::ItemCollection
+            | ViewBinding::ItemUnavailableReason
+            | ViewBinding::GroupProgress
     )
 }
 
@@ -138,6 +156,15 @@ fn is_extended_playback_action(action: &ViewAction) -> bool {
             | ViewAction::ToggleMute
             | ViewAction::CyclePlaybackMode
             | ViewAction::SetVolume
+            | ViewAction::ChooseVariant
+            | ViewAction::ChoosePlaybackMode
+            | ViewAction::PlayGroup
+            | ViewAction::PlayFromBeginning
+            | ViewAction::ResumeEntry
+            | ViewAction::QueueNext
+            | ViewAction::ReplaceQueue
+            | ViewAction::RetryStream
+            | ViewAction::CancelGroup
     )
 }
 
@@ -152,7 +179,7 @@ impl DerivedWorkbenchScope {
 struct VisitCtx<'a> {
     depth: usize,
     in_canvas: bool,
-    in_item: bool,
+    collection: Option<ViewBinding>,
     in_region_fallback: bool,
     enclosing_pages: &'a [BTreeSet<String>],
 }
@@ -165,10 +192,10 @@ impl<'a> VisitCtx<'a> {
         }
     }
 
-    fn item_child(self) -> Self {
+    fn item_child(self, binding: ViewBinding) -> Self {
         Self {
             depth: self.depth + 1,
-            in_item: true,
+            collection: Some(binding),
             ..self
         }
     }
@@ -185,7 +212,7 @@ impl<'a> VisitCtx<'a> {
         VisitCtx {
             depth: self.depth + 1,
             in_canvas: self.in_canvas,
-            in_item: self.in_item,
+            collection: self.collection,
             in_region_fallback: self.in_region_fallback,
             enclosing_pages,
         }
@@ -241,7 +268,7 @@ impl<'a> Validator<'a> {
         }
     }
 
-    fn check_text_spec(&mut self, path: &str, spec: &TextSpec, in_item: bool) {
+    fn check_text_spec(&mut self, path: &str, spec: &TextSpec, collection: Option<ViewBinding>) {
         if spec.bind.is_none() && spec.value.is_none() && spec.message_key.is_none() {
             self.err(
                 path,
@@ -250,7 +277,7 @@ impl<'a> Validator<'a> {
             );
         }
         if let Some(bind) = spec.bind {
-            self.check_text_binding(path, bind, in_item);
+            self.check_text_binding(path, bind, collection);
         }
         if let Some(val) = &spec.value {
             self.check_text_literal(path, val);
@@ -260,8 +287,23 @@ impl<'a> Validator<'a> {
         }
     }
 
-    fn check_text_binding(&mut self, path: &str, bind: ViewBinding, in_item: bool) {
-        if bind.is_collection() || bind.is_image() {
+    fn check_text_binding(
+        &mut self,
+        path: &str,
+        bind: ViewBinding,
+        collection: Option<ViewBinding>,
+    ) {
+        if bind.is_collection()
+            || bind.is_image()
+            || matches!(
+                bind,
+                ViewBinding::MediaCover
+                    | ViewBinding::PlaybackList
+                    | ViewBinding::AudioLevels
+                    | ViewBinding::AudioSpectrum
+                    | ViewBinding::TimedText
+            )
+        {
             self.err(
                 path,
                 "invalid_text_binding",
@@ -269,12 +311,30 @@ impl<'a> Validator<'a> {
             );
             return;
         }
-        if bind.is_item_scoped() && !in_item {
+        if bind.is_item_scoped() && collection.is_none() {
             self.err(
                 path,
                 "item_binding_outside_template",
                 format!(
                     "item-scoped binding `{}` is only valid inside `list.item` or `grid.item`",
+                    bind.as_str()
+                ),
+            );
+            return;
+        }
+        if collection != Some(ViewBinding::SourceEntries)
+            && matches!(
+                bind,
+                ViewBinding::ItemCreator
+                    | ViewBinding::ItemCollection
+                    | ViewBinding::ItemUnavailableReason
+            )
+        {
+            self.err(
+                path,
+                "entry_binding_context",
+                format!(
+                    "binding `{}` requires a `source.entries` template",
                     bind.as_str()
                 ),
             );
@@ -348,6 +408,58 @@ impl<'a> Validator<'a> {
             ViewNode::List { .. } | ViewNode::Grid { .. } => {
                 self.visit_collection(node, path, vctx, page_ids)
             }
+            ViewNode::TimedText { id }
+            | ViewNode::AudioLevels { id }
+            | ViewNode::AudioSpectrum { id } => {
+                self.check_interactive_id(path, id, page_ids);
+                let binding = match node {
+                    ViewNode::TimedText { .. } => ViewBinding::TimedText,
+                    ViewNode::AudioLevels { .. } => ViewBinding::AudioLevels,
+                    _ => ViewBinding::AudioSpectrum,
+                };
+                if vctx.collection.is_some()
+                    || vctx.in_canvas
+                    || vctx.in_region_fallback
+                    || matches!(self.ctx.role, WorkbenchRole::Component { .. })
+                    || !self.scope.bindings.insert(binding)
+                {
+                    self.err(
+                        path,
+                        "media_view_context",
+                        "declare each media view once in a main or auxiliary flow",
+                    );
+                }
+                0
+            }
+            ViewNode::PlaybackList { id } | ViewNode::MediaCover { id, .. } => {
+                self.check_interactive_id(path, id, page_ids);
+                if vctx.collection.is_some() || vctx.in_canvas || vctx.in_region_fallback {
+                    self.err(
+                        path,
+                        "playback_node_context",
+                        "place host playback nodes in a flow outside item templates and region fallbacks",
+                    );
+                }
+                if let ViewNode::MediaCover { size, .. } = node {
+                    if !(16..=160).contains(size) {
+                        self.err(
+                            path,
+                            "cover_size",
+                            "cover size must be 16 to 160 logical pixels",
+                        );
+                    }
+                    self.scope.bindings.insert(ViewBinding::MediaCover);
+                } else if self.ctx.role != WorkbenchRole::Main
+                    || !self.scope.bindings.insert(ViewBinding::PlaybackList)
+                {
+                    self.err(
+                        path,
+                        "playlist_context",
+                        "declare at most one playback list in the main layout",
+                    );
+                }
+                0
+            }
             ViewNode::ComponentValue { id, field, .. } => {
                 self.check_interactive_id(path, id, page_ids);
                 self.component(path, vctx, Some((field, ComponentField::DurationMs)), None);
@@ -361,7 +473,7 @@ impl<'a> Validator<'a> {
                 ..
             } => {
                 self.check_interactive_id(path, id, page_ids);
-                self.check_text_spec(&format!("{path}.label"), label, false);
+                self.check_text_spec(&format!("{path}.label"), label, None);
                 self.component(
                     path,
                     vctx,
@@ -522,7 +634,7 @@ impl<'a> Validator<'a> {
                 "`pages` is forbidden inside decorative `region.fallback`",
             );
         }
-        if vctx.in_item {
+        if vctx.collection.is_some() {
             self.err(
                 path,
                 "pages_in_template",
@@ -605,7 +717,7 @@ impl<'a> Validator<'a> {
                 ),
             );
         }
-        if vctx.in_item {
+        if vctx.collection.is_some() {
             self.err(
                 path,
                 "collection_in_template",
@@ -641,7 +753,7 @@ impl<'a> Validator<'a> {
                 self.check_collection_common("list", path, id, *bind, vctx, page_ids);
                 let item_path = format!("{path}.item");
                 let mut item_ids = BTreeSet::new();
-                self.visit(item, &item_path, vctx.item_child(), &mut item_ids)
+                self.visit(item, &item_path, vctx.item_child(*bind), &mut item_ids)
             }
             ViewNode::Grid {
                 id,
@@ -676,7 +788,7 @@ impl<'a> Validator<'a> {
                 }
                 let item_path = format!("{path}.item");
                 let mut item_ids = BTreeSet::new();
-                self.visit(item, &item_path, vctx.item_child(), &mut item_ids)
+                self.visit(item, &item_path, vctx.item_child(*bind), &mut item_ids)
             }
             _ => unreachable!("visit_collection only receives collection nodes"),
         }
@@ -693,12 +805,31 @@ impl<'a> Validator<'a> {
         // pointer-capture target for a global transport control.
         if let ViewNode::Button { action, .. } | ViewNode::Range { action, .. } = node
             && is_extended_playback_action(action)
-            && (self.ctx.role == WorkbenchRole::Auxiliary || vctx.in_item)
+            && (self.ctx.role == WorkbenchRole::Auxiliary
+                || vctx.collection.is_some_and(|collection| {
+                    collection != ViewBinding::SourceEntries
+                        || !matches!(
+                            action,
+                            ViewAction::PlayGroup
+                                | ViewAction::PlayFromBeginning
+                                | ViewAction::ResumeEntry
+                                | ViewAction::QueueNext
+                        )
+                })
+                || (self.ctx.role != WorkbenchRole::Main
+                    && matches!(
+                        action,
+                        ViewAction::ReplaceQueue
+                            | ViewAction::QueueNext
+                            | ViewAction::PlayGroup
+                            | ViewAction::CancelGroup
+                            | ViewAction::RetryStream
+                    )))
         {
             self.err(
                 path,
                 "playback_control_context",
-                "put playback controls in the main layout or a component outside item templates",
+                format!("action `{}` is unavailable here. Use a main layout or a supported `source.entries` action", action.as_str()),
             );
         }
         match node {
@@ -774,7 +905,7 @@ impl<'a> Validator<'a> {
                 self.check_opt_color(path, "fill", fill.as_ref());
                 if let Some(lbl) = label {
                     let lbl_path = format!("{path}.label");
-                    self.check_text_spec(&lbl_path, lbl, vctx.in_item);
+                    self.check_text_spec(&lbl_path, lbl, vctx.collection);
                 }
             }
             ViewNode::Button {
@@ -834,10 +965,10 @@ impl<'a> Validator<'a> {
                 }
                 if let Some(lbl) = label {
                     let lbl_path = format!("{path}.label");
-                    self.check_text_spec(&lbl_path, lbl, vctx.in_item);
+                    self.check_text_spec(&lbl_path, lbl, vctx.collection);
                 }
                 if let Some(img) = image {
-                    self.validate_button_image(path, img, vctx.in_item);
+                    self.validate_button_image(path, img, vctx.collection.is_some());
                 }
                 if let Some(btn_shape) = shape {
                     self.validate_button_shape(path, btn_shape);
@@ -914,7 +1045,7 @@ impl<'a> Validator<'a> {
             self.err(path, "component_role", "use a component slot view");
             return;
         };
-        if ctx.in_item || ctx.in_region_fallback || ctx.in_canvas {
+        if ctx.collection.is_some() || ctx.in_region_fallback || ctx.in_canvas {
             self.err(
                 path,
                 "component_layout",
@@ -1133,7 +1264,7 @@ impl<'a> Validator<'a> {
                     );
                     return 0;
                 }
-                if vctx.in_item {
+                if vctx.collection.is_some() {
                     self.err(
                         path,
                         "viewport_in_template",
@@ -1167,7 +1298,7 @@ impl<'a> Validator<'a> {
                         "`slot` is forbidden inside decorative `region.fallback`",
                     );
                 }
-                if vctx.in_item {
+                if vctx.collection.is_some() {
                     self.err(
                         path,
                         "slot_in_template",
@@ -1183,7 +1314,7 @@ impl<'a> Validator<'a> {
                     );
                 } else if self.ctx.role == WorkbenchRole::Main
                     && !vctx.in_region_fallback
-                    && !vctx.in_item
+                    && vctx.collection.is_none()
                 {
                     self.scope.slot_accepts.insert(accept.clone());
                 }
@@ -1242,7 +1373,7 @@ impl<'a> Validator<'a> {
                     );
                 }
                 if let Some(b) = bind {
-                    self.check_text_binding(path, *b, vctx.in_item);
+                    self.check_text_binding(path, *b, vctx.collection);
                     if is_extended_playback_binding(b)
                         && !matches!(
                             (*b, *format),
@@ -1406,7 +1537,7 @@ pub fn validate_workbench_view(
     let root_ctx = VisitCtx {
         depth: 1,
         in_canvas: false,
-        in_item: false,
+        collection: None,
         in_region_fallback: false,
         enclosing_pages: &[],
     };

@@ -81,7 +81,7 @@ pub fn build_workbench_consent_prompt(
     };
 
     let mut capabilities_lines = Vec::new();
-    let readouts = scope
+    let mut readouts = scope
         .bindings
         .iter()
         .filter_map(|binding| match binding {
@@ -93,6 +93,23 @@ pub fn build_workbench_consent_prompt(
             ViewBinding::PlaybackVolume => Some(locale.pick("音量", "volume")),
             ViewBinding::PlaybackMuted => Some(locale.pick("静音状态", "mute state")),
             ViewBinding::PlaybackMode => Some(locale.pick("播放模式", "playback mode")),
+            ViewBinding::MediaCreator => Some(locale.pick("创作者", "creator")),
+            ViewBinding::MediaCollection => Some(locale.pick("所属集合", "collection")),
+            ViewBinding::MediaCover => Some(locale.pick("媒体封面", "artwork")),
+            ViewBinding::PlaybackVariant => Some(locale.pick("当前版本", "active variant")),
+            ViewBinding::GroupProgress => {
+                Some(locale.pick("列表加载进度", "playlist loading progress"))
+            }
+            ViewBinding::TimedText => Some(locale.pick(
+                "当前媒体的时间文本",
+                "timed transcript for the current media",
+            )),
+            ViewBinding::AudioCodec
+            | ViewBinding::AudioSampleRate
+            | ViewBinding::AudioChannels
+            | ViewBinding::AudioFormat
+            | ViewBinding::AudioBitrate
+            | ViewBinding::AudioBitDepth => Some(locale.pick("音频参数", "audio parameters")),
             ViewBinding::MediaTitle => Some(locale.pick("媒体标题", "media title")),
             ViewBinding::LyricsCurrentLine => {
                 Some(locale.pick("实时字幕或歌词", "live subtitles or lyrics"))
@@ -100,6 +117,14 @@ pub fn build_workbench_consent_prompt(
             _ => None,
         })
         .collect::<Vec<_>>();
+    readouts.dedup();
+    if scope
+        .bindings
+        .iter()
+        .any(|b| matches!(b, ViewBinding::AudioLevels | ViewBinding::AudioSpectrum))
+    {
+        capabilities_lines.push(locale.pick("仅在你另行允许后，宿主才在此窗口及关联窗显示当前音轨的电平或频谱。插件无法读取音频。","Enable levels or spectrum separately for the current track in this window and its auxiliary views. The plugin cannot read audio.").to_owned());
+    }
     if !readouts.is_empty() {
         capabilities_lines.push(match locale {
             UiLocale::ZhHans => format!("仅展示{}", readouts.join("、")),
@@ -111,6 +136,9 @@ pub fn build_workbench_consent_prompt(
             b,
             ViewBinding::MediaSources
                 | ViewBinding::SourceEntries
+                | ViewBinding::ItemCreator
+                | ViewBinding::ItemCollection
+                | ViewBinding::ItemUnavailableReason
                 | ViewBinding::ItemName
                 | ViewBinding::ItemThumbnail
                 | ViewBinding::SelectionName
@@ -126,6 +154,21 @@ pub fn build_workbench_consent_prompt(
                 .to_owned(),
         );
     }
+    if scope.bindings.contains(&ViewBinding::PlaybackList)
+        || scope
+            .actions
+            .iter()
+            .any(|a| matches!(a, ViewAction::QueueNext | ViewAction::ReplaceQueue))
+    {
+        capabilities_lines.push(
+            locale
+                .pick(
+                    "展示当前播放列表，允许你插播、替换或编辑临时队列",
+                    "Show the current playlist and let you play next, replace or edit the queue",
+                )
+                .to_owned(),
+        );
+    }
     let transport = scope
         .actions
         .iter()
@@ -136,7 +179,11 @@ pub fn build_workbench_consent_prompt(
             ViewAction::OpenPrevious => Some(locale.pick("打开上一项", "open the previous item")),
             ViewAction::OpenNext => Some(locale.pick("打开下一项", "open the next item")),
             ViewAction::ToggleMute => Some(locale.pick("切换静音", "toggle mute")),
-            ViewAction::CyclePlaybackMode => {
+            ViewAction::ChooseVariant => {
+                Some(locale.pick("切换媒体版本", "switch stream variants"))
+            }
+            ViewAction::RetryStream => Some(locale.pick("重试打开媒体", "retry playback")),
+            ViewAction::ChoosePlaybackMode | ViewAction::CyclePlaybackMode => {
                 Some(locale.pick("切换播放模式", "change playback mode"))
             }
             ViewAction::SetVolume => Some(locale.pick("调节音量", "adjust volume")),
@@ -154,6 +201,9 @@ pub fn build_workbench_consent_prompt(
             a,
             ViewAction::BrowseSource
                 | ViewAction::OpenEntry
+                | ViewAction::PlayGroup
+                | ViewAction::PlayFromBeginning
+                | ViewAction::ResumeEntry
                 | ViewAction::PlayEntry
                 | ViewAction::EntryActions
         )

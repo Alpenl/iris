@@ -3,7 +3,10 @@ use super::{
     instance::next_id,
     ledger::{Ledger, Reservation, Resource},
 };
-use iris_api::v2::{ErrorCode, Id, source::SourcePage};
+use iris_api::v2::{
+    ErrorCode, Id,
+    source::{PlaylistEntry, SourcePage},
+};
 use iris_base::net::http_client::HttpCancel;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
@@ -47,7 +50,8 @@ struct View {
     target: BrowseTarget,
     pending: Option<Id>,
     next: Option<String>,
-    entries: BTreeSet<String>,
+    revision: Option<String>,
+    entries: BTreeMap<String, (Option<String>, iris_api::SourceEntryKind, bool)>,
     cursors: BTreeSet<String>,
     _lease: Reservation,
 }
@@ -56,8 +60,61 @@ pub struct AcceptedPage {
     pub view: Id,
     pub append: bool,
     pub page: SourcePage,
-    _lease: Reservation,
+    pub lease: SourcePageLease,
 }
+/// Visible directory rows can outlive the producing request and its browse view.
+#[derive(Clone)]
+pub struct SourcePageLease(Arc<Reservation>);
+
+impl std::fmt::Debug for SourcePageLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourcePageLease").finish_non_exhaustive()
+    }
+}
+
+/// Accounting for the playable summaries retained after page leases are dropped.
+/// The owner is inherited from a verified page, never supplied by the guest.
+pub struct PlaylistBudget {
+    lease: Reservation,
+    bytes: usize,
+}
+
+impl SourcePageLease {
+    pub fn playlist_budget(&self) -> Result<PlaylistBudget, ErrorCode> {
+        PlaylistBudget::from_owner(&self.0)
+    }
+}
+
+impl PlaylistBudget {
+    pub(crate) fn from_owner(owner: &Reservation) -> Result<Self, ErrorCode> {
+        Ok(Self {
+            lease: owner.sibling()?,
+            bytes: 0,
+        })
+    }
+
+    /// Reserve before appending a page of summaries. Account for vector growth,
+    /// strings, nested buffers and serialized metadata (including cover headers).
+    pub fn charge(&mut self, entries: &[PlaylistEntry]) -> Result<(), ErrorCode> {
+        const MAX_BYTES: usize = 16 * 1024 * 1024;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let json = serde_json::to_vec(entries).map_err(|_| ErrorCode::Internal)?;
+        let cost = json
+            .len()
+            .saturating_add(std::mem::size_of_val(entries))
+            .saturating_mul(2);
+        let bytes = self.bytes.saturating_add(cost);
+        if bytes > MAX_BYTES {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        self.lease.extend(&[(Resource::HostBytes, cost as u64)])?;
+        self.bytes = bytes;
+        Ok(())
+    }
+}
+
 pub(crate) struct SourceRequests {
     ledger: Ledger,
     pending: BTreeMap<Id, Arc<RequestTicket>>,
@@ -120,7 +177,8 @@ impl SourceRequests {
                 target,
                 pending: Some(request.id),
                 next: None,
-                entries: BTreeSet::new(),
+                revision: None,
+                entries: BTreeMap::new(),
                 cursors: BTreeSet::new(),
                 _lease: lease,
             },
@@ -260,12 +318,33 @@ impl SourceRequests {
         {
             return Err(ErrorCode::InvalidArgument);
         }
-        // Gracefully deduplicate repeated entry IDs (within a page or across overlapping pages)
-        // rather than quarantining the plugin on dynamic/paginated feeds.
-        let mut seen_in_page = BTreeSet::new();
-        page.entries.retain(|entry| {
-            !state.entries.contains(&entry.id) && seen_in_page.insert(entry.id.clone())
-        });
+        if append && page.revision != state.revision {
+            return Err(ErrorCode::StaleHandle);
+        }
+        // Check the *target* before deduplicating a repeated directory row.
+        // Distinct row IDs may legitimately share one playable media ID.
+        let mut seen_in_page = BTreeMap::new();
+        let mut unique = Vec::with_capacity(page.entries.len());
+        for entry in page.entries {
+            let target = (
+                entry.playback_id.clone().filter(|id| id != &entry.id),
+                entry.kind,
+                entry.is_playable(),
+            );
+            if let Some(previous) = state
+                .entries
+                .get(&entry.id)
+                .or_else(|| seen_in_page.get(&entry.id))
+            {
+                if previous != &target {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+                continue;
+            }
+            seen_in_page.insert(entry.id.clone(), target);
+            unique.push(entry);
+        }
+        page.entries = unique;
         if state.entries.len() + page.entries.len() > 10_000 {
             return Err(ErrorCode::QuotaExceeded);
         }
@@ -276,12 +355,20 @@ impl SourceRequests {
         let cost: usize = page
             .entries
             .iter()
-            .map(|entry| entry.id.len() + 128)
+            .map(|entry| entry.id.len() + entry.playback_id.as_ref().map_or(0, String::len) + 160)
             .sum::<usize>()
-            + page.next_page.as_ref().map_or(0, |s| s.len() + 128);
+            + page.next_page.as_ref().map_or(0, |s| s.len() + 128)
+            + if append {
+                0
+            } else {
+                page.revision.as_ref().map_or(0, String::len)
+            };
         state._lease.extend(&[(Resource::HostBytes, cost as u64)])?;
         if canonicalize_root {
             state.target.folder = page.folder_id.clone();
+        }
+        if !append {
+            state.revision.clone_from(&page.revision);
         }
         state.entries.extend(seen_in_page);
         if let Some(cursor) = cursor {
@@ -294,7 +381,7 @@ impl SourceRequests {
             view,
             append,
             page,
-            _lease: lease,
+            lease: SourcePageLease(Arc::new(lease)),
         })
     }
     /// The prepared playback job keeps the returned ticket through its
@@ -396,6 +483,7 @@ fn estimate_page_bytes(page: &SourcePage) -> Result<u64, ErrorCode> {
     let mut total: usize = 128
         + page.source_id.len()
         + page.title.len()
+        + page.revision.as_ref().map_or(0, String::len)
         + page.folder_id.as_ref().map_or(0, String::len)
         + page.parent_id.as_ref().map_or(0, String::len)
         + page.next_page.as_ref().map_or(0, String::len)
@@ -404,10 +492,15 @@ fn estimate_page_bytes(page: &SourcePage) -> Result<u64, ErrorCode> {
         total = total
             .saturating_add(160)
             .saturating_add(entry.id.len())
+            .saturating_add(entry.playback_id.as_ref().map_or(0, String::len))
             .saturating_add(entry.name.len())
             .saturating_add(entry.subtitle.as_ref().map_or(0, String::len))
             .saturating_add(entry.badge.as_ref().map_or(0, String::len))
             .saturating_add(entry.description.as_ref().map_or(0, String::len));
+        if let Some(details) = &entry.details {
+            let bytes = serde_json::to_vec(details).map_err(|_| ErrorCode::Internal)?;
+            total = total.saturating_add(bytes.len());
+        }
         for action in &entry.actions {
             total = total
                 .saturating_add(32)

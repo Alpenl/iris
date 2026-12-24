@@ -122,7 +122,7 @@ pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) gallery: photo_gallery::Gallery,
     pub(in crate::ui) dir_scroll: UniformListScrollHandle,
     pub(in crate::ui) dir_focus_index: Option<usize>,
-    pub(in crate::ui) playlist_focus: Option<sidebar::PlaylistFocusTarget>,
+    pub(in crate::ui) playlist_focus: Option<iris_app::sidebar_pages::PlaylistRowKey>,
     pub(in crate::ui) sidebar_kb_active: bool,
     pub(in crate::ui) source_tab_dropdown_open: bool,
     pub(in crate::ui) auto_load_more_key: Option<AutoLoadMoreKey>,
@@ -1610,6 +1610,7 @@ pub(crate) struct IrisWindow {
     last_window_dark: Option<bool>,
     light_hover: titlebar::LightHover,
     _appearance_subscription: Subscription,
+    _media_visibility: Subscription,
 }
 
 impl IrisWindow {
@@ -1646,6 +1647,11 @@ impl IrisWindow {
             last_window_dark: None,
             light_hover: Default::default(),
             _appearance_subscription: appearance_subscription,
+            _media_visibility: cx.observe_window_visibility(window, |this, visibility, _, cx| {
+                this.model.update(cx, |shell, cx| {
+                    shell.media_view_visibility(None, visibility.is_visible(), cx)
+                });
+            }),
         }
     }
 
@@ -1701,6 +1707,8 @@ pub(super) fn fields_match_query_tokens(tokens: &[String], fields: &[&str]) -> b
 
 impl Render for IrisWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        WindowShell::begin_cover_frame(&self.model, None, cx);
+        WindowShell::begin_media_view(&self.model, None, window.is_visible(), cx);
         self.model
             .update(cx, |shell, _| shell.sync_always_on_top_for_playback(window));
         let shell = self.model.read(cx);

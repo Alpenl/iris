@@ -15,6 +15,7 @@
 mod auxiliary;
 mod canvas;
 mod layout;
+mod media;
 
 pub(in crate::ui) use auxiliary::AuxiliaryWorkbenchWindow;
 pub(in crate::ui) use layout::{
@@ -216,6 +217,7 @@ type RegionStamp = (Id, Id, u64, u64);
 #[derive(Default)]
 pub(in crate::ui) struct WorkbenchUiState {
     tools: layout::ToolChoices,
+    media: RefCell<media::Surfaces>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(in crate::ui) seek_dispatches: u64,
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -704,6 +706,68 @@ fn workbench_binding(
         ViewBinding::LyricsCurrentLine => view.current_sub_text().unwrap_or("").to_owned(),
         ViewBinding::SelectionName => return resolve_selected_entry_name(shell, pages),
         ViewBinding::ItemName => item?.item_name.clone(),
+        ViewBinding::ItemCreator
+        | ViewBinding::ItemCollection
+        | ViewBinding::ItemUnavailableReason => {
+            let visit = pages.visit(shell)?;
+            let item = item.filter(|i| i.visit_id == Some(visit.visit_id))?;
+            let details = visit
+                .find_entry(item.entry_key.as_ref()?)?
+                .entry
+                .details
+                .as_ref()?;
+            match binding {
+                ViewBinding::ItemCreator => details.creator.clone()?,
+                ViewBinding::ItemCollection => details.collection.clone()?,
+                _ => details.unavailable_reason.clone()?,
+            }
+        }
+        ViewBinding::GroupProgress => shell.plugins().playback_group_progress()?.to_string(),
+        ViewBinding::PlaybackList
+        | ViewBinding::MediaCover
+        | ViewBinding::AudioLevels
+        | ViewBinding::AudioSpectrum
+        | ViewBinding::TimedText => return None,
+        ViewBinding::AudioCodec
+        | ViewBinding::AudioSampleRate
+        | ViewBinding::AudioChannels
+        | ViewBinding::AudioBitDepth
+        | ViewBinding::AudioFormat
+        | ViewBinding::AudioBitrate => {
+            if !shell.workbench_media_ready() {
+                return None;
+            }
+            let p = &st.audio_parameters;
+            match binding {
+                ViewBinding::AudioCodec => p.codec.clone()?,
+                ViewBinding::AudioSampleRate => format!("{} Hz", p.sample_rate?),
+                ViewBinding::AudioChannels => p
+                    .channels
+                    .clone()
+                    .or_else(|| p.channel_count.map(|n| format!("{n} ch")))?,
+                ViewBinding::AudioFormat => p.format.clone()?,
+                ViewBinding::AudioBitDepth => format!("{} bit", p.bit_depth?),
+                _ => format!("{} kb/s", p.bitrate? / 1000),
+            }
+        }
+        ViewBinding::MediaCreator | ViewBinding::MediaCollection => {
+            if shell.settings().privacy_mode || !shell.workbench_media_ready() {
+                return None;
+            }
+            let details = shell.plugins().active_stream_meta()?.details.as_ref()?;
+            if binding == ViewBinding::MediaCreator {
+                details.creator.clone()?
+            } else {
+                details.collection.clone()?
+            }
+        }
+        ViewBinding::PlaybackVariant => {
+            if !shell.workbench_media_ready() {
+                return None;
+            }
+            let meta = shell.plugins().active_stream_meta()?;
+            meta.variants[meta.reported_variant_index()?].label.clone()
+        }
         ViewBinding::MediaSources | ViewBinding::SourceEntries | ViewBinding::ItemThumbnail => {
             return None;
         }
@@ -872,7 +936,24 @@ pub(super) fn compute_button_meaning(
                 "play".to_owned()
             }
         }
-        ViewAction::OpenPrevious | ViewAction::OpenNext => action.as_str().to_owned(),
+        ViewAction::OpenPrevious
+        | ViewAction::OpenNext
+        | ViewAction::QueueNext
+        | ViewAction::ReplaceQueue => {
+            format!(
+                "{}:{}:{}:{:?}",
+                action.as_str(),
+                shell.catalog().queue().revision(),
+                shell.plugins().playlist_revision(),
+                pages
+                    .visit(shell)
+                    .map(|v| (v.visit_id, v.page_generation()))
+            )
+        }
+        ViewAction::ChoosePlaybackMode
+        | ViewAction::ChooseVariant
+        | ViewAction::RetryStream
+        | ViewAction::CancelGroup => action.as_str().to_owned(),
         ViewAction::ToggleMute => format!("mute:{}", !st.muted),
         ViewAction::CyclePlaybackMode => format!("mode:{:?}", shell.app.effective_playback_mode()),
         ViewAction::ToggleFullscreen => {
@@ -891,7 +972,12 @@ pub(super) fn compute_button_meaning(
                 ))
             })
             .unwrap_or_else(|| "src:none".to_owned()),
-        ViewAction::OpenEntry | ViewAction::PlayEntry | ViewAction::EntryActions => item
+        ViewAction::OpenEntry
+        | ViewAction::PlayEntry
+        | ViewAction::ResumeEntry
+        | ViewAction::PlayFromBeginning
+        | ViewAction::PlayGroup
+        | ViewAction::EntryActions => item
             .and_then(|it| it.entry_key.clone())
             .or_else(|| pages.selected_entry(shell))
             .map(|k| {
@@ -924,8 +1010,8 @@ pub(super) fn compute_button_meaning(
         ViewAction::SeekAbsolute | ViewAction::SetVolume => action.as_str().to_owned(),
     };
     // Re-rendering can replace the mouse-up handler between press and release.
-    // A different media generation must never inherit the original press.
-    let semantic_token = match button_media(shell, action) {
+    // A different media generation, retry or collection cannot inherit a press.
+    let semantic_token = match button_scope(shell, action) {
         Some(media) => format!("{}:{semantic_token}", media.0),
         None => semantic_token,
     };
@@ -937,13 +1023,17 @@ pub(super) fn compute_button_meaning(
     }
 }
 
-fn button_media(shell: &WindowShell, action: ViewAction) -> Option<Id> {
+fn button_scope(shell: &WindowShell, action: ViewAction) -> Option<Id> {
     match action {
         ViewAction::TogglePlayback
         | ViewAction::OpenPrevious
         | ViewAction::OpenNext
         | ViewAction::ToggleMute
+        | ViewAction::ChooseVariant
+        | ViewAction::ChoosePlaybackMode
         | ViewAction::CyclePlaybackMode => Some(shell.plugins().generation().media),
+        ViewAction::CancelGroup => shell.plugins().playback_group_view(),
+        ViewAction::RetryStream => shell.plugins().retry_stream_request(),
         _ => None,
     }
 }
@@ -955,7 +1045,16 @@ impl WindowShell {
             ViewAction::OpenPrevious => self.workbench_media_ready() && self.app.can_step_media(-1),
             ViewAction::OpenNext => self.workbench_media_ready() && self.app.can_step_media(1),
             ViewAction::ToggleMute => self.workbench_media_ready(),
-            ViewAction::CyclePlaybackMode => {
+            ViewAction::ChooseVariant => {
+                self.workbench_media_ready()
+                    && self
+                        .plugins()
+                        .active_stream_meta()
+                        .is_some_and(|m| !m.variants.is_empty())
+            }
+            ViewAction::RetryStream => self.plugins().can_retry_stream(),
+            ViewAction::CancelGroup => self.plugins().playback_group_progress().is_some(),
+            ViewAction::ChoosePlaybackMode | ViewAction::CyclePlaybackMode => {
                 self.workbench_media_ready() && !self.playback_view().state().is_live
             }
             ViewAction::SetVolume | ViewAction::SeekAbsolute => false,
@@ -992,7 +1091,7 @@ where
     }
     let t = rctx.tokens;
     let wb_id = rctx.workbench_instance_id;
-    let media = button_media(shell, action);
+    let media = button_scope(shell, action);
     let pages = rctx.page_target();
     let down_pages = pages.clone();
     let up_pages = pages.clone();
@@ -1005,9 +1104,35 @@ where
     let item = spec.item.cloned();
     let item_down = item.clone();
     let item_up = item.clone();
+    let source_action = matches!(
+        action,
+        ViewAction::PlayGroup
+            | ViewAction::PlayFromBeginning
+            | ViewAction::ResumeEntry
+            | ViewAction::PlayEntry
+            | ViewAction::QueueNext
+            | ViewAction::ReplaceQueue
+    );
+    let visit = pages
+        .visit(shell)
+        .map(|v| (v.visit_id, v.page_generation()));
+    let queue_revision = shell.catalog().queue().revision();
     let activate =
         move |shell: &mut WindowShell, window: &mut Window, cx: &mut Context<WindowShell>| {
-            if media == button_media(shell, action) {
+            if media == button_scope(shell, action)
+                && (!source_action
+                    || visit
+                        == pages
+                            .visit(shell)
+                            .map(|v| (v.visit_id, v.page_generation())))
+                && (!matches!(
+                    action,
+                    ViewAction::OpenPrevious
+                        | ViewAction::OpenNext
+                        | ViewAction::QueueNext
+                        | ViewAction::ReplaceQueue
+                ) || shell.catalog().queue().revision() == queue_revision)
+            {
                 shell.execute_workbench_action(
                     &pages,
                     action,
@@ -1037,7 +1162,7 @@ where
             model_listener(model, move |shell, ev: &MouseDownEvent, _, cx| {
                 if shell.has_active_modal()
                     || !hit_down(ev.position)
-                    || media != button_media(shell, action)
+                    || media != button_scope(shell, action)
                     || !shell.workbench_button_enabled(action)
                 {
                     return;
@@ -1418,7 +1543,7 @@ impl WindowShell {
     }
 
     /// Commits a single verified `seek_absolute` from dial drag release, bar release, or discrete step.
-    pub(super) fn commit_workbench_seek(&mut self, seconds: f64, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn commit_workbench_seek(&mut self, seconds: f64, cx: &mut Context<Self>) {
         #[cfg(any(debug_assertions, feature = "devtools"))]
         {
             self.workbench_ui.seek_dispatches += 1;
@@ -1441,7 +1566,7 @@ impl WindowShell {
             && matches!(view.kind(), Some(Kind::Audio | Kind::Video))
     }
 
-    fn workbench_seekable(&self) -> bool {
+    pub(in crate::ui) fn workbench_seekable(&self) -> bool {
         let view = self.playback_view();
         let st = view.state();
         self.workbench_media_ready()
@@ -1766,7 +1891,53 @@ impl WindowShell {
                 }
                 self.notify_ui(cx);
             }
-            ViewAction::PlayEntry => {
+            ViewAction::ChooseVariant => self.toggle_popover(PopoverKind::Variants, window, cx),
+            ViewAction::ChoosePlaybackMode => {
+                self.toggle_popover(PopoverKind::PlaybackMode, window, cx)
+            }
+            ViewAction::RetryStream => {
+                if let Some(out) = self.app.retry_stream(Instant::now()) {
+                    self.apply_plugin_outcome(out, None, cx);
+                    self.notify_ui(cx);
+                }
+            }
+            ViewAction::CancelGroup => {
+                if self.app.cancel_playback_group() {
+                    self.notify_ui(cx);
+                }
+            }
+            ViewAction::ReplaceQueue => {
+                let Some(visit) = pages.visit(self).filter(|v| v.error().is_none()) else {
+                    return;
+                };
+                let visit_id = visit.visit_id;
+                let revision = self.catalog().queue().revision();
+                let key = format!(
+                    "wb-replace-queue-{}-{}-{}-{}",
+                    pages.instance.0,
+                    visit_id,
+                    visit.page_generation(),
+                    revision
+                );
+                if !self.catalog().queue().is_empty() && !self.confirm_destructive(key, cx) {
+                    self.show_toast(
+                        self.ui_locale().pick(
+                            "再次点击，将当前目录替换到临时队列",
+                            "Select again to replace the queue with this directory",
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+                let out = self.app.replace_queue_from_visit(visit_id, revision);
+                self.apply_plugin_outcome(out, None, cx);
+                self.notify_ui(cx);
+            }
+            ViewAction::PlayEntry
+            | ViewAction::ResumeEntry
+            | ViewAction::PlayFromBeginning
+            | ViewAction::PlayGroup
+            | ViewAction::QueueNext => {
                 let Some(visit) = pages.visit(self) else {
                     return;
                 };
@@ -1781,11 +1952,39 @@ impl WindowShell {
                 let Some(key) = key else {
                     return;
                 };
-                if visit.find_entry(&key).is_none() {
+                if !visit
+                    .find_entry(&key)
+                    .is_some_and(|row| row.entry.is_playable())
+                {
                     return;
                 }
                 let pid = visit.plugin_id.clone();
                 let visit_id = visit.visit_id;
+                if action == ViewAction::QueueNext {
+                    let out = self.app.queue_visit_entry(visit_id, &key, true);
+                    self.apply_plugin_outcome(out, None, cx);
+                    self.notify_ui(cx);
+                    return;
+                }
+                if action == ViewAction::PlayGroup {
+                    self.cancel_media_loads();
+                    let out = self
+                        .app
+                        .begin_playback_group(visit_id, &key, None, Instant::now());
+                    self.apply_plugin_outcome(out, None, cx);
+                    if let Some(dest) = target {
+                        self.navigate_workbench_to(
+                            pages,
+                            dest,
+                            Some(visit_id),
+                            Some(key),
+                            window,
+                            cx,
+                        );
+                    }
+                    self.notify_ui(cx);
+                    return;
+                }
                 match self.app.catalog_visits_mut().begin_play_entry(
                     &pid,
                     key.clone(),
@@ -1806,7 +2005,15 @@ impl WindowShell {
                 }
                 self.cancel_media_loads();
                 self.end_photo_peek(None, cx);
-                let out = self.app.resolve_visit_entry(visit_id, &key, Instant::now());
+                use iris_api::v2::source::PlaybackStart;
+                let start = match action {
+                    ViewAction::ResumeEntry => Some(PlaybackStart::Resume),
+                    ViewAction::PlayFromBeginning => Some(PlaybackStart::Beginning),
+                    _ => None,
+                };
+                let out =
+                    self.app
+                        .resolve_visit_entry_with_start(visit_id, &key, start, Instant::now());
                 self.apply_plugin_outcome(out, None, cx);
                 self.notify_ui(cx);
             }

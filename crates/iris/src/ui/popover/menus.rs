@@ -195,7 +195,7 @@ pub(super) fn build_playback_mode_model(
 
 pub(super) fn build_variants_model(m: &WindowShell) -> PopoverModel<VariantStatic, VariantRow> {
     let (variants, active_var) = match m.plugins().active_stream_meta() {
-        Some(meta) => (meta.variants.clone(), meta.active_variant.clone()),
+        Some(meta) => (meta.variants.clone(), meta.reported_variant_index()),
         None => (Vec::new(), None),
     };
     if variants.is_empty() {
@@ -205,10 +205,7 @@ pub(super) fn build_variants_model(m: &WindowShell) -> PopoverModel<VariantStati
         .into_iter()
         .enumerate()
         .map(|(index, v)| {
-            let active = match active_var.as_deref() {
-                Some(cur) => cur == v.id,
-                None => index == 0,
-            };
+            let active = active_var == Some(index);
             ScrollNode::Action {
                 label: v.label.clone().into(),
                 action: PopoverAction::SelectVariant {

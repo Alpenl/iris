@@ -224,12 +224,24 @@ impl WindowShell {
                 source_id,
                 entry_id,
             } => {
-                self.resolve_plugin_entry(plugin_id, source_id, entry_id, fallback_title, None, cx)
+                self.cancel_media_loads();
+                self.end_photo_peek(None, cx);
+                let out = self.app.resolve_plugin_uri(
+                    plugin_id,
+                    source_id,
+                    entry_id,
+                    fallback_title,
+                    Instant::now(),
+                );
+                self.apply_plugin_outcome(out, None, cx);
             }
         }
     }
 
     pub(super) fn open_catalog_item(&mut self, item: CatalogItem, cx: &mut Context<Self>) {
+        if !item.is_folder() && !matches!(item.uri, MediaUri::Plugin { .. }) {
+            self.app.select_playlist_source(item.uri.clone());
+        }
         let variant = item.variants.first().map(|v| v.id.clone());
         match (item.kind, item.uri) {
             (CatalogItemKind::Folder { .. }, MediaUri::Local(path)) => {
@@ -256,12 +268,16 @@ impl WindowShell {
                     source_id,
                     entry_id,
                 },
-            ) => self.resolve_plugin_entry(
-                &plugin_id,
-                &source_id,
-                &entry_id,
-                Some(item.name),
-                variant,
+            ) => self.open_plugin_item(
+                iris_app::ResolveEntryParams {
+                    plugin_id: &plugin_id,
+                    source_id: &source_id,
+                    entry_id: &entry_id,
+                    title: Some(item.name),
+                    variant,
+                },
+                item.source_row,
+                None,
                 cx,
             ),
         }
@@ -356,25 +372,18 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    pub(super) fn resolve_plugin_entry(
+    pub(super) fn open_plugin_item(
         &mut self,
-        plugin_id: &str,
-        source_id: &str,
-        entry_id: &str,
-        title: Option<String>,
-        variant: Option<String>,
+        params: iris_app::ResolveEntryParams<'_>,
+        row: Option<Box<MediaUri>>,
+        start: Option<iris_api::v2::source::PlaybackStart>,
         cx: &mut Context<Self>,
     ) {
         self.cancel_media_loads();
         self.end_photo_peek(None, cx);
-        let out = self.app.resolve_plugin_entry(
-            plugin_id,
-            source_id,
-            entry_id,
-            title,
-            variant,
-            Instant::now(),
-        );
+        let out = self
+            .app
+            .open_plugin_item(params, row, start, Instant::now());
         self.apply_plugin_outcome(out, None, cx);
     }
 

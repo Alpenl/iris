@@ -242,7 +242,9 @@ impl<S> AppModel<S> {
             wb.active_locale = loc;
         }
     }
+}
 
+impl<S: SessionPort> AppModel<S> {
     /// Switches THIS window only into `plugin_id`'s custom workbench (NEVER mutates
     /// `settings.window_frame`, `disabled_plugins`, `PresetRuntime`, or sibling windows).
     ///
@@ -360,6 +362,7 @@ impl<S> AppModel<S> {
         // Preserve pre-enter normal window size ONCE across workbench-to-workbench switches.
         let mut closed_auxiliary = Vec::new();
         let preserved_normal_size = if let Some(prev) = self.custom_workbench.take() {
+            self.set_audio_analysis_mode(iris_core::player::AudioAnalysisMode::Off);
             self.plugins.close_catalog_visits();
             closed_auxiliary = prev.open_auxiliary_targets();
             self.plugins
@@ -422,6 +425,7 @@ impl<S> AppModel<S> {
     ) -> Option<WorkbenchExitOutcome> {
         self.pending_workbench_exit = None;
         let mut wb = self.custom_workbench.take()?;
+        self.set_audio_analysis_mode(iris_core::player::AudioAnalysisMode::Off);
         self.plugins.close_catalog_visits();
         wb.cancel_interactions(DialCancelReason::TargetReplaced);
         let closed_auxiliary = wb.open_auxiliary_targets();
@@ -528,7 +532,9 @@ impl<S> AppModel<S> {
         }
         None
     }
+}
 
+impl<S> AppModel<S> {
     /// Opens or focuses a declared auxiliary window for this window's active custom workbench.
     /// Enforces at most 1 instance per `(window, target_id)` and the per-window budget.
     pub fn open_auxiliary_window(&mut self, target_id: &str) -> AuxiliaryAction {
@@ -830,6 +836,7 @@ impl<S: SessionPort> AppModel<S> {
             .sync_queue_privacy(self.workbench.settings.privacy_mode)
         {
             self.privacy_epoch = self.privacy_epoch.wrapping_add(1);
+            self.set_audio_analysis_mode(iris_core::player::AudioAnalysisMode::Off);
             self.plugins.cancel_host_annotations();
             self.photo_edits = Default::default();
             self.set_photo_filter(Default::default());
@@ -859,6 +866,9 @@ impl<S: SessionPort> AppModel<S> {
     pub fn set_on_eof(&mut self, val: OnEof) -> WorkbenchDomainChanges {
         if !val.is_loop_file() {
             self.last_non_loop_on_eof = val;
+        }
+        if self.workbench.settings.on_eof != val {
+            self.catalog.invalidate_playlist_rows();
         }
         let changes = self.workbench.set_on_eof(val);
         self.playback.session_mut().set_on_eof_loop(val);

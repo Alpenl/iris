@@ -17,6 +17,7 @@ use crate::player::inspect::{audio_devices_or_auto, parse_audio_device_list_json
 use iris_base::rt::{CancelToken, ThreadRole, spawn_thread};
 
 use super::super::ScopedStream;
+use super::super::audio::{self, AnalysisSlot};
 use super::super::model::{SessionEvent, SessionUpdate, bound_sub_text, mpv_volume_to_ui};
 use super::super::recovery::VideoRecoveryHandle;
 use super::super::relay::Service;
@@ -302,9 +303,12 @@ pub(super) mod prop {
     pub const SEEKABLE: u64 = 30;
     pub const SUB_TEXT: u64 = 31;
     pub const VIDEO_FORMAT: u64 = 32;
+    pub const AUDIO_PARAMS: u64 = 33;
+    pub const AUDIO_BITRATE: u64 = 34;
 }
 
 pub(in crate::player) struct EventPump {
+    pub(in crate::player) audio: Arc<AnalysisSlot>,
     shutdown: CancelToken,
     relay: Arc<Mutex<Weak<Service>>>,
     scoped: Arc<Mutex<Weak<dyn ScopedStream>>>,
@@ -488,6 +492,7 @@ enum DispatchAction {
 }
 
 struct PumpLoop {
+    audio: Arc<AnalysisSlot>,
     mpv: Arc<Mpv>,
     tx: UnboundedSender<SessionUpdate>,
     shutdown: CancelToken,
@@ -516,10 +521,28 @@ impl PumpLoop {
                 DispatchAction::Continue => continue,
                 DispatchAction::Break => break,
             };
+            let audio_changed = matches!(
+                raw,
+                Event::AudioReconfig
+                    | Event::FileLoaded
+                    | Event::PropertyChange {
+                        id: prop::AUDIO | prop::AUDIO_PARAMS,
+                        ..
+                    }
+            );
             if let Some(event) = SessionEvent::from_backend(raw) {
                 let _ = self.tx.unbounded_send(SessionUpdate {
                     playlist_entry_id: scope,
                     event,
+                });
+            }
+            if audio_changed && scope.is_some() {
+                // Re-read as one snapshot on track/configuration edges. Individual unchanged
+                // properties (e.g. AAC -> AAC) need not emit a new observation on a new track.
+                let params = audio::read_parameters(&self.mpv);
+                let _ = self.tx.unbounded_send(SessionUpdate {
+                    playlist_entry_id: scope,
+                    event: SessionEvent::AudioParameters(Box::new(params)),
                 });
             }
         }
@@ -582,6 +605,16 @@ impl PumpLoop {
                 text,
             } => {
                 self.handle_log(prefix, level, text);
+                DispatchAction::Continue
+            }
+            // Clear before accepting subsequent measurements. The UI can
+            // consume this seek after the first post-seek frame has arrived.
+            Event::Seek if self.playing.is_some() => {
+                self.audio.invalidate();
+                DispatchAction::Forward(self.playing)
+            }
+            Event::PropertyChange { id, value, .. } if *id >= audio::OBSERVER_BASE => {
+                self.audio.publish(*id, value);
                 DispatchAction::Continue
             }
             Event::PropertyChange { id, .. }
@@ -787,7 +820,9 @@ pub(in crate::player) fn spawn_event_pump(
     let shutdown = CancelToken::new();
     let relay = Arc::new(Mutex::new(Weak::<Service>::new()));
     let scoped_ref = Arc::new(Mutex::new(scoped::empty_scoped()));
+    let audio = Arc::new(AnalysisSlot::default());
     let pump_loop = PumpLoop {
+        audio: audio.clone(),
         mpv,
         tx,
         shutdown: shutdown.clone(),
@@ -805,6 +840,7 @@ pub(in crate::player) fn spawn_event_pump(
     let thread = spawn_thread(ThreadRole::MpvEventPump, move || pump_loop.run())?;
     Ok((
         EventPump {
+            audio,
             shutdown,
             relay,
             scoped: scoped_ref,
@@ -839,6 +875,10 @@ impl SessionEvent {
                 (prop::SUB, Value::None) => Self::SubtitleTrack(String::new()),
                 (prop::SUB_DELAY, Value::Double(v)) => Self::SubDelay(v),
                 (prop::EOF, Value::Flag(v)) => Self::Ended(v),
+                (prop::AUDIO_BITRATE, Value::Int(v)) => {
+                    Self::AudioBitrate((v > 0).then_some(v as u64))
+                }
+                (prop::AUDIO_BITRATE, Value::None) => Self::AudioBitrate(None),
                 (prop::AUDIO, Value::Str(v)) => Self::Audio(v),
                 (prop::AUDIO, Value::None) => Self::Audio(String::new()),
                 (prop::ROTATION, Value::Int(v)) => Self::Rotation(v),

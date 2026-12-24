@@ -416,13 +416,25 @@ impl WindowShell {
                 self.apply_plugin_queue_effect(effect, window.as_deref_mut(), flags, cx);
             }
             PluginSideEffect::OpenSourceEntry {
+                start,
                 plugin_id,
                 source_id,
                 entry_id,
                 variant,
                 title,
             } => {
-                self.resolve_plugin_entry(&plugin_id, &source_id, &entry_id, title, variant, cx);
+                self.open_plugin_item(
+                    iris_app::ResolveEntryParams {
+                        plugin_id: &plugin_id,
+                        source_id: &source_id,
+                        entry_id: &entry_id,
+                        title,
+                        variant,
+                    },
+                    None,
+                    start,
+                    cx,
+                );
                 flags.dirty = true;
             }
             PluginSideEffect::OpenSourceFolder {
@@ -509,6 +521,9 @@ impl WindowShell {
             }
             PluginSideEffect::ClearAllGlyphs => {
                 self.plugin_ui.glyphs.clear();
+            }
+            PluginSideEffect::ResetSourceThumbnails => {
+                self.plugin_ui.thumbnails.reset_source_entries();
             }
             PluginSideEffect::ResetThumbnails => {
                 self.plugin_ui.thumbnails.reset();
@@ -624,9 +639,20 @@ impl WindowShell {
         flags: &mut PluginEffectFlags,
         cx: &mut Context<Self>,
     ) {
+        use iris_app::sidebar_pages::{PlaylistEdit, PlaylistVirtualRow};
         match effect {
-            PluginSideEffect::QueueRemove { index } => {
-                if self.app.remove_queue_at(index as usize).is_some() {
+            PluginSideEffect::QueueRemove { index }
+            | PluginSideEffect::QueuePlayIndex { index } => {
+                // The published command identifies a base queue index at execution time.
+                let edit = if matches!(effect, PluginSideEffect::QueueRemove { .. }) {
+                    PlaylistEdit::Remove
+                } else {
+                    PlaylistEdit::Play
+                };
+                let key = self.app.playlist_view().row_key(PlaylistVirtualRow::Queue {
+                    queue_index: index as usize,
+                });
+                if key.is_some_and(|key| self.activate_playlist_row(&key, edit, cx)) {
                     flags.queue_dirty = true;
                     flags.dirty = true;
                 }
@@ -636,13 +662,6 @@ impl WindowShell {
                 flags.queue_dirty = true;
                 flags.dirty = true;
             }
-            PluginSideEffect::QueuePlayIndex { index } => {
-                if let Some(item) = self.catalog().queue().get(index as usize).cloned() {
-                    self.open_media_uri(&item.uri, Some(item.title), cx);
-                    flags.queue_dirty = true;
-                    flags.dirty = true;
-                }
-            }
             PluginSideEffect::SetQueueOrder { order } => {
                 let wb = self.app.set_queue_order(order);
                 self.apply_workbench_changes(wb, window, cx);
@@ -651,14 +670,8 @@ impl WindowShell {
                 flags.dirty = true;
             }
             PluginSideEffect::QueueAdd { items, play_next } => {
-                if play_next {
-                    for item in items.into_iter().rev() {
-                        let _ = self.app.insert_queue_next(item);
-                    }
-                } else {
-                    for item in items {
-                        let _ = self.app.push_queue_item(item);
-                    }
+                if !self.app.apply_plugin_queue_add(items, play_next) {
+                    return;
                 }
                 flags.queue_dirty = true;
                 flags.dirty = true;

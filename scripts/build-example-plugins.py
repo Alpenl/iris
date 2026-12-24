@@ -83,6 +83,9 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     for path in examples:
         manifest = json.loads(path.read_text(encoding="utf-8"))
+        # One output per fixture. A duplicate id must never overwrite another archive.
+        if manifest["id"] != f"example.{path.parent.name}":
+            raise ValueError(f"{path}: expected example.{path.parent.name}")
         parts = {"plugin.json": (json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")}
         if manifest.get("entry"):
             name = next(name for candidate, name in crates if candidate == path)

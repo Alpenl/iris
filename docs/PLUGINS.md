@@ -165,6 +165,8 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
 - 没有可用音视频或正在更换媒体时，新读数暂不可用，控件禁用。可在文字节点上提供 `value` 作为备用文字。直播或未知时长可以调音量。
 - 进度继续使用 `playback.position` 配 `seek_absolute`，步长按秒计算。音量拖动只预览，松开时提交一次。切换媒体、离开页面或改变音量上限会使原拖动失效。静音保留音量读数。
 
+[播放工作台开发指南](PLUGIN_PLAYBACK.md)列出来源行与稳定媒体身份、跨页整组播放、插播、起点、版本和失败重试的约定。纯布局可用 `media_cover`、`playback_list`、`timed_text`、`audio_levels` 和 `audio_spectrum`。分析另需用户对当前音轨授权。可以同时安装 [playback-desk](../examples/plugins/playback-desk) 与 [virtual-audio](../examples/plugins/virtual-audio) 试用。
+
 ## 3. 运行时、安全模式、按需生命周期与故障隔离
 
 **安全模式（Safe Mode）**：通过 `--safe-mode`、冷启动按住 Shift 或连续 2 次未完成正常启动弹窗（`STARTUP_CRASH_LOOP_THRESHOLD = 2`）进入时，宿主调用 `PluginHost::open_safe_mode`：不启动 `Hub`、`RuntimeEngine`、`IoPool` 或 `PluginCoordinator`，零 Wasm 编译与执行，禁用插件主题、插件预设、自定义工作台与后台插件自动更新器；仅提供原生只读插件清单核查（`SafeModeInventory`，损坏目录 Fail-Closed 保留原件）、持久化禁用与安全卸载（同时保持原生照片标注可用）。若已有常规实例运行，单实例冲突守卫拒绝转发或并发写盘并提示先退出旧实例。

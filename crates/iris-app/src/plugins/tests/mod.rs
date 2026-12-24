@@ -1,6 +1,7 @@
 mod concurrency;
 mod github;
 mod modal;
+mod playback_group;
 mod resolver_consent;
 mod support;
 
@@ -314,12 +315,15 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         ok: vec![HostCommand::ProvideSourcePage {
             request_id: Id(1),
             page: Box::new(SourcePage {
+                revision: None,
                 source_id: "nas".into(),
                 folder_id: None,
                 parent_id: None,
                 title: "Root".into(),
                 entries: vec![
                     SourceEntry {
+                        playback_id: None,
+                        details: None,
                         id: "ep1".into(),
                         name: "Episode One".into(),
                         kind: SourceEntryKind::Video,
@@ -345,6 +349,8 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                         playable_folder: false,
                     },
                     SourceEntry {
+                        playback_id: None,
+                        details: None,
                         id: "ep2".into(),
                         name: "Episode Two".into(),
                         kind: SourceEntryKind::Video,
@@ -394,6 +400,9 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             ok: vec![HostCommand::ResolveStream {
                 request_id: Id(999_999_991),
                 media: Box::new(ResolvedMedia {
+                    details: None,
+                    playlist_index: None,
+                    default_start: None,
                     stream: StreamSpec {
                         source_id: Some("nas".into()),
                         entry_id: Some(entry_id.into()),
@@ -419,12 +428,14 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                                 label: "720P".into(),
                             },
                         ],
-                        active_variant: Some("1080p".into()),
+                        active_variant: (entry_id == "ep1").then(|| "1080p".into()),
                         audio_tracks: Vec::new(),
                         subtitles: Vec::new(),
                     },
                     playlist: vec![
                         PlaylistEntry {
+                            details: None,
+                            variants: Vec::new(),
                             source_id: "nas".into(),
                             entry_id: "ep1".into(),
                             title: "Episode One".into(),
@@ -433,6 +444,8 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                             subtitle: None,
                         },
                         PlaylistEntry {
+                            details: None,
+                            variants: Vec::new(),
                             source_id: "nas".into(),
                             entry_id: "ep2".into(),
                             title: "Episode Two".into(),
@@ -614,25 +627,11 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     assert!(rig.ctrl.active_stream_meta().is_none());
     assert!(rig.ctrl.playlist().is_empty());
 
-    // 2. Success path: `open_scoped` succeeds -> resume restored, variants & playlist registered!
+    // A fresh resolve is required. Never retry the admitted URL or headers.
+    assert!(rig.ctrl.can_retry_stream());
     rig.player.fail_open_scoped = false;
-    let _ = rig.ctrl.resolve_entry(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        ResolveEntryParams {
-            plugin_id: "demo.nas",
-            source_id: "nas",
-            entry_id: "ep1",
-            title: Some("Fallback Ep1".into()),
-            variant: Some("1080p".into()),
-        },
-        Instant::now(),
-    );
+    assert!(rig.retry().is_some());
+    assert!(!rig.ctrl.can_retry_stream());
     let mut saw_ok_effect = false;
     wait_until("successful open_scoped settles", || {
         let batch = rig.poll(Instant::now());
@@ -665,7 +664,20 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             .map(|(_, c)| c.len()),
         Some(2)
     );
-    rig.player.simulate_loaded();
+    assert!(rig.ctrl.active_stream_meta().is_none());
+    assert!(rig.ctrl.playlist().is_empty());
+    let mut reconfigured = crate::playback::PlaybackEventReport::default();
+    reconfigured.changes.loaded_or_reconfigured = true;
+    assert!(
+        rig.ctrl
+            .confirm_new_stream_item(&rig.player, &mut reconfigured)
+            .is_none()
+    );
+    assert!(rig.confirm_loaded());
+    assert!(
+        !rig.confirm_loaded(),
+        "repeated Loaded cannot commit the item twice"
+    );
     assert!(rig.player.loaded);
     assert_eq!(rig.player.state.chapters.len(), 2);
     assert_eq!(rig.player.state.chapters[0].title, "Intro");
@@ -674,7 +686,10 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     let meta = rig.ctrl.active_stream_meta().expect("active stream meta");
     assert_eq!(meta.variants.len(), 2);
     assert_eq!(meta.active_variant.as_deref(), Some("1080p"));
+    assert_eq!(meta.reported_variant_index(), Some(0));
     assert!(rig.ctrl.can_step_playlist(Some(&target_uri), 1));
+
+    assert_seek_and_variant_change(&mut rig, &target_uri);
 
     // Step playlist forward (`ep1` -> `ep2`).
     let step_out = match rig
@@ -712,7 +727,12 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                 entry_id: "ep2".into(),
             })
     });
+    assert!(rig.confirm_loaded());
 
+    let meta = rig.ctrl.active_stream_meta().unwrap();
+    assert_eq!(meta.variants.len(), 2);
+    assert!(meta.active_variant.is_none());
+    assert_eq!(meta.reported_variant_index(), None);
     // Non-wrapping step past end of playlist emits end-of-playlist toast without resolving.
     let ep2_uri = rig.player.uri.clone();
     let end_out = match rig
@@ -772,6 +792,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         let _ = rig.poll(Instant::now());
         rig.player.uri == Some(target_uri.clone())
     });
+    assert!(rig.confirm_loaded());
 
     // Shuffle-repeat step (`wrap = true, shuffle = true`) on 2-item playlist avoids immediate
     // back-to-back repeat (`ep1` -> `ep2` -> `ep1`).
@@ -805,6 +826,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         let _ = rig.poll(Instant::now());
         rig.player.uri == ep2_uri
     });
+    assert!(rig.confirm_loaded());
     let shuf_wrap_out = match rig
         .ctrl
         .step_playlist(
@@ -835,6 +857,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         let _ = rig.poll(Instant::now());
         rig.player.uri == Some(target_uri.clone())
     });
+    assert!(rig.confirm_loaded());
 
     // Single-item plugin playlist (`len == 1`) under RepeatAll / Shuffle replays in place
     // (`ReplayCurrent`) without calling `resolve_entry` or tearing down the active stream.
@@ -947,6 +970,115 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             saw_media_closed
         },
     );
+}
+
+fn assert_seek_and_variant_change(rig: &mut AppRig, uri: &MediaUri) {
+    use iris_api::v2::source::PlaybackStart;
+
+    let seek = |rig: &mut AppRig, seconds| {
+        rig.ctrl.resolve_in_folder_with_intent(
+            PluginContext {
+                player: &mut rig.player,
+                store: &mut rig.store,
+                settings: &rig.settings,
+                active_source: &mut rig.active_source,
+                ownership: None,
+            },
+            ResolveEntryParams {
+                plugin_id: "demo.nas",
+                source_id: "nas",
+                entry_id: "ep1",
+                title: None,
+                variant: None,
+            },
+            None,
+            super::ResolveIntent::new(Some(PlaybackStart::At { seconds })),
+            Instant::now(),
+        )
+    };
+    let switch = |rig: &mut AppRig, id: &str| {
+        rig.ctrl.switch_stream_variant(
+            PluginContext {
+                player: &mut rig.player,
+                store: &mut rig.store,
+                settings: &rig.settings,
+                active_source: &mut rig.active_source,
+                ownership: None,
+            },
+            id,
+            Instant::now(),
+        )
+    };
+    let initial_gen = rig.ctrl.generation().media;
+    let before = rig.player.ops.len();
+    rig.settings.resume_playback = false;
+    assert!(seek(rig, 0.).domain.playback_changed);
+    assert!(!seek(rig, 180.).domain.playback_changed);
+    rig.player.seekable = Some(false);
+    assert!(!seek(rig, 1.).domain.playback_changed);
+    rig.player.seekable = Some(true);
+    assert_eq!(
+        &rig.player.ops[before..],
+        &[RecordedOp::Execute("SeekAbsolute(0)".into())]
+    );
+    assert!(switch(rig, "unknown").is_none());
+    assert!(switch(rig, "1080p").is_none());
+    assert_eq!(initial_gen, rig.ctrl.generation().media);
+
+    // Re-resolving the same item preserves even a very short position and pause. A late
+    // decoder failure keeps the original target, and the next attempt uses that capture.
+    let original_playlist = rig.ctrl.stream.playlist_revision;
+    rig.player.state.time_pos = 0.25;
+    rig.player.state.paused = true;
+    assert!(switch(rig, "720p").is_some());
+    wait_until("variant admitted", || {
+        let _ = rig.poll(Instant::now());
+        rig.ctrl.stream.opening.is_some()
+    });
+    let mut failure = crate::playback::PlaybackEventReport {
+        error_code: Some(-1),
+        ..Default::default()
+    };
+    assert!(
+        rig.ctrl
+            .confirm_new_stream_item(&rig.player, &mut failure)
+            .is_none()
+    );
+    assert!(rig.ctrl.active_stream_meta().is_none());
+    assert!(!rig.ctrl.window().has_active_stream_for(None));
+    assert!(rig.ctrl.can_retry_stream());
+    rig.player.state.time_pos = 0.;
+    rig.player.state.paused = false;
+    assert!(rig.retry().is_some());
+    wait_until("variant retry admitted", || {
+        let _ = rig.poll(Instant::now());
+        rig.ctrl.stream.opening.is_some()
+    });
+    assert!(
+        !rig.confirm_loaded(),
+        "switches are not new history entries"
+    );
+    assert_eq!(rig.ctrl.stream.playlist_revision, original_playlist);
+    assert_eq!(rig.ctrl.playlist_position(Some(uri)), Some(("demo.nas", 0)));
+    assert!(rig.player.state.paused);
+    assert_eq!(
+        rig.player
+            .ops
+            .iter()
+            .filter(|op| matches!(op,
+        RecordedOp::OpenScoped { uri: actual, resume: 0.25 } if actual == uri))
+            .count(),
+        2
+    );
+    assert_eq!(
+        rig.ctrl
+            .active_stream_meta()
+            .unwrap()
+            .active_variant
+            .as_deref(),
+        Some("1080p")
+    );
+    rig.settings.resume_playback = true;
 }
 
 #[test]
@@ -1135,6 +1267,8 @@ fn stop_playback_advances_media_cancels_pending_resolve_and_clears_stream_meta()
         .unwrap();
     let gen_before = rig.ctrl.generation();
     rig.ctrl.stream.active_stream_meta = Some(ActiveStreamMeta {
+        folder_id: None,
+        details: None,
         plugin_id: Some("demo.stopper".into()),
         source_id: Some("feed".into()),
         entry_id: Some("ep1".into()),
@@ -1189,17 +1323,21 @@ fn stop_playback_advances_media_cancels_pending_resolve_and_clears_stream_meta()
 
     // CORE-31: `sync_media_open_state` also clears stale `active_stream_meta` when no scoped stream exists.
     rig.ctrl.stream.active_stream_meta = Some(ActiveStreamMeta {
+        folder_id: None,
+        details: None,
         plugin_id: Some("demo.stopper".into()),
         source_id: None,
         entry_id: None,
         variants: Vec::new(),
         active_variant: None,
     });
-    rig.ctrl.sync_media_open_state(&rig.player);
+    rig.ctrl.sync_media_open_state(&rig.player, false);
     assert!(rig.ctrl.active_stream_meta().is_none());
 
     // CORE-31: `advance_media` clears `active_stream_meta` and flags `stream_meta_cleared`.
     rig.ctrl.stream.active_stream_meta = Some(ActiveStreamMeta {
+        folder_id: None,
+        details: None,
         plugin_id: Some("demo.stopper".into()),
         source_id: None,
         entry_id: None,

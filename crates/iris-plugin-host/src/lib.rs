@@ -74,7 +74,10 @@ pub use subtitle_transfer::{
 /// Native playback windows beyond this cap still open cleanly in degraded native-only mode.
 pub const MAX_PLUGIN_WINDOWS: usize = 4;
 pub use actor::component::ComponentStatus;
-pub use requests::{AcceptedPage, BrowseTarget, MAX_SOURCE_VIEWS, RequestTarget, RequestTicket};
+pub use requests::{
+    AcceptedPage, BrowseTarget, MAX_SOURCE_VIEWS, PlaylistBudget, RequestTarget, RequestTicket,
+    SourcePageLease,
+};
 pub use runtime::BackgroundResult;
 pub use selection::{HostAnnotationJob, HostAnnotationLease, annotation_error_code};
 pub use stream::prepare::{AttachmentView, Playback};
@@ -85,8 +88,8 @@ pub use ui::{
     Event, OverlayStep, POLL_ACTION_LIMIT, POLL_EFFECT_LIMIT, POLL_NOTICE_LIMIT, PollReport,
     REMOTE_THUMB_LEASE_BYTES, REMOTE_THUMB_SCRATCH_BYTES, ReadyAnnotations, ReadyAttachment,
     ReadyEffect, ReadyMonitorLut, ReadyOverlayUpdate, ReadyStreamUpdate, RetainedThumbnail,
-    RevokedEnhancements, ThumbnailReceiver, TimelineLease, WindowAction, WindowSession,
-    snapshot_from_input,
+    RevokedEnhancements, ThumbnailReceiver, TimedTextFrame, TimelineLease, WindowAction,
+    WindowSession, snapshot_from_input,
 };
 
 /// Formats a localized user-facing diagnostic when a plugin's declared `api_version`
@@ -217,12 +220,18 @@ pub fn catalog_item_from_source_entry(
         SourceEntryKind::Audio => (CatalogItemKind::Media(Kind::Audio), false),
         SourceEntryKind::Live => (CatalogItemKind::Media(Kind::Video), true),
     };
+    let uri = |id: &str| MediaUri::Plugin {
+        plugin_id: plugin_id.to_owned(),
+        source_id: source_id.to_owned(),
+        entry_id: id.to_owned(),
+    };
     CatalogItem {
-        uri: MediaUri::Plugin {
-            plugin_id: plugin_id.to_string(),
-            source_id: source_id.to_string(),
-            entry_id: entry.id.clone(),
-        },
+        uri: uri(entry.playback_id()),
+        source_row: (entry.playback_id() != entry.id).then(|| Box::new(uri(&entry.id))),
+        unavailable: entry
+            .details
+            .as_ref()
+            .is_some_and(|d| d.unavailable_reason.is_some()),
         name: entry.name.clone(),
         kind,
         size: entry.size.map_or(0, |v| v.0),

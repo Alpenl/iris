@@ -325,8 +325,13 @@ fn collect_svg_decor_assets(node: &ViewNode, out: &mut BTreeSet<String>) {
         | ViewNode::Range { .. }
         | ViewNode::Button { .. }
         | ViewNode::Text { .. }
+        | ViewNode::PlaybackList { .. }
+        | ViewNode::MediaCover { .. }
         | ViewNode::Viewport { .. }
         | ViewNode::Slot { .. }
+        | ViewNode::TimedText { .. }
+        | ViewNode::AudioLevels { .. }
+        | ViewNode::AudioSpectrum { .. }
         | ViewNode::Line { .. } => {}
     }
 }

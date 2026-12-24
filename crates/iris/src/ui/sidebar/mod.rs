@@ -4,16 +4,13 @@
 
 mod catalog_sync;
 mod files;
-mod playlist;
+pub(in crate::ui) mod playlist;
 mod queue;
 mod sources;
 pub(in crate::ui) use sources::format_add_provider_label;
 
 use crate::ui::kit::IconSize;
-pub(in crate::ui) use playlist::{
-    PlaylistFocusTarget, PlaylistNavKey, clamp_playlist_focus, initial_playlist_focus,
-    step_playlist_focus,
-};
+pub(in crate::ui) use playlist::{PlaylistNavKey, initial_playlist_focus, step_playlist_focus};
 
 use gpui::{
     App, Context, CursorStyle, Div, Entity, InteractiveElement, IntoElement, MouseButton,

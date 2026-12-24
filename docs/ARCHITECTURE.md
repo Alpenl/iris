@@ -134,6 +134,12 @@ stateDiagram-v2
     Failed --> Idle: stop() / release_scoped()
 ```
 
+### 工作台、来源列表与按需音频分析
+
+来源行键标识一次目录出现，稳定媒体 URI 用于解析、历史和临时队列。来源的重复位置另由播放列表修订和位置确定。`iris-app` 的 [playback_group](../crates/iris-app/src/plugins/catalog_visits/playback_group.rs) 使用原有浏览请求及资源账本收集有限快照，`plugins/dispatch.rs` 在实际加载确认后交给当前播放会话。原生侧栏与工作台消费同一个 `PlaylistView`。流切换沿用单个 `ScopedStart`，一次确定位置和暂停状态。
+
+[同步文本](../crates/iris-plugin-host/src/ui/timed_text.rs)使用已有增强任务和覆盖层时钟。整轨按媒体生存，定位改变查询时间。滚动、跟随及译文显示按渲染窗口保存。[分析视图](../crates/iris/src/ui/workbench_view/media.rs) 汇总当前可见需求，由 `iris-app` 再检查工作台声明和隐私状态。[播放器](../crates/iris-core/src/player/audio.rs) 在现有事件泵进入常规队列前合并最新一次分析，不创建线程，不向 Wasm 转发样本。详见[播放工作台](PLUGIN_PLAYBACK.md)。
+
 ### libmpv 升级检查清单
 
 `crates/iris-core/src/player/relay/tests.rs` 中的契约测试 `hls_hook_contract_pins_mpv_version_restores_reference_policy_and_keeps_segments_readable` 将当前经过验证的 `mpv-version` 锁定在 `0.40..=0.42`。升级 `libmpv` 版本前必须逐项核对以下内部行为，确认无误后再同步更新版本区间：

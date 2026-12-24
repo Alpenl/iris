@@ -294,6 +294,8 @@ StreamStore 的上下文刷新在同一原始传输能力和 Origin 授权集合
 
 ## 8. 媒体增强、叠层与工作台
 
+[声明式播放接口](PLUGIN_PLAYBACK.md)由工作台布局、现有来源、播放列表和媒体增强共同提供。来源的目录行键、稳定播放标识和当前出现位置分开。整组的可播放摘要受预算限制，播放器确认加载后才替换活动组。`SetTimedText` 只允许当前流来源或有 `media_enhance` 的提供者提交自己的整轨。它复用覆盖层时钟，定位时保留索引。音轨授权、可见需求和合并后的音频测量驻留在宿主。
+
 - `SourceRequestTable` 按插件身份、request_id、浏览目标与代次索引；目录翻页、预解析、缩略图独立取消。晚到页不得覆盖新目录，翻页须校验前页游标。
 - 独立请求的取消域传递至该回调发起的全部异步作业及后继完成回调；不取消同一窗口的其他请求。结果离开运行时队列后仍须在应用前复核取消与代次。宿主另发 `RequestCancelled` 清理 Guest 业务状态，不依赖已取消请求的完成回调。
 - SourceDescriptor 增加通用 icon；SourceEntry 可有经授权的 RemoteThumb，SourcePage 可有 filters；ResolveStream 可附 playlist，但不能未经确认递归打开任意 URL。

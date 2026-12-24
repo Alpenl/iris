@@ -171,15 +171,67 @@ pub(crate) enum IndexedStep {
 pub(crate) struct ShufflePlan {
     seed: u64,
     plan: Vec<usize>,
+    /// Contiguous played slots ending at the next requested occurrence. Direct
+    /// selections and round changes never imply that earlier slots were played.
+    walked: Option<(bool, std::ops::Range<usize>)>,
+    round: u64,
 }
 
 impl ShufflePlan {
     pub(crate) fn is_empty(&self) -> bool {
-        self.plan.is_empty()
+        self.plan.is_empty() && self.walked.is_none()
     }
 
     pub(crate) fn clear(&mut self) {
         self.plan.clear();
+        self.walked = None;
+        self.round = self.round.wrapping_add(1);
+    }
+
+    /// Only navigation and source installation may create an initial permutation.
+    pub(crate) fn prepare(&mut self, len: usize) {
+        if self.plan.len() != len {
+            self.plan = iris_core::catalog::build_shuffle_plan(len, self.seed);
+            self.round = self.round.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn order(&self) -> &[usize] {
+        &self.plan
+    }
+
+    pub(crate) fn round(&self) -> u64 {
+        self.round
+    }
+
+    pub(crate) fn played_slots(
+        &self,
+        anchor: Option<usize>,
+        shuffle: bool,
+    ) -> std::ops::Range<usize> {
+        self.walked
+            .as_ref()
+            .filter(|(shuffled, range)| *shuffled == shuffle && Some(range.end) == anchor)
+            .map(|(_, range)| range.clone())
+            .unwrap_or_default()
+    }
+
+    fn record_step(&mut self, slot: Option<usize>, delta: isize, len: usize, shuffle: bool) {
+        let Some(slot) = slot else {
+            self.walked = None;
+            return;
+        };
+        let previous = self.played_slots(Some(slot), shuffle);
+        let start = if previous.is_empty() {
+            slot
+        } else {
+            previous.start
+        };
+        self.walked = match delta {
+            1 if slot + 1 < len => Some((shuffle, start..slot + 1)),
+            -1 if start < slot => Some((shuffle, start..slot - 1)),
+            _ => None,
+        };
     }
 
     /// Steps through `len` playable slots, honoring `wrap` and lazily built shuffle rounds.
@@ -208,10 +260,9 @@ impl ShufflePlan {
             };
         }
         let next_ix = if shuffle {
-            if self.plan.len() != len {
-                self.plan = iris_core::catalog::build_shuffle_plan(len, self.seed);
-            }
+            self.prepare(len);
             let cur_slot = cur_ix.and_then(|ix| self.plan.iter().position(|&p| p == ix));
+            self.record_step(cur_slot, delta, len, true);
             match cur_slot {
                 Some(slot) => {
                     let raw = slot as isize + delta;
@@ -219,6 +270,7 @@ impl ShufflePlan {
                         Some(self.plan[raw as usize])
                     } else if wrap {
                         self.seed = self.seed.wrapping_add(1);
+                        self.round = self.round.wrapping_add(1);
                         self.plan = if delta < 0 {
                             iris_core::catalog::build_shuffle_plan_avoiding_last(
                                 len, self.seed, cur_ix,
@@ -246,6 +298,7 @@ impl ShufflePlan {
                 }
             }
         } else {
+            self.record_step(cur_ix, delta, len, false);
             match cur_ix {
                 Some(i) => {
                     let raw = i as isize + delta;

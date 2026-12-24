@@ -430,6 +430,7 @@ impl Slots {
             | HostCommand::AttachAudioTrack { .. }
             | HostCommand::SetMonitorLut { .. }
             | HostCommand::SetTimelineMeta { .. }
+            | HostCommand::SetTimedText { .. }
             | HostCommand::SetTimedOverlay { .. }
             | HostCommand::AppendTimedCues { .. }
             | HostCommand::ClearTimedOverlay { .. }

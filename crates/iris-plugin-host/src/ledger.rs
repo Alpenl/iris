@@ -325,6 +325,11 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
+    /// Allocate a distinct lifetime under exactly the same installation.
+    pub(crate) fn sibling(&self) -> Result<Self, ErrorCode> {
+        self.ledger.reserve(&self.owner, &[])
+    }
+
     /// Replace one exclusively owned resident snapshot. The caller separately
     /// reserves scratch memory while constructing the replacement. On rejection
     /// neither the old lease nor any counter changes.

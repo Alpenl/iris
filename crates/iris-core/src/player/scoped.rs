@@ -55,6 +55,19 @@ pub(super) fn empty_scoped() -> std::sync::Weak<dyn ScopedStream> {
     std::sync::Weak::<EmptyScoped>::new()
 }
 
+/// The application has already resolved history, user intent and provider defaults.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScopedStart {
+    pub position: f64,
+    pub paused: bool,
+}
+
+impl ScopedStart {
+    pub fn valid_position(seconds: f64) -> bool {
+        (0.0..=super::time_parse::MAX_JUMP_SECONDS).contains(&seconds)
+    }
+}
+
 /// Ready-to-open scoped media playback descriptor admitted by [`Session::open_scoped`].
 pub struct ScopedPlayback {
     pub url: String,
@@ -172,9 +185,9 @@ impl Session {
         playback: Arc<ScopedPlayback>,
         uri: MediaUri,
         settings: &Settings,
-        resume: f64,
+        start: ScopedStart,
     ) -> Result<()> {
-        self.open_scoped_inner(playback, uri, settings, resume, true)
+        self.open_scoped_inner(playback, uri, settings, start, true)
     }
 
     pub(super) fn reopen_scoped_after_gpu_reset(
@@ -184,7 +197,17 @@ impl Session {
         settings: &Settings,
         resume: f64,
     ) -> Result<()> {
-        self.open_scoped_inner(playback, uri, settings, resume, false)
+        let position = if playback.is_live { 0. } else { resume };
+        self.open_scoped_inner(
+            playback,
+            uri,
+            settings,
+            ScopedStart {
+                position,
+                paused: false,
+            },
+            false,
+        )
     }
 
     fn open_scoped_inner(
@@ -192,12 +215,20 @@ impl Session {
         playback: Arc<ScopedPlayback>,
         uri: MediaUri,
         settings: &Settings,
-        resume: f64,
+        start: ScopedStart,
         user_open: bool,
     ) -> Result<()> {
         ensure!(
             !matches!(uri, MediaUri::Local(_)),
             "plugin media cannot adopt a local identity"
+        );
+        ensure!(
+            ScopedStart::valid_position(start.position),
+            "invalid stream start position"
+        );
+        ensure!(
+            !playback.is_live || start.position == 0.,
+            "cannot seek a live stream"
         );
         ensure!(!playback.stream.is_cancelled(), "playback session expired");
         validate_scoped_attachments(&playback.attachments)?;
@@ -212,19 +243,19 @@ impl Session {
         if user_open && same_stream {
             playback.stream.advance_seek()?;
         }
-        let unpause = self.should_unpause_on_open(playback.kind, user_open);
+        let unpause = !start.paused && self.should_unpause_on_open(playback.kind, user_open);
         self.reset_backend_for_load()?;
         self.machine.on_eof = settings.on_eof;
         let mut owned = options(playback.profile);
         if playback.kind == Kind::Photo {
             owned.extend(self.photo_load_options(playback.photo.as_ref()));
-        } else if (!user_open || settings.resume_playback)
-            && !playback.is_live
-            && matches!(playback.kind, Kind::Video | Kind::Audio)
-            && resume.is_finite()
-            && resume > 0.
-        {
-            owned.push(("start", format!("+{resume:.3}")));
+        } else if start.position > 0. {
+            owned.push(("start", format!("+{:.3}", start.position)));
+        }
+        // mpv's pause property is global. Apply it before loadfile so a paused quality
+        // change cannot emit audio while the replacement is opening.
+        if start.paused {
+            self.mpv.set_property_string("pause", "yes")?;
         }
         owned.push((
             "loop-file",
@@ -274,6 +305,9 @@ impl Session {
             },
             unpause,
         );
+        if start.paused {
+            self.machine.state.paused = true;
+        }
         let _ = self.run_ops(ops);
         crate::logging::event(
             crate::logging::EventLevel::Info,
@@ -284,7 +318,7 @@ impl Session {
                 "kind": format!("{kind:?}"),
                 "profile": profile_label,
                 "is_live": is_live,
-                "has_resume": resume > 0.,
+                "has_resume": start.position > 0.,
                 "attachments": attachment_count,
             }),
         );

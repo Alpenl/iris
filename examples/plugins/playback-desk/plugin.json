@@ -1,0 +1,42 @@
+{
+  "id": "example.playback-desk",
+  "name": "声页",
+  "version": "0.1.0",
+  "api_version": "0.1.3",
+  "protocol": 2,
+  "abi": 2,
+  "author": "Iris Examples",
+  "description": "在专辑与课程布局之间切换，共用播放来源、临时队列、版本选择和同步文本窗。",
+  "entry": null,
+  "permissions": [],
+  "workbench": {
+    "view": "assets/desk.json",
+    "window": {
+      "frame": "standard",
+      "initial_size": [
+        920,
+        660
+      ]
+    },
+    "icons": {
+      "play": "assets/play.svg"
+    },
+    "auxiliary": [
+      {
+        "id": "notes",
+        "view": "assets/notes.json",
+        "initial_size": [
+          540,
+          260
+        ]
+      }
+    ]
+  },
+  "locales": {
+    "default_locale": "zh-Hans",
+    "files": {
+      "zh-Hans": "assets/locales/zh-Hans.json",
+      "en": "assets/locales/en.json"
+    }
+  }
+}

@@ -1,0 +1,150 @@
+//! Window-only, installation-scoped metadata for explicit queue entries.
+//! Only stable QueueItem fields ever cross the queue persistence boundary.
+
+use std::collections::HashMap;
+
+use iris_api::v2::{ErrorCode, source::PlaylistEntry};
+use iris_core::catalog::QueueItem;
+use iris_core::media_uri::MediaUri;
+
+use super::{CatalogController, QueueReplaceError};
+use crate::plugins::{CatalogEntryKey, CatalogVisit, PluginController, QueuedSourceEntry};
+
+fn validated_visit(plugins: &PluginController, id: u64) -> Result<&CatalogVisit, ErrorCode> {
+    let visit = plugins
+        .catalog_visits
+        .visit(id)
+        .ok_or(ErrorCode::StaleHandle)?;
+    let digest = visit.provider_digest.ok_or(ErrorCode::StaleHandle)?;
+    let first = visit.entries.first().ok_or(ErrorCode::StaleHandle)?;
+    if visit.error().is_some() || !plugins.group_provider_live(&visit.plugin_id, &first.key, digest)
+    {
+        return Err(ErrorCode::StaleHandle);
+    }
+    Ok(visit)
+}
+
+impl CatalogController {
+    pub(crate) fn queue_visit_entry(
+        &mut self,
+        plugins: &PluginController,
+        visit: u64,
+        key: &CatalogEntryKey,
+        play_next: bool,
+        current: Option<&MediaUri>,
+    ) -> Result<(), ErrorCode> {
+        let visit = validated_visit(plugins, visit)?;
+        let row = visit.find_entry(key).ok_or(ErrorCode::StaleHandle)?;
+        let entry = QueuedSourceEntry::from_visit(plugins, visit, row)?;
+        self.enqueue_source(entry, play_next, current);
+        Ok(())
+    }
+
+    pub(crate) fn apply_plugin_queue_add(
+        &mut self,
+        plugins: &PluginController,
+        mut entries: Vec<QueuedSourceEntry>,
+        play_next: bool,
+        current: Option<&MediaUri>,
+    ) -> bool {
+        if entries.is_empty() || entries.iter().any(|entry| !entry.can_control(plugins)) {
+            return false;
+        }
+        // Repeated insert-next calls share an anchor, so issue them back to front.
+        if play_next {
+            entries.reverse();
+        }
+        for entry in entries {
+            self.enqueue_source(entry, play_next, current);
+        }
+        true
+    }
+
+    fn enqueue_source(
+        &mut self,
+        metadata: QueuedSourceEntry,
+        play_next: bool,
+        current: Option<&MediaUri>,
+    ) {
+        let item = metadata.item();
+        let uri = item.uri.clone();
+        if play_next {
+            self.insert_queue_next(current, item);
+        } else if !self.push_queue_item(item) {
+            return;
+        }
+        self.queue_metadata.insert(uri, metadata);
+    }
+
+    pub(crate) fn replace_queue_from_visit(
+        &mut self,
+        plugins: &PluginController,
+        visit: u64,
+        expected: u64,
+    ) -> Result<usize, ErrorCode> {
+        let visit = validated_visit(plugins, visit)?;
+        if !visit.queue_replace_ready() || self.queue.revision() != expected {
+            return Err(ErrorCode::StaleHandle);
+        }
+        let mut items = Vec::new();
+        let mut metadata = HashMap::new();
+        for row in visit.entries.iter().filter(|row| row.entry.is_playable()) {
+            let grant = QueuedSourceEntry::from_visit(plugins, visit, row)?;
+            let item = grant.item();
+            // Distinct source occurrences intentionally collapse to the first
+            // stable URI only when the user chooses the explicit manual queue.
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                metadata.entry(item.uri.clone())
+            {
+                slot.insert(grant);
+                items.push(item);
+            }
+        }
+        let count = self
+            .replace_queue_checked(expected, items)
+            .map_err(|err| match err {
+                QueueReplaceError::Stale => ErrorCode::StaleHandle,
+                QueueReplaceError::Empty => ErrorCode::InvalidArgument,
+                QueueReplaceError::Store(_) => ErrorCode::Internal,
+            })?;
+        self.queue_metadata = metadata;
+        Ok(count)
+    }
+
+    pub(crate) fn insert_catalog_queue_item(
+        &mut self,
+        plugins: &PluginController,
+        item: QueueItem,
+        row: &MediaUri,
+        before: Option<&MediaUri>,
+        idle: bool,
+    ) -> (usize, Option<QueueItem>) {
+        if !matches!(item.uri, MediaUri::Plugin { .. }) {
+            return self.insert_queue_items(vec![item], before, idle);
+        }
+        let Ok(entry) = QueuedSourceEntry::from_native(plugins, row, &item.uri) else {
+            return (0, None);
+        };
+        let result = self.insert_queue_items(vec![entry.item()], before, idle);
+        if result.0 > 0 {
+            self.queue_metadata.insert(item.uri, entry);
+        }
+        result
+    }
+
+    pub(crate) fn queue_visit_metadata(
+        &self,
+        plugins: &PluginController,
+        uri: &MediaUri,
+    ) -> Option<(&PlaylistEntry, Option<&str>)> {
+        self.queue_metadata.get(uri)?.metadata(plugins, uri)
+    }
+
+    pub(crate) fn reconcile_queue_metadata(&mut self, plugins: &PluginController) {
+        let before = self.queue_metadata.len();
+        self.queue_metadata.retain(|_, grant| grant.live(plugins));
+        if before != self.queue_metadata.len() {
+            self.queue.invalidate_rows();
+        }
+    }
+}

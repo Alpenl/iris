@@ -492,6 +492,7 @@ impl PluginController {
             .as_ref()
             .is_some_and(|p| p.req_id == id)
             || self.catalog_visits.has_request(id)
+            || self.pending_group.as_ref().is_some_and(|g| g.request == id)
     }
     pub fn has_pending_browse(&self) -> bool {
         self.browse.pending_browse.is_some() || self.has_pending_browse_intent()
@@ -504,11 +505,23 @@ impl PluginController {
             .is_some_and(|r| r.append)
     }
 
+    pub fn timed_text_frame(
+        &self,
+        now: std::time::Instant,
+    ) -> Option<iris_plugin_host::TimedTextFrame<'_>> {
+        self.window.timed_text_frame(now)
+    }
+
+    pub(crate) fn change_timed_text(&mut self, key: u64, delta_ms: Option<i64>) -> bool {
+        self.window.change_timed_text(key, delta_ms)
+    }
+
     pub fn active_stream_meta(&self) -> Option<&ActiveStreamMeta> {
         self.stream.active_stream_meta.as_ref()
     }
 
     pub fn clear_active_stream_meta(&mut self) {
+        self.stream.active_binding = None;
         self.stream.active_stream_meta = None;
     }
 

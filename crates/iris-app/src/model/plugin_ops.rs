@@ -107,6 +107,13 @@ impl<S: SessionPort> AppModel<S> {
         if out.domain.locations_reloaded {
             self.catalog.reload_locations();
         }
+        if out.status_changed
+            || out.domain.uninstalled_changed
+            || out.domain.catalog_changed
+            || out.dirty_slots.sources
+        {
+            self.catalog.reconcile_queue_metadata(&self.plugins);
+        }
         if out.status_changed || out.domain.uninstalled_changed {
             self.reconcile_automation_owners();
         }
@@ -398,6 +405,10 @@ impl<S: SessionPort> AppModel<S> {
         self.run_plugin_outcome(|ctrl, ctx| ctrl.reconcile_enhancements(ctx, now))
     }
 
+    pub fn change_timed_text(&mut self, key: u64, delta_ms: Option<i64>) -> bool {
+        !self.workbench.settings.privacy_mode && self.plugins.change_timed_text(key, delta_ms)
+    }
+
     pub fn sync_overlay_clock(&mut self, now: Instant) -> PluginBatchOutcome {
         let mut out = self
             .plugins
@@ -446,7 +457,7 @@ impl<S: SessionPort> AppModel<S> {
             PluginSideEffect::MediaOpenSucceeded => {
                 self.catalog.cancel_remote_load();
                 self.playback.commit_media_open_generation();
-                self.finish_media_open();
+                self.prepare_opened_media();
                 (None, None)
             }
             PluginSideEffect::MediaOpenFailed { .. } => {
@@ -489,52 +500,133 @@ impl<S: SessionPort> AppModel<S> {
         key: &crate::plugins::CatalogEntryKey,
         now: Instant,
     ) -> PluginBatchOutcome {
+        self.resolve_visit_entry_with_start(visit, key, None, now)
+    }
+
+    pub fn resolve_visit_entry_with_start(
+        &mut self,
+        visit: u64,
+        key: &crate::plugins::CatalogEntryKey,
+        start: Option<iris_api::v2::source::PlaybackStart>,
+        now: Instant,
+    ) -> PluginBatchOutcome {
         let Some(v) = self.plugins.catalog_visits.visit(visit) else {
             return PluginBatchOutcome::default();
         };
-        let Some(row) = v.find_entry(key) else {
+        let Some(row) = v.find_entry(key).filter(|r| r.entry.is_playable()) else {
             return PluginBatchOutcome::default();
         };
         let pid = v.plugin_id.clone();
-        let title = Some(row.entry.name.clone());
+        if !self
+            .plugins
+            .plugin_identity(&pid)
+            .is_some_and(|(installation, _)| installation == key.provider_installation_id)
+        {
+            return PluginBatchOutcome::default();
+        }
         let folder = v.folder_id.clone();
+        let item = row.entry.as_playlist_entry(&key.source_id);
+        let entry_id = item.entry_id.clone();
+        let title = Some(item.title.clone());
+        let intent = crate::plugins::ResolveIntent {
+            start,
+            entry_variants: item.variants,
+            origin: crate::plugins::PlaybackOrigin::Selection {
+                row: key.distinct_row(&pid, &entry_id),
+                details: item.details.map(Box::new),
+            },
+        };
         self.run_plugin_outcome(|ctrl, ctx| {
-            ctrl.resolve_in_folder(
+            ctrl.resolve_in_folder_with_intent(
                 ctx,
                 crate::plugins::ResolveEntryParams {
                     plugin_id: &pid,
                     source_id: &key.source_id,
-                    entry_id: &key.entry_id,
+                    entry_id: &entry_id,
                     title,
                     variant: None,
                 },
                 folder,
+                intent,
                 now,
             )
         })
     }
 
-    pub fn resolve_plugin_entry(
+    pub fn open_plugin_item(
+        &mut self,
+        params: crate::plugins::ResolveEntryParams<'_>,
+        row: Option<Box<iris_core::media_uri::MediaUri>>,
+        start: Option<iris_api::v2::source::PlaybackStart>,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        self.run_plugin_outcome(|ctrl, ctx| ctrl.resolve_source_item(ctx, params, row, start, now))
+    }
+
+    pub fn play_playlist_occurrence(&mut self, index: usize, now: Instant) -> PluginBatchOutcome {
+        self.run_plugin_outcome(|ctrl, ctx| ctrl.resolve_playlist_occurrence(ctx, index, now))
+    }
+
+    pub fn cancel_playback_group(&mut self) -> bool {
+        self.plugins.cancel_playback_group()
+    }
+
+    pub fn begin_playback_group(
+        &mut self,
+        visit: u64,
+        key: &crate::plugins::CatalogEntryKey,
+        start: Option<iris_api::v2::source::PlaybackStart>,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        let mut out = self.plugins.begin_playback_group(visit, key, start, now);
+        self.reconcile_plugin_outcome(&mut out);
+        out
+    }
+
+    pub fn resolve_plugin_uri(
         &mut self,
         plugin_id: &str,
         source_id: &str,
         entry_id: &str,
         title: Option<String>,
-        variant: Option<String>,
         now: Instant,
     ) -> PluginBatchOutcome {
+        let uri = iris_core::media_uri::MediaUri::Plugin {
+            plugin_id: plugin_id.into(),
+            source_id: source_id.into(),
+            entry_id: entry_id.into(),
+        };
+        let params = crate::plugins::ResolveEntryParams {
+            plugin_id,
+            source_id,
+            entry_id,
+            title,
+            variant: None,
+        };
+        if !self.catalog.is_queue_active(Some(&uri)) {
+            return self.open_plugin_item(params, None, None, now);
+        }
+        let (entry_variants, details, folder) = self
+            .catalog
+            .queue_visit_metadata(&self.plugins, &uri)
+            .map(|(item, folder)| {
+                (
+                    item.variants.clone(),
+                    item.details.clone().map(Box::new),
+                    folder.map(str::to_owned),
+                )
+            })
+            .unwrap_or_default();
+        let intent = crate::plugins::ResolveIntent {
+            origin: crate::plugins::PlaybackOrigin::Queue {
+                interrupted: self.catalog.is_queue_interruption(&uri),
+                details,
+            },
+            entry_variants,
+            ..Default::default()
+        };
         self.run_plugin_outcome(|ctrl, ctx| {
-            ctrl.resolve_entry(
-                ctx,
-                crate::plugins::ResolveEntryParams {
-                    plugin_id,
-                    source_id,
-                    entry_id,
-                    title,
-                    variant,
-                },
-                now,
-            )
+            ctrl.resolve_in_folder_with_intent(ctx, params, folder, intent, now)
         })
     }
 
@@ -559,6 +651,12 @@ impl<S: SessionPort> AppModel<S> {
             self.with_plugin_ctx(|ctrl, ctx| ctrl.open_user_url(ctx, url, selected, now));
         self.reconcile_plugin_outcome(&mut out);
         (res, out)
+    }
+
+    pub fn retry_stream(&mut self, now: Instant) -> Option<PluginBatchOutcome> {
+        let mut out = self.with_plugin_ctx(|ctrl, ctx| ctrl.retry_stream(ctx, now))?;
+        self.reconcile_plugin_outcome(&mut out);
+        Some(out)
     }
 
     pub fn on_source_request_timeout(

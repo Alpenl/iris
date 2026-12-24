@@ -126,7 +126,7 @@ impl SessionPort for FakePlayer {
         scoped: Arc<ScopedPlayback>,
         uri: MediaUri,
         _settings: &Settings,
-        _resume: f64,
+        _start: iris_core::player::ScopedStart,
     ) -> anyhow::Result<()> {
         self.title = Some(scoped.title.clone());
         self.scoped = Some(scoped);

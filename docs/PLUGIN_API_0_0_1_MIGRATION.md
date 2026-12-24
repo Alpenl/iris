@@ -32,6 +32,17 @@
 
 使用[新播放读数或控件](PLUGINS.md#工作台播放控制)的包需声明满足门槛的 `api_version`。主视图、辅助窗和组件都由宿主与 SDK 校验。只使用原播放、定位与组件能力的包保持原有最低版本。升级 Rust 依赖时，需要补齐 `ViewBinding`、`ViewAction` 的穷举匹配。清单协议和 ABI 保持 2。
 
+[播放相关字段与示例](PLUGIN_PLAYBACK.md)也要求清单接口 `0.1.3`。升级到 Rust 包 `0.3.0` 时，使用 SDK 构造器或在结构体字面量中显式补齐以下可选字段。未使用的新选项设为 `None`，空版本列表使用 `Vec::new()`。更新 `ViewNode`、`HostCommand` 等枚举的穷举匹配。旧清单不能借由直接发送 JSON 使用新能力。
+
+| 类型 | Rust 新字段 |
+| --- | --- |
+| `SourceEntry` 和 `SourcePage` | 条目的 `playback_id`、`details` 与页面的 `revision` |
+| `PlaylistEntry` | `details`、`variants` |
+| `ResolvedMedia` | `details`、`playlist_index`、`default_start` |
+| `HostCommand::OpenSourceEntry` | `start`。也可使用 `ui::playback::open_with_start` |
+
+已发布的 Iris v0.0.60 只支持到 `0.1.2`。请用候选宿主检查新的示例包。保留旧清单的包须继续验证其声明的最低宿主、候选宿主和原地升级。
+
 ## 升级已有项目
 
 1. 保留插件 ID、仓库和数据键。更新 SDK 和锁文件，按[清单定义](../crates/iris-api/src/v2/manifest.rs)移除废弃字段，重新编译 Wasm。纯主题也要声明接口版本。

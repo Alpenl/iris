@@ -112,7 +112,8 @@ impl PlayerMachine {
             }
             Command::SetAudioEqPreset(preset) => {
                 self.state.audio_eq_preset = *preset;
-                Some(Ok(vec![MpvOp::cmd_async(&["set", "af", preset.mpv_af()])]))
+                let af = crate::player::audio::filter_chain(*preset, self.audio_filter);
+                Some(Ok(vec![MpvOp::cmd_async(&["set", "af", &af])]))
             }
 
             // Subtitles

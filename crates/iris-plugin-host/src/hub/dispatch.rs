@@ -865,8 +865,17 @@ impl Worker {
             let update = Arc::new(update);
             let exact_gen = update.generation == current_gen;
             let mut indices = Vec::new();
+            let playback_api = binding
+                .manifest
+                .api_version
+                .as_deref()
+                .and_then(iris_api::ApiVersion::parse)
+                .is_some_and(|version| version >= iris_api::PLAYBACK_API);
             for (index, command) in update.commands.iter().enumerate() {
                 let result = match command {
+                    _ if !playback_api && crate::validation::requires_playback_api(command) => {
+                        Err(ErrorCode::Unsupported)
+                    }
                     HostCommand::SetSources { .. } | HostCommand::Log { .. } => Ok(()), // shared catalog / host logging owns these commands
                     HostCommand::PublishSourceSummaries {
                         source_id, entries, ..
@@ -892,10 +901,10 @@ impl Worker {
                             payload_blob: *payload_blob,
                         },
                     ),
-                    HostCommand::SubmitTranslatedSubtitle { .. }
-                    | HostCommand::SetWorkbenchRegion { .. }
-                    | HostCommand::UpdateManifest { .. }
-                    | HostCommand::UpdateStreamContext { .. } => {
+                    command
+                        if crate::scope::media_update(command)
+                            || matches!(command, HostCommand::SetWorkbenchRegion { .. }) =>
+                    {
                         if update.generation.media == current_gen.media {
                             indices.push(index);
                         }
@@ -1147,6 +1156,7 @@ impl Worker {
         ) {
             return Err(ErrorCode::Denied);
         }
+        crate::validation::playlist_selection(media, Some(&ticket.target))?;
         let control = self
             .plugins
             .get(&binding.installed.plugin_id)
@@ -1174,6 +1184,9 @@ impl Worker {
                 let notice = match result {
                     Ok(mut playback) => {
                         playback.notice_lease = Some(memory);
+                        playback.details = media.details.map(Box::new);
+                        playback.default_start = media.default_start;
+                        playback.playlist_index = media.playlist_index;
                         playback.chapters = media
                             .chapters
                             .iter()

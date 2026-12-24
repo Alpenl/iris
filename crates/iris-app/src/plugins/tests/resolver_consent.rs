@@ -35,6 +35,9 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
         ok: vec![HostCommand::ResolveStream {
             request_id: Id(999_999_991),
             media: Box::new(ResolvedMedia {
+                details: None,
+                playlist_index: None,
+                default_start: None,
                 stream: StreamSpec {
                     source_id: None,
                     entry_id: None,
@@ -517,7 +520,7 @@ fn p2_state_changed_dedup_source_ownership_and_fresh_stream_variants() {
     use iris_api::v2::source::{PlaybackSnapshot, PlaylistEntry, SourceDescriptor};
 
     use crate::plugins::dispatch::{
-        convert_owned_queue_items, owns_media_source, state_changed_meaningfully,
+        owned_queue_entries, owns_media_source, state_changed_meaningfully,
     };
     use crate::plugins::sources::prefer_fresh_stream_variants;
 
@@ -559,10 +562,12 @@ fn p2_state_changed_dedup_source_ownership_and_fresh_stream_variants() {
     assert!(owns_media_source(&sources, "plugin.a", "main"));
     assert!(!owns_media_source(&sources, "plugin.a", "secret"));
 
-    let ok_items = convert_owned_queue_items(
+    let ok_items = owned_queue_entries(
         &sources,
         "plugin.a",
         vec![PlaylistEntry {
+            details: None,
+            variants: Vec::new(),
             source_id: "main".into(),
             entry_id: "ep1".into(),
             title: "EP 1".into(),
@@ -573,11 +578,13 @@ fn p2_state_changed_dedup_source_ownership_and_fresh_stream_variants() {
     );
     assert_eq!(ok_items.as_ref().map(Vec::len), Some(1));
     // Mixed list containing a foreign source_id fails closed completely.
-    let cross_plugin = convert_owned_queue_items(
+    let cross_plugin = owned_queue_entries(
         &sources,
         "plugin.a",
         vec![
             PlaylistEntry {
+                details: None,
+                variants: Vec::new(),
                 source_id: "main".into(),
                 entry_id: "ep1".into(),
                 title: "EP 1".into(),
@@ -586,6 +593,8 @@ fn p2_state_changed_dedup_source_ownership_and_fresh_stream_variants() {
                 subtitle: None,
             },
             PlaylistEntry {
+                details: None,
+                variants: Vec::new(),
                 source_id: "secret".into(),
                 entry_id: "steal".into(),
                 title: "Stolen".into(),
@@ -596,6 +605,15 @@ fn p2_state_changed_dedup_source_ownership_and_fresh_stream_variants() {
         ],
     );
     assert!(cross_plugin.is_none());
+    let mut unavailable: PlaylistEntry = serde_json::from_value(serde_json::json!({
+        "source_id":"main","entry_id":"ep2","title":"Unavailable"
+    }))
+    .unwrap();
+    unavailable.details = Some(iris_api::v2::source::MediaDetails {
+        unavailable_reason: Some("removed".into()),
+        ..Default::default()
+    });
+    assert!(owned_queue_entries(&sources, "plugin.a", vec![unavailable]).is_none());
 
     // 3. Fresh stream_variants take precedence over stale browse-page entry_variants.
     let fresh = vec![StreamVariant {

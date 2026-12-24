@@ -4,11 +4,12 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
+use iris_api::v2::source::PlaybackStart;
 use iris_api::v2::{Capability, ErrorCode, Id, SourceErrorKind};
 use iris_core::media_uri::MediaUri;
+use iris_core::player::{Command, ScopedStart};
 use iris_plugin_host::{PluginStatus, SourceError};
 
-use super::PluginController;
 use super::lifecycle::PendingIntentKind;
 use super::ports::{
     OpenUrlOutcome, PluginBatchOutcome, PluginContext, PluginPlaybackMutation, PluginSideEffect,
@@ -16,10 +17,10 @@ use super::ports::{
 };
 use super::sources::{
     ActiveSource, PendingBrowseRequest, PendingResolveRequest, PendingSourceErrorTarget,
-    PluginSourceView, SOURCE_TIMEOUT, build_browse_target, find_plugin_playlist_index,
-    find_plugin_playlist_index_any, remote_search_query, save_player_progress_sync,
-    select_url_resolver, validate_resolve_args,
+    PluginSourceView, SOURCE_TIMEOUT, build_browse_target, find_plugin_playlist_index_any,
+    remote_search_query, save_player_progress_sync, select_url_resolver, validate_resolve_args,
 };
+use super::{PluginController, ResolveIntent};
 use crate::state_util::IndexedStep;
 
 /// Parameters for [`PluginController::browse_source`].
@@ -211,7 +212,8 @@ impl PluginController {
         };
         let toast_message = error.message.clone();
         match target {
-            PendingSourceErrorTarget::Resolve => {
+            PendingSourceErrorTarget::Resolve(request) => {
+                self.remember_failed_resolve(*request);
                 out.effects.push(PluginSideEffect::MediaLoadCancelled);
                 out.domain.playback_changed = true;
             }
@@ -484,24 +486,64 @@ impl PluginController {
         params: ResolveEntryParams<'_>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        let folder_id = match &*ctx.active_source {
-            ActiveSource::Plugin(ps)
-                if ps.plugin_id == params.plugin_id && ps.source_id == params.source_id =>
-            {
-                ps.folder_id.clone()
-            }
-            _ => None,
-        };
-        self.resolve_in_folder(ctx, params, folder_id, now)
+        self.resolve_source_item(ctx, params, None, None, now)
     }
 
-    pub(crate) fn resolve_in_folder<P: SessionPort>(
+    pub(crate) fn resolve_source_item<P: SessionPort>(
+        &mut self,
+        ctx: PluginContext<'_, P>,
+        params: ResolveEntryParams<'_>,
+        row: Option<Box<MediaUri>>,
+        start: Option<PlaybackStart>,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        let mut intent = ResolveIntent::new(start);
+        let sid = params.source_id;
+        let row_id = match row.as_deref() {
+            Some(MediaUri::Plugin {
+                plugin_id,
+                source_id,
+                entry_id,
+            }) if plugin_id == params.plugin_id && source_id == sid => entry_id.as_str(),
+            Some(_) => return PluginBatchOutcome::default(),
+            None => params.entry_id,
+        };
+        let mut folder = None;
+        let mut details = None;
+        if let ActiveSource::Plugin(ps) = &*ctx.active_source
+            && ps.plugin_id == params.plugin_id
+            && ps.source_id == sid
+        {
+            folder = ps.folder_id.clone();
+            if let Some(entry) = self.source_entry_for_plugin(params.plugin_id, sid, row_id) {
+                // A directory row is never authority to redirect a stable media URI.
+                if !entry.is_playable() || entry.playback_id() != params.entry_id {
+                    let mut out = PluginBatchOutcome::default();
+                    out.push_toast(
+                        self.locale
+                            .pick("播放项不可用", "Playback item unavailable"),
+                        true,
+                    );
+                    return out;
+                }
+                let item = entry.as_playlist_entry(sid);
+                intent.entry_variants = item.variants;
+                details = item.details.map(Box::new);
+            }
+        }
+        intent.origin = super::PlaybackOrigin::Selection { row, details };
+        self.resolve_in_folder_with_intent(ctx, params, folder, intent, now)
+    }
+
+    pub(crate) fn resolve_in_folder_with_intent<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
         params: ResolveEntryParams<'_>,
         folder_id: Option<String>,
+        mut intent: ResolveIntent,
         now: Instant,
     ) -> PluginBatchOutcome {
+        self.cancel_playback_group();
         let ResolveEntryParams {
             plugin_id,
             source_id,
@@ -515,7 +557,9 @@ impl PluginController {
             out.effects.push(PluginSideEffect::MediaLoadCancelled);
             return out;
         }
-        if !validate_resolve_args(source_id, entry_id, variant.as_deref()) {
+        if !validate_resolve_args(source_id, entry_id, variant.as_deref())
+            || matches!(intent.start, Some(PlaybackStart::At { seconds }) if !ScopedStart::valid_position(seconds))
+        {
             log::warn!("resolve precheck rejected for {plugin_id}: InvalidArgument");
             self.push_rejected_toast(
                 &mut out,
@@ -526,6 +570,43 @@ impl PluginController {
             out.effects.push(PluginSideEffect::MediaLoadCancelled);
             return out;
         }
+        if let Some(PlaybackStart::At { seconds }) = intent.start
+            && matches!(
+                intent.origin,
+                super::PlaybackOrigin::Standalone
+                    | super::PlaybackOrigin::Selection { row: None, .. }
+            )
+            && ctx.player.is_loaded()
+            && ctx.player.has_scoped_stream()
+            && matches!(ctx.player.current_media_uri(), Some(MediaUri::Plugin { plugin_id: ref p, source_id: ref s, entry_id: ref e })
+                if p == plugin_id && s == source_id && e == entry_id)
+        {
+            let state = ctx.player.state();
+            if !self.current_stream_owned_by(plugin_id, source_id)
+                || state.is_live
+                || ctx.player.seekable() != Some(true)
+                || (state.duration > 0. && seconds > state.duration)
+                || ctx.player.execute(Command::SeekAbsolute(seconds)).is_err()
+            {
+                out.push_toast(
+                    self.locale
+                        .pick("无法定位到指定时间", "Cannot seek to that position"),
+                    true,
+                );
+            } else {
+                self.notify_seek_advanced();
+                out.domain.playback_changed = true;
+            }
+            return out;
+        }
+        if matches!(intent.origin, super::PlaybackOrigin::Standalone)
+            && intent.entry_variants.is_empty()
+            && matches!(&*ctx.active_source, ActiveSource::Plugin(ps)
+                if ps.plugin_id == plugin_id && ps.source_id == source_id && ps.folder_id == folder_id)
+            && let Some(entry) = self.source_entry_for_plugin(plugin_id, source_id, entry_id)
+        {
+            intent.entry_variants.clone_from(&entry.variants);
+        }
         if !self.window.is_ready(plugin_id) && self.can_lazy_wake_media_source(plugin_id) {
             if !self.prepare_resolve_media(&mut ctx, &mut out) {
                 out.effects.push(PluginSideEffect::MediaLoadCancelled);
@@ -534,6 +615,7 @@ impl PluginController {
             if let Err(error) = self.enqueue_pending_intent_for_plugin(
                 plugin_id,
                 PendingIntentKind::ResolveEntry {
+                    intent: Box::new(intent),
                     source_id: source_id.to_owned(),
                     folder_id,
                     entry_id: entry_id.to_owned(),
@@ -589,6 +671,7 @@ impl PluginController {
                 variant,
             },
             folder_id,
+            intent,
             now,
         ));
         out
@@ -598,6 +681,7 @@ impl PluginController {
         &mut self,
         params: ResolveEntryParams<'_>,
         folder_id: Option<String>,
+        intent: ResolveIntent,
         now: Instant,
     ) -> PluginBatchOutcome {
         let ResolveEntryParams {
@@ -608,10 +692,13 @@ impl PluginController {
             variant,
         } = params;
         let mut out = PluginBatchOutcome::default();
-        match self
-            .window
-            .resolve(plugin_id, source_id, folder_id, entry_id, variant)
-        {
+        match self.window.resolve(
+            plugin_id,
+            source_id,
+            folder_id.clone(),
+            entry_id,
+            variant.clone(),
+        ) {
             Ok(req_id) => {
                 self.record_pending_resolve(
                     &mut out,
@@ -622,6 +709,14 @@ impl PluginController {
                         source_id: source_id.to_owned(),
                         entry_id: entry_id.to_owned(),
                         title,
+                        folder_id,
+                        intent,
+                        variant,
+                        binding: self
+                            .list()
+                            .iter()
+                            .find(|p| p.id == plugin_id)
+                            .and_then(|p| p.binding.clone()),
                     },
                 );
             }
@@ -640,29 +735,144 @@ impl PluginController {
         out
     }
 
+    fn current_stream_owned_by(&self, plugin_id: &str, source_id: &str) -> bool {
+        self.stream
+            .current_binding()
+            .is_some_and(|binding| self.source_authorized(binding, plugin_id, source_id))
+    }
+
+    pub(super) fn source_authorized(
+        &self,
+        binding: &iris_plugin_host::Binding,
+        plugin_id: &str,
+        source_id: &str,
+    ) -> bool {
+        binding.is_live()
+            && binding.installed.plugin_id == plugin_id
+            && self.plugin_identity(plugin_id)
+                == Some((&binding.installed.installation_id, binding.installed.digest))
+            && self
+                .window
+                .precheck_capability(plugin_id, Capability::MediaSource)
+                .is_ok()
+            && self
+                .media_sources()
+                .iter()
+                .any(|(pid, _, desc)| *pid == plugin_id && desc.id == source_id)
+    }
+
     pub fn switch_stream_variant<P: SessionPort>(
         &mut self,
         ctx: PluginContext<'_, P>,
         variant_id: &str,
         now: Instant,
     ) -> Option<PluginBatchOutcome> {
-        let meta = self.stream.active_stream_meta.clone()?;
-        let (pid, sid, eid) = (meta.plugin_id?, meta.source_id?, meta.entry_id?);
+        let meta = self.stream.active_stream_meta.as_ref()?;
+        let MediaUri::Plugin {
+            plugin_id,
+            source_id,
+            entry_id,
+        } = ctx.player.current_media_uri()?
+        else {
+            return None;
+        };
+        if !ctx.player.is_loaded()
+            || !ctx.player.has_scoped_stream()
+            || !meta.matches_source(Some(&plugin_id), Some(&source_id))
+            || meta.entry_id.as_ref() != Some(&entry_id)
+            || meta.active_variant.as_deref() == Some(variant_id)
+            || !meta.variants.iter().any(|variant| variant.id == variant_id)
+            || !self.current_stream_owned_by(&plugin_id, &source_id)
+        {
+            return None;
+        }
+        let state = ctx.player.state();
+        let position = if state.is_live { 0. } else { state.time_pos };
+        if !ScopedStart::valid_position(position) {
+            return None;
+        }
+        let intent = ResolveIntent {
+            origin: self.stream.current_origin(ScopedStart {
+                position,
+                paused: state.paused,
+            }),
+            entry_variants: meta.variants.clone(),
+            start: None,
+        };
         let title = ctx.player.current_title().map(str::to_owned);
-        Some(self.resolve_entry(
+        Some(self.resolve_in_folder_with_intent(
             ctx,
             ResolveEntryParams {
-                plugin_id: &pid,
-                source_id: &sid,
-                entry_id: &eid,
+                plugin_id: &plugin_id,
+                source_id: &source_id,
+                entry_id: &entry_id,
                 title,
                 variant: Some(variant_id.to_owned()),
             },
+            meta.folder_id.clone(),
+            intent,
             now,
         ))
     }
 
-    /// Owning plugin id and index of `current` in the live plugin playlist.
+    pub(super) fn remember_failed_resolve(&mut self, request: PendingResolveRequest) {
+        // A private URL has no stable, independently authorized source/entry to re-resolve.
+        self.stream.retry = request
+            .binding
+            .as_ref()
+            .is_some_and(|binding| {
+                self.source_authorized(binding, &request.plugin_id, &request.source_id)
+            })
+            .then(|| Box::new(request));
+    }
+
+    pub fn retry_stream_request(&self) -> Option<Id> {
+        self.stream.retry.as_ref().map(|request| request.req_id)
+    }
+
+    pub fn can_retry_stream(&self) -> bool {
+        self.stream.retry.as_ref().is_some_and(|request| {
+            request.binding.as_ref().is_some_and(|binding| {
+                self.source_authorized(binding, &request.plugin_id, &request.source_id)
+            })
+        })
+    }
+
+    pub(crate) fn retry_stream<P: SessionPort>(
+        &mut self,
+        ctx: PluginContext<'_, P>,
+        now: Instant,
+    ) -> Option<PluginBatchOutcome> {
+        if !self.can_retry_stream() {
+            self.stream.retry = None;
+            return None;
+        }
+        let request = self.stream.retry.take()?;
+        Some(self.resolve_in_folder_with_intent(
+            ctx,
+            ResolveEntryParams {
+                plugin_id: &request.plugin_id,
+                source_id: &request.source_id,
+                entry_id: &request.entry_id,
+                title: request.title,
+                variant: request.variant,
+            },
+            request.folder_id,
+            request.intent,
+            now,
+        ))
+    }
+
+    pub fn playlist_revision(&self) -> u64 {
+        self.stream.playlist_revision
+    }
+
+    pub(crate) fn playlist_shuffle(&self) -> &crate::state_util::ShufflePlan {
+        &self.stream.playlist_shuffle
+    }
+
+    /// A queue interruption retains the exact anchor, including the occurrence
+    /// when two rows refer to the same movie or episode.
     pub fn playlist_position(&self, current: Option<&MediaUri>) -> Option<(&str, usize)> {
         let binding = self
             .stream
@@ -670,43 +880,148 @@ impl PluginController {
             .as_ref()
             .filter(|b| b.is_live())?;
         let pid = binding.installed.plugin_id.as_str();
+        if current.is_some() && current != self.stream.playlist_anchor.as_ref() {
+            return None;
+        }
         let index = find_plugin_playlist_index_any(
             &self.stream.playlist,
             pid,
-            self.stream.stream_plugin.as_deref(),
-            self.stream.playlist_current.as_ref(),
+            if current.is_some() {
+                Some(pid)
+            } else {
+                self.stream.stream_plugin.as_deref()
+            },
+            self.stream.playlist_current,
             current,
         )?;
         Some((pid, index))
     }
 
+    fn playable_occurrence(&self, index: usize) -> Option<&iris_api::v2::source::PlaylistEntry> {
+        let binding = self.stream.playlist_binding.as_ref()?;
+        let item = self.stream.playlist.get(index)?;
+        (self.source_authorized(binding, &binding.installed.plugin_id, &item.source_id)
+            && item
+                .details
+                .as_ref()
+                .is_none_or(|d| d.unavailable_reason.is_none())
+            && validate_resolve_args(&item.source_id, &item.entry_id, None))
+        .then_some(item)
+    }
+
     pub fn can_step_playlist(&self, current: Option<&MediaUri>, delta: isize) -> bool {
-        let Some(binding) = &self.stream.playlist_binding else {
-            return false;
-        };
-        if !binding.is_live() {
-            return false;
-        }
-        let pid = &binding.installed.plugin_id;
-        if self
-            .window
-            .precheck_capability(pid, Capability::MediaSource)
-            .is_err()
-        {
-            return false;
-        }
-        let Some(index) = find_plugin_playlist_index(
-            &self.stream.playlist,
-            pid,
-            self.stream.stream_plugin.as_deref(),
-            self.stream.playlist_current.as_ref(),
-            current,
-        ) else {
+        let Some((_, index)) = self.playlist_position(current) else {
             return false;
         };
         let len = self.stream.playlist.len() as isize;
-        let target = &self.stream.playlist[(index as isize + delta).rem_euclid(len) as usize];
-        validate_resolve_args(&target.source_id, &target.entry_id, None)
+        len > 1
+            && self
+                .playable_occurrence((index as isize + delta).rem_euclid(len) as usize)
+                .is_some()
+    }
+
+    pub(crate) fn resolve_playlist_occurrence<P: SessionPort>(
+        &mut self,
+        ctx: PluginContext<'_, P>,
+        index: usize,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        self.resolve_occurrence(ctx, index, self.stream.playlist_shuffle.clone(), now)
+    }
+
+    fn resolve_occurrence<P: SessionPort>(
+        &mut self,
+        ctx: PluginContext<'_, P>,
+        index: usize,
+        shuffle: crate::state_util::ShufflePlan,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        let Some(item) = self.playable_occurrence(index).cloned() else {
+            let mut out = PluginBatchOutcome::default();
+            out.push_toast(
+                self.locale
+                    .pick("播放项不可用", "Playback item unavailable"),
+                true,
+            );
+            return out;
+        };
+        let Some(binding) = self.stream.playlist_binding.clone() else {
+            return PluginBatchOutcome::default();
+        };
+        let intent = ResolveIntent {
+            origin: super::PlaybackOrigin::Occurrence {
+                revision: self.playlist_revision(),
+                index,
+                shuffle,
+            },
+            start: self.stream.playlist_start,
+            entry_variants: item.variants,
+        };
+        self.resolve_in_folder_with_intent(
+            ctx,
+            ResolveEntryParams {
+                plugin_id: &binding.installed.plugin_id,
+                source_id: &item.source_id,
+                entry_id: &item.entry_id,
+                title: Some(item.title),
+                variant: None,
+            },
+            self.stream.playlist_folder.clone(),
+            intent,
+            now,
+        )
+    }
+
+    pub(super) fn resolve_playback_group<P: SessionPort>(
+        &mut self,
+        ctx: &mut PluginContext<'_, P>,
+        group: super::catalog_visits::PlaybackGroup,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        let Some(item) = group.entries.get(group.index).cloned() else {
+            return PluginBatchOutcome::default();
+        };
+        if !self.group_provider_live(&group.plugin_id, &group.selected, group.provider_digest)
+            || item.source_id != group.selected.source_id
+            || item
+                .details
+                .as_ref()
+                .is_some_and(|d| d.unavailable_reason.is_some())
+        {
+            let mut out = PluginBatchOutcome::default();
+            out.push_toast(
+                self.locale
+                    .pick("播放来源已更改", "Playback source has changed"),
+                true,
+            );
+            return out;
+        }
+        let plugin = group.plugin_id.clone();
+        let folder = group.folder_id.clone();
+        let intent = ResolveIntent {
+            start: group.start,
+            entry_variants: item.variants,
+            origin: super::PlaybackOrigin::Group(Box::new(group)),
+        };
+        self.resolve_in_folder_with_intent(
+            PluginContext {
+                player: ctx.player,
+                store: ctx.store,
+                settings: ctx.settings,
+                active_source: ctx.active_source,
+                ownership: ctx.ownership.as_deref_mut(),
+            },
+            ResolveEntryParams {
+                plugin_id: &plugin,
+                source_id: &item.source_id,
+                entry_id: &item.entry_id,
+                title: Some(item.title),
+                variant: None,
+            },
+            folder,
+            intent,
+            now,
+        )
     }
 
     pub fn step_playlist<P: SessionPort>(
@@ -718,49 +1033,28 @@ impl PluginController {
         shuffle: bool,
         now: Instant,
     ) -> Option<PluginPlaylistStep> {
-        let binding = self.stream.playlist_binding.as_ref()?;
-        if !binding.is_live() {
-            return None;
-        }
-        let plugin = binding.installed.plugin_id.clone();
-        let index = find_plugin_playlist_index_any(
-            &self.stream.playlist,
-            &plugin,
-            self.stream.stream_plugin.as_deref(),
-            self.stream.playlist_current.as_ref(),
-            current,
-        )?;
-        let len = self.stream.playlist.len();
-        let end_of_playlist_outcome = |locale: iris_core::locale::UiLocale| {
-            let mut out = PluginBatchOutcome::default();
-            out.push_toast(
-                locale.pick("已播完插件播放列表", "Reached end of plugin playlist"),
-                false,
-            );
-            Some(PluginPlaylistStep::Outcome(out))
+        let (_, index) = self.playlist_position(current)?;
+        let mut plan = self.stream.playlist_shuffle.clone();
+        let out = match plan.step(
+            self.stream.playlist.len(),
+            Some(index),
+            delta,
+            wrap,
+            shuffle,
+        ) {
+            IndexedStep::Replay => return Some(PluginPlaylistStep::ReplayCurrent),
+            IndexedStep::End => {
+                let mut out = PluginBatchOutcome::default();
+                out.push_toast(
+                    self.locale
+                        .pick("已播完插件播放列表", "Reached end of plugin playlist"),
+                    false,
+                );
+                out
+            }
+            IndexedStep::Open(target) => self.resolve_occurrence(ctx, target, plan, now),
         };
-        let target_idx =
-            match self
-                .stream
-                .playlist_shuffle
-                .step(len, Some(index), delta, wrap, shuffle)
-            {
-                IndexedStep::Replay => return Some(PluginPlaylistStep::ReplayCurrent),
-                IndexedStep::End => return end_of_playlist_outcome(self.locale),
-                IndexedStep::Open(ix) => ix,
-            };
-        let item = self.stream.playlist[target_idx].clone();
-        Some(PluginPlaylistStep::Outcome(self.resolve_entry(
-            ctx,
-            ResolveEntryParams {
-                plugin_id: &plugin,
-                source_id: &item.source_id,
-                entry_id: &item.entry_id,
-                title: Some(item.title),
-                variant: None,
-            },
-            now,
-        )))
+        Some(PluginPlaylistStep::Outcome(out))
     }
 
     pub fn open_user_url<P: SessionPort>(
@@ -869,6 +1163,10 @@ impl PluginController {
                         source_id: String::new(),
                         entry_id: String::new(),
                         title: None,
+                        folder_id: None,
+                        variant: None,
+                        binding: None,
+                        intent: ResolveIntent::default(),
                     },
                 );
                 Ok(out)
@@ -886,6 +1184,8 @@ impl PluginController {
         now: Instant,
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
+        self.cancel_playback_group();
+        self.stream.clear_playlist();
         if self.cancel_resolve_load() {
             out.effects.push(PluginSideEffect::MediaLoadCancelled);
         }
@@ -957,29 +1257,9 @@ impl PluginController {
             .active_stream_meta
             .as_ref()
             .is_some_and(|m| m.matches_source(pid, sid));
-        let owner_matches = sid.is_none()
-            && (self.window.has_active_stream_for(pid)
-                || (self.window.has_active_stream_for(None)
-                    && pid.is_some_and(|target| {
-                        self.stream.stream_plugin.as_deref() == Some(target)
-                            || self
-                                .stream
-                                .playlist_binding
-                                .as_ref()
-                                .is_some_and(|b| b.installed.plugin_id == target)
-                    })));
-        let playlist_matches = sid.is_some_and(|target_sid| {
-            self.stream
-                .playlist_binding
-                .as_ref()
-                .is_some_and(|b| pid.is_none_or(|p| b.installed.plugin_id == p))
-                && self
-                    .stream
-                    .playlist_current
-                    .as_ref()
-                    .is_some_and(|(cur_sid, _)| cur_sid == target_sid)
-        });
-        if uri_matches || meta_matches || owner_matches || playlist_matches {
+        // A retained playlist can belong to a different provider than the current cut-in.
+        let owner_matches = sid.is_none() && self.window.has_active_stream_for(pid);
+        if uri_matches || meta_matches || owner_matches {
             out.merge(self.stop_active_playback_ref(ctx, now));
         } else if self.stream.clear_meta_for(pid, sid) {
             out.domain.stream_meta_cleared = true;
@@ -989,27 +1269,9 @@ impl PluginController {
             .playlist_binding
             .as_ref()
             .is_some_and(|b| pid.is_none_or(|p| b.installed.plugin_id == p))
+            && sid.is_none_or(|id| self.stream.playlist.iter().any(|item| item.source_id == id))
         {
-            if let Some(target_sid) = sid {
-                self.stream
-                    .playlist
-                    .retain(|entry| entry.source_id != target_sid);
-                self.stream.playlist_shuffle.clear();
-                if self
-                    .stream
-                    .playlist_current
-                    .as_ref()
-                    .is_some_and(|(cur_sid, _)| cur_sid == target_sid)
-                {
-                    self.stream.playlist_current = None;
-                }
-                if self.stream.playlist.is_empty() {
-                    self.stream.playlist_binding = None;
-                    self.stream.playlist_current = None;
-                }
-            } else {
-                self.stream.clear_playlist();
-            }
+            self.stream.clear_playlist();
         }
         out
     }

@@ -6,10 +6,12 @@
 //! `MockHost` unit tests.
 use iris_plugin_sdk::{
     api::{
-        RemoteResource, SourceEntryKind, SourceErrorKind,
+        RemoteResource, SourceEntryKind, SourceErrorKind, StreamVariant,
         v2::{
-            Capability, ErrorCode, Generation, HostCommand, HostEvent, Id, enhance::SubtitleFormat,
-            source::PlaylistEntry, stream::StreamContext,
+            Capability, ErrorCode, Generation, HostCommand, HostEvent, Id, WireU64,
+            enhance::{SubtitleFormat, TimedTextSegment},
+            source::{MediaDetails, PlaybackStart, PlaylistEntry, SourceEntry},
+            stream::StreamContext,
         },
     },
     client::{Host, Init},
@@ -152,8 +154,8 @@ pub fn resolve_error(
 ) -> Option<&'static str> {
     if source_id != "audio" || find_preset_by_entry(entry_id).is_none() {
         Some("未找到请求的虚拟音频条目")
-    } else if variant.is_some() {
-        Some("虚拟音频不支持清晰度或线路切换")
+    } else if variant.is_some_and(|id| !matches!(id, "normal" | "quiet")) {
+        Some("没有这个音量版本")
     } else {
         None
     }
@@ -166,23 +168,113 @@ pub fn render_tone_vtt(profile: ToneProfile) -> String {
     )
 }
 
-fn playlist_entry_for_preset(preset: &TonePreset, custom_tone: ToneProfile) -> PlaylistEntry {
+fn lesson_details() -> MediaDetails {
+    MediaDetails {
+        creator: Some("Iris 示例".into()),
+        collection: Some("听辨练习".into()),
+        ..Default::default()
+    }
+}
+
+fn variants() -> Vec<StreamVariant> {
+    [("normal", "原始增益"), ("quiet", "半增益")]
+        .map(|(id, label)| StreamVariant {
+            id: id.into(),
+            label: label.into(),
+        })
+        .into()
+}
+
+fn lesson(preset: &TonePreset, custom: ToneProfile) -> SourceEntry {
     let effective = if preset.entry_id == "tone" {
-        custom_tone
+        custom
     } else {
         preset.profile
     };
-    PlaylistEntry {
-        source_id: "audio".into(),
-        entry_id: preset.entry_id.into(),
-        title: preset.title.into(),
-        kind: Some(SourceEntryKind::Audio),
-        duration: Some(DURATION_SECS as f64),
-        subtitle: Some(format!(
+    let badge = if preset.entry_id == "tone" {
+        format!("PCM {}Hz", effective.freq_hz)
+    } else {
+        preset.badge.to_string()
+    };
+    SourceEntryBuilder::media(preset.entry_id, preset.title, SourceEntryKind::Audio)
+        .size(SIZE as u64)
+        .duration(DURATION_SECS as f64)
+        .details(lesson_details())
+        .variants(variants())
+        .subtitle(format!(
             "{} Hz · 增益 {}%",
             effective.freq_hz, effective.gain_pct
-        )),
-    }
+        ))
+        .badge(badge)
+        .description(format!(
+            "确定性 3 秒 8 kHz 16-bit PCM 测试音（{} Hz，增益 {}%）",
+            effective.freq_hz, effective.gain_pct
+        ))
+        .action("play_now", "立即播放", Some("play".into()))
+        .action("queue_next", "下一首播放", Some("plus".into()))
+        .build()
+}
+
+fn playlist_entry_for_preset(preset: &TonePreset, custom: ToneProfile) -> PlaylistEntry {
+    lesson(preset, custom).as_playlist_entry("audio")
+}
+
+fn lesson_page(
+    profile: ToneProfile,
+    request_id: Id,
+    cursor: Option<String>,
+    query: Option<&str>,
+) -> Result<HostCommand, ErrorCode> {
+    let revision = format!("lessons-{}-{}", profile.freq_hz, profile.gain_pct);
+    let offset = match cursor {
+        None => 0,
+        Some(cursor) if cursor == format!("{revision}:{}", TONE_PRESETS.len()) => {
+            TONE_PRESETS.len()
+        }
+        Some(_) => {
+            return Ok(source_error(
+                request_id,
+                "练习参数已更改，请刷新目录",
+                SourceErrorKind::NotFound,
+                None,
+            ));
+        }
+    };
+    let mut review = lesson(&TONE_PRESETS[0], profile);
+    review.id = "review".into();
+    review.name = "复习 · 测试音频（3 秒）".into();
+    review.playback_id = Some("tone".into());
+    review.actions.clear();
+    let rows = TONE_PRESETS
+        .iter()
+        .map(|preset| lesson(preset, profile))
+        .chain([review])
+        .filter(|row| matches_entry_query(&row.name, query))
+        .skip(offset);
+    let page = PageBuilder::new("audio", "听辨练习")
+        .revision(&revision)
+        .max_entries(TONE_PRESETS.len())
+        .push_paged(rows, offset, |n| format!("{revision}:{n}"))?;
+    Ok(page.into_command(request_id))
+}
+
+fn lesson_text(profile: ToneProfile) -> [TimedTextSegment; 2] {
+    [
+        TimedTextSegment {
+            segment_id: "sample".into(),
+            start_ms: WireU64(0),
+            end_ms: WireU64(1500),
+            text: format!("测试音 · {} Hz", profile.freq_hz),
+            translation: Some(format!("Test tone · {} Hz", profile.freq_hz)),
+        },
+        TimedTextSegment {
+            segment_id: "level".into(),
+            start_ms: WireU64(1500),
+            end_ms: WireU64(3000),
+            text: format!("增益 {}% · 单声道", profile.gain_pct),
+            translation: Some(format!("{}% gain · mono", profile.gain_pct)),
+        },
+    ]
 }
 
 fn wav_header() -> [u8; 44] {
@@ -237,6 +329,8 @@ struct WindowState {
     active_entry: &'static str,
     show_thumbnails: bool,
     current_media: Option<(Id, Generation)>,
+    resolving: Option<(Id, ToneProfile)>,
+    admitted: Option<ToneProfile>,
 }
 
 impl Default for WindowState {
@@ -246,6 +340,8 @@ impl Default for WindowState {
             active_entry: "tone",
             show_thumbnails: true,
             current_media: None,
+            resolving: None,
+            admitted: None,
         }
     }
 }
@@ -388,7 +484,13 @@ impl VirtualAudio {
                     .route(
                         window,
                         generation,
-                        |state, _, _| state.current_media = None,
+                        |state, old, new| {
+                            state.current_media = None;
+                            if old.media != new.media || old.context != new.context {
+                                state.resolving = None;
+                                state.admitted = None;
+                            }
+                        },
                         |state| handle_window(state, generation, *body, init, host),
                     )
                     .unwrap_or_else(|| Ok(Vec::new()))
@@ -412,11 +514,41 @@ fn handle_window(
             }
             Ok(vec![state.build_sidebar()])
         }
+        // A receipt ties the resolve request to an admitted stream in this
+        // window. Only its first loaded event supplies the lesson transcript.
+        HostEvent::StreamStatus {
+            request_id: Some(request),
+            ..
+        } => {
+            if state.resolving.is_some_and(|(id, _)| id == request) {
+                state.admitted = state.resolving.take().map(|(_, profile)| profile);
+            }
+            Ok(Vec::new())
+        }
         HostEvent::MediaOpened {
             generation,
             snapshot,
+        } => {
+            state.current_media = snapshot.media.map(|media| (media, generation));
+            if generation.media == window_gen.media
+                && generation.context == window_gen.context
+                && generation.seek <= window_gen.seek
+                && snapshot.media == Some(generation.media)
+                && init.supports("0.1.3", Capability::MediaSource)
+                && let Some(profile) = state.admitted.take()
+            {
+                return Ok(vec![playback::set_timed_text(
+                    host,
+                    generation.media,
+                    generation,
+                    "lesson",
+                    Id(1),
+                    &lesson_text(profile),
+                )?]);
+            }
+            Ok(Vec::new())
         }
-        | HostEvent::StateChanged {
+        HostEvent::StateChanged {
             generation,
             snapshot,
         } => {
@@ -443,46 +575,24 @@ fn handle_window(
             request_id,
             source_id,
             folder_id,
+            page,
             query,
             ..
         } => {
-            let mut page = PageBuilder::new(source_id, "虚拟 PCM 音频").folder_id(folder_id);
-            for preset in TONE_PRESETS {
-                if matches_entry_query(preset.title, query.as_deref()) {
-                    let effective = if preset.entry_id == "tone" {
-                        state.profile
-                    } else {
-                        preset.profile
-                    };
-                    let badge = if preset.entry_id == "tone" {
-                        format!("PCM {}Hz", effective.freq_hz)
-                    } else {
-                        preset.badge.to_string()
-                    };
-                    page.try_push(
-                        SourceEntryBuilder::media(
-                            preset.entry_id,
-                            preset.title,
-                            SourceEntryKind::Audio,
-                        )
-                        .size(SIZE as u64)
-                        .duration(DURATION_SECS as f64)
-                        .subtitle(format!(
-                            "{} Hz · 增益 {}%",
-                            effective.freq_hz, effective.gain_pct
-                        ))
-                        .badge(badge)
-                        .description(format!(
-                            "确定性 3 秒 8 kHz 16-bit PCM 合成音频（{} Hz，增益 {}%）",
-                            effective.freq_hz, effective.gain_pct
-                        ))
-                        .action("play_now", "立即播放", Some("play".into()))
-                        .action("queue_next", "下一首播放", Some("plus".into()))
-                        .build(),
-                    )?;
-                }
+            if source_id != "audio" || folder_id.is_some() {
+                return Ok(vec![source_error(
+                    request_id,
+                    "未找到练习目录",
+                    SourceErrorKind::NotFound,
+                    None,
+                )]);
             }
-            Ok(vec![page.into_command(request_id)])
+            Ok(vec![lesson_page(
+                state.profile,
+                request_id,
+                page,
+                query.as_deref(),
+            )?])
         }
         HostEvent::SourceResolve {
             request_id,
@@ -500,12 +610,22 @@ fn handle_window(
                 return Ok(vec![source_error(request_id, message, kind, None)]);
             }
             let preset = find_preset_by_entry(&entry_id).expect("validated by resolve_error");
-            let profile = if entry_id == "tone" {
+            let mut profile = if entry_id == "tone" {
                 state.profile
             } else {
                 preset.profile
             };
+            let variant = variant.unwrap_or_else(|| "normal".into());
+            if variant == "quiet" {
+                profile.gain_pct = (profile.gain_pct / 2).max(MIN_GAIN_PCT);
+            }
+            let start = match entry_id.as_str() {
+                "tone-a4" => PlaybackStart::Resume,
+                "tone-low" => PlaybackStart::At { seconds: 1.0 },
+                _ => PlaybackStart::Beginning,
+            };
             let context = host.scoped_blob(&profile.encode_context())?.transfer();
+            state.resolving = Some((request_id, profile));
             Ok(vec![
                 StreamBuilder::random_access(
                     entry_id.clone(),
@@ -521,6 +641,9 @@ fn handle_window(
                 .source_entry("audio", entry_id)
                 .title(preset.title)
                 .kind(SourceEntryKind::Audio)
+                .details(lesson_details())
+                .variants(variants(), Some(variant))
+                .default_start(start)
                 .into_command(request_id),
             ])
         }
@@ -794,6 +917,104 @@ mod tests {
     }
 
     #[test]
+    fn lesson_cursor_is_snapshot_scoped_and_review_reuses_the_first_media() {
+        let profile = ToneProfile::default();
+        let HostCommand::ProvideSourcePage { page: first, .. } =
+            super::lesson_page(profile, Id(1), None, None).unwrap()
+        else {
+            unreachable!()
+        };
+        let cursor = first.next_page.clone().unwrap();
+        let HostCommand::ProvideSourcePage { page: last, .. } =
+            super::lesson_page(profile, Id(2), Some(cursor.clone()), None).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(last.revision, first.revision);
+        assert!(last.next_page.is_none());
+        assert_eq!(last.entries.len(), 1);
+        assert_eq!(last.entries[0].playback_id(), first.entries[0].id);
+        assert_ne!(last.entries[0].id, first.entries[0].id);
+        assert!(matches!(
+            super::lesson_page(ToneProfile::clamped(660, 30), Id(3), Some(cursor), None).unwrap(),
+            HostCommand::SourceError { .. }
+        ));
+        let HostCommand::ProvideSourcePage { page: filtered, .. } =
+            super::lesson_page(profile, Id(4), None, Some("复习")).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(filtered.entries, last.entries);
+    }
+
+    #[test]
+    fn lesson_text_requires_the_matching_admission_and_only_attaches_once() {
+        use iris_plugin_sdk::api::v2::source::PlaybackStart;
+        let mut guest = VirtualAudio::default();
+        let mut host = MockHost::default();
+        guest.event(init_with_grants(), &mut host).unwrap();
+        let generation = Generation {
+            media: Id(42),
+            ..Default::default()
+        };
+        let mut send = |body| guest.event(scoped(1, generation, body), &mut host).unwrap();
+        let opened = || HostEvent::MediaOpened {
+            generation,
+            snapshot: PlaybackSnapshot {
+                media: Some(generation.media),
+                ..Default::default()
+            },
+        };
+        let status = |id| HostEvent::StreamStatus {
+            request_id: Some(Id(id)),
+            session: Id(100),
+            generation,
+            manifest_revision: Id(1),
+            context_version: Id(1),
+        };
+        for (id, entry, start) in [
+            (1, "tone", PlaybackStart::Beginning),
+            (2, "tone-a4", PlaybackStart::Resume),
+            (3, "tone-low", PlaybackStart::At { seconds: 1. }),
+        ] {
+            let commands = send(HostEvent::SourceResolve {
+                request_id: Id(id),
+                source_id: "audio".into(),
+                folder_id: None,
+                entry_id: entry.into(),
+                variant: Some("quiet".into()),
+            });
+            let [HostCommand::ResolveStream { media, .. }] = commands.as_slice() else {
+                unreachable!()
+            };
+            assert_eq!(media.default_start, Some(start));
+            assert_eq!(media.stream.active_variant.as_deref(), Some("quiet"));
+            assert_eq!(media.stream.variants.len(), 2);
+        }
+        assert!(send(status(2)).is_empty());
+        assert!(send(opened()).is_empty());
+        assert!(send(status(3)).is_empty());
+        let commands = send(opened());
+        assert!(send(opened()).is_empty());
+        let [
+            HostCommand::SetTimedText {
+                media,
+                revision,
+                segments,
+                ..
+            },
+        ] = commands.as_slice()
+        else {
+            unreachable!()
+        };
+        assert_eq!(*media, generation.media);
+        assert_eq!(*revision, Id(1));
+        let rows: Vec<super::TimedTextSegment> =
+            iris_plugin_sdk::serde_json::from_slice(&host.blobs[segments]).unwrap();
+        assert_eq!(rows, super::lesson_text(ToneProfile::clamped(220, 35)));
+    }
+
+    #[test]
     fn sidebar_sliders_source_actions_queue_inline_blob_subtitle_and_stream_context_work() {
         let manifest: iris_plugin_sdk::api::v2::Manifest =
             iris_plugin_sdk::serde_json::from_str(include_str!("../plugin.json")).unwrap();
@@ -891,7 +1112,7 @@ mod tests {
             }
         )));
 
-        // SourceBrowse returns all 3 entries with badges, descriptions, and right-click actions.
+        // The first source page contains the three presets with their actions.
         let browsed = plugin
             .event(
                 scoped(

@@ -14,9 +14,9 @@ use iris_core::media_uri::MediaUri;
 use iris_core::ownership::ControlledStateKey;
 use iris_core::photo::PhotoBackground;
 use iris_core::player::{
-    Chapter, Command, ExternalTrack, MediaStats, MonitorLutFilter, PlaybackSnapshotInput,
-    PlaybackState, ScopedPlayback, ScreenshotCompletion, Session, SessionEvent, SessionUpdate,
-    Track, TrackKind, coalesce_updates,
+    AudioAnalysisFrame, AudioAnalysisMode, Chapter, Command, ExternalTrack, MediaStats,
+    MonitorLutFilter, PlaybackSnapshotInput, PlaybackState, ScopedPlayback, ScreenshotCompletion,
+    Session, SessionEvent, SessionUpdate, Track, TrackKind, coalesce_updates,
 };
 use iris_core::settings::{Hwdec, OnEof, Settings, SubLang};
 
@@ -47,6 +47,13 @@ pub trait SessionPort {
 
     fn state(&self) -> &PlaybackState;
     fn is_loaded(&self) -> bool;
+    fn set_audio_analysis_mode(&mut self, _mode: AudioAnalysisMode) {}
+    fn audio_analysis_frame(&self) -> Option<AudioAnalysisFrame> {
+        None
+    }
+    fn seekable(&self) -> Option<bool> {
+        None
+    }
     fn current(&self) -> Option<&Path>;
     fn current_media_uri(&self) -> Option<MediaUri>;
     fn current_title(&self) -> Option<&str>;
@@ -165,7 +172,7 @@ pub trait SessionPort {
         _scoped: Arc<ScopedPlayback>,
         _uri: MediaUri,
         _settings: &Settings,
-        _resume: f64,
+        _start: iris_core::player::ScopedStart,
     ) -> Result<()> {
         Ok(())
     }
@@ -193,8 +200,20 @@ impl SessionPort for Session {
         coalesce_updates(batch)
     }
 
+    fn set_audio_analysis_mode(&mut self, mode: AudioAnalysisMode) {
+        Session::set_audio_analysis_mode(self, mode);
+    }
+
+    fn audio_analysis_frame(&self) -> Option<AudioAnalysisFrame> {
+        Session::audio_analysis_frame(self)
+    }
+
     fn state(&self) -> &PlaybackState {
         Session::state(self)
+    }
+
+    fn seekable(&self) -> Option<bool> {
+        Session::seekable(self)
     }
 
     fn is_loaded(&self) -> bool {
@@ -352,9 +371,9 @@ impl SessionPort for Session {
         scoped: Arc<ScopedPlayback>,
         uri: MediaUri,
         settings: &Settings,
-        resume: f64,
+        start: iris_core::player::ScopedStart,
     ) -> Result<()> {
-        Session::open_scoped(self, scoped, uri, settings, resume)
+        Session::open_scoped(self, scoped, uri, settings, start)
     }
 
     fn set_private_identity(&mut self, private: bool) {
@@ -391,6 +410,7 @@ impl SessionPort for Session {
 pub struct PlaybackDomainChanges {
     pub media_kind: Option<Kind>,
     pub loaded_or_reconfigured: bool,
+    pub loaded: bool,
     pub ended_settled: bool,
     pub buffering_changed: bool,
     pub duration_changed: bool,

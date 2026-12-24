@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use gpui::{
     AccessibleAction, AnyElement, App, Context, Entity, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, prelude::FluentBuilder, px,
+    MouseButton, ParentElement, Role, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage, Window, div, prelude::FluentBuilder, px,
 };
 use iris_api::{FlowDirection, TextSpec, ViewNode};
 use iris_app::WorkbenchPages;
@@ -237,6 +237,31 @@ pub(super) fn render_view_node(
                 cx,
             )
         }
+        ViewNode::TimedText { id }
+        | ViewNode::AudioLevels { id }
+        | ViewNode::AudioSpectrum { id } => {
+            super::media::render(ctx.model, ctx.rctx, id, node, None, cx)
+        }
+        ViewNode::PlaybackList { .. } => {
+            let pages = ctx.rctx.page_target();
+            let guard = Rc::new(move |shell: &WindowShell| {
+                !shell.has_active_modal()
+                    && shell
+                        .app
+                        .active_custom_workbench()
+                        .is_some_and(|wb| pages.read(wb, |_| ()).is_some())
+            });
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .overflow_hidden()
+                .child(crate::ui::sidebar::playlist::render_workbench_playlist(
+                    ctx.model, guard, cx,
+                ))
+                .into_any_element()
+        }
+        ViewNode::MediaCover { size, .. } => media_cover(ctx.model.read(cx), *size, t),
         ViewNode::List {
             id,
             bind,
@@ -416,13 +441,22 @@ pub(super) fn render_view_node(
 
 /// Renders a read-only auxiliary view tree (e.g. `assets/lyrics.json`) from parent `PlaybackView`.
 pub(super) fn render_auxiliary_view_node(
-    shell: &WindowShell,
+    model: &Entity<WindowShell>,
+    target: &str,
+    cx: &App,
     rctx: &WorkbenchRenderCtx,
     node: &ViewNode,
     allocated_w: f32,
 ) -> AnyElement {
+    let shell = model.read(cx);
     let t = rctx.tokens;
     match node {
+        ViewNode::TimedText { id }
+        | ViewNode::AudioLevels { id }
+        | ViewNode::AudioSpectrum { id } => {
+            super::media::render(model, rctx, id, node, Some(target.to_owned()), cx)
+        }
+        ViewNode::MediaCover { size, .. } => media_cover(shell, *size, t),
         ViewNode::Flow {
             id,
             direction,
@@ -460,7 +494,7 @@ pub(super) fn render_auxiliary_view_node(
                 .children(
                     children
                         .iter()
-                        .map(|c| render_auxiliary_view_node(shell, rctx, c, inner_w)),
+                        .map(|c| render_auxiliary_view_node(model, target, cx, rctx, c, inner_w)),
                 )
                 .into_any_element()
         }
@@ -644,6 +678,32 @@ fn mount_history(
         pages: Rc::downgrade(state.read(cx)),
         host_path: host_path.to_owned(),
     });
+}
+
+fn media_cover(shell: &WindowShell, size: u16, t: ThemeTokens) -> AnyElement {
+    let cover = (!shell.settings().privacy_mode && shell.workbench_media_ready())
+        .then(|| shell.plugin_playback_cover(None))
+        .flatten();
+    let frame = div()
+        .size(px(f32::from(size)))
+        .flex_shrink_0()
+        .rounded_md()
+        .overflow_hidden()
+        .bg(t.panel);
+    match cover {
+        Some(image) => frame.child(
+            gpui::img(image)
+                .size_full()
+                .object_fit(gpui::ObjectFit::Cover),
+        ),
+        None => frame
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(t.text)
+            .child("♫"),
+    }
+    .into_any_element()
 }
 
 #[cfg(test)]

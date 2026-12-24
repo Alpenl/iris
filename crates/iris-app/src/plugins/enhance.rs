@@ -344,6 +344,7 @@ pub(super) fn apply_ready_effect_step<P: SessionPort>(
                 );
             }
         },
+        ReadyEffect::TimedTextChanged => out.domain.workbench_region_changed = true,
         ReadyEffect::TimedOverlay(_ready) => {
             out.effects.push(PluginSideEffect::ClearOverlayWake);
             out.domain.overlay_changed = true;

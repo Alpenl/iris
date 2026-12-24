@@ -49,6 +49,44 @@ pub enum ViewBinding {
     PlaybackMuted,
     #[serde(rename = "playback.mode")]
     PlaybackMode,
+    #[serde(rename = "audio.codec")]
+    AudioCodec,
+    #[serde(rename = "audio.sample_rate")]
+    AudioSampleRate,
+    #[serde(rename = "audio.channels")]
+    AudioChannels,
+    #[serde(rename = "audio.bit_depth")]
+    AudioBitDepth,
+    #[serde(rename = "audio.bitrate")]
+    AudioBitrate,
+    #[serde(rename = "audio.format")]
+    AudioFormat,
+    #[serde(rename = "audio.levels")]
+    AudioLevels,
+    #[serde(rename = "audio.spectrum")]
+    AudioSpectrum,
+    #[serde(rename = "playback.timed_text")]
+    TimedText,
+
+    #[serde(rename = "playback.variant")]
+    PlaybackVariant,
+    #[serde(rename = "playback.list")]
+    PlaybackList,
+    #[serde(rename = "media.creator")]
+    MediaCreator,
+    #[serde(rename = "media.collection")]
+    MediaCollection,
+    #[serde(rename = "media.cover")]
+    MediaCover,
+    #[serde(rename = "item.creator")]
+    ItemCreator,
+    #[serde(rename = "item.collection")]
+    ItemCollection,
+    #[serde(rename = "item.unavailable_reason")]
+    ItemUnavailableReason,
+    #[serde(rename = "playback.group_progress")]
+    GroupProgress,
+
     #[serde(rename = "media.title")]
     MediaTitle,
     #[serde(rename = "lyrics.current_line")]
@@ -75,6 +113,24 @@ impl ViewBinding {
             Self::PlaybackSeekable => "playback.seekable",
             Self::PlaybackVolume => "playback.volume",
             Self::PlaybackMuted => "playback.muted",
+            Self::PlaybackVariant => "playback.variant",
+            Self::PlaybackList => "playback.list",
+            Self::MediaCreator => "media.creator",
+            Self::MediaCollection => "media.collection",
+            Self::MediaCover => "media.cover",
+            Self::ItemCreator => "item.creator",
+            Self::ItemCollection => "item.collection",
+            Self::ItemUnavailableReason => "item.unavailable_reason",
+            Self::GroupProgress => "playback.group_progress",
+            Self::AudioCodec => "audio.codec",
+            Self::AudioSampleRate => "audio.sample_rate",
+            Self::AudioChannels => "audio.channels",
+            Self::AudioBitDepth => "audio.bit_depth",
+            Self::AudioBitrate => "audio.bitrate",
+            Self::AudioFormat => "audio.format",
+            Self::AudioLevels => "audio.levels",
+            Self::AudioSpectrum => "audio.spectrum",
+            Self::TimedText => "playback.timed_text",
             Self::PlaybackMode => "playback.mode",
             Self::MediaTitle => "media.title",
             Self::LyricsCurrentLine => "lyrics.current_line",
@@ -87,7 +143,14 @@ impl ViewBinding {
     }
 
     pub const fn is_item_scoped(self) -> bool {
-        matches!(self, Self::ItemName | Self::ItemThumbnail)
+        matches!(
+            self,
+            Self::ItemName
+                | Self::ItemThumbnail
+                | Self::ItemCreator
+                | Self::ItemCollection
+                | Self::ItemUnavailableReason
+        )
     }
 
     pub const fn is_collection(self) -> bool {
@@ -111,6 +174,16 @@ pub enum ViewAction {
     ToggleMute,
     CyclePlaybackMode,
     SetVolume,
+    ChooseVariant,
+    ChoosePlaybackMode,
+    PlayGroup,
+    PlayFromBeginning,
+    ResumeEntry,
+    QueueNext,
+    ReplaceQueue,
+    RetryStream,
+    CancelGroup,
+
     ToggleFullscreen,
     OpenAuxiliary,
     BrowseSource,
@@ -133,6 +206,15 @@ impl ViewAction {
             Self::OpenNext => "open_next",
             Self::ToggleMute => "toggle_mute",
             Self::CyclePlaybackMode => "cycle_playback_mode",
+            Self::ChooseVariant => "choose_variant",
+            Self::ChoosePlaybackMode => "choose_playback_mode",
+            Self::PlayGroup => "play_group",
+            Self::PlayFromBeginning => "play_from_beginning",
+            Self::ResumeEntry => "resume_entry",
+            Self::QueueNext => "queue_next",
+            Self::ReplaceQueue => "replace_queue",
+            Self::RetryStream => "retry_stream",
+            Self::CancelGroup => "cancel_group",
             Self::SetVolume => "set_volume",
             Self::ToggleFullscreen => "toggle_fullscreen",
             Self::OpenAuxiliary => "open_auxiliary",
@@ -150,7 +232,13 @@ impl ViewAction {
     pub const fn is_page_navigation(self) -> bool {
         matches!(
             self,
-            Self::BrowseSource | Self::OpenEntry | Self::PlayEntry | Self::NavigateTo
+            Self::BrowseSource
+                | Self::OpenEntry
+                | Self::PlayEntry
+                | Self::PlayGroup
+                | Self::PlayFromBeginning
+                | Self::ResumeEntry
+                | Self::NavigateTo
         )
     }
 }
@@ -445,11 +533,7 @@ impl WorkbenchViewDoc {
         ctx: &WorkbenchValidationContext,
         api_version: Option<&str>,
     ) -> Result<DerivedWorkbenchScope, Vec<WorkbenchDiagnostic>> {
-        const PLAYBACK_API: crate::ApiVersion = crate::ApiVersion {
-            major: 0,
-            minor: 1,
-            patch: 3,
-        };
+        use crate::PLAYBACK_API;
         let scope = self.validate(file, ctx)?;
         if scope.requires_extended_playback()
             && api_version
@@ -589,6 +673,25 @@ pub enum ViewNode {
         #[serde(default)]
         font_size: Option<f32>,
     },
+    /// Host-owned media surfaces. Analysis requires separate permission in the active window.
+    TimedText {
+        id: String,
+    },
+    AudioLevels {
+        id: String,
+    },
+    AudioSpectrum {
+        id: String,
+    },
+    /// A virtual projection of the native playlist. The provider cannot enumerate it.
+    PlaybackList {
+        id: String,
+    },
+    /// A host-rendered image with a bounded logical size.
+    MediaCover {
+        id: String,
+        size: u16,
+    },
     Viewport {
         id: String,
     },
@@ -638,6 +741,11 @@ impl ViewNode {
             | Self::ComponentValue { id, .. }
             | Self::ComponentSwitch { id, .. }
             | Self::Button { id, .. }
+            | Self::PlaybackList { id }
+            | Self::MediaCover { id, .. }
+            | Self::TimedText { id }
+            | Self::AudioLevels { id }
+            | Self::AudioSpectrum { id }
             | Self::Viewport { id }
             | Self::Slot { id, .. }
             | Self::Region { id, .. } => Some(id.as_str()),

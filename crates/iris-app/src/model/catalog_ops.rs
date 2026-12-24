@@ -99,11 +99,31 @@ impl<S: SessionPort> AppModel<S> {
         self.catalog.complete_store_flush(receipt)
     }
 
-    /// Synchronizes plugin stream ownership, catalog rows, recent history, and initial photo view
-    /// mode immediately after a local, remote, or plugin-admitted media load succeeds.
     pub fn finish_media_open(&mut self) {
+        self.prepare_opened_media();
+        self.record_opened_item();
+    }
+
+    /// Stream admission starts a load. Keep the current history and stop-after-item policy
+    /// intact until the backend confirms the target, including across failed variant changes.
+    pub(super) fn prepare_opened_media(&mut self) {
+        let session = self.playback.session();
+        let preserve_source = session
+            .current_media_uri()
+            .as_ref()
+            .is_some_and(|uri| self.catalog.is_queue_interruption(uri));
+        self.plugins.sync_media_open_state(session, preserve_source);
+        self.playback
+            .on_media_open_succeeded(self.workbench.settings.photo_default);
+        self.sync_subtitle_track_revisions_to_plugins();
+        if let Some(wb) = self.custom_workbench.as_mut() {
+            wb.cancel_interactions(DialCancelReason::MediaChanged);
+        }
+        self.plugins.catalog_visits.cancel_in_flight_play();
+    }
+
+    pub(super) fn record_opened_item(&mut self) {
         self.queue_stop_after_current = false;
-        self.plugins.sync_media_open_state(self.playback.session());
         let (cur_uri, share_identity, title) = {
             let session = self.playback.session();
             (
@@ -120,13 +140,6 @@ impl<S: SessionPort> AppModel<S> {
         );
         self.catalog
             .rebuild_rows_for_player(&self.plugins, self.playback.session());
-        self.playback
-            .on_media_open_succeeded(self.workbench.settings.photo_default);
-        self.sync_subtitle_track_revisions_to_plugins();
-        if let Some(wb) = self.custom_workbench.as_mut() {
-            wb.cancel_interactions(DialCancelReason::MediaChanged);
-        }
-        self.plugins.catalog_visits.cancel_in_flight_play();
     }
 
     pub(super) fn finish_local_media_open(&mut self, resume: f64) {
@@ -178,6 +191,18 @@ impl<S: SessionPort> AppModel<S> {
             .map(MediaUri::Local)
             .or_else(|| self.playback.session().current_media_uri());
         let queue_len = self.catalog.queue().len();
+        // An interrupted source has its own mode. The explicit queue's order
+        // decides only which queued item goes next, never the source's round.
+        let (wrap, shuffle) = if self.catalog.queue_return_anchor().is_some() {
+            use iris_core::settings::OnEof;
+            let mode = self.workbench.settings.on_eof;
+            (
+                wrap || matches!(mode, OnEof::Shuffle | OnEof::RepeatAll),
+                mode == OnEof::Shuffle,
+            )
+        } else {
+            (wrap, shuffle)
+        };
         let mut action = self.catalog.step(
             &mut self.plugins,
             self.playback.session_mut(),
@@ -208,7 +233,12 @@ impl<S: SessionPort> AppModel<S> {
             .map(Path::to_path_buf)
             .map(MediaUri::Local)
             .or_else(|| self.playback.session().current_media_uri());
-        crate::sidebar_pages::PlaylistView::new(&self.catalog, &self.plugins, cur.as_ref())
+        crate::sidebar_pages::PlaylistView::with_mode(
+            &self.catalog,
+            &self.plugins,
+            cur.as_ref(),
+            self.workbench.settings.on_eof,
+        )
     }
 
     /// Continue-watching / recent items visible on the Browse home and empty-state surfaces.
@@ -236,6 +266,10 @@ impl<S: SessionPort> AppModel<S> {
         if cur.is_some() {
             self.catalog.begin_queue_cut_in(&self.plugins, cur.as_ref());
         }
+    }
+
+    pub fn select_playlist_source(&mut self, uri: MediaUri) {
+        self.catalog.select_playlist_source(uri);
     }
 
     pub fn can_step_media(&self, delta: isize) -> bool {
@@ -527,6 +561,79 @@ impl<S: SessionPort> AppModel<S> {
             .save_queue_if_allowed(self.workbench.settings.privacy_mode);
     }
 
+    pub fn queue_visit_metadata(
+        &self,
+        uri: &MediaUri,
+    ) -> Option<&iris_api::v2::source::PlaylistEntry> {
+        self.catalog
+            .queue_visit_metadata(&self.plugins, uri)
+            .map(|(entry, _)| entry)
+    }
+
+    pub fn queue_visit_entry(
+        &mut self,
+        visit: u64,
+        key: &crate::plugins::CatalogEntryKey,
+        play_next: bool,
+    ) -> PluginBatchOutcome {
+        let current = self.playback.session().current_media_uri();
+        let result =
+            self.catalog
+                .queue_visit_entry(&self.plugins, visit, key, play_next, current.as_ref());
+        if result.is_ok() {
+            self.save_queue_if_allowed();
+        }
+        self.finish_visit_queue_edit(result)
+    }
+
+    pub fn replace_queue_from_visit(
+        &mut self,
+        visit: u64,
+        expected_revision: u64,
+    ) -> PluginBatchOutcome {
+        let result = self
+            .catalog
+            .replace_queue_from_visit(&self.plugins, visit, expected_revision);
+        if result.is_ok() {
+            self.queue_stop_after_current = false;
+        }
+        self.finish_visit_queue_edit(result.map(|_| ()))
+    }
+
+    fn finish_visit_queue_edit(
+        &mut self,
+        result: Result<(), iris_api::v2::ErrorCode>,
+    ) -> PluginBatchOutcome {
+        let mut out = match result {
+            Ok(()) => self.broadcast_plugin_queue_changed(Instant::now()),
+            Err(code) => {
+                let mut out = PluginBatchOutcome::default();
+                let locale = self.active_ui_locale();
+                let prefix = locale.pick("未更改队列", "Queue unchanged");
+                out.push_toast(
+                    format!(
+                        "{prefix} · {}",
+                        crate::plugins::error_code_label(locale, code)
+                    ),
+                    true,
+                );
+                out
+            }
+        };
+        out.domain.workbench_region_changed = true;
+        out
+    }
+
+    pub fn replace_queue_checked(
+        &mut self,
+        expected: u64,
+        items: Vec<QueueItem>,
+    ) -> Result<usize, crate::catalog::QueueReplaceError> {
+        let count = self.catalog.replace_queue_checked(expected, items)?;
+        self.queue_stop_after_current = false;
+        Ok(count)
+    }
+
     pub fn clear_queue(&mut self) {
         self.queue_stop_after_current = false;
         self.catalog.clear_queue();
@@ -535,6 +642,14 @@ impl<S: SessionPort> AppModel<S> {
 
     pub fn move_queue_item(&mut self, from: usize, to: usize) -> bool {
         let moved = self.catalog.move_queue_item(from, to);
+        if moved {
+            self.save_queue_if_allowed();
+        }
+        moved
+    }
+
+    pub fn move_queue_slot(&mut self, from: usize, to: usize) -> bool {
+        let moved = self.catalog.move_queue_slot(from, to);
         if moved {
             self.save_queue_if_allowed();
         }
@@ -605,12 +720,46 @@ impl<S: SessionPort> AppModel<S> {
         pushed
     }
 
+    pub fn apply_plugin_queue_add(
+        &mut self,
+        entries: Vec<crate::plugins::QueuedSourceEntry>,
+        play_next: bool,
+    ) -> bool {
+        let current = self.playback.session().current_media_uri();
+        let applied = self.catalog.apply_plugin_queue_add(
+            &self.plugins,
+            entries,
+            play_next,
+            current.as_ref(),
+        );
+        if applied {
+            self.save_queue_if_allowed();
+        }
+        applied
+    }
+
     pub fn extend_queue_from_catalog(&mut self) -> usize {
-        let added = self.catalog.extend_queue_from_catalog();
+        let added = self.catalog.extend_queue_from_catalog(&self.plugins);
         if added > 0 {
             self.save_queue_if_allowed();
         }
         added
+    }
+
+    pub fn insert_catalog_queue_item(
+        &mut self,
+        item: QueueItem,
+        row: &MediaUri,
+        before: Option<&MediaUri>,
+        idle: bool,
+    ) -> (usize, Option<QueueItem>) {
+        let result = self
+            .catalog
+            .insert_catalog_queue_item(&self.plugins, item, row, before, idle);
+        if result.0 > 0 {
+            self.save_queue_if_allowed();
+        }
+        result
     }
 
     pub fn insert_queue_items(
@@ -619,25 +768,11 @@ impl<S: SessionPort> AppModel<S> {
         before: Option<&MediaUri>,
         idle: bool,
     ) -> (usize, Option<QueueItem>) {
-        // Resolve the drop anchor after path resolution. Never insert at a stale row number.
-        let start = self.catalog.queue().len();
-        let at = match before {
-            Some(uri) => match self.catalog.queue().position_of(uri) {
-                Some(ix) => ix,
-                None => return (0, None),
-            },
-            None => start,
-        };
-        let (added, first) = self.catalog.extend_queue_with_idle_check(items, idle);
-        if added > 0 {
-            if at < start {
-                for offset in 0..added {
-                    self.catalog.move_queue_item(start + offset, at + offset);
-                }
-            }
+        let result = self.catalog.insert_queue_items(items, before, idle);
+        if result.0 > 0 {
             self.save_queue_if_allowed();
         }
-        (added, first)
+        result
     }
 
     pub fn import_playlist_items(

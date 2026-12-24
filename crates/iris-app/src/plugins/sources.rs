@@ -9,7 +9,9 @@ use iris_api::StreamVariant;
 use iris_api::v2::{
     Capability, ErrorCode, Id,
     enhance::{HeatRange, SkipRange},
-    source::{BreadcrumbItem, PlaylistEntry, SourceEntry, SourceFilter},
+    source::{
+        BreadcrumbItem, MediaDetails, PlaybackStart, PlaylistEntry, SourceEntry, SourceFilter,
+    },
 };
 use iris_base::net::http_client::validate_stream_url;
 use iris_core::media_uri::MediaUri;
@@ -108,14 +110,22 @@ impl ActiveSource {
 /// Metadata for a currently playing plugin stream with switchable quality variants.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ActiveStreamMeta {
+    pub details: Option<MediaDetails>,
     pub plugin_id: Option<String>,
     pub source_id: Option<String>,
     pub entry_id: Option<String>,
+    pub folder_id: Option<String>,
     pub variants: Vec<StreamVariant>,
     pub active_variant: Option<String>,
 }
 
 impl ActiveStreamMeta {
+    /// A source can decline a requested version or omit the resolved version.
+    pub fn reported_variant_index(&self) -> Option<usize> {
+        let id = self.active_variant.as_ref()?;
+        self.variants.iter().position(|variant| variant.id == *id)
+    }
+
     pub fn matches_source(&self, pid: Option<&str>, sid: Option<&str>) -> bool {
         pid.is_none_or(|p| self.plugin_id.as_deref() == Some(p))
             && sid.is_none_or(|s| self.source_id.as_deref() == Some(s))
@@ -131,7 +141,65 @@ pub struct PendingBrowseRequest {
     pub append: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A directory may contain several distinct occurrences of the same media.
+pub(crate) struct SelectedSource {
+    pub uri: MediaUri,
+    pub row: Option<Box<MediaUri>>,
+}
+
+/// A confirmed new item either selects a source or continues the explicit queue.
+pub(crate) enum ConfirmedStreamItem {
+    Source(SelectedSource),
+    Queue,
+}
+
+#[derive(Default)]
+pub(crate) enum PlaybackOrigin {
+    #[default]
+    Standalone,
+    Selection {
+        row: Option<Box<MediaUri>>,
+        details: Option<Box<MediaDetails>>,
+    },
+    Group(Box<super::catalog_visits::PlaybackGroup>),
+    Occurrence {
+        revision: u64,
+        index: usize,
+        shuffle: ShufflePlan,
+    },
+    Queue {
+        interrupted: bool,
+        details: Option<Box<MediaDetails>>,
+    },
+    Switch {
+        previous: Option<Box<MediaDetails>>,
+        captured: iris_core::player::ScopedStart,
+    },
+}
+
+impl std::fmt::Debug for PlaybackOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::mem::discriminant(self).fmt(f)
+    }
+}
+
+/// Only an explicit host action can preserve an already loaded stream's position and pause.
+#[derive(Debug, Default)]
+pub struct ResolveIntent {
+    pub start: Option<PlaybackStart>,
+    pub(crate) origin: PlaybackOrigin,
+    pub(crate) entry_variants: Vec<StreamVariant>,
+}
+
+impl ResolveIntent {
+    pub fn new(start: Option<PlaybackStart>) -> Self {
+        Self {
+            start,
+            ..Self::default()
+        }
+    }
+}
+
 pub struct PendingResolveRequest {
     pub req_id: Id,
     pub deadline: Instant,
@@ -139,21 +207,15 @@ pub struct PendingResolveRequest {
     pub source_id: String,
     pub entry_id: String,
     pub title: Option<String>,
+    pub folder_id: Option<String>,
+    pub intent: ResolveIntent,
+    pub variant: Option<String>,
+    pub(super) binding: Option<Arc<Binding>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PendingSourceErrorTarget {
     Browse { source_id: String, append: bool },
-    Resolve,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StreamReply {
-    Requested {
-        source_id: String,
-        entry_id: String,
-        title: Option<String>,
-    },
+    Resolve(Box<PendingResolveRequest>),
 }
 
 const MAX_LAST_SEEN_SOURCES: usize = 8;
@@ -218,8 +280,9 @@ impl BrowseState {
             .as_ref()
             .is_some_and(|r| r.plugin_id == plugin_id && r.req_id == req_id)
         {
-            self.pending_resolve = None;
-            return Some(PendingSourceErrorTarget::Resolve);
+            return Some(PendingSourceErrorTarget::Resolve(Box::new(
+                self.pending_resolve.take()?,
+            )));
         }
         if self
             .pending_browse
@@ -240,7 +303,7 @@ impl BrowseState {
         plugin_id: &str,
         req_id: Option<Id>,
         now: Instant,
-    ) -> Option<StreamReply> {
+    ) -> Option<PendingResolveRequest> {
         let id = req_id?;
         let matches = self
             .pending_resolve
@@ -249,12 +312,7 @@ impl BrowseState {
         if !matches {
             return None;
         }
-        let pending = self.pending_resolve.take()?;
-        Some(StreamReply::Requested {
-            source_id: pending.source_id,
-            entry_id: pending.entry_id,
-            title: pending.title,
-        })
+        self.pending_resolve.take()
     }
 
     pub fn take_page(
@@ -431,7 +489,7 @@ impl BrowseState {
         self.filter_values.clear();
         let mut out = PluginBatchOutcome::default();
         if clear_pages {
-            out.effects.push(PluginSideEffect::ResetThumbnails);
+            out.effects.push(PluginSideEffect::ResetSourceThumbnails);
         }
         out
     }
@@ -476,23 +534,48 @@ impl std::hash::Hash for dyn PairKey + '_ {
 
 #[derive(Default)]
 pub(super) struct StreamPlaybackState {
+    pub opening: Option<Box<super::dispatch::AdmittedStreamMeta>>,
+    pub retry: Option<Box<PendingResolveRequest>>,
     pub stream_plugin: Option<String>,
     pub scoped_released: bool,
     pub playlist: Vec<PlaylistEntry>,
     pub playlist_binding: Option<Arc<Binding>>,
-    pub playlist_current: Option<(String, String)>,
+    pub playlist_current: Option<usize>,
+    pub playlist_revision: u64,
+    pub playlist_folder: Option<String>,
+    pub playlist_start: Option<PlaybackStart>,
+    pub playlist_anchor: Option<MediaUri>,
+    pub playlist_budget: Option<iris_plugin_host::PlaylistBudget>,
+    pub playlist_snapshot: Option<String>,
+    pub active_binding: Option<Arc<Binding>>,
     pub playlist_shuffle: ShufflePlan,
     pub active_stream_meta: Option<ActiveStreamMeta>,
     pub resolved_timeline: Option<(Arc<Binding>, Vec<HeatRange>, Vec<SkipRange>)>,
 }
 
 impl StreamPlaybackState {
+    pub fn current_origin(&self, captured: iris_core::player::ScopedStart) -> PlaybackOrigin {
+        PlaybackOrigin::Switch {
+            previous: self
+                .active_stream_meta
+                .as_ref()
+                .and_then(|m| m.details.clone())
+                .map(Box::new),
+            captured,
+        }
+    }
+
+    pub fn current_binding(&self) -> Option<&Arc<Binding>> {
+        self.active_binding.as_ref().filter(|b| b.is_live())
+    }
+
     pub fn clear_meta_for(&mut self, pid: Option<&str>, sid: Option<&str>) -> bool {
         if self
             .active_stream_meta
             .as_ref()
             .is_some_and(|meta| meta.matches_source(pid, sid))
         {
+            self.active_binding = None;
             self.active_stream_meta = None;
             return true;
         }
@@ -500,7 +583,13 @@ impl StreamPlaybackState {
     }
 
     pub fn clear_playlist(&mut self) {
-        self.playlist.clear();
+        self.playlist_revision = self.playlist_revision.wrapping_add(1);
+        self.playlist_budget = None;
+        self.playlist_snapshot = None;
+        self.playlist_start = None;
+        self.playlist_folder = None;
+        self.playlist_anchor = None;
+        self.playlist = Vec::new();
         self.playlist_binding = None;
         self.playlist_current = None;
         self.playlist_shuffle.clear();
@@ -512,6 +601,10 @@ impl StreamPlaybackState {
 
     pub fn reconcile_live(&mut self, window: &WindowSession) -> bool {
         let mut meta_cleared = false;
+        if self.active_binding.as_ref().is_some_and(|b| !b.is_live()) {
+            self.active_binding = None;
+            meta_cleared = self.active_stream_meta.take().is_some();
+        }
         if self.playlist_binding.as_ref().is_some_and(|b| !b.is_live()) {
             self.clear_playlist();
         }
@@ -555,50 +648,27 @@ pub fn resolve_playlist_current(
     playback_source_id: Option<&str>,
     playback_entry_id: Option<&str>,
     requested: Option<(&str, &str)>,
-) -> Option<(String, String)> {
-    if playlist.is_empty() {
-        return None;
+) -> Option<usize> {
+    let identity = playback_entry_id
+        .map(|id| (playback_source_id.or(requested.map(|r| r.0)), id))
+        .or_else(|| requested.map(|(sid, id)| (Some(sid), id)))?;
+    let mut matching = playlist.iter().enumerate().filter(|(_, p)| {
+        identity.0.is_none_or(|sid| p.source_id == sid) && p.entry_id == identity.1
+    });
+    match matching.next() {
+        Some((index, _)) if matching.next().is_none() => Some(index),
+        // The existing parent-entry contract starts at the first child, but a
+        // repeated explicit target cannot select an occurrence by identity.
+        None if playback_entry_id.is_none() && !playlist.is_empty() => Some(0),
+        _ => None,
     }
-    if let (Some(sid), Some(eid)) = (playback_source_id, playback_entry_id)
-        && playlist
-            .iter()
-            .any(|p| p.source_id == sid && p.entry_id == eid)
-    {
-        return Some((sid.to_owned(), eid.to_owned()));
-    }
-    if let Some(eid) = playback_entry_id {
-        if let Some((req_sid, _)) = requested
-            && playlist
-                .iter()
-                .any(|p| p.source_id == req_sid && p.entry_id == eid)
-        {
-            return Some((req_sid.to_owned(), eid.to_owned()));
-        }
-        if let Some(hit) = playlist.iter().find(|p| p.entry_id == eid) {
-            return Some((hit.source_id.clone(), hit.entry_id.clone()));
-        }
-    }
-    if let Some((req_sid, req_eid)) = requested {
-        if playlist
-            .iter()
-            .any(|p| p.source_id == req_sid && p.entry_id == req_eid)
-        {
-            return Some((req_sid.to_owned(), req_eid.to_owned()));
-        }
-        if let Some(hit) = playlist.iter().find(|p| p.entry_id == req_eid) {
-            return Some((hit.source_id.clone(), hit.entry_id.clone()));
-        }
-    }
-    playlist
-        .first()
-        .map(|first| (first.source_id.clone(), first.entry_id.clone()))
 }
 
 pub(super) fn find_plugin_playlist_index_any(
     playlist: &[PlaylistEntry],
     playlist_plugin_id: &str,
     stream_plugin_id: Option<&str>,
-    playlist_current: Option<&(String, String)>,
+    playlist_current: Option<usize>,
     current_uri: Option<&MediaUri>,
 ) -> Option<usize> {
     if playlist.is_empty() {
@@ -614,32 +684,14 @@ pub(super) fn find_plugin_playlist_index_any(
         }
         _ => {}
     }
-    if let Some((sid, eid)) = playlist_current
-        && let Some(ix) = playlist
-            .iter()
-            .position(|p| p.source_id == *sid && p.entry_id == *eid)
-    {
-        return Some(ix);
-    }
-    if let Some(MediaUri::Plugin {
-        plugin_id,
-        source_id,
-        entry_id,
-    }) = current_uri
-        && plugin_id == playlist_plugin_id
-    {
-        return playlist
-            .iter()
-            .position(|p| p.source_id == *source_id && p.entry_id == *entry_id);
-    }
-    None
+    playlist_current.filter(|&index| index < playlist.len())
 }
 
 pub fn find_plugin_playlist_index(
     playlist: &[PlaylistEntry],
     playlist_plugin_id: &str,
     stream_plugin_id: Option<&str>,
-    playlist_current: Option<&(String, String)>,
+    playlist_current: Option<usize>,
     current_uri: Option<&MediaUri>,
 ) -> Option<usize> {
     if playlist.len() <= 1 {

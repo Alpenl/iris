@@ -594,16 +594,12 @@ class IrisPluginCliTests(unittest.TestCase):
         self.assertIn("subtitle_translate", expected)
 
     def test_canonical_validator_accepts_every_positive_example(self):
+        # Exercise the same complete manifest set as the example packer.
         cases = [
-            # (source dir, needs stub wasm, official namespace)
-            (EXAMPLES / "amber-dial", False, False),
-            (EXAMPLES / "deep-cinema", False, False),
-            (EXAMPLES / "cinema-ui", False, False),
-            (EXAMPLES / "slate-minimal", False, False),
-            (EXAMPLES / "watch-stats", True, False),
-            (EXAMPLES / "virtual-audio", True, False),
-            (EXAMPLES / "amber-dial-marks", True, False),
-            (EXAMPLES / "subtitle-translator", True, False),
+            (path.parent, bool(json.loads(path.read_bytes()).get("entry")), False)
+            for path in sorted(EXAMPLES.glob("*/plugin.json"))
+        ]
+        cases += [
             (REPO / "crates/iris-plugin-guides", True, True),
             (REPO / "crates/iris-plugin-webdav", True, True),
         ]
@@ -633,6 +629,25 @@ class IrisPluginCliTests(unittest.TestCase):
                          "playback.mode", "playback.volume", "playback.muted"} <= set(dial["bindings"]))
         self.assertEqual(reports["amber-dial"]["plugin"]["permissions"], [])
         self.assertEqual(reports["amber-dial-marks"]["plugin"]["permissions"], ["read_chapters"])
+        desk = reports["playback-desk"]["derived_scope"]
+        self.assertIsNone(reports["playback-desk"]["plugin"]["entry"])
+        self.assertEqual(reports["playback-desk"]["plugin"]["permissions"], [])
+        self.assertTrue(desk["has_viewport"])
+        self.assertEqual(desk["auxiliary_targets"], ["notes"])
+        self.assertEqual(set(desk["views"]), {"assets/desk.json", "assets/notes.json"})
+        self.assertTrue({"play_group", "play_from_beginning", "resume_entry", "queue_next",
+                         "replace_queue", "choose_variant", "choose_playback_mode", "cancel_group",
+                         "retry_stream"} <= set(desk["actions"]))
+        self.assertTrue({"playback.list", "playback.group_progress", "playback.timed_text",
+                         "playback.variant", "media.creator", "media.collection", "media.cover",
+                         "item.creator", "item.unavailable_reason", "audio.levels", "audio.spectrum",
+                         "audio.codec", "audio.sample_rate", "audio.channels", "audio.bitrate",
+                         "audio.format", "audio.bit_depth"} <= set(desk["bindings"]))
+        notes = desk["views"]["assets/notes.json"]
+        self.assertFalse(notes["has_viewport"])
+        self.assertEqual(notes["actions"], [])
+        self.assertIn("playback.timed_text", notes["bindings"])
+        self.assertNotIn("playback.list", notes["bindings"])
         # A missing optional translation provider does not fail static validation.
         cinema = reports["deep-cinema"]["derived_scope"]
         self.assertTrue(cinema["has_viewport"])
@@ -646,7 +661,7 @@ class IrisPluginCliTests(unittest.TestCase):
                             (EXAMPLES / "deep-cinema/assets/play.svg").read_bytes())
 
     def test_declarative_examples_pack_with_assets_and_archives_reverify(self):
-        for name in ("amber-dial", "deep-cinema"):
+        for name in ("amber-dial", "deep-cinema", "playback-desk"):
             with self.subTest(example=name):
                 pkg = _copy_package(EXAMPLES / name, self.root / name)
                 code, out, err = self._run_cli("pack", str(pkg), "--out", str(self.root / f"dist-{name}"))
@@ -658,6 +673,33 @@ class IrisPluginCliTests(unittest.TestCase):
                 code, out, err = self._run_cli("check", packed["archive"], "--require-verified")
                 self.assertEqual(code, 0, err)
                 self.assertEqual(json.loads(out)["validation"], iris_plugin.VERIFIED)
+
+    def test_playback_scope_requires_current_api_only_when_used(self):
+        pkg = _copy_package(EXAMPLES / "playback-desk", self.root / "scope")
+        _edit_json(pkg / "plugin.json", lambda m: m.update(workbench={"view": "assets/desk.json"}))
+        path = pkg / "assets/desk.json"
+        base = {"kind": "flow", "children": [
+            {"kind": "text", "bind": "media.title"},
+            {"kind": "button", "id": "play", "action": "toggle_playback", "label": {"value": "Play"}},
+        ]}
+        path.write_text(json.dumps(base), encoding="utf-8")
+        for version in ("0.0.3", "0.1.0", "0.1.1", "0.1.2"):
+            with self.subTest(version=version):
+                _edit_json(pkg / "plugin.json", lambda m: m.update(api_version=version))
+                validation = _canonical(pkg)
+                self.assertEqual(validation.status, iris_plugin.VERIFIED, validation.report)
+        for node in (
+            {"kind": "playback_list"}, {"kind": "media_cover", "size": 80},
+            {"kind": "timed_text"}, {"kind": "audio_levels"}, {"kind": "audio_spectrum"},
+            {"kind": "text", "bind": "audio.sample_rate"},
+            {"kind": "button", "action": "play_group", "label": {"value": "Start"}},
+        ):
+            with self.subTest(node=node):
+                doc = base | {"children": [*base["children"], node | {"id": "extended"}]}
+                path.write_text(json.dumps(doc), encoding="utf-8")
+                rejected = _canonical(pkg)
+                self.assertEqual(rejected.status, iris_plugin.REJECTED, rejected.report)
+                self.assertIn("playback_api_version", {d["code"] for d in rejected.report["diagnostics"]})
 
     def test_canonical_validator_and_pack_reject_contract_violations(self):
         dial, cinema = "amber-dial", "deep-cinema"
@@ -690,6 +732,26 @@ class IrisPluginCliTests(unittest.TestCase):
             ("playback controls below minimum API", dial, "assets/player.json",
              lambda p: _edit_json(p / "plugin.json", lambda m: m.update(api_version="0.1.2")),
              {"code": "playback_api_version"}),
+            ("oversized playback cover", "playback-desk", "assets/desk.json",
+             lambda p: _edit_node(p / "assets/desk.json", "cover", lambda n: n.update(size=161)),
+             {"code": "cover_size", "object_id": "cover"}),
+            ("second playback list", "playback-desk", "assets/desk.json",
+             lambda p: _edit_node(p / "assets/desk.json", "album",
+                                  lambda n: n["children"].append({"kind": "playback_list", "id": "another"})),
+             {"code": "playlist_context"}),
+            ("auxiliary queue control", "playback-desk", "assets/notes.json",
+             lambda p: _edit_node(p / "assets/notes.json", "summary",
+                                  lambda n: n["children"].append({"kind": "button", "id": "replace",
+                                                                  "action": "replace_queue", "label": {"value": "Q"}})),
+             {"code": "playback_control_context", "object_id": "replace"}),
+            ("auxiliary playback list", "playback-desk", "assets/notes.json",
+             lambda p: _edit_node(p / "assets/notes.json", "summary",
+                                  lambda n: n["children"].append({"kind": "playback_list", "id": "queue"})),
+             {"code": "playlist_context"}),
+            ("audio samples in item", "playback-desk", "assets/desk.json",
+             lambda p: _edit_node(p / "assets/desk.json", "entries",
+                                  lambda n: n.update(item={"kind": "audio_levels", "id": "meter"})),
+             {"code": "media_view_context"}),
             ("button with set_volume", dial, "assets/player.json",
              lambda p: _edit_node(p / "assets/player.json", "transport", lambda n: n.update(action="set_volume")),
              {"code": "button_set_volume", "object_id": "transport"}),

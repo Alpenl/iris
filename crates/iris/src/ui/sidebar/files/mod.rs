@@ -637,7 +637,7 @@ pub(super) fn render_sidebar_files(
                 effective_sidebar_row_density(m.settings().sidebar_row_density, eff_sidebar_w);
             let row_h = sidebar_row_height(t, density);
             let row_ctx = DirRowCtx {
-                cur_uri: cur_uri.as_ref(),
+                current_row: m.catalog().current_row_index(cur_uri.as_ref()),
                 focused_ix,
                 plugin_loading,
                 plugin_has_error,
@@ -847,6 +847,8 @@ mod tests {
     #[test]
     fn item_meta_formats_subtitle_and_duration_cleanly() {
         let base = |subtitle: Option<&str>, duration: Option<f64>| CatalogItem {
+            source_row: None,
+            unavailable: false,
             uri: MediaUri::HttpUrl("https://example.com/a.mp4".into()),
             name: "Demo".into(),
             kind: CatalogItemKind::Media(Kind::Video),
@@ -920,6 +922,8 @@ mod tests {
             directory_action_id("dir-fav", &second, "favorite")
         );
         let rows = vec![DirRow::Item(CatalogItem {
+            source_row: None,
+            unavailable: false,
             uri: second.clone(),
             name: "second".into(),
             kind: CatalogItemKind::Media(Kind::Video),

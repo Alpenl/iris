@@ -63,6 +63,7 @@ IRIS_V2_REUSE_WORKSPACE_TESTS=1 python3 -B scripts/run-plugin-v2-ci.py
 
 ```bash
 python3 -B scripts/test-plugin-v2-playback.py --ffmpeg "$(command -v ffmpeg)"
+IRIS_AUDIO_PROBE_FIXTURE="$PWD/target/v2-contracts/adaptive/reference.mp4" cargo test --locked -p iris-core --lib headless_audio_analysis_probe -- --ignored --nocapture
 python3 -B scripts/test-plugin-v2-transport.py --ffmpeg "$(command -v ffmpeg)" --ffprobe "$(command -v ffprobe)"
 cargo test --locked -p iris-core --lib loopback_relay_synthetic_throughput_baseline -- --ignored --nocapture
 cargo test --locked -p iris-plugin-host --lib loopback_relay_synthetic_throughput_baseline -- --ignored --nocapture
@@ -70,6 +71,21 @@ cargo test --locked -p iris-plugin-host --lib compare_pulley64_vs_cranelift_disp
 ```
 
 前两项需要含 libx264 的 FFmpeg，分别验证本机 HLS 解码与跳转、十分钟 4K 样本回环传输。传输测试不验证解码、显示或公网播放。结果写到 `target/v2-contracts/` 下的 `adaptive-receipt.json` 与 `transport-receipt.json`。只有本次命令成功且对应记录的 `exit_code` 为零，才计为通过。
+
+## #353 工作台播放回归
+
+[功能与授权约定](PLUGIN_PLAYBACK.md) · [来源和封面](plugin-design-review/playback-source-tests.md) · [分析测量](plugin-design-review/audio-analysis.md) · [与 #350 的隔离集成](plugin-design-review/playback-integration.md) · [验收记录](plugin-design-review/playback-verification.md)
+
+在开发环境中构建 devtools 宿主与示例包后，运行工作台实窗套件。以下为 macOS 命令。Windows 使用对应的 Python 和 `iris.exe`，将运行时媒体库加入 PATH。保持系统音量不变，播放示例在临时配置中检查播放器静音和零音量。
+
+```sh
+cargo build --locked -p iris --features devtools
+python3 -B scripts/build-example-plugins.py --output target/fixture-final
+IRIS_V2_EXAMPLES="$PWD/target/fixture-final" cargo test --locked -p iris-plugin-host --test plugin_v2_examples -- --include-ignored
+python3 -B scripts/test-window-interactions.py --bin "$PWD/target/debug/iris" --workbench-suite "$PWD/target/fixture-final" --output-report "$PWD/target/desktop-final.json"
+```
+
+`playback-desk` 使用受控的四行、两页离线来源。检查用户授权前无采样、暂停停采、播放后有电平、换媒体撤权、切换译文、点第二段仅定位一次、通过原生菜单切换版本后仍暂停在同一位置、插播后用 PageDown 返回来源、辅助窗打开及退出布局时保持播放进度。调试探针只返回数值、状态和枚举。硬件媒体键、物理音频设备和读屏需要另行实测。
 
 ## 备份中断与目录跳过
 

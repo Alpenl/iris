@@ -89,6 +89,7 @@ impl DirectoryPopup {
 #[derive(Clone, Debug)]
 pub(in crate::ui) enum ContextTarget {
     Viewport,
+    Queue(iris_app::sidebar_pages::PlaylistRowKey),
     SidebarFolder,
     PluginSource {
         plugin_id: String,
@@ -99,6 +100,7 @@ pub(in crate::ui) enum ContextTarget {
     },
     Media {
         uri: MediaUri,
+        catalog_row: Option<Box<MediaUri>>,
         title: String,
         kind: Option<Kind>,
         folder_id: Option<String>,

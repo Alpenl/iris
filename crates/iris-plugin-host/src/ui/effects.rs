@@ -65,6 +65,7 @@ pub enum ActionKind {
         order: QueueOrder,
     },
     OpenSourceEntry {
+        start: Option<iris_api::v2::source::PlaybackStart>,
         source_id: String,
         entry_id: String,
         variant: Option<String>,
@@ -115,6 +116,10 @@ pub struct WindowAction {
 }
 
 impl WindowAction {
+    pub fn binding(&self) -> &Arc<Binding> {
+        &self.binding
+    }
+
     pub fn plugin_id(&self) -> &str {
         &self.plugin_id
     }
@@ -293,11 +298,13 @@ pub(super) fn classify_command(
             order: map_queue_order(*order),
         },
         HostCommand::OpenSourceEntry {
+            start,
             source_id,
             entry_id,
             variant,
             title,
         } => ActionKind::OpenSourceEntry {
+            start: *start,
             source_id: source_id.clone(),
             entry_id: entry_id.clone(),
             variant: variant.clone(),
@@ -346,6 +353,7 @@ pub(super) fn classify_command(
         | HostCommand::SetMonitorLut { .. }
         | HostCommand::AttachSubtitle { .. }
         | HostCommand::AttachAudioTrack { .. }
+        | HostCommand::SetTimedText { .. }
         | HostCommand::SetTimedOverlay { .. }
         | HostCommand::AppendTimedCues { .. }
         | HostCommand::ClearTimedOverlay { .. }
@@ -380,12 +388,7 @@ pub(super) fn classify_command(
         | HostCommand::RequestOrigin { .. }
         | HostCommand::Log { .. } => return None,
     };
-    let seek_tolerant = matches!(
-        &update.commands[index],
-        HostCommand::SubmitTranslatedSubtitle { .. }
-            | HostCommand::UpdateManifest { .. }
-            | HostCommand::UpdateStreamContext { .. }
-    );
+    let seek_tolerant = crate::scope::media_update(&update.commands[index]);
     Some(WindowAction {
         plugin_id: binding.installed.plugin_id.clone(),
         owner: binding.installed.installation_id.clone(),
@@ -499,6 +502,7 @@ pub enum ReadyEffect {
     MonitorLut(ReadyMonitorLut),
     ClearMonitorLut { owner: String },
     TimedOverlay(ReadyOverlayUpdate),
+    TimedTextChanged,
     StreamUpdated(ReadyStreamUpdate),
     Annotations(Box<ReadyAnnotations>),
     Failed { plugin_id: String, code: ErrorCode },

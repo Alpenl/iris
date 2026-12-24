@@ -633,11 +633,14 @@ fn open_cloud_root(label: &str) -> CatalogRig {
     .unwrap();
 
     let search_page = page_json_with_req_echo(&SourcePage {
+        revision: None,
         source_id: "drive".into(),
         folder_id: None,
         parent_id: None,
         title: "Search: eva".into(),
         entries: vec![SourceEntry {
+            playback_id: None,
+            details: None,
             id: "eva01".into(),
             name: "EVA Episode 01".into(),
             kind: SourceEntryKind::Video,
@@ -661,11 +664,14 @@ fn open_cloud_root(label: &str) -> CatalogRig {
     });
 
     let filtered_page = page_json_with_req_echo(&SourcePage {
+        revision: None,
         source_id: "drive".into(),
         folder_id: None,
         parent_id: None,
         title: "Movies Only".into(),
         entries: vec![SourceEntry {
+            playback_id: None,
+            details: None,
             id: "mov1".into(),
             name: "Feature Film".into(),
             kind: SourceEntryKind::Video,
@@ -698,11 +704,14 @@ fn open_cloud_root(label: &str) -> CatalogRig {
     });
 
     let sub_page = page_json_with_req_echo(&SourcePage {
+        revision: None,
         source_id: "drive".into(),
         folder_id: Some("sub1".into()),
         parent_id: Some("root".into()),
         title: "Season 1".into(),
         entries: vec![SourceEntry {
+            playback_id: None,
+            details: None,
             id: "s1e1".into(),
             name: "S01E01.mkv".into(),
             kind: SourceEntryKind::Video,
@@ -726,11 +735,14 @@ fn open_cloud_root(label: &str) -> CatalogRig {
     });
 
     let page_two = page_json_with_req_echo(&SourcePage {
+        revision: None,
         source_id: "drive".into(),
         folder_id: None,
         parent_id: None,
         title: "Cloud Root".into(),
         entries: vec![SourceEntry {
+            playback_id: None,
+            details: None,
             id: "vid2".into(),
             name: "Zebra Ep 2.mp4".into(),
             kind: SourceEntryKind::Video,
@@ -753,11 +765,14 @@ fn open_cloud_root(label: &str) -> CatalogRig {
         breadcrumbs: Vec::new(),
     });
     let page_three = page_json_with_req_echo(&SourcePage {
+        revision: None,
         source_id: "drive".into(),
         folder_id: None,
         parent_id: None,
         title: "Cloud Root".into(),
         entries: vec![SourceEntry {
+            playback_id: None,
+            details: None,
             id: "vid3".into(),
             name: "Middle Ep 3.mp4".into(),
             kind: SourceEntryKind::Video,
@@ -780,11 +795,14 @@ fn open_cloud_root(label: &str) -> CatalogRig {
         breadcrumbs: Vec::new(),
     });
     let page_four = page_json_with_req_echo(&SourcePage {
+        revision: None,
         source_id: "drive".into(),
         folder_id: None,
         parent_id: None,
         title: "Cloud Root".into(),
         entries: vec![SourceEntry {
+            playback_id: None,
+            details: None,
             id: "vid4".into(),
             name: "Alpha Ep 4.mp4".into(),
             kind: SourceEntryKind::Video,
@@ -808,12 +826,15 @@ fn open_cloud_root(label: &str) -> CatalogRig {
     });
 
     let page_one = page_json_with_req_echo(&SourcePage {
+        revision: None,
         source_id: "drive".into(),
         folder_id: None,
         parent_id: None,
         title: "Cloud Root".into(),
         entries: vec![
             SourceEntry {
+                playback_id: None,
+                details: None,
                 id: "sub1".into(),
                 name: "Season 1".into(),
                 kind: SourceEntryKind::Folder,
@@ -830,6 +851,8 @@ fn open_cloud_root(label: &str) -> CatalogRig {
                 playable_folder: false,
             },
             SourceEntry {
+                playback_id: None,
+                details: None,
                 id: "vid1".into(),
                 name: "🚀 Launch Video.mp4".into(),
                 kind: SourceEntryKind::Video,

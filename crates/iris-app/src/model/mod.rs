@@ -710,6 +710,7 @@ impl<S: SessionPort> AppModel<S> {
             self.playback
                 .session()
                 .current_media_uri()
+                .filter(|u| self.catalog.is_queue_active(Some(u)))
                 .and_then(|u| self.catalog.queue().position_of(&u))
                 .map(|ix| ix as u32)
         };
@@ -723,17 +724,23 @@ impl<S: SessionPort> AppModel<S> {
     pub(super) fn sync_plugin_context_meta(&mut self) {
         self.sync_plugin_workspace_fields();
         self.sync_plugin_queue_fields();
-        let (video_fps, video_codec, audio_codec) = self
+        let (video_fps, video_codec) = self
             .playback
             .cached_stats()
             .map(|s| {
                 (
                     s.video_fps,
                     (!s.video_codec.trim().is_empty()).then_some(s.video_codec.as_str()),
-                    (!s.audio_codec.trim().is_empty()).then_some(s.audio_codec.as_str()),
                 )
             })
-            .unwrap_or((None, None, None));
+            .unwrap_or((None, None));
+        let audio_codec = self
+            .playback
+            .session()
+            .state()
+            .audio_parameters
+            .codec
+            .as_deref();
         let meta = self.plugins.workspace_meta_mut();
         meta.video_fps = video_fps;
         update_opt_string_in_place(&mut meta.video_codec, video_codec);

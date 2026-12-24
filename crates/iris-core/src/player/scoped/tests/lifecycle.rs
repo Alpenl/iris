@@ -276,7 +276,7 @@ fn load_subtitle_works_under_plugin_scoped_and_plugin_track_restores_policy() {
                 entry_id: "vid".into(),
             },
             &Settings::default(),
-            0.,
+            Default::default(),
         )
         .unwrap();
     assert!(
@@ -388,13 +388,26 @@ fn gpu_reset_reopen_of_plugin_scoped_does_not_advance_seek_and_clears_cancelled(
     let mut session = Session::new_headless(true).unwrap();
     let settings = Settings::default();
     session
-        .open_scoped(Arc::clone(&playback), uri.clone(), &settings, 0.)
+        .open_scoped(
+            Arc::clone(&playback),
+            uri.clone(),
+            &settings,
+            Default::default(),
+        )
         .unwrap();
     assert_eq!(stream.seeks.load(Ordering::SeqCst), 0);
 
     // Explicit user open_scoped on the same stream advances seek.
     session
-        .open_scoped(Arc::clone(&playback), uri, &settings, 5.)
+        .open_scoped(
+            Arc::clone(&playback),
+            uri,
+            &settings,
+            crate::player::ScopedStart {
+                position: 5.,
+                paused: false,
+            },
+        )
         .unwrap();
     assert_eq!(stream.seeks.load(Ordering::SeqCst), 1);
 
@@ -544,7 +557,7 @@ fn idle_pause_updates_state_and_post_eof_open_resumes_playback() {
                 entry_id: "after-eof".into(),
             },
             &Settings::default(),
-            0.,
+            Default::default(),
         )
         .unwrap();
     assert!(!session.state().paused);
@@ -621,7 +634,7 @@ fn deferred_local_subtitle_waits_for_scoped_track_preserves_policy_and_wins_sele
                 entry_id: "vid".into(),
             },
             &Settings::default(),
-            0.,
+            Default::default(),
         )
         .unwrap();
 
@@ -763,7 +776,9 @@ fn toggle_playback_at_eof_advances_scoped_seek_and_error_preserves_gpu_reset_rec
     let settings = Settings::default();
     let mut session = Session::new_headless(true).unwrap();
     let mut events = session.events().unwrap();
-    session.open_scoped(playback, uri, &settings, 0.).unwrap();
+    session
+        .open_scoped(playback, uri, &settings, Default::default())
+        .unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(8);
     while !session.is_loaded() {
@@ -972,7 +987,7 @@ fn open_scoped_rejects_oversized_chapters_and_preserves_valid_chapters_across_lo
     });
     assert!(
         session
-            .open_scoped(oversized, uri.clone(), &settings, 0.)
+            .open_scoped(oversized, uri.clone(), &settings, Default::default())
             .is_err()
     );
 
@@ -1000,7 +1015,9 @@ fn open_scoped_rejects_oversized_chapters_and_preserves_valid_chapters_across_lo
         )),
         stream,
     });
-    session.open_scoped(valid, uri, &settings, 0.).unwrap();
+    session
+        .open_scoped(valid, uri, &settings, Default::default())
+        .unwrap();
     assert!(!session.is_loaded());
 
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -1065,7 +1082,7 @@ fn release_scoped_stops_active_mpv_playback_immediately() {
                 entry_id: "active".into(),
             },
             &Settings::default(),
-            0.,
+            Default::default(),
         )
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -1153,7 +1170,7 @@ fn user_open_unpauses_after_manual_pause() {
                 entry_id: "autoplay".into(),
             },
             &Settings::default(),
-            0.,
+            Default::default(),
         )
         .unwrap();
     assert!(!session.state().paused);

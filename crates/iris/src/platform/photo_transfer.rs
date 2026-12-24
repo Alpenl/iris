@@ -178,7 +178,7 @@ pub(crate) fn pixels(
 
 fn decode_rgba(bytes: &[u8], format: image::ImageFormat) -> Option<DynamicImage> {
     let (mut image, orientation) =
-        super::decode_image_bytes(bytes, format, super::MAX_SOURCE_DIM, 200 << 20)?;
+        super::decode_image_bytes(bytes, format, super::MAX_SOURCE_DIM, 200 << 20, |_| true)?;
     image.apply_orientation(orientation);
     Some(image)
 }

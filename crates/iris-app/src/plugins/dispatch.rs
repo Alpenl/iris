@@ -10,7 +10,7 @@ use iris_api::v2::{
     AutoRuleStateKey, Capability, ErrorCode, Generation, HostEvent, Id,
     QueueOrder as ApiQueueOrder, SidebarTab as ApiSidebarTab,
     enhance::{HeatRange, SkipRange},
-    source::{PlaybackSnapshot, PlaylistEntry, SourceDescriptor},
+    source::{MediaDetails, PlaybackSnapshot, PlaybackStart, PlaylistEntry, SourceDescriptor},
 };
 use iris_api::{MediaKind, SourceEntryKind, StreamVariant};
 use iris_core::catalog::{QueueItem, QueueOrder, SidebarMode};
@@ -19,7 +19,7 @@ use iris_core::media_uri::MediaUri;
 use iris_core::ownership::{
     AutomationOutcome, AutomationOwner, ControlledStateKey, SessionOwnership,
 };
-use iris_core::player::TrackKind;
+use iris_core::player::{ScopedStart, TrackKind};
 use iris_core::store::Store;
 use iris_plugin_host::{
     AcceptedPage, ActionKind, Binding, Event as PluginEvent, Installed, Notice, Playback,
@@ -31,8 +31,8 @@ use super::ports::{
     PluginBatchOutcome, PluginContext, PluginPlaybackMutation, PluginSideEffect, SessionPort,
 };
 use super::sources::{
-    ActiveSource, ActiveStreamMeta, StreamReply, prefer_fresh_stream_variants,
-    resolve_playlist_current, save_player_progress_sync, should_fallback_error_toast,
+    ActiveSource, ActiveStreamMeta, PendingResolveRequest, prefer_fresh_stream_variants,
+    save_player_progress_sync, should_fallback_error_toast,
 };
 use super::{
     PluginController, QueueEventDigest, WorkspaceEventDigest, WorkspaceSnapshotMeta,
@@ -273,6 +273,9 @@ impl PluginController {
             status_changed,
             ..Default::default()
         };
+        if let Some(error) = self.reconcile_playback_group(now) {
+            out.merge(error);
+        }
         if status_changed {
             out.domain.locations_reloaded = true;
             self.refresh_window_slot_cache();
@@ -406,6 +409,7 @@ impl PluginController {
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         let pid = action.plugin_id().to_owned();
+        let binding = action.binding().clone();
         match action.kind {
             ActionKind::Player(cmd) => {
                 if let Some(key) = crate::playback::controlled_state_key_for_command(&cmd)
@@ -525,6 +529,7 @@ impl PluginController {
                 out.effects.push(PluginSideEffect::SetQueueOrder { order });
             }
             ActionKind::OpenSourceEntry {
+                start,
                 source_id,
                 entry_id,
                 variant,
@@ -533,6 +538,7 @@ impl PluginController {
                 let sources = self.window.media_sources();
                 if owns_media_source(&sources, &pid, &source_id) {
                     out.effects.push(PluginSideEffect::OpenSourceEntry {
+                        start,
                         plugin_id: pid,
                         source_id,
                         entry_id,
@@ -563,16 +569,24 @@ impl PluginController {
                 }
             }
             ActionKind::QueueAdd { items, play_next } => {
-                let sources = self.window.media_sources();
-                if let Some(queue_items) = convert_owned_queue_items(&sources, &pid, items) {
-                    if !queue_items.is_empty() {
-                        out.effects.push(PluginSideEffect::QueueAdd {
-                            items: queue_items,
-                            play_next,
-                        });
+                let entries = owned_queue_entries(&self.window.media_sources(), &pid, items)
+                    .ok_or(ErrorCode::Denied)
+                    .and_then(|items| {
+                        items
+                            .into_iter()
+                            .map(|entry| {
+                                super::QueuedSourceEntry::from_command(self, &binding, entry)
+                            })
+                            .collect::<Result<Vec<_>, _>>()
+                    });
+                match entries {
+                    Ok(items) if !items.is_empty() => out
+                        .effects
+                        .push(PluginSideEffect::QueueAdd { items, play_next }),
+                    Ok(_) => {}
+                    Err(code) => {
+                        out.push_toast(crate::i18n::error_code_label(self.locale, code), true)
                     }
-                } else {
-                    log::warn!("rejecting QueueAdd from `{pid}` containing unowned source_id");
                 }
             }
             ActionKind::SwitchVariant { variant_id } => {
@@ -762,6 +776,9 @@ impl PluginController {
             return out;
         }
         let pid = &binding.installed.plugin_id;
+        if let Some(result) = self.accept_group_page(ctx, &binding, request, &page, now) {
+            return result;
+        }
         if let Some(result) = self.accept_visit_page(&binding.installed, request, &page, now) {
             return result;
         }
@@ -852,32 +869,15 @@ impl PluginController {
             return out;
         }
         let pid = &binding.installed.plugin_id;
-        let Some(StreamReply::Requested {
-            source_id,
-            entry_id,
-            title: fallback_title,
-        }) = self.browse.accept_stream(pid, Some(ticket.id), now)
-        else {
+        let Some(request) = self.browse.accept_stream(pid, Some(ticket.id), now) else {
             return out;
         };
         if playback.title.trim().is_empty() {
-            playback.title = fallback_title.unwrap_or_default();
+            playback.title = request.title.clone().unwrap_or_default();
         }
-        let Some(ResolvedTicketTarget {
-            uri,
-            private,
-            variant,
-            requested_target,
-        }) = resolve_playback_ticket_target(&ticket.target, pid, source_id, entry_id)
-        else {
+        let Some((uri, private)) = resolve_playback_ticket_target(&ticket.target, &request) else {
             return out;
         };
-        let playlist_current = resolve_playlist_current(
-            &playlist,
-            playback.source_id.as_deref(),
-            playback.entry_id.as_deref(),
-            requested_target,
-        );
         let (start_position_secs, chapters, heat, skip) = match timeline {
             Some(meta) => (
                 meta.start_position_secs,
@@ -894,14 +894,24 @@ impl PluginController {
             self.stream.scoped_released,
             ctx.settings.privacy_mode,
         );
-        let resume = compute_plugin_resume_position(
-            ctx.store,
-            &uri,
-            private,
-            ctx.settings.resume_playback,
+        let start = request.intent.start.or(playback.default_start);
+        let Some(approved) = approved_stream_start(
+            &request.intent.origin,
+            start,
             playback.is_live,
             start_position_secs,
-        );
+            ctx.settings.resume_playback,
+            || {
+                if private || ctx.settings.privacy_mode {
+                    0.
+                } else {
+                    ctx.store.resume(&uri)
+                }
+            },
+        ) else {
+            self.push_plugin_media_open_failed(&mut out, true);
+            return out;
+        };
         if playback.chapters.is_empty() && !chapters.is_empty() {
             playback.chapters = chapters
                 .into_iter()
@@ -912,16 +922,18 @@ impl PluginController {
                 .collect();
         }
         let admitted_meta = AdmittedStreamMeta {
-            ticket_id: ticket.id,
+            binding: binding.clone(),
+            generation,
             uri: uri.clone(),
-            has_resolved_chapters: !playback.chapters.is_empty(),
-            stream_variants: playback.variants.clone(),
-            resolved_variant: playback.active_variant.clone(),
-            playback_source_id: playback.source_id.clone(),
-            playback_entry_id: playback.entry_id.clone(),
-            variant,
-            private,
-            playlist_current,
+            stream_variants: std::mem::take(&mut playback.variants),
+            resolved_variant: playback.active_variant.take(),
+            playback_source_id: playback.source_id.take(),
+            playback_entry_id: playback.entry_id.take(),
+            folder_id: request.folder_id.clone(),
+            details: playback.details.take().map(|details| *details),
+            default_start: playback.default_start,
+            playlist_index: playback.playlist_index,
+            request,
             playlist,
             heat,
             skip,
@@ -931,20 +943,30 @@ impl PluginController {
         let admitted = self
             .window
             .admit_playback(pid, generation, playback, |scoped| {
-                player.open_scoped(scoped, uri, settings, resume)
+                player.open_scoped(scoped, uri, settings, approved)
             });
         out.domain.playback_changed = true;
         match admitted {
             Ok(Ok(())) => {
-                self.apply_admitted_playback(ctx, &binding, admitted_meta, now, &mut out);
+                ctx.player.set_private_identity(private);
+                self.stream.scoped_released = false;
+                self.stream.stream_plugin = Some(pid.clone());
+                self.stream.opening = Some(Box::new(admitted_meta));
+                out.effects.push(PluginSideEffect::MediaOpenSucceeded);
+                let status_report = self.window.notify_stream_status(pid, Some(ticket.id));
+                out.merge(self.apply_poll_report_ref(ctx, status_report, now));
             }
             Ok(Err(error)) => {
                 log::warn!("open_scoped failed for {pid}: {error:#}");
+                self.remember_failed_resolve(admitted_meta.request);
                 self.push_plugin_media_open_failed(&mut out, true);
             }
             Err(code) => {
                 log::warn!("admit_playback rejected for {pid}: {code:?}");
                 let show_toast = code != ErrorCode::Cancelled && code != ErrorCode::StaleHandle;
+                if show_toast {
+                    self.remember_failed_resolve(admitted_meta.request);
+                }
                 self.push_plugin_media_open_failed(&mut out, show_toast);
             }
         }
@@ -965,129 +987,234 @@ impl PluginController {
         }
     }
 
-    fn apply_admitted_playback<P: SessionPort>(
+    /// A loadfile acknowledgement only starts the operation. Commit the selected item after
+    /// the session filters obsolete backend events and confirms this media generation. Only
+    /// a fresh item starts a new history entry and resets the one-shot stop policy.
+    pub(crate) fn confirm_new_stream_item<P: SessionPort>(
         &mut self,
-        ctx: &mut PluginContext<'_, P>,
-        binding: &Arc<Binding>,
-        meta: AdmittedStreamMeta,
-        now: Instant,
-        out: &mut PluginBatchOutcome,
-    ) {
-        let pid = &binding.installed.plugin_id;
+        player: &P,
+        report: &mut crate::playback::PlaybackEventReport,
+    ) -> Option<super::ConfirmedStreamItem> {
+        use super::{ConfirmedStreamItem, PlaybackOrigin};
+
+        let opening = self.stream.opening.as_ref()?;
+        let current = self.window.generation();
+        if matches!(&opening.request.intent.origin, PlaybackOrigin::Group(group)
+            if !self.group_provider_live(&group.plugin_id, &group.selected, group.provider_digest))
+        {
+            self.cancel_playback_group();
+            return None;
+        }
+        if !opening.binding.is_live()
+            || opening.generation.media != current.media
+            || opening.generation.context != current.context
+        {
+            self.stream.opening = None;
+            return None;
+        }
+        if report.error_code.is_some() {
+            let opening = self.stream.opening.take().expect("checked opening");
+            self.remember_failed_resolve(opening.request);
+            self.window.clear_active_stream();
+            self.stream.stream_plugin = None;
+            return None;
+        }
+        if !report.changes.loaded || !player.is_loaded() || !player.has_scoped_stream() {
+            return None;
+        }
+        let uri = player.current_media_uri()?;
+        if uri != opening.uri {
+            return None;
+        }
+        let opening = self.stream.opening.take().expect("checked opening");
+        let item = match &opening.request.intent.origin {
+            PlaybackOrigin::Switch { .. } => None,
+            PlaybackOrigin::Queue { .. } => Some(ConfirmedStreamItem::Queue),
+            origin => {
+                let row = match origin {
+                    PlaybackOrigin::Selection { row, .. } => row.clone(),
+                    PlaybackOrigin::Group(group) => group
+                        .selected
+                        .distinct_row(&group.plugin_id, &opening.request.entry_id),
+                    _ => None,
+                };
+                Some(ConfirmedStreamItem::Source(super::SelectedSource {
+                    uri,
+                    row,
+                }))
+            }
+        };
+        if item.is_some()
+            && let Some(PlaybackStart::At { seconds }) =
+                opening.request.intent.start.or(opening.default_start)
+            && (player.seekable() == Some(false)
+                || (player.state().duration > 0. && seconds > player.state().duration))
+        {
+            report.osd_messages.push(
+                self.locale
+                    .pick("无法定位到指定时间", "Cannot seek to that position")
+                    .into(),
+            );
+        }
+        self.apply_admitted_playback(*opening);
+        item
+    }
+
+    fn apply_admitted_playback(&mut self, meta: AdmittedStreamMeta) {
         let AdmittedStreamMeta {
-            ticket_id,
+            binding,
+            generation: _,
             uri,
-            has_resolved_chapters,
             stream_variants,
             resolved_variant,
             playback_source_id,
             playback_entry_id,
-            variant,
-            private,
-            playlist_current,
+            folder_id,
+            details,
+            default_start,
+            playlist_index,
+            request,
             playlist,
             heat,
             skip,
         } = meta;
-        ctx.player.set_private_identity(private);
-        self.stream.scoped_released = false;
-        self.stream.stream_plugin = Some(pid.clone());
-        let same_playlist = self
-            .stream
-            .playlist_binding
-            .as_ref()
-            .is_some_and(|b| b.installed.plugin_id == *pid)
-            && self.stream.playlist.len() == playlist.len()
-            && self
-                .stream
-                .playlist
-                .iter()
-                .zip(playlist.iter())
-                .all(|(a, b)| a.source_id == b.source_id && a.entry_id == b.entry_id);
-        self.stream.playlist_current = playlist_current;
-        self.stream.playlist = playlist;
-        self.stream.playlist_binding = Some(binding.clone());
-        if !same_playlist {
-            self.stream.playlist_shuffle.clear();
+        use super::PlaybackOrigin;
+        let pid = &binding.installed.plugin_id;
+        let stream = &mut self.stream;
+        let mut fallback = None;
+        let start = request
+            .intent
+            .start
+            .or(default_start)
+            .filter(|start| !matches!(start, PlaybackStart::At { .. }));
+        match request.intent.origin {
+            PlaybackOrigin::Switch { previous, .. } => fallback = previous.map(|d| *d),
+            PlaybackOrigin::Queue {
+                interrupted,
+                details,
+            } => {
+                if !interrupted {
+                    stream.clear_playlist();
+                }
+                fallback = details.map(|d| *d);
+            }
+            PlaybackOrigin::Occurrence {
+                revision,
+                index,
+                shuffle,
+            } => {
+                if revision == stream.playlist_revision
+                    && stream.playlist_binding.as_ref().is_some_and(|b| {
+                        b.is_live()
+                            && b.installed.installation_id == binding.installed.installation_id
+                            && b.installed.digest == binding.installed.digest
+                    })
+                    && let Some(row) = stream.playlist.get(index)
+                    && row.entry_id == request.entry_id
+                    && row.source_id == request.source_id
+                {
+                    fallback = row.details.clone();
+                    stream.playlist_shuffle = shuffle;
+                    stream.playlist_current = Some(index);
+                    stream.playlist_anchor = Some(uri.clone());
+                }
+            }
+            origin => {
+                let (entries, index, budget, snapshot) = match origin {
+                    PlaybackOrigin::Group(group) => {
+                        // Move the validated summaries and their budget as one unit.
+                        (
+                            group.entries,
+                            Some(group.index),
+                            Some(group.budget),
+                            group.revision,
+                        )
+                    }
+                    other => {
+                        if let PlaybackOrigin::Selection { details, .. } = other {
+                            fallback = details.map(|d| *d);
+                        }
+                        let requested = matches!(uri, MediaUri::Plugin { .. })
+                            .then_some((request.source_id.as_str(), request.entry_id.as_str()));
+                        let index = playlist_index.map(|i| i as usize).or_else(|| {
+                            super::resolve_playlist_current(
+                                &playlist,
+                                playback_source_id.as_deref(),
+                                playback_entry_id.as_deref(),
+                                requested,
+                            )
+                        });
+                        (playlist, index, None, None)
+                    }
+                };
+                stream.clear_playlist();
+                if let Some(index) = index
+                    && let Some(item) = entries.get(index)
+                {
+                    if item.source_id == request.source_id && item.entry_id == request.entry_id {
+                        fallback = item.details.clone().or(fallback);
+                    }
+                    stream.playlist_current = Some(index);
+                    stream.playlist_anchor = Some(uri.clone());
+                    stream.playlist_binding = Some(binding.clone());
+                    stream.playlist_folder = folder_id.clone();
+                    stream.playlist_start = start;
+                    stream.playlist_budget = budget;
+                    stream.playlist_snapshot = snapshot;
+                    stream.playlist_shuffle.prepare(entries.len());
+                    stream.playlist = entries;
+                }
+            }
         }
+        let details = if playback_entry_id
+            .as_deref()
+            .is_none_or(|id| id == request.entry_id)
+            && playback_source_id
+                .as_deref()
+                .is_none_or(|id| id == request.source_id)
+        {
+            merge_media_details(details, fallback)
+        } else {
+            details
+        };
+        stream.active_binding = Some(binding.clone());
         self.stream.clear_resolved_timeline();
-        if has_resolved_chapters {
-            out.domain.timeline_changed = true;
-        }
         if !heat.is_empty() || !skip.is_empty() {
             self.stream.resolved_timeline = Some((binding.clone(), heat, skip));
-            out.domain.timeline_changed = true;
         }
-        self.stream.active_stream_meta = self.build_active_stream_meta(
-            ctx.active_source,
-            pid,
-            uri,
-            StreamMetaVariants {
-                stream_variants,
-                variant,
-                resolved_variant,
-                playback_source_id,
-                playback_entry_id,
-            },
-        );
-        out.effects.push(PluginSideEffect::MediaOpenSucceeded);
-        let status_report = self.window.notify_stream_status(pid, Some(ticket_id));
-        out.merge(self.apply_poll_report_ref(ctx, status_report, now));
-    }
-
-    fn build_active_stream_meta(
-        &self,
-        active_source: &ActiveSource,
-        pid: &str,
-        uri: MediaUri,
-        meta: StreamMetaVariants,
-    ) -> Option<ActiveStreamMeta> {
-        let StreamMetaVariants {
-            stream_variants,
-            variant,
-            resolved_variant,
-            playback_source_id,
-            playback_entry_id,
-        } = meta;
-        match uri {
+        self.stream.active_stream_meta = match uri {
             MediaUri::Plugin {
                 plugin_id,
                 source_id,
                 entry_id,
-            } => {
-                let entry_variants = match active_source {
-                    ActiveSource::Plugin(view)
-                        if view.plugin_id == plugin_id && view.source_id == source_id =>
-                    {
-                        self.browse
-                            .find_entry(&source_id, &entry_id)
-                            .map(|e| e.variants.clone())
-                            .unwrap_or_default()
-                    }
-                    _ => Vec::new(),
-                };
-                Some(ActiveStreamMeta {
-                    variants: prefer_fresh_stream_variants(stream_variants, entry_variants),
-                    plugin_id: Some(plugin_id),
-                    source_id: Some(source_id),
-                    entry_id: Some(entry_id),
-                    active_variant: variant.or(resolved_variant),
-                })
-            }
+            } => Some(ActiveStreamMeta {
+                details,
+                variants: prefer_fresh_stream_variants(
+                    stream_variants,
+                    request.intent.entry_variants,
+                ),
+                plugin_id: Some(plugin_id),
+                source_id: Some(source_id),
+                entry_id: Some(entry_id),
+                folder_id,
+                active_variant: resolved_variant,
+            }),
             _ if !stream_variants.is_empty()
                 || playback_source_id.is_some()
                 || playback_entry_id.is_some() =>
             {
                 Some(ActiveStreamMeta {
+                    details,
                     variants: stream_variants,
                     plugin_id: Some(pid.to_owned()),
                     source_id: playback_source_id,
                     entry_id: playback_entry_id,
+                    folder_id: None,
                     active_variant: resolved_variant,
                 })
             }
             _ => None,
-        }
+        };
     }
 
     fn handle_source_error_notice(
@@ -1307,91 +1434,95 @@ struct PlaybackNoticePayload {
     timeline: Option<Box<ResolvedTimelineMeta>>,
 }
 
-struct StreamMetaVariants {
-    stream_variants: Vec<StreamVariant>,
-    variant: Option<String>,
-    resolved_variant: Option<String>,
-    playback_source_id: Option<String>,
-    playback_entry_id: Option<String>,
-}
-
-struct AdmittedStreamMeta {
-    ticket_id: Id,
+pub(super) struct AdmittedStreamMeta {
+    binding: Arc<Binding>,
+    generation: Generation,
     uri: MediaUri,
-    has_resolved_chapters: bool,
     stream_variants: Vec<StreamVariant>,
     resolved_variant: Option<String>,
     playback_source_id: Option<String>,
     playback_entry_id: Option<String>,
-    variant: Option<String>,
-    private: bool,
-    playlist_current: Option<(String, String)>,
+    folder_id: Option<String>,
+    details: Option<MediaDetails>,
+    default_start: Option<PlaybackStart>,
+    playlist_index: Option<u32>,
+    pub(super) request: PendingResolveRequest,
     playlist: Vec<PlaylistEntry>,
     heat: Vec<HeatRange>,
     skip: Vec<SkipRange>,
 }
 
-struct ResolvedTicketTarget<'a> {
-    uri: MediaUri,
-    private: bool,
-    variant: Option<String>,
-    requested_target: Option<(&'a str, &'a str)>,
-}
-
-fn resolve_playback_ticket_target<'a>(
-    target: &'a RequestTarget,
-    pid: &str,
-    source_id: String,
-    entry_id: String,
-) -> Option<ResolvedTicketTarget<'a>> {
+fn resolve_playback_ticket_target(
+    target: &RequestTarget,
+    pending: &PendingResolveRequest,
+) -> Option<(MediaUri, bool)> {
     match target {
         RequestTarget::Resolve {
             source,
             entry,
             variant,
-        } if *source == source_id && *entry == entry_id => Some(ResolvedTicketTarget {
-            uri: MediaUri::Plugin {
-                plugin_id: pid.to_owned(),
-                source_id,
-                entry_id,
-            },
-            private: false,
-            variant: variant.clone(),
-            requested_target: Some((source.as_str(), entry.as_str())),
-        }),
-        RequestTarget::Url { .. } => Some(ResolvedTicketTarget {
-            uri: MediaUri::HttpUrl("https://plugin.invalid/private".into()),
-            private: true,
-            variant: None,
-            requested_target: None,
-        }),
+        } if *source == pending.source_id
+            && *entry == pending.entry_id
+            && *variant == pending.variant =>
+        {
+            Some((
+                MediaUri::Plugin {
+                    plugin_id: pending.plugin_id.clone(),
+                    source_id: pending.source_id.clone(),
+                    entry_id: pending.entry_id.clone(),
+                },
+                false,
+            ))
+        }
+        RequestTarget::Url { .. }
+            if pending.source_id.is_empty() && pending.entry_id.is_empty() =>
+        {
+            Some((
+                MediaUri::HttpUrl("https://plugin.invalid/private".into()),
+                true,
+            ))
+        }
         _ => None,
     }
 }
 
-fn compute_plugin_resume_position(
-    store: &Store,
-    uri: &MediaUri,
-    private: bool,
-    resume_playback: bool,
-    is_live: bool,
-    start_position_secs: Option<f64>,
-) -> f64 {
-    if is_live {
-        return 0.;
+fn approved_stream_start(
+    origin: &super::PlaybackOrigin,
+    start: Option<PlaybackStart>,
+    live: bool,
+    provider_hint: Option<f64>,
+    resume_enabled: bool,
+    read_position: impl FnOnce() -> f64,
+) -> Option<ScopedStart> {
+    if let super::PlaybackOrigin::Switch { captured, .. } = origin {
+        return Some(ScopedStart {
+            position: if live { 0. } else { captured.position },
+            paused: captured.paused,
+        });
     }
-    let stored = if !private && resume_playback {
-        store.resume(uri)
-    } else {
-        0.
+    let position = match start {
+        Some(PlaybackStart::At { seconds }) if !live && ScopedStart::valid_position(seconds) => {
+            seconds
+        }
+        Some(PlaybackStart::At { .. }) => return None,
+        Some(PlaybackStart::Beginning) => 0.,
+        _ if live || !resume_enabled => 0.,
+        Some(PlaybackStart::Resume) => read_position(),
+        None => {
+            let stored = read_position();
+            if stored > 0. {
+                stored
+            } else {
+                provider_hint
+                    .filter(|s| ScopedStart::valid_position(*s))
+                    .unwrap_or_default()
+            }
+        }
     };
-    if stored > 0. {
-        stored
-    } else {
-        start_position_secs
-            .filter(|s| s.is_finite() && *s > 0.)
-            .unwrap_or(0.)
-    }
+    Some(ScopedStart {
+        position,
+        paused: false,
+    })
 }
 
 /// Exhaustive diff of all meaningful [`PlaybackSnapshot`] fields (skipping only high-frequency
@@ -1563,33 +1694,41 @@ pub(super) fn owns_media_source(
         .any(|(owner_pid, _, src)| *owner_pid == plugin_id && src.id == source_id)
 }
 
-pub(super) fn convert_owned_queue_items(
+pub(super) fn owned_queue_entries(
     sources: &[(&str, &str, &SourceDescriptor)],
     plugin_id: &str,
     items: Vec<PlaylistEntry>,
-) -> Option<Vec<QueueItem>> {
-    let mut out = Vec::with_capacity(items.len());
-    for entry in items {
-        if !owns_media_source(sources, plugin_id, &entry.source_id) {
+) -> Option<Vec<PlaylistEntry>> {
+    for entry in &items {
+        if !owns_media_source(sources, plugin_id, &entry.source_id)
+            || entry
+                .details
+                .as_ref()
+                .is_some_and(|d| d.unavailable_reason.is_some())
+        {
             return None;
         }
-        let kind = match entry.kind {
-            Some(SourceEntryKind::Audio) => Kind::Audio,
-            Some(SourceEntryKind::Photo) => Kind::Photo,
-            Some(SourceEntryKind::Video | SourceEntryKind::Live | SourceEntryKind::Folder)
-            | None => Kind::Video,
-        };
-        out.push(QueueItem::new(
-            MediaUri::Plugin {
-                plugin_id: plugin_id.to_owned(),
-                source_id: entry.source_id,
-                entry_id: entry.entry_id,
-            },
-            entry.title,
-            kind,
-        ));
     }
-    Some(out)
+    Some(items)
+}
+
+pub(crate) fn queue_item_from_entry(plugin_id: &str, entry: &PlaylistEntry) -> QueueItem {
+    let kind = match entry.kind {
+        Some(SourceEntryKind::Audio) => Kind::Audio,
+        Some(SourceEntryKind::Photo) => Kind::Photo,
+        Some(SourceEntryKind::Video | SourceEntryKind::Live | SourceEntryKind::Folder) | None => {
+            Kind::Video
+        }
+    };
+    QueueItem::new(
+        MediaUri::Plugin {
+            plugin_id: plugin_id.to_owned(),
+            source_id: entry.source_id.clone(),
+            entry_id: entry.entry_id.clone(),
+        },
+        entry.title.clone(),
+        kind,
+    )
 }
 
 fn map_sidebar_mode_to_api(mode: SidebarMode) -> ApiSidebarTab {
@@ -1614,5 +1753,131 @@ fn map_controlled_state_key_to_api(key: ControlledStateKey) -> AutoRuleStateKey 
         ControlledStateKey::SubtitleSelection => AutoRuleStateKey::SubtitleSelection,
         ControlledStateKey::Deinterlace => AutoRuleStateKey::Deinterlace,
         ControlledStateKey::AudioEq => AutoRuleStateKey::AudioEq,
+    }
+}
+
+fn merge_media_details(
+    resolved: Option<iris_api::v2::source::MediaDetails>,
+    fallback: Option<iris_api::v2::source::MediaDetails>,
+) -> Option<iris_api::v2::source::MediaDetails> {
+    let Some(mut resolved) = resolved else {
+        return fallback;
+    };
+    if let Some(fallback) = fallback {
+        resolved.creator = resolved.creator.or(fallback.creator);
+        resolved.collection = resolved.collection.or(fallback.collection);
+        if resolved.cover.is_none() {
+            resolved.cover = fallback.cover;
+            resolved.cover_revision = fallback.cover_revision;
+        }
+    }
+    Some(resolved)
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::{PlaybackStart, ScopedStart, approved_stream_start};
+    use crate::plugins::PlaybackOrigin;
+
+    #[test]
+    fn explicit_start_precedes_history_and_defaults_without_reading_history() {
+        let origin = PlaybackOrigin::Standalone;
+        let no_history = || panic!("history should not be read");
+        for (start, expected) in [
+            (PlaybackStart::Beginning, 0.),
+            (PlaybackStart::At { seconds: 0. }, 0.),
+            (PlaybackStart::At { seconds: 12.75 }, 12.75),
+        ] {
+            for enabled in [true, false] {
+                assert_eq!(
+                    approved_stream_start(
+                        &origin,
+                        Some(start),
+                        false,
+                        Some(44.),
+                        enabled,
+                        no_history
+                    ),
+                    Some(ScopedStart {
+                        position: expected,
+                        paused: false
+                    })
+                );
+            }
+        }
+        for seconds in [-1., f64::INFINITY, f64::NAN, f64::MAX] {
+            assert_eq!(
+                approved_stream_start(
+                    &origin,
+                    Some(PlaybackStart::At { seconds }),
+                    false,
+                    None,
+                    true,
+                    no_history
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            approved_stream_start(
+                &origin,
+                Some(PlaybackStart::At { seconds: 0. }),
+                true,
+                None,
+                true,
+                no_history
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn resume_respects_settings_and_only_unspecified_start_uses_provider_hint() {
+        for (start, enabled, stored, expected) in [
+            (None, true, 4., 4.),
+            (None, true, 0., 12.),
+            (None, false, 4., 0.),
+            (Some(PlaybackStart::Resume), true, 4., 4.),
+            (Some(PlaybackStart::Resume), false, 4., 0.),
+            (Some(PlaybackStart::Resume), true, 0., 0.),
+        ] {
+            let actual = approved_stream_start(
+                &PlaybackOrigin::Standalone,
+                start,
+                false,
+                Some(12.),
+                enabled,
+                || {
+                    assert!(enabled);
+                    stored
+                },
+            );
+            assert_eq!(actual.unwrap().position, expected);
+        }
+        let captured = ScopedStart {
+            position: 0.125,
+            paused: true,
+        };
+        let change = PlaybackOrigin::Switch {
+            previous: None,
+            captured,
+        };
+        for live in [false, true] {
+            let result = approved_stream_start(
+                &change,
+                Some(PlaybackStart::Beginning),
+                live,
+                None,
+                false,
+                || panic!(),
+            );
+            assert_eq!(
+                result,
+                Some(ScopedStart {
+                    position: if live { 0. } else { captured.position },
+                    paused: true
+                })
+            );
+        }
     }
 }

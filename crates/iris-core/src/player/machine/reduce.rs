@@ -253,7 +253,16 @@ impl PlayerMachine {
                     self.set_eof_paused(true);
                 }
             }
+            SessionEvent::AudioParameters(parameters) => {
+                self.state.audio_parameters.clone_from(parameters);
+            }
+            SessionEvent::AudioBitrate(bitrate) => {
+                self.state.audio_parameters.bitrate = *bitrate;
+            }
             SessionEvent::Audio(v) => {
+                if self.state.audio != *v {
+                    self.state.audio_parameters = Default::default();
+                }
                 self.state.audio.clone_from(v);
                 if self.state.tracks.is_empty() {
                     if let MediaSourceState::Loaded { dirty, .. } = &mut self.source {
@@ -373,6 +382,8 @@ fn property_coalesce_slot(event: &SessionEvent) -> Option<u8> {
         SessionEvent::Seekable(_) => Some(24),
         SessionEvent::SubTextChanged(_) => Some(25),
         SessionEvent::VideoCodec(_) => Some(26),
+        SessionEvent::AudioBitrate(_) => Some(27),
+        SessionEvent::AudioParameters(_) => Some(28),
         // Lifecycle barriers (`Loaded`, `Ended`, `Paused`, `Seek`, `CommandReply`,
         // `Hardware`, `Audio`, `SubtitleTrack`, `Reconfigured`, `QueueOverflow`, `Error`)
         // preserve exact ordering and are never coalesced across.

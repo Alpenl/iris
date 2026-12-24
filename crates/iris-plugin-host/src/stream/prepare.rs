@@ -67,6 +67,9 @@ pub struct Playback {
     pub variants: Vec<iris_api::StreamVariant>,
     pub active_variant: Option<String>,
     pub(crate) notice_lease: Option<Reservation>,
+    pub details: Option<Box<iris_api::v2::source::MediaDetails>>,
+    pub default_start: Option<iris_api::v2::source::PlaybackStart>,
+    pub playlist_index: Option<u32>,
 }
 
 impl iris_core::player::ScopedStream for Playback {
@@ -557,6 +560,9 @@ impl Preparation {
             variants: spec.variants.clone(),
             active_variant: spec.active_variant.clone(),
             notice_lease: None,
+            details: None,
+            default_start: None,
+            playlist_index: None,
         })
     }
 }

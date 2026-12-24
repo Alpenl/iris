@@ -145,11 +145,14 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
         ok: vec![HostCommand::ProvideSourcePage {
             request_id: Id(999_999_991),
             page: Box::new(SourcePage {
+                revision: None,
                 source_id: "slow".into(),
                 folder_id: None,
                 parent_id: None,
                 title: "Stale Cloud Page".into(),
                 entries: vec![SourceEntry {
+                    playback_id: None,
+                    details: None,
                     id: "ghost".into(),
                     name: "GhostEntry.mp4".into(),
                     kind: SourceEntryKind::Video,
@@ -570,7 +573,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         other => panic!("expected EndOfList, got {other:?}"),
     }
     assert_eq!(
-        rig.catalog.extend_queue_from_catalog(),
+        rig.catalog.extend_queue_from_catalog(&rig.plugins),
         2,
         "folders skipped when extending queue from catalog"
     );
@@ -696,6 +699,9 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
             ok: vec![HostCommand::ResolveStream {
                 request_id: Id(999_999_991),
                 media: Box::new(ResolvedMedia {
+                    details: None,
+                    playlist_index: None,
+                    default_start: None,
                     stream: StreamSpec {
                         source_id: Some("feed".into()),
                         entry_id: Some(entry_id.into()),
@@ -730,6 +736,8 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
     };
     let two_ep_playlist = vec![
         PlaylistEntry {
+            details: None,
+            variants: Vec::new(),
             source_id: "feed".into(),
             entry_id: "ep1".into(),
             title: "EP1".into(),
@@ -738,6 +746,8 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
             subtitle: None,
         },
         PlaylistEntry {
+            details: None,
+            variants: Vec::new(),
             source_id: "feed".into(),
             entry_id: "ep2".into(),
             title: "EP2".into(),
@@ -747,6 +757,8 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         },
     ];
     let solo_playlist = vec![PlaylistEntry {
+        details: None,
+        variants: Vec::new(),
         source_id: "feed".into(),
         entry_id: "ep9".into(),
         title: "Solo".into(),
@@ -855,8 +867,24 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
             Instant::now(),
         )
     });
-    wait_until("playlist committed on resolve", || {
-        let _ = rig.poll(Instant::now());
+    let confirm_load =
+        |rig: &mut CatalogRig| {
+            let out = rig.poll(Instant::now());
+            if out.effects.iter().any(|effect| {
+                matches!(effect, crate::plugins::PluginSideEffect::MediaOpenSucceeded)
+            }) {
+                let mut report = crate::playback::PlaybackEventReport::default();
+                report.changes.loaded = true;
+                rig.player.loaded = true;
+                let item = rig
+                    .plugins
+                    .confirm_new_stream_item(&rig.player, &mut report)
+                    .expect("source selection must be confirmed");
+                rig.catalog.confirm_stream_item(item);
+            }
+        };
+    wait_until("playlist committed after load", || {
+        confirm_load(&mut rig);
         rig.plugins.playlist().len() == 2
     });
     let ep2_uri = MediaUri::Plugin {
@@ -905,8 +933,8 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
             Instant::now(),
         )
     });
-    wait_until("single-item playlist committed on resolve", || {
-        let _ = rig.poll(Instant::now());
+    wait_until("single-item playlist committed after load", || {
+        confirm_load(&mut rig);
         rig.plugins.playlist().len() == 1 && !rig.plugins.has_pending_resolve()
     });
     let solo_uri = MediaUri::Plugin {
@@ -915,6 +943,8 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         entry_id: "ep9".into(),
     };
     assert!(!rig.plugins.can_step_playlist(Some(&solo_uri), 1));
+    // Unrelated browser rows do not enable Next on a one-item source.
+    assert!(!rig.catalog.can_step_media(&rig.plugins, Some(&solo_uri), 1));
     for shuffle in [false, true] {
         assert!(matches!(
             rig.catalog.step(
@@ -2063,4 +2093,168 @@ fn capture_sort_source_switch_bookmark_local_browse_close_and_queue_return_guard
     assert!(rig.catalog.remove_queue_uri(&q_item));
     assert!(rig.catalog.queue_return_anchor().is_none());
     assert!(rig.catalog.queue_played().is_empty());
+}
+
+#[test]
+fn replace_checked_preserves_live_and_disk_state_on_stale_private_or_corrupt_input() {
+    use crate::catalog::QueueReplaceError;
+    use crate::sidebar_pages::{PlaylistView, PlaylistVirtualRow};
+
+    let mut rig = CatalogRig::new("queue-atomic");
+    let path = rig.data_dir().join("queue.json");
+    let item = |name: &str| QueueItem::new(MediaUri::Local(PathBuf::from(name)), name, Kind::Audio);
+    let rev = rig.catalog.queue().revision();
+    assert_eq!(
+        rig.catalog
+            .replace_queue_checked(rev, vec![item("a"), item("b"), item("a")]),
+        Ok(2)
+    );
+    let original = std::fs::read(&path).unwrap();
+    let key = PlaylistView::new(&rig.catalog, &rig.plugins, None)
+        .row_key(PlaylistVirtualRow::Queue { queue_index: 0 })
+        .unwrap();
+    let current = rig.catalog.queue().revision();
+    assert_eq!(
+        rig.catalog.replace_queue_checked(rev, vec![item("late")]),
+        Err(QueueReplaceError::Stale)
+    );
+    assert_eq!(
+        rig.catalog.replace_queue_checked(current, vec![]),
+        Err(QueueReplaceError::Empty)
+    );
+    let private = QueueItem::new(
+        MediaUri::HttpUrl("https://example.com/song?token=x".into()),
+        "secret",
+        Kind::Audio,
+    );
+    assert!(matches!(
+        rig.catalog
+            .replace_queue_checked(current, vec![item("new"), private]),
+        Err(QueueReplaceError::Store(_))
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(PlaylistView::new(&rig.catalog, &rig.plugins, None).matches_row(&key));
+    rig.catalog.sync_queue_privacy(true);
+    assert_eq!(
+        rig.catalog
+            .replace_queue_checked(rig.catalog.queue().revision(), vec![item("private")]),
+        Ok(1)
+    );
+    rig.catalog.sync_queue_privacy(false);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(!PlaylistView::new(&rig.catalog, &rig.plugins, None).matches_row(&key));
+    std::fs::write(&path, b"{bad").unwrap();
+    let before = rig.catalog.queue().revision();
+    assert!(matches!(
+        rig.catalog.replace_queue_checked(before, vec![item("c")]),
+        Err(QueueReplaceError::Store(_))
+    ));
+    assert_eq!(rig.catalog.queue().revision(), before);
+    assert_eq!(rig.catalog.queue().items(), &[item("a"), item("b")]);
+    assert_eq!(std::fs::read(&path).unwrap(), b"{bad");
+}
+
+#[test]
+fn displayed_shuffle_slots_are_read_only_and_survive_cut_in_and_previous() {
+    use crate::sidebar_pages::{PlaylistView, PlaylistVirtualRow};
+    use iris_core::settings::OnEof;
+    let mut rig = CatalogRig::new("queue-shuffle-projection");
+    let dir = rig.dir.0.join("series");
+    std::fs::create_dir_all(&dir).unwrap();
+    for n in 1..=6 {
+        std::fs::write(dir.join(format!("{n}.mp4")), b"fixture").unwrap();
+    }
+    let scan = library::scan_local_or_share(&dir);
+    let current = MediaUri::Local(dir.join("1.mp4"));
+    rig.catalog.set_local_directory(
+        LocalDirectory {
+            folder: Some(dir),
+            entries: scan.entries,
+            subfolders: Vec::new(),
+        },
+        &rig.plugins,
+        Some(&current),
+        current.as_local_path(),
+    );
+    let order = rig.catalog.play_source_shuffle().order();
+    let items = rig.catalog.play_source_view(None).unwrap().1;
+    let anchor = items[order[1]].uri.clone();
+    let next_source = items[order[2]].uri.clone();
+    rig.catalog.select_playlist_source(anchor.clone());
+    // The same URI can appear in both lists. Explicit source selection owns the anchor.
+    for uri in [
+        anchor.clone(),
+        MediaUri::Local("x".into()),
+        MediaUri::Local("y".into()),
+    ] {
+        rig.catalog
+            .push_queue_item(QueueItem::new(uri, "same", Kind::Audio));
+    }
+    let next = rig.catalog.queue().get(2).unwrap().clone();
+    assert_eq!(
+        rig.catalog.insert_queue_next(Some(&anchor), next.clone()),
+        0
+    );
+    assert_eq!(rig.catalog.queue().get(0), Some(&next));
+    rig.catalog.set_queue_order(QueueOrder::Shuffle);
+    let round = rig.catalog.play_source_shuffle().clone();
+    let rev = rig.catalog.queue().revision();
+    let mut queue = Vec::new();
+    for _ in 0..2 {
+        let view =
+            PlaylistView::with_mode(&rig.catalog, &rig.plugins, Some(&anchor), OnEof::Shuffle);
+        assert!(view.current_queue_index().is_none());
+        assert!(view.played_source_range().is_empty());
+        assert_eq!(
+            view.row_key(PlaylistVirtualRow::Source {
+                source_index: view.upcoming_range().start
+            })
+            .unwrap()
+            .uri(),
+            &next_source
+        );
+        queue = (0..view.queue_len())
+            .map(|slot| {
+                let ix = view.queue_index(slot).unwrap();
+                assert_eq!(view.flat_row_index_for_queue(ix, true), Some(3 + slot));
+                view.queue_item_by_index(ix).unwrap().uri.clone()
+            })
+            .collect();
+    }
+    assert_eq!(rig.catalog.play_source_shuffle(), &round);
+    assert_eq!(rig.catalog.queue().revision(), rev);
+    let step = |rig: &mut CatalogRig, cur: &MediaUri, delta| match rig.catalog.step(
+        &mut rig.plugins,
+        &mut rig.player,
+        &rig.settings,
+        Some(cur),
+        StepOptions {
+            delta,
+            wrap: true,
+            shuffle: true,
+        },
+        Instant::now(),
+    ) {
+        StepAction::OpenMediaUri { uri, .. } => uri,
+        StepAction::OpenCatalogItem(item) => item.uri,
+        other => panic!("expected navigation, got {other:?}"),
+    };
+    assert_eq!(step(&mut rig, &anchor, 1), queue[0]);
+    assert_eq!(step(&mut rig, &queue[0], 1), queue[1]);
+    assert_eq!(step(&mut rig, &queue[1], -1), queue[0]);
+    assert_eq!(step(&mut rig, &queue[0], -1), anchor);
+    let mut cur = anchor;
+    for uri in queue {
+        cur = step(&mut rig, &cur, 1);
+        assert_eq!(cur, uri);
+    }
+    assert_eq!(step(&mut rig, &cur, 1), next_source);
+    let view = PlaylistView::with_mode(
+        &rig.catalog,
+        &rig.plugins,
+        Some(&next_source),
+        OnEof::Shuffle,
+    );
+    assert_eq!(view.played_source_range(), 1..2);
+    assert!(!view.source_row(0).unwrap().watched);
 }

@@ -1,6 +1,7 @@
 //! Viewport-owned playback session, structured `loadfile_with_options` dispatch,
 //! and explicit `PlayerMachine` state transitions.
 
+mod audio;
 mod backend;
 mod enhance;
 mod events;
@@ -37,6 +38,9 @@ use crate::settings::DEFAULT_SUB_SCALE;
 use crate::settings::Settings;
 use iris_base::net::http_client::{origin_headers, validate_stream_url};
 
+pub use audio::{
+    AudioAnalysisFrame, AudioAnalysisMode, AudioLevel, AudioParameters, SPECTRUM_EDGES_HZ,
+};
 pub use enhance::ExternalTrack;
 pub use inspect::{
     PhotoFormat, PlaybackSnapshotInput, format_audio_codec_label, format_container_label,
@@ -57,7 +61,7 @@ pub use preview::{
 pub use recovery::{ActiveVideoTrack, ActiveVideoTrackRequest, VideoRecoveryHandle};
 #[doc(hidden)]
 pub use relay::fuzz_hls;
-pub use scoped::{ScopedAttachment, ScopedPlayback, ScopedStream, StreamProfile};
+pub use scoped::{ScopedAttachment, ScopedPlayback, ScopedStart, ScopedStream, StreamProfile};
 pub use time_parse::parse_jump_timestamp;
 
 /// Validated CPU preview LUT filter provider (decoupled from plugin file/artifact internals).
@@ -179,6 +183,8 @@ pub struct Session {
     mpv: Arc<Mpv>,
     mpv_has_zlib: bool,
     event_pump: backend::EventPump,
+    analysis_mode: AudioAnalysisMode,
+    next_analysis_id: u64,
     event_rx: RefCell<Option<UnboundedReceiver<SessionUpdate>>>,
     receipts: CommandReceipts,
     relay_budget: relay::RelayWorkerBudget,
@@ -221,6 +227,8 @@ impl Session {
             mpv,
             mpv_has_zlib,
             event_pump,
+            analysis_mode: AudioAnalysisMode::Off,
+            next_analysis_id: audio::OBSERVER_BASE,
             event_rx: RefCell::new(Some(event_rx)),
             machine: PlayerMachine::new(receipts.clone()),
             enhancements: PluginEnhancements::new(receipts.clone()),
@@ -353,6 +361,7 @@ impl Session {
     }
 
     pub(super) fn finish_transition_to_idle(&mut self, ended_now: bool) {
+        self.set_audio_analysis_mode(AudioAnalysisMode::Off);
         self.machine.transition_to_idle(ended_now);
         self.event_pump.set_relay(Default::default());
         self.event_pump.set_scoped(scoped::empty_scoped());

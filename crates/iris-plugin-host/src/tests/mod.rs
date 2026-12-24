@@ -13,6 +13,8 @@ mod wat_abi;
 #[test]
 fn catalog_item_maps_v2_source_entry_fields() {
     let entry = SourceEntry {
+        playback_id: None,
+        details: None,
         id: "ep1".into(),
         name: "Episode 1".into(),
         kind: SourceEntryKind::Video,

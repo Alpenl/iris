@@ -1197,6 +1197,12 @@ impl WindowShell {
                 }).collect::<Vec<_>>().join(",");
                 eprintln!("[iris/control] workbench-components [{rows}]");
             }
+            "workbench-playback" => {
+                eprintln!(
+                    "[iris/control] workbench-playback {}",
+                    self.debug_media_views()
+                );
+            }
             "workbench-subtitle" => {
                 let wb = self.app.active_custom_workbench();
                 let translators = self

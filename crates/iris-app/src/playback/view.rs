@@ -78,6 +78,13 @@ impl<'a, S: SessionPort> PlaybackView<'a, S> {
         self.session.state()
     }
 
+    pub fn audio_analysis_frame(&self) -> Option<iris_core::player::AudioAnalysisFrame> {
+        if self.privacy_mode {
+            return None;
+        }
+        self.session.audio_analysis_frame()
+    }
+
     pub fn is_loaded(&self) -> bool {
         self.session.is_loaded()
     }
