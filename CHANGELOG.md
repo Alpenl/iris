@@ -6,6 +6,7 @@ All notable changes to Iris are documented in this file.
 
 - Keep scrolling comments on the display refresh cadence when the player stays visible behind another active window or in low power mode.
 - Return keyboard shortcuts to the player when leaving sidebar search or opening a result. Keep the filter text and show the caret only while editing.
+- Show plugin covers on sidebar folder rows, in a portrait slot for posters. Badges and actions move below the title, so long names stay readable.
 
 ## [v0.0.60] — 2026-12-24
 
