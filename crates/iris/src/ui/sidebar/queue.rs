@@ -9,9 +9,16 @@ use gpui::{
 };
 use iris_app::sidebar_pages::PlaylistRowKey;
 
-pub(in crate::ui::sidebar) struct QueueDrag {
+#[derive(Clone)]
+enum DragOrigin {
+    Catalog(MediaUri),
+    Queue(PlaylistRowKey),
+}
+
+#[derive(Clone)]
+struct QueueDrag {
     item: QueueItem,
-    row: MediaUri,
+    origin: DragOrigin,
     window: u64,
     epoch: u64,
 }
@@ -36,32 +43,81 @@ pub(in crate::ui::sidebar) fn draggable(
     row_uri: &MediaUri,
     m: &WindowShell,
 ) -> gpui::Stateful<gpui::Div> {
+    drag_row(row, item, DragOrigin::Catalog(row_uri.clone()), m)
+}
+
+fn drag_row(
+    row: gpui::Stateful<gpui::Div>,
+    item: QueueItem,
+    origin: DragOrigin,
+    m: &WindowShell,
+) -> gpui::Stateful<gpui::Div> {
     let drag = QueueDrag {
         item,
-        row: row_uri.clone(),
+        origin,
         window: m.window_id,
         epoch: m.app.privacy_epoch(),
     };
-    row.on_drag(drag, |data, _, _, cx| {
-        cx.new(|_| QueueDrag {
-            item: data.item.clone(),
-            row: data.row.clone(),
-            window: data.window,
-            epoch: data.epoch,
-        })
-    })
+    row.on_drag(drag, |data, _, _, cx| cx.new(|_| data.clone()))
+}
+
+pub(super) fn queue_row(
+    row: gpui::Stateful<gpui::Div>,
+    model: &gpui::Entity<WindowShell>,
+    m: &WindowShell,
+    item: &QueueItem,
+    key: &PlaylistRowKey,
+    next: Option<PlaylistRowKey>,
+    t: ThemeTokens,
+) -> gpui::Stateful<gpui::Div> {
+    // Both halves resolve to a boundary in visible (possibly shuffled) order.
+    // Absolute hitboxes keep the list height fixed while showing the insertion line.
+    let half = || div().absolute().left_0().right_0().h(gpui::relative(0.5));
+    drag_row(row, item.clone(), DragOrigin::Queue(key.clone()), m)
+        .relative()
+        .child(drop_target(
+            half().top_0().id("before"),
+            model,
+            Some(key.clone()),
+            false,
+            t,
+        ))
+        .child(drop_target(
+            half().bottom_0().id("after"),
+            model,
+            next,
+            true,
+            t,
+        ))
 }
 
 pub(in crate::ui) fn drop_zone(
     row: gpui::Stateful<gpui::Div>,
     model: &gpui::Entity<WindowShell>,
-    before: Option<PlaylistRowKey>,
     t: ThemeTokens,
 ) -> gpui::Stateful<gpui::Div> {
+    drop_target(row, model, None, true, t)
+}
+
+fn drop_target(
+    row: gpui::Stateful<gpui::Div>,
+    model: &gpui::Entity<WindowShell>,
+    before: Option<PlaylistRowKey>,
+    after: bool,
+    t: ThemeTokens,
+) -> gpui::Stateful<gpui::Div> {
+    let line = move |style: gpui::StyleRefinement| {
+        if after {
+            style.border_b_2()
+        } else {
+            style.border_t_2()
+        }
+        .border_color(t.accent)
+    };
     let anchor = before.clone();
 
-    row.drag_over::<gpui::ExternalPaths>(move |s, _, _, _| s.border_t_2().border_color(t.accent))
-        .drag_over::<QueueDrag>(move |s, _, _, _| s.border_t_2().border_color(t.accent))
+    row.drag_over::<gpui::ExternalPaths>(move |s, _, _, _| line(s))
+        .drag_over::<QueueDrag>(move |s, _, _, _| line(s))
         .on_drop(model_listener(
             model,
             move |this, ev: &gpui::ExternalPaths, _, cx| {
@@ -71,13 +127,26 @@ pub(in crate::ui) fn drop_zone(
         ))
         .on_drop(model_listener(
             model,
-            move |this, drag: &QueueDrag, _, cx| {
+            move |this, drag: &QueueDrag, window, cx| {
                 cx.stop_propagation();
                 if !this.has_active_modal()
                     && this.window_id == drag.window
                     && this.app.privacy_epoch() == drag.epoch
                 {
-                    this.add_queue_items(QueueInput::Catalog(drag), before.as_ref(), cx);
+                    match &drag.origin {
+                        DragOrigin::Catalog(row) => this.add_queue_items(
+                            QueueInput::Catalog(&drag.item, row),
+                            before.as_ref(),
+                            cx,
+                        ),
+                        DragOrigin::Queue(key) => {
+                            if this.app.move_queue_before(key, before.as_ref()) {
+                                this.clamp_playlist_focus();
+                                this.broadcast_queue_changed_now(Some(window), cx);
+                                this.notify_ui(cx);
+                            }
+                        }
+                    }
                 }
             },
         ))
@@ -91,7 +160,7 @@ use iris_core::catalog::QueueItem;
 use iris_core::media_uri::MediaUri;
 
 enum QueueInput<'a> {
-    Catalog(&'a QueueDrag),
+    Catalog(&'a QueueItem, &'a MediaUri),
     Paths(Vec<QueueItem>),
 }
 
@@ -228,15 +297,15 @@ impl WindowShell {
         let anchor = before.map(PlaylistRowKey::uri);
         let queue = self.catalog().queue();
         let queued = match &input {
-            QueueInput::Catalog(drag) => queue.position_of(&drag.item.uri).is_some(),
+            QueueInput::Catalog(item, _) => queue.position_of(&item.uri).is_some(),
             QueueInput::Paths(items) => {
                 !items.is_empty() && items.iter().all(|i| queue.position_of(&i.uri).is_some())
             }
         };
         let (added, auto_open) = match input {
-            QueueInput::Catalog(drag) => {
+            QueueInput::Catalog(item, row) => {
                 self.app
-                    .insert_catalog_queue_item(drag.item.clone(), &drag.row, anchor, idle)
+                    .insert_catalog_queue_item(item.clone(), row, anchor, idle)
             }
             QueueInput::Paths(items) => self.app.insert_queue_items(items, anchor, idle),
         };

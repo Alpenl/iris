@@ -2056,8 +2056,7 @@ fn capture_sort_source_switch_bookmark_local_browse_close_and_queue_return_guard
         rig.catalog
             .push_queue_item(QueueItem::new(q_item.clone(), "CutIn", Kind::Video,))
     );
-    rig.catalog
-        .begin_queue_cut_in(&rig.plugins, Some(&solo_uri));
+    rig.catalog.begin_queue_cut_in(&rig.plugins, &solo_uri);
     assert_eq!(rig.catalog.queue_return_anchor(), Some(&solo_uri));
     // Solo local folder + single-item cut-in queue: no next item after `q_item`!
     assert!(
@@ -2088,7 +2087,7 @@ fn capture_sort_source_switch_bookmark_local_browse_close_and_queue_return_guard
         rig.catalog
             .push_queue_item(QueueItem::new(q_item.clone(), "CutIn", Kind::Video,))
     );
-    rig.catalog.begin_queue_cut_in(&rig.plugins, Some(&u1));
+    rig.catalog.begin_queue_cut_in(&rig.plugins, &u1);
     assert!(rig.catalog.can_step_media(&rig.plugins, Some(&q_item), 1));
     assert!(rig.catalog.remove_queue_uri(&q_item));
     assert!(rig.catalog.queue_return_anchor().is_none());

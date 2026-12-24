@@ -262,7 +262,6 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         );
 
         let mut eof_outcome = EofOutcome::None;
-        let mut eof_natural_settle = false;
         if saw_ended_now && !was_ended && !media_load_pending && !scoped_released && ended {
             let valid_av = matches!(kind, Some(Kind::Video | Kind::Audio))
                 && !self.session.state().is_live
@@ -283,7 +282,6 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             } else {
                 changes.ended_settled = true;
                 eof_outcome = EofOutcome::SaveAndSettle;
-                eof_natural_settle = valid_av && !loop_file && !user_seek_at_eof;
             }
         }
 
@@ -379,7 +377,6 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             sleep_prevent_active,
             now_playing_updated,
             eof_outcome,
-            eof_natural_settle,
             osd_messages,
             completed_screenshots,
             error_code,

@@ -334,7 +334,7 @@ impl WindowShell {
                 }
                 PlaylistEdit::Play => {
                     let item = view.queue_item_by_index(queue_index).unwrap().clone();
-                    self.app.begin_queue_cut_in();
+                    self.app.select_manual_queue();
                     self.open_media_uri(&item.uri, Some(item.title), cx);
                 }
             },
@@ -509,7 +509,7 @@ pub(super) fn render_playlist_page(
         .track_scroll(queue_scroll)
         .size_full();
 
-    super::queue::drop_zone(div().id("playlist-drop"), model, None, t)
+    super::queue::drop_zone(div().id("playlist-drop"), model, t)
         .w_full()
         .flex_1()
         .min_h_0()
@@ -771,7 +771,15 @@ fn render_queue_row(
             )
         });
     let row = if ctx.guard.is_none() {
-        super::queue::drop_zone(row, ctx.model, Some(key.clone()), t)
+        super::queue::queue_row(
+            row,
+            ctx.model,
+            ctx.m,
+            item,
+            &key,
+            ctx.view.queue_key_at_slot(slot + 1),
+            t,
+        )
     } else {
         row
     };

@@ -173,7 +173,8 @@ def check_playlist_drop(session, movie):
     queue = session.private_dir / "queue.json"
     expected = []
     # Blank space appends. The first queue row follows Now Playing and the queue heading.
-    for name, y in (("first clip.mp4", 315), ("second clip.mp4", 246)):
+    for name, y, index in (("first clip.mp4", 315, 0), ("second clip.mp4", 224, 0),
+                           ("third clip.mp4", 272, 2)):
         path = session.private_dir / name
         shutil.copyfile(movie, path)
         for phase in ("start", "move", "submit"):
@@ -181,13 +182,34 @@ def check_playlist_drop(session, movie):
             check(reply(session, f"drop-file {phase} {x} {y}{suffix}") == "ok", phase)
             if phase != "submit":
                 time.sleep(0.1)
-        expected.insert(0, name)
+        expected.insert(index, name)
         wait(session.query_ui_line, lambda line: f"queue={len(expected)} " in line, "drop into playlist")
         check(len(json.loads(reply(session, "windows"))) == 1, "playlist drop opened another window")
         check(session.get_prop("pause") == "yes", "playlist drop interrupted playback")
         saved = [item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]]
         check(saved == expected, f"unexpected queue order {saved}")
-    return {"queue": expected, "windows": 1}
+    # Move the first row after the last row and back, without playing it.
+    for start, end, offset in ((224, 304, -1), (296, 224, 1)):
+        for command, y in (("drag-start", start), ("drag-move", start + 6),
+                           ("drag-move", end), ("drag-end", end)):
+            check(reply(session, f"{command} {x} {y}") != "failed", command)
+            time.sleep(0.08)
+        expected = expected[-offset:] + expected[:-offset]
+        saved = [item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]]
+        check(saved == expected, f"unexpected order after drag {saved}")
+        check(session.get_prop("pause") == "yes", "reorder interrupted playback")
+    # Select the last row while the source is active. Let the file reach EOF
+    # naturally, then verify the manual queue did not become a cut-in.
+    reply(session, f"click {x} 296")
+    last = session.private_dir / expected[-1]
+    wait(lambda: session.media_is_ready(last), bool, "manual queue selection")
+    check(reply(session, "mpv seek 99 absolute+exact").endswith(" ok"), "seek near end")
+    check(reply(session, "mpv set pause no").endswith(" ok"), "resume queue playback")
+    wait(lambda: session.get_prop("eof-reached"), lambda value: value == "yes", "natural queue end")
+    wait(lambda: session.query_ui_line(), lambda line: "queue=3 " in line, "preserved manual queue")
+    check([item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]] == expected,
+          "last row removed at EOF")
+    return {"queue": expected, "windows": 1, "manual_eof": True}
 
 
 def check_search_focus(session):

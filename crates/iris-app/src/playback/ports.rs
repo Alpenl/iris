@@ -502,9 +502,6 @@ pub struct PlaybackEventReport {
     /// `Some(Some(info))` updates OS Now Playing, `Some(None)` clears it, `None` keeps prior state (throttled).
     pub now_playing_updated: Option<Option<NowPlayingSnapshot>>,
     pub eof_outcome: EofOutcome,
-    /// `true` when `EofOutcome::SaveAndSettle` came from a natural, unsuppressed `OnEof::Pause`
-    /// end-of-file (not suppressed by scrub/seek, frame-step, live/photo, or `loop-file`).
-    pub eof_natural_settle: bool,
     pub osd_messages: Vec<String>,
     pub completed_screenshots: Vec<CompletedScreenshot>,
     pub error_code: Option<i32>,

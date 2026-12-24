@@ -2063,7 +2063,6 @@ fn eof_outcome_covers_all_five_modes_scrub_seek_live_duration_guards_and_replay_
         t0,
     );
     assert_eq!(r_drag_release.eof_outcome, EofOutcome::SaveAndSettle);
-    assert!(!r_drag_release.eof_natural_settle);
 
     scrub_ctrl.session_mut().state.ended = false;
     scrub_ctrl.seek_percent(50.0, true).unwrap();
@@ -2112,7 +2111,6 @@ fn eof_outcome_covers_all_five_modes_scrub_seek_live_duration_guards_and_replay_
         t0,
     );
     assert_eq!(r_cross_batch.eof_outcome, EofOutcome::SaveAndSettle);
-    assert!(!r_cross_batch.eof_natural_settle);
 
     let mut step_ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
     let _ = step_ctrl.frame_step(true);
@@ -2134,7 +2132,6 @@ fn eof_outcome_covers_all_five_modes_scrub_seek_live_duration_guards_and_replay_
         t0,
     );
     assert_eq!(r_frame_eof.eof_outcome, EofOutcome::SaveAndSettle);
-    assert!(!r_frame_eof.eof_natural_settle);
 }
 
 fn episode(resume: f64) -> PlaybackOrchestrator<FakeSession> {
@@ -2224,7 +2221,6 @@ fn folder_skip_outro_waits_for_real_eof_and_obeys_every_mode_once() {
         assert_eq!(report.eof_outcome, EofOutcome::None);
         let report = episode_tick(&mut ctrl, mode, vec![SessionEvent::Ended(true)]);
         let expected = if mode == OnEof::Pause {
-            assert!(report.eof_natural_settle);
             EofOutcome::SaveAndSettle
         } else {
             EofOutcome::SaveAndStepNext {

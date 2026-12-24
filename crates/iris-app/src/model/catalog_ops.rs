@@ -123,7 +123,6 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub(super) fn record_opened_item(&mut self) {
-        self.queue_stop_after_current = false;
         let (cur_uri, share_identity, title) = {
             let session = self.playback.session();
             (
@@ -254,18 +253,29 @@ impl<S: SessionPort> AppModel<S> {
         )
     }
 
-    /// Before a queued row is opened from the 播放列表 page: when a source item is
-    /// playing, the queue cuts in and hands back to that source's next item afterwards.
-    pub fn begin_queue_cut_in(&mut self) {
-        let cur = self
-            .playback
-            .pending_path()
-            .map(Path::to_path_buf)
-            .map(MediaUri::Local)
-            .or_else(|| self.playback.session().current_media_uri());
-        if cur.is_some() {
-            self.catalog.begin_queue_cut_in(&self.plugins, cur.as_ref());
-        }
+    /// Explicit playback selects the manual list, even when the same URI
+    /// is also a source row or was playing as a temporary interruption.
+    pub fn select_manual_queue(&mut self) {
+        self.catalog.select_manual_queue();
+    }
+
+    pub fn move_queue_before(
+        &mut self,
+        source: &crate::sidebar_pages::PlaylistRowKey,
+        before: Option<&crate::sidebar_pages::PlaylistRowKey>,
+    ) -> bool {
+        let view = self.playlist_view();
+        let Some(from) = view.queue_row_slot(source) else {
+            return false;
+        };
+        let boundary = match before {
+            Some(key) => match view.queue_row_slot(key) {
+                Some(slot) => slot,
+                None => return false,
+            },
+            None => view.queue_len(),
+        };
+        self.move_queue_slot(from, boundary - usize::from(from < boundary))
     }
 
     pub fn select_playlist_source(&mut self, uri: MediaUri) {
@@ -595,7 +605,7 @@ impl<S: SessionPort> AppModel<S> {
             .catalog
             .replace_queue_from_visit(&self.plugins, visit, expected_revision);
         if result.is_ok() {
-            self.queue_stop_after_current = false;
+            self.queue_pause_after_each = false;
         }
         self.finish_visit_queue_edit(result.map(|_| ()))
     }
@@ -630,12 +640,12 @@ impl<S: SessionPort> AppModel<S> {
         items: Vec<QueueItem>,
     ) -> Result<usize, crate::catalog::QueueReplaceError> {
         let count = self.catalog.replace_queue_checked(expected, items)?;
-        self.queue_stop_after_current = false;
+        self.queue_pause_after_each = false;
         Ok(count)
     }
 
     pub fn clear_queue(&mut self) {
-        self.queue_stop_after_current = false;
+        self.queue_pause_after_each = false;
         self.catalog.clear_queue();
         self.save_queue_if_allowed();
     }
@@ -668,7 +678,7 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn set_queue_order(&mut self, order: QueueOrder) -> WorkbenchDomainChanges {
-        self.queue_stop_after_current = false;
+        self.queue_pause_after_each = false;
         self.catalog.set_queue_order(order);
         self.save_queue_if_allowed();
         if self.is_queue_active_for_current() {
@@ -679,7 +689,7 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn cycle_queue_order(&mut self) -> (QueueOrder, WorkbenchDomainChanges) {
-        self.queue_stop_after_current = false;
+        self.queue_pause_after_each = false;
         let next = self.catalog.cycle_queue_order();
         self.save_queue_if_allowed();
         let wb = if self.is_queue_active_for_current() {
@@ -694,7 +704,7 @@ impl<S: SessionPort> AppModel<S> {
         let removed = self.catalog.remove_queue_at(ix);
         if removed.is_some() {
             if self.catalog.queue().is_empty() {
-                self.queue_stop_after_current = false;
+                self.queue_pause_after_each = false;
             }
             self.save_queue_if_allowed();
         }
@@ -705,7 +715,7 @@ impl<S: SessionPort> AppModel<S> {
         let removed = self.catalog.remove_queue_uri(uri);
         if removed {
             if self.catalog.queue().is_empty() {
-                self.queue_stop_after_current = false;
+                self.queue_pause_after_each = false;
             }
             self.save_queue_if_allowed();
         }

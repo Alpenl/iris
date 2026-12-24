@@ -847,7 +847,7 @@ impl<S: SessionPort> AppModel<S> {
             // A private video's folder stays private until another public open.
             self.playback.forget_folder_skip();
             if !self.is_queue_active_for_current() {
-                self.queue_stop_after_current = false;
+                self.queue_pause_after_each = false;
             }
         }
     }
