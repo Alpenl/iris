@@ -595,7 +595,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "MPV_LIB_DIR=$env:RUNNER_TEMP\media-sdk\prefix\lib" >> $env:GITHUB_ENV
           "$env:RUNNER_TEMP\media-sdk\prefix\bin" >> $env:GITHUB_PATH
-      - name: Compile Windows thumbnail provider with release command search policy
+      - name: Check Windows thumbnail registration with release command search policy
         if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         shell: python {0}
         env:
@@ -603,10 +603,12 @@ jobs:
         run: |
           import os, runpy, tempfile
           from pathlib import Path
-          thumbnails = runpy.run_path("scripts/release/thumbnails.py")
+          probe = runpy.run_path("scripts/probes/windows_thumbnail/run.py")
           prefix = Path(os.environ["RUNNER_TEMP"]) / "media-sdk" / "prefix"
           with tempfile.TemporaryDirectory(prefix="Iris thumbnails ") as output:
-              thumbnails["windows"](prefix, Path(output), dict(os.environ))
+              root = Path(output).resolve()
+              with probe["registration"](root, *probe["build_probe"](prefix, root)):
+                  pass
       - if: needs.changes.outputs.docs_only != 'true'
         run: python -B scripts/check-project.py
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'

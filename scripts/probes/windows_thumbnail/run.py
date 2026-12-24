@@ -95,8 +95,31 @@ def registration(out, clsid, suffix):
             failure = subprocess.run([out / thumbnails.CONTROL, "enable"], timeout=12)
             require(failure.returncode == 1 and not exists(base, com) and not exists(base, keys[0]),
                     "failed enable did not roll back")
+            failure = subprocess.run([out / thumbnails.CONTROL, "prefer"], timeout=12)
+            require(failure.returncode == 1 and not exists(base, com) and not exists(base, keys[0])
+                    and winreg.QueryValue(base, keys[1]) == other, "failed preference did not roll back")
         finally:
             moved.rename(template)
+        # All formats occupied, as in #335. Normal enable must not take
+        # ownership. An explicit preference survives sync and is reversible.
+        bind(keys[0])
+        bind(keys[2])
+        control("status", "blocked")
+        control("enable", "blocked")
+        control("prefer", "on")
+        control("sync", "on")
+        require(all(winreg.QueryValue(base, k).lower() == f"{{{clsid}}}" for k in keys),
+                "explicit preference did not bind Iris")
+        newer = "{" + str(uuid.uuid4()) + "}"
+        with winreg.OpenKey(base, keys[2], 0, winreg.KEY_WRITE) as key:
+            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, newer)
+        control("sync", "partial")
+        control("disable", "off")
+        require([winreg.QueryValue(base, k) for k in keys] == [other, other, newer],
+                "disable lost the original or subsequent provider")
+        require(not exists(base, com), "preference left COM server registered")
+        for k in (keys[0], keys[2]):
+            remove(base, k)
         control("enable", "partial")
         require(winreg.QueryValue(base, keys[1]) == other, "replaced existing handler")
         active = winreg.QueryValue(base, server)
@@ -117,6 +140,7 @@ def registration(out, clsid, suffix):
         # An unrecognized binding must not block revocation elsewhere.
         with winreg.OpenKey(base, keys[1], 0, winreg.KEY_WRITE) as key:
             winreg.SetValueEx(key, "", 0, winreg.REG_BINARY, b"unknown")
+        control("prefer", "partial")
         control("disable", "off")
         require(not exists(base, com) and not exists(base, keys[0]), "registration cleanup failed")
         require(winreg.QueryValue(base, keys[2]) == other, "lost third party")
@@ -175,6 +199,15 @@ def test(out, mode, path, dimensions, size):
     return result
 
 
+def build_probe(prefix, out, *, check_source=None):
+    clsid = uuid.uuid4()
+    suffix = ".iris335" + uuid.uuid4().hex
+    thumbnails.windows(prefix, out, dict(os.environ), clsid=str(clsid),
+                       formats=[suffix[1:] + extra for extra in ("", "existing", "taken")],
+                       check_source=check_source)
+    return clsid, suffix
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sdk", type=Path, required=True)
@@ -188,13 +221,9 @@ def main():
                 "run --shell from a non-elevated terminal for per-user COM activation")
     sdk, out = args.sdk.resolve(), args.out.resolve()
     out.mkdir(parents=True)
-    clsid = uuid.uuid4()
-    suffix = ".iris335" + uuid.uuid4().hex
     report = stage(sdk, args.runtime or sdk / "prefix/bin", out)
     thumbnails.check_windows_media(sdk / "prefix", out)
-    thumbnails.windows(sdk / "prefix", out, dict(os.environ), clsid=str(clsid),
-                       formats=[suffix[1:] + extra for extra in ("", "existing", "taken")],
-                       check_source=HERE / "check.cpp")
+    clsid, suffix = build_probe(sdk / "prefix", out, check_source=HERE / "check.cpp")
     report.update(windows=platform.version(), dll_bytes=(out / thumbnails.SERVER).stat().st_size,
                   clsid=str(clsid), suffix=suffix, results=[])
     cases = list(fixtures(out, suffix))

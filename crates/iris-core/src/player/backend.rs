@@ -1922,16 +1922,11 @@ mod tests {
         let _ = server_thread.join();
     }
 
-    #[test]
-    fn audio_sidecar_and_manual_subtitles_decode_live_sub_text() {
-        let dir = crate::test_util::TestDir::new("audio-subtitles");
-        let audio_path = dir.join("song.wav");
-        let auto_srt = dir.join("song.srt");
-        let manual_srt = dir.join("manual.srt");
-
-        // 3 seconds of silent 8kHz mono 16-bit PCM WAV.
+    fn silent_wav(channels: u16) -> Vec<u8> {
+        // 3 seconds of silent 8kHz 16-bit PCM WAV.
         let sample_rate: u32 = 8_000;
-        let data_bytes: u32 = sample_rate * 2 * 3;
+        let stride = channels * 2;
+        let data_bytes = sample_rate * u32::from(stride) * 3;
         let mut wav = Vec::with_capacity(44 + data_bytes as usize);
         wav.extend_from_slice(b"RIFF");
         wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
@@ -1939,15 +1934,49 @@ mod tests {
         wav.extend_from_slice(b"fmt ");
         wav.extend_from_slice(&16u32.to_le_bytes());
         wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
-        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&channels.to_le_bytes());
         wav.extend_from_slice(&sample_rate.to_le_bytes());
-        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
-        wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+        wav.extend_from_slice(&(sample_rate * u32::from(stride)).to_le_bytes()); // byte rate
+        wav.extend_from_slice(&stride.to_le_bytes()); // block align
         wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
         wav.extend_from_slice(b"data");
         wav.extend_from_slice(&data_bytes.to_le_bytes());
         wav.resize(44 + data_bytes as usize, 0);
-        std::fs::write(&audio_path, &wav).unwrap();
+        wav
+    }
+
+    #[test]
+    fn default_settings_downmix_six_channels_to_stereo() {
+        let dir = crate::test_util::TestDir::new("audio-downmix");
+        let path = dir.join("surround.wav");
+        std::fs::write(&path, silent_wav(6)).unwrap();
+        let mut session = Session::new_headless(true).unwrap();
+        session.apply_settings(&crate::settings::Settings::default());
+        session
+            .load(&path, Some(Kind::Audio), None, 0., true)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(layout) = session.mpv.get_property_string("audio-out-params/channels") {
+                assert_eq!(layout, "stereo");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "audio output was not initialized"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn audio_sidecar_and_manual_subtitles_decode_live_sub_text() {
+        let dir = crate::test_util::TestDir::new("audio-subtitles");
+        let audio_path = dir.join("song.wav");
+        let auto_srt = dir.join("song.srt");
+        let manual_srt = dir.join("manual.srt");
+
+        std::fs::write(&audio_path, silent_wav(1)).unwrap();
 
         let auto_cue = "你好音频自动字幕";
         let manual_cue = "手动加载音频字幕";
