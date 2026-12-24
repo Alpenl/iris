@@ -3711,6 +3711,7 @@ class PrebuiltMediaSdkTests(unittest.TestCase):
                 "media-sdk/compliance/build-manifest.json",
                 "media-sdk/prefix/bin/avcodec-61.dll",
                 "media-sdk/prefix/bin/libmpv-2.dll",
+                "media-sdk/prefix/include/mpv/client.h",
                 "media-sdk/prefix/lib/mpv.lib",
             ],
         )

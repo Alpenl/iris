@@ -218,11 +218,12 @@ def _is_test_runtime_member(member_name: str) -> bool:
     parts = PurePosixPath(normalized).parts
     if not parts or parts[0] == "/" or ".." in parts:
         raise RuntimeError(f"Unsafe tar member path in prebuilt media SDK: {member_name!r}")
-    return parts[:3] == ("media-sdk", "prefix", "bin") or normalized in WINDOWS_RUNTIME_FILES
+    return (parts[:3] in (("media-sdk", "prefix", "bin"), ("media-sdk", "prefix", "include"))
+            or normalized in WINDOWS_RUNTIME_FILES)
 
 
 def repack_test_runtime(full_archive: Path, output_archive: Path) -> None:
-    """Keep Windows runtime binaries, the import library and the original SDK checksums."""
+    """Keep Windows runtime binaries, thumbnail build headers, the import library and SDK checksums."""
     output_archive.parent.mkdir(parents=True, exist_ok=True)
     missing = set(WINDOWS_RUNTIME_FILES)
     try:
