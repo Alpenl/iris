@@ -89,7 +89,7 @@ Drop a file or folder onto the window, or press `⌘O` / `Ctrl+O`. These keys co
 
 Drop media on the Playlist tab or empty list space to append it. Drop on a queue row to insert before it. You can also drag a file from Browse to the Playlist tab. The playing item stays highlighted at its numbered position. Automatic source playback appears separately.
 
-Video sizes use physical pixels within the available desktop and minimum window size. While Fit Window to Video is active, `-` and `=` resize the window along with the picture. Press `I` to copy media details from the panel. Copy is hidden in private mode.
+Video sizes use physical pixels within the available desktop and minimum window size. While Fit Window to Video is active, `-` and `=` resize the window along with the picture. Press `I` to copy the displayed media details or save them as a UTF-8 `.txt` file. Private mode hides both actions.
 
 In the mpv Classic scheme, use `⌘1`–`⌘5` on Mac or `Ctrl+1`–`Ctrl+5` on Windows to rate photos. `1` keeps its actual-size shortcut. Iris keeps marks in your profile and leaves the originals untouched. Privacy mode hides marks and disables editing, photo copying and batch export.
 
