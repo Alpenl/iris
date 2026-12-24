@@ -4,6 +4,8 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+- Keep the window size and position restored by the system when leaving fullscreen with a double-click or Escape (#361).
+
 - Choose Prefer Iris thumbnails in Windows settings when another provider handles some or all supported formats. Turning it off restores previous bindings unless another app has since taken over (#335).
 - Position audio-only subtitles from top to bottom and use the available window width for wrapping (#339).
 - Default to stereo for new configurations so multichannel audio is mixed down for headphones and two speakers. Existing channel selections stay unchanged (#344).

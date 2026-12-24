@@ -1213,8 +1213,14 @@ impl WindowGeometryState {
         self.transition = WindowTransition::FullscreenExitGrace {
             until: now + Duration::from_millis(800),
         };
+        // GPUI restores the native window frame on ordinary exits. Both that frame
+        // and explicit cycle targets must survive the immediate viewport fit pass.
+        // Fullscreen chrome dimensions are not a windowed resize request (#171, #361).
+        let ctx = exit_ctx();
+        self.fit.fitted_video = ctx.active_video.map(|video| video.key);
+        self.fit.applied_chrome_h = ctx.chrome_insets.1;
+        self.fit.last_enabled = ctx.fit_enabled;
         if let Some(pending) = pending {
-            let ctx = exit_ctx();
             let target = match pending {
                 PendingWindowBounds::DefaultCentered => {
                     let display = self.effective_windowed_display(ctx.raw_display, true, now);
@@ -1227,13 +1233,6 @@ impl WindowGeometryState {
                 }
                 PendingWindowBounds::Exact(rect) => rect,
             };
-            // Synchronize FitTracker baseline atomically with the exit target so the
-            // immediate follow-up `sync_window_fit` in `sync_window_and_viewport` never
-            // overwrites centering with a KeepCenter refit anchored to AppKit's restored
-            // pre-fullscreen frame (#171).
-            self.fit.fitted_video = ctx.active_video.map(|video| video.key);
-            self.fit.applied_chrome_h = ctx.chrome_insets.1;
-            self.fit.last_enabled = ctx.fit_enabled;
             FullscreenTransitionAction::ExitedScheduleBounds(target)
         } else {
             FullscreenTransitionAction::ExitedSyncWindowFit
@@ -1696,6 +1695,70 @@ mod tests {
         assert_eq!(disabled.schedule_bounds, None);
         assert!(!geom.claim_bounds_apply(seq));
         assert!(geom.fit.pending_bounds_target.is_none());
+    }
+
+    #[test]
+    fn manual_exit_preserves_native_top_right_frame_across_fit_sync() {
+        let now = Instant::now();
+        let desktop = macos_desktop_display();
+        let video = Some(ActiveVideoFit {
+            size: (1920., 1080.),
+            key: (1, 1920, 1080),
+        });
+        let frame = WindowRect {
+            x: 730.,
+            y: 40.,
+            w: 720.,
+            h: 540.,
+        };
+        for enabled in [true, false] {
+            let mut geom = WindowGeometryState::new(2., initial_normal(), false);
+            let normal = WindowFitInput {
+                enabled,
+                fullscreen: false,
+                maximized: false,
+                resizing_sidebar: false,
+                chrome_insets: (0., 80.),
+                active_video: video,
+                actual_bounds: frame,
+            };
+            assert!(geom.prepare_manual_fullscreen_toggle(false));
+            assert!(geom.begin_fullscreen_sync(true));
+            geom.finish_fullscreen_sync(|| unreachable!(), now);
+            geom.plan_window_fit(
+                WindowFitInput {
+                    fullscreen: true,
+                    chrome_insets: (0., 0.),
+                    actual_bounds: WindowRect {
+                        x: 0.,
+                        y: 0.,
+                        w: desktop.w,
+                        h: desktop.h,
+                    },
+                    ..normal
+                },
+                || desktop,
+                None,
+                now,
+            );
+            assert!(!geom.prepare_manual_fullscreen_toggle(true));
+            assert!(geom.begin_fullscreen_sync(false));
+            assert_eq!(
+                geom.finish_fullscreen_sync(
+                    || FullscreenExitContext {
+                        raw_display: desktop,
+                        fit_enabled: enabled,
+                        active_video: video,
+                        chrome_insets: normal.chrome_insets,
+                    },
+                    now
+                ),
+                FullscreenTransitionAction::ExitedSyncWindowFit
+            );
+            let plan = geom.plan_window_fit(normal, || desktop, None, now);
+            assert_eq!(plan.schedule_bounds, None);
+            assert_eq!(plan.aspect_lock.flatten().is_some(), enabled);
+        }
     }
 
     #[test]
