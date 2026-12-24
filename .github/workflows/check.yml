@@ -356,7 +356,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ${{ runner.temp }}/mac-test-mpv
-          key: iris-mac-test-mpv-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/release/media-sdk-prebuilt.lock.json', 'scripts/release/sources.lock.json', 'scripts/release/build-media.py') }}
+          key: iris-mac-test-mpv-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/release/verify-media.py', 'scripts/release/fixtures/avs3-8k.ts', 'scripts/release/media-sdk-prebuilt.lock.json', 'scripts/release/sources.lock.json', 'scripts/release/build-media.py') }}
       - name: Prepare LGPL test libmpv from prebuilt media SDK
         id: mac-prebuilt-mpv
         if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request') && steps.mac-test-mpv-cache.outputs.cache-hit != 'true'
@@ -590,6 +590,8 @@ jobs:
         shell: pwsh
         run: |
           tar -C $env:RUNNER_TEMP -xzf "$env:RUNNER_TEMP/media-sdk.tar.gz"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B scripts/release/verify-media.py --sdk "$env:RUNNER_TEMP\media-sdk"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "MPV_LIB_DIR=$env:RUNNER_TEMP\media-sdk\prefix\lib" >> $env:GITHUB_ENV
           "$env:RUNNER_TEMP\media-sdk\prefix\bin" >> $env:GITHUB_PATH
