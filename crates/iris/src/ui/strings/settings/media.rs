@@ -679,6 +679,16 @@ pub(in crate::ui) const fn sub_pos_copy(loc: UiLocale) -> (&'static str, &'stati
     )
 }
 
+pub(in crate::ui) const fn secondary_sub_pos_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("副字幕垂直位置", "Secondary Subtitle Position"),
+        loc.pick(
+            "副字幕位于画面上方，默认 10% 紧贴顶部。0% 在顶部，100% 在底部，可调范围 0%–150%，与主字幕位置互相独立",
+            "The secondary subtitle sits above the picture and defaults to 10%, just below the top edge. 0% is the top, 100% is the bottom, and the range is 0%–150%. Independent of the primary subtitle position",
+        ),
+    )
+}
+
 pub(in crate::ui) const fn volume_boost_copy(loc: UiLocale) -> (&'static str, &'static str) {
     (
         loc.pick("音量增益放大至 200%", "Boost Volume Up to 200%"),

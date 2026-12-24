@@ -845,13 +845,23 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     pub fn toggle_subtitles(&mut self) -> PlaybackActionOutcome {
         self.record_user_ownership(ControlledStateKey::SubtitleSelection);
-        let next = !self.session.state().subs_visible;
+        let st = self.session.state();
+        let next =
+            !(st.subs_visible || (!st.secondary_sub.is_empty() && st.secondary_subs_visible));
         let label = if next {
             self.locale.pick("字幕已显示", "Subtitles Shown")
         } else {
             self.locale.pick("字幕已隐藏", "Subtitles Hidden")
         };
         self.execute_with_osd(Command::ToggleSubtitles, Some(label.into()))
+    }
+
+    /// Hides the primary subtitle slot without touching the secondary slot.
+    pub fn clear_primary_subtitle(&mut self) -> PlaybackActionOutcome {
+        self.ownership
+            .record_user_change(ControlledStateKey::SubtitleSelection);
+        let label = self.locale.pick("主字幕已关闭", "Primary Sub Off");
+        self.execute_with_osd(Command::SelectSubtitle(None), Some(label.into()))
     }
 
     pub fn cycle_subtitle_track(&mut self) -> PlaybackActionOutcome {
@@ -966,6 +976,15 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let prefix = self.locale.pick("字幕位置", "Sub Position");
         self.execute_with_osd(
             Command::SetSubPos(clamped),
+            Some(format!("{prefix} · {clamped}%")),
+        )
+    }
+
+    pub fn set_secondary_sub_pos(&mut self, pos: i64) -> PlaybackActionOutcome {
+        let clamped = pos.clamp(MIN_SUB_POS, MAX_SUB_POS);
+        let prefix = self.locale.pick("副字幕位置", "Secondary Sub Position");
+        self.execute_with_osd(
+            Command::SetSecondarySubPos(clamped),
             Some(format!("{prefix} · {clamped}%")),
         )
     }

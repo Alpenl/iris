@@ -842,12 +842,16 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
     app.set_hwdec(Hwdec::Off);
     app.set_sub_lang(SubLang::En);
     app.step_sub_scale(0.1);
+    app.step_secondary_sub_pos(5);
+    assert_eq!(app.settings().secondary_sub_pos, 15);
     app.set_on_eof(OnEof::Loop);
     let (audio_out, _) = app.set_audio_device("dac-usb".into());
     assert!(audio_out.error.is_none());
     let (eq_out, _) = app.set_video_eq(EqChannel::Brightness, 12);
     assert!(eq_out.error.is_none());
     let persisted = Settings::load_from(&settings_file);
+    assert_eq!(persisted.secondary_sub_pos, 15);
+    assert_eq!(persisted.sub_pos, Settings::default().sub_pos);
     assert_eq!(
         (
             persisted.video_eq_brightness,

@@ -808,6 +808,12 @@ impl Session {
             return;
         };
         self.machine.state.tracks = parse_track_list_json(&raw);
+        let ops = self.machine.resolve_pending_external_subtitles();
+        if !ops.is_empty()
+            && let Err(err) = self.run_ops(ops)
+        {
+            log::warn!("could not assign pending external subtitle: {err:#}");
+        }
     }
 }
 

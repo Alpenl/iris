@@ -305,6 +305,7 @@ pub(super) mod prop {
     pub const VIDEO_FORMAT: u64 = 32;
     pub const AUDIO_PARAMS: u64 = 33;
     pub const AUDIO_BITRATE: u64 = 34;
+    pub const SECONDARY_SUB_POS: u64 = 35;
 }
 
 pub(in crate::player) struct EventPump {
@@ -627,6 +628,7 @@ impl PumpLoop {
                         | prop::SUB_VISIBLE
                         | prop::SECONDARY_SUB_VISIBLE
                         | prop::SUB_POS
+                        | prop::SECONDARY_SUB_POS
                         | prop::AUDIO_DEVICES
                 ) =>
             {
@@ -909,6 +911,7 @@ impl SessionEvent {
                 (prop::SECONDARY_SUB_VISIBLE, Value::Flag(v)) => Self::SecondarySubtitles(v),
                 (prop::AUDIO_DELAY, Value::Double(v)) => Self::AudioDelay(v),
                 (prop::SUB_POS, Value::Int(v)) => Self::SubPos(v),
+                (prop::SECONDARY_SUB_POS, Value::Int(v)) => Self::SecondarySubPos(v),
                 (prop::SEEKABLE, Value::Flag(v)) => Self::Seekable(v),
                 (prop::SUB_TEXT, Value::Str(v)) => Self::SubTextChanged(bound_sub_text(&v)),
                 (prop::SUB_TEXT, Value::None) => Self::SubTextChanged(None),

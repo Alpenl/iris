@@ -205,6 +205,7 @@ fn create_with_options(headless: bool, paused: bool) -> Result<Arc<Mpv>> {
         ),
         (prop::AUDIO_DELAY, "audio-delay", Format::Double),
         (prop::SUB_POS, "sub-pos", Format::Int),
+        (prop::SECONDARY_SUB_POS, "secondary-sub-pos", Format::Int),
         (prop::SEEKABLE, "seekable", Format::Flag),
         (prop::SUB_TEXT, "sub-text", Format::Str),
     ] {
@@ -266,6 +267,9 @@ impl Session {
     pub(super) fn restore_subtitle_options_after_load(&mut self) {
         self.set_sub_scale(self.subtitle_scale);
         let _ = self.execute(Command::SetSubPos(self.machine.state.sub_pos));
+        let _ = self.execute(Command::SetSecondarySubPos(
+            self.machine.state.secondary_sub_pos,
+        ));
     }
 
     /// Re-applies the user's audio processing after a file transition. mpv may
@@ -294,6 +298,7 @@ impl Session {
         self.set_sub_scale(settings.sub_scale);
         self.set_on_eof_loop(settings.on_eof);
         let _ = self.execute(Command::SetSubPos(settings.sub_pos));
+        let _ = self.execute(Command::SetSecondarySubPos(settings.secondary_sub_pos));
         let _ = self.execute(Command::SetSubStyle {
             font: settings.sub_font.clone(),
             border_size: settings.sub_border_size,
@@ -964,7 +969,7 @@ mod tests {
 
     use crate::library::Kind;
     use crate::player::machine::{MediaIdentity, OpeningTransport};
-    use crate::player::{Command, MonitorLutFilter, Session};
+    use crate::player::{Command, MonitorLutFilter, Session, SubtitleSlot};
 
     #[test]
     fn photo_refit_tracks_the_latest_view_and_is_cancelled_on_replacement() {
@@ -1978,6 +1983,7 @@ mod tests {
         let audio_path = dir.join("song.wav");
         let auto_srt = dir.join("song.srt");
         let manual_srt = dir.join("manual.srt");
+        let secondary_srt = dir.join("secondary.srt");
 
         std::fs::write(&audio_path, silent_wav(1)).unwrap();
 
@@ -1991,6 +1997,12 @@ mod tests {
         std::fs::write(
             &manual_srt,
             format!("1\n00:00:00,000 --> 00:00:03,000\n{manual_cue}\n"),
+        )
+        .unwrap();
+        let secondary_cue = "顶部副字幕";
+        std::fs::write(
+            &secondary_srt,
+            format!("1\n00:00:00,000 --> 00:00:03,000\n{secondary_cue}\n"),
         )
         .unwrap();
 
@@ -2024,7 +2036,12 @@ mod tests {
         assert!(session.state().subs_visible);
 
         // Manually load a second external subtitle onto the playing audio track.
-        session.execute(Command::LoadSubtitle(manual_srt)).unwrap();
+        session
+            .execute(Command::LoadSubtitle {
+                path: manual_srt,
+                slot: SubtitleSlot::Primary,
+            })
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             while let Ok(update) = events.try_recv() {
@@ -2039,6 +2056,49 @@ mod tests {
                 "expected manually loaded audio subtitle {manual_cue:?}, got tracks={:?} current_sub_text={:?}",
                 session.tracks_of(crate::player::TrackKind::Sub),
                 session.state().current_sub_text
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // A secondary-slot external subtitle must not take over the primary `sid` or sub-text.
+        session
+            .execute(Command::LoadSubtitle {
+                path: secondary_srt,
+                slot: SubtitleSlot::Secondary,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            while let Ok(update) = events.try_recv() {
+                session.apply_update(&update);
+            }
+            session.flush_deferred();
+            let secondary_id = session.state().secondary_sub.parse::<i64>().ok();
+            let tracks = session.tracks_of(crate::player::TrackKind::Sub);
+            let secondary_track = tracks.iter().find(|track| {
+                track
+                    .external_path
+                    .as_deref()
+                    .is_some_and(|path| path.ends_with("secondary.srt"))
+            });
+            let primary_still_manual = tracks.iter().any(|track| {
+                track.selected
+                    && track
+                        .external_path
+                        .as_deref()
+                        .is_some_and(|path| path.ends_with("manual.srt"))
+            });
+            if secondary_id.is_some()
+                && secondary_id == secondary_track.map(|track| track.id)
+                && primary_still_manual
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected secondary subtitle to be assigned without disturbing primary selection, got tracks={:?} secondary_sub={:?}",
+                tracks,
+                session.state().secondary_sub,
             );
             thread::sleep(Duration::from_millis(10));
         }
@@ -2061,6 +2121,34 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
 
+        session.shutdown();
+    }
+
+    #[test]
+    fn apply_settings_pushes_independent_primary_and_secondary_sub_positions() {
+        let mut session = Session::new_headless(true).unwrap();
+        let settings = crate::settings::Settings {
+            sub_pos: 70,
+            secondary_sub_pos: 18,
+            ..crate::settings::Settings::default()
+        };
+        session.apply_settings(&settings);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let primary = session.mpv.get_property_f64("sub-pos").ok();
+            let secondary = session.mpv.get_property_f64("secondary-sub-pos").ok();
+            if primary.is_some_and(|value| (value - 70.).abs() < 0.5)
+                && secondary.is_some_and(|value| (value - 18.).abs() < 0.5)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected sub-pos=70 and secondary-sub-pos=18, got primary={primary:?} secondary={secondary:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
         session.shutdown();
     }
 }

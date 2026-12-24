@@ -13,9 +13,9 @@ use iris_core::ownership::{
 use iris_core::photo::PhotoBackground;
 use iris_core::player::{Command, PlaybackState, TrackKind};
 use iris_core::settings::{
-    AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_SUB_BACK_OPACITY,
-    DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode,
-    MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET,
+    AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_SECONDARY_SUB_POS,
+    DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET,
+    DeinterlaceMode, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET,
     MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, OnEof,
     ScreenshotFormat, Settings, SlideshowInterval, SubLang, sanitize_sub_font,
 };
@@ -238,6 +238,14 @@ impl<S: SessionPort> AppModel<S> {
         )
     }
 
+    pub fn clear_primary_subtitle(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.run_remembered_playback(
+            PersistMode::Immediate,
+            PlaybackOrchestrator::clear_primary_subtitle,
+            |st, s| s.sub_visible = st.subs_visible,
+        )
+    }
+
     fn sync_remembered_sub_lang_from_track(
         &mut self,
         lang: &str,
@@ -369,6 +377,31 @@ impl<S: SessionPort> AppModel<S> {
         self.workbench.settings.sub_pos = DEFAULT_SUB_POS;
         self.workbench.save_settings();
         let out = self.playback.set_sub_pos(DEFAULT_SUB_POS);
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    pub fn step_secondary_sub_pos(
+        &mut self,
+        delta: i64,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let pos = self
+            .workbench
+            .settings
+            .secondary_sub_pos
+            .saturating_add(delta)
+            .clamp(MIN_SUB_POS, MAX_SUB_POS);
+        self.workbench.settings.secondary_sub_pos = pos;
+        self.workbench.save_settings();
+        let out = self.playback.set_secondary_sub_pos(pos);
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    pub fn reset_secondary_sub_pos(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.workbench.settings.secondary_sub_pos = DEFAULT_SECONDARY_SUB_POS;
+        self.workbench.save_settings();
+        let out = self
+            .playback
+            .set_secondary_sub_pos(DEFAULT_SECONDARY_SUB_POS);
         (out, WorkbenchDomainChanges::changed())
     }
 

@@ -140,6 +140,14 @@ stateDiagram-v2
 来源行键标识一次目录出现，稳定媒体 URI 用于解析、历史和临时队列。来源的重复位置另由播放列表修订和位置确定。`iris-app` 的 [playback_group](../crates/iris-app/src/plugins/catalog_visits/playback_group.rs) 使用原有浏览请求及资源账本收集有限快照，`plugins/dispatch.rs` 在实际加载确认后交给当前播放会话。原生侧栏与工作台消费同一个 `PlaylistView`。流切换沿用单个 `ScopedStart`，一次确定位置和暂停状态。
 
 [同步文本](../crates/iris-plugin-host/src/ui/timed_text.rs)使用已有增强任务和覆盖层时钟。整轨按媒体生存，定位改变查询时间。滚动、跟随及译文显示按渲染窗口保存。[分析视图](../crates/iris/src/ui/workbench_view/media.rs) 汇总当前可见需求，由 `iris-app` 再检查工作台声明和隐私状态。[播放器](../crates/iris-core/src/player/audio.rs) 在现有事件泵进入常规队列前合并最新一次分析，不创建线程，不向 Wasm 转发样本。详见[播放工作台](PLUGIN_PLAYBACK.md)。
+### 主/副字幕槽位与拖放分区
+
+- **单一槽位模型**：`iris_core::player::SubtitleSlot::{Primary, Secondary}` 贯穿命令、状态机与 UI。主槽对应 mpv `sid` / `sub-visibility`（画面底部），副槽对应 `secondary-sid` / `secondary-sub-visibility`（画面顶部）；两槽互斥。把已在另一槽的轨道选到本槽时两槽互换，若换走后另一槽为空就清掉它（`secondary-sid no` / `sid no`）。
+- **外挂字幕进槽**：`Command::LoadSubtitle { path, slot }`。主槽使用 `sub-add <path> select`；副槽使用 `sub-add <path> auto`，仅在当前没有主字幕时才会被 mpv 自动选中，因此不会抢占已有主字幕。`PlayerMachine::pending_external_subtitles` 按槽位记录待解析路径（每槽最多一项，新请求覆盖旧项），等 `inspect::refresh_tracks` 刷新轨道表后按 `Track.external && Track.external_path` 匹配到 mpv 轨道 id，再写入 `secondary-sid` 与 `secondary-sub-visibility yes`；同一路径在待解析期间改投另一槽时只移动该条目，不重复 `sub-add`。同一路径已是外挂轨道时直接重新指派槽位；插件异步挂轨未完成时 `deferred_local_subs` 中的条目同样携带槽位，待挂载收敛后按槽位冲刷。
+- **全局开关与单槽操作**：`ToggleSubtitles` 同时开关主副两槽；`SetSubVisibility` 和 `SelectSubtitle(None)` 只控制主槽，`SelectSecondarySubtitle(None)` 只清副槽。`current_sub_text` 与插件接口维持只反映主字幕。副字幕位置是独立设置 `secondary_sub_pos`（默认 10%，`0` 顶、`100` 底、范围 `0–150`，对应 mpv `secondary-sub-pos`），与主字幕 `sub_pos` 互不影响；延迟与样式仍沿用主字幕设置，设置页与字幕弹层副字幕分区各提供步进（±5）与重置控件并持久化。
+- **应用层待补字幕**：`iris_app::playback::PendingSubtitle { path, slot }` 随 `load_generation` 传递，打开计划中的字幕默认进入主槽；字幕弹层与直接拖放可指定副槽。
+- **字幕弹层两分区**：`ui/popover/tracks.rs` 依次渲染「主字幕」标题、关闭主字幕行、全部字幕轨（按主槽选中态打勾）、加载外挂字幕行，再渲染「副字幕」同样四行；两分区共用同一轨道列表，不再在单行尾部放「副」按钮。
+- **拖放分区**：平台的 `NativeDropEvent` 只承载 GPUI 文件拖放表达不了的两类反馈：浏览器 URL 拖入/投放（沿用既有打开流程），以及本地字幕文件悬停时命中的窗口半区（`DropHalf::{Upper, Lower}`；上半区投放副槽、下半区投放主槽）。本地文件投放始终走 GPUI 的 `FileDropEvent` → `WindowShell::open_dropped_paths`：全部为字幕文件且目标（当前或正在加载）为视频/音频时，按落点半区把第一个文件投到对应槽位，其余文件被忽略并提示；媒体或混合批次保持原有打开流程。Windows 由 OLE 目标在 `DragEnter`/`DragOver` 用指针位置计算半区，文件事件继续转发给 GPUI；macOS 由原生拖放包装读取 `NSFilenamesPboardType` 并以 `draggingLocation` 对照内容区高度计算半区（尚未实机验证）。
 
 ### libmpv 升级检查清单
 

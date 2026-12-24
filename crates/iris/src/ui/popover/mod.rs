@@ -394,7 +394,7 @@ fn popover_base_size(kind: PopoverKind) -> (f32, f32) {
     };
     let max_h = match kind {
         PopoverKind::More | PopoverKind::Audio | PopoverKind::Presets | PopoverKind::Speed => 440.,
-        PopoverKind::Subtitles => 400.,
+        PopoverKind::Subtitles => 440.,
         PopoverKind::PluginOverflow => 320.,
         _ => 360.,
     };
@@ -666,7 +666,7 @@ pub(super) fn render_popover(
 
 #[cfg(test)]
 mod tests {
-    use iris_core::player::SPEED_STEPS;
+    use iris_core::player::{SPEED_STEPS, SubtitleSlot};
     use iris_core::settings::UiSize;
 
     use super::{
@@ -713,7 +713,7 @@ mod tests {
         let model = PopoverModel {
             leading_fixed: vec![FixedAction {
                 label: "toggle".into(),
-                action: PopoverAction::ToggleSubtitles,
+                action: PopoverAction::SelectSubtitle(9),
                 row: "leading",
             }],
             scroll_nodes: vec![
@@ -732,7 +732,7 @@ mod tests {
             ],
             trailing_fixed: vec![FixedAction {
                 label: "load".into(),
-                action: PopoverAction::LoadExternalSubtitle,
+                action: PopoverAction::LoadExternalSubtitle(SubtitleSlot::Primary),
                 row: "trailing",
             }],
         };
@@ -757,13 +757,13 @@ mod tests {
         let clamped_model = PopoverModel {
             leading_fixed: vec![FixedAction {
                 label: "toggle".into(),
-                action: PopoverAction::ToggleSubtitles,
+                action: PopoverAction::SelectSubtitle(9),
                 row: "leading",
             }],
             scroll_nodes: vec![ScrollNode::Static("header")],
             trailing_fixed: vec![FixedAction {
                 label: "load".into(),
-                action: PopoverAction::LoadExternalSubtitle,
+                action: PopoverAction::LoadExternalSubtitle(SubtitleSlot::Primary),
                 row: "trailing",
             }],
         };

@@ -25,6 +25,9 @@ pub const MIN_SUB_POS: i64 = 0;
 /// mpv accepts positions through 150%. Values above 100% place subtitles in
 /// the lower letterbox area when one is available.
 pub const MAX_SUB_POS: i64 = 150;
+/// Default vertical position of the secondary subtitle slot in percent
+/// (`10` sits just below the top edge, mpv `secondary-sub-pos`).
+pub const DEFAULT_SECONDARY_SUB_POS: i64 = 10;
 
 pub const MAX_SUB_FONT_LEN: usize = 128;
 

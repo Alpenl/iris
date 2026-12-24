@@ -14,9 +14,9 @@ use super::ports::{
 };
 use super::speed_boost::SpeedBoostCancelReason;
 use super::state::{
-    NOW_PLAYING_MIN_INTERVAL, PlaybackClaimState, PlaybackOrchestrator, STATS_REFRESH_INTERVAL,
-    SeekProgressFlush, VOLUME_ANNOUNCE_WINDOW, compute_now_playing, is_actively_playing,
-    should_prevent_display_sleep, should_recover_after_gpu_reset,
+    NOW_PLAYING_MIN_INTERVAL, PendingSubtitle, PlaybackClaimState, PlaybackOrchestrator,
+    STATS_REFRESH_INTERVAL, SeekProgressFlush, VOLUME_ANNOUNCE_WINDOW, compute_now_playing,
+    is_actively_playing, should_prevent_display_sleep, should_recover_after_gpu_reset,
 };
 
 struct FolderSkipGuardContext {
@@ -562,7 +562,11 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     /// Attaches external subtitle sidecars to the current `load_generation` and reports whether
     /// they can be flushed immediately.
-    pub fn enqueue_subtitles(&mut self, subtitles: Vec<PathBuf>, media_load_pending: bool) -> bool {
+    pub fn enqueue_subtitles(
+        &mut self,
+        subtitles: Vec<PendingSubtitle>,
+        media_load_pending: bool,
+    ) -> bool {
         if subtitles.is_empty() {
             return false;
         }
@@ -572,20 +576,25 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     /// Flushes any `PendingSubtitles` matching the current `load_generation` into `Session`.
     pub fn flush_pending_subtitles(&mut self) -> SubtitleFlushOutcome {
-        let paths = self.pending_subtitles.take(self.load.generation);
-        if paths.is_empty() {
+        let entries = self.pending_subtitles.take(self.load.generation);
+        if entries.is_empty() {
             return SubtitleFlushOutcome::Empty;
         }
         if !matches!(self.session.kind(), Some(Kind::Video | Kind::Audio)) {
             return SubtitleFlushOutcome::MediaNotReady;
         }
-        let count = paths.len();
+        let count = entries.len();
         let mut failed = 0;
         let mut last_error = None;
-        for path in paths {
-            let result = std::path::absolute(&path)
+        for entry in entries {
+            let result = std::path::absolute(&entry.path)
                 .map_err(anyhow::Error::from)
-                .and_then(|local| self.session.execute(Command::LoadSubtitle(local)));
+                .and_then(|local| {
+                    self.session.execute(Command::LoadSubtitle {
+                        path: local,
+                        slot: entry.slot,
+                    })
+                });
             if let Err(error) = result {
                 failed += 1;
                 last_error = Some(error);

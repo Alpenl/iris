@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 use gpui::{Context, Task, Window};
 use iris_app::{
     EofOutcome, LocalOpenIntent, MediaOpenCommit, NowPlayingSnapshot, OpenMediaBatchAction,
-    StoreFlushIntent, SubtitleFlushOutcome,
+    PendingSubtitle, StoreFlushIntent, SubtitleFlushOutcome,
 };
 use iris_core::library::Kind;
-use iris_core::player::{self, SessionUpdate};
+use iris_core::player::{self, SessionUpdate, SubtitleSlot};
 
 use super::WindowShell;
 use super::native_photo::LaunchDecode;
@@ -509,10 +509,18 @@ impl WindowShell {
             OpenMediaBatchAction::MultiQueue(paths) => self.open_multi_queue(paths, cx),
         }
         let pending = self.media_load_pending();
+        let subtitles = plan
+            .subtitles
+            .into_iter()
+            .map(|path| PendingSubtitle {
+                path,
+                slot: SubtitleSlot::Primary,
+            })
+            .collect();
         if self
             .app
             .playback_mut()
-            .enqueue_subtitles(plan.subtitles, pending)
+            .enqueue_subtitles(subtitles, pending)
         {
             self.flush_pending_subtitles(cx);
         }
@@ -522,7 +530,7 @@ impl WindowShell {
         self.app.has_media_load_pending()
     }
 
-    fn flush_pending_subtitles(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn flush_pending_subtitles(&mut self, cx: &mut Context<Self>) {
         let loc = self.ui_locale();
         let (outcome, wb) = self.app.flush_pending_subtitles();
         self.apply_workbench_changes(wb, None, cx);

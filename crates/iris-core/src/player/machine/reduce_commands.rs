@@ -10,7 +10,7 @@ use crate::player::machine::{
     MAX_PENDING_SCREENSHOTS, MediaSourceState, MpvOp, PendingScreenshot, PlayerMachine,
 };
 use crate::player::model::{
-    AspectMode, Command, PlayerActionError, sanitize_audio_device, ui_volume_to_mpv,
+    AspectMode, Command, PlayerActionError, SubtitleSlot, sanitize_audio_device, ui_volume_to_mpv,
 };
 use crate::player::mpv_path;
 use crate::settings::{
@@ -120,21 +120,9 @@ impl PlayerMachine {
             Command::SetSubVisibility(visible) => {
                 Some(Ok(self.reduce_set_sub_visibility(*visible)))
             }
-            Command::ToggleSubtitles => {
-                Some(Ok(self.reduce_set_sub_visibility(!self.state.subs_visible)))
-            }
+            Command::ToggleSubtitles => Some(Ok(self.reduce_toggle_subtitles())),
             Command::NextSubtitle => Some(Ok(self.reduce_next_subtitle())),
-            Command::SelectSubtitle(Some(id)) => {
-                self.state.subs_visible = true;
-                Some(Ok(vec![
-                    MpvOp::cmd_async(&["set", "sid", &id.to_string()]),
-                    MpvOp::cmd_async(&["set", "sub-visibility", "yes"]),
-                ]))
-            }
-            Command::SelectSubtitle(None) => {
-                self.state.subs_visible = false;
-                Some(Ok(vec![MpvOp::cmd_async(&["set", "sub-visibility", "no"])]))
-            }
+            Command::SelectSubtitle(id) => Some(Ok(self.reduce_select_subtitle(*id))),
             Command::SelectSecondarySubtitle(id) => {
                 Some(Ok(self.reduce_select_secondary_subtitle(*id)))
             }
@@ -162,6 +150,7 @@ impl PlayerMachine {
                 MAX_SUB_DELAY,
             ))),
             Command::SetSubPos(pos) => Some(Ok(self.reduce_set_sub_pos(*pos))),
+            Command::SetSecondarySubPos(pos) => Some(Ok(self.reduce_set_secondary_sub_pos(*pos))),
             Command::SetSubStyle {
                 font,
                 border_size,
@@ -207,7 +196,7 @@ impl PlayerMachine {
             }
 
             // Stateful/IO commands handled outside the pure reducer
-            Command::LoadSubtitle(_)
+            Command::LoadSubtitle { .. }
             | Command::RotateMedia(_)
             | Command::ToggleHFlip
             | Command::ToggleVFlip => None,
@@ -417,6 +406,32 @@ impl PlayerMachine {
         ])]
     }
 
+    fn reduce_toggle_subtitles(&mut self) -> Vec<MpvOp> {
+        let secondary_on =
+            !self.state.secondary_sub.is_empty() && self.state.secondary_subs_visible;
+        let next = !(self.state.subs_visible || secondary_on);
+        self.state.subs_visible = next;
+        self.state.secondary_subs_visible = next;
+        vec![
+            MpvOp::cmd_async(&["set", "sub-visibility", if next { "yes" } else { "no" }]),
+            MpvOp::cmd_async(&[
+                "set",
+                "secondary-sub-visibility",
+                if next { "yes" } else { "no" },
+            ]),
+        ]
+    }
+
+    pub(in crate::player) fn reduce_select_subtitle(&mut self, id: Option<i64>) -> Vec<MpvOp> {
+        match id {
+            Some(id) => self.assign_subtitle_to_slot(SubtitleSlot::Primary, id),
+            None => {
+                self.state.subs_visible = false;
+                vec![MpvOp::cmd_async(&["set", "sub-visibility", "no"])]
+            }
+        }
+    }
+
     fn reduce_next_subtitle(&mut self) -> Vec<MpvOp> {
         let mut ops = Vec::new();
         if !self.state.subs_visible {
@@ -427,17 +442,12 @@ impl PlayerMachine {
         ops
     }
 
-    fn reduce_select_secondary_subtitle(&mut self, id: Option<i64>) -> Vec<MpvOp> {
+    pub(in crate::player) fn reduce_select_secondary_subtitle(
+        &mut self,
+        id: Option<i64>,
+    ) -> Vec<MpvOp> {
         match id {
-            Some(id) => {
-                let id_str = id.to_string();
-                self.state.secondary_sub.clone_from(&id_str);
-                self.state.secondary_subs_visible = true;
-                vec![
-                    MpvOp::cmd_async(&["set", "secondary-sid", &id_str]),
-                    MpvOp::cmd_async(&["set", "secondary-sub-visibility", "yes"]),
-                ]
-            }
+            Some(id) => self.assign_subtitle_to_slot(SubtitleSlot::Secondary, id),
             None => {
                 self.state.secondary_sub.clear();
                 vec![MpvOp::cmd_async(&["set", "secondary-sid", "no"])]
@@ -449,6 +459,16 @@ impl PlayerMachine {
         let clamped = pos.clamp(MIN_SUB_POS, MAX_SUB_POS);
         self.state.sub_pos = clamped;
         vec![MpvOp::cmd_async(&["set", "sub-pos", &clamped.to_string()])]
+    }
+
+    fn reduce_set_secondary_sub_pos(&mut self, pos: i64) -> Vec<MpvOp> {
+        let clamped = pos.clamp(MIN_SUB_POS, MAX_SUB_POS);
+        self.state.secondary_sub_pos = clamped;
+        vec![MpvOp::cmd_async(&[
+            "set",
+            "secondary-sub-pos",
+            &clamped.to_string(),
+        ])]
     }
 
     fn reduce_set_sub_style(

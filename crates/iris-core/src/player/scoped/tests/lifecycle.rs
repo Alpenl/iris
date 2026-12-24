@@ -15,7 +15,8 @@ use crate::player::machine::{
     FailedTransport, LoadedTransport, MediaIdentity, MediaSourceState, OpeningTransport,
 };
 use crate::player::{
-    Chapter, Command, ExternalTrack, RemoteMediaRequest, Session, SessionEvent, TrackKind, prepare,
+    Chapter, Command, ExternalTrack, RemoteMediaRequest, Session, SessionEvent, SubtitleSlot,
+    TrackKind, prepare,
 };
 use crate::settings::Settings;
 use crate::test_util::TestDir;
@@ -263,7 +264,10 @@ fn load_subtitle_works_under_plugin_scoped_and_plugin_track_restores_policy() {
     let mut events = session.events().unwrap();
     assert!(
         session
-            .execute(Command::LoadSubtitle(local_srt.clone()))
+            .execute(Command::LoadSubtitle {
+                path: local_srt.clone(),
+                slot: SubtitleSlot::Primary,
+            })
             .is_err(),
         "unloaded session must reject LoadSubtitle before touching per-file options"
     );
@@ -281,7 +285,10 @@ fn load_subtitle_works_under_plugin_scoped_and_plugin_track_restores_policy() {
         .unwrap();
     assert!(
         session
-            .execute(Command::LoadSubtitle(local_srt.clone()))
+            .execute(Command::LoadSubtitle {
+                path: local_srt.clone(),
+                slot: SubtitleSlot::Primary,
+            })
             .is_err(),
         "pre-load PluginScoped session must reject LoadSubtitle until media is loaded"
     );
@@ -297,7 +304,10 @@ fn load_subtitle_works_under_plugin_scoped_and_plugin_track_restores_policy() {
     assert_eq!(session.mpv.get_property_string("demuxer").unwrap(), "lavf");
 
     session
-        .execute(Command::LoadSubtitle(local_srt))
+        .execute(Command::LoadSubtitle {
+            path: local_srt,
+            slot: SubtitleSlot::Primary,
+        })
         .expect("local subtitle command must succeed in PluginScoped mode");
     // Scoped lavf policy must already be restored immediately after LoadSubtitle,
     // without relying on a later attach_plugin_track call.
@@ -653,7 +663,10 @@ fn deferred_local_subtitle_waits_for_scoped_track_preserves_policy_and_wins_sele
 
     // Queue LoadSubtitle immediately after Loaded while scoped `sub-add` is still in flight.
     session
-        .execute(Command::LoadSubtitle(local_srt.clone()))
+        .execute(Command::LoadSubtitle {
+            path: local_srt.clone(),
+            slot: SubtitleSlot::Primary,
+        })
         .unwrap();
     let lavf_during = session
         .mpv
@@ -712,7 +725,12 @@ fn deferred_local_subtitle_waits_for_scoped_track_preserves_policy_and_wins_sele
             url: plugin_sub_server.url.clone(),
         }))
         .unwrap();
-    session.execute(Command::LoadSubtitle(local_srt)).unwrap();
+    session
+        .execute(Command::LoadSubtitle {
+            path: local_srt,
+            slot: SubtitleSlot::Primary,
+        })
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {
         while let Ok(update) = events.try_recv() {

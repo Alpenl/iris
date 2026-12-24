@@ -24,8 +24,8 @@ pub use parse::sanitize_sub_font;
 pub use types::{
     AlwaysOnTopMode, AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode,
     BOOST_MAX_VOLUME, DEFAULT_DIRECTORY_WIDTH, DEFAULT_FULLSCREEN_HIDE_MS, DEFAULT_MAX_VOLUME,
-    DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE,
-    DEFAULT_SUB_SHADOW_OFFSET, DEFAULT_WINDOW_SIZE, DeinterlaceMode, DockStyle,
+    DEFAULT_SECONDARY_SUB_POS, DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS,
+    DEFAULT_SUB_SCALE, DEFAULT_SUB_SHADOW_OFFSET, DEFAULT_WINDOW_SIZE, DeinterlaceMode, DockStyle,
     FitWindowToVideoPreference, HoldSpeedBoostRate, Hwdec, MAX_AUDIO_DELAY, MAX_DIRECTORY_WIDTH,
     MAX_FULLSCREEN_HIDE_MS, MAX_SPEED, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_DELAY,
     MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ,
@@ -84,6 +84,9 @@ pub struct Settings {
     /// Vertical subtitle position in percent (`0` top ..= `150`, mpv `sub-pos`).
     /// Values above 100% place subtitles below the video when a letterbox area exists.
     pub sub_pos: i64,
+    /// Vertical position of the secondary subtitle slot in percent
+    /// (`0` top ..= `150`, mpv `secondary-sub-pos`). Independent of `sub_pos`.
+    pub secondary_sub_pos: i64,
     /// Optional custom subtitle font family name (empty uses mpv default `sans-serif`).
     pub sub_font: String,
     /// Subtitle outline/border thickness (`0.0..=6.0`, mpv `sub-border-size`).
@@ -225,6 +228,7 @@ impl Default for Settings {
             sub_lang: SubLang::ZhHans,
             sub_scale: DEFAULT_SUB_SCALE,
             sub_pos: DEFAULT_SUB_POS,
+            secondary_sub_pos: DEFAULT_SECONDARY_SUB_POS,
             sub_font: String::new(),
             sub_border_size: DEFAULT_SUB_BORDER_SIZE,
             sub_shadow_offset: DEFAULT_SUB_SHADOW_OFFSET,
@@ -333,6 +337,7 @@ impl Settings {
             && self.sub_scale == other.sub_scale
             && self.on_eof == other.on_eof
             && self.sub_pos == other.sub_pos
+            && self.secondary_sub_pos == other.secondary_sub_pos
             && self.sub_font == other.sub_font
             && self.sub_border_size == other.sub_border_size
             && self.sub_shadow_offset == other.sub_shadow_offset
@@ -683,6 +688,7 @@ const FIELDS: &[Field] = &[
     field!(sub_lang: enum),
     field!(sub_scale: clamped_float f64, MIN_SUB_SCALE, MAX_SUB_SCALE, fmt = "{:.2}"),
     field!(sub_pos: clamped_int i64, MIN_SUB_POS, MAX_SUB_POS),
+    field!(secondary_sub_pos: clamped_int i64, MIN_SUB_POS, MAX_SUB_POS),
     field!(sub_font:
     load = |s, v| {
         s.sub_font = sanitize_sub_font(v);
@@ -780,11 +786,11 @@ fn saved_window_pos(s: &Settings) -> Option<(f32, f32)> {
 mod tests {
     use super::{
         AlwaysOnTopMode, AppLocale, AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode,
-        BOOST_MAX_VOLUME, ConfEnum, DEFAULT_MAX_VOLUME, DEFAULT_SUB_BACK_OPACITY,
-        DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode,
-        DockStyle, FIELDS, FitWindowToVideoPreference, HoldSpeedBoostRate, Hwdec,
-        MAX_DIRECTORY_WIDTH, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN,
-        MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ, MIN_SUB_BACK_OPACITY,
+        BOOST_MAX_VOLUME, ConfEnum, DEFAULT_MAX_VOLUME, DEFAULT_SECONDARY_SUB_POS,
+        DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS,
+        DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode, DockStyle, FIELDS, FitWindowToVideoPreference,
+        HoldSpeedBoostRate, Hwdec, MAX_DIRECTORY_WIDTH, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE,
+        MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ, MIN_SUB_BACK_OPACITY,
         MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof, OsdAnchor,
         PhotoBackground, PhotoDefault, ScreenshotFormat, Settings, Side, SideButtonsMode,
         SidebarRowDensity, SlideshowInterval, SpeedStep, SubLang, TimelineVisibility, UiSize,
@@ -893,6 +899,7 @@ mod tests {
             sub_lang: SubLang::En,
             sub_scale: 1.25,
             sub_pos: 85,
+            secondary_sub_pos: 25,
             sub_font: "Noto Sans CJK SC".into(),
             sub_border_size: 2.5,
             sub_shadow_offset: 1.5,
@@ -1010,6 +1017,26 @@ mod tests {
         assert_eq!(neg.sub_shadow_offset, DEFAULT_SUB_SHADOW_OFFSET);
         assert_eq!(neg.sub_back_opacity, MIN_SUB_BACK_OPACITY);
         assert_eq!(Settings::default().sub_pos, DEFAULT_SUB_POS);
+        assert_eq!(
+            Settings::default().secondary_sub_pos,
+            DEFAULT_SECONDARY_SUB_POS
+        );
+        assert_eq!(DEFAULT_SECONDARY_SUB_POS, 10);
+        let positions =
+            Settings::parse_conf_text("sub_pos = 85\nsecondary_sub_pos = 25\n").unwrap();
+        assert_eq!((positions.sub_pos, positions.secondary_sub_pos), (85, 25));
+        assert_eq!(
+            Settings::parse_conf_text("secondary_sub_pos = 250\n")
+                .unwrap()
+                .secondary_sub_pos,
+            MAX_SUB_POS
+        );
+        assert_eq!(
+            Settings::parse_conf_text("secondary_sub_pos = -5\n")
+                .unwrap()
+                .secondary_sub_pos,
+            MIN_SUB_POS
+        );
         assert_eq!(Settings::default().sub_border_size, DEFAULT_SUB_BORDER_SIZE);
         assert_eq!(
             Settings::default().sub_back_opacity,
@@ -1091,7 +1118,7 @@ mod tests {
              window_maximized = false\nwindow_fullscreen = false\nvolume = 55\nmuted = false\n\
              speed = 1.25\nspeed_step = 0.01\non_eof = pause\nseek_step = 2.5\n\
              hwdec = auto-safe\nresume_playback = true\nsingle_window = false\nsimultaneous_playback = false\nsub_visible = true\nsub_lang = zh-hans\nsub_scale = 1.00\n\
-             sub_pos = 100\nsub_border_size = 3.00\nsub_shadow_offset = 0.00\nsub_back_opacity = 0\n\
+             sub_pos = 100\nsecondary_sub_pos = 10\nsub_border_size = 3.00\nsub_shadow_offset = 0.00\nsub_back_opacity = 0\n\
              sub_ass_override = no\ndeinterlace = auto\naudio_channels = stereo\naudio_eq_preset = flat\n\
              video_eq_brightness = 0\nvideo_eq_contrast = 0\nvideo_eq_saturation = 0\nvideo_eq_gamma = 0\n\
              video_wheel = volume\nctrl_wheel = zoom\nshift_wheel = seek\n\

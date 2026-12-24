@@ -713,14 +713,17 @@ fn loaded_event_restores_subtitle_scale_and_position_after_media_promotion() {
     );
     session.set_sub_scale(1.4);
     session.machine.state.sub_pos = 135;
+    session.machine.state.secondary_sub_pos = 35;
     session.apply(&SessionEvent::Loaded);
 
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
         let scale = session.mpv.get_property_f64("sub-scale").ok();
         let position = session.mpv.get_property_f64("sub-pos").ok();
+        let secondary_position = session.mpv.get_property_f64("secondary-sub-pos").ok();
         if scale.is_some_and(|value| (value - 1.4).abs() < 0.001)
             && position.is_some_and(|value| (value - 135.).abs() < 0.5)
+            && secondary_position.is_some_and(|value| (value - 35.).abs() < 0.5)
         {
             session.shutdown();
             return;
@@ -729,9 +732,11 @@ fn loaded_event_restores_subtitle_scale_and_position_after_media_promotion() {
     }
     let scale = session.mpv.get_property_f64("sub-scale").ok();
     let position = session.mpv.get_property_f64("sub-pos").ok();
+    let secondary_position = session.mpv.get_property_f64("secondary-sub-pos").ok();
     session.shutdown();
     assert!(scale.is_some_and(|value| (value - 1.4).abs() < 0.001));
     assert!(position.is_some_and(|value| (value - 135.).abs() < 0.5));
+    assert!(secondary_position.is_some_and(|value| (value - 35.).abs() < 0.5));
 }
 
 #[test]

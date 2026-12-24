@@ -119,32 +119,75 @@ pub(crate) fn application() -> gpui::Application {
     gpui::Application::with_platform(platform)
 }
 
-/// GPUI 0.3.0 only carries local paths. URL drags use the same validated
-/// network-open route as the Open URL dialog, never the file/queue handlers.
-pub(crate) enum UrlDropEvent {
-    Hover(bool),
-    Drop(String),
+/// Events from the native window drop target that GPUI's file-only pipeline
+/// cannot express: browser URL drags and which vertical half of the window a
+/// local subtitle-file drag is over. Local file drops themselves still travel
+/// through GPUI's `FileDropEvent` → `.on_drop`.
+pub(crate) enum NativeDropEvent {
+    /// A browser image/link URL drag entered (`true`) or left (`false`) the window.
+    UrlHover(bool),
+    /// A validated `http(s)` media URL was dropped on the window.
+    UrlDrop(String),
+    /// The pointer is over a window half while dragging local subtitle files;
+    /// `None` once the drag leaves or carries anything else.
+    SubtitleHover(Option<DropHalf>),
+}
+
+/// Vertical half of a window a drag pointer is over. Dropping subtitle files
+/// in the upper half attaches them to the secondary slot, the lower half to
+/// the primary slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DropHalf {
+    Upper,
+    Lower,
+}
+
+impl DropHalf {
+    /// Resolves the half for a pointer `offset` from the top edge of an area `height` tall.
+    pub(crate) fn from_offset(offset: f32, height: f32) -> Self {
+        if offset < height * 0.5 {
+            Self::Upper
+        } else {
+            Self::Lower
+        }
+    }
+
+    /// Subtitle slot a file dropped in this half is loaded into.
+    pub(crate) fn subtitle_slot(self) -> iris_core::player::SubtitleSlot {
+        match self {
+            Self::Upper => iris_core::player::SubtitleSlot::Secondary,
+            Self::Lower => iris_core::player::SubtitleSlot::Primary,
+        }
+    }
+}
+
+/// True when a drag payload is a non-empty set of supported subtitle files.
+pub(crate) fn is_subtitle_drop<P: AsRef<Path>>(paths: &[P]) -> bool {
+    !paths.is_empty()
+        && paths
+            .iter()
+            .all(|path| iris_core::library::is_subtitle(path.as_ref()))
 }
 
 pub(crate) fn install_external_drop_target(
     window: &gpui::Window,
     cx: &gpui::App,
-    on_url: impl Fn(UrlDropEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_event: impl Fn(NativeDropEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) {
     let context = window.to_async(cx);
-    let on_event = move |event| {
+    let forward = move |event| {
         let _ = context
             .clone()
-            .update(|window, cx| on_url(event, window, cx));
+            .update(|window, cx| on_event(event, window, cx));
     };
     #[cfg(target_os = "macos")]
-    macos::install_external_drop_target(window, on_event);
+    macos::install_external_drop_target(window, forward);
     #[cfg(target_os = "windows")]
     {
         // The OLE target replaces GPUI's native registration. Dispatch file
         // events before borrowing WindowShell so GPUI can hit-test child targets.
         let files = window.to_async(cx);
-        windows::install_external_drop_target(window, on_event, move |event| {
+        windows::install_external_drop_target(window, forward, move |event| {
             let _ = files.clone().update(|window, cx| {
                 window.dispatch_event(gpui::PlatformInput::FileDrop(event), cx);
             });
@@ -1509,5 +1552,41 @@ mod tests {
             f32::INFINITY,
             480.
         ));
+    }
+
+    #[test]
+    fn drop_half_maps_upper_to_secondary_and_lower_to_primary() {
+        use iris_core::player::SubtitleSlot;
+
+        assert_eq!(
+            super::DropHalf::from_offset(0., 800.),
+            super::DropHalf::Upper
+        );
+        assert_eq!(
+            super::DropHalf::from_offset(399.9, 800.),
+            super::DropHalf::Upper
+        );
+        assert_eq!(
+            super::DropHalf::from_offset(400., 800.),
+            super::DropHalf::Lower
+        );
+        assert_eq!(
+            super::DropHalf::from_offset(799., 800.),
+            super::DropHalf::Lower
+        );
+        assert_eq!(
+            super::DropHalf::Upper.subtitle_slot(),
+            SubtitleSlot::Secondary
+        );
+        assert_eq!(
+            super::DropHalf::Lower.subtitle_slot(),
+            SubtitleSlot::Primary
+        );
+        assert!(super::is_subtitle_drop(&[
+            "a.srt".to_string(),
+            "b.ass".to_string()
+        ]));
+        assert!(!super::is_subtitle_drop(&["a.mp4".to_string()]));
+        assert!(!super::is_subtitle_drop(&Vec::<String>::new()));
     }
 }

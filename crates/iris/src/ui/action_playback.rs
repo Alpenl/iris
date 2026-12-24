@@ -6,10 +6,11 @@ use std::time::Instant;
 
 use gpui::{Context, Keystroke, Modifiers, PathPromptOptions, Window};
 use iris_app::{
-    HOLD_RIGHT_SPEED_BOOST_DELAY, HeldBoostKey, PlaybackActionOutcome, SpeedBoostCancelReason,
-    SpeedBoostInputOutcome,
+    HOLD_RIGHT_SPEED_BOOST_DELAY, HeldBoostKey, PendingSubtitle, PlaybackActionOutcome,
+    SpeedBoostCancelReason, SpeedBoostInputOutcome,
 };
 use iris_core::library::{self, Kind};
+use iris_core::player::SubtitleSlot;
 use iris_core::settings::OnEof;
 
 use super::WindowShell;
@@ -613,10 +614,49 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.prompt_load_subtitles(cx);
+        self.prompt_load_subtitles(SubtitleSlot::Primary, cx);
     }
 
-    pub(in crate::ui) fn prompt_load_subtitles(&mut self, cx: &mut Context<Self>) {
+    /// Loads at most the first subtitle file into `slot` and reports how many
+    /// extra files were ignored by this single-slot operation.
+    pub(in crate::ui) fn load_subtitles_in_slot(
+        &mut self,
+        paths: Vec<PathBuf>,
+        slot: SubtitleSlot,
+        cx: &mut Context<Self>,
+    ) {
+        let mut subs = paths.into_iter().filter(|p| library::is_subtitle(p));
+        let Some(first) = subs.next() else {
+            return;
+        };
+        let ignored = subs.count();
+        let pending = self.media_load_pending();
+        if self
+            .app
+            .playback_mut()
+            .enqueue_subtitles(vec![PendingSubtitle { path: first, slot }], pending)
+        {
+            self.flush_pending_subtitles(cx);
+        }
+        if ignored > 0 {
+            let loc = self.ui_locale();
+            let msg = match loc {
+                iris_core::locale::UiLocale::ZhHans => {
+                    format!("一次只能加载一个字幕文件，已忽略其余 {ignored} 个")
+                }
+                iris_core::locale::UiLocale::En => {
+                    format!("Only one subtitle file is loaded at a time; ignored {ignored} extra")
+                }
+            };
+            self.show_osd(msg, cx);
+        }
+    }
+
+    pub(in crate::ui) fn prompt_load_subtitles(
+        &mut self,
+        slot: SubtitleSlot,
+        cx: &mut Context<Self>,
+    ) {
         if self.has_active_modal() {
             return;
         }
@@ -634,8 +674,8 @@ impl WindowShell {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: true,
-            prompt: Some(loc.pick("加载外挂字幕", "Load External Subtitles").into()),
+            multiple: false,
+            prompt: Some(loc.pick("加载外挂字幕", "Load External Subtitle").into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
@@ -657,7 +697,7 @@ impl WindowShell {
                     );
                     return;
                 }
-                this.open_paths(subs, cx);
+                this.load_subtitles_in_slot(subs, slot, cx);
                 this.notify_ui(cx);
             });
         })
