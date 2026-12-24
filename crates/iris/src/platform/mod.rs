@@ -130,6 +130,26 @@ pub(crate) enum ExternalDropPayload {
     Url(String),
 }
 
+impl ExternalDropPayload {
+    /// Route the released payload without leaking OS conditions into UI modules.
+    pub(crate) fn dispatch<C>(
+        self,
+        ctx: &mut C,
+        open_files: impl FnOnce(Vec<PathBuf>, &mut C),
+        open_url: impl FnOnce(String, &mut C),
+    ) {
+        match self {
+            #[cfg(target_os = "windows")]
+            Self::Files(paths) => open_files(paths, ctx),
+            Self::Url(url) => {
+                #[cfg(not(target_os = "windows"))]
+                drop(open_files);
+                open_url(url, ctx);
+            }
+        }
+    }
+}
+
 /// Lifecycle of a native drop over a main window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ExternalDropEvent {

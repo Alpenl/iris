@@ -942,25 +942,27 @@ impl WindowShell {
                 window.activate_window();
                 cx.activate(true);
                 let wid = self.window_id;
-                cx.defer(move |cx| match payload {
-                    #[cfg(target_os = "windows")]
-                    platform::ExternalDropPayload::Files(paths) => {
-                        WindowManager::route_open_paths_from_window(
-                            wid,
-                            OpenOrigin::DropOnWindow,
-                            paths,
-                            cx,
-                        );
-                    }
-                    platform::ExternalDropPayload::Url(url) => {
-                        WindowManager::route_open_media_uri_from_window(
-                            wid,
-                            OpenOrigin::DropOnWindow,
-                            MediaUri::HttpUrl(url),
-                            None,
-                            cx,
-                        );
-                    }
+                cx.defer(move |cx| {
+                    payload.dispatch(
+                        cx,
+                        |paths, cx| {
+                            WindowManager::route_open_paths_from_window(
+                                wid,
+                                OpenOrigin::DropOnWindow,
+                                paths,
+                                cx,
+                            );
+                        },
+                        |url, cx| {
+                            WindowManager::route_open_media_uri_from_window(
+                                wid,
+                                OpenOrigin::DropOnWindow,
+                                MediaUri::HttpUrl(url),
+                                None,
+                                cx,
+                            );
+                        },
+                    );
                 });
             }
         }
