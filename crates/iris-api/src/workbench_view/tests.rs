@@ -930,3 +930,29 @@ fn component_authority_is_derived_for_each_contribution() {
     manifest.subscribe_events.clear();
     assert!(check(fixture, manifest.component_role()).is_err());
 }
+
+#[test]
+fn content_panel_is_single_and_only_in_the_main_layout() {
+    let panel: ViewNode = assert_decode_exact(r#"{"kind":"content_panel","id":"surface"}"#);
+    let context = WorkbenchValidationContext::default();
+    let scope = validate_workbench_view("view", &panel, &context).unwrap();
+    assert!(scope.has_content_panel && scope.slot_accepts.is_empty());
+    for role in [
+        WorkbenchRole::Auxiliary,
+        WorkbenchRole::Component {
+            commands: BTreeSet::new(),
+            can_run: true,
+            overlay: false,
+        },
+    ] {
+        let c = WorkbenchValidationContext {
+            role,
+            ..Default::default()
+        };
+        assert!(validate_workbench_view("view", &panel, &c).is_err());
+    }
+    let pair: ViewNode = assert_decode_exact(
+        r#"{"kind":"flow","direction":"row","children":[{"kind":"content_panel","id":"a"},{"kind":"content_panel","id":"b"}]}"#,
+    );
+    assert!(validate_workbench_view("view", &pair, &context).is_err());
+}

@@ -80,6 +80,8 @@ fn validate_button_spec(button: &ButtonSpec) -> Result<(), ErrorCode> {
 }
 
 struct WidgetValidator<'a> {
+    collection_allowed: bool,
+    has_collection: bool,
     ids: BTreeSet<&'a str>,
     count: usize,
 }
@@ -87,6 +89,8 @@ struct WidgetValidator<'a> {
 impl<'a> WidgetValidator<'a> {
     fn new() -> Self {
         Self {
+            collection_allowed: false,
+            has_collection: false,
             ids: BTreeSet::new(),
             count: 0,
         }
@@ -111,6 +115,64 @@ impl<'a> WidgetValidator<'a> {
         for widget in values {
             // Validate every widget field directly without allocating intermediate JSON values.
             match widget {
+                Widget::RichText {
+                    id,
+                    max_lines,
+                    expandable,
+                    ..
+                } => {
+                    // Body admission and Markdown expansion share a per-reply
+                    // budget in prepare_content. Shape validation is independent
+                    // so rejecting a document cannot hide a malformed control.
+                    self.claim_id(id)?;
+                    if max_lines.is_some_and(|n| !(1..=512).contains(&n))
+                        || *expandable && max_lines.is_none()
+                    {
+                        return Err(ErrorCode::InvalidArgument);
+                    }
+                }
+                Widget::Collection { id, data_key, .. } => {
+                    if !self.collection_allowed || self.has_collection || depth != 0 {
+                        return Err(ErrorCode::InvalidArgument);
+                    }
+                    self.has_collection = true;
+                    self.claim_id(id)?;
+                    identifier(data_key)?;
+                }
+                Widget::TextArea {
+                    id,
+                    draft_key,
+                    initial,
+                    placeholder,
+                    min_rows,
+                    max_rows,
+                    max_chars,
+                    submit_action,
+                    attachments,
+                    ..
+                } => {
+                    if let Some(destination) = attachments {
+                        let url = crate::url_resolver::normalize_url(
+                            destination,
+                            crate::url_resolver::TransportKind::Http,
+                        )?;
+                        if url.scheme() != "https" {
+                            return Err(ErrorCode::Denied);
+                        }
+                    }
+                    self.claim_id(id)?;
+                    identifier(draft_key)?;
+                    identifier(submit_action)?;
+                    text(initial, 32768)?;
+                    single_line(placeholder, 512)?;
+                    if *min_rows == 0
+                        || max_rows < min_rows
+                        || *max_rows > 24
+                        || !(1..=32768).contains(max_chars)
+                    {
+                        return Err(ErrorCode::InvalidArgument);
+                    }
+                }
                 Widget::Label { .. }
                 | Widget::Stat { .. }
                 | Widget::Progress { .. }
@@ -499,6 +561,7 @@ pub(crate) fn widgets(values: &[Widget]) -> Result<(), ErrorCode> {
 pub(crate) fn widgets_in_sections(sections: &[SidebarSection]) -> Result<(), ErrorCode> {
     let mut validator = WidgetValidator::new();
     for section in sections {
+        validator.collection_allowed = !section.collapsible && !section.collapsed;
         validator.validate_slice(&section.widgets, 0)?;
     }
     Ok(())

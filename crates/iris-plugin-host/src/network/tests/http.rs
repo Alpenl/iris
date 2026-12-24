@@ -1164,3 +1164,289 @@ fn cross_origin_redirect_strips_credentials_respects_method_and_cancels_on_origi
     cdn_thread.join().unwrap();
     assert_eq!(ledger.used(None, Resource::Http), 0);
 }
+
+mod selection {
+    use super::*;
+    use iris_api::v2::CHUNK_LIMIT;
+    use std::io::{BufRead, BufReader};
+
+    fn scoped(ledger: &Ledger) -> TaskContext {
+        TaskContext {
+            window: Some(Id(9)),
+            ..context(ledger)
+        }
+    }
+
+    struct Upload {
+        executor: NetworkExecutor,
+        ledger: Ledger,
+        handle: Id,
+        url: url::Url,
+        receiver: TcpStream,
+        grant: NetworkGrant,
+    }
+
+    fn upload(method: &str, follow: bool) -> Upload {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/files/put?a=1", listener.local_addr().unwrap());
+        let (grant, _, origin, ledger) = setup(&url);
+        let executor =
+            NetworkExecutor::new_control(grant.clone(), ledger.clone(), BTreeSet::new()).unwrap();
+        let request = Task::HttpStart {
+            method: method.to_owned(),
+            url: url.clone(),
+            headers: Vec::new(),
+            body_handle: None,
+            stream_body: true,
+            follow_redirects: follow,
+            timeout_ms: Some(4000),
+            origin_grant: Some(origin),
+        };
+        let opened = run(executor
+            .prepare(request, &BTreeMap::new(), scoped(&ledger))
+            .unwrap())
+        .unwrap();
+        let handle = handle(&opened);
+        let (mut receiver, _) = listener.accept().unwrap();
+        let head = headers(&mut receiver);
+        assert!(head.starts_with(&format!("{method} /files/put?a=1 HTTP/1.1")));
+        assert!(head.contains("Transfer-Encoding: chunked\r\n"));
+        Upload {
+            executor,
+            ledger,
+            handle,
+            url: url.parse().unwrap(),
+            receiver,
+            grant,
+        }
+    }
+
+    fn assert_closed_without_body(test: &mut Upload) {
+        assert_eq!(test.ledger.used(None, Resource::ControlHttp), 0);
+        assert_eq!(
+            test.executor.close(test.handle.0),
+            Err(ErrorCode::StaleHandle)
+        );
+        let mut byte = [0u8; 1];
+        match test.receiver.read(&mut byte) {
+            Ok(0) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+            result => panic!("expected closed stream, got {result:?}"),
+        }
+    }
+
+    #[test]
+    fn only_approved_stream_destination_and_method_receive_selection_bytes() {
+        for (method, follow, change) in [
+            ("POST", true, 0),
+            ("DELETE", false, 0),
+            ("GET", false, 0),
+            ("POST", false, 1),
+            ("PATCH", false, 2),
+            ("PUT", false, 3),
+        ] {
+            let mut test = upload(method, follow);
+            let mut approved = test.url.clone();
+            match change {
+                1 => approved.set_path("/files/other"),
+                2 => approved.set_query(Some("a=2")),
+                3 => approved.set_host(Some("localhost")).unwrap(),
+                _ => {}
+            }
+            let snapshot = Snapshot::for_test(approved, b"private".to_vec());
+            let op = test
+                .executor
+                .write_selection(test.handle, snapshot, true, scoped(&test.ledger))
+                .unwrap();
+            assert!(matches!(run(op), Err(ErrorCode::Denied)));
+            assert_closed_without_body(&mut test);
+        }
+    }
+
+    #[test]
+    fn denied_contexts_cannot_claim_the_control_handle() {
+        let mut test = upload("POST", false);
+        let snapshot = Snapshot::for_test(test.url.clone(), b"private".to_vec());
+        // ControlServices creates a separate network executor per window,
+        // even when those windows share an installation and a network grant.
+        let other_window =
+            NetworkExecutor::new_control(test.grant.clone(), test.ledger.clone(), BTreeSet::new())
+                .unwrap();
+        assert!(matches!(
+            other_window.write_selection(
+                test.handle,
+                snapshot.clone(),
+                true,
+                TaskContext {
+                    window: Some(Id(10)),
+                    ..scoped(&test.ledger)
+                },
+            ),
+            Err(ErrorCode::StaleHandle)
+        ));
+        for task in [
+            context(&test.ledger),
+            TaskContext {
+                role: Role::Stream,
+                ..scoped(&test.ledger)
+            },
+            TaskContext {
+                instance_id: Id(2),
+                ..scoped(&test.ledger)
+            },
+        ] {
+            assert!(
+                test.executor
+                    .write_selection(test.handle, snapshot.clone(), true, task)
+                    .is_err()
+            );
+        }
+        test.executor.close(test.handle.0).unwrap();
+        assert_closed_without_body(&mut test);
+    }
+
+    #[test]
+    fn lost_completion_or_revocation_stops_multipart_before_suffix() {
+        for acknowledge in [false, true] {
+            let mut test = upload("POST", false);
+            let snapshot = Snapshot::for_test(test.url.clone(), b"abc".to_vec());
+            let op = test
+                .executor
+                .write_selection(test.handle, snapshot.clone(), false, scoped(&test.ledger))
+                .unwrap();
+            let mut partial = receive(op).unwrap();
+            let mut body = [0; 8];
+            test.receiver.read_exact(&mut body).unwrap();
+            assert_eq!(&body, b"3\r\nabc\r\n");
+            if acknowledge {
+                partial.acknowledge();
+                snapshot.cancel.cancel();
+            }
+            drop(partial);
+            assert_closed_without_body(&mut test);
+        }
+    }
+
+    #[test]
+    fn revoking_in_flight_aborts_wait_for_response() {
+        let mut test = upload("PUT", false);
+        let snapshot = Snapshot::for_test(test.url.clone(), b"abc".to_vec());
+        let op = test
+            .executor
+            .write_selection(test.handle, snapshot.clone(), true, scoped(&test.ledger))
+            .unwrap();
+        let worker = std::thread::spawn(move || run(op).map(|_| ()));
+        let mut body = [0; 13];
+        test.receiver.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"3\r\nabc\r\n0\r\n\r\n");
+        snapshot.cancel.cancel();
+        assert_eq!(worker.join().unwrap(), Err(ErrorCode::Cancelled));
+        assert_closed_without_body(&mut test);
+    }
+
+    #[test]
+    fn abort_before_start_or_during_queueing_releases_socket_and_budget() {
+        for reason in 0..4 {
+            let mut test = upload("PATCH", false);
+            let snapshot = Snapshot::for_test(test.url.clone(), b"private".to_vec());
+            if reason == 0 {
+                snapshot.cancel.cancel();
+            }
+            let prepared = test.executor.write_selection(
+                test.handle,
+                snapshot.clone(),
+                true,
+                scoped(&test.ledger),
+            );
+            match reason {
+                0 => assert!(matches!(prepared, Err(ErrorCode::Cancelled))),
+                1 => drop(prepared.unwrap()),
+                2 => {
+                    snapshot.cancel.cancel();
+                    assert!(run(prepared.unwrap()).is_err());
+                }
+                _ => {
+                    test.grant.revoke();
+                    assert!(run(prepared.unwrap()).is_err());
+                }
+            }
+            assert_closed_without_body(&mut test);
+        }
+    }
+
+    #[test]
+    fn upload_chunks_are_bounded_and_redirect_target_gets_no_connection() {
+        let test = upload("PUT", false);
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let location = format!("http://{}/other", target.local_addr().unwrap());
+        let snapshot = Snapshot::for_test(test.url.clone(), vec![45; CHUNK_LIMIT + 7]);
+        let thread = std::thread::spawn(move || {
+            let mut rx = BufReader::new(test.receiver);
+            for len in [CHUNK_LIMIT, 7, 0] {
+                let mut line = String::new();
+                rx.read_line(&mut line).unwrap();
+                assert_eq!(line, format!("{len:x}\r\n"));
+                let mut data = vec![0; len + 2];
+                rx.read_exact(&mut data).unwrap();
+                assert!(data[..len].iter().all(|b| *b == 45));
+                assert_eq!(&data[len..], b"\r\n");
+            }
+            write!(rx.get_mut(), "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        let out = run(test
+            .executor
+            .write_selection(test.handle, snapshot, true, scoped(&test.ledger))
+            .unwrap())
+        .unwrap();
+        assert_eq!(out.value["status"], 307);
+        assert_eq!(out.value["written"], (CHUNK_LIMIT + 7).to_string());
+        test.executor.close(test.handle.0).unwrap();
+        thread.join().unwrap();
+        assert_eq!(
+            target.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn multipart_can_finish_with_guest_suffix_and_expose_411_without_retry() {
+        let test = upload("POST", false);
+        let snapshot = Snapshot::for_test(test.url.clone(), b"abc".to_vec());
+        let thread = std::thread::spawn(move || {
+            let mut stream = test.receiver;
+            let expected = b"3\r\nabc\r\n2\r\n--\r\n0\r\n\r\n";
+            let mut data = [0; 20];
+            stream.read_exact(&mut data).unwrap();
+            assert_eq!(&data, expected);
+            stream
+                .write_all(b"HTTP/1.1 411 Length Required\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        let first = run(test
+            .executor
+            .write_selection(test.handle, snapshot, false, scoped(&test.ledger))
+            .unwrap())
+        .unwrap();
+        assert_eq!(first.value["state"], "upload");
+        drop(first);
+        let suffix = Blob::new(&test.ledger, "http-tests", b"--".to_vec()).unwrap();
+        let finish = Task::HttpWrite {
+            handle: test.handle,
+            blob: Id(8),
+            finish: true,
+        };
+        let result = run(test
+            .executor
+            .prepare(
+                finish,
+                &BTreeMap::from([(8, Arc::new(suffix))]),
+                scoped(&test.ledger),
+            )
+            .unwrap())
+        .unwrap();
+        assert_eq!(result.value["status"], 411);
+        test.executor.close(test.handle.0).unwrap();
+        thread.join().unwrap();
+    }
+}

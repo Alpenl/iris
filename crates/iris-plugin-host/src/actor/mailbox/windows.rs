@@ -476,6 +476,10 @@ fn is_context_deliverable_command(command: &HostCommand) -> bool {
         HostCommand::RequestOrigin { .. }
             | HostCommand::ProvideSourcePage { .. }
             | HostCommand::SourceError { .. }
+            | HostCommand::CollectionBatch { .. }
+            | HostCommand::CollectionChanged { .. }
+            | HostCommand::CollectionError { .. }
+            | HostCommand::ContentResult { .. }
             | HostCommand::SetSidebar { .. }
             | HostCommand::SetStatuses { .. }
             | HostCommand::SetToolbar { .. }

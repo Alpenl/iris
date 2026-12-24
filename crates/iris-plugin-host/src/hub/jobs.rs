@@ -23,7 +23,7 @@ use iris_base::rt::CancelToken;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::{Arc, atomic::AtomicBool},
+    sync::Arc,
     time::Duration,
 };
 
@@ -714,10 +714,11 @@ impl Worker {
                         state.manifest = Some(manifest.clone());
                         state.workbench = workbench.clone();
                         let binding = Arc::new(Binding {
+                            uploads: control.uploads(),
                             installed: control.installed().clone(),
                             manifest,
                             workbench,
-                            alive: AtomicBool::new(true),
+                            revoked: CancelToken::default(),
                             _lease: lease,
                         });
                         let is_declarative = !control.has_wasm();

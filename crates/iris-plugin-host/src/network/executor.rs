@@ -19,6 +19,30 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use url::Url;
+
+/// An immutable request body bound to its owner-approved destination.
+/// The reservation follows the bytes through a queued or running write.
+pub(crate) struct Snapshot {
+    pub(crate) data: Vec<u8>,
+    pub(crate) url: Url,
+    pub(crate) cancel: HttpCancel,
+    pub(crate) _lease: Reservation,
+}
+
+impl Snapshot {
+    #[cfg(test)]
+    pub(crate) fn for_test(url: Url, data: Vec<u8>) -> Arc<Self> {
+        Arc::new(Self {
+            url,
+            data,
+            cancel: HttpCancel::default(),
+            _lease: Ledger::default()
+                .reserve("upload.test", &[(Resource::Handle, 1)])
+                .unwrap(),
+        })
+    }
+}
 
 struct HttpHandle {
     instance: Id,
@@ -173,6 +197,44 @@ impl NetworkExecutor {
                 let _ = Self(inner).close(id);
             }
         })
+    }
+
+    /// The control service has consumed the single-use selection grant. Check
+    /// the actual socket's destination before releasing any of its bytes.
+    pub(crate) fn write_selection(
+        &self,
+        handle: Id,
+        bytes: Arc<Snapshot>,
+        finish: bool,
+        context: TaskContext,
+    ) -> Result<Operation, ErrorCode> {
+        if context.role != Role::Control || context.window.is_none() || !self.0.http_context_scoped
+        {
+            return Err(ErrorCode::Denied);
+        }
+        let id = handle.0;
+        let (handle, busy) = self.handle(handle, &context)?;
+        bytes
+            .cancel
+            .link(&handle.cancel)
+            .map_err(|_| ErrorCode::Cancelled)?;
+        // Arm cleanup before queueing. A dropped job, failed write or lost
+        // completion must not leave a partially committed upload reusable.
+        let cancel = handle.cancel.clone();
+        let mut outcome = IoOutcome::new(serde_json::Value::Null, None).on_discard(move || {
+            cancel.cancel();
+        });
+        let activity = self.0.activity.start();
+        Ok(Operation::blocking(move || {
+            let _activity = activity;
+            let mut state = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.write_selection(&bytes.url, &bytes.data, finish)?;
+            outcome.value = metadata(id, &state)?;
+            outcome.value["written"] =
+                serde_json::json!(iris_api::v2::WireU64(bytes.data.len() as u64));
+            outcome.pending = Some(Box::new(busy));
+            Ok(outcome)
+        }))
     }
 }
 

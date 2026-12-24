@@ -1,5 +1,7 @@
 # 测试与实测记录
 
+[插件内容面板验收记录](plugin-design-review/content-development-plan.md#10-本地验收记录)涵盖图文、分页、编辑、回执、附件、工作台和播放表现。
+
 ## 构建
 
 ```bash

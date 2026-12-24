@@ -392,6 +392,37 @@ fn follow(
 }
 
 impl RawState {
+    /// A streaming selection may be framed by ordinary guest-written multipart
+    /// headers and trailers. The handle, route and method cannot change between
+    /// the destination check and the final chunk (caller holds its state lock).
+    pub(super) fn write_selection(
+        &mut self,
+        approved: &Url,
+        data: &[u8],
+        finish: bool,
+    ) -> Result<(), ErrorCode> {
+        let Self::Upload(upload) = self else {
+            return Err(ErrorCode::BadState);
+        };
+        let request = &upload.request;
+        if request.follow_redirects
+            || &request.url != approved
+            || !matches!(request.method.as_str(), "POST" | "PUT" | "PATCH")
+        {
+            return Err(ErrorCode::Denied);
+        }
+        if data.is_empty() {
+            return self.write(data, finish);
+        }
+        let mut chunks = data.chunks(iris_api::v2::CHUNK_LIMIT).peekable();
+        while let Some(chunk) = chunks.next() {
+            // write() checks the network grant, cancellation and deadline
+            // each time, and never retries a streaming body on a 30x.
+            self.write(chunk, finish && chunks.peek().is_none())?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn write(&mut self, bytes: &[u8], finish: bool) -> Result<(), ErrorCode> {
         let Self::Upload(upload) = self else {
             return Err(ErrorCode::BadState);
@@ -424,8 +455,17 @@ impl RawState {
             let Self::Upload(upload) = std::mem::replace(self, Self::Closed) else {
                 return Err(ErrorCode::BadState);
             };
-            let response = response::receive(upload.connection, &upload.request, upload.deadline)
-                .map_err(|e| match e {
+            // Shutting down an active socket may return EOF rather than an
+            // error from read(). Recheck authority before delivering either
+            // the response or a transport error to the guest.
+            let grant = upload.connection.grant.clone();
+            let cancel = upload.connection.cancel.clone();
+            let received = response::receive(upload.connection, &upload.request, upload.deadline);
+            grant.check_live()?;
+            if cancel.is_cancelled() {
+                return Err(ErrorCode::Cancelled);
+            }
+            let response = received.map_err(|e| match e {
                 ReceiveError::StalePooled => ErrorCode::IoError,
                 ReceiveError::Error(code) => code,
             })?;

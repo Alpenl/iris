@@ -3,7 +3,10 @@
 //! - Control bar status badge slot (`render_plugin_status_slot`)
 //! - Declarative `PluginModal` built on `kit::modal::modal_shell` with async validation
 
+mod collection;
+pub(in crate::ui) mod content;
 pub(super) mod overlay;
+pub(in crate::ui) mod rich_text;
 mod svg_cache;
 mod widgets;
 
@@ -308,6 +311,11 @@ pub(in crate::ui) fn render_plugin_sidebar(
         .map(|(pid, p)| (pid.to_string(), p.clone()))
         .collect();
     let empty = panels.is_empty();
+    let has_list = panels
+        .iter()
+        .flat_map(|(_, p)| &p.sections)
+        .flat_map(|s| &s.widgets)
+        .any(|w| matches!(w, iris_api::Widget::Collection { .. }));
     let t = ThemeTokens::of(cx);
 
     let mut panel_els: Vec<AnyElement> = Vec::with_capacity(panels.len());
@@ -315,6 +323,10 @@ pub(in crate::ui) fn render_plugin_sidebar(
     for (pid, panel_data) in panels {
         let mut section_els: Vec<AnyElement> = Vec::with_capacity(panel_data.sections.len());
         for (si, section) in panel_data.sections.into_iter().enumerate() {
+            let list_section = section
+                .widgets
+                .iter()
+                .any(|w| matches!(w, iris_api::Widget::Collection { .. }));
             let section_key = format!("{}:{pid}:{si}:{}", pid.len(), section.heading);
             let default_collapsed = section.collapsed;
             let is_collapsed = section.collapsible
@@ -394,6 +406,11 @@ pub(in crate::ui) fn render_plugin_sidebar(
                     .flex()
                     .flex_col()
                     .gap(px(PAD_COMPACT))
+                    .when_else(
+                        list_section,
+                        |d| d.flex_1().min_h_0().overflow_hidden(),
+                        |d| d.flex_none(),
+                    )
                     .children(heading_el)
                     .children(widget_els)
                     .into_any_element(),
@@ -406,7 +423,11 @@ pub(in crate::ui) fn render_plugin_sidebar(
                     pid.len()
                 )))
                 .w_full()
-                .flex_none()
+                .when_else(
+                    has_list,
+                    |d| d.flex_1().min_h_0().overflow_hidden(),
+                    |d| d.flex_none(),
+                )
                 .flex()
                 .flex_col()
                 .gap(px(SPACE_SM))
@@ -417,9 +438,15 @@ pub(in crate::ui) fn render_plugin_sidebar(
 
     if !missing_thumbs.is_empty() {
         let weak = model.downgrade();
-        window.on_next_frame(move |_, cx| {
+        let pid = plugin_id.to_owned();
+        window.on_next_frame(move |window, cx| {
+            if !window.is_visible() {
+                return;
+            }
             let _ = weak.update(cx, |this, cx| {
-                this.request_widget_thumbnails(missing_thumbs, cx);
+                if this.displayed_panel_provider().as_deref() == Some(pid.as_str()) {
+                    this.request_widget_thumbnails(missing_thumbs, cx);
+                }
             });
         });
     }
@@ -429,13 +456,17 @@ pub(in crate::ui) fn render_plugin_sidebar(
         .w_full()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
+        .when_else(has_list, |d| d.overflow_hidden(), |d| d.overflow_y_scroll())
         .flex()
         .flex_col()
         .child(
             div()
                 .w_full()
-                .flex_none()
+                .when_else(
+                    has_list,
+                    |d| d.flex_1().min_h_0().overflow_hidden(),
+                    |d| d.flex_none(),
+                )
                 .p(px(PAD_PANEL))
                 .flex()
                 .flex_col()

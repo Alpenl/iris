@@ -577,7 +577,7 @@ impl WindowSession {
                     usage.values = state.values.clone();
                     report.dirty.component = true;
                 }
-                for (_, (update, index)) in std::mem::take(&mut state.slots) {
+                for (update, index) in state.take_live_slots() {
                     slots.apply(&update, index, 0, false, &mut report.dirty, |_, _| false);
                 }
                 usage.overlay = state.overlay_requested && !slots.overlay().is_empty();

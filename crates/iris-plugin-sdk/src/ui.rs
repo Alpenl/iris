@@ -12,6 +12,115 @@ use iris_api::{
     v2::{HostCommand, LogLevel},
 };
 
+pub use iris_api::content::{
+    CollectionChange, CollectionRead, ContentAction, ContentOutcome, ContentScope, SubmitKeys,
+    TextContent,
+};
+
+pub fn rich_text(id: impl Into<String>, content: TextContent) -> Widget {
+    Widget::RichText {
+        id: id.into(),
+        content,
+        max_lines: None,
+        expandable: false,
+    }
+}
+
+pub fn markdown(id: impl Into<String>, text: impl Into<String>) -> Widget {
+    rich_text(id, TextContent::markdown(text))
+}
+
+pub fn collection(
+    id: impl Into<String>,
+    data_key: impl Into<String>,
+    scope: ContentScope,
+) -> Widget {
+    Widget::Collection {
+        id: id.into(),
+        data_key: data_key.into(),
+        scope,
+    }
+}
+
+pub fn text_area(
+    id: impl Into<String>,
+    draft_key: impl Into<String>,
+    submit_action: impl Into<String>,
+) -> Widget {
+    Widget::TextArea {
+        id: id.into(),
+        draft_key: draft_key.into(),
+        submit_action: submit_action.into(),
+        initial: String::new(),
+        placeholder: String::new(),
+        min_rows: 2,
+        max_rows: 6,
+        max_chars: 4096,
+        submit_keys: SubmitKeys::CommandEnter,
+        attachments: None,
+    }
+}
+
+/// Reply to exactly this read. An empty, unchanged page retains the revision.
+pub fn collection_batch(
+    request: &CollectionRead,
+    changes: Vec<CollectionChange>,
+    before: bool,
+    after: bool,
+) -> HostCommand {
+    let failure = || HostCommand::CollectionError {
+        mount_id: request.mount_id,
+        request_id: request.request_id,
+        retryable: false,
+    };
+    let changed = !changes.is_empty() || request.before != before || request.after != after;
+    let Some(revision) = request.base_revision.0.checked_add(u64::from(changed)) else {
+        return failure();
+    };
+    let count = changes
+        .iter()
+        .map(|change| match change {
+            CollectionChange::Reset { rows } | CollectionChange::Insert { rows, .. } => rows.len(),
+            CollectionChange::Replace { .. } => 1,
+            CollectionChange::Remove { .. } => 0,
+        })
+        .sum::<usize>();
+    let limit = iris_api::content::COLLECTION_BATCH_ROWS;
+    if count > limit || changes.len() > limit {
+        return failure();
+    }
+    let reply = HostCommand::CollectionBatch {
+        batch: iris_api::content::CollectionBatch {
+            mount_id: request.mount_id,
+            request_id: request.request_id,
+            base_revision: request.base_revision,
+            revision: iris_api::v2::WireU64(revision),
+            changes,
+            before,
+            after,
+        },
+    };
+    let envelope = iris_api::v2::Reply::Ok { ok: vec![&reply] };
+    let budget = (request.byte_budget as usize).min(iris_api::v2::MESSAGE_LIMIT);
+    if crate::json::encode(&envelope, budget).is_err() {
+        failure()
+    } else {
+        reply
+    }
+}
+
+pub fn content_result(
+    action: &ContentAction,
+    outcome: ContentOutcome,
+    message: Option<String>,
+) -> HostCommand {
+    HostCommand::ContentResult {
+        invocation_id: action.invocation_id,
+        outcome,
+        message,
+    }
+}
+
 pub fn toast(message: impl Into<String>) -> HostCommand {
     HostCommand::ShowToast {
         message: message.into(),
@@ -1396,5 +1505,51 @@ mod tests {
             super::playback::copy_to_clipboard("abc"),
             HostCommand::CopyToClipboard { .. }
         ));
+    }
+}
+
+#[cfg(test)]
+mod content_tests {
+    use super::*;
+    use iris_api::{
+        content::{CollectionReason, CollectionRow},
+        v2::{Id, WireU64},
+    };
+
+    #[test]
+    fn collection_replies_respect_escaped_wire_bytes_and_edge_revisions() {
+        let mut read = CollectionRead {
+            mount_id: Id(1),
+            request_id: Id(2),
+            id: "items".into(),
+            data_key: "d".into(),
+            base_revision: WireU64(4),
+            before: false,
+            after: true,
+            reason: CollectionReason::After,
+            anchor: Some("a".into()),
+            byte_budget: 1024,
+        };
+        let revision = |command: HostCommand| match command {
+            HostCommand::CollectionBatch { batch } => batch.revision.0,
+            _ => panic!("invalid batch"),
+        };
+        assert_eq!(revision(collection_batch(&read, vec![], false, false)), 5);
+        assert_eq!(revision(collection_batch(&read, vec![], false, true)), 4);
+        let row = CollectionRow {
+            key: "r".into(),
+            revision: WireU64(1),
+            widgets: vec![markdown("doc", "\n".repeat(540))],
+        };
+        let changes = vec![CollectionChange::Insert {
+            after: read.anchor.clone(),
+            rows: vec![row],
+        }];
+        assert!(matches!(
+            collection_batch(&read, changes.clone(), false, false),
+            HostCommand::CollectionError { .. }
+        ));
+        read.byte_budget = 2048;
+        assert_eq!(revision(collection_batch(&read, changes, false, false)), 5);
     }
 }

@@ -1592,6 +1592,9 @@ def main():
             "iris-example-virtual-audio",
             "iris-example-amber-dial-marks",
             "iris-example-subtitle-translator",
+            "iris-example-content-reader",
+            "iris-example-video-discussion",
+            "iris-example-notebook",
         )
         _require(
             set(pkgs) == set(host_crates) | set(plugin_crates),
@@ -1622,6 +1625,9 @@ def main():
             "iris-example-virtual-audio",
             "iris-example-amber-dial-marks",
             "iris-example-subtitle-translator",
+            "iris-example-content-reader",
+            "iris-example-video-discussion",
+            "iris-example-notebook",
         ):
             manifest_path = Path(pkgs[name]["manifest_path"]).parent / "plugin.json"
             plugin_data = json.loads(manifest_path.read_text(encoding="utf-8"))

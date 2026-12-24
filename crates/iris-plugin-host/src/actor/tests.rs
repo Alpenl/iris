@@ -504,3 +504,69 @@ fn mailbox_advance_allows_seek_reset_on_media_bump_and_rejects_context_rollback(
     );
     shared.stop();
 }
+
+#[test]
+fn revoked_request_cannot_overwrite_a_component_projection_before_or_after_queueing() {
+    let shared = Mailbox::new(
+        "projection".into(),
+        Role::Control,
+        Generation::default(),
+        BTreeSet::from([Capability::UiSidebar]),
+        Ledger::default(),
+        Arc::new(Reject),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let reserve = || {
+        shared
+            .ledger
+            .reserve(&shared.owner, &[(Resource::HostBytes, 1024)])
+            .unwrap()
+    };
+    let session = component::Session {
+        id: Id(1),
+        owner: shared.owner.clone(),
+        digest: [0; 32],
+        fields: BTreeMap::new(),
+        wake: Arc::new(|| {}),
+        delivery: Mutex::default(),
+        _memory: reserve(),
+    };
+    let project = |cancel: &HttpCancel| {
+        let message = Message::Event {
+            bytes: Vec::new(),
+            component: None,
+            preset_activation: false,
+            initialization: false,
+            user_initiated: false,
+            scope: crate::scope::EventScope::ContextScoped,
+            request_cancel: Some(cancel.clone()),
+            generation: Generation::default(),
+            window: Some(Id(2)),
+            read: None,
+            attachment: None,
+            _memory: reserve(),
+        };
+        let mut commands = vec![HostCommand::SetSidebar { panel: None }];
+        component::receive(
+            &shared,
+            Id(2),
+            Generation::default(),
+            &session,
+            None,
+            &mut commands,
+            Some(&message),
+        )
+        .unwrap();
+        assert!(commands.is_empty());
+    };
+    let old = HttpCancel::default();
+    let current = HttpCancel::default();
+    project(&old);
+    assert_eq!(session.lock().slots.len(), 1);
+    old.cancel();
+    assert_eq!(session.lock().take_live_slots().count(), 0);
+    project(&current);
+    project(&old);
+    assert_eq!(session.lock().take_live_slots().count(), 1);
+}

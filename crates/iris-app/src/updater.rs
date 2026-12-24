@@ -502,14 +502,30 @@ impl UpdaterController {
         })
     }
 
+    fn current_verification(&self, checked: &RelaunchCheck) -> bool {
+        matches!(&self.relaunch, RelaunchState::Verifying(expected) if Arc::ptr_eq(expected, &checked.staged))
+    }
+
+    /// Release only the completed in-place verification whose quit approval expired.
+    /// Keep the staged update ready for a fresh check after user confirmation.
+    pub fn defer_relaunch(&mut self, checked: &RelaunchCheck) -> bool {
+        if !self.current_verification(checked)
+            || checked.result.is_err()
+            || !matches!(&self.state, UpdaterState::ReadyToRestart { replacement, .. } if replacement.can_replace_in_place())
+        {
+            return false;
+        }
+        self.relaunch = RelaunchState::Idle;
+        true
+    }
+
     /// A cancelled or superseded request must never reveal a path or quit.
     pub fn finish_relaunch(
         &mut self,
         checked: RelaunchCheck,
     ) -> Option<(UpdateApplyAction, UpdaterTransition)> {
-        match &self.relaunch {
-            RelaunchState::Verifying(expected) if Arc::ptr_eq(expected, &checked.staged) => {}
-            _ => return None,
+        if !self.current_verification(&checked) {
+            return None;
         }
         let loc = self.locale;
         let UpdaterState::ReadyToRestart {
@@ -749,6 +765,23 @@ mod tests {
         );
         assert!(!ctrl.is_busy());
 
+        // A draft can change during verification. A late completion must not
+        // release a newer request, even if both verify the same payload.
+        ctrl.mirror_state(UpdaterState::ReadyToRestart {
+            info: info.clone(),
+            staged: staged.clone(),
+            replacement: ReplacementCapability::InPlace,
+        });
+        let first = ctrl.prepare_relaunch().unwrap()();
+        assert!(ctrl.defer_relaunch(&first));
+        assert!(!ctrl.is_busy());
+        let next = ctrl.prepare_relaunch().unwrap()();
+        assert!(!ctrl.defer_relaunch(&first));
+        assert!(ctrl.is_busy());
+        assert_eq!(ctrl.finish_relaunch(first), None);
+        assert!(ctrl.defer_relaunch(&next));
+        assert!(matches!(ctrl.state(), UpdaterState::ReadyToRestart { .. }));
+
         // Damage discovered on click prevents either revealing a broken app
         // or starting the helper. Keep the signed release for a retry.
         staged.kind = TargetAssetKind::MacAppZip;
@@ -764,8 +797,9 @@ mod tests {
                 staged: staged.clone(),
                 replacement,
             });
-            let verify = ctrl.prepare_relaunch().unwrap();
-            let (action, tr) = ctrl.finish_relaunch(verify()).expect("relaunch outcome");
+            let checked = ctrl.prepare_relaunch().unwrap()();
+            assert!(!ctrl.defer_relaunch(&checked));
+            let (action, tr) = ctrl.finish_relaunch(checked).expect("relaunch outcome");
             assert!(matches!(
                 action,
                 UpdateApplyAction::Unavailable(msg) if !msg.is_empty()

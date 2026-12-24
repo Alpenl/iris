@@ -691,6 +691,7 @@ mod tests {
             },
             "demo.err".into(),
             diagnostics.clone(),
+            false,
         )
         .unwrap();
 

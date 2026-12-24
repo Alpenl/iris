@@ -567,6 +567,9 @@ def check_archives(iris: Path, examples: Path, official: Path, env: dict[str, st
 
     with tempfile.TemporaryDirectory() as folder:
         for label, plugin, changes in (
+            ("content-version", "content-reader", {"api_version": "0.1.2"}),
+            ("upload-grants", "content-reader", {"permissions": ["ui_sidebar", "upload_selection"]}),
+            ("panel-version", "reading-layout", {"api_version": "0.1.2"}),
             ("component-opt-in", "watch-stats", {"subscribe_events": []}),
             ("component-version", "watch-stats", {"api_version": "0.1.1"}),
             ("component-overlay", "watch-stats", {"permissions": ["ui_status", "ui_sidebar"]}),

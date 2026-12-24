@@ -61,7 +61,7 @@ def _make_snapshot(**overrides) -> dict:
             "titlebar_mode": "docked",
             "titlebar_visible": True,
             "hide_dividers": False,
-            "viewport_drag_window": False,
+            "viewport_drag_window": True,
             "fit_window_to_video": False,
             "effective_sidebar_width": 280.0,
             "floating_dock_max_width": None,
@@ -646,7 +646,7 @@ class ValidateUiSnapshotTests(unittest.TestCase):
         self.assertEqual(std["titlebar_mode"], "docked")
         self.assertTrue(std["titlebar_visible"])
         self.assertFalse(std["hide_dividers"])
-        self.assertFalse(std["viewport_drag_window"])
+        self.assertTrue(std["viewport_drag_window"])
         self.assertIsNone(std["dock_margin"])
 
         # Themes never override window frame or dock style, only appearance hints.
@@ -658,7 +658,7 @@ class ValidateUiSnapshotTests(unittest.TestCase):
         self.assertEqual(slate_std["titlebar_mode"], "docked")
         self.assertTrue(slate_std["titlebar_visible"])
         self.assertTrue(slate_std["hide_dividers"])
-        self.assertFalse(slate_std["viewport_drag_window"])
+        self.assertTrue(slate_std["viewport_drag_window"])
         self.assertEqual(slate_std["dock_margin"], 0.0)
 
         slate_frameless = harness.expected_shell_contract("example.slate-minimal", "frameless", "floating")
@@ -784,6 +784,11 @@ class ValidateUiSnapshotTests(unittest.TestCase):
             }
         )
         self.assertEqual(harness.validate_reset_appearance_recovery(slate_closed, restored), [])
+
+        drag_disabled = copy.deepcopy(restored)
+        drag_disabled["shell"]["viewport_drag_window"] = False
+        self.assertIn("viewport_drag_window",
+                      str(harness.validate_reset_appearance_recovery(slate_closed, drag_disabled)))
 
         leaked_overlay = copy.deepcopy(restored)
         leaked_overlay["plugins"]["overlay_nodes"] = 2
@@ -1091,7 +1096,7 @@ def effective_shell():
         "frameless": frameless,
         "titlebar_mode": "overlay_hover" if frameless and state["media"] and not state["dir_open"] else "docked",
         "hide_dividers": frameless,
-        "viewport_drag_window": frameless,
+        "viewport_drag_window": True,
         "fit_window_to_video": False,
         "dock_margin": None,
     }}
@@ -1630,16 +1635,31 @@ class DirectGuardUnitTests(unittest.TestCase):
         session.timeout = 1
         session.move_mouse = Mock()
         measured = {"dock": [0, 500, 960, 40]}
-        painted = dict(dock_visible=True, bounds=measured)
+        window = {"w": 960, "h": 540}
+        painted = dict(window=window, dock_visible=True, bounds=measured)
         session.query_ui_json = Mock(side_effect=[
-            {"window": {"w": 960, "h": 540}},
-            dict(dock_visible=False, bounds=measured),
-            dict(dock_visible=True, bounds={"dock": None}),
+            {"window": window},
+            dict(window=window, dock_visible=False, bounds=measured),
+            dict(window=window, dock_visible=True, bounds={"dock": None}),
             painted,
         ])
         with patch.object(harness.time, "sleep"):
             self.assertIs(session.reveal_dock(), painted)
         self.assertEqual(session.move_mouse.call_args_list, [call(468, 530), call(480, 530)])
+
+    def test_shell_transition_requires_a_new_paint_and_targets_the_resized_dock(self):
+        session = object.__new__(harness.IrisHarnessSession)
+        session.timeout = 1
+        session.move_mouse = Mock()
+        stale = dict(window={"w": 960, "h": 540}, renders=192, dock_visible=True,
+                     bounds={"dock": [0, 500, 960, 40]})
+        painted = dict(window={"w": 800, "h": 450}, renders=193, dock_visible=True,
+                       bounds={"dock": [0, 410, 800, 40]})
+        session.query_ui_json = Mock(side_effect=[stale, stale, painted, painted])
+        with patch.object(harness.time, "sleep"):
+            self.assertIs(session.reveal_dock(after_render=192), painted)
+        self.assertEqual(session.move_mouse.call_args_list,
+                         [call(468, 530), call(480, 530), call(388, 440), call(400, 440)])
 
     def test_surface_diagnostic_never_echoes_the_log_or_media_path(self):
         session = object.__new__(harness.IrisHarnessSession)

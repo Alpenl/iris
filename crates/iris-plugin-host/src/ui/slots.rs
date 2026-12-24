@@ -138,7 +138,9 @@ impl<T: PartialEq> OverrideSlot<T> {
 }
 pub(super) struct Slots {
     pub binding: Arc<Binding>,
+    pub(super) content_owner: Option<u64>,
     sidebar: Option<Slot>,
+    pub(super) collection: Option<Box<super::collections::Mount>>,
     status: Option<Slot>,
     toolbar: Option<Slot>,
     overlay: Option<Slot>,
@@ -152,7 +154,9 @@ impl Slots {
     pub(crate) fn new(binding: Arc<Binding>) -> Self {
         Self {
             binding,
+            content_owner: crate::instance::next_id().ok(),
             sidebar: None,
+            collection: None,
             status: None,
             toolbar: None,
             overlay: None,
@@ -175,6 +179,9 @@ impl Slots {
         let had = !self.workbench_regions.is_empty();
         self.workbench_regions.clear();
         had
+    }
+    pub(super) fn sidebar_generation(&self) -> Option<iris_api::v2::Generation> {
+        self.sidebar.as_ref().map(|slot| slot.update.generation)
     }
     pub(crate) fn sidebar(&self) -> Option<&SidebarPanel> {
         match self.sidebar.as_ref()?.command() {
@@ -201,6 +208,7 @@ impl Slots {
         }
     }
     pub(crate) fn clear_component(&mut self) {
+        self.collection = None;
         self.sidebar = None;
         self.status = None;
         self.overlay = None;
@@ -265,11 +273,16 @@ impl Slots {
             index,
         };
         match &update.commands[index] {
-            HostCommand::ComponentResult { .. } | HostCommand::ComponentState { .. } => {
+            HostCommand::CollectionBatch { .. }
+            | HostCommand::CollectionChanged { .. }
+            | HostCommand::CollectionError { .. }
+            | HostCommand::ContentResult { .. }
+            | HostCommand::ComponentResult { .. }
+            | HostCommand::ComponentState { .. } => {
                 return false;
             }
             HostCommand::SetSidebar { panel } => {
-                if self.sidebar() != panel.as_deref() {
+                if self.adopt_sidebar(panel.as_deref(), update.generation) {
                     dirty.sidebar = true;
                     self.sidebar = panel.as_ref().map(|_| slot());
                 }

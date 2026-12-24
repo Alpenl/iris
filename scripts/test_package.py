@@ -1225,6 +1225,8 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
             self.assertTrue((source_root / "scripts/build-official-plugins.py").is_file())
             self.assertTrue((source_root / "examples/plugins/watch-stats/Cargo.toml").is_file())
             self.assertTrue((source_root / "examples/plugins/virtual-audio/Cargo.toml").is_file())
+            for module in ("support", "mock", "playback"):
+                self.assertTrue((source_root / f"examples/plugins/shared/{module}.rs").is_file())
             with (source_root / "Cargo.toml").open("rb") as manifest:
                 patches = tomllib.load(manifest)["patch"]["crates-io"]
             renderer = Path(patches["gpui_renderer_d3d11"]["path"])

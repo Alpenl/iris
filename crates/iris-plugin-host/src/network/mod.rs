@@ -9,7 +9,7 @@ mod socket;
 pub(crate) use crate::url_resolver::{
     Origin, TransportKind, normalize_url, parse_consent_origin_url,
 };
-pub(crate) use executor::NetworkExecutor;
+pub(crate) use executor::{NetworkExecutor, Snapshot};
 pub(crate) use grant::{NetworkGrant, RequestGrant};
 pub(crate) use iris_base::net::http_client::{AddressKind, address_kind};
 

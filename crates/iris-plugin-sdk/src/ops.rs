@@ -280,6 +280,21 @@ pub fn http_write(
     })
 }
 
+pub fn http_write_selection(
+    host: &mut impl Host,
+    handle: Id,
+    selection: Id,
+    invocation_id: Id,
+    finish: bool,
+) -> Result<Id, ErrorCode> {
+    host.submit(&Task::HttpWriteSelection {
+        handle,
+        selection,
+        invocation_id,
+        finish,
+    })
+}
+
 pub fn ws_connect(
     host: &mut impl Host,
     url: impl Into<String>,

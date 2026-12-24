@@ -196,7 +196,9 @@ impl PinnedFile {
             use std::os::unix::fs::OpenOptionsExt;
             OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                // A FIFO swapped into place after path inspection must not
+                // block opening the handle before stamp() rejects it.
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
                 .open(&path)
                 .map_err(|_| ErrorCode::IoError)?
         };
@@ -239,5 +241,36 @@ impl PinnedFile {
             return Err(ErrorCode::Cancelled);
         }
         Ok(read)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn pinned_fifo_is_rejected_without_waiting_for_a_writer() {
+        use super::*;
+        use std::{ffi::CString, os::unix::ffi::OsStrExt, sync::mpsc, time::Duration};
+
+        let path = std::env::temp_dir().join(format!(
+            "iris-fifo-{}",
+            crate::crypto::random_identity().unwrap()
+        ));
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is a valid, nul-terminated path during the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = mpsc::channel();
+        let fifo = path.clone();
+        let worker = std::thread::spawn(move || {
+            let _ = tx.send(PinnedFile::open(&fifo).map(drop));
+        });
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        if result.is_err() {
+            // Unblock a regressed open before reporting the failed assertion.
+            let _ = OpenOptions::new().read(true).write(true).open(&path);
+        }
+        std::fs::remove_file(path).unwrap();
+        worker.join().unwrap();
+        assert_eq!(result, Ok(Err(ErrorCode::Denied)));
     }
 }

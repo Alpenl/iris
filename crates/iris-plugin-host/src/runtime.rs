@@ -259,6 +259,7 @@ impl Control {
                     },
                     installed.plugin_id.clone(),
                     setup.resources.diagnostics.clone(),
+                    manifest.supports_content(),
                 )
             })
             .transpose()?;
@@ -378,6 +379,10 @@ impl Control {
     pub(crate) fn has_dynamic_sources(&self) -> bool {
         self.dynamic_sources
     }
+    pub(crate) fn uploads(&self) -> crate::selection::Uploads {
+        self.services.uploads.clone()
+    }
+
     pub(crate) fn network(&self) -> &NetworkGrant {
         &self.network
     }

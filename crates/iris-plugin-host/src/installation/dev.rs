@@ -449,6 +449,85 @@ mod tests {
     }
 
     #[test]
+    fn content_updates_preserve_frozen_installs_and_require_new_upload_consent() {
+        const PID: &str = "vendor.reader";
+        let cancel = CancelToken::new();
+        for api in ["0.0.3", "0.1.0", "0.1.1", "0.1.2"] {
+            let mut rig = DevRig::new();
+            let dev = rig.dir("reader");
+            let path = dev.join("plugin.json");
+            write_dev_plugin(&dev, PID, "1", &["ui_sidebar"], None, 1);
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            manifest["api_version"] = api.into();
+            let write = |m: &serde_json::Value| {
+                std::fs::write(&path, serde_json::to_vec(m).unwrap()).unwrap()
+            };
+            write(&manifest);
+            let review = rig
+                .installer
+                .review_dev_path(&dev, &rig.resources, &cancel)
+                .unwrap();
+            assert!(!review.manifest().supports_content());
+            let prior = review
+                .approve_with_cleanup(
+                    &mut rig.installer,
+                    BTreeSet::from([Capability::UiSidebar]),
+                    false,
+                    |_| panic!("unexpected purge"),
+                )
+                .unwrap();
+
+            manifest["version"] = "2".into();
+            manifest["subscribe_events"] = serde_json::json!(["content"]);
+            write(&manifest);
+            assert!(
+                rig.installer
+                    .apply_or_review_dev_reload(PID, &dev, &rig.resources, &cancel)
+                    .is_err()
+            );
+            assert_eq!(rig.installer.record(PID).unwrap().as_ref(), Some(&prior));
+            manifest["api_version"] = "0.1.3".into();
+            write(&manifest);
+            let DevReloadDecision::Applied { installed, .. } = rig
+                .installer
+                .apply_or_review_dev_reload(PID, &dev, &rig.resources, &cancel)
+                .unwrap()
+            else {
+                panic!("no new grants were requested")
+            };
+            assert_eq!(installed.installation_id, prior.installation_id);
+            assert_eq!(installed.grants, prior.grants);
+            let updated = rig.installer.load(&installed).unwrap();
+            assert!(updated.manifest.supports_content());
+            assert!(
+                !updated
+                    .manifest
+                    .check_api_compatibility("0.1.2")
+                    .is_compatible()
+            );
+            let confirmed = rig.installer.confirm_update(&installed).unwrap();
+
+            manifest["version"] = "3".into();
+            manifest["permissions"] =
+                serde_json::json!(["ui_sidebar", "net_http", "upload_selection"]);
+            write(&manifest);
+            let DevReloadDecision::Escalated {
+                new_permissions, ..
+            } = rig
+                .installer
+                .apply_or_review_dev_reload(PID, &dev, &rig.resources, &cancel)
+                .unwrap()
+            else {
+                panic!("file upload requires separate approval")
+            };
+            assert!(new_permissions.contains(&Capability::UploadSelection));
+            assert!(new_permissions.contains(&Capability::NetHttp));
+            assert_eq!(rig.installer.record(PID).unwrap(), Some(confirmed));
+        }
+    }
+
+    #[test]
     fn dev_reload_escalates_on_permission_expansion_network_change_or_corrupt_prior() {
         let mut rig = DevRig::new();
         let dev = rig.dir("dev-escalate");

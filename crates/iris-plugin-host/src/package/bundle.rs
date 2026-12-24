@@ -152,6 +152,14 @@ pub(super) fn validate_and_build_bundle(
             decode_and_validate_view(&wb.view, files, &main_ctx, &mut diagnostics)
         {
             collect_svg_decor_assets(&doc.root, &mut referenced_decor_assets);
+            if scope.has_content_panel && !manifest.has_content_api() {
+                diagnostics.push(WorkbenchDiagnostic {
+                    file: wb.view.clone(),
+                    path: "root".into(),
+                    code: "content_panel_api",
+                    message: "content_panel requires API 0.1.3".into(),
+                });
+            }
             merge_scope(&mut derived_scope, scope, &wb.view, &mut diagnostics);
             main_view = Some(doc);
         }
@@ -325,6 +333,7 @@ fn collect_svg_decor_assets(node: &ViewNode, out: &mut BTreeSet<String>) {
         | ViewNode::Button { .. }
         | ViewNode::Text { .. }
         | ViewNode::Viewport { .. }
+        | ViewNode::ContentPanel { .. }
         | ViewNode::Slot { .. }
         | ViewNode::Line { .. } => {}
     }
@@ -353,6 +362,7 @@ fn merge_scope(
         }
     }
     target.slot_accepts.extend(other.slot_accepts);
+    target.has_content_panel |= other.has_content_panel;
     target.has_viewport |= other.has_viewport;
     target.node_count = target.node_count.saturating_add(other.node_count);
 }

@@ -12,13 +12,13 @@ import time
 
 UI = runpy.run_path(str(Path(__file__).with_name("test-window-interactions.py")))
 check, key, reply, wait = (UI[k] for k in ("check", "key", "reply", "wait"))
-PAGES = ("buttons", "forms", "input", "feedback")
+PAGES = ("buttons", "forms", "input", "feedback", "content")
 THEMES = ("graphite", "paper")
 SIZES = ("small", "standard", "large", "xlarge")
 LOCALES = ("zh", "en")
 EMPTY = dict(zoom=100, valid=False, busy=False, submitted=0, icon=False, toggle=False,
              checkbox=False, row=False, locked=False, segment=0, choice=0, text_chars=0,
-             menu_open=False, menu_index=None, copy_fail=False,
+             menu_open=False, menu_index=None, copy_fail=False, area_chars=0, area_lines=1,
              copied={"copy_a": False, "copy_b": False})
 
 
@@ -198,6 +198,73 @@ def input_menu(p):
     return {"edits": p.view["counts"]["field"], "choice": p.view["choice"]}
 
 
+def content(p):
+    p.select("page", PAGES, "content")
+    p.rect("rich_image")
+    p.click("rich_seek")
+    p.click("rich_link")
+    for event, target in (("drag-start", "rich_seek"), ("drag-move", "rich_link"),
+                          ("drag-end", "rich_link")):
+        rect = p.rect(target)
+        x, y = rect["x"] + rect["w"] / 2, rect["y"] + rect["h"] / 2
+        check(reply(p.session, f"{event} {x:.1f} {y:.1f}") != "failed", event)
+    p.press(UI["MOD"] + "-c", "rich_copy")
+    # Both clipboard paths count synthetic copies only. Dismissing the context
+    # menu must preserve the selection without invoking the underlying link.
+    for dismiss in (True, False):
+        rect = p.rect("rich_image")
+        x, y = rect["x"] + rect["w"] / 2, rect["y"] + rect["h"] / 2
+        check(reply(p.session, f"right-click {x:.1f} {y:.1f}") != "failed", "context copy")
+        wait(p.state, lambda s: "rich_copy_menu" in s["bounds"], "selected text copy menu")
+        p.expect()
+        if dismiss:
+            p.press("escape")
+        else:
+            p.point("rich_copy_menu")
+            p.expect("rich_copy")
+        wait(p.state, lambda s: "rich_copy_menu" not in s["bounds"], "copy menu dismissed")
+    folded = p.rect("rich_text")["h"]
+    p.point("rich_fold")
+    wait(p.state, lambda s: s["ready"] and s["bounds"]["rich_text"]["h"] > folded,
+         "expanded rich text")
+    p.expect()
+    p.point("rich_fold")
+    wait(p.state, lambda s: s["ready"] and s["bounds"]["rich_text"]["h"] == folded,
+         "collapsed rich text")
+    p.expect()
+    p.point("rich_image")
+    p.expect()
+    for action in ("rich_seek", "rich_link", "rich_link"):
+        p.press("tab")
+        p.press("enter", action)
+    p.press("tab")
+    p.press("enter")
+    wait(p.state, lambda s: s["ready"] and s["bounds"]["rich_text"]["h"] > folded,
+         "keyboard expand")
+    p.press("space")
+    wait(p.state, lambda s: s["ready"] and s["bounds"]["rich_text"]["h"] == folded,
+         "keyboard collapse")
+    p.point("area")
+    p.expect(focus="field", area_chars=0, area_lines=1)
+    p.press("a", "field", area_chars=1)
+    heights = []
+    for line in range(2, 6):
+        p.press("enter", "field", focus="field", area_lines=line, area_chars=line)
+        heights.append(p.rect("area")["h"])
+    check(heights[0] < heights[1] < heights[2] == heights[3],
+          f"expected 2–4 visible rows, then internal scrolling: {heights}")
+    p.press("up", focus="field")
+    p.press("b", "field", area_chars=6)
+    p.press(UI["MOD"] + "-enter", "area_submit", focus="field", area_chars=6, area_lines=5)
+    p.press(UI["MOD"] + "-z", "field", area_chars=5)
+    p.press("escape", focus="root")
+    p.select("page", PAGES, "input")
+    p.select("page", PAGES, "content")
+    p.expect(area_chars=5, area_lines=5)
+    return {"heights": heights, "submissions": p.view["counts"]["area_submit"],
+            "rich": {k: p.view["counts"][k] for k in ("rich_seek", "rich_link", "rich_copy")}}
+
+
 def appearance(p):
     p.select("page", PAGES, "forms")
     values = {name: p.view[name] for name in EMPTY}
@@ -218,7 +285,7 @@ def appearance(p):
             p.click("checkbox", 1 - inset, **values)
             cases += 1
         widths[width] = p.rect("checkbox")["h"]
-        for page, target in (("buttons", "submit"), ("input", "menu"), ("feedback", "copy_b")):
+        for page, target in (("buttons", "submit"), ("input", "menu"), ("feedback", "copy_b"), ("content", "area")):
             p.select("page", PAGES, page)
             p.expect(**values)
             p.rect(target)
@@ -279,7 +346,7 @@ def run(binary):
             p = Preview(session)
             p.resize(960)
             report = {"buttons": buttons(p), "forms": forms(p), "input": input_menu(p),
-                      "appearance": appearance(p), "feedback": feedback(p)}
+                      "content": content(p), "appearance": appearance(p), "feedback": feedback(p)}
             p.select("page", PAGES, "input")
             p.point("field")
             p.expect(focus="field")
@@ -303,7 +370,7 @@ def main():
     report = run(args.bin.resolve(strict=True))
     if args.output_report:
         args.output_report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print("Controls OK: keyboard, forms, menu, copy feedback and "
+    print("Controls OK: keyboard, forms, multiline, rich text, menu, copy feedback and "
           f"{report['appearance']['combinations']} layout cases.")
 
 

@@ -73,6 +73,12 @@ pub enum ComponentFailure {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum HostEvent<T> {
+    CollectionRead {
+        request: crate::content::CollectionRead,
+    },
+    ContentAction {
+        action: crate::content::ContentAction,
+    },
     ComponentUse {
         use_id: Id,
         change: ComponentChange,
@@ -340,6 +346,22 @@ pub enum LogLevel {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HostCommand {
+    CollectionBatch {
+        batch: crate::content::CollectionBatch,
+    },
+    CollectionChanged {
+        mount_id: Id,
+    },
+    CollectionError {
+        mount_id: Id,
+        request_id: Id,
+        retryable: bool,
+    },
+    ContentResult {
+        invocation_id: Id,
+        outcome: crate::content::ContentOutcome,
+        message: Option<String>,
+    },
     /// Only legal in the initiating component callback. Never queued as an action.
     ComponentResult {
         outcome: ComponentOutcome,
@@ -751,9 +773,14 @@ impl HostCommand {
             Self::ShowToast { .. } | Self::ShowOsd { .. } => {
                 grants.contains(&Capability::Notifications)
             }
-            Self::SetSidebar { .. } | Self::FocusSidebar { .. } => {
-                grants.contains(&Capability::UiSidebar)
+            Self::ContentResult { .. } => {
+                grants.contains(&Capability::UiSidebar) || grants.contains(&Capability::UiModal)
             }
+            Self::CollectionBatch { .. }
+            | Self::CollectionChanged { .. }
+            | Self::CollectionError { .. }
+            | Self::SetSidebar { .. }
+            | Self::FocusSidebar { .. } => grants.contains(&Capability::UiSidebar),
             Self::SetStatuses { .. } => grants.contains(&Capability::UiStatus),
             Self::SetOverlay { .. }
             | Self::SetTimedOverlay { .. }
@@ -880,6 +907,10 @@ impl HostCommand {
             | Self::SwitchVariant { .. }
             | Self::ShowToast { .. }
             | Self::ShowOsd { .. }
+            | Self::CollectionBatch { .. }
+            | Self::CollectionChanged { .. }
+            | Self::CollectionError { .. }
+            | Self::ContentResult { .. }
             | Self::SetSidebar { .. }
             | Self::FocusSidebar { .. }
             | Self::SetStatuses { .. }

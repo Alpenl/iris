@@ -640,21 +640,26 @@ impl WindowShell {
         focus.focus(window, cx);
 
         let weak_for_close = cx.weak_entity();
-        let wid_for_close = window_id;
         window.on_window_should_close(cx, move |window, cx| {
-            let _ = weak_for_close.update(cx, |this, cx| {
-                this.snapshot_window_state(window, cx);
-                platform::hide_window_for_close(window);
-                this.shutdown_with_persist(true);
-            });
-            cx.defer(move |cx| {
-                WindowManager::close_auxiliary_windows_for_parent(wid_for_close, cx);
-                WindowManager::close_presenter_control(wid_for_close, cx);
-            });
-            true
+            weak_for_close
+                .update(cx, |this, cx| {
+                    if this.defer_close_for_drafts(window, cx) {
+                        return false;
+                    }
+                    this.prepare_window_close(window, cx);
+                    true
+                })
+                .unwrap_or(true)
         });
 
         let subscriptions = vec![
+            cx.observe_window_visibility(window, |this, visibility, _, cx| {
+                this.plugin_ui.window_hidden = !visibility.is_visible();
+                this.sync_view_timer(cx);
+                if visibility.is_visible() {
+                    this.notify_ui(cx);
+                }
+            }),
             cx.observe_window_bounds(window, |this, window, cx| {
                 if !window.is_fullscreen() || !window.is_window_active() {
                     this.sync_cursor_hidden(false);
@@ -874,7 +879,10 @@ impl WindowShell {
                 has_saved_size,
                 initial_shell,
             ),
-            plugin_ui: plugin_runtime::PluginUiState::default(),
+            plugin_ui: plugin_runtime::PluginUiState {
+                window_hidden: !window.is_visible(),
+                ..Default::default()
+            },
             workbench_assets: None,
             trusted_modals: workbench_view::TrustedModalStack::default(),
             workbench_ui: workbench_view::WorkbenchUiState::default(),
@@ -1422,6 +1430,13 @@ impl WindowShell {
     /// Captures final window geometry/mode, runs graceful
     /// shutdown and closes only this window. GPUI reports the actual removal.
     pub(super) fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.defer_close_for_drafts(window, cx) {
+            self.prepare_window_close(window, cx);
+            window.remove_window();
+        }
+    }
+
+    fn prepare_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.snapshot_window_state(window, cx);
         platform::hide_window_for_close(window);
         self.shutdown_with_persist(true);
@@ -1430,7 +1445,6 @@ impl WindowShell {
             WindowManager::close_auxiliary_windows_for_parent(wid, cx);
             WindowManager::close_presenter_control(wid, cx);
         });
-        window.remove_window();
     }
 
     fn install_preview_wake_task(

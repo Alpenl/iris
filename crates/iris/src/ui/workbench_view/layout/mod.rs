@@ -1,6 +1,7 @@
 //! Layout container renderer (`Flow`, `Pages`, virtualized `List`/`Grid`, `Viewport`, `Slot`,
 //! `Text`, and Flow `Button`) plus host-trusted `"graphite"` consent & guard modals.
 
+mod content;
 mod flow;
 mod grid;
 mod modals;
@@ -126,6 +127,7 @@ fn canvas_containers(children: &[ViewNode]) -> impl Iterator<Item = (usize, &Vie
                 | ViewNode::Canvas { .. }
                 | ViewNode::List { .. }
                 | ViewNode::Grid { .. }
+                | ViewNode::ContentPanel { .. }
                 | ViewNode::Slot { .. }
                 | ViewNode::Viewport { .. }
         )
@@ -367,6 +369,7 @@ pub(super) fn render_view_node(
                 )
                 .into_any_element()
         }
+        ViewNode::ContentPanel { id } => content::render(ctx, id, window, cx),
         ViewNode::Slot { id, accept } => render_slot(ctx, id, accept, window, cx),
         ViewNode::Region { id, fallback } => {
             canvas::render_flow_region(ctx.model, ctx.rctx, id, fallback, ctx.allocated_w, cx)
