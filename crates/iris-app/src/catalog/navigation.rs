@@ -1032,7 +1032,7 @@ impl CatalogController {
             if self.queue.is_empty() || self.is_queue_active(current) {
                 return None;
             }
-            self.queue_return = self.build_queue_return(plugins, cur);
+            self.begin_queue_cut_in(plugins, cur);
             let head = self.queue.first_for_step(1)?.clone();
             return Some(StepAction::OpenMediaUri {
                 uri: head.uri,
@@ -1082,19 +1082,17 @@ impl CatalogController {
         self.queue_return.as_ref().map(|r| &r.anchor)
     }
 
-    /// Marks the queue as cutting in on `anchor` (a source item), so playing a queued
-    /// row from the playlist page hands back to the source afterwards.
-    pub fn begin_queue_cut_in(&mut self, plugins: &PluginController, anchor: Option<&MediaUri>) {
-        match anchor {
-            Some(a) if !self.is_queue_active(Some(a)) => {
-                self.queue_return = self.build_queue_return(plugins, a);
-            }
-            Some(_) => {}
-            None => self.queue_return = None,
-        }
+    /// Only stepping forward from a source consumes temporary queue items.
+    pub(crate) fn begin_queue_cut_in(&mut self, plugins: &PluginController, anchor: &MediaUri) {
+        self.queue_return = self.build_queue_return(plugins, anchor);
         if self.queue_return.is_none() {
             self.selected_source = None;
         }
+    }
+
+    pub(crate) fn select_manual_queue(&mut self) {
+        self.queue_return = None;
+        self.selected_source = None;
     }
 
     /// Title and playable items of the list `Next` follows, plus `uri`'s index in it.

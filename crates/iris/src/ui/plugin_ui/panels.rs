@@ -653,7 +653,7 @@ fn panel_body(
             };
             let tab = tab.id(k.element("tab"));
             tabs = tabs.child(if k == Native(SidebarMode::Playlist) {
-                sidebar::queue_drop_zone(tab, model, None, t)
+                sidebar::queue_drop_zone(tab, model, t)
             } else {
                 drop_target(tab, model, k)
             });

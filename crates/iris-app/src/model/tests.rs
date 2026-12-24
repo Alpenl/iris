@@ -1762,6 +1762,17 @@ fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_sin
             .eof_outcome
     };
 
+    // A source Next begins a temporary interruption. Clicking a manual row
+    // instead commits to the full queue, including the last item (#347).
+    app.playback.session_mut().local_path = Some(standalone.clone());
+    assert!(matches!(
+        app.step_media(1, false, now),
+        StepAction::OpenMediaUri { .. }
+    ));
+    assert!(app.catalog.queue_return_anchor().is_some());
+    app.select_manual_queue();
+    assert!(app.catalog.queue_return_anchor().is_none());
+
     // Default setting is `OnEof::Pause`, yet playing inside a non-empty PlayQueue must
     // auto-advance instead of halting on Track 1.
     assert_eq!(app.settings().on_eof, OnEof::Pause);
@@ -1874,6 +1885,9 @@ fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_sin
     assert_ne!(round2[0], round1_last);
     let round2_unique: BTreeSet<String> = round2.iter().map(MediaUri::to_uri_string).collect();
     assert_eq!(round2_unique.len(), 3);
+
+    assert_eq!(app.catalog.queue().len(), 3);
+    assert!(app.catalog.queue_played().is_empty());
 
     // Single-file `loop_file` overrides queue auto-advance.
     assert_eq!(fire_eof(&mut app, &t1, true), EofOutcome::SaveAndSettle);
@@ -3072,7 +3086,7 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
 }
 
 #[test]
-fn unified_playback_modes_cycle_toggle_loop_queue_stop_after_current_and_snapshot() {
+fn unified_playback_modes_cycle_toggle_loop_queue_pause_after_each_and_snapshot() {
     let dir = TempAppDir::new("unified-loop-modes");
     let trace = Rc::new(RefCell::new(Vec::new()));
     let (mut app, _, _, _) = build_test_app_model(&dir, trace);
@@ -3138,24 +3152,27 @@ fn unified_playback_modes_cycle_toggle_loop_queue_stop_after_current_and_snapsho
     assert_eq!(app.toggle_single_loop().0, OnEof::Loop);
     assert_eq!(app.toggle_single_loop().0, OnEof::RepeatAll);
 
-    // 4. Selecting `OnEof::Pause` inside PlayQueue sets one-shot `queue_stop_after_current`:
-    //    suppressed scrub EOF preserves it, while natural EOF settles once and auto-clears it.
+    // Queue pause survives seeking, natural EOF, and selecting another row.
     let (_, q_changed) = app.set_playback_mode(OnEof::Pause);
     assert!(!q_changed);
-    assert!(app.queue_stop_after_current());
+    assert!(app.queue_pause_after_each);
     assert_eq!(app.effective_playback_mode(), OnEof::Pause);
 
     app.playback.session_mut().state.ended = false;
     let r_suppressed = app.process_session_updates(vec![SessionEvent::Ended(true)], true, now);
     assert_eq!(r_suppressed.eof_outcome, EofOutcome::SaveAndSettle);
-    assert!(app.queue_stop_after_current());
+    assert!(app.queue_pause_after_each);
 
     app.playback.session_mut().state.ended = false;
     let _ = app.process_session_updates(vec![SessionEvent::Position(10.0)], false, now);
     let r = app.process_session_updates(vec![SessionEvent::Ended(true)], false, now);
     assert_eq!(r.eof_outcome, EofOutcome::SaveAndSettle);
-    assert!(!app.queue_stop_after_current());
-    assert_eq!(app.effective_playback_mode(), OnEof::RepeatAll);
+    assert_eq!(app.effective_playback_mode(), OnEof::Pause);
+    app.playback.session_mut().local_path = Some(b.clone());
+    app.record_opened_item();
+    assert_eq!(app.effective_playback_mode(), OnEof::Pause);
+    assert_eq!(app.toggle_single_loop().0, OnEof::Loop);
+    assert_eq!(app.toggle_single_loop().0, OnEof::Pause);
 
     // 4b. Cycling or setting queue order while `Repeat One` is active clears `loop_file` and
     //     restores `settings.on_eof` so the queue actually follows the new order.
@@ -3169,12 +3186,12 @@ fn unified_playback_modes_cycle_toggle_loop_queue_stop_after_current_and_snapsho
     let _ = app.set_queue_order(QueueOrder::RepeatAll);
     assert_eq!(app.effective_playback_mode(), OnEof::RepeatAll);
 
-    // 4c. Removing every queue item individually clears `queue_stop_after_current`.
+    // 4c. Removing every queue item individually clears `queue_pause_after_each`.
     let _ = app.set_playback_mode(OnEof::Pause);
-    assert!(app.queue_stop_after_current());
+    assert!(app.queue_pause_after_each);
     assert!(app.remove_queue_at(0).is_some());
     assert!(app.remove_queue_at(0).is_some());
-    assert!(!app.queue_stop_after_current());
+    assert!(!app.queue_pause_after_each);
 
     // 4d. Outside queue with `settings.on_eof == Loop`, loaded live stream or plugin `SetLoop(false)`
     //     must not misreport `effective_playback_mode() == OnEof::Loop`.
@@ -3241,6 +3258,22 @@ fn queue_drop_uses_live_anchor_deduplicates_and_preserves_order() {
         (0, None)
     );
     assert_eq!(app.queue_items_snapshot(), expected);
+    let key =
+        |app: &AppModel<MockAppSession>, slot| app.playlist_view().queue_key_at_slot(slot).unwrap();
+    let first = key(&app, 0);
+    let last = key(&app, 3);
+    assert!(!app.move_queue_before(&first, Some(&key(&app, 1))));
+    assert!(app.move_queue_before(&first, None));
+    assert!(!app.move_queue_before(&first, None)); // stale source
+    assert!(!app.move_queue_before(&key(&app, 3), Some(&last))); // stale destination
+    let mut reordered = expected.clone();
+    reordered.rotate_left(1);
+    assert_eq!(
+        iris_core::store::QueueStore::load_from(&store.join("queue.json")).items(),
+        &reordered
+    );
+    assert!(app.move_queue_before(&key(&app, 3), Some(&key(&app, 0))));
+    assert_eq!(app.queue_items_snapshot(), expected);
     app.set_queue_order(QueueOrder::Shuffle);
     let anchor_slot = app.playlist_view().queue_slot(1).unwrap();
     let [e, f] = ["e", "f"].map(item);
@@ -3258,6 +3291,11 @@ fn queue_drop_uses_live_anchor_deduplicates_and_preserves_order() {
         assert_eq!(view.queue_item_by_index(index), Some(expected_row));
     }
     assert_eq!(app.queue_items_snapshot()[1..=2], [e, f]);
+    let base = app.queue_items_snapshot();
+    let shuffled_first = key(&app, 0);
+    assert!(app.move_queue_before(&shuffled_first, None));
+    assert_eq!(key(&app, 5).uri(), shuffled_first.uri());
+    assert_eq!(app.queue_items_snapshot(), base);
 }
 
 #[test]
@@ -3331,7 +3369,7 @@ fn privacy_backup_switch_does_not_make_private_playback_a_public_return_target()
         .unwrap();
     app.set_privacy_mode(true);
     app.finish_media_open();
-    app.begin_queue_cut_in();
+    let _ = app.step_media(1, false, Instant::now());
     assert!(app.catalog.queue_return_anchor().is_some());
     app.clear_queue();
     app.import_profile_bundle_bytes(
@@ -3342,8 +3380,6 @@ fn privacy_backup_switch_does_not_make_private_playback_a_public_return_target()
     .unwrap();
     assert!(!app.settings().privacy_mode);
     assert_eq!(app.queue_items_snapshot(), vec![public.clone()]);
-    app.begin_queue_cut_in();
-    assert!(app.catalog.queue_return_anchor().is_none());
     assert!(
         matches!(app.step_media(1, false, Instant::now()), StepAction::OpenMediaUri { uri, .. } if uri == public.uri)
     );

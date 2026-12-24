@@ -438,7 +438,7 @@ impl<S: SessionPort> AppModel<S> {
                 (None, np)
             }
             PluginSideEffect::PlaybackStopped => {
-                self.queue_stop_after_current = false;
+                self.queue_pause_after_each = false;
                 self.playback.on_media_stopped();
                 self.plugins
                     .replace_subtitle_track_revisions(std::iter::empty());

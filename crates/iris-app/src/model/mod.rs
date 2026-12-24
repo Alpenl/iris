@@ -76,7 +76,7 @@ pub struct AppModel<S = Session> {
     pub(crate) system_locale_tag: Option<String>,
     pub(crate) active_locale: UiLocale,
     pub(crate) last_non_loop_on_eof: OnEof,
-    pub(crate) queue_stop_after_current: bool,
+    pub(crate) queue_pause_after_each: bool,
     privacy_epoch: u64,
     photo_edits: photo_edits::PhotoEdits,
 }
@@ -233,7 +233,7 @@ impl<S> AppModel<S> {
             system_locale_tag: None,
             active_locale: UiLocale::default(),
             last_non_loop_on_eof,
-            queue_stop_after_current: false,
+            queue_pause_after_each: false,
             privacy_epoch: 0,
             photo_edits: Default::default(),
         }

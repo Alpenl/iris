@@ -25,6 +25,7 @@ use gpui::{
     PathPromptOptions, Pixels, Render, ScrollHandle, Size, StatefulInteractiveElement, Styled,
     Subscription, WeakEntity, Window, WindowHandle, canvas, div, point, px, size,
 };
+use iris_app::sidebar_pages::{PlaylistEdit, PlaylistView, PlaylistVirtualRow};
 use iris_core::catalog::CatalogItemKind;
 use iris_core::keymap::{Keymap, canonical_binding, normalize_gpui_keystroke};
 use iris_core::library::Kind;
@@ -152,6 +153,106 @@ fn fullscreen_display_for_key(keymap: &Keymap, key: &Keystroke) -> Option<usize>
         })
 }
 
+/// Project the active list in playback order. Queue slots and source
+/// occurrences can differ from their underlying indices in shuffle mode.
+fn presenter_playlist(
+    model: &gpui::Entity<super::WindowShell>,
+    cx: &gpui::App,
+) -> impl IntoElement + use<> {
+    let shell = model.read(cx);
+    let loc = shell.ui_locale();
+    let view = shell.app.playlist_view();
+    let count = presenter_list_len(&view);
+    let weak = model.downgrade();
+    let t = ThemeTokens::of(cx);
+    div()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .px(px(SPACE_SM))
+        .when(count == 0, |d| {
+            d.child(
+                div()
+                    .p(px(SPACE_SM))
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim)
+                    .child(loc.pick(
+                        "播放列表为空，可在当前目录中选择文件",
+                        "Playlist empty. Choose a file in Directory.",
+                    )),
+            )
+        })
+        .when(count > 0, |d| {
+            d.child(
+                gpui::uniform_list("presenter-queue", count, move |range, _, cx| {
+                    let Some(model) = weak.upgrade() else {
+                        return vec![];
+                    };
+                    let view = model.read(cx).app.playlist_view();
+                    range
+                        .filter_map(|slot| {
+                            let (key, title, active) = if view.queue_is_empty() {
+                                (
+                                    view.row_key(PlaylistVirtualRow::Source {
+                                        source_index: slot,
+                                    })?,
+                                    view.source_title_at(slot)?,
+                                    view.anchor() == Some(slot),
+                                )
+                            } else {
+                                let ix = view.queue_index(slot)?;
+                                (
+                                    view.queue_key_at_slot(slot)?,
+                                    view.queue_item_by_index(ix)?.title.as_str(),
+                                    view.current_queue_index() == Some(ix),
+                                )
+                            };
+                            Some(
+                                hstack(SPACE_SM)
+                                    .id(super::kit::stable_element_id("presenter-queue-row", &key))
+                                    .w_full()
+                                    .h(px(30.))
+                                    .px(px(SPACE_SM))
+                                    .rounded(t.radius_sm)
+                                    .cursor_pointer()
+                                    .text_size(t.text_sm)
+                                    .text_color(t.text)
+                                    .when(active, |d| d.bg(t.selected).text_color(t.accent))
+                                    .hover(|s| s.bg(t.hover))
+                                    .child((slot + 1).to_string())
+                                    .child(ellipsis_text(title.to_owned()).flex_1())
+                                    .on_click(super::views::model_listener(
+                                        &model,
+                                        move |shell, _, _, cx| {
+                                            if shell.chrome.presenter_origin_display.is_some()
+                                                && !shell.has_active_modal()
+                                                && shell.activate_playlist_row(
+                                                    &key,
+                                                    PlaylistEdit::Play,
+                                                    cx,
+                                                )
+                                            {
+                                                shell.notify_ui(cx);
+                                            }
+                                        },
+                                    )),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .size_full(),
+            )
+        })
+}
+
+fn presenter_list_len(view: &PlaylistView<'_>) -> usize {
+    if view.queue_is_empty() {
+        view.source_len()
+    } else {
+        view.queue_len()
+    }
+}
+
 /// Standalone compact GPUI window for controlling a fullscreen parent `IrisWindow`
 /// from another display.
 pub(in crate::ui) struct PresenterControlWindow {
@@ -169,6 +270,7 @@ pub(in crate::ui) struct PresenterControlWindow {
     last_seek_drag: Instant,
     dragging_volume: bool,
     list_scroll: ScrollHandle,
+    show_directory: bool,
 }
 
 impl PresenterControlWindow {
@@ -193,6 +295,7 @@ impl PresenterControlWindow {
             last_seek_drag: Instant::now() - SEEK_DRAG_INTERVAL,
             dragging_volume: false,
             list_scroll: ScrollHandle::new(),
+            show_directory: false,
         }
     }
 
@@ -460,13 +563,17 @@ impl Render for PresenterControlWindow {
             let media_meta = shell.playback().media_info();
             let is_timed = matches!(view.kind(), Some(Kind::Video | Kind::Audio));
             let current_uri = view.current_media_uri();
-            let playable_items: Vec<_> = shell
-                .catalog()
-                .items()
-                .iter()
-                .filter(|item| matches!(item.kind, CatalogItemKind::Media(_)))
-                .cloned()
-                .collect();
+            let playable_items: Vec<_> = if self.show_directory {
+                shell
+                    .catalog()
+                    .items()
+                    .iter()
+                    .filter(|item| matches!(item.kind, CatalogItemKind::Media(_)))
+                    .cloned()
+                    .collect()
+            } else {
+                vec![]
+            };
             let display_num = shell
                 .chrome
                 .presenter_target_display_num
@@ -868,7 +975,7 @@ impl Render for PresenterControlWindow {
                     .child(open_btn),
             );
 
-        // Compact playable directory/playlist list for seamless silent switching from Screen 1
+        // The playlist belongs to the projected player. Browsing its directory is a separate action.
         let list_section = div()
             .flex_1()
             .min_h_0()
@@ -886,12 +993,25 @@ impl Render for PresenterControlWindow {
                     .justify_between()
                     .text_size(t.text_xs)
                     .text_color(t.text_faint)
-                    .child(loc.pick("当前列表（点击直接切屏播放）", "Current List (Click to Switch)"))
-                    .child(format!("{}", playable_items.len())),
+                    .child(hstack(SPACE_MD).children([
+                        (false, loc.pick("播放列表", "Playlist")),
+                        (true, loc.pick("当前目录", "Directory")),
+                    ].into_iter().map(|(directory, label)| {
+                        div().id(("presenter-list", usize::from(directory)))
+                            .cursor_pointer().py(px(SPACE_XS))
+                            .text_color(if self.show_directory == directory { t.accent } else { t.text_muted })
+                            .hover(|s| s.text_color(t.text))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.show_directory = directory;
+                                cx.notify();
+                            })).child(label)
+                    })))
+                    .child(if self.show_directory { playable_items.len() } else { presenter_list_len(&shell_entity.read(cx).app.playlist_view()) }.to_string()),
             )
-            .child(
+            .when(!self.show_directory, |d| d.child(presenter_playlist(&shell_entity, cx)))
+            .when(self.show_directory, |d| d.child(
                 div()
-                    .id("presenter-playlist-scroll")
+                    .id("presenter-directory-scroll")
                     .track_scroll(&self.list_scroll)
                     .flex_1()
                     .min_h_0()
@@ -971,7 +1091,7 @@ impl Render for PresenterControlWindow {
                                 )
                             })
                     })),
-            );
+            ));
 
         div()
             .id("presenter-control-root")

@@ -605,7 +605,7 @@ fn native_directory_uses_row_identity_for_navigation_and_target_identity_for_que
     assert_eq!(source.len(), 3);
     assert_eq!(source[position.unwrap()].row_uri(), second.row_uri());
     assert!(!catalog.is_queue_active(Some(&second.uri)));
-    catalog.begin_queue_cut_in(&rig.ctrl, Some(&second.uri));
+    catalog.begin_queue_cut_in(&rig.ctrl, &second.uri);
     assert!(catalog.is_queue_active(Some(&second.uri)));
     catalog.record_media_opened(Some(second.uri.clone()), true, Some("queued"), false);
     let prev = catalog.step(
@@ -637,7 +637,7 @@ fn confirmed_group_takes_ownership_from_cut_in_after_retry_even_with_the_same_ur
         .unwrap();
     let queued = catalog.queue().get(0).unwrap().uri.clone();
     let old = MediaUri::Local("old.mp4".into());
-    catalog.begin_queue_cut_in(&rig.ctrl, Some(&old));
+    catalog.begin_queue_cut_in(&rig.ctrl, &old);
     rig.ctrl
         .begin_playback_group(visit, &key, None, Instant::now());
     let opened = |rig: &mut AppRig| {

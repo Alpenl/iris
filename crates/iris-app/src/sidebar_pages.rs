@@ -548,6 +548,21 @@ impl<'a> PlaylistView<'a> {
         }
     }
 
+    pub fn queue_key_at_slot(&self, slot: usize) -> Option<PlaylistRowKey> {
+        self.row_key(PlaylistVirtualRow::Queue {
+            queue_index: self.queue_index(slot)?,
+        })
+    }
+
+    pub(crate) fn queue_row_slot(&self, key: &PlaylistRowKey) -> Option<usize> {
+        let PlaylistVirtualRow::Queue { queue_index } = key.row() else {
+            return None;
+        };
+        self.matches_row(key)
+            .then(|| self.queue_slot(queue_index))
+            .flatten()
+    }
+
     pub fn queue_slot(&self, index: usize) -> Option<usize> {
         match &self.queue_order {
             Some(order) => order.iter().position(|&ix| ix == index),
