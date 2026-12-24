@@ -4,6 +4,8 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+- Keep the window size and position restored by the system when leaving fullscreen with a double-click or Escape (#361).
+
 - Keep Pause After Current selected after playback ends. Playing a manual queue row keeps the entire list, including the last item. Drag rows to reorder, or drop files on the upper or lower half of a row to insert before or after it (#347).
 - The second-screen presenter console opens the player’s playlist. Switch to Directory to browse the current folder separately (#324).
 - Choose Prefer Iris thumbnails in Windows settings when another provider handles some or all supported formats. Turning it off restores previous bindings unless another app has since taken over (#335).
