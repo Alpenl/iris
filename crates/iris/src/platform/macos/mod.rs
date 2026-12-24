@@ -8,7 +8,6 @@ mod snapshot;
 use std::ffi::{c_char, c_void};
 use std::os::unix::ffi::OsStrExt as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
 use std::ptr;
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use cocoa::base::{BOOL, NO, YES, id, nil};
 use cocoa::foundation::{NSPoint, NSRect, NSSize, NSString};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use iris_core::photo::transfer::LocalPhoto;
 use objc::declare::ClassDecl;
 use objc::runtime::{Class, Object, Sel};
 use objc::{class, msg_send, sel, sel_impl};
@@ -1395,9 +1395,9 @@ unsafe extern "C" {
 
 /// Sets the desktop picture on every connected display (current Space), filling the screen.
 /// AppKit requires the main thread.
-pub(crate) fn set_desktop_background(path: &Path) -> bool {
+pub(crate) fn set_desktop_background(source: &LocalPhoto, cancelled: &AtomicBool) -> bool {
     const NS_IMAGE_SCALE_PROPORTIONALLY_UP_OR_DOWN: usize = 3;
-    let bytes = path.as_os_str().as_bytes();
+    let bytes = source.path().as_os_str().as_bytes();
     // SAFETY: runs on the AppKit main thread. The CFURL is toll-free bridged and released after
     // the synchronous calls, and every other object belongs to this autorelease pool.
     objc::rc::autoreleasepool(|| unsafe {
@@ -1424,9 +1424,12 @@ pub(crate) fn set_desktop_background(path: &Path) -> bool {
         let mut ok = count > 0;
         for index in 0..count {
             let screen: id = msg_send![screens, objectAtIndex: index];
-            let set: BOOL = msg_send![workspace, setDesktopImageURL: url as id
-                forScreen: screen options: options error: ptr::null_mut::<id>()];
-            ok &= set == YES;
+            // AppKit takes a path, not a handle. Recheck even between displays.
+            ok &= super::photo_transfer::with_desktop_photo(source, cancelled, || {
+                let set: BOOL = msg_send![workspace, setDesktopImageURL: url as id
+                    forScreen: screen options: options error: ptr::null_mut::<id>()];
+                set == YES
+            });
         }
         CFRelease(url);
         ok

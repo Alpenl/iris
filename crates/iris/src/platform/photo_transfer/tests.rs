@@ -3,6 +3,53 @@ use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat, Rgba};
 
 #[test]
+fn desktop_background_checks_the_original_at_handoff_and_holds_it_during_the_call() {
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("iris-wallpaper-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("photo.png");
+    let replacement = dir.join("other.png");
+    let image = RgbaImage::from_pixel(2, 2, Rgba([1, 2, 3, 255]));
+    let bytes = encode(&image, ScreenshotFormat::Png).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let source = LocalPhoto::capture(path.clone(), None).unwrap();
+    let cancelled = AtomicBool::new(false);
+    let mut calls = 0;
+    assert!(with_desktop_photo(&source, &cancelled, || {
+        calls += 1;
+        assert_eq!(source.path(), path);
+        #[cfg(windows)]
+        assert!(fs::File::options().write(true).open(&path).is_err());
+        true
+    }));
+    assert_eq!(calls, 1);
+    cancelled.store(true, Ordering::Release);
+    assert!(!with_desktop_photo(&source, &cancelled, || panic!(
+        "cancelled job ran"
+    )));
+
+    // Replace the file between capture and publication without changing length or mtime.
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&replacement, &bytes).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+    assert!(!with_desktop_photo(
+        &source,
+        &AtomicBool::new(false),
+        || panic!("replacement published")
+    ));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn photo_transfer_profile_accepts_only_a_disposable_nonce() {
     let nonce = "A263F04A-95CC-4C7E-880D-50EA48A24565";
     assert_eq!(

@@ -97,6 +97,22 @@ fn isolated_target() -> Option<Target> {
     })
 }
 
+/// Recheck the selected file after dispatch or COM activation. Keep the verified
+/// handle through the native call (Windows denies both writes and replacement).
+pub(super) fn with_desktop_photo(
+    source: &LocalPhoto,
+    cancelled: &AtomicBool,
+    publish: impl FnOnce() -> bool,
+) -> bool {
+    if cancelled.load(Ordering::Acquire) {
+        return false;
+    }
+    let Ok(_original) = source.open() else {
+        return false;
+    };
+    !cancelled.load(Ordering::Acquire) && publish()
+}
+
 pub(crate) struct Clipboard {
     target: Target,
     revision: u64,
