@@ -4,8 +4,9 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
-- Keep the window size and position restored by the system when leaving fullscreen with a double-click or Escape (#361).
+## [v0.0.61] — 2026-12-25
 
+- Keep the window size and position restored by the system when leaving fullscreen with a double-click or Escape (#361).
 - Keep Pause After Current selected after playback ends. Playing a manual queue row keeps the entire list, including the last item. Drag rows to reorder, or drop files on the upper or lower half of a row to insert before or after it (#347).
 - The second-screen presenter console opens the player’s playlist. Switch to Directory to browse the current folder separately (#324).
 - Choose Prefer Iris thumbnails in Windows settings when another provider handles some or all supported formats. Turning it off restores previous bindings unless another app has since taken over (#335).
@@ -15,6 +16,7 @@ All notable changes to Iris are documented in this file.
 - Return keyboard shortcuts to the player when leaving sidebar search or opening a result. Keep the filter text and show the caret only while editing.
 - Show plugin covers on sidebar folder rows, in a portrait slot for posters. Badges and actions move below the title, so long names stay readable.
 - Move Settings into its own resizable window. Keep watching and controlling the player while adjusting preferences, including on a second display (#361).
+- Plugin workbenches can use the player’s queue, synchronized text and audio analysis. Plugins can also provide dockable panels, rich content, multiline editing and video notes. The host supports manifest API 0.1.4 and continues to load existing 0.0.3 and 0.1.x plugins through 0.1.4 (#351, #356, #359).
 
 ## [v0.0.60] — 2026-12-24
 
