@@ -1,12 +1,15 @@
-//! Centralized IME single-line text input hub (`TextInputHub`) and shared
+//! Centralized IME text input hub (`TextInputHub`) and shared
 //! `render_text_field` widget across Search, Palette, and Forms.
 //!
 //! `WindowShell` input dispatch and GPUI `EntityInputHandler` integration live in
 //! `crate::ui::focus`, keeping `ui/kit/` free of `impl WindowShell` blocks and
 //! cyclic dependencies on `actions`, `nav`, or `state`.
 
+mod document;
 mod multiline;
-pub(in crate::ui) use multiline::NoteFrame;
+pub(in crate::ui) use document::NoteFrame;
+pub(in crate::ui) use multiline::AreaOptions;
+use multiline::FieldLines;
 use std::cell::RefCell;
 use std::ops::{Deref, DerefMut, Range};
 use std::rc::Rc;
@@ -14,8 +17,8 @@ use std::rc::Rc;
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Context, ElementInputHandler, Entity, FocusHandle, Font,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
-    Rgba, ScrollHandle, ShapedLine, SharedString, StatefulInteractiveElement, Styled, TextAlign,
-    TextRun, UnderlineStyle, Window, canvas, div, fill, point, prelude::FluentBuilder, px, size,
+    Rgba, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, TextAlign, TextRun,
+    UnderlineStyle, Window, canvas, div, fill, point, prelude::FluentBuilder, px, size,
 };
 
 use super::super::WindowShell;
@@ -41,7 +44,8 @@ pub(in crate::ui) struct PaintedTextLayout {
     pub(in crate::ui) bounds: Bounds<Pixels>,
     pub(in crate::ui) origin: Point<Pixels>,
     pub(in crate::ui) line_height: Pixels,
-    lines: multiline::Lines,
+    lines: FieldLines,
+    scroll: Option<Rc<std::cell::Cell<f32>>>,
 }
 
 pub(in crate::ui) struct ActiveTextLayout {
@@ -74,6 +78,7 @@ pub(in crate::ui) struct TextInputHub {
     pub(in crate::ui) panel_input_window: Option<gpui::WindowId>,
     pub(in crate::ui) recorder_focus: FocusHandle,
     pub(in crate::ui) buffers: TextInputBuffers,
+    pub(in crate::ui) draft_prompt_pending: bool,
     pub(in crate::ui) modal_scroll: ScrollHandle,
     modal_scroll_tag: RefCell<Option<(u64, String)>>,
     pub(in crate::ui) active_layout: Rc<RefCell<Option<ActiveTextLayout>>>,
@@ -104,6 +109,7 @@ impl TextInputHub {
             panel_input_window: None,
             recorder_focus: cx.focus_handle(),
             buffers: TextInputBuffers::default(),
+            draft_prompt_pending: false,
             modal_scroll: ScrollHandle::new(),
             modal_scroll_tag: RefCell::new(None),
             active_layout: Rc::new(RefCell::new(None)),
@@ -236,6 +242,7 @@ pub(in crate::ui) struct TextFieldMouseDown<'a> {
     pub(in crate::ui) drag_target: &'a (ActiveSlot, Option<String>),
     pub(in crate::ui) layout: Option<&'a PaintedTextLayout>,
     pub(in crate::ui) dismiss_menu: bool,
+    pub(in crate::ui) area: Option<&'a AreaOptions>,
 }
 
 fn build_text_runs(
@@ -274,9 +281,12 @@ fn build_text_runs(
     runs
 }
 
+#[derive(Clone)]
 struct TextFieldSnapshot {
     projection: Option<Rc<super::text_buffer::markdown::Projection>>,
     area: Option<super::text_buffer::AreaState>,
+    upstream: bool,
+    reveal_caret: Option<Rc<std::cell::Cell<bool>>>,
     focused: bool,
     focus_handle: FocusHandle,
     ctx_tag: &'static str,
@@ -287,7 +297,7 @@ struct TextFieldSnapshot {
     caret_display: usize,
     sel_display: Range<usize>,
     all_selected: bool,
-    scroll_x_cell: Rc<std::cell::Cell<f32>>,
+    scroll_offset_cell: Rc<std::cell::Cell<f32>>,
     marked_display: Option<Range<usize>>,
     active_layout: Rc<RefCell<Option<ActiveTextLayout>>>,
 }
@@ -296,6 +306,7 @@ fn capture_text_field_snapshot(
     ti: &TextInputHub,
     kind: &TextFieldKind,
     window: Option<&Window>,
+    area: Option<&AreaOptions>,
 ) -> TextFieldSnapshot {
     let fallback;
     let (state_ref, focused, focus_handle, ctx_tag, slot_id, form_key_for_layout) = match kind {
@@ -318,12 +329,20 @@ fn capture_text_field_snapshot(
         TextFieldKind::Form {
             key, seed, secret, ..
         } => {
-            let active = ti.active_form_key.as_deref() == Some(key.as_str());
+            let current = area
+                .and_then(|a| a.owner.as_ref())
+                .is_none_or(|(pid, owner)| ti.owns_text_area(pid, owner));
+            let active = current && ti.active_form_key.as_deref() == Some(key.as_str());
             let is_foc = window.map_or(active, |w| active && ti.form_focused_here(w));
-            let st = if let Some(s) = ti.form_fields.get(key) {
+            let st = if let Some(s) = ti.form_fields.get(key).filter(|_| current) {
                 s
             } else {
-                fallback = TextInputState::with_text(seed.as_deref().unwrap_or(""));
+                let initial = seed.as_deref().unwrap_or("");
+                fallback = if area.is_some() {
+                    TextInputState::multiline(initial)
+                } else {
+                    TextInputState::with_text(initial)
+                };
                 &fallback
             };
             if *secret {
@@ -355,13 +374,15 @@ fn capture_text_field_snapshot(
     let caret_display = state_ref.display_caret_index();
     let sel_display = state_ref.display_range(&state_ref.selected_range);
     let all_selected = !is_empty && sel_display == (0..shown_len);
-    let scroll_x_cell = state_ref.scroll_x_cell();
+    let scroll_offset_cell = state_ref.scroll_offset_cell();
     let marked_display = state_ref
         .marked_range
         .as_ref()
         .map(|r| state_ref.display_range(r));
 
     TextFieldSnapshot {
+        upstream: state_ref.draft.as_ref().is_some_and(|d| d.upstream),
+        reveal_caret: state_ref.draft.as_ref().map(|d| d.reveal_caret.clone()),
         focused,
         projection: state_ref.projection().cloned(),
         area: state_ref.area.clone(),
@@ -374,7 +395,7 @@ fn capture_text_field_snapshot(
         caret_display,
         sel_display,
         all_selected,
-        scroll_x_cell,
+        scroll_offset_cell,
         marked_display,
         active_layout: ti.active_layout.clone(),
     }
@@ -397,7 +418,7 @@ fn render_text_canvas(
     let caret_display = snap.caret_display;
     let sel_display = snap.sel_display.clone();
     let all_selected = snap.all_selected;
-    let scroll_x_cell = snap.scroll_x_cell.clone();
+    let scroll_offset_cell = snap.scroll_offset_cell.clone();
     let active_layout = snap.active_layout.clone();
     let slot_id = snap.slot_id;
     let form_key_for_layout = snap.form_key_for_layout.clone();
@@ -437,17 +458,17 @@ fn render_text_canvas(
             let caret_w = px(1.5);
             let scroll_x = if focused {
                 let next = compute_scroll_x(
-                    scroll_x_cell.get(),
+                    scroll_offset_cell.get(),
                     f32::from(caret_x),
                     f32::from(content_line.width),
                     f32::from(bounds.size.width),
                     f32::from(caret_w),
                     all_selected,
                 );
-                scroll_x_cell.set(next);
+                scroll_offset_cell.set(next);
                 px(next)
             } else {
-                scroll_x_cell.set(0.0);
+                scroll_offset_cell.set(0.0);
                 px(0.)
             };
             let origin = point(
@@ -489,7 +510,8 @@ fn render_text_canvas(
                 bounds,
                 origin,
                 line_height,
-                lines: multiline::Lines::Single(Rc::new(content_line)),
+                lines: FieldLines::Single(Rc::new(content_line)),
+                scroll: None,
             };
             *paint_field_layout.borrow_mut() = Some(painted.clone());
             if focused {
@@ -543,6 +565,26 @@ pub(in crate::ui) fn render_text_field(
     window: Option<&Window>,
     cx: &App,
 ) -> AnyElement {
+    render_input(model, spec, window, cx, None)
+}
+
+pub(in crate::ui) fn render_text_area(
+    model: &Entity<WindowShell>,
+    spec: TextFieldSpec,
+    options: AreaOptions,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
+    render_input(model, spec, Some(window), cx, Some(options))
+}
+
+fn render_input(
+    model: &Entity<WindowShell>,
+    spec: TextFieldSpec,
+    window: Option<&Window>,
+    cx: &App,
+    area: Option<AreaOptions>,
+) -> AnyElement {
     let t = ThemeTokens::of(cx);
     let shell = model.read(cx);
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -550,7 +592,7 @@ pub(in crate::ui) fn render_text_field(
         .control_preview
         .as_ref()
         .map_or(t, |preview| preview.tokens());
-    let snap = capture_text_field_snapshot(&shell.text_inputs, &spec.kind, window);
+    let snap = capture_text_field_snapshot(&shell.text_inputs, &spec.kind, window, area.as_ref());
     let loc = shell.ui_locale();
     let show_clear =
         snap.area.is_none() && shell.text_field_supports_clear(&spec.kind) && !snap.is_empty;
@@ -561,21 +603,32 @@ pub(in crate::ui) fn render_text_field(
         && !(snap.slot_id == ActiveSlot::Search && shell.catalog_ui.dir_focus_index.is_some());
 
     let field_layout: Rc<RefCell<Option<PaintedTextLayout>>> = Rc::new(RefCell::new(None));
-    let text_el = if let Some(area) = &snap.area {
-        multiline::render(
+    let text_el = if let Some(state) = &snap.area {
+        document::render(
             model,
             &snap,
-            spec.placeholder,
+            spec.placeholder.clone(),
             t,
             field_layout.clone(),
-            area,
+            state,
             cx,
         )
+    } else if let Some(options) = &area {
+        multiline::Multiline {
+            model: model.clone(),
+            snap: snap.clone(),
+            placeholder: spec.placeholder.clone(),
+            min_rows: options.min_rows.into(),
+            max_rows: options.max_rows.into(),
+            theme: t,
+            field_layout: field_layout.clone(),
+        }
+        .into_any_element()
     } else {
         render_text_canvas(
             model,
             &snap,
-            spec.placeholder,
+            spec.placeholder.clone(),
             accent_ring,
             t,
             field_layout.clone(),
@@ -596,13 +649,35 @@ pub(in crate::ui) fn render_text_field(
     let mut el = div()
         .id(spec.id)
         .relative()
-        .h(field_h)
-        .min_h(field_h)
+        .when(area.is_none(), |d| {
+            d.h(field_h).min_h(field_h).items_center()
+        })
+        .when_some(area.as_ref(), |d, _| {
+            let layout = field_layout.clone();
+            let name = if spec.placeholder.trim().is_empty() {
+                SharedString::from(loc.pick("多行文本", "Multiline text"))
+            } else {
+                spec.placeholder.clone()
+            };
+            d.flex_col()
+                .flex_none()
+                .py(px(6.))
+                .role(gpui::Role::MultilineTextInput)
+                .aria_label(name)
+                .aria_value(snap.shown.clone())
+                .on_scroll(move |ev, w, cx| {
+                    if let Some(layout) = layout.borrow().as_ref()
+                        && layout.scroll(ev.delta.pixel_delta(layout.line_height).y)
+                    {
+                        cx.stop_propagation();
+                        w.refresh();
+                    }
+                })
+        })
         .w_full()
         .min_w(px(0.))
         .px(px(8.))
         .flex()
-        .items_center()
         .gap(px(6.))
         .cursor_text()
         .when(!spec.borderless, |d| {
@@ -640,6 +715,7 @@ pub(in crate::ui) fn render_text_field(
         }
     }
     let drag_target_click = (snap.slot_id, snap.form_key_for_layout);
+    let submit_keys = area.as_ref().map(|a| a.submit_keys);
     let kind_click = spec.kind.clone();
     let weak_click = model.downgrade();
     let place_cursor = move |ev: &MouseDownEvent, w: &mut Window, cx: &mut App| {
@@ -651,6 +727,7 @@ pub(in crate::ui) fn render_text_field(
                     drag_target: &drag_target_click,
                     layout: layout.as_ref(),
                     dismiss_menu,
+                    area: area.as_ref(),
                 },
                 ev,
                 w,
@@ -679,6 +756,7 @@ pub(in crate::ui) fn render_text_field(
             snap.ctx_tag,
             snap.slot_id,
             spec.kind,
+            submit_keys,
         );
     }
     el.child(text_el)

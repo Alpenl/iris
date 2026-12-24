@@ -1,8 +1,8 @@
 # 开发可停靠面板和多行文本
 
-可用版本为当前工作树的 `iris-plugin-sdk` 和 `iris-api` `0.4.0`，清单最低接口 `0.1.3`，协议 2，ABI 2。使用源码路径依赖。参见[升级说明](PLUGIN_API_0_0_1_MIGRATION.md)、[SDK 构建器](../crates/iris-plugin-sdk/src/ui/panels.rs)和[协议类型](../crates/iris-api/src/panel.rs)。
+可用版本为当前工作树的 `iris-plugin-sdk` 和 `iris-api` `0.4.0`，清单最低接口 `0.1.4`，协议 2，ABI 2。使用源码路径依赖。参见[升级说明](PLUGIN_API_0_0_1_MIGRATION.md)、[SDK 构建器](../crates/iris-plugin-sdk/src/ui/panels.rs)和[协议类型](../crates/iris-api/src/panel.rs)。
 
-`DockPanel` 是一个可移动的内容容器。可以单独放列表、按钮、滑块或自己的控件组合。`TextArea` 也能单独放在原有插件侧栏或弹窗里。插件负责内容、业务和存储，用户选择位置，宿主负责窗口、输入和布局。
+`DockPanel` 是一个可移动的内容容器。可以单独放列表、按钮、滑块或自己的控件组合。`Document` 也能单独放在原有插件侧栏或弹窗里。插件负责内容、业务和存储，用户选择位置，宿主负责窗口、输入和布局。
 
 [学习笔记示例](PLUGIN_STUDY.md)使用接口 `0.1.4`，在同一面板提供 Markdown 预览、时间链接、视频截图、字幕摘录和语音转写。
 
@@ -32,7 +32,7 @@ python3 -B scripts/test-panel-windows.py
   "id": "example.journal",
   "name": "记录",
   "version": "0.1.0",
-  "api_version": "0.1.3",
+  "api_version": "0.1.4",
   "protocol": 2,
   "abi": 2,
   "entry": "plugin.wasm",
@@ -52,12 +52,12 @@ python3 -B scripts/test-panel-windows.py
 ```rust
 use iris_plugin_sdk::{
     api::v2::{HostCommand, Id, WireU64},
-    ui::{DockPanel, TextArea},
+    ui::{DockPanel, Document},
 };
 
 fn render_journal(mount_id: Id) -> HostCommand {
     DockPanel::new(mount_id, WireU64(1))
-        .widget(TextArea::editor("body", "draft")
+        .widget(Document::editor("body", "draft")
             .label("笔记")
             .placeholder("输入多行文字")
             .fill()
@@ -72,9 +72,9 @@ fn render_journal(mount_id: Id) -> HostCommand {
 
 | 构建器 | 支持的容器 | 数据交付 |
 |---|---|---|
-| `TextArea::editor("body", "draft")` | 面板、侧栏 | 宿主持有可编辑草稿，提交整个 UTF-8 快照 |
-| `TextArea::read_only("log", "run")` | 面板、侧栏 | 插件可整篇替换、追加、按范围修订。用户可选择和复制 |
-| `TextArea::form("memo", "初值")` | 弹窗 | 与其他表单值一起交付给 `ModalSubmit`，支持 `visible_when`，最多 4096 字节 |
+| `Document::editor("body", "draft")` | 面板、侧栏 | 宿主持有可编辑草稿，提交整个 UTF-8 快照 |
+| `Document::read_only("log", "run")` | 面板、侧栏 | 插件可整篇替换、追加、按范围修订。用户可选择和复制 |
+| `Document::form("memo", "初值")` | 弹窗 | 与其他表单值一起交付给 `ModalSubmit`，支持 `visible_when`，最多 4096 字节 |
 
 第一个参数是控件 ID。文档模式第二个参数是业务文档 ID，同名文档在不同窗口或容器各有独立会话，插件自行决定如何合并。`.media(id)` 可绑定当前媒体，需要 `read_state`。保留相同的控件 ID、文档配置和所在容器可在树更新时保留草稿。切换文档或媒体后按新会话处理，始终以宿主发出的 `session_id` 区分。
 

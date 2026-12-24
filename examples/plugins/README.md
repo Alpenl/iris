@@ -18,6 +18,10 @@ All examples target Iris Plugin Protocol v2 / ABI v2 (`api_version: "0.1.4"`) an
 
 Build the examples, install [Notes](notes/src/lib.rs) and [Text preview](text-preview/src/lib.rs), then search the command palette for `notes` or `text-preview`. Notes saves a local document on submission and shows a separate multiline form. Text preview demonstrates a read-only sidebar, appending text to a panel, and revising the last paragraph. The [author guide](../../docs/PLUGIN_PANELS.md) covers permissions, revisions, and layout. Run `python3 -B scripts/test-panel-windows.py` with a devtools build for the native window regression.
 
+## Reading and editing alongside playback
+
+Start [content-reader](content-reader/src/lib.rs), [video-discussion](video-discussion/src/lib.rs) or [notebook](notebook/src/lib.rs). Open [reading-layout](reading-layout/assets/main.json) and choose the provider in the right pane. The discussion examples use an offline [mock service](shared/mock.rs). The notebook uses private plugin storage when a media identity is available. See the [author guide](../../docs/PLUGIN_CONTENT.md) for permissions, failure cases and the test matrix.
+
 ## Composing workbench tools
 
 Build the examples once, then install `example.deep-cinema.irisplugin` or `example.skyline.irisplugin` on its own. Both render a `media.tools` slot with no guest code. Deep Cinema places it in the bottom bar and Skyline places it above the video. Install `example.watch-stats.irisplugin` separately and start the tool in the current window. Reset, then turn the HUD on and off before leaving the workbench. Inspect the [component view](watch-stats/assets/watch-tools.json), [guest](watch-stats/src/lib.rs) and [author guide](../../docs/PLUGIN_COMPONENTS.md).

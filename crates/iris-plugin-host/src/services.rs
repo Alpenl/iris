@@ -78,6 +78,7 @@ struct State {
 }
 
 pub(crate) struct ControlServices {
+    pub(crate) uploads: crate::selection::Uploads,
     owner: String,
     ledger: Ledger,
     network_grant: NetworkGrant,
@@ -119,6 +120,7 @@ impl ControlServices {
             owner,
             ledger,
             network_grant,
+            uploads: Default::default(),
             global_network,
             global_files,
             auth,
@@ -245,6 +247,17 @@ impl Executor for ControlServices {
             Task::BeginAuth { .. } | Task::OpenAuth { .. } => {
                 self.check_window_context(context.window, context.generation)?;
                 self.auth.prepare(task, blobs, context)
+            }
+            Task::HttpWriteSelection {
+                handle,
+                selection,
+                invocation_id,
+                finish,
+            } => {
+                let window = context.window.ok_or(ErrorCode::Denied)?;
+                let network = self.window_network_context(Some(window), context.generation)?;
+                let data = self.uploads.consume(*selection, window, *invocation_id)?;
+                network.write_selection(*handle, data, *finish, context)
             }
             Task::OriginLookup { .. }
             | Task::HttpStart { .. }

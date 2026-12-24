@@ -6,7 +6,7 @@ use gpui::{
     Window, canvas, div, prelude::FluentBuilder, px,
 };
 
-use super::{FIELD, ITEMS, Page, Preview, TAB_KEYS, UiLocale, UiSize, WindowShell};
+use super::{AREA, FIELD, ITEMS, Page, Preview, TAB_KEYS, UiLocale, UiSize, WindowShell};
 use crate::{
     assets::Icon,
     theme::{ThemeFonts, ThemeTokens},
@@ -20,7 +20,7 @@ use crate::{
             list_row::with_kb_focus_ring,
             modal::{menu_panel, menu_row},
             section_label, surface_card,
-            text_field::{TextFieldSpec, render_text_field},
+            text_field::{AreaOptions, TextFieldSpec, render_text_area, render_text_field},
             tip_in, vstack,
         },
         model_listener,
@@ -62,6 +62,7 @@ impl Preview {
             Page::Forms => self.forms(model, t),
             Page::Input => self.input(model, window, t, cx),
             Page::Feedback => self.feedback(model, t),
+            Page::Content => self.content(model, window, t, cx),
         };
         div()
             .id("control-preview")
@@ -138,6 +139,7 @@ impl Preview {
                 (l.pick("表单", "Forms"), Page::Forms),
                 (l.pick("输入与菜单", "Input"), Page::Input),
                 (l.pick("复制反馈", "Feedback"), Page::Feedback),
+                (l.pick("图文", "Content"), Page::Content),
             ],
             self.page,
             t,
@@ -588,6 +590,67 @@ impl Preview {
                         l.pick("模拟失败", "Simulate failure"),
                         t,
                     )),
+            )
+    }
+
+    fn content(
+        &self,
+        model: &Entity<WindowShell>,
+        window: &Window,
+        t: ThemeTokens,
+        cx: &App,
+    ) -> Div {
+        let l = self.locale;
+        let spec = TextFieldSpec::form(
+            AREA.into(),
+            None,
+            l.pick("输入多行文字…", "Type multiple lines…"),
+            false,
+            Some(std::rc::Rc::new(|shell, _, cx| {
+                if let Some(preview) = &mut shell.control_preview {
+                    preview.record("area_submit");
+                    shell.notify_ui(cx);
+                }
+            })),
+        );
+        let field = render_text_area(
+            model,
+            spec,
+            AreaOptions {
+                owner: None,
+                min_rows: 2,
+                max_rows: 4,
+                submit_keys: iris_api::content::SubmitKeys::CommandEnter,
+            },
+            window,
+            cx,
+        );
+        let probes = self.bounds.clone();
+        vstack(10.)
+            .child(
+                surface_card(8., t)
+                    .child(section_label(
+                        l.pick(
+                            "回车换行 · ⌘/Ctrl + 回车模拟提交",
+                            "Enter for a new line · ⌘/Ctrl + Enter for a test submission",
+                        ),
+                        t,
+                    ))
+                    .child(self.observed("area", field).w_full())
+                    .child(format!(
+                        "{} · {}",
+                        l.pick("模拟提交次数", "Test submissions"),
+                        self.samples.count("area_submit")
+                    )),
+            )
+            .child(
+                self.observed(
+                    "rich_text",
+                    crate::ui::plugin_ui::rich_text::preview(model, t, move |name, bounds| {
+                        probes.borrow_mut().insert(name, bounds);
+                    }),
+                )
+                .w_full(),
             )
     }
 

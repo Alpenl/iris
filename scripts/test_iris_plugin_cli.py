@@ -531,7 +531,7 @@ class IrisPluginCliTests(unittest.TestCase):
         notes = json.loads(path.read_bytes())
         spec = notes["dock_panels"][0]
         iris_plugin.validate_manifest(notes)
-        for patch in ({"api_version": "0.1.2"}, {"permissions": []},
+        for patch in ({"api_version": "0.1.3"}, {"permissions": []},
                       {"subscribe_events": ["text_area"]}, {"dock_panels": [spec, spec]},
                       {"dock_panels": [spec | {"default_edge": "center"}]},
                       {"dock_panels": [spec | {"arbitrary": 42}]}):
@@ -559,6 +559,27 @@ class IrisPluginCliTests(unittest.TestCase):
             self.assertTrue(iris_plugin.compatible_api(required, "0.1.1"))
         for required in ("0.0.2", "0.0.4", "0.1.2", "0.2.0", "0.01.0", None):
             self.assertFalse(iris_plugin.compatible_api(required, "0.1.1"))
+
+    def test_content_events_and_file_upload_require_explicit_grants(self):
+        manifest = {
+            "id": "vendor.content", "name": "Content", "version": "0.1.0",
+            "protocol": 2, "abi": 2, "api_version": "0.1.3", "entry": "plugin.wasm",
+            "subscribe_events": ["content"], "permissions": ["ui_sidebar"],
+        }
+        upload = ["ui_modal", "net_http", "upload_selection"]
+        iris_plugin.validate_manifest(manifest)
+        iris_plugin.validate_manifest({**manifest, "permissions": upload})
+        for changes in (
+            {"api_version": "0.1.2"},
+            {"entry": None},
+            {"permissions": []},
+            {"permissions": ["ui_sidebar", "upload_selection"]},
+            {"permissions": upload, "subscribe_events": []},
+            {"subscribe_events": ["content", "content"]},
+            {"subscribe_events": ["bad event"]},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                iris_plugin.validate_manifest({**manifest, **changes})
 
     def test_validate_manifest_allows_declarative_preset_only_package(self):
         preset_only = {

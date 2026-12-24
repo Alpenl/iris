@@ -48,12 +48,12 @@ uv run --no-project --with pocketsphinx python scripts/study-local-asr.py
 
 ## 为自己的面板声明能力
 
-普通预览使用 `TextArea::editor("body", "study").markdown()`。编辑器和只读文档均可预览，表单字段不支持。原文是唯一保存内容，切换预览不会触发一次写入。学习工具只适用于 DockPanel 中的编辑器。
+普通预览使用 `Document::editor("body", "study").markdown()`。编辑器和只读文档均可预览，表单字段不支持。原文是唯一保存内容，切换预览不会触发一次写入。学习工具只适用于 DockPanel 中的编辑器。
 
 ```rust
-use iris_plugin_sdk::ui::{MarkdownOptions, TextArea};
+use iris_plugin_sdk::ui::{MarkdownOptions, Document};
 
-let body = TextArea::editor("body", "study")
+let body = Document::editor("body", "study")
     .label("学习笔记")
     .markdown_with(MarkdownOptions {
         time_links: true,

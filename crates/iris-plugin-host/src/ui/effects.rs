@@ -385,7 +385,11 @@ pub(super) fn classify_command(
             })
         }
         // Applied to UI slots by `Slots::apply` before this is consulted.
-        HostCommand::SetSidebar { .. }
+        HostCommand::CollectionBatch { .. }
+        | HostCommand::CollectionChanged { .. }
+        | HostCommand::CollectionError { .. }
+        | HostCommand::ContentResult { .. }
+        | HostCommand::SetSidebar { .. }
         | HostCommand::SetStatuses { .. }
         | HostCommand::SetOverlay { .. }
         | HostCommand::SetToolbar { .. }

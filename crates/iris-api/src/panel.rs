@@ -207,7 +207,7 @@ mod tests {
     use serde_json::{from_value, json};
     #[test]
     fn manifest_requires_matching_version_capability_and_wasm() {
-        let base = json!({"id":"demo.test","name":"Test","version":"1","entry":"plugin.wasm","api_version":"0.1.3","protocol":2,"abi":2,
+        let base = json!({"id":"demo.test","name":"Test","version":"1","entry":"plugin.wasm","api_version":"0.1.4","protocol":2,"abi":2,
  "permissions":["ui_dock_panel"],"subscribe_events":["dock_panel","text_area"],"dock_panels":[{"id":"note","title":"Notes"}]});
         let m = from_value::<Manifest>(base.clone()).unwrap();
         assert!(m.validate_extended().is_ok());
@@ -232,13 +232,13 @@ mod tests {
     }
     #[test]
     fn strict_edits_and_document_modes() {
-        let area = json!({"kind":"text_area","id":"body","label":"Body","content":{"kind":"editor","document_id":"a"}});
+        let area = json!({"kind":"document","id":"body","label":"Body","content":{"kind":"editor","document_id":"a"}});
         let mut wrong = area.clone();
         wrong["content"]["value"] = json!("initial");
         assert!(from_value::<Widget>(wrong).is_err());
         assert!(matches!(
             from_value::<Widget>(area).unwrap(),
-            Widget::TextArea {
+            Widget::Document {
                 height: TextAreaHeight::Rows { count: 6 },
                 ..
             }

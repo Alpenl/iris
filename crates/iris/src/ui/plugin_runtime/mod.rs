@@ -41,6 +41,8 @@ pub(in crate::ui) fn source_icon_for_name(name: Option<&str>) -> Icon {
 /// thumbnail cache, and local marker pagination) retained alongside `PluginController`.
 #[derive(Default)]
 pub(in crate::ui) struct PluginUiState {
+    pub(super) window_hidden: bool,
+    pub(in crate::ui) content: super::plugin_ui::content::State,
     pub(super) view_timers: BTreeMap<ViewTimerSlot, ((String, u32), gpui::Task<()>)>,
     pub(in crate::ui) browse_timeouts: BTreeMap<iris_api::v2::Id, gpui::Task<()>>,
     pub(in crate::ui) resolve_timeout: Option<gpui::Task<()>>,
@@ -109,14 +111,14 @@ impl PluginUiState {
 pub(super) fn desired_view_timers_for_ui(
     modal_timer: Option<(String, String, u32)>,
     sidebar_timers: Vec<(String, String, u32)>,
-    sidebar_plugins_visible: bool,
+    visible_provider: Option<&str>,
 ) -> BTreeMap<ViewTimerSlot, (String, u32)> {
     let mut out = BTreeMap::new();
     if let Some((pid, action_id, interval_ms)) = modal_timer {
         out.insert(ViewTimerSlot::Modal(pid), (action_id, interval_ms));
     }
-    if sidebar_plugins_visible {
-        for (pid, action_id, interval_ms) in sidebar_timers {
+    for (pid, action_id, interval_ms) in sidebar_timers {
+        if Some(pid.as_str()) == visible_provider {
             out.insert(ViewTimerSlot::Sidebar(pid), (action_id, interval_ms));
         }
     }
@@ -220,15 +222,25 @@ impl WindowShell {
         self.apply_plugin_outcome(out, None, cx);
     }
 
+    /// Both surfaces render a single provider. A home page or an open
+    /// provider picker is visible but has no plugin refresh timer.
+    pub(in crate::ui) fn displayed_panel_provider(&self) -> Option<String> {
+        if self.plugin_ui.window_hidden {
+            return None;
+        }
+        self.visible_plugin_panel()
+            .or_else(|| self.workbench_content_provider().map(str::to_owned))
+    }
+
     fn desired_view_timers(&self) -> BTreeMap<ViewTimerSlot, (String, u32)> {
-        let sidebar_visible = self.visible_plugin_panel().is_some();
+        let visible_provider = self.displayed_panel_provider();
         let modal_timer = self.plugins().active_modal_timer();
-        let sidebar_timers = if sidebar_visible {
+        let sidebar_timers = if visible_provider.is_some() {
             self.plugins().sidebar_panel_timers()
         } else {
             Vec::new()
         };
-        desired_view_timers_for_ui(modal_timer, sidebar_timers, sidebar_visible)
+        desired_view_timers_for_ui(modal_timer, sidebar_timers, visible_provider.as_deref())
     }
 
     pub(super) fn sync_view_timer(&mut self, cx: &mut Context<Self>) {
@@ -298,22 +310,23 @@ mod tests {
     use iris_app::ViewTimerSlot;
 
     #[test]
-    fn ui_view_timers_gate_sidebar_panels_on_plugins_sidebar_visibility() {
+    fn only_the_displayed_provider_runs_a_panel_timer() {
         let modal = Some(("plugin.a".to_owned(), "poll_qr".to_owned(), 250));
         let panels = vec![
             ("plugin.a".to_owned(), "tick_a".to_owned(), 2_000),
             ("plugin.b".to_owned(), "tick_b".to_owned(), 250),
         ];
 
-        let hidden = desired_view_timers_for_ui(modal.clone(), panels.clone(), false);
+        let hidden = desired_view_timers_for_ui(modal.clone(), panels.clone(), None);
         assert_eq!(hidden.len(), 1);
         assert_eq!(
             hidden.get(&ViewTimerSlot::Modal("plugin.a".into())),
             Some(&("poll_qr".to_owned(), 250))
         );
 
-        let visible = desired_view_timers_for_ui(modal, panels, true);
-        assert_eq!(visible.len(), 3);
+        let visible = desired_view_timers_for_ui(modal, panels, Some("plugin.b"));
+        assert_eq!(visible.len(), 2);
+        assert!(!visible.contains_key(&ViewTimerSlot::Sidebar("plugin.a".into())));
         assert_eq!(
             visible.get(&ViewTimerSlot::Sidebar("plugin.b".into())),
             Some(&("tick_b".to_owned(), 250))

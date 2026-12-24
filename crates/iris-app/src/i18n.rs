@@ -263,6 +263,10 @@ pub const fn capability_label(locale: UiLocale, cap: Capability) -> &'static str
         Capability::UiToolbar => locale.pick("扩展控制栏按钮", "Toolbar buttons"),
         Capability::UiModal => locale.pick("显示插件弹窗", "Modal dialogs"),
         Capability::UiTheme => locale.pick("提供界面主题", "UI theme"),
+        Capability::UploadSelection => locale.pick(
+            "上传你选择并确认的文件",
+            "Upload files you select and confirm",
+        ),
         Capability::NetHttp => locale.pick("访问 HTTP(S) 网络", "HTTP(S) network access"),
         Capability::NetWs => locale.pick("访问 WebSocket", "WebSocket network access"),
         Capability::NetTcp => locale.pick("访问 TCP 网络", "TCP network access"),

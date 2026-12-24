@@ -193,7 +193,7 @@ impl Panels {
                     return false;
                 };
                 let mut needs_service = false;
-                crate::validation::visit_text_areas(widgets, &mut |_, _, md| {
+                crate::validation::visit_documents(widgets, &mut |_, _, md| {
                     needs_service |= md.is_some_and(|options| options.transcription);
                 });
                 if needs_service && m.spec.speech.is_none() {
@@ -517,7 +517,7 @@ impl WindowSession {
         dirty.panels |= before != p.mounts.len() || !p.pending.is_empty();
         let mut fields = Vec::new();
         let mut scan = |owner: &Owner, surface: TextSurface, nodes: &[Widget]| {
-            crate::validation::visit_text_areas(nodes, &mut |field, content, markdown| {
+            crate::validation::visit_documents(nodes, &mut |field, content, markdown| {
                 if content
                     .document()
                     .is_some_and(|(_, generation)| generation.is_none_or(|g| g == media))

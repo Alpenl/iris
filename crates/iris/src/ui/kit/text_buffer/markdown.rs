@@ -848,7 +848,7 @@ impl TextInputState {
 mod tests {
     use super::*;
     fn note(text: &str) -> TextInputState {
-        let mut state = TextInputState::multiline(text.to_owned(), false, 4096);
+        let mut state = TextInputState::document(text.to_owned(), false, 4096);
         state.area.as_mut().unwrap().markdown = true;
         state
     }
@@ -931,7 +931,7 @@ mod tests {
     fn long_note_reference_offsets_survive_repeated_edits() {
         let line = "# 课程\n\n- [ ] [00:01](#t=1000) **重点**\n\n";
         let raw = line.repeat(2400);
-        let mut s = TextInputState::multiline(raw.clone(), false, iris_api::TEXT_DOCUMENT_BYTES);
+        let mut s = TextInputState::document(raw.clone(), false, iris_api::TEXT_DOCUMENT_BYTES);
         s.area.as_mut().unwrap().markdown = true;
         let now = std::time::Instant::now();
         for _ in 0..5 {
@@ -1021,7 +1021,7 @@ mod tests {
                     && style.italic
                     && style.heading == 1)
         );
-        let mut plain = TextInputState::multiline("- text".to_owned(), false, 32);
+        let mut plain = TextInputState::document("- text".to_owned(), false, 32);
         plain.newline(false);
         assert_eq!(plain.text(), "- text\n");
     }

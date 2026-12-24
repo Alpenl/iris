@@ -66,6 +66,7 @@ KNOWN_CAPABILITIES = frozenset({
     "ui_toolbar",
     "ui_modal",
     "ui_theme",
+    "upload_selection",
     "net_http",
     "net_ws",
     "net_tcp",
@@ -320,6 +321,23 @@ def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
     if not compatible_api(manifest.get("api_version")):
         raise ValueError(f"manifest must declare api_version compatible with {PLUGIN_API_VERSION}")
     _validate_manifest_fields(manifest)
+    subscribed = manifest.get("subscribe_events", [])
+    permissions = manifest.get("permissions", [])
+    if (not isinstance(subscribed, list) or len(subscribed) > 64
+            or not all(isinstance(s, str) for s in subscribed) or len(set(subscribed)) != len(subscribed)):
+        raise ValueError("invalid subscribe_events")
+    for event in subscribed:
+        try:
+            validate_plugin_id(event, allow_official=True)
+        except ValueError as exc:
+            raise ValueError("invalid subscribe_events") from exc
+    if "content" in subscribed and (not compatible_api("0.1.3", manifest["api_version"])
+            or not manifest.get("entry") or not isinstance(permissions, list)
+            or not any(p in permissions for p in ("ui_sidebar", "ui_modal"))):
+        raise ValueError("content requires API 0.1.3, Wasm and a panel or modal permission")
+    if isinstance(permissions, list) and "upload_selection" in permissions and (
+            "content" not in subscribed or "net_http" not in permissions):
+        raise ValueError("upload_selection requires content and net_http")
     validate_plugin_id(manifest.get("id", ""), allow_official=allow_official)
     name = manifest.get("name")
     if not isinstance(name, str) or not name.strip() or len(name.encode("utf-8")) > 256:
@@ -359,13 +377,12 @@ def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
     if ("transcribe_audio" in permissions) != any(panel.get("speech") is not None for panel in panels):
         raise ValueError("speech requires transcribe_audio")
     if media_notes and (not dock or not text or "read_state" not in permissions
-                        or not compatible_api("0.1.4", manifest["api_version"])
                         or set(permissions) & {"net_http", "net_tcp", "net_ws"}):
         raise ValueError("invalid media note permissions")
     if (dock != bool(panels) or dock != ("dock_panel" in events) or len(panels) > 4
             or ("ui_text_changes" in permissions and not text)
             or (text and not dock and "ui_sidebar" not in permissions)
-            or ((dock or text) and (not entry or not compatible_api("0.1.3", manifest["api_version"])))):
+            or ((dock or text) and (not entry or not compatible_api("0.1.4", manifest["api_version"])))):
         raise ValueError("invalid panel permissions, subscriptions, entry or API version")
     seen = set()
     for panel in panels:
@@ -1495,8 +1512,16 @@ def cmd_check(args: argparse.Namespace) -> tuple[dict, int]:
         with tempfile.TemporaryDirectory(prefix="iris-plugin-extract-") as tmp:
             dest = Path(tmp) / "plugin"
             extract_archive_safely(target, dest)
-            manifest = _read_manifest(dest, allow_official=args.allow_official)
+            # Preserve structured rejection diagnostics when a manifest fails
+            # both the SDK/host and the standalone manifest checks.
             validation = run_canonical_validation(dest, args)
+            if validation.status == REJECTED:
+                report = validation.report or {}
+                identity = report.get("plugin") or {}
+                manifest = {"id": report.get("plugin_id", identity.get("id")),
+                            "version": report.get("version", identity.get("version"))}
+            else:
+                manifest = _read_manifest(dest, allow_official=args.allow_official)
     else:
         manifest, parts = collect_package_parts(target, release=not args.debug, no_build=args.no_build,
                                                 allow_official=args.allow_official)

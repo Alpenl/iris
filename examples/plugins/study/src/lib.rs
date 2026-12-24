@@ -11,7 +11,7 @@ use iris_plugin_sdk::{
     client::{Host, completed},
     ops,
     serde_json::Value,
-    ui::{self, DockPanel, MarkdownOptions, TextArea, TextSubmitOutcome as Outcome},
+    ui::{self, DockPanel, Document, MarkdownOptions, TextSubmitOutcome as Outcome},
     window::WindowMap,
 };
 #[derive(Default)]
@@ -59,7 +59,7 @@ impl Study {
                 commands.push(
                     DockPanel::new(mount_id, WireU64(1))
                         .widget(
-                            TextArea::editor("body", "study")
+                            Document::editor("body", "study")
                                 .label("课堂笔记")
                                 .placeholder("写下笔记，或输入 / 选择格式")
                                 .markdown_with(MarkdownOptions {

@@ -268,7 +268,7 @@ impl WindowShell {
                 let d = Document::new(info);
                 self.text_inputs.form_fields.insert(
                     d.key.clone(),
-                    TextInputState::multiline(
+                    TextInputState::document(
                         String::new(),
                         matches!(d.info.content, Content::ReadOnly { .. }),
                         iris_api::TEXT_DOCUMENT_BYTES,
@@ -566,8 +566,14 @@ impl WindowShell {
             self.show_error_toast("操作未送达", cx);
         }
     }
-    pub(in crate::ui) fn guard_drafts(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Some((&id, _)) = self.panels.docs.iter().find(|(_, d)| d.dirty(self)) {
+    pub(in crate::ui) fn unsaved_document(&self) -> Option<Id> {
+        self.panels
+            .docs
+            .iter()
+            .find_map(|(&id, d)| d.dirty(self).then_some(id))
+    }
+    pub(in crate::ui) fn guard_documents(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(id) = self.unsaved_document() {
             self.panels.confirm = Some(id);
             self.panels.closing = None;
             self.notify_ui(cx);
@@ -602,7 +608,7 @@ impl WindowShell {
                     let read = matches!(d.info.content, Content::ReadOnly { .. });
                     self.text_inputs.form_fields.insert(
                         key,
-                        TextInputState::multiline(
+                        TextInputState::document(
                             String::new(),
                             read,
                             iris_api::TEXT_DOCUMENT_BYTES,
@@ -709,7 +715,7 @@ pub(in crate::ui) fn confirmation(model: &Entity<WindowShell>, cx: &App) -> Opti
 
 pub(in crate::ui::plugin_ui) fn primary(shell: &WindowShell, mount: Id) -> Option<&Document> {
     let m = shell.panels.mounts.get(&mount)?;
-    let Widget::TextArea {
+    let Widget::Document {
         id,
         markdown: Some(_),
         height: iris_api::TextAreaHeight::Fill,
@@ -859,7 +865,7 @@ pub(in crate::ui) fn text_area(
     cx: &App,
 ) -> AnyElement {
     use crate::ui::kit::text_field::{FormEnterCallback, TextFieldSpec, render_text_field};
-    let Widget::TextArea {
+    let Widget::Document {
         id,
         label,
         placeholder,
@@ -1164,7 +1170,7 @@ mod tests {
             media: None,
             follow_tail: true,
         };
-        let mut f = TextInputState::multiline(String::new(), true, 30);
+        let mut f = TextInputState::document(String::new(), true, 30);
         let edit = TextEdit::Replace { text_blob: Id(1) };
         apply_edit(&mut f, &content, 0, edit, "e\u{301}\n汉字", None).unwrap();
         f.insert_paste("invalid");

@@ -242,7 +242,8 @@ fn exercise(input: &[u8]) {
     }
     let _ = prepare::subtitle_format(input);
     iris_base::net::fuzz_net::exercise(input);
-    if let Ok(command) = decode_exact::<HostCommand>(input, MESSAGE_LIMIT) {
+    if let Ok(mut command) = decode_exact::<HostCommand>(input, MESSAGE_LIMIT) {
+        let _ = validation::prepare_content(std::slice::from_mut(&mut command), true, true);
         let _ = validation::command(&command);
     }
     let _ = decode_exact::<Task>(input, MESSAGE_LIMIT);

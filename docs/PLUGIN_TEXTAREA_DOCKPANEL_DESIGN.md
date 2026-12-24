@@ -1,4 +1,4 @@
-# Iris 插件 SDK 设计提案 · TextArea 与 DockPanel
+# Iris 插件 SDK 设计提案 · Document 与 DockPanel
 
 **原始评审稿**　本文记录实现前的讨论，保留最初约束和取舍。验收与开发请使用[当前开发指南](PLUGIN_PANELS.md)。实现已按后续需求扩展至通用容器、浮动与原生独立窗口，接口和配额以开发指南及源码为准。
 
@@ -8,7 +8,7 @@
 
 | 决策 | 理由 |
 |---|---|
-| 在现有 `Widget` 树增加 `TextArea`，在原生播放器增加独立的 `DockPanel` 容器 | 两者可以单独使用。面板还能放已有按钮、列表、滑块和表单输入 |
+| 在现有 `Widget` 树增加 `Document`，在原生播放器增加独立的 `DockPanel` 容器 | 两者可以单独使用。面板还能放已有按钮、列表、滑块和表单输入 |
 | 面板归窗口，位置归用户，内容归插件 | 插件刷新不能抢边、抢焦点、重开已关闭面板或改变播放器窗口尺寸 |
 | 活跃草稿由宿主保存，插件接收带修订号的提交 | 插件刷新和迟到的保存回执都不能覆盖新输入。输入法组合文字留在本机控件 |
 | 界面树传结构，独立文本会话传长正文 | 避免每次输入都重发整棵控件树，也避免突破 64 KiB 消息限制 |
@@ -51,11 +51,11 @@ iris              WindowShell 排布和输入，TextInputHub 持有活跃草稿
 
 ### 3.1 声明与打开
 
-下例为清单片段。提案按当前候选版本之后独立交付，暂用最低清单接口 `0.1.3`。只做手动提交的笔记面板无需读取播放状态、监听输入变化或申请网络。
+下例为清单片段。提案按当前候选版本之后独立交付，最低清单接口 `0.1.4`。只做手动提交的笔记面板无需读取播放状态、监听输入变化或申请网络。
 
 ```json
 {
-  "api_version": "0.1.3",
+  "api_version": "0.1.4",
   "protocol": 2,
   "abi": 2,
   "entry": "plugin.wasm",
@@ -83,7 +83,7 @@ iris              WindowShell 排布和输入，TextInputHub 持有活跃草稿
   "revision": "1",
   "widgets": [
     {
-      "kind": "text_area",
+      "kind": "document",
       "id": "body",
       "label": "我的笔记",
       "placeholder": "记录想法…",
@@ -104,7 +104,7 @@ iris              WindowShell 排布和输入，TextInputHub 持有活跃草稿
 **拟议 Rust 用法**　沿用 `ui.rs` 的 builder 风格。示意仅表达构造关系，最终类型由编译测试固定。
 
 ```rust
-let editor = TextArea::editor("body", "scratch")
+let editor = Document::editor("body", "scratch")
     .label("我的笔记")
     .placeholder("记录想法…")
     .on_submit()
@@ -114,16 +114,16 @@ let panel = DockPanel::new(mount_id, revision)
     .widget(editor.build())
     .build_command();
 
-let output = TextArea::read_only("output", "preview")
+let output = Document::read_only("output", "preview")
     .label("文本预览")
     .rows(8)
     .follow_tail(true)
     .build();
 ```
 
-构建器还提供 `TextArea::form(id, value)`、编辑模式的 `.on_change()` 和已有容器的 `.widget(...)`。SDK 用 `WindowMap` 分窗示范会话管理，提供读取提交 Blob、生成更新命令、确认提交的辅助函数。所有辅助函数复用同一组线协议类型和错误码。SDK 不私自缓存第二份活动草稿。
+构建器还提供 `Document::form(id, value)`、编辑模式的 `.on_change()` 和已有容器的 `.widget(...)`。SDK 用 `WindowMap` 分窗示范会话管理，提供读取提交 Blob、生成更新命令、确认提交的辅助函数。所有辅助函数复用同一组线协议类型和错误码。SDK 不私自缓存第二份活动草稿。
 
-## 4. TextArea
+## 4. Document
 
 ### 4.1 一套编辑器，三种使用场景
 
@@ -290,8 +290,8 @@ let output = TextArea::read_only("output", "preview")
 
 ### 6.3 SDK 版本与交付边界
 
-- 线协议新增能力、命令、控件和显式订阅事件，按[升级指南](PLUGIN_API_0_0_1_MIGRATION.md)暂定最低 API `0.1.3`、protocol 2、ABI 2。旧清单不收到新事件，也不能发新命令。所有新增枚举和嵌套控件都检查最低版本。声明了必需能力的插件在旧宿主安装前被明确拒绝。
-- Rust 公开枚举新增变体会影响穷举匹配。如果先独立交付当前 `0.2.0`，下一次 SDK 和 API 包升为 `0.3.0`。若最终整合进同一批尚未发布的候选包，发布前查明实际版本占用并一次确定版本。只维护一版新实现，不加旧字段别名、宽松解析或协议回退。
+- 线协议新增能力、命令、控件和显式订阅事件，按[升级指南](PLUGIN_API_0_0_1_MIGRATION.md)最低 API 为 `0.1.4`、protocol 2、ABI 2。旧清单不收到新事件，也不能发新命令。所有新增枚举和嵌套控件都检查最低版本。声明了必需能力的插件在旧宿主安装前被明确拒绝。
+- Rust 公开枚举新增变体会影响穷举匹配。SDK 和 API 包随本功能升为 `0.4.0`。只维护一版新实现，不加旧字段别名、宽松解析或协议回退。
 - 同步更新 SDK 验证器、[打包 CLI](../scripts/iris-plugin.py)、权限审核与本地化、契约 Guest、锁文件、示例、插件指南和兼容矩阵。实施阶段重建官方插件和摘要，核对恢复索引。发版前验证最低宿主、候选宿主和已安装真实社区包的原地升级，不要求旧插件为新增能力重编。
 
 ## 7. 实施顺序与验收
@@ -301,14 +301,14 @@ let output = TextArea::read_only("output", "preview")
 | 阶段 | 主要改动 | 通过条件 |
 |---|---|---|
 | A · 原生控件与布局试验 | `kit/text_buffer.rs`、`kit/text_field.rs`、`focus.rs`、`control_preview`，在 `chrome/shell.rs` 增加纯布局计算 | 同屏单行和多行输入，中文输入法跨行定位、组合取消、选区与缩放正确。四边计算通过固定几何样例 |
-| B · TextArea 单独交付验证 | `iris-api`、`iris-plugin-sdk`、`iris-plugin-host`、`iris-app` 与侧栏、弹窗 | 真实 Wasm 在普通侧栏编辑和只读追加，弹窗按原提交路径处理。旧回执、拥塞、配额和关窗保护通过 |
+| B · Document 单独交付验证 | `iris-api`、`iris-plugin-sdk`、`iris-plugin-host`、`iris-app` 与侧栏、弹窗 | 真实 Wasm 在普通侧栏编辑和只读追加，弹窗按原提交路径处理。旧回执、拥塞、配额和关窗保护通过 |
 | C · DockPanel 独立验证 | 声明、安装审核、按需打开、窗口槽位、`WidgetSurface`、`chrome/pointer.rs`、`viewport.rs` 与宿主布局偏好 | 仅使用普通按钮的第二个插件能四边停靠、同边换签、收起、关掉、重开，文件目录和播放底栏仍可用 |
 | D · 组合与发布验证 | `examples/plugins` 增加最小样例，扩展真实 Guest 测试、实窗脚本、文档和打包门禁 | 笔记样例从打开到关闭再载入，第二插件同屏，跨窗口、换片、停用、换包、退出均符合下表 |
 
 ### 7.1 最小样例
 
 1. **便笺。** 独立面板只用一个 `fill` 编辑器。用已有状态读写保存小文档，约束到真实单值和编码预算内。读盘或解析失败时保留原件，不初始化可覆盖的空白正文。可选 `read_state` 只用于用户点击插入时间戳。未授权仍能编辑。
-2. **输出预览。** 另一个面板展示普通按钮、只读文本和可控的合成逐段输出。演示追加、修订末段、滚动暂停跟随以及重新跟随。增加侧栏示例复用相同 `TextArea`，用于证明不依赖 DockPanel。无需外部服务和真实会议数据。
+2. **输出预览。** 另一个面板展示普通按钮、只读文本和可控的合成逐段输出。演示追加、修订末段、滚动暂停跟随以及重新跟随。增加侧栏示例复用相同 `Document`，用于证明不依赖 DockPanel。无需外部服务和真实会议数据。
 
 ### 7.2 必测场景
 

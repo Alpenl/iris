@@ -2,7 +2,7 @@
 
 > 本文记录实现前的调研。已交付功能和限制见[学习笔记开发指南](PLUGIN_STUDY.md)。
 
-**讨论稿。** 现有 [TextArea 和 DockPanel](PLUGIN_PANELS.md) 能编辑 Markdown 原文。建议首版增加宿主本地预览，保留现有草稿、撤销栈与保存回执。用时间链接把文字和视频连起来，图片等附件有了独立存储和授权后再接入。下文的新增接口均未实现。
+**讨论稿。** 现有 [Document 和 DockPanel](PLUGIN_PANELS.md) 能编辑 Markdown 原文。建议首版增加宿主本地预览，保留现有草稿、撤销栈与保存回执。用时间链接把文字和视频连起来，图片等附件有了独立存储和授权后再接入。下文的新增接口均未实现。
 
 ## 从 Quiet 借鉴什么
 
@@ -16,7 +16,7 @@
 
 ## 现有接口能做什么
 
-- 在清单接口 `0.1.3` 中，插件可把 [TextArea::editor](../crates/iris-plugin-sdk/src/ui/panels.rs) 放进 DockPanel，用普通按钮插入标题或时间文字。开启 `read_state` 后可从 [DockPanelAction](../crates/iris-api/src/v2/wire.rs) 的可选播放快照取位置。插件获得 `control_playback` 后，可发 `FrameStep`、`FrameBackStep` 和 `SeekAbsolute`。快照位置不能作为解码帧的精确时间凭据。
+- 在清单接口 `0.1.4` 中，插件可把 [Document::editor](../crates/iris-plugin-sdk/src/ui/panels.rs) 放进 DockPanel，用普通按钮插入标题或时间文字。开启 `read_state` 后可从 [DockPanelAction](../crates/iris-api/src/v2/wire.rs) 的可选播放快照取位置。插件获得 `control_playback` 后，可发 `FrameStep`、`FrameBackStep` 和 `SeekAbsolute`。快照位置不能作为解码帧的精确时间凭据。
 - [多行控件](../crates/iris/src/ui/kit/text_field/multiline.rs)按原文执行换行、命中和输入法定位。[协议](../crates/iris-api/src/panel.rs)没有 Markdown 显示模式。把图片写成 Markdown 语法，当前只会看到文字。
 - [TakeScreenshot](../crates/iris/src/ui/plugin_ctrl.rs) 触发宿主截图操作，未向插件交付帧图片。[插入命令校验](../crates/iris-plugin-host/src/actor.rs)要求在用户点击的同一回合使用一次指定编辑器。[控件落地时](../crates/iris/src/ui/plugin_ui/panels/documents.rs)还会核对修订、选区与输入法状态。异步抓帧完成后直接复用旧插入命令不可行。
 - 文档上限 256 KiB，单次增量上限 32 KiB。[插件状态存储](../crates/iris-plugin-host/src/storage.rs)单值最多 48 KiB，总计 1 MiB，另受编码预算限制。[随手记](../examples/plugins/notes/src/lib.rs)只保存 24 KiB。长笔记需要明确的文档存储方案，图片不能编码进正文或状态值。
@@ -25,7 +25,7 @@
 
 ### 1. 同一份原文的编辑和预览
 
-给 `Widget::TextArea` 增加可选显示格式，SDK 用 `.markdown()` 声明。默认纯文本，首版只适用于编辑器和只读文档。新增字段按[接口版本规则](PLUGIN_API_0_0_1_MIGRATION.md)升版并严格校验。显示格式放在文档身份之外，避免[会话协调](../crates/iris-plugin-host/src/ui/panels.rs)把预览切换判成换文档。宿主持有当前视图，插件刷新控件树不重置视图。
+给 `Widget::Document` 增加可选显示格式，SDK 用 `.markdown()` 声明。默认纯文本，首版只适用于编辑器和只读文档。新增字段按[接口版本规则](PLUGIN_API_0_0_1_MIGRATION.md)升版并严格校验。显示格式放在文档身份之外，避免[会话协调](../crates/iris-plugin-host/src/ui/panels.rs)把预览切换判成换文档。宿主持有当前视图，插件刷新控件树不重置视图。
 
 首版支持标题、段落、强调、引用、列表、行内代码和围栏代码块。可评估 [pulldown-cmark 的带偏移解析](https://docs.rs/pulldown-cmark/latest/pulldown_cmark/struct.Parser.html#method.into_offset_iter)，从事件生成 GPUI 原生文本和块，记录来源字节范围。解析和绘制放在宿主 UI，保持 `iris-api` 只依赖 serde。原始 HTML 按文字显示，禁用脚本、自动联网和任意文件读取。未知图片显示替代文字。为嵌套深度、节点数与图片解码设置上限，超限时保留可编辑原文并提示原因。
 

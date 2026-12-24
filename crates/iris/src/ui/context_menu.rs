@@ -1547,7 +1547,7 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             ContextAction::Quit => {
-                cx.defer(crate::ui::WindowManager::request_quit);
+                crate::ui::WindowManager::request_quit(cx);
             }
             _ => unreachable!("non-workspace context action"),
         }

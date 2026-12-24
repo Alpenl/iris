@@ -12,7 +12,7 @@ use iris_api::v2::{ErrorCode, Generation, HostEvent, Id, SourceEntrySummary};
 use iris_base::rt::CancelToken;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -300,7 +300,7 @@ impl Plugin {
             RuntimeSlot::Running(running) => {
                 running.standby.leave(telemetry);
                 if let Some(binding) = running.binding.take() {
-                    binding.alive.store(false, Ordering::Release);
+                    binding.revoked.cancel();
                 }
                 running.control.stop();
                 running.sources = None;
@@ -337,6 +337,9 @@ impl Plugin {
         // and disappear before the hub records the fault or suspends retries.
         if self.control().is_some_and(Control::is_quiescent) && self.wants_control_reap(has_window)
         {
+            if let Some(binding) = self.binding() {
+                binding.revoked.cancel();
+            }
             self.runtime = RuntimeSlot::Idle;
             return true;
         }

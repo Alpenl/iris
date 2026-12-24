@@ -1,0 +1,33 @@
+{
+  "id": "example.content-reader",
+  "name": "图文讨论示例",
+  "version": "0.1.0",
+  "api_version": "0.1.4",
+  "protocol": 2,
+  "abi": 2,
+  "author": "Iris Examples",
+  "description": "阅读图文与分页回复，模拟发帖、回复、点赞、收藏、转发、关注与分享。仅在当前窗口中演示，不联网。",
+  "entry": "plugin.wasm",
+  "permissions": [
+    "ui_sidebar"
+  ],
+  "subscribe_events": [
+    "content"
+  ],
+  "commands": [
+    {
+      "id": "open_panel",
+      "title": "打开图文讨论",
+      "context_menu": true
+    }
+  ],
+  "preset": {
+    "name": "图文讨论模式",
+    "layout": {
+      "directory_side": "right",
+      "directory_open": true,
+      "sidebar_mode": "browse",
+      "exclusive_sidebar": true
+    }
+  }
+}

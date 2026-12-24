@@ -245,7 +245,7 @@ def discover_plugin_artifact(
 
 
 def expected_shell_contract(theme_id: str, window_frame: str, dock_style: str) -> dict[str, Any]:
-    """Compute expected ``ui_json.shell.*`` probe values matching ``EffectiveShellConfig::resolve``."""
+    """Both non-fullscreen frames allow a viewport drag in ShellPresentation."""
     _ = dock_style
     frameless = window_frame == "frameless"
     contract: dict[str, Any] = {
@@ -253,7 +253,7 @@ def expected_shell_contract(theme_id: str, window_frame: str, dock_style: str) -
         "titlebar_mode": "overlay_hover" if frameless else "docked",
         "titlebar_visible": not frameless,
         "hide_dividers": frameless,
-        "viewport_drag_window": frameless,
+        "viewport_drag_window": True,
         "dock_margin": None,
     }
     for spec in EXAMPLE_THEMES:
@@ -430,22 +430,43 @@ class IrisHarnessSession:
 
     def move_mouse(self, x: float, y: float) -> None:
         self.send(f"move {x:.1f} {y:.1f}")
-        self.wait_for("[iris/control] move ")
+        _, line = self.wait_for("[iris/control] move ")
+        if line.endswith(" failed"):
+            raise RuntimeError(f"mouse move rejected at {x:.1f}, {y:.1f}")
 
-    def reveal_dock(self) -> dict[str, Any]:
+    def focus_main_window(self) -> None:
+        if sys.platform == "darwin":
+            self.send("focus-window 0")
+            self.wait_for("[iris/control] focus-window 0 ok")
+
+    def reveal_dock(self, *, after_render: int | None = None) -> dict[str, Any]:
         """Wait for the bottom hover to produce a measured, visible control bar."""
-        # Media fit and the desktop can both change the requested window size.
-        width, height = normalize_window_size(self.query_ui_json()["window"])
-        self.move_mouse(width / 2 - 12, height - 10)
-        self.move_mouse(width / 2, height - 10)
-        deadline = time.perf_counter() + self.timeout
+        # IPC reports new settings immediately, but geometry is sampled during
+        # paint. An occluded macOS window can keep the previous frame's probes.
+        start = time.perf_counter()
+        size = None
+        refocused = False
         while True:
             snap = self.query_ui_json()
-            if snap["dock_visible"] and snap["bounds"]["dock"] is not None:
+            width, height = normalize_window_size(snap["window"])
+            if size != (width, height):
+                # A media fit or the desktop can resize the window after our move.
+                self.move_mouse(width / 2 - 12, height - 10)
+                self.move_mouse(width / 2, height - 10)
+                size = (width, height)
+            elif (after_render is None or snap["renders"] > after_render) and (
+                snap["dock_visible"] and snap["bounds"]["dock"] is not None
+            ):
                 return snap
-            if time.perf_counter() >= deadline:
+            elapsed = time.perf_counter() - start
+            if elapsed >= self.timeout:
                 raise TimeoutError(f"dock did not render at {width}x{height}, "
-                                   f"visible={snap['dock_visible']}, bounds={snap['bounds']['dock']}")
+                                   f"visible={snap['dock_visible']}, bounds={snap['bounds']['dock']}, "
+                                   f"renders={snap['renders']}, after={after_render}")
+            if sys.platform == "darwin" and not refocused and elapsed >= 0.5:
+                self.focus_main_window()
+                refocused = True
+                size = None
             time.sleep(0.02)
 
     def resize(self, width: int, height: int, settle_s: float = 0.25) -> dict[str, Any]:
@@ -815,9 +836,7 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
         # An occluded macOS window can stop presenting frames. Its settings
         # still change via IPC while the layout probes retain the previous frame.
-        if sys.platform == "darwin":
-            iris.send("focus-window 0")
-            iris.wait_for("[iris/control] focus-window 0 ok")
+        iris.focus_main_window()
         # Wait briefly for initial window paint.
         if settle_s > 0:
             time.sleep(min(0.6, settle_s * 5.0))
@@ -991,6 +1010,8 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 for frame, dock_style in WINDOW_LAYOUTS:
                     sweep_total += 1
                     shell_expect = expected_shell_contract(theme_id, frame, dock_style)
+                    before = iris.query_ui_json()
+                    changed = (before["window_frame"], before["dock_style"]) != (frame, dock_style)
                     ok_frame, reply_frame = iris.set_window_frame(frame, settle_s=0.0)
                     ok_dock, reply_dock = iris.set_dock_style(dock_style, settle_s=settle_s)
                     cell_errors: list[str] = []
@@ -998,7 +1019,7 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         cell_errors.append(f"set_window_frame {frame!r} rejected: {reply_frame}")
                     if not ok_dock:
                         cell_errors.append(f"set_dock_style {dock_style!r} rejected: {reply_dock}")
-                    snap = iris.reveal_dock()
+                    snap = iris.reveal_dock(after_render=before["renders"] if changed and ok_frame and ok_dock else None)
                     cell_errors.extend(
                         validate_ui_snapshot(
                             snap,
@@ -1058,6 +1079,8 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         }
 
         # Stage 4b: the same controls dock over the sidebar and float over the video.
+        # Inactive windows intentionally clear the titlebar hover on the next timer tick.
+        iris.focus_main_window()
         iris.resize(1440, 900, settle_s=resize_settle_s)
         slate_loaded = any(spec.plugin_id == "example.slate-minimal" for spec in loaded_example_themes)
         frameless_theme = "example.slate-minimal" if slate_loaded else "graphite"

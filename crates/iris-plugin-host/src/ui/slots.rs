@@ -75,10 +75,13 @@ impl DirtySlots {
     }
 }
 // A durable UI slot must not pin unrelated, one-shot attachment handles.
-struct Slot(Box<HostCommand>);
+struct Slot {
+    command: Box<HostCommand>,
+    generation: iris_api::v2::Generation,
+}
 impl Slot {
     fn command(&self) -> &HostCommand {
-        &self.0
+        &self.command
     }
 }
 enum SlotState {
@@ -142,7 +145,9 @@ impl<T: PartialEq> OverrideSlot<T> {
 }
 pub(super) struct Slots {
     pub binding: Arc<Binding>,
+    pub(super) content_owner: Option<u64>,
     sidebar: Option<Slot>,
+    pub(super) collection: Option<Box<super::collections::Mount>>,
     status: Option<Slot>,
     toolbar: Option<Slot>,
     overlay: Option<Slot>,
@@ -156,7 +161,9 @@ impl Slots {
     pub(crate) fn new(binding: Arc<Binding>) -> Self {
         Self {
             binding,
+            content_owner: crate::instance::next_id().ok(),
             sidebar: None,
+            collection: None,
             status: None,
             toolbar: None,
             overlay: None,
@@ -179,6 +186,9 @@ impl Slots {
         let had = !self.workbench_regions.is_empty();
         self.workbench_regions.clear();
         had
+    }
+    pub(super) fn sidebar_generation(&self) -> Option<iris_api::v2::Generation> {
+        self.sidebar.as_ref().map(|slot| slot.generation)
     }
     pub(crate) fn sidebar(&self) -> Option<&SidebarPanel> {
         match self.sidebar.as_ref()?.command() {
@@ -205,6 +215,7 @@ impl Slots {
         }
     }
     pub(crate) fn clear_component(&mut self) {
+        self.collection = None;
         self.sidebar = None;
         self.status = None;
         self.overlay = None;
@@ -264,19 +275,26 @@ impl Slots {
         dirty: &mut DirtySlots,
         region_allowed: impl FnOnce(&str, iris_api::v2::Id) -> bool,
     ) -> bool {
-        let slot = || Slot(Box::new(update.commands[index].clone()));
+        let slot = || Slot {
+            command: Box::new(update.commands[index].clone()),
+            generation: update.generation,
+        };
         match &update.commands[index] {
             HostCommand::OpenDockPanel { .. }
             | HostCommand::SetDockPanel { .. }
             | HostCommand::CloseDockPanel { .. }
             | HostCommand::WriteTextArea { .. }
             | HostCommand::ResolveTextAreaSubmit { .. }
+            | HostCommand::CollectionBatch { .. }
+            | HostCommand::CollectionChanged { .. }
+            | HostCommand::CollectionError { .. }
+            | HostCommand::ContentResult { .. }
             | HostCommand::ComponentResult { .. }
             | HostCommand::ComponentState { .. } => {
                 return false;
             }
             HostCommand::SetSidebar { panel } => {
-                if self.sidebar() != panel.as_deref() {
+                if self.adopt_sidebar(panel.as_deref(), update.generation) {
                     dirty.sidebar = true;
                     self.sidebar = panel.as_ref().map(|_| slot());
                 }

@@ -11,7 +11,7 @@ use iris_plugin_sdk::{
     client::{Host, completed},
     ops,
     serde_json::Value,
-    ui::{self, DockPanel, TextArea, TextEdit, TextSubmitOutcome as Outcome},
+    ui::{self, DockPanel, Document, TextEdit, TextSubmitOutcome as Outcome},
     window::WindowMap,
 };
 #[derive(Default)]
@@ -59,7 +59,7 @@ impl Notes {
                 commands.push(
                     DockPanel::new(mount_id, WireU64(1))
                         .widget(
-                            TextArea::editor("body", "scratch")
+                            Document::editor("body", "scratch")
                                 .label("我的笔记")
                                 .placeholder("记录想法，按 ⌘ / Ctrl + Enter 提交")
                                 .fill()
@@ -167,7 +167,7 @@ impl Notes {
                 )?);
             }
             Event::DockPanelAction { id, .. } if id == "help" => {
-                let help = TextArea::form(
+                let help = Document::form(
                     "try",
                     concat!(
                         "在此试写多行文字，关闭后不保存。\n",

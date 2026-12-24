@@ -1038,6 +1038,11 @@ impl WindowManager {
             // the video surface resets Win11's accent tint during attachment.
             window_background: WindowBackgroundAppearance::Transparent,
             app_owns_titlebar_drag: true,
+            // GPUI defaults to 30 Hz when unfocused or in low power mode.
+            // A visible player can be on another display. Let its scrolling
+            // overlays follow native frame callbacks even without input.
+            inactive_frame_interval: None,
+            low_power_frame_interval: None,
             app_id: Some("app.iris.player".into()),
             ..Default::default()
         }
@@ -1662,19 +1667,6 @@ impl WindowManager {
     ///    so its final window geometry, volume, and speed win cleanly on disk.
     /// 4. Tears down app-level singletons (`UpdaterController`, `PluginUpdaterHandle`,
     ///    macOS `MediaKeyBridge`, and `PluginHost::shutdown()`).
-    pub(crate) fn request_quit(cx: &mut App) {
-        for entry in Self::live_windows(cx) {
-            if let Some(shell) = entry.shell.upgrade()
-                && shell.update(cx, |s, cx| s.guard_drafts(cx))
-            {
-                let _ = entry
-                    .handle
-                    .update(cx, |_, window, _| window.activate_window());
-                return;
-            }
-        }
-        cx.quit();
-    }
     pub(crate) fn shutdown_all_for_quit(cx: &mut App) {
         if !cx.has_global::<Self>() {
             return;

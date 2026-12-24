@@ -17,6 +17,7 @@ use super::{WindowShell, nav::ListCursor};
 use crate::theme::ThemeTokens;
 
 const FIELD: &str = "devtools:control-preview:draft";
+const AREA: &str = "devtools:control-preview:area";
 const TAB_KEYS: &[&str] = &[
     "root",
     "primary",
@@ -40,6 +41,7 @@ enum Page {
     Forms,
     Input,
     Feedback,
+    Content,
 }
 
 impl Page {
@@ -49,6 +51,7 @@ impl Page {
             Self::Forms => "forms",
             Self::Input => "input",
             Self::Feedback => "feedback",
+            Self::Content => "content",
         }
     }
 }
@@ -163,7 +166,7 @@ impl Preview {
     }
 
     pub(super) fn field_visible(&self, key: &str) -> bool {
-        key == FIELD && self.page == Page::Input
+        (key == FIELD && self.page == Page::Input) || (key == AREA && self.page == Page::Content)
     }
 
     pub(super) fn claim_field(&mut self, key: &str) -> bool {
@@ -207,12 +210,14 @@ impl Preview {
 
 impl WindowShell {
     fn leave_preview_field(&mut self) {
-        if self.text_inputs.active_form_key.as_deref() == Some(FIELD) {
-            self.text_inputs.active_form_key = None;
-            self.text_inputs.reset_text_interaction();
-        }
-        if let Some(field) = self.text_inputs.form_fields.get_mut(FIELD) {
-            field.marked_range = None;
+        for key in [FIELD, AREA] {
+            if self.text_inputs.active_form_key.as_deref() == Some(key) {
+                self.text_inputs.active_form_key = None;
+                self.text_inputs.reset_text_interaction();
+            }
+            if let Some(field) = self.text_inputs.form_fields.get_mut(key) {
+                field.marked_range = None;
+            }
         }
     }
 
@@ -239,6 +244,7 @@ impl WindowShell {
             let page = preview.page;
             // Remove the entire edit history, including undo and IME state.
             self.text_inputs.form_fields.remove(FIELD);
+            self.text_inputs.form_fields.remove(AREA);
             self.preview_page(page, window, cx);
         }
     }
@@ -247,6 +253,7 @@ impl WindowShell {
         if self.control_preview.take().is_some() {
             self.leave_preview_field();
             self.text_inputs.form_fields.remove(FIELD);
+            self.text_inputs.form_fields.remove(AREA);
             self.focus.focus(window, cx);
             self.notify_ui(cx);
             eprintln!("[iris/control] preview-ended");
@@ -290,8 +297,9 @@ impl WindowShell {
             || (field
                 && self
                     .text_inputs
-                    .form_fields
-                    .get(FIELD)
+                    .active_form_key
+                    .as_deref()
+                    .and_then(|key| self.text_inputs.form_fields.get(key))
                     .is_some_and(|f| f.marked_range.is_some()))
         {
             return;

@@ -73,6 +73,12 @@ pub enum ComponentFailure {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum HostEvent<T> {
+    CollectionRead {
+        request: crate::content::CollectionRead,
+    },
+    ContentAction {
+        action: crate::content::ContentAction,
+    },
     ComponentUse {
         use_id: Id,
         change: ComponentChange,
@@ -410,6 +416,22 @@ impl AutoRuleValue {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HostCommand {
+    CollectionBatch {
+        batch: crate::content::CollectionBatch,
+    },
+    CollectionChanged {
+        mount_id: Id,
+    },
+    CollectionError {
+        mount_id: Id,
+        request_id: Id,
+        retryable: bool,
+    },
+    ContentResult {
+        invocation_id: Id,
+        outcome: crate::content::ContentOutcome,
+        message: Option<String>,
+    },
     /// Only legal in the initiating component callback. Never queued as an action.
     ComponentResult {
         outcome: ComponentOutcome,
@@ -419,7 +441,7 @@ pub enum HostCommand {
         revision: WireU64,
         values: BTreeMap<String, ComponentValue>,
     },
-    /// Apply one controlled change with explicit authorship. Requires API 0.1.3.
+    /// Apply one controlled change with explicit authorship. Requires API 0.1.4.
     ApplyAutoRule {
         rule_id: String,
         value: AutoRuleValue,
@@ -856,9 +878,14 @@ impl HostCommand {
             Self::WriteTextArea { .. } | Self::ResolveTextAreaSubmit { .. } => {
                 grants.contains(&Capability::UiDockPanel) || grants.contains(&Capability::UiSidebar)
             }
-            Self::SetSidebar { .. } | Self::FocusSidebar { .. } => {
-                grants.contains(&Capability::UiSidebar)
+            Self::ContentResult { .. } => {
+                grants.contains(&Capability::UiSidebar) || grants.contains(&Capability::UiModal)
             }
+            Self::CollectionBatch { .. }
+            | Self::CollectionChanged { .. }
+            | Self::CollectionError { .. }
+            | Self::SetSidebar { .. }
+            | Self::FocusSidebar { .. } => grants.contains(&Capability::UiSidebar),
             Self::SetStatuses { .. } => grants.contains(&Capability::UiStatus),
             Self::SetOverlay { .. }
             | Self::SetTimedOverlay { .. }
@@ -991,6 +1018,10 @@ impl HostCommand {
             | Self::SetDockPanel { .. }
             | Self::CloseDockPanel { .. }
             | Self::ResolveTextAreaSubmit { .. }
+            | Self::CollectionBatch { .. }
+            | Self::CollectionChanged { .. }
+            | Self::CollectionError { .. }
+            | Self::ContentResult { .. }
             | Self::SetSidebar { .. }
             | Self::FocusSidebar { .. }
             | Self::SetStatuses { .. }

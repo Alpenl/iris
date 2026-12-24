@@ -2370,6 +2370,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "iris-example-content-reader"
+version = "0.1.0"
+dependencies = [
+ "iris-plugin-sdk",
+]
+
+[[package]]
+name = "iris-example-notebook"
+version = "0.1.0"
+dependencies = [
+ "iris-plugin-sdk",
+]
+
+[[package]]
 name = "iris-example-notes"
 version = "0.1.0"
 dependencies = [
@@ -2392,6 +2406,13 @@ dependencies = [
 
 [[package]]
 name = "iris-example-text-preview"
+version = "0.1.0"
+dependencies = [
+ "iris-plugin-sdk",
+]
+
+[[package]]
+name = "iris-example-video-discussion"
 version = "0.1.0"
 dependencies = [
  "iris-plugin-sdk",
@@ -2444,12 +2465,14 @@ dependencies = [
  "md-5",
  "mio",
  "percent-encoding",
+ "pulldown-cmark",
  "ring",
  "rustls",
  "serde",
  "serde_json",
  "sha1 0.10.7",
  "tungstenite",
+ "unicode-segmentation",
  "url",
  "wasmtime",
  "wat",

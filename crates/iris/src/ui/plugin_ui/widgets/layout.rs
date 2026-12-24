@@ -199,7 +199,7 @@ pub(super) fn render_row(
 ) -> AnyElement {
     let gap_px = gap.map_or(6., |g| finite_clamp(g, 0., 64.));
     let sidebar_w = match rctx.surface {
-        WidgetSurface::Sidebar { window, .. } => {
+        WidgetSurface::Sidebar { window, .. } | WidgetSurface::Row { window, .. } => {
             let m = rctx.model.read(rctx.cx);
             Some(m.effective_sidebar_content_width(f32::from(window.viewport_size().width)))
         }
@@ -329,7 +329,7 @@ pub(super) fn render_card(
         .unwrap_or(if accent { t.accent } else { t.line });
     let rendered = render_children(parent_scope, rctx, depth, children, RowMode::Stacked);
     let narrow_sidebar = match rctx.surface {
-        WidgetSurface::Sidebar { window, .. } => {
+        WidgetSurface::Sidebar { window, .. } | WidgetSurface::Row { window, .. } => {
             let m = rctx.model.read(rctx.cx);
             m.sidebar_is_narrow_for(f32::from(window.viewport_size().width))
         }
@@ -493,6 +493,7 @@ fn schedule_missing_inline_svg(
     let window = match rctx.surface {
         WidgetSurface::Sidebar { window, .. }
         | WidgetSurface::Panel { window, .. }
+        | WidgetSurface::Row { window, .. }
         | WidgetSurface::Modal { window, .. } => *window,
     };
     let weak = rctx.model.downgrade();
@@ -521,7 +522,7 @@ pub(super) fn render_image(
     let (default_w, narrow_sidebar) = match rctx.surface {
         WidgetSurface::Panel { width, .. } => (*width, *width < 320.),
         WidgetSurface::Modal { modal_w, .. } => ((*modal_w - 28.).max(120.), false),
-        WidgetSurface::Sidebar { window, .. } => {
+        WidgetSurface::Sidebar { window, .. } | WidgetSurface::Row { window, .. } => {
             let m = rctx.model.read(rctx.cx);
             let sb_w = m.effective_sidebar_content_width(f32::from(window.viewport_size().width));
             let narrow = iris_app::sidebar_is_narrow_at(sb_w);
@@ -551,6 +552,7 @@ pub(super) fn render_image(
         let window = match rctx.surface {
             WidgetSurface::Sidebar { window, .. }
             | WidgetSurface::Panel { window, .. }
+            | WidgetSurface::Row { window, .. }
             | WidgetSurface::Modal { window, .. } => *window,
         };
         let scale = window.scale_factor();

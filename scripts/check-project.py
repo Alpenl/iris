@@ -1595,6 +1595,9 @@ def main():
             "iris-example-notes",
             "iris-example-text-preview",
             "iris-example-study",
+            "iris-example-content-reader",
+            "iris-example-video-discussion",
+            "iris-example-notebook",
         )
         _require(
             set(pkgs) == set(host_crates) | set(plugin_crates),
@@ -1628,6 +1631,9 @@ def main():
             "iris-example-notes",
             "iris-example-text-preview",
             "iris-example-study",
+            "iris-example-content-reader",
+            "iris-example-video-discussion",
+            "iris-example-notebook",
         ):
             manifest_path = Path(pkgs[name]["manifest_path"]).parent / "plugin.json"
             plugin_data = json.loads(manifest_path.read_text(encoding="utf-8"))

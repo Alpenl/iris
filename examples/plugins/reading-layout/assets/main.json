@@ -1,0 +1,19 @@
+{
+  "kind": "flow", "id": "reader", "direction": "row", "gap": 8,
+  "children": [
+    {
+      "kind": "flow", "id": "media", "direction": "column", "gap": 6,
+      "children": [
+        { "kind": "viewport", "id": "video" },
+        {
+          "kind": "flow", "id": "controls", "direction": "row", "padding": 8, "gap": 8,
+          "children": [
+            { "kind": "button", "id": "play", "action": "toggle_playback", "label": { "value": "播放 / 暂停" } },
+            { "kind": "button", "id": "full", "action": "toggle_fullscreen", "label": { "value": "全屏" } }
+          ]
+        }
+      ]
+    },
+    { "kind": "content_panel", "id": "content" }
+  ]
+}

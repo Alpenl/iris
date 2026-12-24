@@ -2,7 +2,7 @@
 
 > 本文记录实现前的调研。已交付功能和限制见[学习笔记开发指南](PLUGIN_STUDY.md)。
 
-基于当前工作树的 Rust SDK `0.3.0`、清单接口 `0.1.3`、协议 2 和 ABI 2。下表是源码核对结果。后续章节是建议，未增加权限、修改协议或接入模型。
+基于当前工作树的 Rust SDK `0.4.0`、清单接口 `0.1.4`、协议 2 和 ABI 2。下表是源码核对结果。后续章节是建议，未增加权限、修改协议或接入模型。
 
 **建议先让用户在视频与笔记之间往返。** 打开视频，在独立的笔记面板逐帧查看，点击「记下此处」将时间写入草稿。点击对应条目可跳回视频。第二步增加当前帧图片，第三步复用已有字幕，最后再按需开启转写。这条路径允许用户在没有模型和网络的情况下使用笔记。
 
@@ -10,7 +10,7 @@
 
 | 需求 | 已有入口 | 仍缺少的能力 |
 |---|---|---|
-| 独立笔记本 | [DockPanel 与 TextArea](PLUGIN_PANELS.md) 可停靠、浮动、拆窗和保存带修订号的草稿。编辑器可用 `.media(id)` 绑定当前媒体 | 多行纯文本可以写 Markdown 源码。渲染、时间链接、持久图片和大型文档仍需补充 |
+| 独立笔记本 | [DockPanel 与 Document](PLUGIN_PANELS.md) 可停靠、浮动、拆窗和保存带修订号的草稿。编辑器可用 `.media(id)` 绑定当前媒体 | 多行纯文本可以写 Markdown 源码。渲染、时间链接、持久图片和大型文档仍需补充 |
 | 逐帧和回看 | [SDK 播放命令](../crates/iris-plugin-sdk/src/ui.rs) 有 `frame_step`、`frame_back_step`、`seek_absolute`、`sub_seek_prev` 和 `sub_seek_next`。申请 `control_playback` 后经[宿主映射](../crates/iris-plugin-host/src/ui/effects.rs)走[播放内核](../crates/iris-core/src/player/machine/reduce_commands.rs) | 步进和定位异步执行，发出命令不代表画面已切换。没有逐命令返回已显示帧及其时间的回执 |
 | 插入时间、点击回跳 | [面板动作](../crates/iris-app/src/model/plugin_ops.rs) 携带播放快照和可选编辑目标。申请 `read_state` 后可取位置、媒体 ID、轨道和可选帧率。[宿主](../crates/iris-plugin-host/src/runtime/events.rs) 按授权裁剪快照 | `position` 表示播放位置，不能推导变帧率视频当前帧号。当前可用面板按钮或列表完成回跳，不能在纯文本框内直接点击时间链接 |
 | 一键插入当前帧 | `TakeScreenshot` 走[宿主截图操作](../crates/iris/src/ui/action_view.rs)，按用户设置保存。[mpv 封装](../crates/iris-mpv/src/lib.rs) 有 `screenshot_raw_video`，现有[悬停预览](../crates/iris-core/src/player/preview.rs) 使用独立解码实例 | 截图命令不向插件返回图片或附件 ID，预览帧也无法证明是主播放实例当前画面。[Widget::Image](../crates/iris-api/src/workbench.rs) 支持远端资源和 SVG，尚无本地笔记图片引用 |

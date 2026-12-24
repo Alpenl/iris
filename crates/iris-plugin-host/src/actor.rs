@@ -162,20 +162,21 @@ fn record_actor_error(diag: &ActorDiag, code: ErrorCode, detail: &str) {
 
 impl Actor {
     pub(crate) fn spawn(config: Spawn) -> Result<Self, ErrorCode> {
-        Self::spawn_inner(config, None)
+        Self::spawn_inner(config, None, false)
     }
 
     pub(crate) fn spawn_with_diagnostics(
         config: Spawn,
         plugin_id: String,
         diagnostics: DiagnosticsStore,
+        content: bool,
     ) -> Result<Self, ErrorCode> {
-        Self::spawn_inner(config, Some((plugin_id, diagnostics)))
+        Self::spawn_inner(config, Some((plugin_id, diagnostics)), content)
     }
 
-    fn spawn_inner(config: Spawn, diag: ActorDiag) -> Result<Self, ErrorCode> {
+    fn spawn_inner(config: Spawn, diag: ActorDiag, content: bool) -> Result<Self, ErrorCode> {
         let reservation = Instance::reserve(&config.ledger, &config.owner, config.role)?;
-        let shared = Arc::new(Mailbox::new(
+        let mut mailbox = Mailbox::new(
             config.owner.clone(),
             config.role,
             config.generation,
@@ -183,7 +184,9 @@ impl Actor {
             config.ledger.clone(),
             config.executor.clone(),
             config.wake,
-        )?);
+        )?;
+        mailbox.content = content;
+        let shared = Arc::new(mailbox);
         let updates: SharedUpdates = Arc::new((Mutex::new(UpdateQueue::default()), Condvar::new()));
         let thread_updates = updates.clone();
         let thread_shared = shared.clone();
@@ -649,6 +652,55 @@ fn run(
         #[cfg(test)]
         if let Some(t) = turn {
             t.checkpoint(component::Checkpoint::GuestReturned, window.unwrap());
+        }
+        if let Reply::Ok { ok } = &mut reply
+            && let Some(code) = crate::validation::prepare_content(
+                ok,
+                shared.content,
+                shared.grants.contains(&Capability::UploadSelection),
+            )
+            .inspect_err(|&code| {
+                record_actor_error(diag, code, "Invalid or undeclared content control");
+            })?
+        {
+            // Only discard a bad document in an otherwise valid, display-only
+            // refresh. Never mask a missing permission, invalid control, failed
+            // initialization, or a reply that could acknowledge an effect.
+            if let Err((error, detail)) =
+                shared.validate_commands_detailed(ok, window, user_initiated)
+            {
+                record_actor_error(diag, error, &detail);
+                return Err(error);
+            }
+            record_actor_error(diag, code, "Rejected rich text document");
+            if initialization
+                || !shared.initialized.load(Ordering::Acquire)
+                || turn.is_some()
+                || window.is_some_and(|w| subscriptions.contains_key(&w))
+                || !ok.iter().all(|c| {
+                    matches!(
+                        c,
+                        HostCommand::SetSidebar { .. }
+                            | HostCommand::OpenModal { .. }
+                            | HostCommand::CollectionBatch { .. }
+                    )
+                })
+            {
+                return Err(code);
+            }
+            // Resolve pending reads through the ordinary failure path, without
+            // publishing any part of the rejected document or waiting for expiry.
+            ok.retain_mut(|command| {
+                let HostCommand::CollectionBatch { batch } = command else {
+                    return false;
+                };
+                *command = HostCommand::CollectionError {
+                    mount_id: batch.mount_id,
+                    request_id: batch.request_id,
+                    retryable: true,
+                };
+                true
+            });
         }
         if let Reply::Ok { ok } = &mut reply
             && let Some(w) = window

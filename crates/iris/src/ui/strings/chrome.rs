@@ -98,6 +98,7 @@ pub(in crate::ui) const fn capability_label(locale: UiLocale, cap: Capability) -
         Capability::UiToolbar => locale.pick("工具栏", "Toolbar"),
         Capability::UiModal => locale.pick("插件表单", "Plugin Modals"),
         Capability::UiTheme => locale.pick("主题与样式", "Theme & Style"),
+        Capability::UploadSelection => locale.pick("上传已确认的文件", "Upload Selected Files"),
         Capability::NetHttp => locale.pick("HTTP 网络", "HTTP Network"),
         Capability::NetWs => locale.pick("WebSocket 网络", "WebSocket Network"),
         Capability::NetTcp => locale.pick("TCP 网络", "TCP Network"),

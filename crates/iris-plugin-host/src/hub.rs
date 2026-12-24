@@ -29,14 +29,12 @@ use iris_api::v2::{
     enhance::{Chapter, HeatRange, SkipRange},
     source::{PlaybackSnapshot, PlaylistEntry, SourceDescriptor},
 };
+use iris_base::rt::CancelToken;
 pub use origin::OriginSummary;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
-    sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
     time::Duration,
 };
 
@@ -128,15 +126,25 @@ pub enum RuntimeState {
 
 /// Revocation is observable even after a batch left the coordinator/UI queue.
 pub struct Binding {
+    pub(crate) uploads: crate::selection::Uploads,
     pub installed: Installed,
     pub manifest: Arc<Manifest>,
     pub workbench: Option<Arc<ValidatedWorkbenchBundle>>,
-    alive: AtomicBool,
+    revoked: CancelToken,
     _lease: Reservation,
 }
 impl Binding {
     pub fn is_live(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
+        !self.revoked.is_cancelled()
+    }
+
+    /// A restart can preserve the installation and package digest while
+    /// invalidating every in-flight request of the previous control instance.
+    /// Links are weak and expired children are pruned on each new link.
+    pub(crate) fn link_request(&self, cancel: &CancelToken) -> Result<(), ErrorCode> {
+        self.revoked
+            .link(cancel)
+            .map_err(|_| ErrorCode::StaleHandle)
     }
 }
 #[derive(Clone)]

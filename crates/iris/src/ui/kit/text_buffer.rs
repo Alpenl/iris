@@ -1,4 +1,4 @@
-//! Pure UTF-8 / UTF-16 text buffer (`TextInputState`) and
+//! UTF-8 / UTF-16 text buffer (`TextInputState`) and
 //! window-independent form/modal field store (`TextInputBuffers`).
 
 pub(in crate::ui) mod markdown;
@@ -6,6 +6,7 @@ use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use iris_api::{PluginModal, Widget};
 use unicode_segmentation::UnicodeSegmentation;
@@ -65,6 +66,64 @@ pub(in crate::ui) struct AreaState {
     pub revision: u64,
     pub scroll: Rc<AreaScroll>,
 }
+// A revision is a local edit identity, including for undo and a recreated field.
+// It is never derived from the (potentially sensitive) text.
+fn fresh_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+const MAX_DRAFT_BYTES: usize = iris_api::v2::MESSAGE_LIMIT;
+const MAX_DRAFT_FIELDS: usize = 32;
+
+#[derive(Clone)]
+pub(in crate::ui) struct Draft {
+    pub(in crate::ui) revision: u64,
+    pub(in crate::ui) dirty: bool,
+    pub(in crate::ui) oversized: bool,
+    pub(in crate::ui) upstream: bool,
+    pub(in crate::ui) goal_x: Option<f32>,
+    pub(in crate::ui) reveal_caret: Rc<Cell<bool>>,
+}
+
+impl Draft {
+    fn new() -> Self {
+        Self {
+            revision: fresh_revision(),
+            dirty: false,
+            oversized: false,
+            upstream: false,
+            goal_x: None,
+            reveal_caret: Rc::new(Cell::new(true)),
+        }
+    }
+
+    fn moved(&mut self) {
+        self.upstream = false;
+        self.goal_x = None;
+        self.reveal_caret.set(true);
+    }
+}
+
+fn multiline_text(text: &str, limit: usize) -> String {
+    let mut output = String::with_capacity(text.len().min(limit));
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            output.push('\n');
+        } else if !ch.is_control() || ch == '\n' || ch == '\t' {
+            output.push(ch);
+        }
+        if output.len() > limit {
+            break;
+        }
+    }
+    output
+}
+
 pub(in crate::ui) struct TextInputState {
     projection: OnceCell<Rc<markdown::Projection>>,
     pub(in crate::ui) area: Option<AreaState>,
@@ -77,7 +136,8 @@ pub(in crate::ui) struct TextInputState {
     secret: Cell<bool>,
     undo_stack: Vec<UndoSnapshot>,
     redo_stack: Vec<UndoSnapshot>,
-    scroll_x: Rc<Cell<f32>>,
+    scroll_offset: Rc<Cell<f32>>,
+    pub(in crate::ui) draft: Option<Draft>,
 }
 
 impl Default for TextInputState {
@@ -92,7 +152,8 @@ impl Default for TextInputState {
             secret: Cell::new(false),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            scroll_x: Rc::new(Cell::new(0.0)),
+            scroll_offset: Rc::new(Cell::new(0.0)),
+            draft: None,
         }
     }
 }
@@ -109,7 +170,11 @@ impl Clone for TextInputState {
             secret: Cell::new(self.secret.get()),
             undo_stack: self.undo_stack.clone(),
             redo_stack: self.redo_stack.clone(),
-            scroll_x: Rc::new(Cell::new(self.scroll_x.get())),
+            scroll_offset: Rc::new(Cell::new(self.scroll_offset.get())),
+            draft: self.draft.as_ref().map(|draft| Draft {
+                reveal_caret: Rc::new(Cell::new(draft.reveal_caret.get())),
+                ..draft.clone()
+            }),
         }
     }
 }
@@ -165,11 +230,55 @@ impl TextInputState {
             secret: Cell::new(false),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            scroll_x: Rc::new(Cell::new(0.0)),
+            scroll_offset: Rc::new(Cell::new(0.0)),
+            draft: None,
         }
     }
 
-    pub(in crate::ui) fn multiline(content: String, read_only: bool, limit: usize) -> Self {
+    pub(in crate::ui) fn multiline(initial: &str) -> Self {
+        let content = multiline_text(initial, MAX_DRAFT_BYTES);
+        let len = content.len();
+        Self {
+            content,
+            selected_range: len..len,
+            draft: Some(Draft::new()),
+            ..Self::default()
+        }
+    }
+
+    /// Whether a multi-line field may hold `len` bytes after an edit.
+    fn permits(&mut self, len: usize) -> bool {
+        if let Some(area) = &mut self.area {
+            area.overflow = len > area.limit;
+            return !area.read_only && !area.overflow && area.revision < u64::MAX;
+        }
+        if let Some(draft) = &mut self.draft {
+            draft.oversized = len > MAX_DRAFT_BYTES;
+            return !draft.oversized;
+        }
+        true
+    }
+
+    fn accept_edit(&mut self, range: Range<usize>, replacement: &str) -> bool {
+        if !self.permits(self.content.len() - range.len() + replacement.len()) {
+            return false;
+        }
+        if self.content[range] != *replacement {
+            self.draft_changed();
+        }
+        true
+    }
+
+    fn draft_changed(&mut self) {
+        if let Some(draft) = &mut self.draft {
+            draft.dirty = true;
+            draft.revision = fresh_revision();
+            draft.oversized = false;
+            draft.moved();
+        }
+    }
+
+    pub(in crate::ui) fn document(content: String, read_only: bool, limit: usize) -> Self {
         let end = content.len();
         Self {
             content,
@@ -194,28 +303,25 @@ impl TextInputState {
             ..Self::default()
         }
     }
+    /// Multi-line fields keep line breaks and tabs. A single-line paste turns
+    /// line breaks into spaces.
     pub(in crate::ui) fn normalize(&self, text: &str) -> String {
-        if self.area.is_some() {
-            text.replace("\r\n", "\n")
-                .replace('\r', "\n")
-                .chars()
-                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-                .collect()
-        } else {
-            text.chars()
-                .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
-                .filter(|c| !c.is_control())
-                .collect()
+        if let Some(limit) = self.multiline_limit() {
+            return multiline_text(text, limit);
+        }
+        text.chars()
+            .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+            .filter(|c| !c.is_control())
+            .collect()
+    }
+    fn multiline_limit(&self) -> Option<usize> {
+        match (&self.area, &self.draft) {
+            (Some(area), _) => Some(area.limit),
+            (None, Some(_)) => Some(MAX_DRAFT_BYTES),
+            (None, None) => None,
         }
     }
-    fn permits(&mut self, len: usize) -> bool {
-        let Some(area) = self.area.as_mut() else {
-            return true;
-        };
-        area.overflow = len > area.limit;
-        !area.read_only && !area.overflow && area.revision < u64::MAX
-    }
-    fn changed(&mut self) {
+    fn document_changed(&mut self) {
         if let Some(area) = &mut self.area {
             area.crop = None;
             area.slash_index = 0;
@@ -250,7 +356,7 @@ impl TextInputState {
                 .last()
                 .is_none_or(|original| original.content != self.content)
         {
-            self.changed();
+            self.document_changed();
         }
     }
     pub(in crate::ui) fn apply_output(&mut self, range: Range<usize>, text: &str, follow: bool) {
@@ -282,8 +388,8 @@ impl TextInputState {
         self.secret.set(true);
     }
 
-    pub(super) fn scroll_x_cell(&self) -> Rc<Cell<f32>> {
-        self.scroll_x.clone()
+    pub(super) fn scroll_offset_cell(&self) -> Rc<Cell<f32>> {
+        self.scroll_offset.clone()
     }
 
     fn snapshot(&self) -> UndoSnapshot {
@@ -332,8 +438,9 @@ impl TextInputState {
         }
         self.redo_stack.push(cur);
         self.projection.take();
+        self.draft_changed();
         self.content = prev.content;
-        self.changed();
+        self.document_changed();
         self.selected_range = self.clamped_range(prev.selected_range);
         self.selection_reversed = prev.selection_reversed;
         self.marked_range = None;
@@ -362,12 +469,20 @@ impl TextInputState {
         }
         self.undo_stack.push(cur);
         self.projection.take();
+        self.draft_changed();
         self.content = next.content;
-        self.changed();
+        self.document_changed();
         self.selected_range = self.clamped_range(next.selected_range);
         self.selection_reversed = next.selection_reversed;
         self.marked_range = None;
         true
+    }
+
+    fn unsaved_revision(&self) -> Option<u64> {
+        self.draft
+            .as_ref()
+            .filter(|d| d.dirty && !self.is_empty())
+            .map(|d| d.revision)
     }
 
     pub(in crate::ui) fn is_empty(&self) -> bool {
@@ -379,28 +494,34 @@ impl TextInputState {
     }
 
     pub(in crate::ui) fn clear(&mut self) {
-        if !self.permits(0) {
+        if !self.accept_edit(0..self.content.len(), "") {
             return;
         }
         if !self.content.is_empty() {
             self.push_undo();
-            self.changed();
+            self.document_changed();
         }
         self.projection.take();
         self.content.clear();
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
-        self.scroll_x.set(0.0);
+        self.scroll_offset.set(0.0);
     }
 
     pub(in crate::ui) fn select_all(&mut self) {
+        if let Some(draft) = &mut self.draft {
+            draft.moved();
+        }
         self.finish_composition();
         self.selected_range = 0..self.content.len();
         self.selection_reversed = false;
     }
 
     pub(in crate::ui) fn select_word_at_display(&mut self, display_byte: usize) {
+        if let Some(draft) = &mut self.draft {
+            draft.moved();
+        }
         self.finish_composition();
         if self.content.is_empty() {
             self.selected_range = 0..0;
@@ -483,6 +604,9 @@ impl TextInputState {
     }
 
     fn move_to(&mut self, pos: usize, extend: bool) {
+        if let Some(draft) = &mut self.draft {
+            draft.moved();
+        }
         let pos = self.clamped_boundary(pos);
         let previous = self.caret();
         if self.projection.get().is_some()
@@ -639,16 +763,16 @@ impl TextInputState {
     }
 
     pub(in crate::ui) fn delete_to_start(&mut self) {
-        let r = if !self.selected_range.is_empty() {
-            self.clamped_range(self.selected_range.clone())
-        } else {
+        let range = if self.selected_range.is_empty() {
             let pos = self.caret();
-            if pos == 0 {
-                return;
-            }
-            0..pos
+            let start = self.content[..pos].rfind('\n').map_or(0, |index| index + 1);
+            start..pos
+        } else {
+            self.clamped_range(self.selected_range.clone())
         };
-        self.replace_utf8(r, "");
+        if !range.is_empty() {
+            self.replace_utf8(range, "");
+        }
     }
 
     pub(in crate::ui) fn insert_paste(&mut self, raw: &str) {
@@ -658,12 +782,12 @@ impl TextInputState {
 
     fn replace_utf8(&mut self, range: Range<usize>, new_text: &str) {
         let range = self.clamped_range(range);
-        if !self.permits(self.content.len() - range.len() + new_text.len()) {
+        if !self.accept_edit(range.clone(), new_text) {
             return;
         }
         if self.content[range.clone()] != *new_text {
             self.push_undo();
-            self.changed();
+            self.document_changed();
         }
         self.projection.take();
         self.content.replace_range(range.clone(), new_text);
@@ -780,15 +904,13 @@ impl TextInputState {
                 .or_else(|| self.marked_range.clone())
                 .unwrap_or_else(|| self.selected_range.clone()),
         );
-        if !self.permits(self.content.len() - range.len() + new_text.len()) {
+        let clean = self.normalize(new_text);
+        let new_text = clean.as_str();
+        if !self.accept_edit(range.clone(), new_text) {
             return;
         }
-        let changed = if was_marked {
-            false
-        } else {
-            self.content[range.clone()] != *new_text
-        };
-        if !was_marked && self.content[range.clone()] != *new_text {
+        let changed = !was_marked && self.content[range.clone()] != *new_text;
+        if changed {
             self.push_undo();
         }
         self.projection.take();
@@ -804,7 +926,7 @@ impl TextInputState {
                     .last()
                     .is_none_or(|s| s.content != self.content))
         {
-            self.changed();
+            self.document_changed();
         }
         if was_marked
             && self
@@ -830,15 +952,18 @@ impl TextInputState {
                 .unwrap_or_else(|| self.selected_range.clone()),
         );
         // IME selection offsets refer to the unfiltered UTF-16 composition string.
-        let filtered_offset = |offset| {
-            new_text[..utf16_to_utf8_in(new_text, offset)]
-                .chars()
-                .filter(|c| !c.is_control())
-                .map(char::len_utf8)
-                .sum::<usize>()
+        let limit = self.multiline_limit();
+        let filter = |text: &str| -> String {
+            if let Some(limit) = limit {
+                multiline_text(text, limit)
+            } else {
+                text.chars().filter(|c| !c.is_control()).collect()
+            }
         };
-        let clean: String = new_text.chars().filter(|c| !c.is_control()).collect();
-        if !self.permits(self.content.len() - range.len() + clean.len()) {
+        let filtered_offset =
+            |offset| filter(&new_text[..utf16_to_utf8_in(new_text, offset)]).len();
+        let clean = filter(new_text);
+        if !self.accept_edit(range.clone(), &clean) {
             return;
         }
         if !was_marked && self.content[range.clone()] != clean {
@@ -1006,9 +1131,131 @@ pub(in crate::ui) struct TextInputBuffers {
     // Last presented order lets a replacement field inherit the hidden input's
     // position even after the values controlling visibility have changed.
     modal_input_order: Vec<String>,
+    draft_owners: HashMap<String, String>,
+    // Revoked drafts lose their plugin key, selection and edit history immediately.
+    // Only the local save prompt can still read the unsent text.
+    orphaned_drafts: Vec<(u64, String)>,
+}
+
+pub(in crate::ui) fn text_area_key(
+    pid: &str,
+    modal: Option<&str>,
+    id: &str,
+    target: &str,
+) -> String {
+    match modal {
+        Some(mid) => format!("modal:{pid}:{mid}:area:{id}:{target}"),
+        None => format!("sb:{pid}:area:{id}:{target}"),
+    }
+}
+
+fn draft_owner(key: &str) -> Option<&str> {
+    let (scope, rest) = key.split_once(':')?;
+    let (pid, rest) = rest.split_once(':')?;
+    let suffix = match scope {
+        "modal" => rest.split_once(':')?.1,
+        "sb" => rest,
+        _ => return None,
+    };
+    suffix.starts_with("area:").then_some(pid)
 }
 
 impl TextInputBuffers {
+    pub(in crate::ui) fn bind_text_area_owner(&mut self, pid: &str, owner: &str) {
+        if !self.owns_text_area(pid, owner) {
+            self.orphan_drafts(pid);
+            if !owner.is_empty() {
+                self.draft_owners.insert(pid.to_owned(), owner.to_owned());
+            }
+        }
+    }
+
+    pub(in crate::ui) fn owns_text_area(&self, pid: &str, owner: &str) -> bool {
+        self.draft_owners.get(pid).is_some_and(|live| live == owner)
+    }
+
+    fn orphan_drafts(&mut self, pid: &str) {
+        self.draft_owners.remove(pid);
+        self.form_fields.retain(|key, state| {
+            if draft_owner(key) != Some(pid) {
+                return true;
+            }
+            if let Some(revision) = state.unsaved_revision() {
+                self.orphaned_drafts
+                    .push((revision, std::mem::take(&mut state.content)));
+            }
+            false
+        });
+        if self.active_form_key.as_deref().and_then(draft_owner) == Some(pid) {
+            self.active_form_key = None;
+        }
+    }
+
+    pub(in crate::ui) fn pending_drafts(&self) -> impl Iterator<Item = (u64, &str)> {
+        self.form_fields
+            .iter()
+            .filter(|(key, _)| draft_owner(key).is_some())
+            .filter_map(|(_, state)| Some((state.unsaved_revision()?, state.text())))
+            .chain(
+                self.orphaned_drafts
+                    .iter()
+                    .map(|(revision, text)| (*revision, text.as_str())),
+            )
+    }
+
+    pub(in crate::ui) fn ensure_text_area(&mut self, key: &str, initial: &str) -> bool {
+        if self.form_fields.contains_key(key) {
+            return true;
+        }
+        if self.orphaned_drafts.len()
+            + self
+                .form_fields
+                .values()
+                .filter(|state| state.draft.is_some())
+                .count()
+            >= MAX_DRAFT_FIELDS
+        {
+            let unused = self
+                .form_fields
+                .iter()
+                .filter(|(k, _)| Some(k.as_str()) != self.active_form_key.as_deref())
+                .filter_map(|(k, v)| {
+                    v.draft
+                        .as_ref()
+                        .filter(|d| !d.dirty || v.is_empty())
+                        .map(|d| (d.revision, k.clone()))
+                })
+                .min();
+            let Some((_, discard)) = unused else {
+                return false;
+            };
+            self.form_fields.remove(&discard);
+        }
+        self.form_fields
+            .insert(key.to_owned(), TextInputState::multiline(initial));
+        true
+    }
+
+    pub(in crate::ui) fn confirm_text_area(
+        &mut self,
+        pid: &str,
+        id: &str,
+        draft_key: &str,
+        revision: u64,
+        modal_id: Option<&str>,
+    ) -> bool {
+        if let Some(state) = self
+            .form_fields
+            .get_mut(&text_area_key(pid, modal_id, id, draft_key))
+            && state.draft.as_ref().is_some_and(|d| d.revision == revision)
+            && state.marked_range.is_none()
+        {
+            *state = TextInputState::multiline("");
+            return true;
+        }
+        false
+    }
+
     pub(in crate::ui) fn modal_session_gen(&self) -> u64 {
         self.modal_session_gen
     }
@@ -1025,7 +1272,15 @@ impl TextInputBuffers {
     }
 
     pub(in crate::ui) fn clear_modal_fields(&mut self) {
-        self.form_fields.retain(|k, _| !k.starts_with("modal:"));
+        self.form_fields.retain(|k, v| {
+            if !k.starts_with("modal:") {
+                return true;
+            }
+            // Closing ends the native composition session. Keep its visible
+            // text but never resurrect the former input method's marked range.
+            v.marked_range = None;
+            v.draft.is_some()
+        });
         self.active_modal_tag = None;
         self.modal_session_gen = self.modal_session_gen.wrapping_add(1);
         self.modal_input_order.clear();
@@ -1039,6 +1294,7 @@ impl TextInputBuffers {
     }
 
     pub(in crate::ui) fn clear_plugin_sidebar_fields(&mut self, plugin_id: &str) {
+        self.orphan_drafts(plugin_id);
         let prefix = format!("sb:{plugin_id}:");
         self.form_fields.retain(|k, _| !k.starts_with(&prefix));
         if self
@@ -1054,12 +1310,32 @@ impl TextInputBuffers {
         &mut self,
         mut is_enabled: impl FnMut(&str) -> bool,
     ) {
+        let disabled = self
+            .draft_owners
+            .keys()
+            .filter(|pid| !is_enabled(pid))
+            .cloned()
+            .collect::<Vec<_>>();
+        for pid in disabled {
+            self.orphan_drafts(&pid);
+        }
         self.form_fields.retain(|k, _| {
+            if let Some(pid) = draft_owner(k) {
+                return self.draft_owners.contains_key(pid);
+            }
             let Some(rest) = k.strip_prefix("sb:") else {
                 return true;
             };
             rest.split_once(':').is_some_and(|(pid, _)| is_enabled(pid))
         });
+        if self
+            .active_form_key
+            .as_deref()
+            .and_then(draft_owner)
+            .is_some_and(|pid| !self.draft_owners.contains_key(pid))
+        {
+            self.active_form_key = None;
+        }
         if let Some(active) = self.active_form_key.as_deref()
             && let Some(rest) = active.strip_prefix("sb:")
             && !rest.split_once(':').is_some_and(|(pid, _)| is_enabled(pid))
@@ -1076,7 +1352,7 @@ impl TextInputBuffers {
         let mut values = BTreeMap::new();
         visit_modal_widgets(&modal.widgets, 0, None, &mut |widget| {
             let (id, fallback) = match widget {
-                Widget::TextArea {
+                Widget::Document {
                     id,
                     content: iris_api::TextAreaContent::Form { value },
                     ..
@@ -1111,9 +1387,13 @@ impl TextInputBuffers {
     pub(in crate::ui) fn has_input(widgets: &[Widget], input_id: &str) -> bool {
         let mut found = false;
         visit_modal_widgets(widgets, 0, None, &mut |w| {
-            if matches!(w, Widget::Input {id,..}|Widget::TextArea{id,..} if id == input_id) {
-                found = true;
-            }
+            found |= match w {
+                Widget::Input { id, .. } | Widget::Document { id, .. } => id == input_id,
+                Widget::TextArea { id, draft_key, .. } => {
+                    input_id == format!("area:{id}:{draft_key}")
+                }
+                _ => false,
+            };
         });
         found
     }
@@ -1134,9 +1414,13 @@ impl TextInputBuffers {
         let values = self.current_modal_field_values(pid, modal);
         let mut found = false;
         visit_modal_widgets(&modal.widgets, 0, Some(&values), &mut |w| {
-            if matches!(w, Widget::Input {id,..}|Widget::TextArea{id,..} if id == input_id) {
-                found = true;
-            }
+            found |= match w {
+                Widget::Input { id, .. } | Widget::Document { id, .. } => id == input_id,
+                Widget::TextArea { id, draft_key, .. } => {
+                    input_id == format!("area:{id}:{draft_key}")
+                }
+                _ => false,
+            };
         });
         found
     }
@@ -1169,9 +1453,20 @@ impl TextInputBuffers {
                 0,
                 Some(&values),
                 &mut |w| {
-                    if let Widget::Input { id, .. } | Widget::TextArea { id, .. } = w {
-                        targets.push((format!("modal:{pid}:{}:{id}", modal.id), scroll_ix));
-                    }
+                    let key = match w {
+                        Widget::Input { id, .. } | Widget::Document { id, .. } => {
+                            format!("modal:{pid}:{}:{id}", modal.id)
+                        }
+                        Widget::TextArea { id, draft_key, .. } => {
+                            let key = text_area_key(pid, Some(&modal.id), id, draft_key);
+                            if !self.form_fields.contains_key(&key) {
+                                return;
+                            }
+                            key
+                        }
+                        _ => return,
+                    };
+                    targets.push((key, scroll_ix));
                 },
             );
         }
@@ -1194,9 +1489,8 @@ impl TextInputBuffers {
         };
         let same = self.is_current_modal(pid, modal);
         if !same {
-            self.form_fields.retain(|k, _| !k.starts_with("modal:"));
+            self.clear_modal_fields();
             self.active_modal_tag = Some((pid.to_string(), modal.id.clone()));
-            self.modal_session_gen = self.modal_session_gen.wrapping_add(1);
         }
         let modal_prefix = format!("modal:{pid}:{}:", modal.id);
         let was_empty = self.active_form_key.is_none()
@@ -1205,11 +1499,20 @@ impl TextInputBuffers {
                 .keys()
                 .any(|key| key.starts_with(&modal_prefix));
         let mut live_keys = BTreeSet::new();
+        let mut drafts = Vec::new();
         let form_fields = &mut self.form_fields;
         visit_modal_widgets(&modal.widgets, 0, None, &mut |w| {
             let field_key = |id: &str| format!("{modal_prefix}{id}");
             match w {
                 Widget::TextArea {
+                    id,
+                    draft_key,
+                    initial,
+                    ..
+                } => {
+                    drafts.push((text_area_key(pid, Some(&modal.id), id, draft_key), initial));
+                }
+                Widget::Document {
                     id,
                     content: iris_api::TextAreaContent::Form { value },
                     ..
@@ -1218,7 +1521,7 @@ impl TextInputBuffers {
                     live_keys.insert(key.clone());
                     let field = form_fields.entry(key).or_default();
                     if field.area.is_none() {
-                        *field = TextInputState::multiline(
+                        *field = TextInputState::document(
                             value.clone(),
                             false,
                             iris_api::TEXT_FORM_BYTES,
@@ -1266,9 +1569,13 @@ impl TextInputBuffers {
                 _ => {}
             }
         });
+        for (key, initial) in drafts {
+            self.ensure_text_area(&key, initial);
+        }
         if same {
-            self.form_fields
-                .retain(|k, _| !k.starts_with(&modal_prefix) || live_keys.contains(k));
+            self.form_fields.retain(|k, v| {
+                v.draft.is_some() || !k.starts_with(&modal_prefix) || live_keys.contains(k)
+            });
         }
         self.reconcile_modal_input(pid, modal, !same || was_empty)
     }
@@ -1320,7 +1627,7 @@ impl TextInputBuffers {
         let mut values = BTreeMap::new();
         visit_modal_widgets(&modal.widgets, 0, Some(&current), &mut |widget| {
             let id = match widget {
-                Widget::TextArea { id, .. }
+                Widget::Document { id, .. }
                 | Widget::Input { id, .. }
                 | Widget::Toggle { id, .. }
                 | Widget::Select { id, .. }
@@ -1441,6 +1748,174 @@ fn utf16_to_utf8_in(s: &str, u16_off: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::TextInputState;
+
+    #[test]
+    fn multiline_normalizes_native_paste_and_ime_without_changing_single_line() {
+        let mut input = TextInputState::multiline("😄\r\n");
+        input.insert_paste("你\r\n\r好\t\0\n");
+        assert_eq!(input.text(), "😄\n你\n\n好\t\n");
+        input.replace_and_mark_utf16(Some(3..4), "😀\r\n中", Some(4..5));
+        assert_eq!(input.text(), "😄\n😀\n中\n\n好\t\n");
+        assert_eq!(&input.text()[input.selected_range.clone()], "中");
+        assert_eq!(
+            input.range_to_utf16(input.marked_range.as_ref().unwrap()),
+            3..7
+        );
+        input.replace_utf16(None, "新\r\n文");
+        assert!(input.marked_range.is_none());
+        assert_eq!(input.text(), "😄\n新\n文\n\n好\t\n");
+        assert!(input.undo());
+        assert_eq!(input.text(), "😄\n你\n\n好\t\n");
+        let mut single = TextInputState::default();
+        single.insert_paste("你\n好\t");
+        assert_eq!(single.text(), "你 好");
+    }
+
+    #[test]
+    fn multiline_grapheme_delete_and_overflow_never_split_an_edit() {
+        let mut input = TextInputState::multiline("甲\n");
+        input.insert_paste("👩🏽‍💻e\u{301}");
+        input.backspace();
+        assert_eq!(input.text(), "甲\n👩🏽‍💻");
+        input.backspace();
+        assert_eq!(input.text(), "甲\n");
+        let before = input.unsaved_revision().unwrap();
+        input.insert_paste(&"猫".repeat(super::MAX_DRAFT_BYTES));
+        assert_eq!(input.text(), "甲\n");
+        assert_eq!(input.unsaved_revision(), Some(before));
+        assert!(input.draft.as_ref().unwrap().oversized);
+        input.insert_paste("乙");
+        assert!(!input.draft.as_ref().unwrap().oversized);
+        assert_eq!(input.text(), "甲\n乙");
+    }
+
+    #[test]
+    fn multiline_replies_are_bound_to_window_owner_target_and_revision() {
+        use super::{TextInputBuffers, text_area_key};
+        let mut a = TextInputBuffers::default();
+        let mut b = TextInputBuffers::default();
+        let key = text_area_key("plugin", None, "body", "post-a");
+        let other = text_area_key("plugin", None, "body", "post-b");
+        for window in [&mut a, &mut b] {
+            window.bind_text_area_owner("plugin", "installation");
+            assert!(window.ensure_text_area(&key, ""));
+            window
+                .form_fields
+                .get_mut(&key)
+                .unwrap()
+                .insert_paste("first");
+        }
+        let revision = a.form_fields[&key].unsaved_revision().unwrap();
+        assert!(!b.confirm_text_area("plugin", "body", "post-a", revision, None));
+        assert!(a.ensure_text_area(&other, "other"));
+        assert!(a.ensure_text_area(&key, "replaced initial"));
+        assert_eq!(a.form_fields[&other].text(), "other");
+        assert_eq!(a.form_fields[&key].text(), "first");
+        let state = a.form_fields.get_mut(&key).unwrap();
+        state.insert_paste(" updated");
+        assert!(state.undo());
+        assert_eq!(state.text(), "first");
+        let newer = state.unsaved_revision().unwrap();
+        assert_ne!(newer, revision);
+        assert!(!a.confirm_text_area("plugin", "body", "post-a", revision, None));
+        assert!(!a.confirm_text_area("plugin", "body", "post-b", newer, None));
+        assert!(!a.confirm_text_area("plugin", "body", "post-a", newer, Some("modal")));
+        assert!(a.confirm_text_area("plugin", "body", "post-a", newer, None));
+        assert!(a.pending_drafts().next().is_none());
+        assert!(a.form_fields[&key].is_empty());
+        assert_eq!(b.form_fields[&key].text(), "first");
+        b.bind_text_area_owner("plugin", "replacement");
+        assert!(!b.form_fields.contains_key(&key));
+        assert_eq!(b.pending_drafts().next().unwrap().1, "first");
+    }
+
+    #[test]
+    fn multiline_delete_to_start_stops_at_newline_and_respects_selection() {
+        let mut state = TextInputState::multiline("first\nآخر كلمة");
+        state.delete_to_start();
+        state.delete_to_start();
+        assert_eq!(state.text(), "first\n");
+        assert!(state.undo());
+        assert_eq!(state.text(), "first\nآخر كلمة");
+        state.selected_range = 0..5;
+        state.delete_to_start();
+        assert_eq!(state.text(), "\nآخر كلمة");
+    }
+
+    #[test]
+    fn multiline_draft_capacity_never_evicts_dirty_or_revoked_text() {
+        use super::{MAX_DRAFT_FIELDS, TextInputBuffers, text_area_key};
+        let mut buffers = TextInputBuffers::default();
+        buffers.bind_text_area_owner("plugin", "owner");
+        for index in 0..MAX_DRAFT_FIELDS {
+            let key = text_area_key("plugin", None, "reply", &index.to_string());
+            assert!(buffers.ensure_text_area(&key, ""));
+            buffers
+                .form_fields
+                .get_mut(&key)
+                .unwrap()
+                .insert_paste("text");
+        }
+        let next = text_area_key("plugin", None, "reply", "next");
+        assert!(!buffers.ensure_text_area(&next, ""));
+        buffers.clear_plugin_sidebar_fields("plugin");
+        assert!(!buffers.ensure_text_area(&next, ""));
+        assert_eq!(buffers.pending_drafts().count(), MAX_DRAFT_FIELDS);
+    }
+
+    #[test]
+    fn multiline_modal_reopen_and_refresh_preserve_separate_explicit_submission() {
+        use super::{PluginModal, TextInputBuffers, Widget, text_area_key};
+        let modal = |initial: &str| PluginModal {
+            id: "dialog".into(),
+            title: "Test".into(),
+            subtitle: None,
+            widgets: vec![Widget::TextArea {
+                id: "body".into(),
+                draft_key: "post".into(),
+                initial: initial.into(),
+                placeholder: String::new(),
+                min_rows: 2,
+                max_rows: 4,
+                max_chars: 32,
+                submit_action: "send".into(),
+                submit_keys: iris_api::content::SubmitKeys::CommandEnter,
+                attachments: None,
+            }],
+            submit_label: None,
+            cancel_label: None,
+            secondary_actions: Vec::new(),
+            status: None,
+            timer: None,
+            width: None,
+            max_height: None,
+            hide_footer: false,
+        };
+        let mut buffers = TextInputBuffers::default();
+        buffers.bind_text_area_owner("plugin", "owner");
+        let key = text_area_key("plugin", Some("dialog"), "body", "post");
+        let first = modal("seed");
+        assert!(buffers.sync_plugin_modal(Some(("plugin", &first))));
+        assert_eq!(buffers.active_form_key.as_deref(), Some(key.as_str()));
+        buffers
+            .form_fields
+            .get_mut(&key)
+            .unwrap()
+            .insert_paste("\nnew");
+        let second = modal("reset");
+        buffers.sync_plugin_modal(Some(("plugin", &second)));
+        assert!(buffers.collect_modal_values("plugin", &second).is_empty());
+        assert!(buffers.modal_has_visible_input_key("plugin", &second, &key));
+        buffers.form_fields.get_mut(&key).unwrap().marked_range = Some(5..8);
+        buffers.sync_plugin_modal(None);
+        assert!(buffers.active_form_key.is_none());
+        assert!(buffers.sync_plugin_modal(Some(("plugin", &second))));
+        assert!(buffers.form_fields[&key].marked_range.is_none());
+        assert_eq!(buffers.form_fields[&key].text(), "seed\nnew");
+        let revision = buffers.form_fields[&key].unsaved_revision().unwrap();
+        assert!(!buffers.confirm_text_area("plugin", "body", "post", revision, None));
+        assert!(buffers.confirm_text_area("plugin", "body", "post", revision, Some("dialog")));
+    }
 
     #[test]
     fn text_input_handles_cjk_emoji_utf16_ime_and_masked_cursor() {
@@ -2296,7 +2771,7 @@ mod area_tests {
     use super::*;
     #[test]
     fn selection_finishes_composition_once_and_trimming_preserves_ime() {
-        let mut a = TextInputState::multiline("旧".into(), false, 1024);
+        let mut a = TextInputState::document("旧".into(), false, 1024);
         a.replace_and_mark_utf16(None, "词", None);
         a.trim_history(0);
         a.select_all();
@@ -2310,7 +2785,7 @@ mod area_tests {
 
     #[test]
     fn hard_breaks_composition_quota_and_undo() {
-        let mut a = TextInputState::multiline(String::new(), false, 16);
+        let mut a = TextInputState::document(String::new(), false, 16);
         a.insert_paste("一\r\n二\r");
         assert_eq!(a.text(), "一\n二\n");
         a.replace_and_mark_utf16(None, "pin", Some(3..3));

@@ -35,6 +35,7 @@ pub enum Capability {
     UiModal,
     UiTheme,
     NetHttp,
+    UploadSelection,
     NetWs,
     NetTcp,
     ReadChapters,
@@ -169,7 +170,8 @@ impl Manifest {
             overlay: self.permissions.contains(&Capability::UiOverlay),
         }
     }
-    pub fn supports_markdown(&self) -> bool {
+    /// Dock panels, documents and media notes.
+    pub fn supports_documents(&self) -> bool {
         self.api_version
             .as_deref()
             .and_then(crate::ApiVersion::parse)
@@ -181,7 +183,10 @@ impl Manifest {
                 }
             })
     }
-    pub fn supports_text_areas(&self) -> bool {
+    pub fn supports_content(&self) -> bool {
+        self.has_content_api() && self.subscribe_events.iter().any(|event| event == "content")
+    }
+    pub fn has_content_api(&self) -> bool {
         self.api_version
             .as_deref()
             .and_then(crate::ApiVersion::parse)
@@ -271,7 +276,7 @@ impl Manifest {
             || self.dock_panels.len() > 4
             || (changes && !text)
             || (text && !dock && !self.permissions.contains(&Capability::UiSidebar))
-            || ((text || dock) && (!self.supports_text_areas() || self.entry.is_none()))
+            || ((text || dock) && (!self.supports_documents() || self.entry.is_none()))
         {
             return Err("invalid panel permissions, subscriptions, entry or API version");
         }
@@ -283,7 +288,6 @@ impl Manifest {
             || (media_notes
                 && (!dock
                     || !text
-                    || !self.supports_markdown()
                     || !self.permissions.contains(&Capability::ReadState)
                     || self.permissions.iter().any(|c| {
                         matches!(
@@ -307,6 +311,14 @@ impl Manifest {
             {
                 return Err("invalid dock panel");
             }
+        }
+        if subscribed.contains("content")
+            && (!self.supports_content()
+                || self.entry.is_none()
+                || !(self.permissions.contains(&Capability::UiSidebar)
+                    || self.permissions.contains(&Capability::UiModal)))
+        {
+            return Err("content requires API 0.1.3, Wasm and a panel or modal permission");
         }
         if subscribed.contains("component_use")
             && (!self.supports_components()
@@ -371,6 +383,11 @@ impl Manifest {
         }
         if let Some(locales) = &self.locales {
             locales.validate()?;
+        }
+        if unique.contains(&&Capability::UploadSelection)
+            && (!self.supports_content() || !unique.contains(&&Capability::NetHttp))
+        {
+            return Err("upload_selection requires content and net_http");
         }
         let has_sub_translate = unique.contains(&&Capability::SubtitleTranslate);
         let has_raw_net = unique.contains(&&Capability::NetHttp)
@@ -712,6 +729,28 @@ mod tests {
             }"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn content_requires_a_new_enough_wasm_owner_and_explicit_grants() {
+        let mut m = sample_manifest();
+        m.subscribe_events.push("content".into());
+        m.api_version = Some("0.1.2".into());
+        m.permissions = vec![super::Capability::UiSidebar];
+        assert!(m.validate().is_err());
+        m.api_version = Some("0.1.3".into());
+        assert!(m.validate().is_ok());
+        m.permissions.clear();
+        assert!(m.validate().is_err());
+        m.permissions = vec![
+            super::Capability::UiModal,
+            super::Capability::UploadSelection,
+        ];
+        assert!(m.validate().is_err());
+        m.permissions.push(super::Capability::NetHttp);
+        assert!(m.validate().is_ok());
+        m.subscribe_events.clear();
+        assert!(m.validate().is_err());
     }
 
     #[test]

@@ -1408,7 +1408,6 @@ mod state_machine_tests {
     use iris_api::v2::{NetworkDeclaration, SourceEntrySummary};
     use iris_core::vault::CredentialVault;
     use std::io::{Cursor, Write};
-    use std::sync::atomic::AtomicBool;
 
     struct HubRig {
         root: PathBuf,
@@ -1592,10 +1591,11 @@ mod state_machine_tests {
                 )
                 .unwrap();
             Arc::new(Binding {
+                uploads: control.uploads(),
                 installed: control.installed().clone(),
                 manifest: control.shared_manifest(),
                 workbench: control.shared_workbench(),
-                alive: AtomicBool::new(true),
+                revoked: CancelToken::default(),
                 _lease: lease,
             })
         }
@@ -1788,13 +1788,15 @@ mod state_machine_tests {
         //    and publish() must reap a quiescent stopped control before deriving states.
         let mut decl_control = rig.load_control_sync(&decl);
         let decl_binding = rig.make_binding(&decl_control);
+        let request = CancelToken::default();
+        decl_binding.link_request(&request).unwrap();
         decl_control.stop();
         assert!(decl_control.is_quiescent());
         {
             let p = rig.worker.plugins.get_mut("vendor.decl").unwrap();
             p.runtime = RuntimeSlot::Running(Box::new(RunningRuntime {
                 control: decl_control,
-                binding: Some(decl_binding),
+                binding: Some(decl_binding.clone()),
                 sources: None,
                 init_confirmed: true,
                 standby: StandbyState::Active,
@@ -1810,6 +1812,14 @@ mod state_machine_tests {
             rig.worker.plugins["vendor.decl"].is_idle(),
             "publish() must reap quiescent stopped control before deriving states"
         );
+        assert!(!decl_binding.is_live());
+        assert!(request.is_cancelled());
+        let late = CancelToken::default();
+        assert_eq!(
+            decl_binding.link_request(&late),
+            Err(ErrorCode::StaleHandle)
+        );
+        assert!(late.is_cancelled());
         let decl_info = rig
             .worker
             .last_published
@@ -2038,10 +2048,11 @@ mod state_machine_tests {
         rec.commit_state = UpdateCommitState::PendingFirstUse;
         rig.worker.plugins.get_mut("vendor.org").unwrap().record = Ok(rec.clone());
         let pending_binding = Arc::new(Binding {
+            uploads: Default::default(),
             installed: rec.clone(),
             manifest: rig.worker.plugins["vendor.org"].manifest.clone().unwrap(),
             workbench: None,
-            alive: AtomicBool::new(true),
+            revoked: CancelToken::default(),
             _lease: rig
                 .resources
                 .ledger

@@ -6,7 +6,7 @@ use iris_plugin_sdk::{
     },
     client::Host,
     serde_json::Value,
-    ui::{self, DockPanel, SectionBuilder, SidebarBuilder, TextArea, TextEdit, TextWriteResult},
+    ui::{self, DockPanel, Document, SectionBuilder, SidebarBuilder, TextEdit, TextWriteResult},
     window::WindowMap,
 };
 const START: &str = "逐段输出预览\n点击“追加”生成一段模拟文字。";
@@ -55,7 +55,7 @@ impl Preview {
                             ],
                         })
                         .widget(
-                            TextArea::read_only("output", "preview")
+                            Document::read_only("output", "preview")
                                 .label("模拟记录")
                                 .fill()
                                 .follow_tail(true)
@@ -69,7 +69,7 @@ impl Preview {
                     SidebarBuilder::new("输出预览")
                         .section(
                             SectionBuilder::new("说明").widget(
-                                TextArea::read_only("help", "help")
+                                Document::read_only("help", "help")
                                     .label("使用方法")
                                     .rows(4)
                                     .build(),

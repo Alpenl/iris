@@ -889,7 +889,7 @@ def validate_reset_appearance_recovery(
         expected_titlebar_mode="docked",
         expect_titlebar_visible=True,
         expect_hide_dividers=False,
-        expect_viewport_drag_window=False,
+        expect_viewport_drag_window=True,
         max_overlay_nodes=0,
         max_timed_cues=0,
         bounds_tolerance=bounds_tolerance,

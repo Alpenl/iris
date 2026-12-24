@@ -1,6 +1,6 @@
 # Iris 插件接口升级指南
 
-## 已发布的宿主与兼容范围
+## 宿主与兼容范围
 
 | Iris 或宿主接口 | 可加载的清单 API |
 |---|---|
@@ -17,13 +17,19 @@
 
 ## Rust 包 `0.4.0` 与清单接口 `0.1.4`
 
-[Markdown 和学习工具](PLUGIN_STUDY.md)需要接口 `0.1.4`。协议和 ABI 保持 2。Rust 源码同时升级两个包，直接构造 `DockPanelSpec` 和 `Widget::TextArea` 时分别提供 `speech` 和 `markdown`，不用时填 `None`。检查新增权限的穷举匹配。清单只声明实际需要的最低接口版本。
+协议与 ABI 保持 2。已安装的旧包按其声明的最低接口运行，不接收未订阅的新事件。需要本次能力的插件使用仓库内同版 `iris-api`、`iris-plugin-sdk`，发布前核实目标宿主确实提供该接口。已发布的 v0.0.60 不能加载要求 `0.1.3` 或 `0.1.4` 的包。清单只声明实际需要的最低接口版本：
 
-## Rust 包 `0.3.0` 与清单接口 `0.1.3`
+| 能力 | 最低清单接口 |
+| --- | --- |
+| [工作台工具组件](PLUGIN_COMPONENTS.md)和字幕选路 | `0.1.2` |
+| [内容面板](PLUGIN_CONTENT.md)（富文本、集合、多行输入 `TextArea`、附件） | `0.1.3` |
+| [停靠面板与文档](PLUGIN_PANELS.md)（`DockPanel`、`Document`）、[Markdown 和学习工具](PLUGIN_STUDY.md)、规则命令 `ApplyAutoRule` | `0.1.4` |
 
-当前源码的协议和 ABI 均为 2。增加可选声明、事件和命令，已经安装的 `0.1.2` 及更早受支持的插件沿用各自契约。组件和字幕选路的最低版本仍为 `0.1.2`。显式规则命令 `ApplyAutoRule` 需要 `0.1.3`，v0.0.60 不支持它。普通播放命令按插件仲裁，需要单独仲裁某条规则时才用它指明规则 ID。使用 [TextArea 和 DockPanel](PLUGIN_PANELS.md) 时把清单最低版本设为 `0.1.3`，按需申请权限并显式订阅事件。仅声明弹窗表单也要提升最低版本。
-
-源码升级时将两个 Rust 包一起升到 `0.3.0`，直接构造 `Manifest` 的调用方填写 `dock_panels`，没有面板时传空向量。检查 `Capability`、`Widget`、`HostEvent`、`HostCommand` 的穷举匹配。JSON 可省略空面板列表。开发版使用工作树的路径依赖，发布状态以实际发布记录为准。
+1. 将两个 Rust 包一起升到 `0.4.0`，检查 `Widget`、`ViewNode`、`HostEvent`、`HostCommand`、`Capability` 和任务枚举的穷举匹配。新增变体会影响源码兼容性，Cargo 的 `^0.2` 不会自动选中 `0.4.0`。直接构造 `Manifest` 的调用方填写 `dock_panels`，没有面板时传空向量。直接构造 `DockPanelSpec` 和 `Widget::Document` 时分别提供 `speech` 和 `markdown`，不用时填 `None`。JSON 可省略空面板列表。
+2. 提供内容面板时，将清单 API 提至 `0.1.3`，声明 Wasm 入口、`subscribe_events: ["content"]` 和实际使用的 `ui_sidebar` 或 `ui_modal`。处理 `CollectionRead` 与 `ContentAction`。用户选取的附件另需 `upload_selection`、`net_http`、网络范围及显式确认。升级后新权限要重新审核。
+3. 仅摆放 `content_panel` 的工作台也需要 `0.1.3`，可以是纯声明包。布局无法读取提供者的数据。原有 `component_use`、字幕翻译和媒体列表的版本与权限要求保持原样。
+4. 使用 `Document` 和停靠面板时将清单 API 提至 `0.1.4`，按需申请权限并显式订阅事件。仅声明弹窗表单也要提升最低版本。停靠面板不接收富文本、集合和 `TextArea`，这些内容放在侧栏、弹窗或内容面板。
+5. 普通播放命令按插件仲裁，需要单独仲裁某条规则时才用 `ApplyAutoRule` 指明规则 ID。
 
 ## Rust 包 `0.2.0` 与清单接口 `0.1.2`
 

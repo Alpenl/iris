@@ -1,5 +1,6 @@
 //! Iris Wasm plugin protocol 2. Use `v2` for the versioned wire contract;
 //! common UI and native media value types remain available at the crate root.
+pub mod content;
 pub mod i18n;
 mod integer;
 pub mod manifest;

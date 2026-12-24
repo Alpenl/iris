@@ -673,7 +673,7 @@ impl WindowShell {
             ),
             "relaunch_normal_mode" => self.relaunch_normal_action(cx),
             "toggle_favorite" => self.toggle_favorite(&ToggleFavorite, window, cx),
-            "quit" => cx.defer(crate::ui::WindowManager::request_quit),
+            "quit" => crate::ui::WindowManager::request_quit(cx),
             _ => {
                 if let Some(rating) = RatePhoto::from_id(action_id) {
                     self.rate_photo(&rating, window, cx);

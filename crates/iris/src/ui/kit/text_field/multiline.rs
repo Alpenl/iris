@@ -1,644 +1,498 @@
-//! All selection, IME geometry and hit testing use the same wrapped glyph positions.
-use super::super::text_buffer::markdown::{Align, Crop, Frame, read_jpeg};
-use super::*;
-use gpui::WrappedLine;
-use std::{path::PathBuf, sync::Arc};
+//! The visual rows used for painting are also the authority for hit-testing,
+//! vertical movement and the native input method's candidate-window geometry.
+use std::ops::Range;
+use std::rc::Rc;
 
-struct RichLayout {
-    resize: Option<(usize, u8)>,
-    cropping: Option<usize>,
-    projection: Rc<super::super::text_buffer::markdown::Projection>,
-    width: Pixels,
-    scale: f32,
-    font: Font,
-    size: Pixels,
-    colors: [Rgba; 3],
-    rows: Rc<Vec<Paragraph>>,
-    height: Pixels,
+use gpui::{
+    App, AvailableSpace, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity,
+    GlobalElementId, InspectorElementId, LayoutId, Pixels, Point, Rgba, ShapedLine, SharedString,
+    Style, TextAlign, TextRun, Window, WrappedLine, fill, point, px, size,
+};
+use unicode_segmentation::UnicodeSegmentation;
+
+use super::{
+    ActiveTextLayout, PaintedTextLayout, TextFieldSnapshot, TextInputState, ThemeTokens,
+    WindowShell, build_text_runs, document,
+};
+
+pub(in crate::ui) struct AreaOptions {
+    pub owner: Option<(String, String)>,
+    pub min_rows: u8,
+    pub max_rows: u8,
+    pub submit_keys: iris_api::content::SubmitKeys,
 }
-pub(in crate::ui) struct NoteFrame;
-impl gpui::Asset for NoteFrame {
-    type Source = (PathBuf, String, Crop);
-    type Output = Option<Arc<gpui::RenderImage>>;
-    fn load(
-        (dir, key, crop): Self::Source,
-        cx: &mut App,
-    ) -> impl Future<Output = Self::Output> + Send + 'static {
-        cx.background_executor().spawn(async move {
-            let bytes = read_jpeg(&dir.join(format!("{key}.jpg")), &key)?;
-            let mut pixels = crop
-                .apply(image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).ok()?)
-                .thumbnail(800, 450)
-                .to_rgba8();
-            for p in pixels.pixels_mut() {
-                p.0.swap(0, 2)
+
+#[derive(Clone)]
+pub(super) enum FieldLines {
+    Single(Rc<ShapedLine>),
+    Wrapped(Rc<Rows>),
+    Document(document::Paragraphs),
+}
+
+struct Row {
+    paragraph: usize,
+    start: usize,
+    end: usize,
+    offset: usize,
+    left: Pixels,
+}
+
+pub(super) struct Rows {
+    lines: Vec<WrappedLine>,
+    rows: Vec<Row>,
+    // Source byte indices. A soft wrap adds a row but never inserts a byte.
+    graphemes: Vec<usize>,
+}
+
+fn row_index(rows: &[Row], byte: usize, upstream: bool) -> usize {
+    let index = rows
+        .partition_point(|row| row.start <= byte)
+        .saturating_sub(1);
+    if upstream && index != 0 && rows[index - 1].end == byte {
+        index - 1
+    } else {
+        index
+    }
+}
+
+impl Rows {
+    fn new(lines: Vec<WrappedLine>, text: &str) -> Self {
+        let mut rows = Vec::new();
+        let mut offset = 0;
+        for (paragraph, line) in lines.iter().enumerate() {
+            let mut start = 0;
+            let ends = line
+                .wrap_boundaries()
+                .iter()
+                .map(|boundary| line.runs()[boundary.run_ix].glyphs[boundary.glyph_ix].index)
+                .chain([line.len()]);
+            for end in ends {
+                rows.push(Row {
+                    paragraph,
+                    offset,
+                    start: offset + start,
+                    end: offset + end,
+                    left: line.unwrapped_layout.x_for_index(start),
+                });
+                start = end;
             }
-            Some(Arc::new(gpui::RenderImage::new([image::Frame::new(
-                pixels,
-            )])))
-        })
+            offset += line.len() + 1;
+        }
+        let graphemes = text
+            .grapheme_indices(true)
+            .map(|(idx, _)| idx)
+            .chain([text.len()])
+            .collect();
+        Self {
+            lines,
+            rows,
+            graphemes,
+        }
+    }
+
+    fn x(&self, row: &Row, byte: usize) -> Pixels {
+        self.lines[row.paragraph]
+            .unwrapped_layout
+            .x_for_index(byte.clamp(row.start, row.end) - row.offset)
+            - row.left
+    }
+
+    fn hit(&self, row: &Row, x: Pixels) -> (usize, bool) {
+        let raw = (self.lines[row.paragraph]
+            .unwrapped_layout
+            .closest_index_for_x(x.max(px(0.)) + row.left)
+            + row.offset)
+            .clamp(row.start, row.end);
+        let next = self.graphemes.partition_point(|&index| index < raw);
+        let right = self.graphemes.get(next).copied().unwrap_or(row.end);
+        let left = self.graphemes[next.saturating_sub(1)];
+        let index = if raw == right
+            || left < row.start
+            || (self.x(row, right) - x).abs() < (self.x(row, left) - x).abs()
+        {
+            right
+        } else {
+            left
+        };
+        (index, index == row.end)
+    }
+
+    fn caret(&self, index: usize, upstream: bool, height: Pixels) -> Point<Pixels> {
+        let row = row_index(&self.rows, index, upstream);
+        point(self.x(&self.rows[row], index), height * row)
+    }
+}
+
+impl PaintedTextLayout {
+    pub(in crate::ui) fn hit(&self, position: Point<Pixels>) -> (usize, bool) {
+        let local = position - self.origin;
+        match &self.lines {
+            FieldLines::Single(line) => (line.closest_index_for_x(local.x.max(px(0.))), false),
+            FieldLines::Wrapped(lines) => {
+                let index = ((local.y / self.line_height) as usize).min(lines.rows.len() - 1);
+                lines.hit(&lines.rows[index], local.x)
+            }
+            FieldLines::Document(paragraphs) => (paragraphs.index_at(self, position), false),
+        }
+    }
+
+    pub(in crate::ui) fn range_bounds(
+        &self,
+        range: Range<usize>,
+        upstream: bool,
+    ) -> Bounds<Pixels> {
+        let (start, end) = match &self.lines {
+            FieldLines::Single(line) => (
+                point(line.x_for_index(range.start), px(0.)),
+                line.x_for_index(range.end),
+            ),
+            FieldLines::Wrapped(lines) => {
+                let index = row_index(&lines.rows, range.start, range.is_empty() && upstream);
+                let row = &lines.rows[index];
+                (
+                    point(lines.x(row, range.start), self.line_height * index),
+                    lines.x(row, range.end),
+                )
+            }
+            FieldLines::Document(paragraphs) => {
+                let start = paragraphs.position(self, range.start) - self.origin;
+                let end = paragraphs.position(self, range.end) - self.origin;
+                // The candidate window follows the first row of a range that wraps.
+                (start, if end.y == start.y { end.x } else { start.x })
+            }
+        };
+        let x = (self.origin.x + start.x).clamp(
+            self.bounds.left(),
+            self.bounds.right().max(self.bounds.left()),
+        );
+        let y = (self.origin.y + start.y).clamp(
+            self.bounds.top(),
+            (self.bounds.bottom() - self.line_height).max(self.bounds.top()),
+        );
+        let end = (self.origin.x + end).min(self.bounds.right());
+        Bounds::new(point(x, y), size((end - x).max(px(1.5)), self.line_height))
+    }
+
+    pub(in crate::ui) fn navigate(&self, state: &mut TextInputState, key: &str, extend: bool) {
+        let FieldLines::Wrapped(lines) = &self.lines else {
+            return;
+        };
+        let Some(draft) = state.draft.as_ref() else {
+            return;
+        };
+        let current = row_index(&lines.rows, state.caret(), draft.upstream);
+        let row = &lines.rows[current];
+        let (byte, upstream, goal) = match key {
+            "home" => (row.start, false, None),
+            "end" => (row.end, true, None),
+            "up" | "down" => {
+                let target = if key == "up" {
+                    current.saturating_sub(1)
+                } else {
+                    (current + 1).min(lines.rows.len() - 1)
+                };
+                let x = draft.goal_x.map_or_else(|| lines.x(row, state.caret()), px);
+                let (byte, upstream) = lines.hit(&lines.rows[target], x);
+                (byte, upstream, Some(f32::from(x)))
+            }
+            _ => return,
+        };
+        state.set_cursor_from_display(byte, extend);
+        if let Some(draft) = &mut state.draft {
+            draft.upstream = upstream;
+            draft.goal_x = goal;
+        }
+    }
+
+    pub(super) fn scroll(&self, delta: Pixels) -> bool {
+        let FieldLines::Wrapped(lines) = &self.lines else {
+            return false;
+        };
+        let max = (self.line_height * lines.rows.len() - self.bounds.size.height).max(px(0.));
+        let Some(scroll) = &self.scroll else {
+            return false;
+        };
+        let before = px(scroll.get());
+        let after = (before - delta).clamp(px(0.), max);
+        if before == after {
+            return false;
+        }
+        scroll.set(after.into());
+        true
     }
 }
 
 #[derive(Clone)]
-pub(super) enum Lines {
-    Single(Rc<ShapedLine>),
-    Area(Rc<Vec<Paragraph>>),
+pub(super) struct Content {
+    text: SharedString,
+    runs: Vec<TextRun>,
+    font_size: Pixels,
 }
-pub(super) struct Paragraph {
-    offset: usize,
-    top: Pixels,
-    line: WrappedLine,
-    frame: Option<Frame>,
-    image_rect: std::cell::Cell<Option<Bounds<Pixels>>>,
-    height: Pixels,
-}
-impl PaintedTextLayout {
-    pub(in crate::ui) fn index_at(&self, p: Point<Pixels>) -> usize {
-        let local = p - self.origin;
-        match &self.lines {
-            Lines::Single(line) => line.closest_index_for_x(local.x.max(px(0.))),
-            Lines::Area(lines) => {
-                let i = lines
-                    .partition_point(|row| row.top <= local.y)
-                    .saturating_sub(1);
-                let Some(row) = lines.get(i) else { return 0 };
-                if local.y < px(0.) {
-                    return 0;
-                }
-                if let Some(rect) = row.image_rect.get() {
-                    return if p.x < rect.origin.x {
-                        row.offset
-                    } else {
-                        row.offset + row.line.len()
-                    };
-                }
-                if local.y >= row.top + row.line.size(self.line_height).height {
-                    return row.offset + row.line.len();
-                }
-                row.offset
-                    + row
-                        .line
-                        .closest_index_for_position(
-                            point(local.x.max(px(0.)), local.y - row.top),
-                            self.line_height,
-                        )
-                        .unwrap_or_else(|i| i)
-            }
-        }
-    }
-    pub(in crate::ui) fn position(&self, index: usize) -> Point<Pixels> {
-        match &self.lines {
-            Lines::Single(line) => self.origin + point(line.x_for_index(index), px(0.)),
-            Lines::Area(lines) => {
-                let i = lines
-                    .partition_point(|row| row.offset <= index)
-                    .saturating_sub(1);
-                let Some(row) = lines.get(i) else {
-                    return self.origin;
-                };
-                let local = row
-                    .line
-                    .position_for_index(
-                        index.saturating_sub(row.offset).min(row.line.len()),
-                        self.line_height,
-                    )
-                    .unwrap_or_default();
-                self.origin + point(local.x, row.top + local.y)
-            }
-        }
-    }
-    pub(in crate::ui) fn frame_at(&self, p: Point<Pixels>) -> Option<usize> {
-        let Lines::Area(rows) = &self.lines else {
-            return None;
-        };
-        let y = p.y - self.origin.y;
-        let row = rows.get(rows.partition_point(|r| r.top <= y).checked_sub(1)?)?;
-        row.image_rect.get()?.contains(&p).then_some(row.offset)
-    }
-    pub(in crate::ui) fn navigate(&self, from: usize, key: &str) -> usize {
-        let mut p = self.position(from);
-        if let Lines::Area(rows) = &self.lines {
-            let i = rows.partition_point(|r| r.offset <= from).saturating_sub(1);
-            if let Some(row) = rows.get(i) {
-                if key == "down"
-                    && row.frame.is_some()
-                    && p.y + self.line_height
-                        >= self.origin.y + row.top + row.line.size(self.line_height).height
-                {
-                    p.y += row.height - row.line.size(self.line_height).height;
-                }
-                if key == "up" && i > 0 && p.y == self.origin.y + row.top {
-                    let prev = &rows[i - 1];
-                    p.y -= prev.height - prev.line.size(self.line_height).height;
-                }
-            }
-        }
-        let page = (self.bounds.size.height / self.line_height).floor().max(1.);
-        match key {
-            "up" => p.y -= self.line_height,
-            "down" => p.y += self.line_height,
-            "pageup" => p.y -= self.line_height * page,
-            "pagedown" => p.y += self.line_height * page,
-            "home" => p.x = self.origin.x,
-            _ => p.x = self.origin.x + self.bounds.size.width,
-        }
-        p.y += self.line_height * 0.45;
-        self.index_at(p)
-    }
-}
-pub(super) fn render(
-    model: &Entity<WindowShell>,
-    snap: &TextFieldSnapshot,
-    placeholder: SharedString,
-    t: ThemeTokens,
-    layout: Rc<RefCell<Option<PaintedTextLayout>>>,
-    area: &super::super::text_buffer::AreaState,
-    cx: &App,
-) -> AnyElement {
-    let font_size = (t.text_md + px(f32::from(area.zoom) * 2.)).max(px(10.));
-    let rich = area.markdown && !area.source_mode;
-    let center = area.typewriter;
-    let dim = area.paragraph_focus;
-    let lh = px((f32::from(font_size) * if area.markdown { 1.7 } else { 1.5 }).ceil());
-    let scroll = area.scroll.clone();
-    let read_only = area.read_only;
-    let empty = snap.is_empty;
-    let shown = if empty {
-        placeholder
-    } else {
-        snap.shown.clone()
-    };
-    let view = snap.projection.clone();
-    #[cfg(any(debug_assertions, feature = "devtools"))]
-    let stats = scroll.clone();
-    #[cfg(any(debug_assertions, feature = "devtools"))]
-    let revision = area.revision;
-    let cache_id = snap
-        .form_key_for_layout
-        .clone()
-        .map(|k| SharedString::from(format!("rich-layout-{k}")));
-    let dir = area.attachments.clone();
-    let marked = snap.marked_display.clone();
-    let caret = snap.caret_display;
-    let sel = snap.sel_display.clone();
-    let focused = snap.focused;
-    let resize = model
-        .read(cx)
-        .text_inputs
-        .active_drag
-        .as_ref()
-        .filter(|drag| drag.form_key == snap.form_key_for_layout)
-        .and_then(|drag| drag.picture)
-        .filter(|drag| drag.crop.is_none())
-        .map(|drag| (drag.offset, drag.percent));
-    let crop = area
-        .crop
-        .filter(|(offset, _)| *offset == sel.start && focused && !sel.is_empty());
-    let cropping = crop.map(|(offset, _)| offset);
-    let searching = area.searching;
-    let key = snap.form_key_for_layout.clone();
-    let active = snap.active_layout.clone();
-    let handle = snap.focus_handle.clone();
-    let entity = model.clone();
-    canvas(
-        move |bounds, w, cx| {
-            let width = (bounds.size.width - px(5.)).max(px(1.));
-            let font = w.text_style().font();
-            let scale = w.scale_factor();
-            let colors = [t.text, t.text_dim, t.accent];
-            #[cfg(any(debug_assertions, feature = "devtools"))]
-            stats.paints.update(|v| v.saturating_add(1));
-            let cache = cache_id
-                .filter(|_| view.is_some() && !empty && marked.is_none())
-                .map(|id| w.use_keyed_state(id, cx, |_, _| RefCell::new(None::<RichLayout>)));
-            if let (Some(cache), Some(view)) = (&cache, &view)
-                && let Some(layout) = cache.read(cx).borrow().as_ref()
-                && Rc::ptr_eq(&layout.projection, view)
-                && layout.resize == resize
-                && layout.cropping == cropping
-                && layout.width == width
-                && layout.font == font
-                && layout.scale == scale
-                && layout.size == font_size
-                && layout.colors == colors
-            {
-                return (layout.rows.clone(), layout.height);
-            }
-            #[cfg(any(debug_assertions, feature = "devtools"))]
-            stats.layouts.update(|v| v.saturating_add(1));
-            let shown = if !empty && let Some(v) = &view {
-                SharedString::from(v.shown.clone())
-            } else {
-                shown
-            };
-            let styles = view.as_ref().map_or(&[][..], |v| v.styles.as_slice());
-            let headings = styles
-                .iter()
-                .filter(|(_, s)| s.heading > 0)
-                .map(|(r, s)| (r.start, s.heading))
-                .collect::<std::collections::BTreeMap<_, _>>();
-            let frames = view.as_ref().map_or(&[][..], |v| v.frames.as_slice());
-            let runs = if styles.is_empty() || marked.is_some() || empty {
-                build_text_runs(
-                    shown.len(),
-                    marked,
-                    w.text_style().font(),
-                    if empty { t.text_dim } else { t.text },
-                    t.accent,
-                )
-            } else {
-                let base =
-                    build_text_runs(shown.len(), None, w.text_style().font(), t.text, t.accent)
-                        .remove(0);
-                let mut runs = Vec::new();
-                let mut last = 0;
-                for (r, style) in styles {
-                    if r.start < last || r.end > shown.len() {
-                        continue;
-                    }
-                    if last < r.start {
-                        runs.push(TextRun {
-                            len: r.start - last,
-                            ..base.clone()
-                        });
-                    }
-                    let mut run = TextRun {
-                        len: r.len(),
-                        ..base.clone()
-                    };
-                    if style.bold {
-                        run.font.weight = gpui::FontWeight::BOLD;
-                    }
-                    if style.italic {
-                        run.font.style = gpui::FontStyle::Italic;
-                    }
-                    if style.strike {
-                        run.strikethrough = Some(gpui::StrikethroughStyle {
-                            thickness: px(1.),
-                            color: None,
-                        });
-                    }
-                    if style.code {
-                        run.font.family = "monospace".into();
-                        run.color = t.accent.into();
-                    }
-                    if style.accent {
-                        run.color = t.accent.into();
-                    } else if style.muted {
-                        run.color = t.text_dim.into();
-                    }
-                    runs.push(run);
-                    last = r.end;
-                }
-                if last < shown.len() {
-                    runs.push(TextRun {
-                        len: shown.len() - last,
-                        ..base
-                    });
-                }
-                runs
-            };
-            let frame_height = (width - px(5.)).max(px(1.)) * 0.5625;
-            let mut top = px(0.);
-            let mut offset = 0;
-            let lines = w
-                .text_system()
-                .shape_text(
-                    shown,
-                    font_size,
-                    &runs,
-                    Some((bounds.size.width - px(5.)).max(px(1.))),
-                    None,
-                )
-                .unwrap_or_default()
-                .into_iter()
-                .map(|mut line| {
-                    if let Some(level) = headings.get(&offset) {
-                        let mut font = w.text_style().font();
-                        font.weight = gpui::FontWeight::BOLD;
-                        let size = font_size
-                            * match level {
-                                1 => 1.36,
-                                2 => 1.23,
-                                _ => 1.1,
-                            };
-                        let runs = build_text_runs(line.len(), None, font, t.text, t.accent);
-                        if let Ok(mut shaped) = w.text_system().shape_text(
-                            line.text.clone(),
-                            size,
-                            &runs,
-                            Some(width),
-                            None,
-                        ) && let Some(heading) = shaped.pop()
-                        {
-                            line = heading;
-                        }
-                    }
-                    let frame = frames
-                        .binary_search_by_key(&offset, |f| f.offset)
-                        .ok()
-                        .map(|i| {
-                            let mut f = frames[i].clone();
-                            if let Some((_, pct)) = resize.filter(|(at, _)| *at == offset) {
-                                f.picture.percent = pct
-                            }
-                            if cropping == Some(offset) {
-                                f.picture.crop = Crop::default()
-                            }
-                            f
-                        });
-                    let height = if let Some(image) = &frame {
-                        let caption = if image.caption.is_empty() {
-                            px(0.)
-                        } else {
-                            line.size(lh).height
-                        };
-                        let h = (frame_height * image.picture.crop.ratio()).min(px(480.))
-                            * (image.picture.percent as f32 / 100.);
-                        ((h + px(8.)) / lh).ceil().max(1.) * lh + caption
-                    } else {
-                        line.size(lh).height
-                    };
-                    let row = Paragraph {
-                        top,
-                        offset,
-                        line,
-                        frame,
-                        image_rect: Default::default(),
-                        height,
-                    };
-                    top += height;
-                    offset += row.line.len() + 1;
-                    row
-                })
-                .collect::<Vec<_>>();
-            let rows = Rc::new(lines);
-            if let (Some(cache), Some(projection)) = (cache, view) {
-                *cache.read(cx).borrow_mut() = Some(RichLayout {
-                    projection,
-                    resize,
-                    cropping,
-                    width,
-                    scale,
-                    font,
-                    size: font_size,
-                    colors,
-                    rows: rows.clone(),
-                    height: top,
-                });
-            }
-            (rows, top)
-        },
-        move |bounds, (rows, height), w, cx| {
-            let mut painted = PaintedTextLayout {
-                bounds,
-                origin: bounds.origin,
-                line_height: lh,
-                lines: Lines::Area(rows.clone()),
-            };
-            let max = (height - bounds.size.height * if center { 0.5 } else { 1. }).max(px(0.));
-            #[cfg(any(debug_assertions, feature = "devtools"))]
-            scroll.bounds.set([
-                bounds.origin.x.into(),
-                bounds.origin.y.into(),
-                bounds.size.width.into(),
-                bounds.size.height.into(),
-            ]);
 
-            scroll.max.set(max.into());
-            let mut y = px(scroll.y.get()).clamp(px(0.), max);
-            let changed = scroll.caret.replace(Some(caret)) != Some(caret);
-            let reveal = (focused || searching) && scroll.reveal.replace(false);
-            if (focused || searching) && (changed || reveal) && !empty {
-                let cy = painted.position(caret).y - bounds.origin.y;
-                y = if center {
-                    cy - (bounds.size.height - lh) * 0.5
+impl Content {
+    fn shape(&self, window: &Window, width: Pixels) -> Vec<WrappedLine> {
+        window
+            .text_system()
+            .shape_text(
+                self.text.clone(),
+                self.font_size,
+                &self.runs,
+                Some((width - px(2.)).max(px(1.))),
+                None,
+            )
+            .map(|lines| lines.into_vec())
+            .unwrap_or_default()
+    }
+}
+
+fn scroll_for_caret(
+    old: Pixels,
+    caret: Pixels,
+    height: Pixels,
+    viewport: Pixels,
+    total: Pixels,
+    reveal: bool,
+) -> Pixels {
+    let mut scroll = old;
+    if reveal {
+        scroll = scroll.min(caret).max(caret + height - viewport);
+    }
+    scroll.clamp(px(0.), (total - viewport).max(px(0.)))
+}
+
+pub(super) struct Multiline {
+    pub model: Entity<WindowShell>,
+    pub snap: TextFieldSnapshot,
+    pub placeholder: SharedString,
+    pub min_rows: usize,
+    pub max_rows: usize,
+    pub theme: ThemeTokens,
+    pub field_layout: Rc<std::cell::RefCell<Option<PaintedTextLayout>>>,
+}
+
+impl Multiline {
+    fn line_height(&self) -> Pixels {
+        px((f32::from(self.theme.text_md) * 1.45).ceil())
+    }
+}
+
+impl Element for Multiline {
+    type RequestLayoutState = Content;
+    type PrepaintState = Vec<WrappedLine>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        _: &mut App,
+    ) -> (LayoutId, Content) {
+        let snap = &self.snap;
+        let text = if snap.is_empty {
+            self.placeholder.clone()
+        } else {
+            snap.shown.clone()
+        };
+        let content = Content {
+            runs: build_text_runs(
+                text.len(),
+                snap.marked_display.clone(),
+                window.text_style().font(),
+                if snap.is_empty {
+                    self.theme.text_dim
                 } else {
-                    y.min(cy).max(cy + lh - bounds.size.height)
-                }
-                .clamp(px(0.), max);
-            }
-            scroll.y.set(f32::from(y));
-            #[cfg(any(debug_assertions, feature = "devtools"))]
-            scroll.painted_revision.set(revision);
-            painted.origin.y -= y;
-            scroll.image_rect.set(None);
-            let selected_frame = rows
-                .get(rows.partition_point(|r| r.offset < sel.start))
-                .filter(|r| {
-                    r.offset == sel.start && r.frame.is_some() && r.offset + r.line.len() == sel.end
+                    self.theme.text
+                },
+                self.theme.accent,
+            ),
+            text,
+            font_size: self.theme.text_md,
+        };
+        let measure = content.clone();
+        let (min, max) = (
+            self.min_rows.max(1),
+            self.max_rows.max(self.min_rows).max(1),
+        );
+        let line_height = self.line_height();
+        let layout_id =
+            window.request_measured_layout(Style::default(), move |known, available, window, _| {
+                let width = known.width.unwrap_or(match available.width {
+                    AvailableSpace::Definite(w) => w,
+                    _ => px(240.),
                 });
-            w.with_content_mask(Some(ContentMask { bounds }), |w| {
-                if (focused || searching) && !sel.is_empty() && selected_frame.is_none() {
-                    let start = painted.position(sel.start);
-                    let end = painted.position(sel.end);
-                    let mut row_y = start
-                        .y
-                        .max(bounds.origin.y - ((bounds.origin.y - start.y).max(px(0.)) % lh));
-                    while row_y <= end.y && row_y < bounds.bottom() {
-                        let x = if row_y == start.y {
-                            start.x
-                        } else {
-                            bounds.origin.x
-                        };
-                        let right = if row_y == end.y {
-                            end.x
-                        } else {
-                            bounds.right()
-                        };
-                        w.paint_quad(fill(
-                            Bounds::new(point(x, row_y), size((right - x).max(px(1.)), lh)),
-                            Rgba {
-                                a: 0.30,
-                                ..t.accent
-                            },
-                        ));
-                        row_y += lh;
-                    }
-                }
-                let first = rows.partition_point(|r| r.top + r.height <= y);
-                for row in &rows[first..] {
-                    let origin = painted.origin + point(px(0.), row.top);
-                    if origin.y >= bounds.bottom() {
+                let count: usize = measure
+                    .shape(window, width)
+                    .iter()
+                    .map(|line| line.wrap_boundaries().len() + 1)
+                    .sum();
+                size(width, line_height * count.clamp(min, max))
+            });
+        (layout_id, content)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        content: &mut Content,
+        window: &mut Window,
+        _: &mut App,
+    ) -> Self::PrepaintState {
+        content.shape(window, bounds.size.width)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        content: &mut Content,
+        lines: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let snap = &self.snap;
+        let height = self.line_height();
+        let rows = Rc::new(Rows::new(std::mem::take(lines), &content.text));
+        if rows.rows.is_empty() {
+            return;
+        }
+        let caret = rows.caret(snap.caret_display, snap.upstream, height);
+        let total = height * rows.rows.len();
+        let scroll = scroll_for_caret(
+            px(snap.scroll_offset_cell.get()),
+            caret.y,
+            height,
+            bounds.size.height,
+            total,
+            snap.focused
+                && !snap.all_selected
+                && snap.reveal_caret.as_ref().is_some_and(|r| r.replace(false)),
+        );
+        snap.scroll_offset_cell.set(scroll.into());
+        let origin = bounds.origin - point(px(0.), scroll);
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if snap.focused && !snap.sel_display.is_empty() {
+                let selection = &snap.sel_display;
+                for (ix, row) in rows.rows.iter().enumerate() {
+                    let y = origin.y + height * ix;
+                    if y > bounds.bottom() {
                         break;
                     }
-                    if let (Some(frame), Some(dir)) = (&row.frame, &dir) {
-                        row.image_rect.set(None);
-                        let top = origin.y + px(4.);
-                        let full = (bounds.size.width - px(10.)).max(px(1.));
-                        let width = full * (frame.picture.percent as f32 / 100.);
-                        let caption = if frame.caption.is_empty() {
-                            px(0.)
-                        } else {
-                            row.line.size(lh).height
-                        };
-                        let height = row.height - px(8.) - caption;
-                        if let Some(Some(image)) = w.use_asset::<NoteFrame>(
-                            &(dir.clone(), frame.digest.clone(), frame.picture.crop),
-                            cx,
-                        ) {
-                            let dims = image.size(0);
-                            let scale =
-                                (width / dims.width.0 as f32).min(height / dims.height.0 as f32);
-                            let fit =
-                                size(scale * dims.width.0 as f32, scale * dims.height.0 as f32);
-                            let rect = Bounds::new(
-                                point(
-                                    origin.x
-                                        + px(4.)
-                                        + (full - fit.width)
-                                            * match frame.picture.align {
-                                                Align::Left => 0.,
-                                                Align::Center => 0.5,
-                                                Align::Right => 1.,
-                                            },
-                                    top + (height - fit.height) * 0.5,
-                                ),
-                                fit,
-                            );
-                            if w.paint_image(rect, rect, px(6.).into(), image, 0, false)
-                                .is_ok()
-                            {
-                                row.image_rect.set(Some(rect));
-                                if focused && selected_frame.is_some_and(|r| r.offset == row.offset)
-                                {
-                                    scroll.image_rect.set(Some(rect));
-                                    super::picture::paint_handles(
-                                        w,
-                                        rect,
-                                        crop.map(|(_, c)| c),
-                                        t.accent,
-                                    );
-                                }
-                                if !frame.caption.is_empty() {
-                                    let span =
-                                        row.line.size(lh).width.max(rect.size.width).min(full);
-                                    let left = (rect.origin.x + (rect.size.width - span) * 0.5)
-                                        .clamp(origin.x, origin.x + full - span);
-                                    let at = point(left, top + height + px(2.));
-                                    let _ = row.line.paint(
-                                        at,
-                                        lh,
-                                        TextAlign::Center,
-                                        Some(Bounds::new(at, size(span, caption))),
-                                        w,
-                                        cx,
-                                    );
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    let _ = row.line.paint(origin, lh, TextAlign::Left, None, w, cx);
-                }
-                if dim && focused && !empty && sel.is_empty() {
-                    let index = rows
-                        .partition_point(|r| r.offset <= caret)
-                        .saturating_sub(1);
-                    if let Some(active) = rows.get(index) {
-                        let shade = Rgba {
-                            a: 0.56,
-                            ..t.window_bg
-                        };
-                        let top = painted.origin.y + active.top;
-                        let end = top + active.height;
-                        if top > bounds.origin.y {
-                            w.paint_quad(fill(
-                                Bounds::new(
-                                    bounds.origin,
-                                    size(bounds.size.width, top - bounds.origin.y),
-                                ),
-                                shade,
-                            ));
-                        }
-                        if end < bounds.bottom() {
-                            w.paint_quad(fill(
-                                Bounds::new(
-                                    point(bounds.origin.x, end),
-                                    size(bounds.size.width, bounds.bottom() - end),
-                                ),
-                                shade,
-                            ));
-                        }
-                    }
-                }
-                if focused && w.is_window_active() && !read_only && sel.is_empty() {
-                    let mut at = painted.position(caret);
-                    if let Some(row) = rows.get(
-                        rows.partition_point(|r| r.offset <= caret)
-                            .saturating_sub(1),
-                    ) && row.frame.is_some()
+                    if y + height <= bounds.top()
+                        || selection.end <= row.start
+                        || selection.start > row.end
                     {
-                        at.x = if caret == row.offset {
-                            bounds.origin.x
-                        } else {
-                            bounds.right() - px(3.)
-                        };
+                        continue;
                     }
-                    w.paint_quad(fill(Bounds::new(at, size(px(1.5), lh - px(1.))), t.accent));
-                }
-                if max > px(0.) {
-                    let h = bounds.size.height;
-                    let thumb = (h * (h / (max + h))).max(px(12.)).min(h);
-                    w.paint_quad(fill(
-                        Bounds::new(
-                            point(
-                                bounds.right() - px(3.),
-                                bounds.origin.y + (h - thumb) * (y / max),
-                            ),
-                            size(px(3.), thumb),
-                        ),
-                        t.text_faint,
+                    let x = rows.x(row, selection.start);
+                    let end = rows.x(row, selection.end);
+                    window.paint_quad(fill(
+                        Bounds::new(point(origin.x + x, y), size((end - x).max(px(2.)), height)),
+                        Rgba {
+                            a: 0.30,
+                            ..self.theme.accent
+                        },
                     ));
                 }
-            });
-            // Publish actual wrapped coordinates, including image height, after scroll and reflow.
-            let anchor = if rich && focused && !sel.is_empty() {
-                let start = painted.position(sel.start) - bounds.origin;
-                let end = painted.position(sel.end) - bounds.origin;
-                let row = selected_frame;
-                let bottom = row.map_or(end.y + lh, |r| start.y + r.height);
-                (bottom > px(0.) && start.y < bounds.size.height).then(|| {
-                    super::super::text_buffer::SelectionAnchor {
-                        center: if let Some(rect) = scroll.image_rect.get() {
-                            rect.origin.x - bounds.origin.x + rect.size.width * 0.5
-                        } else if row.is_some() || start.y != end.y {
-                            bounds.size.width * 0.5
-                        } else {
-                            (start.x + end.x) * 0.5
-                        }
-                        .into(),
-                        top: start.y.into(),
-                        bottom: bottom.into(),
-                        width: bounds.size.width.into(),
-                        height: bounds.size.height.into(),
-                    }
-                })
-            } else {
-                None
-            };
-            if scroll.anchor.replace(anchor) != anchor {
-                let weak = entity.downgrade();
-                w.on_next_frame(move |_, cx| {
-                    let _ = weak.update(cx, |s, cx| s.notify_ui(cx));
-                });
             }
-            *layout.borrow_mut() = Some(painted.clone());
-            if focused {
-                *active.borrow_mut() = Some(ActiveTextLayout {
-                    slot: ActiveSlot::Form,
-                    form_key: key,
-                    painted,
-                });
-                if !read_only {
-                    w.handle_input(&handle, ElementInputHandler::new(bounds, entity), cx);
+            let mut y = origin.y;
+            for line in &rows.lines {
+                let next = y + line.size(height).height;
+                if y > bounds.bottom() {
+                    break;
                 }
+                if next > bounds.top() {
+                    let _ = line.paint(
+                        point(origin.x, y),
+                        height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+                y = next;
             }
-        },
-    )
-    .flex_1()
-    .min_w(px(0.))
-    .h_full()
-    .into_any_element()
+            if snap.focused && window.is_window_active() && snap.sel_display.is_empty() {
+                window.paint_quad(fill(
+                    Bounds::new(origin + caret, size(px(1.5), height)),
+                    self.theme.accent,
+                ));
+            }
+            if total > bounds.size.height {
+                let track = bounds.size.height;
+                let thumb = (track * (track / total)).max(px(4.)).min(track);
+                let top = (track - thumb) * (scroll / (total - track));
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(bounds.right() - px(2.), bounds.top() + top),
+                        size(px(2.), thumb),
+                    ),
+                    self.theme.text_faint,
+                ));
+            }
+        });
+        let painted = PaintedTextLayout {
+            bounds,
+            origin,
+            line_height: height,
+            lines: FieldLines::Wrapped(rows),
+            scroll: Some(snap.scroll_offset_cell.clone()),
+        };
+        *self.field_layout.borrow_mut() = Some(painted.clone());
+        if snap.focused {
+            *snap.active_layout.borrow_mut() = Some(ActiveTextLayout {
+                slot: snap.slot_id,
+                form_key: snap.form_key_for_layout.clone(),
+                painted,
+            });
+            window.handle_input(
+                &snap.focus_handle,
+                ElementInputHandler::new(bounds, self.model.clone()),
+                cx,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiline_wrap_affinity_preserves_both_caret_positions() {
+        let row = |start, end| Row {
+            paragraph: 0,
+            start,
+            end,
+            offset: 0,
+            left: px(0.),
+        };
+        let rows = [row(0, 6), row(6, 9), row(10, 10)];
+        assert_eq!(row_index(&rows, 6, true), 0);
+        assert_eq!(row_index(&rows, 6, false), 1);
+        assert_eq!(row_index(&rows, 10, true), 2);
+        assert_eq!(row_index(&rows, 10, false), 2);
+    }
+
+    #[test]
+    fn multiline_vertical_scroll_follows_edits_but_allows_wheel_scrolling() {
+        let offset = |old, y, total, reveal| {
+            scroll_for_caret(px(old), px(y), px(20.), px(60.), px(total), reveal)
+        };
+        assert_eq!(offset(0., 80., 120., true), px(40.));
+        assert_eq!(offset(0., 80., 120., false), px(0.));
+        assert_eq!(offset(60., 20., 120., true), px(20.));
+        assert_eq!(offset(60., 0., 20., false), px(0.));
+    }
 }

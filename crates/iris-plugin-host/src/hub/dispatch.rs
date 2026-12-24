@@ -1460,6 +1460,10 @@ pub(super) fn is_slot_command(command: &HostCommand) -> bool {
             | HostCommand::CloseDockPanel { .. }
             | HostCommand::WriteTextArea { .. }
             | HostCommand::ResolveTextAreaSubmit { .. }
+            | HostCommand::CollectionBatch { .. }
+            | HostCommand::CollectionChanged { .. }
+            | HostCommand::CollectionError { .. }
+            | HostCommand::ContentResult { .. }
             | HostCommand::SetSidebar { .. }
             | HostCommand::SetStatuses { .. }
             | HostCommand::SetToolbar { .. }

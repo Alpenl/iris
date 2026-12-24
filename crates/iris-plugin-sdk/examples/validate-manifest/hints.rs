@@ -209,6 +209,7 @@ fn scope_json(scope: &DerivedWorkbenchScope) -> Value {
         "region_ids": scope.region_ids,
         "slot_accepts": scope.slot_accepts,
         "has_viewport": scope.has_viewport,
+        "has_content_panel": scope.has_content_panel,
         "node_count": scope.node_count,
     })
 }
@@ -222,6 +223,7 @@ pub(crate) struct ScopeUnion {
     region_ids: BTreeSet<String>,
     slot_accepts: BTreeSet<String>,
     has_viewport: bool,
+    pub(crate) has_content_panel: bool,
 }
 
 impl ScopeUnion {
@@ -251,6 +253,7 @@ impl ScopeUnion {
         }
         self.slot_accepts.extend(scope.slot_accepts.iter().cloned());
         self.has_viewport |= scope.has_viewport;
+        self.has_content_panel |= scope.has_content_panel;
         self.views.insert(file.to_owned(), scope_json(scope));
     }
 
@@ -263,6 +266,7 @@ impl ScopeUnion {
             "region_ids": self.region_ids,
             "slot_accepts": self.slot_accepts,
             "has_viewport": self.has_viewport,
+            "has_content_panel": self.has_content_panel,
         })
     }
 }

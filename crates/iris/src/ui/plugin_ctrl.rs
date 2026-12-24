@@ -60,6 +60,21 @@ fn should_clear_slider_drag(
 }
 
 impl WindowShell {
+    /// A provider picker shows panel titles; a source banner shows a settings
+    /// button only while the source publishes a panel. Neither runs its timer.
+    fn panel_surface_visible(&self) -> bool {
+        if self.sidebar_is_visible() && self.app.sidebar_mode() == SidebarMode::Browse {
+            return match self.effective_browse_page() {
+                BrowsePage::Home | BrowsePage::PluginPanel(_) => true,
+                BrowsePage::Location => {
+                    matches!(self.catalog().active_source(), ActiveSource::Plugin(_))
+                }
+                BrowsePage::InlineForm => false,
+            };
+        }
+        self.workbench_content_panel_visible()
+    }
+
     pub(in crate::ui) fn is_inline_form_expecting(&self, pid: &str) -> bool {
         self.catalog_ui
             .inline_form
@@ -196,6 +211,7 @@ impl WindowShell {
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.receive_content_results(cx);
         let now = Instant::now();
         let mut combined_domain = iris_app::PluginDomainChanges::default();
         let mut combined_slots = iris_plugin_host::DirtySlots::default();
@@ -213,7 +229,7 @@ impl WindowShell {
                 if next.claimed_playback {
                     WindowManager::defer_claim_active_playback(self.window_id, cx);
                 }
-                let sb_vis = self.visible_plugin_panel().is_some();
+                let sb_vis = self.panel_surface_visible();
                 sidebar_plugins_visible |= sb_vis;
                 status_changed |= next.status_changed;
                 combined_slots.merge(next.dirty_slots);
@@ -322,9 +338,10 @@ impl WindowShell {
             self.plugins()
                 .active_modal()
                 .map(|(pid, modal)| (pid, modal.id.as_str())),
-            self.sidebar_is_visible(),
+            sidebar_plugins_visible,
             |owner| {
-                self.plugins().is_ready(owner)
+                self.displayed_panel_provider().as_deref() == Some(owner)
+                    && self.plugins().is_ready(owner)
                     && self
                         .plugins()
                         .sidebar_panels()
@@ -907,6 +924,16 @@ impl WindowShell {
             None => None,
         };
         let modal = self.app.plugins().active_modal();
+        if let Some((pid, _)) = modal {
+            self.text_inputs.bind_text_area_owner(
+                pid,
+                self.app
+                    .plugins()
+                    .content_owner(pid)
+                    .as_deref()
+                    .unwrap_or_default(),
+            );
+        }
         let mut focus_input = self.text_inputs.sync_plugin_modal(modal);
         // Plugin discovery can refresh an empty modal slot while another field is active.
         // Drop stale fields above and let reconcile_input_focus handle dismissal.

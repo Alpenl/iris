@@ -229,7 +229,7 @@ def _application_input_paths():
     }
     # cargo vendor omits path dependencies. Keep their original paths so
     # [patch.crates-io] still resolves in the extracted application archive.
-    directories = ["crates", "Resources", "scripts/release", "third_party"]
+    directories = ["crates", "Resources", "scripts/release", "third_party", "examples/plugins/shared"]
     for member_dir in _workspace_member_dirs():
         if not any(member_dir == existing or member_dir.startswith(existing + "/") for existing in directories):
             directories.append(member_dir)

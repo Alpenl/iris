@@ -44,7 +44,7 @@ impl DockPanel {
     }
 }
 
-pub struct TextArea {
+pub struct Document {
     id: String,
     label: String,
     placeholder: Option<String>,
@@ -53,7 +53,7 @@ pub struct TextArea {
     markdown: Option<MarkdownOptions>,
     visible_when: Option<FieldCondition>,
 }
-impl TextArea {
+impl Document {
     fn new(id: String, content: TextAreaContent) -> Self {
         Self {
             label: id.clone(),
@@ -148,7 +148,7 @@ impl TextArea {
         self
     }
     pub fn build(self) -> Widget {
-        Widget::TextArea {
+        Widget::Document {
             id: self.id,
             label: self.label,
             placeholder: self.placeholder,

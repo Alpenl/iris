@@ -6,8 +6,9 @@ use std::ops::Range;
 use gpui::{
     App, Bounds, ClipboardItem, Context, Div, Entity, EntityInputHandler, FocusHandle,
     InteractiveElement, KeyContext, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Pixels, Point, Stateful, UTF16Selection, Window, point, px, size,
+    Pixels, Point, Stateful, UTF16Selection, Window,
 };
+use iris_api::content::SubmitKeys;
 use iris_core::catalog::SidebarMode;
 
 use super::WindowShell;
@@ -228,12 +229,12 @@ impl WindowShell {
                 plugin_id,
                 input_id,
             } => {
-                let Some(pid) = self.visible_plugin_panel() else {
-                    return false;
-                };
-                if pid != plugin_id {
+                if self.visible_plugin_panel().as_deref() != Some(plugin_id)
+                    && !self.workbench_content_visible(plugin_id)
+                {
                     return false;
                 }
+                let pid = plugin_id;
                 !modal_visible
                     && !self.overlays.has_menu_or_modal()
                     && self
@@ -312,7 +313,9 @@ impl WindowShell {
         else {
             return false;
         };
-        if ev.pressed_button != Some(MouseButton::Left) {
+        if ev.pressed_button != Some(MouseButton::Left)
+            || (slot_id == ActiveSlot::Form && form_key != self.text_inputs.active_form_key)
+        {
             self.text_inputs.active_drag = None;
             return false;
         }
@@ -325,19 +328,23 @@ impl WindowShell {
             .as_ref()
             .filter(|layout| layout.matches(slot_id, form_key.as_deref()))
             .map_or(fallback_painted, |layout| layout.painted.clone());
-        let display_idx = drag_painted.index_at(ev.position);
+        let (display_idx, upstream) = drag_painted.hit(ev.position);
         if let Some(state) = slot_mut(self, slot_id) {
             let prev_sel = state.selected_range.clone();
             let prev_rev = state.selection_reversed;
             state.set_cursor_from_display(display_idx, true);
+            if let Some(draft) = &mut state.draft {
+                draft.upstream = upstream;
+            }
             let sel_changed =
                 state.selected_range != prev_sel || state.selection_reversed != prev_rev;
             let outside_x = ev.position.x < drag_painted.bounds.origin.x
                 || ev.position.x > drag_painted.bounds.origin.x + drag_painted.bounds.size.width;
+            let state_is_multiline = state.draft.is_some();
             if sel_changed {
                 window.notify_text_selection_changed(slot_focus_handle(self, slot_id));
             }
-            if sel_changed || outside_x {
+            if sel_changed || outside_x || state_is_multiline {
                 self.notify_ui(cx);
             }
         }
@@ -432,6 +439,29 @@ impl WindowShell {
             TextFieldKind::Form {
                 key, seed, secret, ..
             } => {
+                if let Some(area) = click.area {
+                    if let Some((pid, owner)) = &area.owner {
+                        if owner.is_empty()
+                            || self.plugins().content_owner(pid).as_deref() != Some(owner.as_str())
+                        {
+                            return;
+                        }
+                        self.text_inputs.bind_text_area_owner(pid, owner);
+                    }
+                    if !self
+                        .text_inputs
+                        .ensure_text_area(key, seed.as_deref().unwrap_or(""))
+                    {
+                        self.show_toast(
+                            self.ui_locale().pick(
+                                "未保存的草稿过多，请先处理现有草稿",
+                                "Finish or discard existing drafts first",
+                            ),
+                            cx,
+                        );
+                        return;
+                    }
+                }
                 self.focus_form_field(key.clone(), seed.as_deref(), *secret, w, cx);
                 ActiveSlot::Form
             }
@@ -465,14 +495,14 @@ impl WindowShell {
                 self.text_inputs.active_drag = None;
             } else if ev.click_count == 2 {
                 if let Some(painted) = click.layout {
-                    let display_idx = painted.index_at(ev.position);
+                    let (display_idx, _) = painted.hit(ev.position);
                     state.select_word_at_display(display_idx);
                 } else {
                     state.select_all();
                 }
                 self.text_inputs.active_drag = None;
             } else if let Some(painted) = click.layout {
-                let display_idx = painted.index_at(ev.position);
+                let (display_idx, upstream) = painted.hit(ev.position);
                 if state.marked_range.is_none()
                     && !ev.modifiers.shift
                     && state.toggle_task(display_idx)
@@ -495,6 +525,9 @@ impl WindowShell {
                     return;
                 }
                 state.set_cursor_from_display(display_idx, ev.modifiers.shift);
+                if let Some(draft) = &mut state.draft {
+                    draft.upstream = upstream;
+                }
                 self.text_inputs.active_drag = Some(TextFieldDrag {
                     picture: None,
                     slot: click.drag_target.0,
@@ -520,6 +553,7 @@ impl WindowShell {
         ctx_tag: &'static str,
         slot_id: ActiveSlot,
         kind_key: TextFieldKind,
+        submit_keys: Option<SubmitKeys>,
     ) -> Stateful<Div> {
         let mut kc = KeyContext::default();
         kc.add(ctx_tag);
@@ -575,7 +609,7 @@ impl WindowShell {
             ))
             .on_key_down(move |ev: &KeyDownEvent, w, cx| {
                 let _ = weak_key.update(cx, |this, cx| {
-                    handle_text_field_key(this, &kind_key, ev, w, cx);
+                    handle_text_field_key(this, &kind_key, submit_keys, ev, w, cx);
                 });
             })
     }
@@ -671,11 +705,14 @@ fn on_slot_edited(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<Wi
             if shell.text_inputs.active_form_key.as_deref() == Some(settings_keys::GLOBAL_SEARCH) {
                 shell.overlays.settings_search_index = None;
             }
-            if shell
-                .text_inputs
-                .active_form_key
-                .as_deref()
-                .is_some_and(|key| matches!(classify_form_key(key), FormKeyScope::PluginModal(_)))
+            if slot_ref(shell, slot).is_some_and(|field| field.draft.is_none())
+                && shell
+                    .text_inputs
+                    .active_form_key
+                    .as_deref()
+                    .is_some_and(|key| {
+                        matches!(classify_form_key(key), FormKeyScope::PluginModal(_))
+                    })
             {
                 shell.plugin_modal_draft_changed();
             }
@@ -752,9 +789,14 @@ fn exec_paste(
     }
 }
 
+fn editor_submit(mode: SubmitKeys, command: bool, shift: bool) -> bool {
+    !shift && (command == (mode == SubmitKeys::CommandEnter))
+}
+
 fn handle_text_field_key(
     shell: &mut WindowShell,
     kind: &TextFieldKind,
+    submit_keys: Option<SubmitKeys>,
     ev: &KeyDownEvent,
     w: &mut Window,
     cx: &mut Context<WindowShell>,
@@ -779,7 +821,9 @@ fn handle_text_field_key(
     let mods = ev.keystroke.modifiers;
     let key = ev.keystroke.key.as_str();
     #[cfg(any(debug_assertions, feature = "devtools"))]
-    if shell.control_preview.is_some() && matches!(key, "escape" | "tab" | "enter" | "up" | "down")
+    if shell.control_preview.is_some()
+        && (matches!(key, "escape" | "tab")
+            || (submit_keys.is_none() && matches!(key, "enter" | "up" | "down")))
     {
         // The preview root navigates its own examples, outside the workspace.
         return;
@@ -881,7 +925,7 @@ fn handle_text_field_key(
                 .borrow()
                 .as_ref()
                 .filter(|l| l.matches(slot, shell.text_inputs.active_form_key.as_deref()))
-                .map(|l| l.painted.navigate(i.display_caret_index(), key));
+                .map(|l| l.painted.document_step(i.display_caret_index(), key));
             if let Some(pos) = pos
                 && let Some(i) = slot_mut(shell, slot)
             {
@@ -905,6 +949,65 @@ fn handle_text_field_key(
             shell.text_inputs.active_form_key = None;
             shell.focus_surface(w, cx);
             shell.notify_ui(cx);
+            cx.stop_propagation();
+            return;
+        }
+    }
+    if let Some(mode) = submit_keys {
+        if let TextFieldKind::Form { key: field, .. } = kind
+            && !shell.is_form_key_visible(field)
+        {
+            cx.stop_propagation();
+            return;
+        }
+        if key == "enter" {
+            let other_modifier = if IS_MACOS {
+                mods.control
+            } else {
+                mods.platform
+            };
+            if !mods.alt && !other_modifier && editor_submit(mode, secondary, mods.shift) {
+                if !ev.is_held
+                    && let TextFieldKind::Form {
+                        on_enter: Some(submit),
+                        ..
+                    } = kind
+                {
+                    submit(shell, w, cx);
+                }
+            } else if !mods.control
+                && !mods.alt
+                && !mods.platform
+                && let Some(i) = slot_mut(shell, slot)
+            {
+                i.insert_paste("\n");
+                w.notify_text_input_changed(slot_focus_handle(shell, slot));
+                on_slot_edited(shell, slot, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        let direction = match key {
+            "left" if IS_MACOS && mods.platform => Some("home"),
+            "right" if IS_MACOS && mods.platform => Some("end"),
+            "up" | "down" | "home" | "end" if !mods.platform && !mods.control && !mods.alt => {
+                Some(key)
+            }
+            _ => None,
+        };
+        if let Some(direction) = direction {
+            let layout = shell
+                .text_inputs
+                .active_layout
+                .borrow()
+                .as_ref()
+                .filter(|layout| layout.matches(slot, shell.text_inputs.active_form_key.as_deref()))
+                .map(|layout| layout.painted.clone());
+            if let (Some(painted), Some(i)) = (layout, slot_mut(shell, slot)) {
+                painted.navigate(i, direction, mods.shift);
+                w.notify_text_selection_changed(slot_focus_handle(shell, slot));
+                shell.notify_ui(cx);
+            }
             cx.stop_propagation();
             return;
         }
@@ -1171,27 +1274,9 @@ impl EntityInputHandler for WindowShell {
         };
         let range_u8 = state.range_from_utf16(&range_utf16);
         let display_range = state.display_range(&range_u8);
-        let start = layout.painted.position(display_range.start);
-        let end = layout.painted.position(display_range.end);
-        let x0 = start.x;
-        let x1 = if start.y == end.y {
-            end.x
-        } else {
-            layout.painted.bounds.right()
-        };
-        let min_x = layout.painted.bounds.origin.x;
-        let max_x = (min_x + layout.painted.bounds.size.width).max(min_x);
-        let start_x = x0.clamp(min_x, max_x);
-        let end_x = x1.clamp(start_x, max_x);
-        Some(Bounds::new(
-            point(
-                start_x,
-                start.y.clamp(
-                    layout.painted.bounds.origin.y,
-                    layout.painted.bounds.bottom(),
-                ),
-            ),
-            size((end_x - start_x).max(px(1.5)), layout.painted.line_height),
+        Some(layout.painted.range_bounds(
+            display_range,
+            state.draft.as_ref().is_some_and(|draft| draft.upstream),
         ))
     }
 
@@ -1208,7 +1293,7 @@ impl EntityInputHandler for WindowShell {
             .as_ref()
             .filter(|l| l.matches(slot, self.text_inputs.active_form_key.as_deref()))
         {
-            let display_idx = layout.painted.index_at(point_px);
+            let (display_idx, _) = layout.painted.hit(point_px);
             let content_idx = state.content_offset_from_display(display_idx);
             return Some(state.offset_to_utf16(content_idx));
         }
@@ -1225,6 +1310,16 @@ impl EntityInputHandler for WindowShell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiline_submit_shortcut_is_unambiguous() {
+        assert!(editor_submit(SubmitKeys::CommandEnter, true, false));
+        assert!(!editor_submit(SubmitKeys::CommandEnter, false, false));
+        assert!(editor_submit(SubmitKeys::Enter, false, false));
+        assert!(!editor_submit(SubmitKeys::Enter, false, true));
+        assert!(!editor_submit(SubmitKeys::CommandEnter, true, true));
+    }
+
     use crate::ui::{
         kit::text_buffer::TextInputState,
         state::{

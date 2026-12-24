@@ -1,6 +1,8 @@
 # 工作台工具组件作者指南
 
-适用清单 API `0.1.2`，协议 2，ABI 2，Rust 包 `iris-api` 和 `iris-plugin-sdk` 为当前工作树的 `0.4.0`。发布状态见[接口升级指南](PLUGIN_API_0_0_1_MIGRATION.md)。示例使用仓库内的路径依赖。
+工作台工具组件最低清单 API 为 `0.1.2`，协议 2，ABI 2，Rust 包 `iris-api` 和 `iris-plugin-sdk` 为当前工作树的 `0.4.0`。发布状态见[接口升级指南](PLUGIN_API_0_0_1_MIGRATION.md)。示例使用仓库内的路径依赖。
+
+要在媒体旁阅读正文、滚动加载条目或输入文字，请使用清单 API `0.1.3` 的 [`content_panel`](PLUGIN_CONTENT.md)。它由用户选择内容来源，操作直达提供者，工具组件的权限保持不变。
 
 ## 先决定谁负责什么
 

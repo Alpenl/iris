@@ -212,7 +212,7 @@ mod tests {
     fn metadata_round_trip_preserves_anchor_and_original() {
         let hash = "f".repeat(64);
         let source = format!("[00:01](#t=1000)\n![视频帧](attachment:{hash})");
-        let mut s = TextInputState::multiline(source.clone(), false, 2048);
+        let mut s = TextInputState::document(source.clone(), false, 2048);
         s.area.as_mut().unwrap().markdown = true;
         s.select_word_at_display(6);
         let p = Picture {
