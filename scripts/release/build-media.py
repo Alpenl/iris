@@ -188,6 +188,16 @@ videotoolbox_gl = get_option('videotoolbox-gl').require(
     return meson, stream
 
 
+def uavs3d_version_script(version, revision):
+    # The upstream version script runs Git in the build directory. A source archive
+    # has no repository and must not inherit the enclosing Iris checkout's revision.
+    for key, value in (("VER_R", "0"), ("VER_L", "0"), ("VER_SHA1", revision)):
+        version, count = re.subn(rf"^{key}=.*$", f"{key}={value}", version, flags=re.M)
+        if count != 1:
+            raise RuntimeError(f"Unexpected uavs3d version script: {key}")
+    return version
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True, choices=["windows-x86_64", "macos-arm64", "macos-x86_64"])
@@ -347,14 +357,14 @@ def main():
         execute(["meson", "install", "-C", str(build)])
         shutil.copytree(build / "meson-info", evidence / (name + "-meson-info"), dirs_exist_ok=True)
         shutil.copy2(build / "meson-logs/meson-log.txt", evidence / (name + "-meson.log"))
-    def cmake(name, options):
+    def cmake(name, options, *, target=None):
         build = work / "build" / name
         execute(["cmake", "-S", str(src / name), "-B", str(build), "-G", "Ninja",
                  "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_INSTALL_PREFIX=" + str(prefix), "-DCMAKE_INSTALL_LIBDIR=lib",
                  "-DCMAKE_C_COMPILER=" + cc, "-DCMAKE_CXX_COMPILER=" + cxx,
                  "-DCMAKE_POSITION_INDEPENDENT_CODE=ON", "-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF",
                  "-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF", *cmake_platform, *options])
-        execute(["cmake", "--build", str(build), "--parallel", args.jobs])
+        execute(["cmake", "--build", str(build), "--parallel", args.jobs, *(["--target", target] if target else [])])
         execute(["cmake", "--install", str(build)])
         shutil.copy2(build / "CMakeCache.txt", evidence / (name + "-CMakeCache.txt"))
     meson("freetype", ["-Dzlib=internal", "-Dharfbuzz=disabled", "-Dbrotli=disabled", "-Dbzip2=disabled", "-Dpng=disabled", "-Dtests=disabled"])
@@ -380,6 +390,13 @@ def main():
                         "-Dvulkan=disabled", "-Dd3d11=" + ("enabled" if windows else "disabled"),
                         "-Dshaderc=" + ("enabled" if windows else "disabled")])
     meson("dav1d", ["-Denable_tools=false", "-Denable_tests=false", "-Denable_examples=false", "-Denable_docs=false"])
+    version_script = src / "uavs3d/version.sh"
+    version = uavs3d_version_script(version_script.read_text(encoding="utf-8"), lock["sources"]["uavs3d"]["revision"])
+    version_script.write_text(version, encoding="utf-8", newline="\n")
+    # Use the static BSD decoder inside the replaceable avcodec library. The
+    # 10-bit build also handles 8-bit streams. MinGW needs the target CPU for SIMD.
+    cmake("uavs3d", ["-DCOMPILE_10BIT=ON", "-DBUILD_SHARED_LIBS=OFF", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+                     *(["-DCMAKE_SYSTEM_PROCESSOR=x86_64"] if windows else [])], target="uavs3d")
     cmake("zlib", ["-DZLIB_BUILD_EXAMPLES=OFF", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
                    "-DINSTALL_PKGCONFIG_DIR=" + str(prefix / "lib/pkgconfig")])
     if windows:
@@ -391,7 +408,7 @@ def main():
     execute(["sh", str(src / "ffmpeg/configure"), "--prefix=" + str(prefix), "--libdir=" + str(prefix / "lib"),
              "--enable-shared", "--disable-static", "--disable-gpl", "--disable-version3", "--disable-nonfree",
              "--disable-autodetect", "--disable-programs", "--disable-doc", "--disable-avdevice",
-             "--disable-debug", "--enable-pic", "--disable-chromaprint", "--enable-libdav1d", "--enable-zlib",
+             "--disable-debug", "--enable-pic", "--disable-chromaprint", "--enable-libdav1d", "--enable-libuavs3d", "--enable-zlib",
              "--pkg-config=pkg-config", "--extra-cflags=-I" + str(prefix / "include"),
              "--extra-ldflags=-L" + str(prefix / "lib") + ("" if windows else " -Wl,-headerpad_max_install_names"),
              *ff_platform], ffbuild)
@@ -400,10 +417,10 @@ def main():
         if not re.search(r"^#define CONFIG_" + flag + r" 0$", config, re.M):
             raise RuntimeError("FFmpeg license configuration rejected: " + flag)
     components = (ffbuild / "config_components.h").read_text(encoding="utf-8")
-    for capability in ("HEVC_DECODER", "LIBDAV1D_DECODER", "PNG_DECODER", "MJPEG_DECODER", "TIFF_DECODER", "WEBP_DECODER",
+    for capability in ("HEVC_DECODER", "LIBDAV1D_DECODER", "LIBUAVS3D_DECODER", "AVS3_PARSER", "AVS3_DEMUXER", "PNG_DECODER", "MJPEG_DECODER", "TIFF_DECODER", "WEBP_DECODER",
                        "MOV_DEMUXER", "SCALE_FILTER", "FORMAT_FILTER", "HFLIP_FILTER", "VFLIP_FILTER"):
         if not re.search(r"^#define CONFIG_" + capability + r" 1$", components, re.M):
-            raise RuntimeError("Required photo capability missing: " + capability)
+            raise RuntimeError("Required media capability missing: " + capability)
     shutil.copy2(ffbuild / "config_components.h", evidence / "ffmpeg-config_components.h")
     execute(["make", "-j", args.jobs, *(["DLLTOOL=llvm-dlltool"] if windows else [])], ffbuild)
     if windows:

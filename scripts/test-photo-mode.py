@@ -396,7 +396,7 @@ def exercise(s, folder, panorama):
             panorama_fallback = fallback
             if fallback:
                 wait(lambda: s.get_prop("video-params/h"), lambda v: v == str(size[1]), "panorama dimensions")
-        key(s, "space")
+        key(s, "alt-i")
         observed[name] = sample(name, size, fallback=fallback)
     if panorama_fallback:
         observed["preview_width"], observed["preview_height"] = wait(

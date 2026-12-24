@@ -3197,6 +3197,34 @@ fn missing_source_suggests_install_without_interrupting_playback() {
 }
 
 #[test]
+fn queue_drop_uses_live_anchor_deduplicates_and_preserves_order() {
+    let dir = TempAppDir::new("queue-drop");
+    let (mut app, _, store, _) = build_test_app_model(&dir, Default::default());
+    let item = |name: &str| {
+        let file = dir.join(&format!("{name}.mp4"));
+        std::fs::write(&file, b"stub").unwrap();
+        QueueItem::new(MediaUri::Local(file), name, Kind::Video)
+    };
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(item);
+    app.insert_queue_items(vec![a.clone(), d.clone()], None, false);
+    assert_eq!(
+        app.insert_queue_items(vec![b.clone(), a.clone(), c.clone()], Some(&d.uri), false),
+        (2, None)
+    );
+    let expected = [a, b, c, d];
+    assert_eq!(app.queue_items_snapshot(), expected);
+    assert_eq!(
+        iris_core::store::QueueStore::load_from(&store.join("queue.json")).items(),
+        &expected
+    );
+    assert_eq!(
+        app.insert_queue_items(vec![item("e")], Some(&item("missing").uri), true),
+        (0, None)
+    );
+    assert_eq!(app.queue_items_snapshot(), expected);
+}
+
+#[test]
 fn privacy_round_trip_restores_queue_and_fences_late_work_and_progress() {
     let dir = TempAppDir::new("privacy-round-trip");
     let (mut app, _, store, media) = build_test_app_model(&dir, Default::default());

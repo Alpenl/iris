@@ -446,6 +446,9 @@ fn page_switch(
                         .hover(|s| s.bg(t.hover).text_color(t.text))
                 })
                 .child(label)
+                .when(target == SidebarMode::Playlist, |d| {
+                    queue::drop_zone(d, model, None, t)
+                })
                 .when(target == SidebarMode::Playlist && queue_len > 0, |d| {
                     d.child(
                         div()

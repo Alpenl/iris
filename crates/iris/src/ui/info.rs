@@ -12,7 +12,9 @@ use iris_core::player::{MediaStats, PhotoFormat, format_photo_label};
 use iris_core::settings::{OsdAnchor, Side};
 
 use super::WindowShell;
-use super::kit::{Button, ellipsis_text, hstack, panel_header, tip, vstack};
+use super::kit::{
+    Button, ButtonSize, ButtonVariant, ellipsis_text, hstack, panel_header, tip, vstack,
+};
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
@@ -302,6 +304,83 @@ struct InfoPanelData {
     is_photo: bool,
     video_hdr: bool,
     has_cached: bool,
+}
+
+impl InfoPanelData {
+    fn report(&self) -> Option<String> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let mut text = String::from("Iris\n");
+        for (key, value) in self.rows.iter().chain(&self.exif_rows) {
+            text.push_str(key);
+            text.push('\t');
+            text.push_str(&value.replace(char::is_control, " "));
+            text.push('\n');
+        }
+        Some(text)
+    }
+}
+
+impl WindowShell {
+    fn info_report(&self) -> Option<String> {
+        if self.settings().privacy_mode || !self.overlays.info_open {
+            return None;
+        }
+        collect_info_panel_data(self, self.ui_locale()).report()
+    }
+
+    fn save_info_report(&mut self, cx: &mut gpui::Context<Self>) {
+        let Some(text) = self.info_report() else {
+            return;
+        };
+        let epoch = self.app.privacy_epoch();
+        let dir = self.app.default_playlist_export_dir();
+        let rx = cx.prompt_for_new_path(&dir, Some("Iris.txt"));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = rx.await else { return };
+            if this
+                .update(cx, |this, _| {
+                    !this.settings().privacy_mode && this.app.privacy_epoch() == epoch
+                })
+                .ok()
+                != Some(true)
+            {
+                return;
+            }
+            // Write only the exact path confirmed by the native dialog.
+            if !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+            {
+                let _ = this.update(cx, |this, cx| {
+                    this.show_error_toast(
+                        this.ui_locale()
+                            .pick("请使用 .txt 扩展名", "Use a .txt extension"),
+                        cx,
+                    );
+                });
+                return;
+            }
+            let result = cx
+                .background_executor()
+                .spawn(async move { iris_core::fs_util::atomic_write(&path, text.as_bytes()) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let loc = this.ui_locale();
+                match result {
+                    Ok(()) => {
+                        this.show_toast(loc.pick("媒体详情已保存", "Media details saved"), cx)
+                    }
+                    Err(_) => this.show_error_toast(
+                        loc.pick("无法保存媒体详情", "Could not save media details"),
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
+    }
 }
 
 fn build_media_info_rows(
@@ -773,7 +852,24 @@ pub(super) fn render_info_overlay(
             this.wake_cursor(cx);
             this.notify_ui(cx);
         }));
+    let can_export = !m.settings().privacy_mode && !data.rows.is_empty();
     let header_actions = hstack(2.)
+        .when(can_export, |d| {
+            d.child(super::kit::copy::CopyButton::new(
+                "info-copy",
+                loc.pick("复制", "Copy"),
+                loc,
+                t,
+                model,
+                |this, cx| {
+                    let Some(text) = this.info_report() else {
+                        return false;
+                    };
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    true
+                },
+            ))
+        })
         .child(pin_btn)
         .child(close_btn)
         .into_any_element();
@@ -882,6 +978,26 @@ pub(super) fn render_info_overlay(
                             })),
                     )
                 })
+                .when(can_export, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .px(px(INFO_PANEL_PAD))
+                            .pb(px(INFO_PANEL_PAD))
+                            .child(
+                                Button::text(
+                                    "info-save",
+                                    loc.pick("保存详情…", "Save Details…"),
+                                    ButtonVariant::Secondary,
+                                    ButtonSize::Sm,
+                                    t,
+                                )
+                                .on_click(model_listener(model, |this, _, _, cx| {
+                                    this.save_info_report(cx)
+                                })),
+                            ),
+                    )
+                })
                 .when_some(
                     super::plugin_runtime::annotations::render_personal_annotations(model, t, cx),
                     |view, annotations| view.child(annotations),
@@ -960,6 +1076,24 @@ mod tests {
         photo_exif_rows, photo_format, photo_resolution, show_photo_filename, stack_photo_details,
     };
     use iris_core::{locale::UiLocale, photo::ExifSummary};
+
+    #[test]
+    fn report_preserves_row_order_and_keeps_metadata_in_one_field() {
+        let mut data = super::InfoPanelData {
+            rows: vec![],
+            exif_rows: vec![],
+            is_photo: true,
+            video_hdr: false,
+            has_cached: true,
+        };
+        assert_eq!(data.report(), None);
+        data.rows.push(("文件", "花.jpg".into()));
+        data.exif_rows.push(("Model", "A\nB\tC\rD".into()));
+        assert_eq!(
+            data.report().as_deref(),
+            Some("Iris\n文件\t花.jpg\nModel\tA B C D\n")
+        );
+    }
 
     #[test]
     fn photo_format_uses_specific_demuxers_and_never_infers_a_container_from_a_codec() {

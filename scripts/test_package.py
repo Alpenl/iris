@@ -914,6 +914,18 @@ class NotarizationAndArchiveTests(unittest.TestCase):
                 package.verify_vendor_archive(archive_path)
 
 
+class Avs3SourceTests(unittest.TestCase):
+    def test_version_is_bound_to_source_and_resume_is_idempotent(self):
+        original = "VER_R=remote\nVER_L=local\nVER_SHA1=checkout\n"
+        revision = "a" * 40
+        pinned = build_media.uavs3d_version_script(original, revision)
+        self.assertEqual(pinned, f"VER_R=0\nVER_L=0\nVER_SHA1={revision}\n")
+        self.assertEqual(build_media.uavs3d_version_script(pinned, revision), pinned)
+        for changed in (original.replace("VER_L", "UNKNOWN"), original + "VER_R=1\n"):
+            with self.assertRaisesRegex(RuntimeError, "version script"):
+                build_media.uavs3d_version_script(changed, revision)
+
+
 class MacLibmpvSourceTests(unittest.TestCase):
     meson = """if posix and not features['cocoa']
     sources += files('osdep/language-posix.c')
@@ -3812,6 +3824,15 @@ class PrebuiltMediaSdkTests(unittest.TestCase):
         fetch_media_sdk.validate_prebuilt_lock(lock)
 
 
+def fake_media_report(args):
+    sdk = Path(args[args.index("--sdk") + 1])
+    manifest = json.loads((sdk / "compliance/build-manifest.json").read_text(encoding="utf-8"))
+    report = Path(args[args.index("--report") + 1])
+    report.write_text(json.dumps({"target": manifest["target"], "ffmpeg": {}, "mpv-version": "0.42",
+                                  "avs3": {"video-format": "avs3"}}), encoding="utf-8")
+    return "decoder diagnostic\n"
+
+
 class ReleasePipelineSpeedupTests(unittest.TestCase):
     def _make_fake_workspace(self, root: Path, *, version: str = "0.0.14") -> tuple[Path, dict]:
         (root / "Cargo.toml").write_text(
@@ -4113,6 +4134,8 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
 
             def run(args, cwd=None, env=None):
                 self.assertFalse(set(os.environ).intersection(package.macos_identity.ENV_NAMES))
+                if len(args) >= 2 and str(args[1]).endswith("verify-media.py"):
+                    return fake_media_report(args)
                 if args[:2] == ["cargo", "build"]:
                     target = args[args.index("--target") + 1]
                     binary = Path(env["CARGO_TARGET_DIR"]) / target / "release/iris"
@@ -4213,7 +4236,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 commands.append(str_args)
                 if len(str_args) >= 2 and str_args[1].endswith("verify-media.py"):
                     verify_envs.append(dict(env or {}))
-                    return '{"target": "macos-x86_64", "ffmpeg": {}, "mpv-version": "0.40"}\n'
+                    return fake_media_report(str_args)
                 if str_args[:2] == ["cargo", "build"]:
                     target_idx = str_args.index("--target") + 1
                     built = Path(env["CARGO_TARGET_DIR"]) / str_args[target_idx] / "release/iris"
@@ -4318,6 +4341,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 self.assertFalse(any(cmd[:2] == ["cargo", "build"] for cmd in commands))
                 evidence_path = dist_out / "media-runtime-verification.json"
                 self.assertTrue(evidence_path.is_file())
+                self.assertEqual(json.loads(evidence_path.read_text(encoding="utf-8"))["avs3"]["video-format"], "avs3")
                 cp_after = json.loads((dist_out / "package-checkpoint.json").read_text(encoding="utf-8"))
                 self.assertEqual(cp_after["runtime_verification"], package.sha(evidence_path))
 
@@ -4354,7 +4378,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 commands.append(str_args)
                 if len(str_args) >= 2 and str_args[1].endswith("verify-media.py"):
                     verify_envs.append(dict(env or {}))
-                    return '{"target": "macos-x86_64", "ffmpeg": {}, "mpv-version": "0.40"}\n'
+                    return fake_media_report(str_args)
                 if str_args[:2] == ["cargo", "build"]:
                     target_idx = str_args.index("--target") + 1
                     built = Path(env["CARGO_TARGET_DIR"]) / str_args[target_idx] / "release/iris"
@@ -4998,7 +5022,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             def fake_run(args, cwd=None, env=None):
                 str_args = list(map(str, args))
                 if len(str_args) >= 2 and str_args[1].endswith("verify-media.py"):
-                    return '{"target": "macos-arm64", "ffmpeg": {}, "mpv-version": "0.42"}\n'
+                    return fake_media_report(str_args)
                 if str_args[:2] == ["cargo", "build"]:
                     target_idx = str_args.index("--target") + 1
                     built = Path(env["CARGO_TARGET_DIR"]) / str_args[target_idx] / "release/iris"

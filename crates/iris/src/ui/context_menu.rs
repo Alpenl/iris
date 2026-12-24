@@ -1578,7 +1578,7 @@ impl WindowShell {
             return;
         }
         let idle = self.playback_view().current_media_uri().is_none() && !self.media_load_pending();
-        let (added, auto_open) = self.app.extend_queue_with_idle_check(items, idle);
+        let (added, auto_open) = self.app.insert_queue_items(items, None, idle);
         self.broadcast_queue_changed_now(None, cx);
         if let Some(q) = auto_open {
             self.open_media_uri(&q.uri, Some(q.title), cx);

@@ -613,16 +613,31 @@ impl<S: SessionPort> AppModel<S> {
         added
     }
 
-    pub fn extend_queue_with_idle_check(
+    pub fn insert_queue_items(
         &mut self,
         items: Vec<QueueItem>,
+        before: Option<&MediaUri>,
         idle: bool,
     ) -> (usize, Option<QueueItem>) {
-        let out = self.catalog.extend_queue_with_idle_check(items, idle);
-        if out.0 > 0 {
+        // Resolve the drop anchor after path resolution. Never insert at a stale row number.
+        let start = self.catalog.queue().len();
+        let at = match before {
+            Some(uri) => match self.catalog.queue().position_of(uri) {
+                Some(ix) => ix,
+                None => return (0, None),
+            },
+            None => start,
+        };
+        let (added, first) = self.catalog.extend_queue_with_idle_check(items, idle);
+        if added > 0 {
+            if at < start {
+                for offset in 0..added {
+                    self.catalog.move_queue_item(start + offset, at + offset);
+                }
+            }
             self.save_queue_if_allowed();
         }
-        out
+        (added, first)
     }
 
     pub fn import_playlist_items(
@@ -631,10 +646,7 @@ impl<S: SessionPort> AppModel<S> {
         skipped: usize,
         idle: bool,
     ) -> PlaylistImportOutcome {
-        let (added, auto_open) = self.catalog.extend_queue_with_idle_check(items, idle);
-        if added > 0 {
-            self.save_queue_if_allowed();
-        }
+        let (added, auto_open) = self.insert_queue_items(items, None, idle);
         PlaylistImportOutcome {
             added,
             skipped,

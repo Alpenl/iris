@@ -164,6 +164,12 @@ macOS 仅使用本轮独享的 UUID 命名板，由系统 clang 编译的独立�
 
 测试用合成素材检查方向、透明度、隐私标签、原生截图、Unicode 文件名、筛选、同名改名、源替换及部分失败。先导出两张未评分照片，再淘汰当前照片并隐藏，确认第二次只导出另一张。撤销淘汰后两张都应再次导出。每次均核对目标文件名和字节内容。命令由真实右键菜单触发。测试配置把文件夹选择结果固定到临时目录，仍需手动确认系统文件夹选择器及取消交互。测试只输出摘要，验收文件位于 `target/v2-contracts/photo-transfer.json`。本地调试加 `--standalone` 可仅执行验证，不发布验收记录。
 
+### #325 AVS3 软件解码
+
+在与 SDK 架构一致的 Mac 或 Windows 主机解压对应的媒体包，执行 `python3 -B scripts/release/verify-media.py --sdk media-sdk`。验证程序直接加载包内 libmpv，关闭硬解和用户配置，通过空视频输出解码 [8K 彩条](../scripts/release/fixtures/avs3-8k.ts)。测试片由 uavs3e 单线程编码一帧 7680×4320、10 位 SMPTE 彩条，再用 FFmpeg 无损重封装为 MPEG-TS。预期像素格式为 `yuv420p10`，`signalstats` 的亮度最小值和最大值分别为 19 和 964。
+
+去除行填充的 YUV420P10LE 重建帧 SHA-256 为 `6343ab270d7245630e5f590919ac38e12ac5a0fcc7f4af570eed73702a6eecd7`。可用它独立复核像素。单帧测试不覆盖长视频实时性能、音画同步或 AVS2。
+
 ### #291 嵌入式 libmpv 启动检查（2026-12-21）
 
 对 [v0.0.52](https://github.com/Alpenl/iris/releases/tag/v0.0.52) 的两份 Mac 发布包执行 `nm -u Iris.app/Contents/Frameworks/libmpv.2.dylib`，均有 `_$ss20__StaticArrayStorageCN`。缺少该符号的系统在进入应用代码前就会失败。新配方关闭独立播放器的 Cocoa、Swift 和窗口创建路径，保留 Iris 自建的 CGL 上下文。打包时检查动态依赖，拒绝重新引入 Swift 运行库。
@@ -338,10 +344,12 @@ python3 -B scripts/plugin-ui-harness.py --bin target/release/iris
 ```bash
 python3 -B scripts/test-controls.py --bin target/debug/iris --output-report target/controls.json
 python3 -B scripts/test-window-interactions.py --bin target/debug/iris --inline-focus
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --playlist-drop
 ```
 
 - [控件脚本](../scripts/test-controls.py)驱动[四页样例](UI-CONTROLS.md#隔离预览)，按实际控件边界点击，用 GPUI 按下和松开事件检验 Enter 与空格。核对监听次数、焦点、禁用与忙碌、表单冒泡、菜单切换、复制反馈续期和重置。等待渲染就绪后再读取几何与状态。`--output-report` 可省略。
 - 表单页组合深浅两种主题、四档尺寸、中英文和 960 × 660、480 × 660 两种窗口，共 32 组。检查长标签换行、两端点击和样例值保留。其余三页另查两个窗口下的英文 XL 布局。照片的真实缩放边界见[混合媒体与幻灯片](#混合媒体与幻灯片)。
+- 播放列表拖放专项 `--playlist-drop` 使用隔离配置，在键盘操作后向 GPUI 发送外部文件拖放事件。检查空白处追加、指定行前插入、队列落盘顺序、暂停状态和窗口数。仍需分别用 Finder 与资源管理器复核系统拖入。
 - [输入焦点专项](../scripts/test-window-interactions.py)的 `--inline-focus` 需要附带官方 WebDAV 插件。用临时配置打开添加来源表单，在右键菜单打开时单击另一个可见字段。刷新和继续输入后，按控件几何验证焦点仍在新字段。另查 Esc、菜单外点击和下层按钮隔离。该项不读取字段正文，不提交表单，也不连接远端服务。macOS 上先连续发送 ⌘N、⌘W，不等待新窗口创建完成。在唯一剩余的窗口中执行上述检查，再用 ⌘W 关闭末窗，要求进程在 8 秒内正常退出。报告记录剩余窗口 ID 和退出结果。
 
 这两项是按需运行的实窗回归，不依赖桌面截图。预览中的复制只模拟结果。记录各平台的实际运行情况，编译或无头单测不能证明窗口命中、焦点和输入法行为。

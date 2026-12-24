@@ -159,6 +159,37 @@ def video_rect(session):
     return json.loads(match[1]) if match else None
 
 
+def check_playlist_drop(session, movie):
+    """Drop from keyboard modality into the standard 1080x680 playlist layout."""
+    focus_test_window(session)
+    if session.query_ui_json()["directory_open"]:
+        key(session, "tab")
+    key(session, "tab")
+    reply(session, "sidebar playlist")
+    session.resize(1080, 680)
+    rect = wait(lambda: video_rect(session), lambda r: r and r[0] > 0 and abs(r[0] + r[2] - 1080) < 2,
+                "left sidebar at standard width")
+    x = int(rect[0] / 2)
+    queue = session.private_dir / "queue.json"
+    expected = []
+    # Blank space appends. The first queue row follows Now Playing and the queue heading.
+    for name, y in (("first clip.mp4", 315), ("second clip.mp4", 246)):
+        path = session.private_dir / name
+        shutil.copyfile(movie, path)
+        for phase in ("start", "move", "submit"):
+            suffix = f" {path}" if phase == "start" else ""
+            check(reply(session, f"drop-file {phase} {x} {y}{suffix}") == "ok", phase)
+            if phase != "submit":
+                time.sleep(0.1)
+        expected.insert(0, name)
+        wait(session.query_ui_line, lambda line: f"queue={len(expected)} " in line, "drop into playlist")
+        check(len(json.loads(reply(session, "windows"))) == 1, "playlist drop opened another window")
+        check(session.get_prop("pause") == "yes", "playlist drop interrupted playback")
+        saved = [item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]]
+        check(saved == expected, f"unexpected queue order {saved}")
+    return {"queue": expected, "windows": 1}
+
+
 def check_search_focus(session):
     """Exercise the real dispatch path, including the rendered menu hit targets."""
     pause_count = interaction(session)["pause_dispatches"]
@@ -2054,6 +2085,7 @@ def parse_args(argv=None):
     mode.add_argument("--workbench-video", type=Path, metavar="PACKAGE", help="Check Deep Cinema native pixels on an unobstructed test desktop")
     mode.add_argument("--workbench-dial", type=Path, metavar="PACKAGE", help="Test the Amber Dial .irisplugin with real playback")
     mode.add_argument("--plugin-lifecycle", type=Path, metavar="WATCH_STATS", help="Test lazy activation and safe launch with 50 copies of the watch-stats example")
+    mode.add_argument("--playlist-drop", action="store_true", help="Drop local files into the playlist after keyboard input")
     mode.add_argument("--inline-focus", action="store_true", help="Only test inline WebDAV field focus")
     mode.add_argument("--close-first", action="store_true", help="On macOS, close the older window first")
     parser.add_argument("--output-report", type=Path)
@@ -2118,11 +2150,13 @@ def main():
         if args.covers:
             for i in range(1, COVERS):
                 os.link(movie, folder / f"clip-{i:03}.mp4")
-        if not (args.sweep or args.covers or args.workbench_dial or args.workbench_video):
+        if not (args.sweep or args.covers or args.workbench_dial or args.workbench_video or args.playlist_drop):
             pending_fit = check_frameless_during_load(session, movie)
         session.open_and_wait(movie)
         check(session.pause_playback(), "pause failed")
         wait(lambda: session.get_prop("pause"), lambda value: value == "yes", "initial pause")
+        if args.playlist_drop:
+            return write_report(check_playlist_drop(session, movie), args.output_report)
         if args.workbench_video:
             return write_report(check_workbench_video(session, args.workbench_video, movie), args.output_report)
         if args.workbench_dial:
