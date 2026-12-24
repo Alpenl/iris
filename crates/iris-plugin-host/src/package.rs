@@ -67,11 +67,20 @@ pub(crate) struct Package {
     _reservation: Option<super::ledger::Reservation>,
 }
 
+#[derive(Clone)]
+pub(crate) struct OfficialPin {
+    pub(crate) version: String,
+    pub(crate) archive: [u8; 32],
+    pub(crate) content: [u8; 32],
+}
+
+pub(crate) type OfficialPins = BTreeMap<String, OfficialPin>;
+
 #[derive(Clone, Copy)]
 pub(crate) enum Provenance<'a> {
     User,
     /// Constructed from the bundled index, never from package contents.
-    Bundled(&'a BTreeMap<String, [u8; 32]>),
+    Bundled(&'a OfficialPins),
     /// Content-addressed read-only asset lookup pinned to an exact verified digest.
     AssetLookup([u8; 32]),
     /// Offline CLI archive check only (`check_archive_bytes`); never grants execution.
@@ -191,8 +200,19 @@ impl Package {
         bytes: &[u8],
         provenance: Provenance<'_>,
     ) -> Result<Self, PackageError> {
+        // Pin the raw archive before extraction. The same entry must also
+        // match the decoded identity, version and canonical content digest.
+        let archive = if let Provenance::Bundled(pins) = provenance {
+            let hash = ring::digest::digest(&SHA256, bytes);
+            if !pins.values().any(|pin| pin.archive == hash.as_ref()) {
+                return Err(PackageError::code_only(ErrorCode::Denied));
+            }
+            Some(hash)
+        } else {
+            None
+        };
         let files = Self::extract_zip_files(bytes).map_err(PackageError::code_only)?;
-        Self::from_files_detailed(files, provenance)
+        Self::from_files_detailed(files, provenance, archive)
     }
 
     pub(crate) fn read_zip(path: &Path, provenance: Provenance<'_>) -> Result<Self, ErrorCode> {
@@ -205,12 +225,13 @@ impl Package {
         files: BTreeMap<String, Vec<u8>>,
         provenance: Provenance<'_>,
     ) -> Result<Self, ErrorCode> {
-        Self::from_files_detailed(files, provenance).map_err(|err| err.code)
+        Self::from_files_detailed(files, provenance, None).map_err(|err| err.code)
     }
 
-    pub(crate) fn from_files_detailed(
+    fn from_files_detailed(
         files: BTreeMap<String, Vec<u8>>,
         provenance: Provenance<'_>,
+        archive: Option<ring::digest::Digest>,
     ) -> Result<Self, PackageError> {
         // Reject file/directory prefix collisions even on case-insensitive hosts.
         let folded: BTreeSet<_> = files.keys().map(|s| s.to_ascii_lowercase()).collect();
@@ -308,9 +329,11 @@ impl Package {
                 }
             }
             Provenance::Bundled(index) => {
-                if iris_api::is_reserved_official_id(&manifest.id)
-                    && index.get(&manifest.id) != Some(&digest)
-                {
+                if !index.get(&manifest.id).is_some_and(|pin| {
+                    pin.content == digest
+                        && pin.version == manifest.version
+                        && archive.is_some_and(|hash| hash.as_ref() == pin.archive)
+                }) {
                     return Err(PackageError::code_only(ErrorCode::Denied));
                 }
             }
@@ -367,7 +390,7 @@ impl Package {
         let mut total = 0usize;
         collect_dev_dir(dir, "", 0, &mut entries, &mut total, &mut names, &mut files)
             .map_err(PackageError::code_only)?;
-        Self::from_files_detailed(files, Provenance::User)
+        Self::from_files_detailed(files, Provenance::User, None)
     }
 
     pub(crate) fn to_stored_zip(&self) -> Result<Vec<u8>, ErrorCode> {

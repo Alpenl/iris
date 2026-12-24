@@ -86,7 +86,17 @@ fn bundled_names_require_the_host_index_at_install_and_reload() {
         root.clone(),
         root.join("state"),
         Ledger::default(),
-        BTreeMap::from([("iris.fixture".into(), digest)]),
+        BTreeMap::from([(
+            "iris.fixture".into(),
+            crate::package::OfficialPin {
+                version: "1".into(),
+                content: digest,
+                archive: ring::digest::digest(&ring::digest::SHA256, &bytes)
+                    .as_ref()
+                    .try_into()
+                    .unwrap(),
+            },
+        )]),
     );
     let approve = || Approval {
         digest,
@@ -217,7 +227,17 @@ fn uninstall_retains_retryable_identity_and_protects_corrupt_or_bundled_records(
         root.clone(),
         root.join("state"),
         Ledger::default(),
-        BTreeMap::from([("iris.fixture".into(), digest)]),
+        BTreeMap::from([(
+            "iris.fixture".into(),
+            crate::package::OfficialPin {
+                version: "1".into(),
+                content: digest,
+                archive: ring::digest::digest(&ring::digest::SHA256, &bundled_bytes)
+                    .as_ref()
+                    .try_into()
+                    .unwrap(),
+            },
+        )]),
     );
     installer
         .install_bundled(

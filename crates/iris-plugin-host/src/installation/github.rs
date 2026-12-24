@@ -1,10 +1,10 @@
 //! Same-origin GitHub plugin upgrade evaluation, capability/network escalation
 //! gating, and persistent GitHub update policy mutations.
 
-use iris_api::v2::{Capability, ErrorCode, MESSAGE_LIMIT};
+use iris_api::v2::{Capability, ErrorCode};
 use iris_base::rt::CancelToken;
 
-use super::{INSTALL_LOCK_TIMEOUT, Installed, Installer, Review};
+use super::{Installed, Installer, Review};
 use crate::{
     github::{GithubSourceRecord, is_strictly_newer_version},
     package::{Package, Provenance},
@@ -30,28 +30,22 @@ pub(crate) enum GithubUpgradeDecision {
 impl Installer {
     pub(crate) fn update_github_policy(
         &self,
-        id: &str,
+        expected: &Installed,
         auto_update: bool,
         unpin: bool,
     ) -> Result<Installed, ErrorCode> {
+        let id = &expected.plugin_id;
         if !iris_api::is_valid_id(id) {
             return Err(ErrorCode::InvalidArgument);
         }
         if self.is_bundled(id) {
             return Err(ErrorCode::Denied);
         }
-        let _lock = iris_core::fs_util::lock_file_with_timeout(
-            &self.root.join("install.lock"),
-            INSTALL_LOCK_TIMEOUT,
-        )
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::WouldBlock {
-                ErrorCode::Backpressure
-            } else {
-                ErrorCode::IoError
-            }
-        })?;
+        let _lock = self.lock_installation()?;
         let mut record = self.record(id)?.ok_or(ErrorCode::StaleHandle)?;
+        if !record.same_github_installation(expected) {
+            return Err(ErrorCode::StaleHandle);
+        }
         let Some(gh) = record.github.as_mut() else {
             return Err(ErrorCode::InvalidArgument);
         };
@@ -59,15 +53,7 @@ impl Installer {
             gh.pinned_tag = None;
         }
         gh.auto_update = auto_update;
-        let json = serde_json::to_vec(&record).map_err(|_| ErrorCode::Internal)?;
-        if json.len() > MESSAGE_LIMIT {
-            return Err(ErrorCode::QuotaExceeded);
-        }
-        iris_core::fs_util::atomic_write_private(
-            &self.root.join("installed").join(format!("{id}.json")),
-            &json,
-        )
-        .map_err(|_| ErrorCode::IoError)?;
+        self.write_record(&record)?;
         Ok(record)
     }
 
@@ -121,6 +107,12 @@ impl Installer {
             log::info!("Automatic update cancelled (policy changed): {plugin_id}");
             return Err((ErrorCode::Cancelled, None));
         }
+        let suspended = self
+            .suspended(&prior.installation_id, package.digest)
+            .map_err(|err| (err, None))?;
+        if suspended && !manual {
+            return Ok(GithubUpgradeDecision::UpToDate);
+        }
         let mut updated_github = prior_gh.as_ref().clone();
         updated_github.release_tag = github.release_tag;
         updated_github.archive_sha256 = github.archive_sha256;
@@ -150,7 +142,8 @@ impl Installer {
         let network_or_transfer_changed =
             escalation.network_changed || escalation.subtitle_transfer_changed;
 
-        if escalation.requires_review() {
+        // Checking manually is not consent to retry a failed update.
+        if suspended || escalation.requires_review() {
             let version = package.manifest.version.clone();
             drop(package);
             // Only build and retain a compiled Review when the user explicitly opened

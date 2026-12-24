@@ -315,6 +315,16 @@ pub(super) fn receive(
             HostCommand::ComponentState { .. } | HostCommand::ComponentResult { .. } => {
                 return Err(ErrorCode::Denied);
             }
+            HostCommand::SetSidebar {
+                panel: Some(ref panel),
+            } if panel.sections.iter().any(|s| {
+                let mut found = false;
+                crate::validation::visit_documents(&s.widgets, &mut |_, _, _| found = true);
+                found
+            }) =>
+            {
+                return Err(ErrorCode::Denied);
+            }
             c if surface(&c).is_some() => surfaces.push(c),
             _ if turn.is_some() => return Err(ErrorCode::Denied),
             _ => rest.push(c),

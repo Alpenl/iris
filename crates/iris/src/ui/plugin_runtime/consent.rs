@@ -245,13 +245,21 @@ fn render_identity_inheritance_card(
         )
     };
     if let Some(previous) = &review.previous {
+        if review.bundled_upgrade {
+            return Some(surface_card(6., t).child(consent_muted_line(
+                loc.pick(
+                    "官方内嵌插件将原地升级，保留已有设置、凭据和已确认的服务。",
+                    "This bundled plugin update keeps existing settings, credentials, and approved services.",
+                ).to_owned(), t,
+            )));
+        }
         let replace_line = match loc {
             UiLocale::ZhHans => format!(
-                "将替换已安装的 {}。默认创建新的私有存储身份。",
+                "将替换已安装的 {}。取消勾选会删除原有数据和凭据。",
                 previous.plugin_id
             ),
             UiLocale::En => format!(
-                "Replaces installed {}. Creates a new isolated storage identity by default.",
+                "Replaces installed {}. Leaving the box unchecked removes existing data and credentials.",
                 previous.plugin_id
             ),
         };
@@ -404,6 +412,12 @@ fn render_package_review_body(
         ));
     }
 
+    for panel in &review.manifest.dock_panels {
+        caps_box = caps_box.child(consent_line(
+            format!("  {} · {}", loc.pick("面板", "Panel"), panel.title),
+            t,
+        ));
+    }
     let mut body = div()
         .w_full()
         .min_w(px(0.))

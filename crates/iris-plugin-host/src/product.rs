@@ -429,12 +429,15 @@ fn make_hub_in(
     let bootstrap = include_bundled
         .then(super::official::Bootstrap::embedded)
         .transpose()?;
-    let installer = Installer::with_bundled(
+    let mut installer = Installer::with_bundled(
         packages,
         state_directory.clone(),
         resources.ledger.clone(),
         bootstrap.as_ref().map(|b| b.pins()).unwrap_or_default(),
     );
+    if include_bundled {
+        installer.recovery = super::official::recovery_pins()?;
+    }
     Hub::new(Config {
         installer,
         bootstrap,

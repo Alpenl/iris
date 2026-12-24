@@ -170,10 +170,10 @@ fn github_unreadable_manifest_requires_review_even_for_downgrade() {
 #[test]
 fn github_permission_review_preserves_policy_and_rejects_later_changes() {
     let mut rig = Rig::new();
-    rig.install(source());
+    let installed = rig.install(source());
     let prior = rig
         .installer
-        .update_github_policy("test.github", false, false)
+        .update_github_policy(&installed, false, false)
         .unwrap();
     let GithubUpgradeDecision::Escalated {
         review,
@@ -188,7 +188,7 @@ fn github_permission_review_preserves_policy_and_rejects_later_changes() {
     assert!(!review.github().unwrap().auto_update);
     assert_eq!(review.previous(), Some(&prior));
     rig.installer
-        .update_github_policy("test.github", true, false)
+        .update_github_policy(&prior, true, false)
         .unwrap();
     assert_eq!(
         review.approve_with_cleanup(
@@ -209,7 +209,7 @@ fn github_review_construction_cannot_pair_old_policy_with_new_previous() {
     // Deterministically interleave a policy write before Review rereads previous.
     let changed = rig
         .installer
-        .update_github_policy("test.github", false, false)
+        .update_github_policy(&prior, false, false)
         .unwrap();
     let mut review = Review::from_github(
         package("3.0.0", true),
@@ -365,4 +365,167 @@ fn github_upgrade_escalates_on_subtitle_transfer_change_and_allows_canonical_mat
         }
     ));
     assert_eq!(rig.installer.record("test.github").unwrap(), Some(*v3));
+}
+
+#[test]
+fn rollback_keeps_live_policy_and_isolates_only_the_failed_build() {
+    use crate::installation::{FaultStore, InitFailureCause, UpdateCommitState};
+    let mut rig = Rig::new();
+    let mut original = source();
+    original.release_tag = Some("v2.0.0".into());
+    original.archive_sha256 = Some("b".repeat(64));
+    original.pinned_tag = Some("v2.0.0".into());
+    let mut old = rig.install(original.clone());
+    let id = old.plugin_id.as_str();
+    let candidate = |version: &str| {
+        let wasm = wat::parse_str(
+            r#"(module
+            (memory (export "memory") 1 4)
+            (func (export "iris_abi_version") (result i32) i32.const 2)
+            (func (export "iris_alloc") (param i32) (result i32) i32.const 1024)
+            (func (export "iris_dealloc") (param i32 i32))
+            (func (export "iris_on_event") (param i32 i32) (result i64) i64.const 0))"#,
+        )
+        .unwrap();
+        let manifest = serde_json::json!({"id":id, "name":"GitHub","version":version,
+            "protocol":2,"abi":2,"entry":"plugin.wasm","api_version":iris_api::PLUGIN_API_VERSION});
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (path, bytes) in [
+            ("plugin.json", serde_json::to_vec(&manifest).unwrap()),
+            ("plugin.wasm", wasm),
+        ] {
+            zip.start_file(path, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(&bytes).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    };
+    let bytes = candidate("3.0.0");
+    let GithubUpgradeDecision::Applied { installed, .. } = rig.apply(bytes.clone(), true).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(installed.commit_state, UpdateCommitState::PendingFirstUse);
+    rig.installer
+        .update_github_policy(&installed, false, true)
+        .unwrap();
+    let faults = FaultStore::new(&rig.root);
+    faults
+        .record_init_failure(
+            &old.installation_id,
+            Some("3.0.0"),
+            installed.digest,
+            InitFailureCause::WasmFault(ErrorCode::Timeout),
+            true,
+        )
+        .unwrap();
+    let restored = rig
+        .installer
+        .rollback_failed_update(&installed)
+        .unwrap()
+        .unwrap();
+    original.auto_update = false;
+    original.pinned_tag = None;
+    old.github.as_mut().unwrap().pinned_tag = None;
+    assert_eq!(restored.github.as_deref(), Some(&original));
+    assert_eq!(restored.digest, old.digest);
+    rig.installer
+        .update_github_policy(&restored, true, false)
+        .unwrap();
+    assert!(matches!(
+        rig.apply(bytes.clone(), false),
+        Ok(GithubUpgradeDecision::UpToDate)
+    ));
+    assert_eq!(rig.installer.record(id).unwrap(), Some(old.clone()));
+    assert!(!rig.root.join("objects").join(&installed.object).exists());
+    let GithubUpgradeDecision::Escalated {
+        review: Some(review),
+        ..
+    } = rig.apply(bytes, true).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(rig.installer.record(id).unwrap(), Some(old.clone()));
+    let retried = review
+        .approve_with_cleanup(&mut rig.installer, BTreeSet::new(), true, |_| panic!())
+        .unwrap();
+    assert!(matches!(
+        rig.installer.load(&retried),
+        Err(ErrorCode::Denied)
+    ));
+    assert_eq!(retried.commit_state, UpdateCommitState::PendingFirstUse);
+    let json = serde_json::to_value(&retried).unwrap();
+    assert_eq!(json["commit_state"], "pending_first_use");
+    let suspended = faults
+        .version_state(&retried.installation_id, None, retried.digest)
+        .unwrap()
+        .unwrap();
+    assert!(suspended.suspended);
+    assert_eq!(suspended.consecutive_init_failures, 0);
+    assert_eq!(suspended.last_error, Some(ErrorCode::Timeout as i32));
+    let inventory = crate::installation::read_safe_mode_inventory_in(&rig.root);
+    assert!(inventory.plugins[0].fault_suspended);
+    assert_eq!(
+        inventory.plugins[0].commit_state,
+        Some(UpdateCommitState::PendingFirstUse)
+    );
+    let cold = Installer::new(
+        rig.root.clone(),
+        rig.root.join("state"),
+        rig.resources.ledger.clone(),
+    );
+    let scan = || cold.entries().unwrap().remove(0).record.unwrap();
+    assert_eq!(
+        scan(),
+        retried,
+        "approval survives a rescan before manual retry"
+    );
+    assert_eq!(cold.confirm_update(&retried), Err(ErrorCode::Denied));
+    let retried = cold.prepare_manual_retry(&retried, Some("3.0.0")).unwrap();
+    assert_eq!(retried.commit_state, UpdateCommitState::PendingFirstUse);
+    assert_eq!(scan(), retried);
+    assert!(rig.installer.load(&retried).is_ok());
+    faults
+        .record_init_failure(
+            &old.installation_id,
+            Some("3.0.0"),
+            retried.digest,
+            InitFailureCause::WasmFault(ErrorCode::Timeout),
+            true,
+        )
+        .unwrap();
+    // An exit between fault persistence and rollback must not strand the candidate.
+    cold.update_github_policy(&retried, false, false).unwrap();
+    old.github.as_mut().unwrap().auto_update = false;
+    assert_eq!(scan(), old);
+    assert_eq!(scan(), old);
+    assert_eq!(cold.load(&old).unwrap().digest, old.digest);
+    assert!(!rig.root.join("objects").join(&retried.object).exists());
+    cold.update_github_policy(&old, true, false).unwrap();
+    assert!(matches!(
+        rig.apply(candidate("3.0.1"), false),
+        Ok(GithubUpgradeDecision::Applied { .. })
+    ));
+}
+
+#[test]
+fn policy_write_is_bound_to_the_reviewed_installation_and_repository() {
+    let mut rig = Rig::new();
+    let installed = rig.install(source());
+    let mut changed = installed.clone();
+    changed.github.as_mut().unwrap().repo = "other".into();
+    assert_eq!(
+        rig.installer.update_github_policy(&changed, false, true),
+        Err(ErrorCode::StaleHandle)
+    );
+    let mut stale = installed.clone();
+    stale.installation_id = crate::installation::random_identity().unwrap();
+    assert_eq!(
+        rig.installer.update_github_policy(&stale, false, true),
+        Err(ErrorCode::StaleHandle)
+    );
+    assert_eq!(
+        rig.installer.record(&installed.plugin_id).unwrap().unwrap(),
+        installed
+    );
 }

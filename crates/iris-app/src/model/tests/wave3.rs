@@ -154,23 +154,41 @@ fn fixture_guest(marker: [u8; 4], reply: &[u8]) -> Vec<u8> {
 }
 
 fn make_dormant_wasm_zip(id: &str, command_id: &str, perms: &[&str]) -> Vec<u8> {
+    command_guest_zip(
+        id,
+        "0.0.1",
+        command_id,
+        perms,
+        "0.0.3",
+        serde_json::json!([]),
+        br#"{"ok":[{"command":"show_toast","message":"ran"}]}"#,
+    )
+}
+
+fn command_guest_zip(
+    id: &str,
+    version: &str,
+    command_id: &str,
+    perms: &[&str],
+    api_version: &str,
+    rules: serde_json::Value,
+    reply: &[u8],
+) -> Vec<u8> {
     let manifest = serde_json::json!({
         "id": id,
         "name": id,
-        "version": "0.0.1",
+        "version": version,
         "protocol": 2,
         "abi": 2,
-        "api_version": "0.0.3",
+        "api_version": api_version,
+        "auto_rules": rules,
         "entry": "plugin.wasm",
         "permissions": perms,
         "commands": [
             { "id": command_id, "title": "Run" }
         ]
     });
-    let wasm = fixture_guest(
-        *b"ping",
-        br#"{"ok":[{"command":"show_toast","message":"ran"}]}"#,
-    );
+    let wasm = fixture_guest(*b"ping", reply);
     let mut buf = std::io::Cursor::new(Vec::new());
     {
         let mut zip = zip::ZipWriter::new(&mut buf);
@@ -736,6 +754,82 @@ fn failed_decoration_keeps_the_approved_workbench_without_retrying_the_guest() {
     app.shutdown_plugins();
 }
 
+fn enable_speed_persistence(app: &mut AppModel<MockAppSession>, settings_file: &std::path::Path) {
+    app.workbench.settings.speed = Some(1.0);
+    app.settings().save_to(settings_file).unwrap();
+    app.workbench.preset_rt = iris_core::preset::PresetRuntime::new(
+        app.workbench.settings.clone(),
+        Some(settings_file.to_owned()),
+        iris_core::write_guard::WriteBlock::None,
+    );
+}
+
+#[test]
+fn shutdown_remembers_user_speed_after_another_media_automates_speed() {
+    let dir = TempAppDir::new("user-speed-after-media-switch");
+    let (mut app, file, _, _) = build_test_app_model(&dir, Rc::default());
+    enable_speed_persistence(&mut app, &file);
+    assert!(app.set_speed(1.4).0.error.is_none());
+    app.finish_media_open();
+    assert!(
+        app.apply_plugin_automation_command("vendor.auto-a", "rule", Command::SetSpeed(1.8))
+            .0
+            .is_applied()
+    );
+    assert_eq!(app.playback.effective_baseline_speed(), 1.4);
+    assert_eq!(app.playback.session().state().speed, 1.8);
+    app.persist_shutdown_state(None);
+    assert_eq!(Settings::load_from(&file).speed, Some(1.4));
+    app.shutdown_plugins();
+}
+
+#[test]
+fn failed_manual_takeover_keeps_the_hold_and_never_saves_the_boost() {
+    use crate::playback::HeldBoostKey;
+    use iris_core::settings::HoldSpeedBoostRate;
+    let dir = TempAppDir::new("held-baseline");
+    let (mut app, file, _, _) = build_test_app_model(&dir, Rc::default());
+    enable_speed_persistence(&mut app, &file);
+    app.playback.session_mut().state.speed = 1.;
+    app.playback.session_mut().state.paused = false;
+    let key = HeldBoostKey::from_parts("d", false, false, false, false);
+    app.playback
+        .on_hold_speed_boost_key_down(key, HoldSpeedBoostRate::Three);
+    assert_eq!(app.playback.session().state().speed, 3.);
+    app.playback.session_mut().fail_speed_submit = true;
+    assert!(app.set_speed(1.7).0.error.is_some());
+    assert!(app.playback.is_temporary_speed_boost_active());
+    assert_eq!(app.playback.effective_baseline_speed(), 1.);
+    assert!(
+        !app.playback_ownership()
+            .is_manual_takeover(ControlledStateKey::PlaybackSpeed)
+    );
+    app.playback.session_mut().fail_speed_submit = false;
+    assert!(app.playback.on_speed_boost_key_up("d").1.is_none());
+    assert_eq!(app.playback.session().state().speed, 1.);
+    app.persist_shutdown_state(None);
+    assert_eq!(Settings::load_from(&file).speed, Some(1.));
+    app.shutdown_plugins();
+}
+
+#[test]
+fn failed_speed_submission_after_cache_change_preserves_saved_speed() {
+    let dir = TempAppDir::new("speed-submit-error");
+    let (mut app, settings_file, _, _) = build_test_app_model(&dir, Rc::default());
+    enable_speed_persistence(&mut app, &settings_file);
+    app.playback.session_mut().state.speed = 1.0;
+    app.playback.session_mut().fail_speed_submit = true;
+    let (outcome, applied, _) =
+        app.apply_plugin_automation_command("vendor.auto", "study", Command::SetSpeed(1.75));
+    assert_eq!(outcome, AutomationOutcome::Failed);
+    assert!(applied.unwrap().error.is_some());
+    assert!(!app.playback.is_speed_owned_by_automation());
+    assert_eq!(app.playback.session().state().speed, 1.75);
+    app.persist_shutdown_state(None);
+    assert_eq!(Settings::load_from(&settings_file).speed, Some(1.0));
+    app.shutdown_plugins();
+}
+
 #[test]
 fn ownership_manual_same_value_takeover_conflict_shutdown_and_preset_stream_guard() {
     let dir = TempAppDir::new("wave3-ownership-guard");
@@ -743,15 +837,7 @@ fn ownership_manual_same_value_takeover_conflict_shutdown_and_preset_stream_guar
     let (mut app, settings_file, _, _) = build_test_app_model(&dir, trace);
     let now = Instant::now();
 
-    let mut seed = app.settings().clone();
-    seed.speed = Some(1.0);
-    seed.save_to(&settings_file).unwrap();
-    app.workbench.settings.speed = Some(1.0);
-    app.workbench.preset_rt = iris_core::preset::PresetRuntime::new(
-        app.workbench.settings.clone(),
-        Some(settings_file.clone()),
-        iris_core::write_guard::WriteBlock::None,
-    );
+    enable_speed_persistence(&mut app, &settings_file);
 
     // 1. Plugin A automation applies speed 1.5x.
     let (out_a, pb_a, notice_a) =
@@ -774,6 +860,10 @@ fn ownership_manual_same_value_takeover_conflict_shutdown_and_preset_stream_guar
     assert!(notice_b.is_some());
     assert_eq!(app.playback.session().state().speed, 1.5);
 
+    let stale = app
+        .playback
+        .pending_automation_id(ControlledStateKey::PlaybackSpeed)
+        .unwrap();
     // 4. User manually selects 1.5x (EXACT same numeric value as automation!) -> manual takeover!
     let (out_manual, wb_manual) = app.set_speed(1.5);
     assert!(out_manual.error.is_none());
@@ -795,9 +885,23 @@ fn ownership_manual_same_value_takeover_conflict_shutdown_and_preset_stream_guar
     app.persist_shutdown_state(None);
     assert_eq!(Settings::load_from(&settings_file).speed, Some(1.5));
 
-    // 5. Conflict resolution persists across media change.
+    // 5. A stale decision cannot undo takeover. A fresh conflict can be
+    // resolved once, applying the selected command and remembering its author.
     let winner = AutomationOwner::new("vendor.auto-b", "podcast");
-    app.resolve_automation_conflict(ControlledStateKey::PlaybackSpeed, winner.clone());
+    let key = ControlledStateKey::PlaybackSpeed;
+    app.resolve_automation_conflict(key, stale, winner.clone())
+        .unwrap();
+    assert!(app.playback_ownership().is_manual_takeover(key));
+    app.finish_media_open();
+    app.apply_plugin_automation_command("vendor.auto-a", "anime", Command::SetSpeed(1.5));
+    app.apply_plugin_automation_command("vendor.auto-b", "podcast", Command::SetSpeed(2.0));
+    app.resolve_automation_conflict(
+        key,
+        app.playback.pending_automation_id(key).unwrap(),
+        winner.clone(),
+    )
+    .unwrap();
+    assert_eq!(app.playback.session().state().speed, 2.0);
     app.finish_media_open();
     assert_eq!(
         app.playback_ownership()
@@ -1367,5 +1471,187 @@ fn custom_workbench_bar_drag_auto_cancels_on_playback_stopped_and_media_open() {
         "finish_media_open must cancel active bar_drag"
     );
 
+    app.shutdown_plugins();
+}
+
+#[test]
+fn wasm_speed_release_restores_user_speed_before_shutdown() {
+    let dir = TempAppDir::new("speed-release");
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let (mut app, settings_file, _, _) = build_test_app_model(&dir, trace);
+    let now = Instant::now();
+
+    enable_speed_persistence(&mut app, &settings_file);
+
+    let wasm_zip = command_guest_zip(
+        "vendor.auto-rel",
+        "0.0.1",
+        "ping",
+        &["control_playback", "read_state"],
+        iris_api::PLUGIN_API_VERSION,
+        serde_json::json!([
+            {"id":"study","title":"Study","controls":["playback_speed"],"default_enabled":false},
+            {"id":"podcast","title":"Podcast","controls":["playback_speed"],"default_enabled":true}
+        ]),
+        br#"{"ok":[{"command":"apply_auto_rule","rule_id":"podcast","value":{"command":"set_speed","speed":1.5}}]}"#,
+    );
+    let pkg = dir.join("vendor.auto-rel.irisplugin");
+    std::fs::write(&pkg, wasm_zip).unwrap();
+    let _ = app.review_plugin_package(pkg);
+    wait_until_app("auto-rel review ready", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins().review_summary().is_some()
+    });
+    let _ = app.approve_host_consent();
+    wait_until_app("auto-rel installed", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins()
+            .list()
+            .iter()
+            .any(|p| p.id == "vendor.auto-rel" && p.enabled)
+    });
+
+    app.playback.session_mut().state.speed = 1.0;
+    let _ = app.invoke_plugin_command("vendor.auto-rel", "ping", Instant::now());
+    wait_until_app("plugin speed", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.playback.session().state().speed == 1.5
+    });
+
+    assert!(app.playback_ownership().is_speed_owned_by_automation());
+    let (installation, digest) = app.plugins().plugin_identity("vendor.auto-rel").unwrap();
+    assert_eq!(
+        app.playback_ownership()
+            .active_owner(ControlledStateKey::PlaybackSpeed),
+        Some(
+            &AutomationOwner::new("vendor.auto-rel", "podcast")
+                .for_installation(installation, digest)
+        )
+    );
+    // Saving during and after the override must preserve the user baseline.
+    app.persist_shutdown_state(None);
+    assert_eq!(Settings::load_from(&settings_file).speed, Some(1.0));
+
+    let _ = app.toggle_plugin_enabled("vendor.auto-rel", false, now);
+    assert!(!app.playback_ownership().is_speed_owned_by_automation());
+    app.persist_shutdown_state(None);
+    assert_eq!(app.playback.session().state().speed, 1.0);
+    let actual = Settings::load_from(&settings_file).speed;
+    app.shutdown_plugins();
+    assert_eq!(actual, Some(1.0), "saved speed after disabling the plugin");
+}
+
+fn install_automation_guest(
+    app: &mut AppModel<MockAppSession>,
+    dir: &TempAppDir,
+    id: &str,
+    version: &str,
+    zip: Vec<u8>,
+) {
+    let pkg = dir.join(&format!("{id}.irisplugin"));
+    std::fs::write(&pkg, zip).unwrap();
+    let _ = app.review_plugin_package(pkg);
+    wait_until_app("automation review", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins().review_summary().is_some()
+    });
+    let _ = app.approve_host_consent();
+    wait_until_app("automation install", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins().list().iter().any(|p| {
+            p.id == id && p.enabled && p.manifest.as_ref().is_some_and(|m| m.version == version)
+        })
+    });
+}
+
+#[test]
+fn plain_playback_commands_belong_to_the_plugin_even_with_overlapping_rules() {
+    for api_version in ["0.0.3", "0.1.1", iris_api::PLUGIN_API_VERSION] {
+        let dir = TempAppDir::new("plain-control");
+        let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+        let id = "vendor.plain";
+        let zip = command_guest_zip(
+            id,
+            "0.0.1",
+            "ping",
+            &["control_playback"],
+            api_version,
+            serde_json::json!([
+                {"id":"default","title":"First","controls":["playback_speed"]},
+                {"id":"second","title":"Second","controls":["playback_speed"]}
+            ]),
+            br#"{"ok":[{"command":"set_speed","speed":1.25}]}"#,
+        );
+        install_automation_guest(&mut app, &dir, id, "0.0.1", zip);
+        app.playback.session_mut().state.speed = 1.1;
+        let _ = app.invoke_plugin_command(id, "ping", Instant::now());
+        wait_until_app("plain speed", || {
+            let _ = app.poll_plugins(Instant::now());
+            app.playback.session().state().speed == 1.25
+        });
+        let active = app
+            .playback_ownership()
+            .active_owner(ControlledStateKey::PlaybackSpeed)
+            .unwrap();
+        assert_eq!(active.plugin_id, id);
+        assert_eq!(active.rule_id, None);
+        assert!(active.installation.is_some());
+        let _ = app.toggle_plugin_enabled(id, false, Instant::now());
+        assert_eq!(app.playback.session().state().speed, 1.1);
+        app.shutdown_plugins();
+    }
+}
+
+#[test]
+fn wasm_conflict_commits_winner_and_package_replacement_revokes_old_authority() {
+    let dir = TempAppDir::new("replace-rule");
+    let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+    let id = "vendor.speed";
+    let key = ControlledStateKey::PlaybackSpeed;
+    let zip = command_guest_zip(id, "0.0.1", "ping", &["control_playback"], iris_api::PLUGIN_API_VERSION,
+        serde_json::json!([
+            {"id":"study","title":"Study","controls":["playback_speed"]},
+            {"id":"talk","title":"Talk","controls":["playback_speed"]}
+        ]),
+        br#"{"ok":[{"command":"apply_auto_rule","rule_id":"study","value":{"command":"set_speed","speed":1.5}},{"command":"apply_auto_rule","rule_id":"talk","value":{"command":"set_speed","speed":2.0}}]}"#);
+    install_automation_guest(&mut app, &dir, id, "0.0.1", zip);
+    app.playback.session_mut().state.speed = 1.1;
+    let _ = app.invoke_plugin_command(id, "ping", Instant::now());
+    let mut winner = None;
+    wait_until_app("conflicting rules", || {
+        let (batch, _) = app.poll_plugins(Instant::now());
+        winner = batch.effects.into_iter().find_map(|e| match e {
+            PluginSideEffect::AutomationConflict {
+                request,
+                challenger,
+                ..
+            } => Some((request, challenger)),
+            _ => None,
+        });
+        winner.is_some()
+    });
+    assert_eq!(app.playback.session().state().speed, 1.5);
+    let (request, winner) = winner.unwrap();
+    app.resolve_automation_conflict(key, request, winner.clone())
+        .unwrap();
+    assert_eq!(app.playback.session().state().speed, 2.);
+    assert_eq!(app.playback_ownership().active_owner(key), Some(&winner));
+    assert_eq!(app.playback_ownership().preferred_owner(key), Some(&winner));
+    let zip = command_guest_zip(
+        id,
+        "0.0.2",
+        "ping",
+        &["notifications"],
+        iris_api::PLUGIN_API_VERSION,
+        serde_json::json!([]),
+        br#"{"ok":[]}"#,
+    );
+    install_automation_guest(&mut app, &dir, id, "0.0.2", zip);
+    assert_eq!(app.playback_ownership().active_owner(key), None);
+    assert_eq!(app.playback_ownership().preferred_owner(key), None);
+    assert_eq!(app.playback.session().state().speed, 1.1);
+    app.resolve_automation_conflict(key, request, winner)
+        .unwrap();
+    assert_eq!(app.playback.session().state().speed, 1.1);
     app.shutdown_plugins();
 }

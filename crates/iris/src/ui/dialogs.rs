@@ -227,6 +227,10 @@ impl WindowShell {
             ]
         } else if self.is_active_plugin_modal_inline() && !self.overlays.has_menu_or_modal() {
             modal_targets(self)
+        } else if let Some(key) = self.text_inputs.active_form_key.as_ref()
+            && self.panel_key_visible(key)
+        {
+            self.panel_tab_targets(key)
         } else {
             Vec::new()
         };

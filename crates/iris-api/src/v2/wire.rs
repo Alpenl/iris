@@ -135,6 +135,43 @@ pub enum HostEvent<T> {
         value: Option<String>,
         snapshot: Option<PlaybackSnapshot>,
     },
+    DockPanelOpened {
+        panel_id: String,
+        mount_id: Id,
+    },
+    DockPanelClosed {
+        mount_id: Id,
+    },
+    DockPanelAction {
+        mount_id: Id,
+        revision: WireU64,
+        id: String,
+        value: Option<String>,
+        snapshot: Option<PlaybackSnapshot>,
+        editor: Option<crate::EditorTarget>,
+    },
+    TextAreaReady {
+        session_id: Id,
+        surface: crate::TextSurface,
+        field_id: String,
+        document_id: String,
+    },
+    TextAreaSubmit {
+        session_id: Id,
+        delivery_id: Id,
+        revision: WireU64,
+        cause: crate::TextSubmitCause,
+        text_blob: Id,
+    },
+    TextAreaWriteResult {
+        session_id: Id,
+        request_id: Id,
+        revision: WireU64,
+        result: crate::TextWriteResult,
+    },
+    TextAreaClosed {
+        session_id: Id,
+    },
     ModalSubmit {
         id: String,
         values: BTreeMap<String, String>,
@@ -345,6 +382,39 @@ pub enum LogLevel {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AutoRuleValue {
+    SetSpeed { speed: f64 },
+    SetAspect { mode: AspectMode },
+    CycleAspect,
+    SelectSubtitleTrack { id: Option<i64> },
+    SelectSecondarySubtitleTrack { id: Option<i64> },
+    ToggleSubtitles,
+    ToggleSecondarySubtitles,
+    SetDeinterlace { mode: DeinterlaceMode },
+    SetAudioEqPreset { preset: AudioEqPreset },
+}
+
+impl AutoRuleValue {
+    /// Reuse the ordinary playback command's argument validation and dispatch.
+    pub fn command(&self) -> HostCommand {
+        match *self {
+            Self::SetSpeed { speed } => HostCommand::SetSpeed { speed },
+            Self::SetAspect { mode } => HostCommand::SetAspect { mode },
+            Self::CycleAspect => HostCommand::CycleAspect,
+            Self::SelectSubtitleTrack { id } => HostCommand::SelectSubtitleTrack { id },
+            Self::SelectSecondarySubtitleTrack { id } => {
+                HostCommand::SelectSecondarySubtitleTrack { id }
+            }
+            Self::ToggleSubtitles => HostCommand::ToggleSubtitles,
+            Self::ToggleSecondarySubtitles => HostCommand::ToggleSecondarySubtitles,
+            Self::SetDeinterlace { mode } => HostCommand::SetDeinterlace { mode },
+            Self::SetAudioEqPreset { preset } => HostCommand::SetAudioEqPreset { preset },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HostCommand {
     CollectionBatch {
         batch: crate::content::CollectionBatch,
@@ -370,6 +440,11 @@ pub enum HostCommand {
         use_id: Id,
         revision: WireU64,
         values: BTreeMap<String, ComponentValue>,
+    },
+    /// Apply one controlled change with explicit authorship. Requires API 0.1.4.
+    ApplyAutoRule {
+        rule_id: String,
+        value: AutoRuleValue,
     },
     TogglePlayback,
     SetPaused {
@@ -502,6 +577,29 @@ pub enum HostCommand {
     },
     ShowOsd {
         message: String,
+    },
+    OpenDockPanel {
+        panel_id: String,
+    },
+    SetDockPanel {
+        mount_id: Id,
+        revision: WireU64,
+        widgets: Vec<crate::Widget>,
+    },
+    CloseDockPanel {
+        mount_id: Id,
+    },
+    WriteTextArea {
+        session_id: Id,
+        request_id: Id,
+        base_revision: WireU64,
+        edit: crate::TextEdit,
+    },
+    ResolveTextAreaSubmit {
+        session_id: Id,
+        delivery_id: Id,
+        revision: WireU64,
+        outcome: crate::TextSubmitOutcome,
     },
     SetSidebar {
         panel: Option<Box<SidebarPanel>>,
@@ -736,6 +834,7 @@ impl HostCommand {
             | Self::SelectChapter { .. }
             | Self::SubSeekPrev
             | Self::SubSeekNext
+            | Self::ApplyAutoRule { .. }
             | Self::SetSpeed { .. }
             | Self::SetVolume { .. }
             | Self::ToggleMute
@@ -772,6 +871,12 @@ impl HostCommand {
             | Self::SetQueueOrder { .. } => grants.contains(&Capability::ControlPlayback),
             Self::ShowToast { .. } | Self::ShowOsd { .. } => {
                 grants.contains(&Capability::Notifications)
+            }
+            Self::OpenDockPanel { .. }
+            | Self::SetDockPanel { .. }
+            | Self::CloseDockPanel { .. } => grants.contains(&Capability::UiDockPanel),
+            Self::WriteTextArea { .. } | Self::ResolveTextAreaSubmit { .. } => {
+                grants.contains(&Capability::UiDockPanel) || grants.contains(&Capability::UiSidebar)
             }
             Self::ContentResult { .. } => {
                 grants.contains(&Capability::UiSidebar) || grants.contains(&Capability::UiModal)
@@ -842,6 +947,7 @@ impl HostCommand {
                     }
                 }
             },
+            Self::WriteTextArea { edit, .. } => out.push(edit.blob()),
             Self::UpdateStreamContext { context, .. } => out.push(context.blob),
             Self::UpdateManifest { document, .. } => out.push(*document),
             Self::SetTimedOverlay { cues, .. } | Self::AppendTimedCues { cues, .. } => {
@@ -867,6 +973,7 @@ impl HostCommand {
             | Self::SelectChapter { .. }
             | Self::SubSeekPrev
             | Self::SubSeekNext
+            | Self::ApplyAutoRule { .. }
             | Self::SetSpeed { .. }
             | Self::SetVolume { .. }
             | Self::ToggleMute
@@ -907,6 +1014,10 @@ impl HostCommand {
             | Self::SwitchVariant { .. }
             | Self::ShowToast { .. }
             | Self::ShowOsd { .. }
+            | Self::OpenDockPanel { .. }
+            | Self::SetDockPanel { .. }
+            | Self::CloseDockPanel { .. }
+            | Self::ResolveTextAreaSubmit { .. }
             | Self::CollectionBatch { .. }
             | Self::CollectionChanged { .. }
             | Self::CollectionError { .. }
@@ -947,6 +1058,20 @@ mod tests {
     use super::HostCommand;
     use crate::v2::{Capability, Id, stream::ManifestFormat};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn automation_commands_are_typed_and_require_playback_control() {
+        let wire = r#"{"command":"apply_auto_rule","rule_id":"podcast","value":{"command":"set_speed","speed":1.5}}"#;
+        let command: HostCommand = serde_json::from_str(wire).unwrap();
+        assert_eq!(serde_json::to_string(&command).unwrap(), wire);
+        assert!(!command.authorized(&BTreeSet::new()));
+        assert!(command.authorized(&BTreeSet::from([Capability::ControlPlayback])));
+        for invalid in ["apply_auto_rule", "take_screenshot", "set_volume"] {
+            assert!(
+                serde_json::from_str::<HostCommand>(&wire.replace("set_speed", invalid)).is_err()
+            );
+        }
+    }
 
     #[test]
     fn host_command_authorization_handles_ws_origin_and_url_resolver() {

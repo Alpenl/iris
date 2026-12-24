@@ -9,9 +9,11 @@ use anyhow::{Result, anyhow};
 use futures::channel::mpsc::UnboundedReceiver;
 use iris_core::library::{self, Kind};
 use iris_core::locale::UiLocale;
-use iris_core::ownership::{AutomationOwner, ControlledStateKey, SessionOwnership};
+use iris_core::ownership::{
+    AutomationOutcome, AutomationOwner, ControlledStateKey, SessionOwnership,
+};
 use iris_core::player::{
-    AudioDevice, MediaStats, PlaybackState, Session, SessionUpdate, TrackKind,
+    AudioDevice, Command, MediaStats, PlaybackState, Session, SessionUpdate, TrackKind,
 };
 use iris_core::settings::{HoldSpeedBoostRate, MAX_SPEED, MIN_SPEED};
 
@@ -23,6 +25,126 @@ use super::view::{PlaybackView, ReadableSubtitleTrack};
 pub const STATS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 pub const NOW_PLAYING_MIN_INTERVAL: Duration = Duration::from_secs(2);
 pub const VOLUME_ANNOUNCE_WINDOW: Duration = Duration::from_secs(1);
+
+struct PendingAutomation {
+    id: u64,
+    active: AutomationOwner,
+    challenger: AutomationOwner,
+    command: Command,
+}
+
+#[derive(Default)]
+struct AutomationRequests {
+    sequence: u64,
+    conflicts: BTreeMap<ControlledStateKey, PendingAutomation>,
+    // Staged speed ownership is visible to arbitration only. The active
+    // owner and preference stay unchanged until the player accepts the speed.
+    held_speed: Option<(f64, SessionOwnership)>,
+}
+
+const SPEED: ControlledStateKey = ControlledStateKey::PlaybackSpeed;
+
+impl AutomationRequests {
+    fn invalidate_replaced_owner(&mut self, key: ControlledStateKey, next: &SessionOwnership) {
+        if self
+            .conflicts
+            .get(&key)
+            .is_some_and(|p| next.active_owner(key) != Some(&p.active))
+        {
+            self.conflicts.remove(&key);
+        }
+    }
+
+    fn candidate(&self, current: &SessionOwnership, key: ControlledStateKey) -> SessionOwnership {
+        let mut next = current.clone();
+        if key == SPEED
+            && let Some((_, staged)) = &self.held_speed
+        {
+            next.commit_key_from(SPEED, staged);
+        }
+        next
+    }
+}
+
+pub struct AutomationContext<'a> {
+    ownership: &'a mut SessionOwnership,
+    boost: &'a TemporarySpeedBoost,
+    baseline: &'a mut Option<f64>,
+    requests: &'a mut AutomationRequests,
+}
+
+impl AutomationContext<'_> {
+    pub(crate) fn conflict_id(&self, key: ControlledStateKey) -> u64 {
+        self.requests.conflicts[&key].id
+    }
+
+    pub(crate) fn apply<S: SessionPort>(
+        &mut self,
+        session: &mut S,
+        owner: AutomationOwner,
+        key: ControlledStateKey,
+        command: Command,
+    ) -> (AutomationOutcome, Result<()>) {
+        let mut candidate = self.requests.candidate(self.ownership, key);
+        let outcome = candidate.request_automation(key, owner);
+        match &outcome {
+            AutomationOutcome::ConflictPending {
+                active_owner,
+                challenger,
+            } => {
+                self.requests.sequence = self
+                    .requests
+                    .sequence
+                    .checked_add(1)
+                    .expect("automation request id exhausted");
+                self.requests.conflicts.insert(
+                    key,
+                    PendingAutomation {
+                        id: self.requests.sequence,
+                        active: active_owner.clone(),
+                        challenger: challenger.clone(),
+                        command,
+                    },
+                );
+            }
+            AutomationOutcome::Applied => {
+                return match self.commit(session, key, candidate, command) {
+                    Ok(status) => (status, Ok(())),
+                    Err(err) => (AutomationOutcome::Failed, Err(err)),
+                };
+            }
+            _ => {}
+        }
+        (outcome, Ok(()))
+    }
+
+    fn commit<S: SessionPort>(
+        &mut self,
+        session: &mut S,
+        key: ControlledStateKey,
+        candidate: SessionOwnership,
+        command: Command,
+    ) -> Result<AutomationOutcome> {
+        if let Command::SetSpeed(speed) = command {
+            if !speed.is_finite() {
+                return Err(anyhow!("invalid automation speed"));
+            }
+            let speed = speed.clamp(MIN_SPEED, MAX_SPEED);
+            if self.boost.is_active() {
+                self.requests.invalidate_replaced_owner(key, &candidate);
+                self.requests.held_speed = Some((speed, candidate));
+                return Ok(AutomationOutcome::Deferred);
+            }
+            self.baseline.get_or_insert(session.state().speed);
+            session.execute(Command::SetSpeed(speed))?;
+        } else {
+            session.execute(command)?;
+        }
+        self.requests.invalidate_replaced_owner(key, &candidate);
+        *self.ownership = candidate;
+        Ok(AutomationOutcome::Applied)
+    }
+}
 
 /// Concrete window playback controller backed by [`iris_core::player::Session`].
 pub type PlaybackController = PlaybackOrchestrator<Session>;
@@ -331,12 +453,20 @@ pub struct PlaybackOrchestrator<S = Session> {
     pub(super) subtitle_track_revisions: BTreeMap<i64, u64>,
     pub(super) subtitle_revision_seq: u64,
     pub(super) ownership: SessionOwnership,
+    // Keep the baseline until explicit takeover. mpv may report the old override
+    // for several ticks after restoration, including the last tick before shutdown.
+    speed_before_automation: Option<f64>,
+    requests: AutomationRequests,
     pub(super) playback_claim: PlaybackClaimState,
     pub(super) seek_progress_flush: SeekProgressFlush,
     pub(super) pending_screenshot_clipboard: BTreeMap<u64, bool>,
 }
 
 impl PlaybackOrchestrator<Session> {
+    pub fn frame_capture(&self) -> iris_core::player::FrameCapture {
+        self.session.frame_capture()
+    }
+
     /// Initializes a window-bound `PlaybackController` and extracts its single `SessionUpdate` stream.
     pub fn open_window(
         session: Session,
@@ -384,6 +514,8 @@ impl<S> PlaybackOrchestrator<S> {
             subtitle_track_revisions: BTreeMap::new(),
             subtitle_revision_seq: 1,
             ownership: SessionOwnership::new(),
+            speed_before_automation: None,
+            requests: AutomationRequests::default(),
             playback_claim: PlaybackClaimState::Active,
             seek_progress_flush: SeekProgressFlush::Idle,
             pending_screenshot_clipboard: BTreeMap::new(),
@@ -409,10 +541,6 @@ impl<S> PlaybackOrchestrator<S> {
 
     pub fn ownership(&self) -> &SessionOwnership {
         &self.ownership
-    }
-
-    pub fn ownership_mut(&mut self) -> &mut SessionOwnership {
-        &mut self.ownership
     }
 
     pub fn is_speed_owned_by_automation(&self) -> bool {
@@ -453,24 +581,34 @@ impl<S> PlaybackOrchestrator<S> {
         self.temp_speed_boost.hold_right_key()
     }
 
+    fn manual_takeover(&mut self, key: ControlledStateKey) {
+        self.requests.conflicts.remove(&key);
+        if key == SPEED {
+            self.temp_speed_boost
+                .cancel(super::SpeedBoostCancelReason::SupersededByExplicitSpeedChange);
+            self.requests.held_speed = None;
+            self.speed_before_automation = None;
+        }
+    }
+
     pub fn record_user_ownership(&mut self, key: ControlledStateKey) {
+        self.manual_takeover(key);
         self.ownership.record_user_change(key);
     }
 
     pub fn record_preset_ownership(&mut self, key: ControlledStateKey) {
+        self.manual_takeover(key);
         self.ownership.record_preset_change(key);
     }
 
-    pub fn resolve_automation_conflict(
-        &mut self,
-        key: ControlledStateKey,
-        chosen_owner: AutomationOwner,
-    ) {
-        self.ownership.resolve_conflict(key, chosen_owner);
+    pub fn pending_automation_id(&self, key: ControlledStateKey) -> Option<u64> {
+        self.requests.conflicts.get(&key).map(|p| p.id)
     }
 
-    pub fn release_automation_owner(&mut self, plugin_id: &str) -> Vec<ControlledStateKey> {
-        self.ownership.release_owner(plugin_id)
+    pub fn cancel_automation_conflict(&mut self, key: ControlledStateKey, id: u64) {
+        if self.pending_automation_id(key) == Some(id) {
+            self.requests.conflicts.remove(&key);
+        }
     }
 
     pub fn subtitle_track_revision(&self, track_id: i64) -> u64 {
@@ -487,8 +625,16 @@ impl<S> PlaybackOrchestrator<S> {
         next
     }
 
-    pub(crate) fn session_and_ownership_mut(&mut self) -> (&mut S, &mut SessionOwnership) {
-        (&mut self.session, &mut self.ownership)
+    pub(crate) fn session_and_ownership_mut(&mut self) -> (&mut S, AutomationContext<'_>) {
+        (
+            &mut self.session,
+            AutomationContext {
+                ownership: &mut self.ownership,
+                boost: &self.temp_speed_boost,
+                baseline: &mut self.speed_before_automation,
+                requests: &mut self.requests,
+            },
+        )
     }
 
     pub fn set_locale(&mut self, locale: UiLocale) {
@@ -626,6 +772,106 @@ impl<S> PlaybackOrchestrator<S> {
 }
 
 impl<S: SessionPort> PlaybackOrchestrator<S> {
+    pub fn resolve_automation_conflict(
+        &mut self,
+        key: ControlledStateKey,
+        id: u64,
+        winner: AutomationOwner,
+    ) -> Result<()> {
+        let Some(pending) = self.requests.conflicts.get(&key) else {
+            return Ok(());
+        };
+        let mut candidate = self.requests.candidate(&self.ownership, key);
+        if pending.id != id
+            || candidate.active_owner(key) != Some(&pending.active)
+            || (winner != pending.active && winner != pending.challenger)
+        {
+            return Ok(());
+        }
+        let pending = self.requests.conflicts.remove(&key).unwrap();
+        candidate.resolve_conflict(key, winner.clone());
+        if winner == pending.active {
+            if key == SPEED
+                && let Some((_, staged)) = &mut self.requests.held_speed
+            {
+                *staged = candidate;
+            } else {
+                self.ownership = candidate;
+            }
+            return Ok(());
+        }
+        let (session, mut automation) = self.session_and_ownership_mut();
+        automation
+            .commit(session, key, candidate, pending.command)
+            .map(|_| ())
+    }
+
+    /// End a hold by submitting the staged target, falling back to the
+    /// previously accepted speed if submission fails. Preserve the baseline
+    /// even when the player also rejects the restore.
+    pub(super) fn finish_speed_hold(&mut self, restore: f64) -> Result<()> {
+        let mut failure = None;
+        if let Some((speed, staged)) = self.requests.held_speed.take() {
+            self.speed_before_automation.get_or_insert(restore);
+            match self.session.execute(Command::SetSpeed(speed)) {
+                Ok(()) => {
+                    self.ownership.commit_key_from(SPEED, &staged);
+                    return Ok(());
+                }
+                Err(err) => {
+                    self.requests.conflicts.remove(&SPEED);
+                    failure = Some(err);
+                }
+            }
+        }
+        if let Err(err) = self.session.execute(Command::SetSpeed(restore)) {
+            self.speed_before_automation.get_or_insert(restore);
+            return Err(err);
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    pub fn release_automation_owner(&mut self, plugin_id: &str) -> Vec<ControlledStateKey> {
+        self.retain_automation_owners(|_, owner| owner.plugin_id != plugin_id)
+    }
+
+    pub(crate) fn retain_automation_owners(
+        &mut self,
+        valid: impl Fn(ControlledStateKey, &AutomationOwner) -> bool,
+    ) -> Vec<ControlledStateKey> {
+        let released = self.ownership.retain_owners(&valid);
+        if let Some((_, staged)) = &mut self.requests.held_speed
+            && staged.retain_owners(&valid).contains(&SPEED)
+        {
+            self.requests.held_speed = None;
+        }
+        self.requests
+            .conflicts
+            .retain(|&key, p| valid(key, &p.active) && valid(key, &p.challenger));
+        if released.contains(&ControlledStateKey::PlaybackSpeed) {
+            self.restore_automation_speed();
+        }
+        released
+    }
+
+    fn restore_automation_speed(&mut self) {
+        if let Some(speed) = self.speed_before_automation
+            && !self.temp_speed_boost.update_pre_boost_speed(speed)
+            && self.session.state().speed != speed
+            && let Err(err) = self.session.execute(Command::SetSpeed(speed))
+        {
+            log::warn!("restoring playback speed failed: {err:#}");
+        }
+    }
+
+    pub(super) fn reset_media_ownership(&mut self) {
+        self.requests.conflicts.clear();
+        self.requests.held_speed = None;
+        // A previous release can have failed after dropping the owner's grant.
+        self.restore_automation_speed();
+        self.ownership.on_media_changed();
+    }
+
     /// Read-only, non-blocking view of the session for renderers.
     pub fn view(&self) -> PlaybackView<'_, S> {
         self.view_with_privacy(self.privacy_mode)
@@ -707,10 +953,10 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.is_actively_playing() && !self.session.state().is_live
     }
 
-    /// Returns the baseline playback speed excluding any active temporary hold-to-boost override.
+    /// User/preset speed without transient automation or hold-to-boost overrides.
     pub fn effective_baseline_speed(&self) -> f64 {
-        self.temp_speed_boost
-            .pre_boost_speed()
+        self.speed_before_automation
+            .or_else(|| self.temp_speed_boost.pre_boost_speed())
             .unwrap_or(self.session.state().speed)
     }
 

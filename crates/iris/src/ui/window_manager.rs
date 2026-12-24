@@ -464,6 +464,42 @@ impl WindowManager {
         let Some(mru) = windows.first() else {
             return DebugControlOutcome::None;
         };
+        if let Some(args) = trimmed.strip_prefix("panel-window ")
+            && platform::is_disposable_devtools_profile(|key| std::env::var_os(key).is_some())
+            && let Some((id, command)) = args.split_once(' ')
+        {
+            let Some(handle) = mru
+                .shell
+                .upgrade()
+                .and_then(|s| s.read(cx).panel_window_handle(id, cx))
+            else {
+                eprintln!("[iris/control] panel-window missing");
+                return DebugControlOutcome::None;
+            };
+            if let Some(k) = command.strip_prefix("key ") {
+                let handled = cx
+                    .update_window(handle, |_, window, cx| {
+                        gpui::Keystroke::parse_with_os(k, cx.platform_info().os)
+                            .is_ok_and(|k| window.dispatch_keystroke(k, cx))
+                    })
+                    .unwrap_or(false);
+                eprintln!("[iris/control] panel-window key {handled}");
+            } else if let Some((action, x, y)) = parse_mouse_command(command) {
+                let send = cx
+                    .update_window(handle, |_, w, cx| {
+                        platform::synth_mouse(w, cx, action, x as f64, y as f64)
+                    })
+                    .ok()
+                    .flatten();
+                return DebugControlOutcome::DeferNative(Box::new(move || {
+                    eprintln!(
+                        "[iris/control] panel-window pointer {}",
+                        send.is_some_and(|f| f())
+                    )
+                }));
+            }
+            return DebugControlOutcome::None;
+        }
         if let Some(arg) = trimmed.strip_prefix("key ") {
             let arg = arg.trim().to_string();
             // Dispatch may borrow IrisWindow again through its action handlers.

@@ -969,21 +969,8 @@ impl<S: SessionPort> AppModel<S> {
         let workbench = self
             .workbench
             .finish_appearance_reset(Some(reverted_tr.clone()));
-        self.sync_last_non_loop_on_eof();
-        let active_settings = self.workbench.settings.clone();
-        self.playback.session_mut().apply_settings(&active_settings);
-        if let Some(speed) = reverted_tr.speed {
-            let _ = self.playback.supersede_temporary_speed_boost();
-            let _ = self
-                .playback
-                .session_mut()
-                .execute(Command::SetSpeed(speed));
-        }
-        if let Some(aspect) = reverted_tr.aspect {
-            let _ = self
-                .playback
-                .session_mut()
-                .execute(Command::SetAspect(aspect));
+        for err in self.apply_preset_playback(&reverted_tr) {
+            log::warn!("restoring preset playback settings failed: {err:#}");
         }
         if reverted_tr.restore_local_source && !self.catalog.active_source().is_local() {
             plugin_outcome.merge(self.browse_local_source());

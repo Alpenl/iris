@@ -8,7 +8,7 @@ use iris_core::vault::CredentialVault;
 use serde_json::json;
 use std::{
     collections::BTreeSet,
-    io::{Cursor, Read, Write},
+    io::{Cursor, Write},
     path::PathBuf,
     sync::Arc,
 };
@@ -31,47 +31,19 @@ impl super::Bootstrap {
                 .as_ref()
                 .try_into()
                 .map_err(|_| ErrorCode::Internal)?;
-            let mut archive = zip::ZipArchive::new(Cursor::new(&bytes))
-                .map_err(|_| ErrorCode::InvalidArgument)?;
-            let mut names = Vec::new();
-            for i in 0..archive.len() {
-                let f = archive
-                    .by_index(i)
-                    .map_err(|_| ErrorCode::InvalidArgument)?;
-                names.push(
-                    f.name()
-                        .map_err(|_| ErrorCode::InvalidArgument)?
-                        .into_owned(),
-                );
-            }
-            names.sort();
-            let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-            for name in names {
-                let mut buf = Vec::new();
-                archive
-                    .by_name(&name)
-                    .map_err(|_| ErrorCode::InvalidArgument)?
-                    .read_to_end(&mut buf)
-                    .map_err(|_| ErrorCode::IoError)?;
-                hash.update(&(name.len() as u64).to_le_bytes());
-                hash.update(name.as_bytes());
-                hash.update(&(buf.len() as u64).to_le_bytes());
-                hash.update(&buf);
-            }
-            let content_sha256: [u8; 32] = hash
-                .finish()
-                .as_ref()
-                .try_into()
-                .map_err(|_| ErrorCode::Internal)?;
-            let single = BTreeMap::from([(id.clone(), content_sha256)]);
-            Package::from_zip(&bytes, Provenance::Bundled(&single))?;
-            pins.insert(id.clone(), content_sha256);
+            let package = Package::from_zip(&bytes, Provenance::ArchiveCheck)?;
+            pins.insert(
+                id.clone(),
+                OfficialPin {
+                    version,
+                    archive: sha256,
+                    content: package.digest,
+                },
+            );
+            Package::from_zip(&bytes, Provenance::Bundled(&pins))?;
             entries.insert(
                 id,
                 Pin {
-                    sha256,
-                    content_sha256,
-                    version,
                     bytes: Cow::Owned(bytes),
                     verified: Arc::new(OnceLock::new()),
                 },
@@ -423,4 +395,394 @@ fn official_upgrade_escalates_when_subtitle_transfer_changes() {
         "official upgrade changing subtitle_transfer must require explicit review"
     );
     assert_eq!(scan2.pending_reviews[0].plugin_id, "iris.subdemo");
+}
+
+#[test]
+fn official_recovery_requires_the_release_archive_and_suspended_candidate_on_every_load() {
+    use crate::installation::{FaultStore, InitFailureCause, UpdateCommitState};
+    let fixture = Fixture::new();
+    let id = "iris.guides";
+    let distribution = |version: &str| {
+        Bootstrap::custom(vec![(
+            id.into(),
+            version.into(),
+            official_package(id, version, &[Capability::UiOverlay]),
+        )])
+        .unwrap()
+    };
+    let old = distribution("1");
+    let candidate = distribution("2");
+    let installer = |bootstrap: &Bootstrap| {
+        Installer::with_bundled(
+            fixture.root.join("packages"),
+            fixture.setup.state_directory.clone(),
+            fixture.setup.resources.ledger.clone(),
+            bootstrap.pins(),
+        )
+    };
+    let initial = installer(&old);
+    old.entries(initial.clone(), &fixture.setup).unwrap();
+    let confirmed = initial.record(id).unwrap().unwrap();
+    let previous = &old.entries[id];
+    let mut next = installer(&candidate);
+    let key = (id.to_string(), confirmed.digest);
+    next.recovery.insert(key.clone(), old.pins[id].clone());
+    // A disk record alone can never authorize the former distribution.
+    assert!(next.load(&confirmed).is_err());
+    candidate.entries(next.clone(), &fixture.setup).unwrap();
+    let pending = next.record(id).unwrap().unwrap();
+    assert_eq!(pending.commit_state, UpdateCommitState::PendingFirstUse);
+    assert_eq!(pending.installation_id, confirmed.installation_id);
+    assert!(next.rollback_failed_update(&pending).unwrap().is_none());
+    FaultStore::new(next.root())
+        .record_init_failure(
+            &pending.installation_id,
+            Some("2"),
+            pending.digest,
+            InitFailureCause::WasmFault(ErrorCode::Timeout),
+            true,
+        )
+        .unwrap();
+    let path = next.root().join("objects").join(&confirmed.object);
+    // ZIP comments change the archive hash without changing any extracted file.
+    let mut repacked = previous.bytes.to_vec();
+    let n = repacked.len();
+    repacked[n - 2..].copy_from_slice(&1u16.to_le_bytes());
+    repacked.push(b'!');
+    assert_eq!(
+        Package::from_zip(&repacked, Provenance::ArchiveCheck)
+            .unwrap()
+            .digest,
+        confirmed.digest
+    );
+    std::fs::write(&path, &repacked).unwrap();
+    assert!(next.rollback_failed_update(&pending).unwrap().is_none());
+    assert_eq!(next.record(id).unwrap().unwrap(), pending);
+    std::fs::write(&path, &previous.bytes).unwrap();
+    let mut wrong_pin = next.clone();
+    wrong_pin.recovery.get_mut(&key).unwrap().content = [0; 32];
+    assert!(
+        wrong_pin
+            .rollback_failed_update(&pending)
+            .unwrap()
+            .is_none()
+    );
+    let restored = next.rollback_failed_update(&pending).unwrap().unwrap();
+    assert_eq!(restored, confirmed);
+    assert_eq!(next.load(&restored).unwrap().manifest.version, "1");
+    let entries = candidate.entries(next.clone(), &fixture.setup).unwrap();
+    assert_eq!(entries[0].manifest.as_ref().unwrap().version, "1");
+    assert_eq!(next.record(id).unwrap().unwrap(), confirmed);
+    std::fs::write(&path, repacked).unwrap();
+    assert!(next.load(&restored).is_err());
+    assert!(
+        candidate.entries(next.clone(), &fixture.setup).unwrap()[0]
+            .record
+            .is_err()
+    );
+    std::fs::write(&path, &previous.bytes).unwrap();
+    // Scan must still expose the verified identity if the recovered package
+    // itself is suspended. Execution resumes only after an explicit retry.
+    let faults = FaultStore::new(next.root());
+    for _ in 0..crate::installation::NORMAL_INIT_FAILURE_THRESHOLD {
+        faults
+            .record_init_failure(
+                &restored.installation_id,
+                Some("1"),
+                restored.digest,
+                InitFailureCause::WasmFault(ErrorCode::Timeout),
+                false,
+            )
+            .unwrap();
+    }
+    assert!(next.load(&restored).is_err());
+    let scan = candidate.entries(next.clone(), &fixture.setup).unwrap();
+    assert_eq!(scan[0].record.as_ref().unwrap(), &restored);
+    assert_eq!(scan[0].manifest.as_ref().unwrap().version, "1");
+    faults
+        .prepare_manual_retry(&restored.installation_id, Some("1"), restored.digest)
+        .unwrap();
+    assert_eq!(next.load(&restored).unwrap().manifest.version, "1");
+    assert!(
+        next.candidate_suspended(id, &restored.installation_id)
+            .unwrap()
+    );
+    let successor = distribution("3");
+    let latest = installer(&successor);
+    successor.entries(latest.clone(), &fixture.setup).unwrap();
+    let updated = latest.record(id).unwrap().unwrap();
+    assert_eq!(updated.installation_id, confirmed.installation_id);
+    assert_eq!(latest.load(&updated).unwrap().manifest.version, "3");
+}
+
+#[test]
+fn current_official_archive_must_match_on_scan_install_and_every_load() {
+    let fixture = Fixture::new();
+    let boot = Bootstrap::embedded().unwrap();
+    let mut installer = Installer::with_bundled(
+        fixture.root.join("packages"),
+        fixture.setup.state_directory.clone(),
+        fixture.setup.resources.ledger.clone(),
+        boot.pins(),
+    );
+    boot.entries(installer.clone(), &fixture.setup).unwrap();
+    for (id, pin) in &boot.entries {
+        let rec = installer.record(id).unwrap().unwrap();
+        let path = installer.root().join("objects").join(&rec.object);
+        let mut bytes = pin.bytes.to_vec();
+        let n = bytes.len();
+        bytes[n - 2..].copy_from_slice(&1u16.to_le_bytes());
+        bytes.push(b'!');
+        assert_eq!(
+            Package::from_zip(&bytes, Provenance::ArchiveCheck)
+                .unwrap()
+                .digest,
+            rec.digest
+        );
+        let approval = || Approval {
+            digest: rec.digest,
+            grants: rec.grants.clone(),
+            network: rec.network.clone(),
+            subtitle_transfer: rec.subtitle_transfer.clone(),
+            previous: Some((rec.installation_id.clone(), rec.digest)),
+        };
+        assert!(installer.install_bundled(&bytes, approval()).is_err());
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(installer.load(&rec).is_err());
+        assert!(installer.install_bundled(&pin.bytes, approval()).is_err());
+        let scan = boot.entries(installer.clone(), &fixture.setup).unwrap();
+        assert_eq!(
+            scan.iter().find(|e| e.plugin_id == *id).unwrap().record,
+            Err(ErrorCode::Denied)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn interrupted_rollback_uses_the_exact_build_even_with_repeated_versions() {
+    use crate::installation::{FaultStore, InitFailureCause};
+    let fixture = Fixture::new();
+    let id = "iris.guides";
+    let distribution = |version: &str, perms: &[Capability]| {
+        Bootstrap::custom(vec![(
+            id.into(),
+            version.into(),
+            official_package(id, version, perms),
+        )])
+        .unwrap()
+    };
+    let old = distribution("1", &[Capability::UiOverlay]);
+    let other = distribution("1", &[]);
+    let current = distribution("2", &[Capability::UiOverlay]);
+    let installer = |b: &Bootstrap| {
+        Installer::with_bundled(
+            fixture.root.join("packages"),
+            fixture.setup.state_directory.clone(),
+            fixture.setup.resources.ledger.clone(),
+            b.pins(),
+        )
+    };
+    let initial = installer(&old);
+    old.entries(initial.clone(), &fixture.setup).unwrap();
+    let confirmed = initial.record(id).unwrap().unwrap();
+    let mut next = installer(&current);
+    for b in [&old, &other] {
+        let pin = b.pins[id].clone();
+        next.recovery.insert((id.into(), pin.content), pin);
+    }
+    assert_eq!(next.recovery.len(), 2);
+    current.entries(next.clone(), &fixture.setup).unwrap();
+    let pending = next.record(id).unwrap().unwrap();
+    FaultStore::new(next.root())
+        .record_init_failure(
+            &pending.installation_id,
+            Some("2"),
+            pending.digest,
+            InitFailureCause::WasmFault(ErrorCode::Timeout),
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        current.entries(next.clone(), &fixture.setup).unwrap()[0]
+            .record
+            .as_ref()
+            .unwrap(),
+        &confirmed
+    );
+    assert_eq!(next.load(&confirmed).unwrap().digest, confirmed.digest);
+}
+
+#[test]
+fn suspended_distribution_unwinds_an_unconfirmed_intermediate_before_loading() {
+    use crate::installation::{FaultStore, InitFailureCause, UpdateCommitState};
+    let fixture = Fixture::new();
+    let id = "iris.webdav";
+    let distribution = |v: &str| {
+        Bootstrap::custom(vec![(id.into(), v.into(), official_package(id, v, &[]))]).unwrap()
+    };
+    let (a, b, c) = (distribution("1"), distribution("2"), distribution("3"));
+    let installer = |dist: &Bootstrap| {
+        let mut i = Installer::with_bundled(
+            fixture.root.join("packages"),
+            fixture.setup.state_directory.clone(),
+            fixture.setup.resources.ledger.clone(),
+            dist.pins(),
+        );
+        for d in [&a, &b, &c] {
+            let pin = d.pins[id].clone();
+            i.recovery.insert((id.to_owned(), pin.content), pin);
+        }
+        i
+    };
+    let scan = |d: &Bootstrap| {
+        d.entries(installer(d), &fixture.setup)
+            .unwrap()
+            .remove(0)
+            .record
+    };
+    let good = scan(&a).unwrap();
+    let bad = scan(&b).unwrap();
+    let i = installer(&b);
+    FaultStore::new(i.root())
+        .record_init_failure(
+            &bad.installation_id,
+            Some("2"),
+            bad.digest,
+            InitFailureCause::WasmFault(ErrorCode::Timeout),
+            true,
+        )
+        .unwrap();
+    assert_eq!(scan(&b).unwrap(), good);
+    let pending = scan(&c).unwrap();
+    assert_eq!(pending.commit_state, UpdateCommitState::PendingFirstUse);
+    assert!(i.load(&pending).is_err());
+    let mut untrusted = i.clone();
+    untrusted.recovery.remove(&(id.to_owned(), good.digest));
+    assert!(
+        b.entries(untrusted, &fixture.setup).unwrap()[0]
+            .record
+            .is_err()
+    );
+    assert_eq!(i.record(id).unwrap().unwrap(), pending);
+    assert_eq!(scan(&b).unwrap(), good);
+    assert_eq!(scan(&b).unwrap(), good);
+    assert_eq!(i.load(&good).unwrap().digest, good.digest);
+    assert_eq!(scan(&c).unwrap().digest, pending.digest);
+}
+
+#[test]
+fn returning_to_confirmed_distribution_before_first_use_preserves_confirmation() {
+    use crate::installation::{FaultStore, InitFailureCause, UpdateCommitState};
+    let f = Fixture::new();
+    let id = "iris.webdav";
+    let distro = |version: &str| {
+        Bootstrap::custom(vec![(
+            id.into(),
+            version.into(),
+            official_package(id, version, &[]),
+        )])
+        .unwrap()
+    };
+    let a = distro("1");
+    let b = distro("2");
+    let installer = |d: &Bootstrap| {
+        Installer::with_bundled(
+            f.root.join("packages"),
+            f.setup.state_directory.clone(),
+            f.setup.resources.ledger.clone(),
+            d.pins(),
+        )
+    };
+    let scan = |d: &Bootstrap| d.entries(installer(d), &f.setup).unwrap().remove(0).record;
+    let good = scan(&a).unwrap();
+    let pending = scan(&b).unwrap();
+    assert_eq!(pending.commit_state, UpdateCommitState::PendingFirstUse);
+    let i = installer(&a);
+    let obj = i.root().join("objects").join(&good.object);
+    let bytes = std::fs::read(&obj).unwrap();
+    // Reusing a known content digest must still verify the exact archive.
+    let mut repacked = bytes.clone();
+    repacked.extend_from_slice(b"changed");
+    std::fs::write(&obj, repacked).unwrap();
+    assert!(scan(&a).is_err());
+    assert_eq!(i.record(id).unwrap().unwrap(), pending);
+    std::fs::write(&obj, bytes).unwrap();
+    assert_eq!(scan(&a).unwrap(), good);
+    let restored = scan(&a).unwrap();
+    assert_eq!(restored, good);
+    assert!(!i.root().join("objects").join(&pending.object).exists());
+    assert_eq!(i.load(&restored).unwrap().digest, good.digest);
+    let failure = FaultStore::new(i.root())
+        .record_init_failure(
+            &restored.installation_id,
+            Some("1"),
+            restored.digest,
+            InitFailureCause::WasmFault(ErrorCode::Timeout),
+            restored.commit_state == UpdateCommitState::PendingFirstUse,
+        )
+        .unwrap();
+    assert!(!failure.suspended);
+}
+
+#[test]
+fn suspended_confirmed_distribution_can_be_identified_but_not_run_after_downgrade() {
+    use crate::installation::{
+        FaultStore, InitFailureCause, NORMAL_INIT_FAILURE_THRESHOLD, UpdateCommitState,
+    };
+    let f = Fixture::new();
+    let id = "iris.webdav";
+    let dist = |v: &str| {
+        Bootstrap::custom(vec![(id.into(), v.into(), official_package(id, v, &[]))]).unwrap()
+    };
+    let a = dist("1");
+    let b = dist("2");
+    let installer = |d: &Bootstrap| {
+        Installer::with_bundled(
+            f.root.join("packages"),
+            f.setup.state_directory.clone(),
+            f.setup.resources.ledger.clone(),
+            d.pins(),
+        )
+    };
+    let scan = |d: &Bootstrap| d.entries(installer(d), &f.setup).unwrap().remove(0);
+    let good = scan(&a).record.unwrap();
+    let i = installer(&a);
+    let faults = FaultStore::new(i.root());
+    for _ in 0..NORMAL_INIT_FAILURE_THRESHOLD {
+        faults
+            .record_init_failure(
+                &good.installation_id,
+                Some("1"),
+                good.digest,
+                InitFailureCause::WasmFault(ErrorCode::Timeout),
+                false,
+            )
+            .unwrap();
+    }
+    let pending = scan(&b).record.unwrap();
+    assert_eq!(pending.commit_state, UpdateCommitState::PendingFirstUse);
+    let path = i.root().join("objects").join(&good.object);
+    let mut repacked = a.entries[id].bytes.to_vec();
+    let n = repacked.len();
+    repacked[n - 2..].copy_from_slice(&1u16.to_le_bytes());
+    repacked.push(b'!');
+    assert_eq!(
+        Package::from_zip(&repacked, Provenance::ArchiveCheck)
+            .unwrap()
+            .digest,
+        good.digest
+    );
+    std::fs::write(&path, repacked).unwrap();
+    assert!(scan(&a).record.is_err());
+    assert_eq!(i.record(id).unwrap().unwrap(), pending);
+    std::fs::write(&path, &a.entries[id].bytes).unwrap();
+    for _ in 0..2 {
+        let entry = scan(&a);
+        assert_eq!(entry.record.unwrap(), good);
+        assert_eq!(entry.manifest.unwrap().version, "1");
+        assert!(matches!(i.load(&good), Err(ErrorCode::Denied)));
+    }
+    let active = i.prepare_manual_retry(&good, Some("1")).unwrap();
+    assert_eq!(i.load(&active).unwrap().digest, good.digest);
 }

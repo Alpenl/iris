@@ -3,6 +3,7 @@
 
 mod button;
 pub(super) mod copy;
+pub(super) mod dock_panel;
 pub(super) mod form;
 pub(super) mod list_row;
 pub(super) mod modal;

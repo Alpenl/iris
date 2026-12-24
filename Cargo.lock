@@ -2280,7 +2280,9 @@ dependencies = [
  "log",
  "objc",
  "png",
+ "pulldown-cmark",
  "raw-window-handle",
+ "ring",
  "unicode-segmentation",
  "url",
  "windows 0.61.3",
@@ -2290,7 +2292,7 @@ dependencies = [
 
 [[package]]
 name = "iris-api"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2382,7 +2384,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "iris-example-notes"
+version = "0.1.0"
+dependencies = [
+ "iris-plugin-sdk",
+]
+
+[[package]]
+name = "iris-example-study"
+version = "0.1.0"
+dependencies = [
+ "iris-plugin-sdk",
+]
+
+[[package]]
 name = "iris-example-subtitle-translator"
+version = "0.1.0"
+dependencies = [
+ "iris-plugin-sdk",
+]
+
+[[package]]
+name = "iris-example-text-preview"
 version = "0.1.0"
 dependencies = [
  "iris-plugin-sdk",
@@ -2459,7 +2482,7 @@ dependencies = [
 
 [[package]]
 name = "iris-plugin-sdk"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "iris-api",
  "serde",

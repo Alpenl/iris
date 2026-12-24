@@ -2,7 +2,7 @@
   "id": "example.video-discussion",
   "name": "视频讨论示例",
   "version": "0.1.0",
-  "api_version": "0.1.3",
+  "api_version": "0.1.4",
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",

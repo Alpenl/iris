@@ -494,6 +494,15 @@ pub fn open_stream(
 ) -> Result<HttpStream> {
     open_stream_with_credentials(req, scope.source(), scope, cancel, deadline)
 }
+/// A user-approved transfer must not follow even a same-origin redirect.
+pub fn open_stream_once(
+    req: Request<'_>,
+    scope: &NetworkScope,
+    cancel: &HttpCancel,
+    deadline: Instant,
+) -> Result<HttpStream> {
+    open_stream_inner(req, scope.source(), scope, cancel, Some(deadline), 0)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ParsedResponseHead {
@@ -572,6 +581,24 @@ fn open_stream_with_credentials(
     cancel: &HttpCancel,
     deadline: Option<Instant>,
 ) -> Result<HttpStream> {
+    open_stream_inner(
+        req,
+        credential_origin,
+        scope,
+        cancel,
+        deadline,
+        MAX_REDIRECTS,
+    )
+}
+
+fn open_stream_inner(
+    req: Request<'_>,
+    credential_origin: &Url,
+    scope: &NetworkScope,
+    cancel: &HttpCancel,
+    deadline: Option<Instant>,
+    redirect_limit: usize,
+) -> Result<HttpStream> {
     let Request {
         method,
         url,
@@ -598,7 +625,7 @@ fn open_stream_with_credentials(
     let (mut cur_url, mut cur_body) = (url, body);
     let header_deadline = deadline.unwrap_or_else(|| Instant::now() + CONNECT_TIMEOUT + IO_TIMEOUT);
 
-    for redirect in 0..=MAX_REDIRECTS {
+    for redirect in 0..=redirect_limit {
         let (mut transport, registration, proxy_mode) =
             connect_http_transport(&cur_url, scope, cancel, Some(header_deadline))?;
         let target = http_request_target(&cur_url, &proxy_mode);
@@ -680,8 +707,8 @@ fn open_stream_with_credentials(
         if matches!(status, 301 | 302 | 303 | 307 | 308)
             && let Some(loc) = resp_headers.get("location").filter(|s| !s.is_empty())
         {
-            if redirect == MAX_REDIRECTS {
-                bail!("exceeded maximum HTTP redirects ({MAX_REDIRECTS})");
+            if redirect == redirect_limit {
+                bail!("exceeded maximum HTTP redirects ({redirect_limit})");
             }
             let next_url = validate_parsed_stream_url(cur_url.join(loc)?)?;
             if cur_url.scheme() == "https" && next_url.scheme() != "https" {

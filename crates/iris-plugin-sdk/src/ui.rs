@@ -1,6 +1,7 @@
 //! Lightweight zero-overhead builders for declarative plugin UI (`PluginModal`,
 //! `SidebarPanel`, `SidebarSection`, `StatusBadge`, `Widget`, and common commands).
 
+mod panels;
 pub use crate::workbench_view::{
     DecorRegionBuilder, ScopedSubtitleTransferBuilder, clear_workbench_region,
     execute_scoped_subtitle_transfer, set_workbench_region, submit_translated_subtitle,
@@ -11,6 +12,7 @@ use iris_api::{
     ToolbarButton, ViewTimer, Widget,
     v2::{HostCommand, LogLevel},
 };
+pub use panels::*;
 
 pub use iris_api::content::{
     CollectionChange, CollectionRead, ContentAction, ContentOutcome, ContentScope, SubmitKeys,
@@ -1136,6 +1138,16 @@ pub mod playback {
 
     pub fn sub_seek_next() -> HostCommand {
         HostCommand::SubSeekNext
+    }
+
+    pub fn apply_auto_rule(
+        rule_id: impl Into<String>,
+        value: iris_api::v2::AutoRuleValue,
+    ) -> HostCommand {
+        HostCommand::ApplyAutoRule {
+            rule_id: rule_id.into(),
+            value,
+        }
     }
 
     pub fn set_speed(speed: f64) -> HostCommand {

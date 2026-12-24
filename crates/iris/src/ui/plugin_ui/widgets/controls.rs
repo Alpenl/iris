@@ -83,7 +83,7 @@ pub(super) struct ListItemSpec {
 #[derive(Clone, Debug)]
 pub(in crate::ui) struct ActiveSliderDrag {
     pub(in crate::ui) scope: String,
-    pub(in crate::ui) plugin_id: String,
+    pub(in crate::ui) target: super::WidgetTarget,
     pub(in crate::ui) widget_id: String,
     pub(in crate::ui) action_id: String,
     pub(in crate::ui) modal_id: Option<String>,
@@ -155,7 +155,7 @@ impl WindowShell {
             let snapped = drag.next_emitted_value(f32::from(position.x))?;
             let clamped = finite_value(snapped, drag.min, drag.max, drag.min);
             Some((
-                drag.plugin_id.clone(),
+                drag.target.clone(),
                 drag.widget_id.clone(),
                 drag.action_id.clone(),
                 drag.modal_key.clone(),
@@ -197,7 +197,7 @@ impl WindowShell {
             dispatch_widget_value(
                 self,
                 (
-                    &drag.plugin_id,
+                    &drag.target,
                     &drag.widget_id,
                     Some(drag.action_id.as_str()),
                     drag.modal_key.as_deref(),
@@ -244,7 +244,7 @@ impl WidgetCx<'_> {
             .filter(|u| !u.is_empty())
             .map_or(val_str.clone(), |u| format!("{val_str}{u}"));
 
-        let pid_owned = self.pid.to_string();
+        let pid_owned = self.target.clone();
         let id_for_drag = id.clone();
         let action_for_drag = action_id.clone();
         let modal_id_for_drag = self.modal_id.map(str::to_owned);
@@ -254,7 +254,7 @@ impl WidgetCx<'_> {
         let dispatch_val: ValCallback<f64> = Rc::new(move |this, next_val, w, cx| {
             let clamped = finite_value(next_val, lo, hi, cur_val);
             let next_s = format_slider_value(clamped, st);
-            let target = (&pid_owned[..], &id[..], Some(&action_id[..]), mk.as_deref());
+            let target = (&pid_owned, &id[..], Some(&action_id[..]), mk.as_deref());
             dispatch_widget_value(this, target, next_s, w, cx);
         });
         let step_dispatch = dispatch_val.clone();
@@ -323,7 +323,7 @@ impl WidgetCx<'_> {
                     });
                     this.plugin_ui.active_slider_drag = Some(ActiveSliderDrag {
                         scope: scope_down.clone(),
-                        plugin_id: pid_for_drag.clone(),
+                        target: pid_for_drag.clone(),
                         widget_id: id_for_drag.clone(),
                         action_id: action_for_drag.clone(),
                         modal_id: modal_id_for_drag.clone(),
@@ -709,8 +709,11 @@ impl WidgetCx<'_> {
             secret,
             action_id,
         } = spec;
-        let pid_owned = self.pid.to_string();
-        let field_key = format!("sb:{pid_owned}:{id}");
+        let pid_owned = self.target.clone();
+        let field_key = pid_owned.panel.map_or_else(
+            || format!("sb:{}:{id}", pid_owned.plugin),
+            |(mount, _)| format!("dock:{}:{id}", mount.0),
+        );
         let seed_sub = value.clone();
         let target_act = action_id.filter(|a| !a.is_empty()).unwrap_or(id);
         let fk_sub = field_key.clone();
@@ -721,7 +724,7 @@ impl WidgetCx<'_> {
                 .form_fields
                 .get(&fk_sub)
                 .map_or_else(|| seed_sub.clone(), |s| s.text().to_string());
-            this.invoke_plugin_widget_action(&pid_owned, &target_act, Some(val), w, cx);
+            pid_owned.dispatch(this, &target_act, Some(val), w, cx);
             if had_modal || this.plugins().active_modal().is_none() {
                 this.text_inputs.active_form_key = None;
                 this.focus.focus(w, cx);
@@ -781,7 +784,7 @@ impl WidgetCx<'_> {
         };
         let lbl_size = if is_modal { t.text_md } else { t.text_sm };
         let lbl = trunc_txt(label, lbl_size, lbl_col).flex_1();
-        let pid_owned = self.pid.to_string();
+        let pid_owned = self.target.clone();
         let modal_id = self.modal_id.map(str::to_owned);
         let row_id = widget_element_id("pl-tgl", &self.scope, Some(&id));
         let row = row_box(row_id, self.rest_bg, border, t)
@@ -801,11 +804,11 @@ impl WidgetCx<'_> {
                     && this
                         .plugins()
                         .active_modal()
-                        .is_none_or(|(pid, modal)| pid != pid_owned || modal.id != mid)
+                        .is_none_or(|(pid, modal)| pid != pid_owned.plugin || modal.id != mid)
                 {
                     return;
                 }
-                let target = (&pid_owned[..], &id[..], action_id.as_deref(), mk.as_deref());
+                let target = (&pid_owned, &id[..], action_id.as_deref(), mk.as_deref());
                 dispatch_widget_value(this, target, next.to_string(), w, cx);
             }),
         )
@@ -823,9 +826,9 @@ impl WidgetCx<'_> {
         let t = self.t;
         let mk = self.modal_key(&id);
         let cur_sel = self.form_text(mk.as_deref()).unwrap_or(selected);
-        let pid_owned = self.pid.to_string();
+        let pid_owned = self.target.clone();
         let on_sel: ValCallback<String> = Rc::new(move |this, val, w, cx| {
-            let target = (&pid_owned[..], &id[..], action_id.as_deref(), mk.as_deref());
+            let target = (&pid_owned, &id[..], action_id.as_deref(), mk.as_deref());
             dispatch_widget_value(this, target, val, w, cx);
         });
         let chip_h = self.control_h();
@@ -920,7 +923,7 @@ impl WidgetCx<'_> {
             }
         });
         let secondary_el = secondary_action.map(|sec| {
-            let pid_sec = self.pid.to_string();
+            let pid_sec = self.target.clone();
             let sec_act = sec.action_id;
             let sec_disabled = sec.disabled;
             let sec_color = sec.color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
@@ -947,7 +950,7 @@ impl WidgetCx<'_> {
             )
             .flex_none()
             .on_click_in_row(model_listener(self.model, move |this, _, w, cx| {
-                this.invoke_plugin_action(&pid_sec, &sec_act, w, cx);
+                pid_sec.button(this, &sec_act, w, cx);
             }))
         });
         let (bg, border) = if active {
@@ -955,13 +958,13 @@ impl WidgetCx<'_> {
         } else {
             (self.rest_bg, t.line)
         };
-        let pid_owned = self.pid.to_string();
+        let pid_owned = self.target.clone();
         let rid = widget_element_id("pl-li", &self.scope, Some(&id));
         row_box(rid, bg, border, t)
             .px(px(SPACE_SM))
             .py(px(LIST_ROW_PAD_Y))
             .on_click(model_listener(self.model, move |this, _, w, cx| {
-                this.invoke_plugin_action(&pid_owned, &action_id, w, cx);
+                pid_owned.button(this, &action_id, w, cx);
             }))
             .children(thumb_el)
             .child(text_col)
@@ -1126,7 +1129,10 @@ mod tests {
     fn active_slider_drag_deduplicates_repeated_moves_on_same_step() {
         let mut drag = ActiveSliderDrag {
             scope: "sb:11:iris.guides:0:1".into(),
-            plugin_id: "iris.guides".into(),
+            target: super::super::WidgetTarget {
+                plugin: "iris.guides".into(),
+                panel: None,
+            },
             widget_id: "opacity".into(),
             action_id: "set_opacity".into(),
             modal_id: None,

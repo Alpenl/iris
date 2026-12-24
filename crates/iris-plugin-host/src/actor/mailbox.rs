@@ -712,6 +712,12 @@ impl Mailbox {
                     ),
                 ));
             }
+            if matches!(command, HostCommand::OpenDockPanel { .. }) && !user_initiated {
+                return Err((
+                    ErrorCode::Denied,
+                    "Opening a dock panel requires a user gesture".into(),
+                ));
+            }
             if matches!(command, HostCommand::CopyToClipboard { .. }) && !user_initiated {
                 return Err((
                     ErrorCode::Denied,
@@ -766,6 +772,11 @@ pub(crate) fn is_global_command(command: &HostCommand) -> bool {
 
 pub(crate) fn command_name(command: &HostCommand) -> &'static str {
     match command {
+        HostCommand::OpenDockPanel { .. } => "OpenDockPanel",
+        HostCommand::SetDockPanel { .. } => "SetDockPanel",
+        HostCommand::CloseDockPanel { .. } => "CloseDockPanel",
+        HostCommand::WriteTextArea { .. } => "WriteTextArea",
+        HostCommand::ResolveTextAreaSubmit { .. } => "ResolveTextAreaSubmit",
         HostCommand::ComponentResult { .. } => "ComponentResult",
         HostCommand::ComponentState { .. } => "ComponentState",
         HostCommand::TogglePlayback => "TogglePlayback",
@@ -781,6 +792,7 @@ pub(crate) fn command_name(command: &HostCommand) -> &'static str {
         HostCommand::SelectChapter { .. } => "SelectChapter",
         HostCommand::SubSeekPrev => "SubSeekPrev",
         HostCommand::SubSeekNext => "SubSeekNext",
+        HostCommand::ApplyAutoRule { .. } => "ApplyAutoRule",
         HostCommand::SetSpeed { .. } => "SetSpeed",
         HostCommand::SetVolume { .. } => "SetVolume",
         HostCommand::ToggleMute => "ToggleMute",

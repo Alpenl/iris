@@ -623,17 +623,18 @@ impl WindowShell {
         }
 
         self.cancel_edge_hover_dwell();
-        let changes = if self.sidebar_floats() {
-            self.overlays.dir_popup = if opening {
-                DirectoryPopup::Manual
+        let changes =
+            if self.is_fullscreen() || (self.sidebar_floats() && !self.settings().directory_open) {
+                self.overlays.dir_popup = if opening {
+                    DirectoryPopup::Manual
+                } else {
+                    DirectoryPopup::Hidden
+                };
+                None
             } else {
-                DirectoryPopup::Hidden
+                self.overlays.dir_popup = DirectoryPopup::Hidden;
+                self.app.workbench_mut().set_docked_directory_open(opening)
             };
-            None
-        } else {
-            self.overlays.dir_popup = DirectoryPopup::Hidden;
-            self.app.workbench_mut().set_docked_directory_open(opening)
-        };
         if opening {
             self.sync_exclusive_sidebar_location(cx);
             self.scroll_directory_to_current();

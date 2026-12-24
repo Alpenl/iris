@@ -184,7 +184,7 @@ impl Worker {
                 if self.shutdown || cancelled || self.is_uninstalling(&installed.plugin_id) {
                     return;
                 }
-                if !self.apply_installed_record(&installed, meta, false, true) {
+                if !self.apply_installed_record(&installed, meta, false) {
                     return;
                 }
                 self.set_dev_source(&installed.plugin_id, Some(path));
@@ -380,7 +380,8 @@ mod tests {
             Some(dev_dir.as_path())
         );
 
-        // 2. Same-grant dev reload hot-swaps in place keeping installation_id.
+        // 2. Same-grant reload preserves both identity and the user's disabled setting.
+        client.set_enabled("vendor.live", false).unwrap();
         write_dev_dir(&dev_dir, "vendor.live", "0.1.0", &["notifications"], "v2");
         client.dev_reload("vendor.live", None).unwrap();
         let reloaded = wait_notice(&client, Duration::from_secs(10), |n| match n {
@@ -389,6 +390,15 @@ mod tests {
         });
         assert_eq!(reloaded.installation_id, first.installation_id);
         assert_ne!(reloaded.digest, first.digest);
+        let catalog = client.catalog();
+        let entry = catalog
+            .plugins
+            .iter()
+            .find(|p| p.id == "vendor.live")
+            .unwrap();
+        assert_eq!(entry.installed.as_ref().unwrap().digest, reloaded.digest);
+        assert!(!entry.enabled);
+        assert!(entry.binding.is_none());
 
         // 3. Permission expansion escalates to Review instead of silent reload.
         write_dev_dir(

@@ -477,42 +477,6 @@ impl WorkbenchController {
         WorkbenchDomainChanges::layout()
     }
 
-    /// Updates `directory_width` interactively during drag without disk I/O (switching out of
-    /// automatic width); call [`Self::commit_directory_width`] on pointer release.
-    pub fn drag_sidebar_width(
-        &mut self,
-        pointer_x: f32,
-        viewport_w: f32,
-        start_x: f32,
-        start_w: f32,
-    ) -> WorkbenchDomainChanges {
-        if !pointer_x.is_finite() || !start_x.is_finite() || !start_w.is_finite() {
-            return WorkbenchDomainChanges::empty();
-        }
-        let dx = pointer_x - start_x;
-        let signed = if self.settings.directory_side == Side::Left {
-            dx
-        } else {
-            -dx
-        };
-        let max = if viewport_w.is_finite() && viewport_w > 0. {
-            max_sidebar_width(viewport_w, false).clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH)
-        } else {
-            MAX_DIRECTORY_WIDTH
-        };
-        let next = (start_w + signed).clamp(MIN_DIRECTORY_WIDTH, max);
-        if next.is_finite() {
-            self.settings.directory_width = next;
-        }
-        self.settings.directory_width_auto = false;
-        WorkbenchDomainChanges::layout()
-    }
-
-    pub fn commit_directory_width(&mut self) -> WorkbenchDomainChanges {
-        self.save_settings();
-        WorkbenchDomainChanges::layout()
-    }
-
     pub fn set_docked_directory_open(&mut self, open: bool) -> Option<WorkbenchDomainChanges> {
         if self.settings.directory_open == open {
             return None;

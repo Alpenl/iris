@@ -726,6 +726,26 @@ fn run(
                     record_actor_error(diag, code, &detail);
                     return Err(code);
                 }
+                // An insertion is a one-shot capability on the exact editor selected when the user clicked.
+                let mut inserts = ok.iter().filter_map(|cmd| match cmd {
+                    HostCommand::WriteTextArea {
+                        session_id,
+                        base_revision,
+                        edit: iris_api::TextEdit::InsertAtSelection { .. },
+                        ..
+                    } => Some(iris_api::EditorTarget {
+                        session_id: *session_id,
+                        revision: *base_revision,
+                    }),
+                    _ => None,
+                });
+                if let Some(target) = inserts.next()
+                    && (!user_initiated
+                        || inserts.next().is_some()
+                        || !matches!(serde_json::from_slice::<iris_api::v2::HostEvent<serde_json::Value>>(&bytes),Ok(iris_api::v2::HostEvent::Window{body,..}) if matches!(*body,iris_api::v2::HostEvent::DockPanelAction{editor:Some(issued),..} if issued==target)))
+                {
+                    return Err(ErrorCode::Denied);
+                }
                 let mut ids = BTreeSet::new();
                 for id in ok.iter().flat_map(HostCommand::blobs) {
                     if !ids.insert(id) {

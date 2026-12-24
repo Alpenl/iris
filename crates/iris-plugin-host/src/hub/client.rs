@@ -213,6 +213,18 @@ impl Client {
         Some(hub.subtitle_transfers())
     }
 
+    pub(crate) fn panel_layout_path(&self, installation: &str, panel: &str) -> Option<PathBuf> {
+        let ClientState::Connected { hub, .. } = &self.state else {
+            return None;
+        };
+        Some(
+            crate::installation::panel_layout_dir(&hub.0.1, installation).join(format!(
+                "{}.tsv",
+                crate::installation::hex(panel.as_bytes())
+            )),
+        )
+    }
+
     pub(crate) fn ledger(&self) -> Option<Ledger> {
         let ClientState::Connected { hub, .. } = &self.state else {
             return None;
@@ -512,6 +524,7 @@ impl Client {
         let user_initiated = matches!(
             event,
             HostEvent::Command { .. }
+                | HostEvent::DockPanelAction { .. }
                 | HostEvent::Action { .. }
                 | HostEvent::ModalSubmit { .. }
                 | HostEvent::SourceEntryAction { .. }
@@ -560,6 +573,16 @@ impl Client {
         )
     }
 
+    pub(crate) fn send_panel(
+        &self,
+        plugin: &str,
+        event: HostEvent<serde_json::Value>,
+        origin: crate::hub::EventOrigin,
+        attachment: Option<(Id, Arc<Blob>)>,
+    ) -> Result<(), ErrorCode> {
+        let wake = matches!(event, HostEvent::DockPanelOpened { .. });
+        self.send_request(plugin, event, None, origin, wake, attachment)
+    }
     pub(crate) fn send_workbench(
         &self,
         plugin: &str,
@@ -1099,7 +1122,9 @@ impl Drop for Client {
 fn is_wake_event(event: &HostEvent<serde_json::Value>) -> bool {
     matches!(
         event,
-        HostEvent::Command { .. }
+        HostEvent::DockPanelOpened { .. }
+            | HostEvent::DockPanelAction { .. }
+            | HostEvent::Command { .. }
             | HostEvent::Action { .. }
             | HostEvent::ModalSubmit { .. }
             | HostEvent::SourceEntryAction { .. }

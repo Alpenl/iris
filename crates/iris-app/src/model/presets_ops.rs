@@ -7,8 +7,8 @@ use std::time::Instant;
 use iris_core::ownership::ControlledStateKey;
 use iris_core::player::Command;
 use iris_core::preset::{
-    PresetCaptureScope, PresetLayout, WorkspacePreset, is_plugin_preset_id, parse_plugin_preset_id,
-    plugin_preset_id,
+    PresetCaptureScope, PresetLayout, PresetTransition, WorkspacePreset, is_plugin_preset_id,
+    parse_plugin_preset_id, plugin_preset_id,
 };
 use iris_plugin_host::PluginStatus;
 
@@ -171,6 +171,42 @@ impl<S: SessionPort> AppModel<S> {
         }
     }
 
+    pub(super) fn apply_preset_playback(
+        &mut self,
+        transition: &PresetTransition,
+    ) -> Vec<anyhow::Error> {
+        let mut command_errors = Vec::new();
+        let active_settings = self.workbench.settings.clone();
+        self.sync_last_non_loop_on_eof();
+        self.playback.session_mut().apply_settings(&active_settings);
+        if let Some(speed) = transition.speed {
+            if let Err(err) = self
+                .playback
+                .session_mut()
+                .execute(Command::SetSpeed(speed))
+            {
+                command_errors.push(err);
+            } else {
+                self.playback
+                    .record_preset_ownership(ControlledStateKey::PlaybackSpeed);
+            }
+        }
+        if let Some(aspect) = transition.aspect {
+            if let Err(err) = self
+                .playback
+                .session_mut()
+                .execute(Command::SetAspect(aspect))
+            {
+                command_errors.push(err);
+            } else {
+                self.playback
+                    .record_preset_ownership(ControlledStateKey::AspectRatio);
+            }
+        }
+
+        command_errors
+    }
+
     pub(super) fn finish_preset_switch_step(
         &mut self,
         target_id: &str,
@@ -180,7 +216,6 @@ impl<S: SessionPort> AppModel<S> {
         now: Instant,
     ) -> PresetSwitchOutcome {
         let mut plugin_outcome = PluginBatchOutcome::default();
-        let mut command_errors = Vec::new();
 
         // 1. Notify outgoing plugin preset of deactivation (strictly scoped to owner).
         if send_exit_event
@@ -209,36 +244,7 @@ impl<S: SessionPort> AppModel<S> {
         }
 
         // 4. Push updated playback settings, speed, and aspect onto the live playback session.
-        let active_settings = self.workbench.settings.clone();
-        self.sync_last_non_loop_on_eof();
-        self.playback.session_mut().apply_settings(&active_settings);
-        if let Some(speed) = step.transition.speed {
-            let _ = self.playback.supersede_temporary_speed_boost();
-            if let Err(err) = self
-                .playback
-                .session_mut()
-                .execute(Command::SetSpeed(speed))
-            {
-                command_errors.push(err);
-            } else {
-                self.playback
-                    .ownership_mut()
-                    .record_preset_change(ControlledStateKey::PlaybackSpeed);
-            }
-        }
-        if let Some(aspect) = step.transition.aspect {
-            if let Err(err) = self
-                .playback
-                .session_mut()
-                .execute(Command::SetAspect(aspect))
-            {
-                command_errors.push(err);
-            } else {
-                self.playback
-                    .ownership_mut()
-                    .record_preset_change(ControlledStateKey::AspectRatio);
-            }
-        }
+        let command_errors = self.apply_preset_playback(&step.transition);
 
         // 5. Apply optional plugin source navigation BEFORE sidebar_mode so `browse_plugin_source`
         //    (which resets `sidebar_mode = SidebarMode::Browse`) never clobbers an explicit preset tab.

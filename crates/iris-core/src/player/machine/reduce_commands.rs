@@ -344,11 +344,7 @@ impl PlayerMachine {
             return Vec::new();
         }
         let clamped = speed.clamp(MIN_SPEED, MAX_SPEED);
-        self.state.speed = clamped;
-        vec![MpvOp::SetPropertyF64Async {
-            name: "speed".into(),
-            value: clamped,
-        }]
+        vec![MpvOp::SetSpeed(clamped)]
     }
 
     fn reduce_set_loop(&mut self, enable: bool) -> Vec<MpvOp> {

@@ -107,6 +107,8 @@ pub(in crate::ui) enum ContextTarget {
 
 #[derive(Clone, Debug)]
 pub(in crate::ui) struct ContextMenu {
+    /// None belongs to the main window. Child coordinates must stay in the originating surface.
+    pub(in crate::ui) child: Option<gpui::WindowId>,
     pub(in crate::ui) pos: Point<Pixels>,
     pub(in crate::ui) target: ContextTarget,
 }
@@ -1293,7 +1295,7 @@ impl OverlayState {
 /// chrome, viewport, text inputs, and plugin controls.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::ui) enum ActivePointerDrag {
-    SidebarResize,
+    Panel,
     InfoCard,
     TextField,
     Scrollbar(ScrollbarDrag),

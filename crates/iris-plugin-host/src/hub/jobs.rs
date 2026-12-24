@@ -56,6 +56,7 @@ pub(super) enum Work {
         result: Result<Box<Review>, DetailedError>,
     },
     Installed {
+        new_install: bool,
         window: Id,
         id: Id,
         dev_source: Option<PathBuf>,
@@ -90,6 +91,21 @@ pub(super) enum Work {
         result: DecisionResult<crate::installation::DevReloadDecision>,
     },
 }
+impl ReviewSummary {
+    fn new(id: Id, review: &Review, lease: Reservation) -> Self {
+        Self {
+            id,
+            bundled_upgrade: review.is_bundled_upgrade(),
+            manifest: review.manifest().clone(),
+            digest: review.digest(),
+            previous: review.previous().cloned(),
+            archived: review.archived().cloned(),
+            github: review.github().cloned(),
+            _lease: lease,
+        }
+    }
+}
+
 impl Worker {
     pub(crate) fn reserve_job_lease(&self) -> Result<Reservation, ErrorCode> {
         if self.jobs >= 8 {
@@ -297,17 +313,7 @@ impl Worker {
                             .shared
                             .ledger
                             .reserve("host-coordinator", &[(Resource::HostBytes, 2 << 20)])
-                            .map(|lease| {
-                                Arc::new(ReviewSummary {
-                                    id,
-                                    manifest: review.manifest().clone(),
-                                    digest: review.digest(),
-                                    previous: review.previous().cloned(),
-                                    archived: review.archived().cloned(),
-                                    github: review.github().cloned(),
-                                    _lease: lease,
-                                })
-                            });
+                            .map(|lease| Arc::new(ReviewSummary::new(id, &review, lease)));
                         slot.phase = ReviewPhase::AwaitingConfirm(*review);
                         if let Err(error) = summary.and_then(|summary| {
                             active_inbox
@@ -325,6 +331,7 @@ impl Worker {
                 }
             }
             Work::Installed {
+                new_install,
                 window,
                 id,
                 dev_source,
@@ -334,7 +341,10 @@ impl Worker {
                 match result {
                     Ok((record, meta)) => {
                         self.set_dev_source(&record.plugin_id, dev_source);
-                        self.apply_installed_record(&record, meta, true, true);
+                        if new_install {
+                            self.config.disabled.remove(&record.plugin_id);
+                        }
+                        self.apply_installed_record(&record, meta, true);
                         self.publish();
                         if let Some(window) = self.active_window(window)
                             && let Err(err) = window.inbox.push(Notice::Installed(record))
@@ -460,8 +470,33 @@ impl Worker {
             } => self.on_dev_reloaded(job_id, window, &plugin, path, result),
         }
     }
+    pub(super) fn installation_fault(&self, rec: &Installed) -> FaultState {
+        match self
+            .fault_store
+            .version_state(&rec.installation_id, None, rec.digest)
+        {
+            Ok(Some(f)) if f.suspended => FaultState::Suspended {
+                consecutive_init_failures: f.consecutive_init_failures,
+                last_error: f.last_error,
+            },
+            Ok(_) => FaultState::Clear,
+            Err(error) => {
+                log::warn!(
+                    "fault store read failed for `{}` ({error:?}); retaining suspension",
+                    rec.plugin_id
+                );
+                FaultState::Suspended {
+                    consecutive_init_failures: NORMAL_INIT_FAILURE_THRESHOLD,
+                    last_error: Some(error as i32),
+                }
+            }
+        }
+    }
+
     fn scanned(&mut self, result: Result<super::super::official::BootstrapScan, ErrorCode>) {
-        self.scan_state.mark_finished();
+        if !self.scan_state.finish_current() {
+            return;
+        }
         let scan = match result {
             Ok(scan) => scan,
             Err(error) => {
@@ -522,56 +557,33 @@ impl Worker {
             let summaries = match &entry.record {
                 Ok(rec)
                     if rec.grants.contains(&Capability::MediaSource)
-                        && rec.commit_state != UpdateCommitState::PendingFirstUse =>
+                        && rec.commit_state == UpdateCommitState::Confirmed =>
                 {
                     self.summary_store
                         .load_for_version(&rec.installation_id, rec.digest)
                 }
                 _ => BTreeMap::new(),
             };
-            let (fault_suspended, consecutive_init_failures, last_fault_error) = match &entry.record
+            let mut scan_fault = entry
+                .record
+                .as_ref()
+                .map_or(FaultState::Clear, |rec| self.installation_fault(rec));
+            if !scan_fault.is_suspended()
+                && let Some(code) = scan_error
             {
-                Ok(rec) => match self.fault_store.version_state(
-                    &rec.installation_id,
-                    entry.manifest.as_ref().map(|m| m.version.as_str()),
-                    rec.digest,
-                ) {
-                    Ok(Some(f)) => (f.suspended, f.consecutive_init_failures, f.last_error),
-                    Ok(None) => (false, 0, None),
-                    Err(fault_err) => {
-                        log::warn!(
-                            "fault store read failed for `{}` ({fault_err:?}); failing closed as suspended while preserving corrupt file",
-                            entry.plugin_id
-                        );
-                        (true, NORMAL_INIT_FAILURE_THRESHOLD, Some(fault_err as i32))
-                    }
-                },
-                Err(_) => (false, 0, None),
-            };
-            let pending_corrupt_rollback = !fault_suspended
-                && entry.manifest.is_none()
-                && entry
+                let pending = entry
                     .record
                     .as_ref()
                     .is_ok_and(|rec| rec.commit_state == UpdateCommitState::PendingFirstUse);
-
-            let scan_fault = if fault_suspended {
-                FaultState::Suspended {
-                    consecutive_init_failures,
-                    last_error: last_fault_error,
-                }
-            } else if let Some(code) = scan_error {
-                FaultState::Failed {
+                scan_fault = FaultState::Failed {
                     code,
-                    kind: if pending_corrupt_rollback {
+                    kind: if pending && entry.manifest.is_none() {
                         FailureKind::InitRetryable
                     } else {
                         FailureKind::Hard
                     },
-                }
-            } else {
-                FaultState::Clear
-            };
+                };
+            }
 
             if let Some(plugin) = self.plugins.get_mut(&entry.plugin_id) {
                 plugin.enabled = enabled;
@@ -851,15 +863,7 @@ impl Worker {
             Ok(lease) => lease,
             Err(err) => return Err((Box::new(review), err)),
         };
-        let summary = Arc::new(ReviewSummary {
-            id,
-            manifest: review.manifest().clone(),
-            digest: review.digest(),
-            previous: review.previous().cloned(),
-            archived: review.archived().cloned(),
-            github: review.github().cloned(),
-            _lease: lease,
-        });
+        let summary = Arc::new(ReviewSummary::new(id, &review, lease));
         if let Err(err) = inbox.push(Notice::Review(summary)) {
             return Err((Box::new(review), err));
         }
@@ -887,7 +891,6 @@ impl Worker {
         installed: &Installed,
         meta: Option<PackageMetadata>,
         create_if_missing: bool,
-        force_enable: bool,
     ) -> bool {
         if self.is_uninstalling(&installed.plugin_id) {
             return false;
@@ -896,6 +899,7 @@ impl Worker {
             return false;
         }
         let telemetry = self.config.runtime.resources.telemetry.clone();
+        self.scan_state.invalidate_running();
         let manifest = meta.as_ref().map(|m| m.manifest.clone());
         let workbench = meta.as_ref().and_then(|m| m.workbench.clone());
         if let Some(m) = &meta {
@@ -906,17 +910,14 @@ impl Worker {
             );
         }
         let is_declarative = manifest.as_ref().is_some_and(|m| m.entry.is_none());
-        if force_enable {
-            self.config.disabled.remove(&installed.plugin_id);
-        }
-        let enabled = force_enable || !self.config.disabled.contains(&installed.plugin_id);
+        let enabled = !self.config.disabled.contains(&installed.plugin_id);
         let summaries = if !installed.grants.contains(&Capability::MediaSource) {
             let _ = SourceSummaryStore::invalidate(
                 &self.config.runtime.state_directory,
                 &installed.installation_id,
             );
             BTreeMap::new()
-        } else if installed.commit_state == UpdateCommitState::PendingFirstUse {
+        } else if installed.commit_state != UpdateCommitState::Confirmed {
             // Keep `previous_good`'s digest-pinned summary file intact on disk
             // until the update is confirmed or rolled back.
             BTreeMap::new()
@@ -924,6 +925,8 @@ impl Worker {
             self.summary_store
                 .load_for_version(&installed.installation_id, installed.digest)
         };
+        let fault = self.installation_fault(installed);
+        let can_start = enabled && !fault.blocks_auto_start();
         let mut old_identity = None;
         if let Some(state) = self.plugins.get_mut(&installed.plugin_id) {
             old_identity = state
@@ -938,9 +941,9 @@ impl Worker {
             state.workbench = workbench;
             state.source_summaries = summaries;
             state.enabled = enabled;
-            state.fault = FaultState::Clear;
-            state.restart = enabled && is_declarative;
-            if enabled && !is_declarative && !prev_ui.is_empty() {
+            state.fault = fault;
+            state.restart = can_start && is_declarative;
+            if can_start && !is_declarative && !prev_ui.is_empty() {
                 state.windows.want = prev_ui.clone();
                 state.windows.ui = prev_ui;
             }
@@ -953,7 +956,7 @@ impl Worker {
                     workbench,
                     summaries,
                     enabled,
-                    FaultState::Clear,
+                    fault,
                 ),
             );
         }

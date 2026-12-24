@@ -12,8 +12,8 @@ use iris_core::player::{
 };
 use iris_core::settings::{
     AudioChannelsMode, AudioEqPreset, BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME, DeinterlaceMode,
-    HoldSpeedBoostRate, MAX_AUDIO_DELAY, MAX_SPEED, MAX_SUB_DELAY, MAX_SUB_POS, MAX_VIDEO_EQ,
-    MIN_SPEED, MIN_SUB_POS, Settings, SpeedStep, VideoEqProfile,
+    HoldSpeedBoostRate, MAX_AUDIO_DELAY, MAX_SUB_DELAY, MAX_SUB_POS, MAX_VIDEO_EQ, MIN_SUB_POS,
+    Settings, SpeedStep, VideoEqProfile,
 };
 
 use super::ports::{
@@ -49,21 +49,13 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             let out = self.execute_command(command);
             return (AutomationOutcome::Applied, Some(out));
         };
-        let outcome = self.ownership.request_automation(key, owner);
-        if outcome.is_applied() {
-            if let Command::SetSpeed(speed) = command
-                && speed.is_finite()
-                && self
-                    .temp_speed_boost
-                    .update_pre_boost_speed(speed.clamp(MIN_SPEED, MAX_SPEED))
-            {
-                return (outcome, Some(PlaybackActionOutcome::default()));
-            }
-            let out = self.execute_command(command);
-            (outcome, Some(out))
-        } else {
-            (outcome, None)
-        }
+        let (session, mut automation) = self.session_and_ownership_mut();
+        let (outcome, result) = automation.apply(session, owner, key, command);
+        let playback = (outcome.is_applied() || result.is_err()).then(|| PlaybackActionOutcome {
+            error: result.err(),
+            ..Default::default()
+        });
+        (outcome, playback)
     }
 
     fn execute_transport(&mut self, command: Command) -> anyhow::Result<()> {
@@ -94,11 +86,18 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     fn execute_with_osd(&mut self, command: Command, osd: Option<String>) -> PlaybackActionOutcome {
+        let sets_speed = matches!(command, Command::SetSpeed(_));
         match self.execute_transport(command) {
-            Ok(()) => PlaybackActionOutcome {
-                osd,
-                ..Default::default()
-            },
+            Ok(()) => {
+                // A successful selection takes over even at the same numeric speed.
+                if sets_speed {
+                    self.record_user_ownership(ControlledStateKey::PlaybackSpeed);
+                }
+                PlaybackActionOutcome {
+                    osd,
+                    ..Default::default()
+                }
+            }
             // A failed command never carries its OSD, so a caller that reads
             // `osd` without checking `error` cannot announce a change that
             // did not happen.
@@ -440,10 +439,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     pub fn step_speed(&mut self, direction: isize) -> PlaybackActionOutcome {
         let base = self
-            .supersede_temporary_speed_boost()
+            .temp_speed_boost
+            .pre_boost_speed()
             .unwrap_or(self.session.state().speed);
-        self.ownership
-            .record_user_change(ControlledStateKey::PlaybackSpeed);
         self.speed_ramp = None;
         let next = step_speed(base, direction);
         let prefix = self.locale.pick("倍速", "Speed");
@@ -457,10 +455,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// shortcut ramp (for Command Palette, custom toolbar buttons, or mouse triggers).
     pub fn step_speed_fine(&mut self, direction: isize, step: SpeedStep) -> PlaybackActionOutcome {
         let base = self
-            .supersede_temporary_speed_boost()
+            .temp_speed_boost
+            .pre_boost_speed()
             .unwrap_or(self.session.state().speed);
-        self.ownership
-            .record_user_change(ControlledStateKey::PlaybackSpeed);
         self.speed_ramp = None;
         let step_cents = step.cents();
         let delta = match direction.cmp(&0) {
@@ -490,9 +487,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         step: SpeedStep,
         now: Instant,
     ) -> PlaybackActionOutcome {
-        let superseded_baseline = self.supersede_temporary_speed_boost();
-        self.ownership
-            .record_user_change(ControlledStateKey::PlaybackSpeed);
+        let superseded_baseline = self.temp_speed_boost.pre_boost_speed();
         let dir = match direction.cmp(&0) {
             std::cmp::Ordering::Greater => 1_i8,
             std::cmp::Ordering::Less => -1_i8,
@@ -597,10 +592,6 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn set_speed(&mut self, speed: f64) -> PlaybackActionOutcome {
-        let _ = self.supersede_temporary_speed_boost();
-        // Always record manual takeover even when the user picks the exact same numeric speed.
-        self.ownership
-            .record_user_change(ControlledStateKey::PlaybackSpeed);
         self.speed_ramp = None;
         let prefix = self.locale.pick("倍速", "Speed");
         self.execute_with_osd(
@@ -610,22 +601,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn reset_speed(&mut self) -> PlaybackActionOutcome {
-        let _ = self.supersede_temporary_speed_boost();
-        self.ownership
-            .record_user_change(ControlledStateKey::PlaybackSpeed);
         self.speed_ramp = None;
         let osd = self.locale.pick("倍速 · 1.00×", "Speed · 1.00×");
         self.execute_with_osd(Command::SetSpeed(1.), Some(osd.into()))
-    }
-
-    /// Detaches any active/pending temporary speed boost because an explicit user or preset
-    /// speed mutation is taking over. Returns the saved pre-boost baseline speed if a boost
-    /// was active, without reverting mpv speed.
-    pub(crate) fn supersede_temporary_speed_boost(&mut self) -> Option<f64> {
-        let (pre_boost, _) = self
-            .temp_speed_boost
-            .cancel(SpeedBoostCancelReason::SupersededByExplicitSpeedChange);
-        pre_boost
     }
 
     fn engage_temporary_speed_boost(
@@ -773,7 +751,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             } if key.matches_key_up(released_key) => {
                 let restore = *pre_boost_speed;
                 self.temp_speed_boost.reset_idle();
-                let err = self.session.execute(Command::SetSpeed(restore)).err();
+                let err = self.finish_speed_hold(restore).err();
                 (SpeedBoostInputOutcome::BoostEnded, err)
             }
             SpeedBoostState::SuppressedUntilRelease { key, .. }
@@ -803,7 +781,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             } if key.matches_modifiers_released(shift, control, alt, platform) => {
                 let restore = *pre_boost_speed;
                 self.temp_speed_boost.reset_idle();
-                let err = self.session.execute(Command::SetSpeed(restore)).err();
+                let err = self.finish_speed_hold(restore).err();
                 (SpeedBoostInputOutcome::BoostEnded, err)
             }
             SpeedBoostState::SuppressedUntilRelease { key, .. }
@@ -823,8 +801,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let (restore_speed, was_active) = self.temp_speed_boost.cancel(reason);
         if reason != SpeedBoostCancelReason::SupersededByExplicitSpeedChange
             && let Some(restore) = restore_speed
+            && let Err(error) = self.finish_speed_hold(restore)
         {
-            let _ = self.session.execute(Command::SetSpeed(restore));
+            log::warn!("ending temporary speed boost failed: {error:#}");
         }
         was_active
     }
@@ -842,8 +821,10 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             seek_forward_allows_hold,
             keymap_changed,
         );
-        if let Some(restore) = restore_speed {
-            let _ = self.session.execute(Command::SetSpeed(restore));
+        if let Some(restore) = restore_speed
+            && let Err(error) = self.finish_speed_hold(restore)
+        {
+            log::warn!("ending temporary speed boost failed: {error:#}");
         }
         was_active
     }
@@ -863,8 +844,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn toggle_subtitles(&mut self) -> PlaybackActionOutcome {
-        self.ownership
-            .record_user_change(ControlledStateKey::SubtitleSelection);
+        self.record_user_ownership(ControlledStateKey::SubtitleSelection);
         let next = !self.session.state().subs_visible;
         let label = if next {
             self.locale.pick("字幕已显示", "Subtitles Shown")
@@ -875,8 +855,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn cycle_subtitle_track(&mut self) -> PlaybackActionOutcome {
-        self.ownership
-            .record_user_change(ControlledStateKey::SubtitleSelection);
+        self.record_user_ownership(ControlledStateKey::SubtitleSelection);
         if self.session.tracks_of(TrackKind::Sub).is_empty() {
             return PlaybackActionOutcome {
                 osd: Some(
@@ -898,16 +877,14 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// re-picking the active track emits no change event, so a deferred flag
     /// would latch and fire on some later unrelated track change.
     pub fn select_subtitle(&mut self, id: i64) -> PlaybackActionOutcome {
-        self.ownership
-            .record_user_change(ControlledStateKey::SubtitleSelection);
+        self.record_user_ownership(ControlledStateKey::SubtitleSelection);
         let osd = self.track_osd(TrackKind::Sub, id, self.locale.pick("字幕", "Subtitle"));
         self.execute_with_osd(Command::SelectSubtitle(Some(id)), osd)
     }
 
     /// Selects or clears the secondary subtitle track (`mpv secondary-sid`).
     pub fn select_secondary_subtitle(&mut self, id: Option<i64>) -> PlaybackActionOutcome {
-        self.ownership
-            .record_user_change(ControlledStateKey::SubtitleSelection);
+        self.record_user_ownership(ControlledStateKey::SubtitleSelection);
         match id {
             Some(track_id) => {
                 let osd = self.track_osd(
@@ -925,8 +902,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn toggle_secondary_subtitles(&mut self) -> PlaybackActionOutcome {
-        self.ownership
-            .record_user_change(ControlledStateKey::SubtitleSelection);
+        self.record_user_ownership(ControlledStateKey::SubtitleSelection);
         let next = !self.session.state().secondary_subs_visible;
         let label = if next {
             self.locale.pick("副字幕已显示", "Secondary Sub Shown")
@@ -1026,8 +1002,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn set_deinterlace(&mut self, mode: DeinterlaceMode) -> PlaybackActionOutcome {
-        self.ownership
-            .record_user_change(ControlledStateKey::Deinterlace);
+        self.record_user_ownership(ControlledStateKey::Deinterlace);
         let prefix = self.locale.pick("去隔行", "Deinterlace");
         let val = crate::i18n::deinterlace_label(self.locale, mode);
         self.execute_with_osd(
@@ -1046,8 +1021,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn set_audio_eq_preset(&mut self, preset: AudioEqPreset) -> PlaybackActionOutcome {
-        self.ownership
-            .record_user_change(ControlledStateKey::AudioEq);
+        self.record_user_ownership(ControlledStateKey::AudioEq);
         let prefix = self.locale.pick("音效", "Audio EQ");
         let val = crate::i18n::audio_eq_preset_label(self.locale, preset);
         self.execute_with_osd(
@@ -1113,8 +1087,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn set_aspect(&mut self, mode: AspectMode) -> PlaybackActionOutcome {
-        self.ownership
-            .record_user_change(ControlledStateKey::AspectRatio);
+        self.record_user_ownership(ControlledStateKey::AspectRatio);
         let prefix = self.locale.pick("画面比例", "Aspect");
         let val = crate::i18n::aspect_label(self.locale, mode);
         self.execute_with_osd(Command::SetAspect(mode), Some(format!("{prefix} · {val}")))
@@ -1162,8 +1135,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn cycle_aspect(&mut self) -> PlaybackActionOutcome {
-        self.ownership
-            .record_user_change(ControlledStateKey::AspectRatio);
+        self.record_user_ownership(ControlledStateKey::AspectRatio);
         let next = self.session.state().aspect.next();
         let prefix = self.locale.pick("画面比例", "Aspect");
         let val = crate::i18n::aspect_label(self.locale, next);

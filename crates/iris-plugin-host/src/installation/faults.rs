@@ -258,6 +258,25 @@ impl FaultStore {
         self.write(&record)
     }
 
+    /// Approval starts a fresh series of initialization attempts. Prior
+    /// failures still block execution until the user explicitly retries, but
+    /// they are not failures of the newly reviewed installation attempt.
+    pub(super) fn begin_reviewed_attempt(
+        &self,
+        installation_id: &str,
+        digest: [u8; 32],
+    ) -> Result<(), ErrorCode> {
+        let mut record = self.read(installation_id)?;
+        let entry = record
+            .entries
+            .iter_mut()
+            .find(|e| e.content_digest == digest && e.suspended)
+            .ok_or(ErrorCode::StaleHandle)?;
+        entry.consecutive_init_failures = 0;
+        entry.updated_at_ms = now_ms();
+        self.write(&record)
+    }
+
     /// Clears `suspended` for a single explicit user-triggered retry on this version.
     /// Keeps `consecutive_init_failures` clamped to `NORMAL_INIT_FAILURE_THRESHOLD - 1`
     /// so a failed manual retry immediately re-suspends on the first fault.

@@ -66,6 +66,7 @@ enum PaletteTarget {
     PinLocation,
     Chapter(usize),
     SeekSeconds(f64),
+    OpenPanel(String, String),
     Plugin {
         plugin_id: String,
         command_id: String,
@@ -228,6 +229,18 @@ impl WindowShell {
             ))
             .keys(self.live_key("open_url"))
             .kw(format!("open_url {}", action_search_keywords("open_url"))),
+            PaletteEntry::new(
+                loc.pick("打开文件目录面板", "Open Files Panel"),
+                loc.pick("工作区", "Workspace"),
+                PaletteTarget::SidebarMode(SidebarMode::Browse),
+            )
+            .kw("files directory browse 文件目录 浏览"),
+            PaletteEntry::new(
+                loc.pick("打开播放列表面板", "Open Playlist Panel"),
+                loc.pick("工作区", "Workspace"),
+                PaletteTarget::SidebarMode(SidebarMode::Playlist),
+            )
+            .kw("playlist queue 播放列表 队列"),
             sidebar_mode_entry(loc, self.app.sidebar_mode()),
             PaletteEntry::new(
                 loc.pick(
@@ -522,6 +535,18 @@ impl WindowShell {
             }
         }
 
+        if !self.plugins().is_safe_mode() && self.app.active_custom_workbench().is_none() {
+            for (pid, name, panel) in self.plugins().window().panel_specs() {
+                secondary_dynamic.push(
+                    PaletteEntry::new(
+                        panel.title.clone(),
+                        name,
+                        PaletteTarget::OpenPanel(pid.into(), panel.id.clone()),
+                    )
+                    .kw(format!("panel 面板 {pid} {}", panel.id)),
+                );
+            }
+        }
         for (pid, pname, cmd) in self.plugins().commands() {
             let bound = self.live_key(&format!("plugin:{pid}:{}", cmd.id));
             let hint_note = if bound.is_none() {
@@ -827,6 +852,7 @@ impl WindowShell {
                 let out = self.app.playback_mut().seek_absolute(secs);
                 self.apply_playback_action(out, cx);
             }
+            PaletteTarget::OpenPanel(pid, panel) => self.open_panel(&pid, &panel, cx),
             PaletteTarget::Plugin {
                 plugin_id,
                 command_id,

@@ -1,11 +1,9 @@
-//! Docked and fullscreen-floating workbench sidebar: a two-page switch
-//! (播放列表 / 浏览), the browse page's home / location / plugin panel views,
-//! and the drag-resize handle.
-
+//! Native panel contents. The shared panel deck owns placement, tabs and resize.
 mod catalog_sync;
 mod files;
 mod playlist;
 mod queue;
+pub(in crate::ui) use queue::drop_zone as queue_drop_zone;
 mod sources;
 pub(in crate::ui) use sources::format_add_provider_label;
 
@@ -16,37 +14,27 @@ pub(in crate::ui) use playlist::{
 };
 
 use gpui::{
-    App, Context, CursorStyle, Div, Entity, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_app::ActiveSource;
 use iris_core::catalog::SidebarMode;
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::locale::UiLocale;
-use iris_core::settings::Side;
 
+use super::WindowShell;
 use super::context_menu::ContextTarget;
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::kit::{Button, ellipsis_text, icon, tip};
 use super::state::BrowsePage;
 use super::views::model_listener;
-use super::{IrisWindow, WindowShell};
 use crate::assets::Icon;
 use crate::theme::{SPACE_XS, ThemeTokens};
 
-const SIDEBAR_RESIZE_HANDLE_W: f32 = 4.;
-const SIDEBAR_RESIZE_LINE_W: f32 = 1.;
 const FILES_BAR_PAD_X: f32 = 6.;
 const FOLDER_SWITCHER_PAD_X: f32 = 5.;
 const FOLDER_SWITCHER_GAP: f32 = 5.;
 const BAR_TOOLS_GAP: f32 = 2.;
-const PAGE_SWITCH_PAD: f32 = 2.;
-const PAGE_SWITCH_GAP: f32 = 2.;
-const PAGE_TAB_GAP: f32 = 5.;
-const DRAWER_HANDLE_PT: f32 = 6.;
-const DRAWER_HANDLE_PB: f32 = 2.;
-const DRAWER_PILL_W: f32 = 32.;
 
 fn open_sidebar_folder_menu(
     this: &mut WindowShell,
@@ -364,15 +352,8 @@ pub(in crate::ui) fn home_crumb(model: &Entity<WindowShell>, loc: UiLocale, t: T
         )
 }
 
-/// Height of the 播放列表 / 浏览 switch and its outer margin (design 03).
-const PAGE_SWITCH_H: f32 = 32.;
-const PAGE_SWITCH_MARGIN: f32 = 10.;
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::ui) struct SidebarChromeMetrics {
-    pub(in crate::ui) page_switch_h: f32,
-    pub(in crate::ui) page_switch_margin_x: f32,
-    pub(in crate::ui) page_switch_margin_y: f32,
     pub(in crate::ui) files_bar_pad_y: f32,
     pub(in crate::ui) files_bar_extra_h: f32,
     pub(in crate::ui) home_row_h: f32,
@@ -382,18 +363,12 @@ pub(in crate::ui) struct SidebarChromeMetrics {
 pub(in crate::ui) fn sidebar_chrome_metrics(compact_header: bool) -> SidebarChromeMetrics {
     if compact_header {
         SidebarChromeMetrics {
-            page_switch_h: 26.,
-            page_switch_margin_x: 8.,
-            page_switch_margin_y: 6.,
             files_bar_pad_y: 1.,
             files_bar_extra_h: 2.,
             home_row_h: 28.,
         }
     } else {
         SidebarChromeMetrics {
-            page_switch_h: PAGE_SWITCH_H,
-            page_switch_margin_x: PAGE_SWITCH_MARGIN,
-            page_switch_margin_y: PAGE_SWITCH_MARGIN,
             files_bar_pad_y: 3.,
             files_bar_extra_h: 8.,
             home_row_h: 32.,
@@ -402,68 +377,6 @@ pub(in crate::ui) fn sidebar_chrome_metrics(compact_header: bool) -> SidebarChro
 }
 
 /// The two-page switch at the top of the sidebar.
-fn page_switch(
-    model: &Entity<WindowShell>,
-    mode: SidebarMode,
-    queue_len: usize,
-    compact_header: bool,
-    loc: UiLocale,
-    t: ThemeTokens,
-) -> Div {
-    let metrics = sidebar_chrome_metrics(compact_header);
-    let pages = [SidebarMode::Playlist, SidebarMode::Browse];
-    div()
-        .flex_none()
-        .mx(px(metrics.page_switch_margin_x))
-        .my(px(metrics.page_switch_margin_y))
-        .h(px(metrics.page_switch_h))
-        .p(px(PAGE_SWITCH_PAD))
-        .flex()
-        .items_center()
-        .gap(px(PAGE_SWITCH_GAP))
-        .rounded(t.radius_md)
-        .bg(t.window_bg)
-        .border_1()
-        .border_color(t.line)
-        .children(pages.into_iter().enumerate().map(|(i, target)| {
-            let active = target == mode;
-            let label = super::strings::chrome::sidebar_mode_label(loc, target);
-            div()
-                .id(("sb-page", i))
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(PAGE_TAB_GAP))
-                .rounded(t.radius_sm)
-                .cursor_pointer()
-                .text_size(t.text_sm)
-                .when(active, |d| d.bg(t.selected).text_color(t.text))
-                .when(!active, |d| {
-                    d.text_color(t.text_dim)
-                        .hover(|s| s.bg(t.hover).text_color(t.text))
-                })
-                .child(label)
-                .when(target == SidebarMode::Playlist, |d| {
-                    queue::drop_zone(d, model, None, t)
-                })
-                .when(target == SidebarMode::Playlist && queue_len > 0, |d| {
-                    d.child(
-                        div()
-                            .text_size(t.text_xs)
-                            .text_color(t.text_faint)
-                            .child(queue_len.to_string()),
-                    )
-                })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(model_listener(model, move |this, _, w, cx| {
-                    this.switch_visible_sidebar_mode(target, true, w, cx);
-                }))
-        }))
-}
-
 impl WindowShell {
     /// The 浏览 page's view after the exclusive-preset (刷剧模式) lock: the owning
     /// plugin's location, or its panel when it has no sources. No 首页 there.
@@ -500,7 +413,7 @@ impl WindowShell {
 
     /// Plugin whose sidebar panel is on screen, if any.
     pub(in crate::ui) fn visible_plugin_panel(&self) -> Option<String> {
-        if !self.sidebar_is_visible() || self.app.sidebar_mode() != SidebarMode::Browse {
+        if !self.native_panel_visible(SidebarMode::Browse) {
             return None;
         }
         match self.effective_browse_page() {
@@ -516,59 +429,26 @@ impl WindowShell {
         self.catalog_ui.source_tab_dropdown_open = false;
         self.plugin_ui.active_slider_drag = None;
         self.app.set_sidebar_mode(SidebarMode::Browse);
+        self.focus_native_panel(SidebarMode::Browse, cx);
         self.sync_exclusive_sidebar_location(cx);
         self.sync_view_timer(cx);
         self.notify_ui(cx);
     }
 }
 
-pub(in crate::ui) fn render_sidebar(
+pub(in crate::ui) fn render_panel(
     model: &Entity<WindowShell>,
-    floating: bool,
-    bottom_drawer: bool,
+    mode: SidebarMode,
+    width: f32,
+    height: f32,
     window: &Window,
-    cx: &mut Context<IrisWindow>,
-) -> impl IntoElement + use<> {
+    cx: &App,
+) -> gpui::AnyElement {
     let m = model.read(cx);
-    let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
     let hide_dividers = m.hide_shell_dividers();
-    let mode = m.app.sidebar_mode();
-    let vw = f32::from(window.viewport_size().width);
-    let vh = f32::from(window.viewport_size().height);
-    let compact_header = iris_app::sidebar_compact_height_at(vh);
-    let width = if bottom_drawer {
-        vw
-    } else {
-        m.effective_sidebar_width_for(vw, floating)
-    };
-    let side = m.settings().directory_side;
-    let queue_len = m.catalog().queue().len();
-    let drawer_handle = bottom_drawer.then(|| {
-        div()
-            .w_full()
-            .flex_none()
-            .pt(px(DRAWER_HANDLE_PT))
-            .pb(px(DRAWER_HANDLE_PB))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .w(px(DRAWER_PILL_W))
-                    .h(px(SPACE_XS))
-                    .rounded_full()
-                    .bg(t.line_strong),
-            )
-    });
-    let mode_strip = page_switch(model, mode, queue_len, compact_header, loc, t);
-
-    let scrollbar_right_inset = if !floating && !bottom_drawer && side == Side::Left {
-        SIDEBAR_RESIZE_HANDLE_W
-    } else {
-        0.
-    };
-
+    let compact_header = iris_app::sidebar_compact_height_at(height);
+    let scrollbar_right_inset = 5.;
     let browse_page = m.effective_browse_page();
     let mode_actions = match (mode, &browse_page) {
         (SidebarMode::Browse, BrowsePage::Location) if m.catalog().active_source().is_local() => {
@@ -603,39 +483,32 @@ pub(in crate::ui) fn render_sidebar(
         }
     };
 
-    let resize_hover_line = if t.line_strong.a >= 0.05 {
-        t.line_strong
-    } else {
-        let mut subtle = t.text_faint;
-        subtle.a = 0.35;
-        subtle
-    };
-
     div()
-        .id("sidebar")
+        .id(match mode {
+            SidebarMode::Browse => "files-panel",
+            SidebarMode::Playlist => "playlist-panel",
+        })
         .relative()
-        .when(bottom_drawer, |d| d.w_full().rounded_t(t.radius_lg))
-        .when(!bottom_drawer, |d| d.w(px(width)))
-        .h_full()
-        .flex_none()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .w_full()
         .flex()
         .flex_col()
-        .bg(if floating || bottom_drawer {
-            t.overlay
-        } else {
-            t.sidebar_bg
-        })
-        .when(!hide_dividers && bottom_drawer, |d| {
-            d.border_t_1().border_color(t.line)
-        })
-        .when(
-            !hide_dividers && !bottom_drawer && side == Side::Left,
-            |d| d.border_r_1().border_color(t.line),
-        )
-        .when(
-            !hide_dividers && !bottom_drawer && side == Side::Right,
-            |d| d.border_l_1().border_color(t.line),
-        )
+        .overflow_hidden()
+        .bg(t.sidebar_bg)
+        .capture_any_mouse_down(model_listener(
+            model,
+            move |this, ev: &MouseDownEvent, w, cx| {
+                if ev.button == MouseButton::Left && !this.has_blocking_overlay() {
+                    this.app.set_sidebar_mode(mode);
+                    this.catalog_ui.sidebar_kb_active = true;
+                    if !this.text_inputs.is_any_focused(w) {
+                        this.focus.focus(w, cx);
+                    }
+                }
+            },
+        ))
         // The field consumes its own presses. Other sidebar clicks never reach
         // the window's focus handler, so release text entry here.
         .on_mouse_down(
@@ -645,56 +518,9 @@ pub(in crate::ui) fn render_sidebar(
                 cx.stop_propagation();
             }),
         )
-        .children(drawer_handle)
-        .child(mode_strip)
         .children(mode_actions)
         .child(body)
-        .when(!floating && !bottom_drawer, |d| {
-            let handle = div()
-                .id("sidebar-resize-handle")
-                .group("sidebar-resize")
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .w(px(SIDEBAR_RESIZE_HANDLE_W))
-                .cursor(CursorStyle::ResizeLeftRight)
-                .when(hide_dividers, |h| {
-                    let h = h.flex();
-                    let h = if side == Side::Left {
-                        h.justify_end()
-                    } else {
-                        h.justify_start()
-                    };
-                    h.child(
-                        div()
-                            .w(px(SIDEBAR_RESIZE_LINE_W))
-                            .h_full()
-                            .group_hover("sidebar-resize", move |s| s.bg(resize_hover_line)),
-                    )
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    model_listener(model, |this, ev: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        if ev.click_count >= 2 {
-                            this.chrome.resizing_dir = None;
-                            let wb = this.app.workbench_mut().reset_directory_width_auto();
-                            this.apply_workbench_changes(wb, Some(window), cx);
-                            this.notify_ui(cx);
-                            return;
-                        }
-                        let vw = f32::from(window.viewport_size().width);
-                        let start_w = this.effective_sidebar_width_for(vw, false);
-                        this.chrome.resizing_dir = Some((f32::from(ev.position.x), start_w));
-                        this.notify_ui(cx);
-                    }),
-                );
-            d.child(if side == Side::Left {
-                handle.right_0()
-            } else {
-                handle.left_0()
-            })
-        })
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -703,11 +529,8 @@ mod tests {
     fn compact_sidebar_chrome_metrics_tighten_header_for_short_windows() {
         let normal = super::sidebar_chrome_metrics(false);
         let compact = super::sidebar_chrome_metrics(true);
-        assert_eq!(normal.page_switch_h, 32.);
-        assert_eq!(compact.page_switch_h, 26.);
         assert_eq!(normal.home_row_h, 32.);
         assert_eq!(compact.home_row_h, 28.);
-        assert!(compact.page_switch_margin_y < normal.page_switch_margin_y);
         assert!(compact.files_bar_extra_h < normal.files_bar_extra_h);
     }
 }

@@ -1109,6 +1109,13 @@ impl WindowShell {
         let disposable_profile =
             || platform::is_disposable_devtools_profile(|key| std::env::var_os(key).is_some());
         match cmd {
+            "panel-state" if disposable_profile() => self.debug_panels(),
+            "panel-open" if disposable_profile() => {
+                if let Some((pid, panel)) = arg.split_once(' ') {
+                    self.open_panel(pid, panel, cx);
+                }
+                self.debug_panels();
+            }
             "refresh-plugin-modal" => {
                 // Replay the modal invalidation delivered by plugin discovery
                 // through the same focus and input reconciliation as a poll.

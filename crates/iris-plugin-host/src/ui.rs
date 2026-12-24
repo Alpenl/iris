@@ -10,6 +10,8 @@ mod diagnostics;
 mod effects;
 mod enhance;
 mod overlay_rt;
+mod panels;
+pub use panels::{PanelMount, PanelUpdate, TextSession};
 mod slots;
 mod snapshot;
 mod stream_gate;
@@ -92,6 +94,7 @@ pub struct WindowSession {
     catalog: Arc<Catalog>,
     catalog_synced: bool,
     ready: BTreeSet<String>,
+    panels: RefCell<panels::Panels>,
     slots: BTreeMap<String, slots::Slots>,
     content: content::Content,
     components: BTreeMap<String, components::Use>,
@@ -117,6 +120,7 @@ impl WindowSession {
             catalog,
             catalog_synced: false,
             ready: BTreeSet::new(),
+            panels: RefCell::default(),
             slots: BTreeMap::new(),
             content: Default::default(),
             components: Default::default(),
@@ -764,6 +768,14 @@ impl WindowSession {
             let is_selected_theme = self.selected_theme.as_deref() == Some(id.as_str());
             for index in batch.indices {
                 let command = &batch.update.commands[index];
+                if self
+                    .panels
+                    .get_mut()
+                    .apply(&self.client, &batch.binding, &batch.update, command)
+                {
+                    report.dirty.panels = true;
+                    continue;
+                }
                 if self.content.receive(&batch.binding, command) {
                     report.dirty.sidebar = true;
                     report.dirty.component = true;
@@ -798,6 +810,7 @@ impl WindowSession {
                 }
             }
         }
+        self.reconcile_panels(&mut report.dirty);
         self.poll_components(&mut report);
         self.reconcile_collections(&mut report.dirty);
         // Catalogue invalidations and closing a background modal do not change
@@ -830,6 +843,7 @@ impl WindowSession {
                 owners.insert(slots.binding.installed.installation_id.clone());
             }
         }
+        owners.extend(self.panels.borrow().owners());
         owners.extend(self.components.values().map(|u| u.session.owner.clone()));
         for (plugin_id, _) in self.active_workbench_regions.keys() {
             if let Some(owner) = resolve_owner(plugin_id) {
@@ -1415,6 +1429,25 @@ impl WindowSession {
     /// Submits a plugin modal form (`action: None` for the primary submit button,
     /// `Some(action_id)` for a `PluginModal::secondary_actions` button) as a
     /// user-initiated `HostEvent::ModalSubmit`.
+    /// Check the actual encoded event, including escaping and envelope headroom,
+    /// before marking a modal busy. Keep the draft editable on rejection.
+    pub fn check_modal_submit(
+        modal_id: &str,
+        values: &BTreeMap<String, String>,
+        action: Option<&str>,
+    ) -> Result<(), ErrorCode> {
+        if values.values().any(|v| v.len() > iris_api::TEXT_FORM_BYTES) {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        crate::json_fits(
+            &Event::ModalSubmit {
+                id: modal_id.to_owned(),
+                values: values.clone(),
+                action: action.map(str::to_owned),
+            },
+            iris_api::v2::MESSAGE_LIMIT - 1024,
+        )
+    }
     pub fn submit_modal(
         &self,
         plugin: &str,

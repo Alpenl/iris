@@ -47,8 +47,10 @@ impl WindowManager {
     pub(super) fn unapproved_drafts(approved: &BTreeSet<u64>, cx: &App) -> Option<ManagedWindow> {
         Self::live_windows(cx).into_iter().find(|win| {
             win.shell.upgrade().is_some_and(|shell| {
-                let inputs = &shell.read(cx).text_inputs;
-                inputs.draft_prompt_pending
+                let shell = shell.read(cx);
+                let inputs = &shell.text_inputs;
+                shell.unsaved_document().is_some()
+                    || inputs.draft_prompt_pending
                     || inputs
                         .pending_drafts()
                         .any(|(revision, _)| !approved.contains(&revision))
@@ -60,6 +62,17 @@ impl WindowManager {
     // reading any entities, and never close a sibling if a later prompt cancels.
     fn check_quit(exit: Exit, approved: BTreeSet<u64>, cx: &mut App) {
         cx.defer(move |cx| {
+            // Plugin documents keep their own per-document prompt.
+            for win in Self::live_windows(cx) {
+                if let Some(shell) = win.shell.upgrade()
+                    && shell.update(cx, |this, cx| this.guard_documents(cx))
+                {
+                    let _ = win
+                        .handle
+                        .update(cx, |_, window, _| window.activate_window());
+                    return;
+                }
+            }
             if let Some(win) = Self::unapproved_drafts(&approved, cx) {
                 let Some(shell) = win.shell.upgrade() else {
                     return;
@@ -91,7 +104,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.text_inputs.draft_prompt_pending {
+        if self.text_inputs.draft_prompt_pending || self.guard_documents(cx) {
             return true;
         }
         if self.text_inputs.pending_drafts().next().is_none() {
@@ -227,6 +240,10 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A plugin document may have been edited while the prompt was open.
+        if self.guard_documents(cx) {
+            return;
+        }
         if revisions(&self.text_inputs) != original {
             self.show_toast(
                 self.ui_locale().pick(

@@ -99,7 +99,8 @@ impl Origin {
                 revision: *revision,
                 widget_id: id,
             },
-            WidgetSurface::Sidebar { .. } => ContentTarget::Sidebar {
+            // Host validation keeps content widgets out of dock panels.
+            WidgetSurface::Sidebar { .. } | WidgetSurface::Panel { .. } => ContentTarget::Sidebar {
                 id: id.unwrap_or_default(),
             },
             WidgetSurface::Modal { modal_id, .. } => ContentTarget::Modal {

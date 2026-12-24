@@ -75,6 +75,9 @@ impl HostConsentState {
         let Some(review) = self.review.as_mut().filter(|r| r.summary.id == review_id) else {
             return false;
         };
+        if review.summary.bundled_upgrade {
+            return false;
+        }
         review.keep_identity = !review.keep_identity;
         true
     }
@@ -124,21 +127,22 @@ impl HostConsentState {
         review: Arc<ReviewSummary>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        let same_github_origin = match (
-            review.github.as_ref(),
-            review.previous.as_ref().and_then(|p| p.github.as_deref()),
-        ) {
-            (Some(cand), Some(prev)) => {
-                cand.owner.eq_ignore_ascii_case(&prev.owner)
-                    && cand.repo.eq_ignore_ascii_case(&prev.repo)
-            }
-            _ => false,
-        };
+        let keep_identity = review.bundled_upgrade
+            || match (
+                review.github.as_ref(),
+                review.previous.as_ref().and_then(|p| p.github.as_deref()),
+            ) {
+                (Some(cand), Some(prev)) => {
+                    cand.owner.eq_ignore_ascii_case(&prev.owner)
+                        && cand.repo.eq_ignore_ascii_case(&prev.repo)
+                }
+                _ => false,
+            };
         let new_id = review.id;
         if let Some(old) = self.review.replace(ActiveReview {
             summary: review,
             created_at: now,
-            keep_identity: same_github_origin,
+            keep_identity,
         }) {
             let _ = window.dismiss_review(old.summary.id);
             self.consent_busy.remove(&old.summary.id);

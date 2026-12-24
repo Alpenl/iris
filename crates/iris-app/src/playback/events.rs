@@ -513,7 +513,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// A yielded timed load stays paused so it cannot reclaim playback from a sibling.
     pub fn on_media_open_succeeded(&mut self, photo_default: PhotoDefault) {
         self.reset_transient_media_state();
-        self.ownership.on_media_changed();
+        self.reset_media_ownership();
         self.bump_all_subtitle_track_revisions(true);
         self.load.failed_photo = None;
         self.load.pending_photo_actual =
@@ -550,7 +550,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     pub fn on_media_stopped(&mut self) {
         self.clear_playback_claim();
         self.reset_transient_media_state();
-        self.ownership.on_media_changed();
+        self.reset_media_ownership();
         self.subtitle_track_revisions.clear();
         self.load.failed_photo = None;
         self.load.pending_path = None;

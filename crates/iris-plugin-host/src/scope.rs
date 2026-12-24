@@ -81,6 +81,13 @@ pub(crate) fn event_scope<T>(event: &HostEvent<T>) -> EventScope {
         | HostEvent::SourceBrowse { .. }
         | HostEvent::SourceEntryAction { .. }
         | HostEvent::Command { .. }
+        | HostEvent::DockPanelOpened { .. }
+        | HostEvent::DockPanelClosed { .. }
+        | HostEvent::TextAreaReady { .. }
+        | HostEvent::TextAreaSubmit { .. }
+        | HostEvent::TextAreaWriteResult { .. }
+        | HostEvent::TextAreaClosed { .. }
+        | HostEvent::DockPanelAction { .. }
         | HostEvent::Action { .. }
         | HostEvent::ModalSubmit { .. }
         | HostEvent::ModalCancel { .. }

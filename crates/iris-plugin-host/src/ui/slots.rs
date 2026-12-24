@@ -23,6 +23,7 @@ pub struct DirtySlots {
     pub sources: bool,
     pub workbench_region: bool,
     pub component: bool,
+    pub panels: bool,
 }
 impl DirtySlots {
     pub const fn all() -> Self {
@@ -37,6 +38,7 @@ impl DirtySlots {
             sources: true,
             workbench_region: true,
             component: true,
+            panels: true,
         }
     }
     pub fn merge(&mut self, o: Self) {
@@ -50,8 +52,12 @@ impl DirtySlots {
         self.sources |= o.sources;
         self.workbench_region |= o.workbench_region;
         self.component |= o.component;
+        self.panels |= o.panels;
     }
     pub const fn should_notify_ui(self, fullscreen: bool, chrome: bool, sidebar: bool) -> bool {
+        if self.panels {
+            return true;
+        }
         if fullscreen && !chrome && !sidebar {
             self.overlay || self.modal || self.theme || self.workbench_region || self.component
         } else {
@@ -68,13 +74,14 @@ impl DirtySlots {
         }
     }
 }
+// A durable UI slot must not pin unrelated, one-shot attachment handles.
 struct Slot {
-    update: Arc<Update>,
-    index: usize,
+    command: Box<HostCommand>,
+    generation: iris_api::v2::Generation,
 }
 impl Slot {
     fn command(&self) -> &HostCommand {
-        &self.update.commands[self.index]
+        &self.command
     }
 }
 enum SlotState {
@@ -181,7 +188,7 @@ impl Slots {
         had
     }
     pub(super) fn sidebar_generation(&self) -> Option<iris_api::v2::Generation> {
-        self.sidebar.as_ref().map(|slot| slot.update.generation)
+        self.sidebar.as_ref().map(|slot| slot.generation)
     }
     pub(crate) fn sidebar(&self) -> Option<&SidebarPanel> {
         match self.sidebar.as_ref()?.command() {
@@ -269,11 +276,16 @@ impl Slots {
         region_allowed: impl FnOnce(&str, iris_api::v2::Id) -> bool,
     ) -> bool {
         let slot = || Slot {
-            update: update.clone(),
-            index,
+            command: Box::new(update.commands[index].clone()),
+            generation: update.generation,
         };
         match &update.commands[index] {
-            HostCommand::CollectionBatch { .. }
+            HostCommand::OpenDockPanel { .. }
+            | HostCommand::SetDockPanel { .. }
+            | HostCommand::CloseDockPanel { .. }
+            | HostCommand::WriteTextArea { .. }
+            | HostCommand::ResolveTextAreaSubmit { .. }
+            | HostCommand::CollectionBatch { .. }
             | HostCommand::CollectionChanged { .. }
             | HostCommand::CollectionError { .. }
             | HostCommand::ContentResult { .. }
@@ -391,6 +403,7 @@ impl Slots {
             | HostCommand::SelectChapter { .. }
             | HostCommand::SubSeekPrev
             | HostCommand::SubSeekNext
+            | HostCommand::ApplyAutoRule { .. }
             | HostCommand::SetSpeed { .. }
             | HostCommand::SetVolume { .. }
             | HostCommand::ToggleMute

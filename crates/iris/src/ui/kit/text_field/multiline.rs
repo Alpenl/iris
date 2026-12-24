@@ -12,7 +12,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
     ActiveTextLayout, PaintedTextLayout, TextFieldSnapshot, TextInputState, ThemeTokens,
-    WindowShell, build_text_runs,
+    WindowShell, build_text_runs, document,
 };
 
 pub(in crate::ui) struct AreaOptions {
@@ -26,6 +26,7 @@ pub(in crate::ui) struct AreaOptions {
 pub(super) enum FieldLines {
     Single(Rc<ShapedLine>),
     Wrapped(Rc<Rows>),
+    Document(document::Paragraphs),
 }
 
 struct Row {
@@ -131,6 +132,7 @@ impl PaintedTextLayout {
                 let index = ((local.y / self.line_height) as usize).min(lines.rows.len() - 1);
                 lines.hit(&lines.rows[index], local.x)
             }
+            FieldLines::Document(paragraphs) => (paragraphs.index_at(self, position), false),
         }
     }
 
@@ -151,6 +153,12 @@ impl PaintedTextLayout {
                     point(lines.x(row, range.start), self.line_height * index),
                     lines.x(row, range.end),
                 )
+            }
+            FieldLines::Document(paragraphs) => {
+                let start = paragraphs.position(self, range.start) - self.origin;
+                let end = paragraphs.position(self, range.end) - self.origin;
+                // The candidate window follows the first row of a range that wraps.
+                (start, if end.y == start.y { end.x } else { start.x })
             }
         };
         let x = (self.origin.x + start.x).clamp(

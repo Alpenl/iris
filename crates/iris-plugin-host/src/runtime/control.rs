@@ -112,6 +112,7 @@ impl Control {
             && matches!(
                 event,
                 HostEvent::Command { .. }
+                    | HostEvent::DockPanelAction { .. }
                     | HostEvent::Action { .. }
                     | HostEvent::ModalSubmit { .. }
                     | HostEvent::SourceEntryAction { .. }

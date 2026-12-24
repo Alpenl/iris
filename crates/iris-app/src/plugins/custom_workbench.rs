@@ -1348,6 +1348,7 @@ mod tests {
             }),
             locales: None,
             subtitle_transfer: None,
+            dock_panels: vec![],
             component_slots: Vec::new(),
             auto_rules: Vec::new(),
         };

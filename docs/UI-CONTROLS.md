@@ -8,6 +8,7 @@
 |---|---|---|
 | 播放、队列、设置、插件任务 | `AppModel` 与各领域控制器 | [窗口壳](../crates/iris/src/ui/mod.rs)读取当前值，通过命令请求变更。下一次渲染以模型结果为准 |
 | 当前窗口的页面、列表键盘位置、菜单和对话框 | `WindowShell` 内对应的[窗口状态](../crates/iris/src/ui/state.rs) | 用 `OverlayState` 管菜单互斥和关闭顺序，触发按钮从已打开的菜单推导选中态 |
+| 面板停靠边、用户偏好尺寸、同边标签和独立窗口 | [PanelDeck 与 DetachedPanel](../crates/iris/src/ui/kit/dock_panel.rs) | 容器按可用空间从偏好计算显示区域，内容按实际宽度重排。切换位置沿用原模型，详见[面板指南](PLUGIN_PANELS.md) |
 | 输入焦点、文本草稿、选区、输入法组合文本和撤销记录 | [TextInputHub](../crates/iris/src/ui/kit/text_field.rs) 和 [TextInputBuffers](../crates/iris/src/ui/kit/text_buffer.rs) | 用字段键区分编辑会话。重绘时保留草稿，提交、取消或离开时按字段的生命周期清理 |
 | 悬停、按压、短期复制反馈 | GPUI 元素或[有稳定 ID 的控件](../crates/iris/src/ui/kit/copy.rs) | 样式跟随命中区域。只在连续挂载期间保留的反馈可用 `window.use_keyed_state` |
 

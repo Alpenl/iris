@@ -365,7 +365,7 @@ fn media_generation_fencing_drops_stale_actions_and_effects_while_seek_preserves
 #[test]
 fn poll_batch_executes_actions_and_effects_in_strict_deterministic_order() {
     // Emit an ordered multi-command batch:
-    // 1. Player SetSpeed(1.5)
+    // 1. SetSpeed without an ownership context must be rejected, then SetVolume runs.
     // 2. StepQueue (+1)
     // 3. RefreshSource ("feed")
     // 4. ShowToast ("batch-done")
@@ -373,6 +373,7 @@ fn poll_batch_executes_actions_and_effects_in_strict_deterministic_order() {
     let ordered_reply = serde_json::to_string(&Reply::Ok {
         ok: vec![
             HostCommand::SetSpeed { speed: 1.5 },
+            HostCommand::SetVolume { volume: 50.0 },
             HostCommand::OpenNext,
             HostCommand::RefreshSource {
                 source_id: "feed".into(),
@@ -485,9 +486,9 @@ fn poll_batch_executes_actions_and_effects_in_strict_deterministic_order() {
             },
         ]
     );
-    // And verify exact player operation order: SetSpeed(1.5) BEFORE SetTimeline!
+    // And verify exact player operation order: SetVolume before SetTimeline, no untracked speed change.
     assert_eq!(rig.player.ops.len(), 2);
-    assert!(matches!(&rig.player.ops[0], RecordedOp::Execute(s) if s.contains("SetSpeed")));
+    assert!(matches!(&rig.player.ops[0], RecordedOp::Execute(s) if s.contains("SetVolume")));
     assert!(matches!(
         &rig.player.ops[1],
         RecordedOp::SetTimeline { count: 1, .. }

@@ -35,6 +35,8 @@ jxl-oxide-common = "1"
 # The JPEG codec already used by image, with strict input checks enabled.
 zune-jpeg = "0.5"
 
+pulldown-cmark = { version = "0.13", default-features = false }
+ring.workspace = true
 url.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

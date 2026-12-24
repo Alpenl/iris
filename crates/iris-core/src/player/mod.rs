@@ -12,6 +12,8 @@ mod preview;
 mod recovery;
 mod relay;
 mod scoped;
+mod study;
+pub use study::{FrameCapture, VideoFrame, audio_segment};
 mod time_parse;
 
 use std::cell::RefCell;

@@ -169,6 +169,17 @@ impl PluginController {
             return out;
         };
         out.domain.modal_changed = true;
+        if iris_plugin_host::WindowSession::check_modal_submit(
+            &modal.id,
+            &values,
+            action.as_deref(),
+        )
+        .is_err()
+        {
+            self.modal
+                .fail_submission_for(&pid, Some("表单内容超过限制，请缩短后再提交。"));
+            return out;
+        }
         let report = self.window.submit_modal(&pid, &modal.id, values, action);
         out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
         out

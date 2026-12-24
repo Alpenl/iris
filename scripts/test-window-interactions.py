@@ -264,18 +264,19 @@ def check_search_focus(session):
     focus("viewport")
     check("search_open=false" in session.query_ui_line(), "search stayed open")
     check(session.get_prop("pause") == "yes", "space leaked into playback")
-    # Clicking empty space in the docked sidebar must leave text entry
-    # without discarding the active filter, even though the panel eats the press.
-    key(session, f"{MOD}-f")
-    append("z")
+    # Clicking empty space in the docked sidebar or its header must leave text
+    # entry without discarding the active filter, even though both eat the press.
     x, y, _, height = wait(lambda: video_rect(session), lambda r: r and r[0] > 0,
                             "left sidebar beside viewport")
-    reply(session, f"click {x / 2:.1f} {y + height * 0.75:.1f}")
-    focus("viewport")
-    check('search_open=true search_q="z"' in session.query_ui_line(), "filter lost on blur")
-    key(session, "escape")
-    key(session, "escape")
-    focus("viewport")
+    for click_y in (y + height * 0.75, y + 17):
+        key(session, f"{MOD}-f")
+        append("z")
+        reply(session, f"click {x / 2:.1f} {click_y:.1f}")
+        focus("viewport")
+        check('search_open=true search_q="z"' in session.query_ui_line(), "filter lost on blur")
+        key(session, "escape")
+        key(session, "escape")
+        focus("viewport")
     # Enter on a matching media row gives shortcuts back to the player.
     key(session, f"{MOD}-f")
     append("c")

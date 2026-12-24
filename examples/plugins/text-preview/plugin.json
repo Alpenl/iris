@@ -1,0 +1,24 @@
+{
+  "id": "example.text-preview",
+  "name": "输出预览",
+  "version": "0.1.0",
+  "api_version": "0.1.4",
+  "protocol": 2,
+  "abi": 2,
+  "entry": "plugin.wasm",
+  "permissions": [
+    "ui_dock_panel",
+    "ui_sidebar"
+  ],
+  "subscribe_events": [
+    "dock_panel",
+    "text_area"
+  ],
+  "dock_panels": [
+    {
+      "id": "text-preview",
+      "title": "输出预览",
+      "default_edge": "bottom"
+    }
+  ]
+}

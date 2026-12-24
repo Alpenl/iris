@@ -26,6 +26,7 @@ mod runtime;
 mod scope;
 mod selection;
 mod services;
+pub mod speech;
 mod storage;
 mod stream;
 mod subtitle_transfer;
@@ -86,10 +87,10 @@ pub use ui::collections::CollectionView;
 pub use ui::{
     ActionKind, ComponentKey, ComponentView, ContentReceipt, DirtySlots, EnhancementOutcome,
     EnhancementRequest, Event, OverlayStep, POLL_ACTION_LIMIT, POLL_EFFECT_LIMIT,
-    POLL_NOTICE_LIMIT, PollReport, REMOTE_THUMB_LEASE_BYTES, REMOTE_THUMB_SCRATCH_BYTES,
-    ReadyAnnotations, ReadyAttachment, ReadyEffect, ReadyMonitorLut, ReadyOverlayUpdate,
-    ReadyStreamUpdate, RetainedThumbnail, RevokedEnhancements, ThumbnailReceiver, TimelineLease,
-    WindowAction, WindowSession, snapshot_from_input,
+    POLL_NOTICE_LIMIT, PanelMount, PanelUpdate, PollReport, REMOTE_THUMB_LEASE_BYTES,
+    REMOTE_THUMB_SCRATCH_BYTES, ReadyAnnotations, ReadyAttachment, ReadyEffect, ReadyMonitorLut,
+    ReadyOverlayUpdate, ReadyStreamUpdate, RetainedThumbnail, RevokedEnhancements, TextSession,
+    ThumbnailReceiver, TimelineLease, WindowAction, WindowSession, snapshot_from_input,
 };
 
 /// Formats a localized user-facing diagnostic when a plugin's declared `api_version`

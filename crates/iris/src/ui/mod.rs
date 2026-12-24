@@ -41,6 +41,7 @@ mod photo_gallery;
 mod photo_transfer;
 mod plugin_ctrl;
 mod plugin_runtime;
+use plugin_ui::panels;
 mod plugin_ui;
 mod popover;
 pub(in crate::ui) mod presenter_control;
@@ -66,10 +67,10 @@ use std::time::{Duration, Instant};
 use chrome::TitlebarState;
 use futures::StreamExt;
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Context, CursorStyle, Entity, ExternalPaths,
-    FocusHandle, InteractiveElement, IntoElement, KeyContext, ParentElement, Pixels, Render,
-    RenderImage, Styled, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, canvas,
-    div, prelude::FluentBuilder, px,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, ExternalPaths, FocusHandle,
+    InteractiveElement, IntoElement, KeyContext, ParentElement, Pixels, Render, RenderImage,
+    Styled, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, canvas, div,
+    prelude::FluentBuilder, px,
 };
 use iris_app::{
     AppModel, CatalogController, InitialWindowMode, MediaKeyInput, MediaKeyOutcome, OpenOrigin,
@@ -83,7 +84,7 @@ use iris_core::library::Kind;
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::Session;
-use iris_core::settings::{Settings, Side};
+use iris_core::settings::Settings;
 use iris_plugin_host::{PluginHost, PluginUpdaterHandle};
 
 pub(crate) use actions::{HideApp, NewWindow, Quit, app_menus, rebind_keys};
@@ -181,6 +182,7 @@ pub(in crate::ui) struct WindowShell {
     catalog_ui: CatalogUiState,
     overlays: OverlayState,
     text_inputs: TextInputHub,
+    panels: panels::PanelWorkspace,
     chrome: WindowChromeState,
     plugin_ui: plugin_runtime::PluginUiState,
     pub(in crate::ui) workbench_assets: Option<crate::assets::ScopedAssetLease>,
@@ -296,8 +298,7 @@ impl WindowShell {
     /// pulled in while Browse -> Location is visible.
     pub(in crate::ui) fn needs_exclusive_sidebar_pull(&self) -> bool {
         if self.app.active_custom_workbench().is_some()
-            || !self.sidebar_is_visible()
-            || self.app.sidebar_mode() != SidebarMode::Browse
+            || !self.native_panel_visible(SidebarMode::Browse)
             || self.effective_browse_page() != BrowsePage::Location
         {
             return false;
@@ -879,6 +880,7 @@ impl WindowShell {
                 has_saved_size,
                 initial_shell,
             ),
+            panels: Default::default(),
             plugin_ui: plugin_runtime::PluginUiState {
                 window_hidden: !window.is_visible(),
                 ..Default::default()
@@ -1761,6 +1763,7 @@ impl Render for IrisWindow {
                 .update(cx, |m, cx| m.apply_viewport_size(size, cx));
         }
 
+        self.model.update(cx, |m, _| m.sync_native_panels());
         if !platform::IS_MACOS
             && !window.is_window_hovered()
             && self.model.read(cx).has_pointer_hover_state()
@@ -1858,19 +1861,23 @@ impl Render for IrisWindow {
         let show_overlay_tb = m.show_overlay_titlebar();
         let show_app_menu = m.app_menu_visible();
         let show_drop_overlay = has_active_drag && !m.has_active_modal();
-        let drop_label = if m.docked_sidebar_open() || m.floating_sidebar_open() {
-            m.ui_locale().pick(
-                "拖到播放列表加入队列，拖到画面打开文件",
-                "Drop on Playlist to queue or on the picture to open",
-            )
-        } else if m.app.window_occupancy().is_protected() {
-            m.ui_locale().pick(
+        let new_window = m.app.window_occupancy().is_protected();
+        let drop_label = match (m.playlist_drop_visible(), new_window) {
+            (true, true) => m.ui_locale().pick(
+                "拖到播放列表加入队列，其他位置在新窗口打开",
+                "Drop on Playlist to queue, elsewhere to open in a new window",
+            ),
+            (true, false) => m.ui_locale().pick(
+                "拖到播放列表加入队列，其他位置直接打开",
+                "Drop on Playlist to queue, elsewhere to open",
+            ),
+            (false, true) => m.ui_locale().pick(
                 "松开以在新窗口打开媒体，或加载字幕",
                 "Drop to Open Media in New Window or Load Subtitles",
-            )
-        } else {
-            m.ui_locale()
-                .pick("松开以打开媒体或字幕", "Drop to Open Media or Subtitles")
+            ),
+            (false, false) => m
+                .ui_locale()
+                .pick("松开以打开媒体或字幕", "Drop to Open Media or Subtitles"),
         };
 
         let root = div()
@@ -1926,7 +1933,7 @@ impl Render for IrisWindow {
             .font_family(ThemeFonts::of(cx).ui)
             .text_color(t.text);
 
-        let resizing = m.chrome.resizing_dir.is_some();
+        let resizing = m.panels.resize_cursor();
         let top_overlay = m.top_overlay_layer();
         let hide_cursor = fullscreen
             && window.is_window_active()
@@ -1934,12 +1941,15 @@ impl Render for IrisWindow {
             && top_overlay.is_none()
             && platform::is_cursor_inside_window(window);
         let cursor_needs_sync = hide_cursor != m.cursor_hidden;
-        let dir_open = m.docked_sidebar_open();
-        let dir_side = m.settings().directory_side;
         let flow_docked_kind = m.flow_docked_dock_kind();
         let flow_docked_h = m.effective_dock_height(t);
         let popover = m.overlays.popover;
-        let context_menu = m.overlays.context_menu.clone();
+        let context_menu = m
+            .overlays
+            .context_menu
+            .as_ref()
+            .filter(|m| m.child.is_none())
+            .cloned();
         // The next pointer dispatch hit-tests the last rendered scene, which
         // can briefly differ from the model after keyboard activation.
         #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -1973,7 +1983,7 @@ impl Render for IrisWindow {
                 window.refresh();
                 cx.notify();
             }))
-            .when(resizing, |d| d.cursor(CursorStyle::ResizeLeftRight))
+            .when_some(resizing, |d, cursor| d.cursor(cursor))
             // Reset frame layout probes at the start of prepaint so hidden controls report `None`,
             // and handle native GPUI 0.3.0 `PinchEvent` in bubble phase without `hitbox.is_hovered`
             // suppression (which drops trackpad pinch right after keyboard shortcuts or over HUDs).
@@ -2037,10 +2047,6 @@ impl Render for IrisWindow {
                         cx,
                     )
                 } else {
-                    let sidebar = (!fullscreen && dir_open).then(|| {
-                        sidebar::render_sidebar(&self.model, false, false, window, cx)
-                            .into_any_element()
-                    });
                     let docked_dock = flow_docked_kind.map(|kind| {
                         viewport::docked_dock_bar(
                             flow_docked_h,
@@ -2049,22 +2055,29 @@ impl Render for IrisWindow {
                         )
                         .into_any_element()
                     });
+                    let frames = panels::frames(&self.model, window, cx);
                     let player = div()
                         .flex_1()
                         .min_w(px(0.))
                         .h_full()
                         .flex()
                         .flex_col()
+                        .children(frames.top)
                         .child(viewport::render_viewport(&self.model, window, cx))
+                        .children(frames.bottom)
                         .children(docked_dock)
                         .into_any_element();
-                    let row = div().flex_1().min_h(px(0.)).flex();
-                    if dir_side == Side::Left {
-                        row.children(sidebar).child(player)
-                    } else {
-                        row.child(player).children(sidebar)
-                    }
-                    .into_any_element()
+                    let player = div()
+                        .relative()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .overflow_hidden()
+                        .children(frames.left)
+                        .child(player)
+                        .children(frames.right)
+                        .children(frames.floating);
+                    player.min_h(px(0.)).into_any_element()
                 }
             })
             // The same titlebar overlays media without resizing its surface.
@@ -2120,6 +2133,7 @@ impl Render for IrisWindow {
             })
             .children(dialogs::render_builtin_dialog(&self.model, window, cx))
             .children(plugin_ui::render_plugin_modal(&self.model, window, cx))
+            .children(panels::documents::confirmation(&self.model, cx))
             // Mount ONLY the single highest active trusted security prompt so a lower
             // trusted modal never paints over or competes with a higher-priority consent.
             .children(match top_overlay {
