@@ -22,6 +22,7 @@ use windows::Win32::{
 };
 
 pub(crate) use appearance::{sync_window_appearance, sync_window_icon};
+pub(crate) use dialogs::set_desktop_background;
 pub(super) use dialogs::{
     clear_os_recent_documents, is_safe_mode_shift_held, known_screenshot_dir,
     prompt_safe_mode_choice, show_profile_error, show_safe_mode_instance_conflict,

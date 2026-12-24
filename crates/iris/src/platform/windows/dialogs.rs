@@ -1,21 +1,24 @@
 //! Windows startup modal dialogs, Safe Mode modifier probe, system locale,
-//! known screenshot folder lookup, and scoped Jump List cleanup.
+//! known screenshot folder lookup, desktop background, and scoped Jump List cleanup.
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+
+use iris_core::photo::transfer::LocalPhoto;
 
 use windows::Win32::{
     System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-        CoTaskMemFree,
+        CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
+        CoInitializeEx, CoTaskMemFree,
     },
     UI::{
         Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT},
         Shell::{
-            ApplicationDestinations, DestinationList, FOLDERID_Desktop, FOLDERID_Pictures,
-            GetCurrentProcessExplicitAppUserModelID, IApplicationDestinations,
-            ICustomDestinationList, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+            ApplicationDestinations, DesktopWallpaper, DestinationList, FOLDERID_Desktop,
+            FOLDERID_Pictures, GetCurrentProcessExplicitAppUserModelID, IApplicationDestinations,
+            ICustomDestinationList, IDesktopWallpaper, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
         },
         WindowsAndMessaging::{
             GetSystemMetrics, MB_DEFBUTTON1, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
@@ -26,6 +29,7 @@ use windows::Win32::{
 use windows::core::{HSTRING, PCWSTR};
 
 use super::ComScope;
+use crate::platform::file_associations::strip_verbatim_prefix;
 use crate::platform::{
     ComInitAction, SafeModePromptChoice, classify_com_init_hr, win32_messagebox_result_to_choice,
 };
@@ -136,6 +140,51 @@ impl Drop for CoTaskMemWide {
             unsafe { CoTaskMemFree(Some(self.0.0.cast())) };
         }
     }
+}
+
+/// Sets the desktop picture on every monitor and keeps the user's fit setting. The shell makes
+/// its own copy, which can take a while for large photos, so call this off the UI thread.
+pub(crate) fn set_desktop_background(source: &LocalPhoto, cancelled: &AtomicBool) -> bool {
+    // SAFETY: Either apartment works for this out-of-process shell object.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let need_uninit = match classify_com_init_hr(hr.0) {
+        ComInitAction::ProceedAndUninit => true,
+        ComInitAction::ProceedWithoutUninit => false,
+        ComInitAction::Abort => return false,
+    };
+    let _com = ComScope(need_uninit);
+    // SAFETY: COM stays initialized until the interface has been released.
+    let wallpaper =
+        unsafe { CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL) };
+    let wallpaper = match wallpaper {
+        Ok(wallpaper) => wallpaper,
+        Err(err) => {
+            log::warn!(
+                "creating desktop wallpaper interface failed: 0x{:08x}",
+                err.code().0
+            );
+            return false;
+        }
+    };
+    let path = source.path();
+    // The shell does not parse the `\\?\` prefix that canonicalized paths carry.
+    let file = path.to_str().map_or_else(
+        || HSTRING::from(path.as_os_str()),
+        |path| HSTRING::from(strip_verbatim_prefix(path).as_ref()),
+    );
+    // COM activation can block. Cancel up to the handoff; an in-flight SetWallpaper
+    // cannot be revoked.
+    crate::platform::photo_transfer::with_desktop_photo(source, cancelled, || {
+        // SAFETY: A null monitor selects all displays. The path outlives the synchronous call.
+        let result = unsafe { wallpaper.SetWallpaper(PCWSTR::null(), &file) };
+        if let Err(err) = &result {
+            log::warn!(
+                "setting the desktop background failed: 0x{:08x}",
+                err.code().0
+            );
+        }
+        result.is_ok()
+    })
 }
 
 /// Clears ONLY Iris's own taskbar Jump List (Automatic and Custom destinations) scoped

@@ -62,9 +62,9 @@ pub(crate) use macos::{
     MediaKeyBridge, SleepPreventer, begin_window_drag, exit_fullscreen_unmaximized,
     hide_window_for_close, is_cursor_inside_window, is_window_resizing, mark_app_menus_dirty,
     next_traffic_light_slot, prepare_set_window_bounds, set_always_on_top, set_cursor_hidden,
-    sync_app_menus, sync_fullscreen_shell, sync_pin_hover, sync_traffic_lights,
-    sync_window_appearance, sync_window_aspect_lock, sync_window_icon, titlebar_double_click,
-    toggle_fullscreen, toggle_maximize,
+    set_desktop_background, sync_app_menus, sync_fullscreen_shell, sync_pin_hover,
+    sync_traffic_lights, sync_window_appearance, sync_window_aspect_lock, sync_window_icon,
+    titlebar_double_click, toggle_fullscreen, toggle_maximize,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "macos")]
@@ -76,9 +76,9 @@ pub(crate) use windows::{
     MediaKeyBridge, SleepPreventer, WinVideoHost, begin_window_drag, exit_fullscreen_unmaximized,
     hide_window_for_close, is_cursor_inside_window, is_window_resizing, mark_app_menus_dirty,
     next_traffic_light_slot, pipe, prepare_set_window_bounds, set_always_on_top, set_cursor_hidden,
-    sync_app_menus, sync_fullscreen_shell, sync_pin_hover, sync_traffic_lights,
-    sync_window_appearance, sync_window_aspect_lock, sync_window_icon, titlebar_double_click,
-    toggle_fullscreen, toggle_maximize, touchscreen_pinches,
+    set_desktop_background, sync_app_menus, sync_fullscreen_shell, sync_pin_hover,
+    sync_traffic_lights, sync_window_appearance, sync_window_aspect_lock, sync_window_icon,
+    titlebar_double_click, toggle_fullscreen, toggle_maximize, touchscreen_pinches,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "windows")]
@@ -504,6 +504,21 @@ pub(crate) fn clear_os_recent_documents() {
     macos::clear_os_recent_documents();
     #[cfg(target_os = "windows")]
     windows::clear_os_recent_documents();
+}
+
+/// Whether the system can show the original file as the desktop picture without conversion.
+pub(crate) fn supports_desktop_background(path: &Path) -> bool {
+    if IS_WINDOWS {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ["bmp", "gif", "jpeg", "jpg", "png", "tif", "tiff"]
+                    .iter()
+                    .any(|known| ext.eq_ignore_ascii_case(known))
+            })
+    } else {
+        !iris_core::photo::is_preview_format(path)
+    }
 }
 
 /// Pure COM initialization classification for Windows `CoInitializeEx` HRESULTs so
@@ -969,6 +984,21 @@ mod tests {
         ComInitAction, classify_com_init_hr, decode_remote_thumbnail, macos_cocoa_frame,
         render_image_from_bgra, step_sleep_preventer_refcount, win32_outer_rect_for_client,
     };
+
+    #[test]
+    fn desktop_background_is_offered_only_for_formats_the_system_shows() {
+        let offered = |name: &str| super::supports_desktop_background(name.as_ref());
+        for name in ["a.jpg", "b.JPEG", "c.png", "d.tiff"] {
+            assert!(offered(name), "{name}");
+        }
+        for name in ["a.jxl", "b.dng", "c.NEF"] {
+            assert!(!offered(name), "{name}");
+        }
+        // Windows cannot be relied on to decode these without optional codecs.
+        for name in ["a.webp", "b.avif", "c.heic"] {
+            assert_eq!(offered(name), super::IS_MACOS, "{name}");
+        }
+    }
 
     #[test]
     fn profile_error_dialog_is_only_for_interactive_launches() {

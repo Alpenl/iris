@@ -29,6 +29,25 @@ pub(super) enum CopyPhoto {
     File,
 }
 
+// All windows write to the same desktop. A later choice cancels earlier work
+// and waits for a shell call that has already started before changing it again.
+#[derive(Default)]
+struct DesktopWrites {
+    latest: CancelSlot,
+    serial: Arc<Mutex<()>>,
+}
+
+impl gpui::Global for DesktopWrites {}
+
+impl DesktopWrites {
+    fn begin(&mut self, transfer: &mut PhotoTransfer) -> Arc<AtomicBool> {
+        let flag = self.latest.arm();
+        // Navigation, privacy changes and closing the owning window cancel the same job.
+        transfer.desktop.0 = Some(flag.clone());
+        flag
+    }
+}
+
 #[derive(Default)]
 struct CancelSlot(Option<Arc<AtomicBool>>);
 
@@ -129,6 +148,7 @@ struct PendingVideoScreenshot {
 pub(super) struct PhotoTransfer {
     clipboard: CancelSlot,
     screenshot: CancelSlot,
+    desktop: CancelSlot,
     video_screenshots: BTreeMap<u64, PendingVideoScreenshot>,
     export: ExportState,
     next_export_id: u64,
@@ -141,11 +161,11 @@ impl PhotoTransfer {
         self.clipboard.cancel();
     }
 
-    /// Cancels media-scoped transfers (clipboard copy and disk screenshot)
-    /// when navigating away from the current photo.
+    /// Cancels media-scoped transfers when navigating away from the current photo.
     pub(super) fn cancel_current(&mut self) {
         self.clipboard.cancel();
         self.screenshot.cancel();
+        self.desktop.cancel();
     }
 
     pub(super) fn clear(&mut self) {
@@ -356,6 +376,78 @@ impl WindowShell {
                         loc.pick(
                             "复制失败，剪贴板已更改或不可用",
                             "Copy failed. Clipboard changed or unavailable.",
+                        ),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn can_set_desktop_background(&self) -> bool {
+        self.can_copy_photo()
+            && self
+                .playback_view()
+                .current()
+                .is_some_and(platform::supports_desktop_background)
+    }
+
+    /// Hands the original file to the system. Iris neither converts nor modifies it.
+    pub(super) fn set_desktop_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Tests run against a disposable profile and must not touch the real desktop.
+        if !self.can_set_desktop_background() || !matches!(Target::resolve(), Some(Target::Desktop))
+        {
+            return;
+        }
+        let Some((path, version)) = self.local_photo_identity() else {
+            return;
+        };
+        let loc = self.ui_locale();
+        let epoch = self.app.privacy_epoch();
+        let generation = self.playback().load_generation();
+        let current = move |this: &WindowShell| {
+            epoch == this.app.privacy_epoch()
+                && generation == this.playback().load_generation()
+                && this.can_set_desktop_background()
+        };
+        let writes = cx.default_global::<DesktopWrites>();
+        let flag = writes.begin(&mut self.photo_transfer);
+        let serial = writes.serial.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { LocalPhoto::capture(path, Some(&version)).ok() });
+        cx.spawn_in(window, async move |this, cx| {
+            let source = task.await;
+            let _guard = serial.lock().await;
+            if flag.load(Ordering::Acquire)
+                || !this
+                    .update_in(cx, |this, _, _| current(this))
+                    .unwrap_or(false)
+            {
+                return;
+            }
+            let cancelled = flag.clone();
+            let apply = move || {
+                source.is_some_and(|source| platform::set_desktop_background(&source, &cancelled))
+            };
+            // AppKit requires the main thread. Windows may copy a large file in SetWallpaper.
+            let done = if platform::IS_MACOS {
+                apply()
+            } else {
+                cx.background_executor().spawn(async move { apply() }).await
+            };
+            let _ = this.update_in(cx, |this, _, cx| {
+                if !this.photo_transfer.desktop.complete(&flag) || !current(this) {
+                    return;
+                }
+                if done {
+                    this.show_toast(loc.pick("已设为桌面背景", "Desktop background updated"), cx);
+                } else {
+                    this.show_error_toast(
+                        loc.pick(
+                            "无法设为桌面背景，请检查原图",
+                            "Could not set the desktop background. Check the original photo.",
                         ),
                         cx,
                     );
@@ -802,6 +894,39 @@ fn export_message(loc: UiLocale, report: &CopyReport, cancelled: bool) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_background_cancels_pending_and_stale_completions_across_windows() {
+        let mut desktop = DesktopWrites::default();
+        let mut first = PhotoTransfer::default();
+        let mut second = PhotoTransfer::default();
+
+        let pending = desktop.begin(&mut first);
+        first.cancel_current();
+        assert!(pending.load(Ordering::Acquire));
+        assert!(!first.desktop.complete(&pending));
+
+        let private = desktop.begin(&mut first);
+        first.clear();
+        assert!(private.load(Ordering::Acquire));
+        assert!(!first.desktop.complete(&private));
+
+        let old = desktop.begin(&mut first);
+        let other = desktop.begin(&mut second);
+        assert!(old.load(Ordering::Acquire));
+        assert!(!first.desktop.complete(&old));
+        drop(first);
+        assert!(!other.load(Ordering::Acquire));
+
+        let newest = desktop.begin(&mut second);
+        assert!(other.load(Ordering::Acquire));
+        assert!(!second.desktop.complete(&other));
+        assert!(second.desktop.complete(&newest));
+
+        let closing = desktop.begin(&mut second);
+        drop(second);
+        assert!(closing.load(Ordering::Acquire));
+    }
 
     #[test]
     fn photo_transfer_navigation_keeps_export_but_privacy_and_close_cancel_every_job() {
