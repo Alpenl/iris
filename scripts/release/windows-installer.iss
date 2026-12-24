@@ -42,6 +42,7 @@ Type: files; Name: "{app}\*.dll"
 [Files]
 Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 [Registry]
+Root: HKCU; Subkey: "Software\Iris"; ValueType: string; ValueName: "ThumbnailUninstaller"; ValueData: "{app}"; Flags: uninsdeletevalue uninsdeletekeyifempty
 Root: HKCU; Subkey: "Software\Classes\Iris.Media"; ValueType: string; ValueData: "Iris media"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Iris.Media\DefaultIcon"; ValueType: string; ValueData: "{app}\iris.exe,0"
 Root: HKCU; Subkey: "Software\Classes\Iris.Media\shell\open\command"; ValueType: string; ValueData: """{app}\iris.exe"" ""%1"""
@@ -64,6 +65,7 @@ Name: "{userdesktop}\Iris"; Filename: "{app}\iris.exe"; WorkingDir: "{app}"; Ico
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 [Run]
+Filename: "{app}\iris-thumbnails.exe"; Parameters: "sync"; Flags: runhidden waituntilterminated
 Filename: "{sys}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden nowait skipifdoesntexist
 Filename: "{app}\iris.exe"; Description: "Launch Iris"; Flags: nowait postinstall skipifsilent
 [Code]
@@ -153,5 +155,19 @@ begin
       SHChangeNotifyIdList(SHCNE_ASSOCCHANGED, SHCNF_IDLIST or SHCNF_FLUSH, 0, 0);
     except
     end;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Helper: String;
+  ResultCode: Integer;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    Helper := ExpandConstant('{app}\iris-thumbnails.exe');
+    if not Exec(Helper, 'disable', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode)
+       or (ResultCode <> 0) then
+      RaiseException('Could not remove Iris thumbnail registrations. Repair the installation and retry.');
   end;
 end;

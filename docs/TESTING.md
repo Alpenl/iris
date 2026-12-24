@@ -107,6 +107,10 @@ python3 -B scripts/release/verify_upgrade.py replay --repo Alpenl/iris \
 - macOS 的 `local` 试跑不接收固定签名凭据。发布时若配置[钥匙串连续性签名](MACOS-SIGNING.md)，`verify_payload.py` 只接收公开的证书指纹，在只读 DMG 中复核应用签名、叶证书和指定要求。发布前还要核对两种架构的 DMG 和 ZIP 构建清单，签名方式或指纹不一致即停止。
 - 重试发布时已存在的附件必须与本次暂存结果一致。草稿绑定整套附件摘要，公开版本必须已有可验证的清单和签名，才能补传有证据的缺项。内容冲突时保留原件，禁止以同一版本替换不同内容。
 
+## 系统视频缩略图
+
+[系统视频缩略图验收](SYSTEM-THUMBNAILS.md#复测)包括隔离的 Explorer 和 Quick Look 调用、处理器共存、默认关闭、覆盖升级和卸载恢复。只在干净的 Windows 发行验证机上运行安装包检查。
+
 ## 测试素材
 
 脚本都把素材写到 `test-media/`（已忽略，不进仓库）。

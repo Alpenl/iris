@@ -446,6 +446,7 @@ impl WindowShell {
         let was_dir_open = self.overlays.dir_popup.is_open();
         self.overlays
             .open_settings_with_inputs(tab, &mut self.text_inputs);
+        self.refresh_thumbnails(cx);
         self.finish_overlay_transition_from_dir_popup(
             was_dir_open,
             true,
@@ -467,6 +468,7 @@ impl WindowShell {
             .overlays
             .toggle_settings_with_inputs(&mut self.text_inputs);
         if opened {
+            self.refresh_thumbnails(cx);
             self.finish_overlay_transition_from_dir_popup(was_dir_open, true, window, cx);
         }
         opened
@@ -497,6 +499,7 @@ impl WindowShell {
         if tab == SettingsTab::General {
             self.overlays.file_association_status =
                 Some(crate::platform::file_association_status());
+            self.refresh_thumbnails(cx);
         }
         match sub_view {
             Some(SettingsSubView::General(view)) => self.overlays.general_view = view,
@@ -533,6 +536,7 @@ impl WindowShell {
         if tab == SettingsTab::General {
             self.overlays.file_association_status =
                 Some(crate::platform::file_association_status());
+            self.refresh_thumbnails(cx);
         }
         self.notify_ui(cx);
     }

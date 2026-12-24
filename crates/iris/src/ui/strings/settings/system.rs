@@ -352,3 +352,27 @@ l10n! {
         about_security_desc => ("通过 GitHub Security Advisories 私密提交安全问题", "Privately report security issues via GitHub Security Advisories");
     }
 }
+
+l10n! {
+    pub(in crate::ui), {
+        thumb_title => ("系统视频缩略图", "System Video Thumbnails");
+        thumb_on => ("已开启", "On");
+        thumb_off => ("已关闭", "Off");
+        thumb_partial => ("部分格式已开启", "On for some formats");
+        thumb_inactive => ("注册已失效", "Inactive");
+        thumb_inactive_desc => ("系统已停用或替换了此扩展。关闭可清理 Iris 的剩余注册。", "The system disabled or replaced this extension. Turn it off to remove the remaining Iris registration.");
+        thumb_other => ("其他副本", "Other copy");
+        thumb_other_desc => ("另一份 Iris 已注册此扩展，请在那份应用中管理。", "Manage this extension in the other copy of Iris that registered it.");
+        thumb_blocked => ("已有其他处理器", "Other providers in use");
+        thumb_working => ("处理中…", "Working…");
+        thumb_failed => ("操作失败", "Operation failed");
+        thumb_retry => ("重新检查", "Check again");
+        thumb_unavailable => ("不可用", "Unavailable");
+        thumb_setup => ("请用新版安装程序安装或修复 Iris，以便卸载时自动恢复缩略图。", "Install or repair Iris with the latest Setup so uninstall can restore thumbnails.");
+        thumb_bundle => ("请从安装好的 Iris.app 中使用此功能。", "This feature requires the installed Iris.app bundle.");
+        thumb_enable => ("开启视频缩略图", "Enable video thumbnails");
+        thumb_disable => ("关闭视频缩略图", "Disable video thumbnails");
+        thumb_windows => ("为资源管理器生成 MP4、M4V、MOV、MKV 和 WebM 缩略图。跳过已有第三方处理器的格式，不改变默认播放器。", "Generate MP4, M4V, MOV, MKV and WebM thumbnails in Explorer. Formats with third-party providers are skipped. Your default player stays unchanged.");
+        thumb_mac => ("向访达提供 MP4、M4V、MOV、MKV 和 WebM 缩略图。由 macOS 选择提供方，其他扩展和默认播放器保持不变。", "Offer MP4, M4V, MOV, MKV and WebM thumbnails in Finder. macOS chooses the provider. Other extensions and your default player stay unchanged.");
+    }
+}

@@ -17,6 +17,7 @@ use super::super::kit::{
 };
 use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
+use crate::platform::thumbnails::{self, Action, Status};
 use crate::platform::{self, FileAssociationStatus, FileAssociationSupport};
 use crate::theme::{SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 
@@ -206,6 +207,7 @@ fn render_macos_file_associations(
 pub(super) fn render_file_associations_section(
     model: &Entity<WindowShell>,
     status: Option<&FileAssociationStatus>,
+    thumbnail_status: Option<Status>,
     loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
@@ -222,5 +224,109 @@ pub(super) fn render_file_associations_section(
         .w_full()
         .child(section_label(s_str::file_assoc_section_title(loc), t))
         .child(body)
+        .child(render_thumbnails(
+            model,
+            thumbnail_status.unwrap_or(Status::Working),
+            loc,
+            t,
+            cx,
+        ))
+        .into_any_element()
+}
+
+impl WindowShell {
+    pub(super) fn refresh_thumbnails(&mut self, cx: &mut Context<Self>) {
+        if self.overlays.settings_tab == super::SettingsTab::General {
+            self.update_thumbnails(Action::Check, cx);
+        }
+    }
+
+    fn update_thumbnails(&mut self, action: Action, cx: &mut Context<Self>) {
+        if self.overlays.thumbnail_status == Some(Status::Working) {
+            return;
+        }
+        self.overlays.thumbnail_status = Some(Status::Working);
+        self.notify_ui(cx);
+        cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move { thumbnails::run(action) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.overlays.thumbnail_status = Some(status);
+                this.notify_ui(cx);
+            });
+        })
+        .detach();
+    }
+}
+
+fn render_thumbnails(
+    model: &Entity<WindowShell>,
+    status: Status,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) -> AnyElement {
+    let (badge, action) = match status {
+        Status::Working => (s_str::thumb_working(loc), None),
+        Status::Unavailable => (s_str::thumb_unavailable(loc), None),
+        Status::Disabled { blocked: true } => (s_str::thumb_blocked(loc), None),
+        Status::Disabled { blocked: false } => (s_str::thumb_off(loc), Some(Action::Enable)),
+        Status::Enabled { partial: true } => (s_str::thumb_partial(loc), Some(Action::Disable)),
+        Status::Enabled { partial: false } => (s_str::thumb_on(loc), Some(Action::Disable)),
+        Status::Inactive => (s_str::thumb_inactive(loc), Some(Action::Disable)),
+        Status::Other => (s_str::thumb_other(loc), None),
+        Status::Failed => (s_str::thumb_failed(loc), Some(Action::Check)),
+    };
+    let desc = match (status, platform::file_association_support()) {
+        (Status::Unavailable, FileAssociationSupport::Windows) => s_str::thumb_setup(loc),
+        (Status::Unavailable, _) => s_str::thumb_bundle(loc),
+        (Status::Other, _) => s_str::thumb_other_desc(loc),
+        (Status::Inactive, _) => s_str::thumb_inactive_desc(loc),
+        (_, FileAssociationSupport::Windows) => s_str::thumb_windows(loc),
+        (_, FileAssociationSupport::MacOs) => s_str::thumb_mac(loc),
+    };
+    vstack(8.)
+        .w_full()
+        .child(
+            hbetween(8.)
+                .w_full()
+                .flex_wrap()
+                .child(section_label(s_str::thumb_title(loc), t))
+                .child(badge_pill(
+                    badge,
+                    matches!(status, Status::Enabled { .. }),
+                    t,
+                    cx,
+                )),
+        )
+        .child(
+            div()
+                .text_size(t.text_sm)
+                .text_color(t.text_faint)
+                .child(desc),
+        )
+        .when_some(action, |d, action| {
+            let label = match action {
+                Action::Enable => s_str::thumb_enable(loc),
+                Action::Disable => s_str::thumb_disable(loc),
+                Action::Check => s_str::thumb_retry(loc),
+            };
+            d.child(
+                hstack(0.).child(
+                    Button::text(
+                        "system-thumbnails",
+                        label,
+                        ButtonVariant::Secondary,
+                        ButtonSize::Md,
+                        t,
+                    )
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        this.update_thumbnails(action, cx);
+                    })),
+                ),
+            )
+        })
         .into_any_element()
 }
