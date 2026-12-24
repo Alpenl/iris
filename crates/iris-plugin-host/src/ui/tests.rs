@@ -24,7 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct TestDir(PathBuf);
+pub(super) struct TestDir(pub(super) PathBuf);
 
 impl WindowSession {
     pub(crate) fn client(&self) -> &crate::hub::Client {
@@ -33,7 +33,7 @@ impl WindowSession {
 }
 
 impl TestDir {
-    fn new(label: &str) -> Self {
+    pub(super) fn new(label: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir =
@@ -51,7 +51,7 @@ impl Drop for TestDir {
 }
 
 #[track_caller]
-fn wait(mut check: impl FnMut() -> bool) {
+pub(super) fn wait(mut check: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !check() {
         assert!(
@@ -62,7 +62,7 @@ fn wait(mut check: impl FnMut() -> bool) {
     }
 }
 
-fn activate_ws(ws: &mut WindowSession, id: &str) {
+pub(super) fn activate_ws(ws: &mut WindowSession, id: &str) {
     wait(|| {
         ws.poll();
         ws.list().iter().any(|p| {
@@ -80,6 +80,15 @@ fn activate_ws(ws: &mut WindowSession, id: &str) {
 }
 
 fn build_plugin_zip(id: &str, perms: &[Capability], wat_src: &str) -> Vec<u8> {
+    build_plugin_zip_with_events(id, perms, wat_src, &[])
+}
+
+pub(super) fn build_plugin_zip_with_events(
+    id: &str,
+    perms: &[Capability],
+    wat_src: &str,
+    events: &[&str],
+) -> Vec<u8> {
     let wasm = wat::parse_str(wat_src).expect("valid WAT");
     let manifest = serde_json::json!({
         "id": id,
@@ -90,6 +99,7 @@ fn build_plugin_zip(id: &str, perms: &[Capability], wat_src: &str) -> Vec<u8> {
         "abi": 2,
         "entry": "plugin.wasm",
         "permissions": perms,
+        "subscribe_events": events,
         "commands": [{"id": "go", "title": "Go"}]
     });
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -102,7 +112,7 @@ fn build_plugin_zip(id: &str, perms: &[Capability], wat_src: &str) -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
-fn single_reply_wat(reply_json: &str) -> String {
+pub(super) fn single_reply_wat(reply_json: &str) -> String {
     let data = reply_json
         .bytes()
         .map(|b| format!("\\{b:02x}"))
@@ -944,6 +954,191 @@ fn command_two_reply_wat(reply_a: &str, reply_b: &str) -> String {
         needle_a = u64::from_le_bytes(*b"\"id\":\"a\""),
         needle_b = u64::from_le_bytes(*b"\"id\":\"b\""),
     )
+}
+
+fn rich_sidebar(source: &str) -> iris_api::v2::HostCommand {
+    use iris_api::{SidebarPanel, SidebarSection, Widget, content::TextContent};
+    iris_api::v2::HostCommand::SetSidebar {
+        panel: Some(Box::new(SidebarPanel {
+            title: "Article".into(),
+            timer: None,
+            sections: vec![SidebarSection {
+                heading: String::new(),
+                collapsed: false,
+                collapsible: false,
+                widgets: vec![Widget::RichText {
+                    id: "body".into(),
+                    content: TextContent::markdown(source),
+                    max_lines: None,
+                    expandable: false,
+                }],
+            }],
+        })),
+    }
+}
+
+#[test]
+fn rich_refresh_over_reply_budget_keeps_the_last_accepted_document() {
+    use iris_api::{
+        Widget,
+        content::TextContent,
+        v2::{HostCommand, Reply},
+    };
+
+    const PID: &str = "test.rich-refresh";
+    let dir = TestDir::new("rich-refresh");
+    let accepted = serde_json::to_string(&Reply::Ok {
+        ok: vec![rich_sidebar("# Kept\n\n![alt](https://example.org/image)")],
+    })
+    .unwrap();
+    // Each individual body fits; two compact references expand beyond the
+    // aggregate budget. Even an earlier valid clear must not be published.
+    let source = format!(
+        "{}\n\n[a]: https://example.org/{}",
+        "[a] ".repeat(64),
+        "x".repeat(458)
+    );
+    let mut one = [rich_sidebar(&source)];
+    assert_eq!(
+        crate::validation::prepare_content(&mut one, true, false),
+        Ok(None)
+    );
+    let mut commands = vec![
+        HostCommand::SetSidebar { panel: None },
+        rich_sidebar(&source),
+        rich_sidebar(&source),
+    ];
+    let rejected = serde_json::to_string(&Reply::Ok {
+        ok: commands.clone(),
+    })
+    .unwrap();
+    assert_eq!(
+        crate::validation::prepare_content(&mut commands, true, false),
+        Ok(Some(ErrorCode::QuotaExceeded))
+    );
+    let archive = build_plugin_zip_with_events(
+        PID,
+        &[Capability::UiSidebar],
+        &command_two_reply_wat(&accepted, &rejected),
+        &["content"],
+    );
+    let host = crate::open_host_with_bundled_package(&dir.0, PID, &archive).unwrap();
+    let (mut ws, _wake) = host.open_window(&[], "");
+    let diagnostics = ws.client().diagnostics_store().unwrap();
+    let ledger = ws.client().ledger().unwrap();
+    activate_ws(&mut ws, PID);
+    wait(|| {
+        ws.poll();
+        ws.list()
+            .iter()
+            .any(|p| p.id == PID && p.status == crate::hub::PluginStatus::Ready)
+    });
+    let command = |id: &str| HostEvent::Command {
+        id: id.into(),
+        snapshot: None,
+    };
+    assert!(ws.send_to(PID, command("a")).notices.is_empty());
+    wait(|| {
+        ws.poll();
+        !ws.sidebar_panels().is_empty()
+    });
+    let original = ws.sidebar_panels()[0].1.clone();
+    let owner = ws.content_owner(PID).unwrap();
+    let Widget::RichText { content, .. } = &original.sections[0].widgets[0] else {
+        panic!()
+    };
+    assert!(matches!(content, TextContent::Blocks { .. }));
+    assert!(content.spans().any(|s| s.text == "Kept"));
+    assert!(
+        content
+            .spans()
+            .any(|s| s.text == "alt" && s.image.is_some())
+    );
+    // The second round also proves the actor survived the first rejection.
+    for _ in 0..2 {
+        diagnostics.clear(PID);
+        assert!(ws.send_to(PID, command("b")).notices.is_empty());
+        wait(|| {
+            ws.poll();
+            diagnostics
+                .snapshot(PID, None, &ledger)
+                .last_error
+                .is_some_and(|error| error.code == Some(ErrorCode::QuotaExceeded))
+        });
+        assert_eq!(ws.content_owner(PID).as_ref(), Some(&owner));
+        assert_eq!(ws.sidebar_panels()[0].1, &original);
+    }
+    ws.shutdown();
+}
+
+#[test]
+fn rich_rejection_never_hides_a_forbidden_effect_or_invalid_control() {
+    use iris_api::{
+        Widget,
+        v2::{HostCommand, Reply},
+    };
+
+    const PID: &str = "test.rich-denied";
+    let dir = TestDir::new("rich-denied");
+    let mut bad_shape = rich_sidebar("valid");
+    let HostCommand::SetSidebar { panel: Some(panel) } = &mut bad_shape else {
+        panic!()
+    };
+    let Widget::RichText { expandable, .. } = &mut panel.sections[0].widgets[0] else {
+        panic!()
+    };
+    *expandable = true;
+    assert_eq!(
+        crate::validation::command(&bad_shape),
+        Err(ErrorCode::InvalidArgument)
+    );
+    let bad = rich_sidebar(&"x\n\n".repeat(129));
+    let denied = serde_json::to_string(&Reply::Ok {
+        ok: vec![
+            bad,
+            HostCommand::CopyToClipboard {
+                text: "forbidden".into(),
+            },
+        ],
+    })
+    .unwrap();
+    let archive = build_plugin_zip_with_events(
+        PID,
+        &[Capability::UiSidebar],
+        &command_two_reply_wat(&denied, r#"{"ok":[]}"#),
+        &["content"],
+    );
+    let host = crate::open_host_with_bundled_package(&dir.0, PID, &archive).unwrap();
+    let (mut ws, _wake) = host.open_window(&[], "");
+    let diagnostics = ws.client().diagnostics_store().unwrap();
+    let ledger = ws.client().ledger().unwrap();
+    activate_ws(&mut ws, PID);
+    wait(|| {
+        ws.poll();
+        ws.list()
+            .iter()
+            .any(|p| p.id == PID && p.status == crate::hub::PluginStatus::Ready)
+    });
+    assert!(
+        ws.send_to(
+            PID,
+            HostEvent::Command {
+                id: "a".into(),
+                snapshot: None
+            }
+        )
+        .notices
+        .is_empty()
+    );
+    wait(|| {
+        ws.poll();
+        diagnostics
+            .snapshot(PID, None, &ledger)
+            .last_error
+            .is_some_and(|error| error.code == Some(ErrorCode::Denied))
+    });
+    assert!(ws.sidebar_panels().is_empty());
+    ws.shutdown();
 }
 
 fn install_approved(installer: &mut Installer, zip_bytes: &[u8]) {

@@ -37,6 +37,7 @@ pub(super) fn is_context_scoped_task(role: Role, task: &Task) -> bool {
             Task::OriginLookup { .. }
                 | Task::HttpStart { .. }
                 | Task::HttpRead { .. }
+                | Task::HttpWriteSelection { .. }
                 | Task::HttpWrite { .. }
         ))
 }
@@ -180,6 +181,7 @@ struct State {
     closed: VecDeque<Message>,
 }
 pub(super) struct Mailbox {
+    pub content: bool,
     pub id: u64,
     pub owner: String,
     pub role: Role,
@@ -193,7 +195,7 @@ pub(super) struct Mailbox {
     pub operations: Arc<Mutex<BTreeMap<u64, PendingOperation>>>,
     reads: Arc<AtomicUsize>,
     pub wake: Arc<dyn Fn() + Send + Sync>,
-    grants: BTreeSet<Capability>,
+    pub(super) grants: BTreeSet<Capability>,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -209,6 +211,7 @@ impl Mailbox {
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, ErrorCode> {
         Ok(Self {
+            content: false,
             id: next_id()?,
             owner,
             role,
@@ -709,6 +712,12 @@ impl Mailbox {
                     ),
                 ));
             }
+            if matches!(command, HostCommand::OpenDockPanel { .. }) && !user_initiated {
+                return Err((
+                    ErrorCode::Denied,
+                    "Opening a dock panel requires a user gesture".into(),
+                ));
+            }
             if matches!(command, HostCommand::CopyToClipboard { .. }) && !user_initiated {
                 return Err((
                     ErrorCode::Denied,
@@ -763,6 +772,11 @@ pub(crate) fn is_global_command(command: &HostCommand) -> bool {
 
 pub(crate) fn command_name(command: &HostCommand) -> &'static str {
     match command {
+        HostCommand::OpenDockPanel { .. } => "OpenDockPanel",
+        HostCommand::SetDockPanel { .. } => "SetDockPanel",
+        HostCommand::CloseDockPanel { .. } => "CloseDockPanel",
+        HostCommand::WriteTextArea { .. } => "WriteTextArea",
+        HostCommand::ResolveTextAreaSubmit { .. } => "ResolveTextAreaSubmit",
         HostCommand::ComponentResult { .. } => "ComponentResult",
         HostCommand::ComponentState { .. } => "ComponentState",
         HostCommand::TogglePlayback => "TogglePlayback",
@@ -778,6 +792,7 @@ pub(crate) fn command_name(command: &HostCommand) -> &'static str {
         HostCommand::SelectChapter { .. } => "SelectChapter",
         HostCommand::SubSeekPrev => "SubSeekPrev",
         HostCommand::SubSeekNext => "SubSeekNext",
+        HostCommand::ApplyAutoRule { .. } => "ApplyAutoRule",
         HostCommand::SetSpeed { .. } => "SetSpeed",
         HostCommand::SetVolume { .. } => "SetVolume",
         HostCommand::ToggleMute => "ToggleMute",
@@ -818,6 +833,10 @@ pub(crate) fn command_name(command: &HostCommand) -> &'static str {
         HostCommand::SwitchVariant { .. } => "SwitchVariant",
         HostCommand::ShowToast { .. } => "ShowToast",
         HostCommand::ShowOsd { .. } => "ShowOsd",
+        HostCommand::CollectionBatch { .. } => "CollectionBatch",
+        HostCommand::CollectionChanged { .. } => "CollectionChanged",
+        HostCommand::CollectionError { .. } => "CollectionError",
+        HostCommand::ContentResult { .. } => "ContentResult",
         HostCommand::SetSidebar { .. } => "SetSidebar",
         HostCommand::FocusSidebar { .. } => "FocusSidebar",
         HostCommand::SetStatuses { .. } => "SetStatuses",

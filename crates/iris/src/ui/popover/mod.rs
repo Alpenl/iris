@@ -15,7 +15,6 @@ use gpui::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use iris_core::settings::Side;
 
 pub(super) use actions::PopoverAction;
 
@@ -379,8 +378,7 @@ struct PopoverPlacement {
     left_px: Option<f32>,
     is_top_anchored: bool,
     vw: f32,
-    docked_sidebar_w: Option<f32>,
-    dir_side: Side,
+    right_inset: f32,
 }
 
 fn popover_base_size(kind: PopoverKind) -> (f32, f32) {
@@ -418,10 +416,7 @@ fn compute_popover_placement(
     let win_sz = window.viewport_size();
     let vw = f32::from(win_sz.width);
     let vh = f32::from(win_sz.height);
-    let docked_sidebar_w = m
-        .docked_sidebar_open()
-        .then(|| m.effective_sidebar_width_for(vw, false));
-    let dir_side = m.settings().directory_side;
+    let panels = m.panel_insets(vw, vh);
     let pop_w = base_pop_w.min((vw - SPACE_LG).max(POPOVER_MIN_W));
 
     let anchor = if kind == PopoverKind::PluginOverflow && m.plugin_ui.overflow_from_status {
@@ -441,13 +436,8 @@ fn compute_popover_placement(
             let center_y = f32::from(ab.origin.y) + f32::from(ab.size.height) * 0.5;
             center_y < vh * 0.5
         });
-    let player_span = (!is_top_anchored)
-        .then_some(docked_sidebar_w)
-        .flatten()
-        .map(|sb_w| match dir_side {
-            Side::Left => (sb_w, vw),
-            Side::Right => (0., (vw - sb_w).max(0.)),
-        });
+    let player_span = (!is_top_anchored && panels.left + panels.right > 0.)
+        .then_some((panels.left, vw - panels.right));
     let left_px = anchor.map(|ab| {
         if kind == PopoverKind::Presets {
             let right = f32::from(ab.origin.x) + f32::from(ab.size.width);
@@ -499,8 +489,7 @@ fn compute_popover_placement(
         left_px,
         is_top_anchored,
         vw,
-        docked_sidebar_w,
-        dir_side,
+        right_inset: panels.right,
     }
 }
 
@@ -655,13 +644,12 @@ pub(super) fn render_popover(
         if let Some(left) = placement.left_px {
             base.left(px(left))
         } else {
-            let fallback_right = match (placement.docked_sidebar_w, placement.dir_side) {
-                (Some(sb_w), Side::Right)
-                    if placement.vw - sb_w >= placement.pop_w + POPOVER_SIDEBAR_CLEARANCE =>
-                {
-                    sb_w + SPACE_MD
-                }
-                _ => SPACE_MD,
+            let fallback_right = if placement.vw - placement.right_inset
+                >= placement.pop_w + POPOVER_SIDEBAR_CLEARANCE
+            {
+                placement.right_inset + SPACE_MD
+            } else {
+                SPACE_MD
             };
             base.right(px(fallback_right))
         }

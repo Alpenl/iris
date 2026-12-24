@@ -112,6 +112,7 @@ pub struct WindowAction {
     window_scoped: bool,
     seek_tolerant: bool,
     binding: Arc<Binding>,
+    pub rule_id: Option<String>,
     pub kind: ActionKind,
 }
 
@@ -126,6 +127,14 @@ impl WindowAction {
 
     pub fn owner(&self) -> &str {
         &self.owner
+    }
+
+    pub fn content_digest(&self) -> [u8; 32] {
+        self.binding.installed.digest
+    }
+
+    pub fn auto_rules(&self) -> &[iris_api::v2::AutoRuleSpec] {
+        &self.binding.manifest.auto_rules
     }
 
     pub fn generation(&self) -> Generation {
@@ -203,8 +212,23 @@ pub(super) fn classify_command(
     update: &Arc<Update>,
     index: usize,
 ) -> Option<WindowAction> {
-    let kind = match &update.commands[index] {
-        HostCommand::ComponentResult { .. } | HostCommand::ComponentState { .. } => return None,
+    let expanded;
+    let (command, rule_id) = match &update.commands[index] {
+        HostCommand::ApplyAutoRule { rule_id, value } => {
+            expanded = value.command();
+            (&expanded, Some(rule_id.clone()))
+        }
+        command => (command, None),
+    };
+    let kind = match command {
+        HostCommand::OpenDockPanel { .. }
+        | HostCommand::SetDockPanel { .. }
+        | HostCommand::CloseDockPanel { .. }
+        | HostCommand::WriteTextArea { .. }
+        | HostCommand::ResolveTextAreaSubmit { .. }
+        | HostCommand::ComponentResult { .. }
+        | HostCommand::ComponentState { .. } => return None,
+        HostCommand::ApplyAutoRule { .. } => unreachable!("AutoRuleValue cannot nest"),
         HostCommand::TogglePlayback => ActionKind::Player(PlayerCommand::TogglePlayback),
         HostCommand::SetPaused { paused } => ActionKind::Player(PlayerCommand::SetPaused(*paused)),
         HostCommand::StopPlayback => ActionKind::StopPlayback,
@@ -369,7 +393,11 @@ pub(super) fn classify_command(
             })
         }
         // Applied to UI slots by `Slots::apply` before this is consulted.
-        HostCommand::SetSidebar { .. }
+        HostCommand::CollectionBatch { .. }
+        | HostCommand::CollectionChanged { .. }
+        | HostCommand::CollectionError { .. }
+        | HostCommand::ContentResult { .. }
+        | HostCommand::SetSidebar { .. }
         | HostCommand::SetStatuses { .. }
         | HostCommand::SetOverlay { .. }
         | HostCommand::SetToolbar { .. }
@@ -395,6 +423,7 @@ pub(super) fn classify_command(
         generation: update.generation,
         window_scoped: update.window.is_some(),
         seek_tolerant,
+        rule_id,
         binding: binding.clone(),
         kind,
     })

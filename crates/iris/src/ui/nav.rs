@@ -240,9 +240,8 @@ pub(in crate::ui) fn should_intercept_text_field_nav(
 /// Outcome of pressing `Enter` in the `Files` sidebar search input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) enum DirSearchEnterAction {
-    OpenFocused(usize),
+    OpenRow(usize),
     RemoteSearch,
-    OpenFirst,
     SubmitOnly,
 }
 
@@ -268,11 +267,11 @@ pub(in crate::ui) fn resolve_dir_search_enter(
     supports_remote_search: bool,
 ) -> DirSearchEnterAction {
     if let Some(ix) = ListCursor::clamp(focused_index, row_count) {
-        DirSearchEnterAction::OpenFocused(ix)
+        DirSearchEnterAction::OpenRow(ix)
     } else if supports_remote_search {
         DirSearchEnterAction::RemoteSearch
     } else if !query.trim().is_empty() && row_count > 0 {
-        DirSearchEnterAction::OpenFirst
+        DirSearchEnterAction::OpenRow(0)
     } else {
         DirSearchEnterAction::SubmitOnly
     }
@@ -490,7 +489,11 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    pub(in crate::ui) fn submit_or_open_directory_search(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn submit_or_open_directory_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let supports_remote = matches!(
             self.catalog().active_source(),
             ActiveSource::Plugin(ps) if ps.supports_search
@@ -507,11 +510,9 @@ impl WindowShell {
             query,
             supports_remote,
         ) {
-            DirSearchEnterAction::OpenFocused(ix) => {
+            DirSearchEnterAction::OpenRow(ix) => {
+                self.leave_directory_search(window, cx);
                 self.activate_dir_row(ix, cx);
-            }
-            DirSearchEnterAction::OpenFirst => {
-                self.activate_dir_row(0, cx);
             }
             DirSearchEnterAction::RemoteSearch | DirSearchEnterAction::SubmitOnly => {
                 self.catalog_ui.dir_focus_index = None;
@@ -594,6 +595,7 @@ impl WindowShell {
             self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
         }
         self.app.set_sidebar_mode(target_mode);
+        self.focus_native_panel(target_mode, cx);
         if self.catalog_ui.sidebar_kb_active {
             self.sync_sidebar_kb_cursor();
         }
@@ -648,7 +650,7 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    fn handle_sidebar_workspace_key(
+    pub(in crate::ui) fn handle_sidebar_workspace_key(
         &mut self,
         key: &str,
         window: &mut Window,

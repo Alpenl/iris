@@ -10,10 +10,11 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::ptr;
-use std::rc::Rc;
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::{POINTL, S_OK};
+use gpui::{ExternalPaths, FileDropEvent, Pixels, Point, point, px};
+use windows::Win32::Foundation::{HWND, POINT, POINTL, S_OK};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{
     DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, TYMED_HGLOBAL,
 };
@@ -27,8 +28,8 @@ use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::core::{Ref, Result, implement, w};
 
-use super::hwnd;
-use crate::platform::{ExternalDropEvent, ExternalDropPayload, dropped_url_from_text};
+use super::{GetDpiForWindow, hwnd};
+use crate::platform::{UrlDropEvent, dropped_url_from_text};
 
 /// `DragQueryFileW` index that returns the number of dropped files.
 const DRAGDROP_GET_FILES_COUNT: u32 = 0xFFFF_FFFF;
@@ -119,11 +120,17 @@ fn global_bytes(data: &IDataObject, format: u16) -> Option<Vec<u8>> {
         if handle.0.is_null() {
             return None;
         }
+        // Clipboard text is offered by other processes on the UI thread.
+        // Reject oversized blocks before allocating or decoding their contents.
+        let size = GlobalSize(handle);
+        if size == 0 || size > 1024 * 1024 {
+            return None;
+        }
         let block = GlobalLock(handle).cast::<u8>();
         if block.is_null() {
             return None;
         }
-        let bytes = std::slice::from_raw_parts(block, GlobalSize(handle)).to_vec();
+        let bytes = std::slice::from_raw_parts(block, size).to_vec();
         let _ = GlobalUnlock(handle);
         Some(bytes)
     }
@@ -185,6 +192,12 @@ fn dropped_paths(data: &IDataObject) -> Vec<PathBuf> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ExternalDropPayload {
+    Files(Vec<PathBuf>),
+    Url(String),
+}
+
 /// URL text wins over `CF_HDROP` because browsers offer a virtual/delayed
 /// download there while still providing the image or link URL eagerly.
 fn extract_payload(data: &IDataObject) -> Option<ExternalDropPayload> {
@@ -195,110 +208,174 @@ fn extract_payload(data: &IDataObject) -> Option<ExternalDropPayload> {
     (!paths.is_empty()).then_some(ExternalDropPayload::Files(paths))
 }
 
-struct DropTargetState {
-    on_event: Box<dyn Fn(ExternalDropEvent)>,
-    hover: Cell<bool>,
-}
-
-impl DropTargetState {
-    fn set_hover(&self, active: bool) {
-        if self.hover.replace(active) != active {
-            (self.on_event)(ExternalDropEvent::Hover(active));
-        }
-    }
+#[derive(Clone, Copy)]
+enum DragKind {
+    Files,
+    Url,
 }
 
 #[implement(IDropTarget)]
 struct IrisDropTarget {
-    state: Rc<DropTargetState>,
+    window: HWND,
+    on_url: Box<dyn Fn(UrlDropEvent)>,
+    on_file: Box<dyn Fn(FileDropEvent)>,
+    active: Cell<Option<DragKind>>,
+}
+
+impl IrisDropTarget {
+    fn position(&self, pt: &POINTL) -> Option<Point<Pixels>> {
+        let mut p = POINT { x: pt.x, y: pt.y };
+        // SAFETY: the registered HWND lives on the OLE callback thread. OLE
+        // supplies screen pixels, while GPUI hit-tests in logical client pixels.
+        unsafe {
+            ScreenToClient(self.window, &mut p).ok().ok()?;
+            let dpi = GetDpiForWindow(self.window);
+            if dpi == 0 {
+                return None;
+            }
+            let scale = dpi as f32 / 96.;
+            Some(point(px(p.x as f32 / scale), px(p.y as f32 / scale)))
+        }
+    }
+
+    fn enter(&self, payload: ExternalDropPayload, position: Point<Pixels>) {
+        let kind = match payload {
+            ExternalDropPayload::Files(paths) => {
+                (self.on_file)(FileDropEvent::Entered {
+                    position,
+                    paths: ExternalPaths(paths.into()),
+                });
+                DragKind::Files
+            }
+            ExternalDropPayload::Url(_) => {
+                (self.on_url)(UrlDropEvent::Hover(true));
+                DragKind::Url
+            }
+        };
+        self.active.set(Some(kind));
+    }
+
+    fn leave(&self) {
+        match self.active.take() {
+            Some(DragKind::Files) => (self.on_file)(FileDropEvent::Exited),
+            Some(DragKind::Url) => (self.on_url)(UrlDropEvent::Hover(false)),
+            None => {}
+        }
+    }
+
+    fn submit(&self, data: &IDataObject, position: Point<Pixels>) -> bool {
+        match self.active.take() {
+            Some(DragKind::Files) => {
+                (self.on_file)(FileDropEvent::Submit { position });
+                true
+            }
+            Some(DragKind::Url) => {
+                if let Some(url) = dropped_url(data) {
+                    (self.on_url)(UrlDropEvent::Drop(url));
+                    true
+                } else {
+                    (self.on_url)(UrlDropEvent::Hover(false));
+                    false
+                }
+            }
+            None => false,
+        }
+    }
 }
 
 #[allow(non_snake_case)]
 impl IDropTarget_Impl for IrisDropTarget_Impl {
     fn DragEnter(
         &self,
-        pdataobj: Ref<'_, IDataObject>,
+        data: Ref<'_, IDataObject>,
         _keys: MODIFIERKEYS_FLAGS,
-        _pt: &POINTL,
+        pt: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
-        let accepted = pdataobj.ok().ok().and_then(extract_payload).is_some();
-        // SAFETY: OLE passes a valid `pdweffect` out-parameter to every callback.
+        self.leave();
+        if let Some(position) = self.position(pt)
+            && let Some(payload) = data.ok().ok().and_then(extract_payload)
+        {
+            self.enter(payload, position);
+        }
+        // SAFETY: OLE provides a writable effect for the duration of the call.
         unsafe {
-            *effect = if accepted {
+            *effect = if self.active.get().is_some() {
                 DROPEFFECT_COPY
             } else {
                 DROPEFFECT_NONE
-            };
-        }
-        self.state.set_hover(accepted);
+            }
+        };
         Ok(())
     }
 
     fn DragOver(
         &self,
         _keys: MODIFIERKEYS_FLAGS,
-        _pt: &POINTL,
+        pt: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
-        // SAFETY: OLE passes a valid `pdweffect` out-parameter to every callback.
+        if matches!(self.active.get(), Some(DragKind::Files))
+            && let Some(position) = self.position(pt)
+        {
+            (self.on_file)(FileDropEvent::Pending { position });
+        }
+        // SAFETY: OLE provides a writable effect for the duration of the call.
         unsafe {
-            *effect = if self.state.hover.get() {
+            *effect = if self.active.get().is_some() {
                 DROPEFFECT_COPY
             } else {
                 DROPEFFECT_NONE
-            };
-        }
+            }
+        };
         Ok(())
     }
 
     fn DragLeave(&self) -> Result<()> {
-        self.state.set_hover(false);
+        self.leave();
         Ok(())
     }
 
     fn Drop(
         &self,
-        pdataobj: Ref<'_, IDataObject>,
+        data: Ref<'_, IDataObject>,
         _keys: MODIFIERKEYS_FLAGS,
-        _pt: &POINTL,
+        pt: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
-        // Re-read on drop: Chromium may render the delayed `CF_HDROP` download
-        // while the drag is over the window, and some sources only expose the
-        // URL formats once the drop is committed.
-        let payload = pdataobj.ok().ok().and_then(extract_payload);
-        // SAFETY: OLE passes a valid `pdweffect` out-parameter to every callback.
+        let accepted = match (data.ok(), self.position(pt)) {
+            (Ok(data), Some(position)) => self.submit(data, position),
+            _ => {
+                self.leave();
+                false
+            }
+        };
+        // SAFETY: OLE provides a writable effect for the duration of the call.
         unsafe {
-            *effect = if payload.is_some() {
+            *effect = if accepted {
                 DROPEFFECT_COPY
             } else {
                 DROPEFFECT_NONE
-            };
-        }
-        let was_hovered = self.state.hover.replace(false);
-        if let Some(payload) = payload {
-            (self.state.on_event)(ExternalDropEvent::Drop(payload));
-        } else if was_hovered {
-            (self.state.on_event)(ExternalDropEvent::Hover(false));
-        }
+            }
+        };
         Ok(())
     }
 }
 
 pub(crate) fn install_external_drop_target(
     window: &gpui::Window,
-    on_event: impl Fn(ExternalDropEvent) + 'static,
+    on_url: impl Fn(UrlDropEvent) + 'static,
+    on_file: impl Fn(FileDropEvent) + 'static,
 ) {
     let Some(window_hwnd) = hwnd(window) else {
         log::warn!("cannot install native drop target: missing Win32 HWND");
         return;
     };
     let target: IDropTarget = IrisDropTarget {
-        state: Rc::new(DropTargetState {
-            on_event: Box::new(on_event),
-            hover: Cell::new(false),
-        }),
+        window: window_hwnd,
+        on_url: Box::new(on_url),
+        on_file: Box::new(on_file),
+        active: Cell::new(None),
     }
     .into();
     // SAFETY: `window_hwnd` is the live top-level HWND on the UI thread and OLE
@@ -327,8 +404,8 @@ mod tests {
     use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
     use windows::core::{Error, HRESULT, Ref, Result, implement};
 
+    use super::{ExternalDropPayload, IrisDropTarget};
     use super::{TextEncoding, decode_text, extract_payload, registered_format, url_formats};
-    use crate::platform::ExternalDropPayload;
 
     struct FakeFormat {
         format: u16,
@@ -526,6 +603,41 @@ mod tests {
                 PathBuf::from("C:\\tmp\\b.mp4"),
             ]))
         );
+    }
+
+    #[test]
+    fn file_drag_preserves_paths_and_drop_position_for_gpui() {
+        use gpui::{FileDropEvent, point, px};
+        use std::cell::RefCell;
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let received = events.clone();
+        let target = IrisDropTarget {
+            window: Default::default(),
+            on_url: Box::new(|_| panic!("file drag must reach GPUI")),
+            on_file: Box::new(move |event| received.borrow_mut().push(event)),
+            active: Default::default(),
+        };
+        let file = r"C:\tmp\movie.mp4";
+        let data = object(vec![FakeFormat {
+            format: CF_HDROP.0,
+            bytes: Some(hdrop(&[file])),
+        }]);
+        let start = point(px(100.), px(20.));
+        let end = point(px(540.), px(260.));
+        target.enter(extract_payload(&data).unwrap(), start);
+        assert!(target.submit(&data, end));
+        target.leave();
+        assert!(matches!(&events.borrow()[..], [
+            FileDropEvent::Entered { position, paths },
+            FileDropEvent::Submit { position: dropped },
+        ] if *position == start && paths.paths() == [PathBuf::from(file)] && *dropped == end));
+        target.enter(extract_payload(&data).unwrap(), start);
+        target.leave();
+        assert!(!target.submit(&data, end));
+        assert!(matches!(
+            events.borrow().last(),
+            Some(FileDropEvent::Exited)
+        ));
     }
 
     #[test]

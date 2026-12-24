@@ -312,8 +312,7 @@ impl TemporarySpeedBoost {
         self.state = SpeedBoostState::Idle;
     }
 
-    /// Updates the saved `pre_boost_speed` if an automation rule adjusts speed while
-    /// a temporary boost is held, so releasing the key restores the updated baseline.
+    /// A released automation owner must not be restored when the hold ends.
     pub(super) fn update_pre_boost_speed(&mut self, speed: f64) -> bool {
         if let SpeedBoostState::Active {
             pre_boost_speed, ..

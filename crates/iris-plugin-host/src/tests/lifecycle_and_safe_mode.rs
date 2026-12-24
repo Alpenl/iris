@@ -800,7 +800,8 @@ fn restored_wasm_init_and_manual_retry_cannot_overwrite_archived_state_on_failur
         assert_eq!(host.telemetry().wasm_instantiations, 1);
         assert_eq!(std::fs::read(&state).unwrap(), baseline);
         assert_eq!(installer.record(id).unwrap().as_ref(), Some(&restored));
-        assert!(installer.load(&restored).is_ok());
+        assert!(installer.verified_package(&restored).is_ok());
+        assert!(matches!(installer.load(&restored), Err(ErrorCode::Denied)));
         ws.shutdown();
         drop(ws);
         host.shutdown();

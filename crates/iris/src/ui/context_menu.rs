@@ -1299,6 +1299,16 @@ impl WindowShell {
         }
     }
 
+    pub(in crate::ui) fn child_context_menu(
+        model: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let menu = model.read(cx).overlays.context_menu.as_ref()?;
+        (menu.child == Some(window.window_handle().window_id()))
+            .then(|| render_context_menu(model, menu, window, cx).into_any_element())
+    }
+
     pub(in crate::ui) fn open_context_menu_at(
         &mut self,
         pos: Point<Pixels>,
@@ -1309,8 +1319,15 @@ impl WindowShell {
         if !self.can_open_anchored_menu() {
             return;
         }
-        self.overlays
-            .open_context_menu_with_inputs(ContextMenu { pos, target }, &mut self.text_inputs);
+        self.overlays.open_context_menu_with_inputs(
+            ContextMenu {
+                pos,
+                target,
+                child: (window.window_handle() != self.window_handle)
+                    .then(|| window.window_handle().window_id()),
+            },
+            &mut self.text_inputs,
+        );
         self.reconcile_input_focus(window, cx);
         cx.stop_propagation();
         self.notify_ui(cx);
@@ -1614,7 +1631,7 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             ContextAction::Quit => {
-                cx.quit();
+                crate::ui::WindowManager::request_quit(cx);
             }
             _ => unreachable!("non-workspace context action"),
         }

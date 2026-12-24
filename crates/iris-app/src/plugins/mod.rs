@@ -385,6 +385,10 @@ impl PluginController {
         }
         Ok(&mut self.window)
     }
+    pub fn content_owner(&self, plugin_id: &str) -> Option<String> {
+        self.window.content_owner(plugin_id)
+    }
+
     pub fn window(&self) -> &WindowSession {
         &self.window
     }

@@ -499,7 +499,7 @@ impl Default for PlaybackState {
             eq_saturation: 0,
             eq_gamma: 0,
             deinterlace: DeinterlaceMode::Auto,
-            audio_channels: AudioChannelsMode::AutoSafe,
+            audio_channels: AudioChannelsMode::default(),
             audio_eq_preset: AudioEqPreset::Flat,
             audio_device: "auto".into(),
         }

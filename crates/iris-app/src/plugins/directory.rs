@@ -245,9 +245,10 @@ fn granted_capabilities_of(info: &PluginInfo) -> BTreeSet<Capability> {
 
 fn audit_groups_for_capability(cap: Capability) -> Option<AuditCapabilityGroup> {
     match cap {
-        Capability::NetHttp | Capability::NetTcp | Capability::NetWs => {
-            Some(AuditCapabilityGroup::Network)
-        }
+        Capability::UploadSelection
+        | Capability::NetHttp
+        | Capability::NetTcp
+        | Capability::NetWs => Some(AuditCapabilityGroup::Network),
         Capability::ControlPlayback => Some(AuditCapabilityGroup::PlaybackControl),
         Capability::Annotations => Some(AuditCapabilityGroup::AnnotationsWrite),
         Capability::UiTheme => Some(AuditCapabilityGroup::UiTheme),
@@ -257,6 +258,11 @@ fn audit_groups_for_capability(cap: Capability) -> Option<AuditCapabilityGroup> 
         | Capability::MediaEnhance
         | Capability::Secrets
         | Capability::Notifications
+        | Capability::UiDockPanel
+        | Capability::InsertVideoFrame
+        | Capability::ReadSubtitleCue
+        | Capability::TranscribeAudio
+        | Capability::UiTextChanges
         | Capability::UiSidebar
         | Capability::UiStatus
         | Capability::UiOverlay

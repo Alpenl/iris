@@ -623,17 +623,18 @@ impl WindowShell {
         }
 
         self.cancel_edge_hover_dwell();
-        let changes = if self.sidebar_floats() {
-            self.overlays.dir_popup = if opening {
-                DirectoryPopup::Manual
+        let changes =
+            if self.is_fullscreen() || (self.sidebar_floats() && !self.settings().directory_open) {
+                self.overlays.dir_popup = if opening {
+                    DirectoryPopup::Manual
+                } else {
+                    DirectoryPopup::Hidden
+                };
+                None
             } else {
-                DirectoryPopup::Hidden
+                self.overlays.dir_popup = DirectoryPopup::Hidden;
+                self.app.workbench_mut().set_docked_directory_open(opening)
             };
-            None
-        } else {
-            self.overlays.dir_popup = DirectoryPopup::Hidden;
-            self.app.workbench_mut().set_docked_directory_open(opening)
-        };
         if opening {
             self.sync_exclusive_sidebar_location(cx);
             self.scroll_directory_to_current();
@@ -688,7 +689,7 @@ impl WindowShell {
         self.broadcast_workspace_changed_now(Some(window), cx);
         if self.effective_browse_page() == BrowsePage::Location {
             self.text_inputs.search_open = true;
-            self.text_inputs.search_focus.focus(window, cx);
+            self.focus_directory_search(window, cx);
         } else {
             self.text_inputs.search_open = false;
             self.text_inputs.search_input.clear();

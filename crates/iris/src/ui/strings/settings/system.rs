@@ -364,6 +364,8 @@ l10n! {
         thumb_other => ("其他副本", "Other copy");
         thumb_other_desc => ("另一份 Iris 已注册此扩展，请在那份应用中管理。", "Manage this extension in the other copy of Iris that registered it.");
         thumb_blocked => ("已有其他处理器", "Other providers in use");
+        thumb_prefer => ("优先使用 Iris 缩略图", "Prefer Iris thumbnails");
+        thumb_prefer_desc => ("对 MP4、M4V、MOV、MKV 和 WebM 优先使用 Iris 生成缩略图，仅影响当前用户。关闭或卸载时恢复原处理器，不改变默认播放器。", "Prefer Iris for MP4, M4V, MOV, MKV and WebM thumbnails for this user. Turning it off or uninstalling restores previous providers without changing the default player.");
         thumb_working => ("处理中…", "Working…");
         thumb_failed => ("操作失败", "Operation failed");
         thumb_retry => ("重新检查", "Check again");

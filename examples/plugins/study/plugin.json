@@ -1,0 +1,32 @@
+{
+  "id": "example.study",
+  "name": "学习笔记",
+  "version": "0.1.0",
+  "api_version": "0.1.4",
+  "protocol": 2,
+  "abi": 2,
+  "entry": "plugin.wasm",
+  "permissions": [
+    "ui_dock_panel",
+    "read_state",
+    "control_playback",
+    "insert_video_frame",
+    "read_subtitle_cue",
+    "transcribe_audio"
+  ],
+  "subscribe_events": [
+    "dock_panel",
+    "text_area"
+  ],
+  "dock_panels": [
+    {
+      "id": "study",
+      "title": "视频学习",
+      "default_edge": "right",
+      "speech": {
+        "endpoint": "http://127.0.0.1:8178/v1/audio/transcriptions",
+        "model": "pocketsphinx-en-us"
+      }
+    }
+  ]
+}

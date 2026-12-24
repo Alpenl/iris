@@ -2280,7 +2280,9 @@ dependencies = [
  "log",
  "objc",
  "png",
+ "pulldown-cmark",
  "raw-window-handle",
+ "ring",
  "unicode-segmentation",
  "url",
  "windows 0.61.3",
@@ -2291,7 +2293,7 @@ dependencies = [
 
 [[package]]
 name = "iris-api"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2369,7 +2371,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "iris-example-content-reader"
+version = "0.1.0"
+dependencies = [
+ "iris-plugin-sdk",
+]
+
+[[package]]
+name = "iris-example-notebook"
+version = "0.1.0"
+dependencies = [
+ "iris-plugin-sdk",
+]
+
+[[package]]
+name = "iris-example-notes"
+version = "0.1.0"
+dependencies = [
+ "iris-plugin-sdk",
+]
+
+[[package]]
+name = "iris-example-study"
+version = "0.1.0"
+dependencies = [
+ "iris-plugin-sdk",
+]
+
+[[package]]
 name = "iris-example-subtitle-translator"
+version = "0.1.0"
+dependencies = [
+ "iris-plugin-sdk",
+]
+
+[[package]]
+name = "iris-example-text-preview"
+version = "0.1.0"
+dependencies = [
+ "iris-plugin-sdk",
+]
+
+[[package]]
+name = "iris-example-video-discussion"
 version = "0.1.0"
 dependencies = [
  "iris-plugin-sdk",
@@ -2422,12 +2466,14 @@ dependencies = [
  "md-5",
  "mio",
  "percent-encoding",
+ "pulldown-cmark",
  "ring",
  "rustls",
  "serde",
  "serde_json",
  "sha1 0.10.7",
  "tungstenite",
+ "unicode-segmentation",
  "url",
  "wasmtime",
  "wat",
@@ -2437,7 +2483,7 @@ dependencies = [
 
 [[package]]
 name = "iris-plugin-sdk"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "iris-api",
  "serde",
@@ -3676,6 +3722,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags",
+ "memchr",
+ "unicase",
+]
+
+[[package]]
 name = "pulley-interpreter"
 version = "51.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4729,6 +4786,12 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-bidi"

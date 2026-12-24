@@ -59,6 +59,9 @@ impl WindowShell {
         if report.clock_changed || changes.seeked || changes.loaded_or_reconfigured {
             self.step_timed_overlay_frame(cx);
         }
+        if changes.seeked || changes.loaded_or_reconfigured || changes.other_session_changed {
+            self.reconcile_note_jobs(cx);
+        }
         if changes.loaded_or_reconfigured || changes.other_session_changed {
             self.schedule_sync_window_fit(cx);
         }
@@ -275,6 +278,7 @@ impl WindowShell {
         stopped: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.reset_note_media();
         {
             let vp = self.active_mut();
             vp.clear_viewport_gestures();

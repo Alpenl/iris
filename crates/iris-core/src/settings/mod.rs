@@ -231,7 +231,7 @@ impl Default for Settings {
             sub_back_opacity: DEFAULT_SUB_BACK_OPACITY,
             sub_ass_override: AssOverride::No,
             deinterlace: DeinterlaceMode::Auto,
-            audio_channels: AudioChannelsMode::AutoSafe,
+            audio_channels: AudioChannelsMode::default(),
             audio_eq_preset: AudioEqPreset::Flat,
             video_eq_brightness: 0,
             video_eq_contrast: 0,
@@ -899,7 +899,7 @@ mod tests {
             sub_back_opacity: 45,
             sub_ass_override: AssOverride::Force,
             deinterlace: DeinterlaceMode::Yes,
-            audio_channels: AudioChannelsMode::Stereo,
+            audio_channels: AudioChannelsMode::AutoSafe,
             audio_eq_preset: AudioEqPreset::Cinema,
             video_eq_brightness: 12,
             video_eq_contrast: -8,
@@ -1092,7 +1092,7 @@ mod tests {
              speed = 1.25\nspeed_step = 0.01\non_eof = pause\nseek_step = 2.5\n\
              hwdec = auto-safe\nresume_playback = true\nsingle_window = false\nsimultaneous_playback = false\nsub_visible = true\nsub_lang = zh-hans\nsub_scale = 1.00\n\
              sub_pos = 100\nsub_border_size = 3.00\nsub_shadow_offset = 0.00\nsub_back_opacity = 0\n\
-             sub_ass_override = no\ndeinterlace = auto\naudio_channels = auto-safe\naudio_eq_preset = flat\n\
+             sub_ass_override = no\ndeinterlace = auto\naudio_channels = stereo\naudio_eq_preset = flat\n\
              video_eq_brightness = 0\nvideo_eq_contrast = 0\nvideo_eq_saturation = 0\nvideo_eq_gamma = 0\n\
              video_wheel = volume\nctrl_wheel = zoom\nshift_wheel = seek\n\
              middle_click = toggle_fullscreen\nvideo_double_click = toggle_fullscreen\n\
@@ -1521,6 +1521,20 @@ mod tests {
         assert_eq!(bad.window_y, None);
         assert!(bad.window_maximized);
         assert!(!bad.window_fullscreen);
+    }
+
+    #[test]
+    fn stereo_is_the_default_but_explicit_device_negotiation_is_preserved() {
+        assert_eq!(
+            Settings::parse_conf_text("").unwrap().audio_channels,
+            AudioChannelsMode::Stereo
+        );
+        assert_eq!(
+            Settings::parse_conf_text("audio_channels = auto-safe")
+                .unwrap()
+                .audio_channels,
+            AudioChannelsMode::AutoSafe
+        );
     }
 
     #[test]

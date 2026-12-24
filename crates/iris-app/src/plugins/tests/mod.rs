@@ -977,7 +977,7 @@ fn assert_seek_and_variant_change(rig: &mut AppRig, uri: &MediaUri) {
 
     let seek = |rig: &mut AppRig, seconds| {
         rig.ctrl.resolve_in_folder_with_intent(
-            PluginContext {
+            &mut PluginContext {
                 player: &mut rig.player,
                 store: &mut rig.store,
                 settings: &rig.settings,

@@ -8,9 +8,19 @@
 >
 > The plugins below stay in this repository as host regression fixtures: CI builds them, `crates/iris-plugin-host/tests/plugin_v2_examples.rs`
 > drives the Wasm examples end to end, and the theme tests parse the theme manifests. They are not listed in the community directory.
-> `examples/registry.json` is the repository reference sample for the community directory (`schema_version: 1`); every entry must declare an `api_version` compatible with `PLUGIN_API_VERSION` (`0.1.3`).
+> `examples/registry.json` is the repository reference sample for the community directory (`schema_version: 1`); every entry must declare an `api_version` compatible with `PLUGIN_API_VERSION` (`0.1.4`).
 
-All examples target Iris Plugin Protocol v2 / ABI v2 (`api_version: "0.1.3"`) and build into `.irisplugin` archives (including every `assets/**` file) via `scripts/build-example-plugins.py`.
+[Study notebook](../../docs/PLUGIN_STUDY.md) combines Markdown, linked frames, subtitle excerpts and opt-in audio transcription. The optional local English service runs separately from the Wasm archive.
+
+All examples target Iris Plugin Protocol v2 / ABI v2 (`api_version: "0.1.4"`) and build into `.irisplugin` archives (including every `assets/**` file) via `scripts/build-example-plugins.py`.
+
+## Dockable panels and multiline text
+
+Build the examples, install [Notes](notes/src/lib.rs) and [Text preview](text-preview/src/lib.rs), then search the command palette for `notes` or `text-preview`. Notes saves a local document on submission and shows a separate multiline form. Text preview demonstrates a read-only sidebar, appending text to a panel, and revising the last paragraph. The [author guide](../../docs/PLUGIN_PANELS.md) covers permissions, revisions, and layout. Run `python3 -B scripts/test-panel-windows.py` with a devtools build for the native window regression.
+
+## Reading and editing alongside playback
+
+Start [content-reader](content-reader/src/lib.rs), [video-discussion](video-discussion/src/lib.rs) or [notebook](notebook/src/lib.rs). Open [reading-layout](reading-layout/assets/main.json) and choose the provider in the right pane. The discussion examples use an offline [mock service](shared/mock.rs). The notebook uses private plugin storage when a media identity is available. See the [author guide](../../docs/PLUGIN_CONTENT.md) for permissions, failure cases and the test matrix.
 
 ## Composing workbench tools
 

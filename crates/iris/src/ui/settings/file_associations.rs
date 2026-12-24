@@ -279,7 +279,12 @@ fn render_thumbnails(
         Status::Other => (s_str::thumb_other(loc), None),
         Status::Failed => (s_str::thumb_failed(loc), Some(Action::Check)),
     };
+    let prefer = matches!(
+        status,
+        Status::Disabled { blocked: true } | Status::Enabled { partial: true }
+    );
     let desc = match (status, platform::file_association_support()) {
+        (_, FileAssociationSupport::Windows) if prefer => s_str::thumb_prefer_desc(loc),
         (Status::Unavailable, FileAssociationSupport::Windows) => s_str::thumb_setup(loc),
         (Status::Unavailable, _) => s_str::thumb_bundle(loc),
         (Status::Other, _) => s_str::thumb_other_desc(loc),
@@ -307,26 +312,29 @@ fn render_thumbnails(
                 .text_color(t.text_faint)
                 .child(desc),
         )
-        .when_some(action, |d, action| {
-            let label = match action {
-                Action::Enable => s_str::thumb_enable(loc),
-                Action::Disable => s_str::thumb_disable(loc),
-                Action::Check => s_str::thumb_retry(loc),
-            };
-            d.child(
-                hstack(0.).child(
-                    Button::text(
-                        "system-thumbnails",
-                        label,
-                        ButtonVariant::Secondary,
-                        ButtonSize::Md,
-                        t,
+        .children(
+            action
+                .into_iter()
+                .chain(prefer.then_some(Action::Prefer))
+                .map(|action| {
+                    let label = match action {
+                        Action::Enable => s_str::thumb_enable(loc),
+                        Action::Prefer => s_str::thumb_prefer(loc),
+                        Action::Disable => s_str::thumb_disable(loc),
+                        Action::Check => s_str::thumb_retry(loc),
+                    };
+                    let id = if action == Action::Prefer {
+                        "prefer-thumbnails"
+                    } else {
+                        "system-thumbnails"
+                    };
+                    hstack(0.).child(
+                        Button::text(id, label, ButtonVariant::Secondary, ButtonSize::Md, t)
+                            .on_click(model_listener(model, move |this, _, _, cx| {
+                                this.update_thumbnails(action, cx);
+                            })),
                     )
-                    .on_click(model_listener(model, move |this, _, _, cx| {
-                        this.update_thumbnails(action, cx);
-                    })),
-                ),
-            )
-        })
+                }),
+        )
         .into_any_element()
 }

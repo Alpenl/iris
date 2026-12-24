@@ -407,6 +407,8 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
             }
         } else if DECLARATIVE_THEME_EXAMPLES.contains(&name) {
             assert_theme_overrides(name, &host, &manager);
+        } else if matches!(name, "content-reader" | "video-discussion" | "notebook") {
+            check_content_package(&host, &mut manager, &id, name);
         } else if name == "watch-stats" {
             use iris_api::v2::{ComponentInput, ComponentOutcome, ComponentValue, WireU64};
             use iris_plugin_host::{ComponentKey, ComponentStatus};
@@ -1016,5 +1018,174 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
         host.shutdown();
         wait(|| host.host_bytes_used() == 0);
         assert_eq!(host.wasm_bytes_used(), 0);
+    }
+}
+
+/// Exercise actual guest serialization, actor admission and ordered delivery.
+/// In particular a typed editor submission must make the round trip, including
+/// a private storage task completion in the notebook guest.
+fn check_content_package(host: &PluginHost, manager: &mut WindowSession, pid: &str, name: &str) {
+    use iris_api::{
+        content::{CollectionReason, ContentInput, ContentOutcome, ContentTarget},
+        v2::WireU64,
+    };
+    let (list, action, initial) = match name {
+        "content-reader" => ("posts", "publish", 2),
+        "video-discussion" => ("comments", "send", 2),
+        "notebook" => ("notes", "save", 0),
+        _ => unreachable!(),
+    };
+    let poll = |manager: &mut WindowSession| {
+        for notice in manager.poll().notices {
+            if let Notice::Error { code, .. } = notice {
+                panic!("{name}: unexpected error {code:?}");
+            }
+        }
+    };
+    wait(|| {
+        poll(manager);
+        manager.collection(pid, list).is_some()
+    });
+    let open_notebook =
+        |manager: &mut WindowSession| {
+            let generation = manager.generation();
+            manager.broadcast(&HostEvent::StateChanged {
+                generation,
+                snapshot: PlaybackSnapshot {
+                    media: Some(generation.media),
+                    kind: Some(MediaKind::Video),
+                    position: 13.25,
+                    duration: 120.0,
+                    uri: Some("file:///iris-content-fixture.mp4".into()),
+                    ..Default::default()
+                },
+            });
+            wait(|| {
+                poll(manager);
+                manager.sidebar_panels().iter().any(|(_, panel)| {
+                    panel.sections.iter().flat_map(|s| &s.widgets).any(
+                        |w| matches!(w, Widget::Button {action_id, ..} if action_id == "reload"),
+                    )
+                })
+            });
+        };
+    if name == "notebook" {
+        open_notebook(manager);
+    }
+    let read = |manager: &mut WindowSession, reason: CollectionReason, count: usize| {
+        wait(|| {
+            poll(manager);
+            manager.collection(pid, list).is_some_and(|v| match reason {
+                CollectionReason::After => v.after && v.needed.is_none(),
+                CollectionReason::Before => v.before && v.needed.is_none(),
+                _ => v.needed == Some(reason),
+            })
+        });
+        let view = manager.collection(pid, list).unwrap();
+        assert!(manager.request_collection(pid, &view, reason, None));
+        wait(|| {
+            poll(manager);
+            manager.collection(pid, list).is_some_and(|v| {
+                assert!(v.failed.is_none(), "{name} read failed");
+                v.pending.is_none() && v.rows().len() == count
+            })
+        });
+    };
+    read(manager, CollectionReason::Initial, initial);
+    let draft_key = manager
+        .sidebar_panels()
+        .iter()
+        .flat_map(|(_, panel)| &panel.sections)
+        .flat_map(|s| &s.widgets)
+        .find_map(|w| match w {
+            Widget::TextArea { draft_key, .. } => Some(draft_key.clone()),
+            _ => None,
+        })
+        .expect("example provides an editor");
+    let invocation = manager
+        .send_content_action(
+            pid,
+            &manager.content_owner(pid).unwrap(),
+            ContentTarget::Editor {
+                id: "editor".into(),
+                draft_key,
+                modal_id: None,
+            },
+            action.into(),
+            Some(ContentInput {
+                text: "示例输入 🌄".into(),
+                revision: WireU64(1),
+                attachments: vec![],
+            }),
+            None,
+        )
+        .unwrap();
+    wait(|| {
+        poll(manager);
+        manager.take_content_results().iter().any(|receipt| {
+            assert_eq!(
+                receipt.outcome,
+                ContentOutcome::Confirmed,
+                "{name}: {:?}",
+                receipt.message
+            );
+            receipt.invocation_id == invocation
+        })
+    });
+    read(manager, CollectionReason::Refresh, initial + 1);
+    let view = manager.collection(pid, list).unwrap();
+    let added = view.rows().last().unwrap();
+    assert!(added.widgets.iter().any(
+        |widget| matches!(widget,Widget::RichText { content,.. } if match content {
+            iris_api::content::TextContent::Plain { text } => text == "示例输入 🌄",
+            _ => content.spans().any(|s| s.text.contains("示例输入 🌄")),
+        })
+    ));
+    if name == "content-reader" {
+        // Cross the 256-row retention limit, request a discarded page, then
+        // change sort order. The retired mount must not accept any more reads.
+        for (action, first) in [("switch", 0), ("sort", 999)] {
+            let old = manager.collection(pid, list).unwrap();
+            manager.send_user_event(
+                pid,
+                HostEvent::Action {
+                    id: action.into(),
+                    value: None,
+                    snapshot: None,
+                },
+            );
+            read(manager, CollectionReason::Initial, 24);
+            assert!(!manager.request_collection(pid, &old, CollectionReason::After, None));
+            let key = |index: usize| {
+                let n = if first == 0 { index } else { first - index };
+                format!("sample-{n}")
+            };
+            for page in 2..=12 {
+                read(manager, CollectionReason::After, (page * 24).min(256));
+            }
+            let paged = manager.collection(pid, list).unwrap();
+            assert_eq!(paged.row(0).unwrap().key, key(32));
+            assert_eq!(paged.row(255).unwrap().key, key(287));
+            assert!(paged.before && paged.after);
+            read(manager, CollectionReason::Before, 256);
+            let back = manager.collection(pid, list).unwrap();
+            assert_eq!(back.row(0).unwrap().key, key(8));
+            assert_eq!(back.row(255).unwrap().key, key(263));
+            assert!(back.before && back.after);
+        }
+    }
+    if name == "notebook" {
+        // Another window has a fresh guest session. It can find the saved
+        // note only through the plugin-private state API.
+        let (mut reopened, _wake) = host.open_window(&[], "");
+        reopened.activate_plugin(pid).unwrap();
+        wait(|| {
+            poll(&mut reopened);
+            reopened.collection(pid, list).is_some()
+        });
+        open_notebook(&mut reopened);
+        read(&mut reopened, CollectionReason::Initial, 1);
+        assert_eq!(reopened.collection(pid, list).unwrap().row(0), Some(added));
+        reopened.shutdown();
     }
 }

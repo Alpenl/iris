@@ -29,14 +29,12 @@ use iris_api::v2::{
     enhance::{Chapter, HeatRange, SkipRange},
     source::{PlaybackSnapshot, PlaylistEntry, SourceDescriptor},
 };
+use iris_base::rt::CancelToken;
 pub use origin::OriginSummary;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
-    sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
     time::Duration,
 };
 
@@ -128,10 +126,11 @@ pub enum RuntimeState {
 
 /// Revocation is observable even after a batch left the coordinator/UI queue.
 pub struct Binding {
+    pub(crate) uploads: crate::selection::Uploads,
     pub installed: Installed,
     pub manifest: Arc<Manifest>,
     pub workbench: Option<Arc<ValidatedWorkbenchBundle>>,
-    alive: AtomicBool,
+    revoked: CancelToken,
     _lease: Reservation,
 }
 impl Binding {
@@ -145,7 +144,16 @@ impl Binding {
     }
 
     pub fn is_live(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
+        !self.revoked.is_cancelled()
+    }
+
+    /// A restart can preserve the installation and package digest while
+    /// invalidating every in-flight request of the previous control instance.
+    /// Links are weak and expired children are pruned on each new link.
+    pub(crate) fn link_request(&self, cancel: &CancelToken) -> Result<(), ErrorCode> {
+        self.revoked
+            .link(cancel)
+            .map_err(|_| ErrorCode::StaleHandle)
     }
 }
 #[derive(Clone)]
@@ -215,6 +223,7 @@ pub(crate) struct Catalog {
     pub plugins: Vec<PluginInfo>,
 }
 pub struct ReviewSummary {
+    pub bundled_upgrade: bool,
     pub id: Id,
     pub manifest: Manifest,
     pub digest: [u8; 32],
@@ -629,7 +638,7 @@ impl Shared {
     }
 }
 
-struct Connection(Arc<Shared>);
+struct Connection(Arc<Shared>, std::path::PathBuf);
 impl Drop for Connection {
     fn drop(&mut self) {
         let mut gate = self.0.gate.lock().unwrap_or_else(|e| e.into_inner());
@@ -668,12 +677,13 @@ impl Hub {
                 shared.signal();
             }
         });
+        let state_directory = config.runtime.state_directory.clone();
         let worker = worker::Worker::new(shared.clone(), config)?;
         iris_base::rt::spawn_thread(iris_base::rt::ThreadRole::PluginCoordinator, move || {
             worker.run()
         })
         .map_err(|_| ErrorCode::Internal)?;
-        Ok(Self(Arc::new(Connection(shared))))
+        Ok(Self(Arc::new(Connection(shared, state_directory))))
     }
 
     pub(crate) fn open_window(
@@ -835,6 +845,11 @@ mod tests;
 
 /// Host-only origin survives a wake and a deferred window attachment.
 pub(crate) enum EventOrigin {
+    Panel {
+        installation: String,
+        digest: [u8; 32],
+        binding: Option<std::sync::Weak<Binding>>,
+    },
     Component(crate::actor::component::Turn),
     Ordinary {
         user_initiated: bool,

@@ -2,6 +2,15 @@
 
 All notable changes to Iris are documented in this file.
 
+## [Unreleased]
+
+- Choose Prefer Iris thumbnails in Windows settings when another provider handles some or all supported formats. Turning it off restores previous bindings unless another app has since taken over (#335).
+- Position audio-only subtitles from top to bottom and use the available window width for wrapping (#339).
+- Default to stereo for new configurations so multichannel audio is mixed down for headphones and two speakers. Existing channel selections stay unchanged (#344).
+- Keep scrolling comments on the display refresh cadence when the player stays visible behind another active window or in low power mode.
+- Return keyboard shortcuts to the player when leaving sidebar search or opening a result. Keep the filter text and show the caret only while editing.
+- Show plugin covers on sidebar folder rows, in a portrait slot for posters. Badges and actions move below the title, so long names stay readable.
+
 ## [v0.0.60] — 2026-12-24
 
 - Drag media onto the Playlist tab or an empty area to append it, or onto a queue row to insert it before that item. The playing item keeps its number and stays highlighted in place (#347).

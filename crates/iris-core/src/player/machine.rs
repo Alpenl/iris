@@ -56,6 +56,8 @@ pub(in crate::player) enum MpvOp {
         name: String,
         value: String,
     },
+    /// Publish the new cached speed only once mpv accepts the submission.
+    SetSpeed(f64),
     SetPropertyF64Async {
         name: String,
         value: f64,

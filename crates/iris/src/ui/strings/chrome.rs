@@ -76,12 +76,29 @@ pub(in crate::ui) const fn capability_label(locale: UiLocale, cap: Capability) -
         Capability::Annotations => locale.pick("编辑已授权的标注", "Edit Authorized Annotations"),
         Capability::Secrets => locale.pick("私有凭据", "Private Credentials"),
         Capability::Notifications => locale.pick("通知", "Notifications"),
+        Capability::UiDockPanel => {
+            locale.pick("可停靠和独立显示的面板", "Dockable and detached panels")
+        }
+        Capability::InsertVideoFrame => {
+            locale.pick("点击后将视频帧插入笔记", "Insert a video frame on click")
+        }
+        Capability::ReadSubtitleCue => {
+            locale.pick("点击后摘录当前字幕", "Quote the current subtitle on click")
+        }
+        Capability::TranscribeAudio => locale.pick(
+            "确认后向指定服务发送音频转写",
+            "Send audio to a confirmed transcription service",
+        ),
+        Capability::UiTextChanges => {
+            locale.pick("自动接收编辑中的文本", "Receive text while you type")
+        }
         Capability::UiSidebar => locale.pick("侧栏", "Sidebar"),
         Capability::UiStatus => locale.pick("状态栏", "Status Bar"),
         Capability::UiOverlay => locale.pick("画面叠加", "Video Overlay"),
         Capability::UiToolbar => locale.pick("工具栏", "Toolbar"),
         Capability::UiModal => locale.pick("插件表单", "Plugin Modals"),
         Capability::UiTheme => locale.pick("主题与样式", "Theme & Style"),
+        Capability::UploadSelection => locale.pick("上传已确认的文件", "Upload Selected Files"),
         Capability::NetHttp => locale.pick("HTTP 网络", "HTTP Network"),
         Capability::NetWs => locale.pick("WebSocket 网络", "WebSocket Network"),
         Capability::NetTcp => locale.pick("TCP 网络", "TCP Network"),

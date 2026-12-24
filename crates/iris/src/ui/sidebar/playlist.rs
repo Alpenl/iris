@@ -7,9 +7,9 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, div,
-    prelude::FluentBuilder, px, relative, uniform_list,
+    AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    div, prelude::FluentBuilder, px, relative, uniform_list,
 };
 use iris_app::UiLocale;
 use iris_app::sidebar_pages::{
@@ -21,12 +21,12 @@ use iris_core::media_uri::MediaUri;
 use iris_core::settings::OnEof;
 use iris_core::store::QueueStoreError;
 
+use super::super::WindowShell;
 use super::super::context_menu::ContextTarget;
 use super::super::kit::list_row::{interactive_scrollbar, row_action_icon, with_hover_actions};
 use super::super::kit::{Button, ellipsis_text, icon, stable_element_id, tip};
 use super::super::state::ScrollbarTarget;
 use super::super::views::model_listener;
-use super::super::{IrisWindow, WindowShell};
 use crate::assets::Icon;
 use crate::theme::{SPACE_LG, SPACE_SM, SPACE_XS, ThemeTokens};
 
@@ -382,7 +382,7 @@ pub(super) fn render_playlist_page(
     model: &Entity<WindowShell>,
     scrollbar_right_inset: f32,
     compact_header: bool,
-    cx: &mut Context<IrisWindow>,
+    cx: &App,
 ) -> impl IntoElement + use<> {
     let m = model.read(cx);
     let loc = m.ui_locale();
@@ -505,7 +505,7 @@ pub(super) fn render_playlist_page(
         },
     );
 
-    let list = playlist_rows(row_count, now_title, row_h, None, cx)
+    let list = playlist_rows(model, row_count, now_title, row_h, None)
         .track_scroll(queue_scroll)
         .size_full();
 
@@ -578,7 +578,7 @@ type PlaylistGuard = Rc<dyn Fn(&WindowShell) -> bool>;
 pub(in crate::ui) fn render_workbench_playlist(
     model: &Entity<WindowShell>,
     guard: PlaylistGuard,
-    cx: &mut Context<IrisWindow>,
+    cx: &App,
 ) -> impl IntoElement + use<> {
     let m = model.read(cx);
     let now_title = m
@@ -594,16 +594,17 @@ pub(in crate::ui) fn render_workbench_playlist(
         .app
         .playlist_view()
         .virtual_row_count(now_title.is_some(), m.catalog_ui.played_expanded);
-    playlist_rows(count, now_title, PLAYLIST_ROW_H, Some(guard), cx).size_full()
+    playlist_rows(model, count, now_title, PLAYLIST_ROW_H, Some(guard)).size_full()
 }
 
 fn playlist_rows(
+    model: &Entity<WindowShell>,
     row_count: usize,
     now_title: Option<SharedString>,
     row_h: f32,
     guard: Option<PlaylistGuard>,
-    cx: &Context<IrisWindow>,
 ) -> gpui::UniformList {
+    let list_model = model.downgrade();
     let has_now_playing = now_title.is_some();
     uniform_list(
         if guard.is_some() {
@@ -612,30 +613,30 @@ fn playlist_rows(
             "sidebar-playlist-scroll"
         },
         row_count,
-        cx.processor(
-            move |win: &mut IrisWindow, range: Range<usize>, _window, cx| {
-                let model = win.model.clone();
-                let m = model.read(cx);
-                let view = m.app.playlist_view();
-                let played_expanded = m.catalog_ui.played_expanded;
-                let t = ThemeTokens::of(cx);
-                let ctx = PlaylistRowCtx {
-                    model: &model,
-                    m,
-                    view: &view,
-                    now_title: now_title.as_ref(),
-                    guard: guard.as_ref(),
-                    row_h,
-                    t,
-                };
-                range
-                    .filter_map(|ix| {
-                        let vrow = view.virtual_row_at(ix, has_now_playing, played_expanded)?;
-                        Some(render_row(&ctx, ix, vrow))
-                    })
-                    .collect::<Vec<_>>()
-            },
-        ),
+        move |range: Range<usize>, _, cx| {
+            let Some(model) = list_model.upgrade() else {
+                return vec![];
+            };
+            let m = model.read(cx);
+            let view = m.app.playlist_view();
+            let played_expanded = m.catalog_ui.played_expanded;
+            let t = ThemeTokens::of(cx);
+            let ctx = PlaylistRowCtx {
+                model: &model,
+                m,
+                view: &view,
+                now_title: now_title.as_ref(),
+                guard: guard.as_ref(),
+                row_h,
+                t,
+            };
+            range
+                .filter_map(|ix| {
+                    let vrow = view.virtual_row_at(ix, has_now_playing, played_expanded)?;
+                    Some(render_row(&ctx, ix, vrow))
+                })
+                .collect::<Vec<_>>()
+        },
     )
 }
 

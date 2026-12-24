@@ -491,7 +491,11 @@ impl WindowManager {
         }
     }
 
-    pub(in crate::ui) fn apply_ready_update_and_restart(source_id: u64, cx: &mut App) {
+    pub(in crate::ui) fn apply_ready_update_and_restart(
+        source_id: u64,
+        approved: BTreeSet<u64>,
+        cx: &mut App,
+    ) {
         if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
             return;
         }
@@ -509,6 +513,14 @@ impl WindowManager {
                 .await;
             cx.update(|cx| {
                 if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
+                    return;
+                }
+                // No helper may launch while a draft revision lacks consent.
+                // Re-verify the staged payload after any time spent in a prompt.
+                if Self::unapproved_drafts(&approved, cx).is_some()
+                    && cx.global_mut::<Self>().updater.defer_relaunch(&checked)
+                {
+                    Self::request_update_restart(source_id, approved, cx);
                     return;
                 }
                 if let Some((action, transition)) =

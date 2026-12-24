@@ -169,12 +169,14 @@ impl Review {
     pub(crate) fn is_bundled(&self) -> bool {
         self.bundled
     }
+    pub(crate) fn is_bundled_upgrade(&self) -> bool {
+        self.bundled && self.previous().is_some()
+    }
     pub(crate) fn refresh_expiry(&mut self) {
         self.expires = Deadline::after(Duration::from_secs(300));
     }
-    /// Keep identity only after the UI explicitly offers that choice alongside
-    /// both content digests and the requested grants. Reinstall gets a new scope
-    /// unless the user explicitly approves restoring an archived identity.
+    /// Bundled upgrades authorize changes to the existing installation. They
+    /// never replace its identity. Restoring an archive still requires opt-in.
     pub(crate) fn approve_with_cleanup(
         self,
         installer: &mut Installer,
@@ -185,7 +187,7 @@ impl Review {
         if self.expires.is_expired() {
             return Err(ErrorCode::StaleHandle);
         }
-        let previous = if keep_identity {
+        let previous = if self.is_bundled_upgrade() || keep_identity {
             let (id, digest) = self.state.identity().ok_or(ErrorCode::StaleHandle)?;
             Some((id.to_owned(), digest))
         } else {

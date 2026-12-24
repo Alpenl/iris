@@ -371,6 +371,7 @@ impl Mailbox {
             && matches!(
                 body,
                 iris_api::v2::HostEvent::Command { .. }
+                    | iris_api::v2::HostEvent::DockPanelAction { .. }
                     | iris_api::v2::HostEvent::Action { .. }
                     | iris_api::v2::HostEvent::ModalSubmit { .. }
                     | iris_api::v2::HostEvent::SourceEntryAction { .. }
@@ -474,6 +475,15 @@ fn is_context_deliverable_command(command: &HostCommand) -> bool {
         HostCommand::RequestOrigin { .. }
             | HostCommand::ProvideSourcePage { .. }
             | HostCommand::SourceError { .. }
+            | HostCommand::SetDockPanel { .. }
+            | HostCommand::OpenDockPanel { .. }
+            | HostCommand::CloseDockPanel { .. }
+            | HostCommand::WriteTextArea { .. }
+            | HostCommand::ResolveTextAreaSubmit { .. }
+            | HostCommand::CollectionBatch { .. }
+            | HostCommand::CollectionChanged { .. }
+            | HostCommand::CollectionError { .. }
+            | HostCommand::ContentResult { .. }
             | HostCommand::SetSidebar { .. }
             | HostCommand::SetStatuses { .. }
             | HostCommand::SetToolbar { .. }

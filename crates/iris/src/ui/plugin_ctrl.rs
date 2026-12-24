@@ -14,7 +14,9 @@ use super::state::{BrowsePage, DirectoryPopup, InlinePluginForm};
 use super::views::should_repaint_plugin_outcome;
 use super::window_manager::{PluginLifecycleBroadcast, WindowManager};
 
-use super::workbench_view::{TrustedModal, TrustedModalKind};
+use super::workbench_view::TrustedModal;
+#[cfg(test)]
+use super::workbench_view::TrustedModalKind;
 
 #[derive(Default)]
 struct PluginEffectFlags {
@@ -58,6 +60,21 @@ fn should_clear_slider_drag(
 }
 
 impl WindowShell {
+    /// A provider picker shows panel titles; a source banner shows a settings
+    /// button only while the source publishes a panel. Neither runs its timer.
+    fn panel_surface_visible(&self) -> bool {
+        if self.sidebar_is_visible() && self.app.sidebar_mode() == SidebarMode::Browse {
+            return match self.effective_browse_page() {
+                BrowsePage::Home | BrowsePage::PluginPanel(_) => true,
+                BrowsePage::Location => {
+                    matches!(self.catalog().active_source(), ActiveSource::Plugin(_))
+                }
+                BrowsePage::InlineForm => false,
+            };
+        }
+        self.workbench_content_panel_visible()
+    }
+
     pub(in crate::ui) fn is_inline_form_expecting(&self, pid: &str) -> bool {
         self.catalog_ui
             .inline_form
@@ -66,8 +83,7 @@ impl WindowShell {
     }
 
     fn is_plugin_modal_hosted_inline(&self) -> bool {
-        self.sidebar_is_visible()
-            && self.app.sidebar_mode() == SidebarMode::Browse
+        self.native_panel_visible(SidebarMode::Browse)
             && self.effective_browse_page() == BrowsePage::InlineForm
             && self
                 .plugins()
@@ -195,6 +211,7 @@ impl WindowShell {
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.receive_content_results(cx);
         let now = Instant::now();
         let mut combined_domain = iris_app::PluginDomainChanges::default();
         let mut combined_slots = iris_plugin_host::DirtySlots::default();
@@ -212,7 +229,7 @@ impl WindowShell {
                 if next.claimed_playback {
                     WindowManager::defer_claim_active_playback(self.window_id, cx);
                 }
-                let sb_vis = self.visible_plugin_panel().is_some();
+                let sb_vis = self.panel_surface_visible();
                 sidebar_plugins_visible |= sb_vis;
                 status_changed |= next.status_changed;
                 combined_slots.merge(next.dirty_slots);
@@ -251,6 +268,9 @@ impl WindowShell {
             }
         }
 
+        if combined_slots.panels || status_changed {
+            self.sync_panels(cx);
+        }
         self.finalize_plugin_outcome(
             &combined_domain,
             combined_slots,
@@ -311,15 +331,17 @@ impl WindowShell {
             self.plugin_ui
                 .active_slider_drag
                 .as_ref()
-                .map(|d| (d.plugin_id.as_str(), d.modal_id.as_deref())),
+                .filter(|d| d.target.panel.is_none())
+                .map(|d| (d.target.plugin.as_str(), d.modal_id.as_deref())),
             d.close_overlays,
             self.has_trusted_modal(),
             self.plugins()
                 .active_modal()
                 .map(|(pid, modal)| (pid, modal.id.as_str())),
-            self.sidebar_is_visible(),
+            sidebar_plugins_visible,
             |owner| {
-                self.plugins().is_ready(owner)
+                self.displayed_panel_provider().as_deref() == Some(owner)
+                    && self.plugins().is_ready(owner)
                     && self
                         .plugins()
                         .sidebar_panels()
@@ -327,7 +349,15 @@ impl WindowShell {
                         .any(|(pid, _)| *pid == owner)
             },
         );
-        if clear_slider_drag {
+        if clear_slider_drag
+            || self
+                .plugin_ui
+                .active_slider_drag
+                .as_ref()
+                .is_some_and(|drag| {
+                    drag.target.panel.is_some() && (d.close_overlays || self.has_active_modal())
+                })
+        {
             self.clear_plugin_slider_drag();
         }
         if d.stream_meta_cleared {
@@ -567,9 +597,13 @@ impl WindowShell {
             }
             PluginSideEffect::AutomationConflict {
                 key,
+                request,
                 active_owner,
                 challenger,
             } => {
+                if self.app.playback().pending_automation_id(key) != Some(request) {
+                    return;
+                }
                 let notice = iris_app::i18n::automation_conflict_notice(
                     self.ui_locale(),
                     key,
@@ -578,6 +612,7 @@ impl WindowShell {
                 );
                 self.trusted_modals.push(TrustedModal::AutomationConflict {
                     key,
+                    request,
                     active_owner,
                     challenger,
                 });
@@ -609,7 +644,7 @@ impl WindowShell {
         if open == Some(false) {
             self.cancel_edge_hover_dwell();
             self.overlays.dir_popup = DirectoryPopup::Hidden;
-            if !self.sidebar_floats()
+            if !self.is_fullscreen()
                 && let Some(wb) = self.app.workbench_mut().set_docked_directory_open(false)
             {
                 self.apply_workbench_changes(wb, window.as_deref_mut(), cx);
@@ -629,6 +664,7 @@ impl WindowShell {
                     self.apply_workbench_changes(wb, window, cx);
                 }
             }
+            self.focus_native_panel(self.app.sidebar_mode(), cx);
         }
     }
 
@@ -750,6 +786,13 @@ impl WindowShell {
         if !self.plugins().has_pending_resolve() {
             self.plugin_ui.resolve_timeout = None;
         }
+        if self
+            .trusted_modals
+            .retain_pending_conflicts(|key| self.app.playback().pending_automation_id(key))
+        {
+            flags.focus_reconcile = true;
+            flags.dirty = true;
+        }
         if dirty_slots.preset || status_changed || d.uninstalled_changed || d.presets_changed {
             self.reconcile_plugin_presets(window.as_deref_mut(), cx);
         }
@@ -788,6 +831,7 @@ impl WindowShell {
         let needs_modal_sync = self.plugins().modal().focus_pending() || d.consent_changed;
         // A deferred modal dismissal or workbench teardown may be consumed by a later poll.
         let needs_focus_reconcile = self.chrome.pending_focus_reconcile
+            || dirty_slots.panels
             || flags.focus_reconcile
             || workbench_exited
             || needs_modal_sync
@@ -893,6 +937,16 @@ impl WindowShell {
             None => None,
         };
         let modal = self.app.plugins().active_modal();
+        if let Some((pid, _)) = modal {
+            self.text_inputs.bind_text_area_owner(
+                pid,
+                self.app
+                    .plugins()
+                    .content_owner(pid)
+                    .as_deref()
+                    .unwrap_or_default(),
+            );
+        }
         let mut focus_input = self.text_inputs.sync_plugin_modal(modal);
         // Plugin discovery can refresh an empty modal slot while another field is active.
         // Drop stale fields above and let reconcile_input_focus handle dismissal.
@@ -1156,7 +1210,7 @@ impl WindowShell {
             .plugin_ui
             .active_slider_drag
             .as_ref()
-            .is_some_and(|d| d.modal_id.is_none() && d.plugin_id == id)
+            .is_some_and(|d| d.modal_id.is_none() && d.target.plugin == id)
         {
             self.clear_plugin_slider_drag();
         }
@@ -1181,14 +1235,21 @@ impl WindowShell {
     pub(in crate::ui) fn resolve_pending_automation_conflict(
         &mut self,
         key: iris_core::ownership::ControlledStateKey,
+        request: u64,
         winner: iris_core::ownership::AutomationOwner,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.trusted_modals
-            .remove_kind(TrustedModalKind::AutomationConflict);
-        if self.is_plugin_enabled_live(&winner.plugin_id) {
-            self.app.resolve_automation_conflict(key, winner);
+        if !matches!(self.trusted_modals.top(), Some(TrustedModal::AutomationConflict {key: k,request:r,..}) if *k==key && *r==request)
+        {
+            return;
+        }
+        self.trusted_modals.take_automation_conflict();
+        if let Err(error) = self.app.resolve_automation_conflict(key, request, winner) {
+            self.show_error_toast(
+                iris_app::i18n::player_action_error_label(self.ui_locale(), &error).to_owned(),
+                cx,
+            );
         }
         self.reconcile_input_focus(window, cx);
         self.notify_ui(cx);
@@ -1199,15 +1260,21 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((key, _active_owner, challenger)) = self.trusted_modals.take_automation_conflict()
-        else {
-            return;
-        };
-        if self.is_plugin_enabled_live(&challenger.plugin_id) {
-            self.app.resolve_automation_conflict(key, challenger);
+        if let Some(TrustedModal::AutomationConflict {
+            key,
+            request,
+            challenger,
+            ..
+        }) = self.trusted_modals.top()
+        {
+            self.resolve_pending_automation_conflict(
+                *key,
+                *request,
+                challenger.clone(),
+                window,
+                cx,
+            );
         }
-        self.reconcile_input_focus(window, cx);
-        self.notify_ui(cx);
     }
 
     pub(in crate::ui) fn cancel_pending_automation_conflict(
@@ -1215,7 +1282,10 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.trusted_modals.take_automation_conflict().is_some() {
+        if let Some((key, request, _)) = self.trusted_modals.take_automation_conflict() {
+            self.app
+                .playback_mut()
+                .cancel_automation_conflict(key, request);
             self.reconcile_input_focus(window, cx);
             self.notify_ui(cx);
         }
@@ -1703,6 +1773,7 @@ mod tests {
             super::super::workbench_view::SubtitleTransferPromptState::test_for_plugin("plugin.d"),
         ));
         stack.push(TrustedModal::AutomationConflict {
+            request: 1,
             key: ControlledStateKey::PlaybackSpeed,
             active_owner: AutomationOwner::new("plugin.a", "rule.1"),
             challenger: AutomationOwner::new("plugin.b", "rule.2"),
@@ -1726,6 +1797,7 @@ mod tests {
         // Reload leaving only plugin.c enabled clears consent (plugin.a), subtitle transfer
         // (plugin.d), and any conflict where active_owner is disabled.
         stack.push(TrustedModal::AutomationConflict {
+            request: 1,
             key: ControlledStateKey::PlaybackSpeed,
             active_owner: AutomationOwner::new("plugin.a", "rule.1"),
             challenger: AutomationOwner::new("plugin.c", "rule.2"),

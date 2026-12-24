@@ -1,5 +1,23 @@
 # 测试与实测记录
 
+## 学习笔记与语音端点
+
+按[学习笔记指南](PLUGIN_STUDY.md)构建本地 devtools 宿主和 Wasm 示例，运行 `python3 -B scripts/test-study-window.py`。在 macOS 上可用 `uv run --no-project --with pocketsphinx python -B scripts/test-study-window.py --recognize` 验证真实英文识别。可加 `--output` 指定截图目录。两种模式均使用合成素材和临时配置，需空闲的回环端口 8178。
+
+macOS 实窗覆盖前后逐帧、JPEG 附件、SRT 摘录、Markdown 预览与时间回跳、拒绝授权零请求、确认发送、手动插入、提交与重开、跟播及跳转取消。本地 PocketSphinx 模式用英语语音验证识别链路，固定响应模式另测摘要展示和插入。未验证线上模型、中文识别准确率、Windows 与分数 DPI。
+
+## 可组合面板与多行文本
+
+按[开发指南](PLUGIN_PANELS.md)构建示例和 devtools 宿主后，运行 `python3 -B scripts/test-panel-windows.py`。脚本用临时配置、真实 GPUI 窗口、libmpv 和两个 Wasm 包，向开发控制通道发送按键、点击和拖动。`panel-state` 提供布局、修订、字节数和焦点等断言所需信息，不输出正文。
+
+脚本先在 macOS 实窗打开本地合成视频，分别拖动文件目录和播放列表到四边，检查浮动和停靠的面板在 480 × 320 的窗口内合并成底部标签，来回切换后拉宽窗口，确认浮动状态恢复。两个面板能分别拆出，隐藏主窗内的面板时保留独立窗口。测试从播放列表子窗打开第二段视频，再用文件目录子窗切回第一段。每次都检查原播放器实际载入的文件，最后将两个面板停靠到左右两侧并检查单独关闭和重开。另用 `scripts/test-window-interactions.py` 覆盖无边框加载时收放面板与画面比例，用 `--inline-focus` 检查内嵌表单焦点。
+
+本次 macOS 实窗回归覆盖播放中打开便笺、空格与换行、撤销重做、提交、插入、独立窗编辑和回停靠、四边吸附、分隔线、浮动与窄窗、双插件显示、追加和修订、侧栏会话、折叠、同边切换、关闭重开及未提交提示。重开时检查新会话、正文长度和面板宽度。中文输入法组合、回执乱序和字素边界另有单元测试。实窗脚本没有操作系统输入法候选窗，也没有覆盖 Windows、分数 DPI、性能基准及全部换包和异常退出路径。
+
+## 插件内容面板
+
+[插件内容面板验收记录](plugin-design-review/content-development-plan.md#10-本地验收记录)涵盖图文、分页、编辑、回执、附件、工作台和播放表现。
+
 ## 构建
 
 ```bash

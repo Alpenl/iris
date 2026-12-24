@@ -1023,14 +1023,6 @@ fn sidebar_density_and_width_auto_mutations_persist_and_reset_cleanly() {
         WorkbenchDomainChanges::empty()
     );
 
-    let initial_width = wb.settings().directory_width;
-    assert_eq!(
-        wb.drag_sidebar_width(f32::NAN, 800.0, 200.0, 256.0),
-        WorkbenchDomainChanges::empty()
-    );
-    assert!(wb.settings().directory_width_auto);
-    assert_eq!(wb.settings().directory_width, initial_width);
-
     let (next_density, toggle_changes) = wb.toggle_sidebar_row_density();
     assert_eq!(next_density, SidebarRowDensity::Compact);
     assert!(toggle_changes.changed && toggle_changes.layout_changed);
@@ -1039,13 +1031,9 @@ fn sidebar_density_and_width_auto_mutations_persist_and_reset_cleanly() {
         SidebarRowDensity::Compact
     );
 
-    // Manual drag switches out of auto width, uses docked safety cap, and persists on commit.
-    let drag_changes = wb.drag_sidebar_width(500.0, 800.0, 200.0, 256.0);
-    assert!(drag_changes.changed && drag_changes.layout_changed);
-    assert!(!wb.settings().directory_width_auto);
-    assert!((wb.settings().directory_width - max_sidebar_width(800.0, false)).abs() < 0.01);
-    let commit_changes = wb.commit_directory_width();
-    assert!(commit_changes.changed && commit_changes.layout_changed);
+    // The settings control edits the default. Per-panel resizing belongs to the UI deck.
+    let changes = wb.set_directory_width(264.);
+    assert!(changes.changed && changes.layout_changed);
     let reloaded = Settings::load_from(&settings_file);
     assert!(!reloaded.directory_width_auto);
     assert!((reloaded.directory_width - 264.0).abs() < 1.0);

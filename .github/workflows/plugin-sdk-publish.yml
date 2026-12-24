@@ -58,6 +58,29 @@ jobs:
           fi
       - name: Test
         run: cargo test --locked -p iris-api -p iris-plugin-sdk
+      - name: Check published SDK consumers with the candidate API available
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/iris-published-consumers"
+          mkdir -p "$work/src"
+          echo 'pub use iris_plugin_sdk::api::v2::HostEvent;' > "$work/src/lib.rs"
+          for sdk in 0.0.3 0.1.0 0.1.1; do
+            cat > "$work/Cargo.toml" <<TOML
+          [package]
+          name = "iris-consumer-check"
+          version = "0.0.0"
+          edition = "2024"
+
+          [dependencies]
+          iris-plugin-sdk = "=$sdk"
+
+          [patch.crates-io]
+          iris-api = { path = "$GITHUB_WORKSPACE/crates/iris-api" }
+          TOML
+            cargo generate-lockfile --manifest-path "$work/Cargo.toml"
+            cargo check --locked --manifest-path "$work/Cargo.toml"
+          done
       - name: Exchange the GitHub OIDC token for a short-lived crates.io token
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
@@ -163,11 +186,10 @@ jobs:
           iris-plugin-sdk = "${version}"
           TOML
           cat > "$work/src/lib.rs" <<'RS'
-          #[test]
-          fn sdk_and_api_share_the_wire_version() {
-              assert_eq!(iris_api::PLUGIN_API_VERSION, "0.1.2");
-              assert_eq!(iris_plugin_sdk::api::PLUGIN_API_VERSION, iris_api::PLUGIN_API_VERSION);
+          // Both published packages must agree on the public command types.
+          pub fn command(value: iris_api::v2::AutoRuleValue) -> iris_api::v2::HostCommand {
+              iris_plugin_sdk::ui::playback::apply_auto_rule("speed", value)
           }
           RS
           cargo generate-lockfile --manifest-path "$work/Cargo.toml"
-          cargo test --lib --manifest-path "$work/Cargo.toml" --locked
+          cargo check --manifest-path "$work/Cargo.toml" --locked

@@ -496,6 +496,13 @@ macro_rules! icons {
 }
 
 icons! {
+    AlignLeft => "align-left",
+    AlignRight => "align-right",
+    AlignCenter => "align-center",
+    Crop => "crop",
+    CopyImage => "copy-image",
+    FilePath => "file-path",
+    DeleteImage => "delete-image",
     Play => "play",
     Pause => "pause",
     Prev => "prev",

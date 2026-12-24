@@ -79,14 +79,29 @@ fn validate_button_spec(button: &ButtonSpec) -> Result<(), ErrorCode> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Surface {
+    Modal,
+    Sidebar,
+    Panel,
+}
+
 struct WidgetValidator<'a> {
+    surface: Surface,
+    fill: bool,
+    collection_allowed: bool,
+    has_collection: bool,
     ids: BTreeSet<&'a str>,
     count: usize,
 }
 
 impl<'a> WidgetValidator<'a> {
-    fn new() -> Self {
+    fn new(surface: Surface) -> Self {
         Self {
+            surface,
+            fill: false,
+            collection_allowed: false,
+            has_collection: false,
             ids: BTreeSet::new(),
             count: 0,
         }
@@ -111,11 +126,126 @@ impl<'a> WidgetValidator<'a> {
         for widget in values {
             // Validate every widget field directly without allocating intermediate JSON values.
             match widget {
+                // Content actions are addressed to a sidebar, modal or row.
+                // Dock panels edit through host-owned documents instead.
+                Widget::RichText { .. } | Widget::TextArea { .. } | Widget::Collection { .. }
+                    if self.surface == Surface::Panel =>
+                {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+                Widget::RichText {
+                    id,
+                    max_lines,
+                    expandable,
+                    ..
+                } => {
+                    // Body admission and Markdown expansion share a per-reply
+                    // budget in prepare_content. Shape validation is independent
+                    // so rejecting a document cannot hide a malformed control.
+                    self.claim_id(id)?;
+                    if max_lines.is_some_and(|n| !(1..=512).contains(&n))
+                        || *expandable && max_lines.is_none()
+                    {
+                        return Err(ErrorCode::InvalidArgument);
+                    }
+                }
+                Widget::Collection { id, data_key, .. } => {
+                    if !self.collection_allowed || self.has_collection || depth != 0 {
+                        return Err(ErrorCode::InvalidArgument);
+                    }
+                    self.has_collection = true;
+                    self.claim_id(id)?;
+                    identifier(data_key)?;
+                }
+                Widget::TextArea {
+                    id,
+                    draft_key,
+                    initial,
+                    placeholder,
+                    min_rows,
+                    max_rows,
+                    max_chars,
+                    submit_action,
+                    attachments,
+                    ..
+                } => {
+                    if let Some(destination) = attachments {
+                        let url = crate::url_resolver::normalize_url(
+                            destination,
+                            crate::url_resolver::TransportKind::Http,
+                        )?;
+                        if url.scheme() != "https" {
+                            return Err(ErrorCode::Denied);
+                        }
+                    }
+                    self.claim_id(id)?;
+                    identifier(draft_key)?;
+                    identifier(submit_action)?;
+                    text(initial, 32768)?;
+                    single_line(placeholder, 512)?;
+                    if *min_rows == 0
+                        || max_rows < min_rows
+                        || *max_rows > 24
+                        || !(1..=32768).contains(max_chars)
+                    {
+                        return Err(ErrorCode::InvalidArgument);
+                    }
+                }
                 Widget::Label { .. }
                 | Widget::Stat { .. }
                 | Widget::Progress { .. }
                 | Widget::Badge { .. }
                 | Widget::Divider => validate_display_widget(widget)?,
+                Widget::Document {
+                    id,
+                    label,
+                    placeholder,
+                    height,
+                    content,
+                    markdown,
+                    visible_when,
+                } => {
+                    use iris_api::{TextAreaContent as Content, TextAreaHeight as Height};
+                    if let Some(md) = markdown
+                        && (matches!(content, Content::Form { .. })
+                            || ((md.video_frame || md.subtitle_cue || md.transcription)
+                                && (!matches!(content, Content::Editor { .. })
+                                    || self.surface != Surface::Panel
+                                    || !md.time_links)))
+                    {
+                        return Err(ErrorCode::InvalidArgument);
+                    }
+                    self.claim_id(id)?;
+                    single_line(label, 256)?;
+                    if label.trim().is_empty() {
+                        return Err(ErrorCode::InvalidArgument);
+                    }
+                    if let Some(hint) = placeholder {
+                        text(hint, 1024)?;
+                    }
+                    match height {
+                        Height::Rows { count: 2..=30 } => {}
+                        Height::Fill
+                            if self.surface == Surface::Panel && depth == 0 && !self.fill =>
+                        {
+                            self.fill = true
+                        }
+                        _ => return Err(ErrorCode::InvalidArgument),
+                    }
+                    match content {
+                        Content::Form { value } if self.surface == Surface::Modal => {
+                            text(value, iris_api::TEXT_FORM_BYTES)?;
+                            validate_field_condition(visible_when.as_ref())?;
+                        }
+                        Content::Editor { document_id, .. }
+                        | Content::ReadOnly { document_id, .. }
+                            if self.surface != Surface::Modal && visible_when.is_none() =>
+                        {
+                            identifier(document_id)?
+                        }
+                        _ => return Err(ErrorCode::InvalidArgument),
+                    }
+                }
                 Widget::Slider { .. }
                 | Widget::Input { .. }
                 | Widget::Toggle { .. }
@@ -492,13 +622,17 @@ fn validate_rich_widget(widget: &Widget) -> Result<(), ErrorCode> {
     }
 }
 
+pub(super) fn panel(values: &[Widget]) -> Result<(), ErrorCode> {
+    WidgetValidator::new(Surface::Panel).validate_slice(values, 0)
+}
 pub(crate) fn widgets(values: &[Widget]) -> Result<(), ErrorCode> {
-    WidgetValidator::new().validate_slice(values, 0)
+    WidgetValidator::new(Surface::Modal).validate_slice(values, 0)
 }
 
 pub(crate) fn widgets_in_sections(sections: &[SidebarSection]) -> Result<(), ErrorCode> {
-    let mut validator = WidgetValidator::new();
+    let mut validator = WidgetValidator::new(Surface::Sidebar);
     for section in sections {
+        validator.collection_allowed = !section.collapsible && !section.collapsed;
         validator.validate_slice(&section.widgets, 0)?;
     }
     Ok(())
@@ -1031,5 +1165,74 @@ mod tests {
             ),
             Err(ErrorCode::InvalidArgument)
         );
+    }
+}
+
+#[cfg(test)]
+mod panel_tests {
+    use super::*;
+    use iris_api::{TextAreaContent, TextAreaHeight as Height, TextDelivery, v2::Capability};
+    fn area(id: &str, height: Height, content: TextAreaContent) -> Widget {
+        Widget::Document {
+            id: id.into(),
+            height,
+            content,
+            markdown: None,
+            label: "Label".into(),
+            placeholder: None,
+            visible_when: None,
+        }
+    }
+    #[test]
+    fn area_surfaces_and_recursive_grants() {
+        let doc = TextAreaContent::Editor {
+            document_id: "book".into(),
+            media: None,
+            delivery: TextDelivery::Changes,
+        };
+        let form = TextAreaContent::Form {
+            value: "one\ntwo".into(),
+        };
+        assert!(widgets(&[area("id", Height::default(), form.clone())]).is_ok());
+        assert!(panel(&[area("id", Height::default(), form)]).is_err());
+        assert!(widgets(&[area("id", Height::default(), doc.clone())]).is_err());
+        assert!(panel(&[area("id", Height::Rows { count: 1 }, doc.clone())]).is_err());
+        let fill = area("a", Height::Fill, doc.clone());
+        assert!(panel(std::slice::from_ref(&fill)).is_ok());
+        assert!(panel(&[fill.clone(), area("b", Height::Fill, doc.clone())]).is_err());
+        let nest = |w| Widget::Column {
+            children: vec![w],
+            gap: None,
+            visible_when: None,
+        };
+        assert!(panel(&[nest(fill)]).is_err());
+        let m: iris_api::v2::Manifest = serde_json::from_str(include_str!(
+            "../../../../examples/plugins/notes/plugin.json"
+        ))
+        .unwrap();
+        let c = iris_api::v2::HostCommand::SetDockPanel {
+            mount_id: iris_api::v2::Id(1),
+            revision: iris_api::v2::WireU64(1),
+            widgets: vec![nest(area("a", Height::default(), doc))],
+        };
+        assert!(!crate::validation::valid_panel_contract(
+            &c,
+            &m,
+            &BTreeSet::new(),
+            true
+        ));
+        assert!(crate::validation::valid_panel_contract(
+            &c,
+            &m,
+            &BTreeSet::from([Capability::UiTextChanges]),
+            true
+        ));
+    }
+    #[test]
+    fn form_budget_counts_escaped_event() {
+        let values = (0..9)
+            .map(|i| (format!("v{i}"), "\n".repeat(4096)))
+            .collect();
+        assert!(crate::WindowSession::check_modal_submit("form", &values, None).is_err());
     }
 }

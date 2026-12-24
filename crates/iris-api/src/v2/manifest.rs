@@ -24,12 +24,18 @@ pub enum Capability {
     Secrets,
     Notifications,
     UiSidebar,
+    UiDockPanel,
+    UiTextChanges,
+    InsertVideoFrame,
+    ReadSubtitleCue,
+    TranscribeAudio,
     UiStatus,
     UiOverlay,
     UiToolbar,
     UiModal,
     UiTheme,
     NetHttp,
+    UploadSelection,
     NetWs,
     NetTcp,
     ReadChapters,
@@ -115,6 +121,8 @@ pub struct Manifest {
     #[serde(default)]
     pub commands: Vec<CommandSpec>,
     #[serde(default)]
+    pub dock_panels: Vec<crate::DockPanelSpec>,
+    #[serde(default)]
     pub sources: Vec<SourceDescriptor>,
     #[serde(default)]
     pub source_provider: Option<SourceProviderSpec>,
@@ -161,6 +169,34 @@ impl Manifest {
                 && self.supports_components(),
             overlay: self.permissions.contains(&Capability::UiOverlay),
         }
+    }
+    /// Dock panels, documents and media notes.
+    pub fn supports_documents(&self) -> bool {
+        self.api_version
+            .as_deref()
+            .and_then(crate::ApiVersion::parse)
+            .is_some_and(|v| {
+                v >= crate::ApiVersion {
+                    major: 0,
+                    minor: 1,
+                    patch: 4,
+                }
+            })
+    }
+    pub fn supports_content(&self) -> bool {
+        self.has_content_api() && self.subscribe_events.iter().any(|event| event == "content")
+    }
+    pub fn has_content_api(&self) -> bool {
+        self.api_version
+            .as_deref()
+            .and_then(crate::ApiVersion::parse)
+            .is_some_and(|v| {
+                v >= crate::ApiVersion {
+                    major: 0,
+                    minor: 1,
+                    patch: 3,
+                }
+            })
     }
     pub fn supports_components(&self) -> bool {
         self.api_version
@@ -232,6 +268,58 @@ impl Manifest {
                 return Err("invalid subscribe event");
             }
         }
+        let dock = self.permissions.contains(&Capability::UiDockPanel);
+        let changes = self.permissions.contains(&Capability::UiTextChanges);
+        let text = subscribed.contains("text_area");
+        if dock != subscribed.contains("dock_panel")
+            || dock == self.dock_panels.is_empty()
+            || self.dock_panels.len() > 4
+            || (changes && !text)
+            || (text && !dock && !self.permissions.contains(&Capability::UiSidebar))
+            || ((text || dock) && (!self.supports_documents() || self.entry.is_none()))
+        {
+            return Err("invalid panel permissions, subscriptions, entry or API version");
+        }
+        let speech = self.permissions.contains(&Capability::TranscribeAudio);
+        let media_notes = speech
+            || self.permissions.contains(&Capability::InsertVideoFrame)
+            || self.permissions.contains(&Capability::ReadSubtitleCue);
+        if speech != self.dock_panels.iter().any(|p| p.speech.is_some())
+            || (media_notes
+                && (!dock
+                    || !text
+                    || !self.permissions.contains(&Capability::ReadState)
+                    || self.permissions.iter().any(|c| {
+                        matches!(
+                            c,
+                            Capability::NetHttp | Capability::NetTcp | Capability::NetWs
+                        )
+                    })))
+        {
+            return Err("media notes require API 0.1.4, panel, read_state and no raw network");
+        }
+        let mut panel_ids = std::collections::BTreeSet::new();
+        for panel in &self.dock_panels {
+            if let Some(service) = &panel.speech {
+                service.validate()?;
+            }
+            if !crate::is_valid_id(&panel.id)
+                || !panel_ids.insert(&panel.id)
+                || panel.title.trim().is_empty()
+                || panel.title.len() > 128
+                || has_disallowed_single_line_char(&panel.title)
+            {
+                return Err("invalid dock panel");
+            }
+        }
+        if subscribed.contains("content")
+            && (!self.supports_content()
+                || self.entry.is_none()
+                || !(self.permissions.contains(&Capability::UiSidebar)
+                    || self.permissions.contains(&Capability::UiModal)))
+        {
+            return Err("content requires API 0.1.3, Wasm and a panel or modal permission");
+        }
         if subscribed.contains("component_use")
             && (!self.supports_components()
                 || self.entry.is_none()
@@ -295,6 +383,11 @@ impl Manifest {
         }
         if let Some(locales) = &self.locales {
             locales.validate()?;
+        }
+        if unique.contains(&&Capability::UploadSelection)
+            && (!self.supports_content() || !unique.contains(&&Capability::NetHttp))
+        {
+            return Err("upload_selection requires content and net_http");
         }
         let has_sub_translate = unique.contains(&&Capability::SubtitleTranslate);
         let has_raw_net = unique.contains(&&Capability::NetHttp)
@@ -636,6 +729,28 @@ mod tests {
             }"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn content_requires_a_new_enough_wasm_owner_and_explicit_grants() {
+        let mut m = sample_manifest();
+        m.subscribe_events.push("content".into());
+        m.api_version = Some("0.1.2".into());
+        m.permissions = vec![super::Capability::UiSidebar];
+        assert!(m.validate().is_err());
+        m.api_version = Some("0.1.3".into());
+        assert!(m.validate().is_ok());
+        m.permissions.clear();
+        assert!(m.validate().is_err());
+        m.permissions = vec![
+            super::Capability::UiModal,
+            super::Capability::UploadSelection,
+        ];
+        assert!(m.validate().is_err());
+        m.permissions.push(super::Capability::NetHttp);
+        assert!(m.validate().is_ok());
+        m.subscribe_events.clear();
+        assert!(m.validate().is_err());
     }
 
     #[test]

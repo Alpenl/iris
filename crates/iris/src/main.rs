@@ -537,7 +537,7 @@ fn configure_app_globals(startup: &StartupWorkbench, launch_mode: LaunchMode, cx
     cx.set_menus(ui::app_menus(ui_locale));
     platform::mark_app_menus_dirty();
     platform::sync_app_menus();
-    cx.on_action(|_: &ui::Quit, cx| cx.quit());
+    cx.on_action(|_: &ui::Quit, cx| ui::WindowManager::request_quit(cx));
     cx.on_action(|_: &ui::HideApp, cx| cx.hide());
     cx.on_action(|_: &ui::NewWindow, cx| {
         ui::WindowManager::spawn_new_empty_window(None, cx);

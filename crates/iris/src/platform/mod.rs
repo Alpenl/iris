@@ -119,62 +119,36 @@ pub(crate) fn application() -> gpui::Application {
     gpui::Application::with_platform(platform)
 }
 
-/// Payload released on a window by a native (non-GPUI) drop target.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ExternalDropPayload {
-    /// Local file paths; only produced by the Windows OLE target because macOS
-    /// file drags stay inside GPUI's native `ExternalPaths` pipeline.
-    #[cfg(target_os = "windows")]
-    Files(Vec<PathBuf>),
-    /// A validated `http(s)` media URL (browser image or link drags).
-    Url(String),
-}
-
-impl ExternalDropPayload {
-    /// Route the released payload without leaking OS conditions into UI modules.
-    pub(crate) fn dispatch<C>(
-        self,
-        ctx: &mut C,
-        open_files: impl FnOnce(Vec<PathBuf>, &mut C),
-        open_url: impl FnOnce(String, &mut C),
-    ) {
-        match self {
-            #[cfg(target_os = "windows")]
-            Self::Files(paths) => open_files(paths, ctx),
-            Self::Url(url) => {
-                #[cfg(not(target_os = "windows"))]
-                drop(open_files);
-                open_url(url, ctx);
-            }
-        }
-    }
-}
-
-/// Lifecycle of a native drop over a main window.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ExternalDropEvent {
-    /// The pointer carries an acceptable payload over the window; `false` when it leaves.
+/// GPUI 0.3.0 only carries local paths. URL drags use the same validated
+/// network-open route as the Open URL dialog, never the file/queue handlers.
+pub(crate) enum UrlDropEvent {
     Hover(bool),
-    /// The payload was released over the window.
-    Drop(ExternalDropPayload),
+    Drop(String),
 }
 
-/// Installs Iris's native drop target for payloads GPUI's file-only pipeline cannot
-/// represent: browsers drag an image or link as URL text (Chromium's `CF_HDROP` is a
-/// delayed virtual download that is empty until rendered), while GPUI 0.3.0 on Windows
-/// only resolves `CF_HDROP` paths at drag-enter time. Other platforms keep GPUI's
-/// built-in file drop pipeline.
 pub(crate) fn install_external_drop_target(
     window: &gpui::Window,
-    on_event: impl Fn(ExternalDropEvent) + 'static,
+    cx: &gpui::App,
+    on_url: impl Fn(UrlDropEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) {
+    let context = window.to_async(cx);
+    let on_event = move |event| {
+        let _ = context
+            .clone()
+            .update(|window, cx| on_url(event, window, cx));
+    };
     #[cfg(target_os = "macos")]
-    {
-        macos::install_external_drop_target(window, on_event);
-    }
+    macos::install_external_drop_target(window, on_event);
     #[cfg(target_os = "windows")]
     {
-        windows::install_external_drop_target(window, on_event);
+        // The OLE target replaces GPUI's native registration. Dispatch file
+        // events before borrowing WindowShell so GPUI can hit-test child targets.
+        let files = window.to_async(cx);
+        windows::install_external_drop_target(window, on_event, move |event| {
+            let _ = files.clone().update(|window, cx| {
+                window.dispatch_event(gpui::PlatformInput::FileDrop(event), cx);
+            });
+        });
     }
 }
 

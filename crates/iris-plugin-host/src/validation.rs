@@ -1,6 +1,8 @@
 //! Semantic validation before any returned command changes host state.
+pub(crate) mod collection;
 #[cfg(test)]
 mod playback_tests;
+pub(crate) mod text;
 mod ui;
 use iris_api::v2::{ErrorCode, HostCommand, source::SourcePage};
 use std::collections::BTreeSet;
@@ -294,10 +296,183 @@ pub(crate) fn remote(resource: &iris_api::v2::stream::RemoteResource) -> Result<
     super::url_resolver::normalize_url(&resource.url, super::url_resolver::TransportKind::Http)?;
     super::url_resolver::validate_headers(&resource.headers)
 }
+pub(crate) fn visit_documents(
+    nodes: &[iris_api::Widget],
+    visit: &mut impl FnMut(&str, &iris_api::TextAreaContent, Option<iris_api::MarkdownOptions>),
+) {
+    use iris_api::Widget;
+    for w in nodes {
+        match w {
+            Widget::Document {
+                id,
+                content,
+                markdown,
+                ..
+            } => visit(id, content, *markdown),
+            Widget::Row { children, .. }
+            | Widget::Column { children, .. }
+            | Widget::Card { children, .. } => visit_documents(children, visit),
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn valid_panel_contract(
+    c: &HostCommand,
+    m: &iris_api::v2::Manifest,
+    grants: &BTreeSet<iris_api::v2::Capability>,
+    window: bool,
+) -> bool {
+    use iris_api::{TextAreaContent as Content, TextDelivery, v2::Capability};
+    let text = m.subscribe_events.iter().any(|e| e == "text_area");
+    let mut valid = true;
+    let mut check = |_: &str, content: &Content, markdown: Option<iris_api::MarkdownOptions>| {
+        if let Some(md) = markdown {
+            valid &= (!md.time_links
+                || (grants.contains(&Capability::ReadState)
+                    && grants.contains(&Capability::ControlPlayback)))
+                && (!md.video_frame || grants.contains(&Capability::InsertVideoFrame))
+                && (!md.subtitle_cue || grants.contains(&Capability::ReadSubtitleCue))
+                && (!md.transcription || grants.contains(&Capability::TranscribeAudio));
+        }
+        valid &= window && m.supports_documents();
+        if let Some((_, media)) = content.document() {
+            valid &= text
+                && (media.is_none() || grants.contains(&Capability::ReadState))
+                && (!matches!(
+                    content,
+                    Content::Editor {
+                        delivery: TextDelivery::Changes,
+                        ..
+                    }
+                ) || grants.contains(&Capability::UiTextChanges));
+        }
+    };
+    match c {
+        HostCommand::OpenDockPanel { panel_id } => {
+            return m.dock_panels.iter().any(|p| &p.id == panel_id);
+        }
+        HostCommand::SetDockPanel { widgets, .. } => visit_documents(widgets, &mut check),
+        HostCommand::OpenModal { modal } => visit_documents(&modal.widgets, &mut check),
+        HostCommand::SetSidebar { panel: Some(panel) } => {
+            for s in &panel.sections {
+                visit_documents(&s.widgets, &mut check)
+            }
+        }
+        HostCommand::WriteTextArea { .. } | HostCommand::ResolveTextAreaSubmit { .. } => {
+            return text && window;
+        }
+        _ => {}
+    }
+    valid
+}
+
+/// Normalize the untrusted response before an actor can project or coalesce it.
+/// A returned document error rejects the entire refresh. The actor still
+/// checks command permissions and shape before deciding whether to continue.
+/// Authorization and other hard failures always propagate as Err.
+pub(crate) fn prepare_content(
+    commands: &mut [HostCommand],
+    enabled: bool,
+    uploads: bool,
+) -> Result<Option<ErrorCode>, ErrorCode> {
+    use iris_api::{Widget, content::CollectionChange};
+    fn prepare_widgets(
+        expansion: &mut text::Expansion,
+        widgets: &mut [Widget],
+        enabled: bool,
+        uploads: bool,
+        depth: usize,
+    ) -> Result<(), ErrorCode> {
+        if depth > 4 {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        for widget in widgets {
+            match widget {
+                Widget::RichText { .. } | Widget::Collection { .. } | Widget::TextArea { .. }
+                    if !enabled =>
+                {
+                    return Err(ErrorCode::Denied);
+                }
+                Widget::TextArea {
+                    attachments: Some(_),
+                    ..
+                } if !uploads => return Err(ErrorCode::Denied),
+                Widget::RichText { content, .. } => expansion.admit(content)?,
+                Widget::Card { children, .. }
+                | Widget::Column { children, .. }
+                | Widget::Row { children, .. } => {
+                    prepare_widgets(expansion, children, enabled, uploads, depth + 1)?
+                }
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+    let mut expansion = text::Expansion::new();
+    for command in commands {
+        match command {
+            HostCommand::SetSidebar { panel: Some(panel) } => {
+                for section in &mut panel.sections {
+                    prepare_widgets(&mut expansion, &mut section.widgets, enabled, uploads, 0)?;
+                }
+            }
+            HostCommand::OpenModal { modal } => {
+                prepare_widgets(&mut expansion, &mut modal.widgets, enabled, uploads, 0)?
+            }
+            HostCommand::CollectionBatch { .. }
+            | HostCommand::CollectionChanged { .. }
+            | HostCommand::CollectionError { .. }
+            | HostCommand::ContentResult { .. }
+                if !enabled =>
+            {
+                return Err(ErrorCode::Denied);
+            }
+            HostCommand::CollectionBatch { batch } => {
+                for change in &mut batch.changes {
+                    let rows = match change {
+                        CollectionChange::Reset { rows }
+                        | CollectionChange::Insert { rows, .. } => rows.as_mut_slice(),
+                        CollectionChange::Replace { row } => std::slice::from_mut(row),
+                        CollectionChange::Remove { .. } => continue,
+                    };
+                    for row in rows {
+                        prepare_widgets(&mut expansion, &mut row.widgets, enabled, uploads, 0)?;
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    Ok(expansion.rejected)
+}
 pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
     use HostCommand::*;
     match command {
+        CollectionBatch { batch } => collection::validate_batch(batch),
+        CollectionChanged { mount_id } if mount_id.0 > 0 => Ok(()),
+        CollectionError {
+            mount_id,
+            request_id,
+            ..
+        } if mount_id.0 > 0 && request_id.0 > 0 => Ok(()),
+        ContentResult {
+            invocation_id,
+            message,
+            ..
+        } if invocation_id.0 > 0 => message
+            .as_deref()
+            .map_or(Ok(()), |value| single_line(value, 512)),
+        CollectionChanged { .. } | CollectionError { .. } | ContentResult { .. } => {
+            Err(ErrorCode::InvalidArgument)
+        }
         ComponentResult { .. } | ComponentState { .. } => Err(ErrorCode::Denied),
+        ApplyAutoRule { rule_id, value } => {
+            if !iris_api::is_valid_id(rule_id) {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            self::command(&value.command())
+        }
         RequestOrigin { request_id, origin } => {
             if request_id.0 == 0 || request_id.0 > i64::MAX as u64 {
                 return Err(ErrorCode::InvalidArgument);
@@ -335,6 +510,11 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
         | ShowOsd { .. }
         | CopyToClipboard { .. }
         | SetOverlay { .. }
+        | OpenDockPanel { .. }
+        | SetDockPanel { .. }
+        | CloseDockPanel { .. }
+        | WriteTextArea { .. }
+        | ResolveTextAreaSubmit { .. }
         | SetSidebar { .. }
         | SetStatuses { .. }
         | SetToolbar { .. }
@@ -688,6 +868,29 @@ fn validate_ui_command(command: &HostCommand) -> Result<(), ErrorCode> {
         ShowToast { message } | ShowOsd { message } => text(message, 512),
         CopyToClipboard { text: value } => validate_clipboard_text(value),
         SetOverlay { nodes } => overlay(nodes, true),
+        OpenDockPanel { panel_id } => identifier(panel_id),
+        SetDockPanel {
+            mount_id,
+            revision,
+            widgets,
+        } if mount_id.0 > 0 && revision.0 > 0 => ui::panel(widgets),
+        CloseDockPanel { mount_id } if mount_id.0 > 0 => Ok(()),
+        WriteTextArea {
+            session_id,
+            request_id,
+            edit,
+            ..
+        } if session_id.0 > 0 && request_id.0 > 0 && edit.blob().0 > 0 => Ok(()),
+        ResolveTextAreaSubmit {
+            session_id,
+            delivery_id,
+            revision,
+            ..
+        } if session_id.0 > 0 && delivery_id.0 > 0 && revision.0 > 0 => Ok(()),
+        SetDockPanel { .. }
+        | CloseDockPanel { .. }
+        | WriteTextArea { .. }
+        | ResolveTextAreaSubmit { .. } => Err(ErrorCode::InvalidArgument),
         SetSidebar { panel } => {
             if let Some(panel) = panel {
                 text(&panel.title, 256)?;
@@ -985,6 +1188,17 @@ pub(crate) fn annotation(edit: &iris_api::v2::enhance::AnnotationEdit) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_changes_validate_identity_and_playback_arguments() {
+        let speed = |rule_id: &str, speed| HostCommand::ApplyAutoRule {
+            rule_id: rule_id.to_owned(),
+            value: iris_api::v2::AutoRuleValue::SetSpeed { speed },
+        };
+        assert!(command(&speed("rule", 1.25)).is_ok());
+        assert!(command(&speed("", 1.25)).is_err());
+        assert!(command(&speed("rule", f64::INFINITY)).is_err());
+    }
+
     #[test]
     fn timeline_ranges_reject_overlap_reversal_and_excessive_horizon() {
         assert_eq!(timeline_ranges([(0, 10), (10, 20)].into_iter()), Ok(()));

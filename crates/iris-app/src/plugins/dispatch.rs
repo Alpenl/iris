@@ -16,9 +16,7 @@ use iris_api::{MediaKind, SourceEntryKind, StreamVariant};
 use iris_core::catalog::{QueueItem, QueueOrder, SidebarMode};
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
-use iris_core::ownership::{
-    AutomationOutcome, AutomationOwner, ControlledStateKey, SessionOwnership,
-};
+use iris_core::ownership::{AutomationOutcome, AutomationOwner, ControlledStateKey};
 use iris_core::player::{ScopedStart, TrackKind};
 use iris_core::store::Store;
 use iris_plugin_host::{
@@ -346,75 +344,76 @@ impl PluginController {
         out
     }
 
-    fn check_plugin_automation<P: SessionPort>(
-        &self,
-        ctx: &mut PluginContext<'_, P>,
-        pid: &str,
-        key: ControlledStateKey,
-        out: &mut PluginBatchOutcome,
-    ) -> bool {
-        let Some(ownership) = ctx.ownership.as_deref_mut() else {
-            return true;
-        };
-        match self.arbitrate_plugin_automation(ownership, pid, key) {
-            AutomationOutcome::Applied => true,
-            AutomationOutcome::IgnoredManualTakeover
-            | AutomationOutcome::IgnoredByPreference { .. } => false,
-            AutomationOutcome::ConflictPending {
-                active_owner,
-                challenger,
-            } => {
-                out.effects.push(PluginSideEffect::AutomationConflict {
-                    key,
-                    active_owner,
-                    challenger,
-                });
-                false
-            }
-        }
-    }
-
-    fn resolve_plugin_rule_id(&self, plugin_id: &str, key: ControlledStateKey) -> String {
-        let api_key = map_controlled_state_key_to_api(key);
-        self.window
-            .list()
-            .iter()
-            .find(|info| info.id == plugin_id)
-            .and_then(|info| info.manifest.as_deref())
-            .and_then(|manifest| {
-                manifest
-                    .auto_rules
-                    .iter()
-                    .find(|rule| rule.controls.contains(&api_key))
-                    .map(|rule| rule.id.clone())
-            })
-            .unwrap_or_else(|| "default".to_owned())
-    }
-
-    fn arbitrate_plugin_automation(
-        &self,
-        ownership: &mut SessionOwnership,
-        plugin_id: &str,
-        key: ControlledStateKey,
-    ) -> AutomationOutcome {
-        let rule_id = self.resolve_plugin_rule_id(plugin_id, key);
-        ownership.request_automation(key, AutomationOwner::new(plugin_id, rule_id))
-    }
-
     fn execute_window_action_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
-        action: WindowAction,
+        mut action: WindowAction,
         now: Instant,
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         let pid = action.plugin_id().to_owned();
         let binding = action.binding().clone();
+        if matches!(action.kind, ActionKind::CycleAspect) {
+            action.kind = ActionKind::Player(iris_core::player::Command::SetAspect(
+                ctx.player.state().aspect.next(),
+            ));
+        }
+        let automation = match &action.kind {
+            ActionKind::Player(cmd) => {
+                crate::playback::controlled_state_key_for_command(cmd).map(|key| {
+                    (
+                        key,
+                        resolve_automation_owner(
+                            &pid,
+                            action.auto_rules(),
+                            key,
+                            action.rule_id.as_deref(),
+                        )
+                        .map(|owner| {
+                            owner.for_installation(action.owner(), action.content_digest())
+                        }),
+                    )
+                })
+            }
+            _ => None,
+        };
         match action.kind {
             ActionKind::Player(cmd) => {
-                if let Some(key) = crate::playback::controlled_state_key_for_command(&cmd)
-                    && !self.check_plugin_automation(ctx, &pid, key, &mut out)
-                {
+                if let Some((key, owner)) = automation {
+                    let Some(owner) = owner else {
+                        log::warn!(
+                            "plugin playback change rejected: undeclared automation rule or control"
+                        );
+                        return out;
+                    };
+                    let Some(control) = ctx.ownership.as_mut() else {
+                        log::warn!("plugin playback change rejected outside a playback session");
+                        return out;
+                    };
+                    let (result, execution) = control.apply(ctx.player, owner, key, cmd);
+                    match result {
+                        AutomationOutcome::Applied | AutomationOutcome::Failed => match execution {
+                            Ok(()) => out.domain.playback_changed = true,
+                            Err(err) => out.push_toast(
+                                crate::i18n::player_action_error_label(self.locale, &err),
+                                true,
+                            ),
+                        },
+                        AutomationOutcome::ConflictPending {
+                            active_owner,
+                            challenger,
+                        } => {
+                            out.effects.push(PluginSideEffect::AutomationConflict {
+                                request: control.conflict_id(key),
+                                key,
+                                active_owner,
+                                challenger,
+                            });
+                        }
+                        AutomationOutcome::Deferred
+                        | AutomationOutcome::IgnoredManualTakeover
+                        | AutomationOutcome::IgnoredByPreference { .. } => {}
+                    }
                     return out;
                 }
                 out.domain.playback_changed = true;
@@ -436,35 +435,29 @@ impl PluginController {
                     }
                     _ => None,
                 };
-                let is_speed_cmd = matches!(cmd, iris_core::player::Command::SetSpeed(_));
                 if let Err(err) = ctx.player.execute(cmd) {
                     log::warn!("player command failed: {err:#}");
                     out.push_toast(
                         crate::i18n::player_action_error_label(self.locale, &err),
                         true,
                     );
-                } else {
-                    if is_speed_cmd {
-                        out.speed_mutated = true;
-                    }
-                    if let Some(mutation) = mutation {
-                        let timed = matches!(ctx.player.kind(), Some(Kind::Video | Kind::Audio))
-                            && !ctx.player.is_failed();
-                        out.playback_mutation = Some(mutation);
-                        out.claimed_playback = timed
-                            && matches!(
-                                mutation,
-                                PluginPlaybackMutation::Resumed
-                                    | PluginPlaybackMutation::Toggled {
-                                        was_paused: true,
-                                        ..
-                                    }
-                                    | PluginPlaybackMutation::Toggled {
-                                        was_ended: true,
-                                        ..
-                                    }
-                            );
-                    }
+                } else if let Some(mutation) = mutation {
+                    let timed = matches!(ctx.player.kind(), Some(Kind::Video | Kind::Audio))
+                        && !ctx.player.is_failed();
+                    out.playback_mutation = Some(mutation);
+                    out.claimed_playback = timed
+                        && matches!(
+                            mutation,
+                            PluginPlaybackMutation::Resumed
+                                | PluginPlaybackMutation::Toggled {
+                                    was_paused: true,
+                                    ..
+                                }
+                                | PluginPlaybackMutation::Toggled {
+                                    was_ended: true,
+                                    ..
+                                }
+                        );
                 }
             }
             ActionKind::StopPlayback => {
@@ -484,28 +477,7 @@ impl PluginController {
                     out.domain.catalog_changed = true;
                 }
             }
-            ActionKind::CycleAspect => {
-                if !self.check_plugin_automation(
-                    ctx,
-                    &pid,
-                    ControlledStateKey::AspectRatio,
-                    &mut out,
-                ) {
-                    return out;
-                }
-                let next = ctx.player.state().aspect.next();
-                out.domain.playback_changed = true;
-                if let Err(err) = ctx
-                    .player
-                    .execute(iris_core::player::Command::SetAspect(next))
-                {
-                    log::warn!("cycle aspect command failed: {err:#}");
-                    out.push_toast(
-                        crate::i18n::player_action_error_label(self.locale, &err),
-                        true,
-                    );
-                }
-            }
+            ActionKind::CycleAspect => unreachable!("normalized to SetAspect"),
             ActionKind::TakeScreenshot => {
                 out.effects.push(PluginSideEffect::TakeScreenshot);
             }
@@ -1746,6 +1718,63 @@ fn map_queue_order_to_api(order: QueueOrder) -> ApiQueueOrder {
     }
 }
 
+/// An untagged command never claims an arbitrary rule, even if the manifest
+/// later adds or reorders rules controlling the same key.
+fn resolve_automation_owner(
+    plugin_id: &str,
+    rules: &[iris_api::v2::AutoRuleSpec],
+    key: ControlledStateKey,
+    requested: Option<&str>,
+) -> Option<AutomationOwner> {
+    match requested {
+        None => Some(AutomationOwner::plugin(plugin_id)),
+        Some(id) => rules
+            .iter()
+            .any(|rule| {
+                rule.id == id
+                    && rule
+                        .controls
+                        .contains(&map_controlled_state_key_to_api(key))
+            })
+            .then(|| AutomationOwner::new(plugin_id, id)),
+    }
+}
+
+impl PluginController {
+    pub(crate) fn holds_automation_grant(
+        &self,
+        key: ControlledStateKey,
+        owner: &AutomationOwner,
+    ) -> bool {
+        self.list().iter().any(|info| {
+            info.id == owner.plugin_id
+                && info.enabled
+                && !info.runtime_auto_paused
+                && matches!(
+                    info.status,
+                    iris_plugin_host::PluginStatus::Ready
+                        | iris_plugin_host::PluginStatus::Loading
+                        | iris_plugin_host::PluginStatus::Dormant
+                )
+                && info.installed.as_ref().is_some_and(|installed| {
+                    installed.grants.contains(&Capability::ControlPlayback)
+                        && owner.installation.as_deref().is_some_and(|(id, digest)| {
+                            installed.installation_id == *id && installed.digest == *digest
+                        })
+                })
+                && info.manifest.as_ref().is_some_and(|manifest| {
+                    resolve_automation_owner(
+                        &owner.plugin_id,
+                        &manifest.auto_rules,
+                        key,
+                        owner.rule_id.as_deref(),
+                    )
+                    .is_some()
+                })
+        })
+    }
+}
+
 fn map_controlled_state_key_to_api(key: ControlledStateKey) -> AutoRuleStateKey {
     match key {
         ControlledStateKey::PlaybackSpeed => AutoRuleStateKey::PlaybackSpeed,
@@ -1878,6 +1907,43 @@ mod start_tests {
                     paused: true
                 })
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iris_core::ownership::SessionOwnership;
+
+    #[test]
+    fn automation_identity_uses_the_declared_rule_not_manifest_order() {
+        let mut rules: Vec<iris_api::v2::AutoRuleSpec> = serde_json::from_value(serde_json::json!([
+            {"id":"study","title":"Study","controls":["playback_speed"]},
+            {"id":"podcast","title":"Podcast","controls":["playback_speed"],"default_enabled":true},
+            {"id":"aspect","title":"Aspect","controls":["aspect_ratio"]}
+        ])).unwrap();
+        let key = ControlledStateKey::PlaybackSpeed;
+        for _ in 0..2 {
+            let resolve = |id| resolve_automation_owner("demo", &rules, key, id);
+            assert_eq!(resolve(None), Some(AutomationOwner::plugin("demo")));
+            assert_ne!(resolve(None), Some(AutomationOwner::new("demo", "default")));
+            assert!(resolve(Some("missing")).is_none());
+            assert!(resolve(Some("aspect")).is_none());
+            let mut owners = SessionOwnership::new();
+            assert!(
+                owners
+                    .request_automation(key, resolve(Some("study")).unwrap())
+                    .is_applied()
+            );
+            assert_eq!(
+                owners.request_automation(key, resolve(Some("podcast")).unwrap()),
+                AutomationOutcome::ConflictPending {
+                    active_owner: AutomationOwner::new("demo", "study"),
+                    challenger: AutomationOwner::new("demo", "podcast")
+                }
+            );
+            rules.reverse();
         }
     }
 }

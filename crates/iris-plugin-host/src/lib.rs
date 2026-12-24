@@ -26,6 +26,7 @@ mod runtime;
 mod scope;
 mod selection;
 mod services;
+pub mod speech;
 mod storage;
 mod stream;
 mod subtitle_transfer;
@@ -79,17 +80,21 @@ pub use requests::{
     SourcePageLease,
 };
 pub use runtime::BackgroundResult;
-pub use selection::{HostAnnotationJob, HostAnnotationLease, annotation_error_code};
+pub use selection::{
+    HostAnnotationJob, HostAnnotationLease, SelectedFile, SelectionPicker, annotation_error_code,
+};
 pub use stream::prepare::{AttachmentView, Playback};
 #[cfg(feature = "test-support")]
 pub use test_support::{StreamReadMemoryProbe, open_host_with_bundled_package};
+pub use ui::collections::CollectionView;
 pub use ui::{
-    ActionKind, ComponentKey, ComponentView, DirtySlots, EnhancementOutcome, EnhancementRequest,
-    Event, OverlayStep, POLL_ACTION_LIMIT, POLL_EFFECT_LIMIT, POLL_NOTICE_LIMIT, PollReport,
-    REMOTE_THUMB_LEASE_BYTES, REMOTE_THUMB_SCRATCH_BYTES, ReadyAnnotations, ReadyAttachment,
-    ReadyEffect, ReadyMonitorLut, ReadyOverlayUpdate, ReadyStreamUpdate, RetainedThumbnail,
-    RevokedEnhancements, ThumbnailReceiver, TimedTextFrame, TimelineLease, WindowAction,
-    WindowSession, snapshot_from_input,
+    ActionKind, ComponentKey, ComponentView, ContentReceipt, DirtySlots, EnhancementOutcome,
+    EnhancementRequest, Event, OverlayStep, POLL_ACTION_LIMIT, POLL_EFFECT_LIMIT,
+    POLL_NOTICE_LIMIT, PanelMount, PanelUpdate, PollReport, REMOTE_THUMB_LEASE_BYTES,
+    REMOTE_THUMB_SCRATCH_BYTES, ReadyAnnotations, ReadyAttachment, ReadyEffect, ReadyMonitorLut,
+    ReadyOverlayUpdate, ReadyStreamUpdate, RetainedThumbnail, RevokedEnhancements, TextSession,
+    ThumbnailReceiver, TimedTextFrame, TimelineLease, WindowAction, WindowSession,
+    snapshot_from_input,
 };
 
 /// Formats a localized user-facing diagnostic when a plugin's declared `api_version`
@@ -164,6 +169,14 @@ pub(crate) fn json_fits<T: serde::Serialize>(
     value: &T,
     limit: usize,
 ) -> Result<(), iris_api::v2::ErrorCode> {
+    json_len(value, limit).map(|_| ())
+}
+
+/// Counts serialized bytes without allocating or writing an output buffer.
+fn json_len<T: serde::Serialize>(
+    value: &T,
+    limit: usize,
+) -> Result<usize, iris_api::v2::ErrorCode> {
     struct CountingWriter {
         len: usize,
         limit: usize,
@@ -194,7 +207,7 @@ pub(crate) fn json_fits<T: serde::Serialize>(
             iris_api::v2::ErrorCode::InvalidArgument
         });
     }
-    Ok(())
+    Ok(writer.len)
 }
 
 /// Converts a protocol-2 plugin `SourceEntry` into a core [`iris_core::catalog::CatalogItem`].

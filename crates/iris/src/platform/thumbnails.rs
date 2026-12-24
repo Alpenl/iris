@@ -18,6 +18,7 @@ pub(crate) enum Status {
 pub(crate) enum Action {
     Check,
     Enable,
+    Prefer,
     Disable,
 }
 
@@ -66,6 +67,9 @@ mod native {
             Action::Check => {}
             Action::Enable => {
                 invoke(dir, "enable")?;
+            }
+            Action::Prefer => {
+                invoke(dir, "prefer")?;
             }
             Action::Disable => {
                 invoke(dir, "disable")?;

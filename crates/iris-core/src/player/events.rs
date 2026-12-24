@@ -204,6 +204,11 @@ impl Session {
                     .mpv
                     .set_property_string(&name, &value)
                     .map_err(Into::into),
+                MpvOp::SetSpeed(speed) => self
+                    .mpv
+                    .set_property_f64_async("speed", speed)
+                    .map(|()| self.machine.state.speed = speed)
+                    .map_err(Into::into),
                 MpvOp::SetPropertyF64Async { name, value } => self
                     .mpv
                     .set_property_f64_async(&name, value)

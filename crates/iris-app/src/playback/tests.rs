@@ -3914,10 +3914,11 @@ fn direct_hold_speed_boost_shortcut_engages_immediately_and_cooperates_with_spee
         AutomationOwner::new("vendor.auto", "rule1"),
         Command::SetSpeed(1.75),
     );
-    assert!(auto_out.is_applied());
+    assert_eq!(auto_out, iris_core::ownership::AutomationOutcome::Deferred);
     assert!(ctrl.is_temporary_speed_boost_active());
     assert_eq!(ctrl.session().state().speed, 3.0);
-    assert_eq!(ctrl.effective_baseline_speed(), 1.75);
+    // Hold release must reveal the rule's speed, while persistence still sees the user's speed.
+    assert_eq!(ctrl.effective_baseline_speed(), 1.0);
     assert_boost_res(
         ctrl.on_speed_boost_key_up("d"),
         SpeedBoostInputOutcome::BoostEnded,
@@ -3933,11 +3934,57 @@ fn direct_hold_speed_boost_shortcut_engages_immediately_and_cooperates_with_spee
     let _ = ctrl.on_hold_right_timeout(tok, HoldSpeedBoostRate::Three, true);
     assert_eq!(ctrl.session().state().speed, 3.0);
     assert_boost_res(
-        ctrl.on_hold_speed_boost_key_down(key_d, HoldSpeedBoostRate::Three),
+        ctrl.on_hold_speed_boost_key_down(key_d.clone(), HoldSpeedBoostRate::Three),
         SpeedBoostInputOutcome::Ignored,
     );
     let _ = ctrl.on_speed_boost_key_up("right");
     assert_eq!(ctrl.session().state().speed, 1.75);
+
+    // Disabling the rule during a hold must leave the hold intact and restore
+    // the original speed on key-up, even after two intervening boosts.
+    let _ = ctrl.on_hold_speed_boost_key_down(key_d, HoldSpeedBoostRate::Three);
+    ctrl.release_automation_owner("vendor.auto");
+    assert_eq!(ctrl.session().state().speed, 3.0);
+    let _ = ctrl.on_speed_boost_key_up("d");
+    assert_eq!(ctrl.session().state().speed, 1.0);
+}
+
+#[test]
+fn speed_override_is_restored_on_media_change_and_release_but_not_manual_takeover() {
+    use iris_core::ownership::AutomationOwner;
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+    ctrl.session_mut().state.speed = 1.25;
+    let owner = AutomationOwner::new("plug", "rule");
+    ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
+    let (outcome, failed) = ctrl.request_automation_command(owner.clone(), Command::SetSpeed(2.0));
+    assert_eq!(outcome, iris_core::ownership::AutomationOutcome::Failed);
+    assert!(failed.unwrap().error.is_some());
+    assert!(!ctrl.is_speed_owned_by_automation());
+    for speed in [1.5, 1.75] {
+        assert!(
+            ctrl.request_automation_command(owner.clone(), Command::SetSpeed(speed))
+                .0
+                .is_applied()
+        );
+    }
+    assert_eq!(ctrl.effective_baseline_speed(), 1.25);
+    ctrl.on_media_stopped();
+    assert_eq!(ctrl.session().state().speed, 1.25);
+    assert!(
+        ctrl.request_automation_command(owner.clone(), Command::SetSpeed(1.75))
+            .0
+            .is_applied()
+    );
+    ctrl.on_media_open_succeeded(iris_core::settings::PhotoDefault::Fit);
+    assert_eq!(ctrl.session().state().speed, 1.25);
+    assert!(
+        ctrl.request_automation_command(owner, Command::SetSpeed(1.5))
+            .0
+            .is_applied()
+    );
+    ctrl.set_speed(1.5);
+    assert!(ctrl.release_automation_owner("plug").is_empty());
+    assert_eq!(ctrl.effective_baseline_speed(), 1.5);
 }
 
 #[test]
@@ -4155,4 +4202,171 @@ fn hold_right_speed_boost_works_on_secondary_seek_forward_key_d_alongside_right(
     assert!(ctrl.reconcile_temporary_speed_boost(true, false, true));
     assert!(!ctrl.is_temporary_speed_boost_active());
     assert_eq!(ctrl.session().state().speed, 1.25);
+}
+
+#[test]
+fn failed_conflict_keeps_active_owner_and_restore_retries_without_reviving_the_grant() {
+    use iris_core::ownership::{AutomationOwner, ControlledStateKey};
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+    let key = ControlledStateKey::PlaybackSpeed;
+    let a = AutomationOwner::new("one", "speed");
+    let b = AutomationOwner::new("two", "speed");
+    ctrl.session_mut().state.speed = 1.1;
+    ctrl.request_automation_command(a.clone(), Command::SetSpeed(1.5));
+    ctrl.request_automation_command(b.clone(), Command::SetSpeed(2.0));
+    ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
+    assert!(
+        ctrl.resolve_automation_conflict(key, ctrl.pending_automation_id(key).unwrap(), b.clone())
+            .is_err()
+    );
+    assert_eq!(ctrl.ownership().active_owner(key), Some(&a));
+    assert_eq!(ctrl.ownership().preferred_owner(key), None);
+    assert_eq!(ctrl.session().state().speed, 1.5);
+    ctrl.request_automation_command(b.clone(), Command::SetSpeed(2.0));
+    let stale = ctrl.pending_automation_id(key).unwrap();
+    ctrl.release_automation_owner("two");
+    ctrl.resolve_automation_conflict(key, stale, b).unwrap();
+    assert_eq!(ctrl.session().state().speed, 1.5);
+    ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
+    ctrl.release_automation_owner("one");
+    assert!(!ctrl.is_speed_owned_by_automation());
+    assert_eq!(ctrl.effective_baseline_speed(), 1.1);
+    ctrl.on_media_open_succeeded(iris_core::settings::PhotoDefault::Fit);
+    assert_eq!(ctrl.session().state().speed, 1.1);
+}
+
+#[test]
+fn rejected_explicit_speed_and_revoked_deferred_rule_restore_pre_hold_speed() {
+    use super::HeldBoostKey;
+    use iris_core::ownership::{AutomationOutcome, AutomationOwner};
+    use iris_core::settings::HoldSpeedBoostRate;
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+    ctrl.session_mut().state.speed = 1.1;
+    let key = HeldBoostKey::from_parts("d", true, false, false, false);
+    ctrl.on_hold_speed_boost_key_down(key.clone(), HoldSpeedBoostRate::Three);
+    ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
+    assert!(ctrl.step_speed_fine(1, SpeedStep::Cents1).error.is_some());
+    assert!(ctrl.is_temporary_speed_boost_active());
+    assert_eq!(ctrl.session().state().speed, 3.);
+    assert_eq!(ctrl.effective_baseline_speed(), 1.1);
+    let (outcome, _) =
+        ctrl.request_automation_command(AutomationOwner::plugin("a"), Command::SetSpeed(1.8));
+    assert_eq!(outcome, AutomationOutcome::Deferred);
+    ctrl.release_automation_owner("a");
+    assert!(
+        ctrl.on_speed_boost_modifiers_changed(false, false, false, false)
+            .1
+            .is_none()
+    );
+    assert_eq!(ctrl.session().state().speed, 1.1);
+    assert!(!ctrl.is_speed_owned_by_automation());
+    ctrl.on_hold_speed_boost_key_down(key, HoldSpeedBoostRate::Three);
+    ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
+    assert!(ctrl.on_speed_boost_key_up("d").1.is_some());
+    assert_eq!(ctrl.effective_baseline_speed(), 1.1);
+    ctrl.on_media_stopped();
+    assert_eq!(ctrl.session().state().speed, 1.1);
+}
+
+#[test]
+fn held_rule_switch_commits_at_submission_and_restores_the_prior_owner_on_error() {
+    use super::HeldBoostKey;
+    use iris_core::ownership::{AutomationOwner, ControlledStateKey};
+    use iris_core::settings::HoldSpeedBoostRate;
+    let key = ControlledStateKey::PlaybackSpeed;
+    let a = AutomationOwner::plugin("a");
+    let b = AutomationOwner::new("b", "study");
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+    ctrl.session_mut().state.speed = 1.1;
+    ctrl.request_automation_command(a.clone(), Command::SetSpeed(1.5));
+    for fail in [true, false] {
+        let hotkey = HeldBoostKey::from_parts("d", false, false, false, false);
+        ctrl.on_hold_speed_boost_key_down(hotkey, HoldSpeedBoostRate::Three);
+        ctrl.request_automation_command(b.clone(), Command::SetSpeed(2.));
+        let request = ctrl.pending_automation_id(key).unwrap();
+        ctrl.resolve_automation_conflict(key, request, b.clone())
+            .unwrap();
+        assert_eq!(ctrl.ownership().active_owner(key), Some(&a));
+        assert_eq!(ctrl.ownership().preferred_owner(key), None);
+        assert_eq!(ctrl.session().state().speed, 3.);
+        ctrl.record_user_ownership(ControlledStateKey::AspectRatio);
+        if fail {
+            ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
+        }
+        let (_, error) = ctrl.on_speed_boost_key_up("d");
+        assert_eq!(error.is_some(), fail);
+        assert_eq!(
+            ctrl.ownership().active_owner(key),
+            Some(if fail { &a } else { &b })
+        );
+        assert_eq!(ctrl.ownership().preferred_owner(key), (!fail).then_some(&b));
+        assert_eq!(ctrl.session().state().speed, if fail { 1.5 } else { 2. });
+        assert!(
+            ctrl.ownership()
+                .is_manual_takeover(ControlledStateKey::AspectRatio)
+        );
+        assert_eq!(ctrl.effective_baseline_speed(), 1.1);
+    }
+}
+
+#[test]
+fn preferred_owner_invalidates_only_the_displaced_conflict_after_acceptance() {
+    use iris_core::ownership::{AutomationOwner, ControlledStateKey};
+    let mut c = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+    let key = ControlledStateKey::PlaybackSpeed;
+    let a = AutomationOwner::plugin("a");
+    let b = AutomationOwner::plugin("b");
+    let x = AutomationOwner::plugin("preferred");
+    c.request_automation_command(a.clone(), Command::SetSpeed(1.1));
+    c.request_automation_command(x.clone(), Command::SetSpeed(1.2));
+    c.resolve_automation_conflict(key, c.pending_automation_id(key).unwrap(), x.clone())
+        .unwrap();
+    c.on_media_stopped();
+    c.request_automation_command(a, Command::SetSpeed(1.1));
+    c.request_automation_command(b.clone(), Command::SetSpeed(1.3));
+    let before = c.pending_automation_id(key).unwrap();
+    c.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
+    c.request_automation_command(x.clone(), Command::SetSpeed(1.2));
+    assert_eq!(c.pending_automation_id(key), Some(before));
+    c.request_automation_command(x.clone(), Command::SetSpeed(1.2));
+    assert_eq!(c.pending_automation_id(key), None);
+    c.resolve_automation_conflict(key, before, b).unwrap();
+    assert_eq!(c.ownership().active_owner(key), Some(&x));
+    assert_eq!(c.session().state().speed, 1.2);
+}
+
+#[test]
+fn concurrent_conflicts_are_isolated_and_superseded_callbacks_are_inert() {
+    use iris_core::ownership::{AutomationOwner, ControlledStateKey};
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+    let a = AutomationOwner::plugin("a");
+    let b = AutomationOwner::plugin("b");
+    let speed = ControlledStateKey::PlaybackSpeed;
+    let sub = ControlledStateKey::SubtitleSelection;
+    for owner in [&a, &b] {
+        ctrl.request_automation_command(owner.clone(), Command::SetSpeed(1.5));
+        ctrl.request_automation_command(owner.clone(), Command::ToggleSubtitles);
+    }
+    let old = ctrl.pending_automation_id(speed).unwrap();
+    let other = ctrl.pending_automation_id(sub).unwrap();
+    ctrl.request_automation_command(b.clone(), Command::SetSpeed(2.));
+    let current = ctrl.pending_automation_id(speed).unwrap();
+    assert_ne!(old, current);
+    ctrl.resolve_automation_conflict(speed, old, b.clone())
+        .unwrap();
+    ctrl.cancel_automation_conflict(speed, old);
+    ctrl.resolve_automation_conflict(sub, current, b.clone())
+        .unwrap();
+    assert_eq!(ctrl.pending_automation_id(speed), Some(current));
+    assert_eq!(ctrl.pending_automation_id(sub), Some(other));
+    ctrl.resolve_automation_conflict(speed, current, b.clone())
+        .unwrap();
+    assert_eq!(ctrl.session().state().speed, 2.);
+    assert_eq!(ctrl.ownership().active_owner(sub), Some(&a));
+    ctrl.resolve_automation_conflict(sub, other, b.clone())
+        .unwrap();
+    for key in [speed, sub] {
+        assert_eq!(ctrl.ownership().preferred_owner(key), Some(&b));
+        assert_eq!(ctrl.pending_automation_id(key), None);
+    }
 }

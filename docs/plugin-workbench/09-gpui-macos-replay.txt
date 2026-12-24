@@ -1,0 +1,113 @@
+锁文件复跑节选 · 省去编译输出和 Python 调用栈，保留测试进程的断言和测量值。
+
+=== 1. 原始固定等待，首次从锁文件构建后中断 ===
+round=1 mode=video
+visible=1
+
+thread 'main' (13919866) panicked at src/main.rs:348:17:
+assertion failed: (c.red + c.blue + c.green - total).abs() < 500
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+fatal runtime error: failed to initiate panic, error 3, aborting
+
+=== 2. 加入首帧检查后，第二次视频采样的面积异常 ===
+round=1 mode=video
+visible=0
+first video pixels after 197.714209ms
+Video red=0 blue=224256 overlay=6144
+
+thread 'main' (13933180) panicked at src/main.rs:374:17:
+Video: Counts { red: 0, blue: 117696, green: 6144, yellow: 0, x: 0, y: 0 }, expected area 230400
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+fatal runtime error: failed to initiate panic, error 3, aborting
+
+=== 3. 加入截图尺寸检查后，从锁文件构建，辅助调节通过，视频采样尺寸异常 ===
+round=1 mode=ax
+visible=1
+AX role=AXSlider name=播放位置 value=80 min=0 max=240 enabled=1 focused=0
+accessibility enabled active tree=(true, true, true)
+AX role=AXSlider name=播放位置 value=80 min=0 max=240 enabled=1 focused=0
+AX role=AXSlider name=播放位置 value=80 min=0 max=240 enabled=1 focused=0
+action 1 accepted=1 expected=85
+AX role=AXSlider name=播放位置 value=85 min=0 max=240 enabled=1 focused=0
+AX role=AXSlider name=播放位置 value=85 min=0 max=240 enabled=1 focused=0
+action -1 accepted=1 expected=80
+AX role=AXSlider name=播放位置 value=80 min=0 max=240 enabled=1 focused=0
+AX role=AXSlider name=播放位置 value=85 min=0 max=240 enabled=1 focused=0
+AX role=AXSlider name=播放位置 value=240 min=0 max=240 enabled=1 focused=0
+AX role=AXSlider name=播放位置 value=240 min=0 max=240 enabled=1 focused=0
+AX role=AXSlider name=播放位置 value=240 min=0 max=240 enabled=1 focused=0
+AX role=AXUnknown name=- value=- min=- max=- enabled=0 focused=0
+stale action=0
+intents=[85, 80, 85]
+complete ax
+
+round=1 mode=video
+visible=1
+capture=960x704 rows=640 window=480x352 content=480x320 scale=2.0
+first video pixels after 203.630333ms
+Video red=0 blue=224256 overlay=6144
+Video red=0 blue=224256 overlay=6144
+capture=278x278 rows=185 window=480x352 content=480x320 scale=2.0
+
+thread 'main' (13948124) panicked at src/main.rs:49:5:
+assertion `left == right` failed: window capture
+  left: -4
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+fatal runtime error: failed to initiate panic, error 3, aborting
+
+=== 4. 同一份二进制单独运行视频通过，后续 SVG 采样尺寸异常 ===
+round=1 mode=video
+visible=1
+capture=960x704 rows=640 window=480x352 content=480x320 scale=2.0
+first video pixels after 204.389125ms
+Video red=0 blue=224256 overlay=6144
+Video red=0 blue=224256 overlay=6144
+Video red=224256 blue=0 overlay=6144
+VIDEO attached=1 hidden=0 frame=24,100,320,180 visible=320x180 loads=1 t=1.42 draws=35 errors=0
+Video native=2 overlay=1
+Small red=0 blue=123456 overlay=6144
+Small red=123456 blue=0 overlay=6144
+Small red=0 blue=123456 overlay=6144
+VIDEO attached=1 hidden=0 frame=140,97,240,135 visible=240x135 loads=1 t=2.71 draws=67 errors=0
+Small native=2 overlay=1
+Clip red=109056 blue=0 overlay=6144
+Clip red=0 blue=109056 overlay=6144
+Clip red=0 blue=109056 overlay=6144
+VIDEO attached=1 hidden=0 frame=24,100,320,180 visible=160x180 loads=1 t=3.96 draws=99 errors=0
+Clip native=1 overlay=1
+Hidden red=0 blue=0 overlay=0
+Hidden red=0 blue=0 overlay=0
+Hidden red=0 blue=0 overlay=0
+VIDEO attached=1 hidden=1 frame=24,100,320,180 visible=0x0 loads=1 t=5.04 draws=99 errors=0
+Hidden native=0 overlay=0
+Video red=0 blue=224256 overlay=6144
+Video red=224256 blue=0 overlay=6144
+Video red=224256 blue=0 overlay=6144
+VIDEO attached=1 hidden=0 frame=24,100,320,180 visible=320x180 loads=1 t=6.46 draws=132 errors=0
+Video native=2 overlay=1
+VIDEO attached=0 hidden=0 frame=0,0,0,0 visible=0x0 loads=1 t=6.75 draws=132 errors=0
+complete video
+
+round=1 mode=svg
+visible=1
+capture=176x194 rows=117 window=480x352 content=480x320 scale=2.0
+
+thread 'main' (13950158) panicked at src/main.rs:49:5:
+assertion `left == right` failed: window capture
+  left: -4
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+fatal runtime error: failed to initiate panic, error 3, aborting
+
+FAIL
+
+=== 5. 同一份二进制单独运行 SVG 通过 ===
+visible=1
+capture=960x704 rows=640 window=480x352 content=480x320 scale=2.0
+Static visible=true/true renders=0 cpu_ms=1.79 wall_s=2.099 motion=false yellow=[(4470, 159, 147), (4470, 159, 147), (4470, 159, 147), (4470, 159, 147)]
+Manual visible=true/true renders=63 cpu_ms=174.65 wall_s=2.100 motion=true yellow=[(4389, 235, 216), (4393, 196, 290), (4396, 113, 284), (4399, 84, 206)]
+Timed visible=true/true renders=0 cpu_ms=138.75 wall_s=2.100 motion=true yellow=[(4398, 120, 289), (4397, 83, 230), (4398, 129, 153), (4399, 198, 157)]
+Limited visible=true/true renders=0 cpu_ms=77.02 wall_s=2.099 motion=true yellow=[(4400, 83, 230), (4386, 115, 161), (4399, 198, 157), (4391, 236, 224)]
+Hidden visible=true/true renders=0 cpu_ms=0.60 wall_s=2.097 motion=false yellow=[(0, 0, 0)]
+complete svg

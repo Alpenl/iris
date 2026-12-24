@@ -929,80 +929,6 @@ fn floating_dock_bar(geom: FloatingDockGeometry, dock_h: f32, dock: impl IntoEle
         .child(inner)
 }
 
-/// Floating directory drawer (fullscreen, or a narrow window) on the configured side.
-fn side_dir_drawer(
-    model: &Entity<WindowShell>,
-    dir_side: Side,
-    dock_h: f32,
-    window: &Window,
-    cx: &mut Context<IrisWindow>,
-) -> Div {
-    let popup = div()
-        .absolute()
-        .top(
-            if model.read(cx).shell_presentation().titlebar
-                == super::chrome::TitlebarState::OverlayHover
-            {
-                ThemeTokens::of(cx).titlebar_h
-            } else {
-                px(0.)
-            },
-        )
-        .bottom(px(dock_h))
-        .overflow_hidden()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_scroll(|_, _, cx| cx.stop_propagation())
-        .child(super::sidebar::render_sidebar(
-            model, true, false, window, cx,
-        ));
-    if dir_side == Side::Left {
-        popup.left_0()
-    } else {
-        popup.right_0()
-    }
-}
-
-/// Available viewport height below the titlebar so the drawer never clips its top handle or
-/// loses clickable scrim clearance at minimum window height (`480x300`).
-pub(in crate::ui) fn available_viewport_height_for_bottom_drawer(
-    window_h: f32,
-    docked_titlebar: bool,
-    titlebar_h: f32,
-) -> f32 {
-    if !window_h.is_finite() || window_h <= 0.0 {
-        return 0.0;
-    }
-    let mut avail = window_h;
-    if docked_titlebar && titlebar_h.is_finite() && titlebar_h > 0.0 {
-        avail -= titlebar_h;
-    }
-    avail.max(0.0)
-}
-
-/// Full-width bottom drawer for portrait (`vp_h > vp_w * 1.25`) or narrow (`vp_w < 560`) windows.
-fn bottom_dir_drawer(
-    model: &Entity<WindowShell>,
-    drawer_h: f32,
-    t: ThemeTokens,
-    window: &Window,
-    cx: &mut Context<IrisWindow>,
-) -> Div {
-    div()
-        .absolute()
-        .left_0()
-        .right_0()
-        .bottom_0()
-        .h(px(drawer_h))
-        .rounded_t(t.radius_lg)
-        .overflow_hidden()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_scroll(|_, _, cx| cx.stop_propagation())
-        .child(super::sidebar::render_sidebar(
-            model, true, true, window, cx,
-        ))
-}
-
 pub(in crate::ui) fn render_viewport(
     model: &Entity<WindowShell>,
     window: &Window,
@@ -1310,29 +1236,12 @@ pub(in crate::ui) fn render_viewport(
                 )
             },
         )
-        .when(floating_sidebar_open && !bottom_drawer_open, |d| {
-            let bottom = if overlay_dock_kind.is_some() {
-                dock_h + floating_geom.margin_bottom
-            } else {
-                0.
-            };
-            d.child(side_dir_drawer(model, dir_side, bottom, window, cx))
-        })
         .when_some(overlay_dock_kind, |d, kind| {
             d.child(floating_dock_bar(
                 floating_geom,
                 dock_h,
                 super::controls::render_dock(model, kind, window, cx),
             ))
-        })
-        .when(bottom_drawer_open, |d| {
-            let avail_h = available_viewport_height_for_bottom_drawer(
-                f32::from(window.viewport_size().height),
-                pres.titlebar == super::chrome::TitlebarState::Docked,
-                f32::from(t.titlebar_h),
-            );
-            let drawer_h = iris_app::compute_bottom_drawer_height(avail_h);
-            d.child(bottom_dir_drawer(model, drawer_h, t, window, cx))
         })
 }
 
@@ -1718,7 +1627,7 @@ mod tests {
     fn bottom_drawer_height_subtracts_docked_chrome_and_keeps_scrim_at_min_window_size() {
         // At MIN_WINDOW_SIZE (480x300) with docked titlebar (36px),
         // the video container is 264px tall; drawer must fit inside and leave 64px top scrim.
-        let avail = super::available_viewport_height_for_bottom_drawer(300.0, true, 36.0);
+        let avail = crate::ui::kit::dock_panel::panel_area_height(300.0, true, 36.0);
         assert_eq!(avail, 264.0);
         let drawer_h = iris_app::compute_bottom_drawer_height(avail);
         assert!(drawer_h < avail, "drawer must not clip inside container");
@@ -1728,7 +1637,7 @@ mod tests {
         );
 
         // Fullscreen / floating chrome uses full window height.
-        let avail_fs = super::available_viewport_height_for_bottom_drawer(800.0, false, 36.0);
+        let avail_fs = crate::ui::kit::dock_panel::panel_area_height(800.0, false, 36.0);
         assert_eq!(avail_fs, 800.0);
         assert_eq!(iris_app::compute_bottom_drawer_height(avail_fs), 496.0);
     }

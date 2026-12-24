@@ -664,7 +664,7 @@ impl WindowShell {
                 eprintln!("[iris/control] filter {:?}", applied);
                 self.notify_ui(cx);
             }
-            "quit" => cx.quit(),
+            "quit" => crate::ui::WindowManager::request_quit(cx),
             _ => return false,
         }
         true
@@ -837,7 +837,7 @@ impl WindowShell {
         eprintln!(
             concat!(
                 "[iris/control] interaction {{\"window_id\":{},\"viewport_focus\":{},",
-                "\"search_focus\":{},\"overlay_focus\":{},\"form_focus\":{},",
+                "\"search_focus\":{},\"search_row_selected\":{},\"overlay_focus\":{},\"form_focus\":{},",
                 "\"add_source\":{},\"focused_form\":{},",
                 "\"dialog_open\":{},\"context_menu_scene\":{},",
                 "\"palette_open\":{},\"palette_focus\":{},\"query_chars\":{},",
@@ -855,6 +855,8 @@ impl WindowShell {
             self.window_id,
             self.focus.is_focused(window),
             self.text_inputs.search_focus.is_focused(window),
+            self.text_inputs.search_focus.is_focused(window)
+                && self.catalog_ui.dir_focus_index.is_some(),
             self.text_inputs.overlay_focus.is_focused(window),
             self.text_inputs.form_focus.is_focused(window),
             json_bounds(self.chrome.probes.add_source.get()),
@@ -1116,6 +1118,13 @@ impl WindowShell {
         let disposable_profile =
             || platform::is_disposable_devtools_profile(|key| std::env::var_os(key).is_some());
         match cmd {
+            "panel-state" if disposable_profile() => self.debug_panels(),
+            "panel-open" if disposable_profile() => {
+                if let Some((pid, panel)) = arg.split_once(' ') {
+                    self.open_panel(pid, panel, cx);
+                }
+                self.debug_panels();
+            }
             "refresh-plugin-modal" => {
                 // Replay the modal invalidation delivered by plugin discovery
                 // through the same focus and input reconciliation as a poll.
@@ -1285,6 +1294,31 @@ impl WindowShell {
                 let consent = self.trusted_modals.has_workbench_consent();
                 let windows = cx.windows().len();
                 eprintln!("[iris/control] workbench {active} {consent} {windows}");
+            }
+            "content-state" if disposable_profile() => {
+                let p = self.workbench_ui.probes.content.borrow();
+                let rect = |b: Option<Bounds<Pixels>>| {
+                    to_debug_rect(b).map_or_else(
+                        || "null".to_string(),
+                        |b| format!("[{},{},{},{}]", b.x, b.y, b.w, b.h),
+                    )
+                };
+                let map = |m: &std::collections::BTreeMap<String, Bounds<Pixels>>| {
+                    m.iter()
+                        .map(|(k, v)| format!("{}:{}", debug_json_string(k), rect(Some(*v))))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                eprintln!(
+                    r#"[iris/control] content-state {{"provider":{},"change_provider":{},"choices":{{{}}},"list":{},"first_index":{},"rows":{},"buttons":{{{}}}}}"#,
+                    opt_json_string(p.provider.as_deref()),
+                    rect(p.change_provider),
+                    map(&p.choices),
+                    rect(p.list),
+                    p.first_index,
+                    p.rows,
+                    map(&p.buttons)
+                );
             }
             "plugin-start" => {
                 // Exercise the same explicit per-window activation as plugin details.

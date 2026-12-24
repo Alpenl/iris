@@ -114,6 +114,7 @@ pub struct DerivedWorkbenchScope {
     pub region_ids: BTreeSet<String>,
     pub slot_accepts: BTreeSet<String>,
     pub has_viewport: bool,
+    pub has_content_panel: bool,
     pub node_count: usize,
 }
 
@@ -491,9 +492,10 @@ impl<'a> Validator<'a> {
                 self.visit_control(node, path, vctx, page_ids);
                 0
             }
-            ViewNode::Viewport { .. } | ViewNode::Slot { .. } | ViewNode::Region { .. } => {
-                self.visit_host_surface(node, path, vctx, page_ids)
-            }
+            ViewNode::ContentPanel { .. }
+            | ViewNode::Viewport { .. }
+            | ViewNode::Slot { .. }
+            | ViewNode::Region { .. } => self.visit_host_surface(node, path, vctx, page_ids),
             ViewNode::Text { .. } | ViewNode::SvgDecor { .. } | ViewNode::Line { .. } => {
                 self.visit_leaf(node, path, vctx);
                 0
@@ -1282,6 +1284,28 @@ impl<'a> Validator<'a> {
                 }
                 self.scope.has_viewport = true;
                 1
+            }
+            ViewNode::ContentPanel { id } => {
+                self.check_interactive_id(path, id, page_ids);
+                if self.ctx.role != WorkbenchRole::Main
+                    || vctx.in_region_fallback
+                    || vctx.collection.is_some()
+                {
+                    self.err(
+                        path,
+                        "content_panel_forbidden",
+                        "content panels require an interactive main layout",
+                    );
+                }
+                if self.scope.has_content_panel {
+                    self.err(
+                        path,
+                        "duplicate_content_panel",
+                        "a main layout can contain one content panel",
+                    );
+                }
+                self.scope.has_content_panel = true;
+                0
             }
             ViewNode::Slot { id, accept } => {
                 if self.ctx.role != WorkbenchRole::Main {

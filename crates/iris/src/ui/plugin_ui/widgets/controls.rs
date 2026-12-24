@@ -14,17 +14,22 @@ use gpui::{
 
 use super::super::super::WindowShell;
 use super::super::super::kit::form::{StepAvailability, checkbox_row, chip_button, stepper_box};
-use super::super::super::kit::text_buffer::format_slider_value;
+use super::super::super::kit::text_buffer::{TextInputState, format_slider_value, text_area_key};
+use super::super::super::kit::text_field::{AreaOptions, render_text_area};
 use super::super::super::kit::text_field::{FormEnterCallback, TextFieldSpec, render_text_field};
+use super::super::super::kit::{Button, ButtonSize, ButtonVariant};
 use super::super::super::kit::{badge_pill, hbetween, hstack, surface_card, tip, vstack};
 use super::super::super::views::model_listener;
+use super::super::content::{editor_footer, submitting, target};
 use super::super::overlay::resolve_overlay_color;
 use super::{
     PillButtonStyle, ValCallback, WidgetCx, dispatch_widget_value, finite_value, icon_pill_button,
     row_box, sanitize_range, step_clamped, trunc_txt, txt, widget_element_id,
 };
 use iris_api::{ButtonSpec, Color, SelectOption};
+use iris_api::{Widget, content::SubmitKeys};
 use iris_core::locale::UiLocale;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::assets::Icon;
 use crate::theme::{SPACE_LG, SPACE_SM, SPACE_XS, ThemeFonts};
@@ -78,7 +83,7 @@ pub(super) struct ListItemSpec {
 #[derive(Clone, Debug)]
 pub(in crate::ui) struct ActiveSliderDrag {
     pub(in crate::ui) scope: String,
-    pub(in crate::ui) plugin_id: String,
+    pub(in crate::ui) target: super::WidgetTarget,
     pub(in crate::ui) widget_id: String,
     pub(in crate::ui) action_id: String,
     pub(in crate::ui) modal_id: Option<String>,
@@ -150,7 +155,7 @@ impl WindowShell {
             let snapped = drag.next_emitted_value(f32::from(position.x))?;
             let clamped = finite_value(snapped, drag.min, drag.max, drag.min);
             Some((
-                drag.plugin_id.clone(),
+                drag.target.clone(),
                 drag.widget_id.clone(),
                 drag.action_id.clone(),
                 drag.modal_key.clone(),
@@ -192,7 +197,7 @@ impl WindowShell {
             dispatch_widget_value(
                 self,
                 (
-                    &drag.plugin_id,
+                    &drag.target,
                     &drag.widget_id,
                     Some(drag.action_id.as_str()),
                     drag.modal_key.as_deref(),
@@ -239,7 +244,7 @@ impl WidgetCx<'_> {
             .filter(|u| !u.is_empty())
             .map_or(val_str.clone(), |u| format!("{val_str}{u}"));
 
-        let pid_owned = self.pid.to_string();
+        let pid_owned = self.target.clone();
         let id_for_drag = id.clone();
         let action_for_drag = action_id.clone();
         let modal_id_for_drag = self.modal_id.map(str::to_owned);
@@ -249,7 +254,7 @@ impl WidgetCx<'_> {
         let dispatch_val: ValCallback<f64> = Rc::new(move |this, next_val, w, cx| {
             let clamped = finite_value(next_val, lo, hi, cur_val);
             let next_s = format_slider_value(clamped, st);
-            let target = (&pid_owned[..], &id[..], Some(&action_id[..]), mk.as_deref());
+            let target = (&pid_owned, &id[..], Some(&action_id[..]), mk.as_deref());
             dispatch_widget_value(this, target, next_s, w, cx);
         });
         let step_dispatch = dispatch_val.clone();
@@ -318,7 +323,7 @@ impl WidgetCx<'_> {
                     });
                     this.plugin_ui.active_slider_drag = Some(ActiveSliderDrag {
                         scope: scope_down.clone(),
-                        plugin_id: pid_for_drag.clone(),
+                        target: pid_for_drag.clone(),
                         widget_id: id_for_drag.clone(),
                         action_id: action_for_drag.clone(),
                         modal_id: modal_id_for_drag.clone(),
@@ -420,6 +425,280 @@ impl WidgetCx<'_> {
             .into_any_element()
     }
 
+    pub(super) fn text_area(&self, area: Widget, window: &Window) -> AnyElement {
+        let Widget::TextArea {
+            id,
+            draft_key,
+            initial,
+            placeholder,
+            min_rows,
+            max_rows,
+            max_chars,
+            submit_keys,
+            ..
+        } = &area
+        else {
+            return div().into_any_element();
+        };
+        let shell = self.model.read(self.cx);
+        let owner = shell.plugins().content_owner(self.pid).unwrap_or_default();
+        let key = text_area_key(self.pid, self.modal_id, id, draft_key);
+        let state = shell
+            .text_inputs
+            .form_fields
+            .get(&key)
+            .filter(|_| shell.text_inputs.owns_text_area(self.pid, &owner));
+        let text = state.map_or(initial.as_str(), |s| s.text());
+        let count = text.graphemes(true).count();
+        let limit = *max_chars as usize;
+        let overflow = state
+            .and_then(|s| s.draft.as_ref())
+            .is_some_and(|d| d.oversized);
+        let busy = submitting(shell, self.pid, id, draft_key, self.modal_id);
+        let composing = state.is_some_and(|s| s.marked_range.is_some());
+        let unavailable = owner.is_empty() || composing || count > limit || overflow;
+        let pid = self.pid.to_owned();
+        let field = key.clone();
+        let submit_owner = owner.clone();
+        let submit_modal = self.modal_id.map(str::to_owned);
+        let widget = area.clone();
+        let submit: FormEnterCallback = Rc::new(move |shell, _, cx| {
+            let Widget::TextArea {
+                id,
+                draft_key,
+                initial,
+                ..
+            } = &widget
+            else {
+                return;
+            };
+            if submit_owner.is_empty()
+                || shell.plugins().content_owner(&pid).as_deref() != Some(submit_owner.as_str())
+                || !shell.is_form_key_visible(&field)
+                || submitting(shell, &pid, id, draft_key, submit_modal.as_deref())
+            {
+                return;
+            }
+            shell.text_inputs.bind_text_area_owner(&pid, &submit_owner);
+            if !shell.text_inputs.ensure_text_area(&field, initial) {
+                shell.show_toast(
+                    shell.ui_locale().pick(
+                        "请先处理现有草稿",
+                        "Finish or discard existing drafts first",
+                    ),
+                    cx,
+                );
+                return;
+            }
+            let Some(current) = shell.text_inputs.form_fields.get(&field) else {
+                return;
+            };
+            let Some(draft) = &current.draft else { return };
+            if current.marked_range.is_some()
+                || draft.oversized
+                || current.text().graphemes(true).count() > limit
+            {
+                return;
+            }
+            shell.submit_text_area(
+                &pid,
+                &widget,
+                current.text().to_owned(),
+                draft.revision,
+                (&submit_owner, submit_modal.as_deref()),
+                cx,
+            );
+        });
+        let t = self.t;
+        let loc = self.loc;
+        let shortcut = match submit_keys {
+            SubmitKeys::Enter => "Enter",
+            SubmitKeys::CommandEnter if crate::platform::IS_MACOS => "⌘↵",
+            SubmitKeys::CommandEnter => "Ctrl+Enter",
+        };
+        let spec = TextFieldSpec::form(
+            key.clone(),
+            Some(initial.clone()),
+            placeholder.clone(),
+            false,
+            Some(submit.clone()),
+        );
+        let field = render_text_area(
+            self.model,
+            spec,
+            AreaOptions {
+                owner: Some((self.pid.to_owned(), owner.clone())),
+                min_rows: *min_rows,
+                max_rows: *max_rows,
+                submit_keys: *submit_keys,
+            },
+            window,
+            self.cx,
+        );
+        let button = Button::text(
+            widget_element_id("area-submit", &self.scope, Some(&key)),
+            loc.pick("提交", "Submit"),
+            ButtonVariant::Primary,
+            ButtonSize::Sm,
+            t,
+        )
+        .disabled(unavailable)
+        .busy(busy)
+        .tooltip(tip(loc.pick("提交", "Submit"), Some(shortcut.into())))
+        .on_click(model_listener(self.model, move |shell, _, window, cx| {
+            submit(shell, window, cx)
+        }));
+        let counter = if overflow {
+            loc.pick("输入过长，未插入", "Input too large to insert")
+                .to_string()
+        } else {
+            format!("{count}/{limit}")
+        };
+        let mut actions = hstack(4.).flex_wrap().min_w_0();
+        if shell.text_inputs.active_form_key.as_deref() == Some(&key) && state.is_some() {
+            for insertion in [Some("👍"), Some("❤️"), Some("😂"), None] {
+                // GPUI 0.3 implements show_character_palette only on macOS.
+                if insertion.is_none() && !crate::platform::IS_MACOS {
+                    continue;
+                }
+                let field = key.clone();
+                let owner = owner.clone();
+                let pid = self.pid.to_owned();
+                let symbol = insertion.unwrap_or("…");
+                let label = if insertion.is_none() {
+                    loc.pick("更多表情", "More emoji")
+                } else {
+                    loc.pick("插入表情", "Insert emoji")
+                };
+                actions = actions.child(
+                    Button::text(
+                        widget_element_id(
+                            "area-emoji",
+                            &self.scope,
+                            Some(&format!("{key}:{symbol}")),
+                        ),
+                        symbol,
+                        ButtonVariant::Chip,
+                        ButtonSize::Xs,
+                        t,
+                    )
+                    .disabled(composing)
+                    .tooltip(tip(label, None))
+                    .on_click(model_listener(
+                        self.model,
+                        move |shell, _, window, cx| {
+                            if !shell.is_form_key_visible(&field)
+                                || shell.text_inputs.active_form_key.as_deref() != Some(&field)
+                                || shell.plugins().content_owner(&pid).as_deref()
+                                    != Some(owner.as_str())
+                                || !shell.text_inputs.owns_text_area(&pid, &owner)
+                            {
+                                return;
+                            }
+                            let Some(current) = shell.text_inputs.form_fields.get_mut(&field)
+                            else {
+                                return;
+                            };
+                            if current.marked_range.is_some() {
+                                return;
+                            }
+                            if let Some(emoji) = insertion {
+                                current.insert_paste(emoji);
+                                window.notify_text_input_changed(&shell.text_inputs.form_focus);
+                            }
+                            shell.text_inputs.form_focus.focus(window, cx);
+                            shell.notify_ui(cx);
+                            if insertion.is_none() {
+                                window.show_character_palette();
+                            }
+                        },
+                    )),
+                );
+            }
+        }
+        if let Some(draft) = state.and_then(|s| s.draft.as_ref()).filter(|d| d.dirty) {
+            let revision = draft.revision;
+            let confirm = format!("discard-draft:{revision}");
+            let pid = self.pid.to_owned();
+            let id = id.clone();
+            let draft_key = draft_key.clone();
+            let modal = self.modal_id.map(str::to_owned);
+            let label = if shell.is_confirming(&confirm) {
+                loc.pick("确认放弃", "Confirm")
+            } else {
+                loc.pick("放弃", "Discard")
+            };
+            actions = actions.child(
+                Button::text(
+                    widget_element_id("area-discard", &self.scope, Some(&key)),
+                    label,
+                    ButtonVariant::Chip,
+                    ButtonSize::Xs,
+                    t,
+                )
+                .disabled(busy || composing)
+                .on_click(model_listener(
+                    self.model,
+                    move |shell, _, window, cx| {
+                        if !shell.is_form_key_visible(&key)
+                            || shell.plugins().content_owner(&pid).as_ref() != Some(&owner)
+                            || !shell.text_inputs.owns_text_area(&pid, &owner)
+                            || submitting(shell, &pid, &id, &draft_key, modal.as_deref())
+                            || !shell.confirm_destructive(confirm.clone(), cx)
+                        {
+                            return;
+                        }
+                        let Some(current) = shell.text_inputs.form_fields.get_mut(&key) else {
+                            return;
+                        };
+                        if current
+                            .draft
+                            .as_ref()
+                            .is_some_and(|d| d.revision == revision)
+                            && current.marked_range.is_none()
+                        {
+                            *current = TextInputState::multiline("");
+                            shell
+                                .plugin_ui
+                                .content
+                                .remove_file(&owner, &target(&id, &draft_key, modal.as_deref()));
+                            window.notify_text_input_changed(&shell.text_inputs.form_focus);
+                            shell.notify_ui(cx);
+                        }
+                    },
+                )),
+            );
+        }
+        vstack(5.)
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .child(field)
+            .child(editor_footer(
+                self.model,
+                self.pid,
+                &area,
+                self.cx,
+                self.modal_id,
+            ))
+            .child(
+                hbetween(5.)
+                    .w_full()
+                    .flex_wrap()
+                    .child(txt(
+                        counter,
+                        t.text_xs,
+                        if count > limit || overflow {
+                            t.danger
+                        } else {
+                            t.text_dim
+                        },
+                    ))
+                    .child(actions.child(button)),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn sidebar_input(&self, spec: InputSpec, window: &Window) -> AnyElement {
         let t = self.t;
         let InputSpec {
@@ -430,8 +709,11 @@ impl WidgetCx<'_> {
             secret,
             action_id,
         } = spec;
-        let pid_owned = self.pid.to_string();
-        let field_key = format!("sb:{pid_owned}:{id}");
+        let pid_owned = self.target.clone();
+        let field_key = pid_owned.panel.map_or_else(
+            || format!("sb:{}:{id}", pid_owned.plugin),
+            |(mount, _)| format!("dock:{}:{id}", mount.0),
+        );
         let seed_sub = value.clone();
         let target_act = action_id.filter(|a| !a.is_empty()).unwrap_or(id);
         let fk_sub = field_key.clone();
@@ -442,7 +724,7 @@ impl WidgetCx<'_> {
                 .form_fields
                 .get(&fk_sub)
                 .map_or_else(|| seed_sub.clone(), |s| s.text().to_string());
-            this.invoke_plugin_widget_action(&pid_owned, &target_act, Some(val), w, cx);
+            pid_owned.dispatch(this, &target_act, Some(val), w, cx);
             if had_modal || this.plugins().active_modal().is_none() {
                 this.text_inputs.active_form_key = None;
                 this.focus.focus(w, cx);
@@ -502,7 +784,7 @@ impl WidgetCx<'_> {
         };
         let lbl_size = if is_modal { t.text_md } else { t.text_sm };
         let lbl = trunc_txt(label, lbl_size, lbl_col).flex_1();
-        let pid_owned = self.pid.to_string();
+        let pid_owned = self.target.clone();
         let modal_id = self.modal_id.map(str::to_owned);
         let row_id = widget_element_id("pl-tgl", &self.scope, Some(&id));
         let row = row_box(row_id, self.rest_bg, border, t)
@@ -522,11 +804,11 @@ impl WidgetCx<'_> {
                     && this
                         .plugins()
                         .active_modal()
-                        .is_none_or(|(pid, modal)| pid != pid_owned || modal.id != mid)
+                        .is_none_or(|(pid, modal)| pid != pid_owned.plugin || modal.id != mid)
                 {
                     return;
                 }
-                let target = (&pid_owned[..], &id[..], action_id.as_deref(), mk.as_deref());
+                let target = (&pid_owned, &id[..], action_id.as_deref(), mk.as_deref());
                 dispatch_widget_value(this, target, next.to_string(), w, cx);
             }),
         )
@@ -544,9 +826,9 @@ impl WidgetCx<'_> {
         let t = self.t;
         let mk = self.modal_key(&id);
         let cur_sel = self.form_text(mk.as_deref()).unwrap_or(selected);
-        let pid_owned = self.pid.to_string();
+        let pid_owned = self.target.clone();
         let on_sel: ValCallback<String> = Rc::new(move |this, val, w, cx| {
-            let target = (&pid_owned[..], &id[..], action_id.as_deref(), mk.as_deref());
+            let target = (&pid_owned, &id[..], action_id.as_deref(), mk.as_deref());
             dispatch_widget_value(this, target, val, w, cx);
         });
         let chip_h = self.control_h();
@@ -641,7 +923,7 @@ impl WidgetCx<'_> {
             }
         });
         let secondary_el = secondary_action.map(|sec| {
-            let pid_sec = self.pid.to_string();
+            let pid_sec = self.target.clone();
             let sec_act = sec.action_id;
             let sec_disabled = sec.disabled;
             let sec_color = sec.color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
@@ -668,7 +950,7 @@ impl WidgetCx<'_> {
             )
             .flex_none()
             .on_click_in_row(model_listener(self.model, move |this, _, w, cx| {
-                this.invoke_plugin_action(&pid_sec, &sec_act, w, cx);
+                pid_sec.button(this, &sec_act, w, cx);
             }))
         });
         let (bg, border) = if active {
@@ -676,13 +958,13 @@ impl WidgetCx<'_> {
         } else {
             (self.rest_bg, t.line)
         };
-        let pid_owned = self.pid.to_string();
+        let pid_owned = self.target.clone();
         let rid = widget_element_id("pl-li", &self.scope, Some(&id));
         row_box(rid, bg, border, t)
             .px(px(SPACE_SM))
             .py(px(LIST_ROW_PAD_Y))
             .on_click(model_listener(self.model, move |this, _, w, cx| {
-                this.invoke_plugin_action(&pid_owned, &action_id, w, cx);
+                pid_owned.button(this, &action_id, w, cx);
             }))
             .children(thumb_el)
             .child(text_col)
@@ -847,7 +1129,10 @@ mod tests {
     fn active_slider_drag_deduplicates_repeated_moves_on_same_step() {
         let mut drag = ActiveSliderDrag {
             scope: "sb:11:iris.guides:0:1".into(),
-            plugin_id: "iris.guides".into(),
+            target: super::super::WidgetTarget {
+                plugin: "iris.guides".into(),
+                panel: None,
+            },
             widget_id: "opacity".into(),
             action_id: "set_opacity".into(),
             modal_id: None,

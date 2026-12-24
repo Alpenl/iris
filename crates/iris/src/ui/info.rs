@@ -269,19 +269,18 @@ pub(super) fn feedback_placement(
     } else {
         let geom = compute_info_panel_geometry(m, fullscreen, window, t);
         let pres = m.shell_presentation();
-        let left_sidebar = if m.docked_sidebar_open() && m.settings().directory_side == Side::Left {
-            m.docked_sidebar_width(window_w)
-        } else {
-            0.
-        };
         let top_titlebar = if pres.titlebar == super::chrome::TitlebarState::Docked {
             f32::from(t.titlebar_h)
         } else {
             0.
         };
+        let panels = m.panel_insets(
+            window_w,
+            f32::from(window.viewport_size().height) - top_titlebar,
+        );
         Some((
-            left_sidebar + geom.left,
-            top_titlebar + geom.top,
+            panels.left + geom.left,
+            top_titlebar + panels.top + geom.top,
             geom.panel_w,
             geom.panel_h,
         ))
@@ -655,7 +654,9 @@ fn info_panel_viewport_metrics(
     } else {
         0.
     };
-    let video_h = (f32::from(vp.height) - docked_tb_h - docked_dock_h).max(0.);
+    let panels = m.panel_insets(vp.width.into(), f32::from(vp.height) - docked_tb_h);
+    let video_h =
+        (f32::from(vp.height) - docked_tb_h - docked_dock_h - panels.top - panels.bottom).max(0.);
     let mut bottom_reserve = if pres.dock == super::chrome::DockState::Overlay {
         dock_h + pres.floating_dock.margin_bottom
     } else {

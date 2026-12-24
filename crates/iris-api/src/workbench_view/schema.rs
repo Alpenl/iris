@@ -695,6 +695,10 @@ pub enum ViewNode {
     Viewport {
         id: String,
     },
+    /// User-selected provider, rendered and dispatched entirely by the host.
+    ContentPanel {
+        id: String,
+    },
     Slot {
         id: String,
         accept: String,
@@ -747,6 +751,7 @@ impl ViewNode {
             | Self::AudioLevels { id }
             | Self::AudioSpectrum { id }
             | Self::Viewport { id }
+            | Self::ContentPanel { id }
             | Self::Slot { id, .. }
             | Self::Region { id, .. } => Some(id.as_str()),
             Self::Line { .. } => None,

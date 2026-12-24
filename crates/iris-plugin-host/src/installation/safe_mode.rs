@@ -4,11 +4,7 @@
 use super::{FaultStore, Installed, Installer, UpdateCommitState};
 use crate::package::{Package, Provenance};
 use iris_api::v2::ErrorCode;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::ErrorKind,
-    path::Path,
-};
+use std::{collections::BTreeSet, io::ErrorKind, path::Path};
 
 /// Read-only metadata entry for a single installed plugin inspected in Safe Mode.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,10 +170,9 @@ fn read_manifest_summary_readonly(
     record: &Installed,
 ) -> (Option<String>, Option<String>) {
     let object_path = plugins_root.join("objects").join(&record.object);
-    let mut pins = BTreeMap::new();
-    pins.insert(record.plugin_id.clone(), record.digest);
-    let provenance = if record.plugin_id.to_ascii_lowercase().starts_with("iris.") {
-        Provenance::Bundled(&pins)
+    // Inventory labels only, never authorize execution from a disk record.
+    let provenance = if iris_api::is_reserved_official_id(&record.plugin_id) {
+        Provenance::AssetLookup(record.digest)
     } else {
         Provenance::User
     };

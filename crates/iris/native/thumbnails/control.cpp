@@ -20,6 +20,12 @@ bool same(const wstring& a, const wstring& b) {
     return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
 }
 
+bool validProvider(const wstring& value) {
+    GUID guid{};
+    return value.size() == 38 && value.front() == L'{' && value.back() == L'}' &&
+           SUCCEEDED(CLSIDFromString(value.c_str(), &guid)) && !same(value, id);
+}
+
 void checked(LSTATUS status) {
     if (status != ERROR_SUCCESS) throw status;
 }
@@ -78,8 +84,8 @@ void removeValues(HANDLE tx, const wstring& path, std::initializer_list<PCWSTR> 
     checked(RegDeleteKeyTransactedW(HKEY_CURRENT_USER, path.c_str(), 0, 0, tx, nullptr));
 }
 
-// Never replace a user handler. The only machine association we shadow is the
-// Windows video extractor. Removing our value reveals the current machine choice.
+// Normal enable never shadows third-party handlers. An explicit preference
+// only changes the current user's extension binding, never ProgIDs or HKLM.
 bool available(HANDLE tx, const wstring& ext) {
     std::vector<wstring> paths{ext, L"SystemFileAssociations\\" + ext, L"SystemFileAssociations\\video"};
     auto addProgId = [&](const std::optional<wstring>& progId) {
@@ -180,19 +186,40 @@ const char* run(const wstring& action, const fs::path& root) {
 
     bool changed = false;
     std::vector<wstring> ours, free;
+    // Each explicit override records the previous per-user CLSID on our
+    // server key, in the same transaction. "-" means inherit from the system.
     for (const auto ext : extensions) {
         wstring path = wstring(classes) + ext + handler;
         Key binding(tx.tx, path);
         auto value = binding.value();
-        if (value && same(*value, id)) {
+        auto previous = Key(tx.tx, serverKey).value(ext);
+        bool owned = value && same(*value, id);
+        if (previous && !owned && action != L"status") {
+            // A later user choice supersedes both Iris and the saved binding.
+            removeValues(tx.tx, serverKey, {ext});
+        }
+        if (owned) {
             if (!prior) throw ERROR_INVALID_DATA;
-            if (action == L"disable" || (action == L"sync" && !available(tx.tx, ext))) {
-                removeValues(tx.tx, path, {nullptr});
-                removeValues(tx.tx, wstring(classes) + ext + L"\\ShellEx", {});
+            if (action == L"disable" || (action == L"sync" && !previous && !available(tx.tx, ext))) {
+                if (previous && *previous != L"-") {
+                    if (!validProvider(*previous)) throw ERROR_INVALID_DATA;
+                    Key(tx.tx, path, true).set(nullptr, *previous);
+                } else {
+                    removeValues(tx.tx, path, {nullptr});
+                    removeValues(tx.tx, wstring(classes) + ext + L"\\ShellEx", {});
+                }
+                if (previous) removeValues(tx.tx, serverKey, {ext});
                 changed = true;
-            } else
+            } else {
+                if (action == L"prefer" && !previous) Key(tx.tx, serverKey, true).set(ext, L"-");
                 ours.push_back(path);
-        } else if (!binding.key && action != L"disable" && action != L"sync" && available(tx.tx, ext)) {
+            }
+        } else if (action == L"prefer" && (!value || validProvider(*value))) {
+            Key(tx.tx, serverKey, true).set(ext, value.value_or(L"-"));
+            Key(tx.tx, path, true).set(nullptr, id);
+            ours.push_back(path);
+            changed = true;
+        } else if (!binding.key && (action == L"status" || action == L"enable") && available(tx.tx, ext)) {
             free.push_back(path);
         }
     }
@@ -202,6 +229,8 @@ const char* run(const wstring& action, const fs::path& root) {
         if (!fs::is_regular_file(*prior)) return "broken";
         return ours.size() == std::size(extensions) ? "on" : "partial";
     }
+
+    if (action == L"prefer" && ours.empty() && !prior) return "blocked";
 
     // Stage before publishing. A failed copy, registry operation, or transaction
     // commit leaves the old server and every extension binding intact.
@@ -248,7 +277,8 @@ const char* run(const wstring& action, const fs::path& root) {
 int wmain(int argc, wchar_t** argv) {
     if (argc != 2) return 2;
     wstring action(argv[1]);
-    if (action != L"enable" && action != L"disable" && action != L"status" && action != L"sync") return 2;
+    if (action != L"enable" && action != L"prefer" && action != L"disable" &&
+        action != L"status" && action != L"sync") return 2;
     // Serialize UI, automatic refresh and uninstaller, including file collection.
     HANDLE guard = CreateMutexW(nullptr, FALSE, L"Global\\Iris.ExplorerThumbnails." IRIS_WIDE(IRIS_THUMBNAIL_CLSID));
     if (!guard) return 1;

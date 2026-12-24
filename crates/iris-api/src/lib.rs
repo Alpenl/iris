@@ -1,14 +1,17 @@
 //! Iris Wasm plugin protocol 2. Use `v2` for the versioned wire contract;
 //! common UI and native media value types remain available at the crate root.
+pub mod content;
 pub mod i18n;
 mod integer;
 pub mod manifest;
 pub mod overlay;
+mod panel;
 pub mod preset;
 pub mod source;
 pub mod svg;
 pub mod v2;
 pub mod version;
+pub use panel::*;
 pub mod workbench;
 pub mod workbench_view;
 pub use i18n::{
@@ -52,7 +55,7 @@ pub use workbench_view::{
 /// Canonical package/control protocol. ABI has its own versioned constant.
 pub const PROTOCOL_VERSION: u32 = 2;
 /// Canonical plugin interface version decoupled from host application version.
-pub const PLUGIN_API_VERSION: &str = "0.1.3";
+pub const PLUGIN_API_VERSION: &str = "0.1.4";
 
 /// First manifest version supporting source playback extensions.
 pub const PLAYBACK_API: ApiVersion = ApiVersion {
@@ -81,7 +84,7 @@ mod tests {
         // Its ^0.1 dependency must never select this Rust type.
         let rust = super::ApiVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
         assert!((rust.major, rust.minor) >= (0, 2));
-        for version in ["0.0.3", "0.1.0", "0.1.1", "0.1.2", "0.1.3"] {
+        for version in ["0.0.3", "0.1.0", "0.1.1", "0.1.2", "0.1.3", "0.1.4"] {
             assert!(
                 super::check_api_compatibility(Some(version), super::PLUGIN_API_VERSION)
                     .is_compatible()

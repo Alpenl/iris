@@ -241,12 +241,32 @@ pub const fn capability_label(locale: UiLocale, cap: Capability) -> &'static str
         Capability::Annotations => locale.pick("读写个人标记", "Read & edit annotations"),
         Capability::Secrets => locale.pick("访问凭据保险库", "Access credential vault"),
         Capability::Notifications => locale.pick("显示通知提示", "Show notifications"),
+        Capability::UiDockPanel => {
+            locale.pick("提供可停靠和独立显示的面板", "Dockable and detached panels")
+        }
+        Capability::InsertVideoFrame => {
+            locale.pick("点击后将视频帧插入笔记", "Insert a video frame on click")
+        }
+        Capability::ReadSubtitleCue => {
+            locale.pick("点击后摘录当前字幕", "Quote the current subtitle on click")
+        }
+        Capability::TranscribeAudio => locale.pick(
+            "确认后向指定服务发送音频转写",
+            "Send audio to a confirmed transcription service",
+        ),
+        Capability::UiTextChanges => {
+            locale.pick("自动接收编辑中的文本", "Receive text while you type")
+        }
         Capability::UiSidebar => locale.pick("扩展侧栏面板", "Sidebar panel"),
         Capability::UiStatus => locale.pick("扩展状态徽章", "Status badges"),
         Capability::UiOverlay => locale.pick("叠加画面图层", "Viewport overlay"),
         Capability::UiToolbar => locale.pick("扩展控制栏按钮", "Toolbar buttons"),
         Capability::UiModal => locale.pick("显示插件弹窗", "Modal dialogs"),
         Capability::UiTheme => locale.pick("提供界面主题", "UI theme"),
+        Capability::UploadSelection => locale.pick(
+            "上传你选择并确认的文件",
+            "Upload files you select and confirm",
+        ),
         Capability::NetHttp => locale.pick("访问 HTTP(S) 网络", "HTTP(S) network access"),
         Capability::NetWs => locale.pick("访问 WebSocket", "WebSocket network access"),
         Capability::NetTcp => locale.pick("访问 TCP 网络", "TCP network access"),

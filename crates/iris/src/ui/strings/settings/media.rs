@@ -177,7 +177,10 @@ pub(in crate::ui) const fn side_buttons_options(
 
 pub(in crate::ui) const fn hwdec_options(loc: UiLocale) -> [(&'static str, Hwdec); 2] {
     [
-        (loc.pick("自动安全", "Auto Safe"), Hwdec::AutoSafe),
+        (
+            iris_app::audio_channels_label(loc, AudioChannelsMode::AutoSafe),
+            Hwdec::AutoSafe,
+        ),
         (loc.pick("软解", "Software"), Hwdec::Off),
     ]
 }
@@ -580,8 +583,8 @@ pub(in crate::ui) const fn audio_channels_copy(loc: UiLocale) -> (&'static str, 
     (
         loc.pick("声道输出", "Audio Channels"),
         loc.pick(
-            "多声道片源在耳机或双扬声器上的安全下混策略",
-            "Safe channel downmix policy for headphones or stereo speakers",
+            "耳机和双扬声器建议用立体声。自动模式按设备报告的声道输出，若对白偏弱请切换到立体声",
+            "Use Stereo for headphones or two speakers. Auto follows the device layout. If dialogue sounds faint, switch to Stereo.",
         ),
     )
 }
@@ -591,7 +594,7 @@ pub(in crate::ui) const fn audio_channels_options(
 ) -> [(&'static str, AudioChannelsMode); 3] {
     [
         (
-            loc.pick("自动安全", "Auto Safe"),
+            iris_app::audio_channels_label(loc, AudioChannelsMode::AutoSafe),
             AudioChannelsMode::AutoSafe,
         ),
         (
@@ -670,8 +673,8 @@ pub(in crate::ui) const fn sub_pos_copy(loc: UiLocale) -> (&'static str, &'stati
     (
         loc.pick("字幕垂直位置", "Subtitle Vertical Position"),
         loc.pick(
-            "0% 在顶部，100% 是字幕原始位置，超过 100% 可移入下方黑边；PGS/SUP 图片字幕无法调整。ASS/SSA 需开启样式覆盖",
-            "0% is the top, 100% is the subtitle's original position, and values above 100% move it into the lower letterbox. PGS/SUP image subtitles cannot be moved. ASS/SSA needs style override",
+            "纯音频字幕从顶部（0%）移到底部（100%）。视频字幕 0% 在顶部，100% 是字幕原始位置，超过 100% 可移入下方黑边；PGS/SUP 图片字幕无法调整。ASS/SSA 需开启样式覆盖",
+            "Audio-only captions move from top (0%) to bottom (100%). For video, 0% is the top, 100% is the subtitle's original position, and values above 100% move it into the lower letterbox. PGS/SUP image subtitles cannot be moved. ASS/SSA needs style override",
         ),
     )
 }

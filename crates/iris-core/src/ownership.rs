@@ -35,19 +35,35 @@ impl ControlledStateKey {
     ];
 }
 
-/// Identifies a specific automation rule inside a plugin.
+/// A plain command belongs to the plugin. Only an explicitly identified rule
+/// has a rule ID. A live package is bound to its installation and content.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AutomationOwner {
     pub plugin_id: String,
-    pub rule_id: String,
+    pub rule_id: Option<String>,
+    pub installation: Option<Box<(String, [u8; 32])>>,
 }
 
 impl AutomationOwner {
     pub fn new(plugin_id: impl Into<String>, rule_id: impl Into<String>) -> Self {
         Self {
             plugin_id: plugin_id.into(),
-            rule_id: rule_id.into(),
+            rule_id: Some(rule_id.into()),
+            installation: None,
         }
+    }
+
+    pub fn plugin(plugin_id: impl Into<String>) -> Self {
+        Self {
+            plugin_id: plugin_id.into(),
+            rule_id: None,
+            installation: None,
+        }
+    }
+
+    pub fn for_installation(mut self, id: &str, digest: [u8; 32]) -> Self {
+        self.installation = Some(Box::new((id.to_owned(), digest)));
+        self
     }
 }
 
@@ -64,6 +80,10 @@ pub enum StateChangeSource {
 pub enum AutomationOutcome {
     /// Request was granted and this owner now holds the key.
     Applied,
+    /// A temporary hold is active. No player or ownership change has committed yet.
+    Deferred,
+    /// The player rejected the command. Ownership is unchanged.
+    Failed,
     /// User manually took over this key for the current media; automation is ignored.
     IgnoredManualTakeover,
     /// Another owner holds this key and matches the user's explicit preference;
@@ -142,6 +162,12 @@ impl SessionOwnership {
     /// Returns a snapshot of ownership state for `key`.
     pub fn state_of(&self, key: ControlledStateKey) -> KeyOwnershipState {
         self.keys.get(&key).cloned().unwrap_or_default()
+    }
+
+    /// Commit only the key whose player operation completed. Other keys may
+    /// have changed while a speed request waited for a held shortcut to end.
+    pub fn commit_key_from(&mut self, key: ControlledStateKey, staged: &Self) {
+        self.keys.insert(key, staged.state_of(key));
     }
 
     /// Returns the currently active automation owner for `key`, if any.
@@ -248,7 +274,7 @@ impl SessionOwnership {
                 AutomationOutcome::Applied
             }
             StateChangeSource::Automation { plugin_id, rule_id } => {
-                self.request_automation(key, AutomationOwner { plugin_id, rule_id })
+                self.request_automation(key, AutomationOwner::new(plugin_id, rule_id))
             }
         }
     }
@@ -266,12 +292,28 @@ impl SessionOwnership {
     /// owned by `plugin_id` so the caller reverts only still-owned temporary
     /// overrides without ever clobbering subsequent user changes.
     pub fn release_owner(&mut self, plugin_id: &str) -> Vec<ControlledStateKey> {
+        self.retain_owners(|_, owner| owner.plugin_id != plugin_id)
+    }
+
+    /// Invalidate active grants and preferences together when their installed
+    /// author or declared control changes. Manual takeover is independent.
+    pub fn retain_owners(
+        &mut self,
+        mut valid: impl FnMut(ControlledStateKey, &AutomationOwner) -> bool,
+    ) -> Vec<ControlledStateKey> {
         let mut released = Vec::new();
         for (&key, entry) in &mut self.keys {
-            if matches!(
-                &entry.mode,
-                KeyOwnershipMode::Automated(owner) if owner.plugin_id == plugin_id
-            ) {
+            if entry
+                .user_preferred_owner
+                .as_ref()
+                .is_some_and(|owner| !valid(key, owner))
+            {
+                entry.user_preferred_owner = None;
+            }
+            if entry
+                .active_automation()
+                .is_some_and(|owner| !valid(key, owner))
+            {
                 entry.mode = KeyOwnershipMode::Unowned;
                 released.push(key);
             }

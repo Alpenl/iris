@@ -41,6 +41,7 @@ mod photo_gallery;
 mod photo_transfer;
 mod plugin_ctrl;
 mod plugin_runtime;
+use plugin_ui::panels;
 mod plugin_ui;
 mod popover;
 pub(in crate::ui) mod presenter_control;
@@ -59,7 +60,7 @@ pub(crate) mod window_manager;
 mod workbench_ctrl;
 pub(in crate::ui) mod workbench_view;
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -67,10 +68,10 @@ use std::time::{Duration, Instant};
 use chrome::TitlebarState;
 use futures::StreamExt;
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Context, CursorStyle, Entity, ExternalPaths,
-    FocusHandle, InteractiveElement, IntoElement, KeyContext, ParentElement, Pixels, Render,
-    RenderImage, Styled, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, canvas,
-    div, prelude::FluentBuilder, px,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, ExternalPaths, FocusHandle,
+    InteractiveElement, IntoElement, KeyContext, ParentElement, Pixels, Render, RenderImage,
+    Styled, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, canvas, div,
+    prelude::FluentBuilder, px,
 };
 use iris_app::{
     AppModel, CatalogController, InitialWindowMode, MediaKeyInput, MediaKeyOutcome, OpenOrigin,
@@ -84,7 +85,7 @@ use iris_core::library::Kind;
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::Session;
-use iris_core::settings::{Settings, Side};
+use iris_core::settings::Settings;
 use iris_plugin_host::{PluginHost, PluginUpdaterHandle};
 
 pub(crate) use actions::{HideApp, NewWindow, Quit, app_menus, rebind_keys};
@@ -182,6 +183,7 @@ pub(in crate::ui) struct WindowShell {
     catalog_ui: CatalogUiState,
     overlays: OverlayState,
     text_inputs: TextInputHub,
+    panels: panels::PanelWorkspace,
     chrome: WindowChromeState,
     plugin_ui: plugin_runtime::PluginUiState,
     pub(in crate::ui) workbench_assets: Option<crate::assets::ScopedAssetLease>,
@@ -193,7 +195,7 @@ pub(in crate::ui) struct WindowShell {
     native_always_on_top: bool,
     macos_floating_grace_pending: bool,
     cursor_hidden: bool,
-    external_drop_hover: bool,
+    url_drop_hover: bool,
     last_macos_traffic_lights: Cell<Option<(bool, bool, f32)>>,
     media_keys: Option<MediaKeyBridge>,
     memory_flush_task: Option<Task<()>>,
@@ -298,8 +300,7 @@ impl WindowShell {
     /// pulled in while Browse -> Location is visible.
     pub(in crate::ui) fn needs_exclusive_sidebar_pull(&self) -> bool {
         if self.app.active_custom_workbench().is_some()
-            || !self.sidebar_is_visible()
-            || self.app.sidebar_mode() != SidebarMode::Browse
+            || !self.native_panel_visible(SidebarMode::Browse)
             || self.effective_browse_page() != BrowsePage::Location
         {
             return false;
@@ -642,21 +643,26 @@ impl WindowShell {
         focus.focus(window, cx);
 
         let weak_for_close = cx.weak_entity();
-        let wid_for_close = window_id;
         window.on_window_should_close(cx, move |window, cx| {
-            let _ = weak_for_close.update(cx, |this, cx| {
-                this.snapshot_window_state(window, cx);
-                platform::hide_window_for_close(window);
-                this.shutdown_with_persist(true);
-            });
-            cx.defer(move |cx| {
-                WindowManager::close_auxiliary_windows_for_parent(wid_for_close, cx);
-                WindowManager::close_presenter_control(wid_for_close, cx);
-            });
-            true
+            weak_for_close
+                .update(cx, |this, cx| {
+                    if this.defer_close_for_drafts(window, cx) {
+                        return false;
+                    }
+                    this.prepare_window_close(window, cx);
+                    true
+                })
+                .unwrap_or(true)
         });
 
         let subscriptions = vec![
+            cx.observe_window_visibility(window, |this, visibility, _, cx| {
+                this.plugin_ui.window_hidden = !visibility.is_visible();
+                this.sync_view_timer(cx);
+                if visibility.is_visible() {
+                    this.notify_ui(cx);
+                }
+            }),
             cx.observe_window_bounds(window, |this, window, cx| {
                 if !window.is_fullscreen() || !window.is_window_active() {
                     this.sync_cursor_hidden(false);
@@ -876,7 +882,12 @@ impl WindowShell {
                 has_saved_size,
                 initial_shell,
             ),
-            plugin_ui: plugin_runtime::PluginUiState::default(),
+            panels: Default::default(),
+            plugin_ui: {
+                let mut state = plugin_runtime::PluginUiState::default();
+                state.window_hidden = !window.is_visible();
+                state
+            },
             workbench_assets: None,
             trusted_modals: workbench_view::TrustedModalStack::default(),
             workbench_ui: workbench_view::WorkbenchUiState::default(),
@@ -886,7 +897,7 @@ impl WindowShell {
             native_always_on_top: initial_native_always_on_top,
             macos_floating_grace_pending,
             cursor_hidden: false,
-            external_drop_hover: false,
+            url_drop_hover: false,
             last_macos_traffic_lights: Cell::new(initial_macos_traffic_lights),
             media_keys,
             memory_flush_task: None,
@@ -915,57 +926,32 @@ impl WindowShell {
         });
     }
 
-    /// Native drop events from the platform target that also understands URL
-    /// payloads (browser image/link drags). Files keep the GPUI-equivalent
-    /// routing; URLs reuse the Open URL path and open in the dropped-on window
-    /// unless that window is occupied, in which case routing cascades a window.
-    pub(in crate::ui) fn on_external_drop(
+    fn on_url_drop(
         &mut self,
-        event: platform::ExternalDropEvent,
+        event: platform::UrlDropEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match event {
-            platform::ExternalDropEvent::Hover(active) => {
-                if self.external_drop_hover != active {
-                    self.external_drop_hover = active;
-                    cx.notify();
-                }
-            }
-            platform::ExternalDropEvent::Drop(payload) => {
-                if self.external_drop_hover {
-                    self.external_drop_hover = false;
-                    cx.notify();
-                }
-                if self.has_active_modal() {
-                    return;
-                }
-                window.activate_window();
-                cx.activate(true);
-                let wid = self.window_id;
-                cx.defer(move |cx| {
-                    payload.dispatch(
-                        cx,
-                        |paths, cx| {
-                            WindowManager::route_open_paths_from_window(
-                                wid,
-                                OpenOrigin::DropOnWindow,
-                                paths,
-                                cx,
-                            );
-                        },
-                        |url, cx| {
-                            WindowManager::route_open_media_uri_from_window(
-                                wid,
-                                OpenOrigin::DropOnWindow,
-                                MediaUri::HttpUrl(url),
-                                None,
-                                cx,
-                            );
-                        },
-                    );
-                });
-            }
+        let hovering = matches!(event, platform::UrlDropEvent::Hover(true));
+        if self.url_drop_hover != hovering {
+            self.url_drop_hover = hovering;
+            self.notify_ui(cx);
+        }
+        if let platform::UrlDropEvent::Drop(url) = event
+            && !self.has_active_modal()
+        {
+            window.activate_window();
+            cx.activate(true);
+            let wid = self.window_id;
+            cx.defer(move |cx| {
+                WindowManager::route_open_media_uri_from_window(
+                    wid,
+                    OpenOrigin::DropOnWindow,
+                    MediaUri::HttpUrl(url),
+                    None,
+                    cx,
+                );
+            });
         }
     }
 
@@ -1479,6 +1465,13 @@ impl WindowShell {
     /// Captures final window geometry/mode, runs graceful
     /// shutdown and closes only this window. GPUI reports the actual removal.
     pub(super) fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.defer_close_for_drafts(window, cx) {
+            self.prepare_window_close(window, cx);
+            window.remove_window();
+        }
+    }
+
+    fn prepare_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.snapshot_window_state(window, cx);
         platform::hide_window_for_close(window);
         self.shutdown_with_persist(true);
@@ -1487,7 +1480,6 @@ impl WindowShell {
             WindowManager::close_auxiliary_windows_for_parent(wid, cx);
             WindowManager::close_presenter_control(wid, cx);
         });
-        window.remove_window();
     }
 
     fn install_preview_wake_task(
@@ -1679,19 +1671,11 @@ impl IrisWindow {
         let model = cx.new(|cx| WindowShell::new_with_mode(init, window_handle, window, cx));
         let root_view = cx.weak_entity();
         model.update(cx, |m, _| m.root_view = Some(root_view));
-        // Native URL drop support for browser image/link drags. Local file drags
-        // keep GPUI's built-in file pipeline (including sidebar queue targets).
         let drop_model = model.downgrade();
-        let drop_window = RefCell::new(window.to_async(cx));
-        platform::install_external_drop_target(window, move |event| {
-            let Ok(mut window_ctx) = drop_window.try_borrow_mut() else {
-                return;
-            };
-            let _ = window_ctx.update(|window, cx| {
-                if let Some(model) = drop_model.upgrade() {
-                    model.update(cx, |shell, cx| shell.on_external_drop(event, window, cx));
-                }
-            });
+        platform::install_external_drop_target(window, cx, move |event, window, cx| {
+            if let Some(model) = drop_model.upgrade() {
+                model.update(cx, |shell, cx| shell.on_url_drop(event, window, cx));
+            }
         });
         let appearance_subscription = cx.observe_window_appearance(window, |this, window, cx| {
             this.last_window_dark = None;
@@ -1826,6 +1810,7 @@ impl Render for IrisWindow {
                 .update(cx, |m, cx| m.apply_viewport_size(size, cx));
         }
 
+        self.model.update(cx, |m, _| m.sync_native_panels());
         if !platform::IS_MACOS
             && !window.is_window_hovered()
             && self.model.read(cx).has_pointer_hover_state()
@@ -1922,23 +1907,26 @@ impl Render for IrisWindow {
         }
         let show_overlay_tb = m.show_overlay_titlebar();
         let show_app_menu = m.app_menu_visible();
-        let external_drop_hover = m.external_drop_hover;
-        let show_drop_overlay = (has_active_drag || external_drop_hover) && !m.has_active_modal();
-        let drop_label =
-            if has_active_drag && (m.docked_sidebar_open() || m.floating_sidebar_open()) {
-                m.ui_locale().pick(
-                    "拖到播放列表加入队列，拖到画面打开文件",
-                    "Drop on Playlist to queue or on the picture to open",
-                )
-            } else if m.app.window_occupancy().is_protected() {
-                m.ui_locale().pick(
-                    "松开以在新窗口打开媒体，或加载字幕",
-                    "Drop to Open Media in New Window or Load Subtitles",
-                )
-            } else {
-                m.ui_locale()
-                    .pick("松开以打开媒体或字幕", "Drop to Open Media or Subtitles")
-            };
+        let url_drop_hover = m.url_drop_hover;
+        let show_drop_overlay = (has_active_drag || url_drop_hover) && !m.has_active_modal();
+        let new_window = m.app.window_occupancy().is_protected();
+        let drop_label = match (has_active_drag && m.playlist_drop_visible(), new_window) {
+            (true, true) => m.ui_locale().pick(
+                "拖到播放列表加入队列，其他位置在新窗口打开",
+                "Drop on Playlist to queue, elsewhere to open in a new window",
+            ),
+            (true, false) => m.ui_locale().pick(
+                "拖到播放列表加入队列，其他位置直接打开",
+                "Drop on Playlist to queue, elsewhere to open",
+            ),
+            (false, true) => m.ui_locale().pick(
+                "松开以在新窗口打开媒体，或加载字幕",
+                "Drop to Open Media in New Window or Load Subtitles",
+            ),
+            (false, false) => m
+                .ui_locale()
+                .pick("松开以打开媒体或字幕", "Drop to Open Media or Subtitles"),
+        };
 
         let root = div()
             .id("root")
@@ -1993,7 +1981,7 @@ impl Render for IrisWindow {
             .font_family(ThemeFonts::of(cx).ui)
             .text_color(t.text);
 
-        let resizing = m.chrome.resizing_dir.is_some();
+        let resizing = m.panels.resize_cursor();
         let top_overlay = m.top_overlay_layer();
         let hide_cursor = fullscreen
             && window.is_window_active()
@@ -2001,12 +1989,15 @@ impl Render for IrisWindow {
             && top_overlay.is_none()
             && platform::is_cursor_inside_window(window);
         let cursor_needs_sync = hide_cursor != m.cursor_hidden;
-        let dir_open = m.docked_sidebar_open();
-        let dir_side = m.settings().directory_side;
         let flow_docked_kind = m.flow_docked_dock_kind();
         let flow_docked_h = m.effective_dock_height(t);
         let popover = m.overlays.popover;
-        let context_menu = m.overlays.context_menu.clone();
+        let context_menu = m
+            .overlays
+            .context_menu
+            .as_ref()
+            .filter(|m| m.child.is_none())
+            .cloned();
         // The next pointer dispatch hit-tests the last rendered scene, which
         // can briefly differ from the model after keyboard activation.
         #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -2040,7 +2031,7 @@ impl Render for IrisWindow {
                 window.refresh();
                 cx.notify();
             }))
-            .when(resizing, |d| d.cursor(CursorStyle::ResizeLeftRight))
+            .when_some(resizing, |d, cursor| d.cursor(cursor))
             // Reset frame layout probes at the start of prepaint so hidden controls report `None`,
             // and handle native GPUI 0.3.0 `PinchEvent` in bubble phase without `hitbox.is_hovered`
             // suppression (which drops trackpad pinch right after keyboard shortcuts or over HUDs).
@@ -2104,10 +2095,6 @@ impl Render for IrisWindow {
                         cx,
                     )
                 } else {
-                    let sidebar = (!fullscreen && dir_open).then(|| {
-                        sidebar::render_sidebar(&self.model, false, false, window, cx)
-                            .into_any_element()
-                    });
                     let docked_dock = flow_docked_kind.map(|kind| {
                         viewport::docked_dock_bar(
                             flow_docked_h,
@@ -2116,22 +2103,29 @@ impl Render for IrisWindow {
                         )
                         .into_any_element()
                     });
+                    let frames = panels::frames(&self.model, window, cx);
                     let player = div()
                         .flex_1()
                         .min_w(px(0.))
                         .h_full()
                         .flex()
                         .flex_col()
+                        .children(frames.top)
                         .child(viewport::render_viewport(&self.model, window, cx))
+                        .children(frames.bottom)
                         .children(docked_dock)
                         .into_any_element();
-                    let row = div().flex_1().min_h(px(0.)).flex();
-                    if dir_side == Side::Left {
-                        row.children(sidebar).child(player)
-                    } else {
-                        row.child(player).children(sidebar)
-                    }
-                    .into_any_element()
+                    let player = div()
+                        .relative()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .overflow_hidden()
+                        .children(frames.left)
+                        .child(player)
+                        .children(frames.right)
+                        .children(frames.floating);
+                    player.min_h(px(0.)).into_any_element()
                 }
             })
             // The same titlebar overlays media without resizing its surface.
@@ -2187,6 +2181,7 @@ impl Render for IrisWindow {
             })
             .children(dialogs::render_builtin_dialog(&self.model, window, cx))
             .children(plugin_ui::render_plugin_modal(&self.model, window, cx))
+            .children(panels::documents::confirmation(&self.model, cx))
             // Mount ONLY the single highest active trusted security prompt so a lower
             // trusted modal never paints over or competes with a higher-priority consent.
             .children(match top_overlay {
@@ -2226,7 +2221,7 @@ impl Render for IrisWindow {
                         .border_2()
                         .border_color(t.accent)
                         .bg(tint)
-                        .opacity(if external_drop_hover { 1. } else { 0. })
+                        .opacity(if url_drop_hover { 1. } else { 0. })
                         .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(1.))
                         .child(
                             div()

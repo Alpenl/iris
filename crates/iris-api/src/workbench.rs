@@ -364,6 +364,40 @@ pub struct ModalStatus {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Widget {
+    RichText {
+        id: String,
+        content: crate::content::TextContent,
+        #[serde(default)]
+        max_lines: Option<u16>,
+        #[serde(default)]
+        expandable: bool,
+    },
+    Collection {
+        id: String,
+        data_key: String,
+        #[serde(default)]
+        scope: crate::content::ContentScope,
+    },
+    TextArea {
+        id: String,
+        draft_key: String,
+        #[serde(default)]
+        initial: String,
+        #[serde(default)]
+        placeholder: String,
+        #[serde(default = "min_rows")]
+        min_rows: u8,
+        #[serde(default = "max_rows")]
+        max_rows: u8,
+        #[serde(default = "max_chars")]
+        max_chars: u32,
+        submit_action: String,
+        #[serde(default)]
+        submit_keys: crate::content::SubmitKeys,
+        #[serde(default)]
+        /// Exact upload URL. Selecting files also requires upload_selection and net_http.
+        attachments: Option<String>,
+    },
     Label {
         text: String,
         #[serde(default)]
@@ -425,6 +459,19 @@ pub enum Widget {
     },
     ButtonGroup {
         buttons: Vec<ButtonSpec>,
+    },
+    Document {
+        id: String,
+        label: String,
+        #[serde(default)]
+        placeholder: Option<String>,
+        #[serde(default)]
+        height: crate::TextAreaHeight,
+        content: crate::TextAreaContent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        markdown: Option<crate::MarkdownOptions>,
+        #[serde(default)]
+        visible_when: Option<FieldCondition>,
     },
     Input {
         id: String,
@@ -570,6 +617,7 @@ impl Widget {
     pub fn visible_when(&self) -> Option<&FieldCondition> {
         match self {
             Self::Label { visible_when, .. }
+            | Self::Document { visible_when, .. }
             | Self::Input { visible_when, .. }
             | Self::Toggle { visible_when, .. }
             | Self::Select { visible_when, .. }
@@ -579,6 +627,16 @@ impl Widget {
             _ => None,
         }
     }
+}
+
+fn min_rows() -> u8 {
+    2
+}
+fn max_rows() -> u8 {
+    6
+}
+fn max_chars() -> u32 {
+    4096
 }
 
 fn default_slider_step() -> f64 {

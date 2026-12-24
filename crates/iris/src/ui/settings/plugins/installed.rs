@@ -366,7 +366,8 @@ fn render_safe_mode_plugin_row(
                             d.child(danger_pill(s_ws::plugin_fault_suspended_badge(loc), t, cx))
                         })
                         .when(
-                            rec.commit_state == Some(UpdateCommitState::PendingFirstUse),
+                            rec.commit_state
+                                .is_some_and(|state| state != UpdateCommitState::Confirmed),
                             |d| {
                                 d.child(badge_pill(
                                     s_ws::safe_mode_pending_first_use_badge(loc),

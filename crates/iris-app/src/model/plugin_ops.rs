@@ -13,12 +13,10 @@ use iris_api::v2::{
 };
 use iris_api::{DecorNode, PluginModal, SourceManageAction, WorkbenchSpec};
 use iris_core::library::Kind;
-use iris_core::ownership::ControlledStateKey;
 use iris_core::store::AnnotationEdit;
 use iris_plugin_host::{
     BeginSubtitleTranslationParams, Event as PluginEvent, PluginDiagnosticsSnapshot,
-    PluginLifecycleSnapshot, PluginStatus, RegistryKind, SubtitleTransferGrant,
-    ValidatedWorkbenchBundle,
+    PluginLifecycleSnapshot, RegistryKind, SubtitleTransferGrant, ValidatedWorkbenchBundle,
 };
 
 use super::AppModel;
@@ -35,35 +33,10 @@ impl<S: SessionPort> AppModel<S> {
     /// or eligible (e.g. disabled via backup import/reset/sibling window, `Failed`, or
     /// `FaultSuspended`).
     pub(super) fn reconcile_automation_owners(&mut self) {
-        let stale_owners: Vec<String> = {
-            let ownership = self.playback.ownership();
-            let list = self.plugins.list();
-            let disabled_prefs = &self.workbench.settings.disabled_plugins;
-            let mut owners = Vec::new();
-            for key in ControlledStateKey::ALL {
-                if let Some(owner) = ownership.active_owner(key) {
-                    let disabled_in_prefs = disabled_prefs.iter().any(|d| d == &owner.plugin_id);
-                    let still_eligible = !disabled_in_prefs
-                        && list.iter().any(|info| {
-                            info.id == owner.plugin_id
-                                && info.enabled
-                                && !matches!(
-                                    info.status,
-                                    PluginStatus::Disabled
-                                        | PluginStatus::Failed(_)
-                                        | PluginStatus::FaultSuspended
-                                )
-                        });
-                    if !still_eligible && !owners.iter().any(|p| p == &owner.plugin_id) {
-                        owners.push(owner.plugin_id.clone());
-                    }
-                }
-            }
-            owners
-        };
-        for pid in stale_owners {
-            self.playback.release_automation_owner(&pid);
-        }
+        let disabled = &self.workbench.settings.disabled_plugins;
+        self.playback.retain_automation_owners(|key, owner| {
+            !disabled.contains(&owner.plugin_id) && self.plugins.holds_automation_grant(key, owner)
+        });
     }
 
     /// Single-owner post-mutation reconciliation for every plugin batch outcome emitted by
@@ -100,9 +73,6 @@ impl<S: SessionPort> AppModel<S> {
                 out.claimed_playback = false;
             }
             None => {}
-        }
-        if out.speed_mutated {
-            self.playback.supersede_temporary_speed_boost();
         }
         if out.domain.locations_reloaded {
             self.catalog.reload_locations();
@@ -536,9 +506,9 @@ impl<S: SessionPort> AppModel<S> {
                 details: item.details.map(Box::new),
             },
         };
-        self.run_plugin_outcome(|ctrl, ctx| {
+        self.run_plugin_outcome(|ctrl, mut ctx| {
             ctrl.resolve_in_folder_with_intent(
-                ctx,
+                &mut ctx,
                 crate::plugins::ResolveEntryParams {
                     plugin_id: &pid,
                     source_id: &key.source_id,
@@ -625,8 +595,8 @@ impl<S: SessionPort> AppModel<S> {
             entry_variants,
             ..Default::default()
         };
-        self.run_plugin_outcome(|ctrl, ctx| {
-            ctrl.resolve_in_folder_with_intent(ctx, params, folder, intent, now)
+        self.run_plugin_outcome(|ctrl, mut ctx| {
+            ctrl.resolve_in_folder_with_intent(&mut ctx, params, folder, intent, now)
         })
     }
 
@@ -681,6 +651,23 @@ impl<S: SessionPort> AppModel<S> {
         self.run_plugin_outcome(|ctrl, ctx| ctrl.invoke_command(ctx, plugin_id, command_id, now))
     }
 
+    pub fn panel_action(
+        &mut self,
+        mount: iris_api::v2::Id,
+        revision: iris_api::v2::WireU64,
+        action: String,
+        value: Option<String>,
+        editor: Option<iris_api::EditorTarget>,
+    ) -> Result<(), ErrorCode> {
+        self.with_plugin_ctx(|ctrl, ctx| {
+            if ctrl.is_safe_mode() {
+                return Err(ErrorCode::Denied);
+            }
+            let snapshot = ctrl.playback_snapshot(ctx.player, ctx.store);
+            ctrl.window()
+                .panel_action(mount, revision, action, value, editor, Some(snapshot))
+        })
+    }
     pub fn invoke_plugin_widget_action(
         &mut self,
         plugin_id: &str,

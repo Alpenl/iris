@@ -509,7 +509,7 @@ l10n! {
     pub(in crate::ui), {
         ui_size_title => ("界面大小", "Interface Size");
         ui_size_hint => ("文字、图标和按钮一起变，不影响画面和字幕", "Text, icons and buttons resize together; video and subtitles stay unchanged");
-        sidebar_side_title => ("侧栏停靠位置", "Sidebar Dock Side");
+        sidebar_side_title => ("面板默认停靠侧", "Default Panel Side");
         sidebar_side_hint => ("全屏时将鼠标移到这一侧的屏幕边缘可展开侧栏，移回画面可收起", "Move the cursor to this screen edge in fullscreen to reveal the sidebar");
         windowed_edge_hover_sidebar_title => ("窗口边缘悬停展开侧栏", "Windowed Edge-Hover Sidebar");
         windowed_edge_hover_sidebar_hint => ("窗口模式下侧栏收起时，悬停侧栏边缘自动展开、移开自动收起（全屏默认已开启）", "Auto-reveal the collapsed sidebar when hovering its edge in windowed mode, and auto-hide on leave (always enabled in fullscreen)");
@@ -525,8 +525,8 @@ pub(in crate::ui) const fn side_options(loc: UiLocale) -> [(&'static str, Side);
 
 l10n! {
     pub(in crate::ui), {
-        sidebar_width_title => ("侧栏面板宽度", "Sidebar Width");
-        sidebar_width_hint => ("默认随窗口宽度自适应；可拖拽侧栏边缘手动调节，双击分隔边恢复自动", "Adapts automatically to window width; drag the sidebar edge to customize, or double-click the resize handle to restore Auto");
+        sidebar_width_title => ("面板默认宽度", "Default Panel Width");
+        sidebar_width_hint => ("文件目录和播放列表可分别拖动调节，双击分隔边恢复默认位置和尺寸", "Resize Files and Playlist independently. Double-click a divider to restore the default side and size.");
         sidebar_width_auto_label => ("自动", "Auto");
         sidebar_row_density_title => ("侧栏列表行高", "Sidebar List Height");
         sidebar_row_density_hint => ("在 2× 大封面视图（16:9 缩略图与双行标题）与 1× 紧凑单行列表之间切换", "Switch between 2× large cover rows (16:9 thumbnails and 2-line titles) and 1× compact single-line rows");

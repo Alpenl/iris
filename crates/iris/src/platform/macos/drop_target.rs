@@ -6,10 +6,9 @@
 //! original implementation so file drops (including sidebar queue targets)
 //! behave identically to upstream.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
-use std::rc::Rc;
 use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -19,30 +18,29 @@ use objc::declare::ClassDecl;
 use objc::runtime::{Class, Imp, Object, Sel, class_getInstanceMethod, method_setImplementation};
 use objc::{class, msg_send, sel, sel_impl};
 
-use crate::platform::{ExternalDropEvent, ExternalDropPayload, dropped_url_from_text};
+use crate::platform::{UrlDropEvent, dropped_url_from_text};
 
 use super::{ns_window, nsstring_to_string};
 
-const NSDRAG_OPERATION_COPY: usize = 2;
+// NSDragging.h defines NSDragOperationCopy as bit 0 (bit 1 means Link).
+const NSDRAG_OPERATION_COPY: usize = 1;
 const RETAIN_NONATOMIC: usize = 1;
 
-type DropCallback = Rc<RefCell<dyn FnMut(ExternalDropEvent)>>;
-
 struct DropContext {
-    callback: DropCallback,
+    callback: Box<dyn Fn(UrlDropEvent)>,
     url_hovering: Cell<bool>,
 }
 
 impl DropContext {
     fn set_hover(&self, active: bool) {
         if self.url_hovering.replace(active) != active {
-            (self.callback.borrow_mut())(ExternalDropEvent::Hover(active));
+            (self.callback)(UrlDropEvent::Hover(active));
         }
     }
 
     fn submit(&self, url: String) {
-        self.set_hover(false);
-        (self.callback.borrow_mut())(ExternalDropEvent::Drop(ExternalDropPayload::Url(url)));
+        self.url_hovering.set(false);
+        (self.callback)(UrlDropEvent::Drop(url));
     }
 }
 
@@ -128,7 +126,10 @@ fn extract_url(info: id) -> Option<String> {
             return None;
         }
         let filenames: id = msg_send![pb, propertyListForType: ns_type("NSFilenamesPboardType")];
-        if filenames != nil {
+        if filenames != nil && {
+            let array: BOOL = msg_send![filenames, isKindOfClass: class!(NSArray)];
+            array == YES
+        } {
             let count: usize = msg_send![filenames, count];
             if count > 0 {
                 return None;
@@ -156,8 +157,7 @@ type BoolDragImp = unsafe extern "C" fn(id, Sel, id) -> BOOL;
 type VoidDragImp = unsafe extern "C" fn(id, Sel, id);
 
 extern "C" fn dragging_entered(this: id, _: Sel, info: id) -> usize {
-    if extract_url(info).is_some() {
-        with_context(this, |ctx| ctx.set_hover(true));
+    if extract_url(info).is_some() && with_context(this, |ctx| ctx.set_hover(true)).is_some() {
         return NSDRAG_OPERATION_COPY;
     }
     with_context(this, |ctx| ctx.set_hover(false));
@@ -169,8 +169,7 @@ extern "C" fn dragging_entered(this: id, _: Sel, info: id) -> usize {
 }
 
 extern "C" fn dragging_updated(this: id, _: Sel, info: id) -> usize {
-    if extract_url(info).is_some() {
-        with_context(this, |ctx| ctx.set_hover(true));
+    if extract_url(info).is_some() && with_context(this, |ctx| ctx.set_hover(true)).is_some() {
         return NSDRAG_OPERATION_COPY;
     }
     with_context(this, |ctx| ctx.set_hover(false));
@@ -192,8 +191,9 @@ extern "C" fn dragging_exited(this: id, _: Sel, info: id) {
 }
 
 extern "C" fn perform_drag_operation(this: id, _: Sel, info: id) -> BOOL {
-    if let Some(url) = extract_url(info) {
-        with_context(this, |ctx| ctx.submit(url));
+    if let Some(url) = extract_url(info)
+        && with_context(this, |ctx| ctx.submit(url)).is_some()
+    {
         return YES;
     }
     let orig = ORIG_PERFORM.load(Ordering::Relaxed);
@@ -296,7 +296,7 @@ fn replace_methods_once() {
 
 pub(crate) fn install_external_drop_target(
     window: &gpui::Window,
-    on_event: impl Fn(ExternalDropEvent) + 'static,
+    on_event: impl Fn(UrlDropEvent) + 'static,
 ) {
     replace_methods_once();
     let Some(win) = ns_window(window) else { return };
@@ -304,7 +304,7 @@ pub(crate) fn install_external_drop_target(
         let holder: id = msg_send![holder_class(), alloc];
         let holder: id = msg_send![holder, init];
         let ctx: *mut c_void = Box::into_raw(Box::new(DropContext {
-            callback: Rc::new(RefCell::new(on_event)),
+            callback: Box::new(on_event),
             url_hovering: Cell::new(false),
         }))
         .cast();

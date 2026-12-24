@@ -19,7 +19,6 @@ use iris_base::rt::CancelToken;
 use iris_core::vault::CredentialVault;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -115,28 +114,19 @@ pub fn open_host_with_bundled_package(
     package_bytes: &[u8],
 ) -> Result<PluginHost, ErrorCode> {
     let resources = Resources::new()?;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(package_bytes))
-        .map_err(|_| ErrorCode::InvalidArgument)?;
-    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-    for name in ["plugin.json", "plugin.wasm"] {
-        let mut content = Vec::new();
-        archive
-            .by_name(name)
-            .map_err(|_| ErrorCode::InvalidArgument)?
-            .read_to_end(&mut content)
-            .map_err(|_| ErrorCode::IoError)?;
-        hash.update(&(name.len() as u64).to_le_bytes());
-        hash.update(name.as_bytes());
-        hash.update(&(content.len() as u64).to_le_bytes());
-        hash.update(&content);
-    }
-    let digest: [u8; 32] = hash
-        .finish()
-        .as_ref()
-        .try_into()
-        .map_err(|_| ErrorCode::Internal)?;
-    let index = BTreeMap::from([(plugin_id.to_owned(), digest)]);
-    let package = Package::from_zip(package_bytes, Provenance::Bundled(&index))?;
+    let package = Package::from_zip(package_bytes, Provenance::ArchiveCheck)?;
+    let digest = package.digest;
+    let index = BTreeMap::from([(
+        plugin_id.to_owned(),
+        crate::package::OfficialPin {
+            version: package.manifest.version.clone(),
+            content: digest,
+            archive: ring::digest::digest(&ring::digest::SHA256, package_bytes)
+                .as_ref()
+                .try_into()
+                .map_err(|_| ErrorCode::Internal)?,
+        },
+    )]);
     let mut installer = Installer::with_bundled(
         data_dir.join("packages"),
         data_dir.join("state"),

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/iris-mpv", "crates/iris-api", "crates/iris-base", "crates/iris-plugin-sdk", "crates/iris-plugin-guides", "crates/iris-plugin-webdav", "crates/iris-core", "crates/iris-updater", "crates/iris-plugin-host", "crates/iris-app", "crates/iris", "examples/plugins/watch-stats", "examples/plugins/virtual-audio", "examples/plugins/amber-dial-marks", "examples/plugins/subtitle-translator"]
+members = ["crates/iris-mpv", "crates/iris-api", "crates/iris-base", "crates/iris-plugin-sdk", "crates/iris-plugin-guides", "crates/iris-plugin-webdav", "crates/iris-core", "crates/iris-updater", "crates/iris-plugin-host", "crates/iris-app", "crates/iris", "examples/plugins/watch-stats", "examples/plugins/virtual-audio", "examples/plugins/amber-dial-marks", "examples/plugins/subtitle-translator", "examples/plugins/notes", "examples/plugins/text-preview", "examples/plugins/study", "examples/plugins/content-reader", "examples/plugins/video-discussion", "examples/plugins/notebook"]
 default-members = ["crates/iris"]
 
 [workspace.package]

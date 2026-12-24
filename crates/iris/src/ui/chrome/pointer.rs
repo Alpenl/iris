@@ -254,8 +254,8 @@ impl WindowShell {
     /// Returns the single active window-captured pointer drag (if any) across chrome,
     /// text inputs, plugin sliders, and viewport gestures.
     pub(in crate::ui) fn active_pointer_drag(&self) -> Option<ActivePointerDrag> {
-        if self.chrome.resizing_dir.is_some() {
-            Some(ActivePointerDrag::SidebarResize)
+        if self.panels.drag.is_some() {
+            Some(ActivePointerDrag::Panel)
         } else if self.overlays.info_drag.is_some() {
             Some(ActivePointerDrag::InfoCard)
         } else if self.text_inputs.is_dragging() {
@@ -280,7 +280,7 @@ impl WindowShell {
     /// slider, and custom workbench dial/range drags) on window blur or focus loss.
     pub(in crate::ui) fn cancel_all_pointer_drags(&mut self, cx: &mut Context<Self>) -> bool {
         self.cancel_edge_hover_dwell();
-        let mut cancelled = self.chrome.resizing_dir.take().is_some();
+        let mut cancelled = self.cancel_panel_drag();
         cancelled |= self.overlays.info_drag.take().is_some();
         cancelled |= self.chrome.scrub.cancel_active_drags();
         cancelled |= self.active_mut().clear_viewport_gestures();
@@ -639,26 +639,9 @@ impl WindowShell {
             self.arm_chrome_hide(cx);
         }
         match self.active_pointer_drag() {
-            Some(ActivePointerDrag::SidebarResize) => {
-                if let Some((start_x, start_w)) = self.chrome.resizing_dir {
-                    if ev.pressed_button == Some(MouseButton::Left) {
-                        let wb = self.app.workbench_mut().drag_sidebar_width(
-                            f32::from(ev.position.x),
-                            f32::from(window.viewport_size().width),
-                            start_x,
-                            start_w,
-                        );
-                        self.apply_workbench_changes(wb, None, cx);
-                    } else {
-                        self.chrome.resizing_dir = None;
-                        let wb = self.app.workbench_mut().commit_directory_width();
-                        self.apply_workbench_changes(wb, Some(window), cx);
-                        self.reconcile_dock_hover(window, cx);
-                        self.wake_cursor(cx);
-                        self.notify_ui(cx);
-                    }
-                }
-                return;
+            Some(ActivePointerDrag::Panel) => {
+                self.move_panel_drag(ev.position, window, false, cx);
+                cx.stop_propagation();
             }
             Some(ActivePointerDrag::InfoCard) => {
                 if let Some((start_mx, start_my, start_left, start_top)) = self.overlays.info_drag {
@@ -815,7 +798,13 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.handle_text_field_drag_up() {
+        if self.panels.drag.is_some() {
+            self.move_panel_drag(ev.position, window, true, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.handle_text_field_drag_up(ev.position, window, cx) {
+            self.notify_ui(cx);
             cx.stop_propagation();
         }
         if self.finish_plugin_slider_drag(Some(ev.position), window, cx) {
@@ -852,12 +841,6 @@ impl WindowShell {
             .detach();
         }
         if self.overlays.info_drag.take().is_some() {
-            self.wake_cursor(cx);
-            self.notify_ui(cx);
-        }
-        if self.chrome.resizing_dir.take().is_some() {
-            let wb = self.app.workbench_mut().commit_directory_width();
-            self.apply_workbench_changes(wb, Some(window), cx);
             self.wake_cursor(cx);
             self.notify_ui(cx);
         }

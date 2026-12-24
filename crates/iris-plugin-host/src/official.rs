@@ -2,9 +2,11 @@
 //! declare itself official. Bootstrap runs on the coordinator's disk worker.
 pub(crate) mod smoke;
 use super::{
-    installation::{Approval, InstallationEntry, Installed, Installer, PackageMetadata, Review},
+    installation::{
+        Approval, InstallationEntry, Installed, Installer, PackageMetadata, RecoveryPins, Review,
+    },
     json_error,
-    package::{Package, Provenance},
+    package::{OfficialPin, OfficialPins, Package, Provenance},
     services::Setup,
 };
 use iris_api::v2::ErrorCode;
@@ -29,6 +31,41 @@ const INDEX: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../Resources/Plugins/index.json"
 ));
+// Only the host build can authorize recovery archives. The release gate
+// regenerates this set from immutable, API-compatible distribution tags.
+const ROLLBACK_INDEX: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../Resources/PluginRollback.json"
+));
+
+pub(crate) fn recovery_pins() -> Result<RecoveryPins, ErrorCode> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RecoveryIndex {
+        schema: u32,
+        packages: Vec<Entry>,
+    }
+    let index: RecoveryIndex =
+        iris_core::bounded_json::decode(ROLLBACK_INDEX, 256 * 1024).map_err(json_error)?;
+    if index.schema != 1 {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    let mut pins = BTreeMap::new();
+    for entry in index.packages {
+        let pin = entry.pin()?;
+        if pins.insert((entry.id, pin.content), pin).is_some() {
+            return Err(ErrorCode::InvalidArgument);
+        }
+    }
+    if !["iris.guides", WEBDAV_PLUGIN_ID]
+        .iter()
+        .all(|id| pins.keys().any(|(key, _)| key == id))
+    {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    Ok(pins)
+}
+
 #[derive(Deserialize)]
 struct Index {
     schema: u32,
@@ -44,11 +81,24 @@ struct Entry {
     content_sha256: String,
 }
 
+impl Entry {
+    fn pin(&self) -> Result<OfficialPin, ErrorCode> {
+        if !matches!(self.id.as_str(), "iris.guides" | WEBDAV_PLUGIN_ID)
+            || self.file != format!("{}.irisplugin", self.id)
+            || self.version.is_empty()
+        {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        Ok(OfficialPin {
+            version: self.version.clone(),
+            archive: hex(&self.sha256)?,
+            content: hex(&self.content_sha256)?,
+        })
+    }
+}
+
 #[derive(Clone)]
 struct Pin {
-    sha256: [u8; 32],
-    content_sha256: [u8; 32],
-    version: String,
     bytes: Cow<'static, [u8]>,
     verified: Arc<OnceLock<([u8; 32], PackageMetadata)>>,
 }
@@ -70,7 +120,7 @@ pub(crate) struct BootstrapScan {
 
 #[derive(Clone)]
 pub(crate) struct Bootstrap {
-    pins: BTreeMap<String, [u8; 32]>,
+    pins: OfficialPins,
     entries: BTreeMap<String, Pin>,
 }
 impl Bootstrap {
@@ -88,20 +138,12 @@ impl Bootstrap {
                 WEBDAV_PLUGIN_ID => WEBDAV,
                 _ => return Err(ErrorCode::InvalidArgument),
             };
-            if entry.file != format!("{}.irisplugin", entry.id) || entry.version.is_empty() {
-                return Err(ErrorCode::InvalidArgument);
-            }
-            let sha256 = hex(&entry.sha256)?;
-            let content_sha256 = hex(&entry.content_sha256)?;
-            if pins.insert(entry.id.clone(), content_sha256).is_some() {
+            if pins.insert(entry.id.clone(), entry.pin()?).is_some() {
                 return Err(ErrorCode::InvalidArgument);
             }
             entries.insert(
                 entry.id,
                 Pin {
-                    sha256,
-                    content_sha256,
-                    version: entry.version,
                     bytes: Cow::Borrowed(raw),
                     verified: Arc::new(OnceLock::new()),
                 },
@@ -109,7 +151,7 @@ impl Bootstrap {
         }
         Ok(Self { pins, entries })
     }
-    pub(crate) fn pins(&self) -> BTreeMap<String, [u8; 32]> {
+    pub(crate) fn pins(&self) -> OfficialPins {
         self.pins.clone()
     }
     pub(crate) fn scan(
@@ -184,14 +226,8 @@ impl Bootstrap {
                 None,
             )
         } else {
-            if ring::digest::digest(&ring::digest::SHA256, bytes).as_ref() != pin.sha256 {
-                return Err(ErrorCode::Denied);
-            }
             let package = Package::from_zip(bytes, Provenance::Bundled(&self.pins))?;
-            if package.manifest.id != id
-                || package.digest != pin.content_sha256
-                || package.manifest.version != pin.version
-            {
+            if package.manifest.id != id {
                 return Err(ErrorCode::Denied);
             }
             let digest = package.digest;
@@ -218,6 +254,36 @@ impl Bootstrap {
             )?;
         setup.resources.telemetry.inc_manifest_reads();
         let previous = installer.record(id)?;
+        // A failed candidate stays suspended across rescans and restarts. Resume
+        // the rollback if the process stopped between failure and record commit.
+        if let Some(record) = previous.as_ref()
+            && installer.candidate_suspended(id, &record.installation_id)?
+        {
+            let recovered =
+                if record.commit_state == crate::installation::UpdateCommitState::PendingFirstUse {
+                    let restored = installer.rollback_failed_update(record)?;
+                    if restored.is_none() && record.digest != digest {
+                        return Err(ErrorCode::Denied);
+                    }
+                    restored
+                } else if record.digest != digest {
+                    Some(record.clone())
+                } else {
+                    None
+                };
+            if let Some(restored) = recovered {
+                let package = installer.verified_package(&restored)?;
+                let assets = package.assets();
+                return Ok(Ensured::Ready(
+                    Box::new(restored),
+                    PackageMetadata {
+                        manifest: Arc::new(package.manifest),
+                        workbench: package.workbench,
+                        assets,
+                    },
+                ));
+            }
+        }
         // An application update does not silently enlarge an existing grant.
         // Expanded official manifests route through explicit host review/approval.
         if let Some(p) = previous.as_ref()
@@ -268,16 +334,16 @@ impl Bootstrap {
                 // Verify the persisted object too; a missing/tampered package is
                 // surfaced, never silently trusted because the record matched.
                 if installer
-                    .verify_bundled_object(record, bytes, manifest)
-                    .is_ok()
+                    .root()
+                    .join("objects")
+                    .join(&record.object)
+                    .try_exists()
+                    .map_err(|_| ErrorCode::IoError)?
                 {
+                    installer.verify_bundled_object(record, bytes, manifest)?;
                     record.clone()
-                } else if installer.load(record).is_err() {
-                    // Reconstruct a missing immutable object. Existing corrupt
-                    // objects still fail Installer's collision verification.
-                    install_now(installer, parsed_package)?
                 } else {
-                    record.clone()
+                    install_now(installer, parsed_package)?
                 }
             }
             _ => install_now(installer, parsed_package)?,

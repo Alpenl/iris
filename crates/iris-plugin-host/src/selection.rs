@@ -1,14 +1,18 @@
 //! The host grants annotations only over an explicit current/selected media set.
+mod upload;
 use super::{
     instance::next_id,
     ledger::{Ledger, Reservation, Resource},
 };
+pub(crate) use crate::network::Snapshot;
 use iris_api::v2::{
     Capability, ErrorCode, Id, WireU64,
     enhance::{AnnotationEdit, AnnotationPage, ColorLabel, TimeMarker},
 };
 use iris_core::media_uri::MediaUri;
 use iris_core::store::{self, AnnotationError};
+pub(crate) use upload::Uploads;
+pub use upload::{SelectedFile, SelectionPicker};
 
 pub fn annotation_error_code(error: AnnotationError) -> ErrorCode {
     match error {

@@ -29,7 +29,6 @@ use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 use std::path::{Path, PathBuf};
 
 const AUDIO_CARD_W: f32 = 400.;
-const AUDIO_SUB_MAX_W: f32 = 760.;
 const AUDIO_SUB_BOTTOM_GAP: f32 = 24.;
 const AUDIO_SUB_EDGE_PAD: f32 = 16.;
 const MEDIA_ERROR_CARD_W: f32 = 420.;
@@ -54,6 +53,21 @@ const FILMSTRIP_BORDER_IDLE: f32 = 1.;
 // `start` moves. Keep identity tied to the media path instead.
 fn filmstrip_thumb_id(path: &Path) -> gpui::ElementId {
     stable_element_id("photo-filmstrip-thumb", path)
+}
+
+// Divide only the space left after laying out the wrapped cue. Audio has no
+// lower letterbox, so positions above 100% stay above the controls.
+fn audio_subtitle_spacing(position: i64) -> (f32, f32) {
+    let above = position.clamp(0, 100) as f32 / 100.;
+    (above, 1. - above)
+}
+
+#[test]
+fn audio_subtitle_tracks_the_available_height() {
+    assert_eq!(audio_subtitle_spacing(0), (0., 1.));
+    assert_eq!(audio_subtitle_spacing(50), (0.5, 0.5));
+    assert_eq!(audio_subtitle_spacing(100), (1., 0.));
+    assert_eq!(audio_subtitle_spacing(150), (1., 0.));
 }
 
 pub(super) fn render_audio_card(
@@ -166,18 +180,23 @@ pub(super) fn render_audio_card(
                 ),
         )
         .when_some(sub_text, |d, cue| {
+            let (above, below) = audio_subtitle_spacing(m.settings().sub_pos);
             d.child(
                 div()
                     .id("audio-subtitle-cue")
                     .absolute()
                     .left(px(AUDIO_SUB_EDGE_PAD))
                     .right(px(AUDIO_SUB_EDGE_PAD))
+                    .top(px(AUDIO_SUB_BOTTOM_GAP))
                     .bottom(px(bottom_clearance + AUDIO_SUB_BOTTOM_GAP))
                     .flex()
-                    .justify_center()
+                    .flex_col()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(div().flex_grow(above))
                     .child(
                         div()
-                            .max_w(px(AUDIO_SUB_MAX_W))
+                            .max_w(gpui::relative(1.))
                             .px(px(14.))
                             .py(px(8.))
                             .rounded(t.radius_md)
@@ -189,7 +208,8 @@ pub(super) fn render_audio_card(
                             .line_height(gpui::relative(1.4))
                             .text_color(t.text)
                             .child(cue),
-                    ),
+                    )
+                    .child(div().flex_grow(below)),
             )
         })
 }

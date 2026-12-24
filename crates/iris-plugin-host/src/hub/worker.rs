@@ -76,17 +76,27 @@ impl ScanState {
         };
     }
 
-    pub(super) fn mark_finished(&mut self) {
-        *self = match *self {
+    /// A completed disk scan can describe the installation before a retry,
+    /// rollback, confirmation, or replacement. Coalesce changes into one new scan.
+    pub(super) fn invalidate_running(&mut self) {
+        if let Self::Running { rescan_queued } = self {
+            *rescan_queued = true;
+        }
+    }
+
+    pub(super) fn finish_current(&mut self) -> bool {
+        if matches!(
+            self,
             Self::Running {
-                rescan_queued: true,
-            } => Self::Pending,
-            Self::Idle
-            | Self::Pending
-            | Self::Running {
-                rescan_queued: false,
-            } => Self::Idle,
-        };
+                rescan_queued: true
+            }
+        ) {
+            *self = Self::Pending;
+            false
+        } else {
+            *self = Self::Idle;
+            true
+        }
     }
 }
 pub(super) struct Worker {
@@ -553,6 +563,7 @@ impl Worker {
                     return;
                 }
             };
+            self.scan_state.invalidate_running();
             let commit_res = self
                 .plugins
                 .get(id)
@@ -819,6 +830,8 @@ impl Worker {
                     .revoke_installation(&record.installation_id);
 
                 if let Ok(Some(restored)) = self.config.installer.rollback_failed_update(&record) {
+                    self.scan_state.invalidate_running();
+                    let recovered_fault = self.installation_fault(&restored);
                     let restored_meta = self.config.installer.read_package_meta(&restored, None);
                     if let Some(meta) = &restored_meta {
                         self.shared.assets.insert(
@@ -842,7 +855,7 @@ impl Worker {
                         plugin.manifest = restored_meta.as_ref().map(|m| m.manifest.clone());
                         plugin.workbench = restored_meta.and_then(|m| m.workbench);
                         plugin.source_summaries = summaries;
-                        plugin.fault = FaultState::Clear;
+                        plugin.fault = recovered_fault;
                     }
                     self.config.runtime.resources.diagnostics.record_lifecycle(
                         id,
@@ -1395,7 +1408,6 @@ mod state_machine_tests {
     use iris_api::v2::{NetworkDeclaration, SourceEntrySummary};
     use iris_core::vault::CredentialVault;
     use std::io::{Cursor, Write};
-    use std::sync::atomic::AtomicBool;
 
     struct HubRig {
         root: PathBuf,
@@ -1555,8 +1567,7 @@ mod state_machine_tests {
                 .config
                 .installer
                 .read_package_meta(&installed, None);
-            self.worker
-                .apply_installed_record(&installed, meta, true, true);
+            self.worker.apply_installed_record(&installed, meta, true);
             installed
         }
 
@@ -1580,10 +1591,11 @@ mod state_machine_tests {
                 )
                 .unwrap();
             Arc::new(Binding {
+                uploads: control.uploads(),
                 installed: control.installed().clone(),
                 manifest: control.shared_manifest(),
                 workbench: control.shared_workbench(),
-                alive: AtomicBool::new(true),
+                revoked: CancelToken::default(),
                 _lease: lease,
             })
         }
@@ -1616,6 +1628,146 @@ mod state_machine_tests {
         .unwrap()
     }
 
+    fn review_github_version(rig: &mut HubRig, version: &str) -> Installed {
+        let manifest = serde_json::json!({
+            "id": "vendor.retry", "name": "Retry", "version": version,
+            "api_version": iris_api::PLUGIN_API_VERSION,
+            "protocol": 2, "abi": 2, "entry": "plugin.wasm"
+        });
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (path, data) in [
+            ("plugin.json", serde_json::to_vec(&manifest).unwrap()),
+            ("plugin.wasm", minimal_wasm()),
+        ] {
+            zip.start_file(path, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(&data).unwrap();
+        }
+        let source = crate::github::GithubSourceRecord {
+            owner: "owner".into(),
+            repo: "repo".into(),
+            auto_update: true,
+            pinned_tag: None,
+            release_tag: Some(format!("v{version}")),
+            archive_sha256: Some("a".repeat(64)),
+        };
+        let installer = &mut rig.worker.config.installer;
+        let review = Review::from_github(
+            zip.finish().unwrap().into_inner(),
+            source,
+            installer,
+            &rig.resources,
+            &CancelToken::new(),
+        )
+        .unwrap();
+        let keep = review.previous().is_some();
+        let record = review
+            .approve_with_cleanup(installer, BTreeSet::new(), keep, |_| {
+                panic!("unexpected purge")
+            })
+            .unwrap();
+        let meta = installer.read_package_meta(&record, None);
+        rig.worker.apply_installed_record(&record, meta, true);
+        record
+    }
+
+    #[test]
+    fn late_policy_result_never_replaces_rolled_back_bytes_or_newer_preferences() {
+        let mut rig = HubRig::new("late-policy");
+        let window = Id(1);
+        rig.open_window(window, Generation::default());
+        let good = review_github_version(&mut rig, "1.0.0");
+        let pending = review_github_version(&mut rig, "2.0.0");
+        let id = good.plugin_id.as_str();
+        let installer = rig.worker.config.installer.clone();
+        let late = installer
+            .update_github_policy(&pending, false, false)
+            .unwrap();
+        rig.worker
+            .handle_init_failure(id, InitFailureCause::WasmFault(ErrorCode::Timeout));
+        let restored = installer.record(id).unwrap().unwrap();
+        assert_eq!(restored.digest, good.digest);
+        assert!(!restored.github.as_ref().unwrap().auto_update);
+        rig.worker
+            .on_github_policy_updated(window, id, Ok(late.clone()));
+        let active = rig.worker.plugins[id].record.as_ref().unwrap();
+        assert_eq!(active, &restored);
+        assert_eq!(installer.load(active).unwrap().manifest.version, "1.0.0");
+        let latest = installer
+            .update_github_policy(&restored, true, false)
+            .unwrap();
+        rig.worker
+            .on_github_policy_updated(window, id, Ok(latest.clone()));
+        rig.worker.on_github_policy_updated(window, id, Ok(late));
+        assert_eq!(rig.worker.plugins[id].record.as_ref().unwrap(), &latest);
+    }
+
+    #[test]
+    fn scan_started_before_retry_cannot_replace_the_retried_installation() {
+        let mut rig = HubRig::new("late-scan");
+        let window = Id(1);
+        rig.open_window(window, Generation::default());
+        review_github_version(&mut rig, "1.0.0");
+        let pending = review_github_version(&mut rig, "2.0.0");
+        let id = pending.plugin_id.as_str();
+        rig.worker
+            .handle_init_failure(id, InitFailureCause::WasmFault(ErrorCode::Timeout));
+        let reviewed = review_github_version(&mut rig, "2.0.0");
+        assert_eq!(reviewed.digest, pending.digest);
+        let installer = rig.worker.config.installer.clone();
+        assert!(rig.worker.plugins[id].fault.is_suspended());
+        let scan = || {
+            Work::Scanned(Ok(crate::official::BootstrapScan {
+                entries: installer.entries().unwrap(),
+                pending_reviews: Vec::new(),
+            }))
+        };
+        rig.worker.scan_state.mark_started();
+        let late = scan();
+        rig.worker.command(crate::hub::Command::RetrySuspended {
+            window,
+            plugin: id.to_owned(),
+        });
+        rig.worker.completed(late);
+        assert!(rig.worker.scan_state.should_start());
+        rig.worker.scan_state.mark_started();
+        rig.worker.completed(scan());
+        let plugin = &rig.worker.plugins[id];
+        assert!(!plugin.fault.is_suspended());
+        assert!(plugin.windows.want.contains(&window));
+        let active = plugin.record.as_ref().unwrap();
+        assert_eq!(active, &reviewed);
+        assert_eq!(installer.load(active).unwrap().digest, pending.digest);
+        assert_eq!(rig.worker.scan_state, ScanState::Idle);
+    }
+
+    #[test]
+    fn applying_a_reviewed_suspended_build_preserves_fault_until_retry() {
+        let mut rig = HubRig::new("apply-suspended");
+        let id = "vendor.suspended";
+        let rec = rig.install_plugin(id, Some(&minimal_wasm()), &[]);
+        let installer = &rig.worker.config.installer;
+        let meta = installer.read_package_meta(&rec, None).unwrap();
+        rig.worker
+            .fault_store
+            .record_init_failure(
+                &rec.installation_id,
+                Some(&meta.manifest.version),
+                rec.digest,
+                InitFailureCause::WasmFault(ErrorCode::Timeout),
+                true,
+            )
+            .unwrap();
+        assert!(rig.worker.apply_installed_record(&rec, Some(meta), false));
+        assert!(rig.worker.plugins[id].fault.is_suspended());
+        assert!(!rig.worker.plugins[id].restart);
+        rig.worker.publish();
+        assert_eq!(
+            rig.worker.last_published.plugins[0].status,
+            PluginStatus::FaultSuspended
+        );
+    }
+
     #[test]
     fn catalog_publish_derives_loading_declarative_and_reaped_states_without_drift() {
         let mut rig = HubRig::new("a2-drift");
@@ -1636,13 +1788,15 @@ mod state_machine_tests {
         //    and publish() must reap a quiescent stopped control before deriving states.
         let mut decl_control = rig.load_control_sync(&decl);
         let decl_binding = rig.make_binding(&decl_control);
+        let request = CancelToken::default();
+        decl_binding.link_request(&request).unwrap();
         decl_control.stop();
         assert!(decl_control.is_quiescent());
         {
             let p = rig.worker.plugins.get_mut("vendor.decl").unwrap();
             p.runtime = RuntimeSlot::Running(Box::new(RunningRuntime {
                 control: decl_control,
-                binding: Some(decl_binding),
+                binding: Some(decl_binding.clone()),
                 sources: None,
                 init_confirmed: true,
                 standby: StandbyState::Active,
@@ -1658,6 +1812,14 @@ mod state_machine_tests {
             rig.worker.plugins["vendor.decl"].is_idle(),
             "publish() must reap quiescent stopped control before deriving states"
         );
+        assert!(!decl_binding.is_live());
+        assert!(request.is_cancelled());
+        let late = CancelToken::default();
+        assert_eq!(
+            decl_binding.link_request(&late),
+            Err(ErrorCode::StaleHandle)
+        );
+        assert!(late.is_cancelled());
         let decl_info = rig
             .worker
             .last_published
@@ -1886,10 +2048,11 @@ mod state_machine_tests {
         rec.commit_state = UpdateCommitState::PendingFirstUse;
         rig.worker.plugins.get_mut("vendor.org").unwrap().record = Ok(rec.clone());
         let pending_binding = Arc::new(Binding {
+            uploads: Default::default(),
             installed: rec.clone(),
             manifest: rig.worker.plugins["vendor.org"].manifest.clone().unwrap(),
             workbench: None,
-            alive: AtomicBool::new(true),
+            revoked: CancelToken::default(),
             _lease: rig
                 .resources
                 .ledger

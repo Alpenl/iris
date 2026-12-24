@@ -83,6 +83,7 @@ struct MockAppSession {
     private_identity: bool,
     has_scoped: bool,
     async_pause: bool,
+    fail_speed_submit: bool,
     photo_background: iris_core::photo::PhotoBackground,
     commands: Vec<String>,
     trace: Rc<RefCell<Vec<&'static str>>>,
@@ -109,6 +110,7 @@ impl MockAppSession {
             private_identity: false,
             has_scoped: false,
             async_pause: false,
+            fail_speed_submit: false,
             photo_background: iris_core::photo::PhotoBackground::default(),
             commands: Vec::new(),
             trace,
@@ -216,6 +218,9 @@ impl SessionPort for MockAppSession {
         let tag = match &command {
             Command::SetSpeed(sp) => {
                 self.state.speed = *sp;
+                if self.fail_speed_submit {
+                    anyhow::bail!("speed submission failed after cache update");
+                }
                 format!("SetSpeed({sp:.2})")
             }
             Command::SetAspect(asp) => {

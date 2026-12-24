@@ -491,7 +491,7 @@ impl PluginController {
 
     pub(crate) fn resolve_source_item<P: SessionPort>(
         &mut self,
-        ctx: PluginContext<'_, P>,
+        mut ctx: PluginContext<'_, P>,
         params: ResolveEntryParams<'_>,
         row: Option<Box<MediaUri>>,
         start: Option<PlaybackStart>,
@@ -532,12 +532,12 @@ impl PluginController {
             }
         }
         intent.origin = super::PlaybackOrigin::Selection { row, details };
-        self.resolve_in_folder_with_intent(ctx, params, folder, intent, now)
+        self.resolve_in_folder_with_intent(&mut ctx, params, folder, intent, now)
     }
 
     pub(crate) fn resolve_in_folder_with_intent<P: SessionPort>(
         &mut self,
-        mut ctx: PluginContext<'_, P>,
+        ctx: &mut PluginContext<'_, P>,
         params: ResolveEntryParams<'_>,
         folder_id: Option<String>,
         mut intent: ResolveIntent,
@@ -608,7 +608,7 @@ impl PluginController {
             intent.entry_variants.clone_from(&entry.variants);
         }
         if !self.window.is_ready(plugin_id) && self.can_lazy_wake_media_source(plugin_id) {
-            if !self.prepare_resolve_media(&mut ctx, &mut out) {
+            if !self.prepare_resolve_media(ctx, &mut out) {
                 out.effects.push(PluginSideEffect::MediaLoadCancelled);
                 return out;
             }
@@ -658,7 +658,7 @@ impl PluginController {
             out.effects.push(PluginSideEffect::MediaLoadCancelled);
             return out;
         }
-        if !self.prepare_resolve_media(&mut ctx, &mut out) {
+        if !self.prepare_resolve_media(ctx, &mut out) {
             out.effects.push(PluginSideEffect::MediaLoadCancelled);
             return out;
         }
@@ -763,7 +763,7 @@ impl PluginController {
 
     pub fn switch_stream_variant<P: SessionPort>(
         &mut self,
-        ctx: PluginContext<'_, P>,
+        mut ctx: PluginContext<'_, P>,
         variant_id: &str,
         now: Instant,
     ) -> Option<PluginBatchOutcome> {
@@ -801,7 +801,7 @@ impl PluginController {
         };
         let title = ctx.player.current_title().map(str::to_owned);
         Some(self.resolve_in_folder_with_intent(
-            ctx,
+            &mut ctx,
             ResolveEntryParams {
                 plugin_id: &plugin_id,
                 source_id: &source_id,
@@ -840,7 +840,7 @@ impl PluginController {
 
     pub(crate) fn retry_stream<P: SessionPort>(
         &mut self,
-        ctx: PluginContext<'_, P>,
+        mut ctx: PluginContext<'_, P>,
         now: Instant,
     ) -> Option<PluginBatchOutcome> {
         if !self.can_retry_stream() {
@@ -849,7 +849,7 @@ impl PluginController {
         }
         let request = self.stream.retry.take()?;
         Some(self.resolve_in_folder_with_intent(
-            ctx,
+            &mut ctx,
             ResolveEntryParams {
                 plugin_id: &request.plugin_id,
                 source_id: &request.source_id,
@@ -931,7 +931,7 @@ impl PluginController {
 
     fn resolve_occurrence<P: SessionPort>(
         &mut self,
-        ctx: PluginContext<'_, P>,
+        mut ctx: PluginContext<'_, P>,
         index: usize,
         shuffle: crate::state_util::ShufflePlan,
         now: Instant,
@@ -958,7 +958,7 @@ impl PluginController {
             entry_variants: item.variants,
         };
         self.resolve_in_folder_with_intent(
-            ctx,
+            &mut ctx,
             ResolveEntryParams {
                 plugin_id: &binding.installed.plugin_id,
                 source_id: &item.source_id,
@@ -1004,13 +1004,7 @@ impl PluginController {
             origin: super::PlaybackOrigin::Group(Box::new(group)),
         };
         self.resolve_in_folder_with_intent(
-            PluginContext {
-                player: ctx.player,
-                store: ctx.store,
-                settings: ctx.settings,
-                active_source: ctx.active_source,
-                ownership: ctx.ownership.as_deref_mut(),
-            },
+            ctx,
             ResolveEntryParams {
                 plugin_id: &plugin,
                 source_id: &item.source_id,

@@ -1,0 +1,448 @@
+//! A preview is a projection of an editor revision. No HTML, external links or
+//! user-provided paths are passed to GPUI's image or URL handlers.
+use super::*;
+use crate::ui::kit::{
+    text_buffer::markdown::{Align, Picture},
+    text_field::NoteFrame,
+};
+use gpui::{FontStyle, FontWeight, HighlightStyle, InteractiveText, StyledImage, StyledText};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use std::cell::RefCell;
+
+#[derive(Default)]
+pub(super) struct Preview {
+    pub show: bool,
+    cache: RefCell<Option<(u64, Vec<Block>)>>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Style {
+    strike: bool,
+    strong: bool,
+    italic: bool,
+    code: bool,
+    link: bool,
+}
+
+#[derive(Default)]
+struct Block {
+    text: String,
+    cells: Vec<Block>,
+    heading: u8,
+    quote: bool,
+    code: bool,
+    styles: Vec<(Range<usize>, Style)>,
+    links: Vec<(Range<usize>, u64, Option<String>)>,
+    image: Option<(std::path::PathBuf, String)>,
+    picture: Picture,
+}
+impl Block {
+    fn push(&mut self, text: &str, style: Style) {
+        if text.is_empty() {
+            return;
+        }
+        let start = self.text.len();
+        self.text.push_str(text);
+        self.styles.push((start..self.text.len(), style));
+    }
+}
+
+use crate::ui::kit::text_buffer::markdown::{time_link, valid_digest};
+fn parse(text: &str, timed: bool, dir: Option<&std::path::Path>) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut current = Block::default();
+    let mut style = Style::default();
+    let mut stack = Vec::new();
+    let mut lists: Vec<Option<u64>> = Vec::new();
+    let mut quote = 0_usize;
+    let mut link = None;
+    let mut table: Option<Vec<Block>> = None;
+    let mut head = false;
+    let mut images = 0;
+    let mut in_image = false;
+    let flush = |out: &mut Vec<Block>, b: &mut Block| {
+        if !b.text.is_empty() || b.image.is_some() {
+            out.push(std::mem::take(b))
+        }
+    };
+    for (index, event) in Parser::new_ext(
+        text,
+        Options::ENABLE_TASKLISTS
+            | Options::ENABLE_TABLES
+            | Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_MATH,
+    )
+    .enumerate()
+    {
+        if index > 16384 || blocks.len() >= 1024 || stack.len() > 48 {
+            return vec![Block {
+                text: "预览内容过多，请切回原文或拆分笔记".into(),
+                ..Default::default()
+            }];
+        }
+        match event {
+            Event::Start(tag) => {
+                stack.push(style);
+                match tag {
+                    Tag::Heading { level, .. } => {
+                        flush(&mut blocks, &mut current);
+                        current.heading = level as u8;
+                        style.strong = true;
+                    }
+                    Tag::BlockQuote(_) => {
+                        flush(&mut blocks, &mut current);
+                        quote += 1;
+                    }
+                    Tag::List(start) => {
+                        flush(&mut blocks, &mut current);
+                        lists.push(start);
+                    }
+                    Tag::Item => {
+                        flush(&mut blocks, &mut current);
+                        let mut prefix = "   ".repeat(lists.len().saturating_sub(1));
+                        if let Some(Some(n)) = lists.last_mut() {
+                            prefix += &format!("{}. ", *n);
+                            *n = n.saturating_add(1)
+                        } else {
+                            prefix += "• ";
+                        }
+                        current.push(&prefix, style);
+                    }
+                    Tag::Strikethrough => style.strike = true,
+                    Tag::TableHead | Tag::TableRow => {
+                        flush(&mut blocks, &mut current);
+                        head = matches!(tag, Tag::TableHead);
+                        table = Some(vec![]);
+                    }
+                    Tag::Strong => style.strong = true,
+                    Tag::Emphasis => style.italic = true,
+                    Tag::CodeBlock(_) => {
+                        flush(&mut blocks, &mut current);
+                        style.code = true;
+                        current.code = true;
+                    }
+                    Tag::Link { dest_url, .. } if timed && !in_image => {
+                        if let Some((ms, key)) = time_link(&dest_url) {
+                            link = Some((current.text.len(), ms, key));
+                            style.link = true;
+                        }
+                    }
+                    Tag::Image { .. } if table.is_some() => {
+                        in_image = true;
+                        current.push("▧ ", style);
+                    }
+                    Tag::Image {
+                        dest_url, title, ..
+                    } => {
+                        if current.text.ends_with('\n') {
+                            current.text.pop();
+                            current.styles.pop();
+                        }
+                        flush(&mut blocks, &mut current);
+                        link = None;
+                        in_image = true;
+                        if images < 16
+                            && let Some(id) = dest_url
+                                .strip_prefix("attachment:")
+                                .filter(|s| valid_digest(s))
+                            && let Some(dir) = dir
+                            && let Some(picture) = Picture::parse(&title)
+                        {
+                            current.picture = picture;
+                            current.image = Some((dir.to_path_buf(), id.to_owned()));
+                            images += 1;
+                        } else {
+                            current.push("〔图片不可用〕", style);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(end) => {
+                current.quote |= quote > 0;
+                match end {
+                    TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::CodeBlock | TagEnd::Item => {
+                        flush(&mut blocks, &mut current)
+                    }
+                    TagEnd::List(_) => {
+                        flush(&mut blocks, &mut current);
+                        lists.pop();
+                    }
+                    TagEnd::BlockQuote(_) => {
+                        flush(&mut blocks, &mut current);
+                        quote = quote.saturating_sub(1);
+                    }
+                    TagEnd::Link => {
+                        if let Some((start, ms, key)) = link.take()
+                            && start < current.text.len()
+                        {
+                            current.links.push((start..current.text.len(), ms, key));
+                        }
+                    }
+                    TagEnd::TableCell => {
+                        if let Some(cells) = &mut table {
+                            cells.push(std::mem::take(&mut current));
+                        }
+                    }
+                    TagEnd::TableHead | TagEnd::TableRow => {
+                        blocks.push(Block {
+                            cells: table.take().unwrap_or_default(),
+                            heading: if head { 4 } else { 0 },
+                            ..Default::default()
+                        });
+                    }
+                    TagEnd::Image => {
+                        in_image = false;
+                        if table.is_none() {
+                            flush(&mut blocks, &mut current);
+                        }
+                    }
+                    _ => {}
+                }
+                style = stack.pop().unwrap_or_default();
+            }
+            Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => {
+                if current.image.is_none() || s.as_ref() != "视频帧" {
+                    current.push(&s, style);
+                }
+            }
+            Event::Code(s) | Event::InlineMath(s) | Event::DisplayMath(s) => current.push(
+                &s,
+                Style {
+                    code: true,
+                    ..style
+                },
+            ),
+            Event::SoftBreak | Event::HardBreak => {
+                if !current.text.is_empty() {
+                    current.push("\n", style)
+                }
+            }
+            Event::TaskListMarker(done) => current.push(if done { "☑ " } else { "☐ " }, style),
+            Event::Rule => {
+                flush(&mut blocks, &mut current);
+                current.push("────────", style);
+                flush(&mut blocks, &mut current);
+            }
+            _ => {}
+        }
+    }
+    flush(&mut blocks, &mut current);
+    blocks
+}
+
+pub(super) fn render(
+    model: &Entity<WindowShell>,
+    d: &Document,
+    width: f32,
+    cx: &App,
+) -> AnyElement {
+    let shell = model.read(cx);
+    let t = ThemeTokens::of(cx);
+    let session = d.info.id;
+    let revision = d.revision(shell);
+    let mut cache = d.preview.cache.borrow_mut();
+    if cache.as_ref().is_none_or(|(r, _)| *r != revision) {
+        let dir = notebook::asset_dir(shell, d);
+        let source = shell.text_inputs.form_fields[&d.key].text();
+        *cache = Some((
+            revision,
+            parse(
+                source,
+                d.info.markdown.is_some_and(|m| m.time_links),
+                dir.as_deref(),
+            ),
+        ));
+    }
+    let blocks = &cache.as_ref().unwrap().1;
+    let mut body = vstack(7.)
+        .h_full()
+        .id(("markdown", session.0))
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .px(px(8.))
+        .py(px(6.))
+        .overflow_y_scroll()
+        .when(blocks.is_empty(), |s| {
+            s.text_color(t.text_dim).child("暂无内容")
+        });
+    let rich_text = |b: &Block, i: usize, col: usize| {
+        let styled =
+            StyledText::new(b.text.clone()).with_highlights(b.styles.iter().map(|(r, s)| {
+                (
+                    r.clone(),
+                    HighlightStyle {
+                        strikethrough: s.strike.then_some(gpui::StrikethroughStyle {
+                            thickness: px(1.),
+                            color: None,
+                        }),
+                        font_weight: s.strong.then_some(FontWeight::BOLD),
+                        font_style: s.italic.then_some(FontStyle::Italic),
+                        color: s.link.then_some(t.accent.into()),
+                        background_color: s.code.then_some(t.hover.into()),
+                        ..Default::default()
+                    },
+                )
+            }));
+        if b.links.is_empty() {
+            styled.into_any_element()
+        } else {
+            let weak = model.downgrade();
+            let links = b.links.clone();
+            let ranges = links.iter().map(|l| l.0.clone()).collect();
+            InteractiveText::new(format!("md-link-{}-{i}-{col}", session.0), styled)
+                .on_click(ranges, move |i, _, app| {
+                    let Some((_, ms, key)) = links.get(i) else {
+                        return;
+                    };
+                    let _ = weak.update(app, |shell, cx| {
+                        if shell
+                            .panels
+                            .docs
+                            .get(&session)
+                            .is_some_and(|d| d.revision(shell) == revision)
+                        {
+                            shell.note_seek(session, *ms, key.as_deref(), cx);
+                        }
+                    });
+                })
+                .into_any_element()
+        }
+    };
+    for (i, b) in blocks.iter().enumerate() {
+        if !b.cells.is_empty() {
+            let mut row = hstack(1.).w_full().min_w_0().flex_none().bg(t.hover);
+            for (col, cell) in b.cells.iter().enumerate() {
+                row = row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .p(px(5.))
+                        .bg(if b.heading > 0 {
+                            t.selected
+                        } else {
+                            t.window_bg
+                        })
+                        .child(rich_text(cell, i, col)),
+                );
+            }
+            body = body.child(row);
+            continue;
+        }
+        let text = rich_text(b, i, 0);
+        if let Some((dir, digest)) = &b.image {
+            let scale = b.picture.percent as f32 / 100.;
+            let key = (dir.clone(), digest.clone(), b.picture.crop);
+            let image = gpui::img(move |w: &mut Window, cx: &mut App| {
+                w.use_asset::<NoteFrame>(&key, cx).map(|img| {
+                    img.ok_or_else(|| gpui::ImageCacheError::Asset("Frame unavailable".into()))
+                })
+            })
+            .with_fallback(|| div().child("图片不可用").into_any_element())
+            .object_fit(gpui::ObjectFit::Contain)
+            .w_full()
+            .rounded(px(6.))
+            .h(px((((width - 16.) * 0.5625).max(1.)
+                * b.picture.crop.ratio())
+            .min(480.)
+                * scale));
+            body = body.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_none()
+                    .when(b.picture.align == Align::Center, |d| d.justify_center())
+                    .when(b.picture.align == Align::Right, |d| d.justify_end())
+                    .child(
+                        vstack(4.)
+                            .w(gpui::relative(scale))
+                            .min_w_0()
+                            .child(image)
+                            .text_center()
+                            .text_size(t.text_sm)
+                            .text_color(t.text_dim)
+                            .when(!b.text.is_empty(), |d| d.child(text)),
+                    ),
+            );
+            continue;
+        }
+        let font = match b.heading {
+            1 => t.text_lg + px(6.),
+            2 => t.text_lg + px(3.),
+            3.. => t.text_lg,
+            _ => t.text_md,
+        };
+        body = body.child(
+            vstack(4.)
+                .w_full()
+                .min_w_0()
+                .flex_none()
+                .text_size(font)
+                .line_height(font * 1.5)
+                .when(b.quote, |s| {
+                    s.pl(px(9.))
+                        .border_l_1()
+                        .border_color(t.text_faint)
+                        .text_color(t.text_muted)
+                })
+                .when(b.code, |s| s.p(px(7.)).bg(t.hover).rounded(t.radius_sm))
+                .child(text),
+        );
+    }
+    body.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn table_preserves_time_links_and_image_labels() {
+        let blocks = parse(
+            "| 时间 | 帧 |\n|---|---|\n| [回看](#t=123) | ![图](file:///x) |",
+            true,
+            None,
+        );
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1].cells[0].links[0].1, 123);
+        assert_eq!(blocks[1].cells[1].text, "▧ 图");
+    }
+    #[test]
+    fn table_and_strike_preview() {
+        let blocks = parse("| A | B |\n|---|---|\n| 一 | 二 |\n\n~~删除~~", false, None);
+        assert_eq!(
+            blocks[0]
+                .cells
+                .iter()
+                .map(|b| b.text.as_str())
+                .collect::<Vec<_>>(),
+            ["A", "B"]
+        );
+        assert_eq!(
+            blocks[1]
+                .cells
+                .iter()
+                .map(|b| b.text.as_str())
+                .collect::<Vec<_>>(),
+            ["一", "二"]
+        );
+        assert!(blocks[2].styles[0].1.strike);
+    }
+    #[test]
+    fn syntax_links_and_unsafe_images() {
+        let blocks = parse(
+            "# 主题\n\n> **粗体** *细节*\n\n- [x] [跳转](#t=123)\n\n`[字](#t=1)`\n\n![a](file:///private)\n\n```rs\nfn main() {}\n```",
+            true,
+            None,
+        );
+        assert_eq!(blocks[0].heading, 1);
+        assert!(blocks[1].quote && blocks[1].styles.iter().any(|s| s.1.strong));
+        assert!(blocks.iter().any(|b| b.code));
+        assert_eq!(blocks.iter().flat_map(|b| &b.links).count(), 1);
+        assert!(blocks.iter().all(|b| b.image.is_none()));
+        assert!(time_link("#t=-1").is_none());
+        assert!(time_link("#t=5&media=foo").is_none());
+        assert!(parse("[跳转](#t=1)", false, None)[0].links.is_empty());
+        assert!(!valid_digest(&"../".repeat(24)));
+    }
+}
