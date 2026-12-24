@@ -59,7 +59,7 @@ pub(crate) mod window_manager;
 mod workbench_ctrl;
 pub(in crate::ui) mod workbench_view;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -193,6 +193,7 @@ pub(in crate::ui) struct WindowShell {
     native_always_on_top: bool,
     macos_floating_grace_pending: bool,
     cursor_hidden: bool,
+    external_drop_hover: bool,
     last_macos_traffic_lights: Cell<Option<(bool, bool, f32)>>,
     media_keys: Option<MediaKeyBridge>,
     memory_flush_task: Option<Task<()>>,
@@ -885,6 +886,7 @@ impl WindowShell {
             native_always_on_top: initial_native_always_on_top,
             macos_floating_grace_pending,
             cursor_hidden: false,
+            external_drop_hover: false,
             last_macos_traffic_lights: Cell::new(initial_macos_traffic_lights),
             media_keys,
             memory_flush_task: None,
@@ -911,6 +913,60 @@ impl WindowShell {
         cx.defer(move |cx| {
             WindowManager::route_open_paths_from_window(wid, OpenOrigin::DropOnWindow, dropped, cx);
         });
+    }
+
+    /// Native drop events from the platform target that also understands URL
+    /// payloads (browser image/link drags). Files keep the GPUI-equivalent
+    /// routing; URLs reuse the Open URL path and open in the dropped-on window
+    /// unless that window is occupied, in which case routing cascades a window.
+    pub(in crate::ui) fn on_external_drop(
+        &mut self,
+        event: platform::ExternalDropEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            platform::ExternalDropEvent::Hover(active) => {
+                if self.external_drop_hover != active {
+                    self.external_drop_hover = active;
+                    cx.notify();
+                }
+            }
+            platform::ExternalDropEvent::Drop(payload) => {
+                if self.external_drop_hover {
+                    self.external_drop_hover = false;
+                    cx.notify();
+                }
+                if self.has_active_modal() {
+                    return;
+                }
+                window.activate_window();
+                cx.activate(true);
+                let wid = self.window_id;
+                cx.defer(move |cx| {
+                    payload.dispatch(
+                        cx,
+                        |paths, cx| {
+                            WindowManager::route_open_paths_from_window(
+                                wid,
+                                OpenOrigin::DropOnWindow,
+                                paths,
+                                cx,
+                            );
+                        },
+                        |url, cx| {
+                            WindowManager::route_open_media_uri_from_window(
+                                wid,
+                                OpenOrigin::DropOnWindow,
+                                MediaUri::HttpUrl(url),
+                                None,
+                                cx,
+                            );
+                        },
+                    );
+                });
+            }
+        }
     }
 
     pub(super) fn handle_platform_media_key(&mut self, key: MediaKey, cx: &mut Context<Self>) {
@@ -1623,6 +1679,20 @@ impl IrisWindow {
         let model = cx.new(|cx| WindowShell::new_with_mode(init, window_handle, window, cx));
         let root_view = cx.weak_entity();
         model.update(cx, |m, _| m.root_view = Some(root_view));
+        // Native URL drop support for browser image/link drags. Local file drags
+        // keep GPUI's built-in file pipeline (including sidebar queue targets).
+        let drop_model = model.downgrade();
+        let drop_window = RefCell::new(window.to_async(cx));
+        platform::install_external_drop_target(window, move |event| {
+            let Ok(mut window_ctx) = drop_window.try_borrow_mut() else {
+                return;
+            };
+            let _ = window_ctx.update(|window, cx| {
+                if let Some(model) = drop_model.upgrade() {
+                    model.update(cx, |shell, cx| shell.on_external_drop(event, window, cx));
+                }
+            });
+        });
         let appearance_subscription = cx.observe_window_appearance(window, |this, window, cx| {
             this.last_window_dark = None;
             if !platform::IS_MACOS {
@@ -1852,21 +1922,23 @@ impl Render for IrisWindow {
         }
         let show_overlay_tb = m.show_overlay_titlebar();
         let show_app_menu = m.app_menu_visible();
-        let show_drop_overlay = has_active_drag && !m.has_active_modal();
-        let drop_label = if m.docked_sidebar_open() || m.floating_sidebar_open() {
-            m.ui_locale().pick(
-                "拖到播放列表加入队列，拖到画面打开文件",
-                "Drop on Playlist to queue or on the picture to open",
-            )
-        } else if m.app.window_occupancy().is_protected() {
-            m.ui_locale().pick(
-                "松开以在新窗口打开媒体，或加载字幕",
-                "Drop to Open Media in New Window or Load Subtitles",
-            )
-        } else {
-            m.ui_locale()
-                .pick("松开以打开媒体或字幕", "Drop to Open Media or Subtitles")
-        };
+        let external_drop_hover = m.external_drop_hover;
+        let show_drop_overlay = (has_active_drag || external_drop_hover) && !m.has_active_modal();
+        let drop_label =
+            if has_active_drag && (m.docked_sidebar_open() || m.floating_sidebar_open()) {
+                m.ui_locale().pick(
+                    "拖到播放列表加入队列，拖到画面打开文件",
+                    "Drop on Playlist to queue or on the picture to open",
+                )
+            } else if m.app.window_occupancy().is_protected() {
+                m.ui_locale().pick(
+                    "松开以在新窗口打开媒体，或加载字幕",
+                    "Drop to Open Media in New Window or Load Subtitles",
+                )
+            } else {
+                m.ui_locale()
+                    .pick("松开以打开媒体或字幕", "Drop to Open Media or Subtitles")
+            };
 
         let root = div()
             .id("root")
@@ -2154,7 +2226,7 @@ impl Render for IrisWindow {
                         .border_2()
                         .border_color(t.accent)
                         .bg(tint)
-                        .opacity(0.)
+                        .opacity(if external_drop_hover { 1. } else { 0. })
                         .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(1.))
                         .child(
                             div()

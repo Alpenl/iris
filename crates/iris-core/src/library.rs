@@ -126,13 +126,28 @@ pub fn kind_of(path: &Path) -> Option<Kind> {
     kind_of_ext_bytes(ext.as_bytes())
 }
 
+/// Returns the media kind implied by the URL path, or `None` when the final
+/// segment has no recognized media extension. Query strings, fragments and
+/// playlist titles never participate. Callers opening an ambiguous remote URL
+/// may inspect the response before falling back to [`Kind::Video`].
+pub fn stream_kind_hint(url: &url::Url) -> Option<Kind> {
+    let segment = url
+        .path_segments()
+        .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))?;
+    kind_of(Path::new(segment)).or_else(|| {
+        let ext = Path::new(segment).extension()?.to_str()?;
+        (ext.eq_ignore_ascii_case("m3u")
+            || ext.eq_ignore_ascii_case("m3u8")
+            || ext.eq_ignore_ascii_case("mpd"))
+        .then_some(Kind::Video)
+    })
+}
+
 /// Stream classification uses only the URL path. A playlist title, query
-/// string or fragment can contain unrelated file names.
+/// string or fragment can contain unrelated file names. Unknown extensions
+/// default to video.
 pub fn stream_kind(url: &url::Url) -> Kind {
-    url.path_segments()
-        .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
-        .and_then(|segment| kind_of(Path::new(segment)))
-        .unwrap_or(Kind::Video)
+    stream_kind_hint(url).unwrap_or(Kind::Video)
 }
 
 fn meta_size_and_mtime(meta: Option<std::fs::Metadata>) -> (u64, u64) {
@@ -921,7 +936,7 @@ mod tests {
     use super::{
         AUDIO_EXT, Entry, Kind, PHOTO_EXT, SortBy, SortOrder, VIDEO_EXT, is_slow_network_path,
         is_subtitle, kind_of, media_extensions, natural_cmp, safe_resolve_path, scan_dir_with_mode,
-        sort_entries,
+        sort_entries, stream_kind, stream_kind_hint,
     };
     use crate::test_util::TestDir;
     use std::cmp::Ordering::{Equal, Greater, Less};
@@ -943,6 +958,35 @@ mod tests {
             sorted(&["IMG_0010.HEIC", "IMG_9.heic", "img_0002.jpg"]),
             ["img_0002.jpg", "IMG_9.heic", "IMG_0010.HEIC"]
         );
+    }
+
+    #[test]
+    fn stream_kind_hint_leaves_extensionless_image_endpoints_ambiguous() {
+        let hint = |raw: &str| stream_kind_hint(&url::Url::parse(raw).unwrap());
+        assert_eq!(
+            hint("https://img.example/photo.webp?token=1"),
+            Some(Kind::Photo)
+        );
+        assert_eq!(hint("https://cdn.example/movie.mp4#t=1"), Some(Kind::Video));
+        assert_eq!(hint("https://cdn.example/song.FLAC"), Some(Kind::Audio));
+        for manifest in [
+            "https://cdn.example/live/index.m3u8",
+            "https://cdn.example/live/index.M3U",
+            "https://cdn.example/live/index.mpd",
+        ] {
+            assert_eq!(hint(manifest), Some(Kind::Video), "{manifest}");
+        }
+        for ambiguous in [
+            "https://img.example/png",
+            "https://img.example/get?name=photo.png",
+        ] {
+            assert_eq!(hint(ambiguous), None, "{ambiguous}");
+            assert_eq!(
+                stream_kind(&url::Url::parse(ambiguous).unwrap()),
+                Kind::Video,
+                "{ambiguous}"
+            );
+        }
     }
 
     #[test]

@@ -19,6 +19,7 @@ const READ_AHEAD: usize = 32 << 10;
 const MAX_RANGE: usize = 1 << 20;
 const MAX_BYTES: usize = 5 << 20;
 const MAX_REQUESTS: usize = 16;
+const SNIFF_BYTES: usize = 64;
 
 type Reply = anyhow::Result<(Vec<u8>, Option<u64>)>;
 
@@ -287,6 +288,23 @@ pub fn probe_remote(
         return Photo::default();
     };
     finish_header(run_probe(&mut input, fmt), fmt)
+}
+
+/// Detects a supported image from the response prefix without trusting the URL
+/// path. Used for direct links such as extensionless image-host `/png` endpoints,
+/// where a URL-only classification would otherwise default to video.
+pub fn sniff_remote_photo(
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    cancel: &HttpCancel,
+) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
+    let Ok((bytes, _)) = http_client::fetch_range(url, headers, 0, SNIFF_BYTES, cancel) else {
+        return false;
+    };
+    detect_photo_format(&bytes, None).is_some()
 }
 
 #[cfg(test)]
