@@ -159,9 +159,8 @@ impl WindowShell {
 
     pub(super) fn has_active_modal(&self) -> bool {
         self.has_trusted_modal()
-            || self.overlays.settings_open
             || self.overlays.palette_open
-            || self.overlays.dialog.is_some()
+            || (self.overlays.dialog.is_some() && !self.overlays.dialog_in_settings)
             || self.has_floating_plugin_modal()
     }
 
@@ -975,7 +974,7 @@ impl WindowShell {
                 .as_deref()
                 .is_some_and(|key| self.is_form_key_visible(key))
         {
-            self.text_inputs.form_focus.focus(window, cx);
+            self.text_inputs.focus_active_form(window, cx);
             self.text_inputs.reveal_modal_input(pid, modal);
         }
     }

@@ -408,7 +408,7 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
     let mut ov = OverlayState::default();
     let mut buf = TextInputBuffers::default();
 
-    // Mutual exclusion across popovers, settings, palette, context menu, and dialogs.
+    // Mutual exclusion across player popovers, palette, context menu, and dialogs.
     ov.toggle_popover(PopoverKind::Speed);
     assert_eq!(ov.popover, Some(PopoverKind::Speed));
     ov.open_settings(Some(SettingsTab::Shortcuts));
@@ -423,7 +423,7 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
         pos: Point::new(px(4.), px(4.)),
         target: ContextTarget::Viewport,
     });
-    assert!(ov.context_menu.is_some() && !ov.settings_open && ov.recording_shortcut.is_none());
+    assert!(ov.context_menu.is_some() && ov.settings_open && ov.recording_shortcut.is_some());
     ov.open_dialog(BuiltinDialog::OpenUrl);
     ov.dialog_error = Some("err".into());
     ov.open_context_menu(ContextMenu {
@@ -467,7 +467,7 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
     buf.search_input = TextInputState::with_text("clip");
 
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::Floating, false, true),
+        ov.dismiss_settings_escape(&mut buf),
         EscapeStep::CancelRecording
     );
     assert_eq!(
@@ -477,7 +477,6 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
     let expected_tail = [
         EscapeStep::CloseBuiltinDialog,
         EscapeStep::ClosePalette,
-        EscapeStep::CloseSettings,
         EscapeStep::CloseContextMenu,
         EscapeStep::ClosePopover,
         EscapeStep::ClearSearchText,
@@ -776,11 +775,11 @@ fn five_layer_input_priority_stack_enforces_recorder_text_modal_workspace_and_fu
     let mut buf = TextInputBuffers::default();
     buf.search_open = true;
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
+        ov.dismiss_settings_escape(&mut buf),
         EscapeStep::CancelRecording
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
+        ov.dismiss_settings_escape(&mut buf),
         EscapeStep::CloseSettings
     );
     assert_eq!(
@@ -1239,13 +1238,13 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
     };
     let mut buf = TextInputBuffers::default();
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
+        ov.dismiss_settings_escape(&mut buf),
         EscapeStep::LeavePluginDetail
     );
     assert!(ov.settings_open);
     assert_eq!(ov.plugin_detail, None);
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
+        ov.dismiss_settings_escape(&mut buf),
         EscapeStep::CloseSettings
     );
     assert!(!ov.settings_open);
@@ -1532,20 +1531,20 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
     );
 
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
+        ov.dismiss_settings_escape(&mut buf),
         EscapeStep::BlurSidebarForm
     );
     assert!(!buf.form_fields.contains_key("settings:global-search"));
     assert!(ov.settings_open && ov.plugin_detail.is_some());
 
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
+        ov.dismiss_settings_escape(&mut buf),
         EscapeStep::LeavePluginDetail
     );
     assert!(ov.settings_open && ov.plugin_detail.is_none());
 
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
+        ov.dismiss_settings_escape(&mut buf),
         EscapeStep::CloseSettings
     );
     assert!(!ov.settings_open);
@@ -1560,13 +1559,13 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
         TextInputState::with_text("webp"),
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
+        ov.dismiss_settings_escape(&mut buf),
         EscapeStep::BlurSidebarForm
     );
     assert!(buf.active_form_key.is_none());
     assert!(buf.form_fields["settings:global-search"].is_empty());
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
+        ov.dismiss_settings_escape(&mut buf),
         EscapeStep::CloseSettings
     );
 
@@ -1711,10 +1710,10 @@ fn app_menu_state_is_mutually_exclusive_with_menus_and_modals_and_dismisses_on_e
     overlay.open_settings(Some(SettingsTab::General));
     assert!(overlay.app_menu.is_none());
 
-    // Opening AppMenu while Settings or a Dialog is open closes those modals symmetrically.
+    // The player menu preserves Settings but supersedes a player dialog.
     overlay.open_app_menu();
     assert!(overlay.app_menu.is_some());
-    assert!(!overlay.settings_open);
+    assert!(overlay.settings_open);
     overlay.open_dialog(BuiltinDialog::OpenUrl);
     assert!(overlay.app_menu.is_none());
     assert!(overlay.dialog.is_some());
@@ -2070,14 +2069,14 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
     assert!(!ov.is_settings_form_key_visible(settings_keys::UI_FONT, false));
     assert!(!ov.is_settings_form_key_visible(settings_keys::MONO_FONT, false));
 
-    // PopoverKind::Presets is mutually exclusive with AppMenu/Settings/ContextMenu and
+    // PopoverKind::Presets is mutually exclusive with AppMenu/ContextMenu and
     // dismisses on Escape cleanly.
     ov.open_app_menu();
     assert!(ov.app_menu.is_some());
     ov.toggle_popover(PopoverKind::Presets);
     assert_eq!(ov.popover, Some(PopoverKind::Presets));
     assert!(ov.app_menu.is_none());
-    assert!(!ov.settings_open);
+    assert!(ov.settings_open);
     let mut buffers = TextInputBuffers::default();
     assert_eq!(
         ov.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false, false),
@@ -2090,7 +2089,7 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
     assert!(ov.settings_open);
     ov.toggle_popover(PopoverKind::PlaybackMode);
     assert_eq!(ov.popover, Some(PopoverKind::PlaybackMode));
-    assert!(!ov.settings_open);
+    assert!(ov.settings_open);
     assert_eq!(
         ov.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false, false),
         EscapeStep::ClosePopover
@@ -2105,7 +2104,7 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
     assert!(ov.dialog.is_some());
     buffers.active_form_key = Some("preset_name".into());
     assert_eq!(
-        ov.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false, false),
+        ov.dismiss_settings_escape(&mut buffers),
         EscapeStep::CloseBuiltinDialog
     );
     assert!(ov.dialog.is_none());
@@ -2237,7 +2236,7 @@ fn inline_plugin_form_demotes_escape_below_overlays_and_does_not_claim_modal_nav
     );
 
     // 2. Escape peeling with an active inline sidebar plugin form MUST dismiss foreground
-    //    dialogs, palette, settings, context menu, popover, and info BEFORE cancelling the
+    //    dialogs, palette, context menu, popover, and info BEFORE cancelling the
     //    inline form — and must cancel the inline form BEFORE dismissing a floating sidebar
     //    drawer (`dir_popup`) or exiting fullscreen.
     let mut ov = OverlayState::default();
@@ -2261,7 +2260,6 @@ fn inline_plugin_form_demotes_escape_below_overlays_and_does_not_claim_modal_nav
     for expected in [
         EscapeStep::CloseBuiltinDialog,
         EscapeStep::ClosePalette,
-        EscapeStep::CloseSettings,
         EscapeStep::CloseContextMenu,
         EscapeStep::ClosePopover,
     ] {

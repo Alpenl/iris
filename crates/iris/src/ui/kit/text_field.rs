@@ -75,7 +75,7 @@ pub(in crate::ui) struct TextInputHub {
     pub(in crate::ui) search_focus: FocusHandle,
     pub(in crate::ui) palette_focus: FocusHandle,
     pub(in crate::ui) form_focus: FocusHandle,
-    pub(in crate::ui) panel_input_window: Option<gpui::WindowId>,
+    form_window: Option<gpui::WindowId>,
     pub(in crate::ui) recorder_focus: FocusHandle,
     pub(in crate::ui) buffers: TextInputBuffers,
     pub(in crate::ui) draft_prompt_pending: bool,
@@ -106,7 +106,7 @@ impl TextInputHub {
             search_focus: cx.focus_handle(),
             palette_focus: cx.focus_handle(),
             form_focus: cx.focus_handle(),
-            panel_input_window: None,
+            form_window: None,
             recorder_focus: cx.focus_handle(),
             buffers: TextInputBuffers::default(),
             draft_prompt_pending: false,
@@ -168,17 +168,17 @@ impl TextInputHub {
             .map(|layout| layout.painted.bounds)
     }
 
-    // A detached view shares the editor buffer and focus handle. GPUI can retain
-    // that handle in both windows. Only the window that focused the field may edit.
-    pub(in crate::ui) fn form_belongs_here(&self, window: &Window) -> bool {
-        !self
-            .active_form_key
-            .as_deref()
-            .is_some_and(|key| key.starts_with("doc:") || key.starts_with("dock:"))
-            || self
-                .panel_input_window
-                .is_none_or(|id| id == window.window_handle().window_id())
+    // GPUI may retain the shared form focus handle in multiple native windows.
+    // Only the window that focused the current field may edit or clear it.
+    pub(in crate::ui) fn focus_active_form(&mut self, window: &mut Window, cx: &mut App) {
+        self.form_window = Some(window.window_handle().window_id());
+        self.form_focus.focus(window, cx);
     }
+    pub(in crate::ui) fn form_belongs_here(&self, window: &Window) -> bool {
+        self.form_window
+            .is_none_or(|id| id == window.window_handle().window_id())
+    }
+
     pub(in crate::ui) fn form_focused_here(&self, window: &Window) -> bool {
         self.form_belongs_here(window) && self.form_focus.is_focused(window)
     }

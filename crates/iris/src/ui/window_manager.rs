@@ -464,26 +464,35 @@ impl WindowManager {
         let Some(mru) = windows.first() else {
             return DebugControlOutcome::None;
         };
-        if let Some(args) = trimmed.strip_prefix("panel-window ")
+        let child = trimmed
+            .strip_prefix("settings-window ")
+            .map(|command| ("settings-window", None, command))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("panel-window ")?
+                    .split_once(' ')
+                    .map(|(id, command)| ("panel-window", Some(id), command))
+            });
+        if let Some((kind, panel, command)) = child
             && platform::is_disposable_devtools_profile(|key| std::env::var_os(key).is_some())
-            && let Some((id, command)) = args.split_once(' ')
         {
-            let Some(handle) = mru
-                .shell
-                .upgrade()
-                .and_then(|s| s.read(cx).panel_window_handle(id, cx))
-            else {
-                eprintln!("[iris/control] panel-window missing");
+            let Some(handle) = mru.shell.upgrade().and_then(|s| match panel {
+                Some(id) => s.read(cx).panel_window_handle(id, cx),
+                None => s.read(cx).settings_window,
+            }) else {
+                eprintln!("[iris/control] {kind} missing");
                 return DebugControlOutcome::None;
             };
-            if let Some(k) = command.strip_prefix("key ") {
+            if command == "id" {
+                eprintln!("[iris/control] {kind} {:?}", handle.window_id());
+            } else if let Some(k) = command.strip_prefix("key ") {
                 let handled = cx
                     .update_window(handle, |_, window, cx| {
                         gpui::Keystroke::parse_with_os(k, cx.platform_info().os)
                             .is_ok_and(|k| window.dispatch_keystroke(k, cx))
                     })
                     .unwrap_or(false);
-                eprintln!("[iris/control] panel-window key {handled}");
+                eprintln!("[iris/control] {kind} key {handled}");
             } else if let Some((action, x, y)) = parse_mouse_command(command) {
                 let send = cx
                     .update_window(handle, |_, w, cx| {
@@ -493,7 +502,7 @@ impl WindowManager {
                     .flatten();
                 return DebugControlOutcome::DeferNative(Box::new(move || {
                     eprintln!(
-                        "[iris/control] panel-window pointer {}",
+                        "[iris/control] {kind} pointer {}",
                         send.is_some_and(|f| f())
                     )
                 }));

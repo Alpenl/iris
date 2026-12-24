@@ -673,6 +673,7 @@ pub(super) struct ShortcutConflictInfo {
 /// Manages mutually exclusive modals, popovers, command palette, and shortcut recorder.
 pub(super) struct OverlayState {
     pub(super) focus: OverlayFocus,
+    pub(super) settings_focus: OverlayFocus,
     pub(super) dir_popup: DirectoryPopup,
     pub(super) settings_open: bool,
     pub(super) settings_tab: SettingsTab,
@@ -702,6 +703,7 @@ pub(super) struct OverlayState {
     pub(super) palette_scroll: ScrollHandle,
     pub(super) menu_scroll: ScrollHandle,
     pub(super) dialog: Option<BuiltinDialog>,
+    pub(super) dialog_in_settings: bool,
     pub(super) dialog_error: Option<SharedString>,
     pub(super) recording_shortcut: Option<RecordingShortcut>,
     pub(super) shortcut_conflict: Option<ShortcutConflictInfo>,
@@ -716,6 +718,7 @@ impl Default for OverlayState {
     fn default() -> Self {
         Self {
             focus: Default::default(),
+            settings_focus: Default::default(),
             dir_popup: DirectoryPopup::Hidden,
             settings_open: false,
             settings_tab: SettingsTab::General,
@@ -745,6 +748,7 @@ impl Default for OverlayState {
             palette_scroll: ScrollHandle::new(),
             menu_scroll: ScrollHandle::new(),
             dialog: None,
+            dialog_in_settings: false,
             dialog_error: None,
             recording_shortcut: None,
             shortcut_conflict: None,
@@ -803,13 +807,20 @@ impl OverlayState {
         self.stats_hud_open
     }
 
+    pub(super) fn focus_for(&mut self, settings: bool) -> &mut OverlayFocus {
+        if settings {
+            &mut self.settings_focus
+        } else {
+            &mut self.focus
+        }
+    }
+
     pub(super) fn has_menu_or_modal(&self) -> bool {
         self.popover.is_some()
-            || self.settings_open
             || self.palette_open
             || self.context_menu.is_some()
             || self.app_menu.is_some()
-            || self.dialog.is_some()
+            || (self.dialog.is_some() && !self.dialog_in_settings)
     }
 
     pub(super) fn is_recording(&self, focused: bool) -> bool {
@@ -835,6 +846,7 @@ impl OverlayState {
 
     fn close_dialog_state(&mut self) {
         self.dialog = None;
+        self.dialog_in_settings = false;
         self.dialog_error = None;
     }
 
@@ -886,9 +898,10 @@ impl OverlayState {
 
     fn close_blocking_overlays(&mut self) {
         self.close_menus();
-        self.close_settings();
         self.close_palette_state();
-        self.close_dialog_state();
+        if !self.dialog_in_settings {
+            self.close_dialog_state();
+        }
     }
 
     fn close_blocking_overlays_with_inputs(&mut self, buffers: &mut TextInputBuffers) {
@@ -986,6 +999,7 @@ impl OverlayState {
 
     pub(super) fn close_settings(&mut self) {
         self.settings_open = false;
+        self.settings_focus = OverlayFocus::default();
         self.settings_search_index = None;
         self.settings_tab_kb_focused = false;
         self.plugin_detail = None;
@@ -997,7 +1011,7 @@ impl OverlayState {
         self.reset_settings_scroll();
     }
 
-    /// Closes menus, settings, command palette, built-in dialogs, and pending
+    /// Closes menus, command palette, built-in dialogs, and pending
     /// confirmations while preserving an open floating directory popup (e.g., for
     /// inline sidebar plugin forms).
     pub(in crate::ui) fn close_overlays_keep_dir_popup(&mut self) {
@@ -1041,16 +1055,6 @@ impl OverlayState {
         self.settings_open = true;
     }
 
-    pub(super) fn toggle_settings_with_inputs(&mut self, buffers: &mut TextInputBuffers) -> bool {
-        if self.settings_open {
-            self.close_settings();
-            self.sync_closed_overlay_inputs(buffers);
-        } else {
-            self.open_settings_with_inputs(None, buffers);
-        }
-        self.settings_open
-    }
-
     pub(super) fn reset_menu_scroll(&self) {
         self.menu_scroll
             .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
@@ -1085,11 +1089,12 @@ impl OverlayState {
         let closing = self.popover == Some(kind);
         self.close_menus();
         self.close_palette_state();
-        self.close_dialog_state();
+        if !self.dialog_in_settings {
+            self.close_dialog_state();
+        }
         if !closing {
             self.popover = Some(kind);
             self.reset_menu_scroll();
-            self.close_settings();
         }
     }
 
@@ -1131,6 +1136,7 @@ impl OverlayState {
         self.recording_shortcut = None;
         self.shortcut_conflict = None;
         self.close_dialog_state();
+        self.dialog_in_settings = true;
         self.dialog = Some(dialog);
     }
 
@@ -1150,6 +1156,7 @@ impl OverlayState {
             return false;
         };
         self.dialog_error = None;
+        self.dialog_in_settings = false;
         if buffers
             .active_form_key
             .as_deref()
@@ -1158,6 +1165,54 @@ impl OverlayState {
             buffers.active_form_key = None;
         }
         true
+    }
+
+    pub(super) fn dismiss_settings_escape(&mut self, buffers: &mut TextInputBuffers) -> EscapeStep {
+        if self.recording_shortcut.take().is_some() {
+            self.shortcut_conflict = None;
+            return EscapeStep::CancelRecording;
+        }
+        if self.dialog_in_settings && self.close_dialog(buffers) {
+            return EscapeStep::CloseBuiltinDialog;
+        }
+
+        if let Some(key) = buffers
+            .active_form_key
+            .clone()
+            .filter(|k| matches!(classify_form_key(k), FormKeyScope::Settings(_)))
+        {
+            if settings_keys::is_transient(&key)
+                && let Some(st) = buffers.form_fields.get_mut(&key)
+                && !st.is_empty()
+            {
+                st.clear();
+                if key == settings_keys::GLOBAL_SEARCH {
+                    self.settings_search_index = None;
+                    self.reset_settings_scroll();
+                }
+            }
+            buffers.active_form_key = None;
+            EscapeStep::BlurSidebarForm
+        } else if buffers
+            .form_fields
+            .get(settings_keys::GLOBAL_SEARCH)
+            .is_some_and(|st| !st.text().trim().is_empty())
+        {
+            buffers.form_fields.remove(settings_keys::GLOBAL_SEARCH);
+            self.settings_search_index = None;
+            self.reset_settings_scroll();
+            EscapeStep::BlurSidebarForm
+        } else if self.settings_tab == SettingsTab::Plugins
+            && self.plugins_view == PluginsView::Installed
+            && self.plugin_detail.take().is_some()
+        {
+            self.reset_settings_scroll();
+            EscapeStep::LeavePluginDetail
+        } else {
+            self.close_settings();
+            settings_keys::clear_transient(buffers);
+            EscapeStep::CloseSettings
+        }
     }
 
     /// Peels exactly one top-most non-trusted UI layer on `Esc` without skipping levels,
@@ -1169,15 +1224,11 @@ impl OverlayState {
         source_tab_dropdown_open: bool,
         is_fullscreen: bool,
     ) -> EscapeStep {
-        if self.recording_shortcut.take().is_some() {
-            self.shortcut_conflict = None;
-            return EscapeStep::CancelRecording;
-        }
         let snapshot = OverlayStackSnapshot {
             has_floating_plugin_modal: plugin_modal == PluginModalLayer::Floating,
-            has_builtin_dialog: self.dialog.is_some(),
+            has_builtin_dialog: self.dialog.is_some() && !self.dialog_in_settings,
             palette_open: self.palette_open,
-            settings_open: self.settings_open,
+            settings_open: false,
             has_context_menu: self.context_menu.is_some(),
             has_app_menu: self.app_menu.is_some(),
             has_popover: self.popover.is_some(),
@@ -1196,45 +1247,7 @@ impl OverlayState {
                 self.close_palette_with_inputs(buffers);
                 EscapeStep::ClosePalette
             }
-            Some(ActiveOverlayLayer::Settings) => {
-                if let Some(key) = buffers
-                    .active_form_key
-                    .clone()
-                    .filter(|k| matches!(classify_form_key(k), FormKeyScope::Settings(_)))
-                {
-                    if settings_keys::is_transient(&key)
-                        && let Some(st) = buffers.form_fields.get_mut(&key)
-                        && !st.is_empty()
-                    {
-                        st.clear();
-                        if key == settings_keys::GLOBAL_SEARCH {
-                            self.settings_search_index = None;
-                            self.reset_settings_scroll();
-                        }
-                    }
-                    buffers.active_form_key = None;
-                    EscapeStep::BlurSidebarForm
-                } else if buffers
-                    .form_fields
-                    .get(settings_keys::GLOBAL_SEARCH)
-                    .is_some_and(|st| !st.text().trim().is_empty())
-                {
-                    buffers.form_fields.remove(settings_keys::GLOBAL_SEARCH);
-                    self.settings_search_index = None;
-                    self.reset_settings_scroll();
-                    EscapeStep::BlurSidebarForm
-                } else if self.settings_tab == SettingsTab::Plugins
-                    && self.plugins_view == PluginsView::Installed
-                    && self.plugin_detail.take().is_some()
-                {
-                    self.reset_settings_scroll();
-                    EscapeStep::LeavePluginDetail
-                } else {
-                    self.close_settings();
-                    settings_keys::clear_transient(buffers);
-                    EscapeStep::CloseSettings
-                }
-            }
+            Some(ActiveOverlayLayer::Settings) => unreachable!("settings owns its Escape path"),
             Some(ActiveOverlayLayer::ContextMenu) => {
                 self.context_menu = None;
                 self.context_menu_index = None;
@@ -2555,7 +2568,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_partial_clear_clears_file_association_status_while_keeping_dir_popup() {
+    fn player_overlay_clear_preserves_settings_until_native_close() {
         let mut overlays = OverlayState::default();
         overlays.open_settings(None);
         overlays.dir_popup = super::DirectoryPopup::Manual;
@@ -2563,7 +2576,9 @@ mod tests {
         assert!(overlays.file_association_status.is_some());
 
         overlays.close_overlays_keep_dir_popup();
-        assert!(!overlays.settings_open);
+        assert!(overlays.settings_open);
+        assert!(overlays.file_association_status.is_some());
+        overlays.close_settings();
         assert!(overlays.file_association_status.is_none());
         assert!(overlays.pending_confirm.is_none());
         assert_eq!(overlays.dir_popup, super::DirectoryPopup::Manual);
@@ -2770,9 +2785,13 @@ mod tests {
         assert!(buf.palette_input.is_empty());
         assert!(ov.settings_open);
 
-        // Opening AppMenu tears down Settings + transient settings inputs + pending_confirm.
+        // Player menus preserve the settings window and its dialog.
         ov.open_app_menu_with_inputs(&mut buf);
-        assert!(!ov.settings_open);
+        assert!(ov.settings_open && ov.dialog_in_settings);
+        assert!(buf.form_fields.contains_key(settings_keys::GLOBAL_SEARCH));
+        ov.close_dialog(&mut buf);
+        ov.close_settings();
+        ov.sync_closed_overlay_inputs(&mut buf);
         assert!(ov.dialog.is_none());
         assert!(ov.pending_confirm.is_none());
         assert!(!buf.form_fields.contains_key(settings_keys::GLOBAL_SEARCH));

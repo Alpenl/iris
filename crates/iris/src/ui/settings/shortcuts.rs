@@ -18,8 +18,7 @@ use super::super::kit::{
     section_label, tip_in, vstack,
 };
 use super::super::state::{
-    ActiveOverlayLayer, RecordingShortcut, SettingsTab, ShortcutConflictInfo, ShortcutFilter,
-    settings_keys,
+    RecordingShortcut, SettingsTab, ShortcutConflictInfo, ShortcutFilter, settings_keys,
 };
 use super::super::strings::presets as p_str;
 use super::super::strings::settings::{self as s_str, workspace as s_ws};
@@ -67,7 +66,9 @@ impl WindowShell {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.top_overlay_layer() != Some(ActiveOverlayLayer::Settings)
+        if !self.is_settings_window(w)
+            || self.overlays.dialog_in_settings
+            || self.has_trusted_modal()
             || self.overlays.settings_tab != SettingsTab::Shortcuts
         {
             return;

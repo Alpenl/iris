@@ -1,5 +1,4 @@
-//! In-window centered modal settings center built on
-//! `kit::modal::modal_shell` with a 7-tab left navigation rail (`1..=7`).
+//! Settings content shared by all player-owned settings windows.
 
 mod about;
 mod appearance;
@@ -31,7 +30,6 @@ use iris_core::settings::path as settings_path;
 use super::WindowShell;
 use super::kit::form::chip_button;
 use super::kit::list_row::select_row;
-use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::kit::{badge_pill, hbetween, hstack, surface_card, tab_strip_item, vstack};
 use super::nav::ListCursor;
@@ -443,39 +441,37 @@ impl WindowShell {
         if !self.can_open_host_modal() {
             return;
         }
+        let opening = !self.overlays.settings_open;
         let was_dir_open = self.overlays.dir_popup.is_open();
-        self.overlays
-            .open_settings_with_inputs(tab, &mut self.text_inputs);
-        self.refresh_thumbnails(cx);
+        if opening {
+            self.overlays
+                .open_settings_with_inputs(tab, &mut self.text_inputs);
+            self.refresh_thumbnails(cx);
+        } else {
+            self.overlays.close_all_with_inputs(&mut self.text_inputs);
+            if let Some(tab) = tab {
+                self.switch_settings_tab(tab, false, None, cx);
+            }
+        }
         self.finish_overlay_transition_from_dir_popup(
             was_dir_open,
-            true,
+            false,
             window.as_deref_mut(),
             cx,
         );
-        if let Some(window) = window {
+        let display = window.and_then(|window| {
             self.reconcile_input_focus(window, cx);
-        }
-    }
-
-    pub(in crate::ui) fn toggle_settings_panel(
-        &mut self,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let was_dir_open = self.overlays.dir_popup.is_open();
-        let opened = self
-            .overlays
-            .toggle_settings_with_inputs(&mut self.text_inputs);
-        if opened {
-            self.refresh_thumbnails(cx);
-            self.finish_overlay_transition_from_dir_popup(was_dir_open, true, window, cx);
-        }
-        opened
+            window.display(cx).map(|display| display.id())
+        });
+        self.show_settings_window(opening, display, cx);
+        self.notify_ui(cx);
     }
 
     pub(in crate::ui) fn close_settings_panel(&mut self) {
         self.clear_settings_transient_fields();
+        if self.overlays.dialog_in_settings {
+            self.overlays.close_dialog(&mut self.text_inputs);
+        }
         self.overlays.close_settings();
     }
 
@@ -641,18 +637,10 @@ pub(in crate::ui) fn render_settings(
     let m = model.read(cx);
     let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
-    let vp = window.viewport_size();
-    let scrim_top = f32::from(m.modal_scrim_top(t));
-    let scale = t.ui_scale.max(1.0);
-    let max_modal_w = (740. * scale).round().clamp(740., 940.);
-    let max_modal_h = (560. * scale).round().clamp(560., 700.);
-    let rail_w = (156. * scale).round().clamp(156., 204.);
-    let modal_w = (f32::from(vp.width) - 24.).clamp(0., max_modal_w);
-    let modal_h = (f32::from(vp.height) - scrim_top - 24.).clamp(0., max_modal_h);
+    let rail_w = (156. * t.ui_scale.max(1.)).round().clamp(156., 204.);
     let is_recording = m.overlays.recording_shortcut.is_some();
     let cur_tab = m.overlays.settings_tab;
     let recorder_focus = m.text_inputs.recorder_focus.clone();
-    let header_hint = m.key_hint("open_settings");
     let blocked_configs = m.app.write_blocked_configs();
     let pending_save = m.app.workbench().settings_save_pending();
     let global_query = m
@@ -838,37 +826,7 @@ pub(in crate::ui) fn render_settings(
             ));
     }
 
-    let cancel_cb: ModalCallback<WindowShell> = Rc::new(|this, w, cx| {
-        this.close_settings_panel();
-        this.reconcile_input_focus(w, cx);
-        this.wake_cursor(cx);
-        this.notify_ui(cx);
-    });
-
-    modal_shell(
-        model,
-        ModalShellSpec {
-            id_prefix: "settings-modal",
-            title: s_str::modal_title(loc).into(),
-            header_hint,
-            error: None,
-            status: None,
-            width: modal_w,
-            fixed_height: Some(modal_h),
-            max_height: modal_h,
-            raw_body: true,
-            accent_border: is_recording,
-            body_scroll_key: None,
-            body_scroll_handle: None,
-            body_children: None,
-            body_gap: 0.,
-            body: content.into_any_element(),
-            on_cancel: cancel_cb,
-            footer: None,
-        },
-        t,
-        cx,
-    )
+    content
 }
 
 #[cfg(test)]
