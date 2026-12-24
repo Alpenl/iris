@@ -1,0 +1,322 @@
+//! AppKit URL drop target for GPUI windows.
+//!
+//! GPUI 0.3.0 registers only `NSFilenamesPboardType` on `GPUIWindow`/`GPUIPanel`
+//! and handles local file drops natively. We extend those two classes' drag
+//! selectors with URL handling and forward every non-URL callback to GPUI's
+//! original implementation so file drops (including sidebar queue targets)
+//! behave identically to upstream.
+
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::ptr;
+use std::rc::Rc;
+use std::sync::Once;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use cocoa::base::{BOOL, YES, id, nil};
+use cocoa::foundation::NSString;
+use objc::declare::ClassDecl;
+use objc::runtime::{Class, Imp, Object, Sel, class_getInstanceMethod, method_setImplementation};
+use objc::{class, msg_send, sel, sel_impl};
+
+use crate::platform::{ExternalDropEvent, ExternalDropPayload, dropped_url_from_text};
+
+use super::{ns_string_to_string, ns_window};
+
+const NSDRAG_OPERATION_COPY: usize = 2;
+const RETAIN_NONATOMIC: usize = 1;
+
+type DropCallback = Rc<RefCell<dyn FnMut(ExternalDropEvent)>>;
+
+struct DropContext {
+    callback: DropCallback,
+    url_hovering: Cell<bool>,
+}
+
+impl DropContext {
+    fn set_hover(&self, active: bool) {
+        if self.url_hovering.replace(active) != active {
+            (self.callback.borrow_mut())(ExternalDropEvent::Hover(active));
+        }
+    }
+
+    fn submit(&self, url: String) {
+        self.set_hover(false);
+        (self.callback.borrow_mut())(ExternalDropEvent::Drop(ExternalDropPayload::Url(url)));
+    }
+}
+
+unsafe extern "C" {
+    fn objc_getAssociatedObject(object: id, key: *const c_void) -> id;
+    fn objc_setAssociatedObject(object: id, key: *const c_void, value: id, policy: usize);
+}
+
+static ORIG_ENTERED: AtomicUsize = AtomicUsize::new(0);
+static ORIG_UPDATED: AtomicUsize = AtomicUsize::new(0);
+static ORIG_EXITED: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PERFORM: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CONCLUDE: AtomicUsize = AtomicUsize::new(0);
+static INSTALL_METHODS: Once = Once::new();
+
+fn context_key() -> *const c_void {
+    static KEY: u8 = 0;
+    (&raw const KEY).cast()
+}
+
+fn ns_type(name: &str) -> id {
+    let string = unsafe { NSString::alloc(nil).init_str(name) };
+    unsafe { msg_send![string, autorelease] }
+}
+
+extern "C" fn holder_dealloc(this: &mut Object, _: Sel) {
+    unsafe {
+        let ctx = *this.get_ivar::<*mut c_void>("ctx") as *mut DropContext;
+        if !ctx.is_null() {
+            drop(Box::from_raw(ctx));
+            *this.get_mut_ivar::<*mut c_void>("ctx") = ptr::null_mut();
+        }
+        let _: () = msg_send![super(this, class!(NSObject)), dealloc];
+    }
+}
+
+extern "C" fn holder_context_ptr(this: &Object, _: Sel) -> *mut c_void {
+    unsafe { *this.get_ivar::<*mut c_void>("ctx") }
+}
+
+fn holder_class() -> &'static Class {
+    static CLASS: Once = Once::new();
+    static mut HOLDER_CLASS: *const Class = ptr::null();
+    CLASS.call_once(|| {
+        let mut decl =
+            ClassDecl::new("IrisUrlDropContext", class!(NSObject)).expect("IrisUrlDropContext");
+        decl.add_ivar::<*mut c_void>("ctx");
+        unsafe {
+            decl.add_method(
+                sel!(dealloc),
+                holder_dealloc as extern "C" fn(&mut Object, Sel),
+            );
+            decl.add_method(
+                sel!(contextPtr),
+                holder_context_ptr as extern "C" fn(&Object, Sel) -> *mut c_void,
+            );
+        }
+        unsafe { HOLDER_CLASS = decl.register() };
+    });
+    unsafe { &*HOLDER_CLASS }
+}
+
+fn with_context<R>(win: id, f: impl FnOnce(&DropContext) -> R) -> Option<R> {
+    unsafe {
+        let holder = objc_getAssociatedObject(win, context_key());
+        if holder == nil {
+            return None;
+        }
+        let ctx: *mut c_void = msg_send![holder, contextPtr];
+        (!ctx.is_null()).then(|| f(&*ctx.cast::<DropContext>()))
+    }
+}
+
+/// Extracts a validated http(s) URL only when the pasteboard is not carrying
+/// local files, so Finder and local file drops stay on GPUI's native path.
+fn extract_url(info: id) -> Option<String> {
+    if info == nil {
+        return None;
+    }
+    unsafe {
+        let pb: id = msg_send![info, draggingPasteboard];
+        if pb == nil {
+            return None;
+        }
+        let filenames: id = msg_send![pb, propertyListForType: ns_type("NSFilenamesPboardType")];
+        if filenames != nil {
+            let count: usize = msg_send![filenames, count];
+            if count > 0 {
+                return None;
+            }
+        }
+        let url_type = ns_type("public.url");
+        let text: id = msg_send![pb, stringForType: url_type];
+        if let Some(s) = ns_string_to_string(text) {
+            return dropped_url_from_text(&s);
+        }
+        let item: id = msg_send![pb, propertyListForType: url_type];
+        if item != nil {
+            let is_url: BOOL = msg_send![item, isKindOfClass: class!(NSURL)];
+            if is_url == YES {
+                let abs: id = msg_send![item, absoluteString];
+                return dropped_url_from_text(&ns_string_to_string(abs)?);
+            }
+        }
+        None
+    }
+}
+
+type DragImp = unsafe extern "C" fn(id, Sel, id) -> usize;
+type BoolDragImp = unsafe extern "C" fn(id, Sel, id) -> BOOL;
+type VoidDragImp = unsafe extern "C" fn(id, Sel, id);
+
+extern "C" fn dragging_entered(this: id, _: Sel, info: id) -> usize {
+    if extract_url(info).is_some() {
+        with_context(this, |ctx| ctx.set_hover(true));
+        return NSDRAG_OPERATION_COPY;
+    }
+    with_context(this, |ctx| ctx.set_hover(false));
+    let orig = ORIG_ENTERED.load(Ordering::Relaxed);
+    if orig == 0 {
+        return 0;
+    }
+    unsafe { std::mem::transmute::<usize, DragImp>(orig)(this, sel!(draggingEntered:), info) }
+}
+
+extern "C" fn dragging_updated(this: id, _: Sel, info: id) -> usize {
+    if extract_url(info).is_some() {
+        with_context(this, |ctx| ctx.set_hover(true));
+        return NSDRAG_OPERATION_COPY;
+    }
+    with_context(this, |ctx| ctx.set_hover(false));
+    let orig = ORIG_UPDATED.load(Ordering::Relaxed);
+    if orig == 0 {
+        return 0;
+    }
+    unsafe { std::mem::transmute::<usize, DragImp>(orig)(this, sel!(draggingUpdated:), info) }
+}
+
+extern "C" fn dragging_exited(this: id, _: Sel, info: id) {
+    with_context(this, |ctx| ctx.set_hover(false));
+    let orig = ORIG_EXITED.load(Ordering::Relaxed);
+    if orig != 0 {
+        unsafe {
+            std::mem::transmute::<usize, VoidDragImp>(orig)(this, sel!(draggingExited:), info);
+        }
+    }
+}
+
+extern "C" fn perform_drag_operation(this: id, _: Sel, info: id) -> BOOL {
+    if let Some(url) = extract_url(info) {
+        with_context(this, |ctx| ctx.submit(url));
+        return YES;
+    }
+    let orig = ORIG_PERFORM.load(Ordering::Relaxed);
+    if orig == 0 {
+        return cocoa::base::NO;
+    }
+    unsafe {
+        std::mem::transmute::<usize, BoolDragImp>(orig)(this, sel!(performDragOperation:), info)
+    }
+}
+
+extern "C" fn conclude_drag_operation(this: id, _: Sel, info: id) {
+    let orig = ORIG_CONCLUDE.load(Ordering::Relaxed);
+    if orig != 0 {
+        unsafe {
+            std::mem::transmute::<usize, VoidDragImp>(orig)(
+                this,
+                sel!(concludeDragOperation:),
+                info,
+            );
+        }
+    }
+}
+
+fn install_method(cls: &Class, selector: Sel, imp: extern "C" fn(), orig: &AtomicUsize) {
+    unsafe {
+        let method = class_getInstanceMethod(cls, selector);
+        assert!(
+            !method.is_null(),
+            "GPUI window class must implement {selector:?}"
+        );
+        if orig.load(Ordering::Relaxed) == 0 {
+            let prev = method_setImplementation(method as *mut _, imp as Imp);
+            orig.store(prev as usize, Ordering::Relaxed);
+        } else {
+            method_setImplementation(method as *mut _, imp as Imp);
+        }
+    }
+}
+
+fn replace_methods_once() {
+    INSTALL_METHODS.call_once(|| {
+        for cls_name in ["GPUIWindow", "GPUIPanel"] {
+            let Some(cls) = Class::get(cls_name) else {
+                continue;
+            };
+            install_method(
+                cls,
+                sel!(draggingEntered:),
+                unsafe {
+                    std::mem::transmute::<extern "C" fn(id, Sel, id) -> usize, extern "C" fn()>(
+                        dragging_entered,
+                    )
+                },
+                &ORIG_ENTERED,
+            );
+            install_method(
+                cls,
+                sel!(draggingUpdated:),
+                unsafe {
+                    std::mem::transmute::<extern "C" fn(id, Sel, id) -> usize, extern "C" fn()>(
+                        dragging_updated,
+                    )
+                },
+                &ORIG_UPDATED,
+            );
+            install_method(
+                cls,
+                sel!(draggingExited:),
+                unsafe {
+                    std::mem::transmute::<extern "C" fn(id, Sel, id), extern "C" fn()>(
+                        dragging_exited,
+                    )
+                },
+                &ORIG_EXITED,
+            );
+            install_method(
+                cls,
+                sel!(performDragOperation:),
+                unsafe {
+                    std::mem::transmute::<extern "C" fn(id, Sel, id) -> BOOL, extern "C" fn()>(
+                        perform_drag_operation,
+                    )
+                },
+                &ORIG_PERFORM,
+            );
+            install_method(
+                cls,
+                sel!(concludeDragOperation:),
+                unsafe {
+                    std::mem::transmute::<extern "C" fn(id, Sel, id), extern "C" fn()>(
+                        conclude_drag_operation,
+                    )
+                },
+                &ORIG_CONCLUDE,
+            );
+        }
+    });
+}
+
+pub(crate) fn install_external_drop_target(
+    window: &gpui::Window,
+    on_event: impl Fn(ExternalDropEvent) + 'static,
+) {
+    replace_methods_once();
+    let Some(win) = ns_window(window) else { return };
+    unsafe {
+        let holder: id = msg_send![holder_class(), alloc];
+        let holder: id = msg_send![holder, init];
+        let ctx: *mut c_void = Box::into_raw(Box::new(DropContext {
+            callback: Rc::new(RefCell::new(on_event)),
+            url_hovering: Cell::new(false),
+        }))
+        .cast();
+        // Store context pointer in the holder ivar directly without ObjC round-trip.
+        let holder_obj = &mut *holder.cast::<Object>();
+        *holder_obj.get_mut_ivar::<*mut c_void>("ctx") = ctx;
+        objc_setAssociatedObject(win, context_key(), holder, RETAIN_NONATOMIC);
+        let _: () = msg_send![holder, release];
+
+        let types = [ns_type("NSFilenamesPboardType"), ns_type("public.url")];
+        let array: id =
+            msg_send![class!(NSArray), arrayWithObjects: types.as_ptr() count: types.len()];
+        let _: () = msg_send![win, registerForDraggedTypes: array];
+    }
+}

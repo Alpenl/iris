@@ -145,13 +145,13 @@ pub(crate) fn install_external_drop_target(
     window: &gpui::Window,
     on_event: impl Fn(ExternalDropEvent) + 'static,
 ) {
+    #[cfg(target_os = "macos")]
+    {
+        macos::install_external_drop_target(window, on_event);
+    }
     #[cfg(target_os = "windows")]
     {
         windows::install_external_drop_target(window, on_event);
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (window, on_event);
     }
 }
 

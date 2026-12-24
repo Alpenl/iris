@@ -1674,9 +1674,8 @@ impl IrisWindow {
         let model = cx.new(|cx| WindowShell::new_with_mode(init, window_handle, window, cx));
         let root_view = cx.weak_entity();
         model.update(cx, |m, _| m.root_view = Some(root_view));
-        // Native drop target for payloads GPUI's file-only pipeline cannot carry
-        // (browser image/link drags deliver URL text). Platforms that keep GPUI's
-        // built-in file drop target ignore the callback.
+        // Native URL drop support for browser image/link drags. Local file drags
+        // keep GPUI's built-in file pipeline (including sidebar queue targets).
         let drop_model = model.downgrade();
         let drop_window = RefCell::new(window.to_async(cx));
         platform::install_external_drop_target(window, move |event| {

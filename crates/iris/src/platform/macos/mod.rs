@@ -1,5 +1,6 @@
 //! macOS native window, sleep prevention, media key, and debug synthetic input helpers.
 
+mod drop_target;
 mod imageio;
 pub(super) mod photo_transfer;
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -38,6 +39,7 @@ pub(crate) fn set_cursor_hidden(hidden: bool) {
     }
 }
 
+pub(crate) use drop_target::install_external_drop_target;
 pub(super) use imageio::decode_thumbnail_imageio;
 pub(crate) use imageio::{PhotoPixels, decode_photo, photo_from_bgra};
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -195,7 +197,7 @@ pub(super) fn system_locale_tag() -> Option<String> {
     }
 }
 
-unsafe fn nsstring_to_string(ns: id) -> Option<String> {
+pub(super) unsafe fn nsstring_to_string(ns: id) -> Option<String> {
     if ns == nil {
         return None;
     }
