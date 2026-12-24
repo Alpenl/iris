@@ -49,6 +49,21 @@ impl WindowShell {
             && !self.has_blocking_overlay()
     }
 
+    pub(super) fn focus_directory_search(&mut self, window: &mut Window, cx: &mut App) {
+        self.catalog_ui.sidebar_kb_active = false;
+        self.catalog_ui.dir_focus_index = None;
+        self.text_inputs.search_focus.focus(window, cx);
+    }
+
+    pub(super) fn leave_directory_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.text_inputs.search_focus.is_focused(window) {
+            self.catalog_ui.dir_focus_index = None;
+            self.text_inputs.reset_text_interaction();
+            self.focus_surface(window, cx);
+            self.notify_ui(cx);
+        }
+    }
+
     pub(super) fn focus_surface(&self, window: &mut Window, cx: &mut App) {
         if self.has_blocking_overlay() {
             self.text_inputs.overlay_focus.focus(window, cx);
@@ -323,7 +338,7 @@ impl WindowShell {
         match kind {
             TextFieldKind::Search => {
                 self.text_inputs.search_input.clear();
-                self.text_inputs.search_focus.focus(w, cx);
+                self.focus_directory_search(w, cx);
                 w.notify_text_input_changed(&self.text_inputs.search_focus);
                 self.clear_directory_search(cx);
             }
@@ -358,8 +373,7 @@ impl WindowShell {
         }
         let slot = match click.kind {
             TextFieldKind::Search => {
-                self.catalog_ui.dir_focus_index = None;
-                self.text_inputs.search_focus.focus(w, cx);
+                self.focus_directory_search(w, cx);
                 ActiveSlot::Search
             }
             TextFieldKind::Palette => {
@@ -545,6 +559,19 @@ fn on_slot_edited(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<Wi
     shell.notify_ui(cx);
 }
 
+fn on_selection_changed(
+    shell: &mut WindowShell,
+    slot: ActiveSlot,
+    window: &Window,
+    cx: &mut Context<WindowShell>,
+) {
+    if slot == ActiveSlot::Search {
+        shell.catalog_ui.dir_focus_index = None;
+    }
+    window.notify_text_selection_changed(slot_focus_handle(shell, slot));
+    shell.notify_ui(cx);
+}
+
 fn exec_select_all(
     shell: &mut WindowShell,
     slot: ActiveSlot,
@@ -554,8 +581,7 @@ fn exec_select_all(
     if let Some(i) = slot_mut(shell, slot) {
         i.select_all();
     }
-    w.notify_text_selection_changed(slot_focus_handle(shell, slot));
-    shell.notify_ui(cx);
+    on_selection_changed(shell, slot, w, cx);
 }
 
 fn clipboard_slot(shell: &mut WindowShell, slot: ActiveSlot) -> Option<&mut TextInputState> {
@@ -690,8 +716,7 @@ fn handle_text_field_key(
                     } else {
                         i.move_word_left(mods.shift);
                     }
-                    w.notify_text_selection_changed(slot_focus_handle(shell, slot));
-                    shell.notify_ui(cx);
+                    on_selection_changed(shell, slot, w, cx);
                 }
                 true
             }
@@ -702,8 +727,7 @@ fn handle_text_field_key(
                     } else {
                         i.move_word_right(mods.shift);
                     }
-                    w.notify_text_selection_changed(slot_focus_handle(shell, slot));
-                    shell.notify_ui(cx);
+                    on_selection_changed(shell, slot, w, cx);
                 }
                 true
             }
@@ -744,7 +768,7 @@ fn handle_text_field_key(
         }
         "enter" => {
             match kind {
-                TextFieldKind::Search => shell.submit_or_open_directory_search(cx),
+                TextFieldKind::Search => shell.submit_or_open_directory_search(w, cx),
                 TextFieldKind::Palette => shell.execute_palette_selected(w, cx),
                 TextFieldKind::Form {
                     on_enter: Some(cb), ..
@@ -796,8 +820,7 @@ fn handle_text_field_key(
                     "home" => i.move_home(mods.shift),
                     _ => i.move_end(mods.shift),
                 }
-                w.notify_text_selection_changed(slot_focus_handle(shell, slot));
-                shell.notify_ui(cx);
+                on_selection_changed(shell, slot, w, cx);
             }
             cx.stop_propagation();
         }

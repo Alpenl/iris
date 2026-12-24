@@ -2,6 +2,10 @@
 
 All notable changes to Iris are documented in this file.
 
+## [Unreleased]
+
+- Return keyboard shortcuts to the player when leaving sidebar search or opening a result. Keep the filter text and show the caret only while editing.
+
 ## [v0.0.60] — 2026-12-24
 
 - Drag media onto the Playlist tab or an empty area to append it, or onto a queue row to insert it before that item. The playing item keeps its number and stays highlighted in place (#347).

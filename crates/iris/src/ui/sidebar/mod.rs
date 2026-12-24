@@ -636,7 +636,15 @@ pub(in crate::ui) fn render_sidebar(
             !hide_dividers && !bottom_drawer && side == Side::Right,
             |d| d.border_l_1().border_color(t.line),
         )
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        // The field consumes its own presses. Other sidebar clicks never reach
+        // the window's focus handler, so release text entry here.
+        .on_mouse_down(
+            MouseButton::Left,
+            model_listener(model, |this, _, window, cx| {
+                this.leave_directory_search(window, cx);
+                cx.stop_propagation();
+            }),
+        )
         .children(drawer_handle)
         .child(mode_strip)
         .children(mode_actions)

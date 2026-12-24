@@ -688,7 +688,7 @@ impl WindowShell {
         self.broadcast_workspace_changed_now(Some(window), cx);
         if self.effective_browse_page() == BrowsePage::Location {
             self.text_inputs.search_open = true;
-            self.text_inputs.search_focus.focus(window, cx);
+            self.focus_directory_search(window, cx);
         } else {
             self.text_inputs.search_open = false;
             self.text_inputs.search_input.clear();
