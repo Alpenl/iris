@@ -33,6 +33,7 @@ tungstenite = { version = "=0.30.0", default-features = false }
 url = "2"
 wasmtime = { version = "=51.0.2", default-features = false }
 windows = "0.61"
+windows-core = "0.61"
 windows-sys = "0.61"
 zip = { version = "=9.8.2", default-features = false }
 

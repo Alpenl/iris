@@ -119,6 +119,53 @@ pub(crate) fn application() -> gpui::Application {
     gpui::Application::with_platform(platform)
 }
 
+/// Payload released on a window by a native (non-GPUI) drop target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExternalDropPayload {
+    Files(Vec<PathBuf>),
+    /// A validated `http(s)` media URL (browser image or link drags).
+    Url(String),
+}
+
+/// Lifecycle of a native drop over a main window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExternalDropEvent {
+    /// The pointer carries an acceptable payload over the window; `false` when it leaves.
+    Hover(bool),
+    /// The payload was released over the window.
+    Drop(ExternalDropPayload),
+}
+
+/// Installs Iris's native drop target for payloads GPUI's file-only pipeline cannot
+/// represent: browsers drag an image or link as URL text (Chromium's `CF_HDROP` is a
+/// delayed virtual download that is empty until rendered), while GPUI 0.3.0 on Windows
+/// only resolves `CF_HDROP` paths at drag-enter time. Other platforms keep GPUI's
+/// built-in file drop pipeline.
+pub(crate) fn install_external_drop_target(
+    window: &gpui::Window,
+    on_event: impl Fn(ExternalDropEvent) + 'static,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::install_external_drop_target(window, on_event);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, on_event);
+    }
+}
+
+/// Returns the first `http(s)` media URL line in dropped text or URI-list content.
+/// URI-list comments (`#`) and non-URL lines are ignored; URLs use the same
+/// validation as the Open URL dialog.
+pub(crate) fn dropped_url_from_text(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .find_map(|line| iris_base::net::http_client::validate_stream_url(line).ok())
+        .map(|url| url.to_string())
+}
+
 // AppKit already delivers all supported pinch input through GPUI.
 #[cfg(target_os = "macos")]
 pub(crate) fn touchscreen_pinches(
@@ -981,8 +1028,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        ComInitAction, classify_com_init_hr, decode_remote_thumbnail, macos_cocoa_frame,
-        render_image_from_bgra, step_sleep_preventer_refcount, win32_outer_rect_for_client,
+        ComInitAction, classify_com_init_hr, decode_remote_thumbnail, dropped_url_from_text,
+        macos_cocoa_frame, render_image_from_bgra, step_sleep_preventer_refcount,
+        win32_outer_rect_for_client,
     };
 
     #[test]
@@ -998,6 +1046,27 @@ mod tests {
         for name in ["a.webp", "b.avif", "c.heic"] {
             assert_eq!(offered(name), super::IS_MACOS, "{name}");
         }
+    }
+
+    #[test]
+    fn dropped_url_prefers_the_first_http_line_and_skips_comments() {
+        let uri_list = "# dragged image\r\nhttps://private-user-images.githubusercontent.com/1/a.jpg?jwt=token\r\nhttps://example.invalid/other.png\r\n";
+        assert_eq!(
+            dropped_url_from_text(uri_list).as_deref(),
+            Some("https://private-user-images.githubusercontent.com/1/a.jpg?jwt=token")
+        );
+        assert_eq!(
+            dropped_url_from_text("  https://cdn.example.invalid/pic.webp  ").as_deref(),
+            Some("https://cdn.example.invalid/pic.webp")
+        );
+    }
+
+    #[test]
+    fn dropped_url_rejects_non_media_schemes_and_plain_text() {
+        assert_eq!(dropped_url_from_text("hello world"), None);
+        assert_eq!(dropped_url_from_text("file:///tmp/a.jpg"), None);
+        assert_eq!(dropped_url_from_text("javascript:alert(1)"), None);
+        assert_eq!(dropped_url_from_text("ftp://example.invalid/a.jpg"), None);
     }
 
     #[test]
