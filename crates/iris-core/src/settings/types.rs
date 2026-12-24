@@ -590,8 +590,8 @@ impl DeinterlaceMode {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioChannelsMode {
-    #[default]
     AutoSafe,
+    #[default]
     Stereo,
     Mono,
 }
