@@ -33,6 +33,29 @@ use super::{
 };
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 
+/// Contributions that change the workspace must use its native window,
+/// including when a plugin opens a form or enters a custom workbench.
+fn player_listener(
+    model: &Entity<WindowShell>,
+    f: impl Fn(&mut WindowShell, &gpui::ClickEvent, &mut gpui::Window, &mut gpui::Context<WindowShell>)
+    + 'static,
+) -> impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static {
+    let model = model.downgrade();
+    move |event, settings, cx| {
+        let Some(model) = model.upgrade() else { return };
+        let handle = model.read(cx).window_handle;
+        let _ = handle.update(cx, |_, window, cx| {
+            model.update(cx, |m, cx| {
+                f(m, event, window, cx);
+                if !m.overlays.settings_open {
+                    settings.remove_window();
+                }
+                m.notify_ui(cx);
+            });
+        });
+    }
+}
+
 pub(super) fn render_plugin_detail(
     model: &Entity<WindowShell>,
     m: &WindowShell,
@@ -139,7 +162,7 @@ fn detail_header_actions(
                     ButtonVariant::Secondary,
                     t,
                 )
-                .on_click(model_listener(model, |this, _, w, cx| {
+                .on_click(player_listener(model, |this, _, w, cx| {
                     this.exit_custom_workbench_from_ui(WorkbenchExitReason::UserExit, w, cx);
                 }))
                 .into_any_element(),
@@ -156,7 +179,7 @@ fn detail_header_actions(
                     ButtonVariant::Primary,
                     t,
                 )
-                .on_click(model_listener(model, move |this, _, w, cx| {
+                .on_click(player_listener(model, move |this, _, w, cx| {
                     this.close_settings_panel();
                     this.open_custom_workbench_from_ui(&pid_wb, w, cx);
                 }))
@@ -244,7 +267,7 @@ fn detail_header_actions(
                 ButtonVariant::Secondary,
                 t,
             )
-            .on_click(model_listener(model, move |this, _, w, cx| {
+            .on_click(player_listener(model, move |this, _, w, cx| {
                 this.close_settings_panel();
                 this.invoke_plugin_command(&pid, &cmd_id, w, cx);
                 this.reconcile_input_focus(w, cx);
@@ -652,7 +675,7 @@ fn render_contributions(
                     ButtonVariant::Chip,
                     t,
                 )
-                .on_click(model_listener(model, |this, _, w, cx| {
+                .on_click(player_listener(model, |this, _, w, cx| {
                     this.exit_custom_workbench_from_ui(WorkbenchExitReason::UserExit, w, cx);
                 }))
                 .into_any_element(),
@@ -668,7 +691,7 @@ fn render_contributions(
                     ButtonVariant::Chip,
                     t,
                 )
-                .on_click(model_listener(model, move |this, _, w, cx| {
+                .on_click(player_listener(model, move |this, _, w, cx| {
                     this.close_settings_panel();
                     this.open_custom_workbench_from_ui(&pid_wb, w, cx);
                 }))
@@ -732,7 +755,7 @@ fn render_contributions(
                 false,
                 t,
             )
-            .on_click(model_listener(model, |this, _, w, cx| {
+            .on_click(player_listener(model, |this, _, w, cx| {
                 this.close_settings_panel();
                 this.catalog_ui.browse_page = BrowsePage::Home;
                 this.catalog_ui.browse_page_gen = this.catalog().dir_generation();
@@ -773,7 +796,7 @@ fn render_contributions(
             } else {
                 p_str::plugin_contrib_preset_apply_btn(loc)
             };
-            chip_button("plugin-detail-preset", btn_label, is_active, t).on_click(model_listener(
+            chip_button("plugin-detail-preset", btn_label, is_active, t).on_click(player_listener(
                 model,
                 move |this, _, w, cx| {
                     this.close_settings_panel();

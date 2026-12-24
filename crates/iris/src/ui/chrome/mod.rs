@@ -524,7 +524,6 @@ impl LayoutProbes {
         {
             self.directory_covers.borrow_mut().clear();
             self.photo_buttons.borrow_mut().clear();
-            self.retry_settings.set(None);
             self.add_source.set(None);
             self.photo_sort.set(None);
             self.toolbar_buttons.borrow_mut().clear();

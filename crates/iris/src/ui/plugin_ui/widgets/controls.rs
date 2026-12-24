@@ -606,7 +606,7 @@ impl WidgetCx<'_> {
                                 current.insert_paste(emoji);
                                 window.notify_text_input_changed(&shell.text_inputs.form_focus);
                             }
-                            shell.text_inputs.form_focus.focus(window, cx);
+                            shell.text_inputs.focus_active_form(window, cx);
                             shell.notify_ui(cx);
                             if insertion.is_none() {
                                 window.show_character_palette();

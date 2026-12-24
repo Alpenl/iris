@@ -118,6 +118,16 @@ def key(session, stroke):
     check(session.send_key(stroke), f"unhandled keystroke {stroke}")
 
 
+def settings_window(session):
+    return wait(lambda: reply(session, "settings-window id"), lambda r: r != "missing",
+                "native Settings window")
+
+
+def close_settings(session):
+    check(reply(session, "settings-window key escape") == "key true", "Settings Esc")
+    wait(lambda: reply(session, "settings-window id"), lambda r: r == "missing", "Settings close")
+
+
 def focus_window(session, window_id):
     windows = json.loads(reply(session, "windows"))
     index = next(w["index"] for w in windows if w["id"] == window_id)
@@ -145,12 +155,16 @@ def check_focus(session):
     key(session, "escape")
     state = interaction(session)
     check(not state["palette_open"] and not state["palette_focus"] and state["viewport_focus"], state)
+    key(session, f"{MOD}-,")
+    child = settings_window(session)
     for offset, expected in enumerate(("no", "yes"), 1):
         key(session, "space")
         wait(lambda: session.get_prop("pause"), lambda value: value == expected,
              f"mpv pause={expected}")
         state = interaction(session)
         check(state["pause_dispatches"] == count + offset and state["query_chars"] == 0, state)
+    check(settings_window(session) == child, "player shortcuts dismissed Settings")
+    close_settings(session)
     return {"text": "p a", "pause_commands_typing": 0, "pause_commands_after_escape": 2}
 
 
@@ -246,9 +260,12 @@ def check_search_focus(session):
     append("ab")
 
     key(session, f"{MOD}-,")
-    focus("overlay")
-    check(" settings=true " in reply(session, "state"), "Settings did not open")
-    key(session, "escape")
+    child = settings_window(session)
+    focus("search")
+    key(session, f"{MOD}-,")
+    check(settings_window(session) == child, "reopening Settings created another window")
+    check(reply(session, f"settings-window key {MOD}-3") == "key true", "Settings tab shortcut")
+    close_settings(session)
     append("abc")
 
     key(session, f"{MOD}-p")
@@ -409,11 +426,11 @@ def check_inline_focus(session):
             "right_click_preserved_focus": True, "popover_switch": True}
 
 
-def click(session, bounds):
+def click(session, bounds, *, target=""):
     check(bounds and min(bounds["w"], bounds["h"]) > 0, f"missing hit target {bounds}")
     x = bounds["x"] + bounds["w"] / 2
     y = bounds["y"] + bounds["h"] / 2
-    reply(session, f"click {x:.1f} {y:.1f}")
+    reply(session, f"{target}click {x:.1f} {y:.1f}")
 
 
 def wait_frameless_rect(session):
@@ -531,9 +548,9 @@ def check_frameless(session):
     header("overlay_hover", False)
     session.move_mouse(350, 8)
     click(session, header("overlay_hover")["bounds"]["settings"])
-    wait(lambda: reply(session, "state"), lambda r: "settings=true" in r, "settings from overlay")
+    settings_window(session)
     session.move_mouse(380, 220)
-    key(session, "escape")
+    close_settings(session)
     header("overlay_hover", False)
     session.move_mouse(380, 10)
     click(session, header("overlay_hover")["bounds"]["sidebar_toggle"])
@@ -753,18 +770,18 @@ def check_privacy(session, movie, close_first):
             key(session, f"{MOD}-,")
             button = wait(lambda: interaction(session), lambda r: r["retry_settings"],
                           "retry button in Settings")["retry_settings"]
-            click(session, button)
+            click(session, button, target="settings-window ")
             wait(session.query_ui_line, lambda r: "settings.conf" in r, "failed retry warning")
             failed = interaction(session)
             check(failed["privacy"] and failed["save_pending"] and failed["retry_settings"], failed)
             profile.rmdir()
             if original.exists():
                 original.replace(profile)
-            click(session, failed["retry_settings"])
+            click(session, failed["retry_settings"], target="settings-window ")
             wait(lambda: interaction(session),
                  lambda r: not r["save_pending"] and not r["retry_settings"], "successful retry")
             check("privacy_mode = true" in profile.read_text(encoding="utf-8"), "retry lost privacy")
-            key(session, "escape")
+            close_settings(session)
             for wid, before in states.items():
                 state = focus_window(session, wid)
                 check(state["privacy"] and not state["save_pending"], state)

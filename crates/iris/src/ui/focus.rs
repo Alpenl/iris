@@ -28,10 +28,11 @@ impl WindowShell {
         self.app
             .playback_mut()
             .cancel_temporary_speed_boost(iris_app::SpeedBoostCancelReason::SuppressUntilRelease);
-        let for_trusted = self.has_trusted_modal();
+        let settings = self.is_settings_window(window);
+        let for_trusted = !settings && self.has_trusted_modal();
         let ti = &mut self.text_inputs;
         let form_focused = ti.form_focused_here(window);
-        self.overlays.focus.capture(
+        self.overlays.focus_for(settings).capture(
             &mut ti.buffers,
             ti.search_focus.is_focused(window),
             ti.palette_focus.is_focused(window),
@@ -66,7 +67,7 @@ impl WindowShell {
     }
 
     pub(super) fn focus_surface(&self, window: &mut Window, cx: &mut App) {
-        if self.has_blocking_overlay() {
+        if self.is_settings_window(window) || self.has_blocking_overlay() {
             self.text_inputs.overlay_focus.focus(window, cx);
         } else {
             self.focus.focus(window, cx);
@@ -78,12 +79,17 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let blocking = self.has_blocking_overlay();
+        let settings = self.is_settings_window(window);
+        let blocking = if settings {
+            self.overlays.settings_open
+        } else {
+            self.has_blocking_overlay()
+        };
         if blocking {
             self.cancel_edge_hover_dwell();
         }
-        let trusted = self.has_trusted_modal();
-        if self.overlays.focus.needs_capture(
+        let trusted = !settings && self.has_trusted_modal();
+        if self.overlays.focus_for(settings).needs_capture(
             blocking,
             trusted,
             self.text_inputs.overlay_focus.is_focused(window),
@@ -118,7 +124,7 @@ impl WindowShell {
         } else {
             None
         };
-        let target = self.overlays.focus.release(
+        let target = self.overlays.focus_for(settings).release(
             blocking,
             trusted,
             covering_settings,
@@ -128,7 +134,7 @@ impl WindowShell {
         let mut dirty = !form_visible
             && ti.form_belongs_here(window)
             && self.text_inputs.active_form_key.take().is_some();
-        if !recording && self.overlays.recording_shortcut.take().is_some() {
+        if settings && !recording && self.overlays.recording_shortcut.take().is_some() {
             self.overlays.shortcut_conflict = None;
             dirty = true;
         }
@@ -145,9 +151,8 @@ impl WindowShell {
                 Some(FocusTarget::Search) => self.text_inputs.search_focus.focus(window, cx),
                 Some(FocusTarget::Palette) => self.text_inputs.palette_focus.focus(window, cx),
                 Some(FocusTarget::Form(key)) => {
-                    self.text_inputs.panel_input_window = Some(window.window_handle().window_id());
                     self.text_inputs.active_form_key = Some(key);
-                    self.text_inputs.form_focus.focus(window, cx);
+                    self.text_inputs.focus_active_form(window, cx);
                 }
                 _ => self.focus_surface(window, cx),
             }
@@ -679,9 +684,9 @@ impl WindowShell {
         if secret {
             state.mark_secret();
         }
-        ti.panel_input_window = Some(window.window_handle().window_id());
+
         ti.active_form_key = Some(key);
-        ti.form_focus.focus(window, cx);
+        ti.focus_active_form(window, cx);
     }
 }
 fn on_slot_edited(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<WindowShell>) {
@@ -1441,14 +1446,14 @@ mod tests {
                     .is_none()
             );
             assert_eq!(
-                overlays.dismiss_next_escape(&mut inputs, PluginModalLayer::None, false, false),
+                overlays.dismiss_settings_escape(&mut inputs),
                 EscapeStep::CancelRecording
             );
             overlays.settings_tab = tab;
             let target = overlays
                 .focus
                 .release(
-                    overlays.has_menu_or_modal(),
+                    overlays.settings_open,
                     false,
                     overlays.is_recording(true),
                     true,
@@ -1536,13 +1541,13 @@ mod tests {
         overlays.open_dialog_over_settings(BuiltinDialog::InstallGithubPlugin);
         inputs.active_form_key = Some(dialog_keys::GITHUB_PLUGIN_SPEC.into());
         assert_eq!(
-            overlays.dismiss_next_escape(&mut inputs, PluginModalLayer::None, false, false),
+            overlays.dismiss_settings_escape(&mut inputs),
             EscapeStep::CloseBuiltinDialog
         );
         let target = overlays
             .focus
             .release(
-                overlays.has_menu_or_modal(),
+                overlays.settings_open,
                 false,
                 overlays.dialog.is_some(),
                 true,
@@ -1557,7 +1562,7 @@ mod tests {
         overlays.close_settings();
         let target = overlays
             .focus
-            .release(overlays.has_menu_or_modal(), false, false, true, None)
+            .release(overlays.settings_open, false, false, true, None)
             .unwrap();
         assert_eq!(
             target.validated(&inputs, false, false, |_| true),
@@ -1590,7 +1595,7 @@ mod tests {
         // 2. The workbench can reconcile focus before any plugin focus sync.
         // Capture the search field once, before visibility checks clear its key.
         let has_trusted_modal = true;
-        let blocking = overlays.has_menu_or_modal() || has_trusted_modal;
+        let blocking = overlays.settings_open || has_trusted_modal;
         assert!(!overlays.focus.needs_capture(blocking, false, false));
         assert!(
             overlays
@@ -1620,7 +1625,7 @@ mod tests {
 
         // 3. Once the trusted workbench modal closes, focus returns cleanly to Settings search.
         let has_trusted_modal = false;
-        let blocking = overlays.has_menu_or_modal() || has_trusted_modal;
+        let blocking = overlays.settings_open || has_trusted_modal;
         let target = overlays
             .focus
             .release(

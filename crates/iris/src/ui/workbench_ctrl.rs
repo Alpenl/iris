@@ -212,9 +212,12 @@ impl WindowShell {
     pub(in crate::ui) fn apply_workbench_changes(
         &mut self,
         changes: WorkbenchDomainChanges,
-        mut window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        // Settings and detached panels edit the owning player's native shell.
+        let mut window =
+            window.filter(|w| w.window_handle().window_id() == self.window_handle.window_id());
         if changes.keymap_changed {
             rebind_keys(cx, self.keymap());
         }
@@ -814,6 +817,7 @@ impl WindowShell {
         window: Option<&Window>,
     ) -> Option<(f32, f32)> {
         if let Some(w) = window
+            && w.window_handle().window_id() == self.window_handle.window_id()
             && is_normal_window(w)
         {
             let b = w.bounds();

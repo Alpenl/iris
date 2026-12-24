@@ -86,7 +86,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_open_host_modal() {
+        if self.overlays.dialog.is_some() || !self.can_open_host_modal() {
             return;
         }
         self.cancel_inline_plugin_form(Some(window), cx);
@@ -144,29 +144,18 @@ impl WindowShell {
                 Some(dialog_keys::PRESET_NAME)
             }
         };
-        let was_dir_open = self.overlays.dir_popup.is_open();
-        match dialog {
-            BuiltinDialog::OpenUrl
-            | BuiltinDialog::JumpToTime
-            | BuiltinDialog::EditTimeMarker { .. } => {
-                self.overlays
-                    .open_dialog_with_inputs(dialog, &mut self.text_inputs);
-                self.finish_overlay_transition_from_dir_popup(
-                    was_dir_open,
-                    false,
-                    Some(window),
-                    cx,
-                );
-            }
-            _ => {
-                self.overlays
-                    .open_dialog_over_settings_with_inputs(dialog, &mut self.text_inputs);
-                self.clear_plugin_slider_drag();
-            }
+        if self.is_settings_window(window) {
+            self.overlays
+                .open_dialog_over_settings_with_inputs(dialog, &mut self.text_inputs);
+        } else {
+            let was_dir_open = self.overlays.dir_popup.is_open();
+            self.overlays
+                .open_dialog_with_inputs(dialog, &mut self.text_inputs);
+            self.finish_overlay_transition_from_dir_popup(was_dir_open, false, Some(window), cx);
         }
         self.text_inputs.active_form_key = initial_field.map(str::to_owned);
         if initial_field.is_some() {
-            self.text_inputs.form_focus.focus(window, cx);
+            self.text_inputs.focus_active_form(window, cx);
         }
         self.notify_ui(cx);
     }
@@ -201,7 +190,7 @@ impl WindowShell {
                 (dialog_keys::PRESET_NAME.into(), None),
                 (dialog_keys::PRESET_DESC.into(), None),
             ]
-        } else if self.overlays.settings_open
+        } else if self.is_settings_window(window)
             && self.overlays.dialog.is_none()
             && self.overlays.settings_tab == SettingsTab::Appearance
             && self.overlays.appearance_view == AppearanceView::ThemeFonts
@@ -263,7 +252,7 @@ impl WindowShell {
         };
         let (key, scroll_ix) = &targets[next];
         self.text_inputs.active_form_key = Some(key.clone());
-        self.text_inputs.form_focus.focus(window, cx);
+        self.text_inputs.focus_active_form(window, cx);
         if let Some(ix) = *scroll_ix {
             self.text_inputs.modal_scroll.scroll_to_item(ix);
         }
@@ -580,7 +569,7 @@ impl DialogCx<'_> {
                         this.set_form_value(dialog_keys::JUMP_TIME, spec);
                         this.overlays.dialog_error = None;
                         this.text_inputs.active_form_key = Some(dialog_keys::JUMP_TIME.into());
-                        this.text_inputs.form_focus.focus(w, cx);
+                        this.text_inputs.focus_active_form(w, cx);
                         this.notify_ui(cx);
                     },
                 ))
@@ -647,7 +636,7 @@ impl DialogCx<'_> {
                         });
                         this.overlays.dialog_error = None;
                         this.text_inputs.active_form_key = Some(dialog_keys::MARKER_LABEL.into());
-                        this.text_inputs.form_focus.focus(w, cx);
+                        this.text_inputs.focus_active_form(w, cx);
                         this.notify_ui(cx);
                     }),
                 )
@@ -762,7 +751,7 @@ impl DialogCx<'_> {
                             this.overlays.dialog_error = None;
                             this.text_inputs.active_form_key =
                                 Some(dialog_keys::GITHUB_PLUGIN_SPEC.into());
-                            this.text_inputs.form_focus.focus(w, cx);
+                            this.text_inputs.focus_active_form(w, cx);
                             this.notify_ui(cx);
                         }),
                     )
@@ -1030,6 +1019,9 @@ pub(super) fn render_builtin_dialog(
 ) -> Option<AnyElement> {
     let m = model.read(cx);
     let loc = m.ui_locale();
+    if m.overlays.dialog_in_settings != m.is_settings_window(window) {
+        return None;
+    }
     let dialog = m.overlays.dialog.clone()?;
     let dialog_error = m.overlays.dialog_error.clone();
     let t = ThemeTokens::of(cx);

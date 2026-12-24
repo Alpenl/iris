@@ -9,10 +9,10 @@
 //!    sidebar form field): `!TextInput` firewall blocks single-key and text-editing workspace
 //!    shortcuts while IME/typing owns the keystroke (`Esc` peels input/modal via `text_field`).
 //! 3. **Modal / Context-Menu / Palette / Overlay `Esc` & `!Modal` Stack** (`KeyContext: Workspace + Modal`
-//!    when consent, plugin modal, built-in dialog, settings, palette, context menu, or popover is open):
+//!    when consent, plugin modal, built-in dialog, palette, context menu, or popover is open):
 //!    blocks background workspace chords while `handle_escape` peels exactly one top-most layer in
-//!    strict reverse Z-order (`HostConsent > ShortcutRecorder > PluginModal > BuiltinDialog > Palette
-//!    > Settings > ContextMenu > Popover > MediaInfo > FullscreenDirPopup > SidebarForm > Search`).
+//!    strict reverse Z-order within the player window.
+//!    The native Settings window handles its own shortcuts, dialogs, and Escape.
 //! 4. **`Workspace` / `Viewport` Keymap** (`KeyContext: Workspace` + `Viewport[media=...]`):
 //!    dispatches active scheme (`Modern` / `MpvClassic` / `PotPlayer` / `Iina`) + user overrides
 //!    + plugin bindings when unobstructed by layers 1–3.
@@ -46,6 +46,7 @@ mod plugin_ui;
 mod popover;
 pub(in crate::ui) mod presenter_control;
 mod settings;
+mod settings_window;
 mod sidebar;
 mod state;
 pub(crate) mod strings;
@@ -176,6 +177,7 @@ pub(in crate::ui) struct WindowShell {
     control_preview: Option<Box<control_preview::Preview>>,
     pub(in crate::ui) app: AppModel,
     window_handle: AnyWindowHandle,
+    settings_window: Option<AnyWindowHandle>,
     focus: FocusHandle,
     viewport: Viewport,
     photos: native_photo::NativePhotos,
@@ -217,9 +219,9 @@ impl WindowShell {
             has_trusted_workbench_modal: !self.trusted_modals.is_empty(),
             has_workbench_entry_menu: self.workbench_ui.entry_menu.is_some(),
             has_floating_plugin_modal: self.has_floating_plugin_modal(),
-            has_builtin_dialog: self.overlays.dialog.is_some(),
+            has_builtin_dialog: self.overlays.dialog.is_some() && !self.overlays.dialog_in_settings,
             palette_open: self.overlays.palette_open,
-            settings_open: self.overlays.settings_open,
+            settings_open: false,
             has_context_menu: self.overlays.context_menu.is_some(),
             has_app_menu: self.app_menu_visible(),
             has_popover: self.overlays.popover.is_some(),
@@ -239,7 +241,7 @@ impl WindowShell {
     }
 
     /// Unified anchored-menu guard blocking Popovers and Context Menus while any centered
-    /// modal (`Settings`, `Palette`, `BuiltinDialog`, `FloatingPluginModal`,
+    /// modal (`Palette`, `BuiltinDialog`, `FloatingPluginModal`,
     /// `WorkbenchEntryMenu`, `TrustedWorkbenchModal`, or `HostConsent`) is active.
     pub(in crate::ui) fn can_open_anchored_menu(&self) -> bool {
         self.overlay_stack_snapshot().can_open_anchored_menu()
@@ -868,6 +870,7 @@ impl WindowShell {
             control_preview: None,
             app,
             window_handle,
+            settings_window: None,
             focus,
             viewport: Viewport::new(video),
             photos,
@@ -1956,16 +1959,16 @@ impl Render for IrisWindow {
             .on_any_mouse_down(model_listener(
                 &self.model,
                 |this, ev: &gpui::MouseDownEvent, window, cx| {
-                    if this.overlays.recording_shortcut.is_some()
-                        || ev.button != gpui::MouseButton::Left
-                    {
+                    if ev.button != gpui::MouseButton::Left {
                         return;
                     }
                     if this.has_active_modal() {
                         this.blur_modal_form_focus(window, cx);
                         return;
                     }
-                    if this.text_inputs.active_form_key.take().is_some() {
+                    if this.text_inputs.form_belongs_here(window)
+                        && this.text_inputs.active_form_key.take().is_some()
+                    {
                         this.notify_ui(cx);
                     }
                     // A GPUI focusable child prevents the default after taking focus.
@@ -2005,7 +2008,7 @@ impl Render for IrisWindow {
             .render
             .context_menu_scene
             .set(context_menu.is_some());
-        let settings_open = m.overlays.settings_open;
+
         let palette_open = m.overlays.palette_open;
         let custom_workbench_active = m.app.active_custom_workbench().is_some();
 
@@ -2172,10 +2175,7 @@ impl Render for IrisWindow {
                 ))
             })
             // Layer 3: modal shells mounted in strict `ActiveOverlayLayer` order
-            // (`Settings < Palette < BuiltinDialog < FloatingPluginModal < Trusted`).
-            .when(settings_open, |d| {
-                d.child(settings::render_settings(&self.model, window, cx))
-            })
+            // (`Palette < BuiltinDialog < FloatingPluginModal < Trusted`).
             .when(palette_open, |d| {
                 d.child(palette::render_command_palette(&self.model, window, cx))
             })

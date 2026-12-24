@@ -349,10 +349,19 @@ impl WindowShell {
         let mods = ev.keystroke.modifiers;
         let key = ev.keystroke.key.as_str();
         self.reconcile_app_menu();
+        let settings = self.is_settings_window(window);
         let layer = resolve_root_nav_layer(RootNavSnapshot {
-            recording_shortcut: self.overlays.recording_shortcut.is_some(),
+            recording_shortcut: settings && self.overlays.recording_shortcut.is_some(),
             text_input_focused: self.text_inputs.is_any_focused(window),
-            overlays: self.overlay_stack_snapshot(),
+            overlays: if settings {
+                OverlayStackSnapshot {
+                    settings_open: true,
+                    has_builtin_dialog: self.overlays.dialog_in_settings,
+                    ..Default::default()
+                }
+            } else {
+                self.overlay_stack_snapshot()
+            },
         });
 
         if layer == RootNavLayer::Settings

@@ -769,7 +769,7 @@ impl WindowShell {
         if !self.can_open_host_modal() {
             return;
         }
-        self.toggle_settings_panel(Some(window), cx);
+        self.open_settings_tab(None, Some(window), cx);
         self.reconcile_input_focus(window, cx);
         self.wake_cursor(cx);
         self.notify_ui(cx);
@@ -840,6 +840,9 @@ impl WindowShell {
     /// Single unified `Esc` dismissal pipeline across workspace, modals, menus, and text inputs.
     pub(in crate::ui) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reconcile_app_menu();
+        if self.is_settings_window(window) {
+            return self.settings_escape(window, cx);
+        }
         // Trusted security surfaces always match `ActiveOverlayLayer` top-down priority.
         match self.top_overlay_layer() {
             Some(ActiveOverlayLayer::HostConsent) => {
