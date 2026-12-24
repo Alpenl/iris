@@ -774,6 +774,35 @@ pub(super) fn render_info_overlay(
             this.notify_ui(cx);
         }));
     let header_actions = hstack(2.)
+        .when(!m.settings().privacy_mode && !data.rows.is_empty(), |d| {
+            d.child(super::kit::copy::CopyButton::new(
+                "info-copy",
+                loc.pick("复制", "Copy"),
+                loc,
+                t,
+                model,
+                |this, cx| {
+                    if this.settings().privacy_mode || !this.overlays.info_open {
+                        return false;
+                    }
+                    let details = collect_info_panel_data(this, this.ui_locale());
+                    let text = details
+                        .rows
+                        .iter()
+                        .chain(&details.exif_rows)
+                        .map(|(key, value)| {
+                            format!("{key}\t{}", value.replace(['\n', '\r', '\t'], " "))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if text.is_empty() {
+                        return false;
+                    }
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    true
+                },
+            ))
+        })
         .child(pin_btn)
         .child(close_btn)
         .into_any_element();

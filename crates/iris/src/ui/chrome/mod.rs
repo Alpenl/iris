@@ -28,6 +28,7 @@ pub(super) use self::pointer::render_top_pill;
 use self::shell::should_poll_titlebar_hover;
 pub(in crate::ui) use self::shell::{DockState, FloatingDockGeometry, TitlebarState};
 use super::WindowShell;
+use super::actions::VideoScale;
 use super::state::{PopoverKind, ScrubState};
 use crate::platform;
 use crate::theme::ThemeTokens;
@@ -1071,6 +1072,50 @@ impl WindowShell {
         .detach();
     }
 
+    pub(super) fn zoom_by_key(&mut self, delta: f64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fit_window_to_video_active()
+            && is_normal_window(window)
+            && self.active_video_display_size().is_some()
+        {
+            self.resize_video_window(VideoScale::Relative(delta.exp2() as f32), window, cx);
+        } else {
+            self.zoom_at(delta, None, cx);
+        }
+    }
+
+    pub(in crate::ui) fn resize_video_window(
+        &mut self,
+        scale: VideoScale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(video) = self.active_video_display_size() else {
+            return;
+        };
+        if !is_normal_window(window) || self.app.active_custom_workbench().is_some() {
+            return;
+        }
+        let work = self
+            .chrome
+            .geometry
+            .effective_windowed_display(
+                active_display_work_bounds(window, cx),
+                false,
+                Instant::now(),
+            )
+            .usable_work_rect();
+        let target = video_window_target(
+            scale,
+            video,
+            window.scale_factor(),
+            work,
+            bounds_to_window_rect(window.bounds()),
+            self.fit_insets_resolver(cx),
+        );
+        self.fit_image(&super::actions::FitImage, window, cx);
+        self.apply_preset_window_resize((target.w, target.h), Some(window), cx);
+    }
+
     pub(in crate::ui) fn apply_preset_window_resize(
         &mut self,
         desired: (f32, f32),
@@ -1890,6 +1935,41 @@ fn active_display_work_bounds(window: &Window, cx: &App) -> platform::DisplayWor
     }
 }
 
+fn video_window_target(
+    scale: VideoScale,
+    video: (f32, f32),
+    backing: f32,
+    work: iris_app::WorkRect,
+    current: WindowRect,
+    insets: impl Fn(f32, f32) -> (f32, f32),
+) -> WindowRect {
+    let factor = match scale {
+        VideoScale::Fit => (work.w / video.0).max(work.h / video.1),
+        VideoScale::Pixels(ratio) => ratio / backing,
+        VideoScale::Relative(ratio) => {
+            let (cw, ch) = insets(current.w, current.h);
+            ratio * ((current.w - cw) / video.0).min((current.h - ch) / video.1)
+        }
+    };
+    let mut target = current;
+    // The sidebar can switch between docked and floating at the requested size.
+    for _ in 0..3 {
+        let chrome = insets(target.w, target.h);
+        target = compute_fitted_window_rect(
+            video,
+            Some((video.0 * factor, video.1 * factor)),
+            chrome,
+            work,
+            MIN_WINDOW_SIZE,
+            WindowFitAnchor::KeepCenter(current),
+        );
+        if insets(target.w, target.h) == chrome {
+            break;
+        }
+    }
+    target
+}
+
 fn pointer_distance(a: Point<Pixels>, b: Point<Pixels>) -> f32 {
     f32::from(a.x - b.x).hypot(f32::from(a.y - b.y))
 }
@@ -1911,6 +1991,40 @@ mod tests {
         finish_directory_hover_dwell, plan_normal_window_resize, pointer_in_dock_reveal_zone,
         should_restart_chrome_hide_timer, should_wake_chrome, step_directory_hover,
     };
+
+    #[test]
+    fn video_window_sizes_use_physical_pixels_and_fit_the_active_display() {
+        use super::{VideoScale, WindowRect, video_window_target};
+        let work = iris_app::WorkRect {
+            x: -2048.,
+            y: 20.,
+            w: 2048.,
+            h: 1200.,
+        };
+        let current = WindowRect {
+            x: -1280.,
+            y: 90.,
+            w: 960.,
+            h: 620.,
+        };
+        let size = |scale, backing| {
+            video_window_target(scale, (1920., 1080.), backing, work, current, |_, _| {
+                (0., 80.)
+            })
+        };
+        for ratio in [0.5, 1., 1.5, 2.] {
+            let r = size(VideoScale::Pixels(ratio), 2.);
+            assert_eq!((r.w, r.h), (960. * ratio, 540. * ratio + 80.));
+        }
+        assert_eq!(
+            size(VideoScale::Relative(1.5), 1.),
+            size(VideoScale::Pixels(1.5), 2.)
+        );
+        let fit = size(VideoScale::Fit, 2.);
+        assert_eq!(size(VideoScale::Pixels(2.), 1.), fit);
+        assert!(fit.x >= work.x && fit.x + fit.w <= 0. && fit.y >= 20. && fit.y + fit.h <= 1220.);
+        assert!((fit.h - 1200.).abs() <= 1.);
+    }
 
     #[test]
     fn normal_window_resize_plan_never_assumes_true_when_window_is_absent() {

@@ -166,7 +166,7 @@ def exercise(binary, path):
         row = {}
         row["fit"] = observe(s, path, row)
         start = time.perf_counter()
-        UI["key"](s, "space")
+        UI["key"](s, "alt-i")
         row["ack_ms"] = elapsed(start)
         row["actual"] = observe(s, path, row, start)
         return row

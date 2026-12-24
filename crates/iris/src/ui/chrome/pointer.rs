@@ -573,6 +573,18 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // GPUI 0.3 classifies input before translating FileDrop::Entered/Pending to
+        // MouseMove. After a key press all drop hitboxes therefore stay suppressed.
+        // Dispatch the first drag move as mouse input after releasing the model borrow.
+        if window.last_input_was_keyboard() && cx.has_active_drag() {
+            let event = ev.clone();
+            window.defer(cx, move |window, cx| {
+                if window.last_input_was_keyboard() && cx.has_active_drag() {
+                    window.dispatch_event(gpui::PlatformInput::MouseMove(event), cx);
+                }
+            });
+            return;
+        }
         let previous = self.chrome.mouse_pos.replace(ev.position);
         let wake_chrome = should_wake_chrome(
             self.chrome.last_pointer_pos,

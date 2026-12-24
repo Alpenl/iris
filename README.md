@@ -68,7 +68,9 @@ Drop a file or folder onto the window, or press `⌘O` / `Ctrl+O`. These keys co
 
 | Key | Action |
 |---|---|
-| `Space` | Play or pause video, audio or animation. Toggle 1:1 on a still. |
+| `Space` | Play or pause video, audio or animation. Advance a still or stop an active slideshow. |
+| `Alt+I` | Toggle actual photo size (`1` in the mpv scheme) |
+| `Alt+Shift+1/2/3/4` | Size a windowed video to 0.5×, 1×, 1.5× or 2×. Use `Alt+Shift+0` to fit the screen. |
 | `←` `→` | Seek in a video or browse photos only |
 | `Page Up` `Page Down` | Previous or next item, including videos |
 | `0` | Fit a photo to the window |
@@ -84,6 +86,10 @@ Drop a file or folder onto the window, or press `⌘O` / `Ctrl+O`. These keys co
 | `F` | Fullscreen |
 | `⌘P` / `Ctrl+P` | Command palette |
 | `⌘,` / `Ctrl+,` | Settings |
+
+Drop media on the Playlist tab or empty list space to append it. Drop on a queue row to insert before it. You can also drag a file from Browse to the Playlist tab. The playing item stays highlighted at its numbered position. Automatic source playback appears separately.
+
+Video sizes use physical pixels within the available desktop and minimum window size. While Fit Window to Video is active, `-` and `=` resize the window along with the picture. Press `I` to copy media details from the panel. Copy is hidden in private mode.
 
 In the mpv Classic scheme, use `⌘1`–`⌘5` on Mac or `Ctrl+1`–`Ctrl+5` on Windows to rate photos. `1` keeps its actual-size shortcut. Iris keeps marks in your profile and leaves the originals untouched. Privacy mode hides marks and disables editing, photo copying and batch export.
 

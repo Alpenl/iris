@@ -538,6 +538,46 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) -> bool {
         match cmd {
+            "drop-file" => {
+                let mut fields = arg.splitn(4, ' ');
+                let phase = fields.next();
+                let (Some(x), Some(y)) = (
+                    fields
+                        .next()
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .filter(|x| x.is_finite()),
+                    fields
+                        .next()
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .filter(|y| y.is_finite()),
+                ) else {
+                    eprintln!("[iris/control] drop-file invalid position");
+                    return true;
+                };
+                let position = gpui::point(px(x), px(y));
+                let event = match (phase, fields.next()) {
+                    (Some("start"), Some(path)) if !path.is_empty() => {
+                        gpui::FileDropEvent::Entered {
+                            position,
+                            paths: gpui::ExternalPaths(
+                                [Path::new(path).to_owned()].into_iter().collect(),
+                            ),
+                        }
+                    }
+                    (Some("move"), None) => gpui::FileDropEvent::Pending { position },
+                    (Some("submit"), None) => gpui::FileDropEvent::Submit { position },
+                    _ => {
+                        eprintln!(
+                            "[iris/control] drop-file expected start x y path, move x y or submit x y"
+                        );
+                        return true;
+                    }
+                };
+                window.defer(cx, move |window, cx| {
+                    window.dispatch_event(gpui::PlatformInput::FileDrop(event), cx);
+                    eprintln!("[iris/control] drop-file ok");
+                });
+            }
             "preview" => {
                 let state = self.preview_command(arg, window, cx);
                 eprintln!("[iris/control] preview {state}");

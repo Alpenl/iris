@@ -116,6 +116,15 @@ pub(crate) fn action_title(locale: UiLocale, id: &str) -> &'static str {
         "toggle_hflip" => locale.pick("水平镜像翻转", "Flip Horizontally"),
         "toggle_vflip" => locale.pick("垂直镜像翻转", "Flip Vertically"),
         "photo_prev" => locale.pick("上一张照片", "Previous Photo"),
+        "video_window_fit" => locale.pick("视频窗口 · 适应屏幕", "Video Window · Fit Screen"),
+        "video_window_half" => locale.pick("视频窗口 · 0.5×", "Video Window · 0.5×"),
+        "video_window_actual" => locale.pick("视频窗口 · 1×", "Video Window · 1×"),
+        "video_window_one_half" => locale.pick("视频窗口 · 1.5×", "Video Window · 1.5×"),
+        "video_window_double" => locale.pick("视频窗口 · 2×", "Video Window · 2×"),
+        "photo_advance" => locale.pick(
+            "下一张 / 暂停动图或轮播",
+            "Next Photo / Pause Animation or Slideshow",
+        ),
         "photo_next" => locale.pick("下一张照片", "Next Photo"),
         "photo_shuffle" => locale.pick("随机播放照片", "Shuffle Photos"),
         "photo_gallery" => locale.pick("照片图库", "Photo Gallery"),
@@ -243,6 +252,8 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
         id if iris_core::keymap::PHOTO_RATING_ACTIONS.contains(&id) => {
             "photo image rate rating stars 照片 图片 评分 星级 pingfen xingji"
         }
+        "photo_advance" => "next photo animation pause 照片 翻页 动图",
+        id if id.starts_with("video_window_") => "video window scale size 窗口 倍率 尺寸",
         "toggle_image_size" => {
             "photo image actual size 1:1 100% original pixels 照片 图片 原图 原始大小 实际尺寸 原尺寸 ys yuanshi"
         }

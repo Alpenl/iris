@@ -623,11 +623,8 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
     }
     assert_eq!(rig.catalog.queue_return_anchor(), Some(&p1_uri));
     let view = crate::sidebar_pages::PlaylistView::new(&rig.catalog, &rig.plugins, Some(&u2));
-    assert!(view.playing_queue_item());
-    assert!(
-        view.queue_is_empty(),
-        "the playing queue item is not listed again"
-    );
+    assert_eq!(view.current_queue_index(), Some(0));
+    assert_eq!(view.queue_len(), 1);
     assert_eq!(
         view.position(),
         Some((1, 2)),

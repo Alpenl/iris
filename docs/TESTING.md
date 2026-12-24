@@ -338,10 +338,12 @@ python3 -B scripts/plugin-ui-harness.py --bin target/release/iris
 ```bash
 python3 -B scripts/test-controls.py --bin target/debug/iris --output-report target/controls.json
 python3 -B scripts/test-window-interactions.py --bin target/debug/iris --inline-focus
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --playlist-drop
 ```
 
 - [控件脚本](../scripts/test-controls.py)驱动[四页样例](UI-CONTROLS.md#隔离预览)，按实际控件边界点击，用 GPUI 按下和松开事件检验 Enter 与空格。核对监听次数、焦点、禁用与忙碌、表单冒泡、菜单切换、复制反馈续期和重置。等待渲染就绪后再读取几何与状态。`--output-report` 可省略。
 - 表单页组合深浅两种主题、四档尺寸、中英文和 960 × 660、480 × 660 两种窗口，共 32 组。检查长标签换行、两端点击和样例值保留。其余三页另查两个窗口下的英文 XL 布局。照片的真实缩放边界见[混合媒体与幻灯片](#混合媒体与幻灯片)。
+- 播放列表拖放专项 `--playlist-drop` 使用隔离配置，在键盘操作后向 GPUI 发送外部文件拖放事件。检查空白处追加、指定行前插入、队列落盘顺序、暂停状态和窗口数。仍需分别用 Finder 与资源管理器复核系统拖入。
 - [输入焦点专项](../scripts/test-window-interactions.py)的 `--inline-focus` 需要附带官方 WebDAV 插件。用临时配置打开添加来源表单，在右键菜单打开时单击另一个可见字段。刷新和继续输入后，按控件几何验证焦点仍在新字段。另查 Esc、菜单外点击和下层按钮隔离。该项不读取字段正文，不提交表单，也不连接远端服务。macOS 上先连续发送 ⌘N、⌘W，不等待新窗口创建完成。在唯一剩余的窗口中执行上述检查，再用 ⌘W 关闭末窗，要求进程在 8 秒内正常退出。报告记录剩余窗口 ID 和退出结果。
 
 这两项是按需运行的实窗回归，不依赖桌面截图。预览中的复制只模拟结果。记录各平台的实际运行情况，编译或无头单测不能证明窗口命中、焦点和输入法行为。
