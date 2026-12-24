@@ -1,6 +1,6 @@
 use super::{
     HttpCancel, MAX_BYTES, MAX_RANGE, MAX_REQUESTS, PREFIX, Photo, Sparse, detect_photo_format,
-    finish_header, probe_remote, run_probe,
+    finish_header, probe_remote, run_probe, sniff_remote_photo,
 };
 use crate::photo::probe_bytes;
 use std::collections::BTreeMap;
@@ -147,6 +147,64 @@ fn bigtiff_seeks_beyond_four_gibibytes() {
 
 fn atom(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
     [&((8 + data.len()) as u32).to_be_bytes()[..], kind, data].concat()
+}
+
+#[test]
+fn iso_bmff_photo_brands_are_distinct_from_mp4_video() {
+    for brand in [
+        b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs", b"mif1", b"msf1",
+        b"avif", b"avis",
+    ] {
+        let mut bytes = vec![0, 0, 0, 24, b'f', b't', b'y', b'p'];
+        bytes.extend_from_slice(brand);
+        assert_eq!(
+            detect_photo_format(&bytes, None),
+            Some(super::PhotoFormat::Heif),
+            "{brand:?}"
+        );
+    }
+    for brand in [b"isom", b"iso2", b"mp41", b"mp42", b"M4V ", b"qt  "] {
+        let mut bytes = vec![0, 0, 0, 24, b'f', b't', b'y', b'p'];
+        bytes.extend_from_slice(brand);
+        assert_eq!(detect_photo_format(&bytes, None), None, "{brand:?}");
+    }
+}
+
+#[test]
+fn remote_photo_sniff_uses_content_for_extensionless_endpoints() {
+    fn sniff(body: &[u8]) -> bool {
+        let body = body.to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            socket.write_all(&body).unwrap();
+        });
+        let result = sniff_remote_photo(
+            &format!("http://{addr}/png"),
+            &BTreeMap::new(),
+            &HttpCancel::default(),
+        );
+        server.join().unwrap();
+        result
+    }
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x02\0\0\0";
+    assert!(sniff(png));
+    assert!(sniff(b"\xff\xd8\xff\xe0\x00\x10JFIF\0"));
+    assert!(!sniff(b"\0\0\0\x18ftypisom\0\0\x02\0isomiso2avc1mp41"));
+    assert!(!sniff(b"#EXTM3U\n#EXT-X-VERSION:3\n"));
+    assert!(!sniff(b"not an image"));
 }
 
 #[test]

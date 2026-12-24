@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 use crate::geometry::OrientationTransform;
 pub use exif::{CaptureTime, ExifSummary};
 pub use icc::Colour;
-pub use sparse::{probe_capture_time, probe_capture_time_with_buf, probe_remote};
+pub use sparse::{
+    probe_capture_time, probe_capture_time_with_buf, probe_remote, sniff_remote_photo,
+};
 pub use version::FileVersion;
 
 use containers::{ColourTag, Header, PhotoFormat, ProbeGoal, detect_photo_format};

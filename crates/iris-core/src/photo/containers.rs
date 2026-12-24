@@ -69,7 +69,26 @@ pub(super) fn detect_photo_format(magic: &[u8], hint: Option<&str>) -> Option<Ph
     ) {
         return Some(PhotoFormat::Tiff);
     }
-    if magic.len() >= 8 && &magic[4..8] == b"ftyp" {
+    if magic.len() >= 12
+        && &magic[4..8] == b"ftyp"
+        && matches!(
+            magic.get(8..12),
+            Some(
+                b"heic"
+                    | b"heix"
+                    | b"hevc"
+                    | b"hevx"
+                    | b"heim"
+                    | b"heis"
+                    | b"hevm"
+                    | b"hevs"
+                    | b"mif1"
+                    | b"msf1"
+                    | b"avif"
+                    | b"avis"
+            )
+        )
+    {
         return Some(PhotoFormat::Heif);
     }
     let t = hint?.trim().split(['?', '#']).next()?;

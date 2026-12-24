@@ -12,7 +12,7 @@ use iris_app::{
 };
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::{CatalogItem, CatalogItemKind, MediaFilter};
-use iris_core::library::Kind;
+use iris_core::library::{self, Kind};
 use iris_core::media_uri::MediaUri;
 use iris_core::photo;
 use iris_core::player::RemoteMediaRequest;
@@ -426,11 +426,26 @@ impl WindowShell {
         let (generation, worker_cancel, slot) = self.app.begin_remote_stream_open();
         self.notify_ui(cx);
 
-        let task = if req.kind != Kind::Photo {
+        let sniff_kind = req.kind != Kind::Photo
+            && url::Url::parse(&req.playback_url)
+                .ok()
+                .and_then(|url| library::stream_kind_hint(&url))
+                .is_none();
+        let task = if req.kind != Kind::Photo && !sniff_kind {
             gpui::Task::ready(Some(req))
         } else {
             cx.background_executor().spawn(async move {
                 let _permit = slot.lock().await;
+                if worker_cancel.is_cancelled() {
+                    return None;
+                }
+                if req.kind != Kind::Photo {
+                    if photo::sniff_remote_photo(&req.playback_url, &req.headers, &worker_cancel) {
+                        req.kind = Kind::Photo;
+                    } else {
+                        return (!worker_cancel.is_cancelled()).then_some(req);
+                    }
+                }
                 if worker_cancel.is_cancelled() {
                     return None;
                 }

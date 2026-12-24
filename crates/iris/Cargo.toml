@@ -24,6 +24,7 @@ futures.workspace = true
 unicode-segmentation = "1.12"
 raw-window-handle = "0.6"
 log.workspace = true
+url.workspace = true
 image = { workspace = true, features = ["png", "jpeg", "webp", "gif", "tiff"] }
 
 # Frame-level control for disposal, blending and bounded incremental playback.
@@ -34,9 +35,6 @@ jxl-bitstream = "1.1"
 jxl-oxide-common = "1"
 # The JPEG codec already used by image, with strict input checks enabled.
 zune-jpeg = "0.5"
-
-[dev-dependencies]
-url.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform_macos = { workspace = true, features = ["font-kit", "runtime_shaders"] }
