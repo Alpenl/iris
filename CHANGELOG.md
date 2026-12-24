@@ -2,6 +2,17 @@
 
 All notable changes to Iris are documented in this file.
 
+## [v0.0.60] — 2026-12-24
+
+- Drag media onto the Playlist tab or an empty area to append it, or onto a queue row to insert it before that item. The playing item keeps its number and stays highlighted in place (#347).
+- Use `Alt+Shift+1/2/3/4` for 0.5×, 1×, 1.5× and 2× video windows, or `Alt+Shift+0` to fit the desktop. With Fit Window to Video enabled, `-` and `=` resize the window with the picture (#344).
+- Press Space to advance a still photo, pause an animation or stop a slideshow. Set a photo as your desktop background from its context menu (#331). Copy media details or save them as UTF-8 text, including available photo EXIF, outside private mode (#332).
+- Play 8-bit and 10-bit AVS3 video using software decoding on macOS and Windows. AVS2 remains unsupported (#325).
+- Enable optional video thumbnails in Finder and Windows File Explorer without changing the default player. Windows requires the installer (#335).
+- Remember playback preferences across media, add portable and single-window modes, support configurable speed steps and display subtitles during audio-only playback (#336, #339, #340).
+- Make snapped windows easier to drag away on Windows (#329, #343), switch presentation displays with F11/F12 (#324) and add drag-to-install guidance to the macOS disk image (#330).
+- Stabilize scrolling danmaku and improve HLS live stream startup (#266). Let separately installed plugins share workbench tools and confirm actions per window with plugin API 0.1.2 (#338).
+
 ## [v0.0.59] — 2026-12-23
 
 - Add a dual-screen fullscreen Presenter Control Window (`投屏控制台`): throwing fullscreen onto another display (e.g. `F12` or titlebar display `2`) opens a lightweight companion console on the original operator screen for play/pause, timeline scrubbing with live remaining time, mute/volume/speed control, silent file/list switching without flashing OSD on the audience screen, and clean fullscreen exit that returns the windowed player to the operator screen (#324).

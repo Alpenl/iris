@@ -84,7 +84,7 @@ jobs:
           fi
           if [[ "$TEST_ONLY" == true ]]; then
             tar -C "$RUNNER_TEMP" "${TAR_COMPRESS[@]}" "$RUNNER_TEMP/media-sdk.tar.gz" \
-              media-sdk/prefix/bin media-sdk/prefix/lib/mpv.lib media-sdk/compliance/build-manifest.json
+              media-sdk/prefix/bin media-sdk/prefix/include media-sdk/prefix/lib/mpv.lib media-sdk/compliance/build-manifest.json
           else
             tar -C "$RUNNER_TEMP" "${TAR_COMPRESS[@]}" "$RUNNER_TEMP/media-sdk.tar.gz" media-sdk
           fi

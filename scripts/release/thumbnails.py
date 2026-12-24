@@ -48,7 +48,9 @@ def windows(prefix, dest, env, *, clsid=CLASS_ID, formats=FORMATS, check_source=
             binaries.append("check.exe")
         (work / "build.cmd").write_text("@echo off\n" + "".join(s + " || exit /b 1\n" for s in commands),
                                          encoding="ascii")
-        subprocess.run(["cmd.exe", "/d", "/c", "build.cmd"], cwd=work, check=True,
+        # Release builds disable implicit current-directory lookup via
+        # NoDefaultCurrentDirectoryInExePath. Run only the batch file we just wrote.
+        subprocess.run(["cmd.exe", "/d", "/c", r".\build.cmd"], cwd=work, check=True,
                        env=dict(env, VSROOT=vs, SRC=str(SOURCE), INC=str(prefix / "include"), TEST=str(check_source)))
         for name in binaries:
             shutil.copy2(work / name, dest / name)

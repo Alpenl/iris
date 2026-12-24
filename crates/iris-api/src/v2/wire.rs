@@ -419,7 +419,7 @@ pub enum HostCommand {
         revision: WireU64,
         values: BTreeMap<String, ComponentValue>,
     },
-    /// Apply one controlled change with explicit authorship. Requires API 0.1.2.
+    /// Apply one controlled change with explicit authorship. Requires API 0.1.3.
     ApplyAutoRule {
         rule_id: String,
         value: AutoRuleValue,
