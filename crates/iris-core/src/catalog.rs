@@ -80,7 +80,12 @@ pub enum CatalogItemKind {
 /// Unified directory item across local folders, `MediaSource` plugins, and favorites.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CatalogItem {
+    /// Stable playback, history, favorite and queue identity.
     pub uri: MediaUri,
+    /// Only when a directory occurrence has a different key from the media it opens.
+    pub source_row: Option<Box<MediaUri>>,
+    /// A provider may keep a disabled media row visible in a finite list.
+    pub unavailable: bool,
     pub name: String,
     pub kind: CatalogItemKind,
     pub size: u64,
@@ -92,9 +97,16 @@ pub struct CatalogItem {
 }
 
 impl CatalogItem {
+    /// Directory actions, thumbnails and navigation use the exact directory occurrence.
+    pub fn row_uri(&self) -> &MediaUri {
+        self.source_row.as_deref().unwrap_or(&self.uri)
+    }
+
     pub fn from_local_folder(folder: &FolderEntry) -> Self {
         Self {
             uri: MediaUri::Local(folder.path.clone()),
+            source_row: None,
+            unavailable: false,
             name: folder.name.clone(),
             kind: CatalogItemKind::Folder { folder_id: None },
             size: 0,
@@ -109,6 +121,8 @@ impl CatalogItem {
     pub fn from_local_entry(entry: &Entry) -> Self {
         Self {
             uri: MediaUri::Local(entry.path.clone()),
+            source_row: None,
+            unavailable: false,
             name: entry.name.clone(),
             kind: CatalogItemKind::Media(entry.kind),
             size: entry.size,
@@ -122,6 +136,10 @@ impl CatalogItem {
 
     pub fn is_folder(&self) -> bool {
         matches!(self.kind, CatalogItemKind::Folder { .. })
+    }
+
+    pub fn is_playable(&self) -> bool {
+        !self.is_folder() && !self.unavailable
     }
 
     pub fn media_kind(&self) -> Option<Kind> {
@@ -371,6 +389,9 @@ impl QueueItem {
     }
 
     pub fn from_catalog_item(item: &CatalogItem) -> Option<Self> {
+        if item.unavailable {
+            return None;
+        }
         let kind = item.media_kind()?;
         Some(Self {
             uri: item.uri.clone(),
@@ -720,6 +741,9 @@ impl UriIndex {
 /// Supports mixed local, HTTP(S), and `MediaSource` plugin items.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PlayQueue {
+    /// Window-local edit stamp. Never part of the persisted queue or its value equality.
+    #[serde(skip)]
+    revision: u64,
     items: Vec<QueueItem>,
     #[serde(default)]
     order: QueueOrder,
@@ -758,6 +782,25 @@ impl PlayQueue {
         Self::default()
     }
 
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn invalidate_rows(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Replace all runtime queue state while preserving the window's revision lineage.
+    pub fn replace(&mut self, mut queue: Self) {
+        queue.revision = self.revision.wrapping_add(1);
+        *self = queue;
+    }
+
+    /// The currently committed permutation, without advancing or starting a round.
+    pub fn shuffle_order(&self) -> Option<Cow<'_, [usize]>> {
+        (self.order == QueueOrder::Shuffle).then(|| self.read_shuffle_plan())
+    }
+
     pub fn items(&self) -> &[QueueItem] {
         &self.items
     }
@@ -790,6 +833,9 @@ impl PlayQueue {
 
     /// Switches queue playback order with an explicit deterministic seed (useful for tests).
     pub fn set_order_with_seed(&mut self, order: QueueOrder, seed: u64) {
+        if self.order != order || order == QueueOrder::Shuffle {
+            self.invalidate_rows();
+        }
         self.order = order;
         self.shuffle_seed = seed;
         if order == QueueOrder::Shuffle {
@@ -890,6 +936,7 @@ impl PlayQueue {
             self.removed_shuffle.retain(|(u, _)| u != &item.uri);
         }
         self.ensure_shuffle_plan();
+        self.invalidate_rows();
         let new_ix = self.items.len();
         self.items.push(item);
         self.uri_index.insert_unique(&self.items, new_ix);
@@ -920,6 +967,7 @@ impl PlayQueue {
         }
         let added = self.items.len() - start;
         if added > 0 {
+            self.invalidate_rows();
             if !self.removed.is_empty() || !self.removed_shuffle.is_empty() {
                 let added_uris: HashSet<&MediaUri> =
                     self.items[start..].iter().map(|i| &i.uri).collect();
@@ -965,6 +1013,7 @@ impl PlayQueue {
             return false;
         }
         self.ensure_shuffle_plan();
+        self.invalidate_rows();
         let item = self.items.remove(from);
         self.items.insert(to, item);
         if self.uri_index.len() == len {
@@ -984,6 +1033,28 @@ impl PlayQueue {
                 *ix -= 1;
             } else if to < from && *ix >= to && *ix < from {
                 *ix += 1;
+            }
+        }
+        true
+    }
+
+    /// Reorder visible slots. Shuffling never rewrites the user's stored base order.
+    pub fn move_slot(&mut self, from: usize, to: usize) -> bool {
+        if self.order != QueueOrder::Shuffle {
+            return self.move_item(from, to);
+        }
+        if from >= self.len() || to >= self.len() || from == to {
+            return false;
+        }
+        self.ensure_shuffle_plan();
+        self.invalidate_rows();
+        let index = self.shuffle_plan.remove(from);
+        self.shuffle_plan.insert(to, index);
+        for (_, slot) in &mut self.removed_shuffle {
+            if from < to && *slot > from && *slot <= to {
+                *slot -= 1;
+            } else if to < from && *slot >= to && *slot < from {
+                *slot += 1;
             }
         }
         true
@@ -1050,6 +1121,7 @@ impl PlayQueue {
                 *saved_ix = target_base;
             }
             if self.order == QueueOrder::Shuffle {
+                self.invalidate_rows();
                 self.place_in_shuffle_after(current, target_base);
             }
             return target_base;
@@ -1067,6 +1139,7 @@ impl PlayQueue {
             None => 0,
         };
         let had_index = self.uri_index.len() == self.items.len();
+        self.invalidate_rows();
         self.items.insert(insert_base, item);
         if had_index {
             self.uri_index.shift_after_insert(insert_base);
@@ -1116,6 +1189,7 @@ impl PlayQueue {
         if had_index {
             self.uri_index.remove_existing(&self.items, index);
         }
+        self.invalidate_rows();
         let item = self.items.remove(index);
         if had_index {
             self.uri_index.shift_after_remove(index);
@@ -1136,6 +1210,7 @@ impl PlayQueue {
     }
 
     pub fn clear(&mut self) {
+        self.invalidate_rows();
         self.items.clear();
         self.uri_index.clear();
         self.removed.clear();
@@ -1226,6 +1301,7 @@ impl PlayQueue {
                 if len == 1 {
                     return self.items.first();
                 }
+                self.invalidate_rows();
                 self.shuffle_seed = self.shuffle_seed.wrapping_add(1);
                 self.removed_shuffle.clear();
                 self.shuffle_plan = if delta < 0 {
@@ -1359,6 +1435,8 @@ mod tests {
                     source_id: "drive".into(),
                     entry_id: "ost-1".into(),
                 },
+                source_row: None,
+                unavailable: false,
                 name: "OST Track 1.flac".into(),
                 kind: CatalogItemKind::Media(Kind::Audio),
                 size: 300,

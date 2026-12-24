@@ -500,6 +500,14 @@ impl Mpv {
         })
     }
 
+    pub fn unobserve_property(&self, id: u64) -> Result<()> {
+        // SAFETY: the handle remains valid for this call. The id is opaque to libmpv.
+        check(
+            unsafe { sys::mpv_unobserve_property(self.handle, id) },
+            || "unobserve_property".into(),
+        )
+    }
+
     pub fn add_hook(&self, userdata: u64, name: &str) -> Result<()> {
         with_cstr(name, |n| {
             // SAFETY: mpv copies the C hook name while it is valid.

@@ -549,6 +549,8 @@ pub enum HostCommand {
     },
     /// Opens an entry from the calling plugin's own `MediaSource`.
     OpenSourceEntry {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<super::source::PlaybackStart>,
         source_id: String,
         entry_id: String,
         #[serde(default)]
@@ -706,6 +708,14 @@ pub enum HostCommand {
         heat: Vec<super::enhance::HeatRange>,
         #[serde(default)]
         skip: Vec<super::enhance::SkipRange>,
+    },
+    /// Replace one complete track for this media generation after validation.
+    SetTimedText {
+        media: Id,
+        generation: Generation,
+        track: String,
+        revision: Id,
+        segments: Id,
     },
     /// `cues` is a Blob containing strict JSON Vec<TimedCue>. Each transfer is
     /// bounded by CHUNK_LIMIT; total residency is independently limited.
@@ -906,6 +916,10 @@ impl HostCommand {
             | Self::AttachAudioTrack { .. }
             | Self::SetMonitorLut { .. }
             | Self::SetTimelineMeta { .. } => grants.contains(&Capability::MediaEnhance),
+            Self::SetTimedText { .. } => {
+                grants.contains(&Capability::MediaEnhance)
+                    || grants.contains(&Capability::MediaSource)
+            }
             Self::ExecuteScopedSubtitleTransfer { .. } | Self::SubmitTranslatedSubtitle { .. } => {
                 grants.contains(&Capability::SubtitleTranslate)
             }
@@ -959,6 +973,7 @@ impl HostCommand {
                 }
             }
             Self::ExecuteScopedSubtitleTransfer { payload_blob, .. } => out.push(*payload_blob),
+            Self::SetTimedText { segments, .. } => out.push(*segments),
             Self::SubmitTranslatedSubtitle { subtitle_blob, .. } => out.push(*subtitle_blob),
             Self::TogglePlayback
             | Self::SetPaused { .. }
@@ -1194,6 +1209,7 @@ mod tests {
 
         // MediaSource / UrlResolver / composite capability gates.
         let open_entry = HostCommand::OpenSourceEntry {
+            start: None,
             source_id: "src".into(),
             entry_id: "e1".into(),
             variant: None,

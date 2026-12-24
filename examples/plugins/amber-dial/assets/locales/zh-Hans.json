@@ -3,6 +3,10 @@
     "dial.play": "播放 / 暂停",
     "dial.seek": "拖动弧形进度条定位",
     "lyrics.open": "打开歌词窗",
-    "lyrics.title": "歌词"
+    "lyrics.title": "歌词",
+    "dial.previous": "上一项",
+    "dial.next": "下一项",
+    "dial.mode": "切换模式",
+    "dial.volume": "音量"
   }
 }

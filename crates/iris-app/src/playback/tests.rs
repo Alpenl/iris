@@ -1010,6 +1010,7 @@ fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_tar
         PlaybackDomainChanges {
             media_kind: Some(Kind::Video),
             loaded_or_reconfigured: true,
+            loaded: true,
             ..Default::default()
         }
     );

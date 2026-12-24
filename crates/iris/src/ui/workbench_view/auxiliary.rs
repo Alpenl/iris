@@ -28,6 +28,7 @@ pub(in crate::ui) struct AuxiliaryWorkbenchWindow {
     focus: FocusHandle,
     focused_once: bool,
     parent_obs: Option<Subscription>,
+    visibility: Option<Subscription>,
 }
 
 impl AuxiliaryWorkbenchWindow {
@@ -44,6 +45,7 @@ impl AuxiliaryWorkbenchWindow {
             focus: cx.focus_handle(),
             focused_once: false,
             parent_obs: None,
+            visibility: None,
         }
     }
 }
@@ -57,6 +59,21 @@ impl Render for AuxiliaryWorkbenchWindow {
 
         if self.parent_obs.is_none() {
             self.parent_obs = Some(cx.observe(&parent_view, |_, _, cx| cx.notify()));
+            self.visibility = Some(cx.observe_window_visibility(
+                window,
+                |this, visibility, _, cx| {
+                    if let Some(parent) = this.parent.upgrade() {
+                        let shell = parent.read(cx).shell_entity();
+                        shell.update(cx, |shell, cx| {
+                            shell.media_view_visibility(
+                                Some(this.target_id.clone()),
+                                visibility.is_visible(),
+                                cx,
+                            )
+                        });
+                    }
+                },
+            ));
         }
         if !self.focused_once {
             self.focused_once = true;
@@ -98,10 +115,27 @@ impl Render for AuxiliaryWorkbenchWindow {
             return div().size_full().into_any_element();
         }
 
+        super::super::WindowShell::begin_cover_frame(
+            &shell_entity,
+            Some((self.workbench_id, self.target_id.clone())),
+            cx,
+        );
+        super::super::WindowShell::begin_media_view(
+            &shell_entity,
+            Some(self.target_id.clone()),
+            window.is_visible(),
+            cx,
+        );
         let body = {
-            let shell = shell_entity.read(cx);
             match rctx.bundle.auxiliary_views.get(&self.target_id) {
-                Some(doc) => layout::render_auxiliary_view_node(shell, &rctx, &doc.root, vp_w),
+                Some(doc) => layout::render_auxiliary_view_node(
+                    &shell_entity,
+                    &self.target_id,
+                    cx,
+                    &rctx,
+                    &doc.root,
+                    vp_w,
+                ),
                 None => div()
                     .p(px(12.))
                     .text_size(t.text_sm)

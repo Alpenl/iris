@@ -17,13 +17,14 @@ use iris_api::{
     ArcSpec, ButtonShape, Color, DecorClock, DecorNode, RangeShape, TextFormat, TextSpec,
     ViewAction, ViewNode,
 };
-use iris_app::format_workbench_numeric_binding;
+use iris_app::{RangeScale, format_workbench_numeric_binding};
 
 use super::super::WindowShell;
 use super::super::plugin_ui::overlay::{
     paint_circle_path, paint_polyline_path, paint_segment_path,
 };
 use super::super::views::model_listener;
+use super::super::volume::volume_to_bar_ratio;
 use super::{
     DEFAULT_RANGE_FILL, DEFAULT_RANGE_TRACK, RangeTarget, WorkbenchButtonSpec, WorkbenchRenderCtx,
     bind_workbench_button_interactions, resolve_button_icon_uri, resolve_decor_color,
@@ -155,8 +156,6 @@ pub(super) struct CanvasSpec<'a> {
 struct CanvasPlaybackFrame {
     display_secs: f64,
     display_ratio: f64,
-    duration_secs: f64,
-    seekable: bool,
     is_actively_playing: bool,
     effective_playback_secs: f64,
 }
@@ -164,6 +163,7 @@ struct CanvasPlaybackFrame {
 /// Shared collection context threaded through recursive canvas child traversal,
 /// holding read-only frame metadata alongside output accumulators.
 struct CanvasCollectCtx<'a> {
+    cx: &'a gpui::App,
     model: &'a Entity<WindowShell>,
     shell: &'a WindowShell,
     rctx: &'a WorkbenchRenderCtx,
@@ -192,7 +192,6 @@ pub(super) fn render_canvas(
     let now = Instant::now();
 
     let loaded = view.is_loaded();
-    let seekable = loaded && !st.is_live && st.duration.is_finite() && st.duration > 0.0;
     let is_actively_playing = loaded && !st.paused && !st.ended && !st.buffering;
     let effective_playback_secs =
         shell
@@ -210,6 +209,7 @@ pub(super) fn render_canvas(
 
     let shared_transform: Rc<Cell<Option<CanvasTransform>>> = Rc::new(Cell::new(None));
     let mut collect = CanvasCollectCtx {
+        cx,
         model,
         shell,
         rctx,
@@ -218,8 +218,6 @@ pub(super) fn render_canvas(
         playback: CanvasPlaybackFrame {
             display_secs,
             display_ratio,
-            duration_secs: st.duration,
-            seekable,
             is_actively_playing,
             effective_playback_secs,
         },
@@ -563,6 +561,7 @@ fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
         }
         ViewNode::Range {
             id,
+            action,
             step,
             shape,
             hit_width,
@@ -571,27 +570,43 @@ fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
             label,
             ..
         } => {
-            let track_color = resolve_view_color(track.as_ref(), rgba(DEFAULT_RANGE_TRACK), t);
-            let fill_color = resolve_view_color(fill.as_ref(), rgba(DEFAULT_RANGE_FILL), t);
+            let scale = ctx.shell.workbench_range_scale(*action);
+            let mut track_color = resolve_view_color(track.as_ref(), rgba(DEFAULT_RANGE_TRACK), t);
+            let mut fill_color = resolve_view_color(fill.as_ref(), rgba(DEFAULT_RANGE_FILL), t);
+            if scale.is_none() {
+                track_color.a *= 0.45;
+                fill_color.a *= 0.45;
+            }
+            let loc = ctx.shell.ui_locale();
+            let (value, ratio, fallback_label) = if *action == ViewAction::SetVolume {
+                let volume = ctx.shell.displayed_workbench_volume();
+                (
+                    volume,
+                    volume_to_bar_ratio(volume, ctx.shell.settings().max_volume()),
+                    loc.pick("音量", "Volume"),
+                )
+            } else {
+                (
+                    ctx.playback.display_secs,
+                    ctx.playback.display_ratio,
+                    loc.pick("播放进度", "Playback Position"),
+                )
+            };
             let aria_label = label
                 .as_ref()
                 .map(|spec| resolve_localized_text(ctx.shell, ctx.rctx, spec, None, None))
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| {
-                    ctx.shell
-                        .ui_locale()
-                        .pick("播放进度", "Playback Position")
-                        .to_owned()
-                });
+                .unwrap_or_else(|| fallback_label.to_owned());
             let range_ctx = RangeOverlayCtx {
                 target: RangeTarget {
                     pages: ctx.rctx.page_target(),
+                    action: *action,
                     media: ctx.shell.plugins().generation().media,
                     key: ctx.rctx.scoped_node_id(id),
                 },
                 step: *step,
-                display_secs: ctx.playback.display_secs,
-                duration_secs: ctx.playback.duration_secs,
+                scale,
+                value,
                 aria_label,
                 focus_color: t.accent,
                 canvas_size: ctx.canvas_size,
@@ -637,7 +652,7 @@ fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
                             round_cap: true,
                         });
                     }
-                    if ctx.playback.seekable {
+                    if scale.is_some() {
                         let tip_deg = arc.ratio_to_deg(ctx.playback.display_ratio).to_radians();
                         let tip = [
                             center[0] + radius * tip_deg.cos(),
@@ -670,7 +685,7 @@ fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
                         width: *width,
                         height: *height,
                         radius: radius.unwrap_or(*height * 0.5),
-                        ratio: ctx.playback.display_ratio,
+                        ratio,
                         track: track_color,
                         fill: fill_color,
                     });
@@ -817,21 +832,42 @@ fn push_decor_node_paint_op(decor: &DecorNode, t: ThemeTokens, out: &mut Vec<Can
 }
 
 // GPUI hashes the element path into the AccessKit node id. Reusing it after
-// a media change would route an old native slider to the new seek handler.
+// a media change would route an old native slider to the new playback handler.
 fn range_element_id(target: &RangeTarget) -> SharedString {
     format!("wb-range-{}-{}", target.media.0, target.key).into()
 }
 
-/// AccessKit's Windows RangeValue provider sends absolute seconds. macOS
+/// AccessKit's Windows RangeValue provider sends absolute seconds or percentage points. macOS
 /// sliders and the keyboard use relative actions. Both must recheck the
 /// currently displayed page and media before touching playback.
 fn range_input(
     mut element: gpui::Stateful<gpui::Div>,
     model: &Entity<WindowShell>,
-    target: &RangeTarget,
-    step: f64,
+    range: &RangeOverlayCtx,
 ) -> gpui::Stateful<gpui::Div> {
     use iris_app::DialAdjustment::{By, To};
+    let target = &range.target;
+    let step = range.step;
+    element = element
+        .role(Role::Slider)
+        .aria_label(range.aria_label.clone());
+    let Some(scale) = range.scale else {
+        return element;
+    };
+    let value_text = match scale {
+        RangeScale::Seek(_) => format_workbench_numeric_binding(TextFormat::Time, range.value),
+        RangeScale::Volume(_) => format!("{:.0}%", range.value),
+    };
+    element = element
+        .focusable()
+        .tab_stop(true)
+        .key_context("WorkbenchRange")
+        .focus_visible(|s| s.border_1().border_color(range.focus_color))
+        .aria_numeric_value(range.value)
+        .aria_min_numeric_value(0.0)
+        .aria_max_numeric_value(scale.maximum())
+        .aria_numeric_value_step(step)
+        .aria_value(value_text);
     for action in [
         AccessibleAction::Increment,
         AccessibleAction::Decrement,
@@ -875,8 +911,8 @@ fn range_input(
 struct RangeOverlayCtx {
     target: RangeTarget,
     step: f64,
-    display_secs: f64,
-    duration_secs: f64,
+    scale: Option<RangeScale>,
+    value: f64,
     aria_label: String,
     focus_color: Rgba,
     canvas_size: [f32; 2],
@@ -897,11 +933,6 @@ fn render_canvas_arc_range_overlay(
     let w_rel = ((outer * 2.0) / lw).min(1.0 - left_rel).max(0.01);
     let h_rel = ((outer * 2.0) / lh).min(1.0 - top_rel).max(0.01);
 
-    let max_val = if range.duration_secs.is_finite() && range.duration_secs > 0.0 {
-        range.duration_secs
-    } else {
-        0.0
-    };
     let id_down = range.target.clone();
 
     div()
@@ -911,21 +942,7 @@ fn render_canvas_arc_range_overlay(
         .top(relative(top_rel))
         .w(relative(w_rel))
         .h(relative(h_rel))
-        .focusable()
-        .tab_stop(true)
-        .key_context("WorkbenchRange")
-        .focus_visible(|s| s.border_1().border_color(range.focus_color))
-        .role(Role::Slider)
-        .aria_label(range.aria_label)
-        .aria_numeric_value(range.display_secs)
-        .aria_min_numeric_value(0.0)
-        .aria_max_numeric_value(max_val)
-        .aria_numeric_value_step(range.step)
-        .aria_value(format_workbench_numeric_binding(
-            TextFormat::Time,
-            range.display_secs,
-        ))
-        .map(|element| range_input(element, model, &range.target, range.step))
+        .map(|element| range_input(element, model, &range))
         .on_mouse_down(
             MouseButton::Left,
             model_listener(model, move |shell, ev: &MouseDownEvent, _, cx| {
@@ -938,20 +955,9 @@ fn render_canvas_arc_range_overlay(
                 let Some(logical_pt) = tx.to_logical(ev.position) else {
                     return;
                 };
-                let (pos, duration, seekable, media_gen) = {
-                    let view = shell.playback_view();
-                    let st = view.state();
-                    let seekable = view.is_loaded()
-                        && !st.is_live
-                        && st.duration.is_finite()
-                        && st.duration > 0.0;
-                    (
-                        st.time_pos,
-                        st.duration,
-                        seekable,
-                        shell.plugins().generation().media,
-                    )
-                };
+                let state = shell.playback_view().state();
+                let (pos, duration) = (state.time_pos, state.duration);
+                let seekable = shell.workbench_seekable();
                 let started = shell
                     .app
                     .active_custom_workbench_mut()
@@ -965,7 +971,7 @@ fn render_canvas_arc_range_overlay(
                             pos,
                             duration,
                             seekable,
-                            media_gen,
+                            id_down.media,
                         )
                     });
                 if started {
@@ -991,11 +997,6 @@ fn render_canvas_bar_range_overlay(
     let w_rel = (width / lw).min(1.0 - left_rel).max(0.01);
     let h_rel = (hit_h / lh).min(1.0 - top_rel).max(0.01);
 
-    let max_val = if range.duration_secs.is_finite() && range.duration_secs > 0.0 {
-        range.duration_secs
-    } else {
-        0.0
-    };
     let id_down = range.target.clone();
     let id_move = range.target.clone();
     let id_up = range.target.clone();
@@ -1005,6 +1006,8 @@ fn render_canvas_bar_range_overlay(
     let b_down = bar_bounds.clone();
     let b_move = bar_bounds;
     let weak_bar_capture = model.downgrade();
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let volume_probe = matches!(range.scale, Some(RangeScale::Volume(_))).then(|| model.clone());
 
     div()
         .id(range_element_id(&range.target))
@@ -1013,25 +1016,23 @@ fn render_canvas_bar_range_overlay(
         .top(relative(top_rel))
         .w(relative(w_rel))
         .h(relative(h_rel))
-        .cursor_pointer()
-        .focusable()
-        .tab_stop(true)
-        .key_context("WorkbenchRange")
-        .focus_visible(|s| s.border_1().border_color(range.focus_color))
-        .role(Role::Slider)
-        .aria_label(range.aria_label)
-        .aria_numeric_value(range.display_secs)
-        .aria_min_numeric_value(0.0)
-        .aria_max_numeric_value(max_val)
-        .aria_numeric_value_step(range.step)
-        .aria_value(format_workbench_numeric_binding(
-            TextFormat::Time,
-            range.display_secs,
-        ))
+        .when(range.scale.is_some(), |el| el.cursor_pointer())
         .child(
             canvas(
-                move |bounds, _, _| {
+                move |bounds, _window, _cx| {
                     b_probe.set(Some(bounds));
+                    #[cfg(any(debug_assertions, feature = "devtools"))]
+                    if let Some(model) = volume_probe
+                        && _window.content_mask().bounds.contains(&bounds.center())
+                    {
+                        model
+                            .read(_cx)
+                            .workbench_ui
+                            .probes
+                            .volume_bars
+                            .borrow_mut()
+                            .push(bounds);
+                    }
                     bounds
                 },
                 move |bounds, _, window, _| {
@@ -1103,7 +1104,7 @@ fn render_canvas_bar_range_overlay(
             .inset_0()
             .size_full(),
         )
-        .map(|element| range_input(element, model, &range.target, range.step))
+        .map(|element| range_input(element, model, &range))
         .on_mouse_down(
             MouseButton::Left,
             model_listener(model, move |shell, ev: &MouseDownEvent, _, cx| {
@@ -1115,25 +1116,13 @@ fn render_canvas_bar_range_overlay(
                 if bw <= 0.0 {
                     return;
                 }
-                let (duration, seekable) = {
-                    let view = shell.playback_view();
-                    let st = view.state();
-                    let seekable = view.is_loaded()
-                        && !st.is_live
-                        && st.duration.is_finite()
-                        && st.duration > 0.0;
-                    (st.duration, seekable)
-                };
-                if !seekable {
-                    return;
-                }
+                let scale = shell.workbench_range_scale(id_down.action);
                 let ratio = (f64::from(f32::from(ev.position.x - bounds.origin.x)) / f64::from(bw))
                     .clamp(0.0, 1.0);
-                let media_gen = shell.plugins().generation().media;
                 if let Some(wb) = shell.app.active_custom_workbench_mut()
                     && wb
                         .range
-                        .press_bar(&id_down.key, ratio, duration, seekable, media_gen)
+                        .press_bar(&id_down.key, ratio, scale, id_down.media)
                 {
                     shell.notify_ui(cx);
                 }
@@ -1174,17 +1163,15 @@ fn commit_bar_drag_release(
     release_x: Pixels,
     cx: &mut gpui::Context<WindowShell>,
 ) {
-    let (duration, seekable, media_gen) = {
-        let view = shell.playback_view();
-        let st = view.state();
-        let seekable =
-            view.is_loaded() && !st.is_live && st.duration.is_finite() && st.duration > 0.0;
-        (st.duration, seekable, shell.plugins().generation().media)
-    };
+    let media_gen = shell.plugins().generation().media;
     let release_ratio = (bounds.size.width > px(0.)).then(|| {
         f64::from(f32::from(release_x - bounds.origin.x)) / f64::from(f32::from(bounds.size.width))
     });
-    let can_accept = release_ratio.is_some() && seekable && shell.accepts_range_input(target);
+    let scale = if release_ratio.is_some() && shell.accepts_range_input(target) {
+        shell.workbench_range_scale(target.action)
+    } else {
+        None
+    };
     let outcome = {
         let Some(wb) = shell.app.active_custom_workbench_mut() else {
             return;
@@ -1192,23 +1179,10 @@ fn commit_bar_drag_release(
         if wb.workbench_instance_id != target.pages.instance {
             return;
         }
-        wb.range.release_bar(
-            media_gen,
-            &target.key,
-            release_ratio,
-            can_accept,
-            duration,
-            Instant::now(),
-        )
+        wb.range
+            .release_bar(media_gen, &target.key, release_ratio, scale, Instant::now())
     };
-    match outcome {
-        iris_app::DialReleaseOutcome::SeekAbsolute(target_secs) => {
-            shell.commit_workbench_seek(target_secs, cx);
-        }
-        iris_app::DialReleaseOutcome::Cancelled | iris_app::DialReleaseOutcome::Idle => {
-            shell.notify_ui(cx);
-        }
-    }
+    shell.finish_workbench_range(outcome, cx);
 }
 
 struct CanvasButtonSpec<'a> {
@@ -1298,6 +1272,7 @@ fn render_canvas_button(ctx: &CanvasCollectCtx<'_>, spec: &CanvasButtonSpec<'_>)
     btn = bind_workbench_button_interactions(
         btn,
         model,
+        ctx.cx,
         rctx,
         WorkbenchButtonSpec {
             node_id: spec.node_id,

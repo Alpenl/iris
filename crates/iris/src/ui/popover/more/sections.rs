@@ -133,7 +133,7 @@ pub(super) fn build_overflow_nodes(
                 PopoverAction::OpenPopover(PopoverKind::Speed),
             ),
             DockOverflowControl::StreamVariant => {
-                if let Some(var_label) = super::active_stream_variant_label(m) {
+                if let Some(var_label) = m.stream_variant_control_label() {
                     push_menu(
                         &mut nodes,
                         "ov-variants".into(),

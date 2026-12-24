@@ -35,6 +35,58 @@ pub enum TextFormat {
 pub enum ViewBinding {
     #[serde(rename = "playback.position")]
     PlaybackPosition,
+    #[serde(rename = "playback.duration")]
+    PlaybackDuration,
+    #[serde(rename = "playback.paused")]
+    PlaybackPaused,
+    #[serde(rename = "playback.buffering")]
+    PlaybackBuffering,
+    #[serde(rename = "playback.seekable")]
+    PlaybackSeekable,
+    #[serde(rename = "playback.volume")]
+    PlaybackVolume,
+    #[serde(rename = "playback.muted")]
+    PlaybackMuted,
+    #[serde(rename = "playback.mode")]
+    PlaybackMode,
+    #[serde(rename = "audio.codec")]
+    AudioCodec,
+    #[serde(rename = "audio.sample_rate")]
+    AudioSampleRate,
+    #[serde(rename = "audio.channels")]
+    AudioChannels,
+    #[serde(rename = "audio.bit_depth")]
+    AudioBitDepth,
+    #[serde(rename = "audio.bitrate")]
+    AudioBitrate,
+    #[serde(rename = "audio.format")]
+    AudioFormat,
+    #[serde(rename = "audio.levels")]
+    AudioLevels,
+    #[serde(rename = "audio.spectrum")]
+    AudioSpectrum,
+    #[serde(rename = "playback.timed_text")]
+    TimedText,
+
+    #[serde(rename = "playback.variant")]
+    PlaybackVariant,
+    #[serde(rename = "playback.list")]
+    PlaybackList,
+    #[serde(rename = "media.creator")]
+    MediaCreator,
+    #[serde(rename = "media.collection")]
+    MediaCollection,
+    #[serde(rename = "media.cover")]
+    MediaCover,
+    #[serde(rename = "item.creator")]
+    ItemCreator,
+    #[serde(rename = "item.collection")]
+    ItemCollection,
+    #[serde(rename = "item.unavailable_reason")]
+    ItemUnavailableReason,
+    #[serde(rename = "playback.group_progress")]
+    GroupProgress,
+
     #[serde(rename = "media.title")]
     MediaTitle,
     #[serde(rename = "lyrics.current_line")]
@@ -55,6 +107,31 @@ impl ViewBinding {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::PlaybackPosition => "playback.position",
+            Self::PlaybackDuration => "playback.duration",
+            Self::PlaybackPaused => "playback.paused",
+            Self::PlaybackBuffering => "playback.buffering",
+            Self::PlaybackSeekable => "playback.seekable",
+            Self::PlaybackVolume => "playback.volume",
+            Self::PlaybackMuted => "playback.muted",
+            Self::PlaybackVariant => "playback.variant",
+            Self::PlaybackList => "playback.list",
+            Self::MediaCreator => "media.creator",
+            Self::MediaCollection => "media.collection",
+            Self::MediaCover => "media.cover",
+            Self::ItemCreator => "item.creator",
+            Self::ItemCollection => "item.collection",
+            Self::ItemUnavailableReason => "item.unavailable_reason",
+            Self::GroupProgress => "playback.group_progress",
+            Self::AudioCodec => "audio.codec",
+            Self::AudioSampleRate => "audio.sample_rate",
+            Self::AudioChannels => "audio.channels",
+            Self::AudioBitDepth => "audio.bit_depth",
+            Self::AudioBitrate => "audio.bitrate",
+            Self::AudioFormat => "audio.format",
+            Self::AudioLevels => "audio.levels",
+            Self::AudioSpectrum => "audio.spectrum",
+            Self::TimedText => "playback.timed_text",
+            Self::PlaybackMode => "playback.mode",
             Self::MediaTitle => "media.title",
             Self::LyricsCurrentLine => "lyrics.current_line",
             Self::MediaSources => "media.sources",
@@ -66,7 +143,14 @@ impl ViewBinding {
     }
 
     pub const fn is_item_scoped(self) -> bool {
-        matches!(self, Self::ItemName | Self::ItemThumbnail)
+        matches!(
+            self,
+            Self::ItemName
+                | Self::ItemThumbnail
+                | Self::ItemCreator
+                | Self::ItemCollection
+                | Self::ItemUnavailableReason
+        )
     }
 
     pub const fn is_collection(self) -> bool {
@@ -85,6 +169,21 @@ pub enum ViewAction {
     InvokeComponentCommand,
     SeekAbsolute,
     TogglePlayback,
+    OpenPrevious,
+    OpenNext,
+    ToggleMute,
+    CyclePlaybackMode,
+    SetVolume,
+    ChooseVariant,
+    ChoosePlaybackMode,
+    PlayGroup,
+    PlayFromBeginning,
+    ResumeEntry,
+    QueueNext,
+    ReplaceQueue,
+    RetryStream,
+    CancelGroup,
+
     ToggleFullscreen,
     OpenAuxiliary,
     BrowseSource,
@@ -98,10 +197,48 @@ pub enum ViewAction {
 }
 
 impl ViewAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvokeComponentCommand => "invoke_component_command",
+            Self::SeekAbsolute => "seek_absolute",
+            Self::TogglePlayback => "toggle_playback",
+            Self::OpenPrevious => "open_previous",
+            Self::OpenNext => "open_next",
+            Self::ToggleMute => "toggle_mute",
+            Self::CyclePlaybackMode => "cycle_playback_mode",
+            Self::ChooseVariant => "choose_variant",
+            Self::ChoosePlaybackMode => "choose_playback_mode",
+            Self::PlayGroup => "play_group",
+            Self::PlayFromBeginning => "play_from_beginning",
+            Self::ResumeEntry => "resume_entry",
+            Self::QueueNext => "queue_next",
+            Self::ReplaceQueue => "replace_queue",
+            Self::RetryStream => "retry_stream",
+            Self::CancelGroup => "cancel_group",
+            Self::SetVolume => "set_volume",
+            Self::ToggleFullscreen => "toggle_fullscreen",
+            Self::OpenAuxiliary => "open_auxiliary",
+            Self::BrowseSource => "browse_source",
+            Self::OpenEntry => "open_entry",
+            Self::PlayEntry => "play_entry",
+            Self::EntryActions => "entry_actions",
+            Self::ChooseSubtitle => "choose_subtitle",
+            Self::TranslateTrack => "translate_track",
+            Self::NavigateBack => "navigate_back",
+            Self::NavigateTo => "navigate_to",
+        }
+    }
+
     pub const fn is_page_navigation(self) -> bool {
         matches!(
             self,
-            Self::BrowseSource | Self::OpenEntry | Self::PlayEntry | Self::NavigateTo
+            Self::BrowseSource
+                | Self::OpenEntry
+                | Self::PlayEntry
+                | Self::PlayGroup
+                | Self::PlayFromBeginning
+                | Self::ResumeEntry
+                | Self::NavigateTo
         )
     }
 }
@@ -387,6 +524,33 @@ impl WorkbenchViewDoc {
     ) -> Result<DerivedWorkbenchScope, Vec<WorkbenchDiagnostic>> {
         validate_workbench_view(file, &self.root, ctx)
     }
+
+    /// Validate a packaged view against the minimum API declared in its own manifest.
+    /// Overall host compatibility is checked separately when loading the manifest.
+    pub fn validate_for_api(
+        &self,
+        file: &str,
+        ctx: &WorkbenchValidationContext,
+        api_version: Option<&str>,
+    ) -> Result<DerivedWorkbenchScope, Vec<WorkbenchDiagnostic>> {
+        use crate::PLAYBACK_API;
+        let scope = self.validate(file, ctx)?;
+        if scope.requires_extended_playback()
+            && api_version
+                .and_then(crate::ApiVersion::parse)
+                .is_none_or(|v| v < PLAYBACK_API)
+        {
+            return Err(vec![WorkbenchDiagnostic {
+                file: file.to_owned(),
+                path: "root".into(),
+                code: "playback_api_version",
+                message: format!(
+                    "extended playback bindings and actions require api_version >= {PLAYBACK_API}"
+                ),
+            }]);
+        }
+        Ok(scope)
+    }
 }
 
 impl From<ViewNode> for WorkbenchViewDoc {
@@ -509,6 +673,25 @@ pub enum ViewNode {
         #[serde(default)]
         font_size: Option<f32>,
     },
+    /// Host-owned media surfaces. Analysis requires separate permission in the active window.
+    TimedText {
+        id: String,
+    },
+    AudioLevels {
+        id: String,
+    },
+    AudioSpectrum {
+        id: String,
+    },
+    /// A virtual projection of the native playlist. The provider cannot enumerate it.
+    PlaybackList {
+        id: String,
+    },
+    /// A host-rendered image with a bounded logical size.
+    MediaCover {
+        id: String,
+        size: u16,
+    },
     Viewport {
         id: String,
     },
@@ -562,6 +745,11 @@ impl ViewNode {
             | Self::ComponentValue { id, .. }
             | Self::ComponentSwitch { id, .. }
             | Self::Button { id, .. }
+            | Self::PlaybackList { id }
+            | Self::MediaCover { id, .. }
+            | Self::TimedText { id }
+            | Self::AudioLevels { id }
+            | Self::AudioSpectrum { id }
             | Self::Viewport { id }
             | Self::ContentPanel { id }
             | Self::Slot { id, .. }

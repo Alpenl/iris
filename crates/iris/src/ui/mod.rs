@@ -55,6 +55,7 @@ mod vfs_ctrl;
 mod viewport;
 mod viewport_cards;
 mod views;
+mod volume;
 pub(crate) mod window_manager;
 mod workbench_ctrl;
 pub(in crate::ui) mod workbench_view;
@@ -122,7 +123,7 @@ pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) gallery: photo_gallery::Gallery,
     pub(in crate::ui) dir_scroll: UniformListScrollHandle,
     pub(in crate::ui) dir_focus_index: Option<usize>,
-    pub(in crate::ui) playlist_focus: Option<sidebar::PlaylistFocusTarget>,
+    pub(in crate::ui) playlist_focus: Option<iris_app::sidebar_pages::PlaylistRowKey>,
     pub(in crate::ui) sidebar_kb_active: bool,
     pub(in crate::ui) source_tab_dropdown_open: bool,
     pub(in crate::ui) auto_load_more_key: Option<AutoLoadMoreKey>,
@@ -194,6 +195,7 @@ pub(in crate::ui) struct WindowShell {
     native_always_on_top: bool,
     macos_floating_grace_pending: bool,
     cursor_hidden: bool,
+    url_drop_hover: bool,
     last_macos_traffic_lights: Cell<Option<(bool, bool, f32)>>,
     media_keys: Option<MediaKeyBridge>,
     memory_flush_task: Option<Task<()>>,
@@ -881,9 +883,10 @@ impl WindowShell {
                 initial_shell,
             ),
             panels: Default::default(),
-            plugin_ui: plugin_runtime::PluginUiState {
-                window_hidden: !window.is_visible(),
-                ..Default::default()
+            plugin_ui: {
+                let mut state = plugin_runtime::PluginUiState::default();
+                state.window_hidden = !window.is_visible();
+                state
             },
             workbench_assets: None,
             trusted_modals: workbench_view::TrustedModalStack::default(),
@@ -894,6 +897,7 @@ impl WindowShell {
             native_always_on_top: initial_native_always_on_top,
             macos_floating_grace_pending,
             cursor_hidden: false,
+            url_drop_hover: false,
             last_macos_traffic_lights: Cell::new(initial_macos_traffic_lights),
             media_keys,
             memory_flush_task: None,
@@ -920,6 +924,35 @@ impl WindowShell {
         cx.defer(move |cx| {
             WindowManager::route_open_paths_from_window(wid, OpenOrigin::DropOnWindow, dropped, cx);
         });
+    }
+
+    fn on_url_drop(
+        &mut self,
+        event: platform::UrlDropEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hovering = matches!(event, platform::UrlDropEvent::Hover(true));
+        if self.url_drop_hover != hovering {
+            self.url_drop_hover = hovering;
+            self.notify_ui(cx);
+        }
+        if let platform::UrlDropEvent::Drop(url) = event
+            && !self.has_active_modal()
+        {
+            window.activate_window();
+            cx.activate(true);
+            let wid = self.window_id;
+            cx.defer(move |cx| {
+                WindowManager::route_open_media_uri_from_window(
+                    wid,
+                    OpenOrigin::DropOnWindow,
+                    MediaUri::HttpUrl(url),
+                    None,
+                    cx,
+                );
+            });
+        }
     }
 
     pub(super) fn handle_platform_media_key(&mut self, key: MediaKey, cx: &mut Context<Self>) {
@@ -1625,6 +1658,7 @@ pub(crate) struct IrisWindow {
     last_window_dark: Option<bool>,
     light_hover: titlebar::LightHover,
     _appearance_subscription: Subscription,
+    _media_visibility: Subscription,
 }
 
 impl IrisWindow {
@@ -1637,6 +1671,12 @@ impl IrisWindow {
         let model = cx.new(|cx| WindowShell::new_with_mode(init, window_handle, window, cx));
         let root_view = cx.weak_entity();
         model.update(cx, |m, _| m.root_view = Some(root_view));
+        let drop_model = model.downgrade();
+        platform::install_external_drop_target(window, cx, move |event, window, cx| {
+            if let Some(model) = drop_model.upgrade() {
+                model.update(cx, |shell, cx| shell.on_url_drop(event, window, cx));
+            }
+        });
         let appearance_subscription = cx.observe_window_appearance(window, |this, window, cx| {
             this.last_window_dark = None;
             if !platform::IS_MACOS {
@@ -1661,6 +1701,11 @@ impl IrisWindow {
             last_window_dark: None,
             light_hover: Default::default(),
             _appearance_subscription: appearance_subscription,
+            _media_visibility: cx.observe_window_visibility(window, |this, visibility, _, cx| {
+                this.model.update(cx, |shell, cx| {
+                    shell.media_view_visibility(None, visibility.is_visible(), cx)
+                });
+            }),
         }
     }
 
@@ -1716,6 +1761,8 @@ pub(super) fn fields_match_query_tokens(tokens: &[String], fields: &[&str]) -> b
 
 impl Render for IrisWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        WindowShell::begin_cover_frame(&self.model, None, cx);
+        WindowShell::begin_media_view(&self.model, None, window.is_visible(), cx);
         self.model
             .update(cx, |shell, _| shell.sync_always_on_top_for_playback(window));
         let shell = self.model.read(cx);
@@ -1860,9 +1907,10 @@ impl Render for IrisWindow {
         }
         let show_overlay_tb = m.show_overlay_titlebar();
         let show_app_menu = m.app_menu_visible();
-        let show_drop_overlay = has_active_drag && !m.has_active_modal();
+        let url_drop_hover = m.url_drop_hover;
+        let show_drop_overlay = (has_active_drag || url_drop_hover) && !m.has_active_modal();
         let new_window = m.app.window_occupancy().is_protected();
-        let drop_label = match (m.playlist_drop_visible(), new_window) {
+        let drop_label = match (has_active_drag && m.playlist_drop_visible(), new_window) {
             (true, true) => m.ui_locale().pick(
                 "拖到播放列表加入队列，其他位置在新窗口打开",
                 "Drop on Playlist to queue, elsewhere to open in a new window",
@@ -2173,7 +2221,7 @@ impl Render for IrisWindow {
                         .border_2()
                         .border_color(t.accent)
                         .bg(tint)
-                        .opacity(0.)
+                        .opacity(if url_drop_hover { 1. } else { 0. })
                         .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(1.))
                         .child(
                             div()

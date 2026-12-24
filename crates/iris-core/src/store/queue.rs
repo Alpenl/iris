@@ -209,8 +209,34 @@ impl QueueStore {
     /// Returns `Ok(true)` if `queue.json` was written, `Ok(false)` if unchanged or in-memory,
     /// and `Err(QueueStoreError::WriteBlocked)` if writes are blocked due to prior load failure.
     pub fn sync_from_queue(&mut self, queue: &PlayQueue) -> Result<bool, QueueStoreError> {
-        let next_items = filter_persistable_items(queue.items())?;
-        let next_order = queue.order();
+        self.sync_items(filter_persistable_items(queue.items())?, queue.order())
+    }
+
+    /// A replacement is all-or-nothing: dropping even one private/invalid identity
+    /// would silently turn a successful replacement into a different playlist.
+    pub fn sync_replacement(
+        &mut self,
+        queue: &PlayQueue,
+        private: bool,
+    ) -> Result<(), QueueStoreError> {
+        let items = filter_persistable_items(queue.items())?;
+        if items.len() != queue.len() {
+            return Err(QueueStoreError::InvalidSchema);
+        }
+        if !private {
+            if self.is_write_blocked() {
+                return Err(QueueStoreError::WriteBlocked);
+            }
+            self.sync_items(items, queue.order())?;
+        }
+        Ok(())
+    }
+
+    fn sync_items(
+        &mut self,
+        next_items: Vec<QueueItem>,
+        next_order: QueueOrder,
+    ) -> Result<bool, QueueStoreError> {
         if self.items == next_items && self.order == next_order {
             return Ok(false);
         }

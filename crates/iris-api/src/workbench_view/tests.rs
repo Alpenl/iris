@@ -260,7 +260,9 @@ fn circular_turntable_and_multipage_media_views_roundtrip_and_validate() {
         available_assets: Some(BTreeSet::from(["assets/platter.svg".into()])),
         default_locale_keys: Some(BTreeSet::from(["seek.label".into(), "lyrics.open".into()])),
     };
-    let scope = doc.validate("assets/main.json", &ctx).expect("valid view");
+    let scope = doc
+        .validate_for_api("assets/main.json", &ctx, Some("0.0.3"))
+        .expect("original seek and toggle controls remain valid");
     assert!(scope.bindings.contains(&ViewBinding::PlaybackPosition));
     assert!(scope.bindings.contains(&ViewBinding::MediaTitle));
     assert!(scope.actions.contains(&ViewAction::SeekAbsolute));
@@ -929,6 +931,444 @@ fn component_authority_is_derived_for_each_contribution() {
     manifest.api_version = Some(crate::PLUGIN_API_VERSION.into());
     manifest.subscribe_events.clear();
     assert!(check(fixture, manifest.component_role()).is_err());
+}
+
+fn playback_scope(raw: &str, role: WorkbenchRole) -> DerivedWorkbenchScope {
+    let ctx = WorkbenchValidationContext {
+        role,
+        ..Default::default()
+    };
+    let doc: WorkbenchViewDoc = assert_decode_exact(raw);
+    for old in [None, Some("0.0.3"), Some("0.1.2"), Some("invalid")] {
+        let errors = doc
+            .validate_for_api("assets/main.json", &ctx, old)
+            .unwrap_err();
+        assert_eq!(errors[0].code, "playback_api_version", "{raw}");
+    }
+    doc.validate_for_api("assets/main.json", &ctx, Some("0.1.3"))
+        .unwrap()
+}
+
+#[track_caller]
+fn reject_playback(raw: &str, role: WorkbenchRole, code: &str) {
+    let ctx = WorkbenchValidationContext {
+        role,
+        ..Default::default()
+    };
+    let doc: WorkbenchViewDoc = assert_decode_exact(raw);
+    let errors = doc
+        .validate_for_api("assets/main.json", &ctx, Some("0.1.3"))
+        .unwrap_err();
+    assert!(errors.iter().any(|e| e.code == code), "{raw}: {errors:?}");
+}
+
+#[test]
+fn playback_readouts_and_direct_buttons_each_require_the_declared_api() {
+    let check = |raw: &str| playback_scope(raw, WorkbenchRole::Main);
+    for (key, binding) in [
+        ("playback.duration", ViewBinding::PlaybackDuration),
+        ("playback.paused", ViewBinding::PlaybackPaused),
+        ("playback.buffering", ViewBinding::PlaybackBuffering),
+        ("playback.seekable", ViewBinding::PlaybackSeekable),
+        ("playback.volume", ViewBinding::PlaybackVolume),
+        ("playback.muted", ViewBinding::PlaybackMuted),
+        ("playback.mode", ViewBinding::PlaybackMode),
+        ("playback.variant", ViewBinding::PlaybackVariant),
+        ("playback.group_progress", ViewBinding::GroupProgress),
+        ("media.creator", ViewBinding::MediaCreator),
+        ("media.collection", ViewBinding::MediaCollection),
+        ("audio.codec", ViewBinding::AudioCodec),
+        ("audio.sample_rate", ViewBinding::AudioSampleRate),
+        ("audio.channels", ViewBinding::AudioChannels),
+        ("audio.bit_depth", ViewBinding::AudioBitDepth),
+        ("audio.bitrate", ViewBinding::AudioBitrate),
+        ("audio.format", ViewBinding::AudioFormat),
+    ] {
+        let scope = check(&format!(r#"{{"kind":"text","bind":"{key}"}}"#));
+        assert_eq!(scope.bindings, BTreeSet::from([binding]));
+        assert_eq!(binding.as_str(), key);
+        assert_eq!(serde_json::to_value(binding).unwrap(), key);
+    }
+    for (key, action) in [
+        ("open_previous", ViewAction::OpenPrevious),
+        ("open_next", ViewAction::OpenNext),
+        ("toggle_mute", ViewAction::ToggleMute),
+        ("cycle_playback_mode", ViewAction::CyclePlaybackMode),
+    ] {
+        let scope = check(&format!(
+            r#"{{"kind":"button","id":"btn","action":"{key}"}}"#
+        ));
+        assert_eq!(scope.actions, BTreeSet::from([action]));
+        assert_eq!(action.as_str(), key);
+    }
+}
+
+#[test]
+fn volume_requires_a_paired_bar_range_and_keeps_existing_layout_limits() {
+    let range = r#"{"kind":"range","id":"level","bind":"playback.volume","action":"set_volume",
+        "step":1,"shape":{"kind":"bar","width":128,"height":8},"label":{"bind":"playback.muted"}}"#;
+    let check = |raw: &str| {
+        let doc: WorkbenchViewDoc = assert_decode_exact(raw);
+        doc.validate_for_api(
+            "assets/main.json",
+            &WorkbenchValidationContext::default(),
+            Some("0.1.3"),
+        )
+    };
+    let scope = check(range).unwrap();
+    assert_eq!(scope.actions, BTreeSet::from([ViewAction::SetVolume]));
+    assert_eq!(
+        scope.bindings,
+        BTreeSet::from([ViewBinding::PlaybackVolume, ViewBinding::PlaybackMuted])
+    );
+    let aux = WorkbenchValidationContext {
+        role: WorkbenchRole::Auxiliary,
+        ..WorkbenchValidationContext::default()
+    };
+    let readout: WorkbenchViewDoc =
+        assert_decode_exact(r#"{"kind":"text","bind":"playback.muted"}"#);
+    assert!(readout.validate("assets/aux.json", &aux).is_ok());
+    for control in [
+        range,
+        r#"{"kind":"button","id":"mute","action":"toggle_mute"}"#,
+    ] {
+        let doc: WorkbenchViewDoc = assert_decode_exact(control);
+        let errors = doc.validate("assets/aux.json", &aux).unwrap_err();
+        assert_eq!(errors[0].code, "playback_control_context");
+        let list =
+            format!(r#"{{"kind":"list","id":"tracks","bind":"source.entries","item":{control}}}"#);
+        assert_eq!(
+            check(&list).unwrap_err()[0].code,
+            "playback_control_context"
+        );
+    }
+    assert!(check(&range.replace(r#""step":1"#, r#""step":200"#)).is_ok());
+    assert_eq!(
+        check(&range.replace(r#""step":1"#, r#""step":201"#)).unwrap_err()[0].code,
+        "invalid_geometry"
+    );
+    let seek = range
+        .replace("playback.volume", "playback.position")
+        .replace("set_volume", "seek_absolute");
+    assert!(check(&seek).is_ok());
+    let arc = range.replace(
+        r#"{"kind":"bar","width":128,"height":8}"#,
+        r#"{"kind":"arc","center":[64,64],"radius":32,"width":4,"start_deg":0,"sweep_deg":180}"#,
+    );
+    for (raw, code) in [
+        (
+            range.replace("set_volume", "seek_absolute"),
+            "invalid_range_action",
+        ),
+        (
+            range.replace("playback.volume", "playback.position"),
+            "invalid_range_action",
+        ),
+        (
+            range.replace("playback.volume", "playback.duration"),
+            "invalid_range_binding",
+        ),
+        (arc, "invalid_range_shape"),
+        (
+            r#"{"kind":"button","id":"v","action":"set_volume"}"#.into(),
+            "button_set_volume",
+        ),
+        (
+            r#"{"kind":"button","id":"n","action":"open_next","target":"track"}"#.into(),
+            "unexpected_action_target",
+        ),
+        (
+            format!(r#"{{"kind":"region","id":"r","fallback":[{range}]}}"#),
+            "interactive_in_region",
+        ),
+    ] {
+        let errors = check(&raw).unwrap_err();
+        assert!(errors.iter().any(|e| e.code == code), "{raw}: {errors:?}");
+    }
+}
+
+#[test]
+fn workbench_action_names_match_wire_values() {
+    for action in [
+        ViewAction::InvokeComponentCommand,
+        ViewAction::SeekAbsolute,
+        ViewAction::TogglePlayback,
+        ViewAction::OpenPrevious,
+        ViewAction::OpenNext,
+        ViewAction::ToggleMute,
+        ViewAction::CyclePlaybackMode,
+        ViewAction::SetVolume,
+        ViewAction::ChooseVariant,
+        ViewAction::ChoosePlaybackMode,
+        ViewAction::PlayGroup,
+        ViewAction::PlayFromBeginning,
+        ViewAction::ResumeEntry,
+        ViewAction::QueueNext,
+        ViewAction::ReplaceQueue,
+        ViewAction::RetryStream,
+        ViewAction::CancelGroup,
+        ViewAction::ToggleFullscreen,
+        ViewAction::OpenAuxiliary,
+        ViewAction::BrowseSource,
+        ViewAction::OpenEntry,
+        ViewAction::PlayEntry,
+        ViewAction::EntryActions,
+        ViewAction::ChooseSubtitle,
+        ViewAction::TranslateTrack,
+        ViewAction::NavigateBack,
+        ViewAction::NavigateTo,
+    ] {
+        assert_eq!(serde_json::to_value(action).unwrap(), action.as_str());
+    }
+}
+
+#[test]
+fn playback_text_formats_match_the_binding_without_restricting_existing_readouts() {
+    let cases: &[(&str, &[&str])] = &[
+        ("playback.duration", &["time", "plain"]),
+        ("playback.volume", &["percent", "plain"]),
+        ("playback.paused", &["plain"]),
+        ("playback.buffering", &["plain"]),
+        ("playback.seekable", &["plain"]),
+        ("playback.muted", &["plain"]),
+        ("playback.mode", &["plain"]),
+        ("playback.variant", &["plain"]),
+        ("playback.group_progress", &["plain"]),
+        ("media.creator", &["plain"]),
+        ("media.collection", &["plain"]),
+        ("audio.codec", &["plain"]),
+        ("audio.sample_rate", &["plain"]),
+        ("audio.channels", &["plain"]),
+        ("audio.bit_depth", &["plain"]),
+        ("audio.bitrate", &["plain"]),
+        ("audio.format", &["plain"]),
+        ("playback.position", &["time", "percent", "speed", "plain"]),
+    ];
+    for &(key, allowed) in cases {
+        for format in ["time", "percent", "speed", "plain"] {
+            let doc: WorkbenchViewDoc = assert_decode_exact(&format!(
+                r#"{{"kind":"text","bind":"{key}","format":"{format}"}}"#
+            ));
+            let result = doc.validate("assets/main.json", &WorkbenchValidationContext::default());
+            if allowed.contains(&format) {
+                assert!(result.is_ok(), "{key} {format}: {result:?}");
+            } else {
+                let errors = result.unwrap_err();
+                assert_eq!(errors[0].path, "root.format");
+                assert_eq!(errors[0].code, "invalid_playback_format");
+            }
+        }
+    }
+}
+
+fn entry_list(item: &str) -> String {
+    format!(r#"{{"kind":"list","id":"rows","bind":"source.entries","item":{item}}}"#)
+}
+
+fn component_role() -> WorkbenchRole {
+    WorkbenchRole::Component {
+        commands: BTreeSet::new(),
+        can_run: true,
+        overlay: true,
+    }
+}
+
+#[test]
+fn entry_metadata_requires_an_entry_template_in_text_and_button_labels() {
+    use WorkbenchRole::Main;
+    for (key, binding) in [
+        ("item.creator", ViewBinding::ItemCreator),
+        ("item.collection", ViewBinding::ItemCollection),
+        (
+            "item.unavailable_reason",
+            ViewBinding::ItemUnavailableReason,
+        ),
+    ] {
+        let text = format!(r#"{{"kind":"text","bind":"{key}","format":"plain"}}"#);
+        assert_eq!(binding.as_str(), key);
+        for format in ["time", "percent", "speed"] {
+            reject_playback(
+                &entry_list(&text.replace("plain", format)),
+                Main,
+                "invalid_playback_format",
+            );
+        }
+        let button = format!(
+            r#"{{"kind":"button","id":"open","action":"open_entry","label":{{"bind":"{key}"}}}}"#
+        );
+        for node in [text, button] {
+            reject_playback(&node, Main, "item_binding_outside_template");
+            let grid = format!(
+                r#"{{"kind":"grid","id":"tiles","min_column_width":96,"bind":"source.entries","item":{node}}}"#
+            );
+            for rows in [entry_list(&node), grid] {
+                let scope = playback_scope(&rows, Main);
+                assert_eq!(
+                    scope.bindings,
+                    BTreeSet::from([ViewBinding::SourceEntries, binding])
+                );
+                reject_playback(
+                    &rows.replace("source.entries", "media.sources"),
+                    Main,
+                    "entry_binding_context",
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn playback_actions_reject_wrong_targets_roles_and_repeated_global_controls() {
+    use ViewAction::*;
+    use WorkbenchRole::{Auxiliary, Main};
+    for action in [
+        ChooseVariant,
+        ChoosePlaybackMode,
+        PlayGroup,
+        PlayFromBeginning,
+        ResumeEntry,
+        QueueNext,
+        ReplaceQueue,
+        RetryStream,
+        CancelGroup,
+    ] {
+        let key = action.as_str();
+        let button = format!(r#"{{"kind":"button","id":"btn","action":"{key}"}}"#);
+        assert_eq!(
+            playback_scope(&button, Main).actions,
+            BTreeSet::from([action])
+        );
+        reject_playback(&button, Auxiliary, "playback_control_context");
+        if matches!(
+            action,
+            ReplaceQueue | QueueNext | PlayGroup | CancelGroup | RetryStream
+        ) {
+            reject_playback(&button, component_role(), "playback_control_context");
+        }
+        let rows = entry_list(&button);
+        if matches!(
+            action,
+            PlayGroup | PlayFromBeginning | ResumeEntry | QueueNext
+        ) {
+            assert_eq!(
+                playback_scope(&rows, Main).actions,
+                BTreeSet::from([action])
+            );
+        } else {
+            reject_playback(&rows, Main, "playback_control_context");
+        }
+        reject_playback(
+            &rows.replace("source.entries", "media.sources"),
+            Main,
+            "playback_control_context",
+        );
+        let targeted =
+            format!(r#"{{"kind":"button","id":"btn","action":"{key}","target":"unknown"}}"#);
+        let code = if matches!(action, PlayGroup | PlayFromBeginning | ResumeEntry) {
+            "unknown_page_target"
+        } else {
+            "unexpected_action_target"
+        };
+        reject_playback(&targeted, Main, code);
+    }
+}
+
+#[test]
+fn host_media_nodes_require_declared_api_and_valid_surface() {
+    use ViewBinding::*;
+    use WorkbenchRole::{Auxiliary, Main};
+    for (kind, binding) in [
+        ("audio_levels", AudioLevels),
+        ("audio_spectrum", AudioSpectrum),
+        ("timed_text", TimedText),
+        ("playback_list", PlaybackList),
+        ("media_cover", MediaCover),
+    ] {
+        let size = if binding == MediaCover {
+            r#","size":160"#
+        } else {
+            ""
+        };
+        let node = format!(r#"{{"kind":"{kind}","id":"media"{size}}}"#);
+        let scope = playback_scope(&node, Main);
+        assert_eq!(scope.bindings, BTreeSet::from([binding]));
+        assert_eq!(serde_json::to_value(binding).unwrap(), binding.as_str());
+        let media_view = matches!(binding, AudioLevels | AudioSpectrum | TimedText);
+        let code = if media_view {
+            "media_view_context"
+        } else {
+            "playback_node_context"
+        };
+        for bad in [
+            entry_list(&node),
+            format!(r#"{{"kind":"canvas","size":[200,200],"children":[{node}]}}"#),
+            format!(r#"{{"kind":"region","id":"r","fallback":[{node}]}}"#),
+        ] {
+            reject_playback(&bad, Main, code);
+        }
+        if binding == PlaybackList {
+            reject_playback(&node, Auxiliary, "playlist_context");
+        } else {
+            assert_eq!(playback_scope(&node, Auxiliary).bindings, scope.bindings);
+        }
+        if binding != MediaCover {
+            let code = if media_view {
+                "media_view_context"
+            } else {
+                "playlist_context"
+            };
+            reject_playback(&node, component_role(), code);
+            let other = node.replace(r#""media""#, r#""second""#);
+            let duplicate = format!(r#"{{"kind":"flow","children":[{node},{other}]}}"#);
+            reject_playback(&duplicate, Main, code);
+        }
+        assert!(
+            serde_json::from_str::<WorkbenchViewDoc>(&format!(
+                r#"{{"kind":"{kind}","id":"media"{size},"url":"https://invalid.example"}}"#
+            ))
+            .is_err()
+        );
+    }
+    let cover = |size| format!(r#"{{"kind":"media_cover","id":"cover","size":{size}}}"#);
+    playback_scope(&cover(16), Main);
+    for size in [0, 15, 161] {
+        reject_playback(&cover(size), Main, "cover_size");
+    }
+}
+
+#[test]
+fn host_surface_bindings_are_reserved_and_never_generic_inputs() {
+    use WorkbenchRole::Main;
+    for bind in [
+        "audio.levels",
+        "audio.spectrum",
+        "playback.timed_text",
+        "playback.list",
+        "media.cover",
+    ] {
+        for raw in [
+            format!(r#"{{"kind":"text","bind":"{bind}"}}"#),
+            format!(
+                r#"{{"kind":"button","id":"b","label":{{"bind":"{bind}"}},"action":"toggle_playback"}}"#
+            ),
+        ] {
+            reject_playback(&raw, Main, "invalid_text_binding");
+        }
+        let image = format!(
+            r#"{{"kind":"button","id":"b","image":{{"bind":"{bind}"}},"action":"open_entry"}}"#
+        );
+        reject_playback(&entry_list(&image), Main, "invalid_image_binding");
+        let collection = entry_list(r#"{"kind":"text","bind":"item.name"}"#);
+        reject_playback(
+            &collection.replace("source.entries", bind),
+            Main,
+            "invalid_collection_binding",
+        );
+        let range = format!(
+            r#"{{"kind":"range","id":"r","bind":"{bind}","action":"seek_absolute","step":1,"shape":{{"kind":"bar","width":100,"height":4}}}}"#
+        );
+        reject_playback(&range, Main, "invalid_range_binding");
+    }
 }
 
 #[test]

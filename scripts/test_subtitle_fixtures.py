@@ -173,9 +173,9 @@ class SubtitleFixturesTests(unittest.TestCase):
                       self.assertRaises(ExceptionGroup) as errors):
                     suite(root / "iris", root, video, output)
             receipt = json.loads(output.read_bytes())
-            self.assertEqual(len(errors.exception.exceptions), 7)
+            self.assertEqual(len(errors.exception.exceptions), 8)
             self.assertEqual(receipt["lifecycle"], {"verified": True})
-            self.assertEqual(len(receipt["failed"]), 7)
+            self.assertEqual(len(receipt["failed"]), 8)
             self.assertIn("components", receipt["failed"])
             self.assertNotIn("private marker", output.read_text(encoding="utf-8"))
 

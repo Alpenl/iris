@@ -419,13 +419,11 @@ impl Client {
                             let cmd = &batch.update.commands[index];
                             super::dispatch::is_slot_command(cmd)
                                 || (same_media
-                                    && matches!(
-                                        cmd,
-                                        iris_api::v2::HostCommand::SubmitTranslatedSubtitle { .. }
-                                            | iris_api::v2::HostCommand::UpdateManifest { .. }
-                                            | iris_api::v2::HostCommand::UpdateStreamContext { .. }
-                                            | iris_api::v2::HostCommand::SetWorkbenchRegion { .. }
-                                    ))
+                                    && (crate::scope::media_update(cmd)
+                                        || matches!(
+                                            cmd,
+                                            iris_api::v2::HostCommand::SetWorkbenchRegion { .. }
+                                        )))
                         });
                         !batch.indices.is_empty()
                     } else {

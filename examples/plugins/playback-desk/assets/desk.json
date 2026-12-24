@@ -1,0 +1,331 @@
+{
+  "kind": "pages",
+  "id": "desk",
+  "start": "sources",
+  "children": [
+    {
+      "kind": "flow",
+      "id": "sources",
+      "direction": "column",
+      "gap": 14,
+      "padding": 20,
+      "background": "#12171C",
+      "children": [
+        {"kind": "text", "message_key": "app", "foreground": "white", "font_size": 26},
+        {"kind": "text", "message_key": "pick", "foreground": "muted", "font_size": 13},
+        {
+          "kind": "flow",
+          "direction": "row",
+          "gap": 10,
+          "children": [
+            {"kind": "button", "id": "nav-album", "action": "navigate_to", "target": "album", "label": {"message_key": "album"}},
+            {"kind": "button", "id": "nav-course", "action": "navigate_to", "target": "course", "label": {"message_key": "course"}},
+            {"kind": "button", "id": "nav-queue", "action": "navigate_to", "target": "queue", "label": {"message_key": "queue"}}
+          ]
+        },
+        {
+          "kind": "list",
+          "id": "source-list",
+          "bind": "media.sources",
+          "item": {"kind": "button", "id": "source", "action": "browse_source", "target": "catalog", "label": {"bind": "item.name"}}
+        }
+      ]
+    },
+    {
+      "kind": "flow",
+      "id": "catalog",
+      "direction": "column",
+      "gap": 14,
+      "padding": 20,
+      "background": "#12171C",
+      "children": [
+        {
+          "kind": "flow",
+          "direction": "row",
+          "gap": 10,
+          "children": [
+            {"kind": "button", "id": "back", "action": "navigate_back", "label": {"message_key": "back"}},
+            {"kind": "text", "message_key": "catalog", "foreground": "white", "font_size": 20},
+            {"kind": "button", "id": "nav-album", "action": "navigate_to", "target": "album", "label": {"message_key": "album"}},
+            {"kind": "button", "id": "nav-course", "action": "navigate_to", "target": "course", "label": {"message_key": "course"}},
+            {"kind": "button", "id": "nav-queue", "action": "navigate_to", "target": "queue", "label": {"message_key": "queue"}}
+          ]
+        },
+        {
+          "kind": "list",
+          "id": "entries",
+          "bind": "source.entries",
+          "item": {
+            "kind": "flow",
+            "direction": "row",
+            "gap": 8,
+            "children": [
+              {"kind": "button", "id": "select", "action": "open_entry", "target": "selection", "label": {"bind": "item.name"}},
+              {"kind": "text", "bind": "item.creator", "foreground": "muted", "font_size": 12},
+              {"kind": "text", "bind": "item.unavailable_reason", "foreground": "muted", "font_size": 12},
+              {"kind": "button", "id": "add", "action": "queue_next", "label": {"message_key": "add"}}
+            ]
+          }
+        },
+        {
+          "kind": "flow",
+          "direction": "row",
+          "gap": 10,
+          "children": [
+            {"kind": "button", "id": "replace", "action": "replace_queue", "label": {"message_key": "replace"}},
+            {"kind": "text", "bind": "playback.group_progress", "foreground": "accent", "font_size": 12}
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "flow",
+      "id": "selection",
+      "direction": "column",
+      "gap": 14,
+      "padding": 20,
+      "background": "#12171C",
+      "children": [
+        {"kind": "button", "id": "back", "action": "navigate_back", "label": {"message_key": "back"}},
+        {"kind": "text", "message_key": "inspect", "foreground": "accent", "font_size": 12},
+        {"kind": "text", "bind": "selection.name", "foreground": "white", "font_size": 24},
+        {
+          "kind": "flow",
+          "direction": "row",
+          "gap": 10,
+          "children": [
+            {"kind": "button", "id": "play-group", "action": "play_group", "target": "album", "label": {"message_key": "group"}, "icon": "play", "fill": "accent", "foreground": "dark"},
+            {"kind": "button", "id": "single", "action": "play_entry", "target": "album", "label": {"message_key": "single"}}
+          ]
+        },
+        {
+          "kind": "flow",
+          "direction": "row",
+          "gap": 10,
+          "children": [
+            {"kind": "button", "id": "start", "action": "play_from_beginning", "target": "course", "label": {"message_key": "begin"}},
+            {"kind": "button", "id": "resume", "action": "resume_entry", "target": "course", "label": {"message_key": "resume"}}
+          ]
+        },
+        {
+          "kind": "flow",
+          "direction": "row",
+          "gap": 10,
+          "children": [
+            {"kind": "button", "id": "add", "action": "queue_next", "label": {"message_key": "add"}},
+            {"kind": "button", "id": "actions", "action": "entry_actions", "label": {"message_key": "details"}},
+            {"kind": "button", "id": "nav-queue", "action": "navigate_to", "target": "queue", "label": {"message_key": "queue"}}
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "flow",
+      "id": "album",
+      "direction": "column",
+      "gap": 14,
+      "padding": 20,
+      "background": "#10191C",
+      "children": [
+        {
+          "kind": "flow",
+          "direction": "row",
+          "gap": 10,
+          "children": [
+            {"kind": "button", "id": "back", "action": "navigate_back", "label": {"message_key": "back"}},
+            {"kind": "text", "message_key": "album", "foreground": "white", "font_size": 19},
+            {"kind": "button", "id": "nav-course", "action": "navigate_to", "target": "course", "label": {"message_key": "course"}},
+            {"kind": "button", "id": "nav-queue", "action": "navigate_to", "target": "queue", "label": {"message_key": "queue"}},
+            {"kind": "button", "id": "notes", "action": "open_auxiliary", "target": "notes", "label": {"message_key": "notes"}}
+          ]
+        },
+        {
+          "kind": "flow",
+          "direction": "row",
+          "gap": 18,
+          "children": [
+            {"kind": "media_cover", "id": "cover", "size": 132},
+            {
+              "kind": "flow",
+              "direction": "column",
+              "gap": 8,
+              "children": [
+                {"kind": "text", "bind": "media.collection", "foreground": "accent", "font_size": 13},
+                {"kind": "text", "bind": "media.title", "foreground": "white", "font_size": 24},
+                {"kind": "text", "bind": "media.creator", "foreground": "muted", "font_size": 15},
+                {"kind": "text", "bind": "lyrics.current_line", "foreground": "white", "font_size": 16}
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "flow",
+          "direction": "row",
+          "gap": 10,
+          "children": [
+            {"kind": "button", "id": "prev", "action": "open_previous", "label": {"message_key": "prev"}},
+            {"kind": "button", "id": "play", "action": "toggle_playback", "label": {"message_key": "toggle"}, "icon": "play", "fill": "accent", "foreground": "dark"},
+            {"kind": "button", "id": "next", "action": "open_next", "label": {"message_key": "next"}},
+            {"kind": "text", "bind": "playback.position", "format": "time", "foreground": "white", "font_size": 13},
+            {"kind": "range", "id": "position", "bind": "playback.position", "action": "seek_absolute", "step": 1, "shape": {"kind": "bar", "width": 230, "height": 6}, "hit_width": 24, "track": "dim", "fill": "accent", "label": {"message_key": "seek"}},
+            {"kind": "text", "bind": "playback.duration", "format": "time", "foreground": "muted", "font_size": 13}
+          ]
+        },
+        {
+          "kind": "flow",
+          "direction": "row",
+          "gap": 10,
+          "children": [
+            {"kind": "button", "id": "order", "action": "choose_playback_mode", "label": {"message_key": "mode"}},
+            {"kind": "text", "bind": "playback.mode", "foreground": "accent", "font_size": 13},
+            {"kind": "button", "id": "version", "action": "choose_variant", "label": {"message_key": "variant"}},
+            {"kind": "text", "bind": "playback.variant", "foreground": "accent", "font_size": 13},
+            {"kind": "button", "id": "retry", "action": "retry_stream", "label": {"message_key": "retry"}}
+          ]
+        },
+        {
+          "kind": "flow",
+          "direction": "row",
+          "gap": 10,
+          "children": [
+            {"kind": "button", "id": "mute", "action": "toggle_mute", "label": {"message_key": "mute"}},
+            {"kind": "range", "id": "volume", "bind": "playback.volume", "action": "set_volume", "step": 5, "shape": {"kind": "bar", "width": 110, "height": 6}, "hit_width": 24, "track": "dim", "fill": "accent", "label": {"message_key": "volume"}},
+            {"kind": "text", "bind": "playback.volume", "format": "percent", "foreground": "white", "font_size": 13},
+            {"kind": "text", "bind": "playback.paused", "foreground": "accent", "font_size": 13}
+          ]
+        },
+        {
+          "kind": "flow",
+          "direction": "row",
+          "gap": 10,
+          "children": [
+            {"kind": "text", "message_key": "signal", "foreground": "muted", "font_size": 13},
+            {"kind": "audio_levels", "id": "levels"},
+            {"kind": "audio_spectrum", "id": "spectrum"}
+          ]
+        },
+        {
+          "kind": "flow",
+          "direction": "row",
+          "gap": 10,
+          "children": [
+            {"kind": "text", "message_key": "audio", "foreground": "muted", "font_size": 13},
+            {"kind": "text", "bind": "audio.codec", "foreground": "white", "font_size": 12},
+            {"kind": "text", "bind": "audio.sample_rate", "foreground": "white", "font_size": 12},
+            {"kind": "text", "bind": "audio.channels", "foreground": "white", "font_size": 12},
+            {"kind": "text", "bind": "audio.bitrate", "foreground": "white", "font_size": 12},
+            {"kind": "text", "bind": "audio.format", "foreground": "white", "font_size": 12},
+            {"kind": "text", "bind": "audio.bit_depth", "foreground": "white", "font_size": 12}
+          ]
+        },
+        {
+          "kind": "flow",
+          "direction": "row",
+          "gap": 10,
+          "children": [
+            {"kind": "text", "bind": "playback.group_progress", "foreground": "muted", "font_size": 12},
+            {"kind": "button", "id": "stop-group", "action": "cancel_group", "label": {"message_key": "cancel"}},
+            {"kind": "text", "bind": "playback.buffering", "foreground": "accent", "font_size": 12}
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "flow",
+      "id": "course",
+      "direction": "column",
+      "gap": 14,
+      "padding": 20,
+      "background": "#14181F",
+      "children": [
+        {
+          "kind": "flow",
+          "direction": "row",
+          "gap": 10,
+          "children": [
+            {"kind": "button", "id": "back", "action": "navigate_back", "label": {"message_key": "back"}},
+            {"kind": "text", "message_key": "course", "foreground": "white", "font_size": 19},
+            {"kind": "button", "id": "nav-album", "action": "navigate_to", "target": "album", "label": {"message_key": "album"}},
+            {"kind": "button", "id": "nav-queue", "action": "navigate_to", "target": "queue", "label": {"message_key": "queue"}},
+            {"kind": "button", "id": "notes", "action": "open_auxiliary", "target": "notes", "label": {"message_key": "notes"}}
+          ]
+        },
+        {"kind": "text", "bind": "media.title", "foreground": "white", "font_size": 18},
+        {"kind": "viewport", "id": "lesson-screen"},
+        {"kind": "timed_text", "id": "transcript"},
+        {
+          "kind": "flow",
+          "direction": "row",
+          "gap": 10,
+          "children": [
+            {"kind": "button", "id": "prev", "action": "open_previous", "label": {"message_key": "prev"}},
+            {"kind": "button", "id": "play", "action": "toggle_playback", "label": {"message_key": "toggle"}, "icon": "play", "fill": "accent", "foreground": "dark"},
+            {"kind": "button", "id": "next", "action": "open_next", "label": {"message_key": "next"}},
+            {"kind": "text", "bind": "playback.position", "format": "time", "foreground": "white", "font_size": 13},
+            {"kind": "range", "id": "position", "bind": "playback.position", "action": "seek_absolute", "step": 1, "shape": {"kind": "bar", "width": 230, "height": 6}, "hit_width": 24, "track": "dim", "fill": "accent", "label": {"message_key": "seek"}},
+            {"kind": "text", "bind": "playback.duration", "format": "time", "foreground": "muted", "font_size": 13}
+          ]
+        },
+        {
+          "kind": "flow",
+          "direction": "row",
+          "gap": 10,
+          "children": [
+            {"kind": "button", "id": "subtitles", "action": "choose_subtitle", "label": {"message_key": "captions"}},
+            {"kind": "button", "id": "fullscreen", "action": "toggle_fullscreen", "label": {"message_key": "full"}},
+            {"kind": "button", "id": "version", "action": "choose_variant", "label": {"message_key": "variant"}},
+            {"kind": "text", "bind": "playback.variant", "foreground": "accent", "font_size": 12},
+            {"kind": "button", "id": "retry", "action": "retry_stream", "label": {"message_key": "retry"}}
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "flow",
+      "id": "queue",
+      "direction": "column",
+      "gap": 14,
+      "padding": 20,
+      "background": "#12171C",
+      "children": [
+        {
+          "kind": "flow",
+          "direction": "row",
+          "gap": 10,
+          "children": [
+            {"kind": "button", "id": "back", "action": "navigate_back", "label": {"message_key": "back"}},
+            {"kind": "text", "message_key": "queue", "foreground": "white", "font_size": 20},
+            {"kind": "button", "id": "nav-album", "action": "navigate_to", "target": "album", "label": {"message_key": "album"}},
+            {"kind": "button", "id": "nav-course", "action": "navigate_to", "target": "course", "label": {"message_key": "course"}}
+          ]
+        },
+        {"kind": "playback_list", "id": "queue-list"},
+        {
+          "kind": "flow",
+          "direction": "row",
+          "gap": 10,
+          "children": [
+            {"kind": "button", "id": "prev", "action": "open_previous", "label": {"message_key": "prev"}},
+            {"kind": "button", "id": "play", "action": "toggle_playback", "label": {"message_key": "toggle"}, "icon": "play", "fill": "accent", "foreground": "dark"},
+            {"kind": "button", "id": "next", "action": "open_next", "label": {"message_key": "next"}},
+            {"kind": "text", "bind": "playback.position", "format": "time", "foreground": "white", "font_size": 13},
+            {"kind": "range", "id": "position", "bind": "playback.position", "action": "seek_absolute", "step": 1, "shape": {"kind": "bar", "width": 230, "height": 6}, "hit_width": 24, "track": "dim", "fill": "accent", "label": {"message_key": "seek"}},
+            {"kind": "text", "bind": "playback.duration", "format": "time", "foreground": "muted", "font_size": 13}
+          ]
+        },
+        {
+          "kind": "flow",
+          "direction": "row",
+          "gap": 10,
+          "children": [
+            {"kind": "button", "id": "order", "action": "choose_playback_mode", "label": {"message_key": "mode"}},
+            {"kind": "text", "bind": "playback.mode", "foreground": "accent", "font_size": 13},
+            {"kind": "button", "id": "version", "action": "choose_variant", "label": {"message_key": "variant"}},
+            {"kind": "text", "bind": "playback.variant", "foreground": "accent", "font_size": 13},
+            {"kind": "button", "id": "retry", "action": "retry_stream", "label": {"message_key": "retry"}}
+          ]
+        }
+      ]
+    }
+  ]
+}

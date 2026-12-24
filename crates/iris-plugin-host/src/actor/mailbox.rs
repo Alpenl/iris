@@ -858,6 +858,7 @@ pub(crate) fn command_name(command: &HostCommand) -> &'static str {
         HostCommand::AttachAudioTrack { .. } => "AttachAudioTrack",
         HostCommand::SetMonitorLut { .. } => "SetMonitorLut",
         HostCommand::SetTimelineMeta { .. } => "SetTimelineMeta",
+        HostCommand::SetTimedText { .. } => "SetTimedText",
         HostCommand::SetTimedOverlay { .. } => "SetTimedOverlay",
         HostCommand::AppendTimedCues { .. } => "AppendTimedCues",
         HostCommand::ClearTimedOverlay { .. } => "ClearTimedOverlay",

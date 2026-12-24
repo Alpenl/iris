@@ -402,6 +402,12 @@ impl WindowShell {
         }
     }
 
+    pub(in crate::ui) fn set_user_volume(&mut self, volume: f64, cx: &mut Context<Self>) {
+        let (out, changes) = self.app.set_volume(volume, Instant::now());
+        self.apply_remembered_playback_action(out, changes, cx);
+        self.notify_ui(cx);
+    }
+
     pub(in crate::ui) fn reset_volume(&mut self, cx: &mut Context<Self>) {
         self.chrome.scrub.dragging_volume = false;
         let (out, wb) = self.app.reset_volume();

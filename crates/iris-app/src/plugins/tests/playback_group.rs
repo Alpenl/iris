@@ -1,0 +1,1160 @@
+//! A multi-page Wasm source and authorized loopback stream, with no external media.
+use std::time::Instant;
+
+use iris_api::CommandSpec;
+use iris_api::v2::{
+    Capability, HostCommand, Id, Reply,
+    source::{PlaybackStart, SourceDescriptor},
+};
+use serde_json::json;
+
+use super::{
+    AppRig, LoopbackMediaServer, PluginSideEffect, SOURCE_TIMEOUT, build_routed_wat, package_zip,
+    wait_until,
+};
+
+const PLUGIN: &str = "demo.multi";
+
+fn reply(cmd: HostCommand) -> String {
+    serde_json::to_string(&Reply::Ok { ok: vec![cmd] })
+        .unwrap()
+        .replace("999999991", "{{REQ}}")
+        .replace("999999992", "{{GRANT}}")
+}
+
+fn page(entries: serde_json::Value, next: Option<&str>) -> String {
+    reply(HostCommand::ProvideSourcePage {
+        request_id: Id(999_999_991),
+        page: Box::new(
+            serde_json::from_value(json!({
+                "source_id":"album", "folder_id":"disc", "revision":"snapshot-1", "title":"Album",
+                "entries":entries,"next_page":next
+            }))
+            .unwrap(),
+        ),
+    })
+}
+
+fn first_page(
+    server: &LoopbackMediaServer,
+    first: &str,
+    more: &[(&[u8; 8], &str)],
+) -> (AppRig, u64) {
+    let opened = reply(HostCommand::SetSources {
+        sources: vec![SourceDescriptor {
+            id: "album".into(),
+            name: "Album".into(),
+            ..Default::default()
+        }],
+    });
+    let auth = reply(HostCommand::RequestOrigin {
+        request_id: Id(1),
+        origin: server.url.clone(),
+    });
+    let resolve = |entry: &str, title: &str| {
+        reply(HostCommand::ResolveStream {
+            request_id: Id(999_999_991),
+            media: Box::new(
+                serde_json::from_value(json!({
+                    "stream":{"source_id":"album","entry_id":entry,"title":title,"kind":"audio",
+                        "source":{"mode":"direct_http","primary":{
+                            "url":format!("{}/song",server.url),"origin_grant":"999999992"
+                        }}},
+                    "details":{"collection":"Collection"}
+                }))
+                .unwrap(),
+            ),
+        })
+    };
+    let a = resolve("song-A", "Resolved A");
+    let b = resolve("song-B", "Resolved B");
+    let queue = reply(HostCommand::QueueAdd {
+        items: serde_json::from_value(json!([
+            {"source_id":"album","entry_id":"song-B","title":"B","kind":"audio",
+             "details":{"creator":"Queue artist","collection":"Queue album",
+                "cover":{"url":format!("{}/cover",server.url),"origin_grant":"999999992"},
+                "cover_revision":"q-cover"},
+             "variants":[{"id":"alternate","label":"Alternate"}]},
+            {"source_id":"album","entry_id":"song-A","title":"A","kind":"audio"}
+        ]))
+        .unwrap(),
+        play_next: true,
+    });
+    let mut rules = more.to_vec();
+    rules.extend([
+        (b"w_opened", opened.as_str()),
+        (b"auth_org", auth.as_str()),
+        (b"add_demo", queue.as_str()),
+        (b"ce_brows", first),
+        (b"\"song-B\"", b.as_str()),
+        (b"ce_resol", a.as_str()),
+    ]);
+    let wat = build_routed_wat(&rules, r#"{"ok":[]}"#);
+    let zip = package_zip(
+        PLUGIN,
+        &[
+            Capability::MediaSource,
+            Capability::ControlPlayback,
+            Capability::NetHttp,
+            Capability::UiModal,
+        ],
+        &["auth_org", "add_demo"].map(|id| CommandSpec {
+            id: id.into(),
+            title: id.into(),
+            subtitle: None,
+            shortcut_hint: None,
+            context_menu: false,
+        }),
+        &[],
+        None,
+        &wat,
+    );
+    let mut rig = AppRig::new("playback-group");
+    rig.install_zip(PLUGIN, &zip);
+    rig.authorize_loopback_origin(PLUGIN, "auth_org");
+    let visit = rig.ctrl.catalog_visits.open_visit(crate::NewCatalogVisit {
+        plugin_id: PLUGIN.into(),
+        provider_installation_id: rig.ctrl.plugin_identity(PLUGIN).unwrap().0.into(),
+        source_id: "album".into(),
+        folder_id: Some("disc".into()),
+        sort: Some("order".into()),
+        ..Default::default()
+    });
+    rig.ctrl.browse_visit(visit, None, Instant::now());
+    wait_until("first album page", || {
+        rig.poll(Instant::now());
+        rig.ctrl.catalog_visits.visit(visit).unwrap().next_cursor() == Some("cursor02")
+    });
+    (rig, visit)
+}
+
+fn group_visit() -> (LoopbackMediaServer, AppRig, u64, crate::CatalogEntryKey) {
+    let server = LoopbackMediaServer::start(b"media-fixture".to_vec());
+    let first = page(
+        json!([
+            {"kind":"folder","id":"folder","name":"Folder"},
+            {"kind":"audio","id":"row-1","name":"A1","playback_id":"song-A"},
+            {"kind":"audio","id":"row-2","name":"B","playback_id":"song-B"},
+            {"kind":"audio","id":"hidden","name":"Hidden","details":{"unavailable_reason":"missing"}}
+        ]),
+        Some("cursor02"),
+    );
+    let last = page(
+        json!([
+            {"kind":"audio","id":"row-2","name":"B","playback_id":"song-B"},
+            {"kind":"audio","id":"row-3","name":"A2","playback_id":"song-A","details":{
+                "creator":"Creator","cover":{"url":format!("{}/cover",server.url),"origin_grant":"999999992"},
+                "cover_revision":"cover-1"
+            }}
+        ]),
+        None,
+    );
+    let (mut rig, visit) = first_page(&server, &first, &[(b"cursor02", &last)]);
+    rig.ctrl
+        .browse_visit(visit, Some("cursor02".into()), Instant::now());
+    wait_until("last album page", || {
+        rig.poll(Instant::now());
+        rig.ctrl.catalog_visits.visit(visit).unwrap().is_exhausted()
+    });
+    let key = rig
+        .ctrl
+        .catalog_visits
+        .visit(visit)
+        .unwrap()
+        .entries
+        .last()
+        .unwrap()
+        .key
+        .clone();
+    assert_eq!(key.entry_id, "row-3");
+    (server, rig, visit, key)
+}
+
+fn loaded_group() -> (LoopbackMediaServer, AppRig) {
+    let (server, mut rig, visit, key) = group_visit();
+    let before = rig.ctrl.playlist_revision();
+    rig.ctrl
+        .begin_playback_group(visit, &key, Some(PlaybackStart::Beginning), Instant::now());
+    assert_eq!(rig.ctrl.playback_group_progress(), Some(0));
+    rig.ctrl.catalog_visits.close_visit(visit);
+    wait_until(
+        "complete album starts resolving independently of the closed tab",
+        || {
+            rig.poll(Instant::now());
+            rig.ctrl.stream.opening.is_some()
+        },
+    );
+    assert_eq!(rig.ctrl.playback_group_progress(), Some(3));
+    assert_eq!(rig.ctrl.playlist_revision(), before);
+    assert!(rig.ctrl.stream.playlist_budget.is_none());
+    assert!(rig.confirm_loaded());
+    assert_eq!(rig.ctrl.playback_group_progress(), None);
+    assert!(rig.ctrl.stream.playlist_budget.is_some());
+    assert_eq!(
+        rig.ctrl.stream.playlist_snapshot.as_deref(),
+        Some("snapshot-1")
+    );
+    assert_ne!(rig.ctrl.playlist_revision(), before);
+    (server, rig)
+}
+
+#[test]
+fn playback_group_keeps_occurrences_and_transfers_summary_budget_only_on_loaded() {
+    let (_server, mut rig) = loaded_group();
+    assert_eq!(rig.ctrl.stream.playlist_current, Some(2));
+    assert_eq!(
+        rig.ctrl.stream.playlist_start,
+        Some(PlaybackStart::Beginning)
+    );
+    let entries: Vec<_> = rig
+        .ctrl
+        .playlist()
+        .iter()
+        .map(|row| row.entry_id.as_str())
+        .collect();
+    assert_eq!(entries, ["song-A", "song-B", "song-A"]);
+    let details = rig
+        .ctrl
+        .active_stream_meta()
+        .unwrap()
+        .details
+        .as_ref()
+        .unwrap();
+    assert_eq!(details.creator.as_deref(), Some("Creator"));
+    assert_eq!(details.collection.as_deref(), Some("Collection"));
+    check_live_cover(&mut rig);
+    rig.ctrl.stream.clear_playlist();
+    assert!(rig.ctrl.stream.playlist_budget.is_none());
+}
+
+#[test]
+fn playback_group_replacement_timeout_and_manual_cancel_discard_late_pages() {
+    let (_server, mut rig, visit, key) = group_visit();
+    let begin = |rig: &mut AppRig| {
+        let out = rig
+            .ctrl
+            .begin_playback_group(visit, &key, None, Instant::now());
+        let [PluginSideEffect::ScheduleBrowseTimeout { request_id, .. }] = out.effects.as_slice()
+        else {
+            panic!("no private browse request")
+        };
+        *request_id
+    };
+    let old = begin(&mut rig);
+    let current = begin(&mut rig);
+    assert_ne!(old, current);
+    assert!(!rig.ctrl.is_browse_pending(old));
+    assert!(rig.ctrl.is_browse_pending(current));
+    assert!(rig.ctrl.cancel_playback_group());
+    assert!(!rig.ctrl.cancel_playback_group());
+    let timed = begin(&mut rig);
+    let result = rig.poll(Instant::now() + SOURCE_TIMEOUT);
+    assert!(
+        result
+            .effects
+            .iter()
+            .any(|e| matches!(e, PluginSideEffect::ShowToast { is_error: true, .. }))
+    );
+    assert!(!rig.ctrl.is_browse_pending(timed));
+    assert!(rig.ctrl.playback_group_progress().is_none());
+    assert!(rig.ctrl.stream.opening.is_none());
+    assert!(rig.ctrl.stream.playlist_budget.is_none());
+    assert!(!rig.ctrl.has_pending_resolve());
+    assert!(rig.ctrl.catalog_visits.visit(visit).unwrap().is_exhausted());
+}
+
+#[test]
+fn cancelling_or_superseding_a_group_before_loaded_releases_the_candidate() {
+    let (_server, mut rig, visit, key) = group_visit();
+    let open = |rig: &mut AppRig| {
+        rig.ctrl
+            .begin_playback_group(visit, &key, None, Instant::now());
+        let view = rig.ctrl.playback_group_view().unwrap();
+        wait_until("candidate stream admitted", || {
+            rig.poll(Instant::now());
+            rig.ctrl.stream.opening.is_some()
+        });
+        assert_eq!(rig.ctrl.playback_group_view(), Some(view));
+        view
+    };
+    let old = open(&mut rig);
+    let before = rig.ctrl.playlist_revision();
+    rig.ctrl
+        .begin_playback_group(visit, &key, None, Instant::now());
+    assert_ne!(rig.ctrl.playback_group_view(), Some(old));
+    assert!(!rig.confirm_loaded());
+    assert_eq!(rig.ctrl.playlist_revision(), before);
+    assert!(rig.ctrl.cancel_playback_group());
+    open(&mut rig);
+    assert!(rig.ctrl.cancel_playback_group());
+    assert!(rig.ctrl.stream.opening.is_none());
+    assert!(!rig.ctrl.window().has_active_stream_for(None));
+    assert!(!rig.confirm_loaded());
+    assert!(rig.ctrl.playlist().is_empty());
+    assert_eq!(rig.ctrl.playlist_revision(), before);
+    assert!(rig.ctrl.playback_group_view().is_none());
+}
+
+#[test]
+fn withdrawing_interrupted_source_keeps_the_local_cut_in_playing() {
+    let (_server, mut rig) = loaded_group();
+    rig.ctrl.advance_media(&mut rig.player);
+    rig.player.uri = Some(iris_core::media_uri::MediaUri::Local("local.mp3".into()));
+    rig.player.loaded = true;
+    rig.ctrl.sync_media_open_state(&rig.player, true);
+    assert_eq!(rig.ctrl.playlist().len(), 3);
+    let out = rig.ctrl.cleanup_playback(
+        super::PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        Some(PLUGIN),
+        Some("album"),
+    );
+    assert!(!out.effects.contains(&PluginSideEffect::PlaybackStopped));
+    assert!(rig.player.loaded);
+    assert!(rig.ctrl.playlist().is_empty());
+    assert!(rig.ctrl.stream.playlist_budget.is_none());
+}
+
+fn check_live_cover(rig: &mut AppRig) {
+    use futures::executor::block_on;
+    let mut cache = crate::ThumbnailCache::<Vec<u8>>::default();
+    let now = Instant::now();
+    let current = cache.playback_cover(&rig.ctrl, None, 7).unwrap();
+    let row = cache.playback_cover(&rig.ctrl, Some(2), 7).unwrap();
+    let queued = cache
+        .queue_cover(
+            &rig.ctrl,
+            rig.player.uri.as_ref().unwrap(),
+            &rig.ctrl.playlist()[2],
+            7,
+        )
+        .unwrap();
+    assert_eq!(current.key(), row.key());
+    assert_eq!(current.key(), queued.key());
+    assert!(!current.key().1.contains("http"));
+    assert!(cache.playback_cover(&rig.ctrl, Some(0), 7).is_none());
+    let fetch = cache
+        .begin_cover_fetch(&rig.ctrl, current, now, |bytes, reserve| {
+            reserve(160 * 160 * 4).then(|| bytes.to_vec())
+        })
+        .unwrap();
+    assert!(
+        cache
+            .begin_cover_fetch(&rig.ctrl, row, now, |_, _| None)
+            .is_none()
+    );
+    let result = block_on(fetch.rx);
+    cache.reset_source_entries();
+    assert!(cache.finish_cover_fetch(Some(&queued), &fetch.binding, fetch.key, result, now));
+    assert_eq!(cache.cached_cover(&queued).unwrap(), b"media-fixture");
+    let private = cache.playback_cover(&rig.ctrl, None, 8).unwrap();
+    assert_ne!(private.key(), queued.key());
+    assert!(cache.cached_cover(&private).is_none());
+    let private_fetch = cache
+        .begin_cover_fetch(&rig.ctrl, private, now, |bytes, reserve| {
+            reserve(160 * 160 * 4).then(|| bytes.to_vec())
+        })
+        .unwrap();
+    let result = block_on(private_fetch.rx);
+    cache.retain_covers(&Default::default());
+    let visible = cache.playback_cover(&rig.ctrl, None, 8).unwrap();
+    assert!(!cache.finish_cover_fetch(
+        Some(&visible),
+        &private_fetch.binding,
+        private_fetch.key,
+        result,
+        now
+    ));
+    assert!(cache.cached_cover(&queued).is_none());
+    let fetch = cache
+        .begin_cover_fetch(&rig.ctrl, visible, now, |bytes, reserve| {
+            reserve(160 * 160 * 4).then(|| bytes.to_vec())
+        })
+        .unwrap();
+    let result = block_on(fetch.rx);
+    rig.ctrl
+        .stream
+        .active_stream_meta
+        .as_mut()
+        .unwrap()
+        .details
+        .as_mut()
+        .unwrap()
+        .cover_revision = Some("another-account".into());
+    let changed = cache.playback_cover(&rig.ctrl, None, 8).unwrap();
+    assert_ne!(changed.key(), fetch.key.thumb_key());
+    assert!(!cache.finish_cover_fetch(Some(&changed), &fetch.binding, fetch.key, result, now));
+    rig.ctrl.clear_active_stream_meta();
+    assert!(cache.playback_cover(&rig.ctrl, None, 8).is_none());
+}
+
+#[test]
+fn playback_group_rejects_a_changed_target_and_a_revoked_provider() {
+    let (_server, mut rig, visit, key) = group_visit();
+    let before = rig.ctrl.playlist_revision();
+    let previous = rig.ctrl.catalog_visits.visit(visit).unwrap().entries[1]
+        .entry
+        .as_playlist_entry("album");
+    rig.ctrl.stream.playlist = vec![previous.clone()];
+    // The selection came from a different snapshot than the refreshed row.
+    rig.ctrl
+        .catalog_visits
+        .visit_mut(visit)
+        .unwrap()
+        .entries
+        .last_mut()
+        .unwrap()
+        .entry
+        .playback_id = Some("earlier-target".into());
+    rig.ctrl
+        .begin_playback_group(visit, &key, None, Instant::now());
+    wait_until("changed target discarded before resolve", || {
+        let out = rig.poll(Instant::now());
+        out.effects
+            .iter()
+            .any(|e| matches!(e, PluginSideEffect::ShowToast { is_error: true, .. }))
+    });
+    assert!(rig.ctrl.playback_group_progress().is_none());
+    assert!(!rig.ctrl.has_pending_resolve());
+    assert_eq!(rig.ctrl.playlist(), &[previous]);
+    assert_eq!(rig.ctrl.playlist_revision(), before);
+
+    rig.ctrl
+        .begin_playback_group(visit, &key, None, Instant::now());
+    assert!(rig.ctrl.playback_group_progress().is_some());
+    let _ = rig.ctrl.toggle_plugin_enabled(
+        super::PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        PLUGIN,
+        false,
+        Instant::now(),
+    );
+    wait_until(
+        "revocation releases collection and prevents late resolve",
+        || {
+            rig.poll(Instant::now());
+            rig.ctrl.plugin_identity(PLUGIN).is_none()
+                && rig.ctrl.playback_group_progress().is_none()
+        },
+    );
+    assert!(!rig.ctrl.has_pending_resolve());
+}
+
+fn catalog_for_visit(rig: &AppRig) -> crate::catalog::CatalogController {
+    use iris_core::bookmarks::LocationStore;
+    use iris_core::catalog::SidebarMode;
+    use iris_core::library::{SortBy, SortOrder};
+    use iris_core::store::Store;
+
+    crate::catalog::CatalogController::with_stores(
+        LocationStore::load_from(&rig.dir.0.join("locations.json")),
+        Store::load_from_dir(&rig.dir.0),
+        SidebarMode::Playlist,
+        SortBy::Name,
+        SortOrder::Asc,
+    )
+}
+
+#[test]
+fn native_directory_uses_row_identity_for_navigation_and_target_identity_for_queue_and_history() {
+    use crate::plugins::{PluginContext, ResolveEntryParams, SourceBrowseParams};
+    use iris_core::catalog::QueueItem;
+    use iris_core::media_uri::MediaUri;
+
+    let (_server, mut rig, _, _) = group_visit();
+    let mut catalog = catalog_for_visit(&rig);
+    for (cursor, expected) in [(None, 4), (Some("cursor02".into()), 5)] {
+        let (started, _) = rig.ctrl.browse_source(
+            &mut rig.active_source,
+            SourceBrowseParams {
+                plugin_id: PLUGIN,
+                source_id: "album",
+                folder_id: Some("disc".into()),
+                page: cursor,
+                query: None,
+            },
+            Instant::now(),
+        );
+        assert!(started);
+        wait_until("native album page", || {
+            rig.poll(Instant::now());
+            rig.ctrl.source_entries("album").count() == expected
+        });
+    }
+    catalog.with_plugin_parts(|_, source| *source = rig.active_source.clone());
+    catalog.rebuild_rows(&rig.ctrl, None, None);
+    let find = |title: &str| {
+        catalog
+            .items()
+            .iter()
+            .find(|item| item.name == title)
+            .unwrap()
+            .clone()
+    };
+    let (first, second, hidden) = (find("A1"), find("A2"), find("Hidden"));
+    assert_ne!(first.row_uri(), second.row_uri());
+    assert_eq!(first.uri, second.uri);
+    assert!(QueueItem::from_catalog_item(&hidden).is_none());
+    assert_eq!(catalog.extend_queue_from_catalog(&rig.ctrl), 2);
+    assert!(catalog.queue().contains(&second.uri));
+    assert!(!catalog.queue().contains(second.row_uri()));
+    let (queued, folder) = catalog.queue_visit_metadata(&rig.ctrl, &first.uri).unwrap();
+    assert_eq!(folder, Some("disc"));
+    assert_eq!(queued.title, "A1");
+    assert!(
+        crate::plugins::QueuedSourceEntry::from_native(&rig.ctrl, hidden.row_uri(), &first.uri)
+            .is_err()
+    );
+    assert!(catalog.remove_queue_uri(&first.uri));
+    assert!(
+        catalog
+            .queue_visit_metadata(&rig.ctrl, &first.uri)
+            .is_none()
+    );
+    let before = catalog.queue().get(0).unwrap().uri.clone();
+    let (added, auto_open) = catalog.insert_catalog_queue_item(
+        &rig.ctrl,
+        QueueItem::from_catalog_item(&second).unwrap(),
+        second.row_uri(),
+        Some(&before),
+        true,
+    );
+    assert_eq!(added, 1);
+    assert_eq!(auto_open.unwrap().uri, second.uri);
+    let (queued, _) = catalog
+        .queue_visit_metadata(&rig.ctrl, &second.uri)
+        .unwrap();
+    assert_eq!(
+        queued.details.as_ref().unwrap().creator.as_deref(),
+        Some("Creator")
+    );
+    assert!(!catalog.push_queue_item(QueueItem::from_catalog_item(&second).unwrap()));
+    catalog.save_queue().unwrap();
+    let persisted = std::fs::read_to_string(rig.dir.0.join("queue.json")).unwrap();
+    assert!(persisted.contains("song-A"));
+    assert!(!persisted.contains("row-3"));
+    assert!(!persisted.contains("cover"));
+    assert!(!persisted.contains("Creator"));
+    let MediaUri::Plugin {
+        plugin_id,
+        source_id,
+        entry_id,
+    } = &second.uri
+    else {
+        panic!("native plugin target");
+    };
+    let _ = rig.ctrl.resolve_source_item(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        ResolveEntryParams {
+            plugin_id,
+            source_id,
+            entry_id,
+            title: None,
+            variant: None,
+        },
+        second.source_row.clone(),
+        None,
+        Instant::now(),
+    );
+    wait_until("native alias opened", || {
+        rig.poll(Instant::now());
+        rig.ctrl.stream.opening.is_some()
+    });
+    rig.player.simulate_loaded();
+    let mut report = crate::playback::PlaybackEventReport::default();
+    report.changes.loaded = true;
+    catalog.confirm_stream_item(
+        rig.ctrl
+            .confirm_new_stream_item(&rig.player, &mut report)
+            .unwrap(),
+    );
+    assert_eq!(
+        rig.ctrl
+            .active_stream_meta()
+            .unwrap()
+            .details
+            .as_ref()
+            .unwrap()
+            .creator
+            .as_deref(),
+        Some("Creator")
+    );
+    catalog.record_media_opened(Some(second.uri.clone()), true, Some("A2"), false);
+    catalog.rebuild_rows(&rig.ctrl, Some(&second.uri), None);
+    let row_index = catalog.current_row_index(Some(&second.uri)).unwrap();
+    assert!(
+        matches!(&catalog.rows()[row_index], crate::DirRow::Item(item) if item.row_uri() == second.row_uri())
+    );
+    let (_, source, position) = catalog.play_source_view(Some(&second.uri)).unwrap();
+    assert_eq!(source.len(), 3);
+    assert_eq!(source[position.unwrap()].row_uri(), second.row_uri());
+    assert!(!catalog.is_queue_active(Some(&second.uri)));
+    catalog.begin_queue_cut_in(&rig.ctrl, Some(&second.uri));
+    assert!(catalog.is_queue_active(Some(&second.uri)));
+    catalog.record_media_opened(Some(second.uri.clone()), true, Some("queued"), false);
+    let prev = catalog.step(
+        &mut rig.ctrl,
+        &mut rig.player,
+        &rig.settings,
+        Some(&second.uri),
+        crate::catalog::StepOptions {
+            delta: -1,
+            wrap: false,
+            shuffle: false,
+        },
+        Instant::now(),
+    );
+    assert!(
+        matches!(prev, crate::catalog::StepAction::OpenCatalogItem(item) if item.row_uri() == second.row_uri())
+    );
+}
+
+#[test]
+fn confirmed_group_takes_ownership_from_cut_in_after_retry_even_with_the_same_uri() {
+    use crate::playback::PlaybackEventReport;
+    use iris_core::media_uri::MediaUri;
+
+    let (_server, mut rig, visit, key) = group_visit();
+    let mut catalog = catalog_for_visit(&rig);
+    catalog
+        .queue_visit_entry(&rig.ctrl, visit, &key, false, None)
+        .unwrap();
+    let queued = catalog.queue().get(0).unwrap().uri.clone();
+    let old = MediaUri::Local("old.mp4".into());
+    catalog.begin_queue_cut_in(&rig.ctrl, Some(&old));
+    rig.ctrl
+        .begin_playback_group(visit, &key, None, Instant::now());
+    let opened = |rig: &mut AppRig| {
+        wait_until("selected group starts load", || {
+            rig.poll(Instant::now());
+            rig.ctrl.stream.opening.is_some()
+        });
+    };
+    opened(&mut rig);
+    let mut failure = PlaybackEventReport {
+        error_code: Some(-1),
+        ..Default::default()
+    };
+    assert!(
+        rig.ctrl
+            .confirm_new_stream_item(&rig.player, &mut failure)
+            .is_none()
+    );
+    assert_eq!(catalog.queue_return_anchor(), Some(&old));
+    assert!(catalog.is_queue_interruption(&queued));
+    assert!(rig.retry().is_some());
+    opened(&mut rig);
+    assert!(catalog.is_queue_interruption(&queued));
+    rig.player.simulate_loaded();
+    let mut report = PlaybackEventReport::default();
+    report.changes.loaded = true;
+    let item = rig
+        .ctrl
+        .confirm_new_stream_item(&rig.player, &mut report)
+        .unwrap();
+    catalog.confirm_stream_item(item);
+    assert!(catalog.queue_return_anchor().is_none());
+    assert!(!catalog.is_queue_active(Some(&queued)));
+    assert_eq!(rig.ctrl.playlist_position(Some(&queued)), Some((PLUGIN, 2)));
+    assert_eq!(catalog.queue().len(), 1);
+}
+
+#[test]
+fn wasm_queue_add_preserves_scoped_metadata_order_and_revocation_without_persisting_grants() {
+    let (_server, mut rig, visit, key) = group_visit();
+    let mut catalog = catalog_for_visit(&rig);
+    catalog
+        .queue_visit_entry(&rig.ctrl, visit, &key, false, None)
+        .unwrap();
+    let _ = rig.ctrl.invoke_command(
+        super::PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        PLUGIN,
+        "add_demo",
+        Instant::now(),
+    );
+    let mut effect = None;
+    wait_until("authorized Wasm QueueAdd", || {
+        effect = rig
+            .poll(Instant::now())
+            .effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                PluginSideEffect::QueueAdd { items, play_next } => Some((items, play_next)),
+                _ => None,
+            });
+        effect.is_some()
+    });
+    let (items, play_next) = effect.unwrap();
+    assert!(play_next);
+    assert_eq!(items.len(), 2);
+    assert!(!format!("{items:?}").contains("cover"));
+    let sibling = attached_sibling(&rig);
+    assert!(!catalog.apply_plugin_queue_add(&sibling.ctrl, items.clone(), play_next, None));
+    assert_eq!(catalog.queue().len(), 1);
+    assert!(catalog.apply_plugin_queue_add(&rig.ctrl, items.clone(), play_next, None));
+    assert_eq!(catalog.queue().len(), 2);
+    let first = &catalog.queue().items()[0];
+    assert_eq!(first.title, "B");
+    let uri = first.uri.clone();
+    let (entry, folder) = catalog.queue_visit_metadata(&rig.ctrl, &uri).unwrap();
+    assert_eq!(folder, None);
+    let details = entry.details.as_ref().unwrap();
+    assert_eq!(details.creator.as_deref(), Some("Queue artist"));
+    assert_eq!(details.collection.as_deref(), Some("Queue album"));
+    assert_eq!(entry.variants[0].id, "alternate");
+    assert!(catalog.queue_visit_metadata(&sibling.ctrl, &uri).is_none());
+    drop(sibling);
+    assert!(
+        crate::ThumbnailCache::<Vec<u8>>::default()
+            .queue_cover(&rig.ctrl, &uri, entry, 0)
+            .is_some()
+    );
+    catalog.save_queue().unwrap();
+    let saved = std::fs::read_to_string(rig.dir.0.join("queue.json")).unwrap();
+    assert!(saved.contains("song-B"));
+    for field in [
+        "Queue artist",
+        "Queue album",
+        "alternate",
+        "cover",
+        "origin_grant",
+    ] {
+        assert!(!saved.contains(field));
+    }
+    assert!(catalog.remove_queue_uri(&uri));
+    assert!(catalog.queue_visit_metadata(&rig.ctrl, &uri).is_none());
+    assert!(catalog.apply_plugin_queue_add(&rig.ctrl, items.clone(), false, None));
+    assert_eq!(catalog.queue().get(1).unwrap().uri, uri);
+    rig.authorize_loopback_origin(PLUGIN, "auth_org");
+    let (entry, _) = catalog.queue_visit_metadata(&rig.ctrl, &uri).unwrap();
+    assert!(
+        crate::ThumbnailCache::<Vec<u8>>::default()
+            .queue_cover(&rig.ctrl, &uri, entry, 0)
+            .is_none()
+    );
+    let _ = rig.ctrl.toggle_plugin_enabled(
+        super::PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        PLUGIN,
+        false,
+        Instant::now(),
+    );
+    wait_until("disabled queue provider", || {
+        rig.poll(Instant::now());
+        rig.ctrl.plugin_identity(PLUGIN).is_none()
+    });
+    assert!(catalog.queue_visit_metadata(&rig.ctrl, &uri).is_none());
+    let revision = catalog.queue().revision();
+    assert!(!catalog.apply_plugin_queue_add(&rig.ctrl, items, true, None));
+    assert_eq!(catalog.queue().revision(), revision);
+    catalog.reconcile_queue_metadata(&rig.ctrl);
+    assert_ne!(catalog.queue().revision(), revision);
+}
+
+#[test]
+fn explicit_queue_from_completed_visit_deduplicates_and_keeps_authorized_metadata_in_memory_only() {
+    use iris_core::library::Kind;
+
+    let (_server, mut rig, visit, key) = group_visit();
+    let mut catalog = catalog_for_visit(&rig);
+    let revision = catalog.queue().revision();
+    assert_eq!(
+        catalog.replace_queue_from_visit(&rig.ctrl, visit, revision),
+        Ok(2)
+    );
+    assert_eq!(
+        catalog
+            .queue()
+            .items()
+            .iter()
+            .map(|q| q.title.as_str())
+            .collect::<Vec<_>>(),
+        ["A1", "B"]
+    );
+    assert_eq!(catalog.queue().get(0).unwrap().kind, Kind::Audio);
+    assert!(
+        catalog
+            .replace_queue_from_visit(&rig.ctrl, visit, revision)
+            .is_err()
+    );
+    catalog.clear_queue();
+    catalog
+        .queue_visit_entry(&rig.ctrl, visit, &key, false, None)
+        .unwrap();
+    catalog.save_queue().unwrap();
+    let uri = catalog.queue().get(0).unwrap().uri.clone();
+    let saved = std::fs::read_to_string(rig.dir.0.join("queue.json")).unwrap();
+    assert!(saved.contains("song-A"));
+    for field in ["Creator", "cover", "row-3", "origin_grant"] {
+        assert!(!saved.contains(field));
+    }
+    let rev = catalog.queue().revision();
+    rig.ctrl.browse_visit(visit, None, Instant::now());
+    assert!(
+        catalog
+            .replace_queue_from_visit(&rig.ctrl, visit, rev)
+            .is_err()
+    );
+    assert_eq!(catalog.queue().revision(), rev);
+    // Settle page allocations before measuring the queue's own reservation.
+    wait_until("refreshed album page", || {
+        rig.poll(Instant::now());
+        rig.ctrl.catalog_visits.visit(visit).unwrap().next_cursor() == Some("cursor02")
+    });
+    rig.ctrl.catalog_visits.close_visit(visit);
+    let (row, folder) = catalog.queue_visit_metadata(&rig.ctrl, &uri).unwrap();
+    assert_eq!(folder, Some("disc"));
+    assert_eq!(
+        row.details.as_ref().unwrap().creator.as_deref(),
+        Some("Creator")
+    );
+    assert_eq!(row.entry_id, "song-A");
+    let before_privacy = rig.ctrl.host().host_bytes_used();
+    catalog.sync_queue_privacy(true);
+    assert!(catalog.queue_visit_metadata(&rig.ctrl, &uri).is_none());
+    assert!(rig.ctrl.host().host_bytes_used() < before_privacy);
+    catalog.sync_queue_privacy(false);
+    assert!(catalog.queue_visit_metadata(&rig.ctrl, &uri).is_none());
+}
+
+fn select_occurrence(rig: &mut AppRig, index: usize) {
+    let _ = rig.ctrl.resolve_playlist_occurrence(
+        super::PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        index,
+        Instant::now(),
+    );
+    wait_until("target occurrence opened", || {
+        rig.poll(Instant::now());
+        rig.ctrl.stream.opening.is_some()
+    });
+    assert!(rig.confirm_loaded());
+    assert_eq!(rig.ctrl.stream.playlist_current, Some(index));
+}
+
+#[test]
+fn delayed_cover_does_not_replace_another_item_or_a_new_revision_of_the_same_item() {
+    use futures::executor::block_on;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+    let (_server, mut rig) = loaded_group();
+    let mut cache = crate::ThumbnailCache::<Arc<Vec<u8>>>::default();
+    let now = Instant::now();
+    let (started, reached) = mpsc::channel();
+    let (resume, gate) = mpsc::channel();
+    let a = cache.playback_cover(&rig.ctrl, None, 1).unwrap();
+    let fetch = cache
+        .begin_cover_fetch(&rig.ctrl, a, now, move |bytes, reserve| {
+            started.send(()).ok()?;
+            gate.recv_timeout(Duration::from_secs(10)).ok()?;
+            reserve(1024).then(|| Arc::new(bytes.to_vec()))
+        })
+        .unwrap();
+    reached.recv_timeout(Duration::from_secs(10)).unwrap();
+    select_occurrence(&mut rig, 1);
+    assert_eq!(rig.player.title.as_deref(), Some("Resolved B"));
+    assert!(cache.playback_cover(&rig.ctrl, None, 1).is_none());
+    cache.retain_covers(&Default::default());
+    select_occurrence(&mut rig, 2);
+    assert_eq!(rig.player.title.as_deref(), Some("Resolved A"));
+    let details = rig
+        .ctrl
+        .stream
+        .active_stream_meta
+        .as_mut()
+        .unwrap()
+        .details
+        .as_mut()
+        .unwrap();
+    details.cover_revision = Some("cover-2".into());
+    let cover = details.cover.as_mut().unwrap();
+    cover.url.push_str("?token=fixture-private-token");
+    cover
+        .headers
+        .push(("X-Account".into(), "fixture-header-value".into()));
+    let revised = cache.playback_cover(&rig.ctrl, None, 1).unwrap();
+    assert_ne!(revised.key(), fetch.key.thumb_key());
+    resume.send(()).unwrap();
+    assert!(!cache.finish_cover_fetch(
+        Some(&revised),
+        &fetch.binding,
+        fetch.key,
+        block_on(fetch.rx),
+        now
+    ));
+    assert!(cache.cached_cover(&revised).is_none());
+    let fresh = cache
+        .begin_cover_fetch(&rig.ctrl, revised, now, |bytes, reserve| {
+            reserve(1024).then(|| Arc::new(bytes.to_vec()))
+        })
+        .unwrap();
+    let current = cache.playback_cover(&rig.ctrl, None, 1).unwrap();
+    assert!(cache.finish_cover_fetch(
+        Some(&current),
+        &fresh.binding,
+        fresh.key,
+        block_on(fresh.rx),
+        now
+    ));
+    let weak = Arc::downgrade(cache.cached_cover(&current).unwrap());
+    rig.player.share_identity = false;
+    let snapshot = rig.ctrl.playback_snapshot(&rig.player, &rig.store);
+    assert_eq!(
+        (snapshot.title.as_deref(), snapshot.uri.as_deref()),
+        (None, None)
+    );
+    for secret in [
+        "fixture-private-token",
+        "fixture-header-value",
+        "cover-2",
+        "origin_grant",
+    ] {
+        assert!(!format!("{:?}", current.key()).contains(secret));
+        assert!(!serde_json::to_string(&snapshot).unwrap().contains(secret));
+        assert!(!rig.ctrl.format_plugin_diagnostics(PLUGIN).contains(secret));
+    }
+    let bytes = rig.ctrl.host().host_bytes_used();
+    cache.retain_covers(&Default::default());
+    assert!(weak.upgrade().is_none());
+    assert!(
+        rig.ctrl.host().host_bytes_used() + iris_plugin_host::REMOTE_THUMB_LEASE_BYTES <= bytes
+    );
+}
+
+fn attached_sibling(rig: &AppRig) -> AppRig {
+    use std::sync::Arc;
+    let (ctrl, wake_rx) = crate::PluginController::open_shared_window(
+        rig.ctrl.shared_host(),
+        Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled()),
+        &[],
+        "graphite",
+        Instant::now(),
+    );
+    let dir = super::support::TempDir::new("cover-sibling");
+    let mut sibling = AppRig {
+        store: iris_core::store::Store::load_from_dir(&dir.0),
+        dir,
+        ctrl,
+        wake_rx,
+        player: Default::default(),
+        settings: Default::default(),
+        active_source: super::ActiveSource::Local,
+    };
+    let _ = sibling.ctrl.activate_plugin(PLUGIN);
+    wait_until("second window attached to the same installation", || {
+        sibling.poll(Instant::now());
+        sibling
+            .ctrl
+            .media_sources()
+            .iter()
+            .any(|(pid, _, _)| *pid == PLUGIN)
+    });
+    sibling
+}
+
+#[test]
+fn cover_demand_is_window_scoped_and_reauthorization_retires_the_previous_grant() {
+    use futures::executor::block_on;
+    let (_server, mut rig) = loaded_group();
+    let sibling = attached_sibling(&rig);
+    let uri = rig.player.uri.as_ref().unwrap().clone();
+    let item = rig.ctrl.playlist()[2].clone();
+    let mut cache = crate::ThumbnailCache::<usize>::default();
+    let first = cache.playback_cover(&rig.ctrl, None, 0).unwrap();
+    let other = cache.queue_cover(&sibling.ctrl, &uri, &item, 0).unwrap();
+    assert_ne!(first.key(), other.key());
+    assert!(
+        cache
+            .begin_cover_fetch(&rig.ctrl, other, Instant::now(), |_, _| Some(0))
+            .is_none()
+    );
+    let pending = cache
+        .begin_cover_fetch(&rig.ctrl, first, Instant::now(), |b, _| Some(b.len()))
+        .unwrap();
+    let result = block_on(pending.rx);
+    drop(sibling);
+    assert!(cache.playback_cover(&rig.ctrl, None, 0).is_some());
+    rig.authorize_loopback_origin(PLUGIN, "auth_org");
+    let expired = cache.playback_cover(&rig.ctrl, None, 0);
+    assert!(expired.is_none());
+    assert!(cache.queue_cover(&rig.ctrl, &uri, &item, 0).is_none());
+    assert!(!cache.finish_cover_fetch(
+        expired.as_ref(),
+        &pending.binding,
+        pending.key,
+        result,
+        Instant::now()
+    ));
+}
+
+#[test]
+fn reinstalling_the_same_package_cannot_adopt_old_cover_grants_or_late_completions() {
+    use futures::executor::block_on;
+    let (_server, mut rig) = loaded_group();
+    let zip = std::fs::read(rig.dir.0.join(format!("{PLUGIN}.irisplugin"))).unwrap();
+    let uri = rig.player.uri.as_ref().unwrap().clone();
+    let item = rig.ctrl.playlist()[2].clone();
+    let mut cache = crate::ThumbnailCache::<usize>::default();
+    let first = cache.playback_cover(&rig.ctrl, None, 0).unwrap();
+    let pending = cache
+        .begin_cover_fetch(&rig.ctrl, first, Instant::now(), |b, _| Some(b.len()))
+        .unwrap();
+    let result = block_on(pending.rx);
+    let _ = rig.ctrl.uninstall_plugin(
+        super::PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        PLUGIN,
+        false,
+        Instant::now(),
+    );
+    wait_until("old installation removed", || {
+        rig.poll(Instant::now());
+        rig.ctrl.list().iter().all(|p| p.id != PLUGIN)
+    });
+    assert!(!pending.binding.is_live());
+    rig.install_zip(PLUGIN, &zip);
+    assert_ne!(
+        rig.ctrl.plugin_identity(PLUGIN).unwrap().0,
+        pending.binding.installed.installation_id
+    );
+    assert!(cache.queue_cover(&rig.ctrl, &uri, &item, 0).is_none());
+    assert!(!cache.finish_cover_fetch(None, &pending.binding, pending.key, result, Instant::now()));
+}
+
+#[test]
+fn playback_group_collects_more_than_one_wire_message_before_resolving_and_crosses_pages() {
+    let server = LoopbackMediaServer::start(b"media-fixture".to_vec());
+    let batch =
+        |start: usize, next| {
+            let entries=(start..start+32).map(|n|json!({
+            "kind":"audio","id":format!("row-{n}"),"name":format!("Track {n}"),
+            "playback_id": if n%2==0 {"song-A"} else {"song-B"}, "subtitle":"x".repeat(640)
+        })).collect();
+            page(serde_json::Value::Array(entries), next)
+        };
+    let first = batch(0, Some("cursor02"));
+    let second = batch(32, Some("cursor03"));
+    let third = batch(64, None);
+    let sizes = [first.len(), second.len(), third.len()];
+    assert!(
+        sizes
+            .into_iter()
+            .all(|len| len < iris_api::v2::MESSAGE_LIMIT)
+    );
+    assert!(sizes.into_iter().sum::<usize>() > iris_api::v2::MESSAGE_LIMIT);
+    let (mut rig, visit) = first_page(
+        &server,
+        &first,
+        &[(b"cursor02", &second), (b"cursor03", &third)],
+    );
+    let key = rig.ctrl.catalog_visits.visit(visit).unwrap().entries[31]
+        .key
+        .clone();
+    rig.ctrl
+        .begin_playback_group(visit, &key, None, Instant::now());
+    wait_until("full three-page snapshot resolved", || {
+        rig.poll(Instant::now());
+        if rig.ctrl.playback_group_progress().is_some_and(|n| n < 96) {
+            assert!(!rig.ctrl.has_pending_resolve());
+        }
+        assert!(rig.ctrl.playlist().is_empty());
+        rig.ctrl.stream.opening.is_some()
+    });
+    assert!(rig.confirm_loaded());
+    assert_eq!(rig.ctrl.stream.playlist_current, Some(31));
+    assert_eq!(rig.ctrl.playlist().len(), 96);
+    assert_eq!(rig.player.title.as_deref(), Some("Resolved B"));
+    assert_eq!(
+        rig.player
+            .ops
+            .iter()
+            .filter(|op| matches!(op, super::RecordedOp::OpenScoped { .. }))
+            .count(),
+        1
+    );
+    select_occurrence(&mut rig, 32);
+    assert_eq!(rig.player.title.as_deref(), Some("Resolved A"));
+    assert_eq!(rig.ctrl.playlist().len(), 96);
+}
+
+#[test]
+fn playback_group_stops_on_last_page_failure_or_stagnation_without_committing() {
+    let server = LoopbackMediaServer::start(b"media-fixture".to_vec());
+    let entries = json!([{"kind":"audio","id":"row","name":"A","playback_id":"song-A"}]);
+    let first = page(entries.clone(), Some("cursor02"));
+    let failed = reply(HostCommand::SourceError {
+        request_id: Id(999_999_991),
+        message: "page rejected".into(),
+        kind: iris_api::SourceErrorKind::Network,
+        focus_field: None,
+    });
+    let empty = page(json!([]), Some("cursor03"));
+    let overlap = page(entries, Some("cursor04"));
+    let still_empty = page(json!([]), Some("cursor05"));
+    let cases: &[&[(&[u8; 8], &str)]] = &[
+        &[(b"cursor02", &failed)],
+        &[
+            (b"cursor02", &empty),
+            (b"cursor03", &overlap),
+            (b"cursor04", &still_empty),
+        ],
+    ];
+    for more in cases {
+        let (mut rig, visit) = first_page(&server, &first, more);
+        let row = &rig.ctrl.catalog_visits.visit(visit).unwrap().entries[0];
+        let key = row.key.clone();
+        rig.ctrl.stream.playlist = vec![row.entry.as_playlist_entry("album")];
+        let before = rig.ctrl.playlist_revision();
+        rig.ctrl
+            .begin_playback_group(visit, &key, None, Instant::now());
+        wait_until("no partial playlist on a broken continuation", || {
+            let batch = rig.poll(Instant::now());
+            batch
+                .effects
+                .iter()
+                .any(|e| matches!(e, PluginSideEffect::ShowToast { is_error: true, .. }))
+        });
+        assert_eq!(rig.ctrl.playlist_revision(), before);
+        assert_eq!(rig.ctrl.playlist().len(), 1);
+        assert!(rig.ctrl.playback_group_progress().is_none());
+        assert!(!rig.ctrl.has_pending_resolve());
+        assert!(rig.ctrl.stream.opening.is_none());
+    }
+}

@@ -1,0 +1,524 @@
+//! Decoder parameters and demand-driven audio analysis. Only the post-EQ summary
+//! leaves libmpv. The event pump overwrites one frame instead of queuing samples.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use iris_mpv::{Format, Mpv, Value};
+use serde::Deserialize;
+
+use super::{Command, Session};
+use crate::settings::AudioEqPreset;
+
+/// Selected decoder parameters. Format is the decoder's sample format, not the
+/// original bit depth or the audio output device format. Bitrate is in bits/s.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct AudioParameters {
+    #[serde(skip)]
+    pub codec: Option<String>,
+    /// Source bit depth is only known for codecs specifying their sample width.
+    #[serde(skip)]
+    pub bit_depth: Option<u8>,
+    #[serde(rename = "samplerate")]
+    pub sample_rate: Option<u32>,
+    pub channels: Option<String>,
+    #[serde(rename = "channel-count")]
+    pub channel_count: Option<u8>,
+    pub format: Option<String>,
+    #[serde(skip)]
+    pub bitrate: Option<u64>,
+}
+
+pub(super) fn read_parameters(mpv: &Mpv) -> AudioParameters {
+    let Some(mut params) = mpv
+        .get_property_string("audio-params")
+        .ok()
+        .and_then(|s| serde_json::from_str::<AudioParameters>(&s).ok())
+    else {
+        return AudioParameters::default();
+    };
+    params.codec = mpv
+        .get_property_string("audio-codec-name")
+        .ok()
+        .filter(|s| !s.is_empty());
+    params.bit_depth = pcm_bit_depth(params.codec.as_deref());
+    params.bitrate = mpv
+        .get_property_string("audio-bitrate")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0);
+    params
+}
+
+fn pcm_bit_depth(codec: Option<&str>) -> Option<u8> {
+    // Exact PCM codec identifiers describe the encoded samples. The decoder
+    // may output wider samples, e.g. signed 32-bit for packed 24-bit input.
+    Some(match codec? {
+        "pcm_u8" | "pcm_s8" => 8,
+        "pcm_s16le" | "pcm_s16be" | "pcm_u16le" | "pcm_u16be" => 16,
+        "pcm_s24le" | "pcm_s24be" | "pcm_u24le" | "pcm_u24be" => 24,
+        "pcm_s32le" | "pcm_s32be" | "pcm_u32le" | "pcm_u32be" | "pcm_f32le" | "pcm_f32be" => 32,
+        "pcm_f64le" | "pcm_f64be" | "pcm_s64le" | "pcm_s64be" => 64,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AudioAnalysisMode {
+    #[default]
+    Off,
+    Levels,
+    Spectrum,
+}
+
+/// The outer limits are DC and half the decoder sample rate.
+pub const SPECTRUM_EDGES_HZ: [u32; 5] = [120, 300, 750, 1800, 4200];
+
+/// Digital silence is reported at the display floor, missing data as no frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioLevel {
+    pub rms_db: f32,
+    pub peak_db: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioAnalysisFrame {
+    pub levels: Vec<AudioLevel>,
+    pub bands_db: Option<[f32; 6]>,
+}
+
+pub(super) const OBSERVER_BASE: u64 = 1 << 63;
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(80);
+const STATS: &str =
+    "astats=metadata=1:reset=1:measure_overall=none:measure_perchannel=Peak_level+RMS_level";
+
+/// Use a fixed graph and only layouts whose original channels can be extracted
+/// verbatim. No media or plugin string is interpolated into the graph.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct AnalysisFilter {
+    observer: u64,
+    channels: u8,
+    spectrum: bool,
+    format: &'static str,
+}
+
+impl AnalysisFilter {
+    fn select(mode: AudioAnalysisMode, params: &AudioParameters, observer: u64) -> Option<Self> {
+        let channels = params.channel_count.filter(|n| (1..=8).contains(n))?;
+        let format = match params.format.as_deref()? {
+            "floatp" => "fltp",
+            "float" => "flt",
+            "doublep" => "dblp",
+            "double" => "dbl",
+            "s16p" => "s16p",
+            "s16" => "s16",
+            "s32p" => "s32p",
+            "s32" => "s32",
+            _ => return None,
+        };
+        let spectrum = mode == AudioAnalysisMode::Spectrum
+            && params.sample_rate.is_some_and(|rate| rate >= 12000)
+            && matches!(
+                (channels, params.channels.as_deref()),
+                (1, Some("mono")) | (2, Some("stereo"))
+            );
+        (mode != AudioAnalysisMode::Off).then_some(Self {
+            observer,
+            channels,
+            spectrum,
+            format,
+        })
+    }
+
+    fn label(self) -> String {
+        format!("iris_meter_{}", self.observer)
+    }
+
+    fn graph(self) -> String {
+        if !self.spectrum {
+            return STATS.into();
+        }
+        let (layout, pan) = if self.channels == 1 {
+            ("mono", "mono|c0=c0")
+        } else {
+            ("stereo", "stereo|c0=c0|c1=c1")
+        };
+        let precision = if matches!(self.format, "s32p" | "s32" | "dblp" | "dbl") {
+            "dblp"
+        } else {
+            "fltp"
+        };
+        let [a, b, c, d, e] = SPECTRUM_EDGES_HZ;
+        // First channels are the untouched program. Analyze all six crossover
+        // outputs in the same frame and discard them before the device chain.
+        format!(
+            "aformat=sample_fmts={precision}:channel_layouts={layout},asplit=2[orig][analysis];[analysis]acrossover=split={a} {b} {c} {d} {e}:order=4th[a][b][c][d][e][f];[orig][a][b][c][d][e][f]amerge=inputs=7,{STATS},pan={pan},aformat=sample_fmts={}",
+            self.format
+        )
+    }
+
+    fn parse(self, raw: &str) -> Option<AudioAnalysisFrame> {
+        if raw.len() > 8192 {
+            return None;
+        }
+        let values: HashMap<&str, &str> = serde_json::from_str(raw).ok()?;
+        let read = |channel, name| {
+            let key = format!("lavfi.astats.{channel}.{name}");
+            let db = values.get(key.as_str())?.parse::<f32>().ok()?;
+            if db.is_nan() || db == f32::INFINITY {
+                return None;
+            }
+            Some(db.max(-120.))
+        };
+        let levels = (1..=self.channels)
+            .map(|i| {
+                Some(AudioLevel {
+                    rms_db: read(i, "RMS_level")?,
+                    peak_db: read(i, "Peak_level")?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let bands_db = if self.spectrum {
+            let mut bands = [0.; 6];
+            for (index, band) in bands.iter_mut().enumerate() {
+                // Average channel powers, preserving energy for anti-phase stereo.
+                let mut power = 0.;
+                for channel in 1..=self.channels {
+                    let rms = read((index as u8 + 1) * self.channels + channel, "RMS_level")?;
+                    power += 10_f32.powf(rms / 10.);
+                }
+                *band = 10. * (power / f32::from(self.channels)).log10();
+                if !band.is_finite() {
+                    return None;
+                }
+            }
+            Some(bands)
+        } else {
+            None
+        };
+        Some(AudioAnalysisFrame { levels, bands_db })
+    }
+}
+
+pub(super) fn filter_chain(
+    preset: AudioEqPreset,
+    analysis: Option<AnalysisFilter>,
+) -> Cow<'static, str> {
+    let eq = preset.mpv_af();
+    let Some(filter) = analysis else {
+        return Cow::Borrowed(eq);
+    };
+    let separator = if eq.is_empty() { "" } else { "," };
+    Cow::Owned(format!(
+        "{eq}{separator}@{}:lavfi=[{}]",
+        filter.label(),
+        filter.graph()
+    ))
+}
+
+#[derive(Default)]
+struct Latest {
+    filter: Option<AnalysisFilter>,
+    frame: Option<AudioAnalysisFrame>,
+    updated: Option<Instant>,
+    #[cfg(test)]
+    published: u64,
+}
+
+#[derive(Default)]
+pub(super) struct AnalysisSlot(Mutex<Latest>);
+
+impl AnalysisSlot {
+    fn select(&self, filter: Option<AnalysisFilter>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Latest {
+            filter,
+            ..Default::default()
+        };
+    }
+
+    pub(super) fn invalidate(&self) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.frame = None;
+        state.updated = None;
+    }
+
+    pub(super) fn publish(&self, observer: u64, value: &Value) {
+        let Ok(mut state) = self.0.try_lock() else {
+            return;
+        };
+        let Some(filter) = state.filter.filter(|f| f.observer == observer) else {
+            return;
+        };
+        let Value::Str(raw) = value else {
+            state.frame = None;
+            state.updated = None;
+            return;
+        };
+        if state
+            .updated
+            .is_some_and(|last| last.elapsed() < SAMPLE_INTERVAL)
+        {
+            return;
+        }
+        state.frame = filter.parse(raw);
+        #[cfg(test)]
+        if state.frame.is_some() {
+            state.published += 1;
+        }
+        // A new af-metadata observer may deliver {} immediately before the
+        // only change notification for a constant signal. Only throttle frames.
+        state.updated = state.frame.as_ref().map(|_| Instant::now());
+    }
+}
+
+impl Session {
+    /// Call with the highest demand among this window's authorized visible views.
+    pub fn set_audio_analysis_mode(&mut self, mode: AudioAnalysisMode) {
+        self.analysis_mode = mode;
+        self.refresh_audio_analysis();
+    }
+
+    pub fn audio_analysis_frame(&self) -> Option<AudioAnalysisFrame> {
+        if !self.is_loaded() || self.state().paused || self.state().ended {
+            return None;
+        }
+        self.event_pump.audio.0.try_lock().ok()?.frame.clone()
+    }
+
+    pub(super) fn refresh_audio_analysis(&mut self) {
+        let old = self.machine.audio_filter;
+        let next = if self.is_loaded() && !self.state().paused && !self.state().ended {
+            AnalysisFilter::select(
+                self.analysis_mode,
+                &self.state().audio_parameters,
+                old.map_or(self.next_analysis_id, |f| f.observer),
+            )
+        } else {
+            None
+        };
+        if next == old {
+            return;
+        }
+        self.event_pump.audio.select(None);
+        if let Some(filter) = old {
+            let _ = self.mpv.unobserve_property(filter.observer);
+        }
+        self.machine.audio_filter = next.and_then(|mut filter| {
+            filter.observer = self.next_analysis_id;
+            self.next_analysis_id = self.next_analysis_id.checked_add(1)?;
+            let property = format!("af-metadata/{}", filter.label());
+            self.mpv
+                .observe_property(filter.observer, &property, Format::Str)
+                .ok()?;
+            Some(filter)
+        });
+        self.event_pump.audio.select(self.machine.audio_filter);
+        if self
+            .execute(Command::SetAudioEqPreset(self.state().audio_eq_preset))
+            .is_err()
+        {
+            self.set_audio_analysis_mode(AudioAnalysisMode::Off);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decoder() -> AudioParameters {
+        AudioParameters {
+            sample_rate: Some(48_000),
+            channels: Some("mono".into()),
+            channel_count: Some(1),
+            format: Some("floatp".into()),
+            ..AudioParameters::default()
+        }
+    }
+
+    #[test]
+    fn sample_format_does_not_claim_an_unknown_source_depth() {
+        assert_eq!(decoder().bit_depth, None);
+        assert_eq!(pcm_bit_depth(Some("aac")), None);
+        assert_eq!(pcm_bit_depth(Some("floatp")), None);
+        assert_eq!(pcm_bit_depth(Some("flac")), None);
+        assert_eq!(pcm_bit_depth(Some("pcm_s24le")), Some(24));
+    }
+
+    #[test]
+    fn metadata_is_scoped_and_silence_is_not_missing_data() {
+        let filter =
+            AnalysisFilter::select(AudioAnalysisMode::Levels, &decoder(), OBSERVER_BASE).unwrap();
+        let slot = AnalysisSlot::default();
+        let data = Value::Str(
+            r#"{"lavfi.astats.1.RMS_level":"-inf","lavfi.astats.1.Peak_level":"-inf"}"#.into(),
+        );
+        slot.select(Some(filter));
+        slot.publish(OBSERVER_BASE + 1, &data);
+        slot.publish(OBSERVER_BASE, &Value::Str("{}".into()));
+        assert!(slot.0.lock().unwrap().updated.is_none());
+        assert!(slot.0.lock().unwrap().frame.is_none());
+        slot.publish(OBSERVER_BASE, &data);
+        assert_eq!(
+            slot.0.lock().unwrap().frame.as_ref().unwrap().levels,
+            vec![AudioLevel {
+                rms_db: -120.,
+                peak_db: -120.
+            }]
+        );
+        slot.invalidate();
+        assert!(slot.0.lock().unwrap().frame.is_none());
+        slot.publish(OBSERVER_BASE, &data);
+        assert!(slot.0.lock().unwrap().frame.is_some());
+        slot.publish(OBSERVER_BASE, &Value::None);
+        assert!(slot.0.lock().unwrap().frame.is_none());
+        slot.select(None);
+        slot.publish(OBSERVER_BASE, &data);
+        assert!(slot.0.lock().unwrap().frame.is_none());
+        assert!(
+            filter
+                .parse(r#"{"lavfi.astats.1.Peak_level":"NaN"}"#)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn analysis_restores_eq_and_skips_unsupported_layouts() {
+        let mode = AudioAnalysisMode::Spectrum;
+        let mut params = decoder();
+        let filter = AnalysisFilter::select(mode, &params, OBSERVER_BASE).unwrap();
+        assert!(filter.spectrum);
+        for preset in AudioEqPreset::ALL {
+            let chain = filter_chain(preset, Some(filter));
+            assert!(chain.starts_with(preset.mpv_af()));
+            assert!(chain.contains("acrossover"));
+            assert_eq!(filter_chain(preset, None), preset.mpv_af());
+        }
+        params.channel_count = Some(6);
+        params.channels = Some("5.1".into());
+        assert!(
+            !AnalysisFilter::select(mode, &params, OBSERVER_BASE)
+                .unwrap()
+                .spectrum
+        );
+        params.format = Some("spdif-ac3".into());
+        assert!(AnalysisFilter::select(mode, &params, OBSERVER_BASE).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires the repository's reference.mp4 440 Hz test fixture"]
+    fn headless_audio_analysis_probe() {
+        use std::path::PathBuf;
+        use std::thread;
+        let file = PathBuf::from(std::env::var_os("IRIS_AUDIO_PROBE_FIXTURE").expect("fixture"));
+        let mut session = Session::new_headless(false).unwrap();
+        let mut events = session.events().unwrap();
+        session
+            .open(super::super::prepare(&file, None).unwrap(), 0.)
+            .unwrap();
+        let mut drain = |session: &mut Session, duration: Duration| {
+            let end = Instant::now() + duration;
+            let mut received = 0;
+            while Instant::now() < end {
+                while let Ok(update) = events.try_recv() {
+                    received += 1;
+                    session.apply_update(&update);
+                }
+                thread::sleep(Duration::from_millis(4));
+            }
+            received
+        };
+        let mode = AudioAnalysisMode::Spectrum;
+        drain(&mut session, Duration::from_millis(500));
+        assert!(session.is_loaded());
+        assert_eq!(session.state().audio_parameters.sample_rate, Some(48000));
+        assert_eq!(
+            session.state().audio_parameters.codec.as_deref(),
+            Some("aac")
+        );
+        assert_eq!(session.state().audio_parameters.bit_depth, None);
+        assert!(session.audio_analysis_frame().is_none());
+        for selected in [
+            AudioAnalysisMode::Off,
+            AudioAnalysisMode::Levels,
+            mode,
+            AudioAnalysisMode::Off,
+        ] {
+            eprintln!("starting {selected:?}");
+            session.set_audio_analysis_mode(selected);
+            let events = drain(&mut session, Duration::from_millis(700));
+            let frame = session.audio_analysis_frame();
+            let published = session.event_pump.audio.0.lock().unwrap().published;
+            eprintln!(
+                "mode {selected:?}, {published} samples, {events} ordinary events, time {:.3}, parameters {:?}, frame {frame:?}",
+                session.state().time_pos,
+                session.state().audio_parameters
+            );
+            if selected == AudioAnalysisMode::Off {
+                assert!(frame.is_none());
+                assert_eq!(published, 0);
+                continue;
+            }
+            assert!(published > 0);
+            let frame = frame.expect("analysis result");
+            let level = frame.levels[0];
+            assert!((-23.0..=-19.).contains(&level.rms_db));
+            assert!((-21.0..=-16.).contains(&level.peak_db));
+            if selected == mode {
+                let bands = frame.bands_db.unwrap();
+                assert_eq!(
+                    bands
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .unwrap()
+                        .0,
+                    2
+                );
+            } else {
+                assert!(frame.bands_db.is_none());
+            }
+        }
+        session.set_audio_analysis_mode(mode);
+        session
+            .execute(Command::SetAudioEqPreset(AudioEqPreset::Voice))
+            .unwrap();
+        drain(&mut session, Duration::from_millis(450));
+        assert!(session.audio_analysis_frame().unwrap().bands_db.is_some());
+        session.execute(Command::SetPaused(true)).unwrap();
+        drain(&mut session, Duration::from_millis(200));
+        assert!(session.audio_analysis_frame().is_none());
+        assert!(session.machine.audio_filter.is_none());
+        assert_eq!(session.state().audio_eq_preset, AudioEqPreset::Voice);
+        let af = session.mpv.get_property_string("af").unwrap();
+        assert!(
+            af.contains("highpass") && !af.contains("iris_meter_"),
+            "{af}"
+        );
+        session.execute(Command::SetPaused(false)).unwrap();
+        drain(&mut session, Duration::from_millis(240));
+        assert!(session.audio_analysis_frame().is_some());
+        session.execute(Command::SelectAudio(None)).unwrap();
+        drain(&mut session, Duration::from_millis(240));
+        assert!(session.audio_analysis_frame().is_none());
+        assert!(session.state().audio_parameters.codec.is_none());
+        session.execute(Command::SelectAudio(Some(1))).unwrap();
+        drain(&mut session, Duration::from_millis(240));
+        assert!(session.audio_analysis_frame().is_none());
+        assert_eq!(session.analysis_mode, AudioAnalysisMode::Off);
+        session.set_audio_analysis_mode(mode);
+        drain(&mut session, Duration::from_millis(220));
+        assert!(session.audio_analysis_frame().is_some());
+        session.stop().unwrap();
+        assert!(session.state().audio_parameters.codec.is_none());
+        session.shutdown();
+    }
+}

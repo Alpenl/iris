@@ -10,11 +10,14 @@ fn target() -> BrowseTarget {
 }
 fn page(entry: &str, next: Option<&str>) -> SourcePage {
     SourcePage {
+        revision: None,
         source_id: "nas".into(),
         folder_id: Some("/videos".into()),
         parent_id: None,
         title: "Videos".into(),
         entries: vec![SourceEntry {
+            playback_id: None,
+            details: None,
             id: entry.into(),
             name: entry.into(),
             kind: iris_api::SourceEntryKind::Video,
@@ -162,5 +165,86 @@ fn root_browse_canonicalizes_folder_id_and_deduplicates_duplicate_only_page() {
     table.close_view("install-a", view).unwrap();
     drop((first, second, accepted1, accepted2, table));
     assert_eq!(ledger.used(None, Resource::Handle), 0);
+    assert_eq!(ledger.used(None, Resource::HostBytes), 0);
+}
+
+#[test]
+fn duplicate_targets_and_revisions_are_verified_before_commit() {
+    let mut table = SourceRequests::new(Ledger::default());
+    let (view, first) = table.open_view("owner", Id(1), target()).unwrap();
+    let occurrence = |row: &str, media: &str, next| {
+        let mut page = page(row, next);
+        page.revision = Some("stable".into());
+        page.entries[0].playback_id = Some(media.into());
+        page
+    };
+    let mut conflict = occurrence("row-1", "A", Some("more"));
+    conflict
+        .entries
+        .extend(occurrence("row-1", "B", None).entries);
+    assert_eq!(
+        table.accept_page("owner", first.id, Id(1), conflict).err(),
+        Some(ErrorCode::InvalidArgument)
+    );
+    table
+        .accept_page(
+            "owner",
+            first.id,
+            Id(1),
+            occurrence("row-1", "A", Some("more")),
+        )
+        .unwrap();
+    let second = table.next_page("owner", view, "more").unwrap();
+    let mut stale = occurrence("row-2", "B", None);
+    stale.revision = Some("updated".into());
+    assert_eq!(
+        table.accept_page("owner", second.id, Id(1), stale).err(),
+        Some(ErrorCode::StaleHandle)
+    );
+    let mut conflict = occurrence("row-2", "B", None);
+    conflict
+        .entries
+        .extend(occurrence("row-1", "C", None).entries);
+    assert_eq!(
+        table.accept_page("owner", second.id, Id(1), conflict).err(),
+        Some(ErrorCode::InvalidArgument)
+    );
+    let mut good = occurrence("row-1", "A", None);
+    good.entries.extend(occurrence("row-2", "B", None).entries);
+    good.entries.extend(occurrence("row-3", "A", None).entries);
+    let result = table.accept_page("owner", second.id, Id(1), good).unwrap();
+    let rows: Vec<_> = result
+        .page
+        .entries
+        .iter()
+        .map(|e| (e.id.as_str(), e.playback_id()))
+        .collect();
+    assert_eq!(rows, [("row-2", "B"), ("row-3", "A")]);
+}
+
+#[test]
+fn summaries_keep_the_verified_installations_quota_after_raw_pages_are_released() {
+    let ledger = Ledger::default();
+    let mut table = SourceRequests::new(ledger.clone());
+    let (view, first) = table.open_view("owner", Id(1), target()).unwrap();
+    let accepted = table
+        .accept_page("owner", first.id, Id(1), page("A", None))
+        .unwrap();
+    let mut budget = accepted.lease.playlist_budget().unwrap();
+    let entry = accepted.page.entries[0].as_playlist_entry("nas");
+    budget.charge(&[entry]).unwrap();
+    table.close_view("owner", view).unwrap();
+    drop((first, accepted, table));
+    let used = ledger.used(Some("owner"), Resource::HostBytes);
+    assert!(used > 0);
+    assert_eq!(ledger.used(None, Resource::HostBytes), used);
+    let mut oversized = page("B", None).entries[0].as_playlist_entry("nas");
+    oversized.title = "b".repeat(64 * 1024);
+    assert_eq!(
+        budget.charge(&vec![oversized; 128]),
+        Err(ErrorCode::QuotaExceeded)
+    );
+    assert_eq!(ledger.used(None, Resource::HostBytes), used);
+    drop(budget);
     assert_eq!(ledger.used(None, Resource::HostBytes), 0);
 }

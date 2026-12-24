@@ -3,6 +3,7 @@
 
 mod appearance;
 mod dialogs;
+mod drop_target;
 mod photo;
 pub(super) mod photo_transfer;
 pub(crate) mod pipe;
@@ -28,6 +29,7 @@ pub(super) use dialogs::{
     prompt_safe_mode_choice, show_profile_error, show_safe_mode_instance_conflict,
     system_locale_tag,
 };
+pub(super) use drop_target::install_external_drop_target;
 pub(crate) use photo::{PhotoPixels, decode_photo};
 pub(crate) use smtc::MediaKeyBridge;
 pub(crate) use subclass::{

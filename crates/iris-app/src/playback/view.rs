@@ -33,6 +33,11 @@ pub struct PlaybackView<'a, S = Session> {
 }
 
 impl PlaybackView<'_> {
+    /// None until the current stream reports its seekability.
+    pub fn seekable(&self) -> Option<bool> {
+        self.session.seekable()
+    }
+
     pub fn photo_background(&self) -> iris_core::photo::PhotoBackground {
         self.session.photo_background()
     }
@@ -71,6 +76,13 @@ impl<'a, S: SessionPort> PlaybackView<'a, S> {
 
     pub fn state(&self) -> &'a PlaybackState {
         self.session.state()
+    }
+
+    pub fn audio_analysis_frame(&self) -> Option<iris_core::player::AudioAnalysisFrame> {
+        if self.privacy_mode {
+            return None;
+        }
+        self.session.audio_analysis_frame()
     }
 
     pub fn is_loaded(&self) -> bool {

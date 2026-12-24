@@ -133,6 +133,25 @@ pub(super) fn render_plugin_toolbar_slot(
     )
 }
 
+impl WindowShell {
+    pub(in crate::ui) fn stream_variant_control_label(&self) -> Option<String> {
+        let meta = self.plugins().active_stream_meta()?;
+        if meta.variants.is_empty()
+            || meta
+                .plugin_id
+                .as_deref()
+                .is_some_and(|pid| !self.plugins().is_ready(pid))
+            || self.playback_view().current_media_uri().is_none()
+        {
+            return None;
+        }
+        Some(meta.reported_variant_index().map_or_else(
+            || self.ui_locale().pick("未报告", "Unreported").to_owned(),
+            |i| meta.variants[i].label.clone(),
+        ))
+    }
+}
+
 pub(super) fn render_variant_selector(
     model: &Entity<WindowShell>,
     t: ThemeTokens,
@@ -140,21 +159,7 @@ pub(super) fn render_variant_selector(
 ) -> Option<impl IntoElement> {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let meta = m.plugins().active_stream_meta()?;
-    if meta
-        .plugin_id
-        .as_deref()
-        .is_some_and(|pid| !m.plugins().is_ready(pid))
-        || m.playback_view().current_media_uri().is_none()
-    {
-        return None;
-    }
-    let label = meta
-        .active_variant
-        .as_deref()
-        .and_then(|aid| meta.variants.iter().find(|v| v.id == aid))
-        .or_else(|| meta.variants.first())
-        .map(|v| v.label.clone())?;
+    let label = m.stream_variant_control_label()?;
     let var_pop = m.overlays.popover == Some(PopoverKind::Variants);
     let slot = m.chrome.probes.anchor_variants.clone();
     let tip_text = format!(

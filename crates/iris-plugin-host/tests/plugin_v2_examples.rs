@@ -34,18 +34,17 @@ const DECLARATIVE_THEME_EXAMPLES: &[&str] = &[
 
 const SVG_ICON_PACK_THEMES: &[&str] = &["daylight-studio", "nordic-glass", "pot-studio"];
 
-const ALL_EXAMPLES: &[&str] = &[
-    "cinema-ui",
-    "daylight-studio",
-    "nordic-glass",
-    "pot-studio",
-    "slate-minimal",
-    "content-reader",
-    "video-discussion",
-    "notebook",
-    "watch-stats",
-    "virtual-audio",
-];
+fn all_examples() -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(examples_root())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.join("plugin.json").is_file())
+        .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
+        .collect();
+    names.sort();
+    assert!(!names.is_empty());
+    names
+}
 
 /// Valid host icon names mirrored from `crates/iris/src/assets.rs`.
 const HOST_ICON_NAMES: &[&str] = &[
@@ -141,7 +140,7 @@ fn write_manifest_only_zip(path: &Path, manifest_bytes: &[u8]) {
     std::fs::write(path, bytes).unwrap();
 }
 
-fn install_example_package(manager: &mut WindowSession, pkg_path: PathBuf, id: &str) {
+fn install_example_package(manager: &mut WindowSession, pkg_path: PathBuf, id: &str) -> bool {
     let review_id = manager.review_package(pkg_path).unwrap();
     let mut summary = None;
     wait(|| {
@@ -156,6 +155,7 @@ fn install_example_package(manager: &mut WindowSession, pkg_path: PathBuf, id: &
     });
     let summary = summary.unwrap();
     let has_wasm = summary.manifest.entry.is_some();
+    let has_workbench = summary.manifest.workbench.is_some();
     let grants = summary.manifest.permissions.iter().copied().collect();
     manager.approve_review(review_id, grants, false).unwrap();
     wait(|| {
@@ -172,7 +172,7 @@ fn install_example_package(manager: &mut WindowSession, pkg_path: PathBuf, id: &
     if manager.has_dynamic_components(id) {
         assert!(!manager.component_active(id));
         assert!(!manager.is_ready(id));
-        return;
+        return has_workbench;
     }
     if has_wasm {
         manager.activate_plugin(id).unwrap();
@@ -186,6 +186,7 @@ fn install_example_package(manager: &mut WindowSession, pkg_path: PathBuf, id: &
                 .iter()
                 .any(|p| p.id == id && p.status == PluginStatus::Ready)
     });
+    has_workbench
 }
 
 fn assert_theme_overrides(name: &str, host: &PluginHost, manager: &WindowSession) {
@@ -273,7 +274,7 @@ fn fetch_loopback_http(url_str: &str) -> Vec<u8> {
 #[test]
 fn example_manifests_and_declarative_svg_theme_packages_pass_host_validation() {
     let root_dir = examples_root();
-    for name in ALL_EXAMPLES {
+    for name in all_examples().iter().map(String::as_str) {
         let raw = std::fs::read(root_dir.join(name).join("plugin.json"))
             .unwrap_or_else(|e| panic!("failed to read {name}/plugin.json: {e}"));
         let manifest: Manifest = serde_json::from_slice(&raw)
@@ -310,7 +311,7 @@ fn example_manifests_and_declarative_svg_theme_packages_pass_host_validation() {
                 "{name}: plugin.json version must match Cargo.toml version"
             );
         }
-        if *name == "watch-stats" {
+        if name == "watch-stats" {
             assert_eq!(
                 manifest.settings_command_id.as_deref(),
                 Some("open_settings")
@@ -324,12 +325,12 @@ fn example_manifests_and_declarative_svg_theme_packages_pass_host_validation() {
             assert!(manifest.permissions.contains(&Capability::UiOverlay));
             assert!(manifest.permissions.contains(&Capability::UiModal));
         }
-        if *name == "virtual-audio" {
+        if name == "virtual-audio" {
             assert!(manifest.permissions.contains(&Capability::MediaSource));
             assert!(manifest.permissions.contains(&Capability::ControlPlayback));
             assert!(manifest.permissions.contains(&Capability::MediaEnhance));
         }
-        if SVG_ICON_PACK_THEMES.contains(name) {
+        if SVG_ICON_PACK_THEMES.contains(&name) {
             let theme = manifest.theme.as_ref().expect("theme spec");
             assert!(
                 theme.icons.len() >= 10,
@@ -382,20 +383,33 @@ fn example_manifests_and_declarative_svg_theme_packages_pass_host_validation() {
 fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
     let input =
         PathBuf::from(std::env::var_os("IRIS_V2_EXAMPLES").expect("example archive directory"));
-    for name in ALL_EXAMPLES {
+    for name in all_examples().iter().map(String::as_str) {
         let id = format!("example.{name}");
         let root = TestDir::new(name);
 
         let host = PluginHost::open_in(&root.0, CredentialVault::in_memory(), &[], false).unwrap();
         let (mut manager, _) = host.open_window(&[], &format!("plugin:{id}"));
         let pkg_path = input.join(format!("{id}.irisplugin"));
-        install_example_package(&mut manager, pkg_path, &id);
-
-        if DECLARATIVE_THEME_EXAMPLES.contains(name) {
+        if install_example_package(&mut manager, pkg_path, &id) {
+            assert!(manager.workbenches().iter().any(|(pid, _, _)| *pid == id));
+            let bundle = manager.workbench_bundle(&id).expect("installed workbench");
+            assert!(bundle.main_view.is_some());
+            if name == "playback-desk" {
+                assert_eq!(host.control_stores_used(), 0);
+                assert!(bundle.auxiliary_views.contains_key("notes"));
+                assert!(bundle.derived_scope.has_viewport);
+                assert!(
+                    bundle
+                        .derived_scope
+                        .bindings
+                        .contains(&iris_api::ViewBinding::PlaybackList)
+                );
+            }
+        } else if DECLARATIVE_THEME_EXAMPLES.contains(&name) {
             assert_theme_overrides(name, &host, &manager);
-        } else if matches!(*name, "content-reader" | "video-discussion" | "notebook") {
+        } else if matches!(name, "content-reader" | "video-discussion" | "notebook") {
             check_content_package(&host, &mut manager, &id, name);
-        } else if *name == "watch-stats" {
+        } else if name == "watch-stats" {
             use iris_api::v2::{ComponentInput, ComponentOutcome, ComponentValue, WireU64};
             use iris_plugin_host::{ComponentKey, ComponentStatus};
             let installed = manager
@@ -683,7 +697,7 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
                     .is_err()
             );
             manager.close_workbench_instance(replacement);
-        } else {
+        } else if name == "virtual-audio" {
             wait(|| {
                 manager.poll();
                 !manager.sidebar_panels().is_empty()
@@ -709,7 +723,7 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
             }));
 
             // Browse verifies SourceEntry.badge and SourceEntry.actions.
-            let (_, browse_req) = manager
+            let (view, browse_req) = manager
                 .browse(
                     &id,
                     BrowseTarget {
@@ -737,6 +751,38 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
             assert_eq!(page.page.entries.len(), 3);
             assert_eq!(page.page.entries[0].badge.as_deref(), Some("PCM 400Hz"));
             assert_eq!(page.page.entries[0].actions.len(), 2);
+
+            let initial = &page.page.entries[0];
+            assert_eq!(initial.variants.len(), 2);
+            assert_eq!(
+                initial.details.as_ref().unwrap().collection.as_deref(),
+                Some("听辨练习")
+            );
+            let next = manager
+                .next_page(&id, view, page.page.next_page.as_deref().unwrap())
+                .unwrap();
+            let mut review = None;
+            wait(|| {
+                for notice in manager.poll().notices {
+                    match notice {
+                        Notice::Page { request, page, .. } if request == next => {
+                            review = Some(page)
+                        }
+                        Notice::Error { code, .. } => panic!("lesson continuation: {code:?}"),
+                        _ => {}
+                    }
+                }
+                review.is_some()
+            });
+            let review = review.unwrap();
+            assert!(review.append);
+            assert_eq!(review.page.revision, page.page.revision);
+            assert!(review.page.next_page.is_none());
+            assert_eq!(review.page.entries.len(), 1);
+            let repeated = &review.page.entries[0];
+            assert_ne!(repeated.id, initial.id);
+            assert_eq!(repeated.playback_id(), initial.playback_id());
+            manager.close_view(&id, view).unwrap();
 
             // SourceEntryAction verifies OpenSourceEntry and QueueAdd.
             let _ = manager.send_user_event(
@@ -839,7 +885,17 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
             drop(track);
 
             // Real RandomAccess WAV PCM streaming through isolated StreamStore.
-            let request = manager.resolve(&id, "audio", None, "tone", None).unwrap();
+            manager.advance_media().unwrap();
+            let generation = manager.generation();
+            let request = manager
+                .resolve(
+                    &id,
+                    "audio",
+                    None,
+                    repeated.playback_id(),
+                    Some("quiet".into()),
+                )
+                .unwrap();
             let mut playback = None;
             wait(|| {
                 for notice in manager.poll().notices {
@@ -864,7 +920,98 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
             assert_eq!(&bytes[..4], b"RIFF");
             assert_eq!(&bytes[8..12], b"WAVE");
             assert!(bytes[44..].iter().any(|b| *b != 0));
-            drop(playback);
+            assert_eq!(
+                playback.default_start,
+                Some(iris_api::v2::source::PlaybackStart::Beginning)
+            );
+            assert_eq!(playback.active_variant.as_deref(), Some("quiet"));
+            assert_eq!(
+                playback.details.as_ref().unwrap().creator.as_deref(),
+                Some("Iris 示例")
+            );
+            let scoped = manager
+                .admit_playback(&id, generation, playback, Ok::<_, ()>)
+                .unwrap()
+                .unwrap();
+            assert!(
+                manager
+                    .notify_stream_status(&id, Some(request))
+                    .notices
+                    .is_empty()
+            );
+            manager
+                .announce_media_opened(PlaybackSnapshot {
+                    media: Some(generation.media),
+                    kind: Some(MediaKind::Audio),
+                    duration: 3.0,
+                    ..Default::default()
+                })
+                .unwrap();
+            // A backend restoring a variant may confirm the seek while
+            // the media-open notification or its full transcript is in flight.
+            manager.advance_seek().unwrap();
+            wait(|| {
+                let report = manager.poll();
+                for notice in report.notices {
+                    if let Notice::Error { code, .. } = notice {
+                        panic!("lesson text: {code:?}")
+                    }
+                }
+                for action in report.actions {
+                    if let ActionKind::Enhancement(req) = action.kind {
+                        assert!(matches!(
+                            manager.execute_enhancement(req, true, 0, || Err(
+                                AnnotationError::InvalidArgument
+                            )),
+                            EnhancementOutcome::Queued
+                        ));
+                    }
+                }
+                manager.timed_text_frame(Instant::now()).is_some()
+            });
+            let now = Instant::now();
+            manager.update_overlay_clock(1.6, 1., true, false, 3., now);
+            let frame = manager.timed_text_frame(now).unwrap();
+            assert_eq!(frame.name, "lesson");
+            assert_eq!(frame.rows.len(), 2);
+            assert_eq!(frame.anchor(), Some(1));
+            assert_eq!(frame.seek_target(1), Some(1.5));
+            assert!(frame.rows[1].text.contains("30%"));
+            assert_eq!(frame.next, None);
+            let key = frame.key;
+            assert!(!manager.change_timed_text(key + 1, Some(1)));
+            assert!(!manager.change_timed_text(key, None));
+            assert!(manager.change_timed_text(key, Some(250)));
+            let late = manager.timed_text_frame(now).unwrap();
+            assert_eq!(late.anchor(), Some(0));
+            assert_eq!(late.seek_target(1), Some(1.75));
+            assert_eq!(late.seek_target(2), None);
+            assert!(manager.change_timed_text(key, Some(-500)));
+            manager.update_overlay_clock(1., 2., false, false, 3., now);
+            let early = manager.timed_text_frame(now).unwrap();
+            assert_eq!(early.seek_target(0), Some(0.));
+            assert_eq!(early.seek_target(1), Some(1.25));
+            assert_eq!(early.next, Some(Duration::from_millis(125)));
+            let later = now + Duration::from_millis(125);
+            assert_eq!(manager.timed_text_frame(later).unwrap().anchor(), Some(1));
+            manager.update_overlay_clock(1., 2., false, true, 3., later);
+            let stalled = manager
+                .timed_text_frame(later + Duration::from_secs(5))
+                .unwrap();
+            assert_eq!((stalled.anchor(), stalled.next), (Some(0), None));
+            manager.advance_seek().unwrap();
+            manager.update_overlay_clock(1.75, 1., true, false, 3., later);
+            let landed = manager.timed_text_frame(later).unwrap();
+            assert_eq!(
+                (landed.key, landed.anchor(), landed.offset_ms),
+                (key, Some(1), -250)
+            );
+            assert!(manager.change_timed_text(key, Some(i64::MAX)));
+            assert_eq!(manager.timed_text_frame(now).unwrap().offset_ms, 60_000);
+            manager.advance_media().unwrap();
+            assert!(manager.timed_text_frame(now).is_none());
+            assert!(!manager.change_timed_text(key, Some(100)));
+            drop(scoped);
         }
         manager.shutdown();
         drop(manager);

@@ -11,6 +11,7 @@ mod persistence;
 mod photo_filter;
 mod photo_prefetch;
 mod playlist;
+mod queue_visits;
 mod sync;
 mod taken;
 
@@ -36,7 +37,7 @@ pub use navigation::{
     BookmarkAction, DirectStreamTarget, OpenBatchPlan, OpenMediaBatchAction, StepAction,
     StepOptions, can_step_queue, parse_direct_stream_input, plan_open_paths, resolve_queue_paths,
 };
-pub use persistence::{StoreFlushIntent, StoreFlushReceipt};
+pub use persistence::{QueueReplaceError, StoreFlushIntent, StoreFlushReceipt};
 pub use photo_filter::{PhotoColorFilter, PhotoFilter, PhotoRatingFilter};
 pub use photo_prefetch::{
     CachedPhotoEntry, DEFAULT_PHOTO_CACHE_BYTES, PhotoPrefetchPlan, PhotoPrefetchRole,
@@ -197,15 +198,18 @@ struct QueueReturn {
     anchor: MediaUri,
     /// Optional display title of the anchor item for direct `OpenMediaUri` fallbacks.
     anchor_title: Option<String>,
-    /// Plugin playlist entry of the anchor itself, captured up front so `Previous` can
-    /// re-open it even after the host drops the live plugin playlist for a non-plugin queue item.
-    plugin_anchor: Option<(String, iris_api::v2::source::PlaylistEntry)>,
-    /// Next entry of the plugin playlist the anchor came from, captured up front because
-    /// the host drops that playlist as soon as a non-plugin queue item opens.
-    plugin_next: Option<(String, iris_api::v2::source::PlaylistEntry)>,
+    /// The exact source and occurrence are revalidated before returning.
+    source: ReturnSource,
     /// Length of `CatalogController::queue_played` when this cut-in began, so `Previous`
     /// steps back only through items played during this cut-in before returning to `anchor`.
     played_base: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReturnSource {
+    Plugin { revision: u64, index: usize },
+    Catalog { revision: u64 },
+    Standalone,
 }
 
 /// Session-only cap on the 已播放 (played queue items) list.
@@ -245,9 +249,13 @@ pub struct CatalogController {
     search_query: String,
     cache: CatalogRowCache,
     catalog_shuffle: ShufflePlan,
+    play_source_revision: u64,
+    /// Explicit source selection wins over URI membership in the manual queue.
+    selected_source: Option<crate::plugins::SelectedSource>,
     play_source: Option<PlaySource>,
     queue_return: Option<QueueReturn>,
     queue_played: Vec<QueueItem>,
+    queue_metadata: HashMap<MediaUri, crate::plugins::QueuedSourceEntry>,
     favorite_uris: Vec<MediaUri>,
     favorite_items: Vec<CatalogItem>,
     jobs: CatalogJobs,
@@ -301,9 +309,12 @@ impl CatalogController {
             search_query: String::new(),
             cache: CatalogRowCache::new(favorite_count),
             catalog_shuffle: ShufflePlan::default(),
+            play_source_revision: 0,
+            selected_source: None,
             play_source: None,
             queue_return: None,
             queue_played: Vec::new(),
+            queue_metadata: HashMap::new(),
             favorite_uris: favorites,
             favorite_items: Vec::new(),
             jobs: CatalogJobs::default(),

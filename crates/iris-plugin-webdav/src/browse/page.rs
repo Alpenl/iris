@@ -254,6 +254,8 @@ impl Cache {
         let start = index.saturating_sub(16);
         for item in siblings.into_iter().skip(start).take(64) {
             let entry = PlaylistEntry {
+                details: None,
+                variants: Vec::new(),
                 source_id: self.conn.id.clone(),
                 entry_id: item.path.clone(),
                 title: item.name.clone(),

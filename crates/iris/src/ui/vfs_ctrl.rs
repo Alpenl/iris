@@ -12,7 +12,7 @@ use iris_app::{
 };
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::{CatalogItem, CatalogItemKind, MediaFilter};
-use iris_core::library::Kind;
+use iris_core::library::{self, Kind};
 use iris_core::media_uri::MediaUri;
 use iris_core::photo;
 use iris_core::player::RemoteMediaRequest;
@@ -224,12 +224,24 @@ impl WindowShell {
                 source_id,
                 entry_id,
             } => {
-                self.resolve_plugin_entry(plugin_id, source_id, entry_id, fallback_title, None, cx)
+                self.cancel_media_loads();
+                self.end_photo_peek(None, cx);
+                let out = self.app.resolve_plugin_uri(
+                    plugin_id,
+                    source_id,
+                    entry_id,
+                    fallback_title,
+                    Instant::now(),
+                );
+                self.apply_plugin_outcome(out, None, cx);
             }
         }
     }
 
     pub(super) fn open_catalog_item(&mut self, item: CatalogItem, cx: &mut Context<Self>) {
+        if !item.is_folder() && !matches!(item.uri, MediaUri::Plugin { .. }) {
+            self.app.select_playlist_source(item.uri.clone());
+        }
         let variant = item.variants.first().map(|v| v.id.clone());
         match (item.kind, item.uri) {
             (CatalogItemKind::Folder { .. }, MediaUri::Local(path)) => {
@@ -256,12 +268,16 @@ impl WindowShell {
                     source_id,
                     entry_id,
                 },
-            ) => self.resolve_plugin_entry(
-                &plugin_id,
-                &source_id,
-                &entry_id,
-                Some(item.name),
-                variant,
+            ) => self.open_plugin_item(
+                iris_app::ResolveEntryParams {
+                    plugin_id: &plugin_id,
+                    source_id: &source_id,
+                    entry_id: &entry_id,
+                    title: Some(item.name),
+                    variant,
+                },
+                item.source_row,
+                None,
                 cx,
             ),
         }
@@ -356,25 +372,18 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    pub(super) fn resolve_plugin_entry(
+    pub(super) fn open_plugin_item(
         &mut self,
-        plugin_id: &str,
-        source_id: &str,
-        entry_id: &str,
-        title: Option<String>,
-        variant: Option<String>,
+        params: iris_app::ResolveEntryParams<'_>,
+        row: Option<Box<MediaUri>>,
+        start: Option<iris_api::v2::source::PlaybackStart>,
         cx: &mut Context<Self>,
     ) {
         self.cancel_media_loads();
         self.end_photo_peek(None, cx);
-        let out = self.app.resolve_plugin_entry(
-            plugin_id,
-            source_id,
-            entry_id,
-            title,
-            variant,
-            Instant::now(),
-        );
+        let out = self
+            .app
+            .open_plugin_item(params, row, start, Instant::now());
         self.apply_plugin_outcome(out, None, cx);
     }
 
@@ -426,11 +435,26 @@ impl WindowShell {
         let (generation, worker_cancel, slot) = self.app.begin_remote_stream_open();
         self.notify_ui(cx);
 
-        let task = if req.kind != Kind::Photo {
+        let sniff_kind = req.kind != Kind::Photo
+            && url::Url::parse(&req.playback_url)
+                .ok()
+                .and_then(|url| library::stream_kind_hint(&url))
+                .is_none();
+        let task = if req.kind != Kind::Photo && !sniff_kind {
             gpui::Task::ready(Some(req))
         } else {
             cx.background_executor().spawn(async move {
                 let _permit = slot.lock().await;
+                if worker_cancel.is_cancelled() {
+                    return None;
+                }
+                if req.kind != Kind::Photo {
+                    if photo::sniff_remote_photo(&req.playback_url, &req.headers, &worker_cancel) {
+                        req.kind = Kind::Photo;
+                    } else {
+                        return (!worker_cancel.is_cancelled()).then_some(req);
+                    }
+                }
                 if worker_cancel.is_cancelled() {
                     return None;
                 }

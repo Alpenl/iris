@@ -173,6 +173,8 @@ fn create_with_options(headless: bool, paused: bool) -> Result<Arc<Mpv>> {
         (prop::SUB_VISIBLE, "sub-visibility", Format::Flag),
         (prop::EOF, "eof-reached", Format::Flag),
         (prop::AUDIO, "aid", Format::Str),
+        (prop::AUDIO_PARAMS, "audio-params", Format::Str),
+        (prop::AUDIO_BITRATE, "audio-bitrate", Format::Int),
         (prop::ROTATION, "video-out-params/rotate", Format::Int),
         (prop::MUTE, "mute", Format::Flag),
         (prop::SUB, "sid", Format::Str),
@@ -368,6 +370,7 @@ impl Session {
     }
 
     pub(super) fn reset_backend_for_load(&mut self) -> Result<()> {
+        self.set_audio_analysis_mode(super::AudioAnalysisMode::Off);
         self.mpv.command_async(&["set", "ab-loop-b", "no"])?;
         self.mpv.command_async(&["set", "ab-loop-a", "no"])?;
         // A replacement must not reconfigure the outgoing photo's filters.
@@ -1888,7 +1891,7 @@ mod tests {
                     entry_id: "/clip.y4m".into(),
                 },
                 &Settings::default(),
-                0.0,
+                Default::default(),
             )
             .unwrap();
         wait_loaded(&mut session, &mut events, "scoped webdav stream");

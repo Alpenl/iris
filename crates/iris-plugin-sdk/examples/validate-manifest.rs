@@ -3,7 +3,7 @@
 //! Validates an unpacked plugin directory with the exact `iris-api` contracts the host
 //! loader uses: strict exact JSON decoding (duplicate keys, nesting, unknown keys),
 //! `Manifest::validate`, compatible `api_version`, Wasm entry magic, declarative workbench
-//! views (`validate_workbench_view`), auxiliary views, component slot views, packaged
+//! views (`WorkbenchViewDoc::validate_for_api`), auxiliary views, component slot views, packaged
 //! locale catalogs, and safe static SVG assets.
 //!
 //! ```text
@@ -27,7 +27,7 @@ use iris_plugin_sdk::api::{
     ApiCompatibility, EXPANDED_LIMIT, LOCALE_JSON_LIMIT, LocaleCatalog, PLUGIN_API_VERSION,
     VIEW_JSON_LIMIT, WASM_LIMIT, WorkbenchDiagnostic, WorkbenchValidationContext, WorkbenchViewDoc,
     check_api_compatibility, is_reserved_official_id, is_safe_asset_path, v2::Manifest,
-    validate_safe_svg, validate_workbench_view,
+    validate_safe_svg,
 };
 use serde_json::{Value, json};
 
@@ -45,6 +45,7 @@ const WASM_HEADER: &[u8; 8] = b"\0asm\x01\0\0\0";
 
 struct Validator<'a> {
     root: &'a Path,
+    api_version: Option<&'a str>,
     report: Report,
     assets: BTreeSet<String>,
     default_locale_keys: BTreeSet<String>,
@@ -197,7 +198,7 @@ impl Validator<'_> {
                 self.check_svg_asset(file, object_id, "asset", &asset);
             }
         }
-        match validate_workbench_view(file, &doc.root, ctx) {
+        match doc.validate_for_api(file, ctx, self.api_version) {
             Ok(scope) => {
                 if let Err(e) = self.components.merge(&scope.component, file) {
                     self.report
@@ -454,6 +455,7 @@ fn validate_dir(root: &Path, allow_official: bool) -> Value {
 
     let mut validator = Validator {
         root,
+        api_version: manifest.api_version.as_deref(),
         report,
         assets,
         default_locale_keys: BTreeSet::new(),

@@ -40,6 +40,7 @@ enum WorkerPayload {
     Attachment(Arc<Attachment>),
     Lut(Arc<MonitorLut>),
     Overlay,
+    Text(Box<super::timed_text::Track>),
     Stream,
     Annotations(Option<AnnotationSnapshot>, Box<Event>),
 }
@@ -54,7 +55,13 @@ struct EnhancementCtx<'a> {
 
 impl EnhancementCtx<'_> {
     fn check_media(&self, media: Id, generation: Generation) -> Result<(), (ErrorCode, bool)> {
-        if media != self.current_gen.media || generation != self.current_gen {
+        let same_scope = if crate::scope::media_update(self.request.command()) {
+            generation.seek <= self.current_gen.seek
+                && EventScope::MediaScoped.matches(generation, self.current_gen)
+        } else {
+            generation == self.current_gen
+        };
+        if media != self.current_gen.media || !same_scope {
             return Err((ErrorCode::StaleHandle, false));
         }
         if !self.media_loaded {
@@ -184,6 +191,7 @@ pub(super) struct EnhancementState {
     pub bank: Option<Arc<Mutex<OverlayBank>>>,
     pub pending_overlay_revocations: BTreeSet<String>,
     pub clock: OverlayClock,
+    pub text: super::timed_text::TextTracks,
     pub disconnected_generation: Generation,
     overlay_seek_pending: bool,
     pub selections: BTreeMap<String, SelectionGrants>,
@@ -203,6 +211,7 @@ impl EnhancementState {
             bank: None,
             pending_overlay_revocations: BTreeSet::new(),
             clock: OverlayClock::default(),
+            text: Default::default(),
             disconnected_generation: generation,
             overlay_seek_pending: false,
             selections: BTreeMap::new(),
@@ -261,6 +270,7 @@ impl EnhancementState {
         self.disconnected_generation = next_generation;
         self.overlay_seek_pending = false;
         self.clock = OverlayClock::default();
+        self.text = Default::default();
         self.reset_overlays();
         self.lut_owner = None;
         self.timeline = None;
@@ -343,7 +353,7 @@ impl WindowSession {
     }
 
     fn materialize_worker_payload(
-        &self,
+        &mut self,
         plugin_id: String,
         owner: String,
         current: Generation,
@@ -360,6 +370,10 @@ impl WindowSession {
                 lut,
                 _worker_lease: lease,
             })),
+            WorkerPayload::Text(track) => match self.enhance.text.install(*track) {
+                Ok(()) => Some(ReadyEffect::TimedTextChanged),
+                Err(code) => Some(ReadyEffect::Failed { plugin_id, code }),
+            },
             WorkerPayload::Overlay => Some(ReadyEffect::TimedOverlay(ReadyOverlayUpdate {
                 _worker_lease: lease,
             })),
@@ -592,12 +606,7 @@ impl WindowSession {
         if !request.binding.is_live() || request.update.is_cancelled() {
             return Err((ErrorCode::Cancelled, false));
         }
-        let scope = if matches!(
-            request.command(),
-            HostCommand::SubmitTranslatedSubtitle { .. }
-                | HostCommand::UpdateManifest { .. }
-                | HostCommand::UpdateStreamContext { .. }
-        ) {
+        let scope = if crate::scope::media_update(request.command()) {
             EventScope::MediaScoped
         } else {
             EventScope::Exact
@@ -621,6 +630,56 @@ impl WindowSession {
         };
 
         match request.command() {
+            HostCommand::SetTimedText {
+                media,
+                generation,
+                track,
+                revision,
+                segments,
+            } => {
+                ctx.check_media(*media, *generation)?;
+                if !ctx.access.capabilities.contains(&Capability::MediaEnhance)
+                    && !(ctx.access.capabilities.contains(&Capability::MediaSource)
+                        && self.has_active_stream_for(Some(&request.binding.installed.plugin_id)))
+                {
+                    return Err((ErrorCode::Denied, false));
+                }
+                let blob = request
+                    .update
+                    .blobs
+                    .get(segments)
+                    .ok_or((ErrorCode::StaleHandle, false))?
+                    .data
+                    .clone();
+                let name = track.clone();
+                let revision = *revision;
+                let key = self
+                    .enhance
+                    .sequence
+                    .checked_add(1)
+                    .ok_or((ErrorCode::QuotaExceeded, false))?;
+                self.submit_enhancement_job_scoped(
+                    request,
+                    ctx.access,
+                    format!("timed-text:{name}:{}", revision.0),
+                    true,
+                    None,
+                    move |access| {
+                        let lease = access.resources.ledger.reserve(&access.owner, &[])?;
+                        let track = super::timed_text::Track::parse(
+                            access.owner,
+                            name,
+                            revision,
+                            key,
+                            &blob.bytes,
+                            lease,
+                        )?;
+                        Ok(WorkerPayload::Text(Box::new(track)))
+                    },
+                )
+                .map_err(|code| (code, false))?;
+                Ok(None)
+            }
             &HostCommand::SetTimelineMeta {
                 media, generation, ..
             } => {

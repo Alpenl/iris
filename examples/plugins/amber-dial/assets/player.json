@@ -70,7 +70,47 @@
       "gap": 10.0,
       "children": [
         { "kind": "text", "id": "title", "bind": "media.title", "format": "plain", "foreground": "white", "font_size": 18.0 },
-        { "kind": "text", "id": "clock", "bind": "playback.position", "format": "time", "foreground": "muted", "font_size": 13.0 },
+        {
+          "kind": "flow", "id": "timing", "direction": "row", "gap": 8.0,
+          "children": [
+            { "kind": "text", "id": "clock", "bind": "playback.position", "format": "time", "foreground": "white", "font_size": 13.0 },
+            { "kind": "text", "value": "/", "foreground": "muted" },
+            { "kind": "text", "id": "duration", "bind": "playback.duration", "format": "time", "foreground": "muted", "font_size": 13.0 },
+            { "kind": "text", "id": "status", "bind": "playback.paused", "foreground": "accent", "font_size": 13.0 }
+          ]
+        },
+        {
+          "kind": "flow", "id": "navigation", "direction": "row", "gap": 8.0,
+          "children": [
+            { "kind": "button", "id": "previous", "action": "open_previous", "label": { "message_key": "dial.previous" } },
+            { "kind": "button", "id": "next", "action": "open_next", "label": { "message_key": "dial.next" } }
+          ]
+        },
+        {
+          "kind": "flow", "id": "order", "direction": "row", "gap": 8.0,
+          "children": [
+            { "kind": "button", "id": "cycle", "action": "cycle_playback_mode", "label": { "message_key": "dial.mode" } },
+            { "kind": "text", "id": "mode", "bind": "playback.mode", "foreground": "accent", "font_size": 13.0 }
+          ]
+        },
+        {
+          "kind": "flow", "id": "sound", "direction": "row", "gap": 8.0,
+          "children": [
+            { "kind": "button", "id": "mute", "action": "toggle_mute", "label": { "bind": "playback.muted" } },
+            {
+              "kind": "range",
+              "id": "volume",
+              "bind": "playback.volume",
+              "action": "set_volume",
+              "step": 5.0,
+              "shape": { "kind": "bar", "width": 96.0, "height": 6.0 },
+              "track": "dim",
+              "fill": "accent",
+              "label": { "message_key": "dial.volume" }
+            },
+            { "kind": "text", "id": "level", "bind": "playback.volume", "format": "percent", "foreground": "white", "font_size": 13.0 }
+          ]
+        },
         {
           "kind": "button",
           "id": "show-lyrics",

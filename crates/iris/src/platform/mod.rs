@@ -119,6 +119,50 @@ pub(crate) fn application() -> gpui::Application {
     gpui::Application::with_platform(platform)
 }
 
+/// GPUI 0.3.0 only carries local paths. URL drags use the same validated
+/// network-open route as the Open URL dialog, never the file/queue handlers.
+pub(crate) enum UrlDropEvent {
+    Hover(bool),
+    Drop(String),
+}
+
+pub(crate) fn install_external_drop_target(
+    window: &gpui::Window,
+    cx: &gpui::App,
+    on_url: impl Fn(UrlDropEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) {
+    let context = window.to_async(cx);
+    let on_event = move |event| {
+        let _ = context
+            .clone()
+            .update(|window, cx| on_url(event, window, cx));
+    };
+    #[cfg(target_os = "macos")]
+    macos::install_external_drop_target(window, on_event);
+    #[cfg(target_os = "windows")]
+    {
+        // The OLE target replaces GPUI's native registration. Dispatch file
+        // events before borrowing WindowShell so GPUI can hit-test child targets.
+        let files = window.to_async(cx);
+        windows::install_external_drop_target(window, on_event, move |event| {
+            let _ = files.clone().update(|window, cx| {
+                window.dispatch_event(gpui::PlatformInput::FileDrop(event), cx);
+            });
+        });
+    }
+}
+
+/// Returns the first `http(s)` media URL line in dropped text or URI-list content.
+/// URI-list comments (`#`) and non-URL lines are ignored; URLs use the same
+/// validation as the Open URL dialog.
+pub(crate) fn dropped_url_from_text(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .find_map(|line| iris_base::net::http_client::validate_stream_url(line).ok())
+        .map(|url| url.to_string())
+}
+
 // AppKit already delivers all supported pinch input through GPUI.
 #[cfg(target_os = "macos")]
 pub(crate) fn touchscreen_pinches(
@@ -851,7 +895,10 @@ pub(crate) fn render_image_from_bgra(
 }
 
 /// Network thumbnails never become native file paths or GPU-loaded URLs.
-pub(crate) fn decode_remote_thumbnail(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+pub(crate) fn decode_remote_thumbnail(
+    bytes: &[u8],
+    reserve: &mut dyn FnMut(u64) -> bool,
+) -> Option<Arc<RenderImage>> {
     if bytes.len() > 4 << 20 {
         return None;
     }
@@ -862,7 +909,7 @@ pub(crate) fn decode_remote_thumbnail(bytes: &[u8]) -> Option<Arc<RenderImage>> 
     ) {
         return None;
     }
-    let (decoded, orientation) = decode_image_bytes(bytes, format, 4096, 64 << 20)?;
+    let (decoded, orientation) = decode_image_bytes(bytes, format, 4096, 64 << 20, reserve)?;
     // Downscale into the square 160×160 box BEFORE rotating/flipping so EXIF-oriented
     // high-res images rotate at most 25.6K pixels instead of up to 16M pixels.
     let mut thumb = decoded.thumbnail(160, 160);
@@ -926,6 +973,7 @@ fn decode_image_bytes(
     format: image::ImageFormat,
     max_dim: u32,
     max_bytes: u64,
+    reserve: impl FnOnce(u64) -> bool,
 ) -> Option<(image::DynamicImage, image::metadata::Orientation)> {
     use image::metadata::Orientation;
     use std::io::Cursor;
@@ -946,6 +994,9 @@ fn decode_image_bytes(
         return None;
     }
     limits.reserve(decoder.total_bytes()).ok()?;
+    if !reserve(decoder.total_bytes().max(u64::from(w) * u64::from(h) * 4)) {
+        return None;
+    }
     decoder.set_limits(limits).ok()?;
     let orientation = if let Some(meta) = webp {
         let data = bytes.get(meta.exif)?;
@@ -981,8 +1032,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        ComInitAction, classify_com_init_hr, decode_remote_thumbnail, macos_cocoa_frame,
-        render_image_from_bgra, step_sleep_preventer_refcount, win32_outer_rect_for_client,
+        ComInitAction, classify_com_init_hr, decode_remote_thumbnail, dropped_url_from_text,
+        macos_cocoa_frame, render_image_from_bgra, step_sleep_preventer_refcount,
+        win32_outer_rect_for_client,
     };
 
     #[test]
@@ -998,6 +1050,27 @@ mod tests {
         for name in ["a.webp", "b.avif", "c.heic"] {
             assert_eq!(offered(name), super::IS_MACOS, "{name}");
         }
+    }
+
+    #[test]
+    fn dropped_url_prefers_the_first_http_line_and_skips_comments() {
+        let uri_list = "# dragged image\r\nhttps://private-user-images.githubusercontent.com/1/a.jpg?jwt=token\r\nhttps://example.invalid/other.png\r\n";
+        assert_eq!(
+            dropped_url_from_text(uri_list).as_deref(),
+            Some("https://private-user-images.githubusercontent.com/1/a.jpg?jwt=token")
+        );
+        assert_eq!(
+            dropped_url_from_text("  https://cdn.example.invalid/pic.webp  ").as_deref(),
+            Some("https://cdn.example.invalid/pic.webp")
+        );
+    }
+
+    #[test]
+    fn dropped_url_rejects_non_media_schemes_and_plain_text() {
+        assert_eq!(dropped_url_from_text("hello world"), None);
+        assert_eq!(dropped_url_from_text("file:///tmp/a.jpg"), None);
+        assert_eq!(dropped_url_from_text("javascript:alert(1)"), None);
+        assert_eq!(dropped_url_from_text("ftp://example.invalid/a.jpg"), None);
     }
 
     #[test]
@@ -1192,6 +1265,16 @@ mod tests {
                 .unwrap();
             out.into_inner()
         };
+        let mut bytes = 0;
+        assert!(
+            decode_remote_thumbnail(&encode(320, 180), &mut |n| {
+                bytes = n;
+                false
+            })
+            .is_none()
+        );
+        assert_eq!(bytes, 320 * 180 * 4);
+        let decode_remote_thumbnail = |data: &[u8]| decode_remote_thumbnail(data, &mut |_| true);
         assert!(decode_remote_thumbnail(&encode(2, 3)).is_some());
         assert!(decode_remote_thumbnail(&encode(320, 180)).is_some());
         assert!(decode_remote_thumbnail(&encode(4097, 1)).is_none());
@@ -1229,7 +1312,8 @@ mod tests {
         jpeg_o6.extend_from_slice(exif_o6);
         jpeg_o6.extend_from_slice(&raw_jpeg[2..]);
 
-        let out = decode_remote_thumbnail(&jpeg_o6).expect("decode rotated remote jpeg");
+        let out =
+            decode_remote_thumbnail(&jpeg_o6, &mut |_| true).expect("decode rotated remote jpeg");
         let sz = out.size(0);
         assert_eq!((i32::from(sz.width), i32::from(sz.height)), (80, 160));
         let bytes = out.as_bytes(0).expect("bgra bytes");

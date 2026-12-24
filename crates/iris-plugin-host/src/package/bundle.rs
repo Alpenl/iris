@@ -3,7 +3,6 @@ use iris_api::{
     DerivedWorkbenchScope, LocaleCatalog, ViewNode, WorkbenchDiagnostic,
     WorkbenchValidationContext, WorkbenchViewDoc, format_message_with_fallback, resolve_locale_tag,
     v2::{MESSAGE_LIMIT, Manifest},
-    validate_workbench_view,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -132,6 +131,7 @@ pub(super) fn validate_and_build_bundle(
             .map(LocaleCatalog::key_set)
     };
 
+    let api_version = manifest.api_version.as_deref();
     let mut main_view = None;
     let mut auxiliary_views = BTreeMap::new();
     let mut derived_scope = DerivedWorkbenchScope::default();
@@ -149,7 +149,7 @@ pub(super) fn validate_and_build_bundle(
             default_locale_keys: default_locale_keys.clone(),
         };
         if let Some((doc, scope)) =
-            decode_and_validate_view(&wb.view, files, &main_ctx, &mut diagnostics)
+            decode_and_validate_view(&wb.view, files, &main_ctx, api_version, &mut diagnostics)
         {
             collect_svg_decor_assets(&doc.root, &mut referenced_decor_assets);
             if scope.has_content_panel && !manifest.has_content_api() {
@@ -172,7 +172,7 @@ pub(super) fn validate_and_build_bundle(
         };
         for aux in &wb.auxiliary {
             if let Some((doc, scope)) =
-                decode_and_validate_view(&aux.view, files, &aux_ctx, &mut diagnostics)
+                decode_and_validate_view(&aux.view, files, &aux_ctx, api_version, &mut diagnostics)
             {
                 collect_svg_decor_assets(&doc.root, &mut referenced_decor_assets);
                 merge_scope(&mut derived_scope, scope, &aux.view, &mut diagnostics);
@@ -200,7 +200,7 @@ pub(super) fn validate_and_build_bundle(
     };
     for slot in &manifest.component_slots {
         if let Some((doc, scope)) =
-            decode_and_validate_view(&slot.view, files, &slot_ctx, &mut diagnostics)
+            decode_and_validate_view(&slot.view, files, &slot_ctx, api_version, &mut diagnostics)
         {
             collect_svg_decor_assets(&doc.root, &mut referenced_decor_assets);
             component_scopes.insert(slot.id.clone(), scope.clone());
@@ -239,6 +239,7 @@ fn decode_and_validate_view(
     file_path: &str,
     files: &BTreeMap<String, Vec<u8>>,
     ctx: &WorkbenchValidationContext,
+    api_version: Option<&str>,
     diagnostics: &mut Vec<WorkbenchDiagnostic>,
 ) -> Option<(WorkbenchViewDoc, DerivedWorkbenchScope)> {
     let Some(bytes) = files.get(file_path) else {
@@ -262,7 +263,7 @@ fn decode_and_validate_view(
             return None;
         }
     };
-    match validate_workbench_view(file_path, &doc.root, ctx) {
+    match doc.validate_for_api(file_path, ctx, api_version) {
         Ok(scope) => Some((doc, scope)),
         Err(errs) => {
             diagnostics.extend(errs);
@@ -332,9 +333,14 @@ fn collect_svg_decor_assets(node: &ViewNode, out: &mut BTreeSet<String>) {
         | ViewNode::Range { .. }
         | ViewNode::Button { .. }
         | ViewNode::Text { .. }
+        | ViewNode::PlaybackList { .. }
+        | ViewNode::MediaCover { .. }
         | ViewNode::Viewport { .. }
         | ViewNode::ContentPanel { .. }
         | ViewNode::Slot { .. }
+        | ViewNode::TimedText { .. }
+        | ViewNode::AudioLevels { .. }
+        | ViewNode::AudioSpectrum { .. }
         | ViewNode::Line { .. } => {}
     }
 }
@@ -365,4 +371,52 @@ fn merge_scope(
     target.has_content_panel |= other.has_content_panel;
     target.has_viewport |= other.has_viewport;
     target.node_count = target.node_count.saturating_add(other.node_count);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iris_api::{ViewAction, ViewBinding};
+
+    #[test]
+    fn playback_api_floor_applies_to_every_packaged_view_and_nested_labels() {
+        let mut manifest: Manifest = serde_json::from_str(r#"{
+            "id":"test.controls","name":"Controls","version":"1.0.0","protocol":2,"abi":2,
+            "api_version":"0.1.2","entry":null,
+            "workbench":{"view":"assets/main.json","auxiliary":[{"id":"playlist","view":"assets/playlist.json"}]},
+            "component_slots":[{"id":"tools","slot_kind":"media.tools","view":"assets/slot.json","title":"Tools"}]
+        }"#).unwrap();
+        manifest.validate_extended().unwrap();
+        let files = BTreeMap::from([
+            ("assets/main.json".into(), br#"{"kind":"button","id":"next","action":"open_next"}"#.to_vec()),
+            ("assets/playlist.json".into(), br#"{"kind":"list","id":"rows","bind":"source.entries",
+                "item":{"kind":"button","id":"play","action":"toggle_playback","label":{"bind":"playback.paused"}}}"#.to_vec()),
+            ("assets/slot.json".into(), br#"{"kind":"range","id":"v","bind":"playback.volume",
+                "action":"set_volume","step":1,"shape":{"kind":"bar","width":128,"height":8}}"#.to_vec()),
+        ]);
+        let errors = validate_and_build_bundle(&manifest, &files).unwrap_err();
+        assert!(
+            errors.iter().all(|e| e.code == "playback_api_version"),
+            "{errors:?}"
+        );
+        assert_eq!(
+            errors.iter().map(|e| &e.file).collect::<BTreeSet<_>>(),
+            files.keys().collect()
+        );
+        manifest.api_version = Some("0.1.3".into());
+        let bundle = validate_and_build_bundle(&manifest, &files)
+            .unwrap()
+            .unwrap();
+        assert!(
+            bundle
+                .derived_scope
+                .bindings
+                .contains(&ViewBinding::PlaybackPaused)
+        );
+        assert!(bundle.derived_scope.actions.contains(&ViewAction::OpenNext));
+        let slot = &bundle.component_scopes["tools"];
+        assert_eq!(slot.bindings, BTreeSet::from([ViewBinding::PlaybackVolume]));
+        assert_eq!(slot.actions, BTreeSet::from([ViewAction::SetVolume]));
+        assert!(!slot.component.dynamic());
+    }
 }

@@ -559,6 +559,9 @@ pub(super) fn prepare_direct_http_with_chapters_via_facade(
         ok: vec![HostCommand::ResolveStream {
             request_id: Id(999_999_991),
             media: Box::new(ResolvedMedia {
+                details: None,
+                playlist_index: None,
+                default_start: None,
                 stream: StreamSpec {
                     source_id: Some("fixture".into()),
                     entry_id: Some(entry_name.into()),

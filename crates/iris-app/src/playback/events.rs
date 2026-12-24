@@ -126,6 +126,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 }
                 SessionEvent::Buffering(_) => changes.buffering_changed = true,
                 SessionEvent::Loaded => {
+                    changes.loaded = true;
                     self.seek_progress_flush = SeekProgressFlush::Idle;
                     changes.loaded_or_reconfigured = true;
                 }

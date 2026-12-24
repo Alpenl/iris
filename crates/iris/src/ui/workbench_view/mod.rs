@@ -15,6 +15,7 @@
 mod auxiliary;
 mod canvas;
 mod layout;
+mod media;
 
 pub(in crate::ui) use auxiliary::AuxiliaryWorkbenchWindow;
 pub(in crate::ui) use layout::{
@@ -30,9 +31,9 @@ use std::time::Instant;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AccessibleAction, AnyElement, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Pixels, Point, Rgba, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    AccessibleAction, AnyElement, App, Context, Entity, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Pixels, Point, Rgba,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use iris_api::v2::{
     Id, SubtitleTransferMode, WireU64, enhance::Chapter as ApiChapter, enhance::SubtitleFormat,
@@ -187,6 +188,7 @@ pub(in crate::ui) struct WorkbenchDevtoolsProbes {
     pub(in crate::ui) components:
         std::rc::Rc<RefCell<Vec<(String, iris_plugin_host::ComponentView)>>>,
     pub(in crate::ui) buttons: std::rc::Rc<std::cell::RefCell<Vec<WorkbenchButtonProbe>>>,
+    pub(in crate::ui) volume_bars: std::rc::Rc<RefCell<Vec<gpui::Bounds<Pixels>>>>,
     pub(in crate::ui) modal_colors: std::rc::Rc<std::cell::RefCell<Option<(String, String)>>>,
     pub(in crate::ui) modal_routes: std::rc::Rc<std::cell::RefCell<Vec<ModalChipProbe<usize>>>>,
     pub(in crate::ui) modal_languages:
@@ -201,6 +203,7 @@ impl WorkbenchDevtoolsProbes {
         self.content.replace(Default::default());
         self.components.borrow_mut().clear();
         self.buttons.borrow_mut().clear();
+        self.volume_bars.borrow_mut().clear();
         *self.modal_colors.borrow_mut() = None;
         self.modal_routes.borrow_mut().clear();
         self.modal_languages.borrow_mut().clear();
@@ -216,6 +219,7 @@ type RegionStamp = (Id, Id, u64, u64);
 #[derive(Default)]
 pub(in crate::ui) struct WorkbenchUiState {
     tools: layout::ToolChoices,
+    media: RefCell<media::Surfaces>,
     content_provider: Option<(Id, String, String)>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(in crate::ui) seek_dispatches: u64,
@@ -547,6 +551,7 @@ impl PageTarget {
 #[derive(Clone)]
 pub(super) struct RangeTarget {
     pages: PageTarget,
+    action: ViewAction,
     media: Id,
     key: String,
 }
@@ -668,47 +673,156 @@ pub(super) fn resolve_displayed_playback(shell: &WindowShell, now: Instant) -> (
     }
 }
 
-/// Builds host-side reactive text bindings (strictly host-rendered; zero plaintext crosses into Wasm).
-pub(super) fn build_binding_map(
+/// Resolve only the binding declared by this node. A locale placeholder must
+/// not grant access to other values omitted from the bundle's consent scope.
+fn workbench_binding(
     shell: &WindowShell,
     pages: &PageTarget,
     item: Option<&ItemBindContext>,
+    binding: ViewBinding,
     format: Option<TextFormat>,
-) -> BTreeMap<ViewBinding, String> {
-    let mut map = BTreeMap::new();
+) -> Option<String> {
+    use super::strings::settings::media::on_eof_label;
+
     let view = shell.playback_view();
     let st = view.state();
-    let (display_secs, display_ratio) = resolve_displayed_playback(shell, Instant::now());
-
-    let formatted_pos = match format.unwrap_or(TextFormat::Time) {
-        TextFormat::Time => format_workbench_numeric_binding(TextFormat::Time, display_secs),
-        TextFormat::Percent => format_workbench_numeric_binding(TextFormat::Percent, display_ratio),
-        TextFormat::Speed => format_workbench_numeric_binding(TextFormat::Speed, st.speed),
-        TextFormat::Plain => format_workbench_numeric_binding(TextFormat::Plain, display_secs),
+    let loc = shell.ui_locale();
+    let value = match binding {
+        ViewBinding::PlaybackPosition => {
+            let (secs, ratio) = resolve_displayed_playback(shell, Instant::now());
+            let format = format.unwrap_or(TextFormat::Time);
+            let value = match format {
+                TextFormat::Time | TextFormat::Plain => secs,
+                TextFormat::Percent => ratio,
+                TextFormat::Speed => st.speed,
+            };
+            format_workbench_numeric_binding(format, value)
+        }
+        ViewBinding::MediaTitle => view
+            .current_title()
+            .map(str::to_owned)
+            .or_else(|| {
+                view.current()?
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| loc.pick("未打开媒体", "No Media").to_owned()),
+        ViewBinding::LyricsCurrentLine => view.current_sub_text().unwrap_or("").to_owned(),
+        ViewBinding::SelectionName => return resolve_selected_entry_name(shell, pages),
+        ViewBinding::ItemName => item?.item_name.clone(),
+        ViewBinding::ItemCreator
+        | ViewBinding::ItemCollection
+        | ViewBinding::ItemUnavailableReason => {
+            let visit = pages.visit(shell)?;
+            let item = item.filter(|i| i.visit_id == Some(visit.visit_id))?;
+            let details = visit
+                .find_entry(item.entry_key.as_ref()?)?
+                .entry
+                .details
+                .as_ref()?;
+            match binding {
+                ViewBinding::ItemCreator => details.creator.clone()?,
+                ViewBinding::ItemCollection => details.collection.clone()?,
+                _ => details.unavailable_reason.clone()?,
+            }
+        }
+        ViewBinding::GroupProgress => shell.plugins().playback_group_progress()?.to_string(),
+        ViewBinding::PlaybackList
+        | ViewBinding::MediaCover
+        | ViewBinding::AudioLevels
+        | ViewBinding::AudioSpectrum
+        | ViewBinding::TimedText => return None,
+        ViewBinding::AudioCodec
+        | ViewBinding::AudioSampleRate
+        | ViewBinding::AudioChannels
+        | ViewBinding::AudioBitDepth
+        | ViewBinding::AudioFormat
+        | ViewBinding::AudioBitrate => {
+            if !shell.workbench_media_ready() {
+                return None;
+            }
+            let p = &st.audio_parameters;
+            match binding {
+                ViewBinding::AudioCodec => p.codec.clone()?,
+                ViewBinding::AudioSampleRate => format!("{} Hz", p.sample_rate?),
+                ViewBinding::AudioChannels => p
+                    .channels
+                    .clone()
+                    .or_else(|| p.channel_count.map(|n| format!("{n} ch")))?,
+                ViewBinding::AudioFormat => p.format.clone()?,
+                ViewBinding::AudioBitDepth => format!("{} bit", p.bit_depth?),
+                _ => format!("{} kb/s", p.bitrate? / 1000),
+            }
+        }
+        ViewBinding::MediaCreator | ViewBinding::MediaCollection => {
+            if shell.settings().privacy_mode || !shell.workbench_media_ready() {
+                return None;
+            }
+            let details = shell.plugins().active_stream_meta()?.details.as_ref()?;
+            if binding == ViewBinding::MediaCreator {
+                details.creator.clone()?
+            } else {
+                details.collection.clone()?
+            }
+        }
+        ViewBinding::PlaybackVariant => {
+            if !shell.workbench_media_ready() {
+                return None;
+            }
+            let meta = shell.plugins().active_stream_meta()?;
+            meta.variants[meta.reported_variant_index()?].label.clone()
+        }
+        ViewBinding::MediaSources | ViewBinding::SourceEntries | ViewBinding::ItemThumbnail => {
+            return None;
+        }
+        _ if !shell.workbench_media_ready() => return None,
+        ViewBinding::PlaybackDuration => {
+            if st.is_live || !st.duration.is_finite() || st.duration <= 0.0 {
+                return None;
+            }
+            format_workbench_numeric_binding(format.unwrap_or(TextFormat::Time), st.duration)
+        }
+        ViewBinding::PlaybackPaused => if st.paused {
+            loc.pick("已暂停", "Paused")
+        } else {
+            loc.pick("播放中", "Playing")
+        }
+        .to_owned(),
+        ViewBinding::PlaybackBuffering => if st.buffering {
+            loc.pick("缓冲中", "Buffering")
+        } else {
+            loc.pick("已就绪", "Ready")
+        }
+        .to_owned(),
+        ViewBinding::PlaybackSeekable => if shell.workbench_seekable() {
+            loc.pick("可定位", "Seekable")
+        } else {
+            loc.pick("不可定位", "Not seekable")
+        }
+        .to_owned(),
+        ViewBinding::PlaybackVolume => {
+            let volume = shell.displayed_workbench_volume();
+            // Host volume is already in percentage points and can exceed 100.
+            if format == Some(TextFormat::Plain) {
+                format_workbench_numeric_binding(TextFormat::Plain, volume)
+            } else {
+                format!("{volume:.0}%")
+            }
+        }
+        ViewBinding::PlaybackMuted => if st.muted {
+            loc.pick("已静音", "Muted")
+        } else {
+            loc.pick("未静音", "Unmuted")
+        }
+        .to_owned(),
+        ViewBinding::PlaybackMode => {
+            if st.is_live {
+                return None;
+            }
+            on_eof_label(loc, shell.app.effective_playback_mode()).to_owned()
+        }
     };
-    map.insert(ViewBinding::PlaybackPosition, formatted_pos);
-
-    let title = view
-        .current_title()
-        .map(str::to_owned)
-        .or_else(|| {
-            view.current()
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-        })
-        .unwrap_or_else(|| shell.ui_locale().pick("未打开媒体", "No Media").to_owned());
-    map.insert(ViewBinding::MediaTitle, title);
-
-    let lyrics = view.current_sub_text().unwrap_or("").to_owned();
-    map.insert(ViewBinding::LyricsCurrentLine, lyrics);
-
-    if let Some(selected_name) = resolve_selected_entry_name(shell, pages) {
-        map.insert(ViewBinding::SelectionName, selected_name);
-    }
-    if let Some(it) = item {
-        map.insert(ViewBinding::ItemName, it.item_name.clone());
-    }
-    map
+    Some(value)
 }
 
 fn resolve_selected_entry_name(shell: &WindowShell, pages: &PageTarget) -> Option<String> {
@@ -726,14 +840,16 @@ pub(super) fn resolve_localized_text(
     item: Option<&ItemBindContext>,
     format: Option<TextFormat>,
 ) -> String {
-    let bindings = build_binding_map(shell, &rctx.page_target(), item, format);
+    let value = spec
+        .bind
+        .and_then(|binding| workbench_binding(shell, &rctx.page_target(), item, binding, format));
     let sys_slice: Vec<&str> = rctx.system_locale.as_deref().into_iter().collect();
     resolve_workbench_text(
         &rctx.bundle,
         Some(rctx.active_locale.as_str()),
         &sys_slice,
         spec,
-        &bindings,
+        value,
     )
 }
 
@@ -824,6 +940,26 @@ pub(super) fn compute_button_meaning(
                 "play".to_owned()
             }
         }
+        ViewAction::OpenPrevious
+        | ViewAction::OpenNext
+        | ViewAction::QueueNext
+        | ViewAction::ReplaceQueue => {
+            format!(
+                "{}:{}:{}:{:?}",
+                action.as_str(),
+                shell.catalog().queue().revision(),
+                shell.plugins().playlist_revision(),
+                pages
+                    .visit(shell)
+                    .map(|v| (v.visit_id, v.page_generation()))
+            )
+        }
+        ViewAction::ChoosePlaybackMode
+        | ViewAction::ChooseVariant
+        | ViewAction::RetryStream
+        | ViewAction::CancelGroup => action.as_str().to_owned(),
+        ViewAction::ToggleMute => format!("mute:{}", !st.muted),
+        ViewAction::CyclePlaybackMode => format!("mode:{:?}", shell.app.effective_playback_mode()),
         ViewAction::ToggleFullscreen => {
             if shell.is_fullscreen() {
                 "exit_fullscreen".to_owned()
@@ -840,7 +976,12 @@ pub(super) fn compute_button_meaning(
                 ))
             })
             .unwrap_or_else(|| "src:none".to_owned()),
-        ViewAction::OpenEntry | ViewAction::PlayEntry | ViewAction::EntryActions => item
+        ViewAction::OpenEntry
+        | ViewAction::PlayEntry
+        | ViewAction::ResumeEntry
+        | ViewAction::PlayFromBeginning
+        | ViewAction::PlayGroup
+        | ViewAction::EntryActions => item
             .and_then(|it| it.entry_key.clone())
             .or_else(|| pages.selected_entry(shell))
             .map(|k| {
@@ -870,13 +1011,59 @@ pub(super) fn compute_button_meaning(
             format!("back:{cur}")
         }
         ViewAction::NavigateTo => format!("nav:{}", target.unwrap_or("")),
-        ViewAction::SeekAbsolute => "seek".to_owned(),
+        ViewAction::SeekAbsolute | ViewAction::SetVolume => action.as_str().to_owned(),
+    };
+    // Re-rendering can replace the mouse-up handler between press and release.
+    // A different media generation, retry or collection cannot inherit a press.
+    let semantic_token = match button_scope(shell, action) {
+        Some(media) => format!("{}:{semantic_token}", media.0),
+        None => semantic_token,
     };
     ButtonMeaning {
         node_id: node_id.to_owned(),
         action,
         target: target.map(str::to_owned),
         semantic_token,
+    }
+}
+
+fn button_scope(shell: &WindowShell, action: ViewAction) -> Option<Id> {
+    match action {
+        ViewAction::TogglePlayback
+        | ViewAction::OpenPrevious
+        | ViewAction::OpenNext
+        | ViewAction::ToggleMute
+        | ViewAction::ChooseVariant
+        | ViewAction::ChoosePlaybackMode
+        | ViewAction::CyclePlaybackMode => Some(shell.plugins().generation().media),
+        ViewAction::CancelGroup => shell.plugins().playback_group_view(),
+        ViewAction::RetryStream => shell.plugins().retry_stream_request(),
+        _ => None,
+    }
+}
+
+impl WindowShell {
+    fn workbench_button_enabled(&self, action: ViewAction) -> bool {
+        match action {
+            ViewAction::TogglePlayback => self.workbench_media_ready() || self.photo_animated(),
+            ViewAction::OpenPrevious => self.workbench_media_ready() && self.app.can_step_media(-1),
+            ViewAction::OpenNext => self.workbench_media_ready() && self.app.can_step_media(1),
+            ViewAction::ToggleMute => self.workbench_media_ready(),
+            ViewAction::ChooseVariant => {
+                self.workbench_media_ready()
+                    && self
+                        .plugins()
+                        .active_stream_meta()
+                        .is_some_and(|m| !m.variants.is_empty())
+            }
+            ViewAction::RetryStream => self.plugins().can_retry_stream(),
+            ViewAction::CancelGroup => self.plugins().playback_group_progress().is_some(),
+            ViewAction::ChoosePlaybackMode | ViewAction::CyclePlaybackMode => {
+                self.workbench_media_ready() && !self.playback_view().state().is_live
+            }
+            ViewAction::SetVolume | ViewAction::SeekAbsolute => false,
+            _ => true,
+        }
     }
 }
 
@@ -893,6 +1080,7 @@ pub(super) struct WorkbenchButtonSpec<'a> {
 pub(super) fn bind_workbench_button_interactions<F>(
     btn: gpui::Stateful<gpui::Div>,
     model: &Entity<WindowShell>,
+    cx: &App,
     rctx: &WorkbenchRenderCtx,
     spec: WorkbenchButtonSpec<'_>,
     hit_test: F,
@@ -900,24 +1088,67 @@ pub(super) fn bind_workbench_button_interactions<F>(
 where
     F: Fn(Point<Pixels>) -> bool + Clone + 'static,
 {
+    let shell = model.read(cx);
+    let action = spec.action;
+    if !shell.workbench_button_enabled(action) {
+        return btn.opacity(0.5);
+    }
     let t = rctx.tokens;
     let wb_id = rctx.workbench_instance_id;
+    let media = button_scope(shell, action);
     let pages = rctx.page_target();
     let down_pages = pages.clone();
     let up_pages = pages.clone();
-    let a11y_pages = pages.clone();
-    let action = spec.action;
     let scoped_id = rctx.scoped_node_id(spec.node_id);
     let id_down = scoped_id.clone();
     let id_up = scoped_id;
-    let target_down = spec.target.map(str::to_owned);
-    let target_up = spec.target.map(str::to_owned);
-    let target_key = spec.target.map(str::to_owned);
-    let target_a11y = spec.target.map(str::to_owned);
-    let item_down = spec.item.cloned();
-    let item_up = spec.item.cloned();
-    let item_key = spec.item.cloned();
-    let item_a11y = spec.item.cloned();
+    let target = spec.target.map(str::to_owned);
+    let target_down = target.clone();
+    let target_up = target.clone();
+    let item = spec.item.cloned();
+    let item_down = item.clone();
+    let item_up = item.clone();
+    let source_action = matches!(
+        action,
+        ViewAction::PlayGroup
+            | ViewAction::PlayFromBeginning
+            | ViewAction::ResumeEntry
+            | ViewAction::PlayEntry
+            | ViewAction::QueueNext
+            | ViewAction::ReplaceQueue
+    );
+    let visit = pages
+        .visit(shell)
+        .map(|v| (v.visit_id, v.page_generation()));
+    let queue_revision = shell.catalog().queue().revision();
+    let activate =
+        move |shell: &mut WindowShell, window: &mut Window, cx: &mut Context<WindowShell>| {
+            if media == button_scope(shell, action)
+                && (!source_action
+                    || visit
+                        == pages
+                            .visit(shell)
+                            .map(|v| (v.visit_id, v.page_generation())))
+                && (!matches!(
+                    action,
+                    ViewAction::OpenPrevious
+                        | ViewAction::OpenNext
+                        | ViewAction::QueueNext
+                        | ViewAction::ReplaceQueue
+                ) || shell.catalog().queue().revision() == queue_revision)
+            {
+                shell.execute_workbench_action(
+                    &pages,
+                    action,
+                    target.as_deref(),
+                    item.as_ref(),
+                    window,
+                    cx,
+                );
+            }
+        };
+    let a11y_activate = activate.clone();
+    let pointer_activate = activate.clone();
     let hit_down = hit_test.clone();
     let hit_up = hit_test;
     let weak_a11y = model.downgrade();
@@ -928,23 +1159,16 @@ where
         .key_context("WorkbenchButton")
         .focus_visible(|s| s.border_1().border_color(t.accent))
         .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-            let target_ref = target_a11y.as_deref();
-            let item_ref = item_a11y.as_ref();
-            let _ = weak_a11y.update(cx, |shell, cx| {
-                shell.execute_workbench_action(
-                    &a11y_pages,
-                    action,
-                    target_ref,
-                    item_ref,
-                    window,
-                    cx,
-                );
-            });
+            let _ = weak_a11y.update(cx, |shell, cx| a11y_activate(shell, window, cx));
         })
         .on_mouse_down(
             MouseButton::Left,
             model_listener(model, move |shell, ev: &MouseDownEvent, _, cx| {
-                if shell.has_active_modal() || !hit_down(ev.position) {
+                if shell.has_active_modal()
+                    || !hit_down(ev.position)
+                    || media != button_scope(shell, action)
+                    || !shell.workbench_button_enabled(action)
+                {
                     return;
                 }
                 let meaning = compute_button_meaning(
@@ -981,16 +1205,9 @@ where
                     .filter(|wb| wb.workbench_instance_id == wb_id)
                     .map(|wb| wb.button.release(&current_meaning, inside))
                     .unwrap_or(ButtonReleaseOutcome::Idle);
-                if let ButtonReleaseOutcome::Execute(meaning) = outcome {
+                if let ButtonReleaseOutcome::Execute(_) = outcome {
                     cx.stop_propagation();
-                    shell.execute_workbench_action(
-                        &up_pages,
-                        meaning.action,
-                        meaning.target.as_deref(),
-                        item_up.as_ref(),
-                        window,
-                        cx,
-                    );
+                    pointer_activate(shell, window, cx);
                 }
             }),
         )
@@ -1009,14 +1226,7 @@ where
                     if ev.is_held {
                         return;
                     }
-                    shell.execute_workbench_action(
-                        &pages,
-                        action,
-                        target_key.as_deref(),
-                        item_key.as_ref(),
-                        window,
-                        cx,
-                    );
+                    activate(shell, window, cx);
                 }
             },
         ))
@@ -1366,7 +1576,7 @@ impl WindowShell {
     }
 
     /// Commits a single verified `seek_absolute` from dial drag release, bar release, or discrete step.
-    pub(super) fn commit_workbench_seek(&mut self, seconds: f64, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn commit_workbench_seek(&mut self, seconds: f64, cx: &mut Context<Self>) {
         #[cfg(any(debug_assertions, feature = "devtools"))]
         {
             self.workbench_ui.seek_dispatches += 1;
@@ -1379,6 +1589,46 @@ impl WindowShell {
         }
         self.apply_playback_action(out, cx);
         self.notify_ui(cx);
+    }
+
+    fn workbench_media_ready(&self) -> bool {
+        use iris_core::library::Kind;
+        let view = self.playback_view();
+        !self.media_load_pending()
+            && view.is_loaded()
+            && matches!(view.kind(), Some(Kind::Audio | Kind::Video))
+    }
+
+    pub(in crate::ui) fn workbench_seekable(&self) -> bool {
+        let view = self.playback_view();
+        let st = view.state();
+        self.workbench_media_ready()
+            && view.seekable() != Some(false)
+            && !st.is_live
+            && st.duration.is_finite()
+            && st.duration > 0.0
+    }
+
+    fn workbench_range_scale(&self, action: ViewAction) -> Option<iris_app::RangeScale> {
+        match action {
+            ViewAction::SetVolume if self.workbench_media_ready() => {
+                Some(iris_app::RangeScale::Volume(self.settings().max_volume()))
+            }
+            ViewAction::SeekAbsolute if self.workbench_seekable() => Some(
+                iris_app::RangeScale::Seek(self.playback_view().state().duration),
+            ),
+            _ => None,
+        }
+    }
+
+    fn displayed_workbench_volume(&self) -> f64 {
+        let maximum = self.settings().max_volume();
+        let media = self.plugins().generation().media;
+        self.app
+            .active_custom_workbench()
+            .and_then(|wb| wb.range.volume_preview_ratio(media, maximum))
+            .map(|ratio| super::volume::volume_from_bar_ratio(ratio, maximum))
+            .unwrap_or_else(|| self.playback_view().state().volume.clamp(0.0, maximum))
     }
 
     fn accepts_range_input(&self, target: &RangeTarget) -> bool {
@@ -1399,29 +1649,36 @@ impl WindowShell {
             || self
                 .app
                 .active_custom_workbench()
-                .is_some_and(|wb| wb.range.is_dragging_bar())
+                .is_some_and(|wb| wb.range.is_dragging())
         {
             return;
         }
-        let (pos, duration, seekable) = {
-            let view = self.playback_view();
-            let st = view.state();
-            let seekable =
-                view.is_loaded() && !st.is_live && st.duration.is_finite() && st.duration > 0.0;
-            (st.time_pos, st.duration, seekable)
-        };
-        if let Some(wb) = self.app.active_custom_workbench_mut()
-            && let DialStepOutcome::SeekAbsolute(target_secs) = wb.range.adjust_range(
-                &target.key,
-                adjustment,
-                pos,
-                duration,
-                seekable,
-                target.media,
-                Instant::now(),
-            )
-        {
-            self.commit_workbench_seek(target_secs, cx);
+        match self.workbench_range_scale(target.action) {
+            Some(iris_app::RangeScale::Volume(maximum)) => {
+                let current = self.playback_view().state().volume;
+                if let Some(value) = adjustment.value(current, maximum)
+                    && (value - current).abs() > 1e-6
+                {
+                    self.set_user_volume(value, cx);
+                }
+            }
+            Some(iris_app::RangeScale::Seek(duration)) => {
+                let pos = self.playback_view().state().time_pos;
+                if let Some(wb) = self.app.active_custom_workbench_mut()
+                    && let DialStepOutcome::SeekAbsolute(seconds) = wb.range.adjust_range(
+                        &target.key,
+                        adjustment,
+                        pos,
+                        duration,
+                        true,
+                        target.media,
+                        Instant::now(),
+                    )
+                {
+                    self.commit_workbench_seek(seconds, cx);
+                }
+            }
+            None => {}
         }
     }
 
@@ -1432,14 +1689,9 @@ impl WindowShell {
         release_point: Option<[f32; 2]>,
         cx: &mut Context<Self>,
     ) {
-        let (duration, seekable, media_gen) = {
-            let view = self.playback_view();
-            let st = view.state();
-            let seekable =
-                view.is_loaded() && !st.is_live && st.duration.is_finite() && st.duration > 0.0;
-            (st.duration, seekable, self.plugins().generation().media)
-        };
-        let seekable = seekable && self.accepts_range_input(target);
+        let duration = self.playback_view().state().duration;
+        let media_gen = self.plugins().generation().media;
+        let seekable = self.workbench_seekable() && self.accepts_range_input(target);
         let node_id = target.key.as_str();
         let outcome = {
             let Some(wb) = self.app.active_custom_workbench_mut() else {
@@ -1463,7 +1715,16 @@ impl WindowShell {
             wb.range
                 .release_arc(media_gen, node_id, seekable, duration, Instant::now())
         };
+        self.finish_workbench_range(outcome, cx);
+    }
+
+    fn finish_workbench_range(&mut self, outcome: DialReleaseOutcome, cx: &mut Context<Self>) {
         match outcome {
+            DialReleaseOutcome::SetVolumeRatio(ratio) => {
+                let volume =
+                    super::volume::volume_from_bar_ratio(ratio, self.settings().max_volume());
+                self.set_user_volume(volume, cx);
+            }
             DialReleaseOutcome::SeekAbsolute(target_secs) => {
                 self.commit_workbench_seek(target_secs, cx);
             }
@@ -1489,7 +1750,7 @@ impl WindowShell {
         let Some(wb) = self.app.active_custom_workbench() else {
             return;
         };
-        if pages.read(wb, |_| ()).is_none() {
+        if pages.read(wb, |_| ()).is_none() || !self.workbench_button_enabled(action) {
             return;
         }
         match action {
@@ -1516,6 +1777,18 @@ impl WindowShell {
             }
             ViewAction::TogglePlayback => {
                 self.dispatch_action_id("toggle_pause", window, cx);
+            }
+            ViewAction::OpenPrevious => {
+                self.dispatch_action_id("open_prev", window, cx);
+            }
+            ViewAction::OpenNext => {
+                self.dispatch_action_id("open_next", window, cx);
+            }
+            ViewAction::ToggleMute => {
+                self.dispatch_action_id("toggle_mute", window, cx);
+            }
+            ViewAction::CyclePlaybackMode => {
+                self.dispatch_action_id("cycle_playback_mode", window, cx);
             }
             ViewAction::ToggleFullscreen => {
                 self.dispatch_action_id("toggle_fullscreen", window, cx);
@@ -1651,7 +1924,53 @@ impl WindowShell {
                 }
                 self.notify_ui(cx);
             }
-            ViewAction::PlayEntry => {
+            ViewAction::ChooseVariant => self.toggle_popover(PopoverKind::Variants, window, cx),
+            ViewAction::ChoosePlaybackMode => {
+                self.toggle_popover(PopoverKind::PlaybackMode, window, cx)
+            }
+            ViewAction::RetryStream => {
+                if let Some(out) = self.app.retry_stream(Instant::now()) {
+                    self.apply_plugin_outcome(out, None, cx);
+                    self.notify_ui(cx);
+                }
+            }
+            ViewAction::CancelGroup => {
+                if self.app.cancel_playback_group() {
+                    self.notify_ui(cx);
+                }
+            }
+            ViewAction::ReplaceQueue => {
+                let Some(visit) = pages.visit(self).filter(|v| v.error().is_none()) else {
+                    return;
+                };
+                let visit_id = visit.visit_id;
+                let revision = self.catalog().queue().revision();
+                let key = format!(
+                    "wb-replace-queue-{}-{}-{}-{}",
+                    pages.instance.0,
+                    visit_id,
+                    visit.page_generation(),
+                    revision
+                );
+                if !self.catalog().queue().is_empty() && !self.confirm_destructive(key, cx) {
+                    self.show_toast(
+                        self.ui_locale().pick(
+                            "再次点击，将当前目录替换到临时队列",
+                            "Select again to replace the queue with this directory",
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+                let out = self.app.replace_queue_from_visit(visit_id, revision);
+                self.apply_plugin_outcome(out, None, cx);
+                self.notify_ui(cx);
+            }
+            ViewAction::PlayEntry
+            | ViewAction::ResumeEntry
+            | ViewAction::PlayFromBeginning
+            | ViewAction::PlayGroup
+            | ViewAction::QueueNext => {
                 let Some(visit) = pages.visit(self) else {
                     return;
                 };
@@ -1666,11 +1985,39 @@ impl WindowShell {
                 let Some(key) = key else {
                     return;
                 };
-                if visit.find_entry(&key).is_none() {
+                if !visit
+                    .find_entry(&key)
+                    .is_some_and(|row| row.entry.is_playable())
+                {
                     return;
                 }
                 let pid = visit.plugin_id.clone();
                 let visit_id = visit.visit_id;
+                if action == ViewAction::QueueNext {
+                    let out = self.app.queue_visit_entry(visit_id, &key, true);
+                    self.apply_plugin_outcome(out, None, cx);
+                    self.notify_ui(cx);
+                    return;
+                }
+                if action == ViewAction::PlayGroup {
+                    self.cancel_media_loads();
+                    let out = self
+                        .app
+                        .begin_playback_group(visit_id, &key, None, Instant::now());
+                    self.apply_plugin_outcome(out, None, cx);
+                    if let Some(dest) = target {
+                        self.navigate_workbench_to(
+                            pages,
+                            dest,
+                            Some(visit_id),
+                            Some(key),
+                            window,
+                            cx,
+                        );
+                    }
+                    self.notify_ui(cx);
+                    return;
+                }
                 match self.app.catalog_visits_mut().begin_play_entry(
                     &pid,
                     key.clone(),
@@ -1691,7 +2038,15 @@ impl WindowShell {
                 }
                 self.cancel_media_loads();
                 self.end_photo_peek(None, cx);
-                let out = self.app.resolve_visit_entry(visit_id, &key, Instant::now());
+                use iris_api::v2::source::PlaybackStart;
+                let start = match action {
+                    ViewAction::ResumeEntry => Some(PlaybackStart::Resume),
+                    ViewAction::PlayFromBeginning => Some(PlaybackStart::Beginning),
+                    _ => None,
+                };
+                let out =
+                    self.app
+                        .resolve_visit_entry_with_start(visit_id, &key, start, Instant::now());
                 self.apply_plugin_outcome(out, None, cx);
                 self.notify_ui(cx);
             }
@@ -1725,7 +2080,7 @@ impl WindowShell {
                     self.notify_ui(cx);
                 }
             }
-            ViewAction::SeekAbsolute => {}
+            ViewAction::SeekAbsolute | ViewAction::SetVolume => {}
         }
     }
 
@@ -2393,6 +2748,7 @@ mod tests {
         );
         assert_eq!(wb.pages.single_visible_page(), Some("player"));
         let range = RangeTarget {
+            action: ViewAction::SetVolume,
             pages: PageTarget {
                 page_id: Some("tool_options".into()),
                 ..target.clone()

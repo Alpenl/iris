@@ -29,10 +29,10 @@ use iris_core::catalog::CatalogItemKind;
 use iris_core::keymap::{Keymap, canonical_binding, normalize_gpui_keystroke};
 use iris_core::library::Kind;
 use iris_core::player::format_time;
-use iris_core::settings::DEFAULT_MAX_VOLUME;
 
 use super::IrisWindow;
 use super::kit::{Button, ButtonSize, ButtonVariant, ellipsis_text, hstack, tip, vstack};
+use super::volume::{VOLUME_BAR_COUNT, volume_filled_bars, volume_from_bar_ratio};
 use crate::assets::Icon;
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 
@@ -42,46 +42,7 @@ pub(in crate::ui) const PRESENTER_MIN_W: f32 = 420.;
 pub(in crate::ui) const PRESENTER_MIN_H: f32 = 200.;
 
 const SEEK_DRAG_INTERVAL: Duration = Duration::from_millis(40);
-const VOLUME_BAR_COUNT: usize = 10;
-const VOLUME_BOOST_SPLIT_RATIO: f64 = 0.7;
 const PRESENTER_SPEED_STEPS: &[f64] = &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
-
-fn volume_from_bar_ratio(ratio: f64, max_vol: f64) -> f64 {
-    let upper = max_vol.max(DEFAULT_MAX_VOLUME);
-    let r = if ratio.is_finite() {
-        ratio.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let vol = if upper <= DEFAULT_MAX_VOLUME {
-        r * DEFAULT_MAX_VOLUME
-    } else if r <= VOLUME_BOOST_SPLIT_RATIO {
-        (r / VOLUME_BOOST_SPLIT_RATIO) * DEFAULT_MAX_VOLUME
-    } else {
-        let boost_t = (r - VOLUME_BOOST_SPLIT_RATIO) / (1.0 - VOLUME_BOOST_SPLIT_RATIO);
-        DEFAULT_MAX_VOLUME + boost_t * (upper - DEFAULT_MAX_VOLUME)
-    };
-    vol.round().clamp(0.0, upper)
-}
-
-fn volume_filled_bars(volume: f64, muted: bool, max_vol: f64) -> usize {
-    if muted || !volume.is_finite() || volume <= 0.5 {
-        return 0;
-    }
-    let upper = max_vol.max(DEFAULT_MAX_VOLUME);
-    let v = volume.clamp(0.0, upper);
-    let ratio = if upper <= DEFAULT_MAX_VOLUME {
-        v / DEFAULT_MAX_VOLUME
-    } else if v <= DEFAULT_MAX_VOLUME {
-        (v / DEFAULT_MAX_VOLUME) * VOLUME_BOOST_SPLIT_RATIO
-    } else {
-        let boost_t = (v - DEFAULT_MAX_VOLUME) / (upper - DEFAULT_MAX_VOLUME);
-        VOLUME_BOOST_SPLIT_RATIO + boost_t * (1.0 - VOLUME_BOOST_SPLIT_RATIO)
-    };
-    ((ratio * VOLUME_BAR_COUNT as f64) - 1e-9)
-        .ceil()
-        .clamp(0.0, VOLUME_BAR_COUNT as f64) as usize
-}
 
 /// Result of planning cross-display fullscreen presentation for a display throw request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

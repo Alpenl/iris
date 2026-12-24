@@ -44,11 +44,14 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
         ok: vec![HostCommand::ProvideSourcePage {
             request_id: Id(999_999_991),
             page: Box::new(SourcePage {
+                revision: None,
                 source_id: "src".into(),
                 folder_id: Some("folder_2".into()),
                 parent_id: None,
                 title: "Folder Two".into(),
                 entries: vec![SourceEntry {
+                    playback_id: None,
+                    details: None,
                     id: "v2".into(),
                     name: "Video Two".into(),
                     kind: iris_api::SourceEntryKind::Video,
@@ -78,6 +81,7 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
         ok: vec![HostCommand::ProvideSourcePage {
             request_id: Id(999_999_992),
             page: Box::new(SourcePage {
+                revision: None,
                 source_id: "src".into(),
                 folder_id: Some("folder_1".into()),
                 parent_id: None,
@@ -729,6 +733,9 @@ fn resolve_entry_lazy_wakes_dormant_source_and_emits_cancel_on_reject() {
         ok: vec![HostCommand::ResolveStream {
             request_id: Id(999_999_991),
             media: Box::new(ResolvedMedia {
+                details: None,
+                playlist_index: None,
+                default_start: None,
                 stream: StreamSpec {
                     source_id: Some("feed".into()),
                     entry_id: Some("ep1".into()),
@@ -991,6 +998,7 @@ fn dropped_pending_resolve_and_browse_intents_cancel_loading_and_reconcile_sourc
         content_digest: installed.digest,
         generation: rig.ctrl.generation(),
         kind: PendingIntentKind::ResolveEntry {
+            intent: Default::default(),
             source_id: "feed".into(),
             folder_id: None,
             entry_id: "ep9".into(),
@@ -1063,11 +1071,14 @@ fn browse_and_reconcile_refresh_dynamic_source_metadata_and_preserve_view_on_err
         ok: vec![HostCommand::ProvideSourcePage {
             request_id: Id(999_999_991),
             page: Box::new(SourcePage {
+                revision: None,
                 source_id: "feed".into(),
                 folder_id: Some("folder_a".into()),
                 parent_id: None,
                 title: "Folder A".into(),
                 entries: vec![SourceEntry {
+                    playback_id: None,
+                    details: None,
                     id: "vid_a".into(),
                     name: "Video A".into(),
                     kind: iris_api::SourceEntryKind::Video,
@@ -1288,14 +1299,14 @@ fn thumbnail_cache_refetches_when_cached_binding_dies_and_fences_stale_fetch() {
     // 1. CORE-17: start fetch #1, reset cache, start fetch #2 -> stale fetch #1 completion
     //    must be ignored and must not disturb fetch #2.
     let f1 = cache
-        .begin_widget_fetch(&rig.ctrl, "demo.thumb", resource.clone(), now, |b| {
+        .begin_widget_fetch(&rig.ctrl, "demo.thumb", resource.clone(), now, |b, _| {
             Some(b.to_vec())
         })
         .expect("start fetch 1");
     let res1 = futures::executor::block_on(f1.rx);
     cache.reset();
     let f2 = cache
-        .begin_widget_fetch(&rig.ctrl, "demo.thumb", resource.clone(), now, |b| {
+        .begin_widget_fetch(&rig.ctrl, "demo.thumb", resource.clone(), now, |b, _| {
             Some(b.to_vec())
         })
         .expect("start fetch 2 after reset");
@@ -1421,11 +1432,14 @@ fn dormant_source_summaries_surface_in_browsable_sources_browse_locations_and_wa
         ok: vec![HostCommand::ProvideSourcePage {
             request_id: Id(999_999_991),
             page: Box::new(SourcePage {
+                revision: None,
                 source_id: "6pan".into(),
                 folder_id: None,
                 parent_id: None,
                 title: "6盘".into(),
                 entries: vec![SourceEntry {
+                    playback_id: None,
+                    details: None,
                     id: "/movie.mp4".into(),
                     name: "movie.mp4".into(),
                     kind: iris_api::SourceEntryKind::Video,

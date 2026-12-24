@@ -1,0 +1,37 @@
+{
+  "kind": "flow",
+  "id": "summary",
+  "direction": "column",
+  "gap": 14,
+  "padding": 20,
+  "background": "#12171C",
+  "children": [
+    {
+      "kind": "flow",
+      "direction": "row",
+      "gap": 10,
+      "children": [
+        {"kind": "media_cover", "id": "thumb", "size": 54},
+        {
+          "kind": "flow",
+          "direction": "column",
+          "gap": 8,
+          "children": [
+            {"kind": "text", "bind": "media.title", "foreground": "white", "font_size": 17},
+            {
+              "kind": "flow",
+              "direction": "row",
+              "gap": 10,
+              "children": [
+                {"kind": "text", "bind": "playback.position", "format": "time", "foreground": "accent", "font_size": 12},
+                {"kind": "text", "bind": "playback.duration", "format": "time", "foreground": "muted", "font_size": 12},
+                {"kind": "text", "bind": "media.creator", "foreground": "muted", "font_size": 12}
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {"kind": "timed_text", "id": "words"}
+  ]
+}

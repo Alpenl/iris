@@ -70,6 +70,12 @@ impl Session {
             );
         }
 
+        if let SessionEvent::Audio(track) = event
+            && *track != self.state().audio
+        {
+            // A new audio track needs a new authorization, even if its format is identical.
+            self.set_audio_analysis_mode(super::AudioAnalysisMode::Off);
+        }
         if let SessionEvent::SourceRotation(v) = event {
             self.visual.source_rotation = v.rem_euclid(360) as u16;
         }
@@ -83,6 +89,7 @@ impl Session {
             return;
         }
         if let SessionEvent::Error(code) = event {
+            self.set_audio_analysis_mode(super::AudioAnalysisMode::Off);
             self.fail_current_playback(Some(*code));
             return;
         }
@@ -109,6 +116,16 @@ impl Session {
                     "to": v,
                 }),
             );
+        }
+        if matches!(
+            event,
+            SessionEvent::AudioParameters(_)
+                | SessionEvent::Audio(_)
+                | SessionEvent::Paused(_)
+                | SessionEvent::Ended(_)
+                | SessionEvent::Loaded
+        ) {
+            self.refresh_audio_analysis();
         }
         if matches!(event, SessionEvent::Position(_)) {
             self.update_plugin_chapter();

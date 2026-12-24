@@ -1,6 +1,6 @@
 //! Shared generation monotonicity, event/task scope matching, atomic busy guards,
 //! and bounded per-window executor scope tracking.
-use iris_api::v2::{ErrorCode, Generation, HostEvent, Id};
+use iris_api::v2::{ErrorCode, Generation, HostCommand, HostEvent, Id};
 use iris_base::net::http_client::HttpCancel;
 use std::{
     collections::BTreeMap,
@@ -71,6 +71,18 @@ impl EventScope {
     }
 }
 
+/// Replies whose payload describes the whole media rather than a seek
+/// window. Recheck media, context and owner at each asynchronous hand-off.
+pub(crate) fn media_update(command: &HostCommand) -> bool {
+    matches!(
+        command,
+        HostCommand::SubmitTranslatedSubtitle { .. }
+            | HostCommand::SetTimedText { .. }
+            | HostCommand::UpdateManifest { .. }
+            | HostCommand::UpdateStreamContext { .. }
+    )
+}
+
 /// Single authoritative scope classification for all [`HostEvent`] variants.
 pub(crate) fn event_scope<T>(event: &HostEvent<T>) -> EventScope {
     match event {
@@ -104,13 +116,13 @@ pub(crate) fn event_scope<T>(event: &HostEvent<T>) -> EventScope {
         | HostEvent::WorkbenchRegionRequest { .. }
         | HostEvent::SelectionGranted { .. }
         | HostEvent::AnnotationResult { .. }
+        | HostEvent::MediaOpened { .. }
         | HostEvent::StreamStatus { .. } => EventScope::MediaScoped,
 
         HostEvent::Window { .. }
         | HostEvent::WindowOpened { .. }
         | HostEvent::WindowClosed { .. }
         | HostEvent::Init { .. }
-        | HostEvent::MediaOpened { .. }
         | HostEvent::StateChanged { .. }
         | HostEvent::Tick { .. }
         | HostEvent::SourceResolve { .. }

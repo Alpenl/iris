@@ -3,6 +3,10 @@
     "dial.play": "再生 / 一時停止",
     "dial.seek": "円弧をドラッグして移動",
     "lyrics.open": "歌詞ウィンドウを開く",
-    "lyrics.title": "歌詞"
+    "lyrics.title": "歌詞",
+    "dial.previous": "前へ",
+    "dial.next": "次へ",
+    "dial.mode": "再生モード変更",
+    "dial.volume": "音量"
   }
 }

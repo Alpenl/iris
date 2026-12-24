@@ -33,12 +33,14 @@ impl WindowShell {
         let mut tick_dirty = false;
         let mut stats_refreshed = false;
 
+        if changes.seeked {
+            self.advance_plugin_seek(cx);
+        }
+        // An acknowledged position in the same batch is the new clock anchor.
         if report.clock_changed {
             self.sync_overlay_clock();
         }
         if changes.seeked {
-            self.advance_plugin_seek(cx);
-            self.reconcile_note_jobs(cx);
             let pos = self.playback_view().state().time_pos;
             let seek_out = self.app.broadcast_plugin_seeked(pos, now);
             self.apply_plugin_outcome(seek_out, None, cx);
@@ -57,7 +59,7 @@ impl WindowShell {
         if report.clock_changed || changes.seeked || changes.loaded_or_reconfigured {
             self.step_timed_overlay_frame(cx);
         }
-        if changes.loaded_or_reconfigured || changes.other_session_changed {
+        if changes.seeked || changes.loaded_or_reconfigured || changes.other_session_changed {
             self.reconcile_note_jobs(cx);
         }
         if changes.loaded_or_reconfigured || changes.other_session_changed {

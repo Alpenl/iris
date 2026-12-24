@@ -271,7 +271,9 @@ fn playback_view_current_sub_text_privacy_and_readable_subtitle_revisions() {
     assert!(seek_out.error.is_none());
     let gen_after = app.plugins().generation();
     assert_eq!(gen_after.media, gen_before.media);
-    assert!(gen_after.seek.0 > gen_before.seek.0);
+    assert_eq!(gen_after.seek.0, gen_before.seek.0 + 1);
+    let _ = app.advance_plugin_seek(std::time::Instant::now());
+    assert_eq!(app.plugins().generation(), gen_after);
     assert_eq!(app.subtitle_track_revision(2), rev_initial);
 
     // Reloading subtitle track bumps monotonic `content_revision`.
@@ -662,6 +664,12 @@ fn custom_workbench_is_window_local_preserves_normal_size_and_tears_down_on_faul
     assert_eq!(saved.window_width, Some(1280.0));
     assert_eq!(saved.window_height, Some(800.0));
 
+    use iris_core::player::AudioAnalysisMode;
+    // The existing workbench does not declare a meter. Simulate an existing session
+    // demand directly to check revocation even before the next render.
+    win_a.set_audio_analysis_mode(AudioAnalysisMode::Spectrum);
+    assert_eq!(win_a.playback.session().analysis, AudioAnalysisMode::Off);
+    win_a.playback.session_mut().analysis = AudioAnalysisMode::Spectrum;
     // 6. Direct switch to second custom workbench closes previous auxiliary targets and keeps 1280x800!
     let cinema_prompt = win_a
         .workbench_consent_prompt("example.deep-cinema")
@@ -688,12 +696,15 @@ fn custom_workbench_is_window_local_preserves_normal_size_and_tears_down_on_faul
         Some((1280, 800))
     );
 
+    assert_eq!(win_a.playback.session().analysis, AudioAnalysisMode::Off);
+    win_a.playback.session_mut().analysis = AudioAnalysisMode::Levels;
     // 7. Fatal fault fallback exits cleanly, sets non-blocking fault notice, restores 1280x800,
     //    and preserves shared settings edits made while inside the workbench.
     let _ = win_a.workbench_mut().set_theme_id("nord");
     let fault = win_a
         .fallback_custom_workbench_on_fault("render crash")
         .unwrap();
+    assert_eq!(win_a.playback.session().analysis, AudioAnalysisMode::Off);
     assert_eq!(fault.restore_normal_size, Some((1280, 800)));
     assert!(fault.fault_notice.is_some());
     assert!(win_a.last_workbench_fault_notice().is_some());
@@ -1443,7 +1454,12 @@ fn custom_workbench_bar_drag_auto_cancels_on_playback_stopped_and_media_open() {
     let media_gen = app.plugins().generation().media;
     {
         let wb = app.active_custom_workbench_mut().expect("active workbench");
-        assert!(wb.range.press_bar("seek-bar", 0.4, 120.0, true, media_gen));
+        assert!(wb.range.press_bar(
+            "seek-bar",
+            0.4,
+            Some(crate::RangeScale::Seek(120.0)),
+            media_gen
+        ));
         assert!(wb.has_active_drag());
     }
 
@@ -1459,7 +1475,12 @@ fn custom_workbench_bar_drag_auto_cancels_on_playback_stopped_and_media_open() {
     // `finish_media_open` also cancels `range` bar drag automatically.
     {
         let wb = app.active_custom_workbench_mut().expect("active workbench");
-        assert!(wb.range.press_bar("seek-bar", 0.6, 120.0, true, media_gen));
+        assert!(wb.range.press_bar(
+            "volume",
+            0.6,
+            Some(crate::RangeScale::Volume(100.0)),
+            media_gen
+        ));
         assert!(wb.range.is_dragging());
     }
     app.finish_media_open();

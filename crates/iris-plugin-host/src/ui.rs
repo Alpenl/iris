@@ -15,6 +15,7 @@ pub use panels::{PanelMount, PanelUpdate, TextSession};
 mod slots;
 mod snapshot;
 mod stream_gate;
+mod timed_text;
 use super::{
     hub::{Binding, Catalog, Client, Notice, PluginInfo, PluginStatus},
     package::ValidatedWorkbenchBundle,
@@ -43,6 +44,7 @@ use iris_core::player::PlaybackSnapshotInput;
 pub use overlay_rt::ThumbnailReceiver;
 pub use slots::DirtySlots;
 pub use snapshot::snapshot_from_input;
+pub use timed_text::TimedTextFrame;
 pub type Event = HostEvent<serde_json::Value>;
 use std::{
     cell::RefCell,
@@ -155,6 +157,10 @@ impl WindowSession {
     /// `SetTheme` / `SetPreset` have already been applied to this window's slots).
     pub fn is_synced(&self, plugin: &str) -> bool {
         self.catalog_synced && self.enabled(plugin)
+    }
+
+    pub fn window_id(&self) -> Id {
+        self.client.window_id()
     }
 
     pub fn generation(&self) -> Generation {
@@ -866,6 +872,7 @@ impl WindowSession {
         if let Some(lease) = &self.enhance.timeline {
             owners.insert(lease.owner().to_owned());
         }
+        owners.extend(self.enhance.text.tracks.iter().map(|t| t.owner.clone()));
         if let Some(bank) = &self.enhance.bank {
             if let Ok(guard) = bank.try_lock() {
                 owners.extend(guard.active_owners());

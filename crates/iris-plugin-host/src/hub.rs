@@ -134,6 +134,15 @@ pub struct Binding {
     _lease: Reservation,
 }
 impl Binding {
+    /// A queue command has no source page. Charge its retained summaries to
+    /// the same installation that owns this binding, never a caller-supplied ID.
+    pub fn playlist_budget(&self) -> Result<crate::requests::PlaylistBudget, ErrorCode> {
+        if !self.is_live() {
+            return Err(ErrorCode::StaleHandle);
+        }
+        crate::requests::PlaylistBudget::from_owner(&self._lease)
+    }
+
     pub fn is_live(&self) -> bool {
         !self.revoked.is_cancelled()
     }

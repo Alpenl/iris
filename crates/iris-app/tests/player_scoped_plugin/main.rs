@@ -367,7 +367,12 @@ fn actual_mpv_opens_scoped_video_audio_and_subtitles_then_restores_reference_pol
     let mut events = player.events().unwrap();
     let uri = plugin_uri("demo.mpvscoped", "fixture", "video.y4m");
     player
-        .open_scoped(scoped.clone(), uri, &Settings::default(), 0.)
+        .open_scoped(
+            scoped.clone(),
+            uri,
+            &Settings::default(),
+            Default::default(),
+        )
         .unwrap();
     wait_until(
         Duration::from_secs(8),
@@ -466,7 +471,12 @@ fn real_hls_decode_through_scoped_rewritten_manifest() {
         let mut events = player.events().unwrap();
         let uri = plugin_uri("demo.adaptive", "fixture", name);
         player
-            .open_scoped(scoped.clone(), uri, &Settings::default(), 0.)
+            .open_scoped(
+                scoped.clone(),
+                uri,
+                &Settings::default(),
+                Default::default(),
+            )
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(15);
         let (mut samples, mut sought) = (Vec::<f64>::new(), false);
@@ -673,7 +683,7 @@ fn resolved_media_chapters_survive_real_session_open_scoped_to_loaded() {
             Arc::clone(&scoped),
             plugin_uri("demo.chapters", "fixture", "clip.y4m"),
             &Settings::default(),
-            0.,
+            Default::default(),
         )
         .unwrap();
     assert!(

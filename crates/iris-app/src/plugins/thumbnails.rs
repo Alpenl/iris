@@ -1,13 +1,15 @@
 //! Bounded remote plugin thumbnail cache and quota-cooldown scheduler
 //! owned alongside [`super::PluginController`], shared between `SourcePage`
-//! entries and `Widget::ListItem` thumbnails.
+//! entries, visible playback covers and `Widget::ListItem` thumbnails.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::channel::oneshot::Canceled;
 use iris_api::RemoteResource;
+use iris_api::v2::source::{MediaDetails, PlaylistEntry};
 use iris_api::v2::{Capability, ErrorCode, Generation, Id};
 use iris_base::net::http_client::HttpCancel;
 use iris_core::media_uri::MediaUri;
@@ -23,6 +25,29 @@ pub const QUOTA_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 const MAX_CACHED_REMOTE_THUMBS: usize = 96;
 
 pub type ThumbKey = (String, String);
+
+/// A live cover lookup, derived from an authorized stream or a visible row.
+/// Only its opaque cache key survives the UI frame.
+pub struct CoverRequest<'a> {
+    window: Id,
+    key: ThumbKey,
+    binding: &'a Arc<Binding>,
+    resource: &'a RemoteResource,
+}
+
+impl CoverRequest<'_> {
+    pub fn key(&self) -> &ThumbKey {
+        &self.key
+    }
+}
+
+fn is_cover_key(key: &ThumbKey) -> bool {
+    key.0 == "\0cover"
+}
+
+fn is_directory_key(key: &ThumbKey) -> bool {
+    !is_widget_key(key) && !is_cover_key(key)
+}
 
 /// Monotonically fenced thumbnail fetch key returned inside [`StartedThumbnailFetch`]
 /// and passed back into [`ThumbnailCache::finish_fetch`] / [`ThumbnailCache::finish_widget_fetch`].
@@ -161,8 +186,17 @@ fn with_widget_key<R>(
 }
 
 struct PendingThumbnailFetch {
+    cancel: Option<HttpCancel>,
     fetch_id: u64,
     plugin_id: String,
+}
+
+impl Drop for PendingThumbnailFetch {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.cancel();
+        }
+    }
 }
 
 struct ThumbnailCooldownEntry {
@@ -177,6 +211,7 @@ pub struct ThumbnailCache<T> {
     pending: HashMap<ThumbKey, PendingThumbnailFetch>,
     next_fetch_id: u64,
     cooldown: HashMap<ThumbKey, ThumbnailCooldownEntry>,
+    cover_hash: RandomState,
     source_cancel: HttpCancel,
     widget_cancels: HashMap<String, HttpCancel>,
 }
@@ -189,6 +224,7 @@ impl<T> Default for ThumbnailCache<T> {
             pending: HashMap::new(),
             next_fetch_id: 0,
             cooldown: HashMap::new(),
+            cover_hash: RandomState::new(),
             source_cancel: HttpCancel::default(),
             widget_cancels: HashMap::new(),
         }
@@ -217,10 +253,10 @@ impl<T> ThumbnailCache<T> {
     pub fn reset_source_entries(&mut self) {
         self.source_cancel.cancel();
         self.source_cancel = HttpCancel::default();
-        self.cache.retain(|k, _| is_widget_key(k));
-        self.order.retain(is_widget_key);
-        self.pending.retain(|k, _| is_widget_key(k));
-        self.cooldown.retain(|k, _| is_widget_key(k));
+        self.cache.retain(|k, _| !is_directory_key(k));
+        self.order.retain(|k| !is_directory_key(k));
+        self.pending.retain(|k, _| !is_directory_key(k));
+        self.cooldown.retain(|k, _| !is_directory_key(k));
     }
 
     /// Drops cached entries whose owning plugin `Binding` is no longer live, releasing
@@ -249,7 +285,7 @@ impl<T> ThumbnailCache<T> {
         let had_source_pending = self
             .pending
             .iter()
-            .any(|(k, entry)| !is_widget_key(k) && entry.plugin_id == plugin_id);
+            .any(|(k, entry)| is_directory_key(k) && entry.plugin_id == plugin_id);
         if had_source_pending {
             self.source_cancel.cancel();
             self.source_cancel = HttpCancel::default();
@@ -375,6 +411,7 @@ impl<T> ThumbnailCache<T> {
         self.pending.insert(
             key.clone(),
             PendingThumbnailFetch {
+                cancel: None,
                 fetch_id,
                 plugin_id: plugin_id.clone(),
             },
@@ -414,17 +451,216 @@ impl<T> ThumbnailCache<T> {
             Ok(Ok(result)) => {
                 self.cooldown.remove(&ticket.key);
                 let retained = result.value;
-                let changed = retained.image.is_some();
+                // A failed cover decode is also terminal; the next visible
+                // row can now use this bounded worker slot.
+                let changed = retained.image.is_some() || is_cover_key(&ticket.key);
                 self.insert_lru(ticket.key, binding.clone(), retained);
                 changed
             }
             Ok(Err(ErrorCode::QuotaExceeded | ErrorCode::Backpressure)) => {
-                let owner = pending.map(|p| p.plugin_id);
+                let owner = pending.map(|p| p.plugin_id.clone());
                 self.record_cooldown_for_plugin(ticket.key, owner, now);
                 false
             }
             Ok(Err(_)) | Err(_) => false,
         }
+    }
+
+    pub fn playback_cover<'a>(
+        &self,
+        ctrl: &'a PluginController,
+        index: Option<usize>,
+        privacy_epoch: u64,
+    ) -> Option<CoverRequest<'a>> {
+        let stream = &ctrl.stream;
+        let (binding, source, entry, details) = if let Some(index) = index {
+            let item = stream.playlist.get(index)?;
+            (
+                stream.playlist_binding.as_ref()?,
+                item.source_id.as_str(),
+                item.entry_id.as_str(),
+                item.details.as_ref()?,
+            )
+        } else {
+            let meta = ctrl.active_stream_meta()?;
+            let binding = stream.current_binding()?;
+            if meta.plugin_id.as_deref() != Some(binding.installed.plugin_id.as_str()) {
+                return None;
+            }
+            (
+                binding,
+                meta.source_id.as_deref()?,
+                meta.entry_id.as_deref()?,
+                meta.details.as_ref()?,
+            )
+        };
+        let snapshot = stream.playlist_snapshot.as_deref().filter(|_| {
+            stream
+                .playlist_binding
+                .as_ref()
+                .is_some_and(|b| Arc::ptr_eq(binding, b))
+                && (index.is_some()
+                    || stream
+                        .playlist_current
+                        .and_then(|i| stream.playlist.get(i))
+                        .is_some_and(|row| row.source_id == source && row.entry_id == entry))
+        });
+        self.cover(
+            ctrl,
+            binding,
+            (source, entry),
+            details,
+            snapshot,
+            privacy_epoch,
+        )
+    }
+
+    pub fn queue_cover<'a>(
+        &self,
+        ctrl: &'a PluginController,
+        uri: &MediaUri,
+        item: &'a PlaylistEntry,
+        privacy_epoch: u64,
+    ) -> Option<CoverRequest<'a>> {
+        let MediaUri::Plugin {
+            plugin_id,
+            source_id,
+            entry_id,
+        } = uri
+        else {
+            return None;
+        };
+        if item.source_id != *source_id || item.entry_id != *entry_id {
+            return None;
+        }
+        let binding = ctrl
+            .list()
+            .iter()
+            .find(|p| p.id == *plugin_id && p.enabled)?
+            .binding
+            .as_ref()?;
+        self.cover(
+            ctrl,
+            binding,
+            (source_id, entry_id),
+            item.details.as_ref()?,
+            None,
+            privacy_epoch,
+        )
+    }
+
+    fn cover<'a>(
+        &self,
+        ctrl: &'a PluginController,
+        binding: &'a Arc<Binding>,
+        media: (&str, &str),
+        details: &'a MediaDetails,
+        snapshot: Option<&str>,
+        privacy_epoch: u64,
+    ) -> Option<CoverRequest<'a>> {
+        let resource = details.cover.as_ref()?;
+        let installed = &binding.installed;
+        let window = ctrl.window.cover_window(binding, resource)?;
+        if details.unavailable_reason.is_some()
+            || !ctrl
+                .window
+                .media_sources()
+                .iter()
+                .any(|(pid, _, s)| *pid == installed.plugin_id && s.id == media.0)
+        {
+            return None;
+        }
+        // Keep URLs, headers and grants out of cache keys. A process-local keyed
+        // hash also separates recycled URLs across provider or privacy changes.
+        let fingerprint = self.cover_hash.hash_one((
+            window,
+            (&installed.installation_id, installed.digest),
+            media,
+            details.cover_revision.as_deref().or(snapshot),
+            160u32,
+            (&resource.url, &resource.headers, resource.origin_grant),
+            ctrl.generation().context,
+            privacy_epoch,
+        ));
+        Some(CoverRequest {
+            window,
+            key: ("\0cover".into(), format!("{fingerprint:016x}")),
+            binding,
+            resource,
+        })
+    }
+
+    pub fn cached_cover(&self, request: &CoverRequest<'_>) -> Option<&T> {
+        self.cache
+            .get(&request.key)
+            .filter(|entry| entry.binding.is_live() && Arc::ptr_eq(&entry.binding, request.binding))
+            .and_then(|entry| entry.retained.image.as_ref())
+    }
+
+    /// The caller unions all rendered surfaces before releasing offscreen demand.
+    pub fn retain_covers(&mut self, visible: &HashSet<ThumbKey>) {
+        let keep = |key: &ThumbKey| !is_cover_key(key) || visible.contains(key);
+        self.pending.retain(|key, _| keep(key));
+        self.cooldown.retain(|key, _| keep(key));
+        self.cache.retain(|key, _| keep(key));
+        self.order.retain(keep);
+    }
+
+    pub fn begin_cover_fetch(
+        &mut self,
+        ctrl: &PluginController,
+        request: CoverRequest<'_>,
+        now: Instant,
+        decode: impl FnOnce(&[u8], &mut dyn FnMut(u64) -> bool) -> Option<T> + Send + 'static,
+    ) -> Option<StartedThumbnailFetch<T>>
+    where
+        T: Send + 'static,
+    {
+        let CoverRequest {
+            window,
+            key,
+            binding,
+            resource,
+        } = request;
+        if self.has_live_cached(&key, binding)
+            || !self.can_start(&key, now)
+            || ctrl.window.cover_window(binding, resource) != Some(window)
+        {
+            return None;
+        }
+        let plugin_id = &binding.installed.plugin_id;
+        let cancel = HttpCancel::default();
+        let spawned = ctrl.window().spawn_thumbnail_fetch(
+            plugin_id,
+            binding.clone(),
+            resource.clone(),
+            &cancel,
+            decode,
+        );
+        let started = self.register_spawned_fetch(
+            plugin_id.clone(),
+            Id(0),
+            binding.clone(),
+            key,
+            now,
+            spawned,
+        )?;
+        self.pending.get_mut(started.key.thumb_key())?.cancel = Some(cancel);
+        Some(started)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn finish_cover_fetch(
+        &mut self,
+        current: Option<&CoverRequest<'_>>,
+        binding: &Arc<Binding>,
+        ticket: ThumbnailFetchKey,
+        outcome: Result<Result<BackgroundResult<RetainedThumbnail<T>>, ErrorCode>, Canceled>,
+        now: Instant,
+    ) -> bool {
+        let valid = current.is_some_and(|r| r.key == ticket.key && Arc::ptr_eq(binding, r.binding))
+            && binding.is_live();
+        self.apply_fetch_completion(binding, ticket, valid, outcome, now)
     }
 
     pub fn cached(&self, ctrl: &PluginController, uri: &MediaUri) -> Option<&T> {
@@ -475,7 +711,7 @@ impl<T> ThumbnailCache<T> {
         ctrl: &PluginController,
         uri: &MediaUri,
         now: Instant,
-        decode: impl FnOnce(&[u8]) -> Option<T> + Send + 'static,
+        decode: impl FnOnce(&[u8], &mut dyn FnMut(u64) -> bool) -> Option<T> + Send + 'static,
     ) -> Option<StartedThumbnailFetch<T>>
     where
         T: Send + 'static,
@@ -591,7 +827,7 @@ impl<T> ThumbnailCache<T> {
         plugin_id: &str,
         resource: RemoteResource,
         now: Instant,
-        decode: impl FnOnce(&[u8]) -> Option<T> + Send + 'static,
+        decode: impl FnOnce(&[u8], &mut dyn FnMut(u64) -> bool) -> Option<T> + Send + 'static,
     ) -> Option<StartedThumbnailFetch<T>>
     where
         T: Send + 'static,
@@ -720,6 +956,7 @@ mod tests {
         cache.pending.insert(
             src_key.clone(),
             PendingThumbnailFetch {
+                cancel: None,
                 fetch_id: 1,
                 plugin_id: "demo.a".into(),
             },
@@ -727,6 +964,7 @@ mod tests {
         cache.pending.insert(
             w_key.clone(),
             PendingThumbnailFetch {
+                cancel: None,
                 fetch_id: 2,
                 plugin_id: "demo.a".into(),
             },
@@ -734,6 +972,7 @@ mod tests {
         cache.pending.insert(
             w_key_other.clone(),
             PendingThumbnailFetch {
+                cancel: None,
                 fetch_id: 3,
                 plugin_id: "demo.b".into(),
             },
@@ -767,6 +1006,7 @@ mod tests {
         cache.pending.insert(
             src_key.clone(),
             PendingThumbnailFetch {
+                cancel: None,
                 fetch_id: 4,
                 plugin_id: "demo.a".into(),
             },
@@ -838,6 +1078,7 @@ mod tests {
         cache.pending.insert(
             key.clone(),
             PendingThumbnailFetch {
+                cancel: None,
                 fetch_id: id1,
                 plugin_id: "demo.src".into(),
             },
@@ -851,6 +1092,7 @@ mod tests {
         cache.pending.insert(
             key.clone(),
             PendingThumbnailFetch {
+                cancel: None,
                 fetch_id: id2,
                 plugin_id: "demo.src".into(),
             },

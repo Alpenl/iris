@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use iris_api::v2::ErrorCode;
+use iris_core::catalog::{PlayQueue, QueueItem};
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::store::{
@@ -17,6 +18,13 @@ use crate::plugins::{
     should_record_progress,
 };
 use crate::state_util::CoalescingJobSlot;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueReplaceError {
+    Stale,
+    Empty,
+    Store(QueueStoreError),
+}
 
 /// Background `records.tsv` flush intent emitted by [`CatalogController`].
 ///
@@ -225,6 +233,8 @@ impl CatalogController {
         if private == self.queue_before_privacy.is_some() {
             return false;
         }
+        // Visit grants must never outlive the privacy context that admitted them.
+        self.queue_metadata.clear();
         // The history store uses the same privacy gate as queue snapshots.
         // Restore it immediately when leaving privacy mode unless the still-playing
         // item itself was opened privately (`current_media_private`).
@@ -232,14 +242,45 @@ impl CatalogController {
             .suppress_playback_progress(private || self.current_media_private);
         if private {
             self.queue_before_privacy = Some(self.queue.clone());
+            self.queue.invalidate_rows();
         } else if let Some(queue) = self.queue_before_privacy.take() {
-            self.queue = queue;
+            self.queue.replace(queue);
             // Previous / Next must not reinsert a private cut-in or playlist.
             self.queue_played.clear();
             self.queue_return = None;
             self.play_source = None;
+            self.selected_source = None;
         }
         true
+    }
+
+    /// Validate and persist a single candidate before changing any live navigation state.
+    pub fn replace_queue_checked(
+        &mut self,
+        expected: u64,
+        items: Vec<QueueItem>,
+    ) -> Result<usize, QueueReplaceError> {
+        if self.queue.revision() != expected {
+            return Err(QueueReplaceError::Stale);
+        }
+        let mut next = PlayQueue::new();
+        let count = next.extend(items);
+        if count == 0 {
+            return Err(QueueReplaceError::Empty);
+        }
+        next.set_order(self.queue.order());
+        let private = self.queue_before_privacy.is_some();
+        self.queue_store
+            .sync_replacement(&next, private)
+            .map_err(QueueReplaceError::Store)?;
+        if !private {
+            self.jobs.flush.queue_error = None;
+        }
+        self.queue.replace(next);
+        self.queue_metadata.clear();
+        self.queue_played.clear();
+        self.queue_return = None;
+        Ok(count)
     }
 
     /// Keep unsaved edits visible until a successful save or a return to the saved queue.
@@ -315,6 +356,11 @@ impl CatalogController {
             .is_none_or(|uri| !self.queue.contains(uri))
         {
             self.queue_return = None;
+        }
+        if self.queue_return.is_none()
+            && self.selected_source.as_ref().map(|s| &s.uri) != current_uri.as_ref()
+        {
+            self.selected_source = None;
         }
         self.store.suppress_playback_progress(privacy_mode);
         if privacy_mode {

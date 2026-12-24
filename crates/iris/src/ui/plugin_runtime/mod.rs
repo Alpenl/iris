@@ -50,6 +50,7 @@ pub(in crate::ui) struct PluginUiState {
     pub(in crate::ui) overlay_wake: Option<gpui::Task<()>>,
     pub(super) glyphs: overlay::GlyphCache,
     pub(super) thumbnails: ThumbnailCache<Arc<RenderImage>>,
+    covers: std::cell::RefCell<thumbnails::CoverFrames>,
     pub(in crate::ui) inline_svgs: super::plugin_ui::InlineSvgCache,
     pub(super) marker_page: usize,
     pub(super) marker_page_gen: u64,
@@ -199,9 +200,9 @@ impl WindowShell {
             .retain(|id, _| self.app.plugins().is_browse_pending(*id));
         if out
             .effects
-            .contains(&iris_app::PluginSideEffect::ResetThumbnails)
+            .contains(&iris_app::PluginSideEffect::ResetSourceThumbnails)
         {
-            self.plugin_ui.thumbnails.reset();
+            self.plugin_ui.thumbnails.reset_source_entries();
         }
     }
 

@@ -104,8 +104,28 @@ pub(crate) fn view_hint(code: &str) -> &'static str {
             "use `item.*` bindings only inside `list.item` or `grid.item`"
         }
         "button_seek_absolute" => "use a `range` bound to `playback.position` for seeking",
+        "button_set_volume" | "invalid_range_shape" => {
+            "use a bar `range` bound to `playback.volume` with action `set_volume`"
+        }
         "invalid_range_binding" | "invalid_range_action" => {
-            "a `range` must bind `playback.position` with action `seek_absolute`"
+            "pair `playback.position` with `seek_absolute` or `playback.volume` with `set_volume`"
+        }
+        "invalid_playback_format" => {
+            "omit `format` or use `plain`, `time` for playback.duration, or `percent` for playback.volume"
+        }
+        "playback_control_context" => {
+            "place the control outside repeated items in the main view or a component"
+        }
+        "playlist_context" => "declare a single `playback_list` in the main view",
+        "cover_size" => "choose a `media_cover` size between 16 and 160 logical pixels",
+        "playback_node_context" => {
+            "move this playback node to a flow outside item templates, canvases and regions"
+        }
+        "media_view_context" => {
+            "use each timed text or audio view once per main or auxiliary layout, outside item templates"
+        }
+        "playback_api_version" => {
+            "raise `api_version` in plugin.json or remove the new playback controls"
         }
         "invalid_geometry" => {
             "use finite, positive sizes/radii/steps and a non-zero arc `sweep_deg`"
@@ -204,7 +224,7 @@ pub(crate) fn manifest_hint(field: &str) -> &'static str {
 fn scope_json(scope: &DerivedWorkbenchScope) -> Value {
     json!({
         "bindings": scope.bindings.iter().map(|b| b.as_str()).collect::<Vec<_>>(),
-        "actions": scope.actions.iter().filter_map(|a| serde_json::to_value(a).ok()).collect::<Vec<_>>(),
+        "actions": scope.actions.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
         "auxiliary_targets": scope.auxiliary_targets,
         "region_ids": scope.region_ids,
         "slot_accepts": scope.slot_accepts,
@@ -230,13 +250,8 @@ impl ScopeUnion {
     pub(crate) fn add(&mut self, file: &str, scope: &DerivedWorkbenchScope, report: &mut Report) {
         self.bindings
             .extend(scope.bindings.iter().map(|b| b.as_str().to_owned()));
-        self.actions.extend(
-            scope
-                .actions
-                .iter()
-                .filter_map(|a| serde_json::to_value(a).ok())
-                .filter_map(|v| v.as_str().map(str::to_owned)),
-        );
+        self.actions
+            .extend(scope.actions.iter().map(|a| a.as_str().to_owned()));
         self.auxiliary_targets
             .extend(scope.auxiliary_targets.iter().cloned());
         for region_id in &scope.region_ids {

@@ -7,10 +7,11 @@ use gpui::{
     AppContext, Context, InteractiveElement, ParentElement, PathPromptOptions,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
-use iris_core::media_uri::MediaUri;
+use iris_app::sidebar_pages::PlaylistRowKey;
 
 pub(in crate::ui::sidebar) struct QueueDrag {
     item: QueueItem,
+    row: MediaUri,
     window: u64,
     epoch: u64,
 }
@@ -32,16 +33,19 @@ impl gpui::Render for QueueDrag {
 pub(in crate::ui::sidebar) fn draggable(
     row: gpui::Stateful<gpui::Div>,
     item: QueueItem,
+    row_uri: &MediaUri,
     m: &WindowShell,
 ) -> gpui::Stateful<gpui::Div> {
     let drag = QueueDrag {
         item,
+        row: row_uri.clone(),
         window: m.window_id,
         epoch: m.app.privacy_epoch(),
     };
     row.on_drag(drag, |data, _, _, cx| {
         cx.new(|_| QueueDrag {
             item: data.item.clone(),
+            row: data.row.clone(),
             window: data.window,
             epoch: data.epoch,
         })
@@ -51,7 +55,7 @@ pub(in crate::ui::sidebar) fn draggable(
 pub(in crate::ui) fn drop_zone(
     row: gpui::Stateful<gpui::Div>,
     model: &gpui::Entity<WindowShell>,
-    before: Option<MediaUri>,
+    before: Option<PlaylistRowKey>,
     t: ThemeTokens,
 ) -> gpui::Stateful<gpui::Div> {
     let anchor = before.clone();
@@ -73,7 +77,7 @@ pub(in crate::ui) fn drop_zone(
                     && this.window_id == drag.window
                     && this.app.privacy_epoch() == drag.epoch
                 {
-                    this.add_queue_items(vec![drag.item.clone()], before.as_ref(), cx);
+                    this.add_queue_items(QueueInput::Catalog(drag), before.as_ref(), cx);
                 }
             },
         ))
@@ -84,6 +88,13 @@ use iris_app::{
     load_playlist_from_path, resolve_queue_paths,
 };
 use iris_core::catalog::QueueItem;
+use iris_core::media_uri::MediaUri;
+
+enum QueueInput<'a> {
+    Catalog(&'a QueueDrag),
+    Paths(Vec<QueueItem>),
+}
+
 use iris_core::playlist::{PlaylistError, count_exportable_m3u8, is_playlist_path};
 
 use iris_core::store::QueueStoreError;
@@ -175,7 +186,7 @@ impl WindowShell {
     pub(in crate::ui) fn queue_dropped_paths(
         &mut self,
         paths: &gpui::ExternalPaths,
-        before: Option<MediaUri>,
+        before: Option<PlaylistRowKey>,
         cx: &mut Context<Self>,
     ) {
         if !self.has_active_modal() {
@@ -186,7 +197,7 @@ impl WindowShell {
     fn queue_paths(
         &mut self,
         paths: Vec<std::path::PathBuf>,
-        before: Option<MediaUri>,
+        before: Option<PlaylistRowKey>,
         cx: &mut Context<Self>,
     ) {
         let epoch = self.app.privacy_epoch();
@@ -197,7 +208,7 @@ impl WindowShell {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.app.privacy_epoch() == epoch {
-                    this.add_queue_items(items, before.as_ref(), cx);
+                    this.add_queue_items(QueueInput::Paths(items), before.as_ref(), cx);
                 }
             });
         })
@@ -206,14 +217,29 @@ impl WindowShell {
 
     fn add_queue_items(
         &mut self,
-        items: Vec<QueueItem>,
-        before: Option<&MediaUri>,
+        input: QueueInput<'_>,
+        before: Option<&PlaylistRowKey>,
         cx: &mut Context<Self>,
     ) {
         let idle = self.playback_view().current_media_uri().is_none() && !self.media_load_pending();
+        if before.is_some_and(|key| !self.app.playlist_view().matches_row(key)) {
+            return;
+        }
+        let anchor = before.map(PlaylistRowKey::uri);
         let queue = self.catalog().queue();
-        let queued = !items.is_empty() && items.iter().all(|i| queue.position_of(&i.uri).is_some());
-        let (added, auto_open) = self.app.insert_queue_items(items, before, idle);
+        let queued = match &input {
+            QueueInput::Catalog(drag) => queue.position_of(&drag.item.uri).is_some(),
+            QueueInput::Paths(items) => {
+                !items.is_empty() && items.iter().all(|i| queue.position_of(&i.uri).is_some())
+            }
+        };
+        let (added, auto_open) = match input {
+            QueueInput::Catalog(drag) => {
+                self.app
+                    .insert_catalog_queue_item(drag.item.clone(), &drag.row, anchor, idle)
+            }
+            QueueInput::Paths(items) => self.app.insert_queue_items(items, anchor, idle),
+        };
         if added > 0 {
             self.broadcast_queue_changed_now(None, cx);
         }

@@ -3,16 +3,14 @@
 //! virtual scrollbar drag coordination.
 
 use gpui::{Context, KeyDownEvent, MouseButton, MouseMoveEvent, ScrollStrategy, Window, point, px};
+use iris_app::sidebar_pages::PlaylistEdit;
 use iris_app::{ActiveSource, DirRow};
 use iris_core::catalog::SidebarMode;
 
 use super::WindowShell;
 use super::kit::list_row::scrollbar_offset_for_pointer;
 use super::kit::text_field::TextFieldKind;
-use super::sidebar::{
-    PlaylistFocusTarget, PlaylistNavKey, clamp_playlist_focus, initial_playlist_focus,
-    step_playlist_focus,
-};
+use super::sidebar::{PlaylistNavKey, initial_playlist_focus, step_playlist_focus};
 use super::state::{
     ActiveOverlayLayer, BrowsePage, BuiltinDialog, OverlayStackSnapshot, ScrollbarDrag,
     ScrollbarTarget, settings_keys,
@@ -567,9 +565,10 @@ impl WindowShell {
             SidebarMode::Playlist => {
                 let next = {
                     let view = self.app.playlist_view();
-                    initial_playlist_focus(&view, self.catalog_ui.playlist_focus)
+                    initial_playlist_focus(&view, self.focused_playlist_target(&view))
                 };
-                self.catalog_ui.playlist_focus = next;
+                self.catalog_ui.playlist_focus =
+                    next.and_then(|target| target.key(&self.app.playlist_view()));
                 if let Some(target) = next {
                     self.scroll_playlist_to_target(target, ScrollStrategy::Center);
                 }
@@ -641,12 +640,12 @@ impl WindowShell {
     fn move_playlist_focus(&mut self, nav_key: PlaylistNavKey, cx: &mut Context<Self>) {
         let Some(next) = ({
             let view = self.app.playlist_view();
-            step_playlist_focus(&view, self.catalog_ui.playlist_focus, nav_key)
+            step_playlist_focus(&view, self.focused_playlist_target(&view), nav_key)
         }) else {
             self.catalog_ui.playlist_focus = None;
             return;
         };
-        self.catalog_ui.playlist_focus = Some(next);
+        self.catalog_ui.playlist_focus = next.key(&self.app.playlist_view());
         self.scroll_playlist_to_target(next, ScrollStrategy::Nearest);
         self.notify_ui(cx);
     }
@@ -739,45 +738,27 @@ impl WindowShell {
                         self.move_playlist_focus(PlaylistNavKey::End, cx);
                         true
                     }
-                    "enter" => {
-                        let action = {
-                            let view = self.app.playlist_view();
-                            let target =
-                                clamp_playlist_focus(&view, self.catalog_ui.playlist_focus)
-                                    .or_else(|| initial_playlist_focus(&view, None));
-                            match target {
-                                Some(PlaylistFocusTarget::Queue(qix)) => Some(Ok(qix)),
-                                Some(PlaylistFocusTarget::Source(six)) => {
-                                    view.source_row(six).map(Err)
-                                }
-                                None => None,
-                            }
-                        };
-                        match action {
-                            Some(Ok(qix)) => self.play_queue_row(qix, cx),
-                            Some(Err(row)) => self.open_playlist_target(row.target, row.title, cx),
-                            None => {}
-                        }
-                        true
-                    }
-                    "backspace" | "delete" => {
-                        let target = {
-                            let view = self.app.playlist_view();
-                            clamp_playlist_focus(&view, self.catalog_ui.playlist_focus)
-                        };
-                        if let Some(PlaylistFocusTarget::Queue(qix)) = target {
-                            self.app.remove_queue_at(qix);
-                            let next = {
-                                let next_view = self.app.playlist_view();
-                                clamp_playlist_focus(
-                                    &next_view,
-                                    Some(PlaylistFocusTarget::Queue(qix)),
-                                )
-                                .or_else(|| initial_playlist_focus(&next_view, None))
+                    "enter" | "backspace" | "delete" => {
+                        if self
+                            .focused_playlist_target(&self.app.playlist_view())
+                            .is_some()
+                            && let Some(row) = self.catalog_ui.playlist_focus.clone()
+                        {
+                            let edit = if key == "enter" {
+                                PlaylistEdit::Play
+                            } else {
+                                PlaylistEdit::Remove
                             };
-                            self.catalog_ui.playlist_focus = next;
-                            self.broadcast_queue_changed_now(Some(window), cx);
-                            self.notify_ui(cx);
+                            if self.activate_playlist_row(&row, edit, cx)
+                                && edit == PlaylistEdit::Remove
+                            {
+                                let view = self.app.playlist_view();
+                                self.catalog_ui.playlist_focus = view
+                                    .row_key(row.row())
+                                    .or_else(|| initial_playlist_focus(&view, None)?.key(&view));
+                                self.broadcast_queue_changed_now(Some(window), cx);
+                                self.notify_ui(cx);
+                            }
                         }
                         true
                     }

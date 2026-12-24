@@ -56,6 +56,13 @@ pub use workbench_view::{
 pub const PROTOCOL_VERSION: u32 = 2;
 /// Canonical plugin interface version decoupled from host application version.
 pub const PLUGIN_API_VERSION: &str = "0.1.4";
+
+/// First manifest version supporting source playback extensions.
+pub const PLAYBACK_API: ApiVersion = ApiVersion {
+    major: 0,
+    minor: 1,
+    patch: 3,
+};
 /// Maximum byte size for a declarative workbench view JSON document (matches host `MESSAGE_LIMIT`).
 pub const VIEW_JSON_LIMIT: usize = v2::MESSAGE_LIMIT;
 /// Maximum byte size for a packaged locale catalog JSON document (matches host `MESSAGE_LIMIT`).

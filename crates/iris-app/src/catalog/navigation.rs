@@ -14,10 +14,10 @@ use iris_core::media_uri::MediaUri;
 use iris_core::player::RemoteMediaRequest;
 use iris_core::settings::Settings;
 
-use super::CatalogController;
+use super::{CatalogController, ReturnSource};
 use crate::plugins::{
     ActiveSource, PluginBatchOutcome, PluginContext, PluginController, PluginPlaylistStep,
-    ResolveEntryParams, SessionPort, SourceBrowseParams, remote_search_query,
+    SessionPort, SourceBrowseParams, remote_search_query,
 };
 use crate::state_util::IndexedStep;
 
@@ -521,30 +521,80 @@ impl CatalogController {
         (added, auto_open)
     }
 
-    pub fn extend_queue_from_catalog(&mut self) -> usize {
-        self.queue.extend_catalog(self.cache.items())
+    pub(crate) fn insert_queue_items(
+        &mut self,
+        items: Vec<QueueItem>,
+        before: Option<&MediaUri>,
+        idle: bool,
+    ) -> (usize, Option<QueueItem>) {
+        // Resolve the drop anchor after path resolution. Never insert at a stale row number.
+        let start = self.queue.len();
+        let at = match before {
+            Some(uri) => match self.queue.position_of(uri) {
+                Some(ix) => ix,
+                None => return (0, None),
+            },
+            None => start,
+        };
+        let (added, first) = self.extend_queue_with_idle_check(items, idle);
+        if at < start {
+            for offset in 0..added {
+                self.place_queue_before(start + offset, at + offset);
+            }
+        }
+        (added, first)
+    }
+
+    pub fn extend_queue_from_catalog(&mut self, plugins: &PluginController) -> usize {
+        if self.active_source.is_local() {
+            return self.queue.extend_catalog(self.cache.items());
+        }
+        let start = self.queue.len();
+        for row in self.cache.items() {
+            if let Some(item) = QueueItem::from_catalog_item(row)
+                && !self.queue.contains(&item.uri)
+                && let Ok(entry) = crate::plugins::QueuedSourceEntry::from_native(
+                    plugins,
+                    row.row_uri(),
+                    &item.uri,
+                )
+                && self.queue.push(item)
+            {
+                self.queue_metadata.insert(row.uri.clone(), entry);
+            }
+        }
+        self.queue.len() - start
     }
 
     pub fn replace_queue_from_entries(&mut self, entries: &[Entry]) {
         self.queue.replace_from_entries(entries);
         self.queue_return = None;
         self.queue_played.clear();
+        self.queue_metadata.clear();
     }
 
     pub fn remove_queue_uri(&mut self, uri: &MediaUri) -> bool {
         let removed = self.queue.remove(uri);
+        if removed {
+            self.queue_metadata.remove(uri);
+        }
         if removed && self.queue.is_empty() {
             self.queue_return = None;
             self.queue_played.clear();
+            self.queue_metadata.clear();
         }
         removed
     }
 
     pub fn remove_queue_at(&mut self, index: usize) -> Option<QueueItem> {
         let removed = self.queue.remove_at(index);
+        if let Some(item) = &removed {
+            self.queue_metadata.remove(&item.uri);
+        }
         if removed.is_some() && self.queue.is_empty() {
             self.queue_return = None;
             self.queue_played.clear();
+            self.queue_metadata.clear();
         }
         removed
     }
@@ -553,14 +603,80 @@ impl CatalogController {
         self.queue.clear();
         self.queue_return = None;
         self.queue_played.clear();
+        self.queue_metadata.clear();
     }
 
     pub fn move_queue_item(&mut self, from: usize, to: usize) -> bool {
         self.queue.move_item(from, to)
     }
 
+    /// Place the item immediately before an anchor in both the base list and this round.
+    /// Used by drops onto a queue row and by Previous restoring a consumed item.
+    pub(crate) fn place_queue_before(&mut self, from: usize, before: usize) {
+        if let Some(order) = self.queue.shuffle_order()
+            && let Some(source) = order.iter().position(|&ix| ix == from)
+            && let Some(target) = order.iter().position(|&ix| ix == before)
+        {
+            self.queue
+                .move_slot(source, target - usize::from(source < target));
+        }
+        self.queue
+            .move_item(from, before - usize::from(from < before));
+    }
+
     pub fn insert_queue_next(&mut self, current: Option<&MediaUri>, item: QueueItem) -> usize {
-        self.queue.insert_next(current, item)
+        let queue_cursor = current.filter(|uri| self.is_queue_active(Some(uri)));
+        self.queue.insert_next(queue_cursor, item)
+    }
+
+    pub fn move_queue_slot(&mut self, from: usize, to: usize) -> bool {
+        self.queue.move_slot(from, to)
+    }
+
+    pub(crate) fn invalidate_playlist_rows(&mut self) {
+        self.queue.invalidate_rows();
+    }
+
+    pub(crate) fn play_source_revision(&self) -> u64 {
+        self.play_source_revision
+    }
+
+    pub(crate) fn play_source_shuffle(&self) -> &crate::state_util::ShufflePlan {
+        self.play_source
+            .as_ref()
+            .map_or(&self.catalog_shuffle, |src| &src.shuffle)
+    }
+
+    pub fn select_playlist_source(&mut self, uri: MediaUri) {
+        self.queue_return = None;
+        self.selected_source = Some(crate::plugins::SelectedSource { uri, row: None });
+    }
+
+    pub(super) fn catalog_row_uri<'a>(&'a self, uri: &'a MediaUri) -> &'a MediaUri {
+        self.selected_source
+            .as_ref()
+            .filter(|selected| &selected.uri == uri)
+            .and_then(|selected| selected.row.as_deref())
+            .unwrap_or(uri)
+    }
+
+    pub(crate) fn confirm_stream_item(&mut self, item: crate::plugins::ConfirmedStreamItem) {
+        use crate::plugins::ConfirmedStreamItem;
+
+        match item {
+            ConfirmedStreamItem::Source(selected) => {
+                self.queue_return = None;
+                self.selected_source = Some(selected);
+            }
+            ConfirmedStreamItem::Queue if self.queue_return.is_none() => {
+                self.selected_source = None
+            }
+            ConfirmedStreamItem::Queue => {}
+        }
+    }
+
+    pub fn is_queue_interruption(&self, uri: &MediaUri) -> bool {
+        self.queue_return.is_some() && self.queue.owns_or_anchored(uri)
     }
 
     pub fn queue_order(&self) -> QueueOrder {
@@ -578,7 +694,12 @@ impl CatalogController {
     /// Returns `true` when the persisted `PlayQueue` owns or anchors the active media item
     /// (or when idle with a non-empty queue).
     pub fn is_queue_active(&self, current: Option<&MediaUri>) -> bool {
-        !self.queue.is_empty() && current.is_none_or(|u| self.queue.owns_or_anchored(u))
+        !self.queue.is_empty()
+            && current.is_none_or(|u| {
+                (self.queue_return.is_some()
+                    || self.selected_source.as_ref().is_none_or(|s| &s.uri != u))
+                    && self.queue.owns_or_anchored(u)
+            })
     }
 
     pub fn can_step_media(
@@ -592,10 +713,11 @@ impl CatalogController {
                 && current.is_some_and(|u| self.queue.contains(u))
             {
                 return self.queue.len() > 1
-                    || ret.plugin_next.is_some()
-                    || self.can_step_non_queue_source(plugins, Some(&ret.anchor), delta);
+                    || self.can_return(plugins, ret)
+                        && !matches!(ret.source, ReturnSource::Standalone)
+                        && self.can_step_non_queue_source(plugins, Some(&ret.anchor), delta);
             }
-            if current.is_some_and(|u| !self.queue.is_empty() && !self.queue.owns_or_anchored(u)) {
+            if current.is_some() && !self.queue.is_empty() && !self.is_queue_active(current) {
                 return true;
             }
         }
@@ -617,12 +739,13 @@ impl CatalogController {
         current: Option<&MediaUri>,
         delta: isize,
     ) -> bool {
-        let in_source = current.is_some_and(|u| {
-            self.play_source
-                .as_ref()
-                .is_some_and(|src| src.slice().len() > 1 && src.positions.contains_key(u))
-        });
-        self.cache.playable_count > 1 || in_source || plugins.can_step_playlist(current, delta)
+        if plugins.playlist_position(current).is_some() {
+            return plugins.can_step_playlist(current, delta);
+        }
+        if let Some((_, items, Some(_))) = self.play_source_view(current) {
+            return items.len() > 1;
+        }
+        self.cache.playable_count > 1
     }
 
     /// Unified `Prev` / `Next` navigation: steps `PlayQueue` first when active,
@@ -636,11 +759,7 @@ impl CatalogController {
         opts: StepOptions,
         now: Instant,
     ) -> StepAction {
-        let StepOptions {
-            delta,
-            wrap,
-            shuffle,
-        } = opts;
+        let StepOptions { delta, wrap, .. } = opts;
         if let Some(action) = self.step_queue_cut_in(plugins, player, settings, current, opts, now)
         {
             return action;
@@ -661,29 +780,43 @@ impl CatalogController {
             };
         }
 
-        let cur_ix = current.and_then(|u| self.uri_slots().get(u)?.playable_pos);
-        // The view no longer holds the current item (the user browsed elsewhere): keep
-        // following the list playback was started from.
-        let source_ix = match (cur_ix, current, &self.play_source) {
-            (None, Some(u), Some(src)) if src.slice().len() > 1 => src.positions.get(u).copied(),
-            _ => None,
-        };
-        let catalog_has_siblings =
-            (self.cache.playable_indices.len() > 1 && cur_ix.is_some()) || source_ix.is_some();
-        let playlist_step = (!catalog_has_siblings || plugins.playlist().len() > 1)
-            .then(|| {
-                self.with_plugin_parts(|store, active_source| {
-                    let ctx = PluginContext {
-                        player,
-                        store,
-                        settings,
-                        active_source,
-                        ownership: None,
-                    };
-                    plugins.step_playlist(ctx, current, delta, wrap, shuffle, now)
-                })
-            })
-            .flatten();
+        self.step_source(plugins, player, settings, current, opts, now)
+    }
+
+    fn step_source<P: SessionPort>(
+        &mut self,
+        plugins: &mut PluginController,
+        player: &mut P,
+        settings: &Settings,
+        current: Option<&MediaUri>,
+        opts: StepOptions,
+        now: Instant,
+    ) -> StepAction {
+        let StepOptions {
+            delta,
+            wrap,
+            shuffle,
+        } = opts;
+        let cur_ix =
+            current.and_then(|u| self.uri_slots().get(self.catalog_row_uri(u))?.playable_pos);
+        // The playback list owns its round even if the browser still shows this URI.
+        let source_ix = current.and_then(|u| {
+            self.play_source
+                .as_ref()?
+                .positions
+                .get(self.catalog_row_uri(u))
+                .copied()
+        });
+        let playlist_step = self.with_plugin_parts(|store, active_source| {
+            let ctx = PluginContext {
+                player,
+                store,
+                settings,
+                active_source,
+                ownership: None,
+            };
+            plugins.step_playlist(ctx, current, delta, wrap, shuffle, now)
+        });
         if let Some(step) = playlist_step {
             return match step {
                 PluginPlaylistStep::Outcome(out) => StepAction::PluginPlaylist(out),
@@ -736,41 +869,107 @@ impl CatalogController {
         {
             return None;
         }
-        let (plugin_anchor, plugin_next) = match plugins.playlist_position(Some(anchor)) {
-            Some((pid, ix)) => {
-                let cur_entry = plugins
-                    .playlist()
-                    .get(ix)
-                    .cloned()
-                    .map(|e| (pid.to_owned(), e));
-                let next_entry = plugins
-                    .playlist()
-                    .get(ix + 1)
-                    .cloned()
-                    .map(|e| (pid.to_owned(), e));
-                (cur_entry, next_entry)
+        let source = if let Some((_, index)) = plugins.playlist_position(Some(anchor)) {
+            ReturnSource::Plugin {
+                revision: plugins.playlist_revision(),
+                index,
             }
-            None => (None, None),
-        };
-        let anchor_title = plugin_anchor
+        } else if self
+            .play_source
             .as_ref()
-            .map(|(_, e)| e.title.clone())
-            .or_else(|| {
-                self.play_source.as_ref().and_then(|src| {
-                    src.positions
-                        .get(anchor)
-                        .and_then(|&ix| src.slice().get(ix))
-                        .map(|it| it.name.clone())
-                })
-            })
-            .or_else(|| self.store.recent_title(anchor).map(str::to_owned));
+            .is_some_and(|src| src.positions.contains_key(self.catalog_row_uri(anchor)))
+        {
+            ReturnSource::Catalog {
+                revision: self.play_source_revision,
+            }
+        } else {
+            ReturnSource::Standalone
+        };
+        let anchor_title = self.store.recent_title(anchor).map(str::to_owned);
         Some(super::QueueReturn {
             anchor: anchor.clone(),
             anchor_title,
-            plugin_anchor,
-            plugin_next,
+            source,
             played_base: self.queue_played.len(),
         })
+    }
+
+    fn can_return(&self, plugins: &PluginController, back: &super::QueueReturn) -> bool {
+        match back.source {
+            ReturnSource::Plugin { revision, index } => {
+                plugins.playlist_revision() == revision
+                    && plugins
+                        .playlist_position(Some(&back.anchor))
+                        .is_some_and(|(_, ix)| ix == index)
+            }
+            ReturnSource::Catalog { revision } => {
+                self.play_source_revision == revision
+                    && self.play_source.as_ref().is_some_and(|src| {
+                        src.positions
+                            .contains_key(self.catalog_row_uri(&back.anchor))
+                    })
+            }
+            ReturnSource::Standalone => true,
+        }
+    }
+
+    fn resume_source<P: SessionPort>(
+        &mut self,
+        plugins: &mut PluginController,
+        player: &mut P,
+        settings: &Settings,
+        back: super::QueueReturn,
+        opts: StepOptions,
+        now: Instant,
+    ) -> StepAction {
+        if !self.can_return(plugins, &back) {
+            return StepAction::EndOfList;
+        }
+        if opts.delta > 0 {
+            if matches!(back.source, ReturnSource::Standalone) {
+                return StepAction::EndOfList;
+            }
+            let action = self.step_source(plugins, player, settings, Some(&back.anchor), opts, now);
+            // A one-item source wraps to its anchor, never to the last cut-in item.
+            if !matches!(action, StepAction::ReplayCurrent) {
+                return action;
+            }
+        }
+        if self
+            .selected_source
+            .as_ref()
+            .is_none_or(|s| s.uri != back.anchor)
+        {
+            self.select_playlist_source(back.anchor.clone());
+        }
+        match back.source {
+            ReturnSource::Plugin { index, .. } => {
+                let out = self.with_plugin_parts(|store, active_source| {
+                    let ctx = PluginContext {
+                        player,
+                        store,
+                        settings,
+                        active_source,
+                        ownership: None,
+                    };
+                    plugins.resolve_playlist_occurrence(ctx, index, now)
+                });
+                StepAction::PluginPlaylist(out)
+            }
+            ReturnSource::Catalog { .. } => self
+                .play_source
+                .as_ref()
+                .and_then(|src| {
+                    src.slice()
+                        .get(*src.positions.get(self.catalog_row_uri(&back.anchor))?)
+                })
+                .cloned()
+                .map_or(StepAction::EndOfList, StepAction::OpenCatalogItem),
+            ReturnSource::Standalone => StepAction::OpenMediaUri {
+                uri: back.anchor,
+                title: back.anchor_title,
+            },
+        }
     }
 
     /// 插队: `Next` on a source item plays the queue first, consuming each queued item it
@@ -789,7 +988,7 @@ impl CatalogController {
     ) -> Option<StepAction> {
         let delta = opts.delta;
         let cur = current?;
-        let in_queue = self.queue.contains(cur);
+        let in_queue = self.queue.owns_or_anchored(cur);
         if self.queue_return.is_some() && !in_queue {
             // The user opened something else since: the hand-back point is stale.
             self.queue_return = None;
@@ -804,14 +1003,20 @@ impl CatalogController {
             if self.queue_played.len() > played_base
                 && let Some(prev) = self.queue_played.pop()
             {
-                self.queue.insert_at(ix, prev.clone());
+                let restored = self.queue.insert_at(ix, prev.clone());
+                if let Some(current) = self.queue.position_of(cur) {
+                    self.place_queue_before(restored, current);
+                }
                 return Some(StepAction::OpenMediaUri {
                     uri: prev.uri,
                     title: Some(prev.title),
                 });
             }
-            if ix > 0
-                && let Some(prev) = self.queue.get(ix - 1).cloned()
+            if self
+                .queue
+                .first_for_step(1)
+                .is_some_and(|first| &first.uri != cur)
+                && let Some(prev) = self.queue.step_with_order(cur, -1, false).cloned()
             {
                 return Some(StepAction::OpenMediaUri {
                     uri: prev.uri,
@@ -821,54 +1026,28 @@ impl CatalogController {
             // At the start of the cut-in queue: return to the source anchor while leaving
             // `self.queue` intact so a subsequent `Next` re-enters the queue cleanly.
             let back = self.queue_return.take()?;
-            if let Some((pid, entry)) = back.plugin_anchor {
-                let out = self.with_plugin_parts(|store, active_source| {
-                    let ctx = PluginContext {
-                        player: &mut *player,
-                        store,
-                        settings,
-                        active_source,
-                        ownership: None,
-                    };
-                    plugins.resolve_entry(
-                        ctx,
-                        ResolveEntryParams {
-                            plugin_id: &pid,
-                            source_id: &entry.source_id,
-                            entry_id: &entry.entry_id,
-                            title: Some(entry.title.clone()),
-                            variant: None,
-                        },
-                        now,
-                    )
-                });
-                return Some(StepAction::PluginPlaylist(out));
-            }
-            if let Some(src) = &self.play_source
-                && let Some(&pos) = src.positions.get(&back.anchor)
-                && let Some(item) = src.slice().get(pos).cloned()
-            {
-                return Some(StepAction::OpenCatalogItem(item));
-            }
-            return Some(StepAction::OpenMediaUri {
-                uri: back.anchor,
-                title: back.anchor_title,
-            });
+            return Some(self.resume_source(plugins, player, settings, back, opts, now));
         }
         if self.queue_return.is_none() {
-            if self.queue.is_empty() || self.queue.owns_or_anchored(cur) {
+            if self.queue.is_empty() || self.is_queue_active(current) {
                 return None;
             }
             self.queue_return = self.build_queue_return(plugins, cur);
-            let head = self.queue.items().first()?.clone();
+            let head = self.queue.first_for_step(1)?.clone();
             return Some(StepAction::OpenMediaUri {
                 uri: head.uri,
                 title: Some(head.title),
             });
         }
         // Playing a queued item that cut in: consume it, then the next queued one.
-        let ix = self.queue.position_of(cur)?;
-        if let Some(done) = self.queue.remove_at(ix) {
+        let next = self
+            .queue
+            .step_with_order(cur, 1, true)
+            .filter(|item| &item.uri != cur)
+            .cloned();
+        if let Some(ix) = self.queue.position_of(cur)
+            && let Some(done) = self.queue.remove_at(ix)
+        {
             if let Some(pos) = self.queue_played.iter().position(|q| q.uri == done.uri) {
                 self.queue_played.remove(pos);
                 if let Some(ret) = self.queue_return.as_mut()
@@ -879,49 +1058,23 @@ impl CatalogController {
             }
             self.queue_played.push(done);
             if self.queue_played.len() > super::QUEUE_PLAYED_CAP {
-                self.queue_played.remove(0);
+                let expired = self.queue_played.remove(0);
+                if !self.queue.contains(&expired.uri) {
+                    self.queue_metadata.remove(&expired.uri);
+                }
                 if let Some(ret) = self.queue_return.as_mut() {
                     ret.played_base = ret.played_base.saturating_sub(1);
                 }
             }
         }
-        if let Some(next) = self
-            .queue
-            .items()
-            .get(ix)
-            .or_else(|| self.queue.items().first())
-            .cloned()
-        {
+        if let Some(next) = next {
             return Some(StepAction::OpenMediaUri {
                 uri: next.uri,
                 title: Some(next.title),
             });
         }
         let back = self.queue_return.take()?;
-        if let Some((pid, entry)) = back.plugin_next {
-            let out = self.with_plugin_parts(|store, active_source| {
-                let ctx = PluginContext {
-                    player: &mut *player,
-                    store,
-                    settings,
-                    active_source,
-                    ownership: None,
-                };
-                plugins.resolve_entry(
-                    ctx,
-                    ResolveEntryParams {
-                        plugin_id: &pid,
-                        source_id: &entry.source_id,
-                        entry_id: &entry.entry_id,
-                        title: Some(entry.title.clone()),
-                        variant: None,
-                    },
-                    now,
-                )
-            });
-            return Some(StepAction::PluginPlaylist(out));
-        }
-        Some(self.step(plugins, player, settings, Some(&back.anchor), opts, now))
+        Some(self.resume_source(plugins, player, settings, back, opts, now))
     }
 
     /// Source item playback returns to after the queue that cut in runs out.
@@ -933,11 +1086,14 @@ impl CatalogController {
     /// row from the playlist page hands back to the source afterwards.
     pub fn begin_queue_cut_in(&mut self, plugins: &PluginController, anchor: Option<&MediaUri>) {
         match anchor {
-            Some(a) if !self.queue.contains(a) => {
+            Some(a) if !self.is_queue_active(Some(a)) => {
                 self.queue_return = self.build_queue_return(plugins, a);
             }
             Some(_) => {}
             None => self.queue_return = None,
+        }
+        if self.queue_return.is_none() {
+            self.selected_source = None;
         }
     }
 
@@ -947,7 +1103,7 @@ impl CatalogController {
         uri: Option<&MediaUri>,
     ) -> Option<(&str, &[CatalogItem], Option<usize>)> {
         let src = self.play_source.as_ref()?;
-        let pos = uri.and_then(|u| src.positions.get(u).copied());
+        let pos = uri.and_then(|u| src.positions.get(self.catalog_row_uri(u)).copied());
         Some((src.title.as_str(), src.slice(), pos))
     }
 

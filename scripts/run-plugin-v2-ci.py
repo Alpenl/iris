@@ -269,6 +269,22 @@ def _build_examples_and_contracts(zig_dir: Path, contracts_dir: Path) -> tuple[P
         return c_fut.result(), rust_fut.result()
 
 
+def example_archives(directory: Path) -> list[Path]:
+    """Use the current example manifests for CI staging, receipts and archive checks."""
+    archives = []
+    for manifest in sorted((ROOT / "examples/plugins").glob("*/plugin.json")):
+        name = json.loads(manifest.read_text(encoding="utf-8"))["id"]
+        if not re.fullmatch(r"example\.[a-z0-9-]+", name) or name != f"example.{manifest.parent.name}":
+            raise ValueError(f"{manifest}: invalid example package identifier")
+        archive = directory / f"{name}.irisplugin"
+        if not archive.is_file():
+            raise FileNotFoundError(archive)
+        archives.append(archive)
+    if not archives:
+        raise RuntimeError("No example plugins found")
+    return archives
+
+
 def build_fixtures_bundle(output_dir: Path):
     """Build architecture-independent Wasm example and contract fixtures once (e.g. on Linux CI)."""
     c_guest, rust_guest = _build_examples_and_contracts(ROOT / "target/v2-ci", ROOT / "target/v2-contracts")
@@ -278,10 +294,7 @@ def build_fixtures_bundle(output_dir: Path):
         shutil.rmtree(output_dir)
     examples_out.mkdir(parents=True, exist_ok=True)
     contracts_out.mkdir(parents=True, exist_ok=True)
-    built_examples = sorted((ROOT / "target/plugin-v2/examples").glob("*.irisplugin"))
-    if not built_examples:
-        raise RuntimeError("No built example packages found in target/plugin-v2/examples")
-    for pkg in built_examples:
+    for pkg in example_archives(ROOT / "target/plugin-v2/examples"):
         shutil.copy2(pkg, examples_out / pkg.name)
     shutil.copy2(c_guest, contracts_out / "contract-c.wasm")
     shutil.copy2(rust_guest, contracts_out / "iris_v2_contract_guest.wasm")
@@ -316,6 +329,10 @@ MANUAL_TESTS = {
         "scripts/test-plugin-v2-playback.py --ffmpeg <ffmpeg>",
     ("iris-app", "player_scoped_plugin", "sustained_4k_scoped_transport"):
         "scripts/test-plugin-v2-transport.py --ffmpeg <ffmpeg> --ffprobe <ffprobe>",
+    ("iris-core", "lib", "player::audio::tests::headless_audio_analysis_probe"):
+        "IRIS_AUDIO_PROBE_FIXTURE=$PWD/target/v2-contracts/adaptive/reference.mp4 "
+        "cargo test --locked -p iris-core --lib headless_audio_analysis_probe -- --ignored --nocapture "
+        "(use an absolute fixture path, see docs/plugin-design-review/audio-analysis.md)",
     ("iris-core", "lib", "player::relay::tests::bench::loopback_relay_synthetic_throughput_baseline"):
         "relay benchmark",
     ("iris-plugin-host", "lib", "stream::tests::bench::loopback_relay_synthetic_throughput_baseline"):
@@ -411,12 +428,7 @@ def run_workspace_v2_tests(
         raise SystemExit(f"Official packages missing in {resolved_official_dir}")
 
     if evidence is not None:
-        examples = []
-        for manifest in sorted((ROOT / "examples/plugins").glob("*/plugin.json")):
-            name = json.loads(manifest.read_text(encoding="utf-8"))["id"]
-            if not re.fullmatch(r"example\.[a-z0-9-]+", name):
-                raise ValueError("Invalid example package identifier")
-            examples.append(examples_dir / f"{name}.irisplugin")
+        examples = example_archives(examples_dir)
         fixtures = {p.name: evidence.watch(p) for p in (guides, webdav, c_guest, rust_guest, *examples)}
         # --ignored --list inspects every workspace harness, not just the five suites.
         for (crate, target), binary in sorted(bins.items()):
@@ -559,9 +571,8 @@ def check_archives(iris: Path, examples: Path, official: Path, env: dict[str, st
                     raise RuntimeError(f"{path.name}: inconsistent {name} verdict: {report}")
         print(f"Archive {path.name}: host, SDK and CLI agree (valid={valid})", flush=True)
 
-    for manifest in sorted((ROOT / "examples/plugins").glob("*/plugin.json")):
-        plugin_id = json.loads(manifest.read_text(encoding="utf-8"))["id"]
-        check(examples / f"{plugin_id}.irisplugin")
+    for example in example_archives(examples):
+        check(example)
     for package in json.loads((ROOT / "Resources/Plugins/index.json").read_text())["packages"]:
         check(official / package["file"], bundled=True)
 
@@ -573,6 +584,8 @@ def check_archives(iris: Path, examples: Path, official: Path, env: dict[str, st
             ("component-opt-in", "watch-stats", {"subscribe_events": []}),
             ("component-version", "watch-stats", {"api_version": "0.1.1"}),
             ("component-overlay", "watch-stats", {"permissions": ["ui_status", "ui_sidebar"]}),
+            ("playback-version", "amber-dial", {"api_version": "0.1.2"}),
+            ("desk-version", "playback-desk", {"api_version": "0.1.2"}),
             ("dangling", "amber-dial", {"settings_command_id": "missing"}),
             ("permissions", "subtitle-translator", {"permissions": ["subtitle_translate", "net_http"]}),
             ("budget", "watch-stats", {"settings_command_id": "cmd0",
@@ -586,6 +599,23 @@ def check_archives(iris: Path, examples: Path, official: Path, env: dict[str, st
                         data = json.dumps({**json.loads(data), **changes}).encode()
                     out.writestr(entry, data)
             check(bad, valid=False)
+
+        # The same API declaration admits a plain view, but not host playback surfaces.
+        with zipfile.ZipFile(examples / "example.playback-desk.irisplugin") as source:
+            for label, node, valid in (
+                ("plain", {"kind": "text", "bind": "media.title"}, True),
+                ("queue", {"kind": "playback_list", "id": "queue"}, False),
+                ("levels", {"kind": "audio_levels", "id": "meter"}, False),
+                ("timed-text", {"kind": "timed_text", "id": "words"}, False),
+            ):
+                archive = Path(folder) / f"scope-{label}.irisplugin"
+                manifest = json.loads(source.read("plugin.json"))
+                manifest.pop("locales", None)
+                manifest.update(api_version="0.1.2", workbench={"view": "assets/main.json"})
+                with zipfile.ZipFile(archive, "w") as out:
+                    out.writestr("plugin.json", json.dumps(manifest))
+                    out.writestr("assets/main.json", json.dumps({"kind": "flow", "children": [node]}))
+                check(archive, valid=valid)
 
         # Run the same malformed component through all three author/install paths.
         view = "assets/watch-tools.json"

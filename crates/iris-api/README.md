@@ -8,4 +8,6 @@ See the [content panel guide](https://github.com/Alpenl/iris/blob/main/docs/PLUG
 
 Plugin authors normally use [`iris-plugin-sdk`](https://crates.io/crates/iris-plugin-sdk), which re-exports this crate as `iris_plugin_sdk::api`.
 
+The playback contract separates source row identity, playable media identity and playlist position. API 0.1.3 also adds optional media details, explicit start intent, timed text and host-rendered audio views. See the [playback guide](https://github.com/Alpenl/iris/blob/main/docs/PLUGIN_PLAYBACK.md).
+
 Licensed under MIT or Apache-2.0, at your option.

@@ -22,6 +22,7 @@
 | 能力 | 最低清单接口 |
 | --- | --- |
 | [工作台工具组件](PLUGIN_COMPONENTS.md)和字幕选路 | `0.1.2` |
+| [工作台播放控件、同步文本与音频分析](PLUGIN_PLAYBACK.md) | `0.1.3` |
 | [内容面板](PLUGIN_CONTENT.md)（富文本、集合、多行输入 `TextArea`、附件） | `0.1.3` |
 | [停靠面板与文档](PLUGIN_PANELS.md)（`DockPanel`、`Document`）、[Markdown 和学习工具](PLUGIN_STUDY.md)、规则命令 `ApplyAutoRule` | `0.1.4` |
 
@@ -42,6 +43,21 @@
 [工作台组件](PLUGIN_COMPONENTS.md)需要清单最低接口 `0.1.2`、协议 2 和 ABI 2。已发布的静态槽无需改写。要加入动态控件，在本包清单明示 `component_use`、Wasm 入口及本包命令，需要 HUD 时另声明 `ui_overlay`。未订阅的旧包不会收到新事件。仅提升 Cargo 依赖不会启动动态使用。
 
 升级到 Rust 包 `0.2.0` 时检查 `HostEvent::ComponentUse`、`HostEvent::ComponentCommand`、`HostCommand::ComponentResult` 和 `HostCommand::ComponentState` 的穷举匹配。使用视图校验 API 的工具改用 `WorkbenchRole` 按主视图、辅助窗和清单的 `component_role()` 校验。使用期、状态修订和宿主确认的区别见[作者指南](PLUGIN_COMPONENTS.md)。需要兼容旧宿主的独立工作台仍可保留原静态槽。新工具包必须如实声明最低版本。
+
+## 工作台播放控制
+
+使用[新播放读数或控件](PLUGINS.md#工作台播放控制)的包需声明满足门槛的 `api_version`。主视图、辅助窗和组件都由宿主与 SDK 校验。只使用原播放、定位与组件能力的包保持原有最低版本。升级 Rust 依赖时，需要补齐 `ViewBinding`、`ViewAction` 的穷举匹配。清单协议和 ABI 保持 2。
+
+[播放相关字段与示例](PLUGIN_PLAYBACK.md)也要求清单接口 `0.1.3`。升级到 Rust 包 `0.4.0` 时，使用 SDK 构造器或在结构体字面量中显式补齐以下可选字段。未使用的新选项设为 `None`，空版本列表使用 `Vec::new()`。更新 `ViewNode`、`HostCommand` 等枚举的穷举匹配。旧清单不能借由直接发送 JSON 使用新能力。
+
+| 类型 | Rust 新字段 |
+| --- | --- |
+| `SourceEntry` 和 `SourcePage` | 条目的 `playback_id`、`details` 与页面的 `revision` |
+| `PlaylistEntry` | `details`、`variants` |
+| `ResolvedMedia` | `details`、`playlist_index`、`default_start` |
+| `HostCommand::OpenSourceEntry` | `start`。也可使用 `ui::playback::open_with_start` |
+
+已发布的 Iris v0.0.60 只支持到 `0.1.2`。请用候选宿主检查新的示例包。保留旧清单的包须继续验证其声明的最低宿主、候选宿主和原地升级。
 
 ## 升级已有项目
 

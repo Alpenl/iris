@@ -1217,6 +1217,74 @@ def concentric_dial_fixture(session, package):
     return fixture
 
 
+def dial_volume(session):
+    # The mpv property uses a cubic gain curve. Assert the player's displayed percentage.
+    return float(re.search(r"\bvol=(\S+)", reply(session, "state"))[1])
+
+
+def check_dial_transport(session, movie):
+    """Use the main workbench's painted buttons and slider against a real player."""
+    def button(action):
+        def read():
+            rows = json.loads(reply(session, "workbench-subtitle"))["buttons"]
+            return next((b["bounds"] for b in rows if b["action"] == action
+                         and not b["in_slot"] and not b["disabled"] and b["bounds"]), None)
+        return wait(read, bool, f"active {action} button")
+
+    # Three siblings distinguish forward and backward even when navigation wraps.
+    clips = session.private_dir / "dial-media"
+    clips.mkdir()
+    for name in ("a.mp4", "b.mp4", "c.mp4"):
+        shutil.copyfile(movie, clips / name)
+    session.open_and_wait(clips / "b.mp4")
+    wait(session.query_ui_line, lambda line: " rows=4 " in line, "three clips and parent directory")
+    for action, name in (("open_next", "c.mp4"), ("open_previous", "b.mp4")):
+        click(session, button(action))
+        wait(lambda: session.media_is_ready(clips / name), bool, f"{action} to {name}")
+    check(session.pause_playback(), "pause after previous")
+    wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "paused on b.mp4")
+
+    for mode in ("next", "repeat_all", "loop", "shuffle", "pause"):
+        click(session, button("cycle_playback_mode"))
+        wait(lambda: reply(session, "state"), lambda s: f" on_eof={mode} " in s, f"mode {mode}")
+
+    def drag(command, ratio):
+        bar, = wait(lambda: json.loads(reply(session, "workbench-subtitle"))["volume_bars"],
+                    lambda bars: len(bars) == 1 and bars[0] and bars[0]["w"] > 0, "volume bar")
+        x, y = bar["x"] + bar["w"] * ratio, bar["y"] + bar["h"] / 2
+        check(reply(session, f"{command} {x:.3f} {y:.3f}") != "failed", command)
+
+    before = number(session, "time-pos")
+    volume = dial_volume(session)
+    for command, ratio in (("drag-start", 0.25), ("drag-move", 0.75)):
+        drag(command, ratio)
+        check(abs(dial_volume(session) - volume) < 0.1, "volume preview changed the player")
+    drag("drag-end", 0.5)
+    landed = wait(lambda: dial_volume(session), lambda v: abs(v - 50) <= 1, "volume release at 50%")
+    key(session, "left")
+    stepped = wait(lambda: dial_volume(session), lambda v: abs(v - (landed - 5)) < 0.1, "one volume step")
+    for expected in ("yes", "no"):
+        click(session, button("toggle_mute"))
+        wait(lambda: session.get_prop("mute"), lambda v: v == expected, f"mute {expected}")
+    check(abs(number(session, "time-pos") - before) < 0.3, "volume controls changed position")
+
+    # These default shortcuts reach the same step() as Next/Previous media keys.
+    # The harness exercises GPUI dispatch here. The OS media bridge needs separate testing.
+    shortcuts = []
+    for stroke, name in (("pagedown", "c.mp4"), ("pageup", "b.mp4")):
+        key(session, stroke)
+        wait(lambda: session.media_is_ready(clips / name), bool, f"{stroke} to {name}")
+        check(session.pause_playback(), f"pause {name}")
+        wait(lambda: session.get_prop("pause"), lambda p: p == "yes", f"paused on {name}")
+        position = number(session, "time-pos")
+        current = dial_volume(session)
+        check(abs(current - stepped) < 0.1, f"{stroke} changed volume to {current}")
+        check(" on_eof=pause " in reply(session, "state"), f"{stroke} changed playback mode")
+        check(position is not None and 0 <= position < 2, f"unexpected start of {name}: {position}")
+        shortcuts.append(dict(key=stroke, clip=name, time_pos=position, volume=current))
+    return stepped, shortcuts
+
+
 def check_workbench_dial(session, package, movie):
     """Exercise the installed declarative arc through GPUI, with a paused real mpv session."""
     plugin = ui["read_plugin_manifest"](package)["id"]
@@ -1266,6 +1334,9 @@ def check_workbench_dial(session, package, movie):
     wait(lambda: json.loads(reply(session, "windows")),
          lambda ws: len(ws) == 1 and ws[0]["id"] == primary, "primary survives")
     focus_window(session, primary)
+    if plugin == "example.amber-dial":
+        volume, shortcuts = check_dial_transport(session, movie)
+        check(dial()[:2] == (seeks, -1), "transport controls dispatched a seek")
     before = position()
     # Use the same ordered input path for both gestures. A Win32 click only
     # acknowledges posting, so its move/up could arrive during the next drag.
@@ -1286,12 +1357,14 @@ def check_workbench_dial(session, package, movie):
     # away and back must not turn this into a global playback shortcut.
     key(session, "right")
     wait(position, lambda p: abs(p - (landed + 5)) < 0.4, "one keyboard step")
-    check(dial()[0] == seeks + 2, "right arrow did not dispatch exactly once")
+    dispatched = dial()[0] - seeks
+    check(dispatched == 2, f"right arrow expected 2 cumulative seeks, got {dispatched}")
     key(session, "tab")
     key(session, "shift-tab")
     key(session, "left")
     wait(position, lambda p: abs(p - landed) < 0.4, "slider focus restored")
-    check(dial()[0] == seeks + 3, "left arrow did not dispatch exactly once")
+    dispatched = dial()[0] - seeks
+    check(dispatched == 3, f"left arrow expected 3 cumulative seeks, got {dispatched}")
     for expected in ("no", "yes"):
         key(session, "space")
         wait(lambda: session.get_prop("pause"), lambda value: value == expected, "focused dial shortcut")
@@ -1333,6 +1406,10 @@ def check_workbench_dial(session, package, movie):
               "uia_set_value": target if sys.platform == "win32" else None,
               "cancelled": ["escape", "resize", "exit"]}
     if plugin == "example.amber-dial":
+        report["shortcut_navigation"] = shortcuts
+        report["volume_after_exit"] = dial_volume(session)
+        check(abs(report["volume_after_exit"] - volume) < 0.1, "seeking or leaving workbench changed volume")
+        check(" on_eof=pause " in reply(session, "state"), "leaving workbench changed playback mode")
         fixture = concentric_dial_fixture(session, package)
         session.install_dev_plugin(fixture, expected_plugin_id=fixture.stem)
         count, _, cx, cy, r, start, sweep = open_dial(fixture.stem)
@@ -2044,6 +2121,174 @@ def check_tool_capacity(session, examples, buttons, movie):
                 narrow=narrow, narrow_window=narrow_window, before=before, after=after)
 
 
+def check_playback_desk(binary, examples):
+    """Use the native control path and a muted, disposable profile. No media text in reports."""
+    profile = tempfile.TemporaryDirectory(prefix="iris-playback-")
+    with profile as folder:
+        (Path(folder) / "settings.conf").write_text(
+            "muted=true\nvolume=0\nauto_update=off\n", encoding="utf-8")
+        with IrisHarnessSession(binary, profile=profile) as session:
+            show_test_window(session)
+            layout = "example.playback-desk"
+            for plugin in ("example.virtual-audio", layout):
+                session.install_dev_plugin(examples / (plugin + ".irisplugin"), expected_plugin_id=plugin)
+            reply(session, f"workbench open {layout}")
+            wait(lambda: reply(session, "workbench"), lambda v: v == "- true 1", "playback consent")
+            key(session, "enter")
+            wait(lambda: reply(session, "workbench"), lambda v: v == f"{layout} false 1", "playback desk")
+
+            def document():
+                return json.loads(reply(session, "workbench-subtitle"))
+
+            def view(page):
+                marker = {"sources": "source", "catalog": "select", "selection": "play-group",
+                          "album": "mute", "course": "subtitles", "queue": "order"}[page]
+                wait(document, lambda v: v["page"] == page and any(
+                    b["id"] == marker and b["bounds"] for b in v["buttons"]), f"painted {page}")
+
+            def metrics():
+                return json.loads(reply(session, "workbench-playback"))
+
+            def press(name, index=0):
+                def bounds():
+                    hits = [b["bounds"] for b in document()["buttons"]
+                            if b["id"] == name and b["bounds"] and not b["disabled"]]
+                    return hits[index] if len(hits) > index else None
+                click(session, wait(bounds, bool, f"visible playback button {name}"))
+
+            analysis = {}
+            fixture = os.environ.get("IRIS_AUDIO_PROBE_FIXTURE")
+            if fixture:
+                # Reuse the HLS reference clip for an actual six-band reading.
+                # Record deltas only. CPU and render counts are observations, not thresholds.
+                usage = runpy.run_path(str(SCRIPTS / "benchmark-plugin-v2.py"))["sample_process_metrics"]
+                check(session.get_prop("mute") == "yes" and number(session, "volume") == 0,
+                      "expected isolated muted reference playback")
+                session.open_and_wait(Path(fixture).resolve())
+                session.resize(920, 660)
+                # Video opens the layout's viewport page.
+                view("course")
+                press("nav-album")
+                view("album")
+                if session.get_prop("pause") == "yes":
+                    press("play")
+                wait(lambda: number(session, "time-pos"), lambda t: t and t > 0.2, "reference playback")
+
+                def measure(stage, mode):
+                    status = wait(metrics, lambda v: v["analysis"] == mode and
+                                  v["sample"] == (mode != "Off") and v["spectrum"] == (mode == "Spectrum"),
+                                  f"reference {stage}")
+                    start = number(session, "time-pos")
+                    renders = session.query_ui_json()["renders"]
+                    _, _, cpu = usage(session.proc)
+                    then = time.monotonic()
+                    time.sleep(0.6)
+                    elapsed = time.monotonic() - then
+                    rss, _, after = usage(session.proc)
+                    advanced = number(session, "time-pos") - start
+                    check(advanced > 0, f"stalled reference during {stage}")
+                    analysis[stage] = dict(mode=mode, bands=status["spectrum"],
+                                           renders=session.query_ui_json()["renders"] - renders,
+                                           wall_s=elapsed, playback_s=advanced, rss_bytes=rss,
+                                           cpu_s=None if cpu is None or after is None else after - cpu)
+
+                measure("unapproved", "Off")
+                press("levels")
+                measure("levels", "Levels")
+                press("spectrum")
+                measure("spectrum", "Spectrum")
+                press("nav-course")
+                view("course")
+                measure("hidden", "Off")
+                press("back")
+                view("album")
+                wait(metrics, lambda v: v["spectrum"], "visible spectrum resumes")
+                press("spectrum")
+                wait(metrics, lambda v: v["authorized"] == "Off" and not v["sample"], "analysis revoked")
+                press("back")
+                view("course")
+                press("back")
+
+            view("sources")
+            press("source")
+            view("catalog")
+            press("select")
+            view("selection")
+            check(session.get_prop("mute") == "yes" and number(session, "volume") == 0,
+                  "expected isolated muted player")
+            press("play-group")
+            view("album")
+            initial = wait(metrics, lambda v: v.get("size") == 4 and v["source"] == 0 and v["rows"] == 2,
+                           "confirmed source occurrence and timed text")
+            check(initial["variant"] == 0 and not initial["sample"] and initial["analysis"] == "Off",
+                  "unapproved sampling or missing stream feedback")
+            wait(lambda: number(session, "time-pos"), lambda t: t and t >= 0.15, "running audio track")
+            # The 8 kHz fixture supports per-channel levels only. A spectrum requires >=12 kHz.
+            check(session.pause_playback(), "pause before granting analysis")
+            wait(lambda: session.get_prop("pause"), lambda v: v == "yes", "paused audio")
+            press("levels")
+            granted = wait(metrics, lambda v: v["authorized"] == "Levels", "current-track consent")
+            check(granted["analysis"] == "Off" and not granted["sample"], "sampling while paused")
+            press("play")
+            sample = wait(metrics, lambda v: v["analysis"] == "Levels" and v["sample"],
+                          "real authorized channel level")
+            check(not sample["spectrum"], "unsupported spectrum on low rate fixture")
+            check(session.pause_playback(), "pause short calibration fixture")
+            wait(metrics, lambda v: v["analysis"] == "Off" and not v["sample"], "stop analysis on pause")
+            press("nav-course")
+            view("course")
+            wait(metrics, lambda v: v["translation"], "translation visible")
+            press("hide-translation")
+            wait(metrics, lambda v: not v["translation"], "translation hidden")
+            press("show-translation")
+            wait(metrics, lambda v: v["translation"], "translation restored")
+            press("segment-1")
+            landed = wait(metrics, lambda v: v["active"] == 1, "re-anchor to confirmed native position")
+            check(landed["seeks"] == initial["seeks"] + 1, "segment activated more than once")
+            check(abs(number(session, "time-pos") - 1.5) < 0.25, "timed text seek")
+            press("version")
+            wait(lambda: reply(session, "state"), lambda s: "popover=Some(Variants)" in s,
+                 "native version menu")
+            wait(lambda: interaction(session), lambda s: s["overlay_focus"], "version menu focus")
+            key(session, "end")
+            key(session, "enter")
+            switched = wait(metrics, lambda v: v["source"] == 0 and v["variant"] == 1 and v["rows"] == 2,
+                            "confirmed alternative version")
+            check(session.get_prop("pause") == "yes", "switch resumed paused playback")
+            wait(lambda: number(session, "time-pos"), lambda t: t is not None and abs(t - 1.5) < 0.25,
+                 "same position after version switch")
+            check(switched["authorized"] == "Off", "variant inherited analysis grant")
+            for page in ("album", "selection", "catalog"):
+                press("back")
+                view(page)
+            press("add", 2)
+            wait(metrics, lambda v: v["queued"] == 1 and v["source"] == 0, "queue next")
+            press("nav-queue")
+            view("queue")
+            press("next")
+            cut = wait(metrics, lambda v: v["queue"] == 0 and v["source"] == -1 and v["variant"] == 0, "queue interruption")
+            check(cut["authorized"] == "Off" and not cut["sample"], "new track inherited consent")
+            key(session, "pagedown")
+            resumed = wait(metrics, lambda v: v["queue"] == -1 and v["source"] == 1 and v["queued"] == 0 and v["variant"] == 0,
+                           "resume the interrupted source via the native shortcut")
+            check(session.pause_playback(), "pause resumed item")
+            wait(lambda: session.get_prop("pause"), lambda v: v == "yes", "pause before layout change")
+            before = number(session, "time-pos")
+            session.resize(620, 590)
+            press("nav-course")
+            view("course")
+            press("notes")
+            wait(metrics, lambda v: v["views"] == 2, "independent auxiliary transcript")
+            reply(session, "workbench exit")
+            wait(lambda: reply(session, "workbench"), lambda v: v.startswith("- false"), "native controls")
+            check(session.get_prop("pause") == "yes" and abs(number(session, "time-pos") - before) < 0.3,
+                  "leaving playback layout replaced the current stream")
+            return dict(source_size=initial["size"], sample=sample["sample"], seek_count=1,
+                        version=switched["variant"], paused_after_switch=True, analysis=analysis,
+                        order=[initial["source"], "queue", resumed["source"]],
+                        queue_size=cut["queued"], auxiliary=True, retained=True)
+
+
 def check_workbench_suite(binary, examples, movie, output=None):
     """Run the desktop contracts in fresh profiles. Preserve only structured observations."""
     results = {}
@@ -2055,6 +2300,8 @@ def check_workbench_suite(binary, examples, movie, output=None):
             make_movie(clip, "color=c=red:")
 
         def exercise(case):
+            if case == "playback-desk":
+                return check_playback_desk(binary, examples)
             if case == "recovery":
                 return check_startup_recovery(binary)
             elif case == "lifecycle":
@@ -2082,7 +2329,7 @@ def check_workbench_suite(binary, examples, movie, output=None):
 
         failures = []
         cases = ("recovery", "lifecycle", "components", "amber-dial", "amber-dial-marks",
-                 "deep-cinema", "subtitle", "windows")
+                 "deep-cinema", "subtitle", "windows", "playback-desk")
         for case in cases:
             print(f"Checking workbench {case}", flush=True)
             try:

@@ -115,9 +115,40 @@ pub struct BreadcrumbItem {
     pub label: String,
 }
 
+/// Host-rendered metadata scoped to the owning provider and media identity.
+/// Cover grants never become part of queue persistence or PlaybackSnapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MediaDetails {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub creator: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collection: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover: Option<RemoteResource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
+/// Explicit user choice or a default for a newly selected source group.
+/// Changing a variant keeps the session's position and is host-only.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PlaybackStart {
+    Beginning,
+    Resume,
+    At { seconds: f64 },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<MediaDetails>,
     pub id: String,
     pub name: String,
     pub kind: SourceEntryKind,
@@ -139,6 +170,42 @@ pub struct SourceEntry {
     #[serde(default)]
     pub playable_folder: bool,
 }
+
+impl SourceEntry {
+    /// A directory row and its playable media may have different identities.
+    pub fn playback_id(&self) -> &str {
+        self.playback_id.as_deref().unwrap_or(&self.id)
+    }
+
+    pub fn is_playable(&self) -> bool {
+        (self.kind != SourceEntryKind::Folder || self.playable_folder)
+            && self
+                .details
+                .as_ref()
+                .is_none_or(|d| d.unavailable_reason.is_none())
+    }
+
+    pub fn as_playlist_entry(&self, source_id: &str) -> PlaylistEntry {
+        let mut details = self.details.clone();
+        if let Some(thumb) = &self.thumbnail {
+            details
+                .get_or_insert_with(MediaDetails::default)
+                .cover
+                .get_or_insert_with(|| thumb.clone());
+        }
+        PlaylistEntry {
+            source_id: source_id.to_owned(),
+            entry_id: self.playback_id().to_owned(),
+            title: self.name.clone(),
+            kind: Some(self.kind),
+            duration: self.duration,
+            subtitle: self.subtitle.clone(),
+            variants: self.variants.clone(),
+            details,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceFilter {
@@ -152,6 +219,8 @@ pub struct SourceFilter {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourcePage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     pub source_id: String,
     pub folder_id: Option<String>,
     pub parent_id: Option<String>,
@@ -272,6 +341,12 @@ pub struct PlaybackSnapshot {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResolvedMedia {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<MediaDetails>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_start: Option<PlaybackStart>,
     pub stream: StreamSpec,
     #[serde(default)]
     pub playlist: Vec<PlaylistEntry>,
@@ -287,6 +362,10 @@ pub struct ResolvedMedia {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlaylistEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<MediaDetails>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<StreamVariant>,
     pub source_id: String,
     pub entry_id: String,
     pub title: String,
@@ -375,11 +454,14 @@ mod tests {
 
         // Rich v2 SourcePage round-trips cleanly.
         let rich_page = SourcePage {
+            revision: None,
             source_id: "bili".into(),
             folder_id: Some("bangumi".into()),
             parent_id: None,
             title: "Bangumi".into(),
             entries: vec![SourceEntry {
+                playback_id: None,
+                details: None,
                 id: "s1".into(),
                 name: "Season 1".into(),
                 kind: SourceEntryKind::Folder,
@@ -422,6 +504,9 @@ mod tests {
 
         // ResolvedMedia + PlaylistEntry additive fields round-trip cleanly.
         let resolved = ResolvedMedia {
+            details: None,
+            playlist_index: None,
+            default_start: None,
             stream: StreamSpec {
                 source_id: Some("bili".into()),
                 entry_id: Some("ep1".into()),
@@ -443,6 +528,8 @@ mod tests {
                 subtitles: Vec::new(),
             },
             playlist: vec![PlaylistEntry {
+                details: None,
+                variants: Vec::new(),
                 source_id: "bili".into(),
                 entry_id: "ep2".into(),
                 title: "EP 2".into(),

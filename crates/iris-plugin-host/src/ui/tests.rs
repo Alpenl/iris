@@ -430,6 +430,9 @@ fn window_session_registers_and_clears_active_stream_on_open_failure_switch_stop
             variants: Vec::new(),
             active_variant: None,
             notice_lease: None,
+            details: None,
+            default_start: None,
+            playlist_index: None,
         }
     };
 
@@ -842,6 +845,9 @@ fn monitor_lut_and_scoped_stream_ports_hold_ledger_until_consumer_releases_handl
         variants: Vec::new(),
         active_variant: None,
         notice_lease: None,
+        details: None,
+        default_start: None,
+        playlist_index: None,
     });
     let scoped: Arc<ScopedPlayback> = playback.clone().into_scoped();
     assert_eq!(scoped.title, "PortClip");

@@ -72,6 +72,7 @@ pub(super) enum RecordedOp {
 pub(super) struct FakePlayer {
     pub state: PlaybackState,
     pub loaded: bool,
+    pub seekable: Option<bool>,
     pub local_path: Option<PathBuf>,
     pub uri: Option<MediaUri>,
     pub title: Option<String>,
@@ -95,6 +96,7 @@ impl Default for FakePlayer {
                 ..Default::default()
             },
             loaded: true,
+            seekable: Some(true),
             local_path: None,
             uri: None,
             title: None,
@@ -157,6 +159,10 @@ impl SessionPort for FakePlayer {
         &self.state
     }
 
+    fn seekable(&self) -> Option<bool> {
+        self.seekable
+    }
+
     fn is_loaded(&self) -> bool {
         self.loaded
     }
@@ -193,7 +199,7 @@ impl SessionPort for FakePlayer {
         scoped: Arc<ScopedPlayback>,
         uri: MediaUri,
         _settings: &Settings,
-        resume: f64,
+        start: iris_core::player::ScopedStart,
     ) -> anyhow::Result<()> {
         if self.fail_open_scoped {
             return Err(anyhow::anyhow!("simulated open_scoped failure"));
@@ -207,8 +213,10 @@ impl SessionPort for FakePlayer {
         }
         self.ops.push(RecordedOp::OpenScoped {
             uri: uri.clone(),
-            resume,
+            resume: start.position,
         });
+        self.state.paused = start.paused;
+        self.state.is_live = scoped.is_live;
         // Mirrors real `Session::open_scoped` -> `PlayerMachine::begin_load`.
         self.loaded = false;
         self.state.chapters.clear();
@@ -312,6 +320,29 @@ impl AppRig {
             settings: Settings::default(),
             active_source: ActiveSource::Local,
         }
+    }
+
+    pub fn confirm_loaded(&mut self) -> bool {
+        self.player.simulate_loaded();
+        let mut report = crate::playback::PlaybackEventReport::default();
+        report.changes.loaded = true;
+        report.changes.loaded_or_reconfigured = true;
+        self.ctrl
+            .confirm_new_stream_item(&self.player, &mut report)
+            .is_some()
+    }
+
+    pub fn retry(&mut self) -> Option<PluginBatchOutcome> {
+        self.ctrl.retry_stream(
+            PluginContext {
+                player: &mut self.player,
+                store: &mut self.store,
+                settings: &self.settings,
+                active_source: &mut self.active_source,
+                ownership: None,
+            },
+            Instant::now(),
+        )
     }
 
     pub fn poll(&mut self, now: Instant) -> PluginBatchOutcome {
@@ -427,7 +458,9 @@ pub(super) fn build_routed_wat(rules: &[(&[u8; 8], &str)], fallback_json: &str) 
 
     let mut data_defs = String::new();
     let mut match_arms = String::new();
-    let mut offset = 2048_u32;
+    // Keep large multi-page response templates away from the guest request,
+    // response and saved-ID scratch space in the first two Wasm pages.
+    let mut offset = 2 * 65536_u32;
     let encode_bytes = |s: &str| s.bytes().map(|b| format!("\\{b:02x}")).collect::<String>();
 
     let mut add_lit = |s: &str| -> (u32, u32) {

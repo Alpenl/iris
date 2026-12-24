@@ -1,5 +1,7 @@
 //! Semantic validation before any returned command changes host state.
 pub(crate) mod collection;
+#[cfg(test)]
+mod playback_tests;
 pub(crate) mod text;
 mod ui;
 use iris_api::v2::{ErrorCode, HostCommand, source::SourcePage};
@@ -108,8 +110,72 @@ fn finite(value: f64, min: f64, max: f64) -> Result<(), ErrorCode> {
     }
     Ok(())
 }
+fn nonblank(value: &str, limit: usize) -> Result<(), ErrorCode> {
+    single_line(value, limit)?;
+    if value.trim().is_empty() {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    Ok(())
+}
+
+fn details(value: Option<&iris_api::v2::source::MediaDetails>) -> Result<(), ErrorCode> {
+    let Some(d) = value else { return Ok(()) };
+    for field in [&d.creator, &d.collection, &d.unavailable_reason]
+        .into_iter()
+        .flatten()
+    {
+        nonblank(field, 512)?;
+    }
+    if let Some(resource) = &d.cover {
+        remote(resource)?;
+    }
+    if let Some(revision) = &d.cover_revision {
+        if d.cover.is_none() {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        nonblank(revision, 256)?;
+    }
+    Ok(())
+}
+
+fn start_policy(start: Option<iris_api::v2::source::PlaybackStart>) -> Result<(), ErrorCode> {
+    if let Some(iris_api::v2::source::PlaybackStart::At { seconds }) = start {
+        finite(seconds, 0., 7. * 86400.)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn requires_playback_api(command: &HostCommand) -> bool {
+    use HostCommand::*;
+    let extended = |row: &iris_api::v2::source::PlaylistEntry| {
+        row.details.is_some() || !row.variants.is_empty()
+    };
+    match command {
+        SetTimedText { .. } => true,
+        OpenSourceEntry { start, .. } => start.is_some(),
+        ProvideSourcePage { page, .. } => {
+            page.revision.is_some()
+                || page
+                    .entries
+                    .iter()
+                    .any(|e| e.playback_id.is_some() || e.details.is_some())
+        }
+        ResolveStream { media, .. } => {
+            media.default_start.is_some()
+                || media.playlist_index.is_some()
+                || media.details.is_some()
+                || media.playlist.iter().any(extended)
+        }
+        QueueAdd { items, .. } => items.iter().any(extended),
+        _ => false,
+    }
+}
+
 pub(crate) fn page(page: &SourcePage) -> Result<(), ErrorCode> {
     identifier(&page.source_id)?;
+    if let Some(revision) = &page.revision {
+        nonblank(revision, 256)?;
+    }
     text(&page.title, 1024)?;
     for value in page
         .folder_id
@@ -138,6 +204,17 @@ pub(crate) fn page(page: &SourcePage) -> Result<(), ErrorCode> {
     // rather than quarantining the plugin.
     for entry in &page.entries {
         text(&entry.id, 4096)?;
+        details(entry.details.as_ref())?;
+        if let Some(id) = &entry.playback_id {
+            nonblank(id, 4096)?;
+            if id.contains("://")
+                || id.contains(['/', '\\'])
+                || matches!(id.as_str(), "." | "..")
+                || entry.kind == iris_api::SourceEntryKind::Folder
+            {
+                return Err(ErrorCode::InvalidArgument);
+            }
+        }
         text(&entry.name, 1024)?;
         if entry.id.is_empty() || entry.name.trim().is_empty() {
             return Err(ErrorCode::InvalidArgument);
@@ -451,6 +528,7 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
         AttachSubtitle { .. }
         | AttachAudioTrack { .. }
         | SetTimelineMeta { .. }
+        | SetTimedText { .. }
         | SetTimedOverlay { .. }
         | AppendTimedCues { .. }
         | ClearTimedOverlay { .. }
@@ -575,11 +653,13 @@ fn validate_source_command(command: &HostCommand) -> Result<(), ErrorCode> {
     use HostCommand::*;
     match command {
         OpenSourceEntry {
+            start,
             source_id,
             entry_id,
             variant,
             title,
         } => {
+            start_policy(*start)?;
             identifier(source_id)?;
             text(entry_id, 4096)?;
             if entry_id.is_empty() {
@@ -638,8 +718,43 @@ fn validate_source_command(command: &HostCommand) -> Result<(), ErrorCode> {
     }
 }
 
+/// A source may resolve a parent into a distinct child. Fill omitted coordinates
+/// only from a stable source ticket, never from a private URL or a playlist row.
+pub(crate) fn playlist_selection(
+    media: &iris_api::v2::source::ResolvedMedia,
+    target: Option<&crate::RequestTarget>,
+) -> Result<(), ErrorCode> {
+    let Some(index) = media.playlist_index else {
+        return Ok(());
+    };
+    let item = media
+        .playlist
+        .get(index as usize)
+        .ok_or(ErrorCode::InvalidArgument)?;
+    let (source, entry) = match target {
+        Some(crate::RequestTarget::Resolve { source, entry, .. }) => (Some(source), Some(entry)),
+        _ => (None, None),
+    };
+    let source = media.stream.source_id.as_ref().or(source);
+    let entry = media.stream.entry_id.as_ref().or(entry);
+    if target.is_some() && (source.is_none() || entry.is_none())
+        || source.is_some_and(|id| *id != item.source_id)
+        || entry.is_some_and(|id| *id != item.entry_id)
+        || item
+            .details
+            .as_ref()
+            .is_some_and(|d| d.unavailable_reason.is_some())
+    {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    Ok(())
+}
+
 fn validate_resolved_media(media: &iris_api::v2::source::ResolvedMedia) -> Result<(), ErrorCode> {
     let stream = &media.stream;
+    start_policy(media.default_start)?;
+    details(media.details.as_ref())?;
+    playlist_selection(media, None)?;
     for value in stream.source_id.iter() {
         identifier(value)?;
     }
@@ -882,6 +997,18 @@ fn validate_enhancement_command(command: &HostCommand) -> Result<(), ErrorCode> 
             skip,
             ..
         } => validate_timeline_meta(chapters, heat, skip),
+        SetTimedText {
+            track,
+            revision,
+            media,
+            generation,
+            ..
+        } => {
+            if revision.0 == 0 || *media != generation.media {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            identifier(track)
+        }
         SetTimedOverlay { track, .. }
         | AppendTimedCues { track, .. }
         | ClearTimedOverlay { track, .. } => identifier(track),
@@ -958,6 +1085,8 @@ fn validate_status_badge(badge: &iris_api::StatusBadge) -> Result<(), ErrorCode>
 
 fn validate_playlist_entry(entry: &iris_api::v2::source::PlaylistEntry) -> Result<(), ErrorCode> {
     identifier(&entry.source_id)?;
+    details(entry.details.as_ref())?;
+    variants(&entry.variants)?;
     text(&entry.entry_id, 4096)?;
     if entry.entry_id.is_empty() {
         return Err(ErrorCode::InvalidArgument);

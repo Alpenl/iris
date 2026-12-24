@@ -147,13 +147,18 @@ impl PluginController {
     }
 
     /// Synchronizes plugin stream ownership after a non-plugin or plugin media open finishes.
-    pub fn sync_media_open_state<P: SessionPort>(&mut self, player: &P) {
+    pub fn sync_media_open_state<P: SessionPort>(&mut self, player: &P, preserve_source: bool) {
         self.stream.scoped_released = false;
         if !player.has_scoped_stream() {
+            self.stream.opening = None;
+            self.stream.retry = None;
             self.window.clear_active_stream();
             self.stream.stream_plugin = None;
             self.stream.active_stream_meta = None;
-            self.stream.clear_playlist();
+            self.stream.active_binding = None;
+            if !preserve_source {
+                self.stream.clear_playlist();
+            }
             self.stream.clear_resolved_timeline();
         }
     }
@@ -165,7 +170,9 @@ impl PluginController {
 
     /// Cancels any in-flight plugin `resolve` request without disturbing directory browsing.
     pub fn cancel_resolve_load(&mut self) -> bool {
-        let cancelled_intent = self.cancel_pending_resolve_intents(None, None);
+        self.stream.retry = None;
+        let cancelled_intent =
+            self.cancel_pending_resolve_intents(None, None) | self.cancel_playback_group();
         let Some(pending) = self.browse.cancel_resolve() else {
             return cancelled_intent;
         };
@@ -193,6 +200,13 @@ impl PluginController {
             )
         {
             out.merge(self.close_browse(active_source));
+        }
+        if self.stream.retry.as_ref().is_some_and(|request| {
+            pid.is_none_or(|id| id == request.plugin_id)
+                && sid.is_none_or(|id| id == request.source_id)
+        }) {
+            self.stream.retry = None;
+            out.domain.playback_changed = true;
         }
         let had_resolve_intent = self.cancel_pending_resolve_intents(pid, sid);
         if had_resolve_intent
@@ -281,6 +295,8 @@ impl PluginController {
     /// consent prompts. On `WindowSession::advance_media` failure while media remains loaded,
     /// preserves `subtitle_track_revisions` so subtitle translation does not hit `StaleHandle`.
     pub fn advance_media<P: SessionPort>(&mut self, player: &mut P) -> (bool, PluginBatchOutcome) {
+        self.stream.opening = None;
+        self.stream.retry = None;
         self.annotations.media_changed();
         self.clear_last_state_snapshot();
         let mut out = PluginBatchOutcome::default();
@@ -293,7 +309,7 @@ impl PluginController {
         if self.stream.active_stream_meta.take().is_some() {
             out.domain.stream_meta_cleared = true;
         }
-        self.stream.clear_playlist();
+        self.stream.active_binding = None;
         self.stream.clear_resolved_timeline();
         out.merge(self.reset_timed_overlays());
         match self.window.advance_media() {
@@ -359,7 +375,8 @@ impl PluginController {
         now: Instant,
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
-        self.notify_seek_advanced();
+        // advance_overlay_seek consumes the epoch opened by a host command;
+        // a native seek without a preceding command starts its own epoch.
         if self.overlay_frame.take().is_some() {
             out.domain.overlay_changed = true;
         }
@@ -467,6 +484,10 @@ impl PluginController {
         now: Instant,
     ) -> PluginBatchOutcome {
         let mut out = self.reconcile_enhancements_ref(ctx, now);
+        if self.stream.retry.is_some() && !self.can_retry_stream() {
+            self.stream.retry = None;
+            out.domain.playback_changed = true;
+        }
         if self.stream.reconcile_live(&self.window) {
             out.domain.stream_meta_cleared = true;
         }

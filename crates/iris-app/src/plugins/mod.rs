@@ -16,6 +16,7 @@ mod modal;
 mod ports;
 mod presets;
 mod queries;
+mod queue;
 mod reconcile;
 mod sources;
 mod thumbnails;
@@ -48,7 +49,7 @@ pub use custom_workbench::{
     ActiveCustomWorkbench, AuxiliaryAction, ButtonMeaning, ButtonReleaseOutcome,
     DIAL_CONFIRM_TIMEOUT, DIAL_CONFIRM_TOLERANCE_SECS, DialAdjustment, DialCancelReason,
     DialPendingConfirm, DialReleaseOutcome, DialStepOutcome, MAX_AUXILIARY_WINDOWS_PER_WORKBENCH,
-    RangeDragState, RangeGeometry, WorkbenchButtonState, WorkbenchConsentPrompt,
+    RangeDragState, RangeGeometry, RangeScale, WorkbenchButtonState, WorkbenchConsentPrompt,
     WorkbenchEnterOutcome, WorkbenchExitOutcome, WorkbenchExitReason, WorkbenchPageEntry,
     WorkbenchPageState, WorkbenchPages, WorkbenchRangeState, build_workbench_consent_prompt,
     format_workbench_numeric_binding, resolve_workbench_text,
@@ -58,6 +59,7 @@ pub use directory::{
     PluginThemeOption, PluginThemeStatus, capability_audit_groups, filtered_registry_entries,
     plugin_theme_options, plugin_theme_status_for,
 };
+pub(crate) use dispatch::queue_item_from_entry;
 pub use enhance::{PendingHostAnnotation, can_seek_skip_range};
 pub use github::{PLUGIN_AUTO_CHECK_INTERVAL, PluginGithubCardState, PluginGithubMirror};
 pub use iris_api::SourceErrorKind;
@@ -77,14 +79,16 @@ pub use ports::{
     PluginSideEffect, SessionPort,
 };
 pub use queries::PluginMediaSource;
+pub use queue::QueuedSourceEntry;
 pub use sources::{
     ActiveSource, ActiveStreamMeta, PendingBrowseRequest, PendingResolveRequest, PluginSourceView,
-    SOURCE_TIMEOUT, SourceHealth, StreamReply, find_plugin_playlist_index, remote_search_query,
+    ResolveIntent, SOURCE_TIMEOUT, SourceHealth, find_plugin_playlist_index, remote_search_query,
     resolve_playlist_current, should_record_progress, should_suppress_playback_error_toast,
 };
+pub(crate) use sources::{ConfirmedStreamItem, PlaybackOrigin, SelectedSource};
 pub use thumbnails::{
-    MAX_REMOTE_THUMB_CONCURRENT, QUOTA_RETRY_COOLDOWN, StartedThumbnailFetch, ThumbKey,
-    ThumbnailCache, ThumbnailFetchKey,
+    CoverRequest, MAX_REMOTE_THUMB_CONCURRENT, QUOTA_RETRY_COOLDOWN, StartedThumbnailFetch,
+    ThumbKey, ThumbnailCache, ThumbnailFetchKey,
 };
 
 use consent::HostConsentState;
@@ -166,6 +170,7 @@ pub struct PluginController {
     subtitle_track_revisions: BTreeMap<i64, u64>,
     alive_workbench_ids: BTreeSet<Id>,
     pub(crate) catalog_visits: CatalogVisitManager,
+    pending_group: Option<catalog_visits::PendingPlaybackGroup>,
     browse: BrowseState,
     stream: StreamPlaybackState,
     consent: HostConsentState,
@@ -284,6 +289,7 @@ impl PluginController {
             subtitle_track_revisions: BTreeMap::new(),
             alive_workbench_ids: BTreeSet::new(),
             catalog_visits: CatalogVisitManager::new(),
+            pending_group: None,
             browse: BrowseState::default(),
             stream: StreamPlaybackState::default(),
             consent: HostConsentState::default(),

@@ -465,3 +465,18 @@ mod tests {
         }
     }
 }
+
+/// A single host-indexed transcript. The blob contains strict JSON segments.
+pub const TIMED_TEXT_MAX_BYTES: usize = 512 * 1024;
+pub const TIMED_TEXT_MAX_SEGMENTS: usize = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimedTextSegment {
+    pub segment_id: String,
+    pub start_ms: WireU64,
+    pub end_ms: WireU64,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation: Option<String>,
+}

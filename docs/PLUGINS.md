@@ -34,7 +34,7 @@ Rust 包 `iris-api` 和 `iris-plugin-sdk` 使用 Cargo 版本 `0.4.0`。清单�
 | `iris.guides` | 官方 Rust/SDK Wasm：构图参考线与交互叠层（支持 `settings_command_id`） |
 | `iris.webdav` | 官方 Rust/SDK Wasm 支持多连接、授权 Origin、凭据、分页目录、媒体播放与外挂字幕。目录项只用于进入下一层，不能直接播放整个目录。通过 `source_provider.short_name = "WebDAV"`、声明式表单 `visible_when` / `secondary_actions` / `status` 与结构化 `SourceError` 交互，宿主零硬编码 |
 | A-B 循环 | 原生 Session 能力；不再依赖计时插件 |
-| `example.amber-dial` | 纯声明式圆形唱盘工作台（零 Wasm、零权限）：响应式 `Flow`（`compact_below: 560`）、240×240 `Canvas`、宿主时钟驱动旋转 `SvgDecor`（`EffectivePlaybackTime`）、270° `RangeShape::Arc`（`ArcSpec` 拖进度）、圆形播放 `Button`、静态 `Region` 回退刻度、独立 `lyrics` 辅助窗（`OpenAuxiliary`）与 `zh-Hans`/`en`/`ja` 本地化目录 |
+| `example.amber-dial` | 纯声明式圆形唱盘工作台（零 Wasm、零权限）：响应式 `Flow`（`compact_below: 560`）、240×240 `Canvas`、宿主时钟驱动旋转 `SvgDecor`（`EffectivePlaybackTime`）、270° `RangeShape::Arc`（`ArcSpec` 拖进度）、圆形播放 `Button`、[切项、模式与音量控制](#工作台播放控制)、静态 `Region` 回退刻度、独立 `lyrics` 辅助窗（`OpenAuxiliary`）与 `zh-Hans`/`en`/`ja` 本地化目录 |
 | `example.amber-dial-marks` | `example.amber-dial` 的可选 Wasm 增强：仅申请窄权限 `read_chapters`，仅响应 `WorkbenchRegionRequest` 按 `PlaybackSnapshot.chapters` 输出非交互 `DecorNode::Line` 章节刻度（`SetWorkbenchRegion`），不订阅 `Tick` |
 | `example.deep-cinema` | 纯声明式多页影院工作台（零 Wasm、零权限）：`Pages` 多页导航、`media.sources` 源列表、`source.entries` 虚拟化海报 `Grid`（`GridMetrics`）、详情页、含单一矩形 `Viewport` 与字幕/翻译/全屏控制的播放页及 `media.tools` `Slot` |
 | `example.subtitle-translator` | 宿主中介字幕翻译示例：仅申请 `subtitle_translate`（零原始网络能力），声明 `SubtitleTransferMode::HostMediated` 单一 HTTPS 端点；响应 `SubtitleTranslateRequest` 发起单次 `ExecuteScopedSubtitleTransfer`，解析返回 WebVTT 后通过 `SubmitTranslatedSubtitle` 交付，日志零明文 |
@@ -126,7 +126,7 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
 - **生命周期协作与用户交互门禁**：用户从标题栏右上角预设下拉菜单、命令面板、快捷键或插件详情页切入/切出插件预设（规范 ID `plugin:<plugin_id>`，与主题 `plugin:<plugin_id>` 对称）时，宿主自动单播单元事件 `HostEvent::PresetActivated` 与 `HostEvent::PresetDeactivated` 供插件同步开关弹幕/HUD/侧栏状态；插件在响应真实用户交互（`Command` / `Action` / `ModalSubmit` / `SourceEntryAction`）时可通过 `HostCommand::ActivatePreset { active: true | false }` 激活自身预设或退回 `"default"`，后台 `Tick`/`ViewTimer`/`Completed` 调用将返回 `ErrorCode::Denied`，且程序化激活同样校验对应权限（`ControlPlayback` / `UiTheme` / `UiSidebar`），禁止零权限插件借 `SetPreset` + `ActivatePreset` 越权改动播放或窗口状态。切回 `"default"` 始终完整恢复用户的个人基线配置，不污染 `settings.conf`。
 
 **声明式与 Wasm 增强自定义工作台、本地化、组件槽位与自动化规则（API `0.1.x`）**：
-- **声明式工作台（`Manifest.workbench` / `WorkbenchViewDoc`）**：支持纯声明式工作台包（`entry: null`，零 Wasm / 零权限）与可选 Wasm 局部增强。`WorkbenchSpec` 声明主视图 JSON（`view`）、可选窗口初始尺寸与边框（`WorkbenchWindowSpec`，`240..=3840 × 120..=2160`）、最多 **128** 枚安全静态 SVG 图标（`icons`）及最多 **8** 个辅助窗（`AuxiliaryWindowSpec`，由 `ViewAction::OpenAuxiliary` 打开；辅助窗禁止放置媒体视口与嵌套再开辅助窗）。视图树 `ViewNode` 包含 15 类受控原语，分别为`Canvas`、`Flow`（含 `compact_below` 响应式切换）、`Pages`（多页声明式导航）、`List`、`Grid`（由 `GridMetrics` 统一计算列数与虚拟化可见行，`min_column_width >= 48`、`prefetch_rows <= 4`）、`Range`（支持条形与弧形 `ArcSpec` 拖动几何与中心死区保护）、`Button`、`Text`（`Time`/`Percent`/`Speed`/`Plain` 宿主格式化）、`Viewport`（每个主工作台布局至多 **1** 个原生矩形媒体视口，禁止置于模板或 `Region` 内）、`Slot`、`Region`（含无 Wasm 或故障时的静态 `fallback`）、`SvgDecor`（支持宿主时钟 `DecorClock::{Static, EffectivePlaybackTime, MediaPosition}` 零 Wasm 唤醒旋转）、`Line`、`ComponentValue` 与 `ComponentSwitch`。单视图树限 **512** 节点、深度 **≤ 16**。宿主通过 `validate_workbench_view` 统一计算 `DerivedWorkbenchScope`，在审核/切换界面向用户呈现工作台直接操作范围；激活态与临时几何覆盖严格为**窗口本地状态**，不影响其他窗口或持久化基线。
+- **声明式工作台（`Manifest.workbench` / `WorkbenchViewDoc`）**：支持纯声明式工作台包（`entry: null`，零 Wasm / 零权限）与可选 Wasm 局部增强。`WorkbenchSpec` 声明主视图 JSON（`view`）、可选窗口初始尺寸与边框（`WorkbenchWindowSpec`，`240..=3840 × 120..=2160`）、最多 **128** 枚安全静态 SVG 图标（`icons`）及最多 **8** 个辅助窗（`AuxiliaryWindowSpec`，由 `ViewAction::OpenAuxiliary` 打开；辅助窗禁止放置媒体视口与嵌套再开辅助窗）。视图树 `ViewNode` 包含 15 类受控原语，分别为`Canvas`、`Flow`（含 `compact_below` 响应式切换）、`Pages`（多页声明式导航）、`List`、`Grid`（由 `GridMetrics` 统一计算列数与虚拟化可见行，`min_column_width >= 48`、`prefetch_rows <= 4`）、`Range`（支持条形与弧形 `ArcSpec` 拖动几何与中心死区保护）、`Button`、`Text`（`Time`/`Percent`/`Speed`/`Plain` 宿主格式化）、`Viewport`（每个主工作台布局至多 **1** 个原生矩形媒体视口，禁止置于模板或 `Region` 内）、`Slot`、`Region`（含无 Wasm 或故障时的静态 `fallback`）、`SvgDecor`（支持宿主时钟 `DecorClock::{Static, EffectivePlaybackTime, MediaPosition}` 零 Wasm 唤醒旋转）、`Line`、`ComponentValue` 与 `ComponentSwitch`。单视图树限 **512** 节点、深度 **≤ 16**。宿主与 SDK 通过 `WorkbenchViewDoc::validate_for_api` 校验清单门槛并计算 `DerivedWorkbenchScope`，在审核/切换界面向用户呈现工作台直接操作范围；激活态与临时几何覆盖严格为**窗口本地状态**，不影响其他窗口或持久化基线。
 - **可选 Wasm 非交互装饰区域与窄章节权限**：声明了 `ViewNode::Region` 的 Wasm 插件可响应 `HostEvent::WorkbenchRegionRequest` 并发送 `HostCommand::SetWorkbenchRegion { region_id, generation, nodes }`，仅可提交最多 **256** 个严格非交互矢量图元 `DecorNode::{Line, Arc, Circle, Polyline}`（零按钮、零动作、零文本/URL，不按帧驱动）。仅需绘制章节刻度而无需读取完整播放状态的插件可只申请窄权限 `Capability::ReadChapters`（`read_chapters`），宿主在未授 `read_state` 时仅提供章节信息（`PlaybackSnapshot.chapters`）。
 - **包内本地化目录（`Manifest.locales`）**：`PluginLocalesSpec` 声明 `default_locale` 与最多 **32** 份 `assets/*.json` `LocaleCatalog`（单文件 ≤ **512** 条消息、单条 ≤ **1024 B**、格式化结果 ≤ **2048 B**）。宿主按 BCP-47 校验标签并执行 CLDR 字形感知解析（`resolve_locale_tag`：`zh-TW`/`zh-HK`/`zh-MO` 归 `Hant`、`zh-CN`/`zh-SG` 归 `Hans`，`zh-Hant` 绝不回退至 `zh-Hans`）；缺失键按整条回退至 `default_locale`，`format_message_with_fallback` 仅执行单遍非递归 `{name}` 占位替换。
 - **工作台与组件分页**　每个 `Pages` 从自己的 `start` 开始，按视图内的结构路径独立保存历史。跳转从当前容器逐级向外查找，不跨组件边界。隐藏分支、卸载或替换后的组件不能再接收旧回调。`Canvas` 内没有坐标的布局容器按声明顺序横向排列，矢量图和带坐标的控件仍使用画布坐标。目录条目的显示、播放、菜单和导航使用该页绑定的访问记录，绑定失效后停止操作。进度控件的鼠标、键盘与辅助功能输入都校验所属挂载、当前页面和媒体代次。
@@ -146,6 +146,34 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
 ### 升级插件接口时的版本契约
 
 `api_version`、协议与 ABI、`min_iris_version`、插件自己的发布版本分别检查。仓库索引满足最低应用版本时，宿主仍要验证接口兼容、权限和事件订阅。遇到不兼容或缺失的 `api_version`，在加载 Wasm 前即拒绝并指出需要更新的是插件还是 Iris。
+
+### 工作台播放控制
+
+清单接口 `0.1.3` 的工作台和静态组件可以直接使用本窗播放器。宿主从播放缓存绘制文字和滑块，用户操作沿用原生播放器入口。[Amber Dial 示例](../examples/plugins/amber-dial/assets/player.json)没有 Wasm，权限列表为空。布局无法取得原始播放器数据，也没有后台 `control_playback` 权限。
+
+| 位置 | 声明 | 显示或操作 |
+| --- | --- | --- |
+| `text.bind` | `playback.duration` | 默认按时间显示，`plain` 返回秒数。直播和未知时长使用节点的备用文字 |
+| `text.bind` 或标签 | `playback.paused`、`playback.buffering`、`playback.seekable`、`playback.muted` | 宿主本地化状态文字。进度条和定位状态共用同一个可用性判断 |
+| `text.bind` | `playback.volume` | 默认或 `percent` 显示用户音量百分比，`plain` 只显示数值。开启音量增强时可超过 100% |
+| `text.bind` | `playback.mode` | 显示当前实际生效的播放模式，包含队列顺序和播完此项停止。直播时无此值 |
+| `button.action` | `open_previous`、`open_next`、`toggle_mute`、`cycle_playback_mode` | 对当前媒体执行操作，无需 `target`。没有可切项时对应按钮禁用，直播时禁用模式切换 |
+| `range` | `playback.volume` 配 `set_volume` | 只支持 `bar`。步长按百分点计算，范围为 `(0, 200]`。键盘和读屏写入用户音量，指针按原生曲线换算 |
+
+```json
+{
+  "kind": "range", "id": "volume",
+  "bind": "playback.volume", "action": "set_volume", "step": 5,
+  "shape": { "kind": "bar", "width": 128, "height": 6 },
+  "label": { "value": "音量" }
+}
+```
+
+- 新动作放在主视图或组件的普通布局、画布中。列表模板和只读辅助窗可用文字显示状态。每个本地化模板只接收本节点 `bind` 声明的值，可用 `{value}` 或该字段名引用。
+- 没有可用音视频或正在更换媒体时，新读数暂不可用，控件禁用。可在文字节点上提供 `value` 作为备用文字。直播或未知时长可以调音量。
+- 进度继续使用 `playback.position` 配 `seek_absolute`，步长按秒计算。音量拖动只预览，松开时提交一次。切换媒体、离开页面或改变音量上限会使原拖动失效。静音保留音量读数。
+
+[播放工作台开发指南](PLUGIN_PLAYBACK.md)列出来源行与稳定媒体身份、跨页整组播放、插播、起点、版本和失败重试的约定。纯布局可用 `media_cover`、`playback_list`、`timed_text`、`audio_levels` 和 `audio_spectrum`。分析另需用户对当前音轨授权。可以同时安装 [playback-desk](../examples/plugins/playback-desk) 与 [virtual-audio](../examples/plugins/virtual-audio) 试用。
 
 ## 3. 运行时、安全模式、按需生命周期与故障隔离
 

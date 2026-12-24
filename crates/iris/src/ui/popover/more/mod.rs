@@ -96,23 +96,6 @@ pub(super) struct MoreLayout {
     pub(super) show_lower_info: bool,
 }
 
-pub(super) fn active_stream_variant_label(m: &WindowShell) -> Option<String> {
-    let meta = m.plugins().active_stream_meta()?;
-    if meta
-        .plugin_id
-        .as_deref()
-        .is_some_and(|pid| !m.plugins().is_ready(pid))
-        || m.playback_view().current_media_uri().is_none()
-    {
-        return None;
-    }
-    meta.active_variant
-        .as_deref()
-        .and_then(|aid| meta.variants.iter().find(|v| v.id == aid))
-        .or_else(|| meta.variants.first())
-        .map(|v| v.label.clone())
-}
-
 pub(super) fn compute_more_layout(m: &WindowShell, window: &Window) -> MoreLayout {
     let session = m.playback_view();
     let state = session.state();
@@ -131,7 +114,7 @@ pub(super) fn compute_more_layout(m: &WindowShell, window: &Window) -> MoreLayou
     let overflow = kind
         .and_then(|k| vis.map(|v| v.overflow_controls(k)))
         .unwrap_or_default();
-    let has_stream_variant = active_stream_variant_label(m).is_some();
+    let has_stream_variant = m.stream_variant_control_label().is_some();
     let has_plugin_toolbar = !m.visible_toolbar_buttons().is_empty();
     let has_overflow_rows = overflow.iter().any(|ctrl| match ctrl {
         DockOverflowControl::StreamVariant => has_stream_variant,

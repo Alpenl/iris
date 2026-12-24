@@ -3,12 +3,14 @@
 //! The GPUI layer renders these; everything that decides *what* shows lives here so it
 //! can be tested without a window.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use iris_api::CommandSpec;
 use iris_api::v2::source::PlaylistEntry;
 use iris_core::catalog::{CatalogItem, QueueItem};
 use iris_core::media_uri::MediaUri;
+use iris_core::settings::OnEof;
 use iris_core::store::Store;
 use iris_plugin_host::PluginStatus;
 
@@ -32,14 +34,15 @@ pub fn effective_watched_ratio(
         .map(|r| r.clamp(0.0, 1.0))
 }
 
-/// Returns whether a playlist row / episode number grid cell should render as watched:
-/// `true` when it precedes `anchor` OR has real watch progress (`watched_ratio > 0.0`),
-/// while never dimming the currently active `anchor` cell.
-pub fn is_row_watched(row_index: usize, anchor: Option<usize>, watched_ratio: Option<f32>) -> bool {
-    if anchor == Some(row_index) {
-        return false;
-    }
-    anchor.is_some_and(|a| row_index < a) || watched_ratio.is_some_and(|r| r.is_finite() && r > 0.0)
+/// An earlier position alone is not evidence of playback.
+pub fn is_row_watched(
+    row_index: usize,
+    anchor: Option<usize>,
+    played: Range<usize>,
+    watched_ratio: Option<f32>,
+) -> bool {
+    anchor != Some(row_index)
+        && (played.contains(&row_index) || watched_ratio.is_some_and(|r| r.is_finite() && r > 0.0))
 }
 
 /// Above this many entries a sequence-style playlist renders as a number grid.
@@ -239,12 +242,12 @@ pub struct PlaylistRow {
     pub target: PlaylistTarget,
     /// Watch progress ratio (`0.0..=1.0`) from `Store` or plugin `SourceEntry::watched_ratio`.
     pub watched_ratio: Option<f32>,
-    /// True when this item is considered watched (anchor precedes it, or real watch progress).
+    /// True for a played occurrence or real watch progress.
     pub watched: bool,
 }
 
 /// Section header kind in the 播放列表 virtualized list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PlaylistSection {
     NowPlaying,
     Queue,
@@ -257,7 +260,7 @@ pub enum PlaylistSection {
 /// Indices pair with [`PlaylistView`] O(1) lookup methods (`queue_item_by_index`,
 /// `source_row`, `played_queue_item`) so `uniform_list` computes row data and
 /// `effective_watched_ratio` lazily only for the visible range.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PlaylistVirtualRow {
     Section(PlaylistSection, usize),
     NowPlaying,
@@ -286,6 +289,45 @@ pub enum PlaylistVirtualRow {
     },
 }
 
+/// Captured by pointer, keyboard and accessibility actions. Equality includes
+/// both the exact displayed occurrence and the media identity, never the title.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PlaylistRowKey {
+    row: PlaylistVirtualRow,
+    uri: MediaUri,
+    occurrence: usize,
+    revision: PlaylistRevision,
+}
+
+impl PlaylistRowKey {
+    pub fn row(&self) -> PlaylistVirtualRow {
+        self.row
+    }
+    pub fn uri(&self) -> &MediaUri {
+        &self.uri
+    }
+    pub fn occurrence(&self) -> usize {
+        self.occurrence
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaylistEdit {
+    Play,
+    Remove,
+    MoveBy(isize),
+    PlayNext,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PlaylistRevision {
+    queue: u64,
+    source: u64,
+    plugin: bool,
+    mode: u8,
+    round: u64,
+}
+
 enum PlaylistSourceRef<'a> {
     Empty,
     Plugin {
@@ -309,6 +351,10 @@ pub struct PlaylistView<'a> {
     action_plugin: Option<String>,
     source: PlaylistSourceRef<'a>,
     anchor: Option<usize>,
+    revision: PlaylistRevision,
+    played_slots: Range<usize>,
+    source_order: Option<&'a [usize]>,
+    queue_order: Option<Cow<'a, [usize]>>,
     queue_items: &'a [QueueItem],
     current_queue_index: Option<usize>,
     played_queue: &'a [QueueItem],
@@ -322,8 +368,19 @@ impl<'a> PlaylistView<'a> {
         plugins: &'a PluginController,
         current: Option<&MediaUri>,
     ) -> Self {
+        Self::with_mode(catalog, plugins, current, OnEof::Next)
+    }
+
+    pub fn with_mode(
+        catalog: &'a CatalogController,
+        plugins: &'a PluginController,
+        current: Option<&MediaUri>,
+        mode: OnEof,
+    ) -> Self {
         let queue_items = catalog.queue().items();
-        let current_queue_index = current.and_then(|u| catalog.queue().position_of(u));
+        let current_queue_index = current
+            .filter(|_| catalog.is_queue_active(current))
+            .and_then(|u| catalog.queue().position_of(u));
         let playing_queue_item = current_queue_index.is_some();
         let anchor_uri = if playing_queue_item {
             catalog.queue_return_anchor().or(current)
@@ -360,7 +417,39 @@ impl<'a> PlaylistView<'a> {
             anchor = pos;
         }
 
+        let plugin = matches!(source, PlaylistSourceRef::Plugin { .. });
+        let (plan, source_revision) = if plugin {
+            (plugins.playlist_shuffle(), plugins.playlist_revision())
+        } else {
+            (
+                catalog.play_source_shuffle(),
+                catalog.play_source_revision(),
+            )
+        };
+        let shuffled = mode == OnEof::Shuffle;
+        let source_order = shuffled.then(|| match source {
+            PlaylistSourceRef::Plugin { entries, .. } if plan.order().len() == entries.len() => {
+                plan.order()
+            }
+            PlaylistSourceRef::Catalog(items) if plan.order().len() == items.len() => plan.order(),
+            _ => &[][..],
+        });
+        if let Some(order) = source_order {
+            anchor = anchor.and_then(|ix| order.iter().position(|&entry| entry == ix));
+            number_grid = false;
+        }
+        let revision = PlaylistRevision {
+            queue: catalog.queue().revision(),
+            source: source_revision,
+            plugin,
+            mode: mode as u8,
+            round: plan.round(),
+        };
         Self {
+            revision,
+            played_slots: plan.played_slots(anchor, shuffled),
+            source_order,
+            queue_order: catalog.queue().shuffle_order(),
             store: catalog.store(),
             plugins,
             source_title,
@@ -409,7 +498,9 @@ impl<'a> PlaylistView<'a> {
 
     /// Source index span shown under 接下来 · 来自来源.
     pub fn upcoming_range(&self) -> Range<usize> {
-        let len = self.source_len();
+        let len = self
+            .source_order
+            .map_or_else(|| self.source_len(), |order| order.len());
         match self.anchor {
             Some(ix) => (ix + 1).min(len)..len,
             None => 0..len,
@@ -418,11 +509,7 @@ impl<'a> PlaylistView<'a> {
 
     /// Source index span before `anchor` (shown under 已播放 when not in number-grid mode).
     pub fn played_source_range(&self) -> Range<usize> {
-        let len = self.source_len();
-        match self.anchor {
-            Some(ix) => 0..ix.min(len),
-            None => 0..0,
-        }
+        self.played_slots.clone()
     }
 
     /// Source index span navigable via keyboard (`0..len` in number-grid mode, else upcoming).
@@ -447,11 +534,72 @@ impl<'a> PlaylistView<'a> {
     }
 
     pub fn first_queue_index(&self) -> Option<usize> {
-        (!self.queue_is_empty()).then_some(0)
+        self.queue_index(0)
     }
 
     pub fn last_queue_index(&self) -> Option<usize> {
-        self.queue_len().checked_sub(1)
+        self.queue_index(self.queue_len().checked_sub(1)?)
+    }
+
+    pub fn queue_index(&self, slot: usize) -> Option<usize> {
+        match &self.queue_order {
+            Some(order) => order.get(slot).copied(),
+            None => (slot < self.queue_len()).then_some(slot),
+        }
+    }
+
+    pub fn queue_slot(&self, index: usize) -> Option<usize> {
+        match &self.queue_order {
+            Some(order) => order.iter().position(|&ix| ix == index),
+            None => (index < self.queue_len()).then_some(index),
+        }
+    }
+
+    fn occurrence_at(&self, index: usize) -> Option<usize> {
+        match self.source_order {
+            Some(order) => order.get(index).copied(),
+            None => (index < self.source_len()).then_some(index),
+        }
+    }
+
+    pub fn row_key(&self, row: PlaylistVirtualRow) -> Option<PlaylistRowKey> {
+        let (uri, occurrence) = match row {
+            PlaylistVirtualRow::Queue { queue_index } => (
+                self.queue_item_by_index(queue_index)?.uri.clone(),
+                queue_index,
+            ),
+            PlaylistVirtualRow::PlayedQueue { played_index } => (
+                self.played_queue_item(played_index)?.uri.clone(),
+                played_index,
+            ),
+            PlaylistVirtualRow::Source { source_index } => {
+                let ix = self.occurrence_at(source_index)?;
+                let uri = match self.source {
+                    PlaylistSourceRef::Empty => return None,
+                    PlaylistSourceRef::Catalog(items) => items.get(ix)?.uri.clone(),
+                    PlaylistSourceRef::Plugin { plugin_id, entries } => {
+                        let entry = entries.get(ix)?;
+                        MediaUri::Plugin {
+                            plugin_id: plugin_id.to_owned(),
+                            source_id: entry.source_id.clone(),
+                            entry_id: entry.entry_id.clone(),
+                        }
+                    }
+                };
+                (uri, ix)
+            }
+            _ => return None,
+        };
+        Some(PlaylistRowKey {
+            uri,
+            row,
+            occurrence,
+            revision: self.revision,
+        })
+    }
+
+    pub fn matches_row(&self, key: &PlaylistRowKey) -> bool {
+        key.revision == self.revision && self.row_key(key.row).as_ref() == Some(key)
     }
 
     pub fn played_queue(&self) -> &'a [QueueItem] {
@@ -464,6 +612,7 @@ impl<'a> PlaylistView<'a> {
 
     /// O(1) zero-allocation title lookup for source row `index`.
     pub fn source_title_at(&self, index: usize) -> Option<&'a str> {
+        let index = self.occurrence_at(index)?;
         match self.source {
             PlaylistSourceRef::Empty => None,
             PlaylistSourceRef::Plugin { entries, .. } => {
@@ -476,10 +625,11 @@ impl<'a> PlaylistView<'a> {
     /// O(1) lazy materialization of one visible source row, computing `effective_watched_ratio`
     /// and `is_row_watched` only for `index`.
     pub fn source_row(&self, index: usize) -> Option<PlaylistRow> {
+        let occurrence = self.occurrence_at(index)?;
         match self.source {
             PlaylistSourceRef::Empty => None,
             PlaylistSourceRef::Plugin { plugin_id, entries } => {
-                let e = entries.get(index)?;
+                let e = entries.get(occurrence)?;
                 let uri = MediaUri::Plugin {
                     plugin_id: plugin_id.to_owned(),
                     source_id: e.source_id.clone(),
@@ -490,7 +640,8 @@ impl<'a> PlaylistView<'a> {
                     .source_entry_for_plugin(plugin_id, &e.source_id, &e.entry_id)
                     .and_then(|se| se.watched_ratio);
                 let watched_ratio = effective_watched_ratio(self.store, &uri, entry_watched);
-                let watched = is_row_watched(index, self.anchor, watched_ratio);
+                let watched =
+                    is_row_watched(index, self.anchor, self.played_slots.clone(), watched_ratio);
                 Some(PlaylistRow {
                     title: e.title.clone(),
                     target: PlaylistTarget::PluginEntry {
@@ -502,8 +653,8 @@ impl<'a> PlaylistView<'a> {
                 })
             }
             PlaylistSourceRef::Catalog(items) => {
-                let it = items.get(index)?;
-                let entry_watched = match &it.uri {
+                let it = items.get(occurrence)?;
+                let entry_watched = match it.row_uri() {
                     MediaUri::Plugin {
                         plugin_id,
                         source_id,
@@ -515,7 +666,8 @@ impl<'a> PlaylistView<'a> {
                     _ => None,
                 };
                 let watched_ratio = effective_watched_ratio(self.store, &it.uri, entry_watched);
-                let watched = is_row_watched(index, self.anchor, watched_ratio);
+                let watched =
+                    is_row_watched(index, self.anchor, self.played_slots.clone(), watched_ratio);
                 Some(PlaylistRow {
                     title: it.name.clone(),
                     target: PlaylistTarget::Catalog(it.clone()),
@@ -606,7 +758,7 @@ impl<'a> PlaylistView<'a> {
             if self.queue_is_empty() {
                 return Some(PlaylistVirtualRow::EmptyQueue);
             }
-            let queue_index = flat_index - queue_start - 1;
+            let queue_index = self.queue_index(flat_index - queue_start - 1)?;
             return Some(PlaylistVirtualRow::Queue { queue_index });
         }
         if upcoming_total > 0 && flat_index < played_start {
@@ -672,12 +824,12 @@ impl<'a> PlaylistView<'a> {
             });
         }
         let src_rel = body_rel - self.played_queue.len();
-        (src_rel < played_source_len).then_some(PlaylistVirtualRow::Source {
-            source_index: played_source_len - 1 - src_rel,
+        (src_rel < played_source_len).then(|| PlaylistVirtualRow::Source {
+            source_index: self.played_slots.end - 1 - src_rel,
         })
     }
 
-    /// O(1) flat row index for scrolling to a visible queue item.
+    /// Find the current display slot of a real queue item.
     pub fn flat_row_index_for_queue(
         &self,
         queue_index: usize,
@@ -685,7 +837,7 @@ impl<'a> PlaylistView<'a> {
     ) -> Option<usize> {
         self.queue_item_by_index(queue_index)?;
         let (queue_start, _, _, _) = self.section_offsets(has_now_playing);
-        Some(queue_start + 1 + queue_index)
+        Some(queue_start + 1 + self.queue_slot(queue_index)?)
     }
 
     /// O(1) flat row index for scrolling to a source item or number-grid cell.
@@ -713,10 +865,7 @@ impl<'a> PlaylistView<'a> {
         let played_source = self.played_source_range();
         if played_expanded && played_source.contains(&source_index) {
             return Some(
-                played_start
-                    + 1
-                    + self.played_queue.len()
-                    + (played_source.len() - 1 - source_index),
+                played_start + 1 + self.played_queue.len() + (played_source.end - 1 - source_index),
             );
         }
         None
@@ -1003,7 +1152,7 @@ mod tests {
             .played_source_range()
             .filter_map(|ix| view.source_title_at(ix))
             .collect();
-        assert_eq!(played, ["a"]);
+        assert!(played.is_empty(), "jumping straight to b did not play a");
 
         let idle = PlaylistView::new(&catalog, &plugins, None);
         assert_eq!(idle.position(), None);
@@ -1123,10 +1272,10 @@ mod tests {
             effective_watched_ratio(&store, &uris[0], Some(f32::NAN)),
             None
         );
-        assert!(is_row_watched(0, Some(1), None));
-        assert!(!is_row_watched(1, Some(1), Some(0.9)));
-        assert!(is_row_watched(2, Some(1), Some(0.3)));
-        assert!(!is_row_watched(2, Some(1), None));
+        assert!(is_row_watched(0, Some(1), 0..1, None));
+        assert!(!is_row_watched(1, Some(1), 0..1, Some(0.9)));
+        assert!(is_row_watched(2, Some(1), 0..1, Some(0.3)));
+        assert!(!is_row_watched(2, Some(1), 0..1, None));
 
         // End-to-end `PlaylistView::new`: anchor is ep2 (index 1).
         let now = Instant::now();
@@ -1157,8 +1306,8 @@ mod tests {
         let r1 = view.source_row(1).unwrap();
         let r2 = view.source_row(2).unwrap();
         let r3 = view.source_row(3).unwrap();
-        // ep1: before anchor -> dimmed even without Store record.
-        assert!(r0.watched);
+        // An unplayed item before the selected occurrence remains unwatched.
+        assert!(!r0.watched);
         assert_eq!(r0.watched_ratio, None);
         // ep2: active anchor -> NEVER dimmed as watched even with Store progress.
         assert!(!r1.watched);
@@ -1255,7 +1404,7 @@ mod tests {
         assert_eq!(src_view.anchor(), Some(2));
         assert_eq!(src_view.position(), Some((3, 5)));
         assert_eq!(src_view.upcoming_range(), 3..5);
-        assert_eq!(src_view.played_source_range(), 0..2);
+        assert!(src_view.played_source_range().is_empty());
         for ix in 0..5 {
             let expected_title = format!("Episode {}", ix + 1);
             let row = src_view.source_row(ix).expect("source row in range");
@@ -1264,8 +1413,8 @@ mod tests {
         }
         assert!(src_view.source_row(5).is_none());
 
-        // Collapsed played section: NowPlaying(2) + Queue(1+3) + Upcoming(1+2) + PlayedHeader(1) = 10.
-        assert_eq!(src_view.virtual_row_count(true, false), 10);
+        // Direct selection: NowPlaying(2) + Queue(1+3) + Upcoming(1+2), no played rows.
+        assert_eq!(src_view.virtual_row_count(true, false), 9);
         assert_eq!(
             src_view.virtual_row_at(0, true, false),
             Some(PlaylistVirtualRow::Section(PlaylistSection::NowPlaying, 0))
@@ -1285,18 +1434,8 @@ mod tests {
             Some(PlaylistVirtualRow::Source { source_index: 4 })
         );
         assert_eq!(src_view.flat_row_index_for_source(0, true, false), None);
-        // Expanded played section renders played source rows in reverse order (1 then 0).
-        assert_eq!(src_view.virtual_row_count(true, true), 12);
-        assert_eq!(src_view.flat_row_index_for_source(1, true, true), Some(10));
-        assert_eq!(
-            src_view.virtual_row_at(10, true, true),
-            Some(PlaylistVirtualRow::Source { source_index: 1 })
-        );
-        assert_eq!(src_view.flat_row_index_for_source(0, true, true), Some(11));
-        assert_eq!(
-            src_view.virtual_row_at(11, true, true),
-            Some(PlaylistVirtualRow::Source { source_index: 0 })
-        );
+        assert_eq!(src_view.virtual_row_count(true, true), 9);
+        assert_eq!(src_view.flat_row_index_for_source(1, true, true), None);
 
         // 2. Number grid (> 30 numbered episodes): verify segment labels, 6-col chunks & scroll lookup.
         let grid_entries: Vec<Entry> = (1..=35)

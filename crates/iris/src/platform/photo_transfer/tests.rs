@@ -86,7 +86,7 @@ fn photo_transfer_and_remote_thumbnail_apply_webp_orientation_after_odd_icc_chun
         assert_eq!(pixels.dimensions(), (1, 2));
         assert_eq!(pixels[(0, 0)], Rgba([255, 0, 0, 255]));
         assert_eq!(pixels[(0, 1)], Rgba([0, 0, 255, 255]));
-        let thumb = crate::platform::decode_remote_thumbnail(&webp).unwrap();
+        let thumb = crate::platform::decode_remote_thumbnail(&webp, &mut |_| true).unwrap();
         let size = thumb.size(0);
         assert_eq!(i32::from(size.height), 2 * i32::from(size.width));
     }

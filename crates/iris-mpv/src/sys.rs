@@ -238,6 +238,7 @@ unsafe extern "C" {
         name: *const c_char,
         format: mpv_format,
     ) -> c_int;
+    pub fn mpv_unobserve_property(ctx: *mut mpv_handle, reply_userdata: u64) -> c_int;
     pub fn mpv_request_log_messages(ctx: *mut mpv_handle, min_level: *const c_char) -> c_int;
     pub fn mpv_wait_event(ctx: *mut mpv_handle, timeout: f64) -> *mut mpv_event;
     pub fn mpv_wakeup(ctx: *mut mpv_handle);

@@ -108,6 +108,8 @@ pub fn fav_uri_to_catalog_item((uri, known_title): (MediaUri, Option<String>)) -
             library::entry_from_path(p.clone())
                 .map(|e| CatalogItem::from_local_entry(&e))
                 .unwrap_or_else(|| CatalogItem {
+                    source_row: None,
+                    unavailable: false,
                     name: uri.display_name(),
                     uri,
                     kind: fallback_kind,
@@ -131,6 +133,8 @@ pub fn fav_uri_to_catalog_item((uri, known_title): (MediaUri, Option<String>)) -
             );
             CatalogItem {
                 uri,
+                source_row: None,
+                unavailable: false,
                 name,
                 kind,
                 subtitle: None,
@@ -344,7 +348,7 @@ impl CatalogController {
                 let DirRow::Item(item) = row else {
                     continue;
                 };
-                let (p_pos, ph_ix) = if !item.is_folder() {
+                let (p_pos, ph_ix) = if item.is_playable() {
                     let pp = playable_pos;
                     playable_pos += 1;
                     let ph = if item.media_kind() == Some(Kind::Photo)
@@ -360,7 +364,7 @@ impl CatalogController {
                 } else {
                     (None, None)
                 };
-                map.entry(item.uri.clone())
+                map.entry(item.row_uri().clone())
                     .and_modify(|slot| {
                         if slot.playable_pos.is_none() {
                             slot.playable_pos = p_pos;
@@ -386,7 +390,7 @@ impl CatalogController {
             self.cache.filmstrip_index = 0;
             return;
         };
-        if let Some(&slot) = self.uri_slots().get(cur) {
+        if let Some(&slot) = self.uri_slots().get(self.catalog_row_uri(cur)) {
             self.cache.current_playable_number = slot.playable_pos.map(|p| p + 1);
             self.cache.filmstrip_index = slot.photo_index.unwrap_or(0);
             if slot.playable_pos.is_some() {
@@ -693,6 +697,7 @@ impl CatalogController {
         let store = &self.store;
         let media_filter = self.filter;
         let current_local = current_uri.and_then(MediaUri::as_local_path);
+        let current_row = current_uri.map(|uri| self.catalog_row_uri(uri));
         let mut playable_indices = Vec::with_capacity(est_cap);
         let mut current_playable_number = None;
         let photo_cap = if self.active_source.is_local()
@@ -709,10 +714,13 @@ impl CatalogController {
 
         if use_source {
             for (item_ix, item) in raw_items.iter().enumerate() {
-                if !item.is_folder() {
+                if item.is_playable() {
                     let p_ix = playable_indices.len();
                     playable_indices.push(item_ix);
-                    if current_playable_number.is_none() && current_uri == Some(&item.uri) {
+                    if current_playable_number.is_none()
+                        && current_uri == Some(&item.uri)
+                        && current_row == Some(item.row_uri())
+                    {
                         current_playable_number = Some(p_ix + 1);
                     }
                     if item.media_kind() == Some(Kind::Photo)
@@ -755,10 +763,13 @@ impl CatalogController {
                 }
 
                 let item_ix = items.len();
-                if !item.is_folder() {
+                if item.is_playable() {
                     let p_ix = playable_indices.len();
                     playable_indices.push(item_ix);
-                    if current_playable_number.is_none() && current_uri == Some(&item.uri) {
+                    if current_playable_number.is_none()
+                        && current_uri == Some(&item.uri)
+                        && current_row == Some(item.row_uri())
+                    {
                         current_playable_number = Some(p_ix + 1);
                     }
                     if item.media_kind() == Some(Kind::Photo)
@@ -827,15 +838,22 @@ impl CatalogController {
     /// Remembers the active view's playable list as the source `Next` follows, once the
     /// current item is found in it. Re-captures only when the list actually changed.
     fn capture_play_source(&mut self, current: &MediaUri) {
+        // Opening a cut-in can refresh the browser (even onto the very same URI).
+        // The interrupted playback list remains independent of that browser.
+        if self.queue_return.is_some() {
+            return;
+        }
         let cur_items = self.items();
         let same = self.play_source.as_ref().is_some_and(|src| {
             let slice = src.slice();
-            src.positions.contains_key(current)
+            src.positions.contains_key(self.catalog_row_uri(current))
                 && slice.len() == self.cache.playable_indices.len()
                 && slice
                     .iter()
                     .zip(&self.cache.playable_indices)
-                    .all(|(a, &ix)| a.uri == cur_items[ix].uri)
+                    .all(|(a, &ix)| {
+                        a.uri == cur_items[ix].uri && a.row_uri() == cur_items[ix].row_uri()
+                    })
         });
         if same {
             return;
@@ -870,14 +888,17 @@ impl CatalogController {
         let slice = &items[offset..];
         let mut positions = HashMap::with_capacity(slice.len());
         for (pos, item) in slice.iter().enumerate() {
-            positions.entry(item.uri.clone()).or_insert(pos);
+            positions.entry(item.row_uri().clone()).or_insert(pos);
         }
+        self.play_source_revision = self.play_source_revision.wrapping_add(1);
+        let mut shuffle = self.catalog_shuffle.clone();
+        shuffle.prepare(slice.len());
         self.play_source = Some(super::PlaySource {
             title: self.sidebar_header_title(),
             items,
             offset,
             positions,
-            shuffle: self.catalog_shuffle.clone(),
+            shuffle,
         });
     }
 
@@ -1091,7 +1112,9 @@ impl CatalogController {
     /// Returns the row index matching `current_uri` for scroll-to-current navigation in O(1).
     pub fn current_row_index(&self, current_uri: Option<&MediaUri>) -> Option<usize> {
         let cur = current_uri?;
-        self.uri_slots().get(cur).map(|slot| slot.row_index)
+        self.uri_slots()
+            .get(self.catalog_row_uri(cur))
+            .map(|slot| slot.row_index)
     }
 
     /// The visible photo index may lead the committed selection during key repeat.

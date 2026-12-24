@@ -81,6 +81,30 @@ impl<S> AppModel<S> {
 }
 
 impl<S: SessionPort> AppModel<S> {
+    /// Demand across authorized, visible declarative views in this playback window.
+    pub fn set_audio_analysis_mode(&mut self, mode: iris_core::player::AudioAnalysisMode) {
+        use iris_api::ViewBinding;
+        use iris_core::player::AudioAnalysisMode;
+        let declared = self.active_custom_workbench().is_some_and(|wb| {
+            let fields = &wb.bundle.derived_scope.bindings;
+            match mode {
+                AudioAnalysisMode::Off => false,
+                AudioAnalysisMode::Levels => fields.contains(&ViewBinding::AudioLevels),
+                AudioAnalysisMode::Spectrum => fields.contains(&ViewBinding::AudioSpectrum),
+            }
+        });
+        let mode = if !declared || self.settings().privacy_mode || self.has_media_load_pending() {
+            AudioAnalysisMode::Off
+        } else {
+            mode
+        };
+        self.playback.session_mut().set_audio_analysis_mode(mode);
+    }
+
+    pub fn audio_analysis_frame(&self) -> Option<iris_core::player::AudioAnalysisFrame> {
+        self.playback.view().audio_analysis_frame()
+    }
+
     /// Executes a user-initiated playback action and, on success, commits the resulting
     /// remembered fields into global [`Settings`] (respecting `PresetRuntime` ownership and
     /// immediate vs. debounced persistence).
@@ -745,13 +769,20 @@ impl<S: SessionPort> AppModel<S> {
         let in_queue = self.is_queue_active_for_current();
         if in_queue {
             let mut queue_changed = false;
+            if self.queue_stop_after_current != (mode == OnEof::Pause) {
+                self.catalog.invalidate_playlist_rows();
+            }
             self.queue_stop_after_current = mode == OnEof::Pause;
             let wb = if mode == OnEof::Loop {
                 self.set_on_eof(OnEof::Loop)
             } else {
                 // If persisted `on_eof` was `Loop`, restore the remembered non-loop setting so
                 // the next queued track does not re-enable `loop-file=inf` on `Session::load`.
-                let wb = self.clear_active_loop_for_queue();
+                let wb = if self.catalog.queue_return_anchor().is_some() && mode != OnEof::Pause {
+                    self.set_on_eof(mode)
+                } else {
+                    self.clear_active_loop_for_queue()
+                };
                 let target_order = match mode {
                     OnEof::Next => Some(QueueOrder::Sequential),
                     OnEof::RepeatAll => Some(QueueOrder::RepeatAll),
@@ -831,8 +862,12 @@ impl<S: SessionPort> AppModel<S> {
             effective_on_eof,
             now,
         );
-        if report.changes.seeked {
-            self.plugins.notify_seek_advanced();
+        if let Some(item) = self
+            .plugins
+            .confirm_new_stream_item(self.playback.session(), &mut report)
+        {
+            self.catalog.confirm_stream_item(item);
+            self.record_opened_item();
         }
         if report.changes.loaded_or_reconfigured || report.changes.subtitle_track_changed {
             self.sync_subtitle_track_revisions_to_plugins();

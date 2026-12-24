@@ -95,7 +95,7 @@ fn sample(root: &Path) -> Result<Value> {
     ensure!(catalog.items()[0].name == "take-99-9999.mp4");
     ensure!(catalog.items()[COUNT - 1].name == "take-00-0.png");
 
-    let (added, add_ms) = timed(|| catalog.extend_queue_from_catalog());
+    let (added, add_ms) = timed(|| catalog.extend_queue_from_catalog(&plugins));
     ensure!(added == COUNT);
     let (ordered, lookup_ms) = timed(|| {
         catalog

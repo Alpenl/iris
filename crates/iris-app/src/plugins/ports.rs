@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use iris_api::v2::Id;
-use iris_core::catalog::{QueueItem, QueueOrder, SidebarMode};
+use iris_core::catalog::{QueueOrder, SidebarMode};
 use iris_core::ownership::{AutomationOwner, ControlledStateKey};
 use iris_core::settings::Settings;
 use iris_core::store::Store;
@@ -78,7 +78,7 @@ impl PluginDomainChanges {
 }
 
 /// Minimal ordered platform/cross-controller side effects emitted by [`super::PluginController`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PluginSideEffect {
     ShowToast {
         message: String,
@@ -113,10 +113,11 @@ pub enum PluginSideEffect {
         order: QueueOrder,
     },
     QueueAdd {
-        items: Vec<QueueItem>,
+        items: Vec<super::QueuedSourceEntry>,
         play_next: bool,
     },
     OpenSourceEntry {
+        start: Option<iris_api::v2::source::PlaybackStart>,
         plugin_id: String,
         source_id: String,
         entry_id: String,
@@ -166,6 +167,7 @@ pub enum PluginSideEffect {
     ClearOwnerGlyphs(String),
     ClearAllGlyphs,
     ResetThumbnails,
+    ResetSourceThumbnails,
     AutomationConflict {
         request: u64,
         key: ControlledStateKey,

@@ -216,16 +216,13 @@ impl WindowShell {
         let st = self.playback_view().state();
         if self.note_access(id, Capability::ControlPlayback).is_none()
             || key.is_some_and(|k| self.note_media(id).as_deref() != Some(k))
-            || st.is_live
-            || !st.duration.is_finite()
+            || !self.workbench_seekable()
             || seconds > st.duration
-            || st.duration <= 0.
         {
             self.show_error_toast("无法跳转，请确认已打开对应视频且允许定位", cx);
             return;
         }
-        let out = self.app.playback_mut().seek_absolute(seconds);
-        self.apply_playback_action(out, cx);
+        self.commit_workbench_seek(seconds, cx);
     }
     fn note_cursor(&self, id: Id) -> Option<Cursor> {
         let d = self.panels.docs.get(&id)?;

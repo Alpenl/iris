@@ -344,6 +344,7 @@ pub(in crate::player) struct EnhancementView {
 /// Pure playback state machine testable without `libmpv` or OS threads.
 pub(in crate::player) struct PlayerMachine {
     pub state: PlaybackState,
+    pub audio_filter: Option<super::audio::AnalysisFilter>,
     pub source: MediaSourceState,
     pub user_hwdec: Hwdec,
     pub on_eof: OnEof,
@@ -359,6 +360,7 @@ impl PlayerMachine {
     pub fn new(receipts: CommandReceipts) -> Self {
         Self {
             state: PlaybackState::default(),
+            audio_filter: None,
             source: MediaSourceState::default(),
             user_hwdec: Hwdec::AutoSafe,
             on_eof: OnEof::Pause,
@@ -650,6 +652,8 @@ impl PlayerMachine {
         self.state.sub_delay = 0.;
         self.state.secondary_sub.clear();
         self.state.current_sub_text = None;
+        self.state.audio.clear();
+        self.state.audio_parameters = Default::default();
         self.state.audio_delay = 0.;
         self.state.ended = false;
         self.state.time_pos = 0.;

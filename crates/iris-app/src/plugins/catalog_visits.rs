@@ -20,6 +20,9 @@
 //!   recovers keyboard/selection focus by exact [`CatalogEntryKey`] across
 //!   column reflows (e.g. 6 -> 3 columns).
 
+mod playback_group;
+pub(crate) use playback_group::{PendingPlaybackGroup, PlaybackGroup};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -53,6 +56,20 @@ pub struct CatalogEntryKey {
 }
 
 impl CatalogEntryKey {
+    pub(crate) fn distinct_row(
+        &self,
+        plugin: &str,
+        playback_id: &str,
+    ) -> Option<Box<iris_core::media_uri::MediaUri>> {
+        (self.entry_id != playback_id).then(|| {
+            Box::new(iris_core::media_uri::MediaUri::Plugin {
+                plugin_id: plugin.to_owned(),
+                source_id: self.source_id.clone(),
+                entry_id: self.entry_id.clone(),
+            })
+        })
+    }
+
     pub fn new(
         provider_installation_id: impl Into<String>,
         source_id: impl Into<String>,
@@ -206,7 +223,9 @@ pub struct CatalogVisit {
     pub scroll_anchor_entry_id: Option<CatalogEntryKey>,
     pub focus_entry_id: Option<CatalogEntryKey>,
     pub entries: Vec<CatalogVisitEntry>,
-    provider_digest: Option<[u8; 32]>,
+    pub(crate) provider_digest: Option<[u8; 32]>,
+    pub(crate) page_leases: Vec<iris_plugin_host::SourcePageLease>,
+    revision: Option<String>,
     view: Option<Id>,
     pending: Option<VisitRequest>,
     pagination: VisitPaginationState,
@@ -215,6 +234,28 @@ pub struct CatalogVisit {
 }
 
 impl CatalogVisit {
+    // SourceBrowse carries ordering through the same filter map as browsing.
+    fn browse_target(&self) -> Result<iris_plugin_host::BrowseTarget, ErrorCode> {
+        let mut filters = self.filter.clone();
+        if let Some(sort) = &self.sort
+            && filters
+                .insert("sort".into(), sort.clone())
+                .is_some_and(|old| old != *sort)
+        {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        Ok(build_browse_target(
+            &self.source_id,
+            self.folder_id.clone(),
+            self.query.clone(),
+            filters,
+        ))
+    }
+
+    pub(crate) fn queue_replace_ready(&self) -> bool {
+        self.pending.is_none() && self.is_exhausted()
+    }
+
     pub fn pagination(&self) -> &VisitPaginationState {
         &self.pagination
     }
@@ -398,6 +439,8 @@ impl CatalogVisitManager {
             focus_entry_id: None,
             entries: Vec::new(),
             provider_digest: None,
+            page_leases: Vec::new(),
+            revision: None,
             view: None,
             pending: None,
             pagination: VisitPaginationState::Idle,
@@ -532,6 +575,7 @@ impl CatalogVisitManager {
                     _ => None,
                 };
                 visit.entries.clear();
+                visit.page_leases.clear();
                 visit.seen_cursors.clear();
                 stale_pages
             }
@@ -882,6 +926,7 @@ impl PluginController {
     }
 
     pub(crate) fn close_catalog_visits(&mut self) {
+        self.cancel_playback_group();
         for id in self.catalog_visits.tab_order.clone() {
             self.catalog_visits.close_visit(id);
         }
@@ -903,6 +948,31 @@ impl PluginController {
                 .record_visit_error(id, crate::i18n::error_code_label(self.locale, error));
         }
         out
+    }
+
+    fn make_room_for_catalog_view(&mut self) -> Result<(), ErrorCode> {
+        // Keep room for the sidebar to open a replacement before closing
+        // its old view. Never evict an outstanding request.
+        if self
+            .catalog_visits
+            .visits
+            .values()
+            .filter(|v| v.view.is_some())
+            .count()
+            + usize::from(self.pending_group.is_some())
+            >= iris_plugin_host::MAX_SOURCE_VIEWS - 2
+        {
+            let oldest = self
+                .catalog_visits
+                .visits
+                .values()
+                .find(|v| v.view.is_some() && v.pending.is_none())
+                .ok_or(ErrorCode::Backpressure)?
+                .visit_id;
+            self.catalog_visits.release_view(oldest);
+        }
+        self.close_retired_views();
+        Ok(())
     }
 
     fn issue_visit(
@@ -927,12 +997,7 @@ impl PluginController {
         {
             return Err(ErrorCode::StaleHandle);
         }
-        let target = build_browse_target(
-            &v.source_id,
-            v.folder_id.clone(),
-            v.query.clone(),
-            v.filter.clone(),
-        );
+        let target = v.browse_target()?;
         let ready = self.window.is_ready(&pid);
         if ready
             && !self
@@ -995,26 +1060,7 @@ impl PluginController {
             pair
         } else {
             self.catalog_visits.release_view(id);
-            // Keep room for the sidebar to open a replacement before closing
-            // its old view. Never evict an outstanding request.
-            if self
-                .catalog_visits
-                .visits
-                .values()
-                .filter(|v| v.view.is_some())
-                .count()
-                >= iris_plugin_host::MAX_SOURCE_VIEWS - 2
-            {
-                let oldest = self
-                    .catalog_visits
-                    .visits
-                    .values()
-                    .find(|v| v.view.is_some() && v.pending.is_none())
-                    .ok_or(ErrorCode::Backpressure)?
-                    .visit_id;
-                self.catalog_visits.release_view(oldest);
-            }
-            self.close_retired_views();
+            self.make_room_for_catalog_view()?;
             self.window.browse(&pid, target)?
         };
         let v = self
@@ -1065,10 +1111,9 @@ impl PluginController {
         }
         // The host validates the folder and lets providers canonicalize a root.
         if !page.append {
-            self.catalog_visits
-                .visit_mut(id)?
-                .folder_id
-                .clone_from(&page.page.folder_id);
+            let visit = self.catalog_visits.visit_mut(id)?;
+            visit.folder_id.clone_from(&page.page.folder_id);
+            visit.revision.clone_from(&page.page.revision);
         }
         let result = self.catalog_visits.apply_page(
             id,
@@ -1077,7 +1122,13 @@ impl PluginController {
             page.page.entries.clone(),
             page.page.next_page.clone(),
         );
-        if matches!(result, PageApplyOutcome::Applied { .. }) {
+        if let PageApplyOutcome::Applied { added_entries, .. } = result {
+            if added_entries > 0 {
+                self.catalog_visits
+                    .visit_mut(id)?
+                    .page_leases
+                    .push(page.lease.clone());
+            }
             if let StaleCursorRecoveryAction::FetchFollowUpPage { cursor } =
                 self.catalog_visits.next_stale_requery_action(id)
             {
@@ -1096,6 +1147,14 @@ impl PluginController {
         request: Id,
         error: &SourceError,
     ) -> Option<PluginBatchOutcome> {
+        if self
+            .pending_group
+            .as_ref()
+            .is_some_and(|g| g.matches(pid, request))
+        {
+            self.cancel_playback_group();
+            return Some(self.playback_group_error(&error.message));
+        }
         let (id, pending) = self.catalog_visits.take_request(pid, request)?;
         if is_stale_cursor_error(pending.cursor.is_some(), error.kind)
             && self.catalog_visits.on_stale_cursor_evicted(id)
@@ -1141,6 +1200,8 @@ mod tests {
 
     fn sample_entry(id: &str, name: &str) -> SourceEntry {
         SourceEntry {
+            playback_id: None,
+            details: None,
             id: id.to_owned(),
             name: name.to_owned(),
             kind: SourceEntryKind::Video,

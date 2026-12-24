@@ -1,17 +1,14 @@
 //! Native panel contents. The shared panel deck owns placement, tabs and resize.
 mod catalog_sync;
 mod files;
-mod playlist;
+pub(in crate::ui) mod playlist;
 mod queue;
 pub(in crate::ui) use queue::drop_zone as queue_drop_zone;
 mod sources;
 pub(in crate::ui) use sources::format_add_provider_label;
 
 use crate::ui::kit::IconSize;
-pub(in crate::ui) use playlist::{
-    PlaylistFocusTarget, PlaylistNavKey, clamp_playlist_focus, initial_playlist_focus,
-    step_playlist_focus,
-};
+pub(in crate::ui) use playlist::{PlaylistNavKey, initial_playlist_focus, step_playlist_focus};
 
 use gpui::{
     App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,

@@ -461,14 +461,12 @@ impl Mailbox {
 }
 
 fn is_media_deliverable_command(command: &HostCommand) -> bool {
-    matches!(
-        command,
-        HostCommand::UpdateManifest { .. }
-            | HostCommand::UpdateStreamContext { .. }
-            | HostCommand::SubmitTranslatedSubtitle { .. }
-            | HostCommand::SetWorkbenchRegion { .. }
-            | HostCommand::ExecuteScopedSubtitleTransfer { .. }
-    )
+    crate::scope::media_update(command)
+        || matches!(
+            command,
+            HostCommand::SetWorkbenchRegion { .. }
+                | HostCommand::ExecuteScopedSubtitleTransfer { .. }
+        )
 }
 
 fn is_context_deliverable_command(command: &HostCommand) -> bool {

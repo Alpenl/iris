@@ -16,7 +16,8 @@ use crate::{
 };
 use futures::channel::oneshot;
 use iris_api::v2::{
-    Capability, ErrorCode, Generation, HostEvent, enhance::OverlayWindow, stream::RemoteResource,
+    Capability, ErrorCode, Generation, HostEvent, Id, enhance::OverlayWindow,
+    stream::RemoteResource,
 };
 use iris_base::net::http_client::HttpCancel;
 use std::{
@@ -102,6 +103,7 @@ impl WindowSession {
             .collect();
         let mut out = RevokedEnhancements::default();
         for owner in dead {
+            self.enhance.text.tracks.retain(|t| t.owner != owner);
             self.enhance.selections.remove(&owner);
             self.enhance.announced.remove(&owner);
             if self
@@ -291,6 +293,39 @@ impl WindowSession {
         reports
     }
 
+    /// A cached cover remains displayable only in the granting window with
+    /// live capabilities. Reconfirming a private origin retires its previous ID.
+    pub fn cover_window(&self, binding: &Arc<Binding>, resource: &RemoteResource) -> Option<Id> {
+        self.source_thumbnail_access(&binding.installed.plugin_id, binding, resource)?;
+        Some(self.client.window_id())
+    }
+
+    fn source_thumbnail_access(
+        &self,
+        plugin_id: &str,
+        binding: &Arc<Binding>,
+        resource: &RemoteResource,
+    ) -> Option<WindowAccess> {
+        if !binding.is_live()
+            || !self
+                .binding(plugin_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, binding))
+            || !self.client.is_ready(plugin_id)
+        {
+            return None;
+        }
+        let access = self.client.access(plugin_id).ok()?;
+        access
+            .check(access.generation, Capability::MediaSource)
+            .ok()?;
+        access.check(access.generation, Capability::NetHttp).ok()?;
+        access.network.check_live().ok()?;
+        if let Some(grant) = resource.origin_grant {
+            access.network.confirmed_origin(grant).ok()?;
+        }
+        Some(access)
+    }
+
     /// Schedules a bounded background remote thumbnail fetch + decode with `Ledger`
     /// scratch and cache reservations. Returns `Ok(None)` when the plugin is not
     /// currently attached/eligible without triggering quota cooldowns.
@@ -300,15 +335,12 @@ impl WindowSession {
         binding: Arc<Binding>,
         resource: RemoteResource,
         parent_cancel: &HttpCancel,
-        decode: impl FnOnce(&[u8]) -> Option<T> + Send + 'static,
+        decode: impl FnOnce(&[u8], &mut dyn FnMut(u64) -> bool) -> Option<T> + Send + 'static,
     ) -> Result<Option<(Generation, ThumbnailReceiver<T>)>, ErrorCode> {
-        let Ok(access) = self.client.access(plugin_id) else {
+        crate::validation::remote(&resource)?;
+        let Some(access) = self.source_thumbnail_access(plugin_id, &binding, &resource) else {
             return Ok(None);
         };
-        let generation = access.generation;
-        if access.check(generation, Capability::MediaSource).is_err() {
-            return Ok(None);
-        }
         Self::spawn_thumbnail_worker(access, binding, resource, parent_cancel, decode)
     }
 
@@ -322,7 +354,7 @@ impl WindowSession {
         binding: Arc<Binding>,
         resource: RemoteResource,
         parent_cancel: &HttpCancel,
-        decode: impl FnOnce(&[u8]) -> Option<T> + Send + 'static,
+        decode: impl FnOnce(&[u8], &mut dyn FnMut(u64) -> bool) -> Option<T> + Send + 'static,
     ) -> Result<Option<(Generation, ThumbnailReceiver<T>)>, ErrorCode> {
         crate::validation::remote(&resource)?;
         if !binding.is_live()
@@ -351,7 +383,7 @@ impl WindowSession {
         binding: Arc<Binding>,
         resource: RemoteResource,
         parent_cancel: &HttpCancel,
-        decode: impl FnOnce(&[u8]) -> Option<T> + Send + 'static,
+        decode: impl FnOnce(&[u8], &mut dyn FnMut(u64) -> bool) -> Option<T> + Send + 'static,
     ) -> Result<Option<(Generation, ThumbnailReceiver<T>)>, ErrorCode> {
         let generation = access.generation;
         let Ok(cancel) = access.request_cancel(parent_cancel) else {
@@ -361,7 +393,7 @@ impl WindowSession {
             if !binding.is_live() {
                 return Err(ErrorCode::Cancelled);
             }
-            let scratch = access.resources.ledger.reserve(
+            let mut scratch = access.resources.ledger.reserve(
                 &access.owner,
                 &[(Resource::HostBytes, REMOTE_THUMB_SCRATCH_BYTES)],
             )?;
@@ -372,7 +404,26 @@ impl WindowSession {
             let fetched =
                 RemoteFactory::new(access.network.clone(), access.resources.ledger.clone())?
                     .fetch_thumbnail(&resource, &cancel);
-            let image = fetched.ok().and_then(|data| decode(data.bytes()));
+            // Charge only the actual image dimensions in addition to the
+            // compressed download buffer. Release both after downsampling.
+            let mut failure = None;
+            let image = fetched.ok().and_then(|data| {
+                if cancel.is_cancelled() || !binding.is_live() {
+                    return None;
+                }
+                decode(data.bytes(), &mut |bytes| match scratch
+                    .extend(&[(Resource::HostBytes, bytes)])
+                {
+                    Ok(()) => true,
+                    Err(code) => {
+                        failure = Some(code);
+                        false
+                    }
+                })
+            });
+            if let Some(code) = failure {
+                return Err(code);
+            }
             drop(scratch);
             let retained = RetainedThumbnail::new(image, lease);
             if cancel.is_cancelled() || !binding.is_live() {

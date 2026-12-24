@@ -158,12 +158,9 @@ impl Origin {
         match action {
             TextAction::Seek { seconds } if shell.plugins().generation().media == self.media => {
                 let duration = shell.playback_view().state().duration;
-                if !duration.is_finite() || duration <= 0.0 || !(0.0..=duration).contains(&seconds)
-                {
-                    return;
+                if shell.workbench_seekable() && (0.0..=duration).contains(&seconds) {
+                    shell.commit_workbench_seek(seconds, cx);
                 }
-                let out = shell.app.playback_mut().seek_absolute(seconds);
-                shell.apply_playback_action(out, cx);
             }
             TextAction::Seek { .. } => (),
             TextAction::Link { url } => {

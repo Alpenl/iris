@@ -81,6 +81,7 @@ IRIS_V2_REUSE_WORKSPACE_TESTS=1 python3 -B scripts/run-plugin-v2-ci.py
 
 ```bash
 python3 -B scripts/test-plugin-v2-playback.py --ffmpeg "$(command -v ffmpeg)"
+IRIS_AUDIO_PROBE_FIXTURE="$PWD/target/v2-contracts/adaptive/reference.mp4" cargo test --locked -p iris-core --lib headless_audio_analysis_probe -- --ignored --nocapture
 python3 -B scripts/test-plugin-v2-transport.py --ffmpeg "$(command -v ffmpeg)" --ffprobe "$(command -v ffprobe)"
 cargo test --locked -p iris-core --lib loopback_relay_synthetic_throughput_baseline -- --ignored --nocapture
 cargo test --locked -p iris-plugin-host --lib loopback_relay_synthetic_throughput_baseline -- --ignored --nocapture
@@ -88,6 +89,21 @@ cargo test --locked -p iris-plugin-host --lib compare_pulley64_vs_cranelift_disp
 ```
 
 前两项需要含 libx264 的 FFmpeg，分别验证本机 HLS 解码与跳转、十分钟 4K 样本回环传输。传输测试不验证解码、显示或公网播放。结果写到 `target/v2-contracts/` 下的 `adaptive-receipt.json` 与 `transport-receipt.json`。只有本次命令成功且对应记录的 `exit_code` 为零，才计为通过。
+
+## #353 工作台播放回归
+
+[功能与授权约定](PLUGIN_PLAYBACK.md) · [来源和封面](plugin-design-review/playback-source-tests.md) · [分析测量](plugin-design-review/audio-analysis.md) · [与 #350 的隔离集成](plugin-design-review/playback-integration.md) · [验收记录](plugin-design-review/playback-verification.md)
+
+在开发环境中构建 devtools 宿主与示例包后，运行工作台实窗套件。以下为 macOS 命令。Windows 使用对应的 Python 和 `iris.exe`，将运行时媒体库加入 PATH。保持系统音量不变，播放示例在临时配置中检查播放器静音和零音量。
+
+```sh
+cargo build --locked -p iris --features devtools
+python3 -B scripts/build-example-plugins.py --output target/fixture-final
+IRIS_V2_EXAMPLES="$PWD/target/fixture-final" cargo test --locked -p iris-plugin-host --test plugin_v2_examples -- --include-ignored
+python3 -B scripts/test-window-interactions.py --bin "$PWD/target/debug/iris" --workbench-suite "$PWD/target/fixture-final" --output-report "$PWD/target/desktop-final.json"
+```
+
+`playback-desk` 使用受控的四行、两页离线来源。检查用户授权前无采样、暂停停采、播放后有电平、换媒体撤权、切换译文、点第二段仅定位一次、通过原生菜单切换版本后仍暂停在同一位置、插播后用 PageDown 返回来源、辅助窗打开及退出布局时保持播放进度。调试探针只返回数值、状态和枚举。硬件媒体键、物理音频设备和读屏需要另行实测。
 
 ## 备份中断与目录跳过
 
@@ -576,6 +592,20 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 - 发布前用 `python3 -B scripts/release/community_plugins.py /path/to/iris APP_VERSION` 核对[线上目录](https://github.com/iris-plugins/.github/blob/main/registry.json)与真实 GitHub 最新发布包。正式发版在签名材料清理后、产物上传前，用每个平台打包的 Iris 检查。网络异常、目录缺项、最低宿主不满足、摘要不符、身份或版本不符、宿主拒绝均会中断。签名作业不执行社区 Wasm。
 - 已验收哔哩哔哩 0.2.4、红果短剧 0.3.2、YouTube 0.0.8、百度网盘 0.0.7、Slate 0.1.4。五包均声明 API 0.0.3。在 macOS Apple 芯片的 API 0.0.3 与 0.1.0 宿主、Windows x64 已安装 v0.0.43 上通过归档检查。另在 macOS 候选宿主的临时 AppRig 中逐个审核、安装、激活五包，隔离目录及内存凭据库，均进入 Ready。
 - Windows x64 v0.0.43 启动自动更新哔哩哔哩 0.2.3 和红果 0.3.1，两者安装身份和凭据索引摘要均保持不变。在独立测试桌面和隔离配置中使用更新后的安装记录、插件状态和同一 Windows 用户的系统凭据库。哔哩哔哩关注页和红果收藏页可用，红果账号显示同步完成。从列表点播后均显示 D3D11 硬解，暂停退出时分别记录 15.867 秒和 27.267 秒。音量为零，未核验声音；窗口捕获不含硬件视频层，未核验画面质量。YouTube、百度网盘未进行在线登录和播放验收。
+
+### 工作台播放控制验收（#353）
+
+[Amber Dial](../examples/plugins/amber-dial/assets/player.json) 是零权限、零 Wasm 的验收样例。用可交互桌面和独立测试配置运行以下命令。
+
+```bash
+cargo build --locked -p iris --features devtools
+python3 -B scripts/build-example-plugins.py --output target/fixture-all
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --workbench-suite target/fixture-all --output-report target/suite-report.json
+```
+
+在 macOS 上用三份无音轨短片验证了按钮切项、五种播放模式、拖动音量预览与提交、方向键步进、静音和退出。一次实测中，将音量从 50% 降一档后，PageDown 从 B 到 C，PageUp 回 B，退出工作台后仍为 45%。控制音量和切项没有额外派发定位。报告的 `amber-dial.shortcut_navigation` 与 `volume_after_exit` 记录实际读数。音量断言读取 Iris 用户音量，mpv 原始属性经过非线性换算。
+
+真实 `virtual-audio` 包的随机访问读取由宿主集成测试单独覆盖。来源与工作台连用、直播、系统媒体键、读屏和 Windows 实窗仍需单独验收。
 
 ### 工作台工具组件验收（#338）
 

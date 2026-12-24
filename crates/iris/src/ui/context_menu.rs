@@ -8,6 +8,7 @@ use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, IntoElement, ParentElement, Pixels, Point,
     SharedString, StatefulInteractiveElement, Styled, Window, prelude::FluentBuilder, px,
 };
+use iris_app::sidebar_pages::{PlaylistEdit, PlaylistRowKey};
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::QueueItem;
 use iris_core::library::{self, Kind};
@@ -39,6 +40,7 @@ pub(super) use super::state::{ContextMenu, ContextTarget};
 
 #[derive(Clone, Debug)]
 enum ContextAction {
+    Playlist(Box<PlaylistRowKey>, PlaylistEdit),
     TogglePause,
     SetPlaybackMode(OnEof),
     CycleAbLoop,
@@ -94,6 +96,7 @@ enum ContextAction {
     Quit,
     MediaOpen {
         uri: MediaUri,
+        catalog_row: Option<Box<MediaUri>>,
         title: String,
         is_folder: bool,
         folder_id: Option<String>,
@@ -106,6 +109,7 @@ enum ContextAction {
     },
     MediaToggleQueue {
         uri: MediaUri,
+        catalog_row: Option<Box<MediaUri>>,
         title: String,
         kind: Kind,
         in_queue: bool,
@@ -273,30 +277,67 @@ fn build_context_entries(
     window_maximized: bool,
     scale_factor: f64,
 ) -> Vec<ContextEntry> {
-    let mut entries = match target {
-        ContextTarget::Viewport => viewport_context_entries(m, can_select_mixed, scale_factor),
-        ContextTarget::SidebarFolder => sidebar_folder_context_entries(m, can_select_mixed),
-        ContextTarget::PluginSource {
-            plugin_id,
-            source_id,
-            source_name,
-            configurable,
-            removable,
-        } => plugin_source_context_entries(
-            m,
-            plugin_id,
-            source_id,
-            source_name,
-            *configurable,
-            *removable,
-        ),
-        ContextTarget::Media {
-            uri,
-            title,
-            kind,
-            folder_id,
-        } => media_context_entries(m, uri, title, *kind, folder_id.as_deref()),
-    };
+    let mut entries =
+        match target {
+            ContextTarget::Viewport => viewport_context_entries(m, can_select_mixed, scale_factor),
+            ContextTarget::SidebarFolder => sidebar_folder_context_entries(m, can_select_mixed),
+            ContextTarget::PluginSource {
+                plugin_id,
+                source_id,
+                source_name,
+                configurable,
+                removable,
+            } => plugin_source_context_entries(
+                m,
+                plugin_id,
+                source_id,
+                source_name,
+                *configurable,
+                *removable,
+            ),
+            ContextTarget::Queue(key) => {
+                let view = m.app.playlist_view();
+                if !view.matches_row(key) {
+                    return Vec::new();
+                }
+                let Some(item) = view.queue_item_by_index(key.occurrence()) else {
+                    return Vec::new();
+                };
+                media_context_entries(
+                    m,
+                    &item.uri,
+                    &item.title,
+                    Some(item.kind),
+                    None,
+                    Some(key),
+                    None,
+                )
+            }
+            ContextTarget::Media {
+                uri,
+                catalog_row,
+                title,
+                kind,
+                folder_id,
+            } => {
+                if let Some(row) = catalog_row
+                    && !m.catalog().items().iter().any(|item| {
+                        item.row_uri() == &**row && &item.uri == uri && item.is_playable()
+                    })
+                {
+                    return Vec::new();
+                }
+                media_context_entries(
+                    m,
+                    uri,
+                    title,
+                    *kind,
+                    folder_id.as_deref(),
+                    None,
+                    catalog_row.as_deref(),
+                )
+            }
+        };
 
     // Only the current viewport is a supported plugin context. Browsed
     // files are never passed to a command as an implicit selection grant.
@@ -1057,6 +1098,8 @@ fn media_context_entries(
     title: &str,
     kind: Option<Kind>,
     folder_id: Option<&str>,
+    queue_row: Option<&PlaylistRowKey>,
+    catalog_row: Option<&MediaUri>,
 ) -> Vec<ContextEntry> {
     let loc = m.ui_locale();
     let mut out = Vec::new();
@@ -1075,11 +1118,15 @@ fn media_context_entries(
         },
         None,
         false,
-        ContextAction::MediaOpen {
-            uri: uri.clone(),
-            title: title.to_owned(),
-            is_folder,
-            folder_id: folder_id.map(str::to_owned),
+        match queue_row {
+            Some(key) => ContextAction::Playlist(Box::new(key.clone()), PlaylistEdit::Play),
+            None => ContextAction::MediaOpen {
+                uri: uri.clone(),
+                catalog_row: catalog_row.cloned().map(Box::new),
+                title: title.to_owned(),
+                is_folder,
+                folder_id: folder_id.map(str::to_owned),
+            },
         },
     ));
     out.push(ContextEntry::item(
@@ -1107,13 +1154,43 @@ fn media_context_entries(
             },
             None,
             in_queue,
-            ContextAction::MediaToggleQueue {
-                uri: uri.clone(),
-                title: title.to_owned(),
-                kind: k,
-                in_queue,
+            match queue_row {
+                Some(key) => ContextAction::Playlist(Box::new(key.clone()), PlaylistEdit::Remove),
+                None => ContextAction::MediaToggleQueue {
+                    uri: uri.clone(),
+                    catalog_row: catalog_row.cloned().map(Box::new),
+                    title: title.to_owned(),
+                    kind: k,
+                    in_queue,
+                },
             },
         ));
+        if let Some(key) = queue_row {
+            let view = m.app.playlist_view();
+            if let Some(slot) = view.queue_slot(key.occurrence()) {
+                for (id, delta, label) in [
+                    ("cm-q-up", -1, loc.pick("上移", "Move Up")),
+                    ("cm-q-down", 1, loc.pick("下移", "Move Down")),
+                ] {
+                    if slot
+                        .checked_add_signed(delta)
+                        .is_some_and(|next| next < view.queue_len())
+                    {
+                        out.push(ContextEntry::item(
+                            id,
+                            None,
+                            label,
+                            None,
+                            false,
+                            ContextAction::Playlist(
+                                Box::new(key.clone()),
+                                PlaylistEdit::MoveBy(delta),
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
         out.push(ContextEntry::item(
             "cm-m-fav",
             Some(if is_fav { Icon::StarFill } else { Icon::Star }),
@@ -1358,6 +1435,13 @@ impl WindowShell {
             | ContextAction::PluginSourceEdit { .. }
             | ContextAction::PluginSourceRemove { .. } => {
                 self.execute_plugin_context_action(action, w, cx);
+            }
+            ContextAction::Playlist(key, edit) => {
+                if self.activate_playlist_row(&key, edit, cx) && edit != PlaylistEdit::Play {
+                    self.clamp_playlist_focus();
+                    self.broadcast_queue_changed_now(Some(w), cx);
+                    self.notify_ui(cx);
+                }
             }
             ContextAction::MediaOpen { .. }
             | ContextAction::MediaOpenInNewWindow { .. }
@@ -1676,6 +1760,7 @@ impl WindowShell {
         match action {
             ContextAction::MediaOpen {
                 uri,
+                catalog_row,
                 title,
                 is_folder,
                 folder_id,
@@ -1697,7 +1782,20 @@ impl WindowShell {
                         }
                     }
                 } else {
-                    self.open_media_uri(&uri, Some(title), cx);
+                    if let Some(row) = catalog_row {
+                        let Some(item) = self
+                            .catalog()
+                            .items()
+                            .iter()
+                            .find(|item| item.row_uri() == &*row && item.uri == uri)
+                            .cloned()
+                        else {
+                            return;
+                        };
+                        self.open_catalog_item(item, cx);
+                    } else {
+                        self.open_media_uri(&uri, Some(title), cx);
+                    }
                     self.dismiss_floating_sidebar_if_open(cx);
                 }
             }
@@ -1721,6 +1819,7 @@ impl WindowShell {
             }
             ContextAction::MediaToggleQueue {
                 uri,
+                catalog_row,
                 title,
                 kind,
                 in_queue,
@@ -1730,7 +1829,19 @@ impl WindowShell {
                     self.app.remove_queue_uri(&uri);
                     self.show_queue_update(loc.pick("已从播放队列移除", "Removed from queue"), cx);
                 } else {
-                    self.app.push_queue_item(QueueItem::new(uri, title, kind));
+                    let item = QueueItem::new(uri, title, kind);
+                    let added = match catalog_row {
+                        Some(row) => {
+                            self.app
+                                .insert_catalog_queue_item(item, &row, None, false)
+                                .0
+                                > 0
+                        }
+                        None => self.app.push_queue_item(item),
+                    };
+                    if !added {
+                        return;
+                    }
                     self.show_queue_update(loc.pick("已加入播放队列", "Added to queue"), cx);
                 }
                 self.broadcast_queue_changed_now(Some(w), cx);

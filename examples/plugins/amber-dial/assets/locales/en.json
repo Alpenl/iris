@@ -3,6 +3,10 @@
     "dial.play": "Play / Pause",
     "dial.seek": "Drag the arc to seek",
     "lyrics.open": "Open lyrics",
-    "lyrics.title": "Lyrics"
+    "lyrics.title": "Lyrics",
+    "dial.previous": "Previous",
+    "dial.next": "Next",
+    "dial.mode": "Change mode",
+    "dial.volume": "Volume"
   }
 }
