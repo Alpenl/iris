@@ -322,6 +322,45 @@ const INBOX_NORMAL_LIMIT: usize = 24;
 const INBOX_TOTAL_LIMIT: usize = 32;
 
 impl Notice {
+    /// A window may poll after revocation but before the coordinator cleans
+    /// up this installation. Whichever sees the unread reply first must finish
+    /// it under the inbox lock. Closed views and cancelled requests stay silent.
+    fn check_source_reply(
+        &mut self,
+        requests: &mut SourceRequests,
+        failure: impl FnOnce(&Binding) -> Option<ErrorCode>,
+    ) -> bool {
+        let (binding, request) = match self {
+            Self::Page {
+                binding,
+                request,
+                page,
+                ..
+            } if requests
+                .target(&binding.installed.installation_id, page.view)
+                .is_ok() =>
+            {
+                (binding, *request)
+            }
+            Self::Playback {
+                binding, ticket, ..
+            } if !ticket.cancel.is_cancelled() => (binding, ticket.id),
+            _ => return false,
+        };
+        if let Some(code) = failure(binding) {
+            // Accepted pages normally no longer hold a ticket. A playback
+            // worker can still hold one after the window drains this notice.
+            let _ = requests.cancel_request(&binding.installed.installation_id, request);
+            *self = Self::Error {
+                plugin: Some(binding.installed.plugin_id.clone()),
+                request: Some(request),
+                code,
+                message: None,
+            };
+        }
+        true
+    }
+
     pub(super) fn is_lifecycle(&self) -> bool {
         match self {
             Self::Review(_)

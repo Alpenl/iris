@@ -1315,42 +1315,18 @@ impl Worker {
                     requests, notices, ..
                 } = &mut *state;
                 let mut reported = BTreeSet::new();
-                // Only replace unread replies that were still live before this
-                // cleanup. Polling discards closed views and cancelled playback.
                 for notice in notices {
-                    let request = match notice {
-                        Notice::Page {
-                            binding,
-                            request,
-                            page,
-                            ..
-                        } if binding.installed.installation_id == installation_id
-                            && requests.target(installation_id, page.view).is_ok() =>
-                        {
-                            *request
-                        }
-                        Notice::Playback { ticket, .. }
-                            if ticket.owner == installation_id && !ticket.cancel.is_cancelled() =>
-                        {
-                            ticket.id
-                        }
-                        Notice::SourceError { request, .. }
-                        | Notice::Error {
-                            request: Some(request),
-                            ..
-                        } => {
-                            reported.insert(*request);
-                            continue;
-                        }
-                        _ => continue,
-                    };
-                    reported.insert(request);
-                    *notice = Notice::Error {
-                        plugin: Some(id.to_owned()),
+                    notice.check_source_reply(requests, |binding| {
+                        (binding.installed.installation_id == installation_id).then_some(error)
+                    });
+                    if let Notice::SourceError { request, .. }
+                    | Notice::Error {
                         request: Some(request),
-                        code: error,
-                        message: None,
-                    };
+                        ..
+                    } = notice
+                    {
+                        reported.insert(*request);
+                    }
                 }
                 let mut pending = requests.cancel_owner(installation_id);
                 pending.retain(|id| !reported.contains(id));
@@ -1422,8 +1398,8 @@ fn estimate_sources_bytes(
 #[cfg(test)]
 mod state_machine_tests {
     use super::super::{
-        Binding, Catalog, Command, Config, Gate, Inbox, InboxState, Notice, PluginStatus,
-        RuntimeState, Shared, SubtitleWindowState, origin::OriginReviewMeta,
+        Binding, Catalog, Client, Command, Config, Connection, Gate, Hub, Inbox, InboxState,
+        Notice, PluginStatus, RuntimeState, Shared, SubtitleWindowState, origin::OriginReviewMeta,
         review_slots::ReviewPhase,
     };
     use super::*;
@@ -2210,6 +2186,75 @@ mod state_machine_tests {
         );
     }
 
+    fn queue_feed_page(inbox: &Inbox, binding: &Arc<Binding>) -> (Id, Arc<RequestTicket>) {
+        let owner = &binding.installed.installation_id;
+        let mut state = inbox.lock();
+        let generation = state.generation;
+        let (view, ticket) = state
+            .requests
+            .open_view(
+                owner,
+                generation.context,
+                BrowseTarget {
+                    source: "feed".into(),
+                    folder: None,
+                    query: None,
+                    filters: Default::default(),
+                },
+            )
+            .unwrap();
+        let page = state
+            .requests
+            .accept_page(
+                owner,
+                ticket.id,
+                generation.context,
+                serde_json::from_str(r#"{"source_id":"feed","title":"Feed"}"#).unwrap(),
+            )
+            .unwrap();
+        state.notices.push_back(Notice::Page {
+            binding: binding.clone(),
+            generation,
+            request: ticket.id,
+            page: Arc::new(page),
+        });
+        (view, ticket)
+    }
+
+    #[test]
+    fn polling_after_revocation_finishes_unread_source_replies_before_cleanup() {
+        let mut rig = HubRig::new("revoked-before-poll");
+        let generation = Generation::default();
+        let inbox = rig.open_window(Id(1), generation);
+        let hub = Hub(Arc::new(Connection(
+            rig.worker.shared.clone(),
+            rig.root.clone(),
+        )));
+        let client = Client::connected(hub, inbox.clone());
+        let plugin = "vendor.source";
+        let record = rig.install_plugin(plugin, Some(&minimal_wasm()), &[Capability::MediaSource]);
+        let control = rig.load_control_sync(&record);
+        let binding = rig.make_binding(&control);
+        let owner = &record.installation_id;
+        let request = queue_feed_page(&inbox, &binding).1.id;
+        let (_, retained) = queue_feed_page(&inbox, &binding);
+        let (closed, _) = queue_feed_page(&inbox, &binding);
+        inbox.lock().requests.close_view(owner, closed).unwrap();
+
+        // stop_with_telemetry revokes the binding before fail_plugin_requests.
+        binding.revoked.cancel();
+        let notices = client.poll();
+        assert_eq!(notices.len(), 2);
+        for (notice, expected) in notices.iter().zip([request, retained.id]) {
+            assert!(matches!(notice,
+                Notice::Error { request: Some(id), code: ErrorCode::Cancelled, .. } if *id == expected));
+        }
+        assert!(retained.cancel.is_cancelled());
+        rig.worker
+            .fail_plugin_requests(plugin, owner, ErrorCode::Cancelled);
+        assert!(client.poll().is_empty());
+    }
+
     #[test]
     fn uninstall_finishes_pending_and_unread_source_requests_in_a_sibling_window() {
         let mut rig = HubRig::new("uninstall-requests");
@@ -2229,51 +2274,21 @@ mod state_machine_tests {
                 standby: StandbyState::Active,
             }));
         let owner = &record.installation_id;
-        let (browse_id, resolve) = {
-            let mut state = sibling.lock();
-            let (_, browse) = state
-                .requests
-                .open_view(
-                    owner,
-                    generation.context,
-                    BrowseTarget {
-                        source: "feed".into(),
-                        folder: None,
-                        query: None,
-                        filters: Default::default(),
-                    },
-                )
-                .unwrap();
-            let page = state
-                .requests
-                .accept_page(
-                    owner,
-                    browse.id,
-                    generation.context,
-                    serde_json::from_str(r#"{"source_id":"feed","title":"Feed"}"#).unwrap(),
-                )
-                .unwrap();
-            state.notices.push_back(Notice::Page {
-                binding,
-                generation,
-                request: browse.id,
-                page: Arc::new(page),
-            });
-            let resolve = state
-                .requests
-                .issue(
-                    owner,
-                    generation.context,
-                    crate::requests::RequestTarget::Resolve {
-                        source: "feed".into(),
-                        entry: "episode".into(),
-                        variant: None,
-                        next_media: false,
-                    },
-                )
-                .unwrap();
-            (browse.id, resolve)
-        };
+        let browse_id = queue_feed_page(&sibling, &binding).1.id;
+        let resolve = sibling
+            .lock()
+            .requests
+            .issue(
+                owner,
+                generation.context,
+                crate::requests::RequestTarget::Resolve {
+                    source: "feed".into(),
+                    entry: "episode".into(),
+                    variant: None,
+                    next_media: false,
+                },
+            )
+            .unwrap();
         rig.worker.command(Command::Uninstall {
             window: Id(1),
             plugin: id.into(),
