@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::bounded_json;
+use crate::profile_restore::StoreWriteLock;
 use crate::{fs_util, media_uri::MediaUri};
 
 use super::{
@@ -25,25 +26,14 @@ pub struct AnnotationTarget {
     directory: PathBuf,
 }
 
-struct TransactionLock(std::fs::File);
-
-impl Drop for TransactionLock {
-    fn drop(&mut self) {
-        // On macOS a concurrent posix_spawn can briefly hold a duplicate even
-        // with CLOEXEC. Closing our descriptor alone would keep the flock alive
-        // and make the next nonblocking refresh skip a completed transaction.
-        let _ = self.0.unlock();
-    }
-}
-
 impl AnnotationTarget {
     pub(in crate::store) fn new(directory: PathBuf) -> Self {
         Self { directory }
     }
 
-    fn lock(&self) -> Result<TransactionLock, AnnotationError> {
+    fn lock(&self) -> Result<StoreWriteLock, AnnotationError> {
         fs_util::lock_file(&self.directory.join("annotations.lock"))
-            .map(TransactionLock)
+            .map(StoreWriteLock)
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::WouldBlock {
                     AnnotationError::Backpressure

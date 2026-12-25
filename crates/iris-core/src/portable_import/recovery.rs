@@ -8,7 +8,9 @@ use std::path::Path;
 
 use super::{PortableImportError, PortableProfileFile as Slot, TargetBackup, validate_real_dir};
 use crate::fs_util;
-use crate::profile_restore::{self, Entry, clear_journal, portable_journal_path, require_current};
+use crate::profile_restore::{
+    self, Entry, StoreWriteLock, clear_journal, portable_journal_path, require_current,
+};
 
 // Slot order in the record is PortableProfileFile::ALL, never a path from disk.
 // The cap includes JSON escaping of original UTF-8 files and their metadata.
@@ -25,7 +27,10 @@ fn io_error(err: io::Error) -> PortableImportError {
 
 /// Always take the profile lock first. Data locks have the same order on
 /// import and restart. Recent and records share a single writer lock.
-pub(super) fn lock_stores(dir: &Path, includes: impl Fn(Slot) -> bool) -> io::Result<Vec<File>> {
+pub(super) fn lock_stores(
+    dir: &Path,
+    includes: impl Fn(Slot) -> bool,
+) -> io::Result<Vec<StoreWriteLock>> {
     [
         (
             "records.lock",
@@ -37,7 +42,7 @@ pub(super) fn lock_stores(dir: &Path, includes: impl Fn(Slot) -> bool) -> io::Re
     ]
     .into_iter()
     .filter(|(_, needed)| *needed)
-    .map(|(name, _)| fs_util::lock_file(&dir.join(name)))
+    .map(|(name, _)| fs_util::lock_file(&dir.join(name)).map(StoreWriteLock))
     .collect()
 }
 
@@ -180,4 +185,31 @@ fn checkpoint(phase: &str, file: Slot) {
     {
         std::process::exit(91);
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn portable_store_unlock_exposes_imported_rating_to_immediate_refresh() {
+    use crate::media_uri::MediaUri;
+    use crate::store::Store;
+    use crate::test_util::TestDir;
+
+    let dir = TestDir::new("portable-annotation-lock");
+    let mut store = Store::load_from_dir(dir.path());
+    let locks = lock_stores(dir.path(), |slot| slot == Slot::Annotations).unwrap();
+    // A concurrent child may retain this open file description through commit.
+    let inherited = locks[0].0.try_clone().unwrap();
+    std::fs::write(
+        dir.join("annotations.json"),
+        br#"{"https://example.org/video":{"rating":4}}"#,
+    )
+    .unwrap();
+    let uri = MediaUri::parse("https://example.org/video");
+    store.reload_imported_annotations(dir.path());
+    assert!(store.annotations(&uri).is_none());
+
+    drop(locks);
+    store.reload_imported_annotations(dir.path());
+    assert_eq!(store.annotations(&uri).map(|item| item.rating), Some(4));
+    drop(inherited);
 }
