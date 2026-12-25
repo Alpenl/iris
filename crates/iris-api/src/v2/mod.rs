@@ -1,6 +1,8 @@
 //! Versioned Wasm contracts. No host I/O or JSON implementation dependencies.
 
 pub mod crypto;
+mod dependency;
+pub use dependency::{DeliveryContract, PluginDependency};
 pub mod enhance;
 pub mod manifest;
 pub mod source;
