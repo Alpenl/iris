@@ -387,48 +387,35 @@ impl CatalogController {
         ))
     }
 
-    /// Returns the bookmark `id` if the currently browsed local folder, archive, or plugin folder is pinned.
-    pub fn current_location_bookmark_id(&self) -> Option<&str> {
+    /// Returns the bookmark for the current local folder, archive, or plugin folder.
+    pub fn current_location_bookmark(&self) -> Option<&PinnedBookmark> {
         match &self.active_source {
             ActiveSource::Local => {
                 let folder = self.local_dir.folder()?;
-                self.locations
-                    .bookmarks
-                    .iter()
-                    .find(|b| {
-                        b.folder_id.is_none()
-                            && matches!(&b.uri, MediaUri::Local(p) if p.as_path() == folder)
-                    })
-                    .map(|b| b.id.as_str())
+                self.locations.bookmarks.iter().find(|b| {
+                    b.folder_id.is_none()
+                        && matches!(&b.uri, MediaUri::Local(p) if p.as_path() == folder)
+                })
             }
             ActiveSource::Archive => {
                 let archive = self.archive_dir.as_ref()?.archive_path();
-                self.locations
-                    .bookmarks
-                    .iter()
-                    .find(|b| {
-                        b.folder_id.is_none()
-                            && matches!(&b.uri, MediaUri::Local(p) if p.as_path() == archive)
-                    })
-                    .map(|b| b.id.as_str())
-            }
-            ActiveSource::Plugin(ps) => self
-                .locations
-                .bookmarks
-                .iter()
-                .find(|b| match &b.uri {
-                    MediaUri::Plugin {
-                        plugin_id,
-                        source_id,
-                        ..
-                    } => {
-                        plugin_id == &ps.plugin_id
-                            && source_id == &ps.source_id
-                            && b.folder_id.as_deref() == ps.folder_id.as_deref()
-                    }
-                    _ => false,
+                self.locations.bookmarks.iter().find(|b| {
+                    b.folder_id.is_none()
+                        && matches!(&b.uri, MediaUri::Local(p) if p.as_path() == archive)
                 })
-                .map(|b| b.id.as_str()),
+            }
+            ActiveSource::Plugin(ps) => self.locations.bookmarks.iter().find(|b| match &b.uri {
+                MediaUri::Plugin {
+                    plugin_id,
+                    source_id,
+                    ..
+                } => {
+                    plugin_id == &ps.plugin_id
+                        && source_id == &ps.source_id
+                        && b.folder_id.as_deref() == ps.folder_id.as_deref()
+                }
+                _ => false,
+            }),
         }
     }
 
@@ -484,9 +471,9 @@ impl CatalogController {
             .map_err(|err| self.bookmark_save_error(err.kind()))
     }
 
-    pub fn remove_bookmark(&mut self, id: &str) -> Result<bool, &'static str> {
+    pub fn remove_bookmark(&mut self, expected: &PinnedBookmark) -> Result<(), &'static str> {
         self.locations
-            .remove_bookmark(id)
+            .remove_bookmark(expected)
             .map_err(|err| self.bookmark_save_error(err.kind()))
     }
 
