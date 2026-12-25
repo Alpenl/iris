@@ -2674,12 +2674,57 @@ fn newer_pending_subtitle_in_same_slot_supersedes_the_older_file() {
 }
 
 #[test]
+fn reusing_a_subtitle_in_a_batch_supersedes_unresolved_selections() {
+    for deferred in [false, true] {
+        let mut machine = loaded_local_machine();
+        push_external_sub_track(&mut machine, 1, "/subs/old.srt", false);
+        for name in ["/subs/old.srt", "/subs/new.srt", "/subs/old.srt"] {
+            machine
+                .queue_or_emit_local_subtitle(
+                    Path::new(name),
+                    SubtitleSlot::Primary,
+                    deferred,
+                    false,
+                )
+                .unwrap();
+        }
+        machine.drain_deferred_local_subs(false, false);
+        push_external_sub_track(&mut machine, 2, "/subs/new.srt", false);
+        assert!(machine.resolve_pending_external_subtitles().is_empty());
+        assert_eq!(machine.selected_primary_subtitle_id(), Some(1));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn literal_backslash_in_a_subtitle_filename_does_not_reuse_a_nested_file() {
+    let mut machine = loaded_local_machine();
+    push_external_sub_track(&mut machine, 1, "/subs/cut/en.srt", true);
+    let path = r"/subs/cut\en.srt";
+    machine
+        .queue_or_emit_local_subtitle(Path::new(path), SubtitleSlot::Secondary, false, false)
+        .unwrap();
+    push_external_sub_track(&mut machine, 2, path, false);
+    machine.resolve_pending_external_subtitles();
+    assert_eq!(machine.selected_primary_subtitle_id(), Some(1));
+    assert_eq!(machine.state.secondary_sub, "2");
+}
+
+#[test]
 fn retargeting_the_same_pending_file_moves_it_between_slots_once() {
     let mut machine = loaded_local_machine();
     machine
         .queue_or_emit_local_subtitle(
             Path::new("/subs/a.srt"),
             SubtitleSlot::Primary,
+            false,
+            false,
+        )
+        .unwrap();
+    machine
+        .queue_or_emit_local_subtitle(
+            Path::new("/subs/b.srt"),
+            SubtitleSlot::Secondary,
             false,
             false,
         )

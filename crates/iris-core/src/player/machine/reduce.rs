@@ -60,15 +60,12 @@ impl PlayerMachine {
                     if !in_flight_adds.is_empty()
             );
             if in_flight_scoped || has_pending_plugin_adds {
-                if let Some(pending) = deferred_local_subs.iter_mut().find(|p| p.utf8_path == utf8)
-                {
-                    pending.slot = slot;
-                } else {
-                    deferred_local_subs.push(PendingLocalSubtitle {
-                        utf8_path: utf8,
-                        slot,
-                    });
-                }
+                // Replay each file once, in order of its latest request.
+                deferred_local_subs.retain(|p| !same_external_subtitle_path(&p.utf8_path, &utf8));
+                deferred_local_subs.push(PendingLocalSubtitle {
+                    utf8_path: utf8,
+                    slot,
+                });
                 return Ok(Vec::new());
             }
             dirty.tracks = true;
@@ -123,6 +120,11 @@ impl PlayerMachine {
         slot: SubtitleSlot,
         restore_policy: bool,
     ) -> Vec<MpvOp> {
+        // A reused track or a pending file moved from the other slot also
+        // supersedes this slot's old selection on the next track-list refresh.
+        self.pending_external_subtitles.retain(|pending| {
+            pending.slot != slot || same_external_subtitle_path(&pending.utf8_path, utf8_path)
+        });
         if let Some(pending) = self
             .pending_external_subtitles
             .iter_mut()
@@ -140,8 +142,6 @@ impl PlayerMachine {
         if let Some(id) = self.existing_external_subtitle_id(utf8_path) {
             return self.assign_subtitle_to_slot(slot, id);
         }
-        self.pending_external_subtitles
-            .retain(|pending| pending.slot != slot);
         self.pending_external_subtitles
             .push(PendingExternalSubtitle {
                 utf8_path: utf8_path.to_owned(),
@@ -591,16 +591,12 @@ fn secondary_local_subtitle_ops(utf8_path: &str, restore_attachment_policy: bool
 }
 
 fn same_external_subtitle_path(track_path: &str, requested: &str) -> bool {
-    if track_path == requested {
-        return true;
-    }
-    let normalize = |path: &str| path.replace('\\', "/");
-    let (track_path, requested) = (normalize(track_path), normalize(requested));
-    if cfg!(windows) {
-        track_path.eq_ignore_ascii_case(&requested)
-    } else {
-        track_path == requested
-    }
+    // A backslash in a Unix filename is a literal character.
+    track_path == requested
+        || (cfg!(windows)
+            && track_path
+                .replace('\\', "/")
+                .eq_ignore_ascii_case(&requested.replace('\\', "/")))
 }
 
 fn property_coalesce_slot(event: &SessionEvent) -> Option<u8> {
