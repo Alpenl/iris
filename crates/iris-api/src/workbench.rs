@@ -459,6 +459,10 @@ pub enum Widget {
         data_key: String,
         #[serde(default)]
         scope: crate::content::ContentScope,
+        /// Key of a row to keep in view as it changes, such as the line being
+        /// spoken. Scrolling away from it stops this until it is back in view.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        follow: Option<String>,
     },
     TextArea {
         id: String,

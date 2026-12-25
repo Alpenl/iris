@@ -504,48 +504,55 @@ impl<'a> PlaylistView<'a> {
         self.anchor.map(|ix| (ix + 1, self.source_len()))
     }
 
-    /// Source index span shown under 接下来 · 来自来源.
-    pub fn upcoming_range(&self) -> Range<usize> {
-        let len = self
-            .source_order
-            .map_or_else(|| self.source_len(), |order| order.len());
-        match self.anchor {
-            Some(ix) => (ix + 1).min(len)..len,
-            None => 0..len,
-        }
+    /// Number of source rows visible in the current order (`source_order` under active
+    /// shuffle, otherwise `source_len()`).
+    pub fn visible_source_len(&self) -> usize {
+        self.source_order
+            .map_or_else(|| self.source_len(), |order| order.len())
     }
 
-    /// Source index span before `anchor` (shown under 已播放 when not in number-grid mode).
-    pub fn played_source_range(&self) -> Range<usize> {
+    /// Contiguous source display slots walked in the current sequential/shuffle run.
+    pub fn played_slots(&self) -> Range<usize> {
         self.played_slots.clone()
     }
 
     /// Whether the auto-continue source section has any rows to disclose.
+    ///
+    /// Multi-item sources remain visible in full (`0..visible_source_len()`, including when
+    /// playing the final item); a 1-item source is disclosed only when idle so a standalone
+    /// single file does not duplicate `Now Playing`.
     pub fn has_upcoming(&self) -> bool {
         if self.number_grid {
             self.source_len() > 0
         } else {
-            !self.upcoming_range().is_empty()
+            let len = self.visible_source_len();
+            len > 1 || (len == 1 && self.anchor.is_none())
         }
     }
 
     /// Default disclosure state for the auto-continue source section: collapsed by default
-    /// for regular folders/sources so the manual playlist stays unambiguous, and expanded
-    /// only for dedicated multi-episode number grids when the manual queue is empty.
+    /// for regular local folders so the manual playlist stays unambiguous, and expanded
+    /// automatically for multi-item plugin playlists and multi-episode number grids when
+    /// the manual queue is empty.
     pub fn default_upcoming_expanded(&self) -> bool {
-        self.number_grid && self.queue_is_empty()
+        let auto_expand_source = self.number_grid
+            || matches!(
+                self.source,
+                PlaylistSourceRef::Plugin { entries, .. } if entries.len() > 1
+            );
+        auto_expand_source && self.queue_is_empty()
     }
 
-    /// Source index span navigable via keyboard (`0..len` in number-grid mode, else upcoming),
-    /// empty whenever the auto-continue source section is collapsed.
+    /// Source index span navigable via keyboard (`0..visible_source_len()` when expanded),
+    /// empty whenever the auto-continue source section is collapsed or absent.
     pub fn navigable_source_range(&self, upcoming_expanded: bool) -> Range<usize> {
-        if !upcoming_expanded {
+        if !upcoming_expanded || !self.has_upcoming() {
             return 0..0;
         }
         if self.number_grid {
             0..self.source_len()
         } else {
-            self.upcoming_range()
+            0..self.visible_source_len()
         }
     }
 
@@ -688,9 +695,14 @@ impl<'a> PlaylistView<'a> {
                     .plugins
                     .source_entry_for_plugin(plugin_id, &e.source_id, &e.entry_id)
                     .and_then(|se| se.watched_ratio);
-                let watched_ratio = effective_watched_ratio(self.store, &uri, entry_watched);
+                let raw_ratio = effective_watched_ratio(self.store, &uri, entry_watched);
                 let watched =
-                    is_row_watched(index, self.anchor, self.played_slots.clone(), watched_ratio);
+                    is_row_watched(index, self.anchor, self.played_slots.clone(), raw_ratio);
+                let watched_ratio = if watched {
+                    Some(raw_ratio.unwrap_or(1.0))
+                } else {
+                    raw_ratio
+                };
                 Some(PlaylistRow {
                     title: e.title.clone(),
                     target: PlaylistTarget::PluginEntry {
@@ -714,9 +726,14 @@ impl<'a> PlaylistView<'a> {
                         .and_then(|se| se.watched_ratio),
                     _ => None,
                 };
-                let watched_ratio = effective_watched_ratio(self.store, &it.uri, entry_watched);
+                let raw_ratio = effective_watched_ratio(self.store, &it.uri, entry_watched);
                 let watched =
-                    is_row_watched(index, self.anchor, self.played_slots.clone(), watched_ratio);
+                    is_row_watched(index, self.anchor, self.played_slots.clone(), raw_ratio);
+                let watched_ratio = if watched {
+                    Some(raw_ratio.unwrap_or(1.0))
+                } else {
+                    raw_ratio
+                };
                 Some(PlaylistRow {
                     title: it.name.clone(),
                     target: PlaylistTarget::Catalog(it.clone()),
@@ -758,7 +775,7 @@ impl<'a> PlaylistView<'a> {
         } else if self.number_grid {
             1 + self.grid_body_rows()
         } else {
-            1 + self.upcoming_range().len()
+            1 + self.visible_source_len()
         };
         let played_section_start = upcoming_section_start + upcoming_total;
         (
@@ -772,12 +789,7 @@ impl<'a> PlaylistView<'a> {
     /// O(1) total virtual row count for `uniform_list`.
     pub fn virtual_row_count(&self, has_now_playing: bool, expansion: PlaylistExpansion) -> usize {
         let (_, _, played_start, _) = self.section_offsets(has_now_playing, expansion.upcoming);
-        let played_source_len = if self.number_grid {
-            0
-        } else {
-            self.played_source_range().len()
-        };
-        let played_count = played_source_len + self.played_queue.len();
+        let played_count = self.played_queue.len();
         if played_count == 0 {
             played_start
         } else if expansion.played {
@@ -845,27 +857,22 @@ impl<'a> PlaylistView<'a> {
                 let end = (start + NUMBER_GRID_COLUMNS).min(seg_end);
                 return Some(PlaylistVirtualRow::Grid { start, end });
             } else {
-                let upcoming = self.upcoming_range();
+                let total = self.visible_source_len();
                 if rel == 0 {
                     return Some(PlaylistVirtualRow::Section(
                         PlaylistSection::Upcoming,
-                        upcoming.len(),
+                        total,
                     ));
                 }
                 if !expansion.upcoming {
                     return None;
                 }
-                let source_index = upcoming.start + (rel - 1);
-                return (source_index < upcoming.end)
+                let source_index = rel - 1;
+                return (source_index < total)
                     .then_some(PlaylistVirtualRow::Source { source_index });
             }
         }
-        let played_source_len = if self.number_grid {
-            0
-        } else {
-            self.played_source_range().len()
-        };
-        let played_count = played_source_len + self.played_queue.len();
+        let played_count = self.played_queue.len();
         if played_count == 0 {
             return None;
         }
@@ -880,14 +887,8 @@ impl<'a> PlaylistView<'a> {
             return None;
         }
         let body_rel = rel - 1;
-        if body_rel < self.played_queue.len() {
-            return Some(PlaylistVirtualRow::PlayedQueue {
-                played_index: self.played_queue.len() - 1 - body_rel,
-            });
-        }
-        let src_rel = body_rel - self.played_queue.len();
-        (src_rel < played_source_len).then(|| PlaylistVirtualRow::Source {
-            source_index: self.played_slots.end - 1 - src_rel,
+        (body_rel < played_count).then(|| PlaylistVirtualRow::PlayedQueue {
+            played_index: played_count - 1 - body_rel,
         })
     }
 
@@ -909,13 +910,12 @@ impl<'a> PlaylistView<'a> {
         has_now_playing: bool,
         expansion: PlaylistExpansion,
     ) -> Option<usize> {
-        if source_index >= self.source_len() {
+        if !expansion.upcoming || !self.has_upcoming() {
             return None;
         }
-        let (_, upcoming_start, played_start, _) =
-            self.section_offsets(has_now_playing, expansion.upcoming);
+        let (_, upcoming_start, _, _) = self.section_offsets(has_now_playing, expansion.upcoming);
         if self.number_grid {
-            if !expansion.upcoming {
+            if source_index >= self.source_len() {
                 return None;
             }
             let seg_idx = source_index / NUMBER_GRID_SEGMENT;
@@ -924,17 +924,7 @@ impl<'a> PlaylistView<'a> {
                 seg_idx * GRID_ROWS_PER_FULL_SEGMENT + 1 + (in_seg / NUMBER_GRID_COLUMNS);
             return Some(upcoming_start + 1 + grid_offset);
         }
-        let upcoming = self.upcoming_range();
-        if expansion.upcoming && upcoming.contains(&source_index) {
-            return Some(upcoming_start + 1 + (source_index - upcoming.start));
-        }
-        let played_source = self.played_source_range();
-        if expansion.played && played_source.contains(&source_index) {
-            return Some(
-                played_start + 1 + self.played_queue.len() + (played_source.end - 1 - source_index),
-            );
-        }
-        None
+        (source_index < self.visible_source_len()).then_some(upcoming_start + 1 + source_index)
     }
 }
 
@@ -1209,21 +1199,20 @@ mod tests {
         );
         let view = PlaylistView::new(&catalog, &plugins, Some(&uri_b));
         assert_eq!(view.position(), Some((2, 4)));
-        let upcoming: Vec<_> = view
-            .upcoming_range()
+        let all_titles: Vec<_> = (0..view.visible_source_len())
             .filter_map(|ix| view.source_title_at(ix))
             .collect();
-        assert_eq!(upcoming, ["c", "d"]);
-        let played: Vec<_> = view
-            .played_source_range()
-            .filter_map(|ix| view.source_title_at(ix))
-            .collect();
-        assert!(played.is_empty(), "jumping straight to b did not play a");
+        assert_eq!(all_titles, ["a", "b", "c", "d"]);
+        assert!(
+            view.played_slots().is_empty(),
+            "jumping straight to b did not play a"
+        );
+        assert!(!view.source_row(0).unwrap().watched);
 
         let idle = PlaylistView::new(&catalog, &plugins, None);
         assert_eq!(idle.position(), None);
-        assert_eq!(idle.upcoming_range().len(), 4);
-        assert!(idle.played_source_range().is_empty());
+        assert_eq!(idle.visible_source_len(), 4);
+        assert!(idle.played_slots().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1475,15 +1464,15 @@ mod tests {
         }
         assert_eq!(view.flat_row_index_for_queue(3, true), None);
 
-        // Playing source item uris[2] (anchor = 2) verifies lazy source_row & virtual row math.
+        // Playing source item uris[2] (anchor = 2) verifies full in-place source list & virtual row math.
         let src_view = PlaylistView::new(&catalog, &plugins, Some(&uris[2]));
         assert_eq!(src_view.anchor(), Some(2));
         assert_eq!(src_view.position(), Some((3, 5)));
-        assert_eq!(src_view.upcoming_range(), 3..5);
+        assert_eq!(src_view.visible_source_len(), 5);
         assert!(!src_view.default_upcoming_expanded());
         assert!(src_view.navigable_source_range(false).is_empty());
-        assert_eq!(src_view.navigable_source_range(true), 3..5);
-        assert!(src_view.played_source_range().is_empty());
+        assert_eq!(src_view.navigable_source_range(true), 0..5);
+        assert!(src_view.played_slots().is_empty());
         for ix in 0..5 {
             let expected_title = format!("Episode {}", ix + 1);
             let row = src_view.source_row(ix).expect("source row in range");
@@ -1496,13 +1485,13 @@ mod tests {
         assert_eq!(src_view.virtual_row_count(true, collapsed), 7);
         assert_eq!(
             src_view.virtual_row_at(6, true, collapsed),
-            Some(PlaylistVirtualRow::Section(PlaylistSection::Upcoming, 2))
+            Some(PlaylistVirtualRow::Section(PlaylistSection::Upcoming, 5))
         );
         assert_eq!(src_view.virtual_row_at(7, true, collapsed), None);
         assert_eq!(src_view.flat_row_index_for_source(4, true, collapsed), None);
 
-        // Expanded Upcoming: NowPlaying(2) + Queue(1+3) + Upcoming(1+2), no played rows.
-        assert_eq!(src_view.virtual_row_count(true, expanded_upcoming), 9);
+        // Expanded Upcoming: NowPlaying(2) + Queue(1+3) + Upcoming(1+5 = 6) = 12 (all 0..5 stay in-place).
+        assert_eq!(src_view.virtual_row_count(true, expanded_upcoming), 12);
         assert_eq!(
             src_view.virtual_row_at(0, true, expanded_upcoming),
             Some(PlaylistVirtualRow::Section(PlaylistSection::NowPlaying, 0))
@@ -1516,23 +1505,23 @@ mod tests {
             src_view.virtual_row_at(4, true, expanded_upcoming),
             Some(PlaylistVirtualRow::Queue { queue_index: 1 })
         );
-        assert_eq!(
-            src_view.flat_row_index_for_source(4, true, expanded_upcoming),
-            Some(8)
-        );
-        assert_eq!(
-            src_view.virtual_row_at(8, true, expanded_upcoming),
-            Some(PlaylistVirtualRow::Source { source_index: 4 })
-        );
-        assert_eq!(
-            src_view.flat_row_index_for_source(0, true, expanded_upcoming),
-            None
-        );
-        assert_eq!(src_view.virtual_row_count(true, all_expanded), 9);
-        assert_eq!(
-            src_view.flat_row_index_for_source(1, true, all_expanded),
-            None
-        );
+        for ix in 0..5 {
+            assert_eq!(
+                src_view.flat_row_index_for_source(ix, true, expanded_upcoming),
+                Some(7 + ix)
+            );
+            assert_eq!(
+                src_view.virtual_row_at(7 + ix, true, expanded_upcoming),
+                Some(PlaylistVirtualRow::Source { source_index: ix })
+            );
+        }
+        assert_eq!(src_view.virtual_row_count(true, all_expanded), 12);
+
+        // Playing the final episode uris[4] (anchor = 4) still retains all 5 items in Upcoming.
+        let last_view = PlaylistView::new(&catalog, &plugins, Some(&uris[4]));
+        assert_eq!(last_view.anchor(), Some(4));
+        assert!(last_view.has_upcoming());
+        assert_eq!(last_view.virtual_row_count(true, expanded_upcoming), 12);
 
         // 2. Number grid (> 30 numbered episodes): verify segment labels, 6-col chunks & scroll lookup.
         let grid_entries: Vec<Entry> = (1..=35)

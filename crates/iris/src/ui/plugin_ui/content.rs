@@ -81,6 +81,8 @@ pub(super) struct Origin {
     pid: String,
     owner: String,
     target: ContentTarget,
+    /// The dock panel showing a list row.
+    panel: Option<Id>,
     media: Id,
 }
 
@@ -99,7 +101,7 @@ impl Origin {
                 revision: *revision,
                 widget_id: id,
             },
-            // Host validation keeps content widgets out of dock panels.
+            // Host validation keeps content widgets of a dock panel in list rows.
             WidgetSurface::Sidebar { .. } | WidgetSurface::Panel { .. } => ContentTarget::Sidebar {
                 id: id.unwrap_or_default(),
             },
@@ -112,6 +114,10 @@ impl Origin {
             pid: ctx.pid.to_owned(),
             owner: shell.plugins().content_owner(ctx.pid).unwrap_or_default(),
             target,
+            panel: match ctx.surface {
+                WidgetSurface::Row { panel, .. } => panel.map(|(id, _)| id),
+                _ => None,
+            },
             media: shell.plugins().generation().media,
         }
     }
@@ -132,8 +138,13 @@ impl Origin {
                 .is_some_and(|(pid, modal)| pid == self.pid && modal.id == *id),
             _ => {
                 !shell.has_floating_plugin_modal()
-                    && (shell.visible_plugin_panel().as_deref() == Some(self.pid.as_str())
-                        || shell.workbench_content_visible(&self.pid))
+                    && match self.panel {
+                        Some(id) => shell.plugins().window().has_panel(id),
+                        None => {
+                            shell.visible_plugin_panel().as_deref() == Some(self.pid.as_str())
+                                || shell.workbench_content_visible(&self.pid)
+                        }
+                    }
             }
         }
     }
@@ -433,6 +444,7 @@ pub(super) fn editor_footer(
         pid,
         owner,
         target: key,
+        panel: None,
         media: shell.plugins().generation().media,
     };
     let add = chip_button(button_id, loc.pick("选择文件", "Select file"), false, t)
@@ -558,6 +570,7 @@ impl WindowShell {
             pid: pid.to_owned(),
             owner: owner.to_owned(),
             target: target(id, draft_key, modal),
+            panel: None,
             media: self.plugins().generation().media,
         };
         if source.visible(self) {
@@ -601,6 +614,7 @@ impl WindowShell {
                 pid: receipt.plugin.clone(),
                 owner: receipt.owner.clone(),
                 target: receipt.target.clone(),
+                panel: None,
                 media: self.plugins().generation().media,
             };
             if receipt.revision != visible.editor_revision(self) {

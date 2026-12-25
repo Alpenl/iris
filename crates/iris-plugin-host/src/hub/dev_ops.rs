@@ -205,6 +205,7 @@ impl Worker {
                     version,
                     new_permissions,
                     network_changed,
+                    local_files_changed,
                     subtitle_transfer_changed,
                     prior_manifest_unavailable,
                     review,
@@ -218,18 +219,20 @@ impl Worker {
                 {
                     return;
                 }
-                let transfer_or_net = network_changed || subtitle_transfer_changed;
-                let reason = if prior_manifest_unavailable {
-                    "previous plugin manifest unavailable"
-                } else if !new_permissions.is_empty() && transfer_or_net {
-                    "new permissions and network or subtitle transfer rules changed"
-                } else if !new_permissions.is_empty() {
-                    "new permissions requested"
-                } else if subtitle_transfer_changed && !network_changed {
-                    "subtitle transfer rules changed"
-                } else {
-                    "network rules changed"
-                };
+                let reason = [
+                    (
+                        prior_manifest_unavailable,
+                        "previous plugin manifest unavailable",
+                    ),
+                    (!new_permissions.is_empty(), "new permissions requested"),
+                    (network_changed, "network rules changed"),
+                    (local_files_changed, "local files changed"),
+                    (subtitle_transfer_changed, "subtitle transfer rules changed"),
+                ]
+                .into_iter()
+                .filter_map(|(changed, text)| changed.then_some(text))
+                .collect::<Vec<_>>()
+                .join(", ");
                 self.config.runtime.resources.diagnostics.record_lifecycle(
                     &plugin_id,
                     &format!(

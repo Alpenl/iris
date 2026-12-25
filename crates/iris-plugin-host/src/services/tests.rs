@@ -21,7 +21,7 @@ impl Fixture {
         std::fs::create_dir_all(&root).unwrap();
         let ledger = Ledger::default();
         let cleaner = ArtifactCleaner::new();
-        let caps = BTreeSet::from([Capability::MediaEnhance]);
+        let caps = BTreeSet::from([Capability::MediaEnhance, Capability::ReadLocalFiles]);
         let grant = NetworkGrant::new(
             OWNER.into(),
             caps.clone(),
@@ -38,12 +38,20 @@ impl Fixture {
             )
             .unwrap(),
         );
+        let local_files = LocalFiles::new(
+            &caps,
+            ["auth.json", "large", "folder", "link", "missing"]
+                .map(|name| format!("~/{name}"))
+                .into(),
+            Some(root.clone()),
+        );
         let services = ControlServices::new(
             OWNER.into(),
             ledger.clone(),
             grant,
             storage,
             caps,
+            local_files,
             root.join("temp"),
             cleaner.queue(),
         )
@@ -177,6 +185,71 @@ fn multi_window_isolates_generations_enforces_capacity_and_keeps_temp_root_lazy(
     assert_eq!(
         f.services.open_window(Id(6), gen0, browser).err(),
         Some(ErrorCode::Cancelled)
+    );
+}
+
+#[test]
+fn local_files_open_only_what_the_manifest_lists() {
+    let f = Fixture::new();
+    std::fs::write(f.root.join("auth.json"), b"{}").unwrap();
+    std::fs::write(f.root.join("other"), b"{}").unwrap();
+    std::fs::write(
+        f.root.join("large"),
+        vec![0; iris_api::v2::task::LOCAL_FILE_MAX_BYTES + 1],
+    )
+    .unwrap();
+    std::fs::create_dir(f.root.join("folder")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(f.root.join("other"), f.root.join("link")).unwrap();
+    let idle = f.ledger.used(None, Resource::HostBytes);
+    let read = |path: &str| {
+        let context = TaskContext {
+            instance_id: Id(1),
+            window: None,
+            owner: OWNER.into(),
+            role: Role::Control,
+            generation: Generation::default(),
+            cancel: iris_base::net::http_client::HttpCancel::default(),
+            ledger: f.ledger.clone(),
+        };
+        let task = Task::ReadLocalFile { path: path.into() };
+        match f.services.prepare(task, &BTreeMap::new(), context)? {
+            Operation::Blocking(run) => run(),
+            _ => panic!("expected a blocking read"),
+        }
+        .map(|mut outcome| {
+            outcome.acknowledge();
+            outcome.blob.take().unwrap().bytes.to_vec()
+        })
+    };
+    assert_eq!(read("~/auth.json").unwrap(), b"{}");
+    for (path, error) in [
+        ("~/other", ErrorCode::Denied),
+        ("~/folder/../auth.json", ErrorCode::Denied),
+        ("~/missing", ErrorCode::IoError),
+        ("~/large", ErrorCode::QuotaExceeded),
+        #[cfg(unix)]
+        ("~/folder", ErrorCode::Unsupported),
+        #[cfg(unix)]
+        ("~/link", ErrorCode::Unsupported),
+    ] {
+        assert_eq!(read(path).err(), Some(error), "{path}");
+    }
+    assert_eq!(f.ledger.used(None, Resource::HostBytes), idle);
+
+    let ungranted = LocalFiles::new(&BTreeSet::new(), vec!["~/auth.json".into()], None);
+    let context = TaskContext {
+        instance_id: Id(1),
+        window: None,
+        owner: OWNER.into(),
+        role: Role::Control,
+        generation: Generation::default(),
+        cancel: iris_base::net::http_client::HttpCancel::default(),
+        ledger: f.ledger.clone(),
+    };
+    assert_eq!(
+        ungranted.read("~/auth.json", context).err(),
+        Some(ErrorCode::Denied)
     );
 }
 

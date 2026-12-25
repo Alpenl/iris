@@ -262,6 +262,8 @@ fn audit_groups_for_capability(cap: Capability) -> Option<AuditCapabilityGroup> 
         | Capability::InsertVideoFrame
         | Capability::ReadSubtitleCue
         | Capability::TranscribeAudio
+        | Capability::ReadMediaAudio
+        | Capability::ReadLocalFiles
         | Capability::UiTextChanges
         | Capability::UiSidebar
         | Capability::UiStatus

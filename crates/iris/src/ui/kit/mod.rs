@@ -106,6 +106,171 @@ pub(in crate::ui) fn ellipsis_text_lines(text: impl Into<SharedString>, max_line
     }
 }
 
+/// Single-line truncated title whose glyph ink sweeps horizontally from `played_color`
+/// (`0.0..ratio`) to `unplayed_color` (`ratio..1.0`) across the actual shaped glyph width.
+///
+/// Falls back to zero-canvas [`ellipsis_text`] whenever `ratio` is absent/`< 0.01`
+/// (`unplayed_color`) or `>= 0.98` (`played_color`).
+pub(in crate::ui) fn progressive_gray_title(
+    text: impl Into<SharedString>,
+    ratio: Option<f32>,
+    font_size: gpui::Pixels,
+    played_color: Rgba,
+    unplayed_color: Rgba,
+) -> Div {
+    let text = normalize_single_line(text.into());
+    let Some(r) = ratio.filter(|r| r.is_finite() && *r > 0.0) else {
+        return ellipsis_text(text)
+            .flex_1()
+            .text_size(font_size)
+            .text_color(unplayed_color);
+    };
+    let clamped = r.clamp(0.0, 1.0);
+    if clamped < 0.01 {
+        return ellipsis_text(text)
+            .flex_1()
+            .text_size(font_size)
+            .text_color(unplayed_color);
+    }
+    if clamped >= 0.98 || played_color == unplayed_color {
+        return ellipsis_text(text)
+            .flex_1()
+            .text_size(font_size)
+            .text_color(played_color);
+    }
+    let line_h = px((f32::from(font_size) * 1.35).ceil());
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .h(line_h)
+        .overflow_hidden()
+        .child(
+            gpui::canvas(
+                move |bounds, w, _| {
+                    let avail_w = bounds.size.width;
+                    let font = w.text_style().font();
+                    if text.is_empty() || f32::from(avail_w) <= 1.0 {
+                        let empty = w.text_system().shape_line(
+                            SharedString::new_static(""),
+                            font_size,
+                            &[],
+                            None,
+                        );
+                        return (empty.clone(), empty);
+                    }
+                    let probe_run = gpui::TextRun {
+                        len: text.len(),
+                        font: font.clone(),
+                        color: unplayed_color.into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let (shown, _) = w
+                        .text_system()
+                        .line_wrapper(font.clone(), font_size)
+                        .truncate_line(
+                            text.clone(),
+                            avail_w,
+                            "…",
+                            std::slice::from_ref(&probe_run),
+                            gpui::TruncateFrom::End,
+                        );
+                    let played_run = gpui::TextRun {
+                        len: shown.len(),
+                        font: font.clone(),
+                        color: played_color.into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let unplayed_run = gpui::TextRun {
+                        len: shown.len(),
+                        font,
+                        color: unplayed_color.into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let played_line =
+                        w.text_system()
+                            .shape_line(shown.clone(), font_size, &[played_run], None);
+                    let unplayed_line =
+                        w.text_system()
+                            .shape_line(shown, font_size, &[unplayed_run], None);
+                    (played_line, unplayed_line)
+                },
+                move |bounds, (played_line, unplayed_line), w, cx| {
+                    let text_w = f32::from(played_line.width)
+                        .min(f32::from(bounds.size.width))
+                        .max(0.0);
+                    if text_w <= 0.0 {
+                        return;
+                    }
+                    let origin = gpui::point(
+                        bounds.origin.x,
+                        bounds.origin.y + (bounds.size.height - line_h) * 0.5,
+                    );
+                    let split_w = (text_w * clamped).clamp(0.0, f32::from(bounds.size.width));
+                    let split_x = bounds.origin.x + px(split_w);
+                    let parent_mask = w.content_mask().bounds;
+
+                    let left_bounds = gpui::Bounds::new(
+                        bounds.origin,
+                        gpui::size(px(split_w), bounds.size.height),
+                    )
+                    .intersect(&parent_mask);
+                    if f32::from(left_bounds.size.width) > 0.0
+                        && f32::from(left_bounds.size.height) > 0.0
+                    {
+                        w.with_content_mask(
+                            Some(gpui::ContentMask {
+                                bounds: left_bounds,
+                            }),
+                            |w| {
+                                let _ = played_line.paint(
+                                    origin,
+                                    line_h,
+                                    gpui::TextAlign::Left,
+                                    None,
+                                    w,
+                                    cx,
+                                );
+                            },
+                        );
+                    }
+
+                    let right_w = (f32::from(bounds.size.width) - split_w).max(0.0);
+                    let right_bounds = gpui::Bounds::new(
+                        gpui::point(split_x, bounds.origin.y),
+                        gpui::size(px(right_w), bounds.size.height),
+                    )
+                    .intersect(&parent_mask);
+                    if f32::from(right_bounds.size.width) > 0.0
+                        && f32::from(right_bounds.size.height) > 0.0
+                    {
+                        w.with_content_mask(
+                            Some(gpui::ContentMask {
+                                bounds: right_bounds,
+                            }),
+                            |w| {
+                                let _ = unplayed_line.paint(
+                                    origin,
+                                    line_h,
+                                    gpui::TextAlign::Left,
+                                    None,
+                                    w,
+                                    cx,
+                                );
+                            },
+                        );
+                    }
+                },
+            )
+            .size_full(),
+        )
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::ui) enum IconSize {
     Sm,
@@ -359,7 +524,9 @@ fn build_tip(
 mod tests {
     use gpui::{Overflow, SharedString, Styled, TextOverflow, WhiteSpace, px};
 
-    use super::{ellipsis_text, ellipsis_text_lines, normalize_single_line};
+    use super::{
+        ellipsis_text, ellipsis_text_lines, normalize_single_line, progressive_gray_title,
+    };
 
     #[test]
     fn normalize_single_line_flattens_crlf_lf_cr_unicode_breaks_and_borrows_clean_text() {
@@ -425,5 +592,45 @@ mod tests {
             Some(TextOverflow::Truncate(SharedString::new_static("…")))
         );
         assert_eq!(style.text.line_clamp, Some(2));
+    }
+
+    #[test]
+    fn progressive_gray_title_uses_native_fast_path_at_endpoints_and_canvas_for_partial_ratios() {
+        let t = crate::theme::ThemeTokens::resolve_scaled(
+            "graphite",
+            None,
+            iris_core::settings::UiSize::Standard,
+        );
+        for (ratio, expected_color) in [
+            (None, t.text_muted),
+            (Some(0.0), t.text_muted),
+            (Some(0.005), t.text_muted),
+            (Some(f32::NAN), t.text_muted),
+            (Some(0.98), t.text_faint),
+            (Some(1.0), t.text_faint),
+        ] {
+            let mut el = progressive_gray_title(
+                "P1 · 课程导学",
+                ratio,
+                t.text_sm,
+                t.text_faint,
+                t.text_muted,
+            );
+            let style = el.style();
+            assert_eq!(style.text.color, Some(expected_color.into()));
+            assert_eq!(style.text.white_space, Some(WhiteSpace::Nowrap));
+        }
+
+        let mut partial = progressive_gray_title(
+            "P2 · 核心概念讲解",
+            Some(0.45),
+            t.text_sm,
+            t.text_faint,
+            t.text_muted,
+        );
+        let partial_style = partial.style();
+        assert_eq!(partial_style.min_size.width, Some(px(0.).into()));
+        assert_eq!(partial_style.overflow.x, Some(Overflow::Hidden));
+        assert_eq!(partial_style.text.white_space, None);
     }
 }
