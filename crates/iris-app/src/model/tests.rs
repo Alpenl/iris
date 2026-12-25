@@ -86,6 +86,7 @@ struct MockAppSession {
     fail_speed_submit: bool,
     photo_background: iris_core::photo::PhotoBackground,
     commands: Vec<String>,
+    applied_secondary_sub_pos: Option<i64>,
     trace: Rc<RefCell<Vec<&'static str>>>,
     shutdown_count: Cell<usize>,
 }
@@ -113,6 +114,7 @@ impl MockAppSession {
             fail_speed_submit: false,
             photo_background: iris_core::photo::PhotoBackground::default(),
             commands: Vec::new(),
+            applied_secondary_sub_pos: None,
             trace,
             shutdown_count: Cell::new(0),
         }
@@ -289,6 +291,10 @@ impl SessionPort for MockAppSession {
                 }
                 format!("SetVolumeBoost({en})")
             }
+            Command::SetSecondarySubPos(pos) => {
+                self.state.secondary_sub_pos = *pos;
+                format!("SetSecondarySubPos({pos})")
+            }
             Command::SetLoop(on) => {
                 self.state.loop_file = *on;
                 format!("SetLoop({on})")
@@ -367,7 +373,8 @@ impl SessionPort for MockAppSession {
         Ok(())
     }
 
-    fn apply_settings(&mut self, _settings: &Settings) {
+    fn apply_settings(&mut self, settings: &Settings) {
+        self.applied_secondary_sub_pos = Some(settings.secondary_sub_pos);
         self.commands.push("apply_settings".into());
     }
 
@@ -843,14 +850,14 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
     app.set_sub_lang(SubLang::En);
     app.step_sub_scale(0.1);
     app.step_secondary_sub_pos(5);
-    assert_eq!(app.settings().secondary_sub_pos, 15);
+    assert_eq!(app.settings().secondary_sub_pos, 25);
     app.set_on_eof(OnEof::Loop);
     let (audio_out, _) = app.set_audio_device("dac-usb".into());
     assert!(audio_out.error.is_none());
     let (eq_out, _) = app.set_video_eq(EqChannel::Brightness, 12);
     assert!(eq_out.error.is_none());
     let persisted = Settings::load_from(&settings_file);
-    assert_eq!(persisted.secondary_sub_pos, 15);
+    assert_eq!(persisted.secondary_sub_pos, 25);
     assert_eq!(persisted.sub_pos, Settings::default().sub_pos);
     assert_eq!(
         (
@@ -861,6 +868,91 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
         ),
         (12, 0, 0, 0)
     );
+    // Transient overlay-titlebar clearance lifts only the live mpv position:
+    // the persisted setting and file stay at the user's value.
+    let cleared = app.set_secondary_subtitle_clearance(4);
+    assert!(cleared.error.is_none() && cleared.osd.is_none());
+    assert_eq!(app.secondary_subtitle_clearance(), 4);
+    assert_eq!(app.settings().secondary_sub_pos, 25);
+    assert_eq!(app.effective_secondary_sub_pos(), 29);
+    assert_eq!(app.playback.session().state().secondary_sub_pos, 29);
+    assert_eq!(Settings::load_from(&settings_file).secondary_sub_pos, 25);
+    // Stepping while the titlebar is shown announces the persisted value but
+    // pushes value + clearance to mpv.
+    let (step_out, _) = app.step_secondary_sub_pos(5);
+    assert_eq!(step_out.osd.as_deref(), Some("副字幕位置 · 30%"));
+    assert_eq!(app.settings().secondary_sub_pos, 30);
+    assert_eq!(app.playback.session().state().secondary_sub_pos, 34);
+    // A live settings re-apply (sibling sync / preset) keeps the effective value.
+    assert_eq!(app.session_settings().secondary_sub_pos, 34);
+    // Clearing the clearance restores the user's value without an OSD.
+    let restored = app.set_secondary_subtitle_clearance(0);
+    assert!(restored.error.is_none() && restored.osd.is_none());
+    assert_eq!(app.effective_secondary_sub_pos(), 30);
+    assert_eq!(app.playback.session().state().secondary_sub_pos, 30);
+    // Resetting returns to the new 20% default (with no clearance active).
+    let (reset_out, _) = app.reset_secondary_sub_pos();
+    assert_eq!(reset_out.osd.as_deref(), Some("副字幕位置 · 20%"));
+    assert_eq!(app.settings().secondary_sub_pos, 20);
+    assert_eq!(app.playback.session().state().secondary_sub_pos, 20);
+    assert_eq!(Settings::load_from(&settings_file).secondary_sub_pos, 20);
+    // Stacking the secondary subtitle directly above the primary one ignores
+    // the persisted independent position and the titlebar clearance.
+    let (follow_out, follow_wb) = app.set_secondary_sub_follow_primary(true);
+    assert!(follow_out.error.is_none());
+    assert!(follow_wb.changed);
+    assert!(app.settings().secondary_sub_follow_primary);
+    assert_eq!(app.settings().sub_pos, 100);
+    assert_eq!(app.settings().secondary_sub_gap, 10);
+    assert_eq!(app.effective_secondary_sub_pos(), 90);
+    assert_eq!(app.playback.session().state().secondary_sub_pos, 90);
+    assert_eq!(app.session_settings().secondary_sub_pos, 90);
+    // Repeating the same value is a no-op.
+    assert!(!app.set_secondary_sub_follow_primary(true).1.changed);
+    // Gap steps push the stacked position with an OSD and persist the gap.
+    let (gap_out, _) = app.step_secondary_sub_gap(1);
+    assert_eq!(gap_out.osd.as_deref(), Some("副字幕间距 · 11%"));
+    assert_eq!(app.effective_secondary_sub_pos(), 89);
+    assert_eq!(app.playback.session().state().secondary_sub_pos, 89);
+    assert_eq!(Settings::load_from(&settings_file).secondary_sub_gap, 11);
+    // Moving the primary subtitle carries the stacked secondary subtitle.
+    let (move_out, _) = app.step_sub_pos(-5);
+    assert_eq!(move_out.osd.as_deref(), Some("字幕位置 · 95%"));
+    assert_eq!(app.effective_secondary_sub_pos(), 84);
+    assert_eq!(app.playback.session().state().secondary_sub_pos, 84);
+    // Titlebar clearance does not break the stack; the hidden independent
+    // position step announces its new value but keeps the stacked position.
+    assert!(app.set_secondary_subtitle_clearance(4).osd.is_none());
+    assert_eq!(app.effective_secondary_sub_pos(), 84);
+    assert_eq!(app.playback.session().state().secondary_sub_pos, 84);
+    let (hidden_step, _) = app.step_secondary_sub_pos(5);
+    assert_eq!(hidden_step.osd.as_deref(), Some("副字幕位置 · 25%"));
+    assert_eq!(app.settings().secondary_sub_pos, 25);
+    assert_eq!(app.playback.session().state().secondary_sub_pos, 84);
+    // Turning following off restores independent position + clearance.
+    let (unfollow, _) = app.set_secondary_sub_follow_primary(false);
+    assert!(unfollow.osd.is_none());
+    assert_eq!(app.effective_secondary_sub_pos(), 29);
+    assert_eq!(app.playback.session().state().secondary_sub_pos, 29);
+    // With the primary near the top, a larger gap pins the stacked slot at 0.
+    let _ = app.set_secondary_sub_follow_primary(true);
+    assert_eq!(app.effective_secondary_sub_pos(), 84);
+    let _ = app.step_sub_pos(-90);
+    assert_eq!(app.settings().sub_pos, 5);
+    assert_eq!(app.effective_secondary_sub_pos(), 0);
+    assert_eq!(app.playback.session().state().secondary_sub_pos, 0);
+    // Restore the stock layout for the remainder of the test.
+    let _ = app.set_secondary_sub_follow_primary(false);
+    let _ = app.set_secondary_subtitle_clearance(0);
+    let _ = app.reset_secondary_sub_pos();
+    let _ = app.reset_secondary_sub_gap();
+    let _ = app.reset_sub_pos();
+    assert_eq!(app.settings().sub_pos, 100);
+    assert_eq!(app.settings().secondary_sub_pos, 20);
+    assert_eq!(app.settings().secondary_sub_gap, 10);
+    assert_eq!(app.playback.session().state().secondary_sub_pos, 20);
+    assert_eq!(Settings::load_from(&settings_file).secondary_sub_gap, 10);
+
     let (next_sort, _) = app.cycle_sort();
     assert_eq!(
         Some((app.settings().sort_by, app.settings().sort_order)),

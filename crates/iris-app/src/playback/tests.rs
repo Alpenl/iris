@@ -1520,12 +1520,12 @@ fn dual_subtitles_audio_delay_sub_pos_and_audio_fidelity_actions_work_end_to_end
     assert_eq!(ctrl.set_sub_pos(85).osd.as_deref(), Some("字幕位置 · 85%"));
 
     assert_eq!(
-        ctrl.set_secondary_sub_pos(35).osd.as_deref(),
+        ctrl.set_secondary_sub_pos(35, 0).osd.as_deref(),
         Some("副字幕位置 · 35%")
     );
     assert_eq!(ctrl.session().state().secondary_sub_pos, 35);
     assert_eq!(
-        ctrl.set_secondary_sub_pos(-10).osd.as_deref(),
+        ctrl.set_secondary_sub_pos(-10, 0).osd.as_deref(),
         Some("副字幕位置 · 0%")
     );
     assert_eq!(ctrl.session().state().sub_pos, 85);
@@ -1555,6 +1555,45 @@ fn dual_subtitles_audio_delay_sub_pos_and_audio_fidelity_actions_work_end_to_end
             "SetAudioPitchCorrection(false)",
         ]
     );
+}
+
+#[test]
+fn secondary_sub_pos_clearance_pushes_effective_position_without_changing_the_announced_value() {
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+
+    // User step: OSD announces the persisted value, mpv receives value + clearance.
+    let stepped = ctrl.set_secondary_sub_pos(20, 4);
+    assert!(stepped.error.is_none());
+    assert_eq!(stepped.osd.as_deref(), Some("副字幕位置 · 20%"));
+    assert_eq!(ctrl.session().state().secondary_sub_pos, 24);
+    assert_eq!(ctrl.session().commands, ["SetSecondarySubPos(24)"]);
+
+    // Clearance change: silent command, no OSD.
+    let applied = ctrl.apply_secondary_sub_pos(20);
+    assert!(applied.error.is_none());
+    assert!(applied.osd.is_none());
+    assert_eq!(ctrl.session().state().secondary_sub_pos, 20);
+    assert_eq!(
+        ctrl.session().commands,
+        ["SetSecondarySubPos(24)", "SetSecondarySubPos(20)"]
+    );
+
+    // The effective position is clamped to MAX_SUB_POS; OSD still shows the setting.
+    let clamped = ctrl.set_secondary_sub_pos(148, 10);
+    assert_eq!(clamped.osd.as_deref(), Some("副字幕位置 · 148%"));
+    assert_eq!(ctrl.session().state().secondary_sub_pos, 150);
+
+    // Negative clearance never pulls the subtitle upward.
+    let negative = ctrl.set_secondary_sub_pos(30, -10);
+    assert_eq!(negative.osd.as_deref(), Some("副字幕位置 · 30%"));
+    assert_eq!(ctrl.session().state().secondary_sub_pos, 30);
+
+    // Callers that compute the effective position themselves (stacked layout,
+    // gap steps) push it with their own announcement.
+    let announced = ctrl.push_secondary_sub_pos(42, Some("副字幕间距 · 10%".into()));
+    assert!(announced.error.is_none());
+    assert_eq!(announced.osd.as_deref(), Some("副字幕间距 · 10%"));
+    assert_eq!(ctrl.session().state().secondary_sub_pos, 42);
 }
 
 #[test]

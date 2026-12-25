@@ -26,8 +26,15 @@ pub const MIN_SUB_POS: i64 = 0;
 /// the lower letterbox area when one is available.
 pub const MAX_SUB_POS: i64 = 150;
 /// Default vertical position of the secondary subtitle slot in percent
-/// (`10` sits just below the top edge, mpv `secondary-sub-pos`).
-pub const DEFAULT_SECONDARY_SUB_POS: i64 = 10;
+/// (`20` keeps it below the top edge and clear of the overlay titlebar,
+/// mpv `secondary-sub-pos`).
+pub const DEFAULT_SECONDARY_SUB_POS: i64 = 20;
+/// Default gap in percent points between the primary subtitle anchor and a
+/// secondary subtitle stacked directly above it. One rendered line of text is
+/// roughly 8-10% of the video height at the default mpv font size and scale.
+pub const DEFAULT_SECONDARY_SUB_GAP: i64 = 10;
+pub const MIN_SECONDARY_SUB_GAP: i64 = 0;
+pub const MAX_SECONDARY_SUB_GAP: i64 = 50;
 
 pub const MAX_SUB_FONT_LEN: usize = 128;
 

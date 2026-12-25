@@ -9,9 +9,9 @@ use iris_app::UiLocale;
 use iris_app::playback::{audio_channels_label, audio_eq_preset_label};
 use iris_core::player::{AudioDevice, SubtitleSlot, Track, TrackKind};
 use iris_core::settings::{
-    AudioChannelsMode, AudioEqPreset, DEFAULT_SECONDARY_SUB_POS, DEFAULT_SUB_POS,
-    DEFAULT_SUB_SCALE, MAX_AUDIO_DELAY, MAX_SUB_DELAY, MAX_SUB_POS, MAX_SUB_SCALE, MIN_SUB_POS,
-    MIN_SUB_SCALE,
+    AudioChannelsMode, AudioEqPreset, DEFAULT_SECONDARY_SUB_GAP, DEFAULT_SECONDARY_SUB_POS,
+    DEFAULT_SUB_POS, DEFAULT_SUB_SCALE, MAX_AUDIO_DELAY, MAX_SECONDARY_SUB_GAP, MAX_SUB_DELAY,
+    MAX_SUB_POS, MAX_SUB_SCALE, MIN_SECONDARY_SUB_GAP, MIN_SUB_POS, MIN_SUB_SCALE,
 };
 
 use super::super::WindowShell;
@@ -458,6 +458,42 @@ fn secondary_sub_pos_row(
     ))
 }
 
+fn secondary_sub_gap_row(
+    model: &Entity<WindowShell>,
+    value: i64,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) -> gpui::Div {
+    track_adjustment_row(loc.pick("副字幕间距", "Secondary Gap"), t).child(stepper_for(
+        "secondary-sub-gap",
+        format!("{value}%"),
+        StepAvailability::between(value, MIN_SECONDARY_SUB_GAP, MAX_SECONDARY_SUB_GAP),
+        value != DEFAULT_SECONDARY_SUB_GAP,
+        loc,
+        t,
+        cx,
+        model_listener(model, |this, _, _, cx| {
+            let (out, wb) = this.app.step_secondary_sub_gap(-1);
+            this.apply_playback_action(out, cx);
+            this.apply_workbench_changes(wb, None, cx);
+            this.notify_ui(cx);
+        }),
+        model_listener(model, |this, _, _, cx| {
+            let (out, wb) = this.app.step_secondary_sub_gap(1);
+            this.apply_playback_action(out, cx);
+            this.apply_workbench_changes(wb, None, cx);
+            this.notify_ui(cx);
+        }),
+        model_listener(model, |this, _, _, cx| {
+            let (out, wb) = this.app.reset_secondary_sub_gap();
+            this.apply_playback_action(out, cx);
+            this.apply_workbench_changes(wb, None, cx);
+            this.notify_ui(cx);
+        }),
+    ))
+}
+
 pub(super) fn render_sub_popover(
     model: &Entity<WindowShell>,
     sub_model: PopoverModel<SubStatic, SubAction>,
@@ -493,8 +529,13 @@ pub(super) fn render_sub_popover(
                 .child(loc.pick("当前媒体没有字幕轨", "No subtitle tracks"))
                 .into_any_element(),
             RenderScrollNode::Static(SubStatic::SecondaryPosition) => {
-                secondary_sub_pos_row(model, m.settings().secondary_sub_pos, loc, t, cx)
-                    .into_any_element()
+                if m.settings().secondary_sub_follow_primary {
+                    secondary_sub_gap_row(model, m.settings().secondary_sub_gap, loc, t, cx)
+                        .into_any_element()
+                } else {
+                    secondary_sub_pos_row(model, m.settings().secondary_sub_pos, loc, t, cx)
+                        .into_any_element()
+                }
             }
             RenderScrollNode::Action(item) => render_sub_row(model, item, t, cx),
         })

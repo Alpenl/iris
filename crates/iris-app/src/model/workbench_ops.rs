@@ -1029,7 +1029,10 @@ impl<S: SessionPort> AppModel<S> {
                 let _ = self.set_system_locale_tag(tag);
             }
             let active_settings = self.workbench.settings.clone();
-            self.playback.session_mut().apply_settings(&active_settings);
+            let session_settings = self.session_settings();
+            self.playback
+                .session_mut()
+                .apply_settings(&session_settings);
             if (self.catalog.sort_by(), self.catalog.sort_order())
                 != (active_settings.sort_by, active_settings.sort_order)
             {

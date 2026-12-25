@@ -683,8 +683,39 @@ pub(in crate::ui) const fn secondary_sub_pos_copy(loc: UiLocale) -> (&'static st
     (
         loc.pick("副字幕垂直位置", "Secondary Subtitle Position"),
         loc.pick(
-            "副字幕位于画面上方，默认 10% 紧贴顶部。0% 在顶部，100% 在底部，可调范围 0%–150%，与主字幕位置互相独立",
-            "The secondary subtitle sits above the picture and defaults to 10%, just below the top edge. 0% is the top, 100% is the bottom, and the range is 0%–150%. Independent of the primary subtitle position",
+            "副字幕使用独立位置时生效，默认 20%。0% 在顶部，100% 在底部，可调范围 0%–150%，与主字幕位置互相独立；全屏顶栏浮出时会自动下移避让",
+            "Used while the secondary subtitle keeps its own position; defaults to 20%. 0% is the top, 100% is the bottom, and the range is 0%–150%. Independent of the primary subtitle position; it shifts down automatically while the fullscreen titlebar is shown",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn secondary_sub_follow_copy(
+    loc: UiLocale,
+) -> (&'static str, &'static str) {
+    (
+        loc.pick("副字幕紧跟主字幕", "Secondary Follows Primary"),
+        loc.pick(
+            "开启后副字幕紧贴主字幕上方排列，随主字幕位置一起移动，译文和原文可按槽位选择上下顺序；关闭时副字幕使用独立的垂直位置",
+            "Place the secondary subtitle directly above the primary subtitle and move it with the primary position; the two slots can hold the translation and original in either order. Off uses the independent secondary position",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn secondary_sub_follow_options(
+    loc: UiLocale,
+) -> [(&'static str, bool); 2] {
+    [
+        (loc.pick("独立位置", "Independent"), false),
+        (loc.pick("紧跟主字幕", "Follow Primary"), true),
+    ]
+}
+
+pub(in crate::ui) const fn secondary_sub_gap_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("副字幕间距", "Secondary Subtitle Gap"),
+        loc.pick(
+            "紧跟主字幕时，副字幕在主字幕上方留出的间距（百分点，默认 10%）；字号放大或主字幕换行时可调大",
+            "Gap in percent points kept above the primary subtitle while following (default 10%); increase it when the font is scaled up or the primary subtitle wraps",
         ),
     )
 }

@@ -13,7 +13,7 @@ use std::ptr;
 use std::sync::OnceLock;
 
 use gpui::{ExternalPaths, FileDropEvent, Pixels, Point, point, px};
-use windows::Win32::Foundation::{HWND, POINT, POINTL, RECT, S_OK};
+use windows::Win32::Foundation::{HWND, POINT, POINTL, S_OK};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{
     DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, TYMED_HGLOBAL,
@@ -26,11 +26,10 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{Ref, Result, implement, w};
 
 use super::{GetDpiForWindow, hwnd};
-use crate::platform::{DropHalf, NativeDropEvent, dropped_url_from_text, is_subtitle_drop};
+use crate::platform::{NativeDropEvent, dropped_url_from_text, is_subtitle_drop};
 
 /// `DragQueryFileW` index that returns the number of dropped files.
 const DRAGDROP_GET_FILES_COUNT: u32 = 0xFFFF_FFFF;
@@ -222,7 +221,7 @@ struct IrisDropTarget {
     on_event: Box<dyn Fn(NativeDropEvent)>,
     on_file: Box<dyn Fn(FileDropEvent)>,
     active: Cell<Option<DragKind>>,
-    subtitle_hover: Cell<Option<DropHalf>>,
+    subtitle_hover: Cell<Option<Point<Pixels>>>,
 }
 
 impl IrisDropTarget {
@@ -241,33 +240,17 @@ impl IrisDropTarget {
         }
     }
 
-    /// Half of the client area under the OLE pointer; `None` when the window
-    /// geometry is unavailable.
-    fn drop_half(&self, pt: &POINTL) -> Option<DropHalf> {
-        let mut p = POINT { x: pt.x, y: pt.y };
-        // SAFETY: the registered HWND lives on the OLE callback thread. OLE
-        // supplies screen pixels; `ScreenToClient` and `GetClientRect` both
-        // report physical client pixels, so DPI scaling cancels out.
-        unsafe {
-            ScreenToClient(self.window, &mut p).ok().ok()?;
-            let mut rect = RECT::default();
-            GetClientRect(self.window, &mut rect).ok()?;
-            let height = rect.bottom - rect.top;
-            (height > 0).then(|| DropHalf::from_offset((p.y - rect.top) as f32, height as f32))
+    fn set_subtitle_hover(&self, pointer: Option<Point<Pixels>>) {
+        if self.subtitle_hover.replace(pointer) != pointer {
+            (self.on_event)(NativeDropEvent::SubtitleHover(pointer));
         }
     }
 
-    fn set_subtitle_hover(&self, half: Option<DropHalf>) {
-        if self.subtitle_hover.replace(half) != half {
-            (self.on_event)(NativeDropEvent::SubtitleHover(half));
-        }
-    }
-
-    fn enter(&self, payload: ExternalDropPayload, position: Point<Pixels>, pt: &POINTL) {
+    fn enter(&self, payload: ExternalDropPayload, position: Point<Pixels>) {
         let kind = match payload {
             ExternalDropPayload::Files(paths) => {
                 let kind = if is_subtitle_drop(&paths) {
-                    self.set_subtitle_hover(self.drop_half(pt));
+                    self.set_subtitle_hover(Some(position));
                     DragKind::SubtitleFiles
                 } else {
                     self.set_subtitle_hover(None);
@@ -333,7 +316,7 @@ impl IDropTarget_Impl for IrisDropTarget_Impl {
         if let Some(position) = self.position(pt)
             && let Some(payload) = data.ok().ok().and_then(extract_payload)
         {
-            self.enter(payload, position, pt);
+            self.enter(payload, position);
         }
         // SAFETY: OLE provides a writable effect for the duration of the call.
         unsafe {
@@ -359,10 +342,11 @@ impl IDropTarget_Impl for IrisDropTarget_Impl {
                 }
             }
             Some(DragKind::SubtitleFiles) => {
-                if let Some(position) = self.position(pt) {
+                let position = self.position(pt);
+                if let Some(position) = position {
                     (self.on_file)(FileDropEvent::Pending { position });
                 }
-                self.set_subtitle_hover(self.drop_half(pt));
+                self.set_subtitle_hover(position);
             }
             Some(DragKind::Url) | None => {}
         }
@@ -442,9 +426,7 @@ mod tests {
     use std::path::PathBuf;
     use std::rc::Rc;
 
-    use windows::Win32::Foundation::{
-        E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, HGLOBAL, POINTL, S_OK,
-    };
+    use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, HGLOBAL, S_OK};
     use windows::Win32::System::Com::{
         DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC,
         IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
@@ -674,15 +656,14 @@ mod tests {
         }]);
         let start = point(px(100.), px(20.));
         let end = point(px(540.), px(260.));
-        let pointer = POINTL { x: 100, y: 20 };
-        target.enter(extract_payload(&data).unwrap(), start, &pointer);
+        target.enter(extract_payload(&data).unwrap(), start);
         assert!(target.submit(&data, end));
         target.leave();
         assert!(matches!(&events.borrow()[..], [
             FileDropEvent::Entered { position, paths },
             FileDropEvent::Submit { position: dropped },
         ] if *position == start && paths.paths() == [PathBuf::from(file)] && *dropped == end));
-        target.enter(extract_payload(&data).unwrap(), start, &pointer);
+        target.enter(extract_payload(&data).unwrap(), start);
         target.leave();
         assert!(!target.submit(&data, end));
         assert!(matches!(

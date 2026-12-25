@@ -12,10 +12,11 @@ use iris_app::{PlaybackActionOutcome, WorkbenchDomainChanges};
 use iris_core::locale::UiLocale;
 use iris_core::player::AudioDevice;
 use iris_core::settings::{
-    AssOverride, DEFAULT_SECONDARY_SUB_POS, DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE,
-    DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE,
-    MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE,
-    MIN_SUB_POS, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET, Settings,
+    AssOverride, DEFAULT_SECONDARY_SUB_GAP, DEFAULT_SECONDARY_SUB_POS, DEFAULT_SUB_BACK_OPACITY,
+    DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET, MAX_SECONDARY_SUB_GAP,
+    MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET,
+    MIN_SECONDARY_SUB_GAP, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE,
+    MIN_SUB_SHADOW_OFFSET, Settings,
 };
 
 use super::super::WindowShell;
@@ -381,6 +382,8 @@ fn render_subtitles_page(
     let (scale_t, scale_h) = s_media::sub_scale_copy(loc);
     let (pos_t, pos_h) = s_media::sub_pos_copy(loc);
     let (secondary_pos_t, secondary_pos_h) = s_media::secondary_sub_pos_copy(loc);
+    let (secondary_follow_t, secondary_follow_h) = s_media::secondary_sub_follow_copy(loc);
+    let (secondary_gap_t, secondary_gap_h) = s_media::secondary_sub_gap_copy(loc);
 
     vstack(14.)
         .w_full()
@@ -435,22 +438,64 @@ fn render_subtitles_page(
             t,
         ))
         .child(setting_row(
-            secondary_pos_t,
-            secondary_pos_h,
-            stepper_for(
-                "set-secondary-sub-pos",
-                format!("{}%", s.secondary_sub_pos),
-                StepAvailability::between(s.secondary_sub_pos, MIN_SUB_POS, MAX_SUB_POS),
-                s.secondary_sub_pos != DEFAULT_SECONDARY_SUB_POS,
-                loc,
+            secondary_follow_t,
+            secondary_follow_h,
+            segmented(
+                "set-secondary-sub-follow",
+                &s_media::secondary_sub_follow_options(loc),
+                s.secondary_sub_follow_primary,
                 t,
-                cx,
-                playback_setting_listener(model, |this| this.app.step_secondary_sub_pos(-5)),
-                playback_setting_listener(model, |this| this.app.step_secondary_sub_pos(5)),
-                playback_setting_listener(model, |this| this.app.reset_secondary_sub_pos()),
+                model,
+                |this, val, _, cx| {
+                    let (out, wb) = this.app.set_secondary_sub_follow_primary(val);
+                    this.apply_playback_action(out, cx);
+                    this.apply_workbench_changes(wb, None, cx);
+                },
             ),
             t,
         ))
+        .when(s.secondary_sub_follow_primary, |d| {
+            d.child(setting_row(
+                secondary_gap_t,
+                secondary_gap_h,
+                stepper_for(
+                    "set-secondary-sub-gap",
+                    format!("{}%", s.secondary_sub_gap),
+                    StepAvailability::between(
+                        s.secondary_sub_gap,
+                        MIN_SECONDARY_SUB_GAP,
+                        MAX_SECONDARY_SUB_GAP,
+                    ),
+                    s.secondary_sub_gap != DEFAULT_SECONDARY_SUB_GAP,
+                    loc,
+                    t,
+                    cx,
+                    playback_setting_listener(model, |this| this.app.step_secondary_sub_gap(-1)),
+                    playback_setting_listener(model, |this| this.app.step_secondary_sub_gap(1)),
+                    playback_setting_listener(model, |this| this.app.reset_secondary_sub_gap()),
+                ),
+                t,
+            ))
+        })
+        .when(!s.secondary_sub_follow_primary, |d| {
+            d.child(setting_row(
+                secondary_pos_t,
+                secondary_pos_h,
+                stepper_for(
+                    "set-secondary-sub-pos",
+                    format!("{}%", s.secondary_sub_pos),
+                    StepAvailability::between(s.secondary_sub_pos, MIN_SUB_POS, MAX_SUB_POS),
+                    s.secondary_sub_pos != DEFAULT_SECONDARY_SUB_POS,
+                    loc,
+                    t,
+                    cx,
+                    playback_setting_listener(model, |this| this.app.step_secondary_sub_pos(-5)),
+                    playback_setting_listener(model, |this| this.app.step_secondary_sub_pos(5)),
+                    playback_setting_listener(model, |this| this.app.reset_secondary_sub_pos()),
+                ),
+                t,
+            ))
+        })
         .child(sub_style_section(model, s, window, loc, t, cx))
         .into_any_element()
 }

@@ -14,11 +14,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cocoa::base::{BOOL, YES, id, nil};
 use cocoa::foundation::{NSPoint, NSRect, NSString};
+use gpui::{Pixels, Point, point, px};
 use objc::declare::ClassDecl;
 use objc::runtime::{Class, Imp, Object, Sel, class_getInstanceMethod, method_setImplementation};
 use objc::{class, msg_send, sel, sel_impl};
 
-use crate::platform::{DropHalf, NativeDropEvent, dropped_url_from_text, is_subtitle_drop};
+use crate::platform::{NativeDropEvent, dropped_url_from_text, is_subtitle_drop};
 
 use super::{ns_window, nsstring_to_string};
 
@@ -29,7 +30,7 @@ const RETAIN_NONATOMIC: usize = 1;
 struct DropContext {
     callback: Box<dyn Fn(NativeDropEvent)>,
     url_hovering: Cell<bool>,
-    subtitle_hover: Cell<Option<DropHalf>>,
+    subtitle_hover: Cell<Option<Point<Pixels>>>,
 }
 
 impl DropContext {
@@ -39,9 +40,9 @@ impl DropContext {
         }
     }
 
-    fn set_subtitle_hover(&self, half: Option<DropHalf>) {
-        if self.subtitle_hover.replace(half) != half {
-            (self.callback)(NativeDropEvent::SubtitleHover(half));
+    fn set_subtitle_hover(&self, pointer: Option<Point<Pixels>>) {
+        if self.subtitle_hover.replace(pointer) != pointer {
+            (self.callback)(NativeDropEvent::SubtitleHover(pointer));
         }
     }
 
@@ -189,31 +190,31 @@ unsafe fn dragged_file_paths(info: id) -> Option<Vec<String>> {
     Some(paths)
 }
 
-/// Window half under the drag pointer, or `None` without usable geometry.
-fn drop_half(window: id, info: id) -> Option<DropHalf> {
+/// Window-logical pointer position (top-left origin) while dragging local
+/// files that are all subtitles; `None` for any other payload or without
+/// usable content geometry.
+fn subtitle_hover_pointer(window: id, info: id) -> Option<Point<Pixels>> {
+    let paths = unsafe { dragged_file_paths(info) }?;
+    if !is_subtitle_drop(&paths) {
+        return None;
+    }
     unsafe {
         let content: id = msg_send![window, contentView];
         if content == nil {
             return None;
         }
         let bounds: NSRect = msg_send![content, bounds];
-        let location: NSPoint = msg_send![info, draggingLocation];
+        let width = bounds.size.width as f32;
         let height = bounds.size.height as f32;
-        if height <= 0.0 {
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
             return None;
         }
+        let location: NSPoint = msg_send![info, draggingLocation];
         // `draggingLocation` and the content bounds share the window's base
-        // coordinate system, whose origin sits at the bottom-left corner.
-        Some(DropHalf::from_offset(height - location.y as f32, height))
+        // coordinate system, whose origin sits at the bottom-left corner;
+        // GPUI pointer positions use top-left logical coordinates.
+        Some(point(px(location.x as f32), px(height - location.y as f32)))
     }
-}
-
-/// Hover half when the drag carries local files that are all subtitles.
-fn subtitle_hover_half(window: id, info: id) -> Option<DropHalf> {
-    let paths = unsafe { dragged_file_paths(info) }?;
-    is_subtitle_drop(&paths)
-        .then(|| drop_half(window, info))
-        .flatten()
 }
 
 type DragImp = unsafe extern "C" fn(id, Sel, id) -> usize;
@@ -230,10 +231,10 @@ extern "C" fn dragging_entered(this: id, _: Sel, info: id) -> usize {
     {
         return NSDRAG_OPERATION_COPY;
     }
-    let half = subtitle_hover_half(this, info);
+    let pointer = subtitle_hover_pointer(this, info);
     with_context(this, |ctx| {
         ctx.set_url_hover(false);
-        ctx.set_subtitle_hover(half);
+        ctx.set_subtitle_hover(pointer);
     });
     let orig = ORIG_ENTERED.load(Ordering::Relaxed);
     if orig == 0 {
@@ -252,10 +253,10 @@ extern "C" fn dragging_updated(this: id, _: Sel, info: id) -> usize {
     {
         return NSDRAG_OPERATION_COPY;
     }
-    let half = subtitle_hover_half(this, info);
+    let pointer = subtitle_hover_pointer(this, info);
     with_context(this, |ctx| {
         ctx.set_url_hover(false);
-        ctx.set_subtitle_hover(half);
+        ctx.set_subtitle_hover(pointer);
     });
     let orig = ORIG_UPDATED.load(Ordering::Relaxed);
     if orig == 0 {

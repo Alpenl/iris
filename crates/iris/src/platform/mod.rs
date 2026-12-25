@@ -120,45 +120,19 @@ pub(crate) fn application() -> gpui::Application {
 }
 
 /// Events from the native window drop target that GPUI's file-only pipeline
-/// cannot express: browser URL drags and which vertical half of the window a
-/// local subtitle-file drag is over. Local file drops themselves still travel
-/// through GPUI's `FileDropEvent` → `.on_drop`.
+/// cannot express: browser URL drags and the pointer position while dragging
+/// local subtitle files. Local file drops themselves still travel through
+/// GPUI's `FileDropEvent` → `.on_drop`.
 pub(crate) enum NativeDropEvent {
     /// A browser image/link URL drag entered (`true`) or left (`false`) the window.
     UrlHover(bool),
     /// A validated `http(s)` media URL was dropped on the window.
     UrlDrop(String),
-    /// The pointer is over a window half while dragging local subtitle files;
-    /// `None` once the drag leaves or carries anything else.
-    SubtitleHover(Option<DropHalf>),
-}
-
-/// Vertical half of a window a drag pointer is over. Dropping subtitle files
-/// in the upper half attaches them to the secondary slot, the lower half to
-/// the primary slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DropHalf {
-    Upper,
-    Lower,
-}
-
-impl DropHalf {
-    /// Resolves the half for a pointer `offset` from the top edge of an area `height` tall.
-    pub(crate) fn from_offset(offset: f32, height: f32) -> Self {
-        if offset < height * 0.5 {
-            Self::Upper
-        } else {
-            Self::Lower
-        }
-    }
-
-    /// Subtitle slot a file dropped in this half is loaded into.
-    pub(crate) fn subtitle_slot(self) -> iris_core::player::SubtitleSlot {
-        match self {
-            Self::Upper => iris_core::player::SubtitleSlot::Secondary,
-            Self::Lower => iris_core::player::SubtitleSlot::Primary,
-        }
-    }
+    /// Window-logical pointer position (top-left origin) while dragging local
+    /// subtitle files; `None` once the drag leaves or carries anything else.
+    /// Which slot that position targets is decided by the UI from the video
+    /// area geometry, never by the platform.
+    SubtitleHover(Option<gpui::Point<gpui::Pixels>>),
 }
 
 /// True when a drag payload is a non-empty set of supported subtitle files.
@@ -1555,33 +1529,7 @@ mod tests {
     }
 
     #[test]
-    fn drop_half_maps_upper_to_secondary_and_lower_to_primary() {
-        use iris_core::player::SubtitleSlot;
-
-        assert_eq!(
-            super::DropHalf::from_offset(0., 800.),
-            super::DropHalf::Upper
-        );
-        assert_eq!(
-            super::DropHalf::from_offset(399.9, 800.),
-            super::DropHalf::Upper
-        );
-        assert_eq!(
-            super::DropHalf::from_offset(400., 800.),
-            super::DropHalf::Lower
-        );
-        assert_eq!(
-            super::DropHalf::from_offset(799., 800.),
-            super::DropHalf::Lower
-        );
-        assert_eq!(
-            super::DropHalf::Upper.subtitle_slot(),
-            SubtitleSlot::Secondary
-        );
-        assert_eq!(
-            super::DropHalf::Lower.subtitle_slot(),
-            SubtitleSlot::Primary
-        );
+    fn subtitle_drop_detection_accepts_only_subtitle_files() {
         assert!(super::is_subtitle_drop(&[
             "a.srt".to_string(),
             "b.ass".to_string()

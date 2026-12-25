@@ -13,9 +13,10 @@ use iris_core::ownership::{
 use iris_core::photo::PhotoBackground;
 use iris_core::player::{Command, PlaybackState, TrackKind};
 use iris_core::settings::{
-    AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_SECONDARY_SUB_POS,
-    DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET,
-    DeinterlaceMode, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET,
+    AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_SECONDARY_SUB_GAP,
+    DEFAULT_SECONDARY_SUB_POS, DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS,
+    DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode, MAX_SECONDARY_SUB_GAP, MAX_SUB_BACK_OPACITY,
+    MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MIN_SECONDARY_SUB_GAP,
     MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, OnEof,
     ScreenshotFormat, Settings, SlideshowInterval, SubLang, sanitize_sub_font,
 };
@@ -369,14 +370,20 @@ impl<S: SessionPort> AppModel<S> {
             .clamp(MIN_SUB_POS, MAX_SUB_POS);
         self.workbench.settings.sub_pos = pos;
         self.workbench.save_settings();
-        let out = self.playback.set_sub_pos(pos);
+        let mut out = self.playback.set_sub_pos(pos);
+        if out.error.is_none() {
+            out.error = self.sync_stacked_secondary_sub_pos().error;
+        }
         (out, WorkbenchDomainChanges::changed())
     }
 
     pub fn reset_sub_pos(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         self.workbench.settings.sub_pos = DEFAULT_SUB_POS;
         self.workbench.save_settings();
-        let out = self.playback.set_sub_pos(DEFAULT_SUB_POS);
+        let mut out = self.playback.set_sub_pos(DEFAULT_SUB_POS);
+        if out.error.is_none() {
+            out.error = self.sync_stacked_secondary_sub_pos().error;
+        }
         (out, WorkbenchDomainChanges::changed())
     }
 
@@ -392,17 +399,148 @@ impl<S: SessionPort> AppModel<S> {
             .clamp(MIN_SUB_POS, MAX_SUB_POS);
         self.workbench.settings.secondary_sub_pos = pos;
         self.workbench.save_settings();
-        let out = self.playback.set_secondary_sub_pos(pos);
+        let out = self.push_independent_secondary_sub_pos(pos);
         (out, WorkbenchDomainChanges::changed())
     }
 
     pub fn reset_secondary_sub_pos(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         self.workbench.settings.secondary_sub_pos = DEFAULT_SECONDARY_SUB_POS;
         self.workbench.save_settings();
-        let out = self
-            .playback
-            .set_secondary_sub_pos(DEFAULT_SECONDARY_SUB_POS);
+        let out = self.push_independent_secondary_sub_pos(DEFAULT_SECONDARY_SUB_POS);
         (out, WorkbenchDomainChanges::changed())
+    }
+
+    /// Announces an independent secondary position step. While the secondary
+    /// subtitle is stacked above the primary one the announcement is kept, but
+    /// the stacked position stays in effect.
+    fn push_independent_secondary_sub_pos(&mut self, pos: i64) -> PlaybackActionOutcome {
+        if !self.workbench.settings.secondary_sub_follow_primary {
+            return self
+                .playback
+                .set_secondary_sub_pos(pos, self.secondary_sub_titlebar_clearance);
+        }
+        let announced = pos.clamp(MIN_SUB_POS, MAX_SUB_POS);
+        let prefix = self
+            .playback
+            .locale()
+            .pick("副字幕位置", "Secondary Sub Position");
+        self.playback.push_secondary_sub_pos(
+            self.effective_secondary_sub_pos(),
+            Some(format!("{prefix} · {announced}%")),
+        )
+    }
+
+    /// Enables or disables stacking the secondary subtitle directly above the
+    /// primary subtitle. Re-pushes the effective position only when it changes.
+    pub fn set_secondary_sub_follow_primary(
+        &mut self,
+        follow: bool,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        if follow == self.workbench.settings.secondary_sub_follow_primary {
+            return (
+                PlaybackActionOutcome::default(),
+                WorkbenchDomainChanges::empty(),
+            );
+        }
+        let before = self.effective_secondary_sub_pos();
+        self.workbench.settings.secondary_sub_follow_primary = follow;
+        self.workbench.save_settings();
+        let out = if self.effective_secondary_sub_pos() == before {
+            PlaybackActionOutcome::default()
+        } else {
+            self.playback
+                .apply_secondary_sub_pos(self.effective_secondary_sub_pos())
+        };
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    pub fn step_secondary_sub_gap(
+        &mut self,
+        delta: i64,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let gap = self
+            .workbench
+            .settings
+            .secondary_sub_gap
+            .saturating_add(delta)
+            .clamp(MIN_SECONDARY_SUB_GAP, MAX_SECONDARY_SUB_GAP);
+        self.workbench.settings.secondary_sub_gap = gap;
+        self.workbench.save_settings();
+        let out = self.push_stacked_secondary_sub_gap(gap);
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    pub fn reset_secondary_sub_gap(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.workbench.settings.secondary_sub_gap = DEFAULT_SECONDARY_SUB_GAP;
+        self.workbench.save_settings();
+        let out = self.push_stacked_secondary_sub_gap(DEFAULT_SECONDARY_SUB_GAP);
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    /// Pushes the stacked secondary position after its gap changed; the gap has
+    /// no effect (and no OSD) while the secondary subtitle uses its own position.
+    fn push_stacked_secondary_sub_gap(&mut self, gap: i64) -> PlaybackActionOutcome {
+        if !self.workbench.settings.secondary_sub_follow_primary {
+            return PlaybackActionOutcome::default();
+        }
+        let prefix = self.playback.locale().pick("副字幕间距", "Secondary Gap");
+        self.playback.push_secondary_sub_pos(
+            self.effective_secondary_sub_pos(),
+            Some(format!("{prefix} · {gap}%")),
+        )
+    }
+
+    /// Re-pushes the stacked secondary position after the primary subtitle moved.
+    fn sync_stacked_secondary_sub_pos(&mut self) -> PlaybackActionOutcome {
+        if !self.workbench.settings.secondary_sub_follow_primary {
+            return PlaybackActionOutcome::default();
+        }
+        self.playback
+            .apply_secondary_sub_pos(self.effective_secondary_sub_pos())
+    }
+
+    pub fn secondary_subtitle_clearance(&self) -> i64 {
+        self.secondary_sub_titlebar_clearance
+    }
+
+    /// Effective mpv `secondary-sub-pos` percent. When the secondary subtitle is
+    /// stacked above the primary one it follows `sub_pos` minus the configured
+    /// gap; otherwise it is the persisted position plus the transient
+    /// overlay-titlebar clearance. Always clamped to the supported range.
+    pub fn effective_secondary_sub_pos(&self) -> i64 {
+        let settings = &self.workbench.settings;
+        if settings.secondary_sub_follow_primary {
+            (settings.sub_pos - settings.secondary_sub_gap).clamp(MIN_SUB_POS, MAX_SUB_POS)
+        } else {
+            (settings.secondary_sub_pos + self.secondary_sub_titlebar_clearance)
+                .clamp(MIN_SUB_POS, MAX_SUB_POS)
+        }
+    }
+
+    /// Records the transient overlay-titlebar clearance in percent points and pushes
+    /// the effective secondary subtitle position to mpv without an OSD. A stacked
+    /// secondary subtitle follows its primary anchor, so clearance does not move it.
+    pub fn set_secondary_subtitle_clearance(&mut self, clearance: i64) -> PlaybackActionOutcome {
+        let clearance = clearance.clamp(0, MAX_SUB_POS);
+        if clearance == self.secondary_sub_titlebar_clearance {
+            return PlaybackActionOutcome::default();
+        }
+        let before = self.effective_secondary_sub_pos();
+        self.secondary_sub_titlebar_clearance = clearance;
+        let after = self.effective_secondary_sub_pos();
+        if after == before {
+            return PlaybackActionOutcome::default();
+        }
+        self.playback.apply_secondary_sub_pos(after)
+    }
+
+    /// Settings snapshot for live mpv config: identical to the persisted workbench
+    /// settings except `secondary_sub_pos` carries the effective position
+    /// (stacked layout or transient titlebar clearance).
+    pub(super) fn session_settings(&self) -> Settings {
+        let mut settings = self.workbench.settings.clone();
+        settings.secondary_sub_pos = self.effective_secondary_sub_pos();
+        settings
     }
 
     pub fn toggle_volume_boost(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {

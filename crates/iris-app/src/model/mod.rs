@@ -77,6 +77,9 @@ pub struct AppModel<S = Session> {
     pub(crate) active_locale: UiLocale,
     pub(crate) last_non_loop_on_eof: OnEof,
     pub(crate) queue_pause_after_each: bool,
+    /// Transient percent offset that moves the secondary subtitle below the
+    /// overlay titlebar. Never persisted; the user setting stays untouched.
+    pub(crate) secondary_sub_titlebar_clearance: i64,
     privacy_epoch: u64,
     photo_edits: photo_edits::PhotoEdits,
 }
@@ -234,6 +237,7 @@ impl<S> AppModel<S> {
             active_locale: UiLocale::default(),
             last_non_loop_on_eof,
             queue_pause_after_each: false,
+            secondary_sub_titlebar_clearance: 0,
             privacy_epoch: 0,
             photo_edits: Default::default(),
         }
@@ -475,7 +479,7 @@ impl<S: SessionPort> AppModel<S> {
     /// device, remembered volume/mute/speed/subtitle visibility, and any cold-startup
     /// preset transition (`speed` / `aspect`) onto the playback session.
     pub fn apply_startup_session_settings(&mut self) {
-        let settings = self.workbench.settings.clone();
+        let settings = self.session_settings();
         let startup_tr = self.workbench.startup_preset_transition.take();
         let session = self.playback.session_mut();
         session.apply_settings(&settings);
@@ -581,9 +585,10 @@ impl<S: SessionPort> AppModel<S> {
             .settings
             .live_session_config_eq(&previous_settings)
         {
+            let session_settings = self.session_settings();
             self.playback
                 .session_mut()
-                .apply_settings(&self.workbench.settings);
+                .apply_settings(&session_settings);
         }
         changes
     }

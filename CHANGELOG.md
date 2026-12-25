@@ -4,6 +4,8 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+- Show a primary and a secondary subtitle track at once: pick tracks and load files for each slot from the subtitle popover or settings, and set the secondary subtitle position independently (new default 20%). Drop a subtitle file on the upper half of the video for the secondary slot or the lower half for the primary slot; both halves stay labeled while dragging and only the hovered half is highlighted. In fullscreen and frameless windows the secondary subtitle moves below an overlaid titlebar without changing its saved position. When Follow Primary is enabled, the secondary subtitle stacks directly above the primary subtitle and follows its position with an adjustable gap (#371).
+
 ## [v0.0.61] — 2026-12-25
 
 - Keep the window size and position restored by the system when leaving fullscreen with a double-click or Escape (#361).

@@ -980,13 +980,31 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         )
     }
 
-    pub fn set_secondary_sub_pos(&mut self, pos: i64) -> PlaybackActionOutcome {
-        let clamped = pos.clamp(MIN_SUB_POS, MAX_SUB_POS);
+    pub fn set_secondary_sub_pos(&mut self, pos: i64, clearance: i64) -> PlaybackActionOutcome {
+        let announced = pos.clamp(MIN_SUB_POS, MAX_SUB_POS);
+        let effective = announced + clearance.max(0);
         let prefix = self.locale.pick("副字幕位置", "Secondary Sub Position");
-        self.execute_with_osd(
-            Command::SetSecondarySubPos(clamped),
-            Some(format!("{prefix} · {clamped}%")),
-        )
+        self.push_secondary_sub_pos(effective, Some(format!("{prefix} · {announced}%")))
+    }
+
+    /// Pushes an explicit effective secondary subtitle position to mpv and
+    /// optionally announces it (a failed command never carries its OSD).
+    pub fn push_secondary_sub_pos(
+        &mut self,
+        effective: i64,
+        osd: Option<String>,
+    ) -> PlaybackActionOutcome {
+        let command = Command::SetSecondarySubPos(effective.clamp(MIN_SUB_POS, MAX_SUB_POS));
+        match osd {
+            Some(osd) => self.execute_with_osd(command, Some(osd)),
+            None => self.execute_command(command),
+        }
+    }
+
+    /// Pushes the effective secondary subtitle position without user feedback
+    /// (used for the transient overlay-titlebar clearance and stacked layout).
+    pub fn apply_secondary_sub_pos(&mut self, effective: i64) -> PlaybackActionOutcome {
+        self.push_secondary_sub_pos(effective, None)
     }
 
     pub fn adjust_audio_delay(&mut self, delta_sec: f64) -> PlaybackActionOutcome {
