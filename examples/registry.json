@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-17",
+  "updated_at": "2026-12-26",
   "entries": [
     {
       "id": "community.bilibili",
@@ -18,8 +18,8 @@
         "danmaku"
       ],
       "homepage": "https://github.com/iris-plugins/iris-plugin-bilibili",
-      "min_iris_version": "0.0.43",
-      "api_version": "0.0.3",
+      "min_iris_version": "0.0.61",
+      "api_version": "0.1.3",
       "permissions_hint": [
         "read_state",
         "media_source",

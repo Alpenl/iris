@@ -740,13 +740,8 @@ fn validate(spec: &StreamSpec) -> Result<(), ErrorCode> {
         log::warn!("stream prepare invalid argument: reason=invalid_spec_kind");
         return Err(ErrorCode::InvalidArgument);
     }
-    if spec
-        .title
-        .as_ref()
-        .is_some_and(|v| v.len() > 512 || v.chars().any(char::is_control))
-    {
-        log::warn!("stream prepare invalid argument: reason=invalid_spec_title");
-        return Err(ErrorCode::InvalidArgument);
+    if let Some(title) = &spec.title {
+        crate::validation::media_title(title)?;
     }
     if spec.variants.len() > 64 || spec.audio_tracks.len() > 16 || spec.subtitles.len() > 32 {
         log::warn!("stream prepare invalid argument: reason=invalid_spec_attachment_counts");
