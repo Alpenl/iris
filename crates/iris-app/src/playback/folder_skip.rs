@@ -18,8 +18,6 @@ pub(super) struct FolderPlayback {
     previous: Option<(f64, Instant)>,
     outro_sent: bool,
     pub(super) unseekable: bool,
-    // Positions already in the channel can still describe playback before a user seek.
-    pub(super) awaiting_seek: bool,
 }
 
 impl FolderPlayback {
@@ -95,7 +93,6 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             previous: None,
             outro_sent: false,
             unseekable: false,
-            awaiting_seek: false,
         });
     }
 
@@ -139,7 +136,6 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         }
         if blocked
             || self.load.pending_uri.is_some()
-            || active.awaiting_seek
             || active.unseekable
             || !self.session.is_loaded()
             || st.buffering
