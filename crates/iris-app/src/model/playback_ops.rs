@@ -1255,7 +1255,6 @@ impl<S: SessionPort> AppModel<S> {
         let before = self.playback.session().state();
         let step = before.seek_status;
         let previous_position = before.time_pos;
-        let was_playing = self.playback.is_actively_playing();
         let mut report = self.playback.process_session_updates(
             batch,
             media_load_pending,
@@ -1275,7 +1274,7 @@ impl<S: SessionPort> AppModel<S> {
             || report.eof_outcome != EofOutcome::None
             || advanced_frame
             || (moved
-                && (was_playing || step.is_step())
+                && (report.advanced_while_playing || step.is_step())
                 && self.playback.session().state().seek_status == SeekStatus::Settled)
         {
             self.catalog.playback_advanced();

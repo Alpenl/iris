@@ -523,14 +523,11 @@ class IrisHarnessSession:
         return _frames["media_matches"](self, media_path, _frames["interaction"](self))
 
     def open_and_wait(self, media_path: Path, timeout: float | None = None) -> float:
-        deadline = time.perf_counter() + (self.timeout if timeout is None else timeout)
-        t0 = time.perf_counter()
-        self.send(f"open {media_path}")
-        while time.perf_counter() < deadline:
-            if self.media_is_ready(media_path):
-                return time.perf_counter() - t0
-            time.sleep(0.05)
-        raise TimeoutError(f"media failed to load within timeout: {media_path}")
+        limit = self.timeout if timeout is None else timeout
+        elapsed = _frames["open_media"](self, media_path, limit, interval=0.05)
+        if elapsed is None:
+            raise TimeoutError(f"media failed to load within timeout: {media_path}")
+        return elapsed
 
     def _safe_ui_summary(self) -> str:
         try:

@@ -18,7 +18,7 @@ pub struct AnnotationSnapshot {
     pub(in crate::store) directory: PathBuf,
     revision: u64,
     records: Arc<Records>,
-    lease: Arc<dyn Any + Send + Sync>,
+    lease: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 #[derive(Clone)]
@@ -117,12 +117,27 @@ impl AnnotationTarget {
             directory: self.directory.clone(),
             revision,
             records: Arc::new(records),
-            lease,
+            lease: Some(lease),
         })
     }
 }
 
 impl AnnotationSnapshot {
+    /// Share an accepted disk view with sibling windows without copying the
+    /// records or losing the revision assigned under the writer lock. Only
+    /// background transactions have a retained-memory lease.
+    pub fn from_store(store: &crate::store::Store) -> Option<Self> {
+        if !store.annotations_available() {
+            return None;
+        }
+        Some(Self {
+            directory: store.target_dir()?,
+            revision: store.annotations.revision,
+            records: Arc::clone(&store.annotations.records),
+            lease: store.annotations.lease.clone(),
+        })
+    }
+
     pub fn page(
         &self,
         uris: &[MediaUri],
@@ -163,11 +178,11 @@ impl AnnotationStore {
         let changed = !self.loaded || self.records != snapshot.records;
         self.records = snapshot.records;
         self.loaded = true;
-        // A snapshot came from a successful transaction and therefore proves
-        // that the canonical file is readable again.
+        // Only a successful read or commit publishes a snapshot, so the
+        // canonical file was readable at this revision.
         self.write_guard.clear();
         self.revision = snapshot.revision;
-        self.lease = Some(snapshot.lease);
+        self.lease = snapshot.lease;
         changed
     }
 }

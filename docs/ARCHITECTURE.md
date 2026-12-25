@@ -114,7 +114,7 @@ crates/
 
 `PlayerMachine` 在入口丢弃带有过期 `playlist_entry_id` 的事件。打开本地照片时，`FILE_LOADED` 可以早于首帧解码。此时同步查询轨道、尺寸和信息面板统计会让界面等候 mpv。状态机等到当前条目的第一次 `PLAYBACK_RESTART` 才交付 `SessionEvent::Loaded`，并忽略此前的输出重配通知。同尺寸切换也会各自就绪，后续重配照常生效。视频、音频和远程媒体沿用 `FILE_LOADED`。
 
-主/副字幕是否画进画面分别由 `sub_visibility_op` 与 `secondary_sub_visibility_op` 决定。`subs_visible` / `secondary_subs_visible` 保存用户的槽位显示选择，`withhold_subtitles` 表示宿主正在画面外显示字幕文字并同时抑制双槽画面渲染；后者期间忽略 mpv 回报的主/副字幕可见性，避免把宿主的临时隐藏当成用户关闭字幕。外挂副字幕经 `sub-add <path> auto` 挂载并在 `PendingExternalSubtitle` 按路径与槽位绑定解析，`track-list` 解析仅以 `main-selection == 0` 识别主槽选中态。
+主/副字幕是否画进画面分别由 `sub_visibility_op` 与 `secondary_sub_visibility_op` 决定。`subs_visible` / `secondary_subs_visible` 保存用户的槽位显示选择，`withhold_subtitles` 表示宿主正在画面外显示字幕文字并同时抑制双槽画面渲染；后者期间忽略 mpv 回报的主/副字幕可见性，避免把宿主的临时隐藏当成用户关闭字幕。外挂副字幕经 `sub-add <path> auto` 挂载并在 `PendingExternalSubtitle` 按路径解析槽位，`track-list` 解析仅以 `main-selection == 0` 识别主槽选中态。
 
 ```mermaid
 stateDiagram-v2
@@ -166,7 +166,7 @@ stateDiagram-v2
 ### 主/副字幕槽位与拖放分区
 
 - **单一槽位模型**：`iris_core::player::SubtitleSlot::{Primary, Secondary}` 贯穿命令、状态机与 UI。主槽对应 mpv `sid` / `sub-visibility`（画面底部），副槽对应 `secondary-sid` / `secondary-sub-visibility`（画面顶部）；两槽互斥。把已在另一槽的轨道选到本槽时两槽互换，若换走后另一槽为空就清掉它（`secondary-sid no` / `sid no`）。
-- **外挂字幕进槽**：`Command::LoadSubtitle { path, slot }`。主槽使用 `sub-add <path> select`；副槽使用 `sub-add <path> auto`，仅在当前没有主字幕时才会被 mpv 自动选中，因此不会抢占已有主字幕。`PlayerMachine::pending_external_subtitles` 按槽位记录待解析路径（每槽最多一项，新请求覆盖旧项），等 `inspect::refresh_tracks` 刷新轨道表后按 `Track.external && Track.external_path` 匹配到 mpv 轨道 id，再写入 `secondary-sid` 与 `secondary-sub-visibility yes`；同一路径在待解析期间改投另一槽时只移动该条目，不重复 `sub-add`。同一路径已是外挂轨道时直接重新指派槽位；插件异步挂轨未完成时 `deferred_local_subs` 中的条目同样携带槽位，待挂载收敛后按槽位冲刷。
+- **外挂字幕进槽**：`Command::LoadSubtitle { path, slot }` 进入 `deferred_local_subs`，插件异步挂轨完成后按各文件最后请求的顺序提交。主槽用 `sub-add <path> select`，副槽和已被新选择取代的文件用 `sub-add <path> auto`。已提交的路径保存在 `PlayerMachine::pending_external_subtitles` 中，每个槽位最多保留一个选中请求。重复请求复用已提交或已有的轨道，单个提交失败仅撤销对应路径。菜单选轨、关闭或轮换字幕会撤销对应槽位的待选请求，文件仍可在轨道列表中选择。`inspect::refresh_tracks` 按 `Track.external && Track.external_path` 匹配 mpv 轨道 id，应用当前选择并清理已被取代的记录。
 - **全局开关与单槽操作**：`ToggleSubtitles` 同时开关主副两槽；`SetSubVisibility` 和 `SelectSubtitle(None)` 只控制主槽，`SelectSecondarySubtitle(None)` 只清副槽。`current_sub_text` 与插件接口维持只反映主字幕。副字幕位置是独立设置 `secondary_sub_pos`（默认 20%，`0` 顶、`100` 底、范围 `0–150`，对应 mpv `secondary-sub-pos`），与主字幕 `sub_pos` 互不影响；延迟与样式仍沿用主字幕设置，设置页与字幕弹层副字幕分区各提供步进（±5）与重置控件并持久化。
 - **副字幕紧跟主字幕（#371）**：布尔设置 `secondary_sub_follow_primary`（默认关）开启后，副字幕不再使用 `secondary_sub_pos`，而是在有效位置 = `(sub_pos - secondary_sub_gap).clamp(0, 150)` 处紧贴主字幕上方，并随主字幕步进、重置、预设切换与设置快照一起移动；`secondary_sub_gap` 为百分点间距（默认 10，范围 `0–50`，步进 ±1，重置回 10），字号放大或主字幕换行时由用户调大（libass 实测一行中英文字幕约占画面高度 7–10%）。译文/原文的上下顺序由轨道分配到主/副槽决定，不另设方向开关。`AppModel::effective_secondary_sub_pos()` 是唯一有效位置来源：紧跟模式下忽略独立位置与顶栏避让，其他模式 = `secondary_sub_pos + 顶栏避让`；`session_settings()` 把有效位置写入 `secondary_sub_pos` 供 `apply_settings` / 预设 / 兄弟窗口同步使用。设置页字幕页新增「副字幕紧跟主字幕」分段开关，紧跟时把「副字幕垂直位置」行换成「副字幕间距」步进；字幕弹层副字幕分区同样在两种控件间切换。
 - **全屏顶栏避让**：`AppModel::secondary_sub_titlebar_clearance` 是不持久化的百分点偏移（默认 0），只在独立位置模式下叠加。UI 以不含临时偏移的名义位置计算副字幕上边界与实际浮出顶栏的交叠：没有交叠即为 0，有交叠只取交叠高度，按视频高度换算并向上取整到 mpv 的整数百分点，上限 `MAX_SUB_POS`。判断不使用已叠加偏移的有效位置，避免收起又触发的抖动；`sync_secondary_subtitle_titlebar_clearance` 仅在值变化时下发无 OSD 的 `SetSecondarySubPos`（`IrisWindow::render`、`sync_viewport_effects`、`minimize_window` 调用）。持久化 `secondary_sub_pos`、主字幕 `sub-pos` 与底部 dock 的 `set_subtitle_inset` 均不改动；紧跟主字幕模式完全不参与顶栏避让。

@@ -408,6 +408,33 @@ impl PlaybackClaimState {
     }
 }
 
+/// An explicit selection or Previous may restore a consumed row only after
+/// its own stream loads, while that exact history and queue are still current.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueReplay {
+    pub(crate) revision: u64,
+    pub(crate) index: usize,
+    pub(crate) previous: bool,
+}
+
+/// A surface rejection changes the renderer of an existing photograph.
+/// Only a user selection can change history, stream ownership or the album.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalOpenIntent {
+    Select,
+    Replay(QueueReplay),
+    PhotoFallback,
+}
+
+impl LocalOpenIntent {
+    pub(crate) fn replay(self) -> Option<QueueReplay> {
+        match self {
+            Self::Replay(target) => Some(target),
+            Self::Select | Self::PhotoFallback => None,
+        }
+    }
+}
+
 /// External media load lifecycle and generation fencing owned outside [`Session`].
 #[derive(Clone, Debug, Default)]
 pub(super) struct MediaLoadState {
@@ -416,7 +443,8 @@ pub(super) struct MediaLoadState {
     /// commit/stop so starting and cancelling a new load keeps `FolderPlayback` alive
     /// for the still-playing file.
     pub(super) committed_generation: u64,
-    pub(super) pending_uri: Option<MediaUri>,
+    /// The preparation owns its intent until cancellation or admission.
+    pub(super) pending_local: Option<(MediaUri, LocalOpenIntent)>,
     /// Failed preparation is a navigation anchor, never the playing identity.
     pub(super) failed_photo: Option<MediaUri>,
     pub(super) loading_visible: bool,
@@ -771,14 +799,15 @@ impl<S> PlaybackOrchestrator<S> {
     }
 
     pub fn pending_path(&self) -> Option<&Path> {
-        self.load
-            .pending_uri
-            .as_ref()
-            .and_then(MediaUri::as_local_path)
+        self.pending_uri().and_then(MediaUri::as_local_path)
     }
 
     pub fn pending_uri(&self) -> Option<&MediaUri> {
-        self.load.pending_uri.as_ref()
+        self.pending_local_open().map(|(uri, _)| uri)
+    }
+
+    pub(crate) fn pending_local_open(&self) -> Option<&(MediaUri, LocalOpenIntent)> {
+        self.load.pending_local.as_ref()
     }
 
     /// A superseded prepare must not borrow the newer target.
@@ -1130,7 +1159,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     pub fn stop_to_idle(&mut self) -> Result<()> {
         self.load.generation = self.load.generation.wrapping_add(1);
         self.load.committed_generation = self.load.generation;
-        self.load.pending_uri = None;
+        self.load.pending_local = None;
         self.load.failed_photo = None;
         self.load.loading_visible = false;
         self.load.pending_photo_actual = false;

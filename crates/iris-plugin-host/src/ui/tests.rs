@@ -2256,6 +2256,42 @@ fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiat
 }
 
 #[test]
+fn revoking_photo_annotations_cancels_permits_deferred_grants_and_late_replies() {
+    use crate::selection::SelectionGrants;
+    use iris_core::media_uri::MediaUri;
+
+    let (client, _wake) = crate::hub::Client::unavailable_silent();
+    let mut ws = WindowSession::new(client, None);
+    let media = ws.generation().media;
+    let photo = MediaUri::Local("photo.jpg".into());
+    let mut grants = SelectionGrants::new(
+        "reader".into(),
+        &BTreeSet::from([Capability::Annotations]),
+        Ledger::default(),
+    );
+    let id = grants.approve(Id(1), media, vec![photo.clone()]).unwrap();
+    let permit = grants.permit("reader", Id(1), media, id).unwrap();
+    ws.enhance.selections.insert("reader".into(), grants);
+    ws.enhance
+        .pending_annotation_grants
+        .insert("loading".into(), (media, vec![photo]));
+    let read = ("reader".into(), "annotations".into());
+    let track = ("reader".into(), "track:subtitle".into());
+    {
+        let mut ready = ws.enhance.ready.lock().unwrap();
+        ready.insert_pending_for_test(read.clone(), Id(2), false);
+        ready.insert_pending_for_test(track.clone(), Id(3), false);
+    }
+
+    ws.revoke_annotation_grants();
+    assert_eq!(permit.check(), Err(ErrorCode::StaleHandle));
+    assert!(ws.enhance.pending_annotation_grants.is_empty());
+    let mut ready = ws.enhance.ready.lock().unwrap();
+    assert!(!ready.finish_job(&read, Id(2)));
+    assert!(ready.finish_job(&track, Id(3)));
+}
+
+#[test]
 fn grant_annotations_reports_exact_uri_count_in_selection_granted_event() {
     use iris_api::v2::{HostCommand, Reply};
     use iris_core::media_uri::MediaUri;

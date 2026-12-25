@@ -133,7 +133,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             return;
         }
         if blocked
-            || self.load.pending_uri.is_some()
+            || self.load.pending_local.is_some()
             || self.session.seekable() == Some(false)
             || !self.session.is_loaded()
             || st.buffering

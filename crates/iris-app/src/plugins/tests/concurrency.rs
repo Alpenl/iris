@@ -77,10 +77,36 @@ fn origin_review_failure_and_guest_source_error_show_one_browse_error() {
     // when the host sends OriginGranted without a grant.
     let wat = build_routed_wat(
         &[
+            // SourceError cancels this turn's request before the two origin
+            // commands run. Only the independently numbered review can start.
             (
                 b"source_b",
-                r#"{"ok":[{"command":"request_origin","request_id":"{{REQ}}","origin":"http://127.0.0.1:8080"}]}"#,
+                r#"{"ok":[
+                    {"command":"source_error","request_id":"{{REQ}}","message":"closed"},
+                    {"command":"request_origin","request_id":"{{REQ}}","origin":"http://127.0.0.1:8083"},
+                    {"command":"request_origin","request_id":"1","origin":"http://127.0.0.1:8084"}
+                ]}"#,
             ),
+            (b"0.1:8084", r#"{"ok":[]}"#),
+            (
+                b"source_b",
+                r#"{{SAVE_REQ}}{"ok":[{"command":"request_origin","request_id":"{{REQ}}","origin":"http://127.0.0.1:8080"}]}"#,
+            ),
+            // After the first denial try a different server for the same
+            // request. Following browses go directly to the second server.
+            (
+                b"0.1:8080",
+                r#"{"ok":[{"command":"request_origin","request_id":"{{REQ}}","origin":"http://127.0.0.1:8082"}]}"#,
+            ),
+            (
+                b"source_b",
+                r#"{{SAVE_REQ}}{"ok":[{"command":"request_origin","request_id":"{{REQ}}","origin":"http://127.0.0.1:8082"}]}"#,
+            ),
+            (
+                b"auth_org",
+                r#"{"ok":[{"command":"request_origin","request_id":"{{SAVED_REQ}}","origin":"http://127.0.0.1:8081"}]}"#,
+            ),
+            (b"0.1:8081", r#"{"ok":[]}"#), // The unrelated command has no source reply.
             (
                 b"origin_g",
                 r#"{"ok":[{"command":"source_error","request_id":"{{REQ}}","message":"access denied"}]}"#,
@@ -91,7 +117,13 @@ fn origin_review_failure_and_guest_source_error_show_one_browse_error() {
     let zip = super::support::package_zip_with_sources(
         pid,
         &[Capability::MediaSource, Capability::NetHttp],
-        &[],
+        &[CommandSpec {
+            id: "auth_org".into(),
+            title: "Check server".into(),
+            subtitle: None,
+            shortcut_hint: None,
+            context_menu: false,
+        }],
         &[],
         &[SourceDescriptor {
             id: "nas".into(),
@@ -102,7 +134,7 @@ fn origin_review_failure_and_guest_source_error_show_one_browse_error() {
         &wat,
     );
     rig.install_zip(pid, &zip);
-    for approve in [true, false] {
+    let browse = |rig: &mut AppRig| {
         let (started, _) = rig.ctrl.browse_source(
             &mut rig.active_source,
             SourceBrowseParams {
@@ -115,26 +147,86 @@ fn origin_review_failure_and_guest_source_error_show_one_browse_error() {
             Instant::now(),
         );
         assert!(started);
+    };
+    browse(&mut rig);
+    wait_until("independent review after a terminal source error", || {
+        rig.poll(Instant::now());
+        rig.ctrl.origin_summary().is_some()
+    });
+    assert_eq!(
+        rig.ctrl.origin_summary().unwrap().origin,
+        "http://127.0.0.1:8084"
+    );
+    assert!(!rig.ctrl.has_pending_browse());
+    rig.ctrl.cancel_host_consent();
+    wait_until("independent review closed", || {
+        rig.poll(Instant::now());
+        rig.ctrl.origin_summary().is_none()
+    });
+
+    for error in [
+        ErrorCode::IoError,
+        ErrorCode::Denied,
+        ErrorCode::Backpressure,
+    ] {
+        browse(&mut rig);
         wait_until("browse origin prompt", || {
             rig.poll(Instant::now());
             rig.ctrl.origin_summary().is_some()
         });
-        let expected = if approve {
-            // Force approval to fail before it can persist the grant.
-            let (owner, _) = rig.ctrl.plugin_identity(pid).unwrap();
-            std::fs::create_dir_all(
-                rig.dir
-                    .0
-                    .join("plugin-v2-state/origins")
-                    .join(format!("{owner}.lock")),
-            )
-            .unwrap();
-            rig.ctrl.approve_host_consent();
-            crate::i18n::error_code_label(rig.ctrl.locale, ErrorCode::IoError)
-        } else {
-            // Explicit denial produces only the guest error. It must still show.
-            rig.ctrl.cancel_host_consent();
-            "access denied"
+        let prompt = rig.ctrl.origin_summary().unwrap().id;
+        let expected = match error {
+            ErrorCode::IoError => {
+                // The same plugin reuses the browse ID from a different command.
+                // Report the rejected probe and leave the original request live.
+                let sent = rig.ctrl.window.send_user_event(
+                    pid,
+                    iris_api::v2::HostEvent::Command {
+                        id: "auth_org".into(),
+                        snapshot: None,
+                    },
+                );
+                assert!(sent.notices.is_empty());
+                let busy = crate::i18n::error_code_label(rig.ctrl.locale, ErrorCode::Backpressure);
+                wait_until("independent probe rejected", || {
+                    rig.poll(Instant::now()).effects.iter().any(|effect| {
+                        matches!(effect, PluginSideEffect::ShowToast { message, .. } if message.contains(busy))
+                    })
+                });
+                assert!(rig.ctrl.has_pending_browse());
+                assert_eq!(rig.ctrl.origin_summary().unwrap().id, prompt);
+                rig.ctrl.cancel_host_consent();
+                wait_until("guest requested another origin for the same browse", || {
+                    rig.poll(Instant::now());
+                    rig.ctrl
+                        .origin_summary()
+                        .is_some_and(|origin| origin.origin == "http://127.0.0.1:8082")
+                });
+                assert!(rig.ctrl.has_pending_browse());
+                // Force approval to fail before it can persist the grant.
+                let (owner, _) = rig.ctrl.plugin_identity(pid).unwrap();
+                std::fs::create_dir_all(
+                    rig.dir
+                        .0
+                        .join("plugin-v2-state/origins")
+                        .join(format!("{owner}.lock")),
+                )
+                .unwrap();
+                rig.ctrl.approve_host_consent();
+                crate::i18n::error_code_label(rig.ctrl.locale, error)
+            }
+            ErrorCode::Denied => {
+                // Explicit denial produces only the guest error. It must still show.
+                rig.ctrl.cancel_host_consent();
+                "access denied"
+            }
+            ErrorCode::Backpressure => {
+                // A second request from this installation is rejected before
+                // review while the first prompt is still awaiting a decision.
+                browse(&mut rig);
+                crate::i18n::error_code_label(rig.ctrl.locale, error)
+            }
+            _ => unreachable!(),
         };
         let mut toasts = Vec::new();
         wait_until("guest received the denied origin", || {
@@ -164,6 +256,10 @@ fn origin_review_failure_and_guest_source_error_show_one_browse_error() {
         assert!(!rig.ctrl.has_pending_browse());
         assert_eq!(toasts.len(), 1, "{toasts:?}");
         assert!(toasts[0].contains(expected), "{toasts:?}");
+        assert_eq!(
+            rig.ctrl.origin_summary().map(|origin| origin.id),
+            (error == ErrorCode::Backpressure).then_some(prompt)
+        );
     }
 }
 

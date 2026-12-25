@@ -135,7 +135,7 @@ impl WindowShell {
             );
             return;
         }
-        let Some(uri) = self.annotation_uri() else {
+        let Some(uri) = self.app.visible_annotation_uri() else {
             return;
         };
         let rejected = self
@@ -157,19 +157,13 @@ impl WindowShell {
 
     pub(in crate::ui) fn next_quick_marker_id(&self, position_ms: u64) -> String {
         let existing = self
-            .annotation_uri()
+            .app
+            .visible_annotation_uri()
             .and_then(|u| self.catalog().store().annotations(&u));
         unique_quick_marker_id(
             |id| existing.is_some_and(|ann| ann.markers.contains_key(id)),
             position_ms,
         )
-    }
-
-    pub(super) fn annotation_uri(&self) -> Option<MediaUri> {
-        self.playback_view()
-            .may_share_current_identity()
-            .then(|| self.playback_view().current_media_uri())
-            .flatten()
     }
 
     pub(in crate::ui) fn refresh_annotations(&mut self, cx: &mut Context<Self>) {
@@ -250,7 +244,7 @@ impl WindowShell {
     fn current_markers_and_chapters(&self) -> (String, Vec<TimeMarker>, Vec<Chapter>) {
         let view = self.playback_view();
         let chapters = view.state().chapters.clone();
-        let uri = self.annotation_uri();
+        let uri = self.app.visible_annotation_uri();
         let title = view
             .current_title()
             .map(str::to_owned)
@@ -984,10 +978,7 @@ pub(in crate::ui) fn render_personal_annotations(
 ) -> Option<gpui::AnyElement> {
     let m = model.read(cx);
     let photo = m.playback_view().kind() == Some(Kind::Photo);
-    if photo && (m.media_load_pending() || !m.app.can_access_photo_annotations()) {
-        return None;
-    }
-    let uri = m.annotation_uri()?;
+    let uri = m.app.visible_annotation_uri()?;
     let empty = iris_core::store::Annotations::default();
     let value = m.catalog().store().annotations(&uri).unwrap_or(&empty);
     let rctx = AnnotationRenderCtx {

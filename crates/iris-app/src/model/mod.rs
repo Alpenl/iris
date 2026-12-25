@@ -43,7 +43,7 @@ use crate::workbench::{
     WorkbenchSyncSnapshot,
 };
 
-pub use catalog_ops::{LocalOpenIntent, MediaOpenCommit};
+pub use catalog_ops::MediaOpenCommit;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub use debug::{
     DebugBoundsJson, DebugColorsJson, DebugPluginsJson, DebugRect, DebugShellJson, DebugSizesJson,

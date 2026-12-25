@@ -92,8 +92,7 @@ fn archive_photo_browsing_natural_order_filmstrip_bookmarks_queue_and_read_only_
     let mut prepared = prepare(&cbz, None).expect("prepare cbz archive");
     assert!(prepared.archive_photo_bytes().is_some());
     assert!(prepared.select_native_photo((16, 10)));
-    let commit =
-        app.commit_prepared_local_open(gen1, Ok(prepared), LocalOpenIntent::Select, Instant::now());
+    let commit = app.commit_prepared_local_open(gen1, Ok(prepared), Instant::now());
     assert!(
         matches!(commit, MediaOpenCommit::Opened { .. }),
         "expected Opened, got {commit:?}"
@@ -164,17 +163,16 @@ fn archive_photo_browsing_natural_order_filmstrip_bookmarks_queue_and_read_only_
         .photo_prefetch_plan(1, crate::catalog::DEFAULT_PHOTO_CACHE_BYTES, &[]);
     assert!(plan.targets.iter().all(|slot| slot.uri.is_archive()));
 
-    // 5. Stepping to page_1.png via begin_archive_open + cached ArchiveDirectory works seamlessly.
+    // 5. Stepping to page_1.png via begin_local_uri_open + cached ArchiveDirectory works seamlessly.
     let cached = app
         .catalog()
         .cached_archive_scan(&archive_path)
         .expect("cached ArchiveDirectory available");
-    let gen2 = app.begin_archive_open(page1_uri.clone());
+    let gen2 = app.begin_local_uri_open(page1_uri.clone(), LocalOpenIntent::Select);
     assert_eq!(app.selected_photo_index(), Some(1));
     let mut prep2 = prepare_archive(&archive_path, Some("page_1.png"), Some(cached)).unwrap();
     assert!(prep2.select_native_photo((16, 10)));
-    let commit2 =
-        app.commit_prepared_local_open(gen2, Ok(prep2), LocalOpenIntent::Select, Instant::now());
+    let commit2 = app.commit_prepared_local_open(gen2, Ok(prep2), Instant::now());
     assert!(matches!(commit2, MediaOpenCommit::Opened { .. }));
     assert_eq!(
         app.playback().view().current_media_uri().as_ref(),
@@ -259,25 +257,21 @@ fn archive_staged_media_cleans_up_private_temp_dir_on_switch_stop_and_shutdown()
         Some("sub_00.srt")
     );
 
-    let gen1 = app.begin_archive_open(MediaUri::archive(&zip_path, "ep01.mp4"));
-    let _ = app.commit_prepared_local_open(
-        gen1,
-        Ok(prepared_video),
+    let gen1 = app.begin_local_uri_open(
+        MediaUri::archive(&zip_path, "ep01.mp4"),
         LocalOpenIntent::Select,
-        Instant::now(),
     );
+    let _ = app.commit_prepared_local_open(gen1, Ok(prepared_video), Instant::now());
 
     // 2. Switching to an archive photo must immediately delete the previous staged directory!
     let mut prepared_photo = prepare_archive(&zip_path, Some("cover.png"), None).unwrap();
     assert!(prepared_photo.archive_staging().is_none());
     assert!(prepared_photo.select_native_photo((16, 10)));
-    let gen2 = app.begin_archive_open(MediaUri::archive(&zip_path, "cover.png"));
-    let commit2 = app.commit_prepared_local_open(
-        gen2,
-        Ok(prepared_photo),
+    let gen2 = app.begin_local_uri_open(
+        MediaUri::archive(&zip_path, "cover.png"),
         LocalOpenIntent::Select,
-        Instant::now(),
     );
+    let commit2 = app.commit_prepared_local_open(gen2, Ok(prepared_photo), Instant::now());
     assert!(matches!(commit2, MediaOpenCommit::Opened { .. }));
     assert!(
         !staged_root.exists(),
@@ -295,13 +289,11 @@ fn archive_staged_media_cleans_up_private_temp_dir_on_switch_stop_and_shutdown()
         .expect("staged audio parent temp dir")
         .to_path_buf();
     assert!(staged_audio_root.exists());
-    let gen3 = app.begin_archive_open(MediaUri::archive(&zip_path, "ep02.mp3"));
-    let _ = app.commit_prepared_local_open(
-        gen3,
-        Ok(prepared_audio),
+    let gen3 = app.begin_local_uri_open(
+        MediaUri::archive(&zip_path, "ep02.mp3"),
         LocalOpenIntent::Select,
-        Instant::now(),
     );
+    let _ = app.commit_prepared_local_open(gen3, Ok(prepared_audio), Instant::now());
 
     app.playback.shutdown();
     assert!(
@@ -326,12 +318,7 @@ fn encrypted_corrupt_and_traversal_archives_fail_closed_with_localized_errors() 
         app.active_locale = locale;
         app.playback.set_locale(locale);
         let load_gen = app.begin_local_open(Some(enc.clone()));
-        let commit = app.commit_prepared_local_open(
-            load_gen,
-            prepare(&enc, None),
-            LocalOpenIntent::Select,
-            Instant::now(),
-        );
+        let commit = app.commit_prepared_local_open(load_gen, prepare(&enc, None), Instant::now());
         match commit {
             MediaOpenCommit::Failed {
                 message,
@@ -350,12 +337,7 @@ fn encrypted_corrupt_and_traversal_archives_fail_closed_with_localized_errors() 
     let corrupt = dir.join("broken.zip");
     std::fs::write(&corrupt, b"PK\x03\x04truncated-garbage").unwrap();
     let load_gen = app.begin_local_open(Some(corrupt.clone()));
-    let commit = app.commit_prepared_local_open(
-        load_gen,
-        prepare(&corrupt, None),
-        LocalOpenIntent::Select,
-        Instant::now(),
-    );
+    let commit = app.commit_prepared_local_open(load_gen, prepare(&corrupt, None), Instant::now());
     assert!(matches!(
         commit,
         MediaOpenCommit::Failed {
@@ -368,12 +350,8 @@ fn encrypted_corrupt_and_traversal_archives_fail_closed_with_localized_errors() 
     let traversal = dir.join("evil.cbz");
     write_zip(&traversal, &[("../escape.png", PNG_16X10)]);
     let load_gen = app.begin_local_open(Some(traversal.clone()));
-    let commit = app.commit_prepared_local_open(
-        load_gen,
-        prepare(&traversal, None),
-        LocalOpenIntent::Select,
-        Instant::now(),
-    );
+    let commit =
+        app.commit_prepared_local_open(load_gen, prepare(&traversal, None), Instant::now());
     assert!(matches!(
         commit,
         MediaOpenCommit::Failed {

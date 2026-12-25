@@ -22,7 +22,7 @@ use super::super::model::{
 use super::super::mpv_path;
 use super::{
     EnhancementView, LoadedTransport, MediaSourceState, MpvOp, PendingExternalSubtitle,
-    PendingLocalSubtitle, PlayerMachine,
+    PlayerMachine,
 };
 
 pub(in crate::player) type ReduceOutcome = (Vec<MpvOp>, Vec<Arc<dyn ExternalTrack>>);
@@ -38,43 +38,62 @@ impl PlayerMachine {
         has_pending_plugin_adds: bool,
         has_any_plugin_tracks: bool,
     ) -> Result<Vec<MpvOp>> {
-        let utf8 = mpv_path(resolved)?.to_owned();
-        let restore_policy = {
-            let MediaSourceState::Loaded {
-                identity,
-                transport,
-                deferred_local_subs,
-                dirty,
-                ..
-            } = &mut self.source
-            else {
-                anyhow::bail!("subtitle attachment requires loaded video or audio media");
-            };
-            ensure!(
-                matches!(identity.kind, Kind::Video | Kind::Audio),
-                "subtitle attachment requires loaded video or audio media"
-            );
-            let in_flight_scoped = matches!(
-                transport,
-                LoadedTransport::PluginScoped { in_flight_adds, .. }
-                    if !in_flight_adds.is_empty()
-            );
-            if in_flight_scoped || has_pending_plugin_adds {
-                if let Some(pending) = deferred_local_subs.iter_mut().find(|p| p.utf8_path == utf8)
-                {
-                    pending.slot = slot;
-                } else {
-                    deferred_local_subs.push(PendingLocalSubtitle {
-                        utf8_path: utf8,
-                        slot,
-                    });
+        let utf8_path = mpv_path(resolved)?.to_owned();
+        ensure!(
+            matches!(&self.source, MediaSourceState::Loaded { identity, .. }
+                if matches!(identity.kind, Kind::Video | Kind::Audio)),
+            "subtitle attachment requires loaded video or audio media"
+        );
+        self.supersede_subtitle_selection(slot);
+        if let MediaSourceState::Loaded {
+            deferred_local_subs,
+            ..
+        } = &mut self.source
+        {
+            // A retargeted file must not be assigned to its old slot if the
+            // track list refreshes before a plugin finishes attaching tracks.
+            for pending in &mut self.pending_external_subtitles {
+                if same_external_subtitle_path(&pending.utf8_path, &utf8_path) {
+                    pending.slot = None;
                 }
-                return Ok(Vec::new());
             }
-            dirty.tracks = true;
-            matches!(transport, LoadedTransport::PluginScoped { .. }) || has_any_plugin_tracks
+            deferred_local_subs.retain(|p| !same_external_subtitle_path(&p.utf8_path, &utf8_path));
+            deferred_local_subs.push(PendingExternalSubtitle {
+                utf8_path,
+                slot: Some(slot),
+                show_on_select: true,
+            });
+        }
+        Ok(self.drain_deferred_local_subs(has_pending_plugin_adds, has_any_plugin_tracks))
+    }
+
+    fn pending_subtitle_selection_mut(
+        &mut self,
+        slot: SubtitleSlot,
+    ) -> Option<&mut PendingExternalSubtitle> {
+        let MediaSourceState::Loaded {
+            deferred_local_subs,
+            ..
+        } = &mut self.source
+        else {
+            return None;
         };
-        Ok(self.attach_local_subtitle_ops(&utf8, slot, restore_policy))
+        self.pending_external_subtitles
+            .iter_mut()
+            .chain(deferred_local_subs)
+            .find(|pending| pending.slot == Some(slot))
+    }
+
+    fn supersede_subtitle_selection(&mut self, slot: SubtitleSlot) {
+        if let Some(pending) = self.pending_subtitle_selection_mut(slot) {
+            pending.slot = None;
+        }
+    }
+
+    fn supersede_subtitle_visibility(&mut self, slot: SubtitleSlot) {
+        if let Some(pending) = self.pending_subtitle_selection_mut(slot) {
+            pending.show_on_select = false;
+        }
     }
 
     /// Drains `deferred_local_subs` once all scoped and plugin track adds have settled.
@@ -108,61 +127,48 @@ impl PlayerMachine {
         dirty.tracks = true;
         deferred
             .into_iter()
-            .flat_map(|pending| {
-                self.attach_local_subtitle_ops(&pending.utf8_path, pending.slot, restore_policy)
-            })
+            .flat_map(|pending| self.attach_local_subtitle_ops(pending, restore_policy))
             .collect()
     }
 
-    /// Attaches a validated local subtitle file into `slot`. Reuses an existing
-    /// external track for the same file instead of attaching a duplicate, and
-    /// queues the file until the refreshed track list exposes its mpv id.
     fn attach_local_subtitle_ops(
         &mut self,
-        utf8_path: &str,
-        slot: SubtitleSlot,
+        request: PendingExternalSubtitle,
         restore_policy: bool,
     ) -> Vec<MpvOp> {
+        let mut ops = Vec::new();
+        let primary = request.slot == Some(SubtitleSlot::Primary);
         if let Some(pending) = self
             .pending_external_subtitles
             .iter_mut()
-            .find(|pending| same_external_subtitle_path(&pending.utf8_path, utf8_path))
+            .find(|pending| same_external_subtitle_path(&pending.utf8_path, &request.utf8_path))
         {
-            pending.slot = slot;
-            return match slot {
-                SubtitleSlot::Primary => {
-                    self.state.subs_visible = true;
-                    vec![self.sub_visibility_op()]
-                }
-                SubtitleSlot::Secondary => Vec::new(),
-            };
-        }
-        if let Some(id) = self.existing_external_subtitle_id(utf8_path) {
-            return self.assign_subtitle_to_slot(slot, id);
-        }
-        self.pending_external_subtitles
-            .retain(|pending| pending.slot != slot);
-        self.pending_external_subtitles
-            .push(PendingExternalSubtitle {
-                utf8_path: utf8_path.to_owned(),
-                slot,
+            pending.slot = request.slot;
+            pending.show_on_select = request.show_on_select;
+        } else if let Some(id) = self.existing_external_subtitle_id(&request.utf8_path) {
+            return request.slot.map_or_else(Vec::new, |slot| {
+                self.assign_subtitle_to_slot(slot, id, request.show_on_select)
             });
-        match slot {
-            SubtitleSlot::Primary => {
-                self.state.subs_visible = true;
-                let mut ops = local_subtitle_ops(utf8_path, restore_policy);
-                ops.push(self.sub_visibility_op());
-                ops
+        } else {
+            ops.push(MpvOp::DisableHlsPolicy);
+            // After FILE_LOADED, auto registers an external track without taking sid.
+            ops.push(MpvOp::AddLocalSubtitle {
+                path: request.utf8_path.clone(),
+                mode: if primary { "select" } else { "auto" },
+            });
+            if restore_policy {
+                ops.push(MpvOp::RestoreAttachmentPolicy);
             }
-            SubtitleSlot::Secondary => secondary_local_subtitle_ops(utf8_path, restore_policy),
+            self.pending_external_subtitles.push(request);
         }
+        // A failed sub-add must not reveal the previously selected track.
+        // Apply visibility together with the slot once its track id is known.
+        ops
     }
 
-    pub(in crate::player) fn rollback_pending_external_subtitle(&mut self, resolved: &Path) {
-        if let Ok(utf8) = mpv_path(resolved) {
-            self.pending_external_subtitles
-                .retain(|p| !same_external_subtitle_path(&p.utf8_path, utf8));
-        }
+    pub(in crate::player) fn rollback_pending_external_subtitle(&mut self, utf8_path: &str) {
+        self.pending_external_subtitles
+            .retain(|p| !same_external_subtitle_path(&p.utf8_path, utf8_path));
     }
 
     fn existing_external_subtitle_id(&self, utf8_path: &str) -> Option<i64> {
@@ -191,8 +197,11 @@ impl PlayerMachine {
         let mut unresolved = Vec::new();
         let mut ops = Vec::new();
         for entry in pending {
+            let Some(slot) = entry.slot else { continue };
             match self.existing_external_subtitle_id(&entry.utf8_path) {
-                Some(id) => ops.extend(self.assign_subtitle_to_slot(entry.slot, id)),
+                Some(id) => {
+                    ops.extend(self.assign_subtitle_to_slot(slot, id, entry.show_on_select))
+                }
                 None => unresolved.push(entry),
             }
         }
@@ -206,6 +215,7 @@ impl PlayerMachine {
         &mut self,
         slot: SubtitleSlot,
         id: i64,
+        show_on_select: bool,
     ) -> Vec<MpvOp> {
         let id_str = id.to_string();
         let other_id = match slot {
@@ -220,18 +230,22 @@ impl PlayerMachine {
         let mut ops = Vec::new();
         match slot {
             SubtitleSlot::Primary => {
-                self.state.subs_visible = true;
                 self.set_primary_subtitle_selected(id);
                 ops.push(MpvOp::cmd_async(&["set", "sid", &id_str]));
-                ops.push(self.sub_visibility_op());
+                if show_on_select {
+                    self.state.subs_visible = true;
+                    ops.push(self.sub_visibility_op());
+                }
                 if swap {
                     match old_slot_id.filter(|old| *old != id) {
                         Some(old) => {
                             let old_str = old.to_string();
                             self.state.secondary_sub.clone_from(&old_str);
-                            self.state.secondary_subs_visible = true;
                             ops.push(MpvOp::cmd_async(&["set", "secondary-sid", &old_str]));
-                            ops.push(self.secondary_sub_visibility_op());
+                            if show_on_select {
+                                self.state.secondary_subs_visible = true;
+                                ops.push(self.secondary_sub_visibility_op());
+                            }
                         }
                         None => {
                             self.state.secondary_sub.clear();
@@ -242,17 +256,21 @@ impl PlayerMachine {
             }
             SubtitleSlot::Secondary => {
                 self.state.secondary_sub.clone_from(&id_str);
-                self.state.secondary_subs_visible = true;
                 ops.push(MpvOp::cmd_async(&["set", "secondary-sid", &id_str]));
-                ops.push(self.secondary_sub_visibility_op());
+                if show_on_select {
+                    self.state.secondary_subs_visible = true;
+                    ops.push(self.secondary_sub_visibility_op());
+                }
                 if swap {
                     match old_slot_id.filter(|old| *old != id) {
                         Some(old) => {
-                            self.state.subs_visible = true;
                             self.set_primary_subtitle_selected(old);
                             let old_str = old.to_string();
                             ops.push(MpvOp::cmd_async(&["set", "sid", &old_str]));
-                            ops.push(self.sub_visibility_op());
+                            if show_on_select {
+                                self.state.subs_visible = true;
+                                ops.push(self.sub_visibility_op());
+                            }
                         }
                         None => {
                             self.clear_primary_subtitle_selected();
@@ -573,41 +591,13 @@ impl PlayerMachine {
     }
 }
 
-fn local_subtitle_ops(utf8_path: &str, restore_attachment_policy: bool) -> Vec<MpvOp> {
-    let mut ops = vec![
-        MpvOp::DisableHlsPolicy,
-        MpvOp::cmd_sync(&["sub-add", utf8_path, "select"]),
-    ];
-    if restore_attachment_policy {
-        ops.push(MpvOp::RestoreAttachmentPolicy);
-    }
-    ops
-}
-
-fn secondary_local_subtitle_ops(utf8_path: &str, restore_attachment_policy: bool) -> Vec<MpvOp> {
-    let mut ops = vec![
-        MpvOp::DisableHlsPolicy,
-        // After `FILE_LOADED`, mpv's `auto` registers the external subtitle
-        // without changing `sid` (whereas `select` and `cached` steal `sid`).
-        MpvOp::cmd_sync(&["sub-add", utf8_path, "auto"]),
-    ];
-    if restore_attachment_policy {
-        ops.push(MpvOp::RestoreAttachmentPolicy);
-    }
-    ops
-}
-
 fn same_external_subtitle_path(track_path: &str, requested: &str) -> bool {
-    if track_path == requested {
-        return true;
-    }
-    let normalize = |path: &str| path.replace('\\', "/");
-    let (track_path, requested) = (normalize(track_path), normalize(requested));
-    if cfg!(windows) {
-        track_path.eq_ignore_ascii_case(&requested)
-    } else {
-        track_path == requested
-    }
+    // A backslash in a Unix filename is a literal character.
+    track_path == requested
+        || (cfg!(windows)
+            && track_path
+                .replace('\\', "/")
+                .eq_ignore_ascii_case(&requested.replace('\\', "/")))
 }
 
 fn property_coalesce_slot(event: &SessionEvent) -> Option<u8> {

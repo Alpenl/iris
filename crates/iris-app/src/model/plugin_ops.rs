@@ -412,7 +412,7 @@ impl<S: SessionPort> AppModel<S> {
             PluginSideEffect::MediaOpenSucceeded => {
                 self.catalog.cancel_remote_load();
                 self.playback.commit_media_open_generation();
-                self.prepare_opened_media();
+                self.prepare_opened_media(None);
                 (None, None)
             }
             PluginSideEffect::MediaOpenFailed { .. } => {
@@ -1064,11 +1064,19 @@ impl<S: SessionPort> AppModel<S> {
         let player = self.playback.session();
         player.kind() == Some(Kind::Photo)
             && self.playback.failed_photo_uri().is_none()
-            && !self.settings().privacy_mode
-            && player.may_share_current_identity()
-            && !player
-                .current_media_uri()
-                .is_some_and(|uri| uri.is_archive())
+            && PluginController::annotation_selection_uri(player, self.settings()).is_some()
+    }
+
+    /// A shared profile snapshot can contain markers for a private photo.
+    /// The inspector, command palette and clipboard must agree on visibility.
+    pub fn visible_annotation_uri(&self) -> Option<iris_core::media_uri::MediaUri> {
+        let player = self.playback.session();
+        let visible = if player.kind() == Some(Kind::Photo) {
+            !self.has_media_load_pending() && self.can_access_photo_annotations()
+        } else {
+            player.may_share_current_identity()
+        };
+        visible.then(|| player.current_media_uri()).flatten()
     }
 
     pub fn begin_host_annotation(

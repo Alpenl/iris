@@ -1,4 +1,4 @@
-use super::{DetachedBlob, Mailbox, Message, WindowContext};
+use super::{DetachedBlob, EventRequest, Mailbox, Message, WindowContext};
 use crate::instance::Blob;
 use crate::ledger::Resource;
 use crate::scope::{EventScope, GenerationExt};
@@ -15,7 +15,7 @@ pub(crate) struct WindowSendOpts {
     pub queue_revision: Option<u64>,
     pub component: Option<crate::actor::component::Turn>,
     pub preset_activation: bool,
-    pub request_cancel: Option<HttpCancel>,
+    pub request_cancel: Option<EventRequest>,
     pub user_initiated: bool,
     pub scope: EventScope,
 }
@@ -352,12 +352,6 @@ impl Mailbox {
         request_cancel: Option<HttpCancel>,
         user_initiated: bool,
     ) -> Result<(), ErrorCode> {
-        if request_cancel
-            .as_ref()
-            .is_some_and(HttpCancel::is_cancelled)
-        {
-            return Err(ErrorCode::Cancelled);
-        }
         let body: iris_api::v2::HostEvent<serde::de::IgnoredAny> =
             iris_core::bounded_json::decode(&bytes, MESSAGE_LIMIT - 512)
                 .map_err(crate::json_error)?;
@@ -388,7 +382,7 @@ impl Mailbox {
                 queue_revision: None,
                 component: None,
                 preset_activation: false,
-                request_cancel,
+                request_cancel: request_cancel.map(|token| EventRequest::new(&body, token)),
                 user_initiated,
                 scope,
             },
@@ -414,7 +408,7 @@ impl Mailbox {
         } = opts;
         if request_cancel
             .as_ref()
-            .is_some_and(HttpCancel::is_cancelled)
+            .is_some_and(EventRequest::blocks_delivery)
         {
             return Err(ErrorCode::Cancelled);
         }

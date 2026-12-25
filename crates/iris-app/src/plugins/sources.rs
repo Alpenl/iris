@@ -22,6 +22,7 @@ use iris_plugin_host::{
 use super::ports::{
     OpenUrlOutcome, PlayerProgress, PluginBatchOutcome, PluginSideEffect, SessionPort,
 };
+use crate::playback::QueueReplay;
 use crate::state_util::ShufflePlan;
 
 pub const SOURCE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -173,15 +174,6 @@ pub struct PendingBrowseRequest {
 pub(crate) struct SelectedSource {
     pub uri: MediaUri,
     pub row: Option<Box<MediaUri>>,
-}
-
-/// An explicit selection or Previous may restore a consumed row only after
-/// its own stream loads, while that exact history and queue are still current.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct QueueReplay {
-    pub(crate) revision: u64,
-    pub(crate) index: usize,
-    pub(crate) previous: bool,
 }
 
 /// A confirmed new item either selects a source or continues the explicit queue.

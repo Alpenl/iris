@@ -99,6 +99,26 @@ def exercise(s, movie, received, output):
     wait(doc, lambda d: d["bytes"] == 5, "exit empty item")
     keys(mod + "-a", "backspace")
     wait(doc, lambda d: d["bytes"] == 0, "reset note")
+
+    # The narrow preview keeps both search fields but unmounts the editor.
+    # Check painted focus bounds so a stale field key cannot pass this test.
+    def focused_form():
+        return driver["interaction"](s)["focused_form"]
+
+    keys(mod + "-f")
+    find = wait(focused_form, lambda r: r and r["h"] < 60, "find field")
+    click(989, 54)
+    wait(doc, lambda d: d["preview"], "preview with search bar")
+    driver["click"](s, find)
+    wait(focused_form, lambda r: r == find, "focus find in preview")
+    keys("shift-tab")
+    wait(focused_form, lambda r: r and r["y"] >= find["y"] + find["h"], "wrap to replace")
+    keys("tab")
+    wait(focused_form, lambda r: r == find, "wrap to find")
+    keys("escape")
+    wait(lambda: driver["interaction"](s), lambda u: u["viewport_focus"], "leave search in preview")
+    click(989, 54)
+    wait(doc, lambda d: not d["preview"] and d["bounds"][1] == first["bounds"][1], "return to editor")
     before = float(s.get_prop("time-pos"))
     click(1030, 722)
     wait(lambda: float(s.get_prop("time-pos")), lambda x: x > before, "step forward")
@@ -115,7 +135,7 @@ def exercise(s, movie, received, output):
     s.send("mpv seek 5 absolute+exact")
     wait(lambda: float(s.get_prop("time-pos")), lambda x: x >= 4.9, "prepare frame click")
     click(941, cue["bounds"][1] + 130)
-    image = wait(doc, lambda d: d["scale"] == 100 and d["toolbar"][2], "selected image toolbar")
+    image = wait(doc, lambda d: d["scale"] == 100 and d["toolbar"][2] and d["image"][2], "selected image toolbar")
     assert image["bounds"] == cue["bounds"] and float(s.get_prop("time-pos")) >= 4.9
     snap("image-selection")
     def image_button(index):
@@ -126,6 +146,22 @@ def exercise(s, movie, received, output):
     def pull(start, end):
         for phase, point in [("start", start), ("move", end), ("end", end)]:
             assert reply(s, f"drag-{phase} {point[0]} {point[1]}") == "ok"
+
+    # A caption field exists only while its bar is open. Leaving it via
+    # preview must not add its old draft to the editor's Tab order.
+    image_button(10)
+    wait(focused_form, lambda r: r and r["h"] < 60, "caption field")
+    keys("x")
+    click(989, 54)
+    wait(doc, lambda d: d["preview"], "preview while editing caption")
+    click(989, 54)
+    wait(doc, lambda d: not d["preview"], "leave caption preview")
+    x, y, w, h = image["image"]
+    click(x + w / 2, y + h / 2)
+    wait(doc, lambda d: d["scale"] == 100 and d["toolbar"][2], "reselect after preview")
+    keys("tab")
+    wait(focused_form, lambda r: r and r["h"] > 60, "Tab skips dismissed caption")
+    assert doc()["revision"] == image["revision"]
 
     original = {p: p.read_bytes() for p in photos}
     image_button(2)
@@ -267,7 +303,7 @@ def exercise(s, movie, received, output):
     s.send("mpv seek 1 absolute+exact")
     wait(doc, lambda d: not d["working"], "seek cancels transcription")
     assert doc()["bytes"] == restored["bytes"]
-    print("PASS resize drag, alignment, crop/cancel/reset, caption, reopened crop, unchanged JPEG, floating selection, image scaling, find/replace, slash, tasks, indent, bold, undo, lists, inline frame and time links, shortcut save, frame stepping, JPEG, subtitle, Markdown jump, consent, audio, "
+    print("PASS resize drag, alignment, crop/cancel/reset, caption, reopened crop, unchanged JPEG, floating selection, image scaling, dismissed caption focus, find/replace, slash, tasks, indent, bold, undo, lists, inline frame and time links, shortcut save, frame stepping, JPEG, subtitle, Markdown jump, consent, audio, "
           "manual insertion, save/reopen, follow and seek cancellation")
 
 

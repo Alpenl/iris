@@ -28,12 +28,7 @@ fn check_photo_fallback(private: bool) {
     let generation = app.begin_local_open(Some(path.clone()));
     let mut native = prepare(&path, None).unwrap();
     assert!(native.select_native_photo((16, 10)));
-    let opened = app.commit_prepared_local_open(
-        generation,
-        Ok(native),
-        LocalOpenIntent::Select,
-        Instant::now(),
-    );
+    let opened = app.commit_prepared_local_open(generation, Ok(native), Instant::now());
     assert!(
         matches!(opened, MediaOpenCommit::Opened { .. }),
         "{opened:?}"
@@ -53,25 +48,15 @@ fn check_photo_fallback(private: bool) {
     assert!(Store::load_from_dir(&store_dir).recent().is_empty());
 
     // A late completion from a superseded preparation cannot change the presenter.
-    let stale = app.begin_local_open(Some(path.clone()));
+    let stale = app.begin_local_uri_open(uri.clone(), LocalOpenIntent::PhotoFallback);
     app.cancel_in_flight_media_loads();
-    let generation = app.begin_local_open(Some(path.clone()));
+    let generation = app.begin_local_uri_open(uri.clone(), LocalOpenIntent::PhotoFallback);
     assert!(matches!(
-        app.commit_prepared_local_open(
-            stale,
-            prepare(&path, None),
-            LocalOpenIntent::PhotoFallback,
-            Instant::now()
-        ),
+        app.commit_prepared_local_open(stale, prepare(&path, None), Instant::now()),
         MediaOpenCommit::StaleGeneration
     ));
     assert!(app.playback.session().is_native_photo());
-    let result = app.commit_prepared_local_open(
-        generation,
-        prepare(&path, None),
-        LocalOpenIntent::PhotoFallback,
-        Instant::now(),
-    );
+    let result = app.commit_prepared_local_open(generation, prepare(&path, None), Instant::now());
     assert!(
         matches!(result, MediaOpenCommit::PhotoRecovered),
         "{result:?}"

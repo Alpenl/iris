@@ -1,6 +1,6 @@
 use super::{Control, LogDecision, events};
 use crate::{
-    actor::{Actor, Executor, Status, Update, WindowSendOpts},
+    actor::{Actor, EventRequest, Executor, Status, Update, WindowSendOpts},
     diagnostics::DiagnosticSource,
     enhancement::AttachmentRegistry,
     instance::Blob,
@@ -83,7 +83,7 @@ impl Control {
         let opts = WindowSendOpts {
             component: None,
             preset_activation: matches!(event, HostEvent::PresetActivated),
-            request_cancel: cancel,
+            request_cancel: cancel.map(|token| EventRequest::new(&event, token)),
             user_initiated,
             queue_revision,
             scope: event_scope(&event),

@@ -632,7 +632,13 @@ impl WindowShell {
                     eprintln!("[iris/control] resize {w}x{h}");
                 }
             }
-            "open" => self.open_path(Path::new(arg), cx),
+            "open" => {
+                // Capture the old item in the same dispatch as the open. A failed
+                // preparation can leave that item loaded at exactly the same path.
+                let previous = self.playback().committed_generation();
+                self.open_path(Path::new(arg), cx);
+                eprintln!("[iris/control] open {previous}");
+            }
             "scroll-info-end" => {
                 if self.overlays.info_open {
                     let scroll = &self.overlays.info_scroll;
@@ -872,7 +878,8 @@ impl WindowShell {
                 "\"timeline_activity\":{{\"held\":{},\"drag_moves\":{},",
                 "\"exact\":{},\"fast\":{},\"previews\":{}}},",
                 "\"write_blocked\":{},\"preview_epoch\":{},\"hover_buckets\":{:?},",
-                "\"video_thumbnails\":{},\"photo_thumbnails\":{},\"media_ready\":{},{}, ",
+                "\"video_thumbnails\":{},\"photo_thumbnails\":{},",
+                "\"committed_generation\":{},\"media_ready\":{},{}, ",
                 "\"photo_zoom\":{},\"photo_zoom_label\":{},\"filmstrip\":{},\"slideshow\":{},\"photo_shuffled\":{},",
                 "\"photo_width_index\":{},\"photo_fit_width\":{},\"photo_scroll_y\":{},",
                 "\"photo_sort_button\":{},\"photo_sort\":\"{}\",\"photo_sorting\":{},",
@@ -907,6 +914,7 @@ impl WindowShell {
             buckets,
             thumbnails,
             self.catalog_ui.thumbs.len(),
+            self.playback().committed_generation(),
             if self.photo_open_failed() {
                 false
             } else if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {

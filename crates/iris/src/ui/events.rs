@@ -27,9 +27,16 @@ impl WindowShell {
     pub(super) fn on_events(&mut self, batch: Vec<SessionUpdate>, cx: &mut Context<Self>) {
         let now = Instant::now();
         let was_decoding_photo = self.playback_view().photo_decode_pending();
-        let report = self
-            .app
-            .process_session_updates(batch, self.chrome.scrub.seeking, now);
+        // The presenter owns its pointer capture but seeks the same session.
+        let presenter = WindowManager::presenter_control(self.window_id, cx);
+        let scrub_seeking = self.chrome.scrub.seeking
+            || presenter.is_some_and(|handle| {
+                handle.read(cx).is_ok_and(|view| {
+                    view.seek_preview(self.playback().committed_generation())
+                        .is_some()
+                })
+            });
+        let report = self.app.process_session_updates(batch, scrub_seeking, now);
         let changes = report.changes;
         let mut tick_dirty = false;
         let mut stats_refreshed = false;
@@ -112,7 +119,7 @@ impl WindowShell {
             }
             if self.dock_is_visible()
                 || changes.media_kind == Some(Kind::Audio)
-                || WindowManager::has_open_presenter_control(self.window_id, cx)
+                || presenter.is_some()
             {
                 let sec = t.max(0.).floor() as i64;
                 let bar_px = if report.duration > 0. {
@@ -677,7 +684,7 @@ impl WindowShell {
             return;
         }
         self.overlays.close_menus();
-        let generation = self.app.begin_archive_open(uri);
+        let generation = self.app.begin_local_uri_open(uri, intent);
         if coalesce {
             self.ensure_filmstrip_thumbnails(cx);
             self.notify_ui(cx);
@@ -724,12 +731,9 @@ impl WindowShell {
                     .and_then(|item| this.view_for_photo_turn(item));
                 let was_comparing =
                     this.photos.comparing() || this.photos.has_pending_compare(generation);
-                let commit = this.app.commit_prepared_local_open(
-                    generation,
-                    prepared,
-                    intent,
-                    Instant::now(),
-                );
+                let commit =
+                    this.app
+                        .commit_prepared_local_open(generation, prepared, Instant::now());
                 let opened = matches!(
                     commit,
                     MediaOpenCommit::Opened { .. } | MediaOpenCommit::PhotoRecovered
@@ -805,7 +809,7 @@ impl WindowShell {
             }
         }
         self.overlays.close_menus();
-        let generation = self.app.begin_local_open(Some(path.to_path_buf()));
+        let generation = self.app.begin_local_uri_open(MediaUri::from(path), intent);
         let opening = opening.and_then(|(scope, task)| {
             if selecting && self.active().video.borrow().is_some() {
                 scope.attach(&mut self.photos);
@@ -855,12 +859,9 @@ impl WindowShell {
                     .and_then(|item| this.view_for_photo_turn(item));
                 let was_comparing =
                     this.photos.comparing() || this.photos.has_pending_compare(generation);
-                let commit = this.app.commit_prepared_local_open(
-                    generation,
-                    prepared,
-                    intent,
-                    Instant::now(),
-                );
+                let commit =
+                    this.app
+                        .commit_prepared_local_open(generation, prepared, Instant::now());
                 let opened = matches!(
                     commit,
                     MediaOpenCommit::Opened { .. } | MediaOpenCommit::PhotoRecovered

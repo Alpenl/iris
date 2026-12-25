@@ -4,6 +4,23 @@ use crate::ui::kit::text_buffer::{
     markdown::{Align, Crop, Format, image_bytes, read_jpeg},
 };
 
+#[derive(Clone)]
+pub(super) struct SelectionTarget {
+    revision: u64,
+    range: Range<usize>,
+}
+
+impl SelectionTarget {
+    fn matches(&self, field: &TextInputState) -> bool {
+        field.selected_range == self.range
+            && field.marked_range.is_none()
+            && field
+                .area
+                .as_ref()
+                .is_some_and(|a| a.revision == self.revision)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Action {
     Format(Format),
@@ -138,8 +155,10 @@ pub(super) fn toolbar(
             Action::Align(a) => f.picture.align == a,
             _ => false,
         });
-        let expected = input.selected_range.clone();
-        let rev = area.revision;
+        let target = SelectionTarget {
+            revision: area.revision,
+            range: input.selected_range.clone(),
+        };
         let glyph = match action {
             Action::Align(Align::Left) => Some(Icon::AlignLeft),
             Action::Align(Align::Center) => Some(Icon::AlignCenter),
@@ -182,17 +201,14 @@ pub(super) fn toolbar(
             })
             .when(glyph.is_none(), |b| b.child(label));
         row = row.child(button.on_click(model_listener(model, move |s, _, w, cx| {
-            let Some(doc) = s.panels.docs.get(&session) else {
+            let Some(doc) = s.panels.docs.get_mut(&session) else {
                 return;
             };
             let key = doc.key.clone();
             let Some(field) = s.text_inputs.form_fields.get_mut(&key) else {
                 return;
             };
-            if field.selected_range != expected
-                || field.marked_range.is_some()
-                || field.area.as_ref().is_none_or(|a| a.revision != rev)
-            {
+            if !target.matches(field) {
                 return;
             }
             match action {
@@ -236,6 +252,7 @@ pub(super) fn toolbar(
                     };
                     let mut input = TextInputState::with_text(frame.caption.clone());
                     input.select_all();
+                    doc.caption_target = Some(target.clone());
                     let caption = doc.caption_key();
                     s.text_inputs.form_fields.insert(caption.clone(), input);
                     s.focus_form_field(caption, None, false, w, cx);
@@ -334,7 +351,12 @@ impl WindowShell {
         let Some(key) = self.text_inputs.active_form_key.clone() else {
             return false;
         };
-        let Some(d) = self.panels.docs.values().find(|d| d.caption_key() == key) else {
+        let Some(d) = self
+            .panels
+            .docs
+            .values_mut()
+            .find(|d| d.caption_key() == key)
+        else {
             return false;
         };
         let editor = d.key.clone();
@@ -350,13 +372,22 @@ impl WindowShell {
                 self.show_error_toast("请输入 256 字以内的单行图注，清空可移除", cx);
                 return true;
             }
-            if let Some(input) = self.text_inputs.form_fields.get_mut(&editor)
-                && !input.edit_frame(|f| f.caption = value)
-            {
+            let saved = self
+                .text_inputs
+                .form_fields
+                .get_mut(&editor)
+                .is_some_and(|input| {
+                    d.caption_target
+                        .as_ref()
+                        .is_some_and(|target| target.matches(input))
+                        && input.edit_frame(|f| f.caption = value)
+                });
+            if !saved {
                 self.show_error_toast("选区已变更或图注超过容量", cx);
                 return true;
             }
         }
+        d.caption_target = None;
         self.text_inputs.form_fields.remove(&key);
         self.focus_form_field(editor, None, false, w, cx);
         w.notify_text_input_changed(&self.text_inputs.form_focus);
@@ -409,6 +440,26 @@ fn caption_bar(model: &Entity<WindowShell>, d: &Document, w: &Window, cx: &App) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn caption_target_rejects_another_frame_or_revision() {
+        let image = format!("![视频帧](attachment:{})", "a".repeat(64));
+        let mut field = TextInputState::document(format!("{image}\n{image}"), false, 4096);
+        field.area.as_mut().unwrap().markdown = true;
+        field.selected_range = 0..image.len();
+        let target = SelectionTarget {
+            revision: field.area.as_ref().unwrap().revision,
+            range: field.selected_range.clone(),
+        };
+        assert!(target.matches(&field));
+        field.selected_range = image.len() + 1..field.text().len();
+        assert!(field.selected_frame().is_some());
+        assert!(!target.matches(&field));
+        field.selected_range = target.range.clone();
+        assert!(field.edit_frame(|f| f.caption = "新图注".into()));
+        assert_eq!(field.selected_range, target.range);
+        assert!(!target.matches(&field));
+    }
+
     #[test]
     fn bar_stays_in_editor_and_flips_below_first_line() {
         let mut a = SelectionAnchor {

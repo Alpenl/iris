@@ -13,7 +13,7 @@ use gpui::{
 use iris_core::locale::UiLocale;
 use iris_core::player::{format_time, parse_jump_timestamp};
 use iris_core::portable_import::{
-    PortableImportCandidate, PortableImportDecision, PortableImportError,
+    PortableImportCandidate, PortableImportDecision, PortableImportError, PortableProfileFile,
     record_portable_import_decision_in,
 };
 use iris_core::preset::PresetCaptureScope;
@@ -518,9 +518,23 @@ impl WindowShell {
                 match self
                     .app
                     .import_portable_profile_from(&candidate, Instant::now(), |files| {
-                        WindowManager::retire_imported_edits(wid, files, cx)
+                        // The importer still holds records.lock here.
+                        WindowManager::update_import_peers(wid, cx, |app| {
+                            app.retire_imported_edits(files)
+                        })
                     }) {
                     Ok((outcome, plugin_out)) => {
+                        // After unlock, a background reader may already hold
+                        // annotations.lock when the deferred disk refresh runs.
+                        if outcome
+                            .report
+                            .copied_files
+                            .contains(&PortableProfileFile::Annotations)
+                        {
+                            WindowManager::update_import_peers(wid, cx, |app| {
+                                app.adopt_imported_annotations(&self.app);
+                            });
+                        }
                         self.overlays.recording_shortcut = None;
                         self.overlays.shortcut_conflict = None;
                         settings_keys::clear_font_drafts(&mut self.text_inputs);

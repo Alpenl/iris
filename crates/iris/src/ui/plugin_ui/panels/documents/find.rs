@@ -49,8 +49,13 @@ impl WindowShell {
                 .or_default()
                 .select_all();
             find
-        } else {
+        } else if d.editor_mounted.get() {
             key.to_string()
+        } else {
+            self.text_inputs.clear_active_form();
+            self.focus_surface(w, cx);
+            self.notify_ui(cx);
+            return;
         };
         self.focus_form_field(field, None, false, w, cx);
         self.notify_ui(cx);

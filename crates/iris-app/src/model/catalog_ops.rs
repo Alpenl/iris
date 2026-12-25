@@ -20,18 +20,9 @@ use crate::catalog::{
     LocalRefreshOutcome, LocalRefreshTicket, PlaylistImportOutcome, StepAction, StoreFlushIntent,
     StoreFlushReceipt, TrashedPhotoOutcome, default_playlist_export_dir,
 };
-use crate::playback::{NowPlayingSnapshot, SessionPort, SlideshowState};
+use crate::playback::{LocalOpenIntent, NowPlayingSnapshot, SessionPort, SlideshowState};
 use crate::plugins::{DialCancelReason, PluginBatchOutcome};
 use crate::workbench::WorkbenchDomainChanges;
-
-/// A surface rejection changes the renderer of an existing photograph.
-/// Only a user selection can change history, stream ownership or the album.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LocalOpenIntent {
-    Select,
-    Replay(crate::QueueReplay),
-    PhotoFallback,
-}
 
 /// Outcome of committing an asynchronous local, multi-queue, or direct remote media open.
 #[derive(Debug)]
@@ -114,7 +105,7 @@ impl<S: SessionPort> AppModel<S> {
             .session()
             .current_media_uri()
             .filter(|uri| replay.is_some() || self.catalog.reserve_native_queue_item(uri));
-        self.prepare_opened_media();
+        self.prepare_opened_media(replay);
         if let Some(uri) = queued {
             if !self.playback.session().is_loaded() {
                 self.opening_native_queue =
@@ -142,14 +133,14 @@ impl<S: SessionPort> AppModel<S> {
 
     /// Stream admission starts a load. Keep the current history and stop-after-item policy
     /// intact until the backend confirms the target, including across failed variant changes.
-    pub(super) fn prepare_opened_media(&mut self) {
+    pub(super) fn prepare_opened_media(&mut self, replay: Option<crate::QueueReplay>) {
         self.opening_native_queue = None;
         self.catalog.prepare_native_queue_item(None);
         let session = self.playback.session();
         let preserve_source = session
             .current_media_uri()
             .as_ref()
-            .is_some_and(|uri| self.catalog.is_queue_interruption(uri));
+            .is_some_and(|uri| self.catalog.retains_interrupted_source(uri, replay));
         self.plugins.sync_media_open_state(session, preserve_source);
         if !self.plugins.opening_variant() {
             self.catalog
@@ -252,10 +243,10 @@ impl<S: SessionPort> AppModel<S> {
         self.playback.begin_local_load(first)
     }
 
-    pub fn begin_archive_open(&mut self, uri: MediaUri) -> u64 {
+    pub fn begin_local_uri_open(&mut self, uri: MediaUri, intent: LocalOpenIntent) -> u64 {
         self.plugins.clear_active_stream_meta();
         self.catalog.prepare_native_queue_item(Some(&uri));
-        self.playback.begin_uri_load(Some(uri))
+        self.playback.begin_uri_load(Some(uri), intent)
     }
 
     pub fn begin_remote_stream_open(
@@ -284,6 +275,47 @@ impl<S: SessionPort> AppModel<S> {
         self.step_media_with_mode(delta, wrap, shuffle, now)
     }
 
+    fn navigation_uri(&self) -> Option<MediaUri> {
+        let (uri, replay) = if let Some((uri, intent)) = self.playback.pending_local_open() {
+            (uri.clone(), intent.replay())
+        } else {
+            let session = self.playback.session();
+            let Some(uri) = session.current_media_uri() else {
+                // Releasing a scoped stream leaves the player idle until admission.
+                return if self.plugins.scoped_released()
+                    && self.catalog.queue_return_anchor().is_some()
+                {
+                    self.catalog.queue().cursor().cloned()
+                } else {
+                    None
+                };
+            };
+            let replay = if session.has_scoped_stream() {
+                self.plugins.opening_queue_replay(&uri)
+            } else {
+                match &self.opening_native_queue {
+                    Some((generation, target, replay))
+                        if *generation == self.playback.committed_generation()
+                            && target == &uri =>
+                    {
+                        *replay
+                    }
+                    _ => None,
+                }
+            };
+            (uri, replay)
+        };
+        // Preparation and decoder admission expose the destination before
+        // Loaded commits the history edit. Only that exact Previous request
+        // keeps navigation on the cut-in cursor, even after its gap expires.
+        if replay.is_some_and(|target| target.previous)
+            && self.catalog.retains_interrupted_source(&uri, replay)
+        {
+            return self.catalog.queue().cursor().cloned();
+        }
+        Some(uri)
+    }
+
     fn source_step_mode(&self, wrap: bool, shuffle: bool) -> (bool, bool) {
         // An interrupted source has its own mode. The explicit queue's order
         // decides only which queued item goes next, never the source's round.
@@ -306,11 +338,7 @@ impl<S: SessionPort> AppModel<S> {
         shuffle: bool,
         now: Instant,
     ) -> StepAction {
-        let cur = self
-            .playback
-            .pending_uri()
-            .cloned()
-            .or_else(|| self.playback.session().current_media_uri());
+        let cur = self.navigation_uri();
         let queue_revision = self.catalog.queue().revision();
         let (wrap, shuffle) = self.source_step_mode(wrap, shuffle);
         let mut action = self.catalog.step(
@@ -425,11 +453,7 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn can_step_media(&self, delta: isize) -> bool {
-        let cur = self
-            .playback
-            .pending_uri()
-            .cloned()
-            .or_else(|| self.playback.session().current_media_uri());
+        let cur = self.navigation_uri();
         let shuffle = self.effective_playback_mode() == iris_core::settings::OnEof::Shuffle;
         let (_, shuffle) = self.source_step_mode(true, shuffle);
         self.catalog
@@ -1207,12 +1231,11 @@ impl AppModel<Session> {
         &mut self,
         generation: u64,
         prepared: Result<Prepared>,
-        intent: LocalOpenIntent,
         now: Instant,
     ) -> MediaOpenCommit {
-        if !self.playback.accept_prepared_load(generation) {
+        let Some(intent) = self.playback.accept_prepared_local_load(generation) else {
             return MediaOpenCommit::StaleGeneration;
-        }
+        };
         if intent == LocalOpenIntent::PhotoFallback {
             self.catalog.prepare_native_queue_item(None);
             let session = self.playback.session_mut();
@@ -1236,10 +1259,7 @@ impl AppModel<Session> {
             let dir = self.playback.session_mut().open(prepared, resume)?;
             let is_local = dir.as_local().is_some();
             self.catalog.install_prepared_directory(dir);
-            let replay = match intent {
-                LocalOpenIntent::Replay(replay) => Some(replay),
-                _ => None,
-            };
+            let replay = intent.replay();
             if is_local {
                 self.finish_local_media_open(resume, replay);
             } else {

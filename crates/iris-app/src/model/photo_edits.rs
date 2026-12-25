@@ -315,6 +315,17 @@ impl<S: SessionPort> AppModel<S> {
         });
     }
 
+    /// Portable import replaces the profile for every window, including idle
+    /// windows. Accept its locked revision before the normal store refresh
+    /// rebuilds views, even if a later background read has taken the lock.
+    pub fn adopt_imported_annotations(&mut self, importer: &Self) {
+        if let Some(snapshot) = AnnotationSnapshot::from_store(importer.catalog.store())
+            && self.catalog.accept_shared_annotations(snapshot)
+        {
+            self.photo_edits.observe(self.catalog.store());
+        }
+    }
+
     /// Apply an immutable, already-accounted snapshot. Never reopen the store
     /// on a sibling window's UI thread or copy another window's undo history.
     pub fn accept_shared_photo_annotations(&mut self, snapshot: AnnotationSnapshot) -> bool {

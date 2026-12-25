@@ -1037,6 +1037,20 @@ impl PluginController {
         }
     }
 
+    pub(crate) fn opening_queue_replay(
+        &self,
+        uri: &MediaUri,
+    ) -> Option<crate::playback::QueueReplay> {
+        let opening = self.stream.opening.as_ref()?;
+        if &opening.uri != uri || !opening.is_current(self.window.generation()) {
+            return None;
+        }
+        match &opening.request.intent.origin {
+            super::PlaybackOrigin::Queue { replay, .. } => *replay,
+            _ => None,
+        }
+    }
+
     /// A loadfile acknowledgement only starts the operation. Commit the selected item after
     /// the session filters obsolete backend events and confirms this media generation. Only
     /// a fresh item starts a new history entry and resets the one-shot stop policy.
@@ -1060,10 +1074,7 @@ impl PluginController {
             self.cancel_playback_group();
             return None;
         }
-        if !opening.binding.is_live()
-            || opening.generation.media != current.media
-            || opening.generation.context != current.context
-        {
+        if !opening.is_current(current) {
             self.stream.opening = None;
             return None;
         }
@@ -1355,8 +1366,8 @@ impl PluginController {
         let detail =
             message.unwrap_or_else(|| crate::i18n::error_code_label(self.locale, code).to_owned());
         // Review and confirmation errors carry a host ID and no plugin.
-        // RequestOrigin failures carry a plugin and its guest-chosen ID,
-        // which can coincide with an unrelated review in this window.
+        // A plugin's failure can only finish that plugin's source request,
+        // even if its ID happens to match another review in this window.
         let matched_source = match (plugin.as_deref(), request) {
             (None, Some(id)) => {
                 (out.domain.consent_changed, out.domain.modal_changed) =
@@ -1546,6 +1557,14 @@ pub(super) struct AdmittedStreamMeta {
     playlist: Vec<PlaylistEntry>,
     heat: Vec<HeatRange>,
     skip: Vec<SkipRange>,
+}
+
+impl AdmittedStreamMeta {
+    fn is_current(&self, current: Generation) -> bool {
+        self.binding.is_live()
+            && self.generation.media == current.media
+            && self.generation.context == current.context
+    }
 }
 
 fn resolve_playback_ticket_target(

@@ -15,9 +15,9 @@ use super::ports::{
 };
 use super::speed_boost::SpeedBoostCancelReason;
 use super::state::{
-    NOW_PLAYING_MIN_INTERVAL, PendingSubtitle, PlaybackClaimState, PlaybackOrchestrator,
-    STATS_REFRESH_INTERVAL, VOLUME_ANNOUNCE_WINDOW, compute_now_playing, is_actively_playing,
-    should_prevent_display_sleep, should_recover_after_gpu_reset,
+    LocalOpenIntent, NOW_PLAYING_MIN_INTERVAL, PendingSubtitle, PlaybackClaimState,
+    PlaybackOrchestrator, STATS_REFRESH_INTERVAL, VOLUME_ANNOUNCE_WINDOW, compute_now_playing,
+    is_actively_playing, should_prevent_display_sleep, should_recover_after_gpu_reset,
 };
 
 struct FolderSkipGuardContext {
@@ -61,6 +61,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let mut changes = PlaybackDomainChanges::default();
         let mut saw_position: Option<f64> = None;
         let mut position_settled = false;
+        let mut advanced_while_playing = false;
         let mut timeline_interrupted = false;
         let mut clock_changed = false;
         let mut saw_ended_now = false;
@@ -71,6 +72,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
         for update in &batch {
             let seek_before = self.session.state().seek_status;
+            let position_before = self.session.state().time_pos;
             let loaded_before = self.session.is_loaded();
             let failed_before = self.session.is_failed();
             let Some(mut ev) = self.session.apply_update(update) else {
@@ -84,6 +86,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 // A seek or lost events break continuity with earlier position samples.
                 timeline_interrupted = true;
                 saw_position = None;
+                advanced_while_playing = false;
             }
             if matches!(ev, SessionEvent::QueueOverflow) {
                 // A resync invalidates pending pause acknowledgements and can
@@ -124,6 +127,13 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                     // A tick queued before scrub release can precede the seek reply.
                     // Check here, before a later overflow can clear the receipt.
                     position_settled = self.session.state().seek_status == SeekStatus::Settled;
+                    // A resume, tick and pause can arrive together. A transient
+                    // unpause during a forward frame step is not continuous play.
+                    advanced_while_playing |= position_settled
+                        && t.is_finite()
+                        && *t != position_before
+                        && (was_actively_playing
+                            || (!stepping_frame && self.is_actively_playing()));
                     if seek_before == SeekStatus::AwaitingPosition {
                         self.seek_progress_ready = true;
                         changes.seek_settled = true;
@@ -270,7 +280,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
         // Overflow can recover a pause transition without either the property
         // event or its command reply. Keep explicit observations for same-value acks.
-        let became_paused = !was_paused && paused;
+        let became_paused = paused && (!was_paused || advanced_while_playing);
         saw_paused_true |= became_paused;
         saw_unpaused_now |= was_paused && !paused;
         changes.pause_or_speed_changed |= saw_paused_true || saw_unpaused_now;
@@ -435,6 +445,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         PlaybackEventReport {
             changes,
             position: saw_position,
+            advanced_while_playing,
             cache_duration_changed: saw_cache_end,
             duration,
             paused,
@@ -480,14 +491,18 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     /// Starts a local path or multi-file queue preparation, advancing `load_generation`.
     pub fn begin_local_load(&mut self, pending_path: Option<PathBuf>) -> u64 {
-        self.begin_uri_load(pending_path.map(MediaUri::Local))
+        self.begin_uri_load(pending_path.map(MediaUri::Local), LocalOpenIntent::Select)
     }
 
     /// Starts a local or archive media preparation, advancing `load_generation`.
-    pub fn begin_uri_load(&mut self, pending_uri: Option<MediaUri>) -> u64 {
+    pub fn begin_uri_load(
+        &mut self,
+        pending_uri: Option<MediaUri>,
+        intent: LocalOpenIntent,
+    ) -> u64 {
         self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
         self.load.generation += 1;
-        self.load.pending_uri = pending_uri;
+        self.load.pending_local = pending_uri.map(|uri| (uri, intent));
         self.load.loading_visible = false;
         self.clear_yielded_load_generation();
         self.load.generation
@@ -498,18 +513,18 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
         self.load.generation += 1;
         self.load.failed_photo = None;
-        self.load.pending_uri = None;
+        self.load.pending_local = None;
         self.load.loading_visible = true;
         self.clear_yielded_load_generation();
         self.load.generation
     }
 
-    /// Starts an asynchronous plugin stream resolve, clearing `pending_uri` and deferred subtitles.
+    /// Starts an asynchronous plugin stream resolve, clearing local preparation and deferred subtitles.
     pub fn begin_plugin_resolve(&mut self) -> u64 {
         self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
         self.load.generation += 1;
         self.load.failed_photo = None;
-        self.load.pending_uri = None;
+        self.load.pending_local = None;
         self.load.loading_visible = true;
         self.pending_subtitles.clear();
         self.clear_yielded_load_generation();
@@ -518,7 +533,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     /// Cancels any pending local/archive/remote/plugin media load state and invalidates its `load_generation`.
     pub fn cancel_in_flight_load(&mut self, had_external_load: bool) -> bool {
-        let was_local = self.load.pending_uri.take().is_some();
+        let was_local = self.load.pending_local.take().is_some();
         if was_local || had_external_load {
             self.load.generation += 1;
             self.load.loading_visible = false;
@@ -533,7 +548,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// from either phase must never reveal the pill for a different load.
     pub fn maybe_show_loading_indicator(&mut self, generation: u64) -> bool {
         if self.load.generation == generation
-            && (self.load.pending_uri.is_some()
+            && (self.load.pending_local.is_some()
                 || (self.session.current_media_uri().is_some()
                     && self.view().photo_decode_pending()))
         {
@@ -543,8 +558,17 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         false
     }
 
+    /// Consume the intent belonging to this exact local or archive preparation.
+    pub(crate) fn accept_prepared_local_load(
+        &mut self,
+        generation: u64,
+    ) -> Option<LocalOpenIntent> {
+        let intent = self.load.pending_local.as_ref()?.1;
+        self.accept_prepared_load(generation).then_some(intent)
+    }
+
     /// Validates an async media preparation result against `generation`, advancing `PendingSubtitles`
-    /// onto the committed open generation and clearing `pending_uri` / `loading_visible`.
+    /// onto the committed open generation and clearing local preparation and `loading_visible`.
     pub fn accept_prepared_load(&mut self, generation: u64) -> bool {
         if self.load.generation != generation {
             return false;
@@ -557,7 +581,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// `load_generation` and carrying forward any matching `PendingSubtitles` and yield mark.
     pub fn commit_media_open_generation(&mut self) -> u64 {
         self.load.failed_photo = None;
-        self.load.pending_uri = None;
+        self.load.pending_local = None;
         let prev = self.load.generation;
         self.load.generation += 1;
         self.pending_subtitles.advance(prev, self.load.generation);
@@ -630,7 +654,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.reset_media_ownership();
         self.subtitle_track_revisions.clear();
         self.load.failed_photo = None;
-        self.load.pending_uri = None;
+        self.load.pending_local = None;
         self.load.generation += 1;
         self.load.committed_generation = self.load.generation;
         self.load.loading_visible = false;

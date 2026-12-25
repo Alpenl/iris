@@ -1055,6 +1055,7 @@ state = {{
     "w": 1440.0,
     "h": 900.0,
     "media": None,
+    "committed_generation": 0,
     "theme_id": "graphite",
     "window_frame": "standard",
     "dock_style": "standard",
@@ -1137,11 +1138,14 @@ while True:
             state["renders"] += 1
             emit(f"[iris/control] resize {{w}}x{{h}}")
         elif cmd == "open":
+            emit(f"[iris/control] open {{state['committed_generation']}}")
+            state["committed_generation"] += 1
             state["media"] = arg
             state["renders"] += 1
         elif cmd == "interaction":
             native = state["media"].endswith(".png")
             emit("[iris/control] interaction " + json.dumps(dict(
+                committed_generation=state["committed_generation"],
                 media_ready=bool(state["media"]), photo_native=native, photo_upgrading=False, privacy=False,
             )))
         elif cmd == "photo-path-matches":
@@ -1629,6 +1633,22 @@ class DirectGuardUnitTests(unittest.TestCase):
             with self.subTest(current=current, width=width):
                 session.get_prop = {"path": current, "video-params/w": width}.get
                 self.assertIs(session.media_is_ready(path), ready)
+
+    def test_reopening_same_video_waits_for_a_new_commit(self):
+        session = object.__new__(harness.IrisHarnessSession)
+        path = Path("same.mp4")
+        session.send = Mock()
+        session.get_prop = Mock(side_effect={"path": str(path), "video-params/w": "640"}.get)
+        # The old video can still be ready after a failed preparation advances
+        # photo_generation. Only a new committed item can satisfy open.
+        old = dict(media_ready=True, photo_native=False, photo_generation=9, committed_generation=7)
+        current = dict(old, photo_generation=11, committed_generation=11)
+        replies = iter([7, old, dict(current, media_ready=False), current])
+        session.wait_for = lambda prefix, **kw: (0, prefix + json.dumps(next(replies)))
+        with patch.object(harness.time, "sleep"):
+            session.open_and_wait(path, timeout=1)
+        self.assertEqual(session.send.call_args_list, [call(f"open {path}")] + [call("interaction")] * 3)
+        self.assertEqual(session.get_prop.call_args_list, [call("path"), call("video-params/w")])
 
     def test_reveal_dock_waits_for_visibility_and_layout_together(self):
         session = object.__new__(harness.IrisHarnessSession)

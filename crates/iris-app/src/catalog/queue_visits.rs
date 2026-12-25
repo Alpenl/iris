@@ -150,7 +150,7 @@ impl CatalogController {
         &self,
         plugins: &PluginController,
         uri: &MediaUri,
-        replay: Option<crate::plugins::QueueReplay>,
+        replay: Option<crate::playback::QueueReplay>,
     ) -> (crate::plugins::ResolveIntent, Option<String>) {
         // A history selection must not inherit the grant of a live alias.
         let metadata = match replay {
@@ -169,8 +169,7 @@ impl CatalogController {
             .unwrap_or_default();
         let intent = crate::plugins::ResolveIntent {
             origin: crate::plugins::PlaybackOrigin::Queue {
-                interrupted: replay.is_some_and(|target| target.previous)
-                    || self.is_queue_interruption(uri),
+                interrupted: self.retains_interrupted_source(uri, replay),
                 entry,
                 replay,
             },

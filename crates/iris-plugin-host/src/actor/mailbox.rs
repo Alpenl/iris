@@ -44,6 +44,28 @@ pub(super) fn is_context_scoped_task(role: Role, task: &Task) -> bool {
         ))
 }
 
+/// A window-scoped authorization receipt must reach the guest even if its
+/// source was cancelled in the mailbox. Its follow-up work still uses the
+/// original token, just like work started directly by the source event.
+pub(crate) enum EventRequest {
+    Work(HttpCancel),
+    Receipt(HttpCancel),
+}
+
+impl EventRequest {
+    pub(crate) fn new<T>(event: &iris_api::v2::HostEvent<T>, cancel: HttpCancel) -> Self {
+        if matches!(event, iris_api::v2::HostEvent::OriginGranted { .. }) {
+            Self::Receipt(cancel)
+        } else {
+            Self::Work(cancel)
+        }
+    }
+
+    fn blocks_delivery(&self) -> bool {
+        matches!(self, Self::Work(cancel) if cancel.is_cancelled())
+    }
+}
+
 pub(super) enum Message {
     Sweep,
     Closed {
@@ -58,7 +80,7 @@ pub(super) enum Message {
         initialization: bool,
         user_initiated: bool,
         scope: EventScope,
-        request_cancel: Option<HttpCancel>,
+        request_cancel: Option<EventRequest>,
         generation: Generation,
         window: Option<Id>,
         read: Option<Id>,
@@ -84,10 +106,23 @@ pub(super) enum Message {
 impl Message {
     pub(crate) fn request_cancel(&self) -> Option<HttpCancel> {
         match self {
-            Self::Event { request_cancel, .. } | Self::Completed { request_cancel, .. } => {
-                request_cancel.clone()
-            }
+            Self::Event {
+                request_cancel: Some(EventRequest::Work(cancel) | EventRequest::Receipt(cancel)),
+                ..
+            } => Some(cancel.clone()),
+            Self::Completed { request_cancel, .. } => request_cancel.clone(),
             _ => None,
+        }
+    }
+    pub(super) fn delivery_cancelled(&self) -> bool {
+        match self {
+            Self::Event { request_cancel, .. } => request_cancel
+                .as_ref()
+                .is_some_and(EventRequest::blocks_delivery),
+            Self::Completed { request_cancel, .. } => request_cancel
+                .as_ref()
+                .is_some_and(HttpCancel::is_cancelled),
+            _ => false,
         }
     }
     pub(crate) fn window(&self) -> Option<Id> {

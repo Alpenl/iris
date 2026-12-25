@@ -19,7 +19,7 @@ fn tool(
 mod markdown;
 mod notebook;
 use super::*;
-use crate::ui::kit::text_field::TextInputState;
+use crate::ui::kit::{text_buffer::TextInputBuffers, text_field::TextInputState};
 use iris_api::{
     EditorTarget, TextAreaContent as Content, TextDelivery, TextEdit, TextSubmitCause as Cause,
     TextSubmitOutcome, TextSurface, TextWriteResult as ResultCode,
@@ -64,11 +64,14 @@ pub(in crate::ui::plugin_ui) struct Document {
     delivery: Delivery,
     orphan: bool,
     selection: Option<Range<usize>>,
+    caption_target: Option<selection::SelectionTarget>,
     view_options: bool,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     toolbar: std::rc::Rc<std::cell::Cell<[f32; 4]>>,
     focus_mode: bool,
     preview: markdown::Preview,
+    // A narrow preview can keep the document and search bar without mounting the editor.
+    editor_mounted: std::cell::Cell<bool>,
     notebook: notebook::Notebook,
 }
 impl Document {
@@ -79,13 +82,30 @@ impl Document {
             delivery: Default::default(),
             orphan: false,
             selection: None,
+            caption_target: None,
             view_options: false,
             #[cfg(any(debug_assertions, feature = "devtools"))]
             toolbar: Default::default(),
             focus_mode: false,
             preview: Default::default(),
+            editor_mounted: Default::default(),
             notebook: Default::default(),
         }
+    }
+    fn show_editor(&self, width: f32) -> bool {
+        !self.preview.show || width >= 640.
+    }
+    fn owns_editor_field(&self, key: &str) -> bool {
+        self.key == key || (self.caption_target.is_some() && self.caption_key() == key)
+    }
+    fn visible_field(&self, key: &str, shell: &WindowShell) -> bool {
+        if self.editor_mounted.get() && self.owns_editor_field(key) {
+            // A caption bar disappears when focus moves to another field.
+            // An overlay can temporarily clear the form slot and restore it.
+            let active = shell.text_inputs.active_form_key.as_deref();
+            return self.key == key || active.is_none_or(|active| active == key);
+        }
+        self.searching(shell) && self.search_keys().iter().any(|k| k == key)
     }
     fn automatic(&self) -> bool {
         matches!(
@@ -118,6 +138,19 @@ impl Document {
                     .form_fields
                     .get(&self.key)
                     .is_some_and(|f| f.marked_range.is_some()))
+    }
+}
+// A plugin can switch the same live document back to plain text.
+// Dismiss Markdown tools without replacing its editor buffer or selection.
+fn dismiss_markdown_tools(inputs: &mut TextInputBuffers, editor: &str, caption: &str) {
+    inputs.form_fields.remove(caption);
+    if let Some(area) = inputs
+        .form_fields
+        .get_mut(editor)
+        .and_then(|f| f.area.as_mut())
+    {
+        area.searching = false;
+        area.crop = None;
     }
 }
 fn insert_selection(
@@ -264,6 +297,11 @@ impl WindowShell {
                 d.info.markdown = info.markdown;
                 d.preview = Default::default();
                 d.notebook = Default::default();
+                if info.markdown.is_none() {
+                    d.caption_target = None;
+                    dismiss_markdown_tools(&mut self.text_inputs, &d.key, &d.caption_key());
+                    self.drop_hidden_field();
+                }
             }
             self.panels.docs.entry(info.id).or_insert_with(|| {
                 let d = Document::new(info);
@@ -389,28 +427,38 @@ impl WindowShell {
         self.visible_field_panel(key).is_some()
     }
 
-    pub(super) fn visible_field_panel(&self, key: &str) -> Option<PanelKey> {
-        if self.panels.confirm.is_some()
+    fn panel_input_blocked(&self) -> bool {
+        self.panels.confirm.is_some()
             || self.has_trusted_modal()
             || self.overlays.has_menu_or_modal()
             || self.has_floating_plugin_modal()
-        {
+    }
+
+    // Preview links and pending edits belong to the document even when its
+    // text field is absent from the dispatch tree.
+    fn visible_document_panel(&self, d: &Document) -> Option<PanelKey> {
+        if self.panel_input_blocked() || d.orphan || d.revision(self) == 0 {
             return None;
         }
-        if let Some(d) = self.panels.docs.values().find(|d| {
-            d.key == key
-                || d.caption_key() == key
-                || (d.searching(self) && d.search_keys().iter().any(|k| k == key))
-        }) {
-            if d.orphan || d.revision(self) == 0 {
-                return None;
-            }
-            return match d.mount() {
-                Some(id) => self.panel_visible(id).then_some(Plugin(id)),
-                None => self
-                    .is_form_key_visible(&format!("sb:{}:{}", d.info.plugin(), d.info.field))
-                    .then_some(Native(SidebarMode::Browse)),
-            };
+        match d.mount() {
+            Some(id) => self.panel_visible(id).then_some(Plugin(id)),
+            None => self
+                .is_form_key_visible(&format!("sb:{}:{}", d.info.plugin(), d.info.field))
+                .then_some(Native(SidebarMode::Browse)),
+        }
+    }
+
+    pub(super) fn visible_field_panel(&self, key: &str) -> Option<PanelKey> {
+        if key.starts_with("doc:") {
+            let d = self
+                .panels
+                .docs
+                .values()
+                .find(|d| d.visible_field(key, self))?;
+            return self.visible_document_panel(d);
+        }
+        if !key.starts_with("dock:") || self.panel_input_blocked() {
+            return None;
         }
         self.panels
             .mounts
@@ -458,7 +506,7 @@ impl WindowShell {
             || !d.dirty(self)
             || d.delivery.flight.is_some()
             || d.delivery.error.is_some()
-            || !self.panel_key_visible(&d.key)
+            || self.visible_document_panel(d).is_none()
             || self.text_inputs.form_fields[&d.key].marked_range.is_some()
         {
             return;
@@ -472,7 +520,7 @@ impl WindowShell {
             cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |shell, cx| {
                 if let Some(d) = shell.panels.docs.get(&id)
-                    && shell.panel_key_visible(&d.key)
+                    && shell.visible_document_panel(d).is_some()
                 {
                     shell.submit_document(id, Cause::Change, cx);
                 }
@@ -817,7 +865,7 @@ pub(super) fn document_actions(
                     })),
             );
         }
-        if matches!(d.info.content, Content::Editor { .. }) && (!preview || width >= 640.) {
+        if matches!(d.info.content, Content::Editor { .. }) && d.show_editor(width) {
             header = header.child(
                 tool(
                     format!("view-options-{}", session.0),
@@ -847,11 +895,14 @@ pub(super) fn document_actions(
                             return;
                         }
                         doc.preview.show = !doc.preview.show;
-                        if width < 640.
-                            && doc.preview.show
-                            && shell.text_inputs.active_form_key.as_ref() == Some(&doc.key)
+                        if !doc.show_editor(width)
+                            && shell
+                                .text_inputs
+                                .active_form_key
+                                .as_deref()
+                                .is_some_and(|key| doc.owns_editor_field(key))
                         {
-                            shell.text_inputs.active_form_key = None;
+                            shell.text_inputs.clear_active_form();
                             shell.focus.focus(window, cx);
                         }
                         shell.notify_ui(cx);
@@ -1005,9 +1056,11 @@ pub(in crate::ui) fn text_area(
         _ => px(0.),
     };
     let size = spec.height;
-    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let show_editor = doc.is_none_or(|d| d.show_editor(width));
     if let Some(d) = doc {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
         d.toolbar.set([0.; 4]);
+        d.editor_mounted.set(show_editor);
     }
     let editor = || {
         let field = render_text_field(model, spec, Some(window), cx);
@@ -1027,15 +1080,15 @@ pub(in crate::ui) fn text_area(
             .into_any_element()
     };
     let body = if let Some(doc) = doc.filter(|d| d.preview.show && d.info.markdown.is_some()) {
-        let wide = width >= 640.;
-        let preview = markdown::render(model, doc, if wide { width / 2. } else { width }, cx);
+        let preview =
+            markdown::render(model, doc, if show_editor { width / 2. } else { width }, cx);
         hstack(8.)
             .w_full()
             .min_w_0()
             .min_h_0()
             .when(fill, |b| b.flex_1())
             .when(!fill, |b| b.h(size))
-            .when(wide, |b| {
+            .when(show_editor, |b| {
                 b.child(
                     div()
                         .flex_1()
@@ -1067,9 +1120,7 @@ pub(in crate::ui) fn text_area(
         })
         .children(
             doc.filter(|d| {
-                (d.view_options || slash.is_some())
-                    && d.info.markdown.is_some()
-                    && (!d.preview.show || width >= 640.)
+                (d.view_options || slash.is_some()) && d.info.markdown.is_some() && show_editor
             })
             .map(|d| {
                 use crate::ui::kit::text_buffer::markdown::FORMATS;
@@ -1176,6 +1227,27 @@ pub(in crate::ui) fn text_area(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn plain_text_refresh_dismisses_markdown_tools_without_changing_the_document() {
+        let mut inputs = TextInputBuffers::default();
+        let mut field = TextInputState::document("正文".into(), false, 4096);
+        field.select_all();
+        let area = field.area.as_mut().unwrap();
+        area.searching = true;
+        area.crop = Some((0, Default::default()));
+        inputs.form_fields.insert("doc:1".into(), field);
+        inputs
+            .form_fields
+            .insert("doc:1:caption".into(), TextInputState::with_text("草稿"));
+        dismiss_markdown_tools(&mut inputs, "doc:1", "doc:1:caption");
+        assert!(!inputs.form_fields.contains_key("doc:1:caption"));
+        let editor = &inputs.form_fields["doc:1"];
+        assert_eq!(editor.text(), "正文");
+        assert_eq!(editor.selected_range, 0.."正文".len());
+        let area = editor.area.as_ref().unwrap();
+        assert!(!area.searching);
+        assert!(area.crop.is_none());
+    }
     #[test]
     fn stale_receipts_cannot_acknowledge_new_edits() {
         let mut d = Delivery {

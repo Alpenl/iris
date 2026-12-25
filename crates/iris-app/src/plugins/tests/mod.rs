@@ -1817,7 +1817,7 @@ fn consent_error_propagates_modal_changed_busy_review_never_expires_and_reset_ca
     });
     let summary: Arc<ReviewSummary> = Arc::clone(rig.ctrl.review_summary().unwrap());
 
-    // A failed RequestOrigin can report a guest ID equal to the host review ID.
+    // Even a plugin failure with the same numeric ID is not a review failure.
     // Only the host's own failure can dismiss this review or clear its busy flag.
     rig.ctrl.consent.consent_busy.insert(summary.id);
     for plugin in [Some("demo.other"), None] {

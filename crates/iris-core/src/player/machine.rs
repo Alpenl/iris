@@ -54,7 +54,10 @@ pub(in crate::player) enum MpvOp {
         path: String,
         flags: &'static str,
     },
-    CommandSync(Vec<String>),
+    AddLocalSubtitle {
+        path: String,
+        mode: &'static str,
+    },
     SetPropertyString {
         name: String,
         value: String,
@@ -88,10 +91,6 @@ impl MpvOp {
             receipt,
             args: args.iter().map(|s| (*s).to_owned()).collect(),
         }
-    }
-
-    pub(in crate::player) fn cmd_sync(args: &[&str]) -> Self {
-        Self::CommandSync(args.iter().map(|s| (*s).to_owned()).collect())
     }
 }
 
@@ -210,7 +209,7 @@ pub(in crate::player) enum MediaSourceState {
         identity: MediaIdentity,
         transport: LoadedTransport,
         /// Validated UTF-8 local subtitle attachments waiting for in-flight async track adds.
-        deferred_local_subs: Vec<PendingLocalSubtitle>,
+        deferred_local_subs: Vec<PendingExternalSubtitle>,
         dirty: DirtyFlags,
     },
     Failed {
@@ -394,24 +393,19 @@ pub(in crate::player) struct PlayerMachine {
     pub(in crate::player) pending_screenshots: Vec<PendingScreenshot>,
     pub(in crate::player) last_screenshot_receipt: Option<u64>,
     pub(in crate::player) completed_screenshots: Vec<ScreenshotCompletion>,
-    /// External subtitles awaiting the next refreshed track list so their mpv ids
-    /// can be resolved and assigned. At most one entry exists per slot; a newer
-    /// request for a slot supersedes an older unresolved one.
+    /// Files submitted since the last track list. Each slot has at most one
+    /// selection, but superseded files still need to prevent duplicate adds.
     pub(in crate::player) pending_external_subtitles: Vec<PendingExternalSubtitle>,
 }
 
-/// A validated local subtitle file plus the slot it must occupy once mpv can accept it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::player) struct PendingLocalSubtitle {
-    pub utf8_path: String,
-    pub slot: SubtitleSlot,
-}
-
-/// External subtitle whose mpv track id is resolved from the next track-list refresh.
+/// A file waiting for submission or for its mpv id. A superseded selection
+/// leaves the file attached and available in the track menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::player) struct PendingExternalSubtitle {
     pub utf8_path: String,
-    pub slot: SubtitleSlot,
+    pub slot: Option<SubtitleSlot>,
+    /// A later visibility command can cancel showing the track without cancelling selection.
+    pub show_on_select: bool,
 }
 
 impl PlayerMachine {

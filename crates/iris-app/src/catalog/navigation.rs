@@ -15,9 +15,10 @@ use iris_core::player::RemoteMediaRequest;
 use iris_core::settings::Settings;
 
 use super::{CatalogController, ReturnSource};
+use crate::playback::QueueReplay;
 use crate::plugins::{
     ActiveSource, PluginBatchOutcome, PluginContext, PluginController, PluginPlaylistStep,
-    QueueReplay, SessionPort, SourceBrowseParams, remote_search_query,
+    SessionPort, SourceBrowseParams, remote_search_query,
 };
 use crate::state_util::IndexedStep;
 
@@ -715,6 +716,36 @@ impl CatalogController {
             && (self.queue.select_prepared(uri) || self.is_queue_active(Some(uri)))
     }
 
+    fn queue_replay_matches(&self, uri: &MediaUri, target: QueueReplay) -> bool {
+        self.queue.revision() == target.revision
+            && self
+                .queue_played
+                .get(target.index)
+                .is_some_and(|row| &row.item.uri == uri)
+            && (!target.previous
+                || self
+                    .queue_return
+                    .as_ref()
+                    .is_some_and(|ret| target.index >= ret.played_base))
+    }
+
+    /// A removal gap is only a navigation hint. Previous can restore history
+    /// older than the gap cache, while opening a removed path by hand cannot.
+    pub(crate) fn retains_interrupted_source(
+        &self,
+        uri: &MediaUri,
+        replay: Option<QueueReplay>,
+    ) -> bool {
+        self.queue_return.is_some()
+            && match replay {
+                Some(target) => {
+                    self.queue_replay_matches(uri, target)
+                        && (target.previous || self.queue.contains(uri))
+                }
+                None => self.queue.cursor() == Some(uri) || self.queue.contains(uri),
+            }
+    }
+
     pub(crate) fn confirm_stream_item(
         &mut self,
         plugins: &PluginController,
@@ -730,13 +761,7 @@ impl CatalogController {
             }
             ConfirmedStreamItem::Queue { uri, replay, entry } => {
                 if let Some(target) = replay {
-                    if self.queue.revision() != target.revision
-                        || self
-                            .queue_played
-                            .get(target.index)
-                            .is_none_or(|row| row.item.uri != uri)
-                        || (target.previous && self.queue_return.is_none())
-                    {
+                    if !self.queue_replay_matches(&uri, target) {
                         // A late load may still play. It cannot claim a newly
                         // edited row with the same URI, or rewrite the queue.
                         self.select_playlist_source(uri);

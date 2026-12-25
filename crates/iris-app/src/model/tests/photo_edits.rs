@@ -484,6 +484,96 @@ fn photo_history_cancels_a_queued_undo_even_if_the_peer_temporarily_set_its_targ
 }
 
 #[test]
+fn private_photo_hides_imported_markers_until_the_identity_can_be_shared() {
+    use iris_core::portable_import::probe_portable_import_in;
+
+    let dir = TempAppDir::new("private-photo-peer");
+    let source = TempAppDir::new("private-photo-source");
+    let mut importer = album(&dir);
+    let mut peer = album(&dir);
+    peer.set_privacy_mode(true);
+    let photo = MediaUri::Local(dir.join("a.jpg"));
+    let marks = serde_json::json!({
+        (photo.to_uri_string()): {
+            "markers": {"seed": {"id": "seed", "position_ms": "0", "label": "keep"}}
+        }
+    });
+    std::fs::write(source.join("annotations.json"), marks.to_string()).unwrap();
+    let candidate = probe_portable_import_in(&source.path, &dir.join("store")).unwrap();
+    importer
+        .import_portable_profile_from(&candidate, Instant::now(), |_| {})
+        .unwrap();
+    peer.adopt_imported_annotations(&importer);
+    drop(importer);
+
+    assert!(peer.visible_annotation_uri().is_none());
+    peer.playback.session_mut().private_identity = true;
+    peer.set_privacy_mode(false);
+    assert!(peer.visible_annotation_uri().is_none());
+    peer.playback.session_mut().private_identity = false;
+    let uri = peer.visible_annotation_uri().unwrap();
+    let saved = peer.catalog.store().annotations(&uri).unwrap();
+    assert_eq!(saved.markers["seed"].label, "keep");
+}
+
+#[test]
+fn plugin_annotation_selections_hide_private_photos_and_preserve_video_access() {
+    let dir = TempAppDir::new("private-photo-selection");
+    let (mut app, _, _, video) = build_test_app_model(&dir, Rc::default());
+    let selection = |app: &App| {
+        PluginController::annotation_selection_uri(app.playback.session(), app.settings())
+    };
+    app.set_privacy_mode(true);
+    assert_eq!(selection(&app), Some(MediaUri::Local(video)));
+    assert_eq!(selection(&app), app.visible_annotation_uri());
+
+    let photo = dir.join("a.jpg");
+    app.playback.session_mut().kind = Some(Kind::Photo);
+    app.playback.session_mut().local_path = Some(photo.clone());
+    assert!(selection(&app).is_none());
+    app.set_privacy_mode(false);
+    assert_eq!(selection(&app), Some(MediaUri::Local(photo)));
+    app.playback.session_mut().private_identity = true;
+    assert!(selection(&app).is_none());
+}
+
+#[test]
+fn portable_import_fences_late_peer_ratings_when_disk_refresh_is_busy() {
+    use iris_core::portable_import::probe_portable_import_in;
+
+    let dir = TempAppDir::new("portable-peer-rating");
+    let source = TempAppDir::new("portable-source-rating");
+    let target = dir.join("store");
+    let mut importer = album(&dir);
+    let mut peer = album(&dir);
+    let photo = MediaUri::Local(dir.join("a.jpg"));
+    peer.set_photo_auto_advance(true);
+    let job = peer
+        .begin_host_annotation(Some(AnnotationEdit::Rating { rating: 4 }))
+        .unwrap()
+        .unwrap();
+    let (job_id, result) = run(job);
+    let late = result.unwrap();
+
+    let marks = serde_json::json!({(photo.to_uri_string()): {"rating": 5}});
+    std::fs::write(source.join("annotations.json"), marks.to_string()).unwrap();
+    let candidate = probe_portable_import_in(&source.path, &target).unwrap();
+    importer
+        .import_portable_profile_from(&candidate, Instant::now(), |_| {})
+        .unwrap();
+
+    // A read-only transaction in a third window can take this lock as
+    // soon as the import commits. Its receipt never goes to this peer.
+    let busy = iris_base::fs_util::lock_file(&target.join("annotations.lock")).unwrap();
+    peer.adopt_imported_annotations(&importer);
+    peer.refresh_shared_stores();
+    drop(busy);
+    let done = peer.finish_host_annotation(job_id, true, Ok(late));
+    assert!(done.refresh && done.shared.is_none() && done.advance.is_none());
+    assert_eq!(peer.catalog.store().annotations(&photo).unwrap().rating, 5);
+}
+
+#[test]
 fn photo_history_does_not_republish_a_late_save_after_a_peer_restores_the_old_rating() {
     let dir = TempAppDir::new("photo-late-save");
     let mut app = album(&dir);

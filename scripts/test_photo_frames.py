@@ -188,7 +188,7 @@ class FlipTests(unittest.TestCase):
         self.simulate_replies(("interaction", 0.1, ready), ("interaction", 0.2, ready),
                               ("interaction", 0.2, ready))
         self.iris.get_prop.side_effect = [self.files[0], self.files[1], "8064", self.files[1], "8062"]
-        self.assertEqual(frames.wait_for_photo(self.iris, self.files[1], 0, 30, 8062), 0.5)
+        self.assertEqual(frames.wait_for_media(self.iris, self.files[1], 0, 30, 8062), 0.5)
         self.assertEqual(self.iris.get_prop.call_args_list, [
             call("path"), call("path"), call("video-params/w"), call("path"), call("video-params/w")])
 
@@ -200,8 +200,21 @@ class FlipTests(unittest.TestCase):
             ("interaction", 0.1, json.dumps(ready | {"photo_source_size": [8064, 6048]})),
             ("interaction", 0.1, json.dumps(ready)), ("photo-path-matches", 0.1, "false"),
             ("interaction", 0.1, json.dumps(ready)), ("photo-path-matches", 0.1, "true"))
-        self.assertAlmostEqual(frames.wait_for_photo(self.iris, self.files[1], 0, 30, 8062), 0.6)
+        self.assertAlmostEqual(frames.wait_for_media(self.iris, self.files[1], 0, 30, 8062), 0.6)
         self.iris.get_prop.assert_not_called()
+
+    def test_reopening_probe_photo_for_exif_requires_a_new_commit(self):
+        path = self.folder / "exif-o1.jpg"
+        ready = dict(media_ready=True, photo_native=True, privacy=False, photo_upgrading=False,
+                     photo_source_size=[3000, 2000], committed_generation=7)
+        self.simulate_replies(
+            ("open", 0.1, "7"), ("interaction", 0.1, json.dumps(ready)),
+            ("interaction", 0.1, json.dumps(ready | {"committed_generation": 9})),
+            ("photo-path-matches", 0.1, "true"))
+        self.assertAlmostEqual(frames.open_media(self.iris, path, 30, 3000), 0.4)
+        self.assertEqual(self.iris.send.call_args_list, [
+            call(f"open {path}"), call("interaction"), call("interaction"),
+            call(f"photo-path-matches {path.resolve()}")])
 
     def test_ui_flip_native_excludes_identity_round_trip_and_never_queries_mpv(self):
         ready = dict(media_ready=True, photo_native=True, privacy=False, photo_upgrading=False,
@@ -219,7 +232,7 @@ class FlipTests(unittest.TestCase):
         self.iris.get_prop.assert_not_called()
 
     def test_complete_sequence_and_burst_destination(self):
-        with patch.object(frames, "wait_for_photo", return_value=0.25) as wait:
+        with patch.object(frames, "wait_for_media", return_value=0.25) as wait:
             result = frames.measure_flip(self.iris, self.folder, "jpg")
         self.assertEqual(result["latencies_ms"], [250] * 19)
         self.assertEqual(result["burst_10_ms"], 250)
@@ -229,7 +242,16 @@ class FlipTests(unittest.TestCase):
     def test_property_response_after_deadline_does_not_count(self):
         self.simulate_replies(("interaction", 31, '{"media_ready":true,"photo_native":false}'))
         self.iris.get_prop.side_effect = [self.files[1], "8062"]
-        self.assertIsNone(frames.wait_for_photo(self.iris, self.files[1], 0, 30, 8062))
+        self.assertIsNone(frames.wait_for_media(self.iris, self.files[1], 0, 30, 8062))
+
+    def test_plugin_window_rejects_a_late_video_size_reply(self):
+        session = object.__new__(CODEC["IrisHarnessSession"])
+        session.send, session.wait_for = self.iris.send, self.iris.wait_for
+        ready = dict(media_ready=True, photo_native=False, committed_generation=2)
+        self.simulate_replies(("open", 0.1, "0"), ("interaction", 0.2, json.dumps(ready)),
+                              ("get path", 0.1, "= movie.mp4"), ("get video-params/w", 0.7, "= 640"))
+        with self.assertRaisesRegex(TimeoutError, "media failed to load"):
+            session.open_and_wait(Path("movie.mp4"), timeout=1)
 
     def test_missing_file_and_failed_first_load_cannot_pass(self):
         self.iris.open_and_wait.return_value = None
@@ -241,7 +263,7 @@ class FlipTests(unittest.TestCase):
 
     def test_timeouts_on_any_step_including_burst_are_failures(self):
         for step in (0, 18, 19, 20):
-            with self.subTest(step), patch.object(frames, "wait_for_photo", side_effect=[0.25] * step + [None]):
+            with self.subTest(step), patch.object(frames, "wait_for_media", side_effect=[0.25] * step + [None]):
                 with self.assertRaisesRegex(RuntimeError, "Timed out"):
                     frames.measure_flip(self.iris, self.folder, "jpg")
 

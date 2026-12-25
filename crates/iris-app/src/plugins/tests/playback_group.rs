@@ -1487,6 +1487,77 @@ fn native_cut_in_can_only_consume_an_item_after_it_loaded() {
 }
 
 #[test]
+fn native_previous_returns_to_the_plugin_group_after_the_removal_gap_expires() {
+    use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri, player::SessionEvent};
+
+    let (_server, mut rig) = loaded_group();
+    let source = rig.player.uri.clone().unwrap();
+    let mut app = queue_model(&mut rig);
+    let local = |i: usize| MediaUri::Local(format!("cut-{i}.mp3").into());
+    let items = (0..18)
+        .map(|i| QueueItem::new(local(i), "Cut", Kind::Audio))
+        .collect();
+    assert_eq!(app.insert_queue_items(items, None, false).0, 18);
+    for i in 0..2 {
+        assert_eq!(native_queue_open(&mut app, 1), (local(i), None));
+        assert!(app.advance_plugin_media().0);
+        app.playback.session_mut().uri = Some(local(i));
+        app.finish_media_open();
+    }
+
+    // Keep the current row and evict the previous row's removal gap.
+    for _ in 0..16 {
+        app.remove_queue_at(1).unwrap();
+    }
+    let (first, stale) = native_queue_open(&mut app, -1);
+    assert_eq!(first, local(0));
+    assert!(!app.catalog.queue().owns_or_anchored(&first));
+    assert!(!app.catalog.retains_interrupted_source(&first, None));
+    assert!(app.push_queue_item(QueueItem::new(local(18), "Later", Kind::Audio)));
+    assert!(!app.catalog.retains_interrupted_source(&first, stale));
+
+    // A stale replay and a manual selection of the same file cannot claim
+    // the cut-in. A current Previous keeps the cursor through preparation.
+    for intent in [
+        crate::LocalOpenIntent::Replay(stale.unwrap()),
+        crate::LocalOpenIntent::Select,
+    ] {
+        app.begin_local_uri_open(first.clone(), intent);
+        assert!(!app.can_step_media(-1));
+        assert!(app.cancel_in_flight_media_loads());
+    }
+    let (uri, replay) = native_queue_open(&mut app, -1);
+    assert_eq!(uri, first);
+    let generation =
+        app.begin_local_uri_open(uri.clone(), crate::LocalOpenIntent::Replay(replay.unwrap()));
+    assert!(app.can_step_media(-1));
+    assert_eq!(native_queue_open(&mut app, -1), (first.clone(), replay));
+    let intent = app.playback.accept_prepared_local_load(generation).unwrap();
+    app.playback.session_mut().uri = Some(uri);
+    app.playback.session_mut().loaded = false;
+    app.finish_native_open(intent.replay());
+    assert_eq!(app.catalog.queue_played().len(), 1);
+    assert!(app.can_step_media(-1));
+    assert_eq!(native_queue_open(&mut app, -1), (first.clone(), replay));
+    app.playback.session_mut().simulate_loaded();
+    app.process_session_updates(vec![SessionEvent::Loaded], false, Instant::now());
+    assert!(app.catalog.queue_played().is_empty());
+    assert!(app.can_step_media(-1));
+    assert!(matches!(
+        app.step_media(-1, true, Instant::now()),
+        crate::StepAction::PluginPlaylist(_)
+    ));
+    wait_for_queued_open(&mut app);
+    confirm_queued_open(&mut app);
+    assert_eq!(
+        app.plugins.playlist_position(Some(&source)),
+        Some((PLUGIN, 2))
+    );
+    assert_eq!(native_queue_open(&mut app, 1), (first, None));
+    app.shutdown_plugins();
+}
+
+#[test]
 fn native_previous_restores_only_the_confirmed_current_history_occurrence() {
     use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri, player::SessionEvent};
 
@@ -2073,6 +2144,71 @@ fn queue_replay_commits_only_a_current_successful_load_and_preserves_the_file_on
         assert_eq!(app.catalog.queue_played()[0].item.title, "A2");
         app.shutdown_plugins();
     }
+}
+
+#[test]
+fn previous_keeps_cut_in_history_while_the_scoped_player_is_idle() {
+    use crate::catalog::StepAction;
+    use crate::sidebar_pages::PlaylistVirtualRow;
+    use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri};
+
+    let (_server, mut rig, visit, first) = group_visit();
+    let (mut app, _) = start_cut_in(&mut rig, visit, &first);
+    let source = app.catalog.queue_return_anchor().unwrap().clone();
+    assert!(app.push_queue_item(QueueItem::new(
+        MediaUri::Local("C.mp3".into()),
+        "C",
+        Kind::Audio,
+    )));
+    assert!(matches!(app.step_media(1, true, Instant::now()),
+        StepAction::OpenMediaUri { title: Some(title), .. } if title == "B"));
+    // Expire A's removal gap before Previous starts. Once A is admitted,
+    // neither an idle player nor a recent gap can identify the cut-in.
+    let extra = (0..16)
+        .map(|i| {
+            QueueItem::new(
+                MediaUri::Local(format!("extra-{i}.mp3").into()),
+                "Extra",
+                Kind::Audio,
+            )
+        })
+        .collect();
+    assert_eq!(app.insert_queue_items(extra, None, false).0, 16);
+    for _ in 0..16 {
+        app.remove_queue_at(2).unwrap();
+    }
+    start_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 0 });
+    assert!(app.plugins.scoped_released());
+    // Session::release_scoped stops A before B resolves.
+    app.playback.session_mut().uri = None;
+    app.playback.session_mut().loaded = false;
+
+    for cancel in [true, false] {
+        assert!(app.can_step_media(-1));
+        let now = Instant::now();
+        let StepAction::PluginPlaylist(out) = app.step_media(-1, true, now) else {
+            panic!("expected A2 from the cut-in history");
+        };
+        for effect in &out.effects {
+            app.apply_plugin_media_side_effect(effect, now);
+        }
+        assert!(app.plugins.has_pending_resolve());
+        assert_eq!(app.catalog.queue_played()[0].item.title, "A2");
+        assert_eq!(app.catalog.queue().get(0).unwrap().title, "B");
+        if cancel {
+            assert!(app.cancel_in_flight_media_loads());
+        }
+    }
+    wait_for_queued_open(&mut app);
+    let admitted = app.playback.session().uri.as_ref().unwrap();
+    assert!(!app.catalog.queue().owns_or_anchored(admitted));
+    assert!(app.can_step_media(-1));
+    confirm_queued_open(&mut app);
+    assert!(app.catalog.queue_played().is_empty());
+    assert_eq!(app.catalog.queue().get(0).unwrap().title, "A2");
+    assert_eq!(app.catalog.queue().get(1).unwrap().title, "B");
+    assert_eq!(native_queue_open(&mut app, -1), (source, None));
+    app.shutdown_plugins();
 }
 
 #[test]
