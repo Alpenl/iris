@@ -157,13 +157,32 @@ def source_archive(source, destination, epoch):
                     tar.add(item, arcname=str(item.relative_to(source)), recursive=False, filter=normalize)
 
 
-def macos_libmpv_sources(meson, stream):
-    # --resume reuses the extracted sources. Fail on a changed or ambiguous site.
-    def adapt(text, upstream, embedded, feature):
-        if text.count(upstream) + text.count(embedded) != 1:
-            raise RuntimeError(f"Review the pinned mpv {feature} build requirements")
-        return text.replace(upstream, embedded)
+# --resume reuses the extracted sources. Fail on a changed or ambiguous site.
+def adapt_mpv(text, upstream, embedded, feature):
+    if text.count(upstream) + text.count(embedded) != 1:
+        raise RuntimeError(f"Review the pinned mpv {feature} source")
+    return text.replace(upstream, embedded)
 
+
+def prepare_mpv_track_switch(mpv):
+    # mpv d11ffba on both targets. Keep the exact changes in the archived sources.
+    for path, before, field, after in (
+        # A new reader can request packets before execute_seek(). Drop the old
+        # prefetch EOF while registering the refresh seek under the same lock.
+        (mpv / "demux/demux.c", "    in->seeking = true;",
+         "    in->eof = false;", "    in->seek_flags = SEEK_HR;\n    in->seek_pts = start_ts;"),
+        # ao_reset discards the hardware samples. A paused clock must not
+        # subtract the previous output's saved latency again after a reset.
+        (mpv / "audio/out/buffer.c", "    p->hw_paused = false;",
+         "    p->prepause_state = (struct mp_pcm_state){0};", "    p->end_time_ns = 0;"),
+    ):
+        original = path.read_text(encoding="utf-8")
+        updated = adapt_mpv(original, f"{before}\n{after}", f"{before}\n{field}\n{after}", path.name)
+        if original != updated:
+            path.write_text(updated, encoding="utf-8", newline="\n")
+
+
+def macos_libmpv_sources(meson, stream):
     # mpv d11ffba couples its Swift clipboard and standalone app to Cocoa.
     # Iris supplies its own CGL context. Keep the CoreAudio string helpers and
     # VideoToolbox interop without importing mpv's UI or its Swift runtime.
@@ -177,14 +196,14 @@ videotoolbox_gl = get_option('videotoolbox-gl').require(
     darwin and plain_gl.allowed() and not features['cocoa'],
     error_message: 'Iris requires embedded macOS OpenGL without the mpv application UI',
 )"""
-    meson = adapt(meson, upstream, embedded, "VideoToolbox")
+    meson = adapt_mpv(meson, upstream, embedded, "VideoToolbox")
     # Finder launches need CFLocale preferences for automatic subtitle selection.
-    meson = adapt(meson, "sources += files('osdep/language-posix.c')",
-                  "sources += files('osdep/language-mac.c')", "language")
+    meson = adapt_mpv(meson, "sources += files('osdep/language-posix.c')",
+                      "sources += files('osdep/language-mac.c')", "language")
     # Darwin's network-volume read-ahead control is independent of the UI.
     read_ahead = "\n        if (fcntl(p->fd, F_RDAHEAD, 0) < 0)"
-    stream = adapt(stream, "#if HAVE_COCOA" + read_ahead,
-                   "#if HAVE_DARWIN && defined(F_RDAHEAD)" + read_ahead, "read-ahead")
+    stream = adapt_mpv(stream, "#if HAVE_COCOA" + read_ahead,
+                       "#if HAVE_DARWIN && defined(F_RDAHEAD)" + read_ahead, "read-ahead")
     return meson, stream
 
 
@@ -231,9 +250,11 @@ def main():
     validate_lock(lock)
     epoch = lock["source_date_epoch"]
     identity_path = work / "build-identity.json"
-    identity = {"target": args.target, "output": str(output)}
+    # A completed ninja stamp must never mask a changed source adaptation.
+    identity = {"target": args.target, "output": str(output),
+                "recipe": hashlib.sha256(Path(__file__).read_bytes() + LOCK.read_bytes()).hexdigest()}
     if identity_path.exists() and json.loads(identity_path.read_text(encoding="utf-8")) != identity:
-        parser.error("Resume target/output does not match the original build")
+        parser.error("Resume target/output or recipe does not match the original build")
     identity_path.write_text(json.dumps(identity), encoding="utf-8", newline="\n")
     env = os.environ.copy()
     # Never discover Homebrew, MSYS2 or host media dependencies via pkg-config/CMake.
@@ -316,6 +337,7 @@ def main():
         download(pin, archive)
         if not (src / name).exists():
             extract(archive, src / name)
+    prepare_mpv_track_switch(src / "mpv")
     # Prevent mpv's macOS meson.build from injecting /usr/local/lib ahead of our pinned SDK prefix.
     mpv_meson = src / "mpv/meson.build"
     mpv_meson_text = mpv_meson.read_text(encoding="utf-8")
