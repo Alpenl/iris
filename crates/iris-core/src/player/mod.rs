@@ -57,8 +57,8 @@ pub use model::{
 };
 pub use prepare::{Prepared, UnreadablePhoto, prepare, prepare_queue};
 pub use preview::{
-    MAX_HOVER_CACHE, MAX_THUMB_CACHE, PreviewEvent, PreviewFrame, VideoPreviewService,
-    quantize_preview_secs, thumbnail_target_secs,
+    MAX_FIRST_FRAME_CACHE, MAX_HOVER_CACHE, MAX_THUMB_CACHE, PreviewEvent, PreviewFrame,
+    VideoPreviewService, quantize_preview_secs, thumbnail_target_secs,
 };
 pub use recovery::{ActiveVideoTrack, ActiveVideoTrackRequest, VideoRecoveryHandle};
 #[doc(hidden)]

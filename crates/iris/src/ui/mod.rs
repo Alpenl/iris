@@ -82,7 +82,7 @@ use iris_app::{
     PlaybackController, PlaybackView, PluginController, StartupWorkbench, WindowOccupancy,
     WindowShutdownCoordinator, drop_media_opens_new_window,
 };
-use iris_core::catalog::SidebarMode;
+use iris_core::catalog::{QueueItem, SidebarMode};
 use iris_core::input::{self, PointerCommand, PointerInput};
 use iris_core::keymap::Keymap;
 use iris_core::library::Kind;
@@ -142,6 +142,10 @@ pub(in crate::ui) struct CatalogUiState {
     /// Exclusive-preset plugin whose location was last pulled in, and the
     /// `dir_generation` right after; stops a failing browse from retrying each frame.
     pub(in crate::ui) exclusive_pull: Option<(String, u64)>,
+    /// Auto-continue source section (`PlaylistSection::Upcoming`) disclosure preference:
+    /// `None` uses `PlaylistView::default_upcoming_expanded` (collapsed by default for regular
+    /// folders/sources; expanded for >30-episode number grids when the manual queue is empty).
+    pub(in crate::ui) upcoming_expanded: Option<bool>,
     /// 已播放 section of the playlist page is expanded.
     pub(in crate::ui) played_expanded: bool,
     pub(in crate::ui) slideshow: iris_app::SlideshowState,
@@ -1668,6 +1672,81 @@ impl WindowShell {
         {
             self.video_preview.insert_hover_image(bucket, img);
             self.notify_ui(cx);
+        }
+    }
+
+    pub(in crate::ui) fn cached_playlist_first_frame(
+        &self,
+        path: &Path,
+    ) -> Option<Arc<RenderImage>> {
+        self.video_preview
+            .cached_first_frame(path)
+            .or_else(|| self.catalog_ui.thumbs.get(path))
+    }
+
+    pub(in crate::ui) fn is_playlist_first_frame_loading(&self, path: &Path) -> bool {
+        self.video_preview.is_first_frame_loading(path)
+    }
+
+    pub(in crate::ui) fn request_playlist_first_frame(
+        &mut self,
+        item: &QueueItem,
+        cx: &mut Context<Self>,
+    ) {
+        let MediaUri::Local(path) = &item.uri else {
+            return;
+        };
+        if iris_core::library::is_slow_network_path(path) {
+            return;
+        }
+        match item.kind {
+            Kind::Video => {
+                if self.video_preview.cached_first_frame(path).is_some()
+                    || self.video_preview.is_first_frame_failed(path)
+                {
+                    return;
+                }
+                let Some((svc, wake_rx)) = self.video_preview.ensure_service() else {
+                    return;
+                };
+                let immediate = svc.request_first_frame(path.clone());
+                self.install_preview_wake_task(wake_rx, cx);
+                if let Some(frame) = immediate
+                    && let Some(img) = state::preview_frame_to_render_image(frame)
+                {
+                    self.video_preview
+                        .insert_first_frame_image(path.clone(), img);
+                    self.notify_ui(cx);
+                }
+            }
+            Kind::Photo => {
+                if self.cached_playlist_first_frame(path).is_some()
+                    || self.video_preview.is_first_frame_failed(path)
+                {
+                    return;
+                }
+                let Some(epoch) = self.video_preview.begin_photo_first_frame(path) else {
+                    return;
+                };
+                let decode_path = path.clone();
+                let task = cx
+                    .background_executor()
+                    .spawn(async move { platform::decode_thumbnail(&decode_path, 240) });
+                let result_path = path.clone();
+                cx.spawn(async move |this, cx| {
+                    let decoded = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this
+                            .video_preview
+                            .finish_photo_first_frame(epoch, result_path, decoded)
+                        {
+                            this.notify_ui(cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            Kind::Audio => {}
         }
     }
 

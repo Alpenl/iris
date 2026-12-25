@@ -202,6 +202,9 @@ def check_playlist_drop(session, movie):
         check(session.get_prop("pause") == "yes", "playlist drop interrupted playback")
         saved = [item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]]
         check(saved == expected, f"unexpected queue order {saved}")
+    # Auto-continue source section starts collapsed so users only see their manual queue.
+    check(not interaction(session)["playlist_upcoming_expanded"],
+          "auto-continue source list should start collapsed")
     # Move the first row after the last row and back, without playing it.
     for start, end, offset in ((224, 304, -1), (296, 224, 1)):
         # File resolution updates the queue before GPUI paints its new row keys.
@@ -217,18 +220,58 @@ def check_playlist_drop(session, movie):
         saved = [item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]]
         check(saved == expected, f"unexpected order after drag {saved}")
         check(session.get_prop("pause") == "yes", "reorder interrupted playback")
-    # Select the last row while the source is active. Let the file reach EOF
+    # Single-click selects a manual queue row and decodes its first frame without playing it.
+    reply(session, f"click {x} 224")
+    wait(lambda: interaction(session),
+         lambda s: s["playlist_selected_slot"] == 0 and s["playlist_preview_ready"],
+         "single-click playlist selection and first-frame preview")
+    check(session.get_prop("pause") == "yes", "single-click interrupted playback")
+    # Delete must NOT remove from the manual queue while a modal / text input owns focus.
+    key(session, f"{MOD}-p")
+    wait(lambda: interaction(session), lambda s: s["palette_open"] and s["palette_focus"],
+         "command palette open over selected playlist")
+    session.send_key("delete")
+    key(session, "escape")
+    wait(lambda: interaction(session), lambda s: not s["palette_open"], "command palette closed")
+    check([item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]] == expected,
+          "Delete inside command palette mutated manual queue")
+    # Delete removes ONLY the selected entry from the manual queue (never from disk) and advances.
+    removed_path = session.private_dir / expected[0]
+    key(session, "delete")
+    expected.pop(0)
+    wait(session.query_ui_line, lambda line: f"queue={len(expected)} " in line, "delete from playlist")
+    check(removed_path.exists(), "Delete removed media file from disk")
+    saved = [item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]]
+    check(saved == expected, f"unexpected queue after delete {saved}")
+    wait(lambda: interaction(session),
+         lambda s: s["playlist_selected_slot"] == 0 and s["playlist_preview_ready"],
+         "selection advanced after delete")
+    # Double-click plays the last row while the source is active. Let the file reach EOF
     # naturally, then verify the manual queue did not become a cut-in.
-    reply(session, f"click {x} 296")
+    reply(session, f"double-click {x} 256")
     last = session.private_dir / expected[-1]
-    wait(lambda: session.media_is_ready(last), bool, "manual queue selection")
+    wait(lambda: session.media_is_ready(last), bool, "manual queue double-click playback")
     check(reply(session, "mpv seek 99 absolute+exact").endswith(" ok"), "seek near end")
     check(reply(session, "mpv set pause no").endswith(" ok"), "resume queue playback")
     wait(lambda: session.get_prop("eof-reached"), lambda value: value == "yes", "natural queue end")
-    wait(lambda: session.query_ui_line(), lambda line: "queue=3 " in line, "preserved manual queue")
+    wait(lambda: session.query_ui_line(), lambda line: f"queue={len(expected)} " in line, "preserved manual queue")
     check([item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]] == expected,
           "last row removed at EOF")
-    return {"queue": expected, "windows": 1, "manual_eof": True}
+    # Deleting the currently playing last row works cleanly and retreats selection to the previous item.
+    # NowPlaying section collapses once the manual queue owns playback, so row 1 ("third clip.mp4") is at y=192.
+    reply(session, f"click {x} 192")
+    wait(lambda: interaction(session),
+         lambda s: s["playlist_selected_slot"] == 1 and s["playlist_preview_ready"],
+         "select currently playing last queue row")
+    key(session, "delete")
+    expected.pop()
+    wait(session.query_ui_line, lambda line: f"queue={len(expected)} " in line, "delete playing last row")
+    check(last.exists(), "Delete removed playing media file from disk")
+    wait(lambda: interaction(session),
+         lambda s: s["playlist_selected_slot"] == 0 and s["playlist_preview_ready"],
+         "selection retreated to previous row after deleting last row")
+    return {"queue": expected, "windows": 1, "manual_eof": True, "single_click_preview": True,
+            "delete_hotkey": True, "delete_playing_last": True, "upcoming_collapsed": True}
 
 
 def check_search_focus(session):

@@ -473,6 +473,7 @@ impl WindowShell {
         self.photos.clear_history();
         self.sync_native_photo(cx);
         self.video_preview.clear_caches();
+        self.catalog_ui.playlist_focus = None;
         self.catalog_ui.gallery.reset();
         self.catalog_ui.thumbs.clear();
         self.ensure_filmstrip_thumbnails(cx);
@@ -908,7 +909,7 @@ impl WindowShell {
         if !self.sidebar_is_visible() {
             self.catalog_ui.sidebar_kb_active = false;
         } else if self.catalog_ui.sidebar_kb_active {
-            self.sync_sidebar_kb_cursor();
+            self.sync_sidebar_kb_cursor(cx);
         }
         self.sync_view_timer(cx);
         self.ensure_filmstrip_thumbnails(cx);

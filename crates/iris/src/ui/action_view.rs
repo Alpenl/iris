@@ -646,7 +646,7 @@ impl WindowShell {
             self.scroll_directory_to_current();
         }
         if opening && activate_kb {
-            self.activate_sidebar_kb_nav();
+            self.activate_sidebar_kb_nav(cx);
         } else {
             self.catalog_ui.sidebar_kb_active = false;
         }
@@ -757,6 +757,9 @@ impl WindowShell {
                 // decoded from the previous file contents.
                 this.catalog_ui.thumbs.clear();
                 this.video_preview.clear_caches();
+                if this.catalog_ui.sidebar_kb_active {
+                    this.request_playlist_preview_for_focus(cx);
+                }
                 this.scroll_directory_to_current();
                 this.ensure_filmstrip_thumbnails(cx);
                 this.notify_ui(cx);
