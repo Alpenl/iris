@@ -467,6 +467,8 @@ l10n! {
         dock_style_label => ("控制栏", "Controls");
         timeline_visibility_label => ("进度条显示", "Timeline Visibility");
         timeline_visibility_hint => ("选择进度条跟随悬停、始终显示或完全隐藏", "Show the timeline on hover, always, or never");
+        timeline_curve_label => ("进度条曲线", "Timeline Curve");
+        timeline_curve_hint => ("本地文件显示音轨响度，在线内容显示插件提供的热度", "Show loudness for local files and plugin heat for online media");
         dock_precision_controls_label => ("控制栏精修工具", "Dock Precision Controls");
         dock_precision_controls_hint => ("在底部控制栏显示逐帧步进（-1f / +1f）与 A-B 循环按钮", "Show frame-step (-1f / +1f) and A-B loop buttons on the dock");
         always_on_top_label => ("窗口置顶", "Always on Top");
@@ -826,10 +828,10 @@ mod tests {
         open_window_size_title, osd_anchor_options, prune_missing_btn, pruned_missing_toast,
         search_target_badge, side_options, sidebar_row_density_hint, sidebar_row_density_options,
         sidebar_row_density_title, sidebar_width_auto_label, sidebar_width_hint, sub_view_label,
-        tab_label, timeline_visibility_hint, timeline_visibility_label,
-        timeline_visibility_options, update_idle_desc, window_frame_options, window_startup_copy,
-        window_startup_options, windowed_edge_hover_sidebar_hint,
-        windowed_edge_hover_sidebar_title, workspace,
+        tab_label, timeline_curve_hint, timeline_curve_label, timeline_visibility_hint,
+        timeline_visibility_label, timeline_visibility_options, update_idle_desc,
+        window_frame_options, window_startup_copy, window_startup_options,
+        windowed_edge_hover_sidebar_hint, windowed_edge_hover_sidebar_title, workspace,
     };
     use crate::ui::settings::SETTINGS_TABS;
     use crate::ui::state::SettingsTab;
@@ -1086,6 +1088,8 @@ mod tests {
             open_window_size_hint(UiLocale::En),
             dock_precision_controls_label(UiLocale::En),
             dock_precision_controls_hint(UiLocale::En),
+            timeline_curve_label(UiLocale::En),
+            timeline_curve_hint(UiLocale::En),
             timeline_visibility_label(UiLocale::En),
             timeline_visibility_hint(UiLocale::En),
             workspace::shortcut_filter_all(UiLocale::En),

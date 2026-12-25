@@ -53,6 +53,7 @@ mod settings_window;
 mod sidebar;
 mod state;
 pub(crate) mod strings;
+mod timeline_curve;
 mod titlebar;
 mod updater_ctrl;
 mod vfs_ctrl;
@@ -203,6 +204,7 @@ pub(in crate::ui) struct WindowShell {
     pub(in crate::ui) trusted_modals: workbench_view::TrustedModalStack,
     pub(in crate::ui) workbench_ui: workbench_view::WorkbenchUiState,
     video_preview: VideoPreviewUiState,
+    timeline_curve: timeline_curve::TimelineCurveState,
     audio_cover: state::AudioCoverState,
     shutdown: WindowShutdownCoordinator,
     sleep_preventer: SleepPreventer,
@@ -933,6 +935,7 @@ impl WindowShell {
             trusted_modals: workbench_view::TrustedModalStack::default(),
             workbench_ui: workbench_view::WorkbenchUiState::default(),
             video_preview: VideoPreviewUiState::default(),
+            timeline_curve: Default::default(),
             audio_cover: state::AudioCoverState::default(),
             shutdown: WindowShutdownCoordinator::default(),
             sleep_preventer: SleepPreventer::new(),
@@ -2054,6 +2057,7 @@ impl WindowShell {
         self.photos.clear_viewer();
         self.photo_transfer.clear();
         self.video_preview.shutdown();
+        self.timeline_curve.clear();
         self.plugin_ui.inline_svgs.clear_all();
         self.workbench_assets = None;
         self.workbench_ui.reset_on_exit();

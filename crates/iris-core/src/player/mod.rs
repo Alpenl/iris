@@ -6,6 +6,7 @@ mod backend;
 mod enhance;
 mod events;
 mod inspect;
+mod loudness;
 mod machine;
 mod model;
 mod prepare;
@@ -47,6 +48,7 @@ pub use inspect::{
     PhotoFormat, PlaybackSnapshotInput, format_audio_codec_label, format_container_label,
     format_photo_label, format_video_codec_badge, format_video_codec_label,
 };
+pub use loudness::{CURVE_POINTS, LoudnessKey, LoudnessScan, smooth_curve};
 pub use machine::coalesce_updates;
 pub use model::{
     AspectMode, AudioDevice, BackendDiagnostics, Chapter, Command, MAX_SUB_TEXT_BYTES, MediaStats,

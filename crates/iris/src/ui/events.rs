@@ -74,6 +74,10 @@ impl WindowShell {
         {
             self.sync_viewport_effects(cx);
         }
+        if changes.loaded_or_reconfigured || changes.audio_track_changed || changes.duration_changed
+        {
+            self.sync_timeline_curve(cx);
+        }
         if report.should_flush_subtitles {
             self.flush_pending_subtitles(cx);
         }
@@ -293,6 +297,7 @@ impl WindowShell {
         let modal_dismissed = self.trusted_modals.clear_media_scoped();
         let _ = self.cancel_workbench_interactions(iris_app::DialCancelReason::MediaChanged, cx);
         self.video_preview.clear_hover();
+        self.timeline_curve.stop();
         if stopped {
             self.overlays.close_stats_overlays();
             self.stop_slideshow();

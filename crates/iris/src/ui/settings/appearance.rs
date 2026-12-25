@@ -337,6 +337,20 @@ fn window_layout_section(
             t,
         ))
         .child(setting_row(
+            s_str::timeline_curve_label(loc),
+            s_str::timeline_curve_hint(loc),
+            toggle(
+                "set-timeline-curve",
+                settings.timeline_curve,
+                t,
+                None,
+                model_listener(model, |this, next: &bool, w, cx| {
+                    this.set_timeline_curve_pref(*next, Some(w), cx);
+                }),
+            ),
+            t,
+        ))
+        .child(setting_row(
             s_str::always_on_top_label(loc),
             s_str::always_on_top_hint(loc),
             segmented(
