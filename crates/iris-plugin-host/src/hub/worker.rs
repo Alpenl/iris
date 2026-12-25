@@ -740,13 +740,7 @@ impl Worker {
                 req.cancel.cancel();
                 return;
             };
-            let mut state = win.inbox.lock();
-            // Check and retire under the same lock as client cancellation.
-            // A queued send can fail after disabling the plugin already
-            // cancelled the request and notified the window.
-            let was_cancelled = req.cancel.is_cancelled();
-            let _ = state.requests.cancel_request(&req.owner, req.id);
-            if was_cancelled {
+            if win.inbox.lock().requests.cancel_request(&req.owner, req.id) != Ok(true) {
                 return;
             }
             Some(req.id)
@@ -1317,20 +1311,27 @@ impl Worker {
         for (&window_id, window) in &self.windows {
             let ids = {
                 let mut state = window.inbox.lock();
-                let mut pending: BTreeSet<_> = state
-                    .requests
-                    .cancel_owner(installation_id)
-                    .into_iter()
-                    .collect();
-                // Polling discards revoked views and cancelled playback tickets.
-                // Replace their unread replies in place, including pages whose
-                // tickets were already released when the host accepted them.
-                for notice in &mut state.notices {
+                let super::InboxState {
+                    requests, notices, ..
+                } = &mut *state;
+                let mut reported = BTreeSet::new();
+                // Only replace unread replies that were still live before this
+                // cleanup. Polling discards closed views and cancelled playback.
+                for notice in notices {
                     let request = match notice {
                         Notice::Page {
-                            binding, request, ..
-                        } if binding.installed.installation_id == installation_id => *request,
-                        Notice::Playback { ticket, .. } if ticket.owner == installation_id => {
+                            binding,
+                            request,
+                            page,
+                            ..
+                        } if binding.installed.installation_id == installation_id
+                            && requests.target(installation_id, page.view).is_ok() =>
+                        {
+                            *request
+                        }
+                        Notice::Playback { ticket, .. }
+                            if ticket.owner == installation_id && !ticket.cancel.is_cancelled() =>
+                        {
                             ticket.id
                         }
                         Notice::SourceError { request, .. }
@@ -1338,12 +1339,12 @@ impl Worker {
                             request: Some(request),
                             ..
                         } => {
-                            pending.remove(request);
+                            reported.insert(*request);
                             continue;
                         }
                         _ => continue,
                     };
-                    pending.remove(&request);
+                    reported.insert(request);
                     *notice = Notice::Error {
                         plugin: Some(id.to_owned()),
                         request: Some(request),
@@ -1351,6 +1352,8 @@ impl Worker {
                         message: None,
                     };
                 }
+                let mut pending = requests.cancel_owner(installation_id);
+                pending.retain(|id| !reported.contains(id));
                 pending
             };
             for req_id in ids {
@@ -2087,6 +2090,61 @@ mod state_machine_tests {
             rig.resources.ledger.used(Some(owner), Resource::Handle),
             handles
         );
+    }
+
+    #[test]
+    fn plugin_failure_reports_the_rejected_playlist_selection_but_not_a_cancelled_send() {
+        let mut rig = HubRig::new("invalid-playlist-selection");
+        let generation = Generation::default();
+        let inbox = rig.open_window(Id(1), generation);
+        let owner = "source-installation";
+        let target = crate::requests::RequestTarget::Resolve {
+            source: "feed".into(),
+            entry: "a".into(),
+            variant: None,
+            next_media: false,
+        };
+        let mut state = inbox.lock();
+        // A queued send still holds its ticket after the user cancelled it.
+        let cancelled = state
+            .requests
+            .issue(owner, generation.context, target.clone())
+            .unwrap();
+        assert!(state.requests.cancel_request(owner, cancelled.id).unwrap());
+        let request = state
+            .requests
+            .issue(owner, generation.context, target)
+            .unwrap()
+            .id;
+        let media = serde_json::from_value(serde_json::json!({
+            "stream":{"source":{"mode":"direct_http","primary":{"url":"https://example.org/audio"}}},
+            "playlist":[{"source_id":"feed","entry_id":"b","title":"B"}],
+            "playlist_index":0
+        })).unwrap();
+        assert_eq!(crate::validation::playlist_selection(&media, None), Ok(()));
+        let error = ErrorCode::InvalidArgument;
+        assert_eq!(
+            state
+                .requests
+                .take_playback(owner, request, generation.context, &media)
+                .err(),
+            Some(error)
+        );
+        drop(state);
+
+        rig.worker
+            .fail_plugin_requests("vendor.source", owner, error);
+        assert!(matches!(inbox.lock().notices.pop_front(),
+            Some(Notice::Error { request: Some(id), code: ErrorCode::InvalidArgument, .. }) if id == request));
+        rig.worker.fail_pending_request(
+            Id(1),
+            "vendor.source",
+            Some(cancelled),
+            ErrorCode::Backpressure,
+            true,
+        );
+        assert!(inbox.lock().notices.is_empty());
+        assert_eq!(rig.resources.ledger.used(Some(owner), Resource::Handle), 0);
     }
 
     #[test]

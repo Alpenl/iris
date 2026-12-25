@@ -1229,16 +1229,17 @@ impl Worker {
             .inbox
             .clone();
         let owner = binding.installed.installation_id.clone();
-        let ticket = inbox
-            .lock()
-            .requests
-            .take(&owner, request, update.generation.context)?;
+        let ticket = inbox.lock().requests.take_playback(
+            &owner,
+            request,
+            update.generation.context,
+            media,
+        )?;
         let next_media = match ticket.target {
             super::super::requests::RequestTarget::Resolve { next_media, .. } => next_media,
             super::super::requests::RequestTarget::Url { .. } => false,
             _ => return Err(ErrorCode::Denied),
         };
-        crate::validation::playlist_selection(media, Some(&ticket.target))?;
         let control = self
             .plugins
             .get(&binding.installed.plugin_id)
