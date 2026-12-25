@@ -14,7 +14,7 @@ use iris_core::settings::{OsdAnchor, Side};
 use super::{
     DirectoryEdgeHoverEligibility, DirectoryEdgeHoverMode, DirectoryHoverAction, DirectoryPopup,
     DirectoryZone, WINDOWED_EDGE_HOVER_DWELL, finish_directory_hover_dwell, pointer_distance,
-    should_wake_chrome, step_directory_hover,
+    should_wake_chrome, should_wake_cursor, step_directory_hover,
 };
 use crate::platform;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
@@ -506,6 +506,8 @@ impl WindowShell {
             || self.chrome.scrub.timeline_hover
             || self.chrome.edge_hover_dwell.is_pending()
             || self.overlays.dir_popup == DirectoryPopup::Hover
+            || !self.chrome.cursor_visible
+            || self.cursor_hidden
     }
 
     pub(in crate::ui) fn reconcile_pointer_inside_window(
@@ -533,11 +535,12 @@ impl WindowShell {
         }
         self.chrome.mouse_pos = None;
         self.cancel_edge_hover_dwell();
-        if self.is_fullscreen() && !self.chrome.cursor_visible {
-            // Release the window's hide before the pointer reaches a different display.
+        let cursor_restored = !std::mem::replace(&mut self.chrome.cursor_visible, true);
+        if cursor_restored || self.cursor_hidden {
+            // Release the window's hide before the pointer reaches another window or display.
             self.sync_cursor_hidden(false);
-            self.wake_cursor(cx);
         }
+        self.chrome.last_cursor_activity = Instant::now();
         if !self.is_fullscreen() {
             self.chrome.last_pointer_pos = None;
         }
@@ -545,17 +548,18 @@ impl WindowShell {
         let tl_changed = std::mem::take(&mut self.chrome.scrub.timeline_hover);
         let dock_changed =
             !self.dock_held_by_interaction() && std::mem::take(&mut self.chrome.dock_revealed);
-        let mut dirty = tb_changed || tl_changed || dock_changed;
+        let mut dirty = cursor_restored || tb_changed || tl_changed || dock_changed;
         if self.overlays.dir_popup == DirectoryPopup::Hover && self.directory_hover_allowed(window)
         {
             self.overlays.dir_popup = DirectoryPopup::Hidden;
             self.on_sidebar_hidden(None, cx);
             self.chrome.pending_focus_reconcile = true;
-            self.arm_chrome_hide(cx);
             dirty = true;
-        } else if self.chrome.dock_revealed || (self.is_fullscreen() && self.chrome.cursor_visible)
-        {
+        }
+        if self.chrome.dock_revealed || self.titlebar_hover_poll_active() {
             self.arm_chrome_hide(cx);
+        } else {
+            self.chrome.cancel_chrome_hide();
         }
         if dock_changed {
             self.sync_viewport_effects(cx);
@@ -584,17 +588,20 @@ impl WindowShell {
             return;
         }
         let previous = self.chrome.mouse_pos.replace(ev.position);
-        let wake_chrome = should_wake_chrome(
+        let pressed = ev.pressed_button.is_some();
+        let wake_chrome = should_wake_chrome(self.chrome.last_pointer_pos, ev.position, pressed);
+        let wake_pointer = should_wake_cursor(
+            self.is_fullscreen(),
             self.chrome.last_pointer_pos,
             ev.position,
-            ev.pressed_button.is_some(),
+            pressed,
         );
-        if wake_chrome {
+        if wake_pointer {
             self.chrome.last_pointer_pos = Some(ev.position);
         }
         let t = ThemeTokens::of(cx);
         let pres = self.shell_presentation();
-        let edge_mode = self.directory_edge_hover_mode(ev.pressed_button.is_some(), window);
+        let edge_mode = self.directory_edge_hover_mode(pressed, window);
         let (prev_zone, cur_zone) = if edge_mode == DirectoryEdgeHoverMode::Disabled {
             (DirectoryZone::Outside, DirectoryZone::Outside)
         } else {
@@ -637,6 +644,16 @@ impl WindowShell {
         }
         if self.titlebar_hover_poll_active() {
             self.arm_chrome_hide(cx);
+        }
+        let mut cursor_woken = false;
+        if (!self.chrome.cursor_visible || self.cursor_hidden)
+            && (wake_pointer
+                || in_hot
+                || (!self.is_fullscreen()
+                    && !self.pointer_in_cursor_hide_zone(ev.position, window, cx)))
+        {
+            self.wake_cursor(cx);
+            cursor_woken = true;
         }
         match self.active_pointer_drag() {
             Some(ActivePointerDrag::Panel) => {
@@ -772,22 +789,33 @@ impl WindowShell {
             self.notify_ui(cx);
         }
         let vp = window.viewport_size();
-        if self.is_fullscreen() || self.playback_view().kind().is_some() {
-            let in_dock_zone = !self.has_blocking_overlay()
-                && self.pointer_in_dock_reveal_zone(ev.position, vp, t);
-            if in_dock_zone && (!self.is_fullscreen() || wake_chrome || self.chrome.dock_revealed) {
-                self.reveal_dock(cx);
-            } else {
-                if !in_dock_zone && self.chrome.dock_revealed && !self.dock_held_by_interaction() {
-                    self.hide_dock_immediately(cx);
+        let in_dock_zone = (self.is_fullscreen() || self.playback_view().kind().is_some())
+            && !self.has_blocking_overlay()
+            && self.pointer_in_dock_reveal_zone(ev.position, vp, t);
+        if in_dock_zone && (!self.is_fullscreen() || wake_chrome || self.chrome.dock_revealed) {
+            self.reveal_dock(cx);
+        } else {
+            if !in_dock_zone && self.chrome.dock_revealed && !self.dock_held_by_interaction() {
+                self.hide_dock_immediately(cx);
+            }
+            if !cursor_woken
+                && (wake_pointer
+                    || in_hot
+                    || (!self.is_fullscreen()
+                        && !self.chrome.cursor_visible
+                        && !self.pointer_in_cursor_hide_zone(ev.position, window, cx)))
+            {
+                if !self.chrome.cursor_visible
+                    || self.cursor_hidden
+                    || self.cursor_auto_hide_eligible()
+                {
+                    self.wake_cursor(cx);
                 }
-                if self.is_fullscreen() {
-                    if wake_chrome || in_hot {
-                        self.wake_cursor(cx);
-                    } else if self.chrome.cursor_visible {
-                        self.arm_chrome_hide(cx);
-                    }
-                }
+            } else if !cursor_woken
+                && self.chrome.cursor_visible
+                && self.cursor_auto_hide_eligible()
+            {
+                self.arm_chrome_hide(cx);
             }
         }
     }

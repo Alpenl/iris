@@ -34,6 +34,16 @@ use crate::platform;
 use crate::theme::ThemeTokens;
 
 const FULLSCREEN_WAKE_DISTANCE: f32 = 2.0;
+/// Outer window border margin (logical pixels) kept cursor-visible when windowed and
+/// unmaximized so native OS resize edges/corners never lose their resize cursor.
+pub(super) const WINDOW_RESIZE_EDGE_MARGIN: f32 = 8.0;
+/// Lightweight guard poll while the cursor is hidden so non-client edge moves or
+/// OS pointer exits that skip `MouseExitEvent` (Windows `WM_MOUSELEAVE`, multi-monitor
+/// macOS fullscreen) promptly restore the OS cursor.
+pub(super) const HIDDEN_CURSOR_GUARD_POLL: Duration = Duration::from_millis(120);
+/// Poll cadence while the cursor is visible inside the window but held visible by an
+/// interactive chrome surface, resize edge, or transient blocker.
+pub(super) const CURSOR_HELD_BY_POINTER_POLL: Duration = Duration::from_millis(250);
 /// Fullscreen inner edge hotzone width in logical pixels (screen edge stops the pointer).
 pub(super) const FULLSCREEN_DIRECTORY_EDGE_W: f32 = 4.0;
 /// Windowed inner edge hotzone width in logical pixels (wider target inside window border).
@@ -412,6 +422,243 @@ pub(super) fn finish_directory_hover_dwell(
         && current_zone == DirectoryZone::Edge
 }
 
+/// Pure media/mode eligibility for cursor auto-hide:
+/// - Fullscreen: allowed unless browsing the photo gallery or a hidden custom-workbench viewport.
+/// - Windowed: allowed strictly during active video playback (loaded, playing, not paused/ended/
+///   failed/loading) outside photo gallery and custom workbenches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CursorAutoHideEligibility {
+    pub(super) fullscreen: bool,
+    pub(super) media_kind: Option<Kind>,
+    pub(super) video_actively_playing: bool,
+    pub(super) gallery_open: bool,
+    pub(super) custom_workbench_active: bool,
+    pub(super) viewport_hidden_for_workbench: bool,
+}
+
+impl CursorAutoHideEligibility {
+    pub(super) const fn is_eligible(self) -> bool {
+        if self.gallery_open || self.viewport_hidden_for_workbench {
+            return false;
+        }
+        if self.fullscreen {
+            return true;
+        }
+        !self.custom_workbench_active
+            && matches!(self.media_kind, Some(Kind::Video))
+            && self.video_actively_playing
+    }
+}
+
+/// Non-geometric blockers (window focus/visibility, overlays, menus, modals, floating panels,
+/// active drags, drops, focused inputs) that must immediately keep/restore cursor visibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CursorHideGuardState {
+    pub(super) window_active: bool,
+    pub(super) window_visible: bool,
+    pub(super) window_resizing: bool,
+    pub(super) has_top_overlay: bool,
+    pub(super) has_panel_confirmation: bool,
+    pub(super) has_floating_panel_overlay: bool,
+    pub(super) dir_popup_open: bool,
+    pub(super) edge_hover_dwell_pending: bool,
+    pub(super) active_pointer_drag: bool,
+    pub(super) pending_win_drag: bool,
+    pub(super) active_file_or_url_drop: bool,
+    pub(super) any_input_focused: bool,
+    pub(super) source_tab_dropdown_open: bool,
+}
+
+impl CursorHideGuardState {
+    pub(super) const fn allows_hide(self) -> bool {
+        self.window_active
+            && self.window_visible
+            && !self.window_resizing
+            && !self.has_top_overlay
+            && !self.has_panel_confirmation
+            && !self.has_floating_panel_overlay
+            && !self.dir_popup_open
+            && !self.edge_hover_dwell_pending
+            && !self.active_pointer_drag
+            && !self.pending_win_drag
+            && !self.active_file_or_url_drop
+            && !self.any_input_focused
+            && !self.source_tab_dropdown_open
+    }
+
+    /// Transient OS/gesture blockers that may finish without a dedicated wake callback
+    /// keep a lightweight poll while the window stays active and visible.
+    pub(super) const fn should_poll_while_blocked(self) -> bool {
+        self.window_active
+            && self.window_visible
+            && (self.window_resizing
+                || self.edge_hover_dwell_pending
+                || self.active_file_or_url_drop)
+            && !self.has_top_overlay
+            && !self.has_panel_confirmation
+            && !self.has_floating_panel_overlay
+            && !self.dir_popup_open
+            && !self.active_pointer_drag
+            && !self.pending_win_drag
+            && !self.any_input_focused
+            && !self.source_tab_dropdown_open
+    }
+}
+
+/// Geometric & chrome-hover state describing whether the pointer is resting in a safe
+/// hideable area (inside the window and, when windowed, inside `#video` away from outer
+/// resize borders, docked/overlay titlebar, docked/overlay dock, sidebars, and cards).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CursorPointerZoneInput {
+    pub(super) fullscreen: bool,
+    pub(super) normal_window: bool,
+    pub(super) pointer_inside_window: bool,
+    pub(super) pointer_pos: Option<Point<Pixels>>,
+    pub(super) viewport_size: Size<Pixels>,
+    /// Measured `#video` viewport rect (`[x, y, w, h]`) excluding docked titlebar,
+    /// flow-docked bottom dock, and docked panels + their resize dividers.
+    pub(super) video_rect: Option<[f64; 4]>,
+    pub(super) titlebar_hover: bool,
+    pub(super) show_overlay_titlebar: bool,
+    pub(super) over_dock: bool,
+    pub(super) holding_overlay_dock: bool,
+    pub(super) over_filmstrip: bool,
+    pub(super) over_info: bool,
+}
+
+/// Returns whether the pointer position is in a safe hideable zone (never over interactive
+/// chrome, titlebar, dock, sidebar, panels, or windowed resize edges).
+pub(super) fn pointer_allows_cursor_hide(input: CursorPointerZoneInput) -> bool {
+    if !input.pointer_inside_window {
+        return false;
+    }
+    if input.show_overlay_titlebar
+        || input.over_dock
+        || input.holding_overlay_dock
+        || input.over_filmstrip
+        || input.over_info
+    {
+        return false;
+    }
+    if input.fullscreen {
+        return true;
+    }
+    if input.titlebar_hover {
+        return false;
+    }
+    let Some(pos) = input.pointer_pos else {
+        return false;
+    };
+    let x = f32::from(pos.x);
+    let y = f32::from(pos.y);
+    if !x.is_finite() || !y.is_finite() {
+        return false;
+    }
+    let Some([vx, vy, vw, vh]) = input.video_rect else {
+        return false;
+    };
+    if !vx.is_finite()
+        || !vy.is_finite()
+        || !vw.is_finite()
+        || !vh.is_finite()
+        || vw <= 0.0
+        || vh <= 0.0
+    {
+        return false;
+    }
+    let px = f64::from(x);
+    let py = f64::from(y);
+    if px < vx || px >= vx + vw || py < vy || py >= vy + vh {
+        return false;
+    }
+    if input.normal_window {
+        let vp_w = f32::from(input.viewport_size.width);
+        let vp_h = f32::from(input.viewport_size.height);
+        let margin = WINDOW_RESIZE_EDGE_MARGIN;
+        if !vp_w.is_finite()
+            || !vp_h.is_finite()
+            || vp_w <= margin * 2.0
+            || vp_h <= margin * 2.0
+            || x < margin
+            || x >= vp_w - margin
+            || y < margin
+            || y >= vp_h - margin
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CursorHideStep {
+    /// Cursor must be visible immediately and no cursor timer poll is needed.
+    EnsureVisibleStop,
+    /// Cursor must be visible immediately (resetting idle activity), then re-check after `Duration`.
+    EnsureVisibleAndPoll(Duration),
+    /// Cursor stays visible; re-check after `Duration` (remaining delay or pointer-hold poll).
+    KeepVisibleAndPoll { wait: Duration, refresh_idle: bool },
+    /// Idle delay elapsed in an allowed zone: transition cursor to hidden and guard-poll.
+    HideCursorAndPoll(Duration),
+    /// Cursor remains hidden and valid; continue guard polling.
+    KeepHiddenAndPoll(Duration),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CursorAutoHideStepInput {
+    pub(super) cursor_visible: bool,
+    pub(super) eligible: bool,
+    pub(super) guard: CursorHideGuardState,
+    pub(super) pointer_zone: CursorPointerZoneInput,
+    /// Only evaluated when `!cursor_visible`: true if a live platform pointer probe observed
+    /// movement beyond the wake threshold without a GPUI `MouseMoveEvent`.
+    pub(super) live_pointer_moved: bool,
+    pub(super) idle_elapsed: Duration,
+    pub(super) hide_delay: Duration,
+}
+
+/// Single-source-of-truth state transition for cursor auto-hide polling in both fullscreen
+/// and windowed modes.
+pub(super) fn step_cursor_auto_hide(input: CursorAutoHideStepInput) -> CursorHideStep {
+    if !input.eligible {
+        return CursorHideStep::EnsureVisibleStop;
+    }
+    if !input.guard.allows_hide() {
+        return if input.guard.should_poll_while_blocked() {
+            CursorHideStep::EnsureVisibleAndPoll(CURSOR_HELD_BY_POINTER_POLL)
+        } else {
+            CursorHideStep::EnsureVisibleStop
+        };
+    }
+    if !input.pointer_zone.pointer_inside_window {
+        return CursorHideStep::EnsureVisibleStop;
+    }
+    if !pointer_allows_cursor_hide(input.pointer_zone) {
+        return if !input.cursor_visible {
+            CursorHideStep::EnsureVisibleAndPoll(CURSOR_HELD_BY_POINTER_POLL)
+        } else {
+            CursorHideStep::KeepVisibleAndPoll {
+                wait: CURSOR_HELD_BY_POINTER_POLL,
+                refresh_idle: true,
+            }
+        };
+    }
+    if !input.cursor_visible {
+        if input.live_pointer_moved {
+            CursorHideStep::EnsureVisibleAndPoll(input.hide_delay)
+        } else {
+            CursorHideStep::KeepHiddenAndPoll(HIDDEN_CURSOR_GUARD_POLL)
+        }
+    } else if input.idle_elapsed < input.hide_delay {
+        CursorHideStep::KeepVisibleAndPoll {
+            wait: input.hide_delay - input.idle_elapsed,
+            refresh_idle: false,
+        }
+    } else {
+        CursorHideStep::HideCursorAndPoll(HIDDEN_CURSOR_GUARD_POLL)
+    }
+}
+
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(super) struct PluginButtonProbe {
     pub(super) plugin_id: String,
@@ -773,6 +1020,8 @@ pub(super) struct WindowChromeState {
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(in crate::ui) synth_pointer_active: bool,
     pub(super) pending_focus_reconcile: bool,
+    pub(in crate::ui) floating_panel_overlay_mounted: Cell<bool>,
+    pub(in crate::ui) panel_confirmation_mounted: Cell<bool>,
     pub(in crate::ui) last_viewport_w: f32,
     pub(in crate::ui) last_viewport_h: f32,
 }
@@ -821,9 +1070,16 @@ impl WindowChromeState {
             #[cfg(any(debug_assertions, feature = "devtools"))]
             synth_pointer_active: false,
             pending_focus_reconcile: false,
+            floating_panel_overlay_mounted: Cell::new(false),
+            panel_confirmation_mounted: Cell::new(false),
             last_viewport_w,
             last_viewport_h,
         }
+    }
+
+    /// Returns `true` while a chrome/cursor auto-hide polling task is actively scheduled.
+    pub(in crate::ui) fn is_hide_armed(&self) -> bool {
+        self.hide_armed && self.hide_task.is_some()
     }
 
     /// Disarms the chrome/cursor auto-hide polling task and invalidates any in-flight tick.
@@ -921,10 +1177,146 @@ impl WindowShell {
             || self.plugin_ui.active_slider_drag.is_some()
     }
 
-    /// True when the mouse cursor should remain visible (always visible when windowed,
-    /// and independently tracked from the bottom dock in fullscreen).
+    /// Returns whether the current window and media playback state allows cursor auto-hide.
+    pub(in crate::ui) fn cursor_auto_hide_eligible(&self) -> bool {
+        let view = self.playback_view();
+        CursorAutoHideEligibility {
+            fullscreen: self.is_fullscreen(),
+            media_kind: view.kind(),
+            video_actively_playing: view.kind() == Some(Kind::Video)
+                && view.is_actively_playing()
+                && !view.is_failed()
+                && !self.media_load_pending(),
+            gallery_open: self.gallery_open(),
+            custom_workbench_active: self.app.active_custom_workbench().is_some(),
+            viewport_hidden_for_workbench: self.active().is_hidden_for_workbench(),
+        }
+        .is_eligible()
+    }
+
+    /// True when the mouse cursor should remain visible (either auto-hide is ineligible
+    /// for the current window/playback state, or the idle delay has not hidden it).
     pub(in crate::ui) fn cursor_shown(&self) -> bool {
-        !self.is_fullscreen() || self.chrome.cursor_visible
+        !self.cursor_auto_hide_eligible() || self.chrome.cursor_visible
+    }
+
+    pub(super) fn cursor_hide_guard_state(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> CursorHideGuardState {
+        CursorHideGuardState {
+            window_active: window.is_window_active(),
+            window_visible: window.is_visible(),
+            window_resizing: platform::is_window_resizing(window),
+            has_top_overlay: self.top_overlay_layer().is_some(),
+            has_panel_confirmation: self.chrome.panel_confirmation_mounted.get(),
+            has_floating_panel_overlay: self.chrome.floating_panel_overlay_mounted.get(),
+            dir_popup_open: self.overlays.dir_popup.is_open(),
+            edge_hover_dwell_pending: self.chrome.edge_hover_dwell.is_pending(),
+            active_pointer_drag: self.active_pointer_drag().is_some(),
+            pending_win_drag: self.active().pending_win_drag_origin.is_some(),
+            active_file_or_url_drop: cx.has_active_drag() || self.url_drop_hover,
+            any_input_focused: self.text_inputs.is_any_focused(window),
+            source_tab_dropdown_open: self.catalog_ui.source_tab_dropdown_open,
+        }
+    }
+
+    pub(super) fn pointer_is_inside_window(&self, window: &Window) -> bool {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let synth = self.chrome.synth_pointer_active;
+        #[cfg(not(any(debug_assertions, feature = "devtools")))]
+        let synth = false;
+        synth || platform::is_cursor_inside_window(window)
+    }
+
+    pub(super) fn live_pointer_position(
+        &self,
+        window: &Window,
+        pointer_inside: bool,
+    ) -> Option<Point<Pixels>> {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        if self.chrome.synth_pointer_active {
+            return self.chrome.mouse_pos;
+        }
+        if !pointer_inside {
+            return None;
+        }
+        Some(window.mouse_position())
+    }
+
+    pub(super) fn cursor_pointer_zone(
+        &self,
+        window: &Window,
+        cx: &App,
+        pointer_inside: bool,
+        pointer_pos: Option<Point<Pixels>>,
+    ) -> CursorPointerZoneInput {
+        let over_dock = match (pointer_pos, self.chrome.probes.dock_bounds.get()) {
+            (Some(p), Some(b)) => b.contains(&p),
+            _ => false,
+        };
+        let over_filmstrip = match (pointer_pos, self.chrome.probes.filmstrip_bounds.get()) {
+            (Some(p), Some(b)) => b.contains(&p),
+            _ => false,
+        };
+        let over_info = self.overlays.info_open
+            && match (pointer_pos, self.chrome.probes.info_bounds.get()) {
+                (Some(p), Some(b)) => b.contains(&p),
+                _ => false,
+            };
+        let holding_overlay_dock = self.chrome.dock_revealed
+            && !self.dock_is_flow_docked()
+            && !self.has_blocking_overlay()
+            && pointer_pos.is_some_and(|pos| {
+                self.pointer_in_dock_reveal_zone(pos, window.viewport_size(), ThemeTokens::of(cx))
+            });
+        CursorPointerZoneInput {
+            fullscreen: self.is_fullscreen(),
+            normal_window: is_normal_window(window),
+            pointer_inside_window: pointer_inside,
+            pointer_pos,
+            viewport_size: window.viewport_size(),
+            video_rect: self.active().probe.get().rect.map(|r| r.0),
+            titlebar_hover: self.chrome.titlebar_hover,
+            show_overlay_titlebar: self.show_overlay_titlebar(),
+            over_dock,
+            holding_overlay_dock,
+            over_filmstrip,
+            over_info,
+        }
+    }
+
+    /// Single-source-of-truth decision for whether the OS cursor should currently be hidden.
+    /// Used identically by `IrisWindow::render` and layout-reconciliation guards.
+    pub(in crate::ui) fn should_hide_os_cursor(&self, window: &Window, cx: &App) -> bool {
+        if self.cursor_shown() {
+            return false;
+        }
+        // Always verify live OS cursor containment before hiding the real system cursor.
+        let pointer_inside = platform::is_cursor_inside_window(window);
+        if !pointer_inside {
+            return false;
+        }
+        if !self.cursor_hide_guard_state(window, cx).allows_hide() {
+            return false;
+        }
+        let pointer_pos = self.live_pointer_position(window, pointer_inside);
+        pointer_allows_cursor_hide(self.cursor_pointer_zone(
+            window,
+            cx,
+            pointer_inside,
+            pointer_pos,
+        ))
+    }
+
+    pub(super) fn pointer_in_cursor_hide_zone(
+        &self,
+        pos: Point<Pixels>,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        pointer_allows_cursor_hide(self.cursor_pointer_zone(window, cx, true, Some(pos)))
     }
 
     /// True when the fullscreen filename chip at the top corner should be rendered
@@ -1496,6 +1888,7 @@ impl WindowShell {
         self.chrome.dock_revealed = false;
         self.chrome.dock_revealed =
             fs && !self.has_blocking_overlay() && self.pointer_in_dock_reveal_zone(pos, vp, t);
+        self.sync_cursor_hidden(false);
         self.chrome.cursor_visible = true;
         let now = Instant::now();
         self.chrome.last_cursor_activity = now;
@@ -1557,6 +1950,9 @@ impl WindowShell {
         self.chrome.last_cursor_activity = Instant::now();
         let revealed = !std::mem::replace(&mut self.chrome.dock_revealed, true);
         let woke = !std::mem::replace(&mut self.chrome.cursor_visible, true);
+        if woke || self.cursor_hidden {
+            self.sync_cursor_hidden(false);
+        }
         if revealed {
             self.sync_viewport_effects(cx);
         }
@@ -1613,19 +2009,44 @@ impl WindowShell {
         .detach();
     }
 
-    /// Wakes the fullscreen mouse cursor without popping up the bottom dock, and ensures
-    /// the auto-hide / window-edge exit loop is armed if needed.
-    pub(in crate::ui) fn wake_cursor(&mut self, cx: &mut Context<Self>) {
+    /// Immediately restores OS and UI cursor visibility without re-arming cursor auto-hide.
+    pub(in crate::ui) fn restore_cursor_immediately(&mut self, cx: &mut Context<Self>) {
         self.chrome.last_cursor_activity = Instant::now();
-        if self.is_fullscreen() && !self.chrome.cursor_visible {
-            self.chrome.cursor_visible = true;
+        let was_hidden = !std::mem::replace(&mut self.chrome.cursor_visible, true);
+        if was_hidden || self.cursor_hidden {
+            self.sync_cursor_hidden(false);
+        }
+        if was_hidden {
             self.notify_ui(cx);
         }
+    }
+
+    /// Reconciles cursor visibility & auto-hide timer across playback eligibility transitions
+    /// (e.g. pause/EOF/switching away from video restores immediately; starting/resuming video
+    /// resets the idle countdown and arms auto-hide).
+    pub(in crate::ui) fn reconcile_cursor_auto_hide(
+        &mut self,
+        was_eligible: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let now_eligible = self.cursor_auto_hide_eligible();
+        if !now_eligible {
+            self.restore_cursor_immediately(cx);
+        } else if !was_eligible {
+            self.chrome.last_cursor_activity = Instant::now();
+            self.arm_chrome_hide(cx);
+        }
+    }
+
+    /// Wakes the mouse cursor without popping up the bottom dock, and ensures
+    /// the auto-hide / window-edge exit loop is armed if needed.
+    pub(in crate::ui) fn wake_cursor(&mut self, cx: &mut Context<Self>) {
+        self.restore_cursor_immediately(cx);
         self.arm_chrome_hide(cx);
     }
 
     /// Schedules immediate hover-bar reconciliation when either hover bottom bar is visible
-    /// (never reveals a hidden bar), while also waking the fullscreen cursor.
+    /// (never reveals a hidden bar), while also waking the mouse cursor.
     pub(in crate::ui) fn touch_dock_if_visible(&mut self, cx: &mut Context<Self>) {
         if self.chrome.dock_revealed {
             self.schedule_reconcile_dock_hover(cx);
@@ -1637,7 +2058,7 @@ impl WindowShell {
         should_poll_titlebar_hover(self.shell_presentation(), self.chrome.titlebar_hover)
     }
 
-    pub(super) fn arm_chrome_hide(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn arm_chrome_hide(&mut self, cx: &mut Context<Self>) {
         let dock_pinned = !self.is_fullscreen()
             && self.effective_shell_config().timeline_visibility
                 == iris_core::settings::TimelineVisibility::Always;
@@ -1654,7 +2075,9 @@ impl WindowShell {
         if self.titlebar_hover_poll_active() || self.overlays.dir_popup == DirectoryPopup::Hover {
             want(Duration::from_millis(120));
         }
-        if self.is_fullscreen() && self.chrome.cursor_visible {
+        if !self.chrome.cursor_visible {
+            want(HIDDEN_CURSOR_GUARD_POLL);
+        } else if self.cursor_auto_hide_eligible() {
             let delay = Duration::from_millis(self.settings().fullscreen_hide_ms);
             let remaining = delay.saturating_sub(self.chrome.last_cursor_activity.elapsed());
             want(remaining);
@@ -1707,12 +2130,13 @@ impl WindowShell {
 
     fn hide_check(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Duration> {
         // Activation changes can race the polling task and do not always
-        // deliver a pointer-exit event. Never auto-hide fullscreen chrome while this
+        // deliver a pointer-exit event. Never auto-hide chrome/cursor while this
         // window is inactive. The activation observer restores the visible state and
         // native cursor before the next active frame.
         if !window.is_window_active() {
             let changed = std::mem::take(&mut self.chrome.titlebar_hover)
                 || !std::mem::replace(&mut self.chrome.cursor_visible, true);
+            self.sync_cursor_hidden(false);
             self.chrome.cancel_chrome_hide();
             self.chrome.cancel_edge_hover_dwell();
             if changed {
@@ -1721,22 +2145,6 @@ impl WindowShell {
             return None;
         }
         self.reconcile_pointer_inside_window(window, cx);
-        let over_dock = match (self.chrome.mouse_pos, self.chrome.probes.dock_bounds.get()) {
-            (Some(p), Some(b)) => b.contains(&p),
-            _ => false,
-        };
-        let over_filmstrip = match (
-            self.chrome.mouse_pos,
-            self.chrome.probes.filmstrip_bounds.get(),
-        ) {
-            (Some(p), Some(b)) => b.contains(&p),
-            _ => false,
-        };
-        let over_info = self.overlays.info_open
-            && match (self.chrome.mouse_pos, self.chrome.probes.info_bounds.get()) {
-                (Some(p), Some(b)) => b.contains(&p),
-                _ => false,
-            };
         let hide_ms = self.settings().fullscreen_hide_ms;
         debug_assert!(
             (iris_core::settings::MIN_FULLSCREEN_HIDE_MS
@@ -1766,32 +2174,49 @@ impl WindowShell {
             }
         }
 
-        // Fullscreen cursor auto-hide stays on `fullscreen_hide_ms` timer.
-        if self.is_fullscreen() && self.chrome.cursor_visible {
-            let cursor_held_by_interaction = self.has_blocking_overlay()
-                || self.overlays.dir_popup.is_open()
-                || self.panels.drag.is_some()
-                || self.chrome.scrub.seeking
-                || self.chrome.scrub.dragging_volume
-                || self.chrome.scrub.scrollbar_drag.is_some()
-                || self.plugin_ui.active_slider_drag.is_some();
-            let cursor_held_by_pointer =
-                self.show_overlay_titlebar() || over_dock || over_filmstrip || over_info;
-            if cursor_held_by_interaction {
-                // Re-armed explicitly when the overlay, sidebar popup, or drag ends.
-            } else if cursor_held_by_pointer {
-                schedule(Duration::from_millis(250));
-            } else {
-                let idle = self.chrome.last_cursor_activity.elapsed();
-                if idle < delay {
-                    schedule(delay - idle);
-                } else {
-                    self.chrome.cursor_visible = false;
-                    if let Some(pos) = self.chrome.mouse_pos {
-                        self.chrome.last_pointer_pos = Some(pos);
-                    }
-                    self.notify_ui(cx);
+        // Cursor auto-hide (fullscreen and windowed active video playback) shares one
+        // pure state machine and honors `fullscreen_hide_ms`.
+        let pointer_inside = self.pointer_is_inside_window(window);
+        let pointer_pos = self.live_pointer_position(window, pointer_inside);
+        let pointer_zone = self.cursor_pointer_zone(window, cx, pointer_inside, pointer_pos);
+        let live_pointer_moved = !self.chrome.cursor_visible
+            && pointer_pos
+                .is_some_and(|pos| should_wake_chrome(self.chrome.last_pointer_pos, pos, false));
+        match step_cursor_auto_hide(CursorAutoHideStepInput {
+            cursor_visible: self.chrome.cursor_visible,
+            eligible: self.cursor_auto_hide_eligible(),
+            guard: self.cursor_hide_guard_state(window, cx),
+            pointer_zone,
+            live_pointer_moved,
+            idle_elapsed: self.chrome.last_cursor_activity.elapsed(),
+            hide_delay: delay,
+        }) {
+            CursorHideStep::EnsureVisibleStop => {
+                self.restore_cursor_immediately(cx);
+            }
+            CursorHideStep::EnsureVisibleAndPoll(wait) => {
+                self.restore_cursor_immediately(cx);
+                if live_pointer_moved {
+                    self.chrome.last_pointer_pos = pointer_pos;
                 }
+                schedule(wait);
+            }
+            CursorHideStep::KeepVisibleAndPoll { wait, refresh_idle } => {
+                if refresh_idle {
+                    self.chrome.last_cursor_activity = Instant::now();
+                }
+                schedule(wait);
+            }
+            CursorHideStep::HideCursorAndPoll(wait) => {
+                self.chrome.cursor_visible = false;
+                if let Some(pos) = pointer_pos {
+                    self.chrome.last_pointer_pos = Some(pos);
+                }
+                self.notify_ui(cx);
+                schedule(wait);
+            }
+            CursorHideStep::KeepHiddenAndPoll(wait) => {
+                schedule(wait);
             }
         }
 
@@ -1974,18 +2399,39 @@ fn should_wake_chrome(last: Option<Point<Pixels>>, current: Point<Pixels>, press
     pressed || last.is_none_or(|prev| pointer_distance(prev, current) >= FULLSCREEN_WAKE_DISTANCE)
 }
 
+/// Returns whether a pointer move should wake/refresh cursor visibility:
+/// - Fullscreen keeps the 2 logical-pixel wake deadband so micro-jitter never wakes cursor/chrome.
+/// - Windowed wakes immediately on any non-zero move while still ignoring exact zero-distance
+///   synthetic `WM_MOUSEMOVE` events emitted during repaints or `ShowCursor` transitions.
+pub(super) fn should_wake_cursor(
+    fullscreen: bool,
+    last: Option<Point<Pixels>>,
+    current: Point<Pixels>,
+    pressed: bool,
+) -> bool {
+    if fullscreen {
+        should_wake_chrome(last, current, pressed)
+    } else {
+        pressed || last.is_none_or(|prev| pointer_distance(prev, current) > 0.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::{Bounds, px};
     use iris_core::settings::Side;
 
     use super::{
-        DOCK_REVEAL_MARGIN, DirectoryEdgeHoverEligibility, DirectoryEdgeHoverMode,
-        DirectoryHoverAction, DirectoryPopup, DirectoryZone, DockRevealZoneInput, EdgeHoverDwell,
-        FULLSCREEN_DIRECTORY_EDGE_W, FeedbackState, NormalWindowResizePlan, RenderThrottleState,
+        CURSOR_HELD_BY_POINTER_POLL, CursorAutoHideEligibility, CursorAutoHideStepInput,
+        CursorHideGuardState, CursorHideStep, CursorPointerZoneInput, DOCK_REVEAL_MARGIN,
+        DirectoryEdgeHoverEligibility, DirectoryEdgeHoverMode, DirectoryHoverAction,
+        DirectoryPopup, DirectoryZone, DockRevealZoneInput, EdgeHoverDwell,
+        FULLSCREEN_DIRECTORY_EDGE_W, FeedbackState, HIDDEN_CURSOR_GUARD_POLL,
+        NormalWindowResizePlan, RenderThrottleState, WINDOW_RESIZE_EDGE_MARGIN,
         WINDOWED_DIRECTORY_EDGE_W, WINDOWED_EDGE_HOVER_DWELL, display_work_bounds,
-        finish_directory_hover_dwell, plan_normal_window_resize, pointer_in_dock_reveal_zone,
-        should_restart_chrome_hide_timer, should_wake_chrome, step_directory_hover,
+        finish_directory_hover_dwell, plan_normal_window_resize, pointer_allows_cursor_hide,
+        pointer_in_dock_reveal_zone, should_restart_chrome_hide_timer, should_wake_chrome,
+        should_wake_cursor, step_cursor_auto_hide, step_directory_hover,
     };
 
     #[test]
@@ -2748,5 +3194,493 @@ mod tests {
             Duration::from_secs(2),
             now,
         ));
+    }
+
+    fn base_cursor_guard() -> CursorHideGuardState {
+        CursorHideGuardState {
+            window_active: true,
+            window_visible: true,
+            window_resizing: false,
+            has_top_overlay: false,
+            has_panel_confirmation: false,
+            has_floating_panel_overlay: false,
+            dir_popup_open: false,
+            edge_hover_dwell_pending: false,
+            active_pointer_drag: false,
+            pending_win_drag: false,
+            active_file_or_url_drop: false,
+            any_input_focused: false,
+            source_tab_dropdown_open: false,
+        }
+    }
+
+    fn base_windowed_pointer_zone(x: f32, y: f32) -> CursorPointerZoneInput {
+        CursorPointerZoneInput {
+            fullscreen: false,
+            normal_window: true,
+            pointer_inside_window: true,
+            pointer_pos: Some(gpui::point(px(x), px(y))),
+            viewport_size: gpui::size(px(1280.), px(720.)),
+            // Standard docked titlebar (32px) + flow-docked bottom bar (56px)
+            video_rect: Some([0., 32., 1280., 632.]),
+            titlebar_hover: false,
+            show_overlay_titlebar: false,
+            over_dock: false,
+            holding_overlay_dock: false,
+            over_filmstrip: false,
+            over_info: false,
+        }
+    }
+
+    #[test]
+    fn cursor_auto_hide_eligibility_gates_windowed_to_active_video_and_preserves_fullscreen() {
+        use iris_core::library::Kind;
+
+        // Windowed mode: ONLY actively playing Video outside gallery/workbench is eligible.
+        assert!(
+            CursorAutoHideEligibility {
+                fullscreen: false,
+                media_kind: Some(Kind::Video),
+                video_actively_playing: true,
+                gallery_open: false,
+                custom_workbench_active: false,
+                viewport_hidden_for_workbench: false,
+            }
+            .is_eligible()
+        );
+        for ineligible in [
+            // Paused / ended / loading / failed video
+            CursorAutoHideEligibility {
+                fullscreen: false,
+                media_kind: Some(Kind::Video),
+                video_actively_playing: false,
+                gallery_open: false,
+                custom_workbench_active: false,
+                viewport_hidden_for_workbench: false,
+            },
+            // Photo, Audio, Idle
+            CursorAutoHideEligibility {
+                fullscreen: false,
+                media_kind: Some(Kind::Photo),
+                video_actively_playing: false,
+                gallery_open: false,
+                custom_workbench_active: false,
+                viewport_hidden_for_workbench: false,
+            },
+            CursorAutoHideEligibility {
+                fullscreen: false,
+                media_kind: Some(Kind::Audio),
+                video_actively_playing: false,
+                gallery_open: false,
+                custom_workbench_active: false,
+                viewport_hidden_for_workbench: false,
+            },
+            CursorAutoHideEligibility {
+                fullscreen: false,
+                media_kind: None,
+                video_actively_playing: false,
+                gallery_open: false,
+                custom_workbench_active: false,
+                viewport_hidden_for_workbench: false,
+            },
+            // Gallery / custom workbench / hidden workbench viewport
+            CursorAutoHideEligibility {
+                fullscreen: false,
+                media_kind: Some(Kind::Video),
+                video_actively_playing: true,
+                gallery_open: true,
+                custom_workbench_active: false,
+                viewport_hidden_for_workbench: false,
+            },
+            CursorAutoHideEligibility {
+                fullscreen: false,
+                media_kind: Some(Kind::Video),
+                video_actively_playing: true,
+                gallery_open: false,
+                custom_workbench_active: true,
+                viewport_hidden_for_workbench: false,
+            },
+            CursorAutoHideEligibility {
+                fullscreen: false,
+                media_kind: Some(Kind::Video),
+                video_actively_playing: true,
+                gallery_open: false,
+                custom_workbench_active: false,
+                viewport_hidden_for_workbench: true,
+            },
+        ] {
+            assert!(!ineligible.is_eligible(), "{ineligible:?}");
+        }
+
+        // Fullscreen mode: eligible across media kinds & paused state, except gallery/hidden viewport.
+        for (media_kind, playing) in [
+            (Some(Kind::Video), true),
+            (Some(Kind::Video), false),
+            (Some(Kind::Photo), false),
+            (Some(Kind::Audio), false),
+            (None, false),
+        ] {
+            assert!(
+                CursorAutoHideEligibility {
+                    fullscreen: true,
+                    media_kind,
+                    video_actively_playing: playing,
+                    gallery_open: false,
+                    custom_workbench_active: false,
+                    viewport_hidden_for_workbench: false,
+                }
+                .is_eligible()
+            );
+        }
+        assert!(
+            !CursorAutoHideEligibility {
+                fullscreen: true,
+                media_kind: Some(Kind::Photo),
+                video_actively_playing: false,
+                gallery_open: true,
+                custom_workbench_active: false,
+                viewport_hidden_for_workbench: false,
+            }
+            .is_eligible()
+        );
+        assert!(
+            !CursorAutoHideEligibility {
+                fullscreen: true,
+                media_kind: Some(Kind::Video),
+                video_actively_playing: true,
+                gallery_open: false,
+                custom_workbench_active: true,
+                viewport_hidden_for_workbench: true,
+            }
+            .is_eligible()
+        );
+    }
+
+    #[test]
+    fn cursor_hide_guards_block_every_overlay_focus_loss_drag_and_drop_state() {
+        let ok = base_cursor_guard();
+        assert!(ok.allows_hide());
+        assert!(!ok.should_poll_while_blocked());
+
+        // Non-polling blockers (explicitly re-armed on dismissal/activation).
+        for blocked in [
+            CursorHideGuardState {
+                window_active: false,
+                ..ok
+            },
+            CursorHideGuardState {
+                window_visible: false,
+                ..ok
+            },
+            CursorHideGuardState {
+                has_top_overlay: true,
+                ..ok
+            },
+            CursorHideGuardState {
+                has_panel_confirmation: true,
+                ..ok
+            },
+            CursorHideGuardState {
+                has_floating_panel_overlay: true,
+                ..ok
+            },
+            CursorHideGuardState {
+                dir_popup_open: true,
+                ..ok
+            },
+            CursorHideGuardState {
+                active_pointer_drag: true,
+                ..ok
+            },
+            CursorHideGuardState {
+                pending_win_drag: true,
+                ..ok
+            },
+            CursorHideGuardState {
+                any_input_focused: true,
+                ..ok
+            },
+            CursorHideGuardState {
+                source_tab_dropdown_open: true,
+                ..ok
+            },
+        ] {
+            assert!(!blocked.allows_hide(), "{blocked:?}");
+            assert!(!blocked.should_poll_while_blocked(), "{blocked:?}");
+        }
+
+        // Transient OS/gesture blockers keep polling while the window stays active & visible.
+        for transient in [
+            CursorHideGuardState {
+                window_resizing: true,
+                ..ok
+            },
+            CursorHideGuardState {
+                edge_hover_dwell_pending: true,
+                ..ok
+            },
+            CursorHideGuardState {
+                active_file_or_url_drop: true,
+                ..ok
+            },
+        ] {
+            assert!(!transient.allows_hide(), "{transient:?}");
+            assert!(transient.should_poll_while_blocked(), "{transient:?}");
+        }
+    }
+
+    #[test]
+    fn pointer_allows_cursor_hide_protects_chrome_sidebar_and_resize_edges() {
+        // Center of `#video` in windowed mode is allowed.
+        assert!(pointer_allows_cursor_hide(base_windowed_pointer_zone(
+            640., 360.
+        )));
+
+        // Outside window or unknown pointer/video rect is never allowed.
+        assert!(!pointer_allows_cursor_hide(CursorPointerZoneInput {
+            pointer_inside_window: false,
+            ..base_windowed_pointer_zone(640., 360.)
+        }));
+        assert!(!pointer_allows_cursor_hide(CursorPointerZoneInput {
+            pointer_pos: None,
+            ..base_windowed_pointer_zone(640., 360.)
+        }));
+        assert!(!pointer_allows_cursor_hide(CursorPointerZoneInput {
+            video_rect: None,
+            ..base_windowed_pointer_zone(640., 360.)
+        }));
+
+        // Docked titlebar (y < 32), docked bottom bar (y >= 664), and docked sidebar (x < 280).
+        assert!(!pointer_allows_cursor_hide(base_windowed_pointer_zone(
+            640., 16.
+        )));
+        assert!(!pointer_allows_cursor_hide(base_windowed_pointer_zone(
+            640., 680.
+        )));
+        let with_left_sidebar = CursorPointerZoneInput {
+            video_rect: Some([280., 32., 1000., 632.]),
+            ..base_windowed_pointer_zone(278., 360.)
+        };
+        assert!(!pointer_allows_cursor_hide(with_left_sidebar));
+        assert!(pointer_allows_cursor_hide(CursorPointerZoneInput {
+            pointer_pos: Some(gpui::point(px(280.), px(360.))),
+            ..with_left_sidebar
+        }));
+
+        // Normal windowed outer resize borders (8px margin on all four edges) stay visible.
+        let frameless = |x: f32, y: f32, normal_window: bool| CursorPointerZoneInput {
+            normal_window,
+            video_rect: Some([0., 0., 1280., 720.]),
+            ..base_windowed_pointer_zone(x, y)
+        };
+        let edge = WINDOW_RESIZE_EDGE_MARGIN;
+        assert!(!pointer_allows_cursor_hide(frameless(
+            edge - 1.,
+            360.,
+            true
+        )));
+        assert!(!pointer_allows_cursor_hide(frameless(
+            1280. - edge,
+            360.,
+            true
+        )));
+        assert!(!pointer_allows_cursor_hide(frameless(
+            640.,
+            edge - 1.,
+            true
+        )));
+        assert!(!pointer_allows_cursor_hide(frameless(
+            640.,
+            720. - edge,
+            true
+        )));
+        assert!(pointer_allows_cursor_hide(frameless(edge, edge, true)));
+        // Maximized windows have no outer resize border, so inner edge coordinates allow hiding.
+        assert!(pointer_allows_cursor_hide(frameless(2., 360., false)));
+
+        // Interactive chrome hover flags protect both windowed and fullscreen.
+        for fullscreen in [false, true] {
+            let base = CursorPointerZoneInput {
+                fullscreen,
+                ..base_windowed_pointer_zone(640., 360.)
+            };
+            assert!(pointer_allows_cursor_hide(base));
+            for blocked in [
+                CursorPointerZoneInput {
+                    show_overlay_titlebar: true,
+                    ..base
+                },
+                CursorPointerZoneInput {
+                    over_dock: true,
+                    ..base
+                },
+                CursorPointerZoneInput {
+                    holding_overlay_dock: true,
+                    ..base
+                },
+                CursorPointerZoneInput {
+                    over_filmstrip: true,
+                    ..base
+                },
+                CursorPointerZoneInput {
+                    over_info: true,
+                    ..base
+                },
+            ] {
+                assert!(!pointer_allows_cursor_hide(blocked));
+            }
+        }
+        // Windowed titlebar hover protects the titlebar buffer even without an overlay titlebar.
+        assert!(!pointer_allows_cursor_hide(CursorPointerZoneInput {
+            titlebar_hover: true,
+            ..base_windowed_pointer_zone(640., 36.)
+        }));
+    }
+
+    #[test]
+    fn cursor_wake_threshold_is_immediate_when_windowed_and_2px_when_fullscreen() {
+        let origin = gpui::point(px(640.), px(360.));
+
+        // Exact zero-distance synthetic move never wakes in either mode unless pressed.
+        assert!(!should_wake_cursor(false, Some(origin), origin, false));
+        assert!(!should_wake_cursor(true, Some(origin), origin, false));
+        assert!(should_wake_cursor(false, Some(origin), origin, true));
+        assert!(should_wake_cursor(true, Some(origin), origin, true));
+
+        // 1px real movement wakes IMMEDIATELY in windowed mode, while fullscreen keeps 2px deadband.
+        let one_px = gpui::point(px(641.), px(360.));
+        assert!(should_wake_cursor(false, Some(origin), one_px, false));
+        assert!(!should_wake_cursor(true, Some(origin), one_px, false));
+
+        // 3px movement wakes both modes.
+        let three_px = gpui::point(px(643.), px(360.));
+        assert!(should_wake_cursor(false, Some(origin), three_px, false));
+        assert!(should_wake_cursor(true, Some(origin), three_px, false));
+
+        // Unknown previous position always wakes.
+        assert!(should_wake_cursor(false, None, origin, false));
+        assert!(should_wake_cursor(true, None, origin, false));
+    }
+
+    #[test]
+    fn step_cursor_auto_hide_handles_full_windowed_and_fullscreen_lifecycle() {
+        use std::time::Duration;
+
+        let delay = Duration::from_secs(2);
+        let mk = |fullscreen: bool,
+                  cursor_visible: bool,
+                  idle_ms: u64,
+                  zone: CursorPointerZoneInput| CursorAutoHideStepInput {
+            cursor_visible,
+            eligible: true,
+            guard: base_cursor_guard(),
+            pointer_zone: CursorPointerZoneInput { fullscreen, ..zone },
+            live_pointer_moved: false,
+            idle_elapsed: Duration::from_millis(idle_ms),
+            hide_delay: delay,
+        };
+
+        for fullscreen in [false, true] {
+            let center = base_windowed_pointer_zone(640., 360.);
+            // 1. Before delay elapses -> keep visible and sleep remaining time.
+            assert_eq!(
+                step_cursor_auto_hide(mk(fullscreen, true, 500, center)),
+                CursorHideStep::KeepVisibleAndPoll {
+                    wait: Duration::from_millis(1500),
+                    refresh_idle: false,
+                }
+            );
+            // 2. Once delay elapses -> hide cursor and switch to lightweight guard poll.
+            assert_eq!(
+                step_cursor_auto_hide(mk(fullscreen, true, 2000, center)),
+                CursorHideStep::HideCursorAndPoll(HIDDEN_CURSOR_GUARD_POLL)
+            );
+            // 3. While hidden & stationary inside allowed zone -> stay hidden with guard poll.
+            assert_eq!(
+                step_cursor_auto_hide(mk(fullscreen, false, 3000, center)),
+                CursorHideStep::KeepHiddenAndPoll(HIDDEN_CURSOR_GUARD_POLL)
+            );
+            // 4. Live OS probe detects movement -> immediately restore and restart delay.
+            assert_eq!(
+                step_cursor_auto_hide(CursorAutoHideStepInput {
+                    live_pointer_moved: true,
+                    ..mk(fullscreen, false, 3000, center)
+                }),
+                CursorHideStep::EnsureVisibleAndPoll(delay)
+            );
+            // 5. Pointer moves over dock/titlebar while hidden -> immediately restore & hold-poll.
+            let on_dock = CursorPointerZoneInput {
+                over_dock: true,
+                ..center
+            };
+            assert_eq!(
+                step_cursor_auto_hide(mk(fullscreen, false, 3000, on_dock)),
+                CursorHideStep::EnsureVisibleAndPoll(CURSOR_HELD_BY_POINTER_POLL)
+            );
+            // 6. Pointer resting over dock while visible -> stays visible, refreshes idle timer.
+            assert_eq!(
+                step_cursor_auto_hide(mk(fullscreen, true, 5000, on_dock)),
+                CursorHideStep::KeepVisibleAndPoll {
+                    wait: CURSOR_HELD_BY_POINTER_POLL,
+                    refresh_idle: true,
+                }
+            );
+            // 7. Pointer exits window -> restore immediately & stop background polling.
+            let outside = CursorPointerZoneInput {
+                pointer_inside_window: false,
+                ..center
+            };
+            assert_eq!(
+                step_cursor_auto_hide(mk(fullscreen, false, 3000, outside)),
+                CursorHideStep::EnsureVisibleStop
+            );
+            // 8. Leaving video playback / pausing (ineligible) -> restore immediately & stop.
+            assert_eq!(
+                step_cursor_auto_hide(CursorAutoHideStepInput {
+                    eligible: false,
+                    ..mk(fullscreen, false, 3000, center)
+                }),
+                CursorHideStep::EnsureVisibleStop
+            );
+            // 9. Opening an overlay or losing window focus -> restore immediately & stop.
+            assert_eq!(
+                step_cursor_auto_hide(CursorAutoHideStepInput {
+                    guard: CursorHideGuardState {
+                        has_top_overlay: true,
+                        ..base_cursor_guard()
+                    },
+                    ..mk(fullscreen, false, 3000, center)
+                }),
+                CursorHideStep::EnsureVisibleStop
+            );
+            assert_eq!(
+                step_cursor_auto_hide(CursorAutoHideStepInput {
+                    guard: CursorHideGuardState {
+                        window_active: false,
+                        ..base_cursor_guard()
+                    },
+                    ..mk(fullscreen, false, 3000, center)
+                }),
+                CursorHideStep::EnsureVisibleStop
+            );
+            // 10. Transient file drag / native resize -> restore immediately & keep polling.
+            assert_eq!(
+                step_cursor_auto_hide(CursorAutoHideStepInput {
+                    guard: CursorHideGuardState {
+                        active_file_or_url_drop: true,
+                        ..base_cursor_guard()
+                    },
+                    ..mk(fullscreen, false, 3000, center)
+                }),
+                CursorHideStep::EnsureVisibleAndPoll(CURSOR_HELD_BY_POINTER_POLL)
+            );
+        }
+
+        // Windowed-specific: moving onto outer resize edge while hidden restores immediately.
+        let resize_edge = base_windowed_pointer_zone(3., 360.);
+        assert_eq!(
+            step_cursor_auto_hide(mk(false, false, 3000, resize_edge)),
+            CursorHideStep::EnsureVisibleAndPoll(CURSOR_HELD_BY_POINTER_POLL)
+        );
     }
 }

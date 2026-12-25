@@ -296,6 +296,21 @@ pub fn route_open_request(
     }
 }
 
+/// Returns whether dropping media onto the current window with `occupancy` will open
+/// a new window rather than replacing media in the current window.
+///
+/// Delegates directly to [`route_open_request`] so UI drop-overlay copy can never
+/// diverge from actual `OpenOrigin::DropOnWindow` routing.
+pub fn drop_media_opens_new_window(occupancy: WindowOccupancy, single_window: bool) -> bool {
+    route_open_request(
+        OpenOrigin::DropOnWindow,
+        OpenBatchTarget::Media,
+        Some(0),
+        &[occupancy],
+        single_window,
+    ) == OpenRouteDecision::OpenNewWindow
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -304,7 +319,7 @@ mod tests {
 
     use super::{
         OpenBatchTarget, OpenOrigin, OpenRouteDecision, WindowOccupancy, classify_open_paths,
-        route_open_request,
+        drop_media_opens_new_window, route_open_request,
     };
 
     #[test]
@@ -823,5 +838,53 @@ mod tests {
             ),
             OpenRouteDecision::ReviewPluginPackage(0)
         );
+    }
+
+    #[test]
+    fn drop_media_opens_new_window_matches_drop_routing_for_all_occupancies() {
+        let all_occupancies = [
+            WindowOccupancy::Idle,
+            WindowOccupancy::Failed,
+            WindowOccupancy::Photo,
+            WindowOccupancy::AudioPaused,
+            WindowOccupancy::AudioPlaying,
+            WindowOccupancy::Video,
+            WindowOccupancy::Loading,
+        ];
+
+        for occ in all_occupancies {
+            // Single-window mode always drops into the current window, never a new window.
+            assert!(
+                !drop_media_opens_new_window(occ, true),
+                "single_window=true should never open a new window for {occ:?}"
+            );
+            assert_eq!(
+                drop_media_opens_new_window(occ, true),
+                route_open_request(
+                    OpenOrigin::DropOnWindow,
+                    OpenBatchTarget::Media,
+                    Some(0),
+                    &[occ],
+                    true,
+                ) == OpenRouteDecision::OpenNewWindow
+            );
+
+            // Multi-window mode preserves Part 1 protection rules identically to route_open_request.
+            assert_eq!(
+                drop_media_opens_new_window(occ, false),
+                occ.is_protected(),
+                "single_window=false mismatch for {occ:?}"
+            );
+            assert_eq!(
+                drop_media_opens_new_window(occ, false),
+                route_open_request(
+                    OpenOrigin::DropOnWindow,
+                    OpenBatchTarget::Media,
+                    Some(0),
+                    &[occ],
+                    false,
+                ) == OpenRouteDecision::OpenNewWindow
+            );
+        }
     }
 }
