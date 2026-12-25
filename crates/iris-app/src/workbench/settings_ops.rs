@@ -264,7 +264,7 @@ pub fn apply_appearance_reset_defaults(settings: &mut Settings) {
     settings.timeline_curve = true;
     settings.dock_precision_controls = false;
     settings.fit_window_to_video = FitWindowToVideoPreference::Off;
-    settings.music_fit_window = true;
+    settings.music_fit_window = false;
     settings.osd_anchor = OsdAnchor::TopCenter;
     settings.always_on_top_mode = AlwaysOnTopMode::Never;
     settings.ui_size = UiSize::Standard;

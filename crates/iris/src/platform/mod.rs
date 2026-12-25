@@ -1151,6 +1151,9 @@ pub(crate) fn decode_audio_cover_bytes(bytes: &[u8]) -> Option<DecodedAudioCover
     })
 }
 
+/// The thumbnail cache holds 96 images, so a full one stays below 40 MiB.
+const MAX_REMOTE_THUMB_DIM: u32 = 320;
+
 /// Network thumbnails never become native file paths or GPU-loaded URLs.
 pub(crate) fn decode_remote_thumbnail(
     bytes: &[u8],
@@ -1167,9 +1170,13 @@ pub(crate) fn decode_remote_thumbnail(
         return None;
     }
     let (decoded, orientation) = decode_image_bytes(bytes, format, 4096, 64 << 20, reserve)?;
-    // Downscale into the square 160×160 box BEFORE rotating/flipping so EXIF-oriented
-    // high-res images rotate at most 25.6K pixels instead of up to 16M pixels.
-    let mut thumb = decoded.thumbnail(160, 160);
+    // Fit the box BEFORE rotating/flipping so EXIF-oriented high-res images never rotate
+    // up to 16M pixels. The audio card draws covers at about 210 points.
+    let mut thumb = if decoded.width().max(decoded.height()) > MAX_REMOTE_THUMB_DIM {
+        decoded.thumbnail(MAX_REMOTE_THUMB_DIM, MAX_REMOTE_THUMB_DIM)
+    } else {
+        decoded
+    };
     thumb.apply_orientation(orientation);
     let mut rgba = thumb.into_rgba8();
     for pixel in rgba.as_chunks_mut::<4>().0 {
@@ -1558,7 +1565,7 @@ mod tests {
             let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut raw_jpeg, 95);
             enc.encode_image(&img).unwrap();
         }
-        // Inject EXIF Orientation=6 (90 deg CW): 320x160 -> portrait 80x160, top half red, bottom half blue.
+        // Inject EXIF Orientation=6 (90 deg CW): 320x160 -> portrait 160x320, top half red, bottom half blue.
         let exif_o6: &[u8] = &[
             0xFF, 0xE1, 0x00, 0x22, b'E', b'x', b'i', b'f', 0x00, 0x00, b'M', b'M', 0x00, 0x2A,
             0x00, 0x00, 0x00, 0x08, 0x00, 0x01, 0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01,
@@ -1572,16 +1579,16 @@ mod tests {
         let out =
             decode_remote_thumbnail(&jpeg_o6, &mut |_| true).expect("decode rotated remote jpeg");
         let sz = out.size(0);
-        assert_eq!((i32::from(sz.width), i32::from(sz.height)), (80, 160));
+        assert_eq!((i32::from(sz.width), i32::from(sz.height)), (160, 320));
         let bytes = out.as_bytes(0).expect("bgra bytes");
-        // Top-center pixel (x=40, y=10) must be pure red in BGRA: [B~0, G~0, R~255, A=255].
-        let top_px = &bytes[(10 * 80 + 40) * 4..][..4];
+        // Top-center pixel (x=80, y=20) must be pure red in BGRA: [B~0, G~0, R~255, A=255].
+        let top_px = &bytes[(20 * 160 + 80) * 4..][..4];
         assert!(
             top_px[2] > 220 && top_px[0] < 30 && top_px[3] == 255,
             "expected top pixel red (BGRA), got {top_px:?}"
         );
-        // Bottom-center pixel (x=40, y=150) must be pure blue in BGRA: [B~255, G~0, R~0, A=255].
-        let bot_px = &bytes[(150 * 80 + 40) * 4..][..4];
+        // Bottom-center pixel (x=80, y=300) must be pure blue in BGRA: [B~255, G~0, R~0, A=255].
+        let bot_px = &bytes[(300 * 160 + 80) * 4..][..4];
         assert!(
             bot_px[0] > 220 && bot_px[2] < 30 && bot_px[3] == 255,
             "expected bottom pixel blue (BGRA), got {bot_px:?}"

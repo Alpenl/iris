@@ -1866,6 +1866,7 @@ mod tests {
             assert_eq!(load_sub.gpui_contexts(key), &["Viewport && media == video"]);
         }
         for id in [
+            "toggle_subs",
             "cycle_audio",
             "prev_chapter",
             "next_chapter",

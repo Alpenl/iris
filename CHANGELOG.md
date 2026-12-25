@@ -4,6 +4,8 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+- Show the cover, title, artist and album of audio beside its lyrics. The current line stays centered; click a line to jump to it, or scroll away and return with Back to Current Line. Lyrics come from the selected subtitle track, including an LRC file with the same name, or from the file itself. A secondary subtitle track appears below each line as a translation. `V` hides the lyrics. Shaping the window like the cover is now off by default.
+- Show embedded covers for audio again after opening a file.
 - Show a smooth curve above the timeline for audio and video. Local files show the loudness of the selected audio track, and online media shows the heat supplied by its plugin. Turn it off with Timeline Curve in the appearance settings. Files over 4 GiB or 4 hours, external audio tracks and network volumes keep the plain timeline.
 - Wait for the current photo's first frame after a playback event overflow and publish video width and height together (#402, #403).
 - Preserve filenames when exporting M3U8 playlists and leave existing files untouched if the playlist exceeds import limits (#404, #405). Keep playback in order when moving the successor of a removed queue entry.
