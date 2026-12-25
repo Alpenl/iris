@@ -969,6 +969,10 @@ impl WindowSession {
             .set_media_trigger(plugin, installation, digest, kind)
     }
 
+    pub fn update_snapshot(&self, snapshot: PlaybackSnapshot) -> PollReport {
+        Self::sent(None, self.client.update_snapshot(snapshot))
+    }
+
     pub fn broadcast(&self, event: &HostEvent<serde_json::Value>) -> PollReport {
         let mut report = PollReport::default();
         if let HostEvent::MediaOpened { snapshot, .. } | HostEvent::StateChanged { snapshot, .. } =

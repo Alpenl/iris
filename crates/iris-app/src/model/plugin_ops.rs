@@ -132,7 +132,13 @@ impl<S: SessionPort> AppModel<S> {
         if self.plugins.window().has_dynamic_components(plugin_id) {
             return self.set_component_native(plugin_id, true);
         }
-        self.plugins.activate_plugin(plugin_id)
+        self.with_plugin_ctx(|ctrl, ctx| {
+            if !ctrl.is_safe_mode() && ctx.player.is_loaded() {
+                let snap = ctrl.playback_snapshot(ctx.player, ctx.store);
+                let _ = ctrl.window().update_snapshot(snap);
+            }
+            ctrl.activate_plugin(plugin_id)
+        })
     }
 
     /// Releases this window's active UI dependency on `plugin_id`.

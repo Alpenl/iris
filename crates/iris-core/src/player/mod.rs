@@ -36,8 +36,7 @@ use crate::library::Kind;
 use crate::logging;
 use crate::media_uri::MediaUri;
 use crate::photo::{Photo, PhotoBackground};
-use crate::settings::DEFAULT_SUB_SCALE;
-use crate::settings::Settings;
+use crate::settings::{DEFAULT_SUB_SCALE, Hwdec, Settings};
 use iris_base::net::http_client::{origin_headers, validate_stream_url};
 
 pub use audio::{
@@ -323,10 +322,18 @@ impl Session {
 
     fn photo_load_options(&self, photo: Option<&Photo>) -> Vec<(&'static str, String)> {
         // A remote photo can be recognized before metadata is available.
-        match photo {
+        let mut opts = match photo {
             Some(photo) => photo.mpv_options(self.photo_background),
             None => self.photo_background.mpv_options(),
+        };
+        // Still photos presented by mpv may run CPU lavfi filters (EXIF/user
+        // hflip/vflip, scale, sidedata, monitor LUT) either on load or after
+        // the single frame is cached; zero-copy hardware surfaces (e.g. d3d11)
+        // cannot enter lavfi and cause mpv to disable those filters.
+        if self.machine.user_hwdec == Hwdec::AutoSafe {
+            opts.push(("hwdec", "auto-copy".into()));
         }
+        opts
     }
 
     /// Update a displayed photo without reopening it. File-local options are
@@ -1205,6 +1212,19 @@ mod tests {
         assert_eq!(session.apply_update(&overflow), Some(&overflow.event));
         assert_eq!(session.machine.take_deferred_refresh_ops(), refresh);
         assert!(session.machine.take_deferred_refresh_ops().is_empty());
+        session.shutdown();
+    }
+
+    #[test]
+    fn photo_load_options_selects_auto_copy_only_when_auto_safe() {
+        let mut session = Session::new_headless(true).unwrap();
+        session.machine.user_hwdec = crate::settings::Hwdec::AutoSafe;
+        let opts = session.photo_load_options(None);
+        assert!(opts.iter().any(|(k, v)| *k == "hwdec" && v == "auto-copy"));
+
+        session.machine.user_hwdec = crate::settings::Hwdec::Off;
+        let opts_off = session.photo_load_options(None);
+        assert!(!opts_off.iter().any(|(k, _)| *k == "hwdec"));
         session.shutdown();
     }
 }

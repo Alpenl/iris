@@ -1839,3 +1839,72 @@ fn workbench_replies_and_continuations_belong_to_the_issuing_visit() {
     rig.poll(Instant::now());
     assert_eq!(ids(&rig, b), ["b1"]);
 }
+
+#[test]
+fn paused_seek_updates_window_snapshot_for_newly_activated_plugin() {
+    let pid = "demo.seek_snapshot";
+    let matched_reply = serde_json::to_string(&iris_api::v2::Reply::Ok {
+        ok: vec![iris_api::v2::HostCommand::SetStatuses {
+            badges: vec![iris_api::StatusBadge {
+                id: "pos".into(),
+                text: "matched-15.5".into(),
+                tooltip: None,
+                accent: false,
+                color: None,
+                action_id: None,
+            }],
+        }],
+    })
+    .unwrap();
+    let wat = build_routed_wat(&[(b"ion\":15.", &matched_reply)], r#"{"ok":[]}"#);
+    let zip = super::support::package_zip(
+        pid,
+        &[Capability::ReadState, Capability::UiStatus],
+        &[],
+        &[],
+        None,
+        &wat,
+    );
+    let mut rig = AppRig::new("paused-seek-snapshot");
+    rig.player.state.paused = true;
+    rig.player.state.time_pos = 0.25;
+    rig.player.state.duration = 60.0;
+    rig.install_zip_dormant(pid, &zip);
+
+    // Announce initial paused media at 0.25s while the plugin is still dormant.
+    let now = Instant::now();
+    let _ = rig.ctrl.announce_media_if_loaded(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        now,
+    );
+
+    // Seek while paused to 15.5s (no StateChanged, no Tick) before activating the plugin.
+    rig.player.state.time_pos = 15.5;
+    let _ = rig.ctrl.broadcast_seeked(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        15.5,
+        now,
+    );
+
+    // Now activate the dormant plugin; WindowOpened must carry the post-seek 15.5s position.
+    rig.ctrl.activate_plugin(pid).unwrap();
+    wait_until("newly activated plugin observed post-seek snapshot", || {
+        rig.poll(Instant::now());
+        rig.ctrl
+            .status_badges()
+            .into_iter()
+            .any(|(owner, item)| owner == pid && item.text == "matched-15.5")
+    });
+}

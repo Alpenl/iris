@@ -26,7 +26,7 @@ pub fn position(event: &HostEvent<Value>) -> Option<f64> {
         }
         | HostEvent::MediaOpened { snapshot: s, .. }
         | HostEvent::StateChanged { snapshot: s, .. } => s.media.map(|_| s.position),
-        HostEvent::Tick { position, .. } => Some(*position),
+        HostEvent::Tick { position, .. } | HostEvent::Seeked { position, .. } => Some(*position),
         _ => None,
     }
     .filter(|p| p.is_finite() && *p >= 0.0)

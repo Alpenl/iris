@@ -35,11 +35,20 @@
 
 通过 `scripts/release/community_plugins.py` 使用候选宿主检查线上目录的 Bilibili、红果短剧、YouTube、百度网盘、Slate、Aurora Glass 六个包，全部接受。它们声明的接口均为 `0.0.3`。这项检查覆盖目录包接纳，不代表在最低宿主实际运行或原地升级。
 
+## 2026-12-25 Windows 11 x64（175% DPI）实窗复测与 #350+#353 联调修复
+
+在 Windows 11 专业版 `10.0.26300` x64（`3840×2160 @ 175% DPI / 168 DPI`，Python `3.12.10`，Rust `1.100.0`，`libmpv v0.42.0-UNKNOWN` / `ffmpeg=8.0.1`）以 `aafeb4e3`（`Iris 0.0.61`，接口 `0.1.4`）加本轮修复、隔离临时配置补全 Windows 端验证：
+
+- **#350 + #353 暂停定位保存笔记修复（关闭 T10 原留待复核项）**：复现 [playback-integration.md](playback-integration.md) 所记暂停状态下定位后保存笔记仍落旧时间戳的问题。根因为 Hub `WindowState::snapshot` 仅在 `MediaOpened`/`StateChanged` 更新而未随 `Seeked`/`Tick`/`broadcast_seeked` 与 `activate_plugin` 刷新，且 `examples/plugins/shared/playback.rs` 未处理 `HostEvent::Seeked`、`notebook`/`video-discussion` 未订阅 `"seeked"`。修复后新增两项 Rust 回归单测（`paused_seek_updates_window_snapshot_for_newly_activated_plugin` 与 `seeked_event_updates_saved_note_timestamp_while_paused`），并在 Windows 实窗确认：① 暂停下定位 `5.0s` 再激活 `example.notebook`，首次保存笔记时间点为 `5.000000s`；② 面板已打开时暂停下定位 `12.0s`，保存笔记时间点为 `12.000000s`；③ 移除 `control_playback` 权限的 `example.video-discussion` 点击时间点被拒且播放位置不变。
+- **工作台实窗 9 / 9 全通与 Windows 48 kHz 音频分析**：以 `IRIS_AUDIO_PROBE_FIXTURE=target/v2-contracts/adaptive/reference.mp4` 运行 `scripts/test-window-interactions.py --workbench-suite target/plugin-v2/examples`，九项场景（`recovery`、`lifecycle`、`components`、`amber-dial`、`amber-dial-marks`、`deep-cinema`、`subtitle`、`windows`、`playback-desk`）全部通过。`amber-dial` / `amber-dial-marks` 实测拖动落点 `74.999882s`、双同心环 `79.999932s` / `40.000055s`、`PageDown`/`PageUp` 退出后保留音量 `45.0` 及 Win32 UI Automation `SetValue(12.5)`；`playback-desk` 确认顺序 `[0, "queue", 1]`、版本切换保持暂停、辅助窗与退出保留状态，48 kHz 实窗分析四阶段重绘计数为 `unapproved=1 (Off)`、`levels=9 (Levels)`、`spectrum=10 (Spectrum, 6 bands)`、`hidden=1 (Off)`，播放前进 `0.56–0.64s`。
+- **Windows 无头音频探针与真实 HLS 解码**：`player::audio:: --include-ignored` 4 / 4 通过（AAC 48 kHz mono `floatp` ~96 kbit/s `bit_depth=None`；`Off=0`、`Levels=6` 帧 RMS `-21.07` / 峰值 `-17.92 dBFS`、`Spectrum=7` 帧 6 频带 `[-66.36, -36.22, -23.88, -42.46, -91.53, -102.04] dBFS` 主带 300–750 Hz、`Off=0`）；`scripts/test-plugin-v2-playback.py` 通过（原生 HLS 解码与跳转 `|avsync| p95=0.000013s`, `n=97`）。
+- **工作区、插件 V2 套件与社区目录门禁**：`cargo fmt`、`scripts/check-project.py`、`build-official-plugins.py --check`、双模式严格 Clippy（含 `iris/devtools` 与默认特性均 0 警告）、`cargo test --locked --workspace`（**2,040 通过 / 0 失败 / 22 忽略**）及 Windows 原生离线 `scripts/run-plugin-v2-ci.py`（Zig `0.14.1` 构建 C/Rust 契约与 20 示例包、5 组宿主 Wasm 套件、`#[ignore]` 审计 16 项通过 / 6 项手动、宿主/SDK/CLI **41 / 41** 归档判断一致、JIT 冒烟）全部通过；`scripts/release/community_plugins.py` 驱动本机已安装 `v0.0.61` 正式版与候选调试构建校验线上全部 **6 / 6** 社区包（均 `API 0.0.3 → 0.1.4 OK`）。
+
 ## 交付前仍需验证
 
-- 等 #350 合入后统一候选版本、重建官方包并对最终代码复跑内容协作。未合入 #351 时不推断拆窗和停靠结果。
-- 在 Windows 运行原生工作区、实窗和锁定媒体包测试。双端核对读屏、物理媒体键、实际声卡、缩放和长时间可视化。当前没有本分支的远端 CI 记录。
-- 涉及发行时按仓库矩阵走最低宿主、候选宿主及已安装包升级。候选接口未发布，保留 [#353](https://github.com/Alpenl/iris/issues/353) 的原关闭条件。
+- 本轮 Windows 11 实窗与 4 项修复尚需在 macOS 复跑并通过远端受信任双平台 GitHub Actions CI。
+- 双端仍需人工核对读屏（VoiceOver / Windows 讲述人）、物理媒体键、实际声卡输出延迟与长时间可视化绘制内存/帧时曲线。
+- 正式发版时按仓库矩阵执行最低宿主、候选宿主及已安装包原地升级校验；保留 [#353](https://github.com/Alpenl/iris/issues/353) 的原关闭条件至剩余未验项关闭。
 
 ## 后续取舍
 

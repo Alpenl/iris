@@ -221,3 +221,11 @@ python3 -B ../desktop.py
 
 - 直接用开发命令在暂停时执行 `mpv seek 5 absolute+exact`，宿主位置为 5 秒，随后激活的笔记样例在首次保存时仍记录了 0.041667 秒。复跑以工作台播放和暂停作为初始状态确认。#350 的 `shared/playback.rs` 取状态快照和 `Tick`，两个时间样例均未订阅 `seeked`。正式合并后应复查暂停定位后立即记录笔记的行为，包括提供者在定位后才启动的情况。
 - 本次覆盖 macOS 实窗和本地定向测试，未验收 Windows、系统剪贴板内容、#351 停靠与拆窗。临时树未整合 #353 正在修改的脚本和官方包，正式合并后仍需按仓库要求做完整构建、官方包与社区包校验。
+
+### 2026-12-25 Windows 实窗复测与暂停定位快照修复
+
+在 Windows 11 Build 26300（`3840×2160 @ 175% DPI`，基线 `aafeb4e3` 已合入 #350/#351/#353）上完成对上述待复核项的根因修复与实窗验证：
+
+- **修复内容**：为 `iris-plugin-host` `WindowSession` 新增 `update_snapshot`，并在 `HostEvent::Seeked` / `HostEvent::Tick`、`iris-app` `broadcast_seeked` 与 `AppModel::activate_plugin` 同步刷新窗口快照；`examples/plugins/shared/playback.rs` 处理 `HostEvent::Seeked`，`example.notebook` 与 `example.video-discussion` 在 `plugin.json` 订阅 `"seeked"`。补充 `paused_seek_updates_window_snapshot_for_newly_activated_plugin` 与 `seeked_event_updates_saved_note_timestamp_while_paused` 两项单测。
+- **Windows 实窗结果**：在隔离配置中复现原流程——① 暂停态定位至 `5.0s` 后首次激活 `example.notebook` 并保存笔记，记录并回跳至 `5.000000s`；② 笔记面板已打开时暂停态定位至 `12.0s` 并保存笔记，记录并回跳至 `12.000000s`；③ 移除 `control_playback` 的 `example.video-discussion` 点击时间点被拒且播放位置不变。同机另通过 `test-study-window.py` 与 `test-panel-windows.py`（覆盖 #351 拆窗/停靠）。
+- **仍未验证**：macOS 端对上述修复的实窗复跑、真实系统剪贴板内容、OS 输入法候选窗及双端读屏软件。

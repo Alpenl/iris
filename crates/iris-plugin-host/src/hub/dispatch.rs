@@ -566,10 +566,28 @@ impl Worker {
         if closed || !gen_ok {
             return Err((ErrorCode::StaleHandle, request));
         }
-        if let HostEvent::MediaOpened { snapshot, .. } | HostEvent::StateChanged { snapshot, .. } =
-            &event
-        {
-            state.snapshot = Some(snapshot.clone());
+        match &event {
+            HostEvent::MediaOpened { snapshot, .. } | HostEvent::StateChanged { snapshot, .. } => {
+                state.snapshot = Some(snapshot.clone());
+            }
+            HostEvent::Seeked { position, .. } => {
+                if let Some(snapshot) = state.snapshot.as_mut() {
+                    snapshot.position = *position;
+                }
+            }
+            HostEvent::Tick {
+                position,
+                duration,
+                paused,
+                ..
+            } => {
+                if let Some(snapshot) = state.snapshot.as_mut() {
+                    snapshot.position = *position;
+                    snapshot.duration = *duration;
+                    snapshot.paused = *paused;
+                }
+            }
+            _ => {}
         }
         // Observe idleness BEFORE queueing passive work. If the last callback
         // finished between two ticks, sampling only after dispatch can see a

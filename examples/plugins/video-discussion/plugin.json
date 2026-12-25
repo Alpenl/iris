@@ -15,7 +15,8 @@
     "ui_overlay"
   ],
   "subscribe_events": [
-    "content"
+    "content",
+    "seeked"
   ],
   "commands": [
     {
