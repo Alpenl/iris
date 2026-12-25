@@ -13,10 +13,10 @@ use crate::settings::{Hwdec, MAX_SUB_SCALE, MIN_SUB_SCALE, OnEof, Settings, SubL
 
 use super::machine::{FailedTransport, LoadedTransport, MediaSourceState, OpeningTransport};
 use super::model::{
-    AspectMode, Command, PlayerActionError, RemoteMediaRequest, SessionEvent, sanitize_audio_device,
+    AspectMode, Command, PlayerActionError, RemoteMediaRequest, sanitize_audio_device,
 };
 use super::scoped::ScopedPlayback;
-use super::{MonitorLutFilter, PhotoResolution, RefitDims, Session};
+use super::{MonitorLutFilter, PhotoResolution, Session};
 mod commands;
 mod pump;
 mod references;
@@ -477,7 +477,6 @@ impl Session {
                     detail_edge: w.max(h),
                     zoom,
                     pan,
-                    dims: RefitDims::Pending,
                 }
             } else {
                 PhotoResolution::Fit
@@ -501,30 +500,18 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn finish_photo_refit(&mut self, event: Option<&SessionEvent>) {
-        // VIDEO_RECONFIG can still report the previous output. Wait for
-        // a smaller valid surface. The two dimension events arrive separately.
-        let PhotoResolution::Refitting {
+    /// Only complete output snapshots may update the published dimensions
+    /// or finish a refit. Either axis alone can trigger the next snapshot.
+    pub(super) fn apply_video_size(&mut self, size: Option<(i64, i64)>) {
+        let Some((w, h)) = size else { return };
+        self.machine.state.video_size = (w, h);
+        if let PhotoResolution::Refitting {
             detail_edge,
             zoom,
             pan,
-            dims,
-        } = &mut self.visual.photo_resolution
-        else {
-            return;
-        };
-        match event {
-            Some(SessionEvent::Width(value)) if *value > 0 => dims.mark_width(),
-            Some(SessionEvent::Height(value)) if *value > 0 => dims.mark_height(),
-            // Queue overflow is followed by `resync_after_overflow`, which reads
-            // the complete output-parameter pair in one pass. Treat that snapshot
-            // as both dimension notifications so a pending refit cannot remain
-            // stuck after the event stream recovers.
-            None => *dims = RefitDims::Ready,
-            Some(_) => {}
-        }
-        let (w, h) = self.machine.state.video_size;
-        if dims.is_ready() && w > 0 && h > 0 && w.max(h) < *detail_edge {
+        } = &self.visual.photo_resolution
+            && w.max(h) < *detail_edge
+        {
             let zoom = *zoom;
             let pan = *pan;
             self.visual.photo_resolution = PhotoResolution::Fit;
@@ -1041,7 +1028,7 @@ mod tests {
 
     #[test]
     fn photo_refit_tracks_the_latest_view_and_is_cancelled_on_replacement() {
-        use crate::player::{PhotoResolution, RefitDims, SessionEvent};
+        use crate::player::{PhotoResolution, SessionEvent};
 
         let mut session = Session::new_headless(true).unwrap();
         let from = (8000, 6000);
@@ -1050,7 +1037,6 @@ mod tests {
             detail_edge: from.0,
             zoom: 0.,
             pan: [0.; 2],
-            dims: RefitDims::Pending,
         };
         session.visual.photo_resolution = pending;
         session.transform(-0.5, [0.; 2]).unwrap();
@@ -1059,8 +1045,8 @@ mod tests {
             PhotoResolution::Refitting { zoom: -0.5, .. }
         ));
         session.apply(&SessionEvent::Reconfigured);
-        // A width notification can arrive while height still describes the old
-        // detail surface. It must not complete the refit by itself.
+        // This idle backend has no output parameters. Even both axis
+        // notifications cannot substitute for a complete snapshot.
         session.apply(&SessionEvent::Width(2364));
         assert!(matches!(
             session.visual.photo_resolution,
@@ -1073,6 +1059,13 @@ mod tests {
             PhotoResolution::Refitting { .. }
         ));
         session.apply(&SessionEvent::Height(1774));
+        assert_eq!(session.machine.state.video_size, from);
+        assert!(matches!(
+            session.visual.photo_resolution,
+            PhotoResolution::Refitting { .. }
+        ));
+        session.apply_video_size(Some((2364, 1774)));
+        assert_eq!(session.machine.state.video_size, (2364, 1774));
         assert!(matches!(
             session.visual.photo_resolution,
             PhotoResolution::Fit
@@ -1085,14 +1078,15 @@ mod tests {
             PhotoResolution::Fit
         ));
 
-        session.machine.state.video_size = (2364, 1774);
+        session.machine.state.video_size = from;
         session.visual.photo_resolution = PhotoResolution::Refitting {
             detail_edge: from.0,
             zoom: -0.5,
             pan: [0.; 2],
-            dims: RefitDims::Pending,
         };
-        session.finish_photo_refit(None);
+        session.apply_video_size(None);
+        assert_eq!(session.machine.state.video_size, from);
+        session.apply_video_size(Some((2364, 1774)));
         assert!(matches!(
             session.visual.photo_resolution,
             PhotoResolution::Fit

@@ -67,6 +67,7 @@ pub(in crate::player) enum MpvOp {
     },
     RestoreAttachmentPolicy,
     DisableHlsPolicy,
+    SyncVideoSize,
     SyncVideoParams,
     QueryDurationIfMissing,
     RefreshTracks,
@@ -197,6 +198,9 @@ pub(in crate::player) enum MediaSourceState {
         entry_id: i64,
         identity: MediaIdentity,
         transport: OpeningTransport,
+        /// A trailing command reply fences a possibly lost photo restart.
+        /// Dropped with this opening on replacement, failure, or success.
+        photo_restart_barrier: Option<u64>,
         reattach_on_load: Vec<Arc<dyn ExternalTrack>>,
     },
     Loaded {
@@ -568,6 +572,24 @@ impl PlayerMachine {
         ) && self.kind() == Some(Kind::Photo)
     }
 
+    /// A local photo can only be promoted by its own restart. Fence the
+    /// surviving events once per opening, even across repeated overflows.
+    pub fn fence_photo_restart(&mut self) -> anyhow::Result<Vec<MpvOp>> {
+        let MediaSourceState::Opening {
+            photo_restart_barrier,
+            ..
+        } = &mut self.source
+        else {
+            return Ok(Vec::new());
+        };
+        if photo_restart_barrier.is_some() {
+            return Ok(Vec::new());
+        }
+        let id = self.receipts.next()?;
+        *photo_restart_barrier = Some(id);
+        Ok(vec![MpvOp::cmd_reply(id, &["ignore"])])
+    }
+
     pub fn known_eof(&self) -> bool {
         self.eof_paused || self.state.ended
     }
@@ -682,6 +704,7 @@ impl PlayerMachine {
             entry_id,
             identity,
             transport,
+            photo_restart_barrier: None,
             reattach_on_load: Vec::new(),
         };
 
@@ -931,6 +954,7 @@ impl PlayerMachine {
                 identity,
                 transport,
                 reattach_on_load,
+                ..
             } => {
                 reattach = reattach_on_load;
                 let loaded_transport = match transport {

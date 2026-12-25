@@ -324,6 +324,15 @@ impl PlayerMachine {
         let opening_photo = self.opening_local_photo();
         match &update.event {
             SessionEvent::Loaded | SessionEvent::Reconfigured if opening_photo => None,
+            SessionEvent::CommandReply { id, .. }
+                if matches!(&self.source, MediaSourceState::Opening {
+                    photo_restart_barrier: Some(barrier), ..
+                } if id == barrier) =>
+            {
+                // No restart from this entry survived before the recovery barrier.
+                // Surface a recoverable failure instead of guessing from dimensions.
+                Some(&SessionEvent::Error(-1))
+            }
             SessionEvent::PlaybackRestart => (opening_photo && update.playlist_entry_id.is_some())
                 .then_some(&SessionEvent::Loaded),
             event => Some(event),
@@ -407,10 +416,13 @@ impl PlayerMachine {
                     self.state.speed = v.clamp(MIN_SPEED, MAX_SPEED);
                 }
             }
-            SessionEvent::Width(v) if *v > 0 => self.state.video_size.0 = *v,
-            SessionEvent::Width(_) => {}
-            SessionEvent::Height(v) if *v > 0 => self.state.video_size.1 = *v,
-            SessionEvent::Height(_) => {}
+            SessionEvent::Width(v) | SessionEvent::Height(v) => {
+                // A dimension notification only invalidates the cached pair.
+                // The first frame of a local photo triggers its own full sync.
+                if *v > 0 && !self.opening_local_photo() {
+                    ops.push(MpvOp::SyncVideoSize);
+                }
+            }
             SessionEvent::VideoCodec(v) => self.state.video_codec.clone_from(v),
             SessionEvent::Hardware(v) => self.state.hwdec.clone_from(v),
             // While withheld, mpv reports the host's "no", not the user's choice.

@@ -318,7 +318,7 @@ impl Mpv {
             unsafe { sys::mpv_command_node(self.handle, &raw mut root_node, &raw mut result) };
         let id = if code >= 0 {
             // SAFETY: `code >= 0` guarantees `result` is a valid node populated by `mpv_command_node`.
-            unsafe { event::load_entry_id(&result) }
+            unsafe { event::node_int(&result, b"playlist_entry_id") }
         } else {
             None
         };
@@ -470,6 +470,34 @@ impl Mpv {
             )
         })?;
         Ok(v)
+    }
+
+    /// Read both display dimensions atomically. Independent sub-property
+    /// reads can straddle a video reconfiguration.
+    pub fn video_output_size(&self) -> Option<(i64, i64)> {
+        let mut node = sys::mpv_node {
+            u: sys::mpv_node_u { int64: 0 },
+            format: sys::MPV_FORMAT_NONE,
+        };
+        // SAFETY: the handle is live and the output matches MPV_FORMAT_NODE.
+        let code = unsafe {
+            sys::mpv_get_property(
+                self.handle,
+                c"video-out-params".as_ptr(),
+                sys::MPV_FORMAT_NODE,
+                (&raw mut node).cast(),
+            )
+        };
+        if code < 0 {
+            return None;
+        }
+        // SAFETY: successful get_property transfers ownership to this caller.
+        // Extract only copied integers and release the node exactly once.
+        unsafe {
+            let size = event::display_size(&node);
+            sys::mpv_free_node_contents(&raw mut node);
+            size
+        }
     }
 
     pub fn get_property_string(&self, name: &str) -> Result<String> {
@@ -742,6 +770,7 @@ mod tests {
             }
         };
 
+        assert_eq!(mpv.video_output_size(), Some((16, 16)));
         assert_eq!(frame.width, 16);
         assert_eq!(frame.height, 16);
         assert_eq!(frame.stride, 16 * 4);

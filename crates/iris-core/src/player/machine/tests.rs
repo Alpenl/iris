@@ -167,6 +167,10 @@ fn photo_load_waits_for_its_own_restart_before_reading_backend_properties() {
         assert!(!machine.is_loaded());
         assert!(machine.take_deferred_refresh_ops().is_empty());
     }
+    for axis in [SessionEvent::Width(640), SessionEvent::Height(480)] {
+        let (ops, _) = deliver(&mut machine, Some(5), axis).unwrap();
+        assert!(ops.is_empty());
+    }
     for id in [None, Some(4)] {
         assert!(deliver(&mut machine, id, SessionEvent::PlaybackRestart).is_none());
         assert!(!machine.is_loaded());
@@ -2981,5 +2985,16 @@ fn cache_end_sanitizes_invalid_values_derives_ahead_duration_and_clears_on_none(
         machine.reduce_event(&SessionEvent::CacheEnd(invalid), EnhancementView::default());
         assert_eq!(machine.state.cache_end, None, "invalid={invalid:?}");
         assert_eq!(machine.state.cache_duration(), 0.0);
+    }
+}
+
+#[test]
+fn separate_size_notifications_only_request_complete_snapshots() {
+    let mut machine = loaded_local_machine();
+    machine.state.video_size = (1920, 1080);
+    for axis in [SessionEvent::Width(1280), SessionEvent::Height(720)] {
+        let (ops, _) = machine.reduce_event(&axis, EnhancementView::default());
+        assert_eq!(ops, [MpvOp::SyncVideoSize]);
+        assert_eq!(machine.state.video_size, (1920, 1080));
     }
 }
