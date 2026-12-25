@@ -163,6 +163,7 @@ pub enum PortableImportError {
     UnsafeDirectory(&'static str),
     SourceNotFound,
     NothingToImport,
+    ConfirmationChanged(PortableImportCandidate),
     PendingProfileRestore(&'static str),
     TargetWriteBlocked(Vec<&'static str>),
     UnsafeTargetEntry(&'static str),
@@ -197,6 +198,9 @@ impl fmt::Display for PortableImportError {
             Self::SourceNotFound => f.write_str("standard configuration directory was not found"),
             Self::NothingToImport => {
                 f.write_str("no eligible configuration or data files were found to import")
+            }
+            Self::ConfirmationChanged(_) => {
+                write!(f, "portable import files or overwrite requirements changed")
             }
             Self::PendingProfileRestore(role) => {
                 write!(f, "{role} directory has an incomplete profile restore")
@@ -332,6 +336,11 @@ pub fn probe_portable_import_in(
     ) {
         return None;
     }
+    let candidate = inspect_candidate(source_dir, target_dir);
+    (!candidate.available_files.is_empty()).then_some(candidate)
+}
+
+fn inspect_candidate(source_dir: &Path, target_dir: &Path) -> PortableImportCandidate {
     let mut available_files = Vec::new();
     for file in PortableProfileFile::ALL {
         let path = source_dir.join(file.file_name());
@@ -342,21 +351,18 @@ pub fn probe_portable_import_in(
             available_files.push(file);
         }
     }
-    if available_files.is_empty() {
-        return None;
-    }
     let target_has_existing_data = PortableProfileFile::ALL.iter().any(|file| {
         !matches!(
             path_exists_any(&target_dir.join(file.file_name())),
             Ok(false)
         )
     });
-    Some(PortableImportCandidate {
+    PortableImportCandidate {
         source_dir: source_dir.to_path_buf(),
         target_dir: target_dir.to_path_buf(),
         available_files,
         target_has_existing_data,
-    })
+    }
 }
 
 /// Startup prompt check for explicit directories: returns `Some` only when `target_dir`
@@ -369,6 +375,7 @@ pub fn detect_startup_import_in(
         return None;
     }
     probe_portable_import_in(source_dir, target_dir)
+        .filter(|candidate| !candidate.target_has_existing_data)
 }
 
 /// Production startup prompt detection using active `portable_data_dir()` and
@@ -429,8 +436,8 @@ struct TargetBackup {
     payload: Vec<u8>,
 }
 
-/// Safely copies eligible, validated Iris configuration and data files from `source_dir`
-/// into `target_dir` without ever modifying or deleting `source_dir`.
+/// Copies only the files shown in the confirmed candidate, leaving the source untouched.
+/// A new file or an unconfirmed overwrite requires a new confirmation before installation.
 ///
 /// - Rejects symlinked/reparse root directories, path traversal, identical directories,
 ///   and pending profile restore journals.
@@ -443,12 +450,13 @@ struct TargetBackup {
 /// - Uses atomic writes under target store locks and rolls back prior writes if a
 ///   subsequent write fails. Updates the live target store only after commit.
 pub fn copy_portable_profile_in(
-    source_dir: &Path,
-    target_dir: &Path,
+    candidate: &PortableImportCandidate,
     blocked_target_files: &[&'static str],
     target_store: &mut Store,
     retire_peer_edits: impl FnOnce(&[PortableProfileFile]),
 ) -> Result<PortableImportReport, PortableImportError> {
+    let source_dir = &candidate.source_dir;
+    let target_dir = &candidate.target_dir;
     validate_real_dir(source_dir, "source")?;
     validate_real_dir(target_dir, "target")?;
     if dirs_are_same(source_dir, target_dir) {
@@ -580,10 +588,31 @@ pub fn copy_portable_profile_in(
         });
     }
 
+    // A sibling may have saved progress while the confirmation was open. Compare
+    // the locked originals that install will verify, including files created since
+    // the probe. Identical files do not require an overwrite.
+    let copied_files: Vec<_> = plan.iter().map(|item| item.file).collect();
+    let overwrite = plan.iter().any(|item| {
+        item.original
+            .as_ref()
+            .is_some_and(|bytes| bytes != &item.payload)
+    });
+    if copied_files != candidate.available_files
+        || (overwrite && !candidate.target_has_existing_data)
+    {
+        return Err(PortableImportError::ConfirmationChanged(
+            PortableImportCandidate {
+                available_files: copied_files,
+                target_has_existing_data: candidate.target_has_existing_data || overwrite,
+                ..candidate.clone()
+            },
+        ));
+    }
+
     // Phase 5: Commit only after all installed bytes have been verified.
     recovery::install(target_dir, &plan)?;
+    drop(plan);
 
-    let copied_files: Vec<PortableProfileFile> = plan.into_iter().map(|item| item.file).collect();
     // Retire queued progress before releasing records.lock. A worker waiting
     // for that lock must never replay pre-import edits into the new records.
     let records = copied_files.contains(&PortableProfileFile::Records);
@@ -637,7 +666,8 @@ mod tests {
         target: &Path,
         blocked: &[&'static str],
     ) -> Result<super::PortableImportReport, PortableImportError> {
-        copy_portable_profile_in(source, target, blocked, &mut Store::default(), |_| {})
+        let candidate = super::inspect_candidate(source, target);
+        copy_portable_profile_in(&candidate, blocked, &mut Store::default(), |_| {})
     }
 
     fn populate_standard_profile(dir: &Path) {
@@ -971,6 +1001,65 @@ mod tests {
         let cand = detect_startup_import_in(&standard, &portable).expect("startup candidate");
         assert_eq!(cand.available_files, vec![PortableProfileFile::Settings]);
         assert!(!cand.target_has_existing_data);
+    }
+
+    #[test]
+    fn portable_import_reconfirms_peer_writes_and_changed_file_list_before_commit() {
+        let root = TestDir::new("portable-confirm");
+        let source = root.join("standard");
+        let target = root.join("portable_data");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(source.join("records.tsv"), b"").unwrap();
+        let initial = detect_startup_import_in(&source, &target).unwrap();
+        let mut store = Store::load_from_dir(&target);
+        let mut peer = Store::load_from_dir(&target);
+        let movie = root.join("episode.mp4");
+        assert!(peer.remember_path(&movie, 40., 120., false));
+        let receipt = peer.prepare_progress_flush().unwrap().run();
+        assert!(receipt.is_committed());
+
+        let mut submit = |candidate: &super::PortableImportCandidate| {
+            copy_portable_profile_in(candidate, &[], &mut store, |_| {
+                panic!("premature retirement")
+            })
+        };
+        let Err(PortableImportError::ConfirmationChanged(overwrite)) = submit(&initial) else {
+            panic!("a peer wrote progress after the startup prompt opened");
+        };
+        assert!(overwrite.target_has_existing_data);
+        fs::write(source.join("recent.tsv"), b"").unwrap();
+        let Err(PortableImportError::ConfirmationChanged(updated)) = submit(&overwrite) else {
+            panic!("new source files were not shown in the prompt");
+        };
+        assert_eq!(
+            updated.available_files,
+            [PortableProfileFile::Records, PortableProfileFile::Recent]
+        );
+        assert!(updated.target_has_existing_data);
+        assert!(!target.join(PORTABLE_IMPORT_STATE_FILE).exists());
+        assert!(!target.join("recent.tsv").exists());
+        assert_eq!(Store::load_from_dir(&target).resume_path(&movie), 40.);
+
+        copy_portable_profile_in(&updated, &[], &mut store, |_| {
+            peer.retire_replaced_records()
+        })
+        .unwrap();
+        peer.finish_progress_flush(receipt);
+        assert!(Store::load_from_dir(&target).records().is_empty());
+    }
+
+    #[test]
+    fn unchanged_empty_target_created_after_probe_does_not_require_overwrite() {
+        let root = TestDir::new("portable-identical");
+        let source = root.join("standard");
+        let target = root.join("portable_data");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(source.join("recent.tsv"), b"").unwrap();
+        let candidate = detect_startup_import_in(&source, &target).unwrap();
+        fs::write(target.join("recent.tsv"), b"").unwrap();
+        copy_portable_profile_in(&candidate, &[], &mut Store::default(), |_| {}).unwrap();
     }
 
     #[test]

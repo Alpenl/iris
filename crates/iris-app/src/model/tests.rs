@@ -772,7 +772,7 @@ fn failed_restore_guards_survive_sibling_refresh_pending_edits_and_new_windows()
 
 #[test]
 fn failed_portable_import_protects_repaired_settings_from_both_windows() {
-    use iris_core::portable_import::PortableImportError;
+    use iris_core::portable_import::{PortableImportError, probe_portable_import_in};
 
     let target = TempAppDir::new("portable-target");
     let source = TempAppDir::new("portable-source");
@@ -782,7 +782,8 @@ fn failed_portable_import_protects_repaired_settings_from_both_windows() {
     peer.workbench = app.clone_workbench_for_secondary_window().workbench;
 
     let import = |app: &mut AppModel<MockAppSession>| {
-        app.import_portable_profile_from(&source.path, &target.path, Instant::now(), |_| {
+        let candidate = probe_portable_import_in(&source.path, &target.path).unwrap();
+        app.import_portable_profile_from(&candidate, Instant::now(), |_| {
             panic!("failed import must not retire edits")
         })
         .unwrap_err()
@@ -5220,7 +5221,7 @@ fn portable_profile_import_copies_and_reloads_all_stores_in_memory_without_touch
     use iris_core::locale::{AppLocale, UiLocale};
     use iris_core::portable_import::{
         PORTABLE_IMPORT_STATE_FILE, PortableImportError, PortableProfileFile,
-        detect_startup_import_in,
+        detect_startup_import_in, probe_portable_import_in,
     };
     use iris_core::preset::{PresetManager, PresetOrigin, WorkspacePreset};
     use iris_core::store::{FolderSkip, QueueStore};
@@ -5349,11 +5350,11 @@ fn portable_profile_import_copies_and_reloads_all_stores_in_memory_without_touch
     );
     app.set_system_locale_tag(Some("zh-CN".into()));
     assert_eq!(app.active_ui_locale(), UiLocale::ZhHans);
-    assert!(detect_startup_import_in(&standard_dir, &portable_dir).is_some());
+    let candidate = detect_startup_import_in(&standard_dir, &portable_dir).unwrap();
 
     // Run portable profile import and verify live in-memory reload!
     let (outcome, _) = app
-        .import_portable_profile_from(&standard_dir, &portable_dir, now, |_| {})
+        .import_portable_profile_from(&candidate, now, |_| {})
         .expect("portable import succeeds");
     assert_eq!(
         outcome.report.copied_files,
@@ -5469,8 +5470,9 @@ fn portable_profile_import_copies_and_reloads_all_stores_in_memory_without_touch
         blocked_plugins,
         blocked_wb,
     );
+    let blocked_candidate = probe_portable_import_in(&standard_dir, &blocked_portable).unwrap();
     let err = blocked_app
-        .import_portable_profile_from(&standard_dir, &blocked_portable, now, |_| {})
+        .import_portable_profile_from(&blocked_candidate, now, |_| {})
         .unwrap_err();
     assert_eq!(
         err,

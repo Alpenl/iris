@@ -151,7 +151,9 @@ pub enum PluginSideEffect {
         plugin_id: String,
         source_id: String,
     },
-    TakeScreenshot,
+    TakeScreenshot {
+        allow_clipboard: bool,
+    },
     ToggleFullscreen,
     OpenExternalUrl(String),
     ScheduleBrowseTimeout {

@@ -9,7 +9,7 @@ use iris_app::{ActiveSource, DialCancelReason, PluginBatchOutcome, PluginSideEff
 use iris_core::catalog::SidebarMode;
 
 use super::WindowShell;
-use super::actions::{TakeScreenshot, ToggleFullscreen};
+use super::actions::ToggleFullscreen;
 use super::state::{BrowsePage, DirectoryPopup, InlinePluginForm};
 use super::views::should_repaint_plugin_outcome;
 use super::window_manager::{PluginLifecycleBroadcast, WindowManager};
@@ -507,9 +507,9 @@ impl WindowShell {
                 self.refresh_plugin_source(&plugin_id, &source_id, cx);
                 flags.dirty = true;
             }
-            PluginSideEffect::TakeScreenshot => {
+            PluginSideEffect::TakeScreenshot { allow_clipboard } => {
                 if let Some(w) = window.as_deref_mut() {
-                    self.take_screenshot(&TakeScreenshot, w, cx);
+                    self.capture_screenshot(allow_clipboard, w, cx);
                     flags.dirty = true;
                 }
             }

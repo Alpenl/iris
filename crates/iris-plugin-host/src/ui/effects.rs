@@ -49,7 +49,9 @@ pub enum ActionKind {
     },
     ToggleFavorite,
     CycleAspect,
-    TakeScreenshot,
+    TakeScreenshot {
+        allow_clipboard: bool,
+    },
     ToggleFullscreen,
     SetAlwaysOnTop {
         enabled: bool,
@@ -311,7 +313,11 @@ pub(super) fn classify_command(
         HostCommand::SetDeinterlace { mode } => {
             ActionKind::Player(PlayerCommand::SetDeinterlace(map_deinterlace_mode(*mode)))
         }
-        HostCommand::TakeScreenshot => ActionKind::TakeScreenshot,
+        // Background playback control may save a frame, but cannot write to
+        // the clipboard through the player's automatic screenshot copy.
+        HostCommand::TakeScreenshot => ActionKind::TakeScreenshot {
+            allow_clipboard: update.user_initiated,
+        },
         HostCommand::ToggleFullscreen => ActionKind::ToggleFullscreen,
         HostCommand::SetAlwaysOnTop { enabled } => ActionKind::SetAlwaysOnTop { enabled: *enabled },
         HostCommand::OpenNext => ActionKind::StepQueue { delta: 1 },

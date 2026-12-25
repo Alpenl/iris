@@ -498,8 +498,9 @@ impl PluginController {
                 }
             }
             ActionKind::CycleAspect => unreachable!("normalized to SetAspect"),
-            ActionKind::TakeScreenshot => {
-                out.effects.push(PluginSideEffect::TakeScreenshot);
+            ActionKind::TakeScreenshot { allow_clipboard } => {
+                out.effects
+                    .push(PluginSideEffect::TakeScreenshot { allow_clipboard });
             }
             ActionKind::ToggleFullscreen => {
                 out.effects.push(PluginSideEffect::ToggleFullscreen);

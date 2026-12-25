@@ -6,7 +6,6 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::path::Path;
 use std::time::Instant;
 
 use iris_api::UiThemeSpec;
@@ -15,7 +14,9 @@ use iris_core::backup::{BackupError, BackupSelection};
 use iris_core::catalog::SidebarMode;
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::player::Command;
-use iris_core::portable_import::{PortableImportError, PortableImportReport, PortableProfileFile};
+use iris_core::portable_import::{
+    PortableImportCandidate, PortableImportError, PortableImportReport, PortableProfileFile,
+};
 use iris_core::settings::{
     AutoUpdateMode, DockStyle, FitWindowToVideoPreference, Hwdec, OnEof, OpenWindowSize, OsdAnchor,
     Settings, SubLang, TimelineVisibility, WindowFrame,
@@ -1109,15 +1110,14 @@ impl<S: SessionPort> AppModel<S> {
         self.catalog.retire_imported_edits(files);
     }
 
-    /// Copies eligible validated configuration and data files from `source_dir` into
-    /// `target_dir` (never mutating `source_dir`) and reloads all affected controllers in memory.
+    /// Copies the confirmed files and reloads all affected controllers in memory.
     pub fn import_portable_profile_from(
         &mut self,
-        source_dir: &Path,
-        target_dir: &Path,
+        candidate: &PortableImportCandidate,
         now: Instant,
         retire_peer_edits: impl FnOnce(&[PortableProfileFile]),
     ) -> Result<(PortableImportOutcome, PluginBatchOutcome), PortableImportError> {
+        let target_dir = &candidate.target_dir;
         let mut blocked = self.write_blocked_configs();
         if self.catalog.store().is_annotations_write_blocked() {
             blocked.push(PortableProfileFile::Annotations.file_name());
@@ -1125,7 +1125,7 @@ impl<S: SessionPort> AppModel<S> {
 
         let report = self
             .catalog
-            .copy_portable_profile(source_dir, target_dir, &blocked, retire_peer_edits)
+            .copy_portable_profile(candidate, &blocked, retire_peer_edits)
             .inspect_err(|err| {
                 self.workbench
                     .block_profile_writes(self.catalog.locations_mut(), err.blocked_targets());

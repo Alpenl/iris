@@ -544,6 +544,15 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.capture_screenshot(true, window, cx);
+    }
+
+    pub(super) fn capture_screenshot(
+        &mut self,
+        allow_clipboard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let session = self.playback_view();
         let loc = self.ui_locale();
         if self.gallery_open()
@@ -601,8 +610,11 @@ impl WindowShell {
             return;
         };
         let out = dir.join(filename);
+        let copy_to_clipboard = allow_clipboard
+            && self.settings().screenshot_copy_clipboard
+            && !self.settings().privacy_mode;
         if session.native_photo_rotation().is_some() {
-            self.save_native_screenshot(out, window, cx);
+            self.save_native_screenshot(out, copy_to_clipboard, window, cx);
             return;
         }
         if !dir.is_dir() && std::fs::create_dir_all(&dir).is_err() {
@@ -610,8 +622,6 @@ impl WindowShell {
             return;
         }
         let with_subs = self.settings().screenshot_subs;
-        let copy_to_clipboard =
-            self.settings().screenshot_copy_clipboard && !self.settings().privacy_mode;
         let clipboard = if copy_to_clipboard && window.is_window_active() {
             platform::photo_transfer::Clipboard::snapshot()
         } else {

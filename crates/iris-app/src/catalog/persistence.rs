@@ -10,7 +10,8 @@ use iris_core::catalog::{PlayQueue, QueueItem};
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::portable_import::{
-    PortableImportError, PortableImportReport, PortableProfileFile, copy_portable_profile_in,
+    PortableImportCandidate, PortableImportError, PortableImportReport, PortableProfileFile,
+    copy_portable_profile_in,
 };
 use iris_core::store::{
     AnnotationEdit, AnnotationSnapshot, ProgressFlush, ProgressFlushReceipt, QueueStore,
@@ -530,18 +531,12 @@ impl CatalogController {
 
     pub(crate) fn copy_portable_profile(
         &mut self,
-        source_dir: &Path,
-        target_dir: &Path,
+        candidate: &PortableImportCandidate,
         blocked: &[&'static str],
         retire_peer_edits: impl FnOnce(&[PortableProfileFile]),
     ) -> Result<PortableImportReport, PortableImportError> {
-        let report = copy_portable_profile_in(
-            source_dir,
-            target_dir,
-            blocked,
-            &mut self.store,
-            retire_peer_edits,
-        )?;
+        let report =
+            copy_portable_profile_in(candidate, blocked, &mut self.store, retire_peer_edits)?;
         if report.copied_files.contains(&PortableProfileFile::Records) {
             self.jobs.flush.slot.clear();
         }

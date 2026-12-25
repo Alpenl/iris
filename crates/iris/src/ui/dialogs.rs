@@ -13,7 +13,8 @@ use gpui::{
 use iris_core::locale::UiLocale;
 use iris_core::player::{format_time, parse_jump_timestamp};
 use iris_core::portable_import::{
-    PortableImportCandidate, PortableImportDecision, record_portable_import_decision_in,
+    PortableImportCandidate, PortableImportDecision, PortableImportError,
+    record_portable_import_decision_in,
 };
 use iris_core::preset::PresetCaptureScope;
 use iris_core::store::{AnnotationEdit, ColorLabel, TimeMarker};
@@ -504,15 +505,14 @@ impl WindowShell {
                     }
                 }
             }
-            BuiltinDialog::PortableConfigImport { candidate, .. } => {
+            BuiltinDialog::PortableConfigImport { candidate, mode } => {
                 let was_privacy = self.settings().privacy_mode;
                 let wid = self.window_id;
-                match self.app.import_portable_profile_from(
-                    &candidate.source_dir,
-                    &candidate.target_dir,
-                    Instant::now(),
-                    |files| WindowManager::retire_imported_edits(wid, files, cx),
-                ) {
+                match self
+                    .app
+                    .import_portable_profile_from(&candidate, Instant::now(), |files| {
+                        WindowManager::retire_imported_edits(wid, files, cx)
+                    }) {
                     Ok((outcome, plugin_out)) => {
                         self.overlays.recording_shortcut = None;
                         self.overlays.shortcut_conflict = None;
@@ -548,6 +548,19 @@ impl WindowShell {
                         self.notify_ui(cx);
                     }
                     Err(err) => {
+                        if let PortableImportError::ConfirmationChanged(updated) = &err {
+                            // The startup prompt offers a copy into an empty profile.
+                            // Switch to the overwrite warning if that profile is no longer fresh.
+                            let mode = if updated.target_has_existing_data {
+                                PortableImportPromptMode::SettingsManual
+                            } else {
+                                mode
+                            };
+                            self.overlays.dialog = Some(BuiltinDialog::PortableConfigImport {
+                                mode,
+                                candidate: updated.clone(),
+                            });
+                        }
                         if !err.blocked_targets().is_empty() {
                             WindowManager::defer_workbench_sync(self, cx);
                         }
@@ -1214,7 +1227,18 @@ pub(super) fn render_builtin_dialog(
     let max_h = (f32::from(vp.height) - scrim_top - 32.).clamp(0., (520. * scale).round());
 
     let cancel_cb: ModalCallback<WindowShell> = Rc::new(WindowShell::close_builtin_dialog);
-    let submit_cb: ModalCallback<WindowShell> = Rc::new(WindowShell::submit_builtin_dialog);
+    let submit_cb: ModalCallback<WindowShell> =
+        if matches!(dialog, BuiltinDialog::PortableConfigImport { .. }) {
+            // Two clicks can reach the old button before the updated confirmation paints.
+            let displayed = dialog.clone();
+            Rc::new(move |this, w, cx| {
+                if this.overlays.dialog.as_ref() == Some(&displayed) {
+                    this.submit_builtin_dialog(w, cx);
+                }
+            })
+        } else {
+            Rc::new(WindowShell::submit_builtin_dialog)
+        };
 
     let dcx = DialogCx {
         model,
