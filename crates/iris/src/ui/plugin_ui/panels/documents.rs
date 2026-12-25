@@ -19,7 +19,7 @@ fn tool(
 mod markdown;
 mod notebook;
 use super::*;
-use crate::ui::kit::text_field::TextInputState;
+use crate::ui::kit::{text_buffer::TextInputBuffers, text_field::TextInputState};
 use iris_api::{
     EditorTarget, TextAreaContent as Content, TextDelivery, TextEdit, TextSubmitCause as Cause,
     TextSubmitOutcome, TextSurface, TextWriteResult as ResultCode,
@@ -138,6 +138,19 @@ impl Document {
                     .form_fields
                     .get(&self.key)
                     .is_some_and(|f| f.marked_range.is_some()))
+    }
+}
+// A plugin can switch the same live document back to plain text.
+// Dismiss Markdown tools without replacing its editor buffer or selection.
+fn dismiss_markdown_tools(inputs: &mut TextInputBuffers, editor: &str, caption: &str) {
+    inputs.form_fields.remove(caption);
+    if let Some(area) = inputs
+        .form_fields
+        .get_mut(editor)
+        .and_then(|f| f.area.as_mut())
+    {
+        area.searching = false;
+        area.crop = None;
     }
 }
 fn insert_selection(
@@ -284,6 +297,11 @@ impl WindowShell {
                 d.info.markdown = info.markdown;
                 d.preview = Default::default();
                 d.notebook = Default::default();
+                if info.markdown.is_none() {
+                    d.caption_target = None;
+                    dismiss_markdown_tools(&mut self.text_inputs, &d.key, &d.caption_key());
+                    self.drop_hidden_field();
+                }
             }
             self.panels.docs.entry(info.id).or_insert_with(|| {
                 let d = Document::new(info);
@@ -1209,6 +1227,27 @@ pub(in crate::ui) fn text_area(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn plain_text_refresh_dismisses_markdown_tools_without_changing_the_document() {
+        let mut inputs = TextInputBuffers::default();
+        let mut field = TextInputState::document("正文".into(), false, 4096);
+        field.select_all();
+        let area = field.area.as_mut().unwrap();
+        area.searching = true;
+        area.crop = Some((0, Default::default()));
+        inputs.form_fields.insert("doc:1".into(), field);
+        inputs
+            .form_fields
+            .insert("doc:1:caption".into(), TextInputState::with_text("草稿"));
+        dismiss_markdown_tools(&mut inputs, "doc:1", "doc:1:caption");
+        assert!(!inputs.form_fields.contains_key("doc:1:caption"));
+        let editor = &inputs.form_fields["doc:1"];
+        assert_eq!(editor.text(), "正文");
+        assert_eq!(editor.selected_range, 0.."正文".len());
+        let area = editor.area.as_ref().unwrap();
+        assert!(!area.searching);
+        assert!(area.crop.is_none());
+    }
     #[test]
     fn stale_receipts_cannot_acknowledge_new_edits() {
         let mut d = Delivery {

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bounded_json;
 use crate::fs_util;
-use crate::media_uri::{MediaUri, has_malformed_percent_escape};
+use crate::media_uri::{MediaUri, has_malformed_percent_escape, parse_http_identity};
 use crate::text::has_control_or_bidi;
 use crate::write_guard::{WriteGuard, save_fail_closed_json};
 
@@ -58,8 +58,10 @@ impl PinnedBookmark {
                     && !source_id.is_empty()
                     && self.folder_id.as_deref().is_none_or(str::is_empty)
             }
-            // Only private URLs are exempt from identity checks on disk.
-            MediaUri::HttpUrl(_) if !require_shareable_identity => true,
+            // Private URLs may stay on disk, but malformed URLs may not.
+            MediaUri::HttpUrl(raw) if !require_shareable_identity => {
+                parse_http_identity(raw).is_some()
+            }
             uri => uri.may_share_identity(),
         }
     }
@@ -695,11 +697,21 @@ mod tests {
     }
 
     #[test]
-    fn damaged_plugin_locations_block_edits_and_restore_without_rewriting_ids() {
-        let dir = crate::test_util::TestDir::new("loc-invalid-plugin");
+    fn damaged_locations_block_edits_and_restore_without_rewriting_ids() {
+        let dir = crate::test_util::TestDir::new("loc-invalid-uri");
         let file = dir.join("locations.json");
-        let clean = LocationStore::load_from(&file);
+        let mut clean = LocationStore::load_from(&file);
+        let private = clean
+            .pin_bookmark(
+                "Private".into(),
+                MediaUri::parse("https://example.org/watch?token=secret"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(LocationStore::load_from(&file).bookmarks, [private]);
         for uri in [
+            "https://",
+            "https://example.org/clip%ZZ",
             "iris-plugin://iris.webdav//",
             "iris-plugin:///home/",
             "iris-plugin://iris.webdav/%ff/entry",

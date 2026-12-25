@@ -77,6 +77,17 @@ fn origin_review_failure_and_guest_source_error_show_one_browse_error() {
     // when the host sends OriginGranted without a grant.
     let wat = build_routed_wat(
         &[
+            // SourceError cancels this turn's request before the two origin
+            // commands run. Only the independently numbered review can start.
+            (
+                b"source_b",
+                r#"{"ok":[
+                    {"command":"source_error","request_id":"{{REQ}}","message":"closed"},
+                    {"command":"request_origin","request_id":"{{REQ}}","origin":"http://127.0.0.1:8083"},
+                    {"command":"request_origin","request_id":"1","origin":"http://127.0.0.1:8084"}
+                ]}"#,
+            ),
+            (b"0.1:8084", r#"{"ok":[]}"#),
             (
                 b"source_b",
                 r#"{{SAVE_REQ}}{"ok":[{"command":"request_origin","request_id":"{{REQ}}","origin":"http://127.0.0.1:8080"}]}"#,
@@ -137,6 +148,22 @@ fn origin_review_failure_and_guest_source_error_show_one_browse_error() {
         );
         assert!(started);
     };
+    browse(&mut rig);
+    wait_until("independent review after a terminal source error", || {
+        rig.poll(Instant::now());
+        rig.ctrl.origin_summary().is_some()
+    });
+    assert_eq!(
+        rig.ctrl.origin_summary().unwrap().origin,
+        "http://127.0.0.1:8084"
+    );
+    assert!(!rig.ctrl.has_pending_browse());
+    rig.ctrl.cancel_host_consent();
+    wait_until("independent review closed", || {
+        rig.poll(Instant::now());
+        rig.ctrl.origin_summary().is_none()
+    });
+
     for error in [
         ErrorCode::IoError,
         ErrorCode::Denied,

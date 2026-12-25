@@ -37,9 +37,8 @@ pub use catalog::{
 pub use iris_updater::{UpdaterEvent, UpdaterState};
 pub use model::{
     AppModel, EffectiveShellConfig, GuardedPresetSwitchOutcome, HostAnnotationCompletion,
-    LocalOpenIntent, MediaOpenCommit, PhotoHistoryAction, PortableImportOutcome,
-    PresetDeleteOutcome, PresetSaveOutcome, PresetSwitchOutcome, ResetAppearanceOutcome,
-    ThemeSelectError,
+    MediaOpenCommit, PhotoHistoryAction, PortableImportOutcome, PresetDeleteOutcome,
+    PresetSaveOutcome, PresetSwitchOutcome, ResetAppearanceOutcome, ThemeSelectError,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub use model::{
@@ -49,14 +48,14 @@ pub use model::{
 };
 pub use playback::{
     CompletedScreenshot, EofOutcome, EqChannel, HOLD_RIGHT_SPEED_BOOST_DELAY, HeldBoostKey,
-    MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PendingSubtitle, PendingSubtitles,
-    PlaybackActionOutcome, PlaybackClaimState, PlaybackController, PlaybackDomainChanges,
-    PlaybackEventReport, PlaybackOrchestrator, PlaybackView, PlayerProgress, ReadableSubtitleTrack,
-    SessionPort, SlideshowContext, SlideshowInterval, SlideshowState, SlideshowTick,
-    SpeedBoostCancelReason, SpeedBoostInputOutcome, SpeedBoostTrigger, SubtitleFlushOutcome,
-    VideoAttachSlot, WindowShutdownCoordinator, aspect_label, audio_channels_label,
-    audio_eq_preset_label, audio_passthrough_label, compute_now_playing,
-    controlled_state_key_for_command, deinterlace_label, is_actively_playing,
+    LocalOpenIntent, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PendingSubtitle,
+    PendingSubtitles, PlaybackActionOutcome, PlaybackClaimState, PlaybackController,
+    PlaybackDomainChanges, PlaybackEventReport, PlaybackOrchestrator, PlaybackView, PlayerProgress,
+    QueueReplay, ReadableSubtitleTrack, SessionPort, SlideshowContext, SlideshowInterval,
+    SlideshowState, SlideshowTick, SpeedBoostCancelReason, SpeedBoostInputOutcome,
+    SpeedBoostTrigger, SubtitleFlushOutcome, VideoAttachSlot, WindowShutdownCoordinator,
+    aspect_label, audio_channels_label, audio_eq_preset_label, audio_passthrough_label,
+    compute_now_playing, controlled_state_key_for_command, deinterlace_label, is_actively_playing,
     player_action_error_label, should_prevent_display_sleep, should_recover_after_gpu_reset,
     split_open_paths, track_label, video_eq_profile_label,
 };
@@ -74,7 +73,7 @@ pub use plugins::{
     PluginBatchOutcome, PluginContext, PluginController, PluginDiagnosticsSnapshot,
     PluginDirectoryState, PluginDomainChanges, PluginGithubCardState, PluginGithubMirror,
     PluginLogEntry, PluginMediaSource, PluginModalState, PluginRegistry, PluginSideEffect,
-    PluginSourceView, PluginThemeOption, PluginThemeStatus, QueueReplay, QuotaItem, RangeDragState,
+    PluginSourceView, PluginThemeOption, PluginThemeStatus, QuotaItem, RangeDragState,
     RangeGeometry, RangeScale, RegistryEntry, RegistryKind, ResolveEntryParams, RuntimeReason,
     RuntimeState, SafeModePluginRecord, ScopedPendingIntent, SourceBrowseParams,
     SourceEntryActionParams, SourceError, SourceErrorKind, SourceHealth, StaleCursorRecoveryAction,

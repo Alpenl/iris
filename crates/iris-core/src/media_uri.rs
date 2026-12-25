@@ -19,6 +19,15 @@ fn contains_forbidden_url_char(raw: &str) -> bool {
             .is_ok_and(|decoded| crate::text::has_control_or_bidi(&decoded))
 }
 
+/// Validate the HTTP identity separately from whether it may leave this profile.
+pub(crate) fn parse_http_identity(raw: &str) -> Option<Url> {
+    Url::parse(raw).ok().filter(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && !contains_forbidden_url_char(raw)
+    })
+}
+
 pub(crate) fn has_malformed_percent_escape(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     bytes.iter().enumerate().any(|(index, &byte)| {
@@ -468,14 +477,11 @@ impl MediaUri {
     /// A plugin-provided stable identity is independent of its playback URL.
     pub fn may_share_identity(&self) -> bool {
         match self {
-            Self::HttpUrl(raw) => Url::parse(raw).is_ok_and(|url| {
-                matches!(url.scheme(), "http" | "https")
-                    && url.host().is_some()
-                    && url.username().is_empty()
+            Self::HttpUrl(raw) => parse_http_identity(raw).is_some_and(|url| {
+                url.username().is_empty()
                     && url.password().is_none()
                     && url.query().is_none()
                     && url.fragment().is_none()
-                    && !contains_forbidden_url_char(raw)
             }),
             Self::Local(path) => !path.as_os_str().is_empty(),
             Self::Archive { archive, entry } => {

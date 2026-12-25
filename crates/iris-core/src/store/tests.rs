@@ -1184,6 +1184,49 @@ fn read_only_resume_distinguishes_a_sibling_clear_from_corrupt_history() {
 }
 
 #[test]
+fn corrupt_refresh_keeps_the_progress_baseline_until_repair() {
+    for clear in [true, false] {
+        let dir = TestDir::new("store-progress-repair");
+        let clip = MediaUri::parse("episode.mp4");
+        let records = dir.join("records.tsv");
+        let key = hex_str(&clip.to_uri_string());
+        let row = |position: f64, duration: f64| {
+            format!("{key}\t1\t{position:.3}\t{duration:.3}\tfuture\n")
+        };
+        std::fs::write(&records, row(15., 100.)).unwrap();
+        let mut player = Store::load_from_dir(dir.path());
+        player.bind_playback_record(Some(&clip));
+
+        std::fs::write(&records, b"broken\n").unwrap();
+        player.refresh_from_disk();
+        assert!(player.is_records_write_blocked());
+        if clear {
+            // A window blur samples the same paused position.
+            assert!(!player.remember(&clip, 15., 100., false));
+        } else {
+            player.playback_advanced();
+            assert!(player.remember(&clip, 25., 100., false));
+        }
+        player.save();
+        assert_eq!(std::fs::read(&records).unwrap(), b"broken\n");
+
+        std::fs::write(&records, row(15., 100.)).unwrap();
+        if clear {
+            let mut sibling = Store::load_from_dir(dir.path());
+            assert!(sibling.reset_progress(&clip).unwrap());
+        }
+        player.refresh_from_disk();
+        assert!(!player.is_records_write_blocked());
+        if clear {
+            assert!(!player.remember(&clip, 15., 100., false));
+        }
+        player.save_on_shutdown();
+        let expected = if clear { row(0., 0.) } else { row(25., 100.) };
+        assert_eq!(std::fs::read_to_string(&records).unwrap(), expected);
+    }
+}
+
+#[test]
 fn prune_rejects_corrupt_recent_without_queuing_a_later_removal() {
     let dir = TestDir::new("store-prune-recent-corrupt");
     let path = dir.join("movie.mp4");

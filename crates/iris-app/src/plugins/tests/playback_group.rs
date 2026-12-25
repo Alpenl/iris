@@ -1516,11 +1516,26 @@ fn native_previous_returns_to_the_plugin_group_after_the_removal_gap_expires() {
     assert!(app.push_queue_item(QueueItem::new(local(18), "Later", Kind::Audio)));
     assert!(!app.catalog.retains_interrupted_source(&first, stale));
 
+    // A stale replay and a manual selection of the same file cannot claim
+    // the cut-in. A current Previous keeps the cursor through preparation.
+    for intent in [
+        crate::LocalOpenIntent::Replay(stale.unwrap()),
+        crate::LocalOpenIntent::Select,
+    ] {
+        app.begin_local_uri_open(first.clone(), intent);
+        assert!(!app.can_step_media(-1));
+        assert!(app.cancel_in_flight_media_loads());
+    }
     let (uri, replay) = native_queue_open(&mut app, -1);
     assert_eq!(uri, first);
+    let generation =
+        app.begin_local_uri_open(uri.clone(), crate::LocalOpenIntent::Replay(replay.unwrap()));
+    assert!(app.can_step_media(-1));
+    assert_eq!(native_queue_open(&mut app, -1), (first.clone(), replay));
+    let intent = app.playback.accept_prepared_local_load(generation).unwrap();
     app.playback.session_mut().uri = Some(uri);
     app.playback.session_mut().loaded = false;
-    app.finish_native_open(replay);
+    app.finish_native_open(intent.replay());
     assert_eq!(app.catalog.queue_played().len(), 1);
     assert!(app.can_step_media(-1));
     assert_eq!(native_queue_open(&mut app, -1), (first.clone(), replay));
@@ -2147,6 +2162,21 @@ fn previous_keeps_cut_in_history_while_the_scoped_player_is_idle() {
     )));
     assert!(matches!(app.step_media(1, true, Instant::now()),
         StepAction::OpenMediaUri { title: Some(title), .. } if title == "B"));
+    // Expire A's removal gap before Previous starts. Once A is admitted,
+    // neither an idle player nor a recent gap can identify the cut-in.
+    let extra = (0..16)
+        .map(|i| {
+            QueueItem::new(
+                MediaUri::Local(format!("extra-{i}.mp3").into()),
+                "Extra",
+                Kind::Audio,
+            )
+        })
+        .collect();
+    assert_eq!(app.insert_queue_items(extra, None, false).0, 16);
+    for _ in 0..16 {
+        app.remove_queue_at(2).unwrap();
+    }
     start_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 0 });
     assert!(app.plugins.scoped_released());
     // Session::release_scoped stops A before B resolves.
@@ -2170,6 +2200,9 @@ fn previous_keeps_cut_in_history_while_the_scoped_player_is_idle() {
         }
     }
     wait_for_queued_open(&mut app);
+    let admitted = app.playback.session().uri.as_ref().unwrap();
+    assert!(!app.catalog.queue().owns_or_anchored(admitted));
+    assert!(app.can_step_media(-1));
     confirm_queued_open(&mut app);
     assert!(app.catalog.queue_played().is_empty());
     assert_eq!(app.catalog.queue().get(0).unwrap().title, "A2");

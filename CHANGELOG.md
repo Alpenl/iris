@@ -72,6 +72,13 @@ All notable changes to Iris are documented in this file.
 - Hide private photo markers in the command palette and clipboard exports.
 - Skip hidden image captions during keyboard navigation and prevent an old caption from being applied to a different picture.
 - Preserve the original playlist when stepping back through a long cut-in queue.
+- Keep subtitles hidden when adding an external track fails, and respect visibility changes while tracks load.
+- Prevent a cancelled browse request from reopening authorization in the same plugin response.
+- Keep known progress when a history refresh encounters a damaged file, so repairing it cannot revive an old paused position.
+- Revoke plugin access to photo annotations when privacy mode is enabled, including pending results.
+- Dismiss Markdown tools when a plugin switches a document to plain text, preserving the text and selection.
+- Reject damaged HTTP bookmarks before exporting a backup, while keeping valid private links local.
+- Preserve the interrupted playlist when pressing Previous again while a local file, archive entry or plugin stream is still loading.
 - Keep the directory scroll position steady across background plugin task state updates during pagination, and retain played items in place in the source playlist with progressive grayed titles and progress underlines reflecting watched progress across sessions.
 - Keep playlist episode ranges aligned with episode numbers when an episode is missing. Scrolling and keyboard navigation now follow the same rows.
 - Preserve user `On End` playback settings (such as Play Next) when using the built-in Cinema preset across restarts (#393). Open a collapsed sidebar as an auto-dismissing overlay drawer when Windowed Edge-Hover Sidebar or Fit Window to Video is active so browsing WebDAV/plugin sources hides on playback and keeps window fitting enabled (#392, #394). Render toast notifications inside the Settings window and fall back to the default directory with error feedback when the native save dialog rejects an initial directory (#376). Create the shared Windows D3D11 video device with `VIDEO_SUPPORT` and multithread protection and pin Windows `hwdec-threads` to `1` to prevent intermittent `d3d11va` frame corruption (#391).

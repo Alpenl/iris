@@ -217,14 +217,12 @@ pub fn export_profile_bundle(
     };
 
     let exported_bookmarks = if selection.bookmarks {
-        let list: Vec<PinnedBookmark> = bookmarks
-            .iter()
-            // Omit private URLs only. Invalid locations must fail export instead
-            // of producing an incomplete list that replaces the originals on import.
-            .filter(|bm| !matches!(bm.uri, MediaUri::HttpUrl(_)) || bm.uri.may_share_identity())
-            .cloned()
-            .collect();
-        Some(validate_bookmarks(&list)?)
+        // Check the complete list before omitting private URLs. A malformed
+        // URL must not disappear from a backup that replaces the list on import.
+        let mut list = crate::bookmarks::validate_and_normalize_bookmarks(bookmarks, false)
+            .map_err(BackupError::InvalidBookmarks)?;
+        list.retain(|bm| !matches!(bm.uri, MediaUri::HttpUrl(_)) || bm.uri.may_share_identity());
+        Some(list)
     } else {
         None
     };
@@ -705,6 +703,10 @@ mod tests {
         ));
 
         for invalid in [
+            PinnedBookmark {
+                uri: MediaUri::parse("https://example.org/clip%ZZ"),
+                ..bookmark("bm-1".into(), "Stream".into())
+            },
             PinnedBookmark {
                 uri: MediaUri::parse("iris-plugin://iris.webdav//"),
                 ..bookmark("bm-1".into(), "NAS".into())

@@ -61,26 +61,38 @@ impl PlayerMachine {
             deferred_local_subs.push(PendingExternalSubtitle {
                 utf8_path,
                 slot: Some(slot),
+                show_on_select: true,
             });
         }
         Ok(self.drain_deferred_local_subs(has_pending_plugin_adds, has_any_plugin_tracks))
     }
 
-    fn supersede_subtitle_selection(&mut self, slot: SubtitleSlot) {
-        if let MediaSourceState::Loaded {
+    fn pending_subtitle_selection_mut(
+        &mut self,
+        slot: SubtitleSlot,
+    ) -> Option<&mut PendingExternalSubtitle> {
+        let MediaSourceState::Loaded {
             deferred_local_subs,
             ..
         } = &mut self.source
-        {
-            for pending in self
-                .pending_external_subtitles
-                .iter_mut()
-                .chain(deferred_local_subs)
-            {
-                if pending.slot == Some(slot) {
-                    pending.slot = None;
-                }
-            }
+        else {
+            return None;
+        };
+        self.pending_external_subtitles
+            .iter_mut()
+            .chain(deferred_local_subs)
+            .find(|pending| pending.slot == Some(slot))
+    }
+
+    fn supersede_subtitle_selection(&mut self, slot: SubtitleSlot) {
+        if let Some(pending) = self.pending_subtitle_selection_mut(slot) {
+            pending.slot = None;
+        }
+    }
+
+    fn supersede_subtitle_visibility(&mut self, slot: SubtitleSlot) {
+        if let Some(pending) = self.pending_subtitle_selection_mut(slot) {
+            pending.show_on_select = false;
         }
     }
 
@@ -132,10 +144,11 @@ impl PlayerMachine {
             .find(|pending| same_external_subtitle_path(&pending.utf8_path, &request.utf8_path))
         {
             pending.slot = request.slot;
+            pending.show_on_select = request.show_on_select;
         } else if let Some(id) = self.existing_external_subtitle_id(&request.utf8_path) {
-            return request
-                .slot
-                .map_or_else(Vec::new, |slot| self.assign_subtitle_to_slot(slot, id));
+            return request.slot.map_or_else(Vec::new, |slot| {
+                self.assign_subtitle_to_slot(slot, id, request.show_on_select)
+            });
         } else {
             ops.push(MpvOp::DisableHlsPolicy);
             // After FILE_LOADED, auto registers an external track without taking sid.
@@ -148,10 +161,8 @@ impl PlayerMachine {
             }
             self.pending_external_subtitles.push(request);
         }
-        if primary {
-            self.state.subs_visible = true;
-            ops.push(self.sub_visibility_op());
-        }
+        // A failed sub-add must not reveal the previously selected track.
+        // Apply visibility together with the slot once its track id is known.
         ops
     }
 
@@ -188,7 +199,9 @@ impl PlayerMachine {
         for entry in pending {
             let Some(slot) = entry.slot else { continue };
             match self.existing_external_subtitle_id(&entry.utf8_path) {
-                Some(id) => ops.extend(self.assign_subtitle_to_slot(slot, id)),
+                Some(id) => {
+                    ops.extend(self.assign_subtitle_to_slot(slot, id, entry.show_on_select))
+                }
                 None => unresolved.push(entry),
             }
         }
@@ -202,6 +215,7 @@ impl PlayerMachine {
         &mut self,
         slot: SubtitleSlot,
         id: i64,
+        show_on_select: bool,
     ) -> Vec<MpvOp> {
         let id_str = id.to_string();
         let other_id = match slot {
@@ -216,18 +230,22 @@ impl PlayerMachine {
         let mut ops = Vec::new();
         match slot {
             SubtitleSlot::Primary => {
-                self.state.subs_visible = true;
                 self.set_primary_subtitle_selected(id);
                 ops.push(MpvOp::cmd_async(&["set", "sid", &id_str]));
-                ops.push(self.sub_visibility_op());
+                if show_on_select {
+                    self.state.subs_visible = true;
+                    ops.push(self.sub_visibility_op());
+                }
                 if swap {
                     match old_slot_id.filter(|old| *old != id) {
                         Some(old) => {
                             let old_str = old.to_string();
                             self.state.secondary_sub.clone_from(&old_str);
-                            self.state.secondary_subs_visible = true;
                             ops.push(MpvOp::cmd_async(&["set", "secondary-sid", &old_str]));
-                            ops.push(self.secondary_sub_visibility_op());
+                            if show_on_select {
+                                self.state.secondary_subs_visible = true;
+                                ops.push(self.secondary_sub_visibility_op());
+                            }
                         }
                         None => {
                             self.state.secondary_sub.clear();
@@ -238,17 +256,21 @@ impl PlayerMachine {
             }
             SubtitleSlot::Secondary => {
                 self.state.secondary_sub.clone_from(&id_str);
-                self.state.secondary_subs_visible = true;
                 ops.push(MpvOp::cmd_async(&["set", "secondary-sid", &id_str]));
-                ops.push(self.secondary_sub_visibility_op());
+                if show_on_select {
+                    self.state.secondary_subs_visible = true;
+                    ops.push(self.secondary_sub_visibility_op());
+                }
                 if swap {
                     match old_slot_id.filter(|old| *old != id) {
                         Some(old) => {
-                            self.state.subs_visible = true;
                             self.set_primary_subtitle_selected(old);
                             let old_str = old.to_string();
                             ops.push(MpvOp::cmd_async(&["set", "sid", &old_str]));
-                            ops.push(self.sub_visibility_op());
+                            if show_on_select {
+                                self.state.subs_visible = true;
+                                ops.push(self.sub_visibility_op());
+                            }
                         }
                         None => {
                             self.clear_primary_subtitle_selected();

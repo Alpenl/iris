@@ -206,6 +206,7 @@ impl PlayerMachine {
                 Some(Ok(self.reduce_select_secondary_subtitle(*id)))
             }
             Command::ToggleSecondarySubtitles => {
+                self.supersede_subtitle_visibility(SubtitleSlot::Secondary);
                 self.state.secondary_subs_visible = !self.state.secondary_subs_visible;
                 Some(Ok(vec![self.secondary_sub_visibility_op()]))
             }
@@ -471,6 +472,7 @@ impl PlayerMachine {
     }
 
     fn reduce_set_sub_visibility(&mut self, visible: bool) -> Vec<MpvOp> {
+        self.supersede_subtitle_visibility(SubtitleSlot::Primary);
         self.state.subs_visible = visible;
         vec![self.sub_visibility_op()]
     }
@@ -511,6 +513,8 @@ impl PlayerMachine {
         } else {
             !self.state.subs_visible
         };
+        self.supersede_subtitle_visibility(SubtitleSlot::Primary);
+        self.supersede_subtitle_visibility(SubtitleSlot::Secondary);
         self.state.subs_visible = next;
         self.state.secondary_subs_visible = next;
         vec![self.sub_visibility_op(), self.secondary_sub_visibility_op()]
@@ -519,7 +523,7 @@ impl PlayerMachine {
     pub(in crate::player) fn reduce_select_subtitle(&mut self, id: Option<i64>) -> Vec<MpvOp> {
         self.supersede_subtitle_selection(SubtitleSlot::Primary);
         match id {
-            Some(id) => self.assign_subtitle_to_slot(SubtitleSlot::Primary, id),
+            Some(id) => self.assign_subtitle_to_slot(SubtitleSlot::Primary, id, true),
             None => {
                 self.clear_primary_subtitle_selected();
                 vec![MpvOp::cmd_async(&["set", "sid", "no"])]
@@ -543,7 +547,7 @@ impl PlayerMachine {
     ) -> Vec<MpvOp> {
         self.supersede_subtitle_selection(SubtitleSlot::Secondary);
         match id {
-            Some(id) => self.assign_subtitle_to_slot(SubtitleSlot::Secondary, id),
+            Some(id) => self.assign_subtitle_to_slot(SubtitleSlot::Secondary, id, true),
             None => {
                 self.state.secondary_sub.clear();
                 vec![MpvOp::cmd_async(&["set", "secondary-sid", "no"])]

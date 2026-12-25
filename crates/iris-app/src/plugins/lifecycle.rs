@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use iris_api::v2::{Capability, ErrorCode, Generation, HostEvent, Id, SourceErrorKind};
 use iris_api::{PluginModal, SourceManageAction};
+use iris_core::library::Kind;
+use iris_core::media_uri::MediaUri;
 use iris_core::settings::Settings;
 use iris_core::store::{AnnotationEdit as StoreAnnotationEdit, AnnotationSnapshot, Store};
 use iris_plugin_host::{
@@ -205,6 +207,30 @@ impl PluginController {
         Some(out)
     }
 
+    /// Native photo marks and plugin selections have the same privacy rules.
+    /// Turning privacy on does not change the identity of an already-open photo.
+    pub(crate) fn annotation_selection_uri(
+        player: &impl SessionPort,
+        settings: &Settings,
+    ) -> Option<MediaUri> {
+        if (settings.privacy_mode && player.kind() == Some(Kind::Photo))
+            || !player.may_share_current_identity()
+        {
+            return None;
+        }
+        player.current_media_uri().filter(|uri| !uri.is_archive())
+    }
+
+    pub(crate) fn on_privacy_changed(&mut self, player: &impl SessionPort, settings: &Settings) {
+        self.cancel_host_annotations();
+        if player.kind() == Some(Kind::Photo)
+            && Self::annotation_selection_uri(player, settings).is_none()
+        {
+            self.window.revoke_annotation_grants();
+        }
+        self.bind_current_file(player, settings);
+    }
+
     pub fn grant_current_annotations<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
@@ -220,13 +246,7 @@ impl PluginController {
         plugin_id: &str,
         now: Instant,
     ) -> PluginBatchOutcome {
-        let Some(uri) = ctx
-            .player
-            .may_share_current_identity()
-            .then(|| ctx.player.current_media_uri())
-            .flatten()
-            .filter(|uri| !uri.is_archive())
-        else {
+        let Some(uri) = Self::annotation_selection_uri(ctx.player, ctx.settings) else {
             return PluginBatchOutcome::default();
         };
         let Some(report) = self.window.grant_annotations(plugin_id, vec![uri]) else {

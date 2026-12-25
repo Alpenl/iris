@@ -902,9 +902,6 @@ impl Worker {
     }
 
     pub(crate) fn deliver(&mut self, plugin: &str, update: Update) {
-        if update.is_cancelled() {
-            return;
-        }
         let Some(binding) = self
             .plugins
             .get(plugin)
@@ -914,6 +911,12 @@ impl Worker {
         else {
             return;
         };
+        let origin_source = self.origin_source(&binding, &update);
+        // Closing a browse can remove the ticket before the lookup above.
+        // Discard that turn instead of treating it as an independent review.
+        if update.is_cancelled() {
+            return;
+        }
         if update.commands.iter().any(|c| {
             !crate::validation::valid_panel_contract(
                 c,
@@ -942,6 +945,10 @@ impl Worker {
                 .and_then(iris_api::ApiVersion::parse)
                 .is_some_and(|version| version >= iris_api::PLAYBACK_API);
             for (index, command) in update.commands.iter().enumerate() {
+                let source_cancel = origin_source.as_ref().and_then(|(id, cancel)| {
+                    matches!(command, HostCommand::RequestOrigin { request_id, .. } if request_id == id)
+                        .then_some(cancel)
+                });
                 let result = match command {
                     _ if !playback_api && crate::validation::requires_playback_api(command) => {
                         Err(ErrorCode::Unsupported)
@@ -981,7 +988,17 @@ impl Worker {
                         Ok(())
                     }
                     HostCommand::RequestOrigin { request_id, origin } => {
-                        self.request_origin(window, binding.clone(), &update, *request_id, origin)
+                        if source_cancel.is_some_and(|cancel| cancel.is_cancelled()) {
+                            continue;
+                        }
+                        self.request_origin(
+                            window,
+                            binding.clone(),
+                            update.generation,
+                            *request_id,
+                            origin,
+                            source_cancel,
+                        )
                     }
                     HostCommand::ProvideSourcePage { request_id, page } => self.source_page(
                         window,
@@ -1079,24 +1096,21 @@ impl Worker {
                     if failed_pending
                         || !matches!(error, ErrorCode::StaleHandle | ErrorCode::Cancelled)
                     {
-                        let request = if let HostCommand::RequestOrigin { request_id, origin } =
-                            command
-                        {
-                            let source_cancel =
-                                self.origin_source_cancel(window, &binding, &update, *request_id);
-                            let request = source_cancel.as_ref().map(|_| *request_id);
-                            let _ = self.reply_origin(
-                                window,
-                                &binding,
-                                *request_id,
-                                origin.clone(),
-                                source_cancel,
-                                None,
-                            );
-                            request
-                        } else {
-                            request
-                        };
+                        let request =
+                            if let HostCommand::RequestOrigin { request_id, origin } = command {
+                                let request = source_cancel.map(|_| *request_id);
+                                let _ = self.reply_origin(
+                                    window,
+                                    &binding,
+                                    *request_id,
+                                    origin.clone(),
+                                    source_cancel.cloned(),
+                                    None,
+                                );
+                                request
+                            } else {
+                                request
+                            };
                         self.error(window, Some(plugin.into()), request, error, None);
                     }
                 }

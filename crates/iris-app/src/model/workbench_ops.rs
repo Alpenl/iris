@@ -911,9 +911,8 @@ impl<S: SessionPort> AppModel<S> {
         {
             self.privacy_epoch = self.privacy_epoch.wrapping_add(1);
             self.set_audio_analysis_mode(iris_core::player::AudioAnalysisMode::Off);
-            self.plugins.cancel_host_annotations();
             self.plugins
-                .bind_current_file(self.playback.session(), &self.workbench.settings);
+                .on_privacy_changed(self.playback.session(), &self.workbench.settings);
             self.photo_edits = Default::default();
             self.set_photo_filter(Default::default());
             self.cancel_in_flight_media_loads();
