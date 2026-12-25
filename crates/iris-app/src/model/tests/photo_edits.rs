@@ -517,6 +517,27 @@ fn private_photo_hides_imported_markers_until_the_identity_can_be_shared() {
 }
 
 #[test]
+fn plugin_annotation_selections_hide_private_photos_and_preserve_video_access() {
+    let dir = TempAppDir::new("private-photo-selection");
+    let (mut app, _, _, video) = build_test_app_model(&dir, Rc::default());
+    let selection = |app: &App| {
+        PluginController::annotation_selection_uri(app.playback.session(), app.settings())
+    };
+    app.set_privacy_mode(true);
+    assert_eq!(selection(&app), Some(MediaUri::Local(video)));
+    assert_eq!(selection(&app), app.visible_annotation_uri());
+
+    let photo = dir.join("a.jpg");
+    app.playback.session_mut().kind = Some(Kind::Photo);
+    app.playback.session_mut().local_path = Some(photo.clone());
+    assert!(selection(&app).is_none());
+    app.set_privacy_mode(false);
+    assert_eq!(selection(&app), Some(MediaUri::Local(photo)));
+    app.playback.session_mut().private_identity = true;
+    assert!(selection(&app).is_none());
+}
+
+#[test]
 fn portable_import_fences_late_peer_ratings_when_disk_refresh_is_busy() {
     use iris_core::portable_import::probe_portable_import_in;
 

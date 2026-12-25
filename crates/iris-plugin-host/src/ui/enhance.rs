@@ -81,6 +81,8 @@ struct TrackAttachArgs<'a> {
     resource: &'a iris_api::v2::enhance::EnhancementResource,
 }
 
+const ANNOTATION_JOB: &str = "annotations";
+
 struct AnnotationOp {
     request_id: Id,
     selection: Id,
@@ -263,9 +265,13 @@ impl EnhancementState {
         std::mem::take(&mut self.overlay_seek_pending)
     }
 
-    pub(super) fn reset_for_media(&mut self, next_generation: Generation) {
+    fn clear_annotation_selections(&mut self) {
         self.selections.clear();
         self.pending_annotation_grants.clear();
+    }
+
+    pub(super) fn reset_for_media(&mut self, next_generation: Generation) {
+        self.clear_annotation_selections();
         self.media_announced = None;
         self.disconnected_generation = next_generation;
         self.overlay_seek_pending = false;
@@ -433,6 +439,20 @@ impl WindowSession {
             generation: self.generation(),
             snapshot,
         }))
+    }
+
+    /// Privacy can change without a new media generation. Dropping the grants
+    /// cancels live permits. Retiring job IDs also prevents finish_job from
+    /// delivering pages already read by a worker before cancellation.
+    pub fn revoke_annotation_grants(&mut self) {
+        self.enhance.clear_annotation_selections();
+        self.enhance
+            .ready
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending
+            .retain(|(_, key), _| key != ANNOTATION_JOB);
+        self.sync_retained_dependencies();
     }
 
     /// Grants a bounded annotation selection over `uris` to `plugin` and sends `SelectionGranted`.
@@ -1160,7 +1180,7 @@ impl WindowSession {
         let target = annotation_target().map_err(annotation_error_code)?;
         let store_edit = edit.as_ref().map(edit_to_store);
         let binding = request.binding.clone();
-        self.submit_enhancement_job(request, access, "annotations".into(), move |access| {
+        self.submit_enhancement_job(request, access, ANNOTATION_JOB.into(), move |access| {
             let result: Result<_, ErrorCode> = (|| {
                 let uris = permit.uris()?;
                 let snapshot = transact_annotations(
@@ -1248,7 +1268,7 @@ impl WindowSession {
             }
             if (key.1.starts_with("overlay:")
                 || key.1.starts_with("stream-")
-                || key.1 == "annotations")
+                || key.1 == ANNOTATION_JOB)
                 && guard.pending.contains_key(&key)
             {
                 return Err(ErrorCode::Backpressure);
