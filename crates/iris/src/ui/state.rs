@@ -2513,7 +2513,7 @@ mod tests {
         let svgs = super::BoundedImageCache::<u32>::default();
         let audio = super::AudioCoverState::default();
         let mut window = super::PresentedImages::default();
-        let mut update = |art| window.take_retired(&video, &photos, &svgs, &audio, art);
+        let mut update = |art| window.take_retired(&video, &photos, &svgs, &audio, &audio, art);
         let first = crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
         let second = crate::platform::render_image_from_bgra(1, 1, vec![1; 4]).unwrap();
         assert!(update(Some(&first)).is_empty());
