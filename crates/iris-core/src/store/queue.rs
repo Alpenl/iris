@@ -501,6 +501,7 @@ fn write_persisted_queue(
             BoundedJsonError::QuotaExceeded => QueueStoreError::QuotaExceeded,
             BoundedJsonError::Invalid => QueueStoreError::InvalidSchema,
         })?;
+    crate::profile_restore::guard_store_write(path).map_err(|_| QueueStoreError::WriteBlocked)?;
     fs_util::atomic_write(path, &bytes).map_err(|_| QueueStoreError::Io)?;
     Ok(FileVersion::read_any(path))
 }

@@ -908,6 +908,7 @@ impl Store {
             }
             text.push('\n');
         }
+        crate::profile_restore::guard_store_write(path)?;
         fs_util::atomic_write(path, text)
     }
 

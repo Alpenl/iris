@@ -99,6 +99,7 @@ impl Store {
             prefs.folders.insert(folder.to_owned(), next);
         }
         let bytes = bounded_json::encode(&prefs, LIMIT).map_err(io::Error::other)?;
+        crate::profile_restore::guard_store_write(&path)?;
         fs_util::atomic_write_private(&path, bytes)
     }
 }
