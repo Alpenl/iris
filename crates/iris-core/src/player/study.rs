@@ -62,9 +62,6 @@ impl FrameCapture {
     }
 }
 
-/// Bounds the decoder memory and the temporary PCM file of one request.
-const MAX_SEGMENT_SECS: f64 = 300.;
-
 /// Re-decode the selected local audio stream without tapping speakers, microphone,
 /// playback volume or speed. libmpv's PCM output uses a file, so the host owns a
 /// private temporary file per bounded request, removed on all return paths.
@@ -83,7 +80,7 @@ pub fn audio_segment(
             && start >= 0.
             && duration.is_finite()
             && duration > 0.
-            && duration <= MAX_SEGMENT_SECS
+            && duration <= 15.
             && !cancel.is_cancelled(),
         "invalid clip"
     );

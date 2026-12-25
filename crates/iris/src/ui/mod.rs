@@ -2234,10 +2234,12 @@ pub(super) fn fields_match_query_tokens(tokens: &[String], fields: &[&str]) -> b
 
 impl Render for IrisWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = ThemeTokens::of(cx);
         WindowShell::begin_cover_frame(&self.model, None, cx);
         WindowShell::begin_media_view(&self.model, None, window.is_visible(), cx);
         self.model.update(cx, |shell, cx| {
-            shell.sync_always_on_top_for_playback(window, cx)
+            shell.sync_always_on_top_for_playback(window, cx);
+            shell.sync_timeline_curve_sprites(t, window.scale_factor());
         });
         let shell = self.model.read(cx);
         let retired = self.presented_images.take_retired(
@@ -2245,6 +2247,7 @@ impl Render for IrisWindow {
             &shell.catalog_ui.thumbs,
             &shell.plugin_ui.inline_svgs,
             &shell.audio_cover,
+            &shell.timeline_curve,
         );
         #[cfg(any(debug_assertions, feature = "devtools"))]
         if let Some(probe) = &shell.render_probe
@@ -2294,7 +2297,6 @@ impl Render for IrisWindow {
                 .update(cx, |m, cx| m.reconcile_pointer_inside_window(window, cx));
         }
 
-        let t = ThemeTokens::of(cx);
         self.model.update(cx, |m, _| m.sync_page_surface());
         let (updated_title, needs_focus_reconcile, needs_exclusive_pull) = {
             let m = self.model.read(cx);

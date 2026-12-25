@@ -1,20 +1,52 @@
-//! Window-local loudness curve for the media under the timeline.
+//! Window-local loudness/heat curve state and pre-rasterized GPU sprites for the timeline.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{Context, Task};
+use gpui::{Context, RenderImage, Rgba, Task};
+use iris_api::v2::enhance::HeatRange;
 use iris_base::rt::CancelToken;
 use iris_core::library::Kind;
-use iris_core::player::{LoudnessKey, LoudnessScan, TrackKind};
+use iris_core::player::{CURVE_POINTS, LoudnessKey, LoudnessScan, TrackKind, smooth_curve};
+use iris_core::settings::TimelineVisibility;
 
 use super::WindowShell;
+use super::state::LiveImageSet;
+use crate::theme::ThemeTokens;
 
+/// Logical height of the curve area drawn above the timeline track.
+pub(in crate::ui) const CURVE_MAX_H: f32 = 20.;
+/// Fixed horizontal sprite resolution (2× oversampled over `CURVE_POINTS = 256`
+/// and `<= 512` so GPUI keeps it in the fast default sprite atlas tier).
+const CURVE_TEX_W: u32 = 512;
 /// Skipping through a playlist should not start a decode for every item.
 const SETTLE_DELAY: Duration = Duration::from_secs(1);
+/// Short cooperative breather between multi-step sparse probe batches so
+/// background scans never compete with active 4K video decoding.
+const STEP_PACING: Duration = Duration::from_millis(25);
 const MAX_CACHED_CURVES: usize = 64;
+
+#[derive(Clone)]
+pub(in crate::ui) struct CurveSprites {
+    pub(in crate::ui) played: Arc<RenderImage>,
+    pub(in crate::ui) rest: Arc<RenderImage>,
+}
+
+struct CachedHeatCurve {
+    heat: Vec<HeatRange>,
+    duration_bits: u64,
+    curve: Option<Arc<[f32]>>,
+}
+
+struct CachedCurveSprites {
+    curve: Arc<[f32]>,
+    phys_h: u32,
+    played_bgra: [u8; 4],
+    rest_bgra: [u8; 4],
+    sprites: CurveSprites,
+}
 
 struct ScanJob {
     cancel: CancelToken,
@@ -34,11 +66,14 @@ pub(in crate::ui) struct TimelineCurveState {
     job: Option<ScanJob>,
     /// Most recent last. A silent track is remembered as `None`.
     finished: VecDeque<(LoudnessKey, Option<Arc<[f32]>>)>,
+    heat_cache: Option<CachedHeatCurve>,
+    sprites: Option<CachedCurveSprites>,
+    image_rev: u64,
 }
 
 impl TimelineCurveState {
-    pub(in crate::ui) fn curve(&self) -> Option<&Arc<[f32]>> {
-        self.curve.as_ref()
+    pub(in crate::ui) fn sprites(&self) -> Option<CurveSprites> {
+        self.sprites.as_ref().map(|entry| entry.sprites.clone())
     }
 
     /// Stops the scan and hides the curve. Finished curves stay available.
@@ -46,11 +81,84 @@ impl TimelineCurveState {
         self.source = None;
         self.curve = None;
         self.job = None;
+        self.clear_sprites();
     }
 
     pub(in crate::ui) fn clear(&mut self) {
         self.stop();
         self.finished.clear();
+        self.heat_cache = None;
+    }
+
+    fn clear_sprites(&mut self) {
+        if self.sprites.take().is_some() {
+            self.image_rev = self.image_rev.wrapping_add(1);
+        }
+    }
+
+    fn memoized_heat_curve(&mut self, heat: &[HeatRange], duration: f64) -> Option<Arc<[f32]>> {
+        let duration_bits = duration.to_bits();
+        if let Some(cached) = &self.heat_cache
+            && cached.duration_bits == duration_bits
+            && cached.heat.as_slice() == heat
+        {
+            return cached.curve.clone();
+        }
+        let curve = heat_curve(heat, duration);
+        self.heat_cache = Some(CachedHeatCurve {
+            heat: heat.to_vec(),
+            duration_bits,
+            curve: curve.clone(),
+        });
+        curve
+    }
+
+    fn sync_sprites_for_curve(
+        &mut self,
+        curve: Option<Arc<[f32]>>,
+        t: ThemeTokens,
+        scale_factor: f32,
+    ) {
+        let Some(curve) = curve.filter(|samples| samples.len() >= 2) else {
+            self.clear_sprites();
+            return;
+        };
+        let scale = if scale_factor.is_finite() {
+            scale_factor.clamp(1., 4.)
+        } else {
+            1.
+        };
+        let phys_h = (CURVE_MAX_H * scale).round().clamp(CURVE_MAX_H, 80.) as u32;
+        let mut played = t.timeline_fill;
+        played.a *= 0.5;
+        let mut rest = t.timeline_track;
+        rest.a *= 0.6;
+        let played_bgra = rgba_to_bgra(played);
+        let rest_bgra = rgba_to_bgra(rest);
+
+        if let Some(cached) = &self.sprites
+            && Arc::ptr_eq(&cached.curve, &curve)
+            && cached.phys_h == phys_h
+            && cached.played_bgra == played_bgra
+            && cached.rest_bgra == rest_bgra
+        {
+            return;
+        }
+
+        let Some(sprites) =
+            rasterize_curve_sprites(&curve, CURVE_TEX_W, phys_h, played_bgra, rest_bgra)
+        else {
+            self.clear_sprites();
+            return;
+        };
+        self.sprites = Some(CachedCurveSprites {
+            curve,
+            phys_h,
+            played_bgra,
+            rest_bgra,
+            sprites,
+        });
+        self.image_rev = self.image_rev.wrapping_add(1);
     }
 
     fn recall(&mut self, key: &LoudnessKey) -> Option<Option<Arc<[f32]>>> {
@@ -70,9 +178,24 @@ impl TimelineCurveState {
     }
 }
 
+impl LiveImageSet for TimelineCurveState {
+    fn live_image_revision(&self) -> u64 {
+        self.image_rev
+    }
+
+    fn for_each_live_image<'a>(&'a self, f: &mut dyn FnMut(&'a Arc<RenderImage>)) {
+        if let Some(entry) = &self.sprites {
+            f(&entry.sprites.played);
+            f(&entry.sprites.rest);
+        }
+    }
+}
+
 impl WindowShell {
     fn timeline_curve_source(&self) -> Option<(PathBuf, i64)> {
-        if !self.settings().timeline_curve {
+        if !self.settings().timeline_curve
+            || self.settings().timeline_visibility == TimelineVisibility::Never
+        {
             return None;
         }
         let view = self.playback_view();
@@ -91,6 +214,38 @@ impl WindowShell {
             .selected_track(TrackKind::Audio)
             .filter(|track| !track.external)?;
         Some((view.current()?.to_path_buf(), track.id))
+    }
+
+    /// Synchronizes the pre-rasterized timeline curve sprites for the current
+    /// frame before [`super::state::PresentedImages::take_retired`] collects
+    /// retired GPU textures. Steady frames hit the cache in O(1) with zero
+    /// allocations.
+    pub(in crate::ui) fn sync_timeline_curve_sprites(&mut self, t: ThemeTokens, scale_factor: f32) {
+        if !self.settings().timeline_curve
+            || self.settings().timeline_visibility == TimelineVisibility::Never
+        {
+            self.timeline_curve.clear_sprites();
+            return;
+        }
+        let state = self.playback_view().state();
+        let duration = state.duration;
+        if state.is_live || !duration.is_finite() || duration <= 0. {
+            self.timeline_curve.clear_sprites();
+            return;
+        }
+        let plugin_curve = match self.app.plugins().timeline_ranges() {
+            Some((heat, _)) if !heat.is_empty() => {
+                // Borrow `app` and `timeline_curve` as disjoint fields of `WindowShell`.
+                self.timeline_curve.memoized_heat_curve(heat, duration)
+            }
+            _ => {
+                self.timeline_curve.heat_cache = None;
+                None
+            }
+        };
+        let active = plugin_curve.or_else(|| self.timeline_curve.curve.clone());
+        self.timeline_curve
+            .sync_sprites_for_curve(active, t, scale_factor);
     }
 
     /// Keeps the scan bound to the current file and audio track.
@@ -165,6 +320,7 @@ impl WindowShell {
                 if done || applied.is_err() {
                     return;
                 }
+                cx.background_executor().timer(STEP_PACING).await;
             }
         });
         self.timeline_curve.job = Some(ScanJob {
@@ -174,9 +330,155 @@ impl WindowShell {
     }
 }
 
+/// Samples plugin heat onto the shared curve. Gaps between ranges stay at zero.
+fn heat_curve(heat: &[HeatRange], duration: f64) -> Option<Arc<[f32]>> {
+    let mut samples = vec![0_f32; CURVE_POINTS];
+    let slot = |ms: u64| (ms as f64 / 1000. / duration).clamp(0., 1.) * CURVE_POINTS as f64;
+    for range in heat {
+        let (start, end) = (slot(range.start_ms.0), slot(range.end_ms.0));
+        if end <= start {
+            continue;
+        }
+        let level = f32::from(range.intensity) / 100.;
+        for sample in &mut samples[start.floor() as usize..end.ceil() as usize] {
+            *sample = sample.max(level);
+        }
+    }
+    samples
+        .iter()
+        .any(|sample| *sample > 0.)
+        .then(|| smooth_curve(&samples).into())
+}
+
+fn rgba_to_bgra(rgba: Rgba) -> [u8; 4] {
+    let to_u8 = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+    [to_u8(rgba.b), to_u8(rgba.g), to_u8(rgba.r), to_u8(rgba.a)]
+}
+
+/// Evaluates the exact midpoint quadratic spline through `curve` at sample coordinate
+/// `u ∈ [0, curve.len() - 1]` (matching the filled Bezier curve geometry).
+fn eval_curve_spline(curve: &[f32], u: f32) -> f32 {
+    let n = curve.len();
+    debug_assert!(n >= 2);
+    let y = |idx: usize| curve[idx].clamp(0., 1.);
+    if n == 2 {
+        let t = u.clamp(0., 1.);
+        return y(0) + (y(1) - y(0)) * t;
+    }
+    let last = (n - 1) as f32;
+    let x = u.clamp(0., last);
+    if x < 1.5 {
+        // First quadratic segment: P0=(0,y0), ctrl=(1,y1), end=(1.5,(y1+y2)/2).
+        // x(t) = 2t - 0.5 t^2 => t = 2 - sqrt(4 - 2x).
+        let t = (2. - (4. - 2. * x).max(0.).sqrt()).clamp(0., 1.);
+        let omt = 1. - t;
+        let end_y = 0.5 * (y(1) + y(2));
+        return omt * omt * y(0) + 2. * omt * t * y(1) + t * t * end_y;
+    }
+    if x >= last - 0.5 {
+        // Closing line segment from midpoint M_{n-2} at (n - 1.5) to P_{n-1} at (n - 1).
+        let t = ((x - (last - 0.5)) * 2.).clamp(0., 1.);
+        let start_y = 0.5 * (y(n - 2) + y(n - 1));
+        return start_y + (y(n - 1) - start_y) * t;
+    }
+    // Interior quadratic segments: start=(i-0.5), ctrl=i, end=(i+0.5) => x(t) = (i-0.5) + t.
+    let i = (x + 0.5).floor() as usize;
+    let i = i.clamp(2, n - 2);
+    let t = (x - (i as f32 - 0.5)).clamp(0., 1.);
+    let omt = 1. - t;
+    0.5 * omt * omt * y(i - 1) + (0.5 + t - t * t) * y(i) + 0.5 * t * t * y(i + 1)
+}
+
+/// Rasterizes `(played, rest)` straight-BGRA [`RenderImage`] sprites with 4-tap
+/// horizontal supersampling and exact analytical vertical edge coverage.
+///
+/// Every pixel stores the constant `(b, g, r)` color and varies only `a` so
+/// GPU bilinear magnification never blends dark RGB fringes along the curve edge.
+fn rasterize_curve_sprites(
+    curve: &[f32],
+    width: u32,
+    height: u32,
+    played_bgra: [u8; 4],
+    rest_bgra: [u8; 4],
+) -> Option<CurveSprites> {
+    if curve.len() < 2 || width == 0 || height == 0 {
+        return None;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let h_f = height as f32;
+    let span = (curve.len() - 1) as f32;
+    let inv_w = 1. / width as f32;
+    const SUB_OFFSETS: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+
+    // Precompute the 4 sub-column top-edge Y coordinates once per pixel column.
+    let mut col_tops = Vec::with_capacity(w);
+    for px in 0..w {
+        let mut tops = [h_f; 4];
+        for (k, &off) in SUB_OFFSETS.iter().enumerate() {
+            let u = ((px as f32 + off) * inv_w) * span;
+            let amp = eval_curve_spline(curve, u).clamp(0., 1.);
+            tops[k] = h_f - amp * h_f;
+        }
+        col_tops.push(tops);
+    }
+
+    let len = w.checked_mul(h)?.checked_mul(4)?;
+    let mut played_buf = vec![0u8; len];
+    let mut rest_buf = vec![0u8; len];
+    let played_a = f32::from(played_bgra[3]);
+    let rest_a = f32::from(rest_bgra[3]);
+
+    for py in 0..h {
+        let row_bottom = (py + 1) as f32;
+        let row_offset = py * w * 4;
+        for (px, tops) in col_tops.iter().enumerate() {
+            let cov = 0.25
+                * ((row_bottom - tops[0]).clamp(0., 1.)
+                    + (row_bottom - tops[1]).clamp(0., 1.)
+                    + (row_bottom - tops[2]).clamp(0., 1.)
+                    + (row_bottom - tops[3]).clamp(0., 1.));
+            let idx = row_offset + px * 4;
+            played_buf[idx] = played_bgra[0];
+            played_buf[idx + 1] = played_bgra[1];
+            played_buf[idx + 2] = played_bgra[2];
+            played_buf[idx + 3] = (cov * played_a).round() as u8;
+
+            rest_buf[idx] = rest_bgra[0];
+            rest_buf[idx + 1] = rest_bgra[1];
+            rest_buf[idx + 2] = rest_bgra[2];
+            rest_buf[idx + 3] = (cov * rest_a).round() as u8;
+        }
+    }
+
+    let played = crate::platform::render_image_from_bgra(width, height, played_buf)?;
+    let rest = crate::platform::render_image_from_bgra(width, height, rest_buf)?;
+    Some(CurveSprites { played, rest })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::state::{AudioCoverState, PresentedImages, ThumbCache, VideoPreviewUiState};
+    use iris_api::v2::WireU64;
+
+    #[test]
+    fn heat_maps_onto_the_curve_by_time() {
+        let range = |start, end, intensity| HeatRange {
+            start_ms: WireU64(start),
+            end_ms: WireU64(end),
+            intensity,
+        };
+        let curve = heat_curve(&[range(0, 50_000, 40), range(50_000, 75_000, 100)], 100.).unwrap();
+        assert_eq!(curve.len(), CURVE_POINTS);
+        assert!((curve[60] - 0.4).abs() < 1e-3);
+        assert!((curve[160] - 1.).abs() < 1e-3);
+        assert_eq!(curve[230], 0.);
+        // A range shorter than one sample still shows, and one past the end is ignored.
+        assert!(heat_curve(&[range(10_000, 10_010, 80)], 100.).is_some());
+        assert!(heat_curve(&[range(200_000, 300_000, 80)], 100.).is_none());
+        assert!(heat_curve(&[], 100.).is_none());
+    }
 
     #[test]
     fn finished_curves_are_bounded_and_survive_a_media_change() {
@@ -197,5 +499,94 @@ mod tests {
         assert!(state.recall(&key(1)).is_some());
         state.clear();
         assert!(state.recall(&key(1)).is_none());
+    }
+
+    #[test]
+    fn spline_evaluator_matches_endpoints_flats_and_linear_ramps() {
+        let flat = [0.6_f32; 16];
+        for i in 0..=30 {
+            let u = i as f32 * 0.5;
+            assert!((eval_curve_spline(&flat, u) - 0.6).abs() < 1e-5);
+        }
+        let ramp = [0.0, 0.25, 0.5, 0.75, 1.0];
+        assert!((eval_curve_spline(&ramp, 0.) - 0.).abs() < 1e-5);
+        assert!((eval_curve_spline(&ramp, 2.) - 0.5).abs() < 1e-5);
+        assert!((eval_curve_spline(&ramp, 4.) - 1.).abs() < 1e-5);
+        assert!((eval_curve_spline(&[0.2, 0.8], 0.5) - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rasterizer_preserves_straight_bgra_rgb_and_rejects_degenerate_inputs() {
+        assert!(
+            rasterize_curve_sprites(&[1.], 64, 20, [10, 20, 30, 128], [1, 2, 3, 100]).is_none()
+        );
+        assert!(
+            rasterize_curve_sprites(&[0., 1.], 0, 20, [10, 20, 30, 128], [1, 2, 3, 100]).is_none()
+        );
+
+        let played_bgra = [200, 150, 100, 128];
+        let rest_bgra = [40, 50, 60, 153];
+        let sprites =
+            rasterize_curve_sprites(&[0., 0., 1., 1.], 16, 20, played_bgra, rest_bgra).unwrap();
+        let bytes = sprites.played.as_bytes(0).unwrap();
+        // Every pixel must carry constant RGB (even where alpha is 0) to prevent dark fringes.
+        for chunk in bytes.as_chunks::<4>().0 {
+            assert_eq!(&chunk[..3], &played_bgra[..3]);
+        }
+        // Top-left is above a 0-height curve -> alpha 0; bottom-right is inside a 1-height curve -> full alpha.
+        assert_eq!(bytes[3], 0);
+        let bottom_right = ((19 * 16) + 15) * 4;
+        assert_eq!(bytes[bottom_right + 3], played_bgra[3]);
+    }
+
+    #[test]
+    fn heat_cache_and_sprite_cache_reuse_identities_and_retire_old_textures() {
+        let mut state = TimelineCurveState::default();
+        let range = [HeatRange {
+            start_ms: WireU64(0),
+            end_ms: WireU64(50_000),
+            intensity: 80,
+        }];
+        let first = state.memoized_heat_curve(&range, 100.).unwrap();
+        let second = state.memoized_heat_curve(&range, 100.).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        let t = ThemeTokens::default();
+        state.sync_sprites_for_curve(Some(Arc::clone(&first)), t, 2.);
+        let rev_after_create = state.live_image_revision();
+        let sp1 = state.sprites().unwrap();
+
+        // Repeated steady frames with identical curve, theme, and DPI must not re-rasterize.
+        state.sync_sprites_for_curve(Some(Arc::clone(&second)), t, 2.);
+        assert_eq!(state.live_image_revision(), rev_after_create);
+        assert_eq!(state.sprites().unwrap().played.id, sp1.played.id);
+
+        // Register in PresentedImages, then replace on DPI change and verify both old textures retire.
+        let mut presented = PresentedImages::default();
+        let video = VideoPreviewUiState::default();
+        let photos = ThumbCache::default();
+        let svgs = AudioCoverState::default();
+        let audio = AudioCoverState::default();
+        assert!(
+            presented
+                .take_retired(&video, &photos, &svgs, &audio, &state)
+                .is_empty()
+        );
+
+        state.sync_sprites_for_curve(Some(first), t, 1.);
+        assert!(state.live_image_revision() > rev_after_create);
+        let retired = presented.take_retired(&video, &photos, &svgs, &audio, &state);
+        assert_eq!(retired.len(), 2);
+        assert!(retired.iter().any(|img| img.id == sp1.played.id));
+        assert!(retired.iter().any(|img| img.id == sp1.rest.id));
+
+        // Stopping clears the sprites and retires the replacement textures cleanly.
+        let sp2 = state.sprites().unwrap();
+        state.stop();
+        assert!(state.sprites().is_none());
+        let retired = presented.take_retired(&video, &photos, &svgs, &audio, &state);
+        assert_eq!(retired.len(), 2);
+        assert!(retired.iter().any(|img| img.id == sp2.played.id));
+        assert!(retired.iter().any(|img| img.id == sp2.rest.id));
     }
 }

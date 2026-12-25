@@ -4,45 +4,12 @@ use gpui::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, div, px, relative,
 };
-use iris_api::v2::enhance::HeatRange;
 use iris_app::can_seek_skip_range;
-use iris_core::player::{CURVE_POINTS, smooth_curve};
-use std::sync::Arc;
 
 // Plugin timeline ranges may be replaced while the track remains mounted.
 // Keep the hit target tied to the range identity instead of its current index.
 fn skip_range_id(start_ms: u64, end_ms: u64, label: &str) -> gpui::ElementId {
     stable_element_id("plugin-skip", (start_ms, end_ms, label))
-}
-
-/// Samples plugin heat onto the shared curve. Gaps between ranges stay at zero.
-fn heat_curve(heat: &[HeatRange], duration: f64) -> Option<Arc<[f32]>> {
-    let mut samples = vec![0_f32; CURVE_POINTS];
-    let slot = |ms: u64| (ms as f64 / 1000. / duration).clamp(0., 1.) * CURVE_POINTS as f64;
-    for range in heat {
-        let (start, end) = (slot(range.start_ms.0), slot(range.end_ms.0));
-        if end <= start {
-            continue;
-        }
-        let level = f32::from(range.intensity) / 100.;
-        for sample in &mut samples[start.floor() as usize..end.ceil() as usize] {
-            *sample = sample.max(level);
-        }
-    }
-    samples
-        .iter()
-        .any(|sample| *sample > 0.)
-        .then(|| smooth_curve(&samples).into())
-}
-
-impl WindowShell {
-    /// Plugin heat describes the media better than its volume, so it wins.
-    pub(in crate::ui) fn active_timeline_curve(&self, duration: f64) -> Option<Arc<[f32]>> {
-        self.plugins()
-            .timeline_ranges()
-            .and_then(|(heat, _)| heat_curve(heat, duration))
-            .or_else(|| self.timeline_curve.curve().cloned())
-    }
 }
 
 pub(in crate::ui) fn plugin_timeline_ranges(
@@ -134,27 +101,7 @@ pub(in crate::ui) fn plugin_timeline_ranges(
 
 #[cfg(test)]
 mod tests {
-    use super::{heat_curve, skip_range_id};
-    use iris_api::v2::{WireU64, enhance::HeatRange};
-    use iris_core::player::CURVE_POINTS;
-
-    #[test]
-    fn heat_maps_onto_the_curve_by_time() {
-        let range = |start, end, intensity| HeatRange {
-            start_ms: WireU64(start),
-            end_ms: WireU64(end),
-            intensity,
-        };
-        let curve = heat_curve(&[range(0, 50_000, 40), range(50_000, 75_000, 100)], 100.).unwrap();
-        assert_eq!(curve.len(), CURVE_POINTS);
-        assert!((curve[60] - 0.4).abs() < 1e-3);
-        assert!((curve[160] - 1.).abs() < 1e-3);
-        assert_eq!(curve[230], 0.);
-        // A range shorter than one sample still shows, and one past the end is ignored.
-        assert!(heat_curve(&[range(10_000, 10_010, 80)], 100.).is_some());
-        assert!(heat_curve(&[range(200_000, 300_000, 80)], 100.).is_none());
-        assert!(heat_curve(&[], 100.).is_none());
-    }
+    use super::skip_range_id;
 
     #[test]
     fn skip_range_identity_follows_range_content() {
