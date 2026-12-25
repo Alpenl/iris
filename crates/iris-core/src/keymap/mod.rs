@@ -1064,9 +1064,18 @@ impl Keymap {
         }
     }
 
-    fn apply_add_binding(&mut self, target: &str, clean: String, is_macos: bool) -> Option<bool> {
+    // Resolve slots against the bindings visible before the edit. Clearing a
+    // conflict on the candidate can reveal the target's scheme default, which
+    // must not make an explicit add or replacement look like a duplicate.
+    fn apply_add_binding(
+        &mut self,
+        before: &Self,
+        target: &str,
+        clean: String,
+        is_macos: bool,
+    ) -> Option<bool> {
         let needle = canonicalize_for_host(&clean, is_macos)?;
-        let existing = self.effective_keys_for_os(target, is_macos);
+        let existing = before.effective_keys_for_os(target, is_macos);
         if existing
             .iter()
             .any(|spec| canonicalize_for_host(spec, is_macos).as_ref() == Some(&needle))
@@ -1099,6 +1108,7 @@ impl Keymap {
 
     fn apply_replace_binding(
         &mut self,
+        before: &Self,
         target: &str,
         old_key: &str,
         clean: String,
@@ -1111,22 +1121,13 @@ impl Keymap {
             self.apply_set_primary(target, clean, is_macos);
             return true;
         };
-        let primary_matches = {
-            let primary = self.primary_key_raw(target, is_macos);
-            !primary.is_empty()
-                && canonicalize_for_host(primary, is_macos).as_ref() == Some(&old_chord)
-        };
-        if primary_matches {
+        let primary = canonicalize_for_host(before.primary_key_raw(target, is_macos), is_macos);
+        if primary.as_ref() == Some(&old_chord) {
             // A scheme default and an explicit extra can share one visible key.
             strip_matching_extra(&mut self.extra_bindings, target, &old_chord, is_macos);
             self.apply_set_primary(target, clean, is_macos);
             return true;
         }
-        let primary_matches_new = {
-            let primary = self.primary_key_raw(target, is_macos);
-            !primary.is_empty()
-                && canonicalize_for_host(primary, is_macos).as_ref() == Some(&new_chord)
-        };
         if let Some(extras) = self.extra_bindings.get_mut(target)
             && let Some(idx) = extras
                 .iter()
@@ -1135,7 +1136,7 @@ impl Keymap {
             let dup_other_extra = extras.iter().enumerate().any(|(j, spec)| {
                 j != idx && canonicalize_for_host(spec, is_macos).as_ref() == Some(&new_chord)
             });
-            if primary_matches_new || dup_other_extra {
+            if primary.as_ref() == Some(&new_chord) || dup_other_extra {
                 extras.remove(idx);
                 if extras.is_empty() {
                     self.extra_bindings.remove(target);
@@ -1145,12 +1146,8 @@ impl Keymap {
             }
             return true;
         }
-        if self.effective_keys_for_os(target, is_macos).is_empty() {
-            self.apply_set_primary(target, clean, is_macos);
-            true
-        } else {
-            self.apply_add_binding(target, clean, is_macos).is_some()
-        }
+        self.apply_add_binding(before, target, clean, is_macos)
+            .is_some()
     }
 
     pub fn set_binding(&mut self, target_id: &str, keystroke: String) -> bool {
@@ -1189,7 +1186,7 @@ impl Keymap {
             return false;
         }
         let mut next = self.clone();
-        match next.apply_add_binding(target, clean, cfg!(target_os = "macos")) {
+        match next.apply_add_binding(self, target, clean, cfg!(target_os = "macos")) {
             None => false,
             Some(false) => !self.is_write_blocked(),
             Some(true) => self
@@ -1215,7 +1212,7 @@ impl Keymap {
             return false;
         }
         let mut next = self.clone();
-        if !next.apply_replace_binding(target, old_key, clean, cfg!(target_os = "macos")) {
+        if !next.apply_replace_binding(self, target, old_key, clean, cfg!(target_os = "macos")) {
             return false;
         }
         self.commit(self.scheme, next.overrides, next.extra_bindings)
@@ -1284,21 +1281,14 @@ impl Keymap {
             return false;
         }
         let is_macos = cfg!(target_os = "macos");
-        let existing = self.effective_keys_for_os(target, is_macos);
-        let Some(needle) = canonicalize_for_host(&spec, is_macos) else {
-            return false;
-        };
-        let already_bound = existing
-            .iter()
-            .any(|k| canonicalize_for_host(k, is_macos).as_ref() == Some(&needle));
-        if !already_bound && existing.len() >= MAX_BINDINGS_PER_ACTION {
-            return false;
-        }
         let mut next = self.clone();
         if !next.clear_conflicts(target, context, &spec, is_macos) {
             return false;
         }
-        if next.apply_add_binding(target, spec, is_macos).is_none() {
+        if next
+            .apply_add_binding(self, target, spec, is_macos)
+            .is_none()
+        {
             return false;
         }
         self.commit(self.scheme, next.overrides, next.extra_bindings)
@@ -1329,7 +1319,7 @@ impl Keymap {
         if !next.clear_conflicts(target, context, &spec, is_macos) {
             return false;
         }
-        if !next.apply_replace_binding(target, old_key, spec, is_macos) {
+        if !next.apply_replace_binding(self, target, old_key, spec, is_macos) {
             return false;
         }
         self.commit(self.scheme, next.overrides, next.extra_bindings)
@@ -2327,6 +2317,41 @@ mod tests {
                 Keymap::load_from(&file).effective_keys(action),
                 [extra, "alt-7", "alt-8", "alt-6"]
             );
+        }
+    }
+
+    #[test]
+    fn reclaiming_a_shadowed_scheme_default_persists_the_recorded_binding() {
+        let dir = TestDir::new("keymap-reclaim-default");
+        let video = "Viewport && media == video";
+        for replace in [false, true] {
+            let file = dir.join(if replace { "replace.json" } else { "add.json" });
+            let mut km = Keymap::load_from(&file);
+            assert!(km.add_binding("seek_forward", "d".into()));
+            if replace {
+                assert!(km.add_binding("frame_back", "alt-7".into()));
+            }
+            assert!(km.set_scheme(KeymapScheme::PotPlayer));
+            assert_eq!(
+                km.find_conflict(video, "d", "frame_back"),
+                Some(ConflictTarget::Action("seek_forward"))
+            );
+            if replace {
+                assert_eq!(km.effective_keys("frame_back"), ["alt-7"]);
+                assert!(km.force_replace_binding("frame_back", video, "alt-7", "d".into()));
+            } else {
+                assert!(km.effective_keys("frame_back").is_empty());
+                assert!(km.force_add_binding("frame_back", video, "d".into()));
+            }
+            let mut reloaded = Keymap::load_from(&file);
+            assert_eq!(reloaded.effective_keys("seek_forward"), ["right"]);
+            assert_eq!(reloaded.effective_keys("frame_back"), ["d"]);
+            assert!(reloaded.set_scheme(KeymapScheme::IrisDefault));
+            if replace {
+                assert_eq!(reloaded.effective_keys("frame_back"), [",", "d"]);
+            } else {
+                assert_eq!(reloaded.effective_keys("frame_back"), ["d"]);
+            }
         }
     }
 
