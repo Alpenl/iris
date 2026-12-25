@@ -142,14 +142,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                     pause_failed = *error < 0;
                 }
                 SessionEvent::Duration(_) => changes.duration_changed = true,
-                SessionEvent::Paused(p) => {
-                    changes.pause_or_speed_changed = true;
-                    if *p {
-                        saw_paused_true = true;
-                    } else {
-                        saw_unpaused_now = true;
-                    }
-                }
+                SessionEvent::Paused(true) => saw_paused_true = true,
+                SessionEvent::Paused(false) => saw_unpaused_now = true,
                 SessionEvent::Speed(_) => {
                     changes.pause_or_speed_changed = true;
                 }
@@ -276,6 +270,12 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             )
         };
 
+        // Overflow can recover a pause transition without either the property
+        // event or its command reply. Keep explicit observations for same-value acks.
+        let became_paused = !was_paused && paused;
+        saw_paused_true |= became_paused;
+        saw_unpaused_now |= was_paused && !paused;
+        changes.pause_or_speed_changed |= saw_paused_true || saw_unpaused_now;
         if ((saw_ended_now && ended) || (saw_paused_true && paused))
             && self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease)
         {
@@ -423,7 +423,6 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         if flush_ready_seek {
             self.seek_progress_ready = false;
         }
-        let became_paused = !was_paused && paused;
         let should_flush_progress = !media_load_pending
             && !scoped_released
             && !scrub_seeking

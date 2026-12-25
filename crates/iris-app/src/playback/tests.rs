@@ -50,6 +50,7 @@ struct FakeSession {
     failed: bool,
     overflow_load_result: Option<bool>,
     overflow_at_eof: bool,
+    overflow_paused: Option<bool>,
     overflow_duration: Option<f64>,
     deferred_tracks: Option<Vec<Track>>,
     async_pause: bool,
@@ -95,6 +96,7 @@ impl Default for FakeSession {
             failed: false,
             overflow_load_result: None,
             overflow_at_eof: false,
+            overflow_paused: None,
             overflow_duration: None,
             deferred_tracks: None,
             async_pause: false,
@@ -200,6 +202,9 @@ impl SessionPort for FakeSession {
                 }
                 if let Some(duration) = self.overflow_duration.take() {
                     self.state.duration = duration;
+                }
+                if let Some(paused) = self.overflow_paused.take() {
+                    self.state.paused = paused;
                 }
                 if self.overflow_at_eof {
                     self.state.ended = true;
@@ -2799,6 +2804,36 @@ fn folder_skip_waits_for_seek_barrier_before_accepting_new_crossings() {
             "SeekAbsolute(180)"
         ]
     );
+}
+
+#[test]
+fn overflow_recovers_resume_after_frame_step_for_folder_skip_and_auto_advance() {
+    let mut ctrl = episode(0.);
+    ctrl.session_mut().async_pause = true;
+    ctrl.frame_step(true);
+    episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Paused(true)]);
+    assert!(ctrl.toggle_pause().claimed_playback);
+    ctrl.session_mut()
+        .state
+        .track_submission(&Command::TogglePlayback, 1);
+
+    // Both the reply and Paused(false) were lost. The snapshot is the only
+    // indication that playback resumed after the single-frame pause.
+    ctrl.session_mut().overflow_paused = Some(false);
+    let resumed = episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::QueueOverflow]);
+    assert!(resumed.changes.pause_or_speed_changed && resumed.became_actively_playing);
+    for pos in [164.9, 165.1] {
+        episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(pos)]);
+    }
+    assert_eq!(
+        ctrl.session().commands,
+        ["FrameStep", "TogglePlayback", "SeekAbsolute(180)"]
+    );
+    let eof = episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Ended(true)]);
+    assert!(matches!(
+        eof.eof_outcome,
+        EofOutcome::SaveAndStepNext { .. }
+    ));
 }
 
 #[test]
