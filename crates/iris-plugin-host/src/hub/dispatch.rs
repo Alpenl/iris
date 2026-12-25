@@ -980,13 +980,9 @@ impl Worker {
                         }
                         Ok(())
                     }
-                    HostCommand::RequestOrigin { request_id, origin } => self.request_origin(
-                        window,
-                        binding.clone(),
-                        update.generation,
-                        *request_id,
-                        origin,
-                    ),
+                    HostCommand::RequestOrigin { request_id, origin } => {
+                        self.request_origin(window, binding.clone(), &update, *request_id, origin)
+                    }
                     HostCommand::ProvideSourcePage { request_id, page } => self.source_page(
                         window,
                         binding.clone(),
@@ -1083,34 +1079,27 @@ impl Worker {
                     if failed_pending
                         || !matches!(error, ErrorCode::StaleHandle | ErrorCode::Cancelled)
                     {
-                        if let HostCommand::RequestOrigin { request_id, origin } = command {
-                            let notified = self
-                                .plugins
-                                .get(plugin)
-                                .and_then(Plugin::control)
-                                .is_some_and(|control| {
-                                    control
-                                        .send(
-                                            window,
-                                            HostEvent::OriginGranted {
-                                                request_id: *request_id,
-                                                origin: origin.clone(),
-                                                grant: None,
-                                                insecure_auth: false,
-                                            },
-                                        )
-                                        .is_ok()
-                                });
-                            self.error(
-                                window,
-                                Some(plugin.into()),
-                                (!notified).then_some(*request_id),
-                                error,
-                                None,
-                            );
-                        } else {
-                            self.error(window, Some(plugin.into()), request, error, None);
-                        }
+                        let request =
+                            if let HostCommand::RequestOrigin { request_id, origin } = command {
+                                if let Some(control) =
+                                    self.plugins.get(plugin).and_then(Plugin::control)
+                                {
+                                    let _ = control.send(
+                                        window,
+                                        HostEvent::OriginGranted {
+                                            request_id: *request_id,
+                                            origin: origin.clone(),
+                                            grant: None,
+                                            insecure_auth: false,
+                                        },
+                                    );
+                                }
+                                self.origin_from_source(window, &binding, &update, *request_id)
+                                    .then_some(*request_id)
+                            } else {
+                                request
+                            };
+                        self.error(window, Some(plugin.into()), request, error, None);
                     }
                 }
             }

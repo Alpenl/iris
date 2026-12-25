@@ -276,7 +276,7 @@ impl SourceRequests {
         self.active.insert(ticket.id, Arc::downgrade(&ticket));
         Ok(ticket)
     }
-    fn checked(
+    pub(crate) fn checked(
         &self,
         owner: &str,
         id: Id,

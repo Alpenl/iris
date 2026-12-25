@@ -169,9 +169,14 @@ impl CancelToken {
         self.0.cancelled.load(Ordering::Acquire)
     }
 
+    /// True for clones of the same token, but not for linked child tokens.
+    pub fn same_token(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Link `child` so cancelling `self` also cancels `child` without transferring ownership.
     pub fn link(&self, child: &Self) -> Result<()> {
-        if Arc::ptr_eq(&self.0, &child.0) {
+        if self.same_token(child) {
             return Ok(());
         }
         let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);

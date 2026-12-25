@@ -119,6 +119,12 @@ pub(crate) struct Update {
     _memory: Reservation,
 }
 impl Update {
+    pub(crate) fn is_scoped_to(&self, cancel: &HttpCancel) -> bool {
+        self.request_cancel
+            .as_ref()
+            .is_some_and(|scope| scope.same_token(cancel))
+    }
+
     pub(crate) fn is_cancelled(&self) -> bool {
         self.request_cancel
             .as_ref()

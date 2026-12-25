@@ -4,6 +4,7 @@ use super::{
     review_slots::{ReviewPhase, ReviewSlot},
     worker::{Plugin, Worker},
 };
+use crate::actor::Update;
 use crate::network::{
     NetworkGrant,
     consent::{OriginReview, OriginStore, SavedOrigin},
@@ -30,6 +31,7 @@ pub(super) struct OriginReviewMeta {
     pub binding: Arc<Binding>,
     pub generation: Generation,
     pub request: Id,
+    pub from_source: bool,
     pub origin: String,
     pub network: NetworkGrant,
     pub store: OriginStore,
@@ -43,14 +45,37 @@ impl OriginReviewMeta {
 }
 
 impl Worker {
+    /// A guest can reuse a live browse ID in a separate command. Only its
+    /// actual request turn (or a task started by it) carries the ticket's token.
+    pub(super) fn origin_from_source(
+        &self,
+        window: Id,
+        binding: &Binding,
+        update: &Update,
+        request: Id,
+    ) -> bool {
+        self.active_window(window).is_some_and(|win| {
+            win.inbox
+                .lock()
+                .requests
+                .checked(
+                    &binding.installed.installation_id,
+                    request,
+                    update.generation.context,
+                )
+                .is_ok_and(|ticket| update.is_scoped_to(&ticket.cancel))
+        })
+    }
+
     pub(crate) fn request_origin(
         &mut self,
         window: Id,
         binding: Arc<Binding>,
-        generation: Generation,
+        update: &Update,
         request: Id,
         raw: &str,
     ) -> Result<(), ErrorCode> {
+        let generation = update.generation;
         if self.origins.is_full()
             || self
                 .origins
@@ -93,6 +118,7 @@ impl Worker {
             window,
             ORIGIN_REVIEW_TTL,
             OriginReviewMeta {
+                from_source: self.origin_from_source(window, &binding, update, request),
                 binding,
                 generation,
                 request,
@@ -218,13 +244,10 @@ impl Worker {
             Ok(result) => (Some(result.origin_grant), result.insecure_auth),
             Err(error) => {
                 if error != ErrorCode::Denied {
-                    self.error(
-                        window,
-                        Some(plugin.clone()),
-                        Some(meta.request),
-                        error,
-                        None,
-                    );
+                    // An independent review has its own host ID. Its guest ID
+                    // belongs only to OriginGranted, not to a source or modal.
+                    let request = if meta.from_source { meta.request } else { id };
+                    self.error(window, Some(plugin.clone()), Some(request), error, None);
                 }
                 (None, false)
             }

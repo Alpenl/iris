@@ -1355,8 +1355,8 @@ impl PluginController {
         let detail =
             message.unwrap_or_else(|| crate::i18n::error_code_label(self.locale, code).to_owned());
         // Review and confirmation errors carry a host ID and no plugin.
-        // RequestOrigin failures carry a plugin and its guest-chosen ID,
-        // which can coincide with an unrelated review in this window.
+        // A plugin's failure can only finish that plugin's source request,
+        // even if its ID happens to match another review in this window.
         let matched_source = match (plugin.as_deref(), request) {
             (None, Some(id)) => {
                 (out.domain.consent_changed, out.domain.modal_changed) =

@@ -1319,8 +1319,8 @@ impl Worker {
                     notice.check_source_reply(requests, |binding| {
                         (binding.installed.installation_id == installation_id).then_some(error)
                     });
-                    // RequestOrigin IDs come from the guest. An unrelated
-                    // plugin's origin error can share this source request ID.
+                    // Only a failure for this plugin can satisfy its pending
+                    // source request, including a failed origin review.
                     if let Notice::SourceError {
                         plugin, request, ..
                     }
@@ -2098,7 +2098,7 @@ mod state_machine_tests {
         };
         let collision = issue();
         let reported = issue();
-        // Origin review reports the guest-chosen ID before the guest can
+        // Origin review can report the source ID before the guest can
         // finish its source request in response to OriginGranted.
         for (provider, request) in [("vendor.other", collision), (plugin, reported)] {
             rig.worker.error(
@@ -2396,6 +2396,7 @@ mod state_machine_tests {
                 binding: binding.clone(),
                 generation: Generation::default(),
                 request: Id(901),
+                from_source: false,
                 origin: "http://127.0.0.1:8080".into(),
                 network: grant,
                 store,
