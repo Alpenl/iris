@@ -26,8 +26,8 @@ from pathlib import Path
 
 from photo_frames import (
     huge_matches, huge_samples, icc_fixtures, icc_hashes, icc_matches, icc_samples,
-    interaction, layout_matches, measure_flip, measure_ui_flip, quadrants, transform_fixtures, transform_steps,
-    video_rect, wait_for_photo, window_width,
+    interaction, layout_matches, measure_flip, measure_ui_flip, open_media, quadrants,
+    transform_fixtures, transform_steps, video_rect, window_width,
 )
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -137,9 +137,7 @@ class Iris:
     def open_and_wait(self, path, timeout=30, width=None):
         """Opens a file; returns seconds until the renderer confirms identity and dimensions."""
         self.mpv_msgs.clear()
-        t0 = time.perf_counter()
-        self.send(f"open {path}")
-        return wait_for_photo(self, path, t0, timeout, width)
+        return open_media(self, path, timeout, width)
 
     def rss_mb(self):
         ws, _, _ = _sample_process_metrics(self.proc)

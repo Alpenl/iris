@@ -53,13 +53,24 @@ def interaction(iris):
     return json.loads(iris.wait_for(prefix)[1][len(prefix):])
 
 
-def wait_for_photo(iris, path, start, timeout, width=None):
+def open_media(iris, path, timeout, width=None, *, interval=0.002):
+    """Use the generation captured when Iris dispatched this open, even for a repeated path."""
+    start = time.perf_counter()
+    iris.send(f"open {path}")
+    prefix = "[iris/control] open "
+    previous = int(iris.wait_for(prefix, timeout=timeout)[1][len(prefix):])
+    return wait_for_media(iris, path, start, timeout, width, after=previous, interval=interval)
+
+
+def wait_for_media(iris, path, start, timeout, width=None, *, after=None, interval=0.002):
     deadline = start + timeout
     while time.perf_counter() < deadline:
-        if media_matches(iris, path, interaction(iris), width):
+        state = interaction(iris)
+        committed = after is None or state["committed_generation"] != after
+        if committed and media_matches(iris, path, state, width):
             now = time.perf_counter()
             return now - start if start <= now <= deadline else None
-        time.sleep(0.002)
+        time.sleep(interval)
     return None
 
 
@@ -83,7 +94,7 @@ def measure_flip(iris, folder, ext):
             if i:
                 time.sleep(0.05)
             iris.send(f"key {direction}")
-        elapsed = wait_for_photo(iris, path, start, 60 if count > 1 else 30, width)
+        elapsed = wait_for_media(iris, path, start, 60 if count > 1 else 30, width)
         if elapsed is None:
             raise RuntimeError(f"Timed out waiting for {path} after {count} {direction} press(es)")
         return round(elapsed * 1000)
