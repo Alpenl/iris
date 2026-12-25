@@ -10,7 +10,7 @@ use iris_mpv::{Format, Mpv, Value};
 use serde::Deserialize;
 
 use super::{Command, Session};
-use crate::settings::AudioEqPreset;
+use crate::settings::{AudioEqPreset, MAX_AUDIO_GAIN_DB, MIN_AUDIO_GAIN_DB};
 
 /// Selected decoder parameters. Format is the decoder's sample format, not the
 /// original bit depth or the audio output device format. Bitrate is in bits/s.
@@ -219,18 +219,27 @@ impl AnalysisFilter {
 
 pub(super) fn filter_chain(
     preset: AudioEqPreset,
+    gain_db: f64,
     analysis: Option<AnalysisFilter>,
 ) -> Cow<'static, str> {
     let eq = preset.mpv_af();
-    let Some(filter) = analysis else {
+    let gain = (gain_db.is_finite() && gain_db.abs() >= 0.05)
+        .then(|| gain_db.clamp(MIN_AUDIO_GAIN_DB, MAX_AUDIO_GAIN_DB))
+        .map(|db| format!("lavfi=[volume={db:.1}dB]"));
+    if gain.is_none() && analysis.is_none() {
         return Cow::Borrowed(eq);
-    };
-    let separator = if eq.is_empty() { "" } else { "," };
-    Cow::Owned(format!(
-        "{eq}{separator}@{}:lavfi=[{}]",
-        filter.label(),
-        filter.graph()
-    ))
+    }
+    let mut parts: Vec<String> = Vec::with_capacity(3);
+    if !eq.is_empty() {
+        parts.push(eq.to_owned());
+    }
+    if let Some(gain) = gain {
+        parts.push(gain);
+    }
+    if let Some(filter) = analysis {
+        parts.push(format!("@{}:lavfi=[{}]", filter.label(), filter.graph()));
+    }
+    Cow::Owned(parts.join(","))
 }
 
 #[derive(Default)]
@@ -470,11 +479,24 @@ mod tests {
         let filter = AnalysisFilter::select(mode, &params, OBSERVER_BASE).unwrap();
         assert!(filter.spectrum);
         for preset in AudioEqPreset::ALL {
-            let chain = filter_chain(preset, Some(filter));
+            let chain = filter_chain(preset, 0.0, Some(filter));
             assert!(chain.starts_with(preset.mpv_af()));
             assert!(chain.contains("acrossover"));
-            assert_eq!(filter_chain(preset, None), preset.mpv_af());
+            assert_eq!(filter_chain(preset, 0.0, None), preset.mpv_af());
         }
+        assert_eq!(filter_chain(AudioEqPreset::Flat, 0.0, None), "");
+        assert_eq!(filter_chain(AudioEqPreset::Flat, f64::NAN, None), "");
+        assert_eq!(
+            filter_chain(AudioEqPreset::Flat, 3.5, None),
+            "lavfi=[volume=3.5dB]"
+        );
+        assert_eq!(
+            filter_chain(AudioEqPreset::Flat, -25.0, None),
+            "lavfi=[volume=-12.0dB]"
+        );
+        let combined = filter_chain(AudioEqPreset::Voice, 4.0, Some(filter));
+        assert!(combined.starts_with(AudioEqPreset::Voice.mpv_af()));
+        assert!(combined.contains(",lavfi=[volume=4.0dB],@iris_meter_"));
         for (channels, layout, rate) in [(2, "stereo", 8000), (6, "5.1", 48000)] {
             params.channel_count = Some(channels);
             params.channels = Some(layout.into());

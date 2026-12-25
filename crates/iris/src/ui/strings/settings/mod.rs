@@ -203,6 +203,13 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
         sub_view: Some(SettingsSubView::Appearance(AppearanceView::LayoutOverlays)),
+        title_zh: "音乐模式贴合封面窗口（按封面比例铺满）",
+        title_en: "Fit Window to Album Cover in Music Mode",
+        keywords: "音乐 音频 封面 专辑 贴合 窗口 比例 music audio cover art album fit window aspect ratio",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Appearance,
+        sub_view: Some(SettingsSubView::Appearance(AppearanceView::LayoutOverlays)),
         title_zh: "侧栏停靠位置与自适应宽度",
         title_en: "Sidebar Dock Side & Responsive Width",
         keywords: "侧栏 目录 左侧 右侧 宽度 自动 响应 自适应 sidebar dock side width auto responsive",
@@ -301,9 +308,9 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Tracks,
         sub_view: Some(SettingsSubView::Tracks(TracksView::Audio)),
-        title_zh: "声道输出、音效均衡、音量增益与音频输出设备",
-        title_en: "Audio Channels, EQ Presets, Volume Boost & Output Device",
-        keywords: "音频 输出 设备 扬声器 耳机 声道 均衡 音量 增益 200 音调 audio device channels eq volume boost 200 pitch",
+        title_zh: "声道输出（5.1 / 7.1）、杜比 / DTS 透传、混音增益、音效均衡与输出设备",
+        title_en: "Audio Channels (5.1 / 7.1), Dolby / DTS Passthrough, Downmix & Gain, EQ & Output Device",
+        keywords: "音频 输出 设备 扬声器 耳机 声道 5.1 7.1 环绕 杜比 dts 透传 源码 混音 归一化 lfe 低音 中央 增益 均衡 音量 200 音调 audio device channels surround 5.1 7.1 dolby ac3 eac3 dts truehd passthrough spdif downmix normalize lfe center gain eq volume boost 200 pitch",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Shortcuts,
@@ -617,6 +624,8 @@ l10n! {
     pub(in crate::ui), {
         fit_window_to_video_title => ("窗口贴合视频", "Fit Window to Video");
         fit_window_to_video_hint => ("窗口模式下按视频比例调整尺寸并在拖边缩放时保持比例（仅视频；展开侧栏浏览时自动暂停）", "Match windowed frame to video aspect ratio and lock proportion while resizing (video only; paused while sidebar is open)");
+        music_fit_window_title => ("音乐模式贴合封面", "Fit Window to Album Cover");
+        music_fit_window_hint => ("播放含内嵌封面的本地音频时自动切换为紧凑封面尺寸并保持比例铺满，离开音乐模式时恢复原窗口大小", "Automatically fit the window to embedded cover art when playing local music, and restore your previous window size when leaving music mode");
     }
 }
 
@@ -1361,5 +1370,50 @@ mod tests {
         ] {
             assert!(!s.is_empty() && !has_cjk(&s), "CJK in EN string: {s}");
         }
+
+        // Verify bilingual parity for new music cover fit & audio processing copy.
+        for (zh, en) in [
+            (
+                super::music_fit_window_title(UiLocale::ZhHans),
+                super::music_fit_window_title(UiLocale::En),
+            ),
+            (
+                super::music_fit_window_hint(UiLocale::ZhHans),
+                super::music_fit_window_hint(UiLocale::En),
+            ),
+            (
+                media::reset_audio_processing_btn(UiLocale::ZhHans),
+                media::reset_audio_processing_btn(UiLocale::En),
+            ),
+            (
+                media::audio_passthrough_copy(UiLocale::ZhHans).0,
+                media::audio_passthrough_copy(UiLocale::En).0,
+            ),
+            (
+                media::audio_normalize_downmix_copy(UiLocale::ZhHans).0,
+                media::audio_normalize_downmix_copy(UiLocale::En).0,
+            ),
+            (
+                media::audio_lfe_downmix_copy(UiLocale::ZhHans).0,
+                media::audio_lfe_downmix_copy(UiLocale::En).0,
+            ),
+            (
+                media::audio_center_mix_copy(UiLocale::ZhHans).0,
+                media::audio_center_mix_copy(UiLocale::En).0,
+            ),
+            (
+                media::audio_surround_mix_copy(UiLocale::ZhHans).0,
+                media::audio_surround_mix_copy(UiLocale::En).0,
+            ),
+            (
+                media::audio_gain_copy(UiLocale::ZhHans).0,
+                media::audio_gain_copy(UiLocale::En).0,
+            ),
+        ] {
+            assert!(!zh.is_empty() && !en.is_empty() && zh != en);
+            assert!(!has_cjk(en), "unexpected CJK in EN string: {en}");
+        }
+        assert_eq!(media::audio_channels_options(UiLocale::En).len(), 5);
+        assert_eq!(media::audio_passthrough_options(UiLocale::En).len(), 3);
     }
 }

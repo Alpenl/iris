@@ -6,11 +6,11 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 use iris_app::UiLocale;
-use iris_app::playback::{audio_channels_label, audio_eq_preset_label};
+use iris_app::playback::audio_eq_preset_label;
 use iris_core::player::{AudioDevice, Track, TrackKind};
 use iris_core::settings::{
-    AudioChannelsMode, AudioEqPreset, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE, MAX_AUDIO_DELAY,
-    MAX_SUB_DELAY, MAX_SUB_POS, MAX_SUB_SCALE, MIN_SUB_POS, MIN_SUB_SCALE,
+    AudioEqPreset, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE, MAX_AUDIO_DELAY, MAX_SUB_DELAY, MAX_SUB_POS,
+    MAX_SUB_SCALE, MIN_SUB_POS, MIN_SUB_SCALE,
 };
 
 use super::super::WindowShell;
@@ -83,23 +83,6 @@ pub(super) enum AudioAction {
 
 fn audio_volume_boost_label(loc: UiLocale) -> &'static str {
     loc.pick("音量增益放大 (最高 200%)", "Volume Boost (up to 200%)")
-}
-
-fn audio_channels_options(loc: UiLocale) -> [(&'static str, AudioChannelsMode); 3] {
-    [
-        (
-            audio_channels_label(loc, AudioChannelsMode::AutoSafe),
-            AudioChannelsMode::AutoSafe,
-        ),
-        (
-            audio_channels_label(loc, AudioChannelsMode::Stereo),
-            AudioChannelsMode::Stereo,
-        ),
-        (
-            audio_channels_label(loc, AudioChannelsMode::Mono),
-            AudioChannelsMode::Mono,
-        ),
-    ]
 }
 
 pub(super) fn build_sub_model(m: &WindowShell) -> PopoverModel<SubStatic, SubAction> {
@@ -554,7 +537,7 @@ pub(super) fn render_audio_popover(
     let focused_ix = m.overlays.popover_index;
     let scroll_handle = m.overlays.menu_scroll.clone();
     let audio_hint = m.key_hint("cycle_audio");
-    let channel_opts = audio_channels_options(loc);
+    let channel_opts = settings_media::audio_channels_options(loc);
 
     let parts = audio_model.into_render_parts(focused_ix);
     let (_, boost_hint) = settings_media::volume_boost_copy(loc);

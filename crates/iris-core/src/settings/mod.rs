@@ -23,18 +23,20 @@ pub(crate) use parse::MAX_SETTINGS_FILE_BYTES;
 pub(crate) use parse::sanitize_bounded_text;
 pub use parse::sanitize_sub_font;
 pub use types::{
-    AlwaysOnTopMode, AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode,
-    BOOST_MAX_VOLUME, DEFAULT_DIRECTORY_WIDTH, DEFAULT_FULLSCREEN_HIDE_MS, DEFAULT_MAX_VOLUME,
+    AlwaysOnTopMode, AssOverride, AudioChannelsMode, AudioEqPreset, AudioPassthroughMode,
+    AutoUpdateMode, BOOST_MAX_VOLUME, DEFAULT_AUDIO_GAIN_DB, DEFAULT_AUDIO_MIX_DB,
+    DEFAULT_DIRECTORY_WIDTH, DEFAULT_FULLSCREEN_HIDE_MS, DEFAULT_MAX_VOLUME,
     DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE,
     DEFAULT_SUB_SHADOW_OFFSET, DEFAULT_WINDOW_SIZE, DeinterlaceMode, DockStyle,
-    FitWindowToVideoPreference, HoldSpeedBoostRate, Hwdec, MAX_AUDIO_DELAY, MAX_DIRECTORY_WIDTH,
-    MAX_FULLSCREEN_HIDE_MS, MAX_SPEED, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_DELAY,
-    MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ,
-    MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SPEED, MIN_SUB_BACK_OPACITY,
-    MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof,
-    OpenWindowSize, OsdAnchor, PhotoDefault, ScreenshotFormat, Side, SideButtonsMode,
-    SidebarRowDensity, SlideshowInterval, SpeedStep, SubLang, TimelineVisibility, UiSize,
-    VideoEqProfile, VideoWheel, WheelAction, WindowFrame, sub_back_color_hex,
+    FitWindowToVideoPreference, HoldSpeedBoostRate, Hwdec, MAX_AUDIO_DELAY, MAX_AUDIO_GAIN_DB,
+    MAX_AUDIO_MIX_DB, MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SPEED, MAX_SUB_BACK_OPACITY,
+    MAX_SUB_BORDER_SIZE, MAX_SUB_DELAY, MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SCALE,
+    MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ, MIN_AUDIO_GAIN_DB, MIN_AUDIO_MIX_DB, MIN_DIRECTORY_WIDTH,
+    MIN_FULLSCREEN_HIDE_MS, MIN_SPEED, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS,
+    MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof, OpenWindowSize, OsdAnchor,
+    PhotoDefault, ScreenshotFormat, Side, SideButtonsMode, SidebarRowDensity, SlideshowInterval,
+    SpeedStep, SubLang, TimelineVisibility, UiSize, VideoEqProfile, VideoWheel, WheelAction,
+    WindowFrame, audio_swresample_opts, sub_back_color_hex,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -99,6 +101,18 @@ pub struct Settings {
     pub deinterlace: DeinterlaceMode,
     /// Audio channel layout downmix mode (`mpv audio-channels`).
     pub audio_channels: AudioChannelsMode,
+    /// Dolby / DTS bitstream passthrough policy (`mpv audio-spdif`).
+    pub audio_passthrough: AudioPassthroughMode,
+    /// Normalize surround-to-stereo downmix to prevent clipping (`mpv audio-normalize-downmix`).
+    pub audio_normalize_downmix: bool,
+    /// Fold LFE (.1) channel into downmixed output (`libswresample lfe_mix_level`).
+    pub audio_lfe_downmix: bool,
+    /// Center-channel downmix level offset in dB (`-12.0..=+12.0`, `libswresample center_mix_level`).
+    pub audio_center_mix_db: f64,
+    /// Surround-channel downmix level offset in dB (`-12.0..=+12.0`, `libswresample surround_mix_level`).
+    pub audio_surround_mix_db: f64,
+    /// Static software audio gain in dB (`-12.0..=+12.0`, `lavfi=[volume=<dB>]`).
+    pub audio_gain_db: f64,
     /// Safe static `lavfi` audio EQ / loudness preset (`mpv af`).
     pub audio_eq_preset: AudioEqPreset,
     /// Persistent global video equalizer values (`mpv brightness`, `contrast`,
@@ -171,6 +185,8 @@ pub struct Settings {
     pub fit_window_to_video: FitWindowToVideoPreference,
     /// Initial window / display size applied when opening a video.
     pub open_window_size: OpenWindowSize,
+    /// Fit windowed music playback to a compact fixed-scale frame matching embedded cover aspect.
+    pub music_fit_window: bool,
     /// Viewport anchor position for transient OSD and toast banners.
     pub osd_anchor: OsdAnchor,
     /// Preferred audio output device name (`"auto"` by default).
@@ -235,6 +251,12 @@ impl Default for Settings {
             sub_ass_override: AssOverride::No,
             deinterlace: DeinterlaceMode::Auto,
             audio_channels: AudioChannelsMode::default(),
+            audio_passthrough: AudioPassthroughMode::default(),
+            audio_normalize_downmix: false,
+            audio_lfe_downmix: false,
+            audio_center_mix_db: DEFAULT_AUDIO_MIX_DB,
+            audio_surround_mix_db: DEFAULT_AUDIO_MIX_DB,
+            audio_gain_db: DEFAULT_AUDIO_GAIN_DB,
             audio_eq_preset: AudioEqPreset::Flat,
             video_eq_brightness: 0,
             video_eq_contrast: 0,
@@ -272,6 +294,7 @@ impl Default for Settings {
             dock_precision_controls: false,
             fit_window_to_video: FitWindowToVideoPreference::Off,
             open_window_size: OpenWindowSize::Default,
+            music_fit_window: true,
             osd_anchor: OsdAnchor::TopCenter,
             audio_device: DEFAULT_AUDIO_DEVICE.into(),
             volume_boost: false,
@@ -344,6 +367,12 @@ impl Settings {
             && self.sub_ass_override == other.sub_ass_override
             && self.deinterlace == other.deinterlace
             && self.audio_channels == other.audio_channels
+            && self.audio_passthrough == other.audio_passthrough
+            && self.audio_normalize_downmix == other.audio_normalize_downmix
+            && self.audio_lfe_downmix == other.audio_lfe_downmix
+            && (self.audio_center_mix_db - other.audio_center_mix_db).abs() < 0.001
+            && (self.audio_surround_mix_db - other.audio_surround_mix_db).abs() < 0.001
+            && (self.audio_gain_db - other.audio_gain_db).abs() < 0.001
             && self.audio_eq_preset == other.audio_eq_preset
             && self.video_eq_brightness == other.video_eq_brightness
             && self.video_eq_contrast == other.video_eq_contrast
@@ -718,6 +747,12 @@ const FIELDS: &[Field] = &[
     field!(sub_ass_override: enum),
     field!(deinterlace: enum),
     field!(audio_channels: enum),
+    field!(audio_passthrough: enum),
+    field!(audio_normalize_downmix: bool),
+    field!(audio_lfe_downmix: bool),
+    field!(audio_center_mix_db: clamped_f64 MIN_AUDIO_MIX_DB, MAX_AUDIO_MIX_DB, default = DEFAULT_AUDIO_MIX_DB, fmt = "{:.1}"),
+    field!(audio_surround_mix_db: clamped_f64 MIN_AUDIO_MIX_DB, MAX_AUDIO_MIX_DB, default = DEFAULT_AUDIO_MIX_DB, fmt = "{:.1}"),
+    field!(audio_gain_db: clamped_f64 MIN_AUDIO_GAIN_DB, MAX_AUDIO_GAIN_DB, default = DEFAULT_AUDIO_GAIN_DB, fmt = "{:.1}"),
     field!(audio_eq_preset: enum),
     field!(video_eq_brightness: clamped_int i64, -MAX_VIDEO_EQ, MAX_VIDEO_EQ),
     field!(video_eq_contrast: clamped_int i64, -MAX_VIDEO_EQ, MAX_VIDEO_EQ),
@@ -755,6 +790,7 @@ const FIELDS: &[Field] = &[
     field!(dock_precision_controls: bool),
     field!(fit_window_to_video: enum),
     field!(open_window_size: enum),
+    field!(music_fit_window: bool),
     field!(osd_anchor: enum),
     field!(audio_device: text or DEFAULT_AUDIO_DEVICE),
     field!(volume_boost: bool),
@@ -794,16 +830,18 @@ fn saved_window_pos(s: &Settings) -> Option<(f32, f32)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AlwaysOnTopMode, AppLocale, AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode,
-        BOOST_MAX_VOLUME, ConfEnum, DEFAULT_MAX_VOLUME, DEFAULT_SUB_BACK_OPACITY,
+        AlwaysOnTopMode, AppLocale, AssOverride, AudioChannelsMode, AudioEqPreset,
+        AudioPassthroughMode, AutoUpdateMode, BOOST_MAX_VOLUME, ConfEnum, DEFAULT_AUDIO_GAIN_DB,
+        DEFAULT_AUDIO_MIX_DB, DEFAULT_MAX_VOLUME, DEFAULT_SUB_BACK_OPACITY,
         DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode,
         DockStyle, FIELDS, FitWindowToVideoPreference, HoldSpeedBoostRate, Hwdec,
-        MAX_DIRECTORY_WIDTH, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN,
-        MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ, MIN_SUB_BACK_OPACITY,
-        MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof,
-        OpenWindowSize, OsdAnchor, PhotoBackground, PhotoDefault, ScreenshotFormat, Settings, Side,
-        SideButtonsMode, SidebarRowDensity, SlideshowInterval, SpeedStep, SubLang,
-        TimelineVisibility, UiSize, VideoEqProfile, VideoWheel, WheelAction, WindowFrame,
+        MAX_AUDIO_GAIN_DB, MAX_AUDIO_MIX_DB, MAX_DIRECTORY_WIDTH, MAX_SUB_BACK_OPACITY,
+        MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ,
+        MIN_AUDIO_GAIN_DB, MIN_AUDIO_MIX_DB, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE,
+        MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof, OpenWindowSize, OsdAnchor,
+        PhotoBackground, PhotoDefault, ScreenshotFormat, Settings, Side, SideButtonsMode,
+        SidebarRowDensity, SlideshowInterval, SpeedStep, SubLang, TimelineVisibility, UiSize,
+        VideoEqProfile, VideoWheel, WheelAction, WindowFrame, audio_swresample_opts,
         sanitize_sub_font, sub_back_color_hex,
     };
     use crate::library::{SortBy, SortOrder};
@@ -914,7 +952,13 @@ mod tests {
             sub_back_opacity: 45,
             sub_ass_override: AssOverride::Force,
             deinterlace: DeinterlaceMode::Yes,
-            audio_channels: AudioChannelsMode::AutoSafe,
+            audio_channels: AudioChannelsMode::Surround51,
+            audio_passthrough: AudioPassthroughMode::All,
+            audio_normalize_downmix: true,
+            audio_lfe_downmix: true,
+            audio_center_mix_db: 3.5,
+            audio_surround_mix_db: -2.5,
+            audio_gain_db: 4.0,
             audio_eq_preset: AudioEqPreset::Cinema,
             video_eq_brightness: 12,
             video_eq_contrast: -8,
@@ -952,6 +996,7 @@ mod tests {
             dock_precision_controls: true,
             fit_window_to_video: FitWindowToVideoPreference::On,
             open_window_size: OpenWindowSize::Scale100,
+            music_fit_window: false,
             osd_anchor: OsdAnchor::BottomCenter,
             audio_device: "coreaudio/BuiltInSpeakerDevice".into(),
             volume_boost: true,
@@ -974,9 +1019,13 @@ mod tests {
             "directory_width = 9999\nfullscreen_hide_ms = 50\nsub_scale = NaN\nsub_pos = 250\n\
              sub_border_size = 20\nsub_shadow_offset = 99\nsub_back_opacity = 250\n\
              sub_font = PingFang\u{202E}SC\x07\nsub_ass_override = scale\n\
-             deinterlace = no\naudio_channels = mono\naudio_eq_preset = late_night\n\
+             deinterlace = no\naudio_channels = mono\naudio_passthrough = ac3_dts\n\
+             audio_normalize_downmix = true\naudio_lfe_downmix = true\n\
+             audio_center_mix_db = 99\naudio_surround_mix_db = -99\naudio_gain_db = NaN\n\
+             audio_eq_preset = late_night\n\
              video_eq_brightness = 999\nvideo_eq_contrast = -999\nvideo_eq_saturation = 13\nvideo_eq_gamma = -7\n\
              screenshot_format = jpg\nvolume = 250\ntheme_id =   \naudio_device = \n\
+             music_fit_window = false\n\
              locale = zh-hans\nui_size = xlarge\nunknown_key = ignored\n",
         )
         .unwrap();
@@ -992,7 +1041,14 @@ mod tests {
         assert_eq!(clamped.sub_ass_override, AssOverride::Scale);
         assert_eq!(clamped.deinterlace, DeinterlaceMode::No);
         assert_eq!(clamped.audio_channels, AudioChannelsMode::Mono);
+        assert_eq!(clamped.audio_passthrough, AudioPassthroughMode::Ac3Dts);
+        assert!(clamped.audio_normalize_downmix);
+        assert!(clamped.audio_lfe_downmix);
+        assert_eq!(clamped.audio_center_mix_db, MAX_AUDIO_MIX_DB);
+        assert_eq!(clamped.audio_surround_mix_db, MIN_AUDIO_MIX_DB);
+        assert_eq!(clamped.audio_gain_db, DEFAULT_AUDIO_GAIN_DB);
         assert_eq!(clamped.audio_eq_preset, AudioEqPreset::LateNight);
+        assert!(!clamped.music_fit_window);
         assert_eq!(clamped.video_eq_brightness, MAX_VIDEO_EQ);
         assert_eq!(clamped.video_eq_contrast, -MAX_VIDEO_EQ);
         assert_eq!(clamped.video_eq_saturation, 13);
@@ -1108,7 +1164,10 @@ mod tests {
              speed = 1.25\nspeed_step = 0.01\non_eof = pause\nseek_step = 2.5\n\
              hwdec = auto-safe\nresume_playback = true\nsingle_window = false\nsimultaneous_playback = false\nsub_visible = true\nsub_lang = zh-hans\nsub_scale = 1.00\n\
              sub_pos = 100\nsub_border_size = 3.00\nsub_shadow_offset = 0.00\nsub_back_opacity = 0\n\
-             sub_ass_override = no\ndeinterlace = auto\naudio_channels = stereo\naudio_eq_preset = flat\n\
+             sub_ass_override = no\ndeinterlace = auto\naudio_channels = stereo\n\
+             audio_passthrough = off\naudio_normalize_downmix = false\naudio_lfe_downmix = false\n\
+             audio_center_mix_db = 0.0\naudio_surround_mix_db = 0.0\naudio_gain_db = 0.0\n\
+             audio_eq_preset = flat\n\
              video_eq_brightness = 0\nvideo_eq_contrast = 0\nvideo_eq_saturation = 0\nvideo_eq_gamma = 0\n\
              video_wheel = volume\nctrl_wheel = zoom\nshift_wheel = seek\n\
              middle_click = toggle_fullscreen\nvideo_double_click = toggle_fullscreen\n\
@@ -1116,7 +1175,7 @@ mod tests {
              fullscreen_hide_ms = 2000\nphoto_default = fit\nsort_by = name\nsort_order = asc\n\
              screenshot_subs = true\nscreenshot_format = png\nscreenshot_copy_clipboard = true\nalways_on_top_mode = never\nphoto_filmstrip = true\n\
              photo_background = dark\nphoto_keep_view = false\nslideshow_interval = 5s\nslideshow_shuffle = false\n\
-             disabled_plugins = a,b\nplugin_developer_mode = false\nactive_preset = default\ntheme_id = graphite\nwindow_frame = standard\ndock_style = standard\ntimeline_visibility = auto\ndock_precision_controls = false\nfit_window_to_video = off\nopen_window_size = default\nosd_anchor = top_center\n\
+             disabled_plugins = a,b\nplugin_developer_mode = false\nactive_preset = default\ntheme_id = graphite\nwindow_frame = standard\ndock_style = standard\ntimeline_visibility = auto\ndock_precision_controls = false\nfit_window_to_video = off\nopen_window_size = default\nmusic_fit_window = true\nosd_anchor = top_center\n\
              audio_device = auto\nvolume_boost = false\naudio_pitch_correction = true\n\
              ui_size = standard\nauto_update = auto\nlocale = system\nprivacy_mode = false\n\
              hold_right_speed_boost = false\nhold_speed_boost_rate = 3x\n"
@@ -1232,11 +1291,38 @@ mod tests {
             DeinterlaceMode::Yes,
             DeinterlaceMode::No,
         ]);
-        written(&[
-            AudioChannelsMode::AutoSafe,
-            AudioChannelsMode::Stereo,
-            AudioChannelsMode::Mono,
-        ]);
+        written(&AudioChannelsMode::ALL);
+        assert_eq!(AudioChannelsMode::Surround51.conf_name(), "5.1");
+        assert_eq!(AudioChannelsMode::Surround71.conf_name(), "7.1");
+        assert_eq!(
+            AudioChannelsMode::Surround51.mpv_value(),
+            AudioChannelsMode::Surround51.conf_name()
+        );
+        assert_eq!(
+            AudioChannelsMode::Surround71.mpv_value(),
+            AudioChannelsMode::Surround71.conf_name()
+        );
+        written(&AudioPassthroughMode::ALL);
+        assert_eq!(AudioPassthroughMode::Off.mpv_spdif(), "");
+        assert_eq!(AudioPassthroughMode::Ac3Dts.mpv_spdif(), "ac3,dts");
+        assert_eq!(
+            AudioPassthroughMode::All.mpv_spdif(),
+            "ac3,eac3,dts,dts-hd,truehd"
+        );
+        assert_eq!(AudioPassthroughMode::from_conf("spdif"), None);
+        assert_eq!(audio_swresample_opts(0.0, 0.0, false), "");
+        assert_eq!(audio_swresample_opts(f64::NAN, f64::INFINITY, false), "");
+        assert_eq!(
+            audio_swresample_opts(0.0, 0.0, true),
+            "lfe_mix_level=0.7071"
+        );
+        let swr = audio_swresample_opts(6.0, -6.0, true);
+        assert!(swr.contains("center_mix_level=1.4109"), "{swr}");
+        assert!(swr.contains("surround_mix_level=0.3544"), "{swr}");
+        assert!(swr.contains("lfe_mix_level=0.7071"), "{swr}");
+        assert_eq!(DEFAULT_AUDIO_MIX_DB, 0.0);
+        assert_eq!(MIN_AUDIO_GAIN_DB, -12.0);
+        assert_eq!(MAX_AUDIO_GAIN_DB, 12.0);
         written(&[
             AudioEqPreset::Flat,
             AudioEqPreset::Voice,

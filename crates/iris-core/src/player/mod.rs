@@ -553,12 +553,18 @@ impl Session {
         owned_opts.push(("stream-lavf-o", "reconnect_on_http_error=503".into()));
         if req.kind == Kind::Photo {
             owned_opts.extend(self.photo_load_options(req.photo.as_ref()));
-        } else if !req.is_live
-            && matches!(req.kind, Kind::Video | Kind::Audio)
-            && resume.is_finite()
-            && resume > 0.
-        {
-            owned_opts.push(("start", format!("+{resume:.3}")));
+        } else {
+            if req.kind == Kind::Audio {
+                // Iris renders embedded cover art in the GPUI audio card; skip mpv's attached_pic VO.
+                owned_opts.push(("audio-display", "no".into()));
+            }
+            if !req.is_live
+                && matches!(req.kind, Kind::Video | Kind::Audio)
+                && resume.is_finite()
+                && resume > 0.
+            {
+                owned_opts.push(("start", format!("+{resume:.3}")));
+            }
         }
         if !self.mpv_has_zlib
             && req.photo.is_none()
@@ -654,6 +660,10 @@ impl Session {
                     .iter()
                     .map(|&(k, v)| (k, v.to_owned())),
             );
+            if kind == Kind::Audio {
+                // Iris renders embedded cover art in the GPUI audio card; skip mpv's attached_pic VO.
+                owned_opts.push(("audio-display", "no".into()));
+            }
             if resume.is_finite() && resume > 0. {
                 owned_opts.push(("start", format!("{resume:.3}")));
             }
@@ -1236,6 +1246,117 @@ mod tests {
         session.machine.user_hwdec = crate::settings::Hwdec::Off;
         let opts_off = session.photo_load_options(None);
         assert!(!opts_off.iter().any(|(k, _)| *k == "hwdec"));
+        session.shutdown();
+    }
+
+    #[test]
+    fn headless_mpv_accepts_surround_channels_passthrough_downmix_and_gain() {
+        use std::time::{Duration, Instant};
+
+        use crate::settings::{AudioChannelsMode, AudioEqPreset, AudioPassthroughMode};
+
+        let mut session = Session::new_headless(true).unwrap();
+        let wait_prop = |s: &Session, prop: &str, expected: &str| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Ok(actual) = s.mpv.get_property_string(prop)
+                    && actual == expected
+                {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "mpv property {prop} did not become {expected:?} (last={:?})",
+                    s.mpv.get_property_string(prop)
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        for mode in AudioChannelsMode::ALL {
+            session
+                .execute(super::Command::SetAudioChannels(mode))
+                .unwrap();
+            wait_prop(&session, "audio-channels", mode.mpv_value());
+        }
+        for mode in [
+            AudioPassthroughMode::Ac3Dts,
+            AudioPassthroughMode::All,
+            AudioPassthroughMode::Off,
+        ] {
+            session
+                .execute(super::Command::SetAudioPassthrough(mode))
+                .unwrap();
+            wait_prop(&session, "audio-spdif", mode.mpv_spdif());
+        }
+        session
+            .execute(super::Command::SetAudioNormalizeDownmix(true))
+            .unwrap();
+        wait_prop(&session, "audio-normalize-downmix", "yes");
+        session
+            .execute(super::Command::SetAudioNormalizeDownmix(false))
+            .unwrap();
+        wait_prop(&session, "audio-normalize-downmix", "no");
+
+        session
+            .execute(super::Command::SetAudioDownmixLevels {
+                center_db: 3.0,
+                surround_db: -3.0,
+                lfe_downmix: true,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let swr = session
+                .mpv
+                .get_property_string("audio-swresample-o")
+                .unwrap_or_default();
+            if swr.contains("center_mix_level=")
+                && swr.contains("surround_mix_level=")
+                && swr.contains("lfe_mix_level=0.7071")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "audio-swresample-o did not apply (last={swr:?})"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        session
+            .execute(super::Command::SetAudioDownmixLevels {
+                center_db: 0.0,
+                surround_db: 0.0,
+                lfe_downmix: false,
+            })
+            .unwrap();
+        wait_prop(&session, "audio-swresample-o", "");
+
+        session
+            .execute(super::Command::SetAudioEqPreset(AudioEqPreset::Voice))
+            .unwrap();
+        session
+            .execute(super::Command::SetAudioGainDb(3.5))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let af = session.mpv.get_property_string("af").unwrap_or_default();
+            if af.contains("highpass=f=100") && af.contains("volume=3.5dB") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "af did not contain both EQ and gain (last={af:?})"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        session
+            .execute(super::Command::SetAudioGainDb(0.0))
+            .unwrap();
+        session
+            .execute(super::Command::SetAudioEqPreset(AudioEqPreset::Flat))
+            .unwrap();
+        wait_prop(&session, "af", "");
         session.shutdown();
     }
 }

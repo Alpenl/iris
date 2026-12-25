@@ -10,7 +10,7 @@ use anyhow::Result;
 use crate::library::Kind;
 use crate::media_uri::MediaUri;
 use crate::settings::{
-    AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_SUB_BORDER_SIZE,
+    AssOverride, AudioChannelsMode, AudioEqPreset, AudioPassthroughMode, DEFAULT_SUB_BORDER_SIZE,
     DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode, Hwdec, MAX_SUB_BORDER_SIZE, MAX_SUB_SHADOW_OFFSET,
     MIN_SUB_BORDER_SIZE, MIN_SUB_SHADOW_OFFSET, OnEof, VideoEqProfile,
 };
@@ -2207,4 +2207,135 @@ fn effective_hwdec_uses_auto_copy_for_mpv_photos_under_auto_safe() {
     machine.state.hflip = false;
     assert_eq!(machine.effective_hwdec_str(false), "auto-safe");
     assert_eq!(machine.effective_hwdec_str(true), "auto-copy");
+}
+
+#[test]
+fn audio_channel_expansion_passthrough_downmix_and_gain_reduce_cleanly() {
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+
+    for (mode, expected) in [
+        (AudioChannelsMode::AutoSafe, "auto-safe"),
+        (AudioChannelsMode::Stereo, "stereo"),
+        (AudioChannelsMode::Mono, "mono"),
+        (AudioChannelsMode::Surround51, "5.1"),
+        (AudioChannelsMode::Surround71, "7.1"),
+    ] {
+        let ops = machine
+            .reduce_pure_command(&Command::SetAudioChannels(mode))
+            .unwrap()
+            .unwrap();
+        assert_eq!(machine.state.audio_channels, mode);
+        assert_eq!(
+            ops,
+            vec![MpvOp::cmd_async(&["set", "audio-channels", expected])]
+        );
+    }
+
+    for (mode, expected) in [
+        (AudioPassthroughMode::Ac3Dts, "ac3,dts"),
+        (AudioPassthroughMode::All, "ac3,eac3,dts,dts-hd,truehd"),
+        (AudioPassthroughMode::Off, ""),
+    ] {
+        let ops = machine
+            .reduce_pure_command(&Command::SetAudioPassthrough(mode))
+            .unwrap()
+            .unwrap();
+        assert_eq!(machine.state.audio_passthrough, mode);
+        assert_eq!(
+            ops,
+            vec![MpvOp::cmd_async(&["set", "audio-spdif", expected])]
+        );
+    }
+
+    let norm_on = machine
+        .reduce_pure_command(&Command::SetAudioNormalizeDownmix(true))
+        .unwrap()
+        .unwrap();
+    assert!(machine.state.audio_normalize_downmix);
+    assert_eq!(
+        norm_on,
+        vec![MpvOp::cmd_async(&["set", "audio-normalize-downmix", "yes"])]
+    );
+    let norm_off = machine
+        .reduce_pure_command(&Command::SetAudioNormalizeDownmix(false))
+        .unwrap()
+        .unwrap();
+    assert!(!machine.state.audio_normalize_downmix);
+    assert_eq!(
+        norm_off,
+        vec![MpvOp::cmd_async(&["set", "audio-normalize-downmix", "no"])]
+    );
+
+    let swr_ops = machine
+        .reduce_pure_command(&Command::SetAudioDownmixLevels {
+            center_db: 20.0,
+            surround_db: -20.0,
+            lfe_downmix: true,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.audio_center_mix_db, 12.0);
+    assert_eq!(machine.state.audio_surround_mix_db, -12.0);
+    assert!(machine.state.audio_lfe_downmix);
+    assert_eq!(swr_ops.len(), 1);
+    match &swr_ops[0] {
+        MpvOp::CommandAsync(args) => {
+            assert_eq!(args[0], "set");
+            assert_eq!(args[1], "audio-swresample-o");
+            assert!(args[2].contains("center_mix_level="));
+            assert!(args[2].contains("surround_mix_level="));
+            assert!(args[2].contains("lfe_mix_level=0.7071"));
+        }
+        other => panic!("unexpected op: {other:?}"),
+    }
+    let swr_reset = machine
+        .reduce_pure_command(&Command::SetAudioDownmixLevels {
+            center_db: f64::NAN,
+            surround_db: -0.01,
+            lfe_downmix: false,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.audio_center_mix_db, 0.0);
+    assert_eq!(machine.state.audio_surround_mix_db, 0.0);
+    assert!(!machine.state.audio_lfe_downmix);
+    assert_eq!(
+        swr_reset,
+        vec![MpvOp::cmd_async(&["set", "audio-swresample-o", ""])]
+    );
+
+    let gain_ops = machine
+        .reduce_pure_command(&Command::SetAudioGainDb(4.5))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.audio_gain_db, 4.5);
+    assert_eq!(
+        gain_ops,
+        vec![MpvOp::cmd_async(&["set", "af", "lavfi=[volume=4.5dB]"])]
+    );
+    let eq_with_gain = machine
+        .reduce_pure_command(&Command::SetAudioEqPreset(AudioEqPreset::Voice))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        eq_with_gain,
+        vec![MpvOp::cmd_async(&[
+            "set",
+            "af",
+            &format!("{},lavfi=[volume=4.5dB]", AudioEqPreset::Voice.mpv_af()),
+        ])]
+    );
+    let gain_cleared = machine
+        .reduce_pure_command(&Command::SetAudioGainDb(f64::NAN))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.audio_gain_db, 0.0);
+    assert_eq!(
+        gain_cleared,
+        vec![MpvOp::cmd_async(&[
+            "set",
+            "af",
+            AudioEqPreset::Voice.mpv_af()
+        ])]
+    );
 }

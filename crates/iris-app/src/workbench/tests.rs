@@ -1667,3 +1667,27 @@ fn open_window_size_persists_syncs_and_reports_preset_window_ownership() {
     let _ = win_a.switch_to_resolved_preset("default", None, PresetLayout::default());
     assert!(!win_a.preset_owns_window_size());
 }
+
+#[test]
+fn music_fit_window_sync_snapshot_emits_layout_changed_on_sibling_window() {
+    let dir = TempWorkbenchDir::new("music-fit-window-sync");
+    let settings_file = dir.join("settings.conf");
+    let keymap_file = dir.join("keymap.json");
+    let mut win_a =
+        StartupWorkbench::from_paths(settings_file.clone(), keymap_file.clone()).workbench;
+    let mut win_b = win_a.clone_for_secondary_window().workbench;
+
+    assert!(win_a.settings().music_fit_window);
+    assert!(win_b.settings().music_fit_window);
+
+    let local = win_a.set_music_fit_window(false);
+    assert!(local.changed && local.layout_changed);
+    assert!(!Settings::load_from(&settings_file).music_fit_window);
+
+    let synced = win_b.apply_sync_snapshot(&win_a.export_sync_snapshot());
+    assert!(synced.changed && synced.layout_changed);
+    assert!(!win_b.settings().music_fit_window);
+
+    let synced_noop = win_b.apply_sync_snapshot(&win_a.export_sync_snapshot());
+    assert!(!synced_noop.layout_changed);
+}

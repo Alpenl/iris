@@ -50,6 +50,47 @@ pub fn sub_back_color_hex(opacity_percent: u8) -> String {
 pub const DEFAULT_MAX_VOLUME: f64 = 100.0;
 pub const BOOST_MAX_VOLUME: f64 = 200.0;
 
+pub const DEFAULT_AUDIO_MIX_DB: f64 = 0.0;
+pub const MIN_AUDIO_MIX_DB: f64 = -12.0;
+pub const MAX_AUDIO_MIX_DB: f64 = 12.0;
+
+pub const DEFAULT_AUDIO_GAIN_DB: f64 = 0.0;
+pub const MIN_AUDIO_GAIN_DB: f64 = -12.0;
+pub const MAX_AUDIO_GAIN_DB: f64 = 12.0;
+
+/// Builds a strictly static, injection-free `audio-swresample-o` value from clamped
+/// center/surround downmix dB adjustments and LFE redirection toggle.
+/// Returns an empty string when all parameters match FFmpeg `libswresample` defaults.
+pub fn audio_swresample_opts(
+    center_mix_db: f64,
+    surround_mix_db: f64,
+    lfe_downmix: bool,
+) -> String {
+    let clamp_db = |db: f64| {
+        if db.is_finite() {
+            db.clamp(MIN_AUDIO_MIX_DB, MAX_AUDIO_MIX_DB)
+        } else {
+            DEFAULT_AUDIO_MIX_DB
+        }
+    };
+    let center_db = clamp_db(center_mix_db);
+    let surround_db = clamp_db(surround_mix_db);
+    let mut parts = Vec::with_capacity(3);
+    if center_db.abs() >= 0.05 {
+        let level = std::f64::consts::FRAC_1_SQRT_2 * 10_f64.powf(center_db / 20.0);
+        parts.push(format!("center_mix_level={level:.4}"));
+    }
+    if surround_db.abs() >= 0.05 {
+        let level = std::f64::consts::FRAC_1_SQRT_2 * 10_f64.powf(surround_db / 20.0);
+        parts.push(format!("surround_mix_level={level:.4}"));
+    }
+    if lfe_downmix {
+        // Standard ITU-R / Dolby -3 dB LFE fold-down level (0.7071).
+        parts.push("lfe_mix_level=0.7071".into());
+    }
+    parts.join(",")
+}
+
 pub const DEFAULT_FULLSCREEN_HIDE_MS: u64 = 2000;
 pub const MIN_FULLSCREEN_HIDE_MS: u64 = 1000;
 pub const MAX_FULLSCREEN_HIDE_MS: u64 = 10_000;
@@ -628,7 +669,7 @@ impl DeinterlaceMode {
     }
 }
 
-/// Output speaker channel downmix policy (`mpv audio-channels`).
+/// Output speaker channel layout / downmix policy (`mpv audio-channels`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioChannelsMode {
@@ -636,14 +677,51 @@ pub enum AudioChannelsMode {
     #[default]
     Stereo,
     Mono,
+    Surround51,
+    Surround71,
 }
 
 impl AudioChannelsMode {
+    pub const ALL: [Self; 5] = [
+        Self::AutoSafe,
+        Self::Stereo,
+        Self::Mono,
+        Self::Surround51,
+        Self::Surround71,
+    ];
+
     pub const fn mpv_value(self) -> &'static str {
         match self {
             AudioChannelsMode::AutoSafe => "auto-safe",
             AudioChannelsMode::Stereo => "stereo",
             AudioChannelsMode::Mono => "mono",
+            AudioChannelsMode::Surround51 => "5.1",
+            AudioChannelsMode::Surround71 => "7.1",
+        }
+    }
+}
+
+/// Bitstream passthrough policy for Dolby & DTS codecs (`mpv audio-spdif`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioPassthroughMode {
+    /// Decode all audio tracks to PCM in software (default).
+    #[default]
+    Off,
+    /// Pass through Dolby Digital (AC-3) and DTS bitstreams (S/PDIF & HDMI).
+    Ac3Dts,
+    /// Pass through all Dolby & DTS formats including E-AC-3, DTS-HD, and TrueHD (HDMI).
+    All,
+}
+
+impl AudioPassthroughMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Ac3Dts, Self::All];
+
+    pub const fn mpv_spdif(self) -> &'static str {
+        match self {
+            AudioPassthroughMode::Off => "",
+            AudioPassthroughMode::Ac3Dts => "ac3,dts",
+            AudioPassthroughMode::All => "ac3,eac3,dts,dts-hd,truehd",
         }
     }
 }
@@ -1051,6 +1129,16 @@ impl ConfEnum for AudioChannelsMode {
         ("auto-safe", AudioChannelsMode::AutoSafe),
         ("stereo", AudioChannelsMode::Stereo),
         ("mono", AudioChannelsMode::Mono),
+        ("5.1", AudioChannelsMode::Surround51),
+        ("7.1", AudioChannelsMode::Surround71),
+    ];
+}
+
+impl ConfEnum for AudioPassthroughMode {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("off", AudioPassthroughMode::Off),
+        ("ac3_dts", AudioPassthroughMode::Ac3Dts),
+        ("all", AudioPassthroughMode::All),
     ];
 }
 

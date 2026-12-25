@@ -428,6 +428,31 @@ impl SessionPort for FakeSession {
                 self.state.audio_channels = *mode;
                 self.commands.push(format!("SetAudioChannels({mode:?})"));
             }
+            Command::SetAudioPassthrough(mode) => {
+                self.state.audio_passthrough = *mode;
+                self.commands.push(format!("SetAudioPassthrough({mode:?})"));
+            }
+            Command::SetAudioNormalizeDownmix(en) => {
+                self.state.audio_normalize_downmix = *en;
+                self.commands
+                    .push(format!("SetAudioNormalizeDownmix({en})"));
+            }
+            Command::SetAudioDownmixLevels {
+                center_db,
+                surround_db,
+                lfe_downmix,
+            } => {
+                self.state.audio_center_mix_db = *center_db;
+                self.state.audio_surround_mix_db = *surround_db;
+                self.state.audio_lfe_downmix = *lfe_downmix;
+                self.commands.push(format!(
+                    "SetAudioDownmixLevels({center_db:.1},{surround_db:.1},{lfe_downmix})"
+                ));
+            }
+            Command::SetAudioGainDb(gain_db) => {
+                self.state.audio_gain_db = *gain_db;
+                self.commands.push(format!("SetAudioGainDb({gain_db:.1})"));
+            }
             Command::SetAudioEqPreset(preset) => {
                 self.state.audio_eq_preset = *preset;
                 self.commands.push(format!("SetAudioEqPreset({preset:?})"));
@@ -4459,4 +4484,53 @@ fn concurrent_conflicts_are_isolated_and_superseded_callbacks_are_inert() {
         assert_eq!(ctrl.ownership().preferred_owner(key), Some(&b));
         assert_eq!(ctrl.pending_automation_id(key), None);
     }
+}
+
+#[test]
+fn audio_channel_expansion_passthrough_downmix_and_gain_actions_emit_commands_and_osd() {
+    use iris_core::settings::AudioPassthroughMode;
+
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+    ctrl.set_locale(UiLocale::En);
+
+    let out_51 = ctrl.set_audio_channels(AudioChannelsMode::Surround51);
+    assert!(out_51.error.is_none());
+    assert_eq!(out_51.osd.as_deref(), Some("Channels · 5.1"));
+
+    let out_71 = ctrl.set_audio_channels(AudioChannelsMode::Surround71);
+    assert!(out_71.error.is_none());
+    assert_eq!(out_71.osd.as_deref(), Some("Channels · 7.1"));
+
+    let out_pt = ctrl.set_audio_passthrough(AudioPassthroughMode::Ac3Dts);
+    assert!(out_pt.error.is_none());
+    assert_eq!(out_pt.osd.as_deref(), Some("Passthrough · AC-3 / DTS"));
+
+    let out_norm = ctrl.set_audio_normalize_downmix(true);
+    assert!(out_norm.error.is_none());
+    assert_eq!(out_norm.osd.as_deref(), Some("Normalize Downmix · On"));
+
+    let out_swr = ctrl.set_audio_downmix_levels(2.5, -1.5, true, Some("Center · +2.5 dB".into()));
+    assert!(out_swr.error.is_none());
+    assert_eq!(out_swr.osd.as_deref(), Some("Center · +2.5 dB"));
+
+    let out_gain = ctrl.set_audio_gain_db(3.0);
+    assert!(out_gain.error.is_none());
+    assert_eq!(out_gain.osd.as_deref(), Some("Audio Gain · +3.0 dB"));
+
+    let out_gain_zero = ctrl.set_audio_gain_db(f64::NAN);
+    assert!(out_gain_zero.error.is_none());
+    assert_eq!(out_gain_zero.osd.as_deref(), Some("Audio Gain · 0.0 dB"));
+
+    assert_eq!(
+        ctrl.session().commands,
+        vec![
+            "SetAudioChannels(Surround51)",
+            "SetAudioChannels(Surround71)",
+            "SetAudioPassthrough(Ac3Dts)",
+            "SetAudioNormalizeDownmix(true)",
+            "SetAudioDownmixLevels(2.5,-1.5,true)",
+            "SetAudioGainDb(3.0)",
+            "SetAudioGainDb(0.0)",
+        ]
+    );
 }

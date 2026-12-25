@@ -199,6 +199,7 @@ pub(in crate::ui) struct WindowShell {
     pub(in crate::ui) trusted_modals: workbench_view::TrustedModalStack,
     pub(in crate::ui) workbench_ui: workbench_view::WorkbenchUiState,
     video_preview: VideoPreviewUiState,
+    audio_cover: state::AudioCoverState,
     shutdown: WindowShutdownCoordinator,
     sleep_preventer: SleepPreventer,
     native_always_on_top: bool,
@@ -217,6 +218,15 @@ pub(in crate::ui) struct WindowShell {
 }
 
 impl WindowShell {
+    pub(in crate::ui) fn active_audio_cover(&self) -> Option<&platform::DecodedAudioCover> {
+        let session = self.playback_view();
+        if session.kind() != Some(Kind::Audio) || session.is_failed() {
+            return None;
+        }
+        self.audio_cover
+            .current_for(self.playback().load_generation())
+    }
+
     /// Captures the single declarative snapshot of all active blocking overlay surfaces
     /// used identically by visual rendering, keyboard capture/bubble routing, `Esc`
     /// dismissal, and modal-open guards.
@@ -899,6 +909,7 @@ impl WindowShell {
             trusted_modals: workbench_view::TrustedModalStack::default(),
             workbench_ui: workbench_view::WorkbenchUiState::default(),
             video_preview: VideoPreviewUiState::default(),
+            audio_cover: state::AudioCoverState::default(),
             shutdown: WindowShutdownCoordinator::default(),
             sleep_preventer: SleepPreventer::new(),
             native_always_on_top: initial_native_always_on_top,
@@ -1893,6 +1904,7 @@ impl Render for IrisWindow {
             &shell.video_preview,
             &shell.catalog_ui.thumbs,
             &shell.plugin_ui.inline_svgs,
+            &shell.audio_cover,
         );
         #[cfg(any(debug_assertions, feature = "devtools"))]
         if let Some(probe) = &shell.render_probe

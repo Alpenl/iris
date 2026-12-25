@@ -374,6 +374,7 @@ impl<H: Copy + PartialEq> PresenterWindowRegistry<H> {
 pub(in crate::ui) struct LocalOpen {
     prepared: anyhow::Result<player::Prepared>,
     decoded: Option<(DecodeScope, Decoded)>,
+    audio_cover: Option<platform::DecodedAudioCover>,
 }
 
 impl LocalOpen {
@@ -400,11 +401,27 @@ impl LocalOpen {
             }
             _ => None,
         };
-        Self { prepared, decoded }
+        let audio_cover = match &prepared {
+            Ok(item) if item.kind() == Some(iris_core::library::Kind::Audio) => {
+                item.target().and_then(platform::decode_audio_cover)
+            }
+            _ => None,
+        };
+        Self {
+            prepared,
+            decoded,
+            audio_cover,
+        }
     }
 
     // Clearing history can revoke an already completed decode before UI commit.
-    pub(in crate::ui) fn select(mut self) -> (anyhow::Result<player::Prepared>, Option<Decoded>) {
+    pub(in crate::ui) fn select(
+        mut self,
+    ) -> (
+        anyhow::Result<player::Prepared>,
+        Option<Decoded>,
+        Option<platform::DecodedAudioCover>,
+    ) {
         let frame = self.decoded.and_then(|(scope, result)| {
             (scope.live()
                 && self
@@ -413,7 +430,7 @@ impl LocalOpen {
                     .is_ok_and(|item| result.frame.select(item)))
             .then_some(result)
         });
-        (self.prepared, frame)
+        (self.prepared, frame, self.audio_cover)
     }
 }
 

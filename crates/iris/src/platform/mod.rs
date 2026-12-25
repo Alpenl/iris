@@ -894,6 +894,73 @@ pub(crate) fn render_image_from_bgra(
     Some(Arc::new(RenderImage::new([image::Frame::new(buf)])))
 }
 
+/// Decoded embedded cover art for a local audio file, ready for GPUI rendering
+/// and aspect-ratio-preserving music-mode window fitting.
+#[derive(Clone)]
+pub(crate) struct DecodedAudioCover {
+    pub(crate) image: Arc<RenderImage>,
+    /// Oriented cover dimensions `(width, height)` in pixels (both `>= 1`).
+    pub(crate) display_size: (u32, u32),
+}
+
+const MAX_AUDIO_COVER_SOURCE_DIM: u32 = 8192;
+const MAX_AUDIO_COVER_DECODE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_AUDIO_COVER_RENDER_DIM: u32 = 1440;
+
+/// Extracts and decodes embedded cover art from a local audio file off the UI thread.
+pub(crate) fn decode_audio_cover(path: &Path) -> Option<DecodedAudioCover> {
+    let cover = iris_core::audio_cover::extract_embedded_cover(path)?;
+    decode_audio_cover_bytes(&cover.bytes)
+}
+
+/// Decodes raw embedded cover-art image bytes (JPEG / PNG / WebP / GIF / TIFF)
+/// under strict dimension and memory caps into a straight-BGRA [`RenderImage`].
+pub(crate) fn decode_audio_cover_bytes(bytes: &[u8]) -> Option<DecodedAudioCover> {
+    if bytes.is_empty() || bytes.len() > iris_core::audio_cover::MAX_AUDIO_COVER_BYTES {
+        return None;
+    }
+    let format = image::guess_format(bytes).ok()?;
+    if !matches!(
+        format,
+        image::ImageFormat::Jpeg
+            | image::ImageFormat::Png
+            | image::ImageFormat::WebP
+            | image::ImageFormat::Gif
+            | image::ImageFormat::Tiff
+    ) {
+        return None;
+    }
+    let (decoded, orientation) = decode_image_bytes(
+        bytes,
+        format,
+        MAX_AUDIO_COVER_SOURCE_DIM,
+        MAX_AUDIO_COVER_DECODE_BYTES,
+        |alloc| alloc <= MAX_AUDIO_COVER_DECODE_BYTES,
+    )?;
+    let mut scaled = if decoded.width() > MAX_AUDIO_COVER_RENDER_DIM
+        || decoded.height() > MAX_AUDIO_COVER_RENDER_DIM
+    {
+        decoded.resize(
+            MAX_AUDIO_COVER_RENDER_DIM,
+            MAX_AUDIO_COVER_RENDER_DIM,
+            image::imageops::FilterType::Lanczos3,
+        )
+    } else {
+        decoded
+    };
+    scaled.apply_orientation(orientation);
+    let display_size = (scaled.width().max(1), scaled.height().max(1));
+    let mut rgba = scaled.into_rgba8();
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2); // GPUI RenderImage expects straight BGRA.
+    }
+    let image = Arc::new(RenderImage::new([image::Frame::new(rgba)]));
+    Some(DecodedAudioCover {
+        image,
+        display_size,
+    })
+}
+
 /// Network thumbnails never become native file paths or GPU-loaded URLs.
 pub(crate) fn decode_remote_thumbnail(
     bytes: &[u8],
@@ -1032,9 +1099,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        ComInitAction, classify_com_init_hr, decode_remote_thumbnail, dropped_url_from_text,
-        macos_cocoa_frame, render_image_from_bgra, step_sleep_preventer_refcount,
-        win32_outer_rect_for_client,
+        ComInitAction, classify_com_init_hr, decode_audio_cover_bytes, decode_remote_thumbnail,
+        dropped_url_from_text, macos_cocoa_frame, render_image_from_bgra,
+        step_sleep_preventer_refcount, win32_outer_rect_for_client,
     };
 
     #[test]
@@ -1509,5 +1576,40 @@ mod tests {
             f32::INFINITY,
             480.
         ));
+    }
+
+    #[test]
+    fn decode_audio_cover_bytes_decodes_valid_png_tiff_and_rejects_corrupt_or_unsupported() {
+        let mut png = Vec::new();
+        let img = image::RgbaImage::from_pixel(32, 20, image::Rgba([220, 40, 20, 255]));
+        image::DynamicImage::ImageRgba8(img.clone())
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let cover = decode_audio_cover_bytes(&png).expect("valid PNG cover");
+        assert_eq!(cover.display_size, (32, 20));
+        assert_eq!(
+            cover.image.size(0),
+            gpui::size(gpui::DevicePixels(32), gpui::DevicePixels(20))
+        );
+
+        let mut tiff = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut tiff),
+                image::ImageFormat::Tiff,
+            )
+            .unwrap();
+        assert!(iris_core::audio_cover::is_supported_cover_image_magic(
+            &tiff
+        ));
+        let tiff_cover = decode_audio_cover_bytes(&tiff).expect("valid TIFF cover");
+        assert_eq!(tiff_cover.display_size, (32, 20));
+
+        assert!(decode_audio_cover_bytes(&[]).is_none());
+        assert!(decode_audio_cover_bytes(b"not an image").is_none());
+        assert!(
+            decode_audio_cover_bytes(b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00")
+                .is_none()
+        );
     }
 }

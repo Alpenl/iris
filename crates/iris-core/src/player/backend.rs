@@ -316,6 +316,16 @@ impl Session {
         });
         let _ = self.execute(Command::SetDeinterlace(settings.deinterlace));
         let _ = self.execute(Command::SetAudioChannels(settings.audio_channels));
+        let _ = self.execute(Command::SetAudioPassthrough(settings.audio_passthrough));
+        let _ = self.execute(Command::SetAudioNormalizeDownmix(
+            settings.audio_normalize_downmix,
+        ));
+        let _ = self.execute(Command::SetAudioDownmixLevels {
+            center_db: settings.audio_center_mix_db,
+            surround_db: settings.audio_surround_mix_db,
+            lfe_downmix: settings.audio_lfe_downmix,
+        });
+        let _ = self.execute(Command::SetAudioGainDb(settings.audio_gain_db));
         let _ = self.execute(Command::SetAudioEqPreset(settings.audio_eq_preset));
         let _ = self.execute(Command::SetVideoEq {
             brightness: settings.video_eq_brightness,

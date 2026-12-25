@@ -20,6 +20,12 @@ use crate::ui::actions::VideoScale;
 /// Logical pixel tolerance used to deduplicate State 1 (`DefaultCentered`) and State 2 (`LastCustom`).
 pub(super) const WINDOW_CYCLE_TOLERANCE: f32 = 8.0;
 
+/// Target square viewport edge in logical pixels when fitting the window to
+/// embedded album cover art in music mode (`#368`). Non-square covers preserve
+/// their aspect ratio around the same viewport area while respecting
+/// `MIN_WINDOW_SIZE` and the active display work area.
+pub(super) const MUSIC_COVER_TARGET_SIDE: f32 = 520.0;
+
 /// Alias for [`FitWindowRect`] (eliminating the duplicate mirror struct and `to_fit`/`from_fit` shims).
 pub(super) type WindowRect = FitWindowRect;
 
@@ -364,16 +370,39 @@ struct FitTracker {
     pending_bounds_target: Option<WindowRect>,
     bounds_apply_seq: u64,
     bounds_apply_task: Option<gpui::Task<()>>,
+    /// Normal-window bounds captured once upon entering music cover-fit mode,
+    /// restored on exit and preserved across `shutdown_snapshot()`.
+    pre_music_bounds: Option<WindowRect>,
+    /// True while music cover-fit mode currently owns the window geometry.
+    in_music_fit: bool,
+    /// True while an async bounds restore from exiting music cover-fit mode is in flight,
+    /// so intervening non-fit frames do not cancel it before `claim_bounds_apply`.
+    pending_music_exit_restore: bool,
+    fitted_music: Option<(u64, u32, u32)>,
+    music_desired_viewport_size: Option<(f32, f32)>,
+    music_last_rect: Option<WindowRect>,
 }
 
-/// Active video display dimensions paired with its `(load_generation, width, height)` key.
+/// Active video or cover display dimensions paired with its `(load_generation, width, height)` key.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct ActiveVideoFit {
     pub(super) size: (f32, f32),
     pub(super) key: (u64, u32, u32),
 }
 
-/// Inputs sampled from the live window and shell to evaluate Fit-to-Video synchronization.
+/// Music-mode embedded cover art fitting state sampled alongside [`WindowFitInput`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct MusicCoverFitInput {
+    /// Persisted user preference (`settings.music_fit_window`).
+    pub(super) setting_enabled: bool,
+    /// True when docked sidebar or custom workbench temporarily pauses music cover fit
+    /// without clearing saved `pre_music_bounds`.
+    pub(super) paused_for_layout: bool,
+    /// Active decoded local audio cover dimensions & generation key.
+    pub(super) cover: Option<ActiveVideoFit>,
+}
+
+/// Inputs sampled from the live window and shell to evaluate Fit-to-Video & Music Cover sync.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct WindowFitInput {
     pub(super) enabled: bool,
@@ -382,6 +411,7 @@ pub(super) struct WindowFitInput {
     pub(super) resizing_sidebar: bool,
     pub(super) chrome_insets: (f32, f32),
     pub(super) active_video: Option<ActiveVideoFit>,
+    pub(super) music: MusicCoverFitInput,
     pub(super) actual_bounds: WindowRect,
 }
 
@@ -544,6 +574,11 @@ impl WindowGeometryState {
     #[inline]
     pub(in crate::ui) fn set_scale(&mut self, scale: f64) {
         self.last_scale = scale;
+    }
+
+    #[inline]
+    pub(in crate::ui) fn is_in_music_fit(&self) -> bool {
+        self.fit.in_music_fit
     }
 
     #[inline]
@@ -787,7 +822,19 @@ impl WindowGeometryState {
                 self.fit.open_size_applied_generation = Some(generation);
                 self.fit.snap_generation = None;
 
-                let effective_current = self.fit.pending_bounds_target.unwrap_or(fit.actual_bounds);
+                let exited_music_bounds = if self.fit.in_music_fit {
+                    self.fit.in_music_fit = false;
+                    self.fit.fitted_music = None;
+                    self.fit.music_desired_viewport_size = None;
+                    self.fit.music_last_rect = None;
+                    self.fit.pending_music_exit_restore = false;
+                    self.fit.pre_music_bounds.take()
+                } else {
+                    None
+                };
+                let effective_current = exited_music_bounds
+                    .or(self.fit.pending_bounds_target)
+                    .unwrap_or(fit.actual_bounds);
                 let display = self.effective_windowed_display(raw_display(), false, now);
                 let work = display.usable_work_rect();
                 let target = video_window_target(
@@ -858,7 +905,7 @@ impl WindowGeometryState {
     }
 
     /// A frameless layout change can request a single fit using the insets of the
-    /// proposed window. Only continuous fit owns the native aspect lock.
+    /// proposed window. Only continuous fit (or music cover-fit) owns the native aspect lock.
     pub(super) fn plan_window_fit(
         &mut self,
         input: WindowFitInput,
@@ -868,36 +915,177 @@ impl WindowGeometryState {
     ) -> WindowFitPlan {
         let pending_mode = self.is_pending_startup();
         let (chrome_w, chrome_h) = input.chrome_insets;
-        let desired_lock =
-            if input.enabled && !input.fullscreen && !input.maximized && !pending_mode {
-                input.active_video.map(|video| platform::WindowAspectLock {
-                    aspect: video.size.0 / video.size.1,
-                    chrome_w,
-                    chrome_h,
-                })
+        let snap = snap_insets.is_some();
+        // Fullscreen, maximized, and startup-grace modes pause all automatic window fitting
+        // without discarding saved `pre_music_bounds`.
+        if input.fullscreen || input.maximized || pending_mode {
+            let aspect_lock = self.take_aspect_lock_update(None);
+            self.fit.last_enabled = input.enabled;
+            self.fit.applied_chrome_h = chrome_h;
+            if input.active_video.is_none() {
+                self.fit.fitted_video = None;
+            }
+            if input.music.cover.is_none() {
+                self.fit.fitted_music = None;
+            }
+            self.fit.settle_task = None;
+            self.cancel_pending_bounds_apply();
+            return WindowFitPlan {
+                aspect_lock,
+                schedule_bounds: None,
+            };
+        }
+
+        // Defer while the user is actively dragging the sidebar resize handle or waiting for a
+        // post-fullscreen bounds restore.
+        if input.resizing_sidebar || self.has_pending_exit_bounds() {
+            return WindowFitPlan::noop();
+        }
+
+        // Music mode cover-aspect window fitting (#368):
+        // Active while playing local audio with embedded cover art, setting enabled, and not
+        // paused by a docked sidebar or custom workbench.
+        if input.music.setting_enabled
+            && let Some(cover) = input.music.cover
+        {
+            if input.music.paused_for_layout {
+                let aspect_lock = self.take_aspect_lock_update(None);
+                self.fit.last_enabled = input.enabled;
+                self.fit.applied_chrome_h = chrome_h;
+                self.fit.fitted_video = None;
+                self.fit.settle_task = None;
+                self.cancel_pending_bounds_apply();
+                return WindowFitPlan {
+                    aspect_lock,
+                    schedule_bounds: None,
+                };
+            }
+            let (cw, ch) = cover.size;
+            let desired_lock = Some(platform::WindowAspectLock {
+                aspect: cw / ch,
+                chrome_w,
+                chrome_h,
+            });
+            if !rect_has_positive_geometry(input.actual_bounds) {
+                return WindowFitPlan {
+                    aspect_lock: self.take_aspect_lock_update(desired_lock),
+                    schedule_bounds: None,
+                };
+            }
+            let effective_current = self
+                .fit
+                .pending_bounds_target
+                .unwrap_or(input.actual_bounds);
+            let entering_music = !self.fit.in_music_fit;
+            if entering_music {
+                if self.fit.pre_music_bounds.is_none() && rect_is_valid(effective_current) {
+                    self.fit.pre_music_bounds = Some(effective_current);
+                }
+                self.fit.in_music_fit = true;
+            }
+            let music_changed = self.fit.fitted_music != Some(cover.key);
+            let chrome_h_changed = (chrome_h - self.fit.applied_chrome_h).abs() > 0.5;
+            let below_min = !rect_is_valid(effective_current);
+            let cur_vp = (
+                (effective_current.w - chrome_w).max(1.0),
+                (effective_current.h - chrome_h).max(1.0),
+            );
+            let already_fits = aspect_within_deadband(cur_vp, (cw, ch), FIT_ASPECT_DEADBAND);
+            let needs_resize = entering_music
+                || below_min
+                || ((music_changed || chrome_h_changed) && !already_fits);
+            let target = if needs_resize {
+                let display = self.effective_windowed_display(raw_display(), false, now);
+                let work = display.usable_work_rect();
+                let desired_vp = self
+                    .fit
+                    .music_desired_viewport_size
+                    .unwrap_or((MUSIC_COVER_TARGET_SIDE, MUSIC_COVER_TARGET_SIDE));
+                Some(compute_fitted_window_rect(
+                    (cw, ch),
+                    Some(desired_vp),
+                    input.chrome_insets,
+                    work,
+                    MIN_WINDOW_SIZE,
+                    WindowFitAnchor::KeepCenter(effective_current),
+                ))
             } else {
+                if self.last_windowed_display.is_none() {
+                    let _ = self.effective_windowed_display(raw_display(), false, now);
+                }
                 None
             };
+            self.fit.fitted_music = Some(cover.key);
+            self.fit.fitted_video = None;
+            self.fit.pending_music_exit_restore = false;
+            self.fit.last_enabled = input.enabled;
+            self.fit.applied_chrome_h = chrome_h;
+            self.fit.music_last_rect = target.or(Some(effective_current));
+            return self.finish_bounds_plan(input.actual_bounds, target, desired_lock);
+        }
 
-        let snap = snap_insets.is_some();
-        if (!input.enabled && !snap)
-            || input.fullscreen
-            || input.maximized
-            || pending_mode
-            || input.active_video.is_none()
-        {
-            let aspect_lock = self.take_aspect_lock_update(desired_lock);
+        // Exiting music cover-fit mode (switched to video/photo/coverless audio/idle, or user
+        // disabled the music cover fit setting). Capture `pre_music_bounds` so we either feed
+        // it directly into Fit-to-Video or restore the pre-music normal window cleanly.
+        let exited_music_bounds = if self.fit.in_music_fit {
+            self.fit.in_music_fit = false;
+            self.fit.fitted_music = None;
+            self.fit.music_desired_viewport_size = None;
+            self.fit.music_last_rect = None;
+            self.fit.pre_music_bounds.take()
+        } else {
+            None
+        };
+
+        let desired_lock = if input.enabled {
+            input.active_video.map(|video| platform::WindowAspectLock {
+                aspect: video.size.0 / video.size.1,
+                chrome_w,
+                chrome_h,
+            })
+        } else {
+            None
+        };
+
+        if (!input.enabled && !snap) || input.active_video.is_none() {
             let turned_off = !input.enabled && self.fit.last_enabled;
             self.fit.last_enabled = input.enabled;
             self.fit.applied_chrome_h = chrome_h;
             if input.active_video.is_none() {
                 self.fit.fitted_video = None;
             }
-            if !input.enabled || input.fullscreen || input.maximized || input.active_video.is_none()
-            {
+            if let Some(pre) = exited_music_bounds {
+                let display = self.effective_windowed_display(raw_display(), false, now);
+                let display_rect = FitWindowRect {
+                    x: display.x,
+                    y: display.y,
+                    w: display.w,
+                    h: display.h,
+                };
+                let min_y = display.y + display.top_inset.max(0.);
+                let clamped = clamp_rect_on_display(
+                    (pre.x, pre.y),
+                    (pre.w, pre.h),
+                    display_rect,
+                    display.top_inset,
+                );
+                let restored = if rect_overlaps_display(clamped, display_rect, min_y) {
+                    clamped
+                } else {
+                    centered_rect_in_display((clamped.w, clamped.h), display)
+                };
+                let plan =
+                    self.finish_bounds_plan(input.actual_bounds, Some(restored), desired_lock);
+                self.fit.pending_music_exit_restore = plan.schedule_bounds.is_some();
+                return plan;
+            }
+            let aspect_lock = self.take_aspect_lock_update(desired_lock);
+            let keep_music_exit_restore =
+                self.fit.pending_music_exit_restore && self.fit.pending_bounds_target.is_some();
+            if (!input.enabled || input.active_video.is_none()) && !keep_music_exit_restore {
                 self.fit.settle_task = None;
             }
-            if turned_off || input.fullscreen || input.maximized || input.active_video.is_none() {
+            if (turned_off || input.active_video.is_none()) && !keep_music_exit_restore {
                 // A previously planned native resize belongs to the old fit state. If fit is
                 // disabled, the window enters a managed mode, or the media disappears, let the
                 // current state supersede that request before its async task can apply stale
@@ -909,12 +1097,6 @@ impl WindowGeometryState {
                 aspect_lock,
                 schedule_bounds: None,
             };
-        }
-
-        // Defer while the user is actively dragging the sidebar resize handle or waiting for a
-        // post-fullscreen bounds restore.
-        if input.resizing_sidebar || self.has_pending_exit_bounds() {
-            return WindowFitPlan::noop();
         }
 
         let Some(ActiveVideoFit {
@@ -932,16 +1114,20 @@ impl WindowGeometryState {
         let video_changed = self.fit.fitted_video != Some(video_key);
         let chrome_h_changed = (chrome_h - self.fit.applied_chrome_h).abs() > 0.5;
 
-        let effective_current = self
-            .fit
-            .pending_bounds_target
+        let effective_current = exited_music_bounds
+            .or(self.fit.pending_bounds_target)
             .unwrap_or(input.actual_bounds);
         let below_min = !rect_is_valid(effective_current);
         let cur_video = (
             (effective_current.w - chrome_w).max(1.0),
             (effective_current.h - chrome_h).max(1.0),
         );
-        let fit_trigger = snap || video_changed || turned_on || chrome_h_changed || below_min;
+        let fit_trigger = exited_music_bounds.is_some()
+            || snap
+            || video_changed
+            || turned_on
+            || chrome_h_changed
+            || below_min;
         if input.enabled
             && fit_trigger
             && !below_min
@@ -959,7 +1145,8 @@ impl WindowGeometryState {
         } else {
             aspect_within_deadband(cur_video, (vw, vh), FIT_ASPECT_DEADBAND)
         };
-        let needs_fit_resize = fit_trigger && (below_min || !already_fits);
+        let needs_fit_resize =
+            exited_music_bounds.is_some() || (fit_trigger && (below_min || !already_fits));
         let target = if needs_fit_resize {
             let display = self.effective_windowed_display(raw_display(), false, now);
             let work = display.usable_work_rect();
@@ -1015,8 +1202,21 @@ impl WindowGeometryState {
             // The current frame already has the requested aspect.
             self.fit.snap_generation = None;
         }
+        let plan = self.finish_bounds_plan(input.actual_bounds, target, desired_lock);
+        if plan.schedule_bounds.is_some() {
+            self.fit.pending_music_exit_restore = false;
+        }
+        plan
+    }
+
+    fn finish_bounds_plan(
+        &mut self,
+        actual_bounds: WindowRect,
+        target: Option<WindowRect>,
+        desired_lock: Option<platform::WindowAspectLock>,
+    ) -> WindowFitPlan {
         match resolve_window_bounds_apply(
-            input.actual_bounds,
+            actual_bounds,
             target,
             self.fit.pending_bounds_target.is_some(),
         ) {
@@ -1063,6 +1263,7 @@ impl WindowGeometryState {
         if self.fit.pending_bounds_target.take().is_some() {
             self.fit.snap_generation = None;
         }
+        self.fit.pending_music_exit_restore = false;
         self.fit.bounds_apply_task = None;
     }
 
@@ -1094,6 +1295,7 @@ impl WindowGeometryState {
             return false;
         }
         self.fit.pending_bounds_target = None;
+        self.fit.pending_music_exit_restore = false;
         self.fit.snap_generation = None;
         true
     }
@@ -1120,6 +1322,7 @@ impl WindowGeometryState {
             return WindowFitPlan::noop();
         }
         self.fit.snap_generation = None;
+        self.fit.pending_music_exit_restore = false;
         let display = self.effective_windowed_display(input.raw_display, input.fullscreen, now);
         let work = display.usable_work_rect();
         let (cw, ch) = input.chrome_insets;
@@ -1226,6 +1429,7 @@ impl WindowGeometryState {
         now: Instant,
     ) -> WindowCyclePlan {
         self.fit.snap_generation = None;
+        self.fit.pending_music_exit_restore = false;
         if input.fullscreen && self.has_pending_exit_bounds() {
             return WindowCyclePlan::Noop;
         }
@@ -1329,39 +1533,59 @@ impl WindowGeometryState {
             let display = self.effective_windowed_display(raw_display(), false, now);
             let rect = input.restore_bounds;
             if rect_is_valid(rect) {
-                let prev_size = self.last_window_size;
-                let prev_origin = self.last_window_origin;
-                self.last_window_size = Some((rect.w, rect.h));
-                self.last_window_origin = Some((rect.x, rect.y));
                 let programmatic = self.has_pending_exit_bounds()
                     || self.in_fullscreen_exit_grace(now)
                     || self
                         .ignore_custom_bounds_until
                         .is_some_and(|until| now < until);
-                if !programmatic {
-                    let size_changed = prev_size.is_some_and(|(pw, ph)| {
-                        (pw - rect.w).abs() > 2.0 || (ph - rect.h).abs() > 2.0
-                    });
-                    let origin_changed = prev_origin.is_some_and(|(px, py)| {
-                        (px - rect.x).abs() > 2.0 || (py - rect.y).abs() > 2.0
-                    });
-                    if size_changed {
-                        self.fit.snap_generation = None;
+                if self.fit.in_music_fit {
+                    // Music cover-fit mode tracks its own scale without polluting normal
+                    // `last_window_size`, `custom_window_bounds`, or video fit preferences.
+                    let prev_music = self.fit.music_last_rect;
+                    self.fit.music_last_rect = Some(input.bounds);
+                    if !programmatic
+                        && prev_music.is_some_and(|p| {
+                            (p.w - input.bounds.w).abs() > 2.0 || (p.h - input.bounds.h).abs() > 2.0
+                        })
+                    {
                         let (cw, ch) = input.chrome_insets;
-                        self.fit.user_desired_video_size =
-                            Some(((rect.w - cw).max(1.0), (rect.h - ch).max(1.0)));
+                        self.fit.music_desired_viewport_size = Some((
+                            (input.bounds.w - cw).max(1.0),
+                            (input.bounds.h - ch).max(1.0),
+                        ));
                         user_resized_now = true;
                     }
-                    let user_adjusted = !input.fit_enabled || size_changed || origin_changed;
-                    if user_adjusted {
-                        let default_centered = default_centered_rect(
-                            display,
-                            input.fit_enabled,
-                            input.active_video,
-                            input.chrome_insets,
-                        );
-                        if !rect_approx_eq(input.bounds, default_centered) {
-                            self.custom_window_bounds = Some(CustomWindowBounds::from_rect(rect));
+                } else {
+                    let prev_size = self.last_window_size;
+                    let prev_origin = self.last_window_origin;
+                    self.last_window_size = Some((rect.w, rect.h));
+                    self.last_window_origin = Some((rect.x, rect.y));
+                    if !programmatic {
+                        let size_changed = prev_size.is_some_and(|(pw, ph)| {
+                            (pw - rect.w).abs() > 2.0 || (ph - rect.h).abs() > 2.0
+                        });
+                        let origin_changed = prev_origin.is_some_and(|(px, py)| {
+                            (px - rect.x).abs() > 2.0 || (py - rect.y).abs() > 2.0
+                        });
+                        if size_changed {
+                            self.fit.snap_generation = None;
+                            let (cw, ch) = input.chrome_insets;
+                            self.fit.user_desired_video_size =
+                                Some(((rect.w - cw).max(1.0), (rect.h - ch).max(1.0)));
+                            user_resized_now = true;
+                        }
+                        let user_adjusted = !input.fit_enabled || size_changed || origin_changed;
+                        if user_adjusted {
+                            let default_centered = default_centered_rect(
+                                display,
+                                input.fit_enabled,
+                                input.active_video,
+                                input.chrome_insets,
+                            );
+                            if !rect_approx_eq(input.bounds, default_centered) {
+                                self.custom_window_bounds =
+                                    Some(CustomWindowBounds::from_rect(rect));
+                            }
                         }
                     }
                 }
@@ -1457,15 +1681,23 @@ impl WindowGeometryState {
     /// Builds the final persistence snapshot for `AppModel::shutdown_with_coordinator`.
     pub(in crate::ui) fn shutdown_snapshot(&self) -> WindowStateSnapshot {
         let fullscreen = self.effective_fullscreen();
+        let pending_restore = self
+            .fit
+            .pending_music_exit_restore
+            .then_some(self.fit.pending_bounds_target)
+            .flatten();
+        let music_saved = self.fit.pre_music_bounds.or(pending_restore);
+        let fallback_origin = music_saved.map(|r| (r.x, r.y)).or(self.last_window_origin);
+        let fallback_size = music_saved.map(|r| (r.w, r.h)).or(self.last_window_size);
         let (normal_origin, normal_size) = if fullscreen || self.last_window_maximized {
             match self.custom_window_bounds {
-                Some(custom) => (custom.origin.or(self.last_window_origin), Some(custom.size)),
-                None => (self.last_window_origin, self.last_window_size),
+                Some(custom) => (custom.origin.or(fallback_origin), Some(custom.size)),
+                None => (fallback_origin, fallback_size),
             }
         } else if !self.has_pending_exit_bounds() {
-            (self.last_window_origin, self.last_window_size)
+            (fallback_origin, fallback_size)
         } else {
-            (self.last_window_origin, None)
+            (fallback_origin, None)
         };
         WindowStateSnapshot {
             normal_origin,
@@ -1488,10 +1720,10 @@ mod tests {
 
     use super::{
         ActiveVideoFit, CurrentWindowPresentation, CustomWindowBounds, FullscreenExitContext,
-        FullscreenTransitionAction, PresetResizeInput, WindowBoundsApplyAction, WindowCyclePlan,
-        WindowCycleTarget, WindowFitInput, WindowFitPlan, WindowGeometryState, WindowRect,
-        WindowSnapshotInput, centered_rect_in_display, next_window_cycle_target,
-        rect_has_positive_geometry, rect_is_valid, resolve_custom_rect,
+        FullscreenTransitionAction, MUSIC_COVER_TARGET_SIDE, MusicCoverFitInput, PresetResizeInput,
+        WindowBoundsApplyAction, WindowCyclePlan, WindowCycleTarget, WindowFitInput, WindowFitPlan,
+        WindowGeometryState, WindowRect, WindowSnapshotInput, centered_rect_in_display,
+        next_window_cycle_target, rect_has_positive_geometry, rect_is_valid, resolve_custom_rect,
         resolve_custom_rect_for_fit, resolve_window_bounds_apply, resolve_windowed_display_bounds,
     };
     use crate::platform::DisplayWorkBounds;
@@ -1879,6 +2111,7 @@ mod tests {
             fullscreen: false,
             maximized: false,
             resizing_sidebar: false,
+            music: MusicCoverFitInput::default(),
             chrome_insets: (0., 60.),
             active_video: Some(ActiveVideoFit {
                 size: (1920., 1080.),
@@ -1933,6 +2166,7 @@ mod tests {
                 fullscreen: false,
                 maximized: false,
                 resizing_sidebar: false,
+                music: MusicCoverFitInput::default(),
                 chrome_insets: (0., 80.),
                 active_video: video,
                 actual_bounds: frame,
@@ -2020,6 +2254,7 @@ mod tests {
                 fullscreen: true,
                 maximized: false,
                 resizing_sidebar: false,
+                music: MusicCoverFitInput::default(),
                 chrome_insets: (0., 0.),
                 active_video: Some(ActiveVideoFit {
                     size: (1280., 720.),
@@ -2130,6 +2365,7 @@ mod tests {
                 fullscreen: false,
                 maximized: false,
                 resizing_sidebar: false,
+                music: MusicCoverFitInput::default(),
                 chrome_insets: (0., 0.),
                 active_video: Some(ActiveVideoFit {
                     size: (1280., 720.),
@@ -2153,6 +2389,7 @@ mod tests {
             fullscreen: false,
             maximized: false,
             resizing_sidebar: false,
+            music: MusicCoverFitInput::default(),
             chrome_insets: (295., 36.),
             active_video: Some(ActiveVideoFit {
                 size: (1920., 1080.),
@@ -2463,6 +2700,7 @@ mod tests {
                 fullscreen: false,
                 maximized: false,
                 resizing_sidebar: false,
+                music: MusicCoverFitInput::default(),
                 chrome_insets: (0., 0.),
                 active_video: Some(video),
                 actual_bounds: fitted,
@@ -2642,6 +2880,7 @@ mod tests {
             fullscreen: false,
             maximized: false,
             resizing_sidebar: false,
+            music: MusicCoverFitInput::default(),
             active_video: Some(ActiveVideoFit {
                 size: (1920., 1080.),
                 key: (1, 1920, 1080),
@@ -2708,6 +2947,7 @@ mod tests {
                 fullscreen: false,
                 maximized: false,
                 resizing_sidebar: false,
+                music: MusicCoverFitInput::default(),
                 chrome_insets: (0., 0.),
                 active_video: Some(ActiveVideoFit {
                     size: (3840., 2160.),
@@ -2733,6 +2973,7 @@ mod tests {
                     fullscreen: false,
                     maximized: false,
                     resizing_sidebar: false,
+                    music: MusicCoverFitInput::default(),
                     chrome_insets: (0., 0.),
                     active_video: Some(ActiveVideoFit {
                         size: (vw, vh),
@@ -2755,6 +2996,7 @@ mod tests {
                 fullscreen: false,
                 maximized: false,
                 resizing_sidebar: false,
+                music: MusicCoverFitInput::default(),
                 chrome_insets: (0., 0.),
                 active_video: Some(ActiveVideoFit {
                     size: (1440., 1080.),
@@ -2776,6 +3018,7 @@ mod tests {
                 fullscreen: false,
                 maximized: false,
                 resizing_sidebar: false,
+                music: MusicCoverFitInput::default(),
                 chrome_insets: (0., 0.),
                 active_video: Some(ActiveVideoFit {
                     size: (1920., 1080.),
@@ -2810,6 +3053,7 @@ mod tests {
             fullscreen: false,
             maximized: false,
             resizing_sidebar: false,
+            music: MusicCoverFitInput::default(),
             chrome_insets: (0., 0.),
             active_video: None,
             actual_bounds: bounds,
@@ -2929,6 +3173,7 @@ mod tests {
                     fullscreen: false,
                     maximized: false,
                     resizing_sidebar: false,
+                    music: MusicCoverFitInput::default(),
                     chrome_insets: (0., 0.),
                     active_video: Some(ActiveVideoFit {
                         size: (1920., 1080.),
@@ -2974,6 +3219,7 @@ mod tests {
                     fullscreen: false,
                     maximized: false,
                     resizing_sidebar: false,
+                    music: MusicCoverFitInput::default(),
                     chrome_insets: initial_sw,
                     active_video: Some(ActiveVideoFit {
                         size: (1920., 1080.),
@@ -3038,6 +3284,7 @@ mod tests {
                         fullscreen: fs,
                         maximized: max,
                         resizing_sidebar: false,
+                        music: MusicCoverFitInput::default(),
                         chrome_insets: (0., 0.),
                         active_video: video,
                         actual_bounds: bounds,
@@ -3081,6 +3328,7 @@ mod tests {
                     fullscreen: false,
                     maximized: false,
                     resizing_sidebar: false,
+                    music: MusicCoverFitInput::default(),
                     chrome_insets: initial_sw,
                     active_video: Some(ActiveVideoFit {
                         size: (1080., 1920.),
@@ -3146,6 +3394,7 @@ mod tests {
                 size: (1280., 720.),
                 key: (1, 1280, 720),
             }),
+            music: MusicCoverFitInput::default(),
             actual_bounds: current,
         };
         let plan = geom.plan_open_window_size(
@@ -3298,6 +3547,7 @@ mod tests {
                 size: (1280., 720.),
                 key: (1, 1280, 720),
             }),
+            music: MusicCoverFitInput::default(),
             actual_bounds: WindowRect {
                 x: 80.,
                 y: 80.,
@@ -3472,5 +3722,434 @@ mod tests {
             ),
             OpenWindowSizePlan::EnterFullscreen { generation: 6, .. }
         ));
+    }
+
+    #[test]
+    fn music_cover_fit_sizes_window_to_cover_aspect_preserves_shutdown_and_restores_on_exit() {
+        let t0 = Instant::now();
+        let desktop = macos_desktop_display();
+        let mut geom = WindowGeometryState::new(2.0, initial_normal(), false);
+        let normal = WindowRect {
+            x: 100.,
+            y: 80.,
+            w: 1200.,
+            h: 760.,
+        };
+        let chrome = (0., 94.); // standard titlebar + docked bottom bar
+
+        // Seed normal window bounds before entering music mode.
+        geom.record_window_snapshot(
+            WindowSnapshotInput {
+                fullscreen: false,
+                maximized: false,
+                bounds: normal,
+                restore_bounds: normal,
+                fit_enabled: false,
+                active_video: None,
+                chrome_insets: chrome,
+            },
+            || desktop,
+            t0,
+        );
+
+        // 1. Open audio track with 1:1 square cover (1000x1000).
+        let square_cover = ActiveVideoFit {
+            size: (1000., 1000.),
+            key: (1, 1000, 1000),
+        };
+        let enter = geom.plan_window_fit(
+            WindowFitInput {
+                enabled: false,
+                fullscreen: false,
+                maximized: false,
+                resizing_sidebar: false,
+                chrome_insets: chrome,
+                active_video: None,
+                music: MusicCoverFitInput {
+                    setting_enabled: true,
+                    paused_for_layout: false,
+                    cover: Some(square_cover),
+                },
+                actual_bounds: normal,
+            },
+            || desktop,
+            None,
+            t0 + Duration::from_millis(10),
+        );
+        let sq_rect = enter.schedule_bounds.expect("square cover must fit window");
+        assert!(geom.is_in_music_fit());
+        assert!(
+            ((sq_rect.w - MUSIC_COVER_TARGET_SIDE).abs() <= 2.0)
+                && (((sq_rect.h - chrome.1) - MUSIC_COVER_TARGET_SIDE).abs() <= 2.0),
+            "expected ~520x520 viewport + chrome, got {}x{}",
+            sq_rect.w,
+            sq_rect.h,
+        );
+        // Settled frame engages aspect lock matching 1:1 cover.
+        let settled = geom.plan_window_fit(
+            WindowFitInput {
+                enabled: false,
+                fullscreen: false,
+                maximized: false,
+                resizing_sidebar: false,
+                chrome_insets: chrome,
+                active_video: None,
+                music: MusicCoverFitInput {
+                    setting_enabled: true,
+                    paused_for_layout: false,
+                    cover: Some(square_cover),
+                },
+                actual_bounds: sq_rect,
+            },
+            || desktop,
+            None,
+            t0 + Duration::from_millis(30),
+        );
+        assert_eq!(settled.schedule_bounds, None);
+        let lock = settled.aspect_lock.flatten().expect("cover aspect lock");
+        assert!((lock.aspect - 1.0).abs() < 0.01);
+        assert_eq!((lock.chrome_w, lock.chrome_h), chrome);
+
+        // Quitting while in music mode must persist the pre-music normal bounds, not 520px.
+        let snap = geom.shutdown_snapshot();
+        assert_eq!(snap.normal_origin, Some((normal.x, normal.y)));
+        assert_eq!(snap.normal_size, Some((normal.w, normal.h)));
+
+        // 2. Switching to another 1:1 song must not resize the window.
+        let same_aspect = geom.plan_window_fit(
+            WindowFitInput {
+                enabled: false,
+                fullscreen: false,
+                maximized: false,
+                resizing_sidebar: false,
+                chrome_insets: chrome,
+                active_video: None,
+                music: MusicCoverFitInput {
+                    setting_enabled: true,
+                    paused_for_layout: false,
+                    cover: Some(ActiveVideoFit {
+                        size: (600., 600.),
+                        key: (2, 600, 600),
+                    }),
+                },
+                actual_bounds: sq_rect,
+            },
+            || desktop,
+            None,
+            t0 + Duration::from_millis(50),
+        );
+        assert_eq!(same_aspect.schedule_bounds, None);
+
+        // 3. Switching to a 16:9 OST cover resizes viewport proportionally to 16:9.
+        let wide_cover = ActiveVideoFit {
+            size: (1280., 720.),
+            key: (3, 1280, 720),
+        };
+        let wide_plan = geom.plan_window_fit(
+            WindowFitInput {
+                enabled: false,
+                fullscreen: false,
+                maximized: false,
+                resizing_sidebar: false,
+                chrome_insets: chrome,
+                active_video: None,
+                music: MusicCoverFitInput {
+                    setting_enabled: true,
+                    paused_for_layout: false,
+                    cover: Some(wide_cover),
+                },
+                actual_bounds: sq_rect,
+            },
+            || desktop,
+            None,
+            t0 + Duration::from_millis(70),
+        );
+        let wide_rect = wide_plan
+            .schedule_bounds
+            .expect("16:9 cover must resize from 1:1");
+        let vp_ratio = wide_rect.w / (wide_rect.h - chrome.1);
+        assert!(
+            (vp_ratio - (16.0 / 9.0)).abs() < 0.03,
+            "expected ~16:9 cover viewport, got {vp_ratio:.3} ({}x{})",
+            wide_rect.w,
+            wide_rect.h,
+        );
+
+        // 4. Stopping playback (idle) restores exact pre-music bounds and clears aspect lock.
+        let exit_plan = geom.plan_window_fit(
+            WindowFitInput {
+                enabled: false,
+                fullscreen: false,
+                maximized: false,
+                resizing_sidebar: false,
+                chrome_insets: chrome,
+                active_video: None,
+                music: MusicCoverFitInput {
+                    setting_enabled: true,
+                    paused_for_layout: false,
+                    cover: None,
+                },
+                actual_bounds: wide_rect,
+            },
+            || desktop,
+            None,
+            t0 + Duration::from_millis(90),
+        );
+        assert!(!geom.is_in_music_fit());
+        assert_eq!(exit_plan.schedule_bounds, Some(normal));
+    }
+
+    #[test]
+    fn music_cover_fit_transitions_cleanly_to_fit_video_sidebar_pause_and_setting_toggle() {
+        let t0 = Instant::now();
+        let desktop = macos_desktop_display();
+        let mut geom = WindowGeometryState::new(2.0, initial_normal(), false);
+        // Normal window already happens to be 16:9 (1280x720 with 0 chrome).
+        let normal_16_9 = WindowRect {
+            x: 90.,
+            y: 90.,
+            w: 1280.,
+            h: 720.,
+        };
+        let cover = ActiveVideoFit {
+            size: (800., 800.),
+            key: (1, 800, 800),
+        };
+        let music_rect = geom
+            .plan_window_fit(
+                WindowFitInput {
+                    enabled: true,
+                    fullscreen: false,
+                    maximized: false,
+                    resizing_sidebar: false,
+                    chrome_insets: (0., 0.),
+                    active_video: None,
+                    music: MusicCoverFitInput {
+                        setting_enabled: true,
+                        paused_for_layout: false,
+                        cover: Some(cover),
+                    },
+                    actual_bounds: normal_16_9,
+                },
+                || desktop,
+                None,
+                t0,
+            )
+            .schedule_bounds
+            .expect("music cover fit target");
+
+        // Opening a docked sidebar pauses music fit without losing `pre_music_bounds`.
+        let paused = geom.plan_window_fit(
+            WindowFitInput {
+                enabled: true,
+                fullscreen: false,
+                maximized: false,
+                resizing_sidebar: false,
+                chrome_insets: (280., 0.),
+                active_video: None,
+                music: MusicCoverFitInput {
+                    setting_enabled: true,
+                    paused_for_layout: true,
+                    cover: Some(cover),
+                },
+                actual_bounds: music_rect,
+            },
+            || desktop,
+            None,
+            t0 + Duration::from_millis(20),
+        );
+        assert_eq!(paused.schedule_bounds, None);
+        assert!(geom.is_in_music_fit());
+
+        // Switching from music mode straight to a 16:9 video with Fit-to-Video ON must
+        // restore from `normal_16_9` (~1280x720), NOT stay stuck at compact `520x520`!
+        let to_video = geom.plan_window_fit(
+            WindowFitInput {
+                enabled: true,
+                fullscreen: false,
+                maximized: false,
+                resizing_sidebar: false,
+                chrome_insets: (0., 0.),
+                active_video: Some(ActiveVideoFit {
+                    size: (1920., 1080.),
+                    key: (2, 1920, 1080),
+                }),
+                music: MusicCoverFitInput {
+                    setting_enabled: true,
+                    paused_for_layout: false,
+                    cover: None,
+                },
+                actual_bounds: music_rect,
+            },
+            || desktop,
+            None,
+            t0 + Duration::from_millis(40),
+        );
+        assert!(!geom.is_in_music_fit());
+        let video_rect = to_video
+            .schedule_bounds
+            .expect("must expand back to video size from compact music window");
+        assert!(
+            (video_rect.w - 1280.).abs() <= 4.0 && (video_rect.h - 720.).abs() <= 4.0,
+            "expected ~1280x720 video bounds restored from pre_music_bounds, got {}x{}",
+            video_rect.w,
+            video_rect.h,
+        );
+
+        // Re-entering music mode and toggling `music_fit_window` OFF restores pre-music bounds.
+        let reenter = geom
+            .plan_window_fit(
+                WindowFitInput {
+                    enabled: false,
+                    fullscreen: false,
+                    maximized: false,
+                    resizing_sidebar: false,
+                    chrome_insets: (0., 0.),
+                    active_video: None,
+                    music: MusicCoverFitInput {
+                        setting_enabled: true,
+                        paused_for_layout: false,
+                        cover: Some(ActiveVideoFit {
+                            size: (800., 800.),
+                            key: (3, 800, 800),
+                        }),
+                    },
+                    actual_bounds: video_rect,
+                },
+                || desktop,
+                None,
+                t0 + Duration::from_millis(60),
+            )
+            .schedule_bounds
+            .expect("re-enter music cover fit");
+        let toggled_off = geom.plan_window_fit(
+            WindowFitInput {
+                enabled: false,
+                fullscreen: false,
+                maximized: false,
+                resizing_sidebar: false,
+                chrome_insets: (0., 0.),
+                active_video: None,
+                music: MusicCoverFitInput {
+                    setting_enabled: false,
+                    paused_for_layout: false,
+                    cover: Some(ActiveVideoFit {
+                        size: (800., 800.),
+                        key: (3, 800, 800),
+                    }),
+                },
+                actual_bounds: reenter,
+            },
+            || desktop,
+            None,
+            t0 + Duration::from_millis(80),
+        );
+        assert!(!geom.is_in_music_fit());
+        assert_eq!(toggled_off.schedule_bounds, Some(video_rect));
+
+        // Intervening non-fit frames before the async bounds task runs MUST NOT cancel
+        // the pending music-exit restore resize.
+        let restore_target = toggled_off.schedule_bounds.unwrap();
+        let seq = geom.register_bounds_apply_target(restore_target);
+        let intervening = geom.plan_window_fit(
+            WindowFitInput {
+                enabled: false,
+                fullscreen: false,
+                maximized: false,
+                resizing_sidebar: false,
+                chrome_insets: (0., 0.),
+                active_video: None,
+                music: MusicCoverFitInput {
+                    setting_enabled: false,
+                    paused_for_layout: false,
+                    cover: Some(ActiveVideoFit {
+                        size: (800., 800.),
+                        key: (3, 800, 800),
+                    }),
+                },
+                actual_bounds: reenter,
+            },
+            || desktop,
+            None,
+            t0 + Duration::from_millis(90),
+        );
+        assert_eq!(intervening.schedule_bounds, None);
+        // Shutdown while the restore is still in flight still persists `restore_target`.
+        assert_eq!(
+            geom.shutdown_snapshot().normal_size,
+            Some((restore_target.w, restore_target.h))
+        );
+        assert!(
+            geom.claim_bounds_apply(seq),
+            "intervening non-fit frame must not cancel pending music-exit restore"
+        );
+        // Entering fullscreen while a music-exit restore is pending DOES cancel it.
+        let reenter2 = geom
+            .plan_window_fit(
+                WindowFitInput {
+                    enabled: false,
+                    fullscreen: false,
+                    maximized: false,
+                    resizing_sidebar: false,
+                    chrome_insets: (0., 0.),
+                    active_video: None,
+                    music: MusicCoverFitInput {
+                        setting_enabled: true,
+                        paused_for_layout: false,
+                        cover: Some(ActiveVideoFit {
+                            size: (800., 800.),
+                            key: (4, 800, 800),
+                        }),
+                    },
+                    actual_bounds: video_rect,
+                },
+                || desktop,
+                None,
+                t0 + Duration::from_millis(100),
+            )
+            .schedule_bounds
+            .expect("reenter music fit");
+        let exit2 = geom
+            .plan_window_fit(
+                WindowFitInput {
+                    enabled: false,
+                    fullscreen: false,
+                    maximized: false,
+                    resizing_sidebar: false,
+                    chrome_insets: (0., 0.),
+                    active_video: None,
+                    music: MusicCoverFitInput {
+                        setting_enabled: true,
+                        paused_for_layout: false,
+                        cover: None,
+                    },
+                    actual_bounds: reenter2,
+                },
+                || desktop,
+                None,
+                t0 + Duration::from_millis(110),
+            )
+            .schedule_bounds
+            .expect("music exit restore");
+        let seq2 = geom.register_bounds_apply_target(exit2);
+        let _ = geom.plan_window_fit(
+            WindowFitInput {
+                enabled: false,
+                fullscreen: true,
+                maximized: false,
+                resizing_sidebar: false,
+                chrome_insets: (0., 0.),
+                active_video: None,
+                music: MusicCoverFitInput::default(),
+                actual_bounds: reenter2,
+            },
+            || desktop,
+            None,
+            t0 + Duration::from_millis(120),
+        );
+        assert!(
+            !geom.claim_bounds_apply(seq2),
+            "entering fullscreen must cancel pending music-exit restore"
+        );
     }
 }

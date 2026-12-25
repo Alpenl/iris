@@ -473,6 +473,20 @@ fn render_layout_overlays_page(
             t,
         ))
         .child(setting_row(
+            s_str::music_fit_window_title(loc),
+            s_str::music_fit_window_hint(loc),
+            toggle(
+                "set-music-fit-window",
+                s.music_fit_window,
+                t,
+                None,
+                model_listener(model, |this, next: &bool, w, cx| {
+                    this.set_music_fit_window_pref(*next, Some(w), cx);
+                }),
+            ),
+            t,
+        ))
+        .child(setting_row(
             s_str::sidebar_side_title(loc),
             s_str::sidebar_side_hint(loc),
             segmented(

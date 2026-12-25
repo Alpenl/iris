@@ -16,8 +16,8 @@ mod state;
 mod view;
 
 pub use crate::i18n::{
-    aspect_label, audio_channels_label, audio_eq_preset_label, deinterlace_label,
-    player_action_error_label, track_label, video_eq_profile_label,
+    aspect_label, audio_channels_label, audio_eq_preset_label, audio_passthrough_label,
+    deinterlace_label, player_action_error_label, track_label, video_eq_profile_label,
 };
 pub use ports::{
     CompletedScreenshot, EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot,

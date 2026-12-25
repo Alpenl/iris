@@ -711,6 +711,7 @@ impl WorkbenchController {
             || self.settings.timeline_visibility != merged.timeline_visibility
             || self.settings.dock_precision_controls != merged.dock_precision_controls
             || self.settings.fit_window_to_video != merged.fit_window_to_video
+            || self.settings.music_fit_window != merged.music_fit_window
             || self.settings.directory_side != merged.directory_side
             || self.settings.directory_width != merged.directory_width
             || self.settings.directory_width_auto != merged.directory_width_auto
