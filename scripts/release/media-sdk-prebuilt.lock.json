@@ -1,20 +1,20 @@
 {
   "schema": 1,
-  "release_tag": "media-sdk-v6",
+  "release_tag": "media-sdk-v7",
   "sources_lock_sha256": "7cf327c01ae07762695c6a23f20ea2a87afe470401daba1db91ed2e0cd09b50b",
-  "build_media_sha256": "68bd46c498980b93e093afe4ef067fb79bcdc31992730c2aec8cbd6e48439a62",
+  "build_media_sha256": "033185a5395115c9f959bd8d446686fc875b6a7239bdd6a0225414613f4c232f",
   "targets": {
     "macos-arm64": {
-      "url": "https://github.com/Alpenl/iris/releases/download/media-sdk-v6/media-sdk-macos-arm64.tar.gz",
-      "sha256": "aef64561fadcefd0e3d9cd739da563a72b61b8eb291c063fdefda16f3e2ef10b"
+      "url": "https://github.com/Alpenl/iris/releases/download/media-sdk-v7/media-sdk-macos-arm64.tar.gz",
+      "sha256": "5293f39ed6908552097938340d65bd7a9005e5c7c7b97d932dabd5efe12d2e63"
     },
     "macos-x86_64": {
-      "url": "https://github.com/Alpenl/iris/releases/download/media-sdk-v6/media-sdk-macos-x86_64.tar.gz",
-      "sha256": "daaee7d016387063391f1af720f3368ee9db34c4eec5c052788f90e6d867fe20"
+      "url": "https://github.com/Alpenl/iris/releases/download/media-sdk-v7/media-sdk-macos-x86_64.tar.gz",
+      "sha256": "f0698aeeec03a3a898f51c1b31f4296c19b1596ff6140accd21d7dfc9f72c838"
     },
     "windows-x86_64": {
-      "url": "https://github.com/Alpenl/iris/releases/download/media-sdk-v6/media-sdk-windows-x86_64.tar.gz",
-      "sha256": "423d3c24c8f531a70a2f661c88c81eecac943eea433d8baf9908d6294aba26b5"
+      "url": "https://github.com/Alpenl/iris/releases/download/media-sdk-v7/media-sdk-windows-x86_64.tar.gz",
+      "sha256": "2ccc9c2fdd386bde6c095bc80f2028c7d79dbffc32b26fbaa50139e028ba4d40"
     }
   }
 }

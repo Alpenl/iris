@@ -69,15 +69,25 @@ def check_avs3(command, read):
     return frame
 
 
-def check_audio_switch(command, read):
+class MpvEvent(ctypes.Structure):
+    _fields_ = [("event_id", ctypes.c_int), ("error", ctypes.c_int),
+                ("reply_userdata", ctypes.c_uint64), ("data", ctypes.c_void_p)]
+
+
+MPV_EVENT_COMMAND_REPLY = 5
+MPV_EVENT_AUDIO_RECONFIG = 18
+
+
+def check_audio_switch(command, read, switch_track, extension):
     # A small local file lets the demuxer finish prefetching before the
     # decoder asks for the first packet of each newly selected track.
-    fixture = Path(__file__).resolve().with_name("fixtures") / "audio-switch.m4a"
+    fixture = Path(__file__).resolve().with_name("fixtures") / f"audio-switch.{extension}"
 
     def wait_for_audio(track, minimum, *, paused=False):
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            if (read("aid") == track and read("audio-params/samplerate") == "48000"
+            if (read("filename") == fixture.name and read("aid") == track
+                    and read("audio-params/samplerate") == "48000"
                     and read("pause") == ("yes" if paused else "no")
                     and json.loads(read("demuxer-cache-state") or "{}").get("eof")):
                 pts, position = read("audio-pts"), read("time-pos")
@@ -98,18 +108,29 @@ def check_audio_switch(command, read):
     wait_for_audio("1", 3.4)
     command("set", "pause", "yes")
     paused = wait_for_audio("1", 0, paused=True)
-    for track in ("2", "1", "2", "1"):
-        command("set", "aid", track)
+    # Same AAC payload at a 1 ms container time base. Rebuilding the
+    # paused queue at this cut used to accumulate ~1 ms over 100 switches.
+    if extension == "mka":
+        command("seek", "5.88", "absolute+exact")
+        paused = wait_for_audio("1", 5.87, paused=True)
+        if abs(paused - 5.88) > 1 / 48000:
+            raise RuntimeError(f"Incorrect paused cut at {paused}")
+    switches = 100 if extension == "mka" else 4
+    max_delta = 0.0
+    for index in range(switches):
+        track = "1" if index % 2 else "2"
+        switch_track(track)
         actual = wait_for_audio(track, 0, paused=True)
-        if abs(actual - paused) > 1 / 48000:
-            raise RuntimeError(f"Paused audio moved from {paused} to {actual} on track {track}")
+        max_delta = max(max_delta, abs(actual - paused))
+        if max_delta > 1 / 48000:
+            raise RuntimeError(f"{fixture.name} paused audio moved from {paused} to {actual} on track {track}")
 
     command("set", "pause", "no")
     position = wait_for_audio("1", paused + 0.1)
     for track in ("2", "1", "2", "1"):
         command("set", "aid", track)
         position = wait_for_audio(track, position + 0.1)
-    return {"paused": paused, "resumed": position}
+    return {"paused": paused, "switches": switches, "max_delta": max_delta, "resumed": position}
 
 
 def verify_directory(directory, manifest, windows):
@@ -143,6 +164,9 @@ def verify_directory(directory, manifest, windows):
     mpv.mpv_create.restype = ctypes.c_void_p
     mpv.mpv_set_option_string.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
     mpv.mpv_command.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_char_p)]
+    mpv.mpv_command_async.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_char_p)]
+    mpv.mpv_wait_event.argtypes = [ctypes.c_void_p, ctypes.c_double]
+    mpv.mpv_wait_event.restype = ctypes.POINTER(MpvEvent)
     mpv.mpv_initialize.argtypes = [ctypes.c_void_p]
     mpv.mpv_get_property_string.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     mpv.mpv_get_property_string.restype = ctypes.c_void_p
@@ -175,6 +199,25 @@ def verify_directory(directory, manifest, windows):
             finally:
                 mpv.mpv_free(value)
 
+        def switch_track(track):
+            # Only one async command is outstanding. The reply separates
+            # teardown/filter-reset events from the new AO attachment.
+            argv = (ctypes.c_char_p * 4)(b"set", b"aid", track.encode(), None)
+            if mpv.mpv_command_async(handle, 1, argv) < 0:
+                raise RuntimeError("Cannot select track " + track)
+            replied = False
+            deadline = time.monotonic() + 10
+            while (remaining := deadline - time.monotonic()) > 0:
+                event = mpv.mpv_wait_event(handle, remaining).contents
+                if event.event_id == MPV_EVENT_COMMAND_REPLY:
+                    if event.error < 0:
+                        raise RuntimeError(f"Select track {track} failed: {event.error}")
+                    replied = True
+                elif replied and event.event_id == MPV_EVENT_AUDIO_RECONFIG:
+                    if read("aid") == track and read("audio-params/samplerate") == "48000":
+                        return
+            raise RuntimeError(f"Missing audio-parameter notification for track {track}")
+
         for name in ("mpv-version", "mpv-configuration"):
             result[name] = read(name)
             if not result[name]:
@@ -186,7 +229,9 @@ def verify_directory(directory, manifest, windows):
         if windows and "-Dd3d11=enabled" not in configuration:
             raise RuntimeError("Windows libmpv lacks native D3D11")
         result["avs3"] = check_avs3(command, read)
-        result["audio_switch"] = check_audio_switch(command, read)
+        result["audio_switch"] = {
+            ext: check_audio_switch(command, read, switch_track, ext) for ext in ("m4a", "mka")
+        }
     finally:
         mpv.mpv_terminate_destroy(handle)
     return result
