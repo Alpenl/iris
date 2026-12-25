@@ -695,21 +695,19 @@ impl PersistedKeymap {
             if id.is_empty() || has_control_or_bidi(id) {
                 continue;
             }
-            let primary_spec: Option<&str> = match overrides.get(id) {
-                Some(spec) => Some(spec.as_str()),
-                None => find_action(id)
-                    .map(|entry| entry.key_for_scheme(self.scheme))
-                    .filter(|spec| !spec.is_empty()),
+            // A scheme can temporarily supply the same chord as an extra, or
+            // no chord at all. Only explicit primaries participate in persisted
+            // deduplication. Resolve scheme defaults in effective_keys_for_os.
+            let primary_spec = overrides.get(id).map(String::as_str);
+            let known = override_scope(id).is_some();
+            let promote = match primary_spec {
+                Some(spec) => spec.is_empty(),
+                None => known && has_no_scheme_default(id),
             };
-            let primary_is_empty = primary_spec.is_none_or(str::is_empty);
-            let can_promote = overrides.get(id).is_some_and(String::is_empty)
-                || find_action(id).is_some()
-                || preset_target(id).is_some()
-                || plugin_target(id).is_some();
-            let max_extras = if primary_is_empty && !can_promote {
-                MAX_BINDINGS_PER_ACTION
-            } else {
+            let max_extras = if known || primary_spec.is_some() {
                 MAX_BINDINGS_PER_ACTION - 1
+            } else {
+                MAX_BINDINGS_PER_ACTION
             };
 
             let mut seen_specs: Vec<String> = Vec::with_capacity(MAX_BINDINGS_PER_ACTION);
@@ -740,7 +738,7 @@ impl PersistedKeymap {
                     continue;
                 }
                 seen_specs.push(spec.clone());
-                if primary_is_empty && can_promote && promoted.is_none() {
+                if promote && promoted.is_none() {
                     promoted = Some(spec);
                 } else if cleaned.len() < max_extras {
                     cleaned.push(spec);
@@ -1081,6 +1079,16 @@ impl Keymap {
         if existing.is_empty() {
             self.overrides.insert(target.to_string(), clean);
         } else {
+            // When the scheme default overlaps an extra or is absent,
+            // three visible chords can already occupy every secondary slot.
+            // Make the first visible chord explicit before filling slot four.
+            if self
+                .extra_bindings
+                .get(target)
+                .is_some_and(|keys| keys.len() == MAX_BINDINGS_PER_ACTION - 1)
+            {
+                self.apply_set_primary(target, existing[0].clone(), is_macos);
+            }
             self.extra_bindings
                 .entry(target.to_string())
                 .or_default()
@@ -1109,6 +1117,8 @@ impl Keymap {
                 && canonicalize_for_host(primary, is_macos).as_ref() == Some(&old_chord)
         };
         if primary_matches {
+            // A scheme default and an explicit extra can share one visible key.
+            strip_matching_extra(&mut self.extra_bindings, target, &old_chord, is_macos);
             self.apply_set_primary(target, clean, is_macos);
             return true;
         }
@@ -2276,6 +2286,43 @@ mod tests {
         }
         assert_eq!(format_keystroke_display("shift-i", false), "Shift+I");
         assert_eq!(format_keystroke_display("shift-i", true), "⇧I");
+    }
+
+    #[test]
+    fn scheme_defaults_never_rewrite_secondary_bindings_on_reload_or_import() {
+        let dir = TestDir::new("keymap-scheme-extras");
+        let file = dir.join("keymap.json");
+        for (action, extra, temporary) in [
+            ("frame_back", "d", KeymapScheme::PotPlayer),
+            ("ui_size_up", "alt-9", KeymapScheme::MpvClassic),
+        ] {
+            let mut km = Keymap::default();
+            assert!(km.add_binding(action, extra.into()));
+            let original = km.effective_keys(action);
+            assert_eq!(original.len(), 2);
+            assert!(km.set_scheme(temporary));
+            assert_eq!(km.effective_keys(action), [extra]);
+            km.save_to(&file).unwrap();
+            let mut imported = Keymap::default();
+            imported.import_json(&km.export_json().unwrap()).unwrap();
+            for mut copy in [Keymap::load_from(&file), imported] {
+                assert!(copy.set_scheme(KeymapScheme::IrisDefault));
+                assert_eq!(copy.effective_keys(action), original);
+            }
+
+            let mut edited = Keymap::load_from(&file);
+            assert!(edited.replace_binding(action, extra, "alt-5".into()));
+            assert_eq!(edited.effective_keys(action), ["alt-5"]);
+
+            for key in ["alt-7", "alt-8", "alt-6"] {
+                assert!(km.add_binding(action, key.into()));
+            }
+            km.save_to(&file).unwrap();
+            assert_eq!(
+                Keymap::load_from(&file).effective_keys(action),
+                [extra, "alt-7", "alt-8", "alt-6"]
+            );
+        }
     }
 
     #[test]
