@@ -1596,7 +1596,12 @@ impl TextInputBuffers {
         let previous = std::mem::replace(&mut self.modal_input_order, targets);
         let targets = &self.modal_input_order;
         if opening {
-            self.active_form_key = targets.first().cloned();
+            // The old modal's keys were already cleared. A prompt with no
+            // editable field cannot claim a form slot owned by another window.
+            let Some(first) = targets.first() else {
+                return false;
+            };
+            self.active_form_key = Some(first.clone());
         } else {
             let Some(focused) = &self.active_form_key else {
                 return false;
@@ -2168,6 +2173,13 @@ mod tests {
             buffers.active_form_key.as_deref(),
             Some("modal:demo:wizard:phone")
         );
+
+        // Opening directly on the label-only step must leave a detached field alone.
+        assert!(!buffers.sync_plugin_modal(None));
+        let field = "dock:7:query";
+        buffers.active_form_key = Some(field.into());
+        assert!(!buffers.sync_plugin_modal(Some(("demo", &step3))));
+        assert_eq!(buffers.active_form_key.as_deref(), Some(field));
     }
 
     #[test]

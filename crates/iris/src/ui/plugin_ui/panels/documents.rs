@@ -386,12 +386,16 @@ impl WindowShell {
         }
     }
     pub(in crate::ui) fn panel_key_visible(&self, key: &str) -> bool {
+        self.visible_field_panel(key).is_some()
+    }
+
+    pub(super) fn visible_field_panel(&self, key: &str) -> Option<PanelKey> {
         if self.panels.confirm.is_some()
             || self.has_trusted_modal()
             || self.overlays.has_menu_or_modal()
             || self.has_floating_plugin_modal()
         {
-            return false;
+            return None;
         }
         if let Some(d) = self.panels.docs.values().find(|d| {
             d.key == key
@@ -399,17 +403,21 @@ impl WindowShell {
                 || (d.searching(self) && d.search_keys().iter().any(|k| k == key))
         }) {
             if d.orphan || d.revision(self) == 0 {
-                return false;
+                return None;
             }
-            return d.mount().map_or_else(
-                || self.is_form_key_visible(&format!("sb:{}:{}", d.info.plugin(), d.info.field)),
-                |id| self.panel_visible(id),
-            );
+            return match d.mount() {
+                Some(id) => self.panel_visible(id).then_some(Plugin(id)),
+                None => self
+                    .is_form_key_visible(&format!("sb:{}:{}", d.info.plugin(), d.info.field))
+                    .then_some(Native(SidebarMode::Browse)),
+            };
         }
         self.panels
             .mounts
             .keys()
-            .any(|id| key.starts_with(&format!("dock:{}:", id.0)) && self.panel_visible(*id))
+            .copied()
+            .find(|id| key.starts_with(&format!("dock:{}:", id.0)) && self.panel_visible(*id))
+            .map(Plugin)
     }
     pub(in crate::ui) fn seek_active_document(
         &mut self,

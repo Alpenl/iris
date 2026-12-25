@@ -187,12 +187,18 @@ def exercise(s, examples, movie):
     assert s.get_prop("pause") == "yes", "editor leaked a playback shortcut"
     click(x + 42, y + h + 23)
     wait(note, lambda d: d["bytes"] == 22, "gesture-bound divider insertion")
-    # Native toolbar positions are relative to the painted editor, in logical pixels.
-    click(x + w - 70, y - 63)
-    wait(note, lambda d: d["bounds"][1] > y + 20, "layout menu")
-    click(x + 204, y - 31)
-    wait(state, lambda a: a["panels"][0]["mode"] == "window", "detached window")
-    child = wait(note, lambda d: d["bounds"][0] < 40, "detached editor painted")
+
+    def detach_notes():
+        # Native toolbar positions are relative to the painted editor, in logical pixels.
+        x, y, w, _ = note()["bounds"]
+        click(x + w - 70, y - 63)
+        wait(note, lambda d: d["bounds"][1] > y + 20, "layout menu")
+        click(x + 204, y - 31)
+        wait(state, lambda a: any(p["id"] == mount and p["mode"] == "window" for p in a["panels"]),
+             "detached window")
+        return wait(note, lambda d: d["bounds"][0] < 40, "detached editor painted")
+
+    child = detach_notes()
     assert child["session"] == session and child["bytes"] == 22
     def child_event(command):
         result = reply(s, f"panel-window {mount} {command}")
@@ -203,8 +209,13 @@ def exercise(s, examples, movie):
     wait(note, lambda d: d["bytes"] == 23, "detached input")
     child_event(f"key {mod}-enter")
     wait(note, lambda d: d["accepted"] == d["revision"], "detached submission")
-    child_event("click 320 17")
-    wait(note, lambda d: d["bounds"][0] > 100, "reattachment")
+
+    def reattach_notes():
+        child_width = next(p["width"] for p in state()["panels"] if p["id"] == mount)
+        child_event(f"click {max(380, child_width) - 60} 17")
+        return wait(note, lambda d: d["bounds"][0] > 100, "reattachment")
+
+    reattach_notes()
     for edge, tx, ty in [("left", 12, 300), ("top", 510, 13),
                          ("bottom", 510, height - 12), ("right", width - 12, 300)]:
         x, y, w, h = note()["bounds"]
@@ -264,7 +275,15 @@ def exercise(s, examples, movie):
     mount = open_notes()
     restored = wait(note, lambda d: d and d["bytes"] == 23 and d["bounds"][2] > 0, "reload saved note")
     assert restored["session"] != session and restored["bounds"][2] == w
-    x, y, w, h = restored["bounds"]
+    # The output is still visible in the player. Tab in the one-field child
+    # must keep its own input mounted in the child's dispatch tree.
+    detach_notes()
+    child_event("click 55 103")
+    child_event("key tab")
+    assert note()["focused"], "Tab left the detached editor for the player"
+    child_event("key shift-tab")
+    assert note()["focused"], "Shift-Tab left the detached editor for the player"
+    x, y, w, h = reattach_notes()["bounds"]
     click(x + 20, y + 12)
     key("e")
     click(x + w + 1, y - 63)
