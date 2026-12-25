@@ -536,7 +536,16 @@ mod tests {
             received
         };
         let mode = AudioAnalysisMode::Spectrum;
-        drain(&mut session, Duration::from_millis(500));
+        // A cold Windows decoder can take more than 500 ms to open. Start the
+        // fixed measurement windows only once the track and its metadata arrive.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && (!session.is_loaded()
+                || session.state().audio_parameters.sample_rate.is_none()
+                || session.state().audio_parameters.codec.is_none())
+        {
+            drain(&mut session, Duration::from_millis(10));
+        }
         assert!(session.is_loaded());
         assert_eq!(session.state().audio_parameters.sample_rate, Some(48000));
         assert_eq!(
