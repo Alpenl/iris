@@ -495,6 +495,12 @@ impl PluginController {
         self.browse.pending_resolve.is_some() || self.has_pending_resolve_intent()
     }
 
+    /// A candidate variant is still resolving, but the current stream owns playback
+    /// and its controls and natural end remain live until handoff.
+    pub(crate) fn has_pending_media_load(&self) -> bool {
+        self.has_pending_resolve() && !self.awaiting_variant_handoff()
+    }
+
     pub fn is_browse_pending(&self, id: iris_api::v2::Id) -> bool {
         self.browse
             .pending_browse

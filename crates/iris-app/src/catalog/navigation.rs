@@ -709,11 +709,16 @@ impl CatalogController {
         delta: isize,
         shuffle: bool,
     ) -> bool {
-        if delta > 0 {
-            if let Some(ret) = &self.queue_return
-                && current.is_some_and(|u| self.queue.contains(u))
-            {
-                if self.queue.len() > 1 {
+        if let Some(ret) = &self.queue_return
+            && let Some(cur) = current.filter(|u| self.queue.owns_or_anchored(u))
+        {
+            if delta < 0 {
+                return self.queue_played.len() > ret.played_base
+                    || self.previous_queued_item(cur).is_some()
+                    || self.can_return(plugins, ret);
+            }
+            if delta > 0 {
+                if can_step_queue(&self.queue, current, 1) {
                     return true;
                 }
                 if !self.can_return(plugins, ret) {
@@ -728,13 +733,11 @@ impl CatalogController {
                     ReturnSource::Standalone => false,
                 };
             }
-            if current.is_some() && !self.queue.is_empty() && !self.is_queue_active(current) {
-                return true;
-            }
         }
-        if delta < 0
-            && self.queue_return.is_some()
-            && current.is_some_and(|u| self.queue.contains(u))
+        if delta > 0
+            && current.is_some()
+            && !self.queue.is_empty()
+            && !self.is_queue_active(current)
         {
             return true;
         }
@@ -974,6 +977,51 @@ impl CatalogController {
         }
     }
 
+    fn take_played_item(&mut self, index: usize) -> super::PlayedQueueItem {
+        if let Some(ret) = self.queue_return.as_mut()
+            && index < ret.played_base
+        {
+            ret.played_base -= 1;
+        }
+        self.queue_played.remove(index)
+    }
+
+    /// Direct history playback leaves the queue in place. Previous additionally
+    /// restores the consumed row before the current item or its removal gap.
+    pub(crate) fn restore_played_item(
+        &mut self,
+        plugins: &PluginController,
+        index: usize,
+        before: Option<&MediaUri>,
+    ) -> Option<QueueItem> {
+        let item = &self.queue_played.get(index)?.item;
+        if !self.queue.replace_occurrence(item) && before.is_none() {
+            return Some(item.clone());
+        }
+        let played = self.take_played_item(index);
+        let item = played.item;
+        self.queue_metadata.remove(&item.uri);
+        if let Some(grant) = played.metadata.filter(|entry| entry.live(plugins)) {
+            self.queue_metadata.insert(item.uri.clone(), grant);
+        }
+        if let Some(current) = before {
+            // insert_next also knows the removed row's base and shuffle gaps.
+            let restored = self.queue.insert_next(Some(current), item.clone());
+            if let Some(current) = self.queue.position_of(current) {
+                self.place_queue_before(restored, current);
+            }
+        }
+        Some(item)
+    }
+
+    /// Previous at the start of a cut-in goes back to its source even in repeat-all.
+    fn previous_queued_item(&self, current: &MediaUri) -> Option<&QueueItem> {
+        match self.queue.order() {
+            QueueOrder::Shuffle => self.queue.step_with_order(current, -1, false),
+            _ => self.queue.step(current, -1, false),
+        }
+    }
+
     /// 插队: `Next` on a source item plays the queue first, consuming each queued item it
     /// leaves, then hands back to the source item after the one the queue cut in on.
     /// `Prev` while playing a cut-in queue item walks back through played cut-in queue items
@@ -1000,26 +1048,15 @@ impl CatalogController {
         }
         if delta < 0 {
             let ret = self.queue_return.as_ref()?;
-            let ix = self.queue.position_of(cur)?;
-            let played_base = ret.played_base.min(self.queue_played.len());
-            if self.queue_played.len() > played_base
-                && let Some(prev) = self.queue_played.pop()
-            {
-                let restored = self.queue.insert_at(ix, prev.clone());
-                if let Some(current) = self.queue.position_of(cur) {
-                    self.place_queue_before(restored, current);
-                }
+            if self.queue_played.len() > ret.played_base {
+                let prev =
+                    self.restore_played_item(plugins, self.queue_played.len() - 1, Some(cur))?;
                 return Some(StepAction::OpenMediaUri {
                     uri: prev.uri,
                     title: Some(prev.title),
                 });
             }
-            if self
-                .queue
-                .first_for_step(1)
-                .is_some_and(|first| &first.uri != cur)
-                && let Some(prev) = self.queue.step_with_order(cur, -1, false).cloned()
-            {
+            if let Some(prev) = self.previous_queued_item(cur).cloned() {
                 return Some(StepAction::OpenMediaUri {
                     uri: prev.uri,
                     title: Some(prev.title),
@@ -1050,23 +1087,19 @@ impl CatalogController {
         if let Some(ix) = self.queue.position_of(cur)
             && let Some(done) = self.queue.remove_at(ix)
         {
-            if let Some(pos) = self.queue_played.iter().position(|q| q.uri == done.uri) {
-                self.queue_played.remove(pos);
-                if let Some(ret) = self.queue_return.as_mut()
-                    && pos < ret.played_base
-                {
-                    ret.played_base = ret.played_base.saturating_sub(1);
-                }
+            if let Some(pos) = self
+                .queue_played
+                .iter()
+                .position(|q| q.item.uri == done.uri)
+            {
+                self.take_played_item(pos);
             }
-            self.queue_played.push(done);
+            self.queue_played.push(super::PlayedQueueItem {
+                metadata: self.queue_metadata.remove(&done.uri),
+                item: done,
+            });
             if self.queue_played.len() > super::QUEUE_PLAYED_CAP {
-                let expired = self.queue_played.remove(0);
-                if !self.queue.contains(&expired.uri) {
-                    self.queue_metadata.remove(&expired.uri);
-                }
-                if let Some(ret) = self.queue_return.as_mut() {
-                    ret.played_base = ret.played_base.saturating_sub(1);
-                }
+                self.take_played_item(0);
             }
         }
         if let Some(next) = next {
@@ -1108,7 +1141,7 @@ impl CatalogController {
     }
 
     /// Queue items already played this session after cutting in (oldest first).
-    pub fn queue_played(&self) -> &[QueueItem] {
+    pub(crate) fn queue_played(&self) -> &[super::PlayedQueueItem] {
         &self.queue_played
     }
 }

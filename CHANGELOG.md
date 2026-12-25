@@ -4,10 +4,10 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
-- Resume long plugin streams without ending early. Keep the current episode, position and pause state while switching quality, and show the quality actually loaded.
-- Ignore stale directory clicks and queue actions after a refresh or reorder. Share artwork across directory and queue rows, and let Next return to a single-item source after an interruption.
+- Resume long plugin streams without ending early. Retry the same episode after a failed open. Keep playback controls and automatic advance working while a quality change is pending.
+- Ignore stale directory clicks and queue actions after a refresh or reorder. Keep artwork and playback details consistent across directory, queue and history rows. Return to the right item after removing an interruption.
 - Save the confirmed position in notes and discussions after rapid seeks. Refresh same-second highlights and keep the reading position and translation choice when switching audio tracks.
-- Revoke audio analysis on rapid track changes, restore decoder details after a switch, and stop sampling while buffering or when the requested visualization is unsupported.
+- Revoke audio analysis on rapid track changes, restore decoder details even when paused, and update the meter when the signal falls silent.
 
 ## [v0.0.61] — 2026-12-25
 

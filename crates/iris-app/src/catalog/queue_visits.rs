@@ -146,10 +146,35 @@ impl CatalogController {
         self.queue_metadata.get(uri)?.metadata(plugins, uri)
     }
 
+    pub(crate) fn queue_playback_metadata(
+        &self,
+        plugins: &PluginController,
+        uri: &MediaUri,
+    ) -> Option<(&PlaylistEntry, Option<&str>)> {
+        if self.queue.contains(uri) {
+            return self.queue_visit_metadata(plugins, uri);
+        }
+        // Starting a history row with no live alias must not insert it into
+        // the user's queue, or make its cover eligible for queue thumbnails.
+        let played = self.queue_played.iter().find(|p| &p.item.uri == uri)?;
+        played.metadata.as_ref()?.metadata(plugins, uri)
+    }
+
     pub(crate) fn reconcile_queue_metadata(&mut self, plugins: &PluginController) {
         let before = self.queue_metadata.len();
         self.queue_metadata.retain(|_, grant| grant.live(plugins));
-        if before != self.queue_metadata.len() {
+        let mut changed = before != self.queue_metadata.len();
+        for played in &mut self.queue_played {
+            if played
+                .metadata
+                .as_ref()
+                .is_some_and(|grant| !grant.live(plugins))
+            {
+                played.metadata = None;
+                changed = true;
+            }
+        }
+        if changed {
             self.queue.invalidate_rows();
         }
     }

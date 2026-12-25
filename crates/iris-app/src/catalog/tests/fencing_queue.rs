@@ -651,7 +651,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         rig.catalog
             .queue_played()
             .iter()
-            .map(|q| &q.uri)
+            .map(|q| &q.item.uri)
             .collect::<Vec<_>>(),
         [&u2]
     );
@@ -1812,6 +1812,106 @@ fn inserted_queue_previous_steps_through_played_items_and_returns_to_anchor() {
     match step_dir(&mut rig, &q4, -1) {
         StepAction::OpenCatalogItem(CatalogItem { uri, .. }) => assert_eq!(uri, s2),
         other => panic!("expected prev from q4 to return to new anchor s2, got {other:?}"),
+    }
+}
+
+#[test]
+fn previous_from_a_removed_cut_in_uses_history_or_the_source_instead_of_wrapping() {
+    use crate::sidebar_pages::PlaylistView;
+
+    let mut rig = CatalogRig::new("removed-cut-in");
+    let dir = rig.dir.0.join("Series");
+    std::fs::create_dir_all(&dir).unwrap();
+    let anchor = dir.join("01.mp4");
+    std::fs::write(&anchor, b"fixture").unwrap();
+    let scan = library::scan_local_or_share(&dir);
+    let source = MediaUri::Local(anchor.clone());
+    rig.catalog.set_local_directory(
+        LocalDirectory {
+            folder: Some(dir),
+            entries: scan.entries,
+            subfolders: Vec::new(),
+        },
+        &rig.plugins,
+        Some(&source),
+        Some(&anchor),
+    );
+    let step = |rig: &mut CatalogRig, cur: &MediaUri, delta| {
+        assert!(
+            rig.catalog
+                .can_step_media(&rig.plugins, Some(cur), delta, false)
+        );
+        match rig.catalog.step(
+            &mut rig.plugins,
+            &mut rig.player,
+            &rig.settings,
+            Some(cur),
+            StepOptions {
+                delta,
+                wrap: true,
+                shuffle: false,
+            },
+            Instant::now(),
+        ) {
+            StepAction::OpenMediaUri { uri, .. } => uri,
+            StepAction::OpenCatalogItem(item) => item.uri,
+            other => panic!("expected media, got {other:?}"),
+        }
+    };
+    for order in [
+        QueueOrder::Sequential,
+        QueueOrder::RepeatAll,
+        QueueOrder::Shuffle,
+    ] {
+        // Remove the first row with no history, then the current one with history
+        // at each of the first, middle, and final positions.
+        for removed_slot in [None, Some(0), Some(1), Some(2)] {
+            rig.catalog.clear_queue();
+            for name in ["A", "B", "C", "D"] {
+                let uri = MediaUri::Local(rig.dir.0.join(format!("{name}.mp4")));
+                assert!(
+                    rig.catalog
+                        .push_queue_item(QueueItem::new(uri, name, Kind::Video))
+                );
+            }
+            rig.catalog.set_queue_order(order);
+            let first = step(&mut rig, &source, 1);
+            let (current, expected) = if let Some(slot) = removed_slot {
+                let second = step(&mut rig, &first, 1);
+                if slot > 0 {
+                    assert!(rig.catalog.move_queue_slot(0, slot));
+                }
+                (second, first)
+            } else {
+                (first, source.clone())
+            };
+            assert!(rig.catalog.remove_queue_uri(&current));
+            let next = rig
+                .catalog
+                .queue()
+                .step_with_order(&current, 1, true)
+                .unwrap()
+                .uri
+                .clone();
+            let view = PlaylistView::new(&rig.catalog, &rig.plugins, Some(&current));
+            assert_eq!(view.position(), Some((1, 1)));
+            assert_eq!(step(&mut rig, &current, -1), expected);
+            if removed_slot.is_some() {
+                assert!(rig.catalog.queue_played().is_empty());
+                assert_eq!(rig.catalog.queue_return_anchor(), Some(&source));
+                let restored = rig
+                    .catalog
+                    .queue()
+                    .step_with_order(&expected, 1, true)
+                    .unwrap()
+                    .uri
+                    .clone();
+                assert_eq!(restored, next);
+                assert_eq!(step(&mut rig, &expected, 1), next);
+            } else {
+                assert_eq!(rig.catalog.queue_return_anchor(), None);
+            }
+        }
     }
 }
 

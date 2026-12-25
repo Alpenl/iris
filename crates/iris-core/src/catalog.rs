@@ -1060,21 +1060,15 @@ impl PlayQueue {
         true
     }
 
-    /// Inserts `item` at `index` (clamped to `0..=len`), moving it if its URI is already present.
-    /// Returns the resulting index.
-    pub fn insert_at(&mut self, index: usize, item: QueueItem) -> usize {
-        if let Some(existing) = self.position_of(&item.uri) {
-            let dest = index.min(self.items.len().saturating_sub(1));
-            self.move_item(existing, dest);
-            return dest;
-        }
-        let dest = index.min(self.items.len());
-        self.push(item);
-        let last = self.items.len() - 1;
-        if dest < last {
-            self.move_item(last, dest);
-        }
-        dest
+    /// Restore a different occurrence of the same media in its current base
+    /// and shuffle slots. Invalidate old row keys even if only its grant changed.
+    pub fn replace_occurrence(&mut self, item: &QueueItem) -> bool {
+        let Some(index) = self.position_of(&item.uri) else {
+            return false;
+        };
+        self.items[index] = item.clone();
+        self.invalidate_rows();
+        true
     }
 
     /// Inserts (or moves) `item` so it plays immediately after `current` ("Play Next").

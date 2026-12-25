@@ -145,22 +145,18 @@ impl PluginController {
         !self.safe_mode && self.window.advance_seek().is_ok() && self.cancel_pending_variant()
     }
 
-    fn cancel_pending_variant(&mut self) -> bool {
+    pub(super) fn cancel_pending_variant(&mut self) -> bool {
         // Supersede a timeout on the live stream, but keep the frozen start
         // if a decoder failed after that stream was already released.
-        if self.stream.retry.as_ref().is_some_and(|r| {
-            matches!(
-                r.intent.origin,
-                super::PlaybackOrigin::Switch { handoff: None, .. }
-            )
-        }) {
+        if self
+            .stream
+            .retry
+            .as_ref()
+            .is_some_and(|r| r.intent.awaiting_handoff())
+        {
             self.stream.retry = None;
         }
-        self.browse
-            .pending_resolve
-            .as_ref()
-            .is_some_and(|r| r.intent.switching())
-            && self.cancel_resolve_load()
+        self.awaiting_variant_handoff() && self.cancel_resolve_load()
     }
 
     /// Synchronizes plugin stream ownership after a non-plugin or plugin media open finishes.

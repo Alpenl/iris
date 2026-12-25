@@ -88,7 +88,7 @@ impl Drop for DispatchTimer {
 
 pub(super) const HOOK_LOAD: u64 = 1;
 pub(super) const HOOK_PRELOADED: u64 = 2;
-const EVENT_WAIT_TIMEOUT_SECS: f64 = 0.1;
+const EVENT_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
 const MPV_LOG_COOLDOWN: Duration = Duration::from_secs(5);
 const MPV_LOG_MAX_TRACKED: usize = 32;
 
@@ -500,6 +500,7 @@ struct PumpLoop {
     scoped_source: Arc<Mutex<Weak<dyn ScopedStream>>>,
     recovery: VideoRecoveryHandle,
     playing: Option<i64>,
+    pending_audio: Option<PendingAudio>,
     hls: bool,
     restricted: bool,
     pending_hooks: VecDeque<PendingLoadHook>,
@@ -541,22 +542,79 @@ impl AudioRefresh {
     }
 }
 
+// mpv may reuse the audio output for a same-format track without another
+// AudioReconfig. While paused there may be no bitrate or restart either.
+// Probe only a missing decoder snapshot, at most five times at pump cadence.
+struct PendingAudio {
+    entry: i64,
+    track: i64,
+    last_probe: Instant,
+    remaining: u8,
+}
+
+impl PendingAudio {
+    fn new(entry: i64, track: i64, now: Instant) -> Self {
+        Self {
+            entry,
+            track,
+            last_probe: now,
+            remaining: 5,
+        }
+    }
+
+    fn due(&mut self, now: Instant) -> bool {
+        if self.remaining == 0 || now.duration_since(self.last_probe) < EVENT_WAIT_TIMEOUT {
+            return false;
+        }
+        self.last_probe = now;
+        self.remaining -= 1;
+        true
+    }
+
+    fn matches(&self, entry: Option<i64>, track: Option<i64>) -> bool {
+        entry == Some(self.entry) && track == Some(self.track)
+    }
+}
+
 impl PumpLoop {
     fn run(mut self) {
-        let mut missing_audio_params = None;
+        let mut next_sample: Option<Instant> = None;
         while !self.shutdown.is_cancelled() {
             drain_ready_load_hooks(&self.mpv, &mut self.pending_hooks, &mut self.hls);
-            let Some(raw) = self.mpv.wait_event(EVENT_WAIT_TIMEOUT_SECS) else {
+            if self
+                .pending_audio
+                .as_mut()
+                .is_some_and(|p| p.due(Instant::now()))
+            {
+                self.refresh_audio(AudioRefresh::Retry);
+            }
+            if next_sample.is_some_and(|due| due <= Instant::now()) {
+                next_sample = self.audio.flush(Instant::now());
+            }
+            let timeout = next_sample.map_or(EVENT_WAIT_TIMEOUT, |due| {
+                due.saturating_duration_since(Instant::now())
+                    .min(EVENT_WAIT_TIMEOUT)
+            });
+            let Some(raw) = self.mpv.wait_event(timeout.as_secs_f64()) else {
                 continue;
             };
             let _dispatch_timer = DispatchTimer::new(&raw);
+            if let Event::PropertyChange {
+                id: id @ audio::OBSERVER_BASE..,
+                value,
+                ..
+            } = raw
+            {
+                next_sample = self.audio.publish(id, value, Instant::now());
+                continue;
+            }
             let scope = match self.dispatch_event(&raw) {
                 DispatchAction::Forward(scope) => scope,
                 DispatchAction::Continue => continue,
                 DispatchAction::Break => break,
             };
             let refresh_audio =
-                scope.and_then(|_| AudioRefresh::for_event(&raw, scope == missing_audio_params));
+                scope.and_then(|_| AudioRefresh::for_event(&raw, self.pending_audio.is_some()));
             if let Some(event) = SessionEvent::from_backend(raw) {
                 let _ = self.tx.unbounded_send(SessionUpdate {
                     playlist_entry_id: scope,
@@ -564,19 +622,44 @@ impl PumpLoop {
                 });
             }
             if let Some(refresh) = refresh_audio {
-                let params = audio::read_parameters(&self.mpv);
-                missing_audio_params = scope.filter(|_| params.format.is_none());
-                if !refresh.should_publish(&params) {
-                    continue;
-                }
-                let _ = self.tx.unbounded_send(SessionUpdate {
-                    playlist_entry_id: scope,
-                    event: SessionEvent::AudioParameters(Box::new(params)),
-                });
+                self.refresh_audio(refresh);
             }
         }
         emit_mpv_log_emission(self.log_limiter.drain_suppressed(), None);
         cancel_pending_hooks(&self.mpv, &mut self.pending_hooks, &mut self.hls);
+    }
+
+    fn refresh_audio(&mut self, refresh: AudioRefresh) {
+        let Some(entry) = self.playing else { return };
+        let selected = || {
+            self.mpv
+                .get_property_string("aid")
+                .ok()?
+                .parse::<i64>()
+                .ok()
+        };
+        let params = audio::read_parameters(&self.mpv);
+        if refresh == AudioRefresh::Retry
+            && !self
+                .pending_audio
+                .as_ref()
+                .is_some_and(|p| p.matches(active_playlist_entry_id(&self.mpv), selected()))
+        {
+            self.pending_audio = None;
+            return;
+        }
+        if !refresh.should_publish(&params) {
+            return;
+        }
+        self.pending_audio = if params.format.is_none() {
+            selected().map(|track| PendingAudio::new(entry, track, Instant::now()))
+        } else {
+            None
+        };
+        let _ = self.tx.unbounded_send(SessionUpdate {
+            playlist_entry_id: Some(entry),
+            event: SessionEvent::AudioParameters(Box::new(params)),
+        });
     }
 
     fn dispatch_event(&mut self, raw: &Event) -> DispatchAction {
@@ -603,6 +686,7 @@ impl PumpLoop {
                 self.hls = false;
                 self.restricted = false;
                 self.playing = Some(*id);
+                self.pending_audio = None;
                 self.recovery.on_start_file(*id);
                 DispatchAction::Continue
             }
@@ -618,6 +702,7 @@ impl PumpLoop {
                 self.recovery.on_end_file(*playlist_entry_id);
                 if self.playing == Some(*playlist_entry_id) {
                     self.playing = None;
+                    self.pending_audio = None;
                     self.hls = false;
                     self.restricted = false;
                 }
@@ -641,10 +726,6 @@ impl PumpLoop {
             Event::Seek if self.playing.is_some() => {
                 self.audio.invalidate();
                 DispatchAction::Forward(self.playing)
-            }
-            Event::PropertyChange { id, value, .. } if *id >= audio::OBSERVER_BASE => {
-                self.audio.publish(*id, value);
-                DispatchAction::Continue
             }
             Event::PropertyChange { id, .. }
                 if matches!(
@@ -772,6 +853,7 @@ impl PumpLoop {
         let prev_playing = self.playing;
         let playing = active_playlist_entry_id(&self.mpv);
         self.playing = playing;
+        self.pending_audio = None;
         cancel_pending_hooks_matching(&self.mpv, &mut self.pending_hooks, &mut self.hls, |h| {
             playing.is_none() || h.entry_id != playing
         });
@@ -859,6 +941,7 @@ pub(in crate::player) fn spawn_event_pump(
         scoped_source: scoped_ref.clone(),
         recovery: recovery.clone(),
         playing: None,
+        pending_audio: None,
         hls: false,
         restricted: false,
         pending_hooks: VecDeque::new(),
@@ -988,6 +1071,23 @@ mod timing_tests {
             params.format = None;
             assert!(refresh(&event, false).is_none());
         }
+    }
+
+    #[test]
+    fn paused_same_format_retry_is_bounded_and_fenced_to_the_selected_track() {
+        let start = Instant::now();
+        let mut pending = PendingAudio::new(10, 2, start);
+        assert!(pending.matches(Some(10), Some(2)));
+        assert!(!pending.matches(Some(11), Some(2)));
+        assert!(!pending.matches(Some(10), Some(1)));
+        assert!(!pending.matches(Some(10), None));
+        for step in 1..=5 {
+            let now = start + EVENT_WAIT_TIMEOUT * step;
+            assert!(!pending.due(now - Duration::from_nanos(1)));
+            assert!(pending.due(now));
+            assert!(!pending.due(now));
+        }
+        assert!(!pending.due(start + Duration::from_secs(60)));
     }
 
     #[test]

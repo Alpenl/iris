@@ -502,6 +502,7 @@ impl<S: SessionPort> AppModel<S> {
                 row: key.distinct_row(&pid, &entry_id),
                 details: item.details.map(Box::new),
             },
+            ..Default::default()
         };
         self.cancel_in_flight_media_loads();
         Some(self.run_plugin_outcome(|ctrl, mut ctx| {
@@ -574,9 +575,18 @@ impl<S: SessionPort> AppModel<S> {
         if !self.catalog.is_queue_active(Some(&uri)) {
             return self.open_plugin_item(params, None, None, now);
         }
+        self.resolve_queued_plugin(&uri, params, now)
+    }
+
+    pub(super) fn resolve_queued_plugin(
+        &mut self,
+        uri: &iris_core::media_uri::MediaUri,
+        params: crate::plugins::ResolveEntryParams<'_>,
+        now: Instant,
+    ) -> PluginBatchOutcome {
         let (entry_variants, details, folder) = self
             .catalog
-            .queue_visit_metadata(&self.plugins, &uri)
+            .queue_playback_metadata(&self.plugins, uri)
             .map(|(item, folder)| {
                 (
                     item.variants.clone(),
@@ -587,7 +597,7 @@ impl<S: SessionPort> AppModel<S> {
             .unwrap_or_default();
         let intent = crate::plugins::ResolveIntent {
             origin: crate::plugins::PlaybackOrigin::Queue {
-                interrupted: self.catalog.is_queue_interruption(&uri),
+                interrupted: self.catalog.is_queue_interruption(uri),
                 details,
             },
             entry_variants,

@@ -55,7 +55,7 @@ impl<S: SessionPort> AppModel<S> {
     pub fn has_media_load_pending(&self) -> bool {
         self.playback.pending_path().is_some()
             || self.catalog.has_remote_load()
-            || self.plugins.has_pending_resolve()
+            || self.plugins.has_pending_media_load()
     }
 
     /// Cancels any in-flight plugin `resolve` request, remote probe, or local prepare generation.
@@ -201,7 +201,7 @@ impl<S: SessionPort> AppModel<S> {
             .map(Path::to_path_buf)
             .map(MediaUri::Local)
             .or_else(|| self.playback.session().current_media_uri());
-        let queue_len = self.catalog.queue().len();
+        let queue_revision = self.catalog.queue().revision();
         let (wrap, shuffle) = self.source_step_mode(wrap, shuffle);
         let mut action = self.catalog.step(
             &mut self.plugins,
@@ -215,8 +215,8 @@ impl<S: SessionPort> AppModel<S> {
             },
             now,
         );
-        if self.catalog.queue().len() != queue_len {
-            // A queued item that cut in was consumed.
+        if self.catalog.queue().revision() != queue_revision {
+            // A restored occurrence can replace an alias without changing the length.
             self.save_queue_if_allowed();
         }
         if let StepAction::PluginPlaylist(ref mut out) = action {
@@ -258,6 +258,49 @@ impl<S: SessionPort> AppModel<S> {
     /// is also a source row or was playing as a temporary interruption.
     pub fn select_manual_queue(&mut self) {
         self.catalog.select_manual_queue();
+    }
+
+    pub fn replay_queue_item(
+        &mut self,
+        key: &crate::sidebar_pages::PlaylistRowKey,
+        now: Instant,
+    ) -> Option<StepAction> {
+        let crate::sidebar_pages::PlaylistVirtualRow::PlayedQueue { played_index } = key.row()
+        else {
+            return None;
+        };
+        if !self.playlist_view().matches_row(key) {
+            return None;
+        }
+        let revision = self.catalog.queue().revision();
+        let item = self
+            .catalog
+            .restore_played_item(&self.plugins, played_index, None)?;
+        if revision != self.catalog.queue().revision() {
+            self.save_queue_if_allowed();
+        }
+        // History outlives both the cut-in and the queue's limited removal
+        // anchors. An explicit history selection still owns its scoped summary.
+        let uri = item.uri;
+        let title = Some(item.title);
+        if let MediaUri::Plugin {
+            plugin_id,
+            source_id,
+            entry_id,
+        } = &uri
+        {
+            let params = crate::plugins::ResolveEntryParams {
+                plugin_id,
+                source_id,
+                entry_id,
+                title,
+                variant: None,
+            };
+            return Some(StepAction::PluginPlaylist(
+                self.resolve_queued_plugin(&uri, params, now),
+            ));
+        }
+        Some(StepAction::OpenMediaUri { uri, title })
     }
 
     pub fn move_queue_before(

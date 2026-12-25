@@ -150,8 +150,10 @@ impl PluginController {
     ) {
         let plugin_id = pending.plugin_id.clone();
         let request_id = pending.req_id;
+        if !pending.intent.awaiting_handoff() {
+            out.effects.push(PluginSideEffect::MediaResolveStarted);
+        }
         self.browse.pending_resolve = Some(pending);
-        out.effects.push(PluginSideEffect::MediaResolveStarted);
         out.effects.push(PluginSideEffect::ScheduleResolveTimeout {
             plugin_id,
             request_id,
@@ -585,6 +587,7 @@ impl PluginController {
             return out;
         }
         if let Some(PlaybackStart::At { seconds }) = intent.start
+            && intent.expected_entry.is_none()
             && matches!(
                 intent.origin,
                 super::PlaybackOrigin::Standalone
@@ -628,6 +631,7 @@ impl PluginController {
                 out.effects.push(PluginSideEffect::MediaLoadCancelled);
                 return out;
             }
+            let awaiting_handoff = intent.awaiting_handoff();
             if let Err(error) = self.enqueue_pending_intent_for_plugin(
                 plugin_id,
                 PendingIntentKind::ResolveEntry {
@@ -650,7 +654,9 @@ impl PluginController {
                 out.domain.playback_changed = true;
                 return out;
             }
-            out.effects.push(PluginSideEffect::MediaResolveStarted);
+            if !awaiting_handoff {
+                out.effects.push(PluginSideEffect::MediaResolveStarted);
+            }
             out.domain.playback_changed = true;
             return out;
         }
@@ -792,7 +798,9 @@ impl PluginController {
             return None;
         };
         let state = player.state();
-        (player.is_loaded()
+        (!self.has_pending_resolve()
+            && !state.ended
+            && player.is_loaded()
             && player.has_scoped_stream()
             && (state.is_live || ScopedStart::valid_position(state.time_pos))
             && meta.matches_source(Some(&plugin_id), Some(&source_id))
@@ -822,10 +830,14 @@ impl PluginController {
         let entry_id = meta.entry_id.clone()?;
         let intent = ResolveIntent {
             origin: super::PlaybackOrigin::Switch {
-                resolved_child: meta.resolved_child.clone(),
                 previous: meta.details.clone().map(Box::new),
                 handoff: None,
             },
+            expected_entry: Some(
+                meta.resolved_child
+                    .clone()
+                    .unwrap_or_else(|| (source_id.clone(), entry_id.clone())),
+            ),
             entry_variants: meta.variants.clone(),
             start: None,
         };
@@ -1022,6 +1034,7 @@ impl PluginController {
             },
             start: self.stream.playlist_start,
             entry_variants: item.variants,
+            ..Default::default()
         };
         self.resolve_in_folder_with_intent(
             &mut ctx,
@@ -1068,6 +1081,7 @@ impl PluginController {
             start: group.start,
             entry_variants: item.variants,
             origin: super::PlaybackOrigin::Group(Box::new(group)),
+            ..Default::default()
         };
         self.resolve_in_folder_with_intent(
             ctx,

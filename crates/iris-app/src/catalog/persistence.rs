@@ -235,6 +235,9 @@ impl CatalogController {
         }
         // Visit grants must never outlive the privacy context that admitted them.
         self.queue_metadata.clear();
+        for played in &mut self.queue_played {
+            played.metadata = None;
+        }
         // The history store uses the same privacy gate as queue snapshots.
         // Restore it immediately when leaving privacy mode unless the still-playing
         // item itself was opened privately (`current_media_private`).

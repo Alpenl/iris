@@ -212,6 +212,13 @@ enum ReturnSource {
     Standalone,
 }
 
+/// A consumed item owns the exact authorization and budget it had when queued.
+/// A later insertion can have the same URI but a different source row.
+pub(crate) struct PlayedQueueItem {
+    pub(crate) item: QueueItem,
+    metadata: Option<crate::plugins::QueuedSourceEntry>,
+}
+
 /// Session-only cap on the 已播放 (played queue items) list.
 const QUEUE_PLAYED_CAP: usize = 50;
 
@@ -254,7 +261,7 @@ pub struct CatalogController {
     selected_source: Option<crate::plugins::SelectedSource>,
     play_source: Option<PlaySource>,
     queue_return: Option<QueueReturn>,
-    queue_played: Vec<QueueItem>,
+    queue_played: Vec<PlayedQueueItem>,
     queue_metadata: HashMap<MediaUri, crate::plugins::QueuedSourceEntry>,
     favorite_uris: Vec<MediaUri>,
     favorite_items: Vec<CatalogItem>,

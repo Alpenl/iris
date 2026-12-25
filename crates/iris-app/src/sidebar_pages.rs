@@ -283,7 +283,7 @@ pub enum PlaylistVirtualRow {
         start: usize,
         end: usize,
     },
-    /// Played queue entry at `played_index` (`0..view.played_queue().len()`).
+    /// Played queue entry at `played_index`, in chronological order.
     PlayedQueue {
         played_index: usize,
     },
@@ -357,7 +357,7 @@ pub struct PlaylistView<'a> {
     queue_order: Option<Cow<'a, [usize]>>,
     queue_items: &'a [QueueItem],
     current_queue_index: Option<usize>,
-    played_queue: &'a [QueueItem],
+    played_queue: &'a [crate::catalog::PlayedQueueItem],
     number_grid: bool,
 }
 
@@ -378,10 +378,11 @@ impl<'a> PlaylistView<'a> {
         mode: OnEof,
     ) -> Self {
         let queue_items = catalog.queue().items();
+        // A removed playing row still occupies a gap in the interrupted queue.
+        let playing_queue_item = current.is_some() && catalog.is_queue_active(current);
         let current_queue_index = current
-            .filter(|_| catalog.is_queue_active(current))
+            .filter(|_| playing_queue_item)
             .and_then(|u| catalog.queue().position_of(u));
-        let playing_queue_item = current_queue_index.is_some();
         let anchor_uri = if playing_queue_item {
             catalog.queue_return_anchor().or(current)
         } else {
@@ -627,12 +628,8 @@ impl<'a> PlaylistView<'a> {
         key.revision == self.revision && self.row_key(key.row).as_ref() == Some(key)
     }
 
-    pub fn played_queue(&self) -> &'a [QueueItem] {
-        self.played_queue
-    }
-
     pub fn played_queue_item(&self, played_index: usize) -> Option<&'a QueueItem> {
-        self.played_queue.get(played_index)
+        Some(&self.played_queue.get(played_index)?.item)
     }
 
     /// O(1) zero-allocation title lookup for source row `index`.

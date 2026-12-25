@@ -272,6 +272,14 @@ impl CatalogVisit {
         self.page_generation
     }
 
+    pub fn entry_target(&self, key: CatalogEntryKey) -> CatalogEntryTarget {
+        CatalogEntryTarget {
+            visit_id: self.visit_id,
+            page_generation: self.page_generation,
+            key,
+        }
+    }
+
     pub fn next_cursor(&self) -> Option<&str> {
         match &self.pagination {
             VisitPaginationState::Paging { next_cursor }

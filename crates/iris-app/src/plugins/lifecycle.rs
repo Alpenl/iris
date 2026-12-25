@@ -625,19 +625,29 @@ impl PluginController {
         target: &super::CatalogEntryTarget,
         start: Option<iris_api::v2::source::PlaybackStart>,
     ) -> bool {
-        let same = |intent: &super::ResolveIntent| {
+        self.pending_entry_intent().is_some_and(|intent| {
             intent.start == start
                 && matches!(&intent.origin,
                 super::PlaybackOrigin::Selection { visit: Some(v), .. } if v.as_ref() == target)
-        };
+        })
+    }
+
+    fn pending_entry_intent(&self) -> Option<&super::ResolveIntent> {
         self.browse
             .pending_resolve
             .as_ref()
-            .is_some_and(|p| same(&p.intent))
-            || self.pending_intents.iter().any(|p| {
-                matches!(&p.kind,
-                PendingIntentKind::ResolveEntry { intent, .. } if same(intent))
+            .map(|r| &r.intent)
+            .or_else(|| {
+                self.pending_intents.iter().find_map(|p| match &p.kind {
+                    PendingIntentKind::ResolveEntry { intent, .. } => Some(intent.as_ref()),
+                    _ => None,
+                })
             })
+    }
+
+    pub(super) fn awaiting_variant_handoff(&self) -> bool {
+        self.pending_entry_intent()
+            .is_some_and(super::ResolveIntent::awaiting_handoff)
     }
 
     pub(super) fn has_pending_resolve_intent(&self) -> bool {

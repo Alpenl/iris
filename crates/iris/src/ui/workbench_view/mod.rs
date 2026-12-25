@@ -304,10 +304,9 @@ pub(super) struct ItemBindContext {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::ui) struct EntryMenu {
     workbench_id: Id,
-    visit_id: u64,
+    target: iris_app::CatalogEntryTarget,
     pub(super) plugin_id: String,
     digest: [u8; 32],
-    key: CatalogEntryKey,
     folder_id: Option<String>,
     pub(super) name: String,
     pub(super) choices: Vec<iris_api::v2::source::EntryActionSpec>,
@@ -520,11 +519,7 @@ impl PageTarget {
             Some(_) => return None,
             None => self.selected_entry(shell)?,
         };
-        Some(iris_app::CatalogEntryTarget {
-            visit_id: visit.visit_id,
-            page_generation: visit.page_generation(),
-            key,
-        })
+        Some(visit.entry_target(key))
     }
 
     fn activate_tab(
@@ -2073,18 +2068,11 @@ impl WindowShell {
     }
 
     fn entry_menu(&self, pages: &PageTarget, item: Option<&ItemBindContext>) -> Option<EntryMenu> {
-        let key = match item {
-            Some(it) => it.entry_key.clone()?,
-            None => pages.selected_entry(self)?,
-        };
-        let visit = pages.visit(self)?;
-        if item.is_some_and(|it| it.visit_id != Some(visit.visit_id)) {
-            return None;
-        }
-        self.entry_menu_for(visit.visit_id, &key)
+        let target = pages.entry_target(self, item)?;
+        self.entry_menu_for(target.visit_id, target.key)
     }
 
-    fn entry_menu_for(&self, visit_id: u64, key: &CatalogEntryKey) -> Option<EntryMenu> {
+    fn entry_menu_for(&self, visit_id: u64, key: CatalogEntryKey) -> Option<EntryMenu> {
         let wb = self.app.active_custom_workbench()?;
         let visit = self.app.catalog_visits().visit(visit_id)?;
         let (installation, digest) = self.plugins().plugin_identity(&visit.plugin_id)?;
@@ -2095,16 +2083,15 @@ impl WindowShell {
         {
             return None;
         }
-        let entry = &visit.find_entry(key)?.entry;
+        let entry = &visit.find_entry(&key)?.entry;
         if entry.actions.is_empty() {
             return None;
         }
         Some(EntryMenu {
             workbench_id: wb.workbench_instance_id,
-            visit_id: visit.visit_id,
+            target: visit.entry_target(key),
             plugin_id: visit.plugin_id.clone(),
             digest,
-            key: key.clone(),
             folder_id: visit.folder_id.clone(),
             name: entry.name.clone(),
             choices: entry.actions.clone(),
@@ -2136,7 +2123,8 @@ impl WindowShell {
         };
         self.reconcile_input_focus(window, cx);
         self.notify_ui(cx);
-        let Some(action) = menu.confirmed_action(self.entry_menu_for(menu.visit_id, &menu.key))
+        let Some(action) = menu
+            .confirmed_action(self.entry_menu_for(menu.target.visit_id, menu.target.key.clone()))
         else {
             self.show_toast(
                 self.ui_locale().pick(
@@ -2149,9 +2137,9 @@ impl WindowShell {
         };
         self.invoke_plugin_source_entry_action(
             &menu.plugin_id,
-            &menu.key.source_id,
+            &menu.target.key.source_id,
             menu.folder_id.clone(),
-            &menu.key.entry_id,
+            &menu.target.key.entry_id,
             action,
             window,
             cx,
@@ -2859,9 +2847,12 @@ mod tests {
     fn action_confirmation_is_bound_to_the_visible_row_and_exact_choices() {
         let current = EntryMenu {
             workbench_id: Id(4),
-            visit_id: 5,
+            target: iris_app::CatalogEntryTarget {
+                visit_id: 5,
+                page_generation: 3,
+                key: CatalogEntryKey::new("installation", "movies", "one"),
+            },
             plugin_id: "vendor.films".into(),
-            key: CatalogEntryKey::new("installation", "movies", "one"),
             digest: [1; 32],
             folder_id: None,
             name: "Movie".into(),
@@ -2883,7 +2874,19 @@ mod tests {
         assert!(chosen.confirmed_action(None).is_none());
         for changed in [
             EntryMenu {
-                visit_id: 6,
+                target: iris_app::CatalogEntryTarget {
+                    visit_id: 6,
+                    ..current.target.clone()
+                },
+                ..current.clone()
+            },
+            // A retry can replace the first page with another media item
+            // that reuses the row key, title and exact same actions.
+            EntryMenu {
+                target: iris_app::CatalogEntryTarget {
+                    page_generation: 4,
+                    ..current.target.clone()
+                },
                 ..current.clone()
             },
             EntryMenu {
@@ -2895,7 +2898,10 @@ mod tests {
                 ..current.clone()
             },
             EntryMenu {
-                key: CatalogEntryKey::new("other", "movies", "one"),
+                target: iris_app::CatalogEntryTarget {
+                    key: CatalogEntryKey::new("other", "movies", "one"),
+                    ..current.target.clone()
+                },
                 ..current.clone()
             },
             EntryMenu {

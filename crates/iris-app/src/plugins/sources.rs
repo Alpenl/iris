@@ -193,7 +193,6 @@ pub(crate) enum PlaybackOrigin {
         details: Option<Box<MediaDetails>>,
     },
     Switch {
-        resolved_child: Option<(String, String)>,
         previous: Option<Box<MediaDetails>>,
         // Set only when the old stream is handed off. A decoder retry
         // after that point no longer has the old session to consult.
@@ -213,11 +212,17 @@ pub struct ResolveIntent {
     pub start: Option<PlaybackStart>,
     pub(crate) origin: PlaybackOrigin,
     pub(crate) entry_variants: Vec<StreamVariant>,
+    /// Once resolved, even a ticket that opened itself pins the actual item for retries.
+    pub(crate) expected_entry: Option<(String, String)>,
 }
 
 impl ResolveIntent {
     pub(super) fn switching(&self) -> bool {
         matches!(self.origin, PlaybackOrigin::Switch { .. })
+    }
+
+    pub(super) fn awaiting_handoff(&self) -> bool {
+        matches!(self.origin, PlaybackOrigin::Switch { handoff: None, .. })
     }
 
     pub fn new(start: Option<PlaybackStart>) -> Self {
@@ -244,15 +249,17 @@ pub struct PendingResolveRequest {
 impl PendingResolveRequest {
     /// Only a stable ticket can supply missing coordinates. A private URL has no
     /// independently addressable entry, even if its resolver reports variants.
-    pub(super) fn resolved_child(
-        &self,
-        source: Option<&str>,
-        entry: Option<&str>,
-    ) -> Option<(String, String)> {
+    pub(super) fn accept_entry(&mut self, source: Option<&str>, entry: Option<&str>) -> bool {
+        if self.source_id.is_empty() {
+            return true;
+        }
         let source = source.unwrap_or(&self.source_id);
         let entry = entry.unwrap_or(&self.entry_id);
-        (!self.source_id.is_empty() && (source != self.source_id || entry != self.entry_id))
-            .then(|| (source.to_owned(), entry.to_owned()))
+        if let Some((expected_source, expected_entry)) = &self.intent.expected_entry {
+            return expected_source == source && expected_entry == entry;
+        }
+        self.intent.expected_entry = Some((source.to_owned(), entry.to_owned()));
+        true
     }
 }
 

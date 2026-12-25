@@ -846,17 +846,13 @@ impl PluginController {
         let Some((uri, private)) = resolve_playback_ticket_target(&ticket.target, &request) else {
             return out;
         };
-        if let super::PlaybackOrigin::Switch { resolved_child, .. } = &request.intent.origin
-            && *resolved_child
-                != request
-                    .resolved_child(playback.source_id.as_deref(), playback.entry_id.as_deref())
-        {
-            // A variant is allowed to fall back to another quality, never another item.
+        if !request.accept_entry(playback.source_id.as_deref(), playback.entry_id.as_deref()) {
+            // Both retries and quality changes may fall back to another quality, never another item.
             out.effects.push(PluginSideEffect::MediaLoadCancelled);
             out.push_toast(
                 self.locale.pick(
-                    "版本对应的媒体已变更，无法切换",
-                    "The selected version belongs to a different media item",
+                    "媒体条目已变更，无法继续打开",
+                    "The resolved media item has changed",
                 ),
                 true,
             );
@@ -1015,6 +1011,11 @@ impl PluginController {
     ) -> Option<super::ConfirmedStreamItem> {
         use super::{ConfirmedStreamItem, PlaybackOrigin};
 
+        // Retire candidates before the UI broadcasts a final pause/EOF. A late
+        // resolver reply must not replace the next item or reopen the ended one.
+        if player.state().ended || report.error_code.is_some() {
+            self.cancel_pending_variant();
+        }
         let opening = self.stream.opening.as_ref()?;
         let current = self.window.generation();
         if matches!(&opening.request.intent.origin, PlaybackOrigin::Group(group)
@@ -1109,9 +1110,11 @@ impl PluginController {
         use super::PlaybackOrigin;
         let pid = &binding.installed.plugin_id;
         let stream = &mut self.stream;
-        let resolved_child =
-            request.resolved_child(playback_source_id.as_deref(), playback_entry_id.as_deref());
         let switching = request.intent.switching();
+        let resolved_child = request
+            .intent
+            .expected_entry
+            .filter(|(source, entry)| *source != request.source_id || *entry != request.entry_id);
         let mut fallback = None;
         let start = request
             .intent
@@ -1853,10 +1856,14 @@ fn merge_media_details(
     if let Some(fallback) = fallback {
         resolved.creator = resolved.creator.or(fallback.creator);
         resolved.collection = resolved.collection.or(fallback.collection);
-        if resolved.cover.is_none() {
-            resolved.cover = fallback.cover;
+        // A resolver may repeat the directory cover without repeating its snapshot.
+        // Compare the whole resource, including grant and headers, not just the URL.
+        if resolved.cover_revision.is_none()
+            && (resolved.cover.is_none() || resolved.cover == fallback.cover)
+        {
             resolved.cover_revision = fallback.cover_revision;
         }
+        resolved.cover = resolved.cover.or(fallback.cover);
     }
     Some(resolved)
 }
@@ -1946,7 +1953,6 @@ mod start_tests {
             paused: true,
         };
         let change = PlaybackOrigin::Switch {
-            resolved_child: None,
             previous: None,
             handoff: Some(captured),
         };
@@ -1974,6 +1980,55 @@ mod start_tests {
 mod tests {
     use super::*;
     use iris_core::ownership::SessionOwnership;
+
+    #[test]
+    fn cover_revision_only_follows_the_same_resource_and_grant() {
+        use iris_api::v2::{source::MediaDetails, stream::RemoteResource};
+
+        let cover = RemoteResource {
+            url: "https://example.test/album".into(),
+            headers: Vec::new(),
+            origin_grant: Some(iris_api::v2::Id(1)),
+        };
+        let revision = |resource, explicit: Option<&str>| {
+            let details = |cover, revision: Option<&str>| MediaDetails {
+                cover,
+                cover_revision: revision.map(str::to_owned),
+                ..Default::default()
+            };
+            merge_media_details(
+                Some(details(resource, explicit)),
+                Some(details(Some(cover.clone()), Some("album-1"))),
+            )
+            .unwrap()
+            .cover_revision
+        };
+        assert_eq!(revision(None, None).as_deref(), Some("album-1"));
+        assert_eq!(
+            revision(Some(cover.clone()), None).as_deref(),
+            Some("album-1")
+        );
+        assert_eq!(
+            revision(Some(cover.clone()), Some("new")).as_deref(),
+            Some("new")
+        );
+        for changed in [
+            RemoteResource {
+                url: "https://example.test/track".into(),
+                ..cover.clone()
+            },
+            RemoteResource {
+                headers: vec![("Accept".into(), "image/png".into())],
+                ..cover.clone()
+            },
+            RemoteResource {
+                origin_grant: Some(iris_api::v2::Id(2)),
+                ..cover.clone()
+            },
+        ] {
+            assert_eq!(revision(Some(changed), None), None);
+        }
+    }
 
     #[test]
     fn automation_identity_uses_the_declared_rule_not_manifest_order() {
