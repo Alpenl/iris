@@ -38,6 +38,11 @@ use super::{
 };
 
 impl PluginController {
+    /// Monotonic `HubWorker` catalog snapshot revision last observed by the window session.
+    pub fn catalog_revision(&self) -> u64 {
+        self.window.catalog_revision()
+    }
+
     /// Drains bounded `WindowSession` events, reconciles lifetimes, applies actions/effects/notices
     /// in deterministic order, and dispatches ready deferred commands.
     pub fn poll<P: SessionPort>(
@@ -46,7 +51,7 @@ impl PluginController {
         now: Instant,
     ) -> PluginBatchOutcome {
         let report = self.window.poll();
-        self.bind_current_file(ctx.player);
+        self.bind_current_file(ctx.player, ctx.settings);
         let mut out = self.reconcile_lifetimes_ref(&mut ctx, now);
         if self.owns_github_updater {
             out.merge(self.drain_github_updater_events_ref(&mut ctx, None));
@@ -83,7 +88,7 @@ impl PluginController {
         event: PluginEvent,
         now: Instant,
     ) -> PluginBatchOutcome {
-        self.bind_current_file(ctx.player);
+        self.bind_current_file(ctx.player, ctx.settings);
         let report = self.window.broadcast(&event);
         self.apply_poll_report_ref(&mut ctx, report, now)
     }
@@ -96,7 +101,7 @@ impl PluginController {
         if !ctx.player.is_loaded() {
             return PluginBatchOutcome::default();
         }
-        self.bind_current_file(ctx.player);
+        self.bind_current_file(ctx.player, ctx.settings);
         let cur_uri = ctx.player.current_media_uri();
         let snap = self.playback_snapshot(ctx.player, ctx.store);
         let Some(report) = self.window.announce_media_opened(snap.clone()) else {
@@ -124,7 +129,7 @@ impl PluginController {
             duration: st.duration,
             paused: st.paused,
         };
-        self.bind_current_file(ctx.player);
+        self.bind_current_file(ctx.player, ctx.settings);
         let report = self.window.broadcast(&ev);
         self.apply_poll_report_ref(&mut ctx, report, now)
     }
@@ -165,7 +170,7 @@ impl PluginController {
             generation: self.window.generation(),
             snapshot: snap,
         };
-        self.bind_current_file(ctx.player);
+        self.bind_current_file(ctx.player, ctx.settings);
         let report = self.window.broadcast(&ev);
         self.apply_poll_report_ref(&mut ctx, report, now)
     }
@@ -331,9 +336,6 @@ impl PluginController {
         if dirty.sources {
             out.merge(self.reconcile_playback_sources(ctx, now));
             out.merge(self.reconcile_active_source(ctx.active_source));
-            if !ctx.active_source.is_local() {
-                out.domain.catalog_changed = true;
-            }
         }
         if !dirty.modal
             && active_modal_replied

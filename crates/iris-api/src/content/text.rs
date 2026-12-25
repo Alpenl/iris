@@ -94,6 +94,10 @@ pub struct SpanStyle {
     pub accent: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub muted: bool,
+    /// An action keeps the look of the text around it, for a sentence that is
+    /// clickable as a whole. Only the pointer shows it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub quiet: bool,
 }
 
 impl SpanStyle {

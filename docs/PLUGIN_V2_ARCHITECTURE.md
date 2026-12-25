@@ -36,7 +36,7 @@
 - 安装审核保留已读取的不可变包内容，后台完成格式及 Wasm 编译校验；批准前不实例化或执行 start/init。审核有效期 5 分钟，协调器最多保留两份；批准绑定所展示的摘要、权限及旧安装记录，在安装锁内再次比对旧记录。期间换文件或另一窗口完成更新都不能偷换审核对象。ZIP 中央目录最多 4 MiB，先验证记录数量、偏移及范围，再交给 ZIP 库解析。
 - 校验 ZIP 条目数、压缩及展开总量；拒绝绝对路径、盘符/UNC、`..`、反斜杠歧义、NUL、符号链接/reparse 越界、重复路径和大小写折叠冲突。开发目录也验证最终路径归属，不把 ZIP 路径规则当作目录安全替代品。
 - [内容面板](PLUGIN_CONTENT.md)沿用侧栏与弹窗权限。显式订阅 `content` 的提供者接收当前窗口的读取与动作事件。宿主给每次挂载、读取、操作和附件分配独立编号，按安装实例与目标核对结果。工作台 `content_panel` 只声明位置。文件传输另需 `upload_selection`、`net_http` 及用户对本次文件和接收端的批准。
-- 清单含 `protocol: 2`、`abi: 2`、`api_version`（必填，当前 `PLUGIN_API_VERSION = "0.1.4"`）、`entry`（或纯声明式 `theme` / `preset`）、能力与网络范围声明；未知协议、缺失或不兼容 `api_version`（按[接口兼容系列](PLUGIN_API_0_0_1_MIGRATION.md)执行 `check_api_compatibility`；`0.1.x` 接受冻结基线 `0.0.3` 和同系列不高于宿主的版本，在清单校验、安装、审核、加载与自动更新阶段统一强校验）、未知/退役字段、必需能力、导入或不支持的 Wasm 特性均严格拒绝。可选贡献项允许明确的能力发现与降级，不静默授予权限。`HostEvent::Init` 同步携带 `api_version: String`。
+- 清单含 `protocol: 2`、`abi: 2`、`api_version`（必填，当前 `PLUGIN_API_VERSION = "0.1.5"`）、`entry`（或纯声明式 `theme` / `preset`）、能力与网络范围声明；未知协议、缺失或不兼容 `api_version`（按[接口兼容系列](PLUGIN_API_0_0_1_MIGRATION.md)执行 `check_api_compatibility`；`0.1.x` 接受冻结基线 `0.0.3` 和同系列不高于宿主的版本，在清单校验、安装、审核、加载与自动更新阶段统一强校验）、未知/退役字段、必需能力、导入或不支持的 Wasm 特性均严格拒绝。可选贡献项允许明确的能力发现与降级，不静默授予权限。`HostEvent::Init` 同步携带 `api_version: String`。
 - 首版上限：包 32 MiB、展开 64 MiB、1,024 项、单 Wasm 16 MiB、单清单 64 KiB。所有额度在读入/展开前及过程中核算。
 
 ### 2.2 身份、升级与凭据
@@ -281,6 +281,8 @@ StreamStore 的上下文刷新在同一原始传输能力和 Origin 授权集合
 - AES-128 CBC：16 字节 IV、NoPadding，长度必须为块倍数；协议 padding 的验证由明确的 SDK 操作完成，不猜测。
 - AES-256 GCM、ChaCha20-Poly1305：12 字节 nonce、16 字节 tag，encrypt 输出 ciphertext||tag，decrypt 输入包含 tag。容量不足先拒绝；认证失败不交付明文，缓冲内容保持未暴露或被清除。加密调用方必须遵守同 key 不复用 nonce 的要求，SDK 提供正确构造。
 - `host_random` 与时钟可用于签名/认证协议；纯计算不授予文件、网络或凭据库访问。
+- `ReadMediaAudio` 需单独的 `read_media_audio`（同时声明 `read_state`、Wasm 入口，清单接口 0.1.5 起）。宿主从当前本地文件所选的内置音轨独立解码，一次最多 15 秒，返回 16 kHz 单声道 s16le PCM，不返回路径。跳转不打断读取；换片、换音轨或进入隐私模式时，进行中的读取以 `StaleHandle` 结束。每个插件同时一次，全局两次。
+- `ReadLocalFile` 需单独的 `read_local_files`（Wasm 入口，清单接口 0.1.5 起）和清单 `local_files`。路径与安装记录里已确认的条目逐字比对，不接受插件拼出的其他路径；一次返回整个文件，上限 256 KiB，不跟随文件本身的符号链接，也没有写入接口。`local_files` 变化时，升级须重新确认。
 - `HashCurrentMedia` 需 read_state 和有效媒体绑定，作为异步文件作业执行，支持取消、进度合并、文件变化检测；只读当前获准媒体，返回摘要，不返回路径以外文件内容。FullMd5/FullSha256 与版本化稀疏模式各有测试向量；不得声称通用稀疏哈希自动兼容任意字幕服务算法。
 
 ### 7.2 私有临时产物（`FileExecutor`）
@@ -307,7 +309,7 @@ StreamStore 的上下文刷新在同一原始传输能力和 Origin 授权集合
 - Store 持久化 rating(0..5)、color_label、TimeMarker；annotations 授权明确当前媒体/选择集合范围，不能借此枚举整个本地库。
 - 原生媒体详情提供评分、颜色和分页时间标记编辑，时间轴显示已保存标记。用户触发插件命令/控件时，宿主通过 `SelectionGranted { selection, media, count }` 仅授权当前可持久化媒体；句柄绑定安装、控制实例、媒体代次及 5 分钟有效期，撤销时在途作业继续持有配额直到退出。
 - `ReadAnnotation { request_id, selection, index, marker_offset }` 每次返回一个选中项、最多 32 个标记及下一页偏移；不返回 URI/本地路径。`EditAnnotation { request_id, selection, edit }` 通过 `AnnotationResult` 返回空成功列表或明确错误；读取成功列表包含一个 AnnotationPage。所有文件锁、读取、合并和原子写入均在后台完成，提交前复查撤销，提交成功后不因晚到取消回滚。UI 接受不可变快照并拒绝旧修订覆盖新快照；存在本地未提交编辑时拒绝替换。
-- SetTimelineMeta 的章节上限 1,000；heat 最多 256 个区间、intensity 0..100，skip 最多 64 个区间、标签 128 字节。每组区间有序不重叠、start < end、end 至多 7 天；总消息仍限 64 KiB。宿主显示热力和可点击跳过区域，提交元数据不自动跳转。
+- SetTimelineMeta 的章节上限 1,000；heat 最多 256 个区间、intensity 0..100，skip 最多 64 个区间、标签 128 字节。每组区间有序不重叠、start < end、end 至多 7 天；总消息仍限 64 KiB。宿主把热力画成进度条上方的曲线（优先于本地响度，用户可在外观设置里关闭），并显示可点击跳过区域，提交元数据不自动跳转。
 - 主题为全局单选，保留对比度和退出无边框的护栏；命令 `context_menu: true` 仅贡献当前视口右键项，每插件 16 项、菜单总共 32 项。沿用 read_state/annotations 过滤，不授予浏览文件的隐式选择权限；工作区单预设（每插件至多 1 个：`Manifest.preset` / `HostCommand::SetPreset { preset }` / `HostCommand::ActivatePreset { active }` 与单元事件 `HostEvent::{PresetActivated, PresetDeactivated}`，规范 ID `plugin:<plugin_id>`）在禁用/卸载时撤销运行期贡献，保留用户明确保存的个人设置。
 
 ## 9. 权限矩阵与资源账本
@@ -369,7 +371,7 @@ StreamStore 的上下文刷新在同一原始传输能力和 Origin 授权集合
 
 官方 `iris.webdav` 的连接配置与凭据全部保存在各自安装的 `plugin-v2.<installation_id>` 状态与凭据桶内；配置编辑先保存新的随机凭据键，再原子切换服务器列表引用，结果不确定时重读并保留旧凭据至明确成功回执。早期 `v1` 内置 WebDAV 资料迁移与旧 `plugin_state/` 兼容路径已按零历史兼容准则移除。
 
-切换必须通过第 12 节；未就绪就推迟切换，不以删门禁过关。宿主版本发布、插件接口版本（`PLUGIN_API_VERSION = "0.1.4"`）与官方/示例插件版本各自独立管理；宿主当前仅准许 `0.0.x` 的发布门禁规则保持，宿主 `0.1.0` 发布需相应授权并同步版本门禁。
+切换必须通过第 12 节；未就绪就推迟切换，不以删门禁过关。宿主版本发布、插件接口版本（`PLUGIN_API_VERSION = "0.1.5"`）与官方/示例插件版本各自独立管理；宿主当前仅准许 `0.0.x` 的发布门禁规则保持，宿主 `0.1.0` 发布需相应授权并同步版本门禁。
 
 ## 11. 演进路线图
 

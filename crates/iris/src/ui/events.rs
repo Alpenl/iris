@@ -78,6 +78,10 @@ impl WindowShell {
         if self.lyric_line_changed() {
             tick_dirty = true;
         }
+        if changes.loaded_or_reconfigured || changes.audio_track_changed || changes.duration_changed
+        {
+            self.sync_timeline_curve(cx);
+        }
         if report.should_flush_subtitles {
             self.flush_pending_subtitles(cx);
         }
@@ -298,6 +302,7 @@ impl WindowShell {
         let _ = self.cancel_workbench_interactions(iris_app::DialCancelReason::MediaChanged, cx);
         self.video_preview.clear_hover();
         self.sync_lyrics(cx);
+        self.timeline_curve.stop();
         if stopped {
             self.overlays.close_stats_overlays();
             self.stop_slideshow();

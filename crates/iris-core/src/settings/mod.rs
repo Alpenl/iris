@@ -190,6 +190,8 @@ pub struct Settings {
     pub dock_style: DockStyle,
     /// Timeline visibility in the playback dock (`auto`, `always`, `never`).
     pub timeline_visibility: TimelineVisibility,
+    /// Draw the loudness or plugin heat curve above the timeline.
+    pub timeline_curve: bool,
     /// Show frame-step (-1f/+1f) and idle A-B loop buttons directly on the playback dock.
     pub dock_precision_controls: bool,
     /// Fit windowed playback frame to the active video's display size and aspect ratio.
@@ -305,6 +307,7 @@ impl Default for Settings {
             window_frame: WindowFrame::Standard,
             dock_style: DockStyle::Standard,
             timeline_visibility: TimelineVisibility::Auto,
+            timeline_curve: true,
             dock_precision_controls: false,
             fit_window_to_video: FitWindowToVideoPreference::Off,
             open_window_size: OpenWindowSize::Default,
@@ -807,6 +810,7 @@ const FIELDS: &[Field] = &[
     field!(window_frame: enum),
     field!(dock_style: enum),
     field!(timeline_visibility: enum),
+    field!(timeline_curve: bool),
     field!(dock_precision_controls: bool),
     field!(fit_window_to_video: enum),
     field!(open_window_size: enum),
@@ -1017,6 +1021,7 @@ mod tests {
             window_frame: WindowFrame::Frameless,
             dock_style: DockStyle::Floating,
             timeline_visibility: TimelineVisibility::Always,
+            timeline_curve: false,
             dock_precision_controls: true,
             fit_window_to_video: FitWindowToVideoPreference::On,
             open_window_size: OpenWindowSize::Scale100,
@@ -1237,7 +1242,7 @@ mod tests {
              fullscreen_hide_ms = 2000\nphoto_default = fit\nsort_by = name\nsort_order = asc\n\
              screenshot_subs = true\nscreenshot_format = png\nscreenshot_copy_clipboard = true\nalways_on_top_mode = never\nphoto_filmstrip = true\n\
              photo_background = dark\nphoto_keep_view = false\nslideshow_interval = 5s\nslideshow_shuffle = false\n\
-             disabled_plugins = a,b\nplugin_developer_mode = false\nactive_preset = default\ntheme_id = graphite\nwindow_frame = standard\ndock_style = standard\ntimeline_visibility = auto\ndock_precision_controls = false\nfit_window_to_video = off\nopen_window_size = default\nmusic_fit_window = false\nosd_anchor = top_center\n\
+             disabled_plugins = a,b\nplugin_developer_mode = false\nactive_preset = default\ntheme_id = graphite\nwindow_frame = standard\ndock_style = standard\ntimeline_visibility = auto\ntimeline_curve = true\ndock_precision_controls = false\nfit_window_to_video = off\nopen_window_size = default\nmusic_fit_window = false\nosd_anchor = top_center\n\
              audio_device = auto\nvolume_boost = false\naudio_pitch_correction = true\n\
              ui_size = standard\nauto_update = auto\nlocale = system\nprivacy_mode = false\n\
              hold_right_speed_boost = false\nhold_speed_boost_rate = 3x\n"

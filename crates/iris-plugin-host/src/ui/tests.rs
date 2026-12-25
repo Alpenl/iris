@@ -89,8 +89,22 @@ pub(super) fn build_plugin_zip_with_events(
     wat_src: &str,
     events: &[&str],
 ) -> Vec<u8> {
+    build_plugin_zip_with(
+        id,
+        perms,
+        wat_src,
+        serde_json::json!({"subscribe_events": events}),
+    )
+}
+
+pub(super) fn build_plugin_zip_with(
+    id: &str,
+    perms: &[Capability],
+    wat_src: &str,
+    extra: serde_json::Value,
+) -> Vec<u8> {
     let wasm = wat::parse_str(wat_src).expect("valid WAT");
-    let manifest = serde_json::json!({
+    let mut manifest = serde_json::json!({
         "id": id,
         "name": id,
         "version": "0.1.0",
@@ -99,9 +113,11 @@ pub(super) fn build_plugin_zip_with_events(
         "abi": 2,
         "entry": "plugin.wasm",
         "permissions": perms,
-        "subscribe_events": events,
         "commands": [{"id": "go", "title": "Go"}]
     });
+    for (key, value) in extra.as_object().unwrap() {
+        manifest[key] = value.clone();
+    }
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let opts = zip::write::SimpleFileOptions::default();
     zip.start_file("plugin.json", opts).unwrap();
@@ -238,6 +254,7 @@ fn bounded_poll_enforces_action_limits_rearms_wake_and_drops_stale_generations()
                 digest: pkg.digest,
                 grants: pkg.manifest.permissions.into_iter().collect(),
                 network: pkg.manifest.network,
+                local_files: vec![],
                 subtitle_transfer: None,
                 previous: None,
             },
@@ -335,6 +352,7 @@ fn window_session_registers_and_clears_active_stream_on_open_failure_switch_stop
                 digest: pkg.digest,
                 grants: pkg.manifest.permissions.into_iter().collect(),
                 network: pkg.manifest.network,
+                local_files: vec![],
                 subtitle_transfer: None,
                 previous: None,
             },
@@ -1166,6 +1184,7 @@ fn install_approved(installer: &mut Installer, zip_bytes: &[u8]) {
                 digest: pkg.digest,
                 grants: pkg.manifest.permissions.into_iter().collect(),
                 network: pkg.manifest.network,
+                local_files: vec![],
                 subtitle_transfer: None,
                 previous: None,
             },
@@ -1595,6 +1614,7 @@ fn set_statuses_and_clear_all_overlays_detect_opaque_cover_without_flagging_beni
                     digest: pkg.digest,
                     grants: pkg.manifest.permissions.into_iter().collect(),
                     network: pkg.manifest.network,
+                    local_files: vec![],
                     subtitle_transfer: None,
                     previous: None,
                 },
@@ -2977,6 +2997,7 @@ fn active_theme_with_identity_tracks_generations_and_drops_on_disable_or_uninsta
         .install(
             &zip_bytes,
             Approval {
+                local_files: Vec::new(),
                 digest: pkg.digest,
                 grants: pkg.manifest.permissions.into_iter().collect(),
                 network: pkg.manifest.network,
@@ -3078,4 +3099,140 @@ fn active_theme_with_identity_tracks_generations_and_drops_on_disable_or_uninsta
     ws_b.shutdown();
     drop((ws_a, ws_b, hub));
     wait(|| resources.ledger.used(None, Resource::HostBytes) == 0);
+}
+
+#[test]
+fn catalog_diff_ignores_ready_runtime_telemetry_churn_and_flags_real_surface_mutations() {
+    use super::{catalog_sources_changed, catalog_status_changed};
+    use crate::hub::{PluginInfo, PluginStatus, RuntimeReason, RuntimeState};
+    use crate::installation::Installed;
+    use iris_api::v2::{Manifest, NetworkDeclaration, SourceEntrySummary};
+
+    let manifest: Arc<Manifest> = Arc::new(
+        serde_json::from_value(serde_json::json!({
+            "id": "community.feed",
+            "name": "Feed",
+            "version": "0.1.0",
+            "api_version": iris_api::PLUGIN_API_VERSION,
+            "protocol": 2,
+            "abi": 2,
+            "entry": "plugin.wasm",
+            "permissions": ["media_source"],
+            "sources": [{ "id": "recommend", "name": "Recommend" }]
+        }))
+        .expect("valid manifest"),
+    );
+    let installed = Installed {
+        plugin_id: "community.feed".into(),
+        installation_id: "inst_feed_01".into(),
+        digest: [7u8; 32],
+        object: "obj_feed_01".into(),
+        grants: BTreeSet::from([Capability::MediaSource]),
+        network: NetworkDeclaration::default(),
+        local_files: Vec::new(),
+        subtitle_transfer: None,
+        github: None,
+        commit_state: Default::default(),
+        previous_good: None,
+    };
+    let base = PluginInfo {
+        id: "community.feed".into(),
+        enabled: true,
+        status: PluginStatus::Ready,
+        runtime_state: RuntimeState::Running {
+            reasons: vec![
+                RuntimeReason::InFlightRequests(1),
+                RuntimeReason::BackgroundTasks(1),
+            ],
+        },
+        runtime_auto_paused: false,
+        installed: Some(installed),
+        manifest: Some(manifest),
+        workbench: None,
+        binding: None,
+        sources: None,
+        source_summaries: Default::default(),
+    };
+
+    // 1. Pure `Ready` request/task teardown & standby transitions do NOT dirty sources or status.
+    for state in [
+        RuntimeState::Running {
+            reasons: Vec::new(),
+        },
+        RuntimeState::Standby { since_ms: 12_345 },
+        RuntimeState::Running {
+            reasons: vec![RuntimeReason::InFlightRequests(2)],
+        },
+    ] {
+        let mut next = base.clone();
+        next.runtime_state = state;
+        assert!(!catalog_sources_changed(
+            std::slice::from_ref(&base),
+            std::slice::from_ref(&next)
+        ));
+        assert!(!catalog_status_changed(
+            std::slice::from_ref(&base),
+            std::slice::from_ref(&next)
+        ));
+    }
+
+    // 2. `source_summaries` update dirties `sources` without falsely marking `status_changed`.
+    let mut with_summary = base.clone();
+    with_summary.source_summaries.insert(
+        "recommend".into(),
+        vec![SourceEntrySummary {
+            entry_id: "bv1".into(),
+            display_name: "Clip".into(),
+            icon: None,
+        }],
+    );
+    assert!(catalog_sources_changed(
+        std::slice::from_ref(&base),
+        std::slice::from_ref(&with_summary)
+    ));
+    assert!(!catalog_status_changed(
+        std::slice::from_ref(&base),
+        std::slice::from_ref(&with_summary)
+    ));
+
+    // 3. `runtime_auto_paused` or non-ready fault counter increments mark `status_changed`.
+    let mut paused = base.clone();
+    paused.runtime_auto_paused = true;
+    assert!(catalog_status_changed(
+        std::slice::from_ref(&base),
+        std::slice::from_ref(&paused)
+    ));
+    assert!(!catalog_sources_changed(
+        std::slice::from_ref(&base),
+        std::slice::from_ref(&paused)
+    ));
+
+    let mut fault_1 = base.clone();
+    fault_1.status = PluginStatus::FaultSuspended;
+    fault_1.runtime_state = RuntimeState::FaultSuspended {
+        consecutive_init_failures: 1,
+        last_error: Some(-1),
+    };
+    let mut fault_2 = fault_1.clone();
+    fault_2.runtime_state = RuntimeState::FaultSuspended {
+        consecutive_init_failures: 2,
+        last_error: Some(-1),
+    };
+    assert!(catalog_status_changed(
+        std::slice::from_ref(&fault_1),
+        std::slice::from_ref(&fault_2)
+    ));
+
+    // 4. Standby eviction (`Ready -> Dormant`) marks both `status_changed` and `sources_changed`.
+    let mut dormant = base.clone();
+    dormant.status = PluginStatus::Dormant;
+    dormant.runtime_state = RuntimeState::Dormant;
+    assert!(catalog_status_changed(
+        std::slice::from_ref(&base),
+        std::slice::from_ref(&dormant)
+    ));
+    assert!(catalog_sources_changed(
+        std::slice::from_ref(&base),
+        std::slice::from_ref(&dormant)
+    ));
 }

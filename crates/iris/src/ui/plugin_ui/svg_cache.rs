@@ -581,8 +581,9 @@ mod tests {
         let video = Default::default();
         let photos = Default::default();
         let audio_cover = Default::default();
-        let mut retire =
-            |cache: &InlineSvgCache| window.take_retired(&video, &photos, cache, &audio_cover);
+        let mut retire = |cache: &InlineSvgCache| {
+            window.take_retired(&video, &photos, cache, &audio_cover, &audio_cover)
+        };
         // Evicted images must leave only this window, once, on its next frame.
         for i in 0..(MAX_INLINE_SVG_PER_PLUGIN + 4) {
             let svg =

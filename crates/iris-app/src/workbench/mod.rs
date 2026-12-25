@@ -709,6 +709,7 @@ impl WorkbenchController {
         if self.settings.window_frame != merged.window_frame
             || self.settings.dock_style != merged.dock_style
             || self.settings.timeline_visibility != merged.timeline_visibility
+            || self.settings.timeline_curve != merged.timeline_curve
             || self.settings.dock_precision_controls != merged.dock_precision_controls
             || self.settings.fit_window_to_video != merged.fit_window_to_video
             || self.settings.music_fit_window != merged.music_fit_window

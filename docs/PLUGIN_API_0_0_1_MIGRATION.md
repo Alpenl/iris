@@ -27,6 +27,14 @@
 
 升级到 Rust 包 `0.5.0` 时，检查直接构造 `UiThemeSpec`（新增 `fonts`、`direction`）、`WorkbenchSpec`（新增 `fonts`、`direction`）和 `ViewNode::Flow`（新增 `layout_direction`、`align`、`padding_start`、`padding_end`）的代码与单测。
 
+同一接口版本还新增以下可选能力：
+
+- `read_media_audio` 和操作 `ops::read_media_audio`：分段读取当前本地文件所选内置音轨的声音。
+- `read_local_files`、清单字段 `local_files` 和操作 `ops::read_local_file`：只读清单里逐个写明的本机文件。
+- 停靠面板可以在顶层放一个集合，长列表和富文本行不再只限侧栏。此时 `content` 订阅只需配合 `ui_dock_panel`。集合可用 `follow` 跟随一行，带动作的文字可用 `quiet` 去掉下划线。
+
+用到这些能力的插件将清单最低接口设为 `0.1.5`，其他插件无需改动。
+
 ## Rust 包 `0.4.0` 与清单接口 `0.1.4`
 
 协议与 ABI 保持 2。已安装的旧包按其声明的最低接口运行，不接收未订阅的新事件。需要本次能力的插件使用仓库内同版 `iris-api`、`iris-plugin-sdk`，发布前核实目标宿主确实提供该接口。已发布的 v0.0.60 不能加载要求 `0.1.3` 或 `0.1.4` 的包。清单只声明实际需要的最低接口版本：
@@ -41,7 +49,7 @@
 1. 将两个 Rust 包一起升到 `0.4.0`，检查 `Widget`、`ViewNode`、`HostEvent`、`HostCommand`、`Capability` 和任务枚举的穷举匹配。新增变体会影响源码兼容性，Cargo 的 `^0.2` 不会自动选中 `0.4.0`。直接构造 `Manifest` 的调用方填写 `dock_panels`，没有面板时传空向量。直接构造 `DockPanelSpec` 和 `Widget::Document` 时分别提供 `speech` 和 `markdown`，不用时填 `None`。JSON 可省略空面板列表。
 2. 提供内容面板时，将清单 API 提至 `0.1.3`，声明 Wasm 入口、`subscribe_events: ["content"]` 和实际使用的 `ui_sidebar` 或 `ui_modal`。处理 `CollectionRead` 与 `ContentAction`。用户选取的附件另需 `upload_selection`、`net_http`、网络范围及显式确认。升级后新权限要重新审核。
 3. 仅摆放 `content_panel` 的工作台也需要 `0.1.3`，可以是纯声明包。布局无法读取提供者的数据。原有 `component_use`、字幕翻译和媒体列表的版本与权限要求保持原样。
-4. 使用 `Document` 和停靠面板时将清单 API 提至 `0.1.4`，按需申请权限并显式订阅事件。仅声明弹窗表单也要提升最低版本。停靠面板不接收富文本、集合和 `TextArea`，这些内容放在侧栏、弹窗或内容面板。
+4. 使用 `Document` 和停靠面板时将清单 API 提至 `0.1.4`，按需申请权限并显式订阅事件。仅声明弹窗表单也要提升最低版本。停靠面板不接收 `TextArea` 和顶层富文本，这些内容放在侧栏、弹窗或内容面板。集合从 `0.1.5` 起可以放进停靠面板，富文本写在集合的行里。
 5. 普通播放命令按插件仲裁，需要单独仲裁某条规则时才用 `ApplyAutoRule` 指明规则 ID。
 
 ## Rust 包 `0.2.0` 与清单接口 `0.1.2`

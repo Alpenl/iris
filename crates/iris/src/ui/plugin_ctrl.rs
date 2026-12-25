@@ -192,10 +192,14 @@ impl WindowShell {
     /// Drains background plugin messages (`cx.spawn_in` wakeup), auto-focusing
     /// newly opened modals and repainting only when visible UI state changed.
     pub(super) fn poll_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prev_catalog_rev = self.plugins().catalog_revision();
         let (outcome, wb) = self.app.poll_plugins(Instant::now());
         self.apply_plugin_outcome(outcome, Some(window), cx);
         if wb.changed {
             self.apply_workbench_changes(wb, Some(window), cx);
+        }
+        if self.overlays.settings_open && self.plugins().catalog_revision() != prev_catalog_rev {
+            self.notify_ui(cx);
         }
         self.try_dispatch_pending_launch_action(Some(window), cx);
     }
@@ -374,9 +378,19 @@ impl WindowShell {
             self.sync_favorite_scan_handle();
             self.ensure_filmstrip_thumbnails(cx);
         }
-        // Revealing the playing row would undo the scroll that requested this page.
-        if d.catalog_changed && !d.catalog_pagination && self.catalog_ui.sidebar_kb_active {
-            self.sync_sidebar_kb_cursor(cx);
+        // Only initialize & center the keyboard cursor on the initial load of a freshly
+        // reset Browse view; pagination and passive background updates clamp in place
+        // without hijacking the user's scroll offset.
+        if d.catalog_changed && self.catalog_ui.sidebar_kb_active {
+            if Self::should_initial_sync_browse_kb_cursor(
+                self.app.sidebar_mode(),
+                d.catalog_pagination,
+                self.catalog_ui.dir_focus_index,
+            ) {
+                self.sync_sidebar_kb_cursor(cx);
+            } else {
+                self.clamp_sidebar_kb_cursor();
+            }
         }
         flags
     }

@@ -709,6 +709,7 @@ fn subtitle_transfer_exfiltration_firewall_and_local_only_delivery() {
             &archive,
             Approval {
                 digest: pkg.digest,
+                local_files: vec![],
                 grants: pkg.manifest.permissions.into_iter().collect(),
                 network: pkg.manifest.network,
                 subtitle_transfer,
@@ -828,6 +829,7 @@ fn subtitle_transfer_host_mediated_loopback_pinning_seek_tolerance_and_all_revoc
             &archive,
             Approval {
                 digest: pkg.digest,
+                local_files: vec![],
                 grants: pkg.manifest.permissions.into_iter().collect(),
                 network: pkg.manifest.network,
                 subtitle_transfer,

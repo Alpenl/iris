@@ -252,6 +252,11 @@ impl WindowSession {
         &self.catalog.plugins
     }
 
+    /// Monotonic `HubWorker` catalog snapshot revision last observed by [`Self::poll`].
+    pub fn catalog_revision(&self) -> u64 {
+        self.catalog.revision
+    }
+
     /// Constructs a privacy-filtered [`PlaybackSnapshot`] for the current window media generation.
     pub fn playback_snapshot(
         &self,
@@ -262,13 +267,17 @@ impl WindowSession {
     }
 
     /// Synchronizes the currently playing local file path across attached `FileExecutor`s.
-    pub fn set_current_local_file(&self, path: Option<PathBuf>) {
+    /// `audio_track` is the selected embedded track that plugins may read, if any.
+    pub fn set_current_local_file(&self, path: Option<PathBuf>, audio_track: Option<i64>) {
         let media = self.generation().media;
         for info in self.list() {
             if let Ok(access) = self.client.access(&info.id) {
-                let _ = access
-                    .files
-                    .set_current_path(media, access.generation, path.clone());
+                let _ = access.files.set_current_path(
+                    media,
+                    access.generation,
+                    path.clone(),
+                    audio_track,
+                );
             }
         }
     }
@@ -783,6 +792,10 @@ impl WindowSession {
                 .any(|p| p.status == PluginStatus::Ready);
         self.catalog_synced = true;
         if catalog.revision != self.catalog.revision || needs_initial_seed {
+            let sources_changed = needs_initial_seed
+                || catalog_sources_changed(&self.catalog.plugins, &catalog.plugins);
+            let status_changed = needs_initial_seed
+                || catalog_status_changed(&self.catalog.plugins, &catalog.plugins);
             let mut removed = Vec::new();
             for (id, slots) in &self.slots {
                 let current = catalog.plugins.iter().find(|p| p.id == *id);
@@ -823,12 +836,18 @@ impl WindowSession {
                     report.dirty.merge(DirtySlots::all());
                 }
             }
-            report.status_changed = true;
-            report.dirty.sources = true;
+            if status_changed {
+                report.status_changed = true;
+            }
+            if sources_changed {
+                report.dirty.sources = true;
+            }
             if self.sync_theme_generations(&catalog) {
                 report.dirty.theme = true;
             }
-            self.overrides.borrow_mut().take();
+            if status_changed || report.dirty.theme {
+                self.overrides.borrow_mut().take();
+            }
             self.catalog = catalog;
         }
         let current_generation = self.generation();
@@ -860,11 +879,18 @@ impl WindowSession {
                     .get_mut()
                     .apply(&self.client, &batch.binding, &batch.update, command)
                 {
+                    if let HostCommand::SetDockPanel {
+                        mount_id, widgets, ..
+                    } = command
+                    {
+                        state.adopt_panel(*mount_id, widgets, batch.update.generation);
+                    }
                     report.dirty.panels = true;
                     continue;
                 }
                 if self.content.receive(&batch.binding, command) {
                     report.dirty.sidebar = true;
+                    report.dirty.panels = true;
                     report.dirty.component = true;
                     continue;
                 }
@@ -1642,6 +1668,91 @@ impl Drop for WindowSession {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn opt_arc_ptr_eq<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn binding_same(a: &Option<Arc<Binding>>, b: &Option<Arc<Binding>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) && a.is_live() == b.is_live(),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn sources_snapshot_same(
+    a: &Option<Arc<super::hub::SourceSnapshot>>,
+    b: &Option<Arc<super::hub::SourceSnapshot>>,
+) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            Arc::ptr_eq(a, b) || (a.dynamic == b.dynamic && a.sources == b.sources)
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// While a `Ready` Wasm actor handles requests or enters idle standby, `RuntimeState`
+/// cycles through `Running { reasons }` and `Standby { since_ms }` without altering
+/// plugin availability, bindings, grants, or contributed surfaces.
+fn is_ready_runtime_telemetry_churn(
+    a: &super::hub::RuntimeState,
+    b: &super::hub::RuntimeState,
+) -> bool {
+    use super::hub::RuntimeState;
+    matches!(
+        (a, b),
+        (
+            RuntimeState::Running { .. } | RuntimeState::Standby { .. },
+            RuntimeState::Running { .. } | RuntimeState::Standby { .. }
+        )
+    )
+}
+
+fn plugin_sources_surface_same(a: &PluginInfo, b: &PluginInfo) -> bool {
+    a.id == b.id
+        && a.enabled == b.enabled
+        && a.status == b.status
+        && a.has_capability(Capability::MediaSource) == b.has_capability(Capability::MediaSource)
+        && opt_arc_ptr_eq(&a.manifest, &b.manifest)
+        && sources_snapshot_same(&a.sources, &b.sources)
+        && a.source_summaries == b.source_summaries
+}
+
+fn plugin_status_surface_same(a: &PluginInfo, b: &PluginInfo) -> bool {
+    a.id == b.id
+        && a.enabled == b.enabled
+        && a.status == b.status
+        && (a.runtime_state == b.runtime_state
+            || is_ready_runtime_telemetry_churn(&a.runtime_state, &b.runtime_state))
+        && a.runtime_auto_paused == b.runtime_auto_paused
+        && a.installed == b.installed
+        && opt_arc_ptr_eq(&a.manifest, &b.manifest)
+        && opt_arc_ptr_eq(&a.workbench, &b.workbench)
+        && binding_same(&a.binding, &b.binding)
+}
+
+fn catalog_sources_changed(prev: &[PluginInfo], next: &[PluginInfo]) -> bool {
+    prev.len() != next.len()
+        || prev
+            .iter()
+            .zip(next.iter())
+            .any(|(a, b)| !plugin_sources_surface_same(a, b))
+}
+
+fn catalog_status_changed(prev: &[PluginInfo], next: &[PluginInfo]) -> bool {
+    prev.len() != next.len()
+        || prev
+            .iter()
+            .zip(next.iter())
+            .any(|(a, b)| !plugin_status_surface_same(a, b))
 }
 
 #[cfg(test)]

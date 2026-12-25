@@ -76,6 +76,11 @@ pub(in crate::ui) fn render_panel_contents(
         let extra = if footer_group { children.pop() } else { None };
         children.extend(panels::documents::footer(model, doc, extra, cx));
     }
+    // A list scrolls itself and leaves the widgets around it in place.
+    let lists = m
+        .widgets
+        .iter()
+        .any(|w| matches!(w, iris_api::Widget::Collection { .. }));
     vstack(if primary.is_some() { 2. } else { 8. })
         .id(("panel-content", m.mount_id.0))
         .w_full()
@@ -83,7 +88,13 @@ pub(in crate::ui) fn render_panel_contents(
         .min_h_0()
         .px(px(10.))
         .py(px(if primary.is_some() { 4. } else { 10. }))
-        .overflow_y_scroll()
+        .map(|d| {
+            if lists {
+                d.overflow_hidden()
+            } else {
+                d.overflow_y_scroll()
+            }
+        })
         .children(children)
         .when(m.revision.0 == 0, |d| d.child("正在载入…"))
         .into_any_element()

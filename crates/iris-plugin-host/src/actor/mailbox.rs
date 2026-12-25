@@ -29,12 +29,14 @@ pub(super) fn is_context_scoped_task(role: Role, task: &Task) -> bool {
             | Task::StateList { .. }
             | Task::SecretRead { .. }
             | Task::SecretWrite { .. }
+            | Task::ReadLocalFile { .. }
             | Task::BeginAuth { .. }
             | Task::OpenAuth { .. }
     ) || (role == Role::Control
         && matches!(
             task,
             Task::OriginLookup { .. }
+                | Task::ReadMediaAudio { .. }
                 | Task::HttpStart { .. }
                 | Task::HttpRead { .. }
                 | Task::HttpWriteSelection { .. }

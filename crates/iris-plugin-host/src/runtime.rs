@@ -238,6 +238,11 @@ impl Control {
             network.clone(),
             storage.clone(),
             installed.grants.clone(),
+            crate::files::LocalFiles::new(
+                &installed.grants,
+                installed.local_files.clone(),
+                iris_base::fs_util::home_dir(),
+            ),
             setup.temporary_directory.join(&installed.installation_id),
             setup.resources.cleaner.queue(),
         )?);

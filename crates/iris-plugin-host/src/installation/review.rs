@@ -207,6 +207,7 @@ impl Review {
                 digest: self.digest,
                 grants,
                 network: self.manifest.network,
+                local_files: self.manifest.local_files,
                 subtitle_transfer,
                 previous,
             },

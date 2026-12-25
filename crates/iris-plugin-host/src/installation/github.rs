@@ -139,8 +139,9 @@ impl Installer {
         let escalation =
             Self::evaluate_upgrade_escalation(&prior, prior_manifest.as_ref(), &package.manifest)
                 .map_err(|err| (err, None))?;
-        let network_or_transfer_changed =
-            escalation.network_changed || escalation.subtitle_transfer_changed;
+        let access_changed = escalation.network_changed
+            || escalation.local_files_changed
+            || escalation.subtitle_transfer_changed;
 
         // Checking manually is not consent to retry a failed update.
         if suspended || escalation.requires_review() {
@@ -162,7 +163,7 @@ impl Installer {
                 plugin_id,
                 version,
                 new_permissions: escalation.new_permissions,
-                network_changed: network_or_transfer_changed,
+                network_changed: access_changed,
                 prior_manifest_unavailable: escalation.prior_manifest_unavailable,
                 review,
             });

@@ -514,7 +514,10 @@ pub(in crate::ui) fn render_panel(
             move |this, ev: &MouseDownEvent, w, cx| {
                 if ev.button == MouseButton::Left && !this.has_blocking_overlay() {
                     this.app.set_sidebar_mode(mode);
-                    this.catalog_ui.sidebar_kb_active = true;
+                    if mode == SidebarMode::Browse && this.catalog_ui.sidebar_kb_active {
+                        this.catalog_ui.sidebar_kb_active = false;
+                        this.notify_ui(cx);
+                    }
                     if !this.text_inputs.is_any_focused(w) {
                         this.focus.focus(w, cx);
                     }

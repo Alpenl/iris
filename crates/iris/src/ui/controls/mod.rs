@@ -49,8 +49,9 @@ pub(super) const fn dock_row_pad_x(compact: bool) -> f32 {
 }
 
 // The container and its non-shrinking ruler must reserve the same height.
-fn floating_timeline_height(scale: f32) -> f32 {
-    (20. * scale).round().max(20.)
+fn floating_timeline_height(scale: f32, curve: bool) -> f32 {
+    let base = 2. + timeline::timeline_hit_height(curve);
+    (base * scale).round().max(base)
 }
 
 pub(super) fn dock_sep(compact: bool, hide_dividers: bool, t: ThemeTokens) -> Div {
@@ -92,7 +93,7 @@ impl WindowShell {
             self.settings().timeline_visibility != iris_core::settings::TimelineVisibility::Never;
         match self.playback_view().kind() {
             Some(Kind::Video | Kind::Audio) if timeline_visible => {
-                base + floating_timeline_height(t.ui_scale)
+                base + floating_timeline_height(t.ui_scale, self.settings().timeline_curve)
             }
             Some(Kind::Photo) => base,
             None => 0.,
@@ -402,13 +403,15 @@ mod tests {
     #[test]
     fn floating_timeline_reserves_its_scaled_height_above_the_controls() {
         use iris_core::settings::UiSize;
-        for (size, height) in [
-            (UiSize::Small, 20.),
-            (UiSize::Standard, 22.),
-            (UiSize::Large, 25.),
-            (UiSize::XLarge, 28.),
+        for (size, plain, curve) in [
+            (UiSize::Small, 20., 34.),
+            (UiSize::Standard, 22., 37.),
+            (UiSize::Large, 25., 43.),
+            (UiSize::XLarge, 28., 48.),
         ] {
-            assert_eq!(super::floating_timeline_height(size.layout_scale()), height);
+            let scale = size.layout_scale();
+            assert_eq!(super::floating_timeline_height(scale, false), plain);
+            assert_eq!(super::floating_timeline_height(scale, true), curve);
         }
     }
 

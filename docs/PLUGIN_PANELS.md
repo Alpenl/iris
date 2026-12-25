@@ -46,6 +46,7 @@ python3 -B scripts/test-panel-windows.py
 
 - 每包最多声明四个面板。`id` 在包内唯一，`title` 为非空单行，最多 128 个 UTF-8 字节。`default_edge` 可用 `left`、`right`、`top`、`bottom`，省略时取右侧。一个播放器窗口最多同时挂载 16 个面板。
 - 面板要求 Wasm 入口、`ui_dock_panel` 和 `dock_panel` 订阅。只放普通控件可去掉 `text_area`。仅在侧栏使用文档时申请 `ui_sidebar` 并订阅 `text_area`，省略面板声明和相关权限。仅在弹窗使用表单时申请 `ui_modal` 即可。
+- 面板内容较长时，在顶层放一个 `ui::collection`，按需分页交付各行。清单 API 至少为 `0.1.5`，并订阅 `content`。集合上下的控件固定不动。读取和行内动作见[内容面板开发指南](PLUGIN_CONTENT.md#集合的读取与更新)。
 - 用户可从命令面板打开。插件也能在用户操作回合返回 `DockPanel::open("journal")`。再次打开会激活已有面板。`DockPanel::close(mount_id)` 发起关闭请求，仍受草稿保护。
 - 按 `HostEvent::Window` 的 `window` 隔离状态。收到 `DockPanelOpened` 后，用其中的 `mount_id` 构造控件树。每次替换整棵树都要递增树修订号，已关闭挂载的旧命令不能驱动新面板。
 

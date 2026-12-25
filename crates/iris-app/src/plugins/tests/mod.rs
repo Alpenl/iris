@@ -1969,6 +1969,34 @@ fn annotation_media_changed_detaches_cancelled_read_so_next_media_edit_succeeds(
 }
 
 #[test]
+fn plugins_cannot_read_private_or_external_audio() {
+    use super::queries::readable_audio_track;
+    use iris_core::player::{Track, TrackKind};
+    let mut player = support::FakePlayer::default();
+    player.state.tracks = vec![Track {
+        id: 2,
+        kind: TrackKind::Audio,
+        title: String::new(),
+        lang: String::new(),
+        codec: String::new(),
+        selected: true,
+        external: false,
+        external_path: None,
+        is_text_codec: false,
+    }];
+    let mut settings = iris_core::settings::Settings::default();
+    assert_eq!(readable_audio_track(&player, &settings), Some(2));
+    player.state.tracks[0].external = true;
+    assert_eq!(readable_audio_track(&player, &settings), None);
+    player.state.tracks[0].external = false;
+    player.share_identity = false;
+    assert_eq!(readable_audio_track(&player, &settings), None);
+    player.share_identity = true;
+    settings.privacy_mode = true;
+    assert_eq!(readable_audio_track(&player, &settings), None);
+}
+
+#[test]
 fn wasm_queue_indices_cannot_follow_a_reordered_row() {
     use crate::catalog::CatalogController;
     use crate::model::AppModel;
@@ -2084,4 +2112,75 @@ fn wasm_queue_indices_cannot_follow_a_reordered_row() {
         }
     }
     app.shutdown_plugins();
+}
+
+#[test]
+fn dirty_sources_preserves_active_plugin_catalog_unless_descriptor_or_availability_changes() {
+    let (_server, mut rig) = nas_fixture();
+    wait_until("sources registered", || {
+        let _ = rig.poll(Instant::now());
+        !rig.ctrl.media_sources().is_empty()
+    });
+    let now = Instant::now();
+    let (started, _) = rig.ctrl.browse_source(
+        &mut rig.active_source,
+        SourceBrowseParams {
+            plugin_id: "demo.nas",
+            source_id: "nas",
+            folder_id: None,
+            page: None,
+            query: None,
+        },
+        now,
+    );
+    assert!(started);
+    wait_until("initial source page", || {
+        let _ = rig.poll(Instant::now());
+        matches!(&rig.active_source, ActiveSource::Plugin(ps) if !ps.loading)
+    });
+
+    // 1. A `dirty.sources` report while the active plugin source descriptor is unchanged
+    //    must NOT falsely mark `domain.catalog_changed`.
+    let dirty = iris_plugin_host::DirtySlots {
+        sources: true,
+        ..Default::default()
+    };
+    let noop_out = rig.ctrl.apply_poll_report(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        iris_plugin_host::PollReport {
+            dirty,
+            ..Default::default()
+        },
+        now,
+    );
+    assert!(!noop_out.domain.catalog_changed);
+    assert!(!noop_out.domain.locations_reloaded);
+
+    // 2. When the active source's descriptor metadata actually drifted, `reconcile_active_source`
+    //    marks `domain.catalog_changed = true` and resyncs it.
+    if let ActiveSource::Plugin(ps) = &mut rig.active_source {
+        ps.source_name = "Stale Title".into();
+    }
+    let meta_out = rig.ctrl.apply_poll_report(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        iris_plugin_host::PollReport {
+            dirty,
+            ..Default::default()
+        },
+        now,
+    );
+    assert!(meta_out.domain.catalog_changed);
+    assert!(matches!(&rig.active_source, ActiveSource::Plugin(ps) if ps.source_name == "NAS"));
 }

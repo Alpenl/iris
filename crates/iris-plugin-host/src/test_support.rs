@@ -142,6 +142,7 @@ pub fn open_host_with_bundled_package(
             digest,
             grants: package.manifest.permissions.into_iter().collect(),
             network: package.manifest.network,
+            local_files: vec![],
             subtitle_transfer,
             previous: None,
         },

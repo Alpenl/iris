@@ -1045,7 +1045,7 @@ fn check_content_package(host: &PluginHost, manager: &mut WindowSession, pid: &s
     };
     wait(|| {
         poll(manager);
-        manager.collection(pid, list).is_some()
+        manager.collection(pid, None, list).is_some()
     });
     let open_notebook =
         |manager: &mut WindowSession| {
@@ -1077,17 +1077,19 @@ fn check_content_package(host: &PluginHost, manager: &mut WindowSession, pid: &s
     let read = |manager: &mut WindowSession, reason: CollectionReason, count: usize| {
         wait(|| {
             poll(manager);
-            manager.collection(pid, list).is_some_and(|v| match reason {
-                CollectionReason::After => v.after && v.needed.is_none(),
-                CollectionReason::Before => v.before && v.needed.is_none(),
-                _ => v.needed == Some(reason),
-            })
+            manager
+                .collection(pid, None, list)
+                .is_some_and(|v| match reason {
+                    CollectionReason::After => v.after && v.needed.is_none(),
+                    CollectionReason::Before => v.before && v.needed.is_none(),
+                    _ => v.needed == Some(reason),
+                })
         });
-        let view = manager.collection(pid, list).unwrap();
+        let view = manager.collection(pid, None, list).unwrap();
         assert!(manager.request_collection(pid, &view, reason, None));
         wait(|| {
             poll(manager);
-            manager.collection(pid, list).is_some_and(|v| {
+            manager.collection(pid, None, list).is_some_and(|v| {
                 assert!(v.failed.is_none(), "{name} read failed");
                 v.pending.is_none() && v.rows().len() == count
             })
@@ -1146,7 +1148,7 @@ fn check_content_package(host: &PluginHost, manager: &mut WindowSession, pid: &s
         })
     });
     read(manager, CollectionReason::Refresh, initial + 1);
-    let view = manager.collection(pid, list).unwrap();
+    let view = manager.collection(pid, None, list).unwrap();
     let added = view.rows().last().unwrap();
     assert!(added.widgets.iter().any(
         |widget| matches!(widget,Widget::RichText { content,.. } if match content {
@@ -1158,7 +1160,7 @@ fn check_content_package(host: &PluginHost, manager: &mut WindowSession, pid: &s
         // Cross the 256-row retention limit, request a discarded page, then
         // change sort order. The retired mount must not accept any more reads.
         for (action, first) in [("switch", 0), ("sort", 999)] {
-            let old = manager.collection(pid, list).unwrap();
+            let old = manager.collection(pid, None, list).unwrap();
             manager.send_user_event(
                 pid,
                 HostEvent::Action {
@@ -1176,12 +1178,12 @@ fn check_content_package(host: &PluginHost, manager: &mut WindowSession, pid: &s
             for page in 2..=12 {
                 read(manager, CollectionReason::After, (page * 24).min(256));
             }
-            let paged = manager.collection(pid, list).unwrap();
+            let paged = manager.collection(pid, None, list).unwrap();
             assert_eq!(paged.row(0).unwrap().key, key(32));
             assert_eq!(paged.row(255).unwrap().key, key(287));
             assert!(paged.before && paged.after);
             read(manager, CollectionReason::Before, 256);
-            let back = manager.collection(pid, list).unwrap();
+            let back = manager.collection(pid, None, list).unwrap();
             assert_eq!(back.row(0).unwrap().key, key(8));
             assert_eq!(back.row(255).unwrap().key, key(263));
             assert!(back.before && back.after);
@@ -1198,11 +1200,14 @@ fn check_content_package(host: &PluginHost, manager: &mut WindowSession, pid: &s
         reopened.activate_plugin(pid).unwrap();
         wait(|| {
             poll(&mut reopened);
-            reopened.collection(pid, list).is_some()
+            reopened.collection(pid, None, list).is_some()
         });
         open_notebook(&mut reopened);
         read(&mut reopened, CollectionReason::Initial, 1);
-        assert_eq!(reopened.collection(pid, list).unwrap().row(0), Some(added));
+        assert_eq!(
+            reopened.collection(pid, None, list).unwrap().row(0),
+            Some(added)
+        );
         reopened.shutdown();
     }
 }

@@ -1,4 +1,5 @@
-//! Scoped inert artifact staging and current-media hashing executor.
+//! Scoped inert artifact staging, current-media hashing and audio reading executor.
+mod audio;
 mod writer;
 use super::{Artifact, ArtifactCleaner, CleanerQueue, TempRoot, hash_media, identity::PinnedFile};
 use crate::{
@@ -35,6 +36,7 @@ struct State {
     artifacts: BTreeMap<Id, ArtifactEntry>,
     writers: BTreeMap<Id, writer::WriterEntry>,
     current: Option<(Id, Generation, CurrentFile)>,
+    audio: Option<audio::AudioSource>,
 }
 
 #[derive(Clone)]
@@ -84,6 +86,7 @@ impl FileExecutor {
                 artifacts: BTreeMap::new(),
                 writers: BTreeMap::new(),
                 current: None,
+                audio: None,
             }),
         }))
     }
@@ -125,6 +128,7 @@ impl FileExecutor {
         media: Id,
         generation: Generation,
         path: Option<PathBuf>,
+        audio_track: Option<i64>,
     ) -> Result<(), ErrorCode> {
         if !self.0.shared.capabilities.contains(&Capability::ReadState) {
             return Err(ErrorCode::Denied);
@@ -141,7 +145,12 @@ impl FileExecutor {
         if path.as_ref().is_some_and(|p| !p.is_absolute()) {
             return Err(ErrorCode::Denied);
         }
+        let replaced = audio::replace(&mut state.audio, media, path.as_ref(), audio_track);
         state.current = path.map(|p| (media, generation, CurrentFile::Path(p)));
+        drop(state);
+        if let Some(source) = replaced {
+            source.cancel();
+        }
         Ok(())
     }
 
@@ -279,6 +288,12 @@ impl Executor for FileExecutor {
                     ))
                 }))
             }
+            Task::ReadMediaAudio {
+                media,
+                track,
+                start_ms,
+                duration_ms,
+            } => self.read_audio(media, track, start_ms.0, duration_ms, activity, context),
             Task::ArtifactRead {
                 handle,
                 offset,
@@ -331,14 +346,17 @@ impl Executor for FileExecutor {
     }
 
     fn stop(&self) {
-        let (stop_cancel, writers) = {
+        let (stop_cancel, writers, audio) = {
             let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
             let stop_cancel = state.scope.stop();
             state.artifacts.clear();
             let writers = std::mem::take(&mut state.writers);
             state.current = None;
-            (stop_cancel, writers)
+            (stop_cancel, writers, state.audio.take())
         };
+        if let Some(source) = audio {
+            source.cancel();
+        }
         if let Some(cancel) = stop_cancel {
             cancel.cancel();
         }
@@ -348,20 +366,25 @@ impl Executor for FileExecutor {
     }
 
     fn generation_changed(&self, generation: Generation) {
-        let writers = {
+        let (writers, audio) = {
             let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
             state.scope.set_generation(generation);
             state.artifacts.clear();
             let writers = std::mem::take(&mut state.writers);
             // Preserve `current` local file path across seek-only advances so
             // `Task::HashCurrentMedia` remains available without re-registering.
+            let mut audio = None;
             if state.current.as_ref().is_some_and(|(_, cur_gen, _)| {
                 !EventScope::MediaScoped.matches(*cur_gen, generation)
             }) {
                 state.current = None;
+                audio = state.audio.take();
             }
-            writers
+            (writers, audio)
         };
+        if let Some(source) = audio {
+            source.cancel();
+        }
         for writer in writers.values() {
             writer.cancel.cancel();
         }

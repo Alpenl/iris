@@ -889,13 +889,18 @@ impl HostCommand {
                 grants.contains(&Capability::UiDockPanel) || grants.contains(&Capability::UiSidebar)
             }
             Self::ContentResult { .. } => {
-                grants.contains(&Capability::UiSidebar) || grants.contains(&Capability::UiModal)
+                grants.contains(&Capability::UiSidebar)
+                    || grants.contains(&Capability::UiModal)
+                    || grants.contains(&Capability::UiDockPanel)
             }
             Self::CollectionBatch { .. }
             | Self::CollectionChanged { .. }
-            | Self::CollectionError { .. }
-            | Self::SetSidebar { .. }
-            | Self::FocusSidebar { .. } => grants.contains(&Capability::UiSidebar),
+            | Self::CollectionError { .. } => {
+                grants.contains(&Capability::UiSidebar) || grants.contains(&Capability::UiDockPanel)
+            }
+            Self::SetSidebar { .. } | Self::FocusSidebar { .. } => {
+                grants.contains(&Capability::UiSidebar)
+            }
             Self::SetStatuses { .. } => grants.contains(&Capability::UiStatus),
             Self::SetOverlay { .. }
             | Self::SetTimedOverlay { .. }

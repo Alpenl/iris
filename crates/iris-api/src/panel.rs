@@ -231,6 +231,67 @@ mod tests {
         }
     }
     #[test]
+    fn media_audio_requires_its_api_version_entry_and_state() {
+        let base = json!({"id":"demo.test","name":"Test","version":"1","entry":"plugin.wasm","api_version":"0.1.5","protocol":2,"abi":2,
+ "permissions":["read_state","read_media_audio","net_http"]});
+        assert!(
+            from_value::<Manifest>(base.clone())
+                .unwrap()
+                .validate()
+                .is_ok()
+        );
+        for (key, value) in [
+            ("api_version", json!("0.1.4")),
+            ("entry", json!(null)),
+            ("permissions", json!(["read_media_audio"])),
+        ] {
+            let mut bad = base.clone();
+            bad[key] = value;
+            assert!(
+                from_value::<Manifest>(bad).unwrap().validate().is_err(),
+                "{key}"
+            );
+        }
+    }
+    #[test]
+    fn local_files_are_exact_home_paths_bound_to_their_permission() {
+        let base = json!({"id":"demo.test","name":"Test","version":"1","entry":"plugin.wasm","api_version":"0.1.5","protocol":2,"abi":2,
+ "permissions":["read_local_files"],"local_files":["~/.demo/auth.json"]});
+        let valid = |value| from_value::<Manifest>(value).unwrap().validate().is_ok();
+        assert!(valid(base.clone()));
+        for (key, value) in [
+            ("api_version", json!("0.1.4")),
+            ("entry", json!(null)),
+            ("permissions", json!([])),
+            ("local_files", json!([])),
+            ("local_files", json!(["~/a", "~/a"])),
+        ] {
+            let mut bad = base.clone();
+            bad[key] = value;
+            assert!(!valid(bad), "{key}");
+        }
+        for path in [
+            "/etc/passwd",
+            "~",
+            "~/",
+            "auth.json",
+            "~/../x",
+            "~/./x",
+            "~/a//b",
+            "~/a/",
+            "~/a/*",
+            "~/a\\b",
+            "~/C:x",
+            "~/a\nb",
+            "~/a. ",
+            "~/~root",
+        ] {
+            let mut bad = base.clone();
+            bad["local_files"] = json!([path]);
+            assert!(!valid(bad), "{path}");
+        }
+    }
+    #[test]
     fn strict_edits_and_document_modes() {
         let area = json!({"kind":"document","id":"body","label":"Body","content":{"kind":"editor","document_id":"a"}});
         let mut wrong = area.clone();

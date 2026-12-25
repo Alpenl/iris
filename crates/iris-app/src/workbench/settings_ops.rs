@@ -261,6 +261,7 @@ pub fn apply_appearance_reset_defaults(settings: &mut Settings) {
     settings.window_frame = WindowFrame::Standard;
     settings.dock_style = DockStyle::Standard;
     settings.timeline_visibility = iris_core::settings::TimelineVisibility::Auto;
+    settings.timeline_curve = true;
     settings.dock_precision_controls = false;
     settings.fit_window_to_video = FitWindowToVideoPreference::Off;
     settings.music_fit_window = false;
@@ -309,6 +310,16 @@ impl WorkbenchController {
             return WorkbenchDomainChanges::empty();
         }
         self.settings.timeline_visibility = visibility;
+        self.save_settings();
+        WorkbenchDomainChanges::layout()
+    }
+
+    /// Updates persisted `settings.timeline_curve`.
+    pub fn set_timeline_curve(&mut self, enabled: bool) -> WorkbenchDomainChanges {
+        if self.settings.timeline_curve == enabled {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.timeline_curve = enabled;
         self.save_settings();
         WorkbenchDomainChanges::layout()
     }
@@ -372,7 +383,7 @@ impl WorkbenchController {
     }
 
     /// Resets all appearance fields (`theme_id`, `window_frame`, `dock_style`,
-    /// `dock_precision_controls`, `fit_window_to_video`, `osd_anchor`, `always_on_top`,
+    /// `timeline_curve`, `dock_precision_controls`, `fit_window_to_video`, `osd_anchor`, `always_on_top`,
     /// `ui_size`, `ui_font`, `mono_font`)
     /// back to Graphite defaults, resets `active_preset` to `"default"`, and persists `settings.conf`.
     pub fn reset_appearance(&mut self) -> WorkbenchDomainChanges {

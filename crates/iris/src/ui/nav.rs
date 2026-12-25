@@ -559,6 +559,33 @@ impl WindowShell {
         self.sync_sidebar_kb_cursor(cx);
     }
 
+    /// Passive plugin catalog updates only initialize and center the directory cursor when
+    /// an async initial page (`!catalog_pagination`) populates a freshly reset Browse view
+    /// (`dir_focus_index.is_none()`); pagination and background refreshes clamp in place.
+    pub(in crate::ui) const fn should_initial_sync_browse_kb_cursor(
+        sidebar_mode: SidebarMode,
+        catalog_pagination: bool,
+        dir_focus_index: Option<usize>,
+    ) -> bool {
+        matches!(sidebar_mode, SidebarMode::Browse)
+            && !catalog_pagination
+            && dir_focus_index.is_none()
+    }
+
+    /// Clamps the active sidebar keyboard cursor in place without scrolling the viewport.
+    pub(in crate::ui) fn clamp_sidebar_kb_cursor(&mut self) {
+        match self.app.sidebar_mode() {
+            SidebarMode::Browse => {
+                let len = self.catalog().rows().len();
+                self.catalog_ui.dir_focus_index =
+                    ListCursor::clamp(self.catalog_ui.dir_focus_index, len);
+            }
+            SidebarMode::Playlist => {
+                self.clamp_playlist_focus();
+            }
+        }
+    }
+
     pub(in crate::ui) fn sync_sidebar_kb_cursor(&mut self, cx: &mut Context<Self>) {
         match self.app.sidebar_mode() {
             SidebarMode::Browse => {
@@ -986,5 +1013,31 @@ mod tests {
         assert!(is_settings_tab_shortcut_modifier(alt, false));
         assert!(!is_settings_tab_shortcut_modifier(cmd, false));
         assert!(!is_settings_tab_shortcut_modifier(ctrl_alt, false));
+    }
+
+    #[test]
+    fn passive_catalog_cursor_sync_only_scrolls_fresh_non_paginated_browse_views() {
+        use super::{SidebarMode, WindowShell};
+
+        assert!(WindowShell::should_initial_sync_browse_kb_cursor(
+            SidebarMode::Browse,
+            false,
+            None,
+        ));
+        assert!(!WindowShell::should_initial_sync_browse_kb_cursor(
+            SidebarMode::Browse,
+            true,
+            None,
+        ));
+        assert!(!WindowShell::should_initial_sync_browse_kb_cursor(
+            SidebarMode::Browse,
+            false,
+            Some(4),
+        ));
+        assert!(!WindowShell::should_initial_sync_browse_kb_cursor(
+            SidebarMode::Playlist,
+            false,
+            None,
+        ));
     }
 }

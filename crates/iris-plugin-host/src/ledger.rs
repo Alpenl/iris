@@ -34,10 +34,11 @@ pub(crate) enum Resource {
     OverlayCues,
     OverlayBytes,
     EnhancementTrack,
+    AudioDecode,
 }
 
 impl Resource {
-    const COUNT: usize = 21;
+    const COUNT: usize = 22;
 
     const fn index(self) -> usize {
         self as usize
@@ -66,6 +67,7 @@ impl Resource {
             18 => Self::OverlayCues,
             19 => Self::OverlayBytes,
             20 => Self::EnhancementTrack,
+            21 => Self::AudioDecode,
             _ => unreachable!(),
         }
     }
@@ -84,6 +86,7 @@ impl Resource {
         Self::Tcp,
         Self::StreamRead,
         Self::FileHash,
+        Self::AudioDecode,
         Self::Dns,
         Self::Auth,
         Self::PlaybackSession,
@@ -121,6 +124,7 @@ impl Resource {
             Self::Tcp => ("TCP 连接", "TCP Connections", false),
             Self::StreamRead => ("流读取", "Stream Reads", false),
             Self::FileHash => ("文件校验", "File Hashing", false),
+            Self::AudioDecode => ("声音解码", "Audio Decoding", false),
             Self::Dns => ("DNS 解析", "DNS Lookups", false),
             Self::Auth => ("认证回调", "Auth Callbacks", false),
             Self::PlaybackSession => ("播放会话", "Playback Sessions", false),
@@ -152,7 +156,7 @@ impl Resource {
                 budget::PLUGIN_SOCKET_PUMPS_PER_KIND_GLOBAL,
             ),
             Self::StreamRead => (8, 32),
-            Self::FileHash => (1, 2),
+            Self::FileHash | Self::AudioDecode => (1, 2),
             Self::TempBytes => (1 << 30, 4 << 30),
             Self::Dns => (
                 budget::PLUGIN_ORIGIN_DNS_PER_PLUGIN,

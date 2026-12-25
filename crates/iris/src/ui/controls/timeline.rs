@@ -1,12 +1,14 @@
 //! Scrubbable timeline: live stream indicator, buffered segment,
 //! chapter tick marks, and hover timestamp/chapter preview bubble.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, App, Context, Entity, HoverListenerMode, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, StatefulInteractiveElement, Styled,
-    StyledImage, Window, canvas, div, prelude::FluentBuilder, px, relative,
+    AnyElement, App, Bounds, ContentMask, Context, Corners, Entity, HoverListenerMode,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels,
+    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, point,
+    prelude::FluentBuilder, px, relative,
 };
 use iris_core::library::Kind;
 use iris_core::player::format_time;
@@ -15,6 +17,7 @@ use iris_core::store::{AnnotationEdit, TimeMarker};
 use super::super::WindowShell;
 use super::super::actions::{AddTimeMarker, NextTimeMarker, PrevTimeMarker};
 use super::super::kit::ellipsis_text;
+use super::super::timeline_curve::{CURVE_MAX_H, CurveSprites};
 use super::super::views::model_listener;
 use crate::theme::{SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 
@@ -22,6 +25,7 @@ use crate::theme::{SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 const PREVIEW_MAX_W: f32 = 160.;
 const PREVIEW_MAX_H: f32 = 90.;
 const TIMELINE_HIT_H: f32 = 18.;
+const TIMELINE_CURVE_HIT_H: f32 = 32.;
 const TIMELINE_MIN_W: f32 = 64.;
 const TRACK_REST_H: f32 = 4.;
 const TRACK_ACTIVE_H: f32 = 6.;
@@ -363,6 +367,7 @@ impl WindowShell {
 #[derive(Clone, Copy)]
 struct TimelineGeometry {
     hit_h: f32,
+    curve_bottom: f32,
     track: f32,
     track_top: f32,
     track_radius: Pixels,
@@ -372,24 +377,96 @@ struct TimelineGeometry {
     active: bool,
 }
 
-fn timeline_shell(id: &'static str) -> gpui::Stateful<gpui::Div> {
+/// Every seekable or live medium reserves the same height, with or without data.
+pub(super) const fn timeline_hit_height(curve: bool) -> f32 {
+    if curve {
+        TIMELINE_CURVE_HIT_H
+    } else {
+        TIMELINE_HIT_H
+    }
+}
+
+/// The curve only adds space on top: the track stays centered in the bottom strip,
+/// level with the time labels beside it.
+const fn track_center(curve: bool) -> f32 {
+    timeline_hit_height(curve) - TIMELINE_HIT_H * 0.5
+}
+
+fn render_curve(sprites: CurveSprites, pct: f32, geom: TimelineGeometry) -> AnyElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+                return;
+            }
+            let pct = pct.clamp(0., 1.);
+            let split = bounds.left() + bounds.size.width * pct;
+            if pct > 0. {
+                let mask = Some(ContentMask {
+                    bounds: Bounds::from_corners(
+                        point(bounds.left(), bounds.top()),
+                        point(split, bounds.bottom()),
+                    ),
+                });
+                window.with_content_mask(mask, |window| {
+                    let _ = window.paint_image(
+                        bounds,
+                        bounds,
+                        Corners::default(),
+                        Arc::clone(&sprites.played),
+                        0,
+                        false,
+                    );
+                });
+            }
+            if pct < 1. {
+                let mask = Some(ContentMask {
+                    bounds: Bounds::from_corners(
+                        point(split, bounds.top()),
+                        point(bounds.right(), bounds.bottom()),
+                    ),
+                });
+                window.with_content_mask(mask, |window| {
+                    let _ = window.paint_image(
+                        bounds,
+                        bounds,
+                        Corners::default(),
+                        Arc::clone(&sprites.rest),
+                        0,
+                        false,
+                    );
+                });
+            }
+        },
+    )
+    .absolute()
+    .left_0()
+    .w_full()
+    // Stays put while the track grows on hover.
+    .top(px(geom.curve_bottom - CURVE_MAX_H))
+    .h(px(CURVE_MAX_H))
+    .into_any_element()
+}
+
+fn timeline_shell(id: &'static str, hit_h: f32) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .relative()
         .flex_1()
         .min_w(px(TIMELINE_MIN_W))
-        .h(px(TIMELINE_HIT_H))
+        .h(px(hit_h))
 }
 
 fn render_live_timeline(
     slot: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<Pixels>>>>,
     track_radius: Pixels,
+    curve_enabled: bool,
     t: ThemeTokens,
 ) -> AnyElement {
-    let live_track_top = (TIMELINE_HIT_H - TRACK_REST_H) * 0.5;
+    let live_track_top = track_center(curve_enabled) - TRACK_REST_H * 0.5;
     let mut live_tint = t.accent;
     live_tint.a = 0.45;
-    timeline_shell("timeline-live")
+    timeline_shell("timeline-live", timeline_hit_height(curve_enabled))
         .child(
             canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
                 .absolute()
@@ -724,8 +801,10 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
     let slot = m.chrome.probes.progress_bounds.clone();
     let track_radius = pill_track_radius(t);
 
+    let curve_enabled = m.settings().timeline_curve;
+
     if state.is_live {
-        return render_live_timeline(slot, track_radius, t);
+        return render_live_timeline(slot, track_radius, curve_enabled, t);
     }
 
     let duration = state.duration;
@@ -739,9 +818,10 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
     let active = valid_dur && (m.chrome.scrub.timeline_hover || m.chrome.scrub.seeking);
     let track = if active { TRACK_ACTIVE_H } else { TRACK_REST_H };
     let geom = TimelineGeometry {
-        hit_h: TIMELINE_HIT_H,
+        hit_h: timeline_hit_height(curve_enabled),
+        curve_bottom: track_center(curve_enabled) - TRACK_REST_H * 0.5,
         track,
-        track_top: (TIMELINE_HIT_H - track) * 0.5,
+        track_top: track_center(curve_enabled) - track * 0.5,
         track_radius,
         track_w: m
             .chrome
@@ -774,17 +854,27 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
         })
         .flatten();
     let label = render_hover_preview_bubble(m, annotations, geom, t, cx);
+    let cursor_bottom = geom.track_top + geom.track + 2.;
+    let curve = (curve_enabled && valid_dur)
+        .then(|| m.timeline_curve.sprites())
+        .flatten()
+        .map(|sprites| render_curve(sprites, pct, geom));
+    // The hover line crosses the curve so a peak can be aimed at directly.
+    let cursor_top = if curve.is_some() {
+        geom.curve_bottom - CURVE_MAX_H
+    } else {
+        geom.track_top - 2.
+    };
     let plugin_ranges = super::super::plugin_runtime::timeline::plugin_timeline_ranges(
         model,
         duration,
-        geom.track_top,
         geom.track_top + geom.track,
         geom.hit_h,
         t,
         cx,
     );
 
-    timeline_shell("timeline")
+    timeline_shell("timeline", geom.hit_h)
         .when(valid_dur, |d| d.cursor_pointer())
         .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
         .on_hover(model_listener(model, |this, hovered: &bool, _, cx| {
@@ -829,6 +919,7 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
                 .inset_0()
                 .size_full(),
         )
+        .children(curve)
         .child(
             div()
                 .absolute()
@@ -870,10 +961,10 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
             d.child(
                 div()
                     .absolute()
-                    .top(px(geom.track_top - 2.))
+                    .top(px(cursor_top))
                     .left(px((hx - 1.).max(0.)))
                     .w(px(HOVER_CURSOR_W))
-                    .h(px(geom.track + 4.))
+                    .h(px(cursor_bottom - cursor_top))
                     .bg(t.text_muted),
             )
         })
@@ -889,9 +980,10 @@ mod tests {
     use iris_core::store::TimeMarker;
 
     use super::{
-        BubbleAlign, ab_tick_left_px, nearest_time_marker_label, pick_adjacent_marker,
-        pill_thumb_geometry, pill_track_radius, preview_card_size, timeline_bubble_layout,
-        timeline_ratios,
+        BubbleAlign, CURVE_MAX_H, TRACK_ACTIVE_H, TRACK_REST_H, ab_tick_left_px,
+        nearest_time_marker_label, pick_adjacent_marker, pill_thumb_geometry, pill_track_radius,
+        preview_card_size, timeline_bubble_layout, timeline_hit_height, timeline_ratios,
+        track_center,
     };
     use crate::theme::ThemeTokens;
 
@@ -910,6 +1002,15 @@ mod tests {
         assert_eq!(pill_track_radius(rounded), px(99.));
         assert_eq!(pill_thumb_geometry(rounded, false), (10., 10., px(99.)));
         assert_eq!(pill_thumb_geometry(rounded, true), (12., 12., px(99.)));
+    }
+
+    #[test]
+    fn curve_keeps_clear_of_the_track() {
+        for active in [TRACK_REST_H, TRACK_ACTIVE_H] {
+            assert!(track_center(true) + active * 0.5 + 4. <= timeline_hit_height(true));
+        }
+        assert!(track_center(true) - TRACK_REST_H * 0.5 - CURVE_MAX_H >= 0.);
+        assert_eq!(track_center(false), 9.);
     }
 
     #[test]
