@@ -164,6 +164,12 @@ def check_focus(session):
         state = interaction(session)
         check(state["pause_dispatches"] == count + offset and state["query_chars"] == 0, state)
     check(settings_window(session) == child, "player shortcuts dismissed Settings")
+    # A player-side reset removes the focused font field from the child's dispatch tree.
+    check(reply(session, f"settings-window key {MOD}-2") == "key true", "Appearance tab")
+    check(reply(session, "settings-window key tab") == "key true", "focus UI font")
+    check(reply(session, "settings-window key left") == "key true", "font field owns input")
+    key(session, "secondary-alt-shift-r")
+    check(reply(session, "settings-window key tab") == "key true", "refocus font after player reset")
     check(reply(session, "set_theme daylight") == "daylight ok", "set a non-default theme")
     check(session.query_ui_json()["theme_id"] == "daylight", "expected Daylight before reset")
     check(reply(session, "settings-window key secondary-alt-shift-r") == "key true",

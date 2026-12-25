@@ -143,13 +143,7 @@ impl WindowShell {
         .detach();
     }
 
-    pub(super) fn reset_appearance_from_settings(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // The reset clears settings fields but restores focus and geometry on the player.
-        self.blur_modal_form_focus(window, cx);
+    pub(super) fn reset_appearance_from_settings(&self, cx: &mut Context<Self>) {
         let player = self.window_handle;
         let shell = cx.weak_entity();
         cx.defer(move |cx| {
@@ -177,6 +171,16 @@ impl Render for SettingsWindow {
             return div().into_any_element();
         };
         let model: Entity<WindowShell> = root.read(cx).shell_entity();
+        // The player can clear a field or cancel recording from another window.
+        // GPUI routes keys past this view if the focused handle is no longer mounted.
+        let m = model.read(cx);
+        let inputs = &m.text_inputs;
+        if (inputs.form_focus.is_focused(window)
+            && (!inputs.form_belongs_here(window) || inputs.active_form_key.is_none()))
+            || (inputs.recorder_focus.is_focused(window) && m.overlays.recording_shortcut.is_none())
+        {
+            model.update(cx, |m, cx| m.reconcile_input_focus(window, cx));
+        }
         let m = model.read(cx);
         #[cfg(any(debug_assertions, feature = "devtools"))]
         m.chrome.probes.retry_settings.set(None);
@@ -221,7 +225,7 @@ impl Render for SettingsWindow {
             ))
             .on_action(model_listener(
                 &model,
-                |m, _: &actions::ResetAppearance, w, cx| m.reset_appearance_from_settings(w, cx),
+                |m, _: &actions::ResetAppearance, _, cx| m.reset_appearance_from_settings(cx),
             ))
             .on_key_down(model_listener(&model, WindowShell::handle_root_key_down))
             .on_mouse_down(

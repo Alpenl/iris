@@ -56,16 +56,8 @@ impl WindowShell {
             .reconcile_shortcut_edits(keymap_changed, |id| {
                 resolve_shortcut_target(&self.app, id).is_some()
             })
-            && let Some(settings) = self.settings_window
         {
-            // Recorder focus belongs to the settings window, even when the
-            // change arrived through the player from a sibling.
-            let shell = cx.weak_entity();
-            cx.defer(move |cx| {
-                let _ = settings.update(cx, |_, window, cx| {
-                    let _ = shell.update(cx, |this, cx| this.reconcile_input_focus(window, cx));
-                });
-            });
+            self.notify_ui(cx);
         }
     }
 
