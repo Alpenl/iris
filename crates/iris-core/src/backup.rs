@@ -218,7 +218,7 @@ pub fn export_profile_bundle(
     let exported_bookmarks = if selection.bookmarks {
         let list: Vec<PinnedBookmark> = bookmarks
             .iter()
-            .filter(|bm| bm.uri.may_share_identity())
+            .filter(|bm| bm.may_share_identity())
             .cloned()
             .collect();
         Some(validate_bookmarks(&list)?)
@@ -510,6 +510,46 @@ mod tests {
         assert_eq!(full_parsed.summary.preset_count, Some(0));
         assert_eq!(full_parsed.summary.section_count(), 4);
         assert_eq!(full_parsed.bookmarks.as_ref().unwrap()[0].id, "bm-1");
+    }
+
+    #[test]
+    fn backup_roundtrips_plugin_source_root_without_accepting_invalid_entries() {
+        let root = PinnedBookmark {
+            id: "bm-1".into(),
+            name: "NAS".into(),
+            uri: MediaUri::Plugin {
+                plugin_id: "iris.webdav".into(),
+                source_id: "home".into(),
+                entry_id: String::new(),
+            },
+            folder_id: None,
+        };
+        assert!(!root.uri.may_share_identity());
+        let bundle = export_profile_bundle(
+            "1",
+            BackupSelection {
+                bookmarks: true,
+                settings: false,
+                keymap: false,
+                presets: false,
+            },
+            &Settings::default(),
+            &Keymap::default(),
+            std::slice::from_ref(&root),
+            &[],
+        )
+        .unwrap();
+        let json = serialize_profile_bundle(&bundle).unwrap();
+        let parsed = inspect_backup_bundle(json.as_bytes()).unwrap();
+        assert_eq!(parsed.bookmarks, Some(vec![root]));
+        for invalid in [
+            "iris-plugin://iris.webdav/home",
+            "iris-plugin://iris.webdav/home/%ff",
+            "iris-plugin://iris.webdav//",
+        ] {
+            let bad = json.replace("iris-plugin://iris.webdav/home/", invalid);
+            assert!(inspect_backup_bundle(bad.as_bytes()).is_err(), "{invalid}");
+        }
     }
 
     #[test]

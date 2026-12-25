@@ -21,9 +21,45 @@ pub(crate) const MAX_LOCATIONS_BOOKMARKS: usize = 256;
 pub struct PinnedBookmark {
     pub id: String,
     pub name: String,
+    #[serde(deserialize_with = "deserialize_bookmark_uri")]
     pub uri: MediaUri,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_id: Option<String>,
+}
+
+fn deserialize_bookmark_uri<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<MediaUri, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    let uri = MediaUri::parse(&raw);
+    // MediaUri::parse also returns an empty entry for a missing or undecodable
+    // component. Only an explicitly encoded source root denotes that location.
+    if matches!(&uri, MediaUri::Plugin { entry_id, .. } if entry_id.is_empty())
+        && uri.to_uri_string() != raw
+    {
+        return Err(serde::de::Error::custom("invalid plugin bookmark URI"));
+    }
+    Ok(uri)
+}
+
+impl PinnedBookmark {
+    pub(crate) fn may_share_identity(&self) -> bool {
+        // A source root has no media entry. Both IDs still identify the
+        // location, and a subfolder must continue to supply a real entry.
+        match &self.uri {
+            MediaUri::Plugin {
+                plugin_id,
+                source_id,
+                entry_id,
+            } if entry_id.is_empty() => {
+                self.folder_id.is_none()
+                    && !plugin_id.is_empty()
+                    && !source_id.is_empty()
+                    && !self.uri.has_control_or_bidi()
+            }
+            uri => uri.may_share_identity(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -75,7 +111,7 @@ pub(crate) fn validate_and_normalize_bookmarks(
             || uri.len() > 8192
             || has_control_or_bidi(&uri)
             || bookmark.uri.has_control_or_bidi()
-            || (require_shareable_identity && !bookmark.uri.may_share_identity())
+            || (require_shareable_identity && !bookmark.may_share_identity())
         {
             return Err(format!(
                 "bookmark {id:?} URI is invalid, private, or contains disallowed characters"
