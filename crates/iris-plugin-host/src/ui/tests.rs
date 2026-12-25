@@ -2938,3 +2938,144 @@ fn advance_seek_preserves_active_stream_syncs_overlay_generation_and_cleans_pend
     drop((binding, session, ws, hub));
     wait(|| resources.ledger.used(None, Resource::HostBytes) == 0);
 }
+
+#[test]
+fn active_theme_with_identity_tracks_generations_and_drops_on_disable_or_uninstall() {
+    let dir = TestDir::new("theme-font-identity");
+    let resources = Resources::new().unwrap();
+    let mut installer = Installer::for_test_dir(&dir.0, resources.ledger.clone());
+    let real_ttf = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../Resources/Fonts/IBMPlexMono-Regular.ttf"),
+    )
+    .expect("bundled font fixture must exist");
+    let manifest = serde_json::json!({
+        "id": "test.font_theme",
+        "name": "Font Theme",
+        "version": "1.0.0",
+        "api_version": iris_api::PLUGIN_API_VERSION,
+        "protocol": 2,
+        "abi": 2,
+        "entry": null,
+        "permissions": ["ui_theme"],
+        "theme": {
+            "name": "Font Theme",
+            "direction": "rtl",
+            "fonts": { "mono": "assets/mono.ttf" }
+        }
+    });
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    zip.start_file("plugin.json", opts).unwrap();
+    zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+        .unwrap();
+    zip.start_file("assets/mono.ttf", opts).unwrap();
+    zip.write_all(&real_ttf).unwrap();
+    let zip_bytes = zip.finish().unwrap().into_inner();
+    let pkg = Package::from_zip(&zip_bytes, Provenance::User).unwrap();
+    installer
+        .install(
+            &zip_bytes,
+            Approval {
+                digest: pkg.digest,
+                grants: pkg.manifest.permissions.into_iter().collect(),
+                network: pkg.manifest.network,
+                subtitle_transfer: None,
+                previous: None,
+            },
+        )
+        .unwrap();
+
+    let hub = Hub::new(Config {
+        installer,
+        bootstrap: None,
+        disabled: BTreeSet::new(),
+        runtime: Setup {
+            resources: resources.clone(),
+            state_directory: dir.0.join("state"),
+            temporary_directory: dir.0.join("temp"),
+            vault: CredentialVault::in_memory(),
+            wake: Arc::new(|| {}),
+        },
+    })
+    .unwrap();
+    let (client_a, _wake_a) = hub.open_window(Generation::default(), None).unwrap();
+    let (client_b, _wake_b) = hub.open_window(Generation::default(), None).unwrap();
+    let mut ws_a = WindowSession::new(client_a, Some("test.font_theme".into()));
+    let mut ws_b = WindowSession::new(client_b, None);
+
+    wait(|| {
+        ws_a.poll();
+        ws_b.poll();
+        ws_a.active_theme_with_identity().is_some()
+    });
+
+    // Window A resolves scoped identity; Window B (Graphite) never sees plugin theme/fonts.
+    let first = ws_a.active_theme_with_identity().expect("active theme");
+    assert_eq!(first.plugin_id, "test.font_theme");
+    assert_eq!(first.content_digest, pkg.digest);
+    assert_eq!(first.spec.direction, Some(iris_api::LayoutDirection::Rtl));
+    assert_eq!(
+        first.spec.fonts.get("mono").map(String::as_str),
+        Some("assets/mono.ttf")
+    );
+    assert!(
+        ws_a.load_package_asset(
+            &first.installation_id,
+            first.content_digest,
+            "assets/mono.ttf"
+        )
+        .is_some()
+    );
+    assert!(ws_b.active_theme_with_identity().is_none());
+
+    // Disabling immediately drops active_theme_with_identity() (zero post-disable leak).
+    let _ = ws_a.set_enabled_with_snapshot("test.font_theme", false, Default::default());
+    wait(|| {
+        ws_a.poll();
+        ws_a.active_theme_with_identity().is_none()
+    });
+
+    // Re-enabling assigns a strictly newer generation -> fresh scoped internal family name!
+    let _ = ws_a.set_enabled_with_snapshot("test.font_theme", true, Default::default());
+    wait(|| {
+        ws_a.poll();
+        ws_a.active_theme_with_identity().is_some()
+    });
+    let second = ws_a.active_theme_with_identity().expect("re-enabled theme");
+    assert!(second.generation > first.generation);
+    assert_ne!(
+        iris_api::scoped_font_family_name(
+            &first.plugin_id,
+            &first.content_digest,
+            first.generation,
+            "mono"
+        ),
+        iris_api::scoped_font_family_name(
+            &second.plugin_id,
+            &second.content_digest,
+            second.generation,
+            "mono"
+        ),
+    );
+
+    // Uninstalling drops active_theme_with_identity() and invalidates package asset lookup.
+    let _ = ws_a.uninstall("test.font_theme", false);
+    wait(|| {
+        ws_a.poll();
+        ws_a.active_theme_with_identity().is_none()
+    });
+    assert!(
+        ws_a.load_package_asset(
+            &second.installation_id,
+            second.content_digest,
+            "assets/mono.ttf"
+        )
+        .is_none()
+    );
+
+    ws_a.shutdown();
+    ws_b.shutdown();
+    drop((ws_a, ws_b, hub));
+    wait(|| resources.ledger.used(None, Resource::HostBytes) == 0);
+}

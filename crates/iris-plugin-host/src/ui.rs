@@ -78,6 +78,18 @@ impl PollReport {
 
 type UiOverrides = Option<UiThemeSpec>;
 
+/// Active plugin theme paired with the owning installation identity and
+/// per-window reload generation so UI font registries isolate bundled font
+/// assets per `(plugin_id, installation_id, content_digest, generation, slot)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActivePluginTheme {
+    pub plugin_id: String,
+    pub installation_id: String,
+    pub content_digest: [u8; 32],
+    pub generation: u64,
+    pub spec: UiThemeSpec,
+}
+
 struct RegionUse {
     instance: Id,
     media: Id,
@@ -109,6 +121,8 @@ pub struct WindowSession {
     modal_order: u64,
     selected_theme: Option<String>,
     overrides: RefCell<Option<UiOverrides>>,
+    theme_generations: BTreeMap<String, (String, [u8; 32], usize, u64)>,
+    next_theme_generation: u64,
     active_stream: Mutex<Option<stream_gate::ActiveStream>>,
     enhance: enhance::EnhancementState,
 }
@@ -118,9 +132,9 @@ impl WindowSession {
         let catalog = client.catalog();
         let generation = client.generation();
         let subtitle_session_id = client.window_id();
-        Self {
+        let mut session = Self {
             client,
-            catalog,
+            catalog: catalog.clone(),
             catalog_synced: false,
             ready: BTreeSet::new(),
             panels: RefCell::default(),
@@ -135,9 +149,69 @@ impl WindowSession {
             modal_order: 0,
             selected_theme,
             overrides: RefCell::new(None),
+            theme_generations: BTreeMap::new(),
+            next_theme_generation: 1,
             active_stream: Mutex::new(None),
             enhance: enhance::EnhancementState::new(generation),
+        };
+        let _ = session.sync_theme_generations(&catalog);
+        session
+    }
+
+    fn sync_theme_generations(&mut self, catalog: &Catalog) -> bool {
+        let prev_selected = self
+            .selected_theme
+            .as_deref()
+            .and_then(|id| self.theme_generations.get(id).cloned());
+        let mut next = BTreeMap::new();
+        for info in &catalog.plugins {
+            if !self.is_info_available(info) {
+                continue;
+            }
+            let Some(installed) = info
+                .binding
+                .as_ref()
+                .filter(|b| b.is_live())
+                .map(|b| &b.installed)
+                .or(info.installed.as_ref())
+            else {
+                continue;
+            };
+            let binding_ptr = info
+                .binding
+                .as_ref()
+                .filter(|b| b.is_live())
+                .map_or(0usize, |b| Arc::as_ptr(b) as usize);
+            let generation = match self.theme_generations.get(&info.id) {
+                Some((prev_inst, prev_digest, prev_ptr, prev_gen))
+                    if *prev_inst == installed.installation_id
+                        && *prev_digest == installed.digest
+                        && *prev_ptr == binding_ptr =>
+                {
+                    *prev_gen
+                }
+                _ => {
+                    let g = self.next_theme_generation;
+                    self.next_theme_generation = self.next_theme_generation.saturating_add(1);
+                    g
+                }
+            };
+            next.insert(
+                info.id.clone(),
+                (
+                    installed.installation_id.clone(),
+                    installed.digest,
+                    binding_ptr,
+                    generation,
+                ),
+            );
         }
+        self.theme_generations = next;
+        let now_selected = self
+            .selected_theme
+            .as_deref()
+            .and_then(|id| self.theme_generations.get(id).cloned());
+        prev_selected != now_selected
     }
 
     pub fn is_connected(&self) -> bool {
@@ -751,6 +825,10 @@ impl WindowSession {
             }
             report.status_changed = true;
             report.dirty.sources = true;
+            if self.sync_theme_generations(&catalog) {
+                report.dirty.theme = true;
+            }
+            self.overrides.borrow_mut().take();
             self.catalog = catalog;
         }
         let current_generation = self.generation();
@@ -1525,6 +1603,38 @@ impl WindowSession {
         };
         *self.overrides.borrow_mut() = Some(value.clone());
         value
+    }
+
+    /// Returns the active plugin theme paired with its owning installation identity
+    /// and reload generation for per-window scoped font isolation.
+    pub fn active_theme_with_identity(&self) -> Option<ActivePluginTheme> {
+        let selected_id = self.selected_theme.as_deref()?;
+        let info = self
+            .catalog
+            .plugins
+            .iter()
+            .find(|p| p.id == selected_id && self.is_info_available(p))?;
+        if !info.has_ui_theme_grant() {
+            return None;
+        }
+        let installed = info
+            .binding
+            .as_ref()
+            .filter(|b| b.is_live())
+            .map(|b| &b.installed)
+            .or(info.installed.as_ref())?;
+        let spec = self.active_theme()?;
+        let generation = self
+            .theme_generations
+            .get(selected_id)
+            .map_or(0, |(_, _, _, g)| *g);
+        Some(ActivePluginTheme {
+            plugin_id: selected_id.to_owned(),
+            installation_id: installed.installation_id.clone(),
+            content_digest: installed.digest,
+            generation,
+            spec,
+        })
     }
 }
 

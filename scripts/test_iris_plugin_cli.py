@@ -1367,6 +1367,198 @@ class IrisPluginCliTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, needle):
                     iris_plugin.extract_archive_safely(arc, self.root / ("out-" + archive_name))
 
+    def test_api_0_1_5_font_and_rtl_manifest_validation_and_floor(self):
+        real_ttf = (REPO / "Resources/Fonts/IBMPlexMono-Regular.ttf").read_bytes()
+        pkg = self.root / "rtl-font-theme"
+        (pkg / "assets").mkdir(parents=True)
+        (pkg / "assets/mono.ttf").write_bytes(real_ttf)
+        manifest = {
+            "id": "vendor.rtl-font",
+            "name": "RTL Font Theme",
+            "version": "1.0.0",
+            "api_version": "0.1.5",
+            "protocol": 2,
+            "abi": 2,
+            "entry": None,
+            "permissions": ["ui_theme"],
+            "theme": {
+                "name": "RTL Font",
+                "direction": "rtl",
+                "fonts": {"mono": "assets/mono.ttf"},
+            },
+        }
+        (pkg / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+        iris_plugin.validate_manifest(manifest)
+        self.assertEqual(_canonical(pkg).status, iris_plugin.VERIFIED)
+
+        # Older API version (0.1.4) using theme.fonts or theme.direction is rejected.
+        old_api = json.loads(json.dumps(manifest))
+        old_api["api_version"] = "0.1.4"
+        with self.assertRaisesRegex(ValueError, "0.1.5"):
+            iris_plugin.validate_manifest(old_api)
+
+        # Reserved scoped prefix `irf-` in ui_font/mono_font is rejected.
+        spoof = json.loads(json.dumps(manifest))
+        spoof["theme"]["ui_font"] = "irf-u-0123456789abcdef012345"
+        with self.assertRaisesRegex(ValueError, "irf-"):
+            iris_plugin.validate_manifest(spoof)
+
+        # Invalid font slot or non-ttf/otf path is rejected.
+        bad_slot = json.loads(json.dumps(manifest))
+        bad_slot["theme"]["fonts"] = {"display": "assets/mono.ttf"}
+        with self.assertRaisesRegex(ValueError, "ui.*mono"):
+            iris_plugin.validate_manifest(bad_slot)
+
+        bad_ext = json.loads(json.dumps(manifest))
+        bad_ext["theme"]["fonts"] = {"mono": "assets/mono.woff2"}
+        with self.assertRaisesRegex(ValueError, r"\.ttf.*\.otf"):
+            iris_plugin.validate_manifest(bad_ext)
+
+        # Corrupt font bytes fail canonical validator cleanly.
+        (pkg / "assets/mono.ttf").write_bytes(b"ttcf\x00\x01\x00\x00not-a-single-font")
+        res = _canonical(pkg)
+        self.assertEqual(res.status, iris_plugin.REJECTED)
+        self.assertTrue(
+            any(d["code"] == "invalid_font_asset" for d in res.report["diagnostics"]),
+            res.report,
+        )
+
+    def test_watch_snapshot_debouncer_cycles_error_recovery_and_preview_watch(self):
+        proj = self.root / "watch-theme"
+        code, _, err = self._run_cli(
+            "init", str(proj), "--id", "vendor.watch-demo", "--name", "Watch Demo", "--template", "theme"
+        )
+        self.assertEqual(code, 0, err)
+        (proj / "assets").mkdir()
+        (proj / "assets/note.txt").write_text("v1\n", encoding="utf-8")
+        # Ignored artifacts under dist/, target/, .git/, and editor swap files must not affect snapshots.
+        (proj / "dist").mkdir()
+        (proj / "dist/ignored.irisplugin").write_bytes(b"zip")
+        (proj / "assets/.#swap.txt").write_text("swap", encoding="utf-8")
+        (proj / "assets/temp.swp").write_text("swap", encoding="utf-8")
+
+        snap1 = iris_plugin.snapshot_plugin_tree(proj)
+        self.assertIn("plugin.json", snap1)
+        self.assertIn("assets/note.txt", snap1)
+        self.assertNotIn("dist/ignored.irisplugin", snap1)
+        self.assertNotIn("assets/.#swap.txt", snap1)
+        self.assertNotIn("assets/temp.swp", snap1)
+        # Remove simulated editor swap files before running strict package collection.
+        (proj / "assets/.#swap.txt").unlink()
+        (proj / "assets/temp.swp").unlink()
+
+        # Debouncer coalesces rapid mutations and fires only after quiet period.
+        deb = iris_plugin.WatchDebouncer(snap1, debounce_s=0.3)
+        self.assertFalse(deb.observe(snap1, 1.0))
+        snap2 = {**snap1, "assets/note.txt": (snap1["assets/note.txt"][0] + 1, 5)}
+        self.assertFalse(deb.observe(snap2, 1.1))
+        snap3 = {**snap2, "assets/note.txt": (snap2["assets/note.txt"][0] + 1, 7)}
+        self.assertFalse(deb.observe(snap3, 1.25))  # resets quiet timer
+        self.assertFalse(deb.observe(snap3, 1.45))  # only 0.20s quiet so far
+        self.assertTrue(deb.observe(snap3, 1.56))   # >= 0.30s quiet -> fire once
+        self.assertFalse(deb.observe(snap3, 2.0))   # stays idle until next change
+
+        # `watch --once` runs canonical check + pack + live plugin_reload over IRIS_CONTROL.
+        sent_commands: list[tuple[str, str]] = []
+
+        def fake_send(command: str, endpoint: str, timeout: float) -> str:
+            sent_commands.append((command, endpoint))
+            return command
+
+        dev_dir = self.root / "watch-dev-stage"
+        out_dir = self.root / "watch-dist"
+        with patch.object(iris_plugin, "_send_control_command", side_effect=fake_send):
+            code, stdout, stderr = self._run_cli(
+                "watch",
+                str(proj),
+                "--out",
+                str(out_dir),
+                "--dev-dir",
+                str(dev_dir),
+                "--control",
+                "mock://control",
+                "--once",
+                "--require-verified",
+            )
+        self.assertEqual(code, 0, stderr)
+        rec = json.loads(stdout.strip())
+        self.assertTrue(rec["ok"])
+        self.assertEqual(rec["id"], "vendor.watch-demo")
+        self.assertEqual(rec["validation"], iris_plugin.VERIFIED)
+        self.assertTrue(rec["reloaded"])
+        self.assertEqual(len(sent_commands), 1)
+        self.assertEqual(sent_commands[0][1], "mock://control")
+        self.assertEqual(
+            sent_commands[0][0],
+            f"plugin_reload vendor.watch-demo {dev_dir.resolve()}",
+        )
+        self.assertTrue((out_dir / "vendor.watch-demo-v0.1.0.irisplugin").is_file())
+        self.assertTrue((dev_dir / "assets/note.txt").is_file())
+
+        # Watch loop recovers cleanly from a transient invalid edit and reloads on the next valid edit.
+        sent_commands.clear()
+        orig_manifest = (proj / "plugin.json").read_text(encoding="utf-8")
+        tick = {"t": 0.0, "step": 0}
+
+        def fake_sleep(dt: float) -> None:
+            tick["t"] += dt
+            tick["step"] += 1
+            if tick["step"] == 1:
+                # Introduce broken JSON edit
+                (proj / "plugin.json").write_text("{broken json", encoding="utf-8")
+            elif tick["step"] == 3:
+                # Fix manifest and bump version to 0.1.1
+                fixed = json.loads(orig_manifest)
+                fixed["version"] = "0.1.1"
+                (proj / "plugin.json").write_text(json.dumps(fixed), encoding="utf-8")
+
+        watch_ns = argparse.Namespace(
+            dir=proj,
+            plugin_id=None,
+            out=out_dir,
+            dev_dir=dev_dir,
+            debug=False,
+            no_build=True,
+            no_reload=False,
+            control="mock://control",
+            timeout=5.0,
+            interval=0.2,
+            debounce=0.1,
+            once=False,
+            skip_initial=True,
+            validator=None,
+            iris_bin=None,
+            no_verify=False,
+            require_verified=True,
+        )
+        with (
+            patch.object(iris_plugin, "_send_control_command", side_effect=fake_send),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            events = iris_plugin._watch_loop(
+                proj,
+                watch_ns,
+                control_endpoint="mock://control",
+                max_cycles=2,
+                sleep_fn=fake_sleep,
+                clock_fn=lambda: tick["t"],
+            )
+        self.assertEqual(len(events), 2)
+        self.assertFalse(events[0]["ok"])
+        self.assertTrue(events[1]["ok"])
+        self.assertEqual(events[1]["version"], "0.1.1")
+        self.assertEqual(len(sent_commands), 1)
+
+        # `preview --watch --dry-run` records watch: true cleanly.
+        code, stdout, stderr = self._run_cli(
+            "preview", str(proj), "--watch", "--dry-run", "--require-verified"
+        )
+        self.assertEqual(code, 0, stderr)
+        plan = json.loads(stdout)
+        self.assertTrue(plan["watch"])
+        self.assertEqual(plan["validation"], iris_plugin.VERIFIED)
+
 
 if __name__ == "__main__":
     unittest.main()

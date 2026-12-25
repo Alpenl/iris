@@ -58,9 +58,10 @@ pub use playback::{
     split_open_paths, track_label, video_eq_profile_label,
 };
 pub use plugins::{
-    ActiveCustomWorkbench, ActiveSource, ActiveStreamMeta, AuditCapabilityGroup, AuxiliaryAction,
-    ButtonMeaning, ButtonReleaseOutcome, CapabilityAuditEntry, CapabilityAuditGroup,
-    CatalogEntryKey, CatalogEntryTarget, CatalogGridWindow, CatalogHistorySnapshot,
+    ActiveCustomWorkbench, ActivePluginTheme, ActiveSource, ActiveStreamMeta, AuditCapabilityGroup,
+    AuxiliaryAction, ButtonMeaning, ButtonReleaseOutcome, CapabilityAuditEntry,
+    CapabilityAuditGroup, CatalogEntryKey, CatalogEntryTarget, CatalogGridWindow,
+    CatalogHistorySnapshot,
     CatalogPaginationError, CatalogVisit, CatalogVisitEntry, CatalogVisitManager, CoverRequest,
     DEFAULT_PLUGIN_REGISTRY_URL, DIAL_CONFIRM_TIMEOUT, DIAL_CONFIRM_TOLERANCE_SECS,
     DiagnosticSource, DialAdjustment, DialCancelReason, DialPendingConfirm, DialReleaseOutcome,

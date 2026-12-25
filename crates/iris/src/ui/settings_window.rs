@@ -1,9 +1,6 @@
 //! One native settings window per player. The player owns the session and settings.
 use super::{IrisWindow, WindowShell, actions, dialogs, settings, strings, views::model_listener};
-use crate::{
-    platform,
-    theme::{ThemeFonts, ThemeTokens},
-};
+use crate::{platform, theme::ThemeTokens};
 use gpui::{
     AppContext, Bounds, Context, Entity, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Render, Styled, TitlebarOptions, WeakEntity, Window, WindowBounds,
@@ -146,7 +143,7 @@ impl Render for SettingsWindow {
             .relative()
             .size_full()
             .bg(t.window_bg)
-            .font_family(ThemeFonts::of(cx).ui)
+            .font_family(m.window_theme_fonts().ui)
             .text_color(t.text)
             .key_context(super::build_root_key_context(
                 recording,

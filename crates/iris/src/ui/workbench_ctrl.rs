@@ -62,7 +62,8 @@ fn reconcile_sidebar_visibility_state(
 
 impl WindowShell {
     pub(super) fn sync_theme_tokens(&mut self, cx: &mut Context<Self>) {
-        let (theme_id, plugin_theme, scale) = self.app.select_active_theme();
+        let (theme_id, active_plugin_theme, scale) = self.app.select_active_theme_with_identity();
+        let plugin_theme = active_plugin_theme.as_ref().map(|active| &active.spec);
         self.refresh_cached_shell_config();
         // Never let a newly opening secondary window (before plugin replay) or a disconnected
         // 5th+ native-only window clobber sibling windows' active global plugin theme/icons
@@ -77,15 +78,50 @@ impl WindowShell {
         if preserve_peer_plugin_theme {
             return;
         }
-        let _ = crate::assets::set_theme_icon_overrides(plugin_theme.as_ref().map(|p| &p.icons));
-        let tokens = ThemeTokens::resolve_scaled(&theme_id, plugin_theme.as_ref(), scale);
-        let fonts = ThemeFonts::resolve(
+        let mut scoped_ui = None;
+        let mut scoped_mono = None;
+        if let Some(active) = &active_plugin_theme {
+            for (slot, asset_path) in &active.spec.fonts {
+                if let Some(bytes) = self.app.load_plugin_asset(
+                    &active.installation_id,
+                    active.content_digest,
+                    asset_path,
+                ) && let Some(family) = crate::theme::register_scoped_font(
+                    cx,
+                    &active.plugin_id,
+                    active.content_digest,
+                    active.generation,
+                    slot,
+                    &bytes,
+                ) {
+                    match slot.as_str() {
+                        "ui" => scoped_ui = Some(family),
+                        "mono" => scoped_mono = Some(family),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let _ = crate::assets::set_theme_icon_overrides(plugin_theme.map(|p| &p.icons));
+        let tokens = ThemeTokens::resolve_scaled(&theme_id, plugin_theme, scale);
+        // Per-window scoped fonts stay strictly on `WindowShell` so sibling windows
+        // and non-owning views can never observe another window/plugin's `irf-*` family.
+        let window_fonts = ThemeFonts::resolve_with_scoped(
             &self.settings().ui_font,
             &self.settings().mono_font,
-            plugin_theme.as_ref(),
+            plugin_theme,
+            scoped_ui,
+            scoped_mono,
+        );
+        self.window_theme_fonts = window_fonts;
+        self.sync_custom_workbench_fonts(cx);
+        let global_fonts = ThemeFonts::resolve(
+            &self.settings().ui_font,
+            &self.settings().mono_font,
+            plugin_theme,
         );
         cx.set_global(tokens);
-        cx.set_global(fonts);
+        cx.set_global(global_fonts);
     }
 
     /// Sibling windows and local changes use the same chrome and geometry rules.
@@ -512,6 +548,7 @@ impl WindowShell {
         self.overlays.focus = Default::default();
         self.trusted_modals.clear_all();
         self.workbench_assets = None;
+        self.window_workbench_fonts = None;
         self.workbench_ui.reset_on_exit();
         self.active_mut().set_hidden_for_workbench(false);
         self.clear_plugin_slider_drag();
@@ -579,6 +616,7 @@ impl WindowShell {
                 .remove_kind(super::workbench_view::TrustedModalKind::SubtitleTransfer);
         }
         self.workbench_assets = None;
+        self.window_workbench_fonts = None;
         self.workbench_ui.reset_on_exit();
         self.active_mut().set_hidden_for_workbench(false);
         self.clear_plugin_slider_drag();
@@ -657,7 +695,7 @@ impl WindowShell {
                         }
                     });
                 }
-                self.sync_custom_workbench_assets();
+                self.sync_custom_workbench_assets(cx);
                 // Window-local shell refresh only: NEVER mutate settings.window_frame
                 // and NEVER call `WindowManager::defer_workbench_sync`.
                 self.refresh_cached_shell_config();

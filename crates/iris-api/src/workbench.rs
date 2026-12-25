@@ -67,6 +67,70 @@ pub enum ThemeMode {
     Light,
 }
 
+/// Explicit structural layout direction for themes and declarative workbench containers.
+///
+/// Mirrors horizontal flow, start/end alignment, directional padding, and progress/slider
+/// direction without relaxing Unicode bidi-control rejection (`is_bidi_control`) on strings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutDirection {
+    #[default]
+    Ltr,
+    Rtl,
+}
+
+impl LayoutDirection {
+    pub const fn is_rtl(self) -> bool {
+        matches!(self, Self::Rtl)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ltr => "ltr",
+            Self::Rtl => "rtl",
+        }
+    }
+
+    /// Infers natural layout direction from a BCP-47 locale tag's language or script subtag.
+    pub fn from_locale_tag(tag: &str) -> Self {
+        let mut parts = tag.trim().split(['-', '_']).filter(|s| !s.is_empty());
+        let Some(lang) = parts.next() else {
+            return Self::Ltr;
+        };
+        let mut explicit_script_rtl = None;
+        for subtag in parts {
+            if subtag.len() == 4 && subtag.bytes().all(|b| b.is_ascii_alphabetic()) {
+                explicit_script_rtl = Some(
+                    subtag.eq_ignore_ascii_case("Arab")
+                        || subtag.eq_ignore_ascii_case("Hebr")
+                        || subtag.eq_ignore_ascii_case("Syrc")
+                        || subtag.eq_ignore_ascii_case("Thaa")
+                        || subtag.eq_ignore_ascii_case("Nkoo"),
+                );
+                break;
+            }
+        }
+        if let Some(is_rtl) = explicit_script_rtl {
+            return if is_rtl { Self::Rtl } else { Self::Ltr };
+        }
+        if lang.eq_ignore_ascii_case("ar")
+            || lang.eq_ignore_ascii_case("he")
+            || lang.eq_ignore_ascii_case("iw")
+            || lang.eq_ignore_ascii_case("fa")
+            || lang.eq_ignore_ascii_case("ur")
+            || lang.eq_ignore_ascii_case("yi")
+            || lang.eq_ignore_ascii_case("ps")
+            || lang.eq_ignore_ascii_case("sd")
+            || lang.eq_ignore_ascii_case("ug")
+            || lang.eq_ignore_ascii_case("dv")
+        {
+            Self::Rtl
+        } else {
+            Self::Ltr
+        }
+    }
+}
+
 /// Typed aspect-ratio mode for `HostCommand::SetAspect` and `PresetPlaybackSpec` (never raw mpv strings).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -184,6 +248,11 @@ pub struct UiThemeSpec {
     pub shell: Option<UiShellSpec>,
     pub ui_font: Option<String>,
     pub mono_font: Option<String>,
+    /// Optional packaged read-only font assets (`assets/*.ttf` / `assets/*.otf`)
+    /// keyed by slot (`"ui"` or `"mono"`), isolated per package/window (API `>= 0.1.5`).
+    pub fonts: BTreeMap<String, String>,
+    /// Optional structural layout direction (`"ltr"` | `"rtl"`, API `>= 0.1.5`).
+    pub direction: Option<LayoutDirection>,
     /// Safe static SVG icon overrides keyed by host icon name (e.g. `"play"`, `"pause"`).
     pub icons: BTreeMap<String, String>,
 }
@@ -199,6 +268,19 @@ pub fn validate_theme_spec(value: &UiThemeSpec) -> Result<(), &'static str> {
     }
     for font in [&value.ui_font, &value.mono_font].into_iter().flatten() {
         crate::manifest::validate_single_line(font, 128).map_err(|_| "invalid theme font")?;
+        if crate::font::is_reserved_scoped_font_family(font) {
+            return Err("theme font uses reserved internal scoped prefix");
+        }
+    }
+    if value.fonts.len() > crate::font::MAX_THEME_FONTS {
+        return Err("too many theme fonts");
+    }
+    for (slot, asset_path) in &value.fonts {
+        if !crate::font::is_valid_font_slot(slot)
+            || !crate::font::is_safe_font_asset_path(asset_path)
+        {
+            return Err("invalid theme font asset");
+        }
     }
     for color in [
         &value.window_bg,
@@ -988,5 +1070,95 @@ mod tests {
                 .is_err()
         );
         assert!(serde_json::from_str::<ModalStatus>(r#"{"text":"ok","extra":1}"#).is_err());
+    }
+
+    #[test]
+    fn theme_fonts_direction_and_reserved_prefix_are_strictly_validated() {
+        use super::LayoutDirection;
+
+        let spec: UiThemeSpec = serde_json::from_str(
+            r#"{
+                "name": "RTL Brand",
+                "mode": "dark",
+                "direction": "rtl",
+                "fonts": {
+                    "ui": "assets/fonts/brand.ttf",
+                    "mono": "assets/fonts/code.otf"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(spec.direction, Some(LayoutDirection::Rtl));
+        assert_eq!(spec.fonts.len(), 2);
+        assert!(spec.validate().is_ok());
+
+        // Legacy theme JSON omitting `fonts` and `direction` still decodes cleanly.
+        let legacy: UiThemeSpec = serde_json::from_str(r#"{"name":"Legacy"}"#).unwrap();
+        assert!(legacy.fonts.is_empty());
+        assert_eq!(legacy.direction, None);
+        assert!(legacy.validate().is_ok());
+
+        // Reserved scoped font prefix in string `ui_font` / `mono_font` is rejected.
+        let mut spoof = UiThemeSpec {
+            ui_font: Some("irf-u-0123456789abcdef012345".into()),
+            ..Default::default()
+        };
+        assert!(spoof.validate().is_err());
+        spoof.ui_font = None;
+        spoof.mono_font = Some("IRF-m-0123456789abcdef012345".into());
+        assert!(spoof.validate().is_err());
+
+        // Invalid font slot or unsafe font asset path is rejected.
+        let mut bad_slot = UiThemeSpec::default();
+        bad_slot
+            .fonts
+            .insert("display".into(), "assets/a.ttf".into());
+        assert!(bad_slot.validate().is_err());
+
+        let mut bad_ext = UiThemeSpec::default();
+        bad_ext.fonts.insert("ui".into(), "assets/a.woff2".into());
+        assert!(bad_ext.validate().is_err());
+
+        let mut traversal = UiThemeSpec::default();
+        traversal
+            .fonts
+            .insert("ui".into(), "assets/../evil.ttf".into());
+        assert!(traversal.validate().is_err());
+
+        // Bidi controls remain strictly rejected even when `direction` is `rtl`.
+        let rtl_bidi = UiThemeSpec {
+            name: Some("RTL\u{202E}Spoof".into()),
+            direction: Some(LayoutDirection::Rtl),
+            ..Default::default()
+        };
+        assert!(rtl_bidi.validate().is_err());
+
+        // Locale-based RTL inference.
+        assert_eq!(LayoutDirection::from_locale_tag("ar"), LayoutDirection::Rtl);
+        assert_eq!(
+            LayoutDirection::from_locale_tag("ar-SA"),
+            LayoutDirection::Rtl
+        );
+        assert_eq!(
+            LayoutDirection::from_locale_tag("he-IL"),
+            LayoutDirection::Rtl
+        );
+        assert_eq!(
+            LayoutDirection::from_locale_tag("fa-IR"),
+            LayoutDirection::Rtl
+        );
+        assert_eq!(
+            LayoutDirection::from_locale_tag("ug-Arab"),
+            LayoutDirection::Rtl
+        );
+        assert_eq!(
+            LayoutDirection::from_locale_tag("ug-Latn"),
+            LayoutDirection::Ltr
+        );
+        assert_eq!(
+            LayoutDirection::from_locale_tag("zh-Hans"),
+            LayoutDirection::Ltr
+        );
+        assert_eq!(LayoutDirection::from_locale_tag("en"), LayoutDirection::Ltr);
     }
 }

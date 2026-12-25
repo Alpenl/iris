@@ -1340,6 +1340,49 @@ impl WindowShell {
                     }
                 }
             }
+            #[cfg(feature = "devtools")]
+            "mock-panel" => {
+                let trimmed = arg.trim();
+                let mut err: Option<&str> = None;
+                match trimmed {
+                    "" | "state" => {}
+                    "open" => self.mock_scenario.panel_open = true,
+                    "close" => self.mock_scenario.panel_open = false,
+                    "toggle" => self.mock_scenario.panel_open = !self.mock_scenario.panel_open,
+                    "reset" => self.mock_scenario.reset_overrides(),
+                    _ => {
+                        if let Some(preset_name) = trimmed.strip_prefix("preset ") {
+                            if let Some(preset) =
+                                super::devtools_mock::MockScenarioPreset::parse(preset_name)
+                            {
+                                self.mock_scenario.apply_preset(preset);
+                            } else {
+                                err = Some("unknown preset");
+                            }
+                        } else if let Some(rest) = trimmed.strip_prefix("set ") {
+                            if let Some((k, v)) = rest.split_once(' ') {
+                                if let Err(msg) = self.mock_scenario.apply_set(k, v) {
+                                    err = Some(msg);
+                                }
+                            } else {
+                                err = Some("expected: mock-panel set <key> <value>");
+                            }
+                        } else {
+                            err = Some("unknown mock-panel subcommand");
+                        }
+                    }
+                }
+                self.notify_ui(cx);
+                if let Some(msg) = err {
+                    eprintln!("[iris/control] mock-panel error: {msg}");
+                } else {
+                    let diag = self.workbench_diag_summary(window);
+                    eprintln!(
+                        "[iris/control] mock-panel {}",
+                        self.mock_scenario.to_json(&diag)
+                    );
+                }
+            }
             "plugin_reload" => {
                 let mut it = arg.splitn(2, char::is_whitespace);
                 let plugin_id = it.next().unwrap_or("").trim();

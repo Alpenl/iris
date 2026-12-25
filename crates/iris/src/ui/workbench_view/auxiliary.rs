@@ -16,8 +16,8 @@ use gpui::{
 use iris_api::v2::Id;
 
 use super::super::IrisWindow;
-use super::{WorkbenchRenderCtx, layout};
-use crate::theme::{ThemeFonts, ThemeTokens};
+use super::{WorkbenchRenderCtx, bidi, layout};
+use crate::theme::ThemeTokens;
 
 /// Standalone GPUI window view rendering a custom workbench's declared auxiliary view
 /// strictly against its parent `IrisWindow`'s playback state.
@@ -80,8 +80,7 @@ impl Render for AuxiliaryWorkbenchWindow {
             window.focus(&self.focus, cx);
         }
         let shell_entity = parent_view.read(cx).shell_entity();
-        let t = ThemeTokens::of(cx);
-        let ui_font = ThemeFonts::of(cx).ui;
+        let base_t = ThemeTokens::of(cx);
         let vp_w = f32::from(window.viewport_size().width).max(160.0);
 
         let (still_open, loc, rctx) = {
@@ -93,14 +92,45 @@ impl Render for AuxiliaryWorkbenchWindow {
             };
             let is_open = wb.workbench_instance_id == self.workbench_id
                 && wb.auxiliary_open.contains(&self.target_id);
+            #[cfg(feature = "devtools")]
+            let (devtools_dir, devtools_locale, devtools_theme) = (
+                shell.mock_scenario.direction_override,
+                shell.mock_scenario.locale_override.as_deref(),
+                shell.mock_scenario.theme_override.as_deref(),
+            );
+            #[cfg(not(feature = "devtools"))]
+            let (devtools_dir, devtools_locale, devtools_theme) = (
+                None::<iris_api::LayoutDirection>,
+                None::<&str>,
+                None::<&str>,
+            );
+            let tokens = match devtools_theme {
+                Some(id) => ThemeTokens::resolve_scaled(id, None, shell.settings().ui_size),
+                None => base_t,
+            };
+            let active_locale = match devtools_locale {
+                Some(tag) => wb
+                    .bundle
+                    .resolve_locale_tag(Some(tag), &[])
+                    .unwrap_or_else(|| tag.to_owned()),
+                None => wb.active_locale.clone(),
+            };
+            let layout_direction = bidi::resolve_workbench_direction(
+                devtools_dir,
+                wb.spec.direction,
+                shell.app.active_plugin_theme_direction(),
+                &active_locale,
+            );
             let rctx = WorkbenchRenderCtx {
                 plugin_id: wb.plugin_id.clone(),
                 digest_hex: crate::assets::format_digest_hex(&wb.content_digest),
                 workbench_instance_id: wb.workbench_instance_id,
                 bundle: Arc::clone(&wb.bundle),
-                active_locale: wb.active_locale.clone(),
+                active_locale,
                 system_locale: crate::platform::system_locale_tag(),
-                tokens: t,
+                tokens,
+                fonts: shell.effective_workbench_fonts(),
+                layout_direction,
                 mount: None,
                 page_path: None,
                 page_id: None,
@@ -109,6 +139,8 @@ impl Render for AuxiliaryWorkbenchWindow {
             };
             (is_open, loc, rctx)
         };
+        let t = rctx.tokens;
+        let ui_font = rctx.fonts.ui.clone();
 
         if !still_open {
             window.remove_window();
@@ -172,12 +204,14 @@ impl Render for AuxiliaryWorkbenchWindow {
                 }
             }))
             .child(body)
-            .child(
-                div()
-                    .id("wb-aux-close-btn")
-                    .absolute()
-                    .top(px(8.))
-                    .right(px(8.))
+            .child({
+                let mut close_btn = div().id("wb-aux-close-btn").absolute().top(px(8.));
+                if rctx.layout_direction.is_rtl() {
+                    close_btn = close_btn.left(px(8.));
+                } else {
+                    close_btn = close_btn.right(px(8.));
+                }
+                close_btn
                     .px(px(6.))
                     .py(px(2.))
                     .rounded(t.radius_sm)
@@ -194,8 +228,8 @@ impl Render for AuxiliaryWorkbenchWindow {
                     .on_a11y_action(AccessibleAction::Click, |_, window, _| {
                         window.remove_window()
                     })
-                    .child("×"),
-            )
+                    .child("×")
+            })
             .into_any_element()
     }
 }

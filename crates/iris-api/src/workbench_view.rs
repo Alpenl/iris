@@ -14,14 +14,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::font::{MAX_THEME_FONTS, is_safe_font_asset_path, is_valid_font_slot};
 use crate::manifest::is_safe_asset_path;
-use crate::{Color, PresetWindowFrame, is_valid_hex_color, is_valid_id};
+use crate::{Color, LayoutDirection, PresetWindowFrame, is_valid_hex_color, is_valid_id};
 
 pub use geometry::{ArcDragSample, ArcEdge, ArcSpec, GridMetrics};
 pub use schema::{
-    ButtonShape, ComponentFormat, ComponentPresentation, DecorClock, DecorNode, FlowDirection,
-    ImageBindSpec, RangeShape, TextFormat, TextSpec, ViewAction, ViewBinding, ViewNode,
-    WorkbenchViewDoc, validate_decor_nodes,
+    ButtonShape, ComponentFormat, ComponentPresentation, DecorClock, DecorNode, FlowAlign,
+    FlowDirection, ImageBindSpec, RangeShape, TextFormat, TextSpec, ViewAction, ViewBinding,
+    ViewNode, WorkbenchViewDoc, validate_decor_nodes,
 };
 pub use validate::{
     ComponentContract, ComponentField, ComponentOperation, DerivedWorkbenchScope,
@@ -77,6 +78,13 @@ pub struct WorkbenchSpec {
     pub window: Option<WorkbenchWindowSpec>,
     #[serde(default)]
     pub icons: BTreeMap<String, String>,
+    /// Optional read-only bundled font assets (`assets/*.ttf` / `assets/*.otf`) keyed by
+    /// slot (`"ui"` or `"mono"`), isolated per package/window (API `>= 0.1.5`).
+    #[serde(default)]
+    pub fonts: BTreeMap<String, String>,
+    /// Optional default structural layout direction (`"ltr"` | `"rtl"`, API `>= 0.1.5`).
+    #[serde(default)]
+    pub direction: Option<LayoutDirection>,
     #[serde(default)]
     pub auxiliary: Vec<AuxiliaryWindowSpec>,
 }
@@ -98,6 +106,14 @@ impl WorkbenchSpec {
         for (icon_id, asset_path) in &self.icons {
             if !is_valid_id(icon_id) || !is_safe_asset_path(asset_path, ".svg") {
                 return Err("invalid workbench icon declaration");
+            }
+        }
+        if self.fonts.len() > MAX_THEME_FONTS {
+            return Err("too many workbench fonts");
+        }
+        for (slot, asset_path) in &self.fonts {
+            if !is_valid_font_slot(slot) || !is_safe_font_asset_path(asset_path) {
+                return Err("invalid workbench font declaration");
             }
         }
         if self.auxiliary.len() > WORKBENCH_MAX_AUXILIARY_WINDOWS {

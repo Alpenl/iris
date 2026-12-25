@@ -373,9 +373,13 @@ fn validator_catches_all_contract_violations() {
     let aux_bad = ViewNode::Flow {
         id: None,
         direction: FlowDirection::Column,
+        layout_direction: None,
+        align: None,
         compact_below: None,
         gap: None,
         padding: None,
+        padding_start: None,
+        padding_end: None,
         background: None,
         children: vec![
             ViewNode::Viewport { id: "vp".into() },
@@ -405,9 +409,13 @@ fn validator_catches_all_contract_violations() {
         children: vec![ViewNode::Flow {
             id: Some("p1".into()),
             direction: FlowDirection::Column,
+            layout_direction: None,
+            align: None,
             compact_below: None,
             gap: None,
             padding: None,
+            padding_start: None,
+            padding_end: None,
             background: None,
             children: vec![
                 ViewNode::Viewport { id: "vp1".into() },
@@ -512,9 +520,13 @@ fn validator_catches_all_contract_violations() {
         deep = ViewNode::Flow {
             id: None,
             direction: FlowDirection::Column,
+            layout_direction: None,
+            align: None,
             compact_below: None,
             gap: None,
             padding: None,
+            padding_start: None,
+            padding_end: None,
             background: None,
             children: vec![deep],
         };
@@ -525,9 +537,13 @@ fn validator_catches_all_contract_violations() {
     let many = ViewNode::Flow {
         id: None,
         direction: FlowDirection::Column,
+        layout_direction: None,
+        align: None,
         compact_below: None,
         gap: None,
         padding: None,
+        padding_start: None,
+        padding_end: None,
         background: None,
         children: (0..520)
             .map(|_| ViewNode::Line {
@@ -638,18 +654,26 @@ fn decor_clock_ccw_arc_asset_paths_and_simultaneous_viewport_rules() {
             ViewNode::Flow {
                 id: Some("a".into()),
                 direction: FlowDirection::Column,
+                layout_direction: None,
+                align: None,
                 compact_below: None,
                 gap: None,
                 padding: None,
+                padding_start: None,
+                padding_end: None,
                 background: None,
                 children: vec![ViewNode::Viewport { id: "vp_a".into() }],
             },
             ViewNode::Flow {
                 id: Some("b".into()),
                 direction: FlowDirection::Column,
+                layout_direction: None,
+                align: None,
                 compact_below: None,
                 gap: None,
                 padding: None,
+                padding_start: None,
+                padding_end: None,
                 background: None,
                 children: vec![ViewNode::Viewport { id: "vp_b".into() }],
             },
@@ -660,9 +684,13 @@ fn decor_clock_ccw_arc_asset_paths_and_simultaneous_viewport_rules() {
     let outer_plus_inner = ViewNode::Flow {
         id: None,
         direction: FlowDirection::Column,
+        layout_direction: None,
+        align: None,
         compact_below: None,
         gap: None,
         padding: None,
+        padding_start: None,
+        padding_end: None,
         background: None,
         children: vec![
             ViewNode::Viewport {
@@ -703,9 +731,13 @@ fn validator_forbids_slot_in_auxiliary_and_recursive_region_or_template_nesting(
     let aux_slot = ViewNode::Flow {
         id: None,
         direction: FlowDirection::Column,
+        layout_direction: None,
+        align: None,
         compact_below: None,
         gap: None,
         padding: None,
+        padding_start: None,
+        padding_end: None,
         background: None,
         children: vec![ViewNode::Slot {
             id: "nested_slot".into(),
@@ -732,9 +764,13 @@ fn validator_forbids_slot_in_auxiliary_and_recursive_region_or_template_nesting(
             ViewNode::Flow {
                 id: None,
                 direction: FlowDirection::Row,
+                layout_direction: None,
+                align: None,
                 compact_below: None,
                 gap: None,
                 padding: None,
+                padding_start: None,
+                padding_end: None,
                 background: None,
                 children: Vec::new(),
             },
@@ -808,9 +844,13 @@ fn validator_forbids_slot_in_auxiliary_and_recursive_region_or_template_nesting(
         item: Box::new(ViewNode::Flow {
             id: None,
             direction: FlowDirection::Column,
+            layout_direction: None,
+            align: None,
             compact_below: None,
             gap: None,
             padding: None,
+            padding_start: None,
+            padding_end: None,
             background: None,
             children: vec![
                 ViewNode::List {
@@ -861,9 +901,13 @@ fn validator_forbids_slot_in_auxiliary_and_recursive_region_or_template_nesting(
         item: Box::new(ViewNode::Flow {
             id: None,
             direction: FlowDirection::Row,
+            layout_direction: None,
+            align: None,
             compact_below: None,
             gap: Some(6.0),
             padding: None,
+            padding_start: None,
+            padding_end: None,
             background: None,
             children: vec![leaf_btn("ok_btn")],
         }),
@@ -1395,4 +1439,57 @@ fn content_panel_is_single_and_only_in_the_main_layout() {
         r#"{"kind":"flow","direction":"row","children":[{"kind":"content_panel","id":"a"},{"kind":"content_panel","id":"b"}]}"#,
     );
     assert!(validate_workbench_view("view", &pair, &context).is_err());
+}
+
+#[test]
+fn rtl_layout_fields_require_api_0_1_5_and_preserve_bidi_control_rejection() {
+    let raw = r#"{
+        "kind": "flow",
+        "id": "rtl_bar",
+        "direction": "row",
+        "layout_direction": "rtl",
+        "align": "start",
+        "padding": 8.0,
+        "padding_start": 16.0,
+        "padding_end": 4.0,
+        "children": [
+            {"kind": "text", "id": "arabic_title", "value": "مشغل وسائط متكامل مع دعم التخطيط من اليمين إلى اليسار"}
+        ]
+    }"#;
+    let doc: WorkbenchViewDoc = assert_decode_exact(raw);
+    let ctx = WorkbenchValidationContext::default();
+
+    for old in [None, Some("0.0.3"), Some("0.1.3"), Some("0.1.4")] {
+        let errs = doc
+            .validate_for_api("assets/rtl.json", &ctx, old)
+            .unwrap_err();
+        assert_eq!(errs[0].code, "workbench_ext_api_version");
+    }
+    let scope = doc
+        .validate_for_api("assets/rtl.json", &ctx, Some("0.1.5"))
+        .expect("API 0.1.5 accepts RTL layout extensions");
+    assert!(scope.uses_workbench_ext);
+
+    // Negative directional padding is rejected.
+    let bad_pad: WorkbenchViewDoc = assert_decode_exact(
+        r#"{"kind":"flow","direction":"row","padding_start":-2.0,"children":[]}"#,
+    );
+    assert!(bad_pad.validate("assets/rtl.json", &ctx).is_err());
+
+    // Anti-spoofing red line: bidi control characters MUST STILL be rejected even in RTL flows!
+    for ch in ['\u{202E}', '\u{2066}', '\u{2067}', '\u{200F}', '\u{061C}'] {
+        let spoof_json = format!(
+            r#"{{"kind":"flow","direction":"row","layout_direction":"rtl","children":[{{"kind":"text","value":"ok{}spoof"}}]}}"#,
+            ch
+        );
+        let spoof: WorkbenchViewDoc = serde_json::from_str(&spoof_json).unwrap();
+        let errs = spoof
+            .validate_for_api("assets/spoof.json", &ctx, Some("0.1.5"))
+            .unwrap_err();
+        assert!(
+            errs.iter().any(|d| d.code == "invalid_text_value"),
+            "expected bidi control U+{:04X} rejection, got {errs:?}",
+            ch as u32
+        );
+    }
 }

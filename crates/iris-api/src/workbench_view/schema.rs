@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::Color;
+use crate::{Color, LayoutDirection};
 
 use super::{
     ArcSpec, DerivedWorkbenchScope, MAX_CANVAS_EXTENT, MAX_STROKE_WIDTH, WORKBENCH_MAX_DECOR_NODES,
@@ -17,6 +17,16 @@ pub enum FlowDirection {
     Row,
     #[default]
     Column,
+}
+
+/// Logical alignment along a container's inline axis (mirrored automatically in RTL).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowAlign {
+    #[default]
+    Start,
+    Center,
+    End,
 }
 
 /// Host-formatted readout style for `ViewNode::Text`.
@@ -533,19 +543,26 @@ impl WorkbenchViewDoc {
         ctx: &WorkbenchValidationContext,
         api_version: Option<&str>,
     ) -> Result<DerivedWorkbenchScope, Vec<WorkbenchDiagnostic>> {
-        use crate::PLAYBACK_API;
+        use crate::{PLAYBACK_API, WORKBENCH_EXT_API};
         let scope = self.validate(file, ctx)?;
-        if scope.requires_extended_playback()
-            && api_version
-                .and_then(crate::ApiVersion::parse)
-                .is_none_or(|v| v < PLAYBACK_API)
-        {
+        let parsed = api_version.and_then(crate::ApiVersion::parse);
+        if scope.requires_extended_playback() && parsed.is_none_or(|v| v < PLAYBACK_API) {
             return Err(vec![WorkbenchDiagnostic {
                 file: file.to_owned(),
                 path: "root".into(),
                 code: "playback_api_version",
                 message: format!(
                     "extended playback bindings and actions require api_version >= {PLAYBACK_API}"
+                ),
+            }]);
+        }
+        if scope.uses_workbench_ext && parsed.is_none_or(|v| v < WORKBENCH_EXT_API) {
+            return Err(vec![WorkbenchDiagnostic {
+                file: file.to_owned(),
+                path: "root".into(),
+                code: "workbench_ext_api_version",
+                message: format!(
+                    "RTL layout direction, logical alignment, and directional padding require api_version >= {WORKBENCH_EXT_API}"
                 ),
             }]);
         }
@@ -578,11 +595,19 @@ pub enum ViewNode {
         #[serde(default)]
         direction: FlowDirection,
         #[serde(default)]
+        layout_direction: Option<LayoutDirection>,
+        #[serde(default)]
+        align: Option<FlowAlign>,
+        #[serde(default)]
         compact_below: Option<f32>,
         #[serde(default)]
         gap: Option<f32>,
         #[serde(default)]
         padding: Option<f32>,
+        #[serde(default)]
+        padding_start: Option<f32>,
+        #[serde(default)]
+        padding_end: Option<f32>,
         #[serde(default)]
         background: Option<Color>,
         #[serde(default)]
