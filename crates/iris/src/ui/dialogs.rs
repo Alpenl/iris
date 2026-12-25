@@ -27,10 +27,7 @@ use super::kit::text_field::{
 };
 use super::kit::{badge_pill, ellipsis_text, hstack};
 use super::plugin_runtime::annotations::{COLOR_LABELS, color_label_opt_name};
-use super::state::{
-    AppearanceView, BuiltinDialog, PortableImportPromptMode, SettingsTab, dialog_keys,
-    settings_keys,
-};
+use super::state::{BuiltinDialog, PortableImportPromptMode, dialog_keys, settings_keys};
 use super::strings::presets as p_str;
 use super::strings::settings::backup as s_bk;
 use super::views::model_listener;
@@ -199,6 +196,13 @@ impl WindowShell {
         self.dismiss_builtin_dialog_only(window, cx);
     }
 
+    fn builtin_dialog_for(&self, window: &Window) -> Option<&BuiltinDialog> {
+        self.overlays
+            .dialog
+            .as_ref()
+            .filter(|_| self.overlays.dialog_in_settings == self.is_settings_window(window))
+    }
+
     pub(super) fn cycle_form_field(
         &mut self,
         reverse: bool,
@@ -211,26 +215,24 @@ impl WindowShell {
             };
             shell.text_inputs.modal_input_targets(pid, modal)
         };
-        let targets: Vec<(String, Option<usize>)> = if self.has_floating_plugin_modal() {
+        // Only cycle through inputs mounted in the window that received Tab.
+        let settings = self.is_settings_window(window);
+        let targets = if !settings && self.has_floating_plugin_modal() {
             modal_targets(self)
         } else if matches!(
-            self.overlays.dialog,
+            self.builtin_dialog_for(window),
             Some(BuiltinDialog::SavePreset { .. } | BuiltinDialog::EditPreset { .. })
         ) {
             vec![
                 (dialog_keys::PRESET_NAME.into(), None),
                 (dialog_keys::PRESET_DESC.into(), None),
             ]
-        } else if self.is_settings_window(window)
-            && self.overlays.dialog.is_none()
-            && self.overlays.settings_tab == SettingsTab::Appearance
-            && self.overlays.appearance_view == AppearanceView::ThemeFonts
-            && self
-                .form_value(settings_keys::GLOBAL_SEARCH)
-                .trim()
-                .is_empty()
-            && self.text_inputs.active_form_key.as_deref() != Some(settings_keys::GLOBAL_SEARCH)
-        {
+        } else if settings {
+            if !self.is_form_key_visible(settings_keys::UI_FONT)
+                || self.text_inputs.active_form_key.as_deref() == Some(settings_keys::GLOBAL_SEARCH)
+            {
+                return;
+            }
             let ui_seed = self.settings().ui_font.clone();
             let mono_seed = self.settings().mono_font.clone();
             self.text_inputs
@@ -1214,10 +1216,7 @@ pub(super) fn render_builtin_dialog(
 ) -> Option<AnyElement> {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    if m.overlays.dialog_in_settings != m.is_settings_window(window) {
-        return None;
-    }
-    let dialog = m.overlays.dialog.clone()?;
+    let dialog = m.builtin_dialog_for(window)?.clone();
     let dialog_error = m.overlays.dialog_error.clone();
     let t = ThemeTokens::of(cx);
     let vp = window.viewport_size();

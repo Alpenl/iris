@@ -433,6 +433,13 @@ def check_inline_focus(session):
         return bounds
 
     first = field()
+    # Tab in Settings must not transfer the player's inline form to the child window.
+    key(session, f"{MOD}-,")
+    settings_window(session)
+    check(reply(session, f"settings-window key {MOD}-5") == "key true", "Shortcuts tab")
+    check(reply(session, "settings-window key tab") == "key true", "Tab in Settings")
+    close_settings(session)
+    field(first)
     key(session, "tab")
     second = field()
     check(second["y"] >= first["y"] + first["h"], "Tab did not focus the next input")
