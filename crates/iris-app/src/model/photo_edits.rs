@@ -194,7 +194,11 @@ impl<S: SessionPort> AppModel<S> {
         if self.is_queue_active_for_current() {
             self.catalog.matching_queue_photos()
         } else {
-            self.catalog.photo_paths().len()
+            self.catalog
+                .photo_uris()
+                .iter()
+                .filter(|uri| uri.as_local_path().is_some())
+                .count()
         }
     }
 

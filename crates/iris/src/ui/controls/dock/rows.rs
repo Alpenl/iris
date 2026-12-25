@@ -294,7 +294,7 @@ fn build_photo_tokens(
         step_button(model, "prev", -1, t, cx).into_any_element(),
     ));
     let (pos_str, total_str, counter_tip) = if let Some(index) = m.app.selected_photo_index() {
-        let photo_total = m.catalog().photo_paths().len();
+        let photo_total = m.catalog().photo_uris().len();
         let photo_pos = index + 1;
         let playable_total = m.catalog().playable_count();
         let tip_text = (playable_total > photo_total).then(|| match loc {

@@ -1089,9 +1089,12 @@ impl<S: SessionPort> AppModel<S> {
     pub fn can_access_photo_annotations(&self) -> bool {
         let player = self.playback.session();
         player.kind() == Some(Kind::Photo)
-            && self.playback.failed_photo().is_none()
+            && self.playback.failed_photo_uri().is_none()
             && !self.settings().privacy_mode
             && player.may_share_current_identity()
+            && !player
+                .current_media_uri()
+                .is_some_and(|uri| uri.is_archive())
     }
 
     pub fn begin_host_annotation(

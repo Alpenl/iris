@@ -4,7 +4,7 @@ mod animation;
 pub(super) use animation::Decoded;
 
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -14,6 +14,7 @@ use gpui::Context;
 use iris_app::catalog::{CachedPhotoEntry, DEFAULT_PHOTO_CACHE_BYTES, PhotoPrefetchRole};
 use iris_core::geometry::{ImageView, OrientationTransform, PhotoViewportTransform, RectF64};
 use iris_core::library::Kind;
+use iris_core::media_uri::MediaUri;
 use iris_core::player::Prepared;
 
 use super::WindowShell;
@@ -24,18 +25,34 @@ use iris_core::photo::{FileVersion, is_preview_format};
 
 const PREVIEW: u32 = 1024;
 
+pub(super) fn same_photo_album(a: &MediaUri, b: &MediaUri) -> bool {
+    match (a, b) {
+        (MediaUri::Local(pa), MediaUri::Local(pb)) => pa.parent() == pb.parent(),
+        (MediaUri::Archive { archive: aa, .. }, MediaUri::Archive { archive: ab, .. }) => aa == ab,
+        _ => false,
+    }
+}
+
+fn uri_is_preview_format(uri: &MediaUri) -> bool {
+    match uri {
+        MediaUri::Local(path) => is_preview_format(path),
+        MediaUri::Archive { entry, .. } => is_preview_format(Path::new(entry)),
+        MediaUri::HttpUrl(_) | MediaUri::Plugin { .. } => false,
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Frame {
-    path: PathBuf,
-    version: FileVersion,
+    uri: MediaUri,
+    version: Option<FileVersion>,
     pixels: Arc<PhotoPixels>,
     animated: bool,
 }
 
 impl Frame {
     pub(super) fn select(&self, item: &mut Prepared) -> bool {
-        item.target() == Some(self.path.as_path())
-            && item.photo_version() == Some(&self.version)
+        item.target_uri().as_ref() == Some(&self.uri)
+            && item.photo_version() == self.version.as_ref()
             && match self.pixels.preview {
                 Some(info) => {
                     item.select_preview(info.stored, info.orientation, self.pixels.source)
@@ -89,9 +106,9 @@ impl DecodeScope {
         Arc::strong_count(&old) > 1
     }
 
-    async fn decode(
+    async fn decode_uri(
         &self,
-        path: PathBuf,
+        uri: MediaUri,
         edge: u32,
         expected: Option<&FileVersion>,
         source: Option<(u32, u32)>,
@@ -100,24 +117,60 @@ impl DecodeScope {
         if !self.live() {
             return None;
         }
-        let version = FileVersion::read(&path)?;
-        if expected.is_some_and(|v| *v != version) || !self.live() {
-            return None;
+        match &uri {
+            MediaUri::Local(path) => {
+                let version = FileVersion::read(path)?;
+                if expected.is_some_and(|v| *v != version) || !self.live() {
+                    return None;
+                }
+                let pixels = if is_preview_format(path) {
+                    platform::decode_preview(path, &version, &self.cancelled)?
+                } else {
+                    platform::decode_photo(path, edge, source)?
+                };
+                if !self.live() || FileVersion::read(path)? != version {
+                    return None;
+                }
+                Some(Frame {
+                    animated: false,
+                    uri,
+                    version: Some(version),
+                    pixels,
+                })
+            }
+            MediaUri::Archive { archive, entry } => {
+                if is_preview_format(Path::new(entry)) {
+                    return None;
+                }
+                let version = FileVersion::read(archive);
+                if expected.is_some() && version.as_ref() != expected {
+                    return None;
+                }
+                if !self.live() {
+                    return None;
+                }
+                let bytes = iris_core::archive::read_entry_bytes(
+                    archive,
+                    entry,
+                    iris_core::archive::MAX_PHOTO_ENTRY_BYTES,
+                )
+                .ok()?;
+                if !self.live() {
+                    return None;
+                }
+                let pixels = platform::decode_photo_bytes(&bytes, edge, source)?;
+                if !self.live() || (version.is_some() && FileVersion::read(archive) != version) {
+                    return None;
+                }
+                Some(Frame {
+                    animated: false,
+                    uri,
+                    version,
+                    pixels,
+                })
+            }
+            MediaUri::HttpUrl(_) | MediaUri::Plugin { .. } => None,
         }
-        let pixels = if is_preview_format(&path) {
-            platform::decode_preview(&path, &version, &self.cancelled)?
-        } else {
-            platform::decode_photo(&path, edge, source)?
-        };
-        if !self.live() || FileVersion::read(&path)? != version {
-            return None;
-        }
-        Some(Frame {
-            animated: false,
-            path,
-            version,
-            pixels,
-        })
     }
 }
 
@@ -156,18 +209,48 @@ impl PhotoRequest {
         if prepared.kind() != Some(Kind::Photo) || !self.scope.live() {
             return None;
         }
-        let path = prepared.target()?;
-        let version = prepared.photo_version()?;
+        let uri = prepared.target_uri()?;
+        let version = prepared.photo_version();
         if let Some(hit) = self.cached
-            && hit.path == path
-            && hit.version == *version
-            && FileVersion::read(path)? == *version
-            && self.scope.live()
+            && hit.uri == uri
+            && let Some(expected_ver) = version
+            && hit.version.as_ref() == Some(expected_ver)
         {
-            return Some((hit, true));
+            let backing = match &uri {
+                MediaUri::Local(p) => Some(p.as_path()),
+                MediaUri::Archive { archive, .. } => Some(archive.as_path()),
+                MediaUri::HttpUrl(_) | MediaUri::Plugin { .. } => None,
+            };
+            if backing.and_then(FileVersion::read).as_ref() == Some(expected_ver)
+                && self.scope.live()
+            {
+                return Some((hit, true));
+            }
+        }
+        if let Some(bytes) = prepared.archive_photo_bytes() {
+            if uri_is_preview_format(&uri) {
+                return None;
+            }
+            let _guard = self.scope.lock.lock().await;
+            if !self.scope.live() {
+                return None;
+            }
+            let pixels = platform::decode_photo_bytes(bytes, PREVIEW, None)?;
+            if !self.scope.live() {
+                return None;
+            }
+            return Some((
+                Frame {
+                    animated: false,
+                    uri,
+                    version: version.cloned(),
+                    pixels,
+                },
+                false,
+            ));
         }
         self.scope
-            .decode(path.into(), PREVIEW, Some(version), None)
+            .decode_uri(uri, PREVIEW, version, None)
             .await
             .map(|f| (f, false))
     }
@@ -434,16 +517,14 @@ impl NativePhotos {
             .map(|f| (f.pixels.size.0.into(), f.pixels.size.1.into()))
     }
 
-    fn compare_labels_for(&self, current_path: Option<&Path>) -> Option<[String; 2]> {
+    fn compare_labels_for(&self, current_uri: Option<&MediaUri>) -> Option<[String; 2]> {
         let active = self.current_frame()?;
-        if current_path != Some(active.path.as_path()) {
+        if current_uri != Some(&active.uri) {
             return None;
         }
         let name = |frame: &Frame| {
-            frame
-                .path
-                .file_name()
-                .map(|name| name.to_string_lossy().replace(['\r', '\n', '\t'], " "))
+            let label = frame.uri.display_name();
+            (!label.is_empty()).then(|| label.replace(['\r', '\n', '\t'], " "))
         };
         Some([name(&self.compare.reference()?.frame)?, name(active)?])
     }
@@ -472,7 +553,7 @@ impl NativePhotos {
     ///
     /// Returns `true` if a native foreground plane was cleared (so the caller
     /// should call `video.set_photos(&[])`).
-    pub(super) fn release_active_for_fallback(&mut self, current_path: Option<&Path>) -> bool {
+    pub(super) fn release_active_for_fallback(&mut self, current_uri: Option<&MediaUri>) -> bool {
         self.compare = CompareState::Inactive;
         self.upgrade.invalidate();
         let Some(old) = self.active.take() else {
@@ -480,10 +561,10 @@ impl NativePhotos {
         };
         if self.cache.reusable
             && !old.frame.animated
-            && current_path
-                .is_some_and(|cur| cur != old.frame.path && cur.parent() == old.frame.path.parent())
+            && current_uri
+                .is_some_and(|cur| cur != &old.frame.uri && same_photo_album(cur, &old.frame.uri))
         {
-            self.cache.frames.retain(|f| f.path != old.frame.path);
+            self.cache.frames.retain(|f| f.uri != old.frame.uri);
             self.cache.frames.push_back(old.frame);
         }
         true
@@ -519,21 +600,21 @@ impl NativePhotos {
         self.cache.evict_all();
     }
 
-    pub(super) fn request(&self, path: &Path) -> PhotoRequest {
+    pub(super) fn request(&self, uri: &MediaUri) -> PhotoRequest {
         // Windows canonicalize() may have supplied a verbatim prefix that
         // prepare() removes. Use the catalog's I/O-free URI rules for lookup,
         // retaining literal and long paths. The worker still checks FileVersion.
-        #[cfg(windows)]
-        let key = iris_core::media_uri::MediaUri::from(path);
-        #[cfg(windows)]
-        let path = key.as_local_path().unwrap_or(path);
+        let normalized = match uri {
+            MediaUri::Local(path) => MediaUri::from(path.as_path()),
+            other => other.clone(),
+        };
         let cached = self
             .cache
             .frames
             .iter()
             .chain(self.current_frame())
             .chain(self.compare.reference().map(|pin| &pin.frame))
-            .find(|f| self.cache.reusable && !f.animated && f.path == path)
+            .find(|f| self.cache.reusable && !f.animated && f.uri == normalized)
             .cloned();
         PhotoRequest {
             cached,
@@ -566,28 +647,28 @@ impl NativePhotos {
                 reference,
             } if allow_compare
                 && generation == Some(pending_gen)
-                && reference.frame.path != frame.path
-                && reference.frame.path.parent() == frame.path.parent() =>
+                && reference.frame.uri != frame.uri
+                && same_photo_album(&reference.frame.uri, &frame.uri) =>
             {
                 CompareState::Active(reference)
             }
             CompareState::Active(reference)
-                if allow_compare && reference.frame.path.parent() == frame.path.parent() =>
+                if allow_compare && same_photo_album(&reference.frame.uri, &frame.uri) =>
             {
                 CompareState::Active(reference)
             }
             CompareState::Pending { .. } | CompareState::Active(_) => CompareState::Inactive,
         };
-        self.cache.frames.retain(|f| f.path != frame.path);
+        self.cache.frames.retain(|f| f.uri != frame.uri);
         if let Some(old) = self.active.take()
             && reusable
             && self.cache.reusable
             && !old.frame.animated
-            && old.frame.path != frame.path
+            && old.frame.uri != frame.uri
             && self
                 .compare
                 .reference()
-                .is_none_or(|pin| pin.frame.path != old.frame.path)
+                .is_none_or(|pin| pin.frame.uri != old.frame.uri)
         {
             self.cache.frames.push_back(old.frame);
         }
@@ -624,7 +705,7 @@ impl NativePhotos {
             .chain(self.current_frame())
             .enumerate()
             .map(|(index, f)| CachedPhotoEntry {
-                path: f.path.clone(),
+                uri: f.uri.clone(),
                 bytes: f.pixels.bytes,
                 last_used_seq: index as u64,
             })
@@ -632,17 +713,17 @@ impl NativePhotos {
     }
 
     /// Commit one completed neighbour decode without allowing a navigation
-    /// race to retain the same path twice. A path that became the visible
+    /// race to retain the same URI twice. A URI that became the visible
     /// frame or comparison reference no longer belongs in the neighbour cache.
     fn cache_prefetched(&mut self, frame: Frame) {
-        self.cache.frames.retain(|old| old.path != frame.path);
+        self.cache.frames.retain(|old| old.uri != frame.uri);
         if self
             .current_frame()
-            .is_some_and(|current| current.path == frame.path)
+            .is_some_and(|current| current.uri == frame.uri)
             || self
                 .compare
                 .reference()
-                .is_some_and(|reference| reference.frame.path == frame.path)
+                .is_some_and(|reference| reference.frame.uri == frame.uri)
         {
             return;
         }
@@ -700,20 +781,21 @@ impl WindowShell {
             && self
                 .photos
                 .current_frame()
-                .is_some_and(|frame| session.current() == Some(frame.path.as_path()))
+                .is_some_and(|frame| session.current_media_uri().as_ref() == Some(&frame.uri))
     }
 
     pub(super) fn photo_compare_labels(&self) -> Option<[String; 2]> {
         let session = self.playback_view();
         session.native_photo_rotation()?;
-        self.photos.compare_labels_for(session.current())
+        let cur = session.current_media_uri();
+        self.photos.compare_labels_for(cur.as_ref())
     }
 
     pub(super) fn photo_plane(&self) -> Option<PhotoPlane> {
         let session = self.playback_view();
         let rotate_cw = session.native_photo_rotation()?;
         let frame = self.photos.current_frame()?;
-        if session.current()? != frame.path {
+        if session.current_media_uri().as_ref() != Some(&frame.uri) {
             return None;
         }
         let (h, v) = session.display_flips();
@@ -786,11 +868,11 @@ impl WindowShell {
             self.catalog_ui.gallery.reset();
         }
         if self.playback_view().native_photo_rotation().is_none() {
-            let (is_photo_session, current_path, decode_pending) = {
+            let (is_photo_session, current_uri, decode_pending) = {
                 let session = self.playback_view();
                 (
                     session.kind() == Some(Kind::Photo) || self.photo_open_failed(),
-                    session.current().map(Path::to_owned),
+                    session.current_media_uri(),
                     session.photo_decode_pending(),
                 )
             };
@@ -798,7 +880,7 @@ impl WindowShell {
                 // Leaving photo playback for Video, Audio, or Stopped resets all
                 // viewer-scoped photo state even when the previous photo used mpv
                 // fallback (`active == None`).
-                let opening = self.playback().pending_path().is_some();
+                let opening = self.playback().pending_uri().is_some();
                 if self.photos.sync_non_photo(opening)
                     && let Some(video) = self.active().video.borrow_mut().as_mut()
                 {
@@ -821,7 +903,7 @@ impl WindowShell {
             }
             if self
                 .photos
-                .release_active_for_fallback(current_path.as_deref())
+                .release_active_for_fallback(current_uri.as_ref())
                 && let Some(video) = self.active().video.borrow_mut().as_mut()
             {
                 video.set_photos(&[]);
@@ -864,7 +946,23 @@ impl WindowShell {
                 false
             };
             if should_fallback {
-                self.fallback_photo_to_mpv(cx);
+                // Archive photos strictly remain in memory and never fall back to mpv temp files.
+                if self
+                    .photos
+                    .current_frame()
+                    .is_some_and(|f| f.uri.is_archive())
+                {
+                    self.show_media_toast(
+                        self.ui_locale().pick(
+                            "无法渲染此压缩包内的图片",
+                            "Unable to render this archive photo",
+                        ),
+                        true,
+                        cx,
+                    );
+                } else {
+                    self.fallback_photo_to_mpv(cx);
+                }
             }
             return;
         }
@@ -894,8 +992,8 @@ impl WindowShell {
         } else {
             return;
         };
-        let (path, version, source) = (
-            frame.path.clone(),
+        let (uri, version, source) = (
+            frame.uri.clone(),
             frame.version.clone(),
             frame.pixels.source,
         );
@@ -913,7 +1011,7 @@ impl WindowShell {
                 .background_executor()
                 .spawn(async move {
                     worker
-                        .decode(path, edge, Some(&version), Some(source))
+                        .decode_uri(uri, edge, version.as_ref(), Some(source))
                         .await
                 })
                 .await;
@@ -947,7 +1045,7 @@ impl WindowShell {
                     this.photos.active.as_mut().map(|a| &mut a.frame)
                 };
                 if let (Some(sharper), Some(cur)) = (result, slot)
-                    && cur.path == sharper.path
+                    && cur.uri == sharper.uri
                     && cur.version == sharper.version
                     && cur.edge() < sharper.edge()
                 {
@@ -961,7 +1059,7 @@ impl WindowShell {
         .detach();
     }
 
-    pub(super) fn trim_photo_cache(&mut self) -> Vec<PathBuf> {
+    pub(super) fn trim_photo_cache(&mut self) -> Vec<MediaUri> {
         let plan = self.catalog().photo_prefetch_plan(
             self.photos.direction,
             DEFAULT_PHOTO_CACHE_BYTES,
@@ -969,7 +1067,7 @@ impl WindowShell {
         );
         let old_len = self.photos.cache.frames.len();
         self.photos.cache.frames.retain(|f| {
-            !plan.evict.contains(&f.path) && plan.targets.iter().any(|slot| slot.path == f.path)
+            !plan.evict.contains(&f.uri) && plan.targets.iter().any(|slot| slot.uri == f.uri)
         });
         self.photos.cache.evicted += (old_len - self.photos.cache.frames.len()) as u64;
         if self.settings().privacy_mode
@@ -988,19 +1086,19 @@ impl WindowShell {
                 self.photos
                     .compare
                     .reference()
-                    .is_none_or(|pin| pin.frame.path != slot.path)
+                    .is_none_or(|pin| pin.frame.uri != slot.uri)
                     && slot.role != PhotoPrefetchRole::Current
-                    && !is_preview_format(&slot.path)
+                    && !uri_is_preview_format(&slot.uri)
                     && !slot.already_cached
-                    && !plan.evict.contains(&slot.path)
+                    && !plan.evict.contains(&slot.uri)
             })
-            .map(|slot| slot.path)
+            .map(|slot| slot.uri)
             .collect()
     }
 
     pub(super) fn prefetch_photos(&mut self, cx: &mut Context<Self>) {
-        let paths = self.trim_photo_cache();
-        if paths.is_empty() {
+        let uris = self.trim_photo_cache();
+        if uris.is_empty() {
             return;
         }
         let generation = self.playback().load_generation();
@@ -1011,14 +1109,14 @@ impl WindowShell {
             cx.background_executor()
                 .timer(Duration::from_millis(60))
                 .await;
-            for path in paths {
+            for uri in uris {
                 if !scope.live() {
                     break;
                 }
                 let worker = scope.clone();
                 let result = cx
                     .background_executor()
-                    .spawn(async move { worker.decode(path, PREVIEW, None, None).await })
+                    .spawn(async move { worker.decode_uri(uri, PREVIEW, None, None).await })
                     .await;
                 let Ok(true) = this.update(cx, |this, _| {
                     if !scope.live()
@@ -1080,11 +1178,11 @@ impl WindowShell {
         let ready = self.photo_ready();
         let committed = self.catalog().filmstrip_index();
         let index = (session.kind() == Some(Kind::Photo)
-            && session.current().is_some_and(|p| {
+            && session.current_media_uri().is_some_and(|uri| {
                 self.catalog()
-                    .photo_paths()
+                    .photo_uris()
                     .get(committed)
-                    .is_some_and(|f| f == p)
+                    .is_some_and(|f| *f == uri)
             }))
         .then_some(committed);
         let selection = self.app.selected_photo_index();
@@ -1203,8 +1301,8 @@ mod viewer_state_tests {
     #[test]
     fn repaint_during_first_photo_open_does_not_revoke_its_decode() {
         let mut photos = NativePhotos::default();
-        let path = std::path::Path::new("first.png");
-        let request = photos.request(path);
+        let uri = iris_core::media_uri::MediaUri::Local(std::path::PathBuf::from("first.png"));
+        let request = photos.request(&uri);
         assert!(!photos.sync_non_photo(true));
         assert!(request.scope.live());
         assert_eq!(photos.cache.cancelled, 0);
@@ -1212,7 +1310,7 @@ mod viewer_state_tests {
         // A committed non-photo or an explicit history clear still revokes work.
         assert!(!photos.sync_non_photo(false));
         assert!(!request.scope.live());
-        let next = photos.request(path);
+        let next = photos.request(&uri);
         assert!(next.scope.live());
         photos.clear_history();
         assert!(!next.scope.live());
@@ -1235,8 +1333,8 @@ mod viewer_state_tests {
             .join("../../tests/fixtures/preview/plain.jxl");
         photos.active = Some(ActivePhoto {
             frame: Frame {
-                path: std::path::PathBuf::from("a.png"),
-                version: iris_core::photo::FileVersion::read(&sample).unwrap(),
+                uri: iris_core::media_uri::MediaUri::Local(std::path::PathBuf::from("a.png")),
+                version: iris_core::photo::FileVersion::read(&sample),
                 pixels: px.clone(),
                 animated: false,
             },

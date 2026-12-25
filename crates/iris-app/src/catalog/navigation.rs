@@ -33,6 +33,10 @@ pub struct StepOptions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BookmarkAction {
     OpenLocal(PathBuf),
+    OpenArchiveEntry {
+        archive: PathBuf,
+        entry: String,
+    },
     BrowsePlugin {
         plugin_id: String,
         source_id: String,
@@ -108,14 +112,31 @@ pub fn plan_open_paths(paths: Vec<PathBuf>) -> OpenBatchPlan {
     }
 }
 
-/// Resolves local filesystem paths into playable [`QueueItem`]s (safe symlink/verbatim resolution).
+/// Resolves local filesystem paths (including `.zip` / `.cbz` archives) into playable [`QueueItem`]s.
 pub fn resolve_queue_paths(paths: Vec<PathBuf>) -> Vec<QueueItem> {
-    paths
-        .into_iter()
-        .map(|p| library::safe_resolve_path(&p))
-        .filter_map(library::entry_from_path)
-        .map(|e| QueueItem::from_local_entry(&e))
-        .collect()
+    let mut items = Vec::new();
+    for raw in paths {
+        let resolved = library::safe_resolve_path(&raw);
+        if resolved.metadata().is_ok_and(|m| m.is_file())
+            && iris_core::archive::is_archive(&resolved)
+        {
+            if let Ok(dir) = iris_core::archive::index_archive(&resolved) {
+                let archive_path = dir.archive_path().to_path_buf();
+                for entry in dir.entries {
+                    items.push(QueueItem::new(
+                        MediaUri::archive(&archive_path, entry.entry_path),
+                        entry.name,
+                        entry.kind,
+                    ));
+                }
+            }
+            continue;
+        }
+        if let Some(entry) = library::entry_from_path(resolved) {
+            items.push(QueueItem::from_local_entry(&entry));
+        }
+    }
+    items
 }
 
 /// Parses and validates a user-supplied direct stream URL or local path fallback.
@@ -365,7 +386,7 @@ impl CatalogController {
         ))
     }
 
-    /// Returns the bookmark `id` if the currently browsed local folder or plugin folder is pinned.
+    /// Returns the bookmark `id` if the currently browsed local folder, archive, or plugin folder is pinned.
     pub fn current_location_bookmark_id(&self) -> Option<&str> {
         match &self.active_source {
             ActiveSource::Local => {
@@ -376,6 +397,17 @@ impl CatalogController {
                     .find(|b| {
                         b.folder_id.is_none()
                             && matches!(&b.uri, MediaUri::Local(p) if p.as_path() == folder)
+                    })
+                    .map(|b| b.id.as_str())
+            }
+            ActiveSource::Archive => {
+                let archive = self.archive_dir.as_ref()?.archive_path();
+                self.locations
+                    .bookmarks
+                    .iter()
+                    .find(|b| {
+                        b.folder_id.is_none()
+                            && matches!(&b.uri, MediaUri::Local(p) if p.as_path() == archive)
                     })
                     .map(|b| b.id.as_str())
             }
@@ -399,7 +431,7 @@ impl CatalogController {
         }
     }
 
-    /// Pins the currently browsed local folder or plugin source folder to `locations.json`.
+    /// Pins the currently browsed local folder, archive, or plugin source folder to `locations.json`.
     pub fn pin_current_location(&mut self) -> Result<PinnedBookmark, &'static str> {
         let (name, uri, folder_id) = match &self.active_source {
             ActiveSource::Local => {
@@ -413,6 +445,18 @@ impl CatalogController {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| folder.display().to_string());
                 (name, MediaUri::Local(folder), None)
+            }
+            ActiveSource::Archive => {
+                let Some(dir) = self.archive_dir.as_ref() else {
+                    return Err(self
+                        .locale
+                        .pick("当前未打开压缩包", "No archive is currently open"));
+                };
+                (
+                    dir.display_name(),
+                    MediaUri::Local(dir.archive_path().to_path_buf()),
+                    None,
+                )
             }
             ActiveSource::Plugin(ps) => (
                 ps.title.clone(),
@@ -481,6 +525,18 @@ impl CatalogController {
                 self.sidebar_mode = SidebarMode::Browse;
                 (BookmarkAction::OpenLocal(path.clone()), out)
             }
+            MediaUri::Archive { archive, entry } => {
+                let out = self.close_plugin_browse(plugins);
+                self.cache.built_rows_key = None;
+                self.sidebar_mode = SidebarMode::Browse;
+                (
+                    BookmarkAction::OpenArchiveEntry {
+                        archive: archive.clone(),
+                        entry: entry.clone(),
+                    },
+                    out,
+                )
+            }
             MediaUri::Plugin {
                 plugin_id,
                 source_id,
@@ -546,7 +602,7 @@ impl CatalogController {
     }
 
     pub fn extend_queue_from_catalog(&mut self, plugins: &PluginController) -> usize {
-        if self.active_source.is_local() {
+        if self.active_source.is_local() || self.active_source.is_archive() {
             return self.queue.extend_catalog(self.cache.items());
         }
         let start = self.queue.len();

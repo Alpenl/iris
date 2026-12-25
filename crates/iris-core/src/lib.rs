@@ -5,6 +5,7 @@
 
 pub use iris_base::{bounded_json, fs_util, semver, text};
 
+pub mod archive;
 pub mod backup;
 pub mod bookmarks;
 pub mod catalog;

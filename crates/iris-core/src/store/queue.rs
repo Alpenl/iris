@@ -536,6 +536,9 @@ fn is_persistable_uri(uri: &MediaUri) -> bool {
     }
     match uri {
         MediaUri::Local(path) => !path.as_os_str().is_empty(),
+        MediaUri::Archive { archive, entry } => {
+            !archive.as_os_str().is_empty() && crate::archive::validate_entry_path(entry).is_ok()
+        }
         MediaUri::HttpUrl(url) => validate_stream_url(url).is_ok(),
         MediaUri::Plugin {
             plugin_id,

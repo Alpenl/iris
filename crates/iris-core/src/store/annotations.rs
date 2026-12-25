@@ -419,8 +419,10 @@ pub(super) fn validate(records: &Records) -> Result<(), AnnotationError> {
         return Err(AnnotationError::QuotaExceeded);
     }
     for (key, value) in records {
+        let parsed = MediaUri::parse(key);
         if key.len() > 8192
-            || !MediaUri::parse(key).may_share_identity()
+            || parsed.is_archive()
+            || !parsed.may_share_identity()
             || value.rating > 5
             || value.markers.len() > 1000
         {

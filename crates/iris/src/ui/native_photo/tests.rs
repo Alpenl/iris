@@ -44,19 +44,19 @@ impl Drop for Album {
     }
 }
 
+use std::path::PathBuf;
+
 fn load(photos: &NativePhotos, path: &Path) -> (Frame, bool) {
-    let request = photos.request(path);
+    let uri = MediaUri::Local(path.to_path_buf());
+    let request = photos.request(&uri);
     let mut prepared = iris_core::player::prepare(path, None).unwrap();
     let result = block_on(request.resolve(&prepared)).unwrap();
     assert!(result.0.select(&mut prepared));
     result
 }
 
-fn media_path_identity(path: &Path) -> PathBuf {
-    iris_core::media_uri::MediaUri::from(path)
-        .as_local_path()
-        .unwrap()
-        .to_owned()
+fn media_uri_identity(path: &Path) -> MediaUri {
+    MediaUri::from(path)
 }
 
 #[test]
@@ -67,28 +67,36 @@ fn opening_a_folder_uses_the_first_photos_header_and_native_pixels() {
     let photos = NativePhotos::default();
     let (frame, hit) = load(&photos, &album.0);
     assert!(!hit);
-    assert_eq!(frame.version, FileVersion::read(&first).unwrap());
+    assert_eq!(frame.version, FileVersion::read(&first));
     assert_eq!(frame.pixels.source, (2, 1));
     let prepared = iris_core::player::prepare(&album.0, None).unwrap();
     album.replace(&first);
-    assert!(block_on(photos.request(&album.0).resolve(&prepared)).is_none());
+    assert!(
+        block_on(
+            photos
+                .request(&MediaUri::Local(album.0.clone()))
+                .resolve(&prepared)
+        )
+        .is_none()
+    );
 }
 
 #[test]
 fn a_replaced_or_removed_photo_never_promotes_the_old_pixels() {
     let album = Album::new("replace");
     let path = album.add("one.png", 1);
+    let uri = MediaUri::Local(path.clone());
     let mut photos = NativePhotos::default();
     photos.install(load(&photos, &path), true);
     let old = photos.current_frame().unwrap().pixels.clone();
     assert!(load(&photos, &path).1);
-    let request = photos.request(&path);
+    let request = photos.request(&uri);
     let prepared = iris_core::player::prepare(&path, None).unwrap();
     album.replace(&path);
     assert!(block_on(request.resolve(&prepared)).is_none());
     let (fresh, hit) = load(&photos, &path);
     assert!(!hit && !Arc::ptr_eq(&fresh.pixels, &old));
-    let request = photos.request(&path);
+    let request = photos.request(&uri);
     fs::remove_file(&path).unwrap();
     assert!(block_on(request.resolve(&prepared)).is_none());
 }
@@ -98,19 +106,20 @@ fn privacy_preserves_only_visible_pixels_and_never_reinserts_them_as_a_neighbour
     let album = Album::new("private");
     let a = album.add("a.png", 10);
     let b = album.add("b.png", 11);
+    let a_uri = MediaUri::Local(a.clone());
     let mut photos = NativePhotos::default();
     photos.install(load(&photos, &a), true);
     photos.compare =
         CompareState::Active(photos.pin(Some(OrientationTransform::IDENTITY)).unwrap());
-    let pending = photos.request(&a);
+    let pending = photos.request(&a_uri);
     photos.clear_history();
     assert!(!pending.scope.live());
     assert!(photos.has_active() && !photos.comparing());
-    assert!(photos.request(&a).cached.is_none());
+    assert!(photos.request(&a_uri).cached.is_none());
     photos.install(load(&photos, &b), true);
-    assert!(photos.cache.frames.is_empty() && photos.request(&a).cached.is_none());
+    assert!(photos.cache.frames.is_empty() && photos.request(&a_uri).cached.is_none());
     photos.install(load(&photos, &a), false);
-    assert!(photos.cache.frames.is_empty() && photos.request(&a).cached.is_none());
+    assert!(photos.cache.frames.is_empty() && photos.request(&a_uri).cached.is_none());
 }
 
 #[test]
@@ -136,7 +145,7 @@ fn completed_prefetch_never_duplicates_visible_or_cached_paths() {
             .cache
             .frames
             .iter()
-            .filter(|frame| media_path_identity(&frame.path) == media_path_identity(&a))
+            .filter(|frame| frame.uri == media_uri_identity(&a))
             .count(),
         1
     );
@@ -208,24 +217,26 @@ fn animated_queue_never_reuses_a_frame_and_stills_decode_natively() {
         }
     }
     let still = album.add("still.png", 20);
+    let anim_uri = MediaUri::Local(animation.clone());
+    let still_uri = MediaUri::Local(still.clone());
     let mut photos = NativePhotos::default();
     let mut queue =
         iris_core::player::prepare_queue(vec![animation.clone(), still.clone()]).unwrap();
-    let pending = photos.request(&animation);
-    let decoded = block_on(photos.request(&animation).decode_open(&queue)).unwrap();
+    let pending = photos.request(&anim_uri);
+    let decoded = block_on(photos.request(&anim_uri).decode_open(&queue)).unwrap();
     assert!(decoded.frame.animated && decoded.frame.select(&mut queue));
     photos.install((decoded.frame, false), true);
     assert!(
         photos.pin(Some(OrientationTransform::IDENTITY)).is_none(),
         "animated frames must not be pinned as comparison references"
     );
-    assert!(photos.request(&animation).cached.is_none());
+    assert!(photos.request(&anim_uri).cached.is_none());
     photos.cancel();
     assert!(block_on(pending.decode_open(&queue)).is_none());
     photos.install(load(&photos, &still), true);
     assert!(photos.cache.frames.is_empty());
     let prepared = iris_core::player::prepare(&still, None).unwrap();
-    let still_decoded = block_on(photos.request(&still).decode_open(&prepared)).unwrap();
+    let still_decoded = block_on(photos.request(&still_uri).decode_open(&prepared)).unwrap();
     assert!(!still_decoded.frame.animated);
 }
 
@@ -240,8 +251,9 @@ fn a_hundred_superseded_requests_and_window_drop_fence_queued_decodes() {
         let mut queued = Vec::new();
         for i in 0..=100 {
             let worker = photos.scope.clone();
-            let target = path.clone();
-            let mut job = Box::pin(async move { worker.decode(target, PREVIEW, None, None).await });
+            let target = MediaUri::Local(path.clone());
+            let mut job =
+                Box::pin(async move { worker.decode_uri(target, PREVIEW, None, None).await });
             assert!(futures::poll!(&mut job).is_pending());
             queued.push(job);
             if i < 100 {
@@ -265,12 +277,13 @@ fn verified_previews_decode_natively_and_never_accept_renamed_photos() {
     let photos = NativePhotos::default();
     for (name, source) in [("plain.jxl", (192, 128)), ("right.dng", (256, 384))] {
         let path = album.0.join(name);
+        let uri = MediaUri::Local(path.clone());
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/preview")
             .join(name);
         fs::copy(fixture, &path).unwrap();
         let mut queue = iris_core::player::prepare_queue(vec![path.clone()]).unwrap();
-        let decoded = block_on(photos.request(&path).decode_open(&queue)).unwrap();
+        let decoded = block_on(photos.request(&uri).decode_open(&queue)).unwrap();
         assert_eq!(decoded.frame.pixels.source, source);
         assert!(!decoded.frame.animated);
         assert!(decoded.frame.select(&mut queue));
@@ -278,12 +291,13 @@ fn verified_previews_decode_natively_and_never_accept_renamed_photos() {
         assert!(!queue.select_preview((2, 1), 6, (2, 1)));
         assert!(decoded.frame.select(&mut queue));
         fs::write(&path, b"damaged").unwrap();
-        assert!(block_on(photos.request(&path).decode_open(&queue)).is_none());
+        assert!(block_on(photos.request(&uri).decode_open(&queue)).is_none());
     }
     for name in ["fake.JXL", "fake.DNG", "fake.CR2", "fake.NEF", "fake.ARW"] {
         let path = album.add(name, 100);
+        let uri = MediaUri::Local(path.clone());
         let mut item = iris_core::player::prepare(&path, None).unwrap();
-        assert!(block_on(photos.request(&path).decode_open(&item)).is_none());
+        assert!(block_on(photos.request(&uri).decode_open(&item)).is_none());
         assert!(platform::decode_thumbnail(&path, 64).is_none());
         assert!(!item.select_native_photo((2, 1)));
     }
@@ -301,6 +315,7 @@ fn unopened_window_cancels_its_first_decode() {
 fn first_decode_adopts_window_cancellation_and_codec_lock() {
     let album = Album::new("launch");
     let path = album.add("first.png", 8);
+    let uri = MediaUri::Local(path.clone());
     let prepared = iris_core::player::prepare(&path, None).unwrap();
     let (launch, request) = LaunchDecode::begin();
     let scope = request.scope.clone();
@@ -316,7 +331,7 @@ fn first_decode_adopts_window_cancellation_and_codec_lock() {
     );
     photos.clear_history();
     assert!(!scope.live());
-    assert!(photos.request(&path).scope.live());
+    assert!(photos.request(&uri).scope.live());
 
     let (launch, request) = LaunchDecode::begin();
     launch.attach(&mut photos);
@@ -335,6 +350,8 @@ fn pending_compare_promotes_only_when_distinct_same_folder_target_commits() {
     let b = album.add("b.png", 20);
     let other = Album::new("pending-compare-other");
     let c = other.add("c.png", 30);
+    let a_id = media_uri_identity(&a);
+    let b_id = media_uri_identity(&b);
 
     let mut photos = NativePhotos::default();
     photos.install(load(&photos, &a), true);
@@ -345,7 +362,7 @@ fn pending_compare_promotes_only_when_distinct_same_folder_target_commits() {
     assert!(!photos.comparing());
     assert!(photos.comparing_or_pending());
     assert!(photos.has_pending_compare(42));
-    assert!(photos.compare_labels_for(Some(&a)).is_none());
+    assert!(photos.compare_labels_for(Some(&a_id)).is_none());
 
     // Failure or cancellation clears pending compare without sticking in A|A.
     photos.clear_pending_compare();
@@ -374,14 +391,12 @@ fn pending_compare_promotes_only_when_distinct_same_folder_target_commits() {
     let pin = photos.pin(Some(OrientationTransform::IDENTITY)).unwrap();
     photos.stage_compare(46, pin);
     photos.install_for_generation(load(&photos, &b), true, Some(46));
-    let a_id = media_path_identity(&a);
-    let b_id = media_path_identity(&b);
     assert!(photos.comparing());
     assert_eq!(
         photos.compare_labels_for(Some(&b_id)),
         Some(["a.png".to_owned(), "b.png".to_owned()])
     );
-    // Labels never appear for a mismatched session path (e.g. during fallback loading cover).
+    // Labels never appear for a mismatched session URI (e.g. during fallback loading cover).
     assert!(photos.compare_labels_for(Some(&a_id)).is_none());
     assert!(photos.compare_labels_for(None).is_none());
 }
@@ -391,8 +406,8 @@ fn fallback_photo_preserves_album_state_and_non_photo_clear_resets_even_without_
     let album = Album::new("fallback-reset");
     let a = album.add("a.png", 10);
     let b = album.add("b.png", 20);
-    let hdr = media_path_identity(&album.0.join("hdr.avif"));
-    let b_id = media_path_identity(&b);
+    let hdr = media_uri_identity(&album.0.join("hdr.avif"));
+    let b_id = media_uri_identity(&b);
 
     let mut photos = NativePhotos::default();
     photos.install(load(&photos, &a), true);
@@ -429,4 +444,158 @@ fn fallback_photo_preserves_album_state_and_non_photo_clear_resets_even_without_
     assert!(photos.keep_view);
     assert_eq!(photos.direction, 0);
     assert!(photos.cache.frames.is_empty());
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Minimal stored (uncompressed) ZIP writer for tests without extra dev-dependencies.
+fn write_stored_zip(path: &Path, entries: &[(&str, &[u8])]) {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let crc = crc32_ieee(data);
+        let len = data.len() as u32;
+        let offset = out.len() as u32;
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // STORE
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    let count = entries.len() as u16;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    fs::write(path, out).unwrap();
+}
+
+#[test]
+fn archive_photos_decode_and_thumbnail_in_memory_with_zero_temp_files() {
+    let album = Album::new("archive-native-photo");
+    let mut png_a = Vec::new();
+    PngEncoder::new(&mut png_a)
+        .write_image(&[240, 20, 30, 10, 200, 40], 2, 1, ExtendedColorType::Rgb8)
+        .unwrap();
+    let mut png_b = Vec::new();
+    PngEncoder::new(&mut png_b)
+        .write_image(&[10, 40, 220, 80, 90, 100], 2, 1, ExtendedColorType::Rgb8)
+        .unwrap();
+    let mut gif_anim = Vec::new();
+    {
+        let mut enc = image::codecs::gif::GifEncoder::new(&mut gif_anim);
+        for color in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+            enc.encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
+                4,
+                3,
+                image::Rgba(color),
+            )))
+            .unwrap();
+        }
+    }
+
+    let cbz = album.0.join("book.cbz");
+    write_stored_zip(
+        &cbz,
+        &[
+            ("01.png", &png_a),
+            ("02.png", &png_b),
+            ("03.gif", &gif_anim),
+        ],
+    );
+    let snapshot_before: Vec<_> = fs::read_dir(&album.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+
+    let mut photos = NativePhotos::default();
+    let mut prepared = iris_core::player::prepare(&cbz, None).unwrap();
+    let target_uri = prepared.target_uri().unwrap();
+    assert!(target_uri.is_archive());
+    let decoded = block_on(photos.request(&target_uri).decode_open(&prepared)).unwrap();
+    assert!(!decoded.frame.animated);
+    assert_eq!(decoded.frame.pixels.source, (2, 1));
+    assert!(decoded.frame.select(&mut prepared));
+    photos.install((decoded.frame, false), true);
+
+    // Same-archive comparison promotion and cache lookup work identically to local folders.
+    let uri_b = MediaUri::archive(&cbz, "02.png");
+    let pin = photos.pin(Some(OrientationTransform::IDENTITY)).unwrap();
+    photos.stage_compare(77, pin);
+    let mut prep_b = iris_core::player::prepare_archive(&cbz, Some("02.png"), None).unwrap();
+    let dec_b = block_on(photos.request(&uri_b).decode_open(&prep_b)).unwrap();
+    assert!(dec_b.frame.select(&mut prep_b));
+    photos.install_for_generation((dec_b.frame, false), true, Some(77));
+    assert!(photos.comparing());
+    assert_eq!(
+        photos.compare_labels_for(Some(&uri_b)),
+        Some(["01.png".to_owned(), "02.png".to_owned()])
+    );
+
+    // Animated GIF inside archive decodes natively from memory without temp files.
+    let uri_gif = MediaUri::archive(&cbz, "03.gif");
+    let mut prep_gif = iris_core::player::prepare_archive(&cbz, Some("03.gif"), None).unwrap();
+    let dec_gif = block_on(photos.request(&uri_gif).decode_open(&prep_gif)).unwrap();
+    assert!(dec_gif.frame.animated);
+    assert_eq!(dec_gif.frame.pixels.source, (4, 3));
+    assert!(dec_gif.frame.select(&mut prep_gif));
+
+    // Thumbnail decode from archive URI works purely in memory.
+    let thumb = platform::decode_thumbnail_uri(&uri_b, 160).expect("archive thumbnail decode");
+    assert_eq!(thumb.size(0).width, gpui::DevicePixels(2));
+    assert_eq!(thumb.size(0).height, gpui::DevicePixels(1));
+
+    let snapshot_after: Vec<_> = fs::read_dir(&album.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        snapshot_before, snapshot_after,
+        "archive photo decode & thumbnailing must write zero temp files"
+    );
 }

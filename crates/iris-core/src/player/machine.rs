@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
+use crate::archive::{ArchiveStaging, StagedSubtitle};
 use crate::library::Kind;
 use crate::media_uri::MediaUri;
 use crate::photo::Photo;
@@ -105,6 +106,10 @@ pub(in crate::player) struct MediaIdentity {
 /// for the first playback restart, other media use file loaded.
 pub(in crate::player) enum OpeningTransport {
     Local,
+    ArchiveStaged {
+        staging: Arc<ArchiveStaging>,
+        pending_subs: Vec<StagedSubtitle>,
+    },
     DirectRemote {
         relay: PlaybackRelay,
         last_remote: Box<RemoteMediaRequest>,
@@ -120,6 +125,9 @@ pub(in crate::player) enum OpeningTransport {
 /// Transport owned once the entry is ready and initial tracks were dispatched.
 pub(in crate::player) enum LoadedTransport {
     Local,
+    ArchiveStaged {
+        staging: Arc<ArchiveStaging>,
+    },
     DirectRemote {
         relay: PlaybackRelay,
         last_remote: Box<RemoteMediaRequest>,
@@ -133,6 +141,7 @@ pub(in crate::player) enum LoadedTransport {
 /// Recoverable transport retained after `EndReason::Error` or idle queue overflow.
 pub(in crate::player) enum FailedTransport {
     Local,
+    ArchiveStaged,
     StoppedRemote {
         last_remote: Box<RemoteMediaRequest>,
     },
@@ -278,6 +287,20 @@ impl MediaSourceState {
         self.scoped_playback().map(|p| Arc::clone(&p.stream))
     }
 
+    pub fn archive_staging(&self) -> Option<&Arc<ArchiveStaging>> {
+        match self {
+            Self::Opening {
+                transport: OpeningTransport::ArchiveStaged { staging, .. },
+                ..
+            }
+            | Self::Loaded {
+                transport: LoadedTransport::ArchiveStaged { staging },
+                ..
+            } => Some(staging),
+            _ => None,
+        }
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn has_in_flight_scoped_adds(&self) -> bool {
         matches!(
@@ -327,6 +350,14 @@ impl MediaSourceState {
                 transport: LoadedTransport::DirectRemote { relay, .. },
                 ..
             } => relay.cancel(),
+            Self::Opening {
+                transport: OpeningTransport::ArchiveStaged { staging, .. },
+                ..
+            }
+            | Self::Loaded {
+                transport: LoadedTransport::ArchiveStaged { staging },
+                ..
+            } => staging.cleanup(),
             _ => {}
         }
     }
@@ -601,7 +632,19 @@ impl PlayerMachine {
                 .is_some_and(|old_pb| Arc::ptr_eq(old_pb, next_pb)),
             _ => false,
         };
-        if !same_scoped {
+        let same_archive_staging = match (&self.source, &transport) {
+            (
+                state,
+                OpeningTransport::ArchiveStaged {
+                    staging: next_staging,
+                    ..
+                },
+            ) => state
+                .archive_staging()
+                .is_some_and(|old| Arc::ptr_eq(old, next_staging)),
+            _ => false,
+        };
+        if !same_scoped && !same_archive_staging {
             self.source.stop_active_transports();
         }
 
@@ -707,6 +750,15 @@ impl PlayerMachine {
                     enhancements,
                     recovery: captured,
                 },
+                OpeningTransport::ArchiveStaged { staging, .. } => {
+                    staging.cleanup();
+                    MediaSourceState::Failed {
+                        identity,
+                        transport: FailedTransport::ArchiveStaged,
+                        enhancements,
+                        recovery: captured,
+                    }
+                }
                 OpeningTransport::DirectRemote {
                     relay, last_remote, ..
                 } => {
@@ -750,6 +802,15 @@ impl PlayerMachine {
                     enhancements,
                     recovery: captured,
                 },
+                LoadedTransport::ArchiveStaged { staging } => {
+                    staging.cleanup();
+                    MediaSourceState::Failed {
+                        identity,
+                        transport: FailedTransport::ArchiveStaged,
+                        enhancements,
+                        recovery: captured,
+                    }
+                }
                 LoadedTransport::DirectRemote { relay, last_remote } => {
                     relay.cancel();
                     MediaSourceState::Failed {
@@ -792,12 +853,19 @@ impl PlayerMachine {
                 },
                 recovery,
             },
-            MediaSourceState::NativePhoto { identity } => MediaSourceState::Failed {
-                identity,
-                transport: FailedTransport::Local,
-                enhancements,
-                recovery: captured,
-            },
+            MediaSourceState::NativePhoto { identity } => {
+                let transport = if identity.local_path.is_some() {
+                    FailedTransport::Local
+                } else {
+                    FailedTransport::ArchiveStaged
+                };
+                MediaSourceState::Failed {
+                    identity,
+                    transport,
+                    enhancements,
+                    recovery: captured,
+                }
+            }
             MediaSourceState::Idle => MediaSourceState::Idle,
         };
         self.source = next;
@@ -832,6 +900,19 @@ impl PlayerMachine {
                 reattach = reattach_on_load;
                 let loaded_transport = match transport {
                     OpeningTransport::Local => LoadedTransport::Local,
+                    OpeningTransport::ArchiveStaged {
+                        staging,
+                        pending_subs,
+                    } => {
+                        for sub in pending_subs {
+                            if let Some(sub_utf8) = sub.path.to_str() {
+                                ops.push(MpvOp::cmd_async(&[
+                                    "sub-add", sub_utf8, "auto", &sub.title,
+                                ]));
+                            }
+                        }
+                        LoadedTransport::ArchiveStaged { staging }
+                    }
                     OpeningTransport::DirectRemote {
                         relay,
                         last_remote,

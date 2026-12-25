@@ -157,7 +157,7 @@ fn entry_action_buttons(
     };
     let folder_id = match m.catalog().active_source() {
         ActiveSource::Plugin(ps) => ps.folder_id.as_ref(),
-        ActiveSource::Local => None,
+        ActiveSource::Local | ActiveSource::Archive => None,
     };
     entry
         .actions
@@ -265,7 +265,23 @@ fn folder_item_row(
         FolderCover::None
     };
     let entry_desc = entry.and_then(|e| entry_text(e.description.as_deref()));
-    let entry_badge = entry.and_then(|e| entry_text(e.badge.as_deref()));
+    let archive_badge = match &item.uri {
+        MediaUri::Local(path) if iris_core::archive::is_archive(path) => {
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
+            {
+                Some("CBZ".to_owned())
+            } else {
+                Some("ZIP".to_owned())
+            }
+        }
+        _ => None,
+    };
+    let entry_badge = entry
+        .and_then(|e| entry_text(e.badge.as_deref()))
+        .or(archive_badge);
     let sub = item
         .subtitle
         .as_deref()

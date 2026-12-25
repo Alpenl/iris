@@ -40,8 +40,8 @@ pub(crate) fn set_cursor_hidden(hidden: bool) {
 }
 
 pub(crate) use drop_target::install_external_drop_target;
-pub(super) use imageio::decode_thumbnail_imageio;
-pub(crate) use imageio::{PhotoPixels, decode_photo, photo_from_bgra};
+pub(crate) use imageio::{PhotoPixels, decode_photo, decode_photo_bytes, photo_from_bgra};
+pub(super) use imageio::{decode_thumbnail_imageio, decode_thumbnail_imageio_bytes};
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) use snapshot::{snapshot_backend, snapshot_window};
 

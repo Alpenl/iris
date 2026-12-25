@@ -160,7 +160,7 @@ impl<S: SessionPort> AppModel<S> {
         let st = self.playback.session().state();
         let active_source = match self.catalog.active_source() {
             ActiveSource::Plugin(ps) => Some((ps.plugin_id.clone(), ps.source_id.clone())),
-            ActiveSource::Local => None,
+            ActiveSource::Local | ActiveSource::Archive => None,
         };
         PresetLayout {
             sidebar_mode: self.catalog.sidebar_mode(),

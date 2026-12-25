@@ -67,6 +67,8 @@ pub const AUDIO_EXT: &[&str] = &[
     "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "alac", "aiff", "wma",
 ];
 const SUBTITLE_EXT: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "sup", "idx", "lrc"];
+/// Read-only archive containers navigable as virtual folders (strictly permissive codecs).
+pub const ARCHIVE_EXT: &[&str] = &["zip", "cbz"];
 
 /// Canonical media extensions supported by Iris across video, photo, and audio,
 /// in deterministic category order (shared by OS file associations and packaging).
@@ -116,9 +118,51 @@ fn kind_of_name_bytes(name: &[u8]) -> Option<Kind> {
 }
 
 pub fn is_subtitle(path: &Path) -> bool {
+    safe_subtitle_extension(path).is_some()
+}
+
+/// Returns the canonical lowercase ASCII subtitle extension if `path` is a supported subtitle.
+pub fn safe_subtitle_extension(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    (ext.len() == 3)
+        .then(|| {
+            SUBTITLE_EXT
+                .iter()
+                .copied()
+                .find(|k| ext.eq_ignore_ascii_case(k))
+        })
+        .flatten()
+}
+
+/// Returns the canonical lowercase ASCII video or audio extension if `path` is timed media.
+pub fn safe_timed_media_extension(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    VIDEO_EXT
+        .iter()
+        .chain(AUDIO_EXT.iter())
+        .copied()
+        .find(|k| ext.eq_ignore_ascii_case(k))
+}
+
+#[inline]
+fn is_archive_ext_bytes(ext: &[u8]) -> bool {
+    ext.len() == 3 && (ext.eq_ignore_ascii_case(b"zip") || ext.eq_ignore_ascii_case(b"cbz"))
+}
+
+/// Returns `true` when `path` has a supported read-only archive extension (`.zip` / `.cbz`).
+pub fn is_archive(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.len() == 3 && SUBTITLE_EXT.iter().any(|k| e.eq_ignore_ascii_case(k)))
+        .is_some_and(|e| is_archive_ext_bytes(e.as_bytes()))
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn is_archive_name_bytes(name: &[u8]) -> bool {
+    let Some(dot) = name.iter().rposition(|&b| b == b'.') else {
+        return false;
+    };
+    dot != 0 && is_archive_ext_bytes(&name[dot + 1..])
 }
 
 pub fn kind_of(path: &Path) -> Option<Kind> {
@@ -659,22 +703,27 @@ fn scan_dir_macos_bulk(dir: &Path) -> Option<ScanResult> {
                     });
                 }
                 VREG => {
-                    let Some(kind) = kind_of_name_bytes(name_bytes) else {
-                        continue;
-                    };
-                    let os_name = OsStr::from_bytes(name_bytes);
-                    let path = join_dir_entry_path(dir, os_name);
-                    let (size, modified_secs) = match (file_size, mod_secs) {
-                        (Some(size), Some(modified_secs)) => (size, modified_secs),
-                        _ => meta_size_and_mtime(std::fs::metadata(&path).ok()),
-                    };
-                    entries.push(Entry {
-                        path,
-                        name: os_name.to_string_lossy().into_owned(),
-                        kind,
-                        size,
-                        modified_secs,
-                    });
+                    if let Some(kind) = kind_of_name_bytes(name_bytes) {
+                        let os_name = OsStr::from_bytes(name_bytes);
+                        let path = join_dir_entry_path(dir, os_name);
+                        let (size, modified_secs) = match (file_size, mod_secs) {
+                            (Some(size), Some(modified_secs)) => (size, modified_secs),
+                            _ => meta_size_and_mtime(std::fs::metadata(&path).ok()),
+                        };
+                        entries.push(Entry {
+                            path,
+                            name: os_name.to_string_lossy().into_owned(),
+                            kind,
+                            size,
+                            modified_secs,
+                        });
+                    } else if is_archive_name_bytes(name_bytes) {
+                        let os_name = OsStr::from_bytes(name_bytes);
+                        subfolders.push(FolderEntry {
+                            path: join_dir_entry_path(dir, os_name),
+                            name: os_name.to_string_lossy().into_owned(),
+                        });
+                    }
                 }
                 VLNK => {
                     let os_name = OsStr::from_bytes(name_bytes);
@@ -685,17 +734,22 @@ fn scan_dir_macos_bulk(dir: &Path) -> Option<ScanResult> {
                                 path,
                                 name: os_name.to_string_lossy().into_owned(),
                             });
-                        } else if meta.is_file()
-                            && let Some(kind) = kind_of_name_bytes(name_bytes)
-                        {
-                            let (size, modified_secs) = meta_size_and_mtime(Some(meta));
-                            entries.push(Entry {
-                                path,
-                                name: os_name.to_string_lossy().into_owned(),
-                                kind,
-                                size,
-                                modified_secs,
-                            });
+                        } else if meta.is_file() {
+                            if let Some(kind) = kind_of_name_bytes(name_bytes) {
+                                let (size, modified_secs) = meta_size_and_mtime(Some(meta));
+                                entries.push(Entry {
+                                    path,
+                                    name: os_name.to_string_lossy().into_owned(),
+                                    kind,
+                                    size,
+                                    modified_secs,
+                                });
+                            } else if is_archive_name_bytes(name_bytes) {
+                                subfolders.push(FolderEntry {
+                                    path,
+                                    name: os_name.to_string_lossy().into_owned(),
+                                });
+                            }
                         }
                     }
                 }
@@ -732,24 +786,30 @@ fn scan_dir_read_dir(dir: &Path, slow_share: bool) -> ScanResult {
                     name: os_name.to_string_lossy().into_owned(),
                 });
             } else if ft.is_file() {
-                let Some(kind) = kind_of(Path::new(&os_name)) else {
-                    return;
-                };
-                let (size, modified_secs) = if fast_skip_stat {
-                    (0, 0)
-                } else {
-                    meta_size_and_mtime(item.metadata().ok())
-                };
-                entries.push(Entry {
-                    path: item.path(),
-                    name: os_name.to_string_lossy().into_owned(),
-                    kind,
-                    size,
-                    modified_secs,
-                });
+                let name_path = Path::new(&os_name);
+                if let Some(kind) = kind_of(name_path) {
+                    let (size, modified_secs) = if fast_skip_stat {
+                        (0, 0)
+                    } else {
+                        meta_size_and_mtime(item.metadata().ok())
+                    };
+                    entries.push(Entry {
+                        path: item.path(),
+                        name: os_name.to_string_lossy().into_owned(),
+                        kind,
+                        size,
+                        modified_secs,
+                    });
+                } else if is_archive(name_path) {
+                    subfolders.push(FolderEntry {
+                        path: item.path(),
+                        name: os_name.to_string_lossy().into_owned(),
+                    });
+                }
             } else if ft.is_symlink() {
                 if fast_skip_stat {
-                    if let Some(kind) = kind_of(Path::new(&os_name)) {
+                    let name_path = Path::new(&os_name);
+                    if let Some(kind) = kind_of(name_path) {
                         entries.push(Entry {
                             path: item.path(),
                             name: os_name.to_string_lossy().into_owned(),
@@ -757,26 +817,37 @@ fn scan_dir_read_dir(dir: &Path, slow_share: bool) -> ScanResult {
                             size: 0,
                             modified_secs: 0,
                         });
+                    } else if is_archive(name_path) {
+                        subfolders.push(FolderEntry {
+                            path: item.path(),
+                            name: os_name.to_string_lossy().into_owned(),
+                        });
                     }
                 } else {
                     let path = item.path();
                     if let Ok(meta) = std::fs::metadata(&path) {
+                        let name_path = Path::new(&os_name);
                         if meta.is_dir() {
                             subfolders.push(FolderEntry {
                                 path,
                                 name: os_name.to_string_lossy().into_owned(),
                             });
-                        } else if meta.is_file()
-                            && let Some(kind) = kind_of(Path::new(&os_name))
-                        {
-                            let (size, modified_secs) = meta_size_and_mtime(Some(meta));
-                            entries.push(Entry {
-                                path,
-                                name: os_name.to_string_lossy().into_owned(),
-                                kind,
-                                size,
-                                modified_secs,
-                            });
+                        } else if meta.is_file() {
+                            if let Some(kind) = kind_of(name_path) {
+                                let (size, modified_secs) = meta_size_and_mtime(Some(meta));
+                                entries.push(Entry {
+                                    path,
+                                    name: os_name.to_string_lossy().into_owned(),
+                                    kind,
+                                    size,
+                                    modified_secs,
+                                });
+                            } else if is_archive(name_path) {
+                                subfolders.push(FolderEntry {
+                                    path,
+                                    name: os_name.to_string_lossy().into_owned(),
+                                });
+                            }
                         }
                     }
                 }

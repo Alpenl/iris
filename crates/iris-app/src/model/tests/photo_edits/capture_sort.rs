@@ -37,8 +37,12 @@ fn capture_order_drives_filtered_steps_and_auto_advance_but_not_the_queue() {
     app.begin_local_open(Some(b.clone()));
     assert!(app.finish_capture_sort(job.run()));
     assert_eq!(
-        app.catalog.photo_paths(),
-        &[b.clone(), a.clone(), c.clone()]
+        app.catalog.photo_uris(),
+        &[
+            MediaUri::Local(b.clone()),
+            MediaUri::Local(a.clone()),
+            MediaUri::Local(c.clone()),
+        ]
     );
     assert_eq!(app.catalog.filmstrip_index(), 1); // committed a
     assert_eq!(app.selected_photo_index(), Some(0)); // pending b
@@ -53,7 +57,10 @@ fn capture_order_drives_filtered_steps_and_auto_advance_but_not_the_queue() {
         destination(rate(&mut app, 4).advance),
         Some(MediaUri::from(c.clone()))
     );
-    assert_eq!(app.catalog.photo_paths(), &[b.clone(), c.clone()]);
+    assert_eq!(
+        app.catalog.photo_uris(),
+        &[MediaUri::Local(b.clone()), MediaUri::Local(c.clone())]
+    );
     assert_eq!(
         destination(app.photo_step_target(-1)),
         Some(MediaUri::from(b.clone()))
@@ -100,16 +107,24 @@ fn capture_sort_rejects_stale_results_and_refreshes_same_name_replacements() {
     app.rebuild_directory_rows();
     assert!(app.finish_capture_sort(job.run()));
     assert_eq!(
-        app.catalog.photo_paths(),
-        &[b.clone(), c.clone(), a.clone()]
+        app.catalog.photo_uris(),
+        &[
+            MediaUri::Local(b.clone()),
+            MediaUri::Local(c.clone()),
+            MediaUri::Local(a.clone()),
+        ]
     );
     assert!(app.begin_capture_sort().is_none());
     sort(&mut app, SortOrder::Asc);
     let asc = app.begin_capture_sort().unwrap().run();
     assert!(app.finish_capture_sort(asc));
     assert_eq!(
-        app.catalog.photo_paths(),
-        &[b.clone(), c.clone(), a.clone()]
+        app.catalog.photo_uris(),
+        &[
+            MediaUri::Local(b.clone()),
+            MediaUri::Local(c.clone()),
+            MediaUri::Local(a.clone()),
+        ]
     );
 
     // The directory entries can have identical length and coarse mtime.
@@ -119,10 +134,17 @@ fn capture_sort_rejects_stale_results_and_refreshes_same_name_replacements() {
         entries: snapshot.entries,
         subfolders: snapshot.subfolders,
     };
-    assert!(app.finish_local_directory_refresh(&ticket, scan, generation));
+    assert!(app.finish_local_directory_refresh(
+        &ticket,
+        crate::catalog::LocalRefreshOutcome::Local(scan),
+        generation
+    ));
     let refreshed = app.begin_capture_sort().unwrap().run();
     app.finish_capture_sort(refreshed);
-    assert_eq!(app.catalog.photo_paths(), &[a, b, c]);
+    assert_eq!(
+        app.catalog.photo_uris(),
+        &[MediaUri::Local(a), MediaUri::Local(b), MediaUri::Local(c)]
+    );
 
     sort(&mut app, SortOrder::Desc);
     let stale = app.begin_capture_sort().unwrap().run();
@@ -136,5 +158,5 @@ fn capture_sort_rejects_stale_results_and_refreshes_same_name_replacements() {
         .install_local_directory(LocalDirectory::default());
     app.rebuild_directory_rows();
     assert!(!app.finish_capture_sort(old_dir));
-    assert!(app.catalog.photo_paths().is_empty());
+    assert!(app.catalog.photo_uris().is_empty());
 }

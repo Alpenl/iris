@@ -650,17 +650,28 @@ impl Session {
             .map_or(0, |m| m.len());
         if self.is_native_photo() {
             let (w, h) = self.display_size();
+            let file_format = path
+                .and_then(Path::extension)
+                .and_then(|ext| ext.to_str())
+                .map(str::to_ascii_lowercase)
+                .or_else(|| {
+                    self.current_media_uri().and_then(|uri| {
+                        uri.as_archive().and_then(|(_, entry)| {
+                            Path::new(entry)
+                                .extension()
+                                .and_then(|ext| ext.to_str())
+                                .map(str::to_ascii_lowercase)
+                        })
+                    })
+                })
+                .unwrap_or_default();
             return MediaStats {
                 file_name,
                 file_size,
                 resolution: (w > 0 && h > 0).then_some((w, h)),
                 photo_colour: self.machine.state.photo_colour,
                 photo_exif: self.machine.state.photo_exif.clone(),
-                file_format: path
-                    .and_then(Path::extension)
-                    .and_then(|ext| ext.to_str())
-                    .unwrap_or_default()
-                    .to_ascii_lowercase(),
+                file_format,
                 ..Default::default()
             };
         }

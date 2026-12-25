@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::archive::{ArchiveDirectory, ArchiveEntry};
 use crate::library::{Entry, FolderEntry, Kind, SortBy, SortOrder, natural_cmp};
 use crate::media_uri::MediaUri;
 
@@ -132,6 +133,29 @@ impl CatalogItem {
             is_live: false,
             variants: Vec::new(),
         }
+    }
+
+    pub fn from_archive_entry(archive: &Path, entry: &ArchiveEntry) -> Self {
+        Self {
+            uri: MediaUri::archive(archive, &entry.entry_path),
+            source_row: None,
+            unavailable: false,
+            name: entry.name.clone(),
+            kind: CatalogItemKind::Media(entry.kind),
+            size: entry.size,
+            modified_secs: entry.modified_secs,
+            duration: None,
+            subtitle: None,
+            is_live: false,
+            variants: Vec::new(),
+        }
+    }
+
+    pub fn from_archive_directory(dir: &ArchiveDirectory) -> Vec<Self> {
+        dir.entries()
+            .iter()
+            .map(|entry| Self::from_archive_entry(dir.archive_path(), entry))
+            .collect()
     }
 
     pub fn is_folder(&self) -> bool {

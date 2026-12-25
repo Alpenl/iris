@@ -91,6 +91,7 @@ impl PluginSourceView {
 pub enum ActiveSource {
     #[default]
     Local,
+    Archive,
     Plugin(Box<PluginSourceView>),
 }
 
@@ -99,9 +100,17 @@ impl ActiveSource {
         matches!(self, Self::Local)
     }
 
+    pub fn is_archive(&self) -> bool {
+        matches!(self, Self::Archive)
+    }
+
+    pub fn is_plugin(&self) -> bool {
+        matches!(self, Self::Plugin(_))
+    }
+
     pub fn display_badge(&self) -> Option<String> {
         match self {
-            Self::Local => None,
+            Self::Local | Self::Archive => None,
             Self::Plugin(ps) => Some(format!("{} · {}", ps.plugin_name, ps.source_name)),
         }
     }
@@ -675,7 +684,7 @@ pub(super) fn find_plugin_playlist_index_any(
         return None;
     }
     match current_uri {
-        Some(MediaUri::Local(_)) => return None,
+        Some(MediaUri::Local(_) | MediaUri::Archive { .. }) => return None,
         Some(MediaUri::Plugin { plugin_id, .. }) if plugin_id != playlist_plugin_id => {
             return None;
         }
