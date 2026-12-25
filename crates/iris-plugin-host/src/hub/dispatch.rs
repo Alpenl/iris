@@ -1079,22 +1079,24 @@ impl Worker {
                     if failed_pending
                         || !matches!(error, ErrorCode::StaleHandle | ErrorCode::Cancelled)
                     {
-                        let request =
-                            if let HostCommand::RequestOrigin { request_id, origin } = command {
-                                let from_source =
-                                    self.origin_from_source(window, &binding, &update, *request_id);
-                                let _ = self.reply_origin(
-                                    window,
-                                    &binding,
-                                    *request_id,
-                                    origin.clone(),
-                                    from_source,
-                                    None,
-                                );
-                                from_source.then_some(*request_id)
-                            } else {
-                                request
-                            };
+                        let request = if let HostCommand::RequestOrigin { request_id, origin } =
+                            command
+                        {
+                            let source_cancel =
+                                self.origin_source_cancel(window, &binding, &update, *request_id);
+                            let request = source_cancel.as_ref().map(|_| *request_id);
+                            let _ = self.reply_origin(
+                                window,
+                                &binding,
+                                *request_id,
+                                origin.clone(),
+                                source_cancel,
+                                None,
+                            );
+                            request
+                        } else {
+                            request
+                        };
                         self.error(window, Some(plugin.into()), request, error, None);
                     }
                 }

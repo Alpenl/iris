@@ -31,7 +31,9 @@ pub(super) struct OriginReviewMeta {
     pub binding: Arc<Binding>,
     pub generation: Generation,
     pub request: Id,
-    pub from_source: bool,
+    // The review may outlive the source ticket. Keep its token so cancellation
+    // before a decision has the same effect as cancellation after enqueue.
+    pub source_cancel: Option<HttpCancel>,
     pub origin: String,
     pub network: NetworkGrant,
     pub store: OriginStore,
@@ -45,10 +47,13 @@ impl OriginReviewMeta {
 }
 
 impl Worker {
-    fn origin_source_cancel(
+    /// An independent guest command can reuse a browse ID. Bind only the
+    /// request turn (or a task started by it) that owns the live ticket.
+    pub(super) fn origin_source_cancel(
         &self,
         window: Id,
         binding: &Binding,
+        update: &Update,
         request: Id,
     ) -> Option<HttpCancel> {
         let win = self.active_window(window)?;
@@ -58,23 +63,12 @@ impl Worker {
             .checked(
                 &binding.installed.installation_id,
                 request,
-                win.generation.context,
+                update.generation.context,
             )
             .ok()?;
-        Some(ticket.cancel.clone())
-    }
-
-    /// A guest can reuse a live browse ID in a separate command. Only its
-    /// actual request turn (or a task started by it) carries the ticket's token.
-    pub(super) fn origin_from_source(
-        &self,
-        window: Id,
-        binding: &Binding,
-        update: &Update,
-        request: Id,
-    ) -> bool {
-        self.origin_source_cancel(window, binding, request)
-            .is_some_and(|cancel| update.is_scoped_to(&cancel))
+        update
+            .is_scoped_to(&ticket.cancel)
+            .then(|| ticket.cancel.clone())
     }
 
     pub(super) fn reply_origin(
@@ -83,7 +77,7 @@ impl Worker {
         binding: &Binding,
         request: Id,
         origin: String,
-        from_source: bool,
+        source_cancel: Option<HttpCancel>,
         result: Option<OriginResult>,
     ) -> Result<(), ErrorCode> {
         let Some(control) = self
@@ -93,13 +87,6 @@ impl Worker {
         else {
             return Ok(());
         };
-        // Review survives the source request. Host IDs are never reused, so
-        // rechecking the live ticket recovers only the original continuation.
-        let cancel = if from_source {
-            self.origin_source_cancel(window, binding, request)
-        } else {
-            None
-        };
         control.send_with_blob(
             window,
             HostEvent::OriginGranted {
@@ -108,7 +95,7 @@ impl Worker {
                 grant: result.as_ref().map(|r| r.origin_grant),
                 insecure_auth: result.is_some_and(|r| r.insecure_auth),
             },
-            cancel,
+            source_cancel,
             false,
             None,
             None,
@@ -124,6 +111,7 @@ impl Worker {
         raw: &str,
     ) -> Result<(), ErrorCode> {
         let generation = update.generation;
+        let source_cancel = self.origin_source_cancel(window, &binding, update, request);
         if self.origins.is_full()
             || self
                 .origins
@@ -166,7 +154,7 @@ impl Worker {
             window,
             ORIGIN_REVIEW_TTL,
             OriginReviewMeta {
-                from_source: self.origin_from_source(window, &binding, update, request),
+                source_cancel,
                 binding,
                 generation,
                 request,
@@ -293,7 +281,11 @@ impl Worker {
         {
             // An independent review has its own host ID. Its guest ID
             // belongs only to OriginGranted, not to a source or modal.
-            let request = if meta.from_source { meta.request } else { id };
+            let request = if meta.source_cancel.is_some() {
+                meta.request
+            } else {
+                id
+            };
             self.error(window, Some(plugin.clone()), Some(request), *error, None);
         }
         if let Err(error) = self.reply_origin(
@@ -301,7 +293,7 @@ impl Worker {
             &meta.binding,
             meta.request,
             meta.origin,
-            meta.from_source,
+            meta.source_cancel,
             result.ok(),
         ) {
             self.fail_plugin(plugin, error);
