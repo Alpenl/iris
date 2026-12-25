@@ -188,7 +188,6 @@ fn records_serialize_equal(a: Record, b: Record) -> bool {
 struct RecordEdit {
     favorite: Option<bool>,
     // An absent row and a favorite without playback both have zero progress.
-    // Only an unconditional edit (pruning a missing file) has no baseline.
     progress_before: Option<(f64, f64)>,
     progress: Option<(f64, f64)>,
 }
@@ -302,6 +301,7 @@ impl ProgressFlush {
 #[derive(Clone, Copy)]
 enum RecordSync<'a> {
     Save,
+    Prune(&'a [MediaUri]),
     Reset(&'a str),
     ClearAll,
 }
@@ -309,7 +309,7 @@ enum RecordSync<'a> {
 impl RecordSync<'_> {
     fn clears(self, key: &str) -> bool {
         match self {
-            Self::Save => false,
+            Self::Save | Self::Prune(_) => false,
             Self::Reset(target) => key == target,
             Self::ClearAll => true,
         }
@@ -336,7 +336,7 @@ impl RecordEdit {
         // TSV rounds to milliseconds. A conflicting on-disk edit, including a
         // reset by another window while this save was pending, takes precedence.
         let record = old.unwrap_or_default();
-        self.progress_before.is_none_or(|(pos, dur)| {
+        self.progress_before.is_some_and(|(pos, dur)| {
             (record.position - pos).abs() <= 0.000_501 && (record.duration - dur).abs() <= 0.000_501
         })
     }
@@ -883,7 +883,13 @@ impl Store {
             }
         }
         let mut cleared = 0;
-        if !matches!(op, RecordSync::Save) {
+        if let RecordSync::Prune(missing) = op {
+            // A sibling may have saved progress since we loaded the recent
+            // entry. Remove confirmed missing files from the locked snapshot.
+            for uri in missing {
+                changed |= records.remove(&uri.to_uri_string()).is_some();
+            }
+        } else if !matches!(op, RecordSync::Save) {
             // Count what the window showed, including unsaved first plays and
             // completed items.
             let visible = self
@@ -1192,14 +1198,32 @@ impl Store {
             return 0;
         }
 
+        // Never queue a deletion as a playback edit. A late receipt must
+        // not rebase it, and a failed lock must not erase a later reopen.
+        let dir = self.target_dir();
+        let _lock = match dir
+            .as_ref()
+            .map(|dir| fs_util::lock_file(&dir.join("records.lock")))
+            .transpose()
+        {
+            Ok(lock) => lock,
+            Err(err) => {
+                log::warn!("locking media store for pruning failed: {err}");
+                return 0;
+            }
+        };
         self.abort_in_flight_flush();
+        if let Some(dir) = &dir
+            && let Err(err) = self.sync_records(dir, RecordSync::Prune(&missing))
+        {
+            log::warn!("pruning missing records failed: {err}");
+            return 0;
+        }
         for uri in &missing {
             let key = uri.to_uri_string();
-            if self.records.remove(&key).is_some() {
-                let edit = self.records.edits.entry(key.clone()).or_default();
-                edit.favorite = Some(false);
-                edit.progress = Some((0., 0.));
-                edit.progress_before = None;
+            if dir.is_none() {
+                self.records.remove(&key);
+                self.records.edits.remove(&key);
             }
             self.recent.items.retain(|u| u != uri);
             self.recent.titles.remove(&key);
@@ -1207,7 +1231,11 @@ impl Store {
             self.recent.title_updates.remove(&key);
             self.recent.removals.insert(uri.clone());
         }
-        self.save();
+        if let Some(dir) = &dir
+            && let Err(err) = self.sync_recent(dir)
+        {
+            log::warn!("pruning missing recent entries failed: {err}");
+        }
         missing.len()
     }
 }

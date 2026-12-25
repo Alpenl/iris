@@ -1005,6 +1005,75 @@ fn prune_missing_local_records_prunes_missing_and_preserves_existing_and_network
 }
 
 #[test]
+fn pruning_a_missing_recent_item_removes_progress_saved_by_a_sibling() {
+    let dir = TestDir::new("store-prune-sibling-progress");
+    let path = dir.join("movie.mp4");
+    std::fs::write(&path, b"ok").unwrap();
+    let clip = MediaUri::from(path.as_path());
+    let mut player = Store::load_from_dir(dir.path());
+    player.push_recent(&clip);
+    let mut sibling = Store::load_from_dir(dir.path());
+    assert!(player.remember(&clip, 20., 100., false));
+    let receipt = player.prepare_progress_flush().unwrap().run();
+    assert!(receipt.is_committed());
+    player.finish_progress_flush(receipt);
+
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(sibling.prune_missing_local_records(), 1);
+    let disk = Store::load_from_dir(dir.path());
+    assert!(disk.records().is_empty());
+    assert!(disk.recent().is_empty());
+}
+
+#[test]
+fn failed_prune_never_erases_a_reopened_file_on_shutdown() {
+    let dir = TestDir::new("store-prune-locked");
+    let path = dir.join("movie.mp4");
+    let clip = MediaUri::from(path.as_path());
+    let mut stale = Store::load_from_dir(dir.path());
+    assert!(stale.toggle_favorite(&clip));
+    stale.push_recent(&clip);
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    assert_eq!(stale.prune_missing_local_records(), 0);
+    assert!(stale.is_favorite(&clip));
+    drop(lock);
+
+    std::fs::write(path, b"ok").unwrap();
+    let mut player = Store::load_from_dir(dir.path());
+    assert!(player.remember(&clip, 30., 100., false));
+    player.push_recent(&clip);
+    stale.save_on_shutdown();
+    let disk = Store::load_from_dir(dir.path());
+    assert!(disk.is_favorite(&clip));
+    assert_eq!(disk.resume(&clip), 30.);
+    assert!(disk.recent().contains(&clip));
+}
+
+#[test]
+fn pruning_a_missing_file_supersedes_a_committed_progress_receipt() {
+    let dir = TestDir::new("store-prune-before-receipt");
+    let path = dir.join("movie.mp4");
+    std::fs::write(&path, b"ok").unwrap();
+    let clip = MediaUri::from(path.as_path());
+    let mut player = Store::load_from_dir(dir.path());
+    player.push_recent(&clip);
+    assert!(player.remember(&clip, 20., 100., false));
+    let receipt = player.prepare_progress_flush().unwrap().run();
+    assert!(receipt.is_committed());
+
+    let mut sibling = Store::load_from_dir(dir.path());
+    assert!(sibling.remember(&clip, 30., 100., false));
+    sibling.save();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(player.prune_missing_local_records(), 1);
+    player.finish_progress_flush(receipt);
+    assert!(player.records().is_empty());
+    let disk = Store::load_from_dir(dir.path());
+    assert!(disk.records().is_empty());
+    assert!(disk.recent().is_empty());
+}
+
+#[test]
 fn refresh_from_disk_merges_sibling_window_updates_without_losing_local_edits() {
     let dir = TestDir::new("multi-window-refresh");
     let media_a = MediaUri::Local(dir.path().join("alpha.mp4"));
