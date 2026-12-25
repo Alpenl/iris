@@ -376,7 +376,7 @@ impl WindowShell {
         }
         // Revealing the playing row would undo the scroll that requested this page.
         if d.catalog_changed && !d.catalog_pagination && self.catalog_ui.sidebar_kb_active {
-            self.sync_sidebar_kb_cursor();
+            self.sync_sidebar_kb_cursor(cx);
         }
         flags
     }

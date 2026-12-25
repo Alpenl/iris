@@ -1152,7 +1152,13 @@ fn media_context_entries(
             } else {
                 loc.pick("加入播放队列", "Add to Queue")
             },
-            None,
+            queue_row.map(|_| {
+                gpui::SharedString::from(if crate::platform::IS_MACOS {
+                    "⌫"
+                } else {
+                    "Del"
+                })
+            }),
             in_queue,
             match queue_row {
                 Some(key) => ContextAction::Playlist(Box::new(key.clone()), PlaylistEdit::Remove),
@@ -1437,7 +1443,9 @@ impl WindowShell {
                 self.execute_plugin_context_action(action, w, cx);
             }
             ContextAction::Playlist(key, edit) => {
-                if self.activate_playlist_row(&key, edit, cx) && edit != PlaylistEdit::Play {
+                if edit == PlaylistEdit::Remove {
+                    self.remove_playlist_queue_row(&key, false, Some(w), cx);
+                } else if self.activate_playlist_row(&key, edit, cx) && edit != PlaylistEdit::Play {
                     self.clamp_playlist_focus();
                     self.broadcast_queue_changed_now(Some(w), cx);
                     self.notify_ui(cx);

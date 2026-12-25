@@ -18,6 +18,10 @@ pub const MAX_HOVER_CACHE: usize = 64;
 const MAX_HOVER_FAILED: usize = 64;
 /// Maximum cached local video thumbnails across directories.
 pub const MAX_THUMB_CACHE: usize = 96;
+/// Maximum cached playlist first-frame previews.
+pub const MAX_FIRST_FRAME_CACHE: usize = 24;
+/// Maximum negative-cached failed first-frame paths.
+const MAX_FIRST_FRAME_FAILED: usize = 64;
 /// Maximum queued local video thumbnail paths awaiting decode.
 const MAX_THUMB_QUEUE: usize = 32;
 /// Maximum negative-cached failed thumbnail paths.
@@ -51,6 +55,13 @@ pub enum PreviewEvent {
         path: PathBuf,
         bucket_sec: u32,
         frame: Arc<PreviewFrame>,
+    },
+    FirstFrameReady {
+        path: PathBuf,
+        frame: Arc<PreviewFrame>,
+    },
+    FirstFrameFailed {
+        path: PathBuf,
     },
     ThumbnailReady {
         path: PathBuf,
@@ -215,6 +226,7 @@ impl<K: Eq + std::hash::Hash + Clone> PreviewLane<K> {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct PreviewEpochs {
     hover: u64,
+    first_frame: u64,
     thumbnail: u64,
 }
 
@@ -224,6 +236,8 @@ struct PreviewState {
     hover: PreviewLane<u32>,
     hover_latest: Option<Arc<PreviewFrame>>,
     pending_hover: Option<(PathBuf, u32)>,
+    first_frame: PreviewLane<PathBuf>,
+    pending_first_frame: Option<PathBuf>,
     thumb: PreviewLane<PathBuf>,
     thumb_queue: VecDeque<PathBuf>,
     ready_events: VecDeque<PreviewEvent>,
@@ -238,6 +252,8 @@ impl PreviewState {
             hover: PreviewLane::default(),
             hover_latest: None,
             pending_hover: None,
+            first_frame: PreviewLane::default(),
+            pending_first_frame: None,
             thumb: PreviewLane::default(),
             thumb_queue: VecDeque::new(),
             ready_events: VecDeque::new(),
@@ -248,6 +264,7 @@ impl PreviewState {
     fn epochs(&self) -> PreviewEpochs {
         PreviewEpochs {
             hover: self.hover.epoch,
+            first_frame: self.first_frame.epoch,
             thumbnail: self.thumb.epoch,
         }
     }
@@ -266,15 +283,16 @@ impl PreviewState {
         self.hover_latest = None;
         self.pending_hover = None;
         self.ready_events
-            .retain(|ev| matches!(ev, PreviewEvent::ThumbnailReady { .. }));
+            .retain(|ev| !matches!(ev, PreviewEvent::HoverReady { .. }));
     }
 
     // The path alone cannot distinguish a reopen or an A → B → A switch.
-    // Directory thumbnails remain valid across those hover-only boundaries.
+    // Directory thumbnails and first-frame previews remain valid across hover-only boundaries.
     fn invalidated(&self, job: &WorkerJob, started: PreviewEpochs) -> bool {
         self.cancel.is_cancelled()
             || match job {
                 WorkerJob::Hover { .. } => self.hover.epoch != started.hover,
+                WorkerJob::FirstFrame { .. } => self.first_frame.epoch != started.first_frame,
                 WorkerJob::Thumbnail { .. } => self.thumb.epoch != started.thumbnail,
             }
     }
@@ -283,6 +301,10 @@ impl PreviewState {
         if let Some((path, bucket_sec)) = self.pending_hover.take() {
             self.hover.in_flight = Some(bucket_sec);
             return Some(WorkerJob::Hover { path, bucket_sec });
+        }
+        if let Some(path) = self.pending_first_frame.take() {
+            self.first_frame.in_flight = Some(path.clone());
+            return Some(WorkerJob::FirstFrame { path });
         }
         let path = self.thumb_queue.pop_front()?;
         self.thumb.in_flight = Some(path.clone());
@@ -321,6 +343,30 @@ impl PreviewState {
                     self.hover.record_failure(bucket_sec, MAX_HOVER_FAILED);
                 }
             }
+            WorkerJob::FirstFrame { path } => {
+                self.first_frame.in_flight = None;
+                if let Some(frame) = frame {
+                    if self.pending_first_frame.as_ref() == Some(&path) {
+                        self.pending_first_frame = None;
+                    }
+                    let frame = Arc::new(frame);
+                    self.first_frame.cache.insert(
+                        path.clone(),
+                        Arc::clone(&frame),
+                        MAX_FIRST_FRAME_CACHE,
+                    );
+                    self.push_event(PreviewEvent::FirstFrameReady { path, frame });
+                } else if self.pending_first_frame.is_some() {
+                    // Superseded by a newer playlist selection.
+                } else if self.pending_hover.is_some() || self.hover.epoch != started.hover {
+                    // Preempted by a timeline hover; retry once hover clears.
+                    self.pending_first_frame = Some(path);
+                } else {
+                    self.first_frame
+                        .record_failure(path.clone(), MAX_FIRST_FRAME_FAILED);
+                    self.push_event(PreviewEvent::FirstFrameFailed { path });
+                }
+            }
             WorkerJob::Thumbnail { path } => {
                 self.thumb.in_flight = None;
                 if let Some(frame) = frame {
@@ -329,9 +375,13 @@ impl PreviewState {
                         .cache
                         .insert(path.clone(), Arc::clone(&frame), MAX_THUMB_CACHE);
                     self.push_event(PreviewEvent::ThumbnailReady { path, frame });
-                } else if self.pending_hover.is_some() || self.hover.epoch != started.hover {
-                    // A preempting hover can itself be cleared before commit.
-                    // Retry instead of negative-caching an interrupted thumbnail.
+                } else if self.pending_hover.is_some()
+                    || self.hover.epoch != started.hover
+                    || self.pending_first_frame.is_some()
+                    || self.first_frame.epoch != started.first_frame
+                {
+                    // A preempting hover or first-frame request can itself be cleared before
+                    // commit. Retry instead of negative-caching an interrupted thumbnail.
                     if !self.thumb_queue.contains(&path) {
                         if self.thumb_queue.len() >= MAX_THUMB_QUEUE {
                             self.thumb_queue.pop_back();
@@ -356,6 +406,7 @@ struct PreviewShared {
 #[derive(Debug, PartialEq, Eq)]
 enum WorkerJob {
     Hover { path: PathBuf, bucket_sec: u32 },
+    FirstFrame { path: PathBuf },
     Thumbnail { path: PathBuf },
 }
 
@@ -480,7 +531,7 @@ impl VideoPreviewService {
         self.shared.condvar.notify_one();
     }
 
-    /// Evicts all in-memory hover preview and thumbnail caches, failure caches,
+    /// Evicts all in-memory hover preview, first-frame, and thumbnail caches, failure caches,
     /// pending queues, and buffered ready events.
     pub fn clear_all(&self) {
         let mut st = self
@@ -489,11 +540,74 @@ impl VideoPreviewService {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         st.clear_hover();
+        st.first_frame.clear();
+        st.pending_first_frame = None;
         st.thumb.clear();
         st.thumb_queue.clear();
         st.ready_events.clear();
         // Also release the decoder's last loaded file when no new jobs arrive.
         self.shared.condvar.notify_one();
+    }
+
+    /// Side-effect-free lookup of a cached first-frame preview for `path`.
+    pub fn cached_first_frame(&self, path: &Path) -> Option<Arc<PreviewFrame>> {
+        let st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        st.first_frame.cache.get(&path.to_path_buf())
+    }
+
+    /// Side-effect-free check whether first-frame extraction for `path` previously failed.
+    pub fn is_first_frame_failed(&self, path: &Path) -> bool {
+        let st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        st.first_frame.failed.contains(path)
+    }
+
+    /// Side-effect-free check whether first-frame extraction for `path` is pending or in flight.
+    pub fn is_first_frame_loading(&self, path: &Path) -> bool {
+        let st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        !st.cancel.is_cancelled()
+            && (st.pending_first_frame.as_deref() == Some(path)
+                || st.first_frame.in_flight.as_deref() == Some(path))
+    }
+
+    /// Requests the first frame (`t = 0`) of a local video without touching timeline hover caches
+    /// or main playback. Returns immediately on cache hit; otherwise coalesces into the single
+    /// pending first-frame slot (prioritized ahead of background directory thumbnails).
+    pub fn request_first_frame(&self, path: PathBuf) -> Option<Arc<PreviewFrame>> {
+        let mut st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if st.cancel.is_cancelled() {
+            return None;
+        }
+        if let Some(hit) = st.first_frame.cache.touch(&path) {
+            return Some(hit);
+        }
+        if st.first_frame.failed.contains(&path) {
+            return None;
+        }
+        if st.pending_first_frame.as_ref() == Some(&path)
+            || (st.pending_first_frame.is_none()
+                && st.first_frame.in_flight.as_deref() == Some(path.as_path()))
+        {
+            return None;
+        }
+        st.pending_first_frame = Some(path);
+        self.shared.condvar.notify_one();
+        None
     }
 
     /// Side-effect-free lookup of a cached local video thumbnail.
@@ -564,6 +678,7 @@ impl VideoPreviewService {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             st.pending_hover = None;
+            st.pending_first_frame = None;
             st.thumb_queue.clear();
             self.shared.condvar.notify_all();
         }
@@ -703,8 +818,10 @@ fn worker_loop(shared: Arc<PreviewShared>) {
                     shared.cancel.cancel();
                     let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
                     st.hover.in_flight = None;
+                    st.first_frame.in_flight = None;
                     st.thumb.in_flight = None;
                     st.pending_hover = None;
+                    st.pending_first_frame = None;
                     st.thumb_queue.clear();
                     return;
                 }
@@ -716,7 +833,9 @@ fn worker_loop(shared: Arc<PreviewShared>) {
 
         let is_superseded = || {
             let st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-            st.invalidated(&job, started) || st.pending_hover.is_some()
+            st.invalidated(&job, started)
+                || st.pending_hover.is_some()
+                || (!matches!(job, WorkerJob::Hover { .. }) && st.pending_first_frame.is_some())
         };
         let frame = match &job {
             WorkerJob::Hover { path, bucket_sec } => decode_hover_frame(
@@ -724,6 +843,14 @@ fn worker_loop(shared: Arc<PreviewShared>) {
                 &mut loaded_path,
                 path,
                 f64::from(*bucket_sec),
+                &mut next_seek_id,
+                &shared.cancel,
+                &is_superseded,
+            ),
+            WorkerJob::FirstFrame { path } => decode_first_frame(
+                mpv_ref,
+                &mut loaded_path,
+                path,
                 &mut next_seek_id,
                 &shared.cancel,
                 &is_superseded,
@@ -912,6 +1039,35 @@ fn decode_hover_frame(
     } else {
         *loaded_path = None;
         if !load_file_paused(mpv, path, Some(sec), cancel, is_superseded) {
+            return None;
+        }
+        *loaded_path = Some(path.to_path_buf());
+    }
+    capture_frame(mpv, loaded_path, cancel, is_superseded, CAPTURE_TIMEOUT)
+}
+
+fn decode_first_frame(
+    mpv: &Mpv,
+    loaded_path: &mut Option<PathBuf>,
+    path: &Path,
+    next_seek_id: &mut u64,
+    cancel: &CancelToken,
+    is_superseded: &dyn Fn() -> bool,
+) -> Option<PreviewFrame> {
+    if loaded_path.as_deref() == Some(path) {
+        if !seek_and_wait(mpv, 0.0, next_seek_id, cancel, is_superseded) {
+            *loaded_path = None;
+            if cancel.is_cancelled() || is_superseded() {
+                return None;
+            }
+            if !load_file_paused(mpv, path, None, cancel, is_superseded) {
+                return None;
+            }
+            *loaded_path = Some(path.to_path_buf());
+        }
+    } else {
+        *loaded_path = None;
+        if !load_file_paused(mpv, path, None, cancel, is_superseded) {
             return None;
         }
         *loaded_path = Some(path.to_path_buf());
@@ -1691,5 +1847,124 @@ mod tests {
         finish(&service, resumed, Some(4));
         service.request_thumbnail(path(1)); // now cached
         assert!(queued().into_iter().eq((2..=MAX_THUMB_QUEUE).map(path)));
+    }
+
+    #[test]
+    fn first_frame_lane_coalesces_prioritizes_ahead_of_thumbs_and_retries_after_hover() {
+        let service = manual_service();
+        let a = PathBuf::from("a.mp4");
+        let b = PathBuf::from("b.mp4");
+        let thumb = PathBuf::from("dir_thumb.mp4");
+
+        service.request_thumbnail(thumb.clone());
+        assert!(service.request_first_frame(a.clone()).is_none());
+        // Coalesces rapid selection switches so only the latest selection runs.
+        assert!(service.request_first_frame(b.clone()).is_none());
+        let job = take_job(&service);
+        assert_eq!(job.0, WorkerJob::FirstFrame { path: b.clone() });
+
+        // Hover preempts first-frame without losing it or negative-caching it.
+        service.request_hover(a.clone(), 4);
+        finish(&service, job, None);
+        assert!(!service.is_first_frame_failed(&b));
+        let hover = take_job(&service);
+        assert_eq!(
+            hover.0,
+            WorkerJob::Hover {
+                path: a.clone(),
+                bucket_sec: 4
+            }
+        );
+        finish(&service, hover, Some(7));
+
+        let resumed = take_job(&service);
+        assert_eq!(resumed.0, WorkerJob::FirstFrame { path: b.clone() });
+        finish(&service, resumed, Some(11));
+        assert_eq!(service.cached_first_frame(&b).unwrap().bgra[0], 11);
+        // Immediate hit on subsequent selection.
+        assert_eq!(service.request_first_frame(b.clone()).unwrap().bgra[0], 11);
+
+        // Background thumbnail still executes after first-frame completes.
+        let thumb_job = take_job(&service);
+        assert_eq!(thumb_job.0, WorkerJob::Thumbnail { path: thumb });
+        finish(&service, thumb_job, Some(13));
+
+        // Real failure negative-caches and emits FirstFrameFailed; clear_all resets it.
+        let bad = PathBuf::from("bad.mp4");
+        assert!(service.request_first_frame(bad.clone()).is_none());
+        let bad_job = take_job(&service);
+        finish(&service, bad_job, None);
+        assert!(service.is_first_frame_failed(&bad));
+        let events = service.drain_events();
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, PreviewEvent::FirstFrameFailed { path } if path == &bad))
+        );
+
+        service.clear_all();
+        assert!(service.cached_first_frame(&b).is_none());
+        assert!(!service.is_first_frame_failed(&bad));
+    }
+
+    #[test]
+    fn service_decodes_true_first_frame_even_after_hover_seek_on_same_video() {
+        let _guard = PREVIEW_WORKER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = crate::test_util::TestDir::new("video-preview-first-frame");
+        let path = dir.join("red_then_blue.y4m");
+        let mut y4m = Vec::from(b"YUV4MPEG2 W32 H16 F10:1 Ip A1:1 C420jpeg\n".as_slice());
+        // [0.0..1.5s) red, [1.5..3.5s) blue
+        for &(frames, y_val, u_val, v_val) in &[(15usize, 76u8, 85u8, 255u8), (20, 29, 255, 107)] {
+            for _ in 0..frames {
+                y4m.extend_from_slice(b"FRAME\n");
+                y4m.resize(y4m.len() + 32 * 16, y_val);
+                y4m.resize(y4m.len() + 16 * 8, u_val);
+                y4m.resize(y4m.len() + 16 * 8, v_val);
+            }
+        }
+        std::fs::write(&path, &y4m).expect("write red_then_blue y4m");
+
+        let (service, mut wake_rx) = VideoPreviewService::new().expect("start preview service");
+        // Seek the worker into the blue segment via hover first.
+        assert!(service.request_hover(path.clone(), 2).is_none());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let hover = loop {
+            if let Some(frame) = service.cached_hover(&path, 2) {
+                break frame;
+            }
+            assert!(Instant::now() < deadline, "hover preview timed out");
+            let _ = wake_rx.try_recv();
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        let center =
+            ((hover.height / 2) as usize * hover.width as usize + (hover.width / 2) as usize) * 4;
+        assert!(
+            hover.bgra[center] > 200 && hover.bgra[center + 2] < 40,
+            "expected blue hover pixel at t=2s, got {:?}",
+            &hover.bgra[center..center + 4]
+        );
+
+        // First-frame request must return the red t=0 frame without evicting hover cache.
+        assert!(service.request_first_frame(path.clone()).is_none());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let first = loop {
+            if let Some(frame) = service.cached_first_frame(&path) {
+                break frame;
+            }
+            assert!(Instant::now() < deadline, "first-frame decode timed out");
+            let _ = wake_rx.try_recv();
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        let px = &first.bgra[center..center + 4];
+        assert!(
+            px[2] > 200 && px[0] < 40 && px[3] == 0xFF,
+            "expected red first frame at t=0s, got {px:?}"
+        );
+        assert!(
+            service.cached_hover(&path, 2).is_some(),
+            "first-frame request must not evict timeline hover cache"
+        );
     }
 }

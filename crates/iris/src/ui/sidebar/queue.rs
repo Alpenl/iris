@@ -284,6 +284,17 @@ impl WindowShell {
         .detach();
     }
 
+    pub(super) fn append_catalog_item_to_queue(
+        &mut self,
+        item: &iris_core::catalog::CatalogItem,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(q) = QueueItem::from_catalog_item(item) else {
+            return;
+        };
+        self.add_queue_items(QueueInput::Catalog(&q, item.row_uri()), None, cx);
+    }
+
     fn add_queue_items(
         &mut self,
         input: QueueInput<'_>,

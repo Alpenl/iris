@@ -3,7 +3,7 @@
 
 use std::borrow::Borrow;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,7 +15,8 @@ use iris_core::keymap::{ActionCategory, ConflictTarget};
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{
-    MAX_HOVER_CACHE, MAX_THUMB_CACHE as MAX_VIDEO_THUMB_CACHE, PreviewEvent, VideoPreviewService,
+    MAX_FIRST_FRAME_CACHE, MAX_HOVER_CACHE, MAX_THUMB_CACHE as MAX_VIDEO_THUMB_CACHE, PreviewEvent,
+    VideoPreviewService,
 };
 use iris_core::preset::PresetCaptureScope;
 use iris_core::store::ColorLabel;
@@ -1794,8 +1795,8 @@ impl LiveImageSet for ThumbCache {
 }
 
 /// Window-local GPUI `RenderImage` cache backed by [`VideoPreviewService`] for
-/// seekbar hover previews (bounded LRU 64, evicted on video change) and local
-/// video sidebar thumbnails (bounded LRU 96).
+/// seekbar hover previews (bounded LRU 64, evicted on video change), playlist
+/// first-frame previews (bounded LRU 24), and local video sidebar thumbnails (bounded LRU 96).
 #[derive(Default)]
 pub(in crate::ui) struct VideoPreviewUiState {
     service: Option<VideoPreviewService>,
@@ -1805,6 +1806,9 @@ pub(in crate::ui) struct VideoPreviewUiState {
     hover_images: BoundedImageCache<u32>,
     hover_latest: Option<Arc<RenderImage>>,
     hover_latest_rev: u64,
+    first_frame_images: BoundedImageCache<PathBuf>,
+    first_frame_failed: HashSet<PathBuf>,
+    first_frame_photo_inflight: Option<PathBuf>,
     thumb_images: BoundedImageCache<PathBuf>,
 }
 
@@ -1843,6 +1847,7 @@ impl VideoPreviewUiState {
     pub(super) fn image_revision(&self) -> u64 {
         self.hover_images
             .image_revision()
+            .wrapping_add(self.first_frame_images.image_revision())
             .wrapping_add(self.thumb_images.image_revision())
             .wrapping_add(self.hover_latest_rev)
     }
@@ -1927,14 +1932,91 @@ impl VideoPreviewUiState {
         }
     }
 
-    /// Evicts all UI-held hover preview and video thumbnail images (e.g. Privacy Mode or history clear).
+    /// Evicts all UI-held hover preview, first-frame, and video thumbnail images
+    /// (e.g. Privacy Mode or history clear).
     pub(in crate::ui) fn clear_caches(&mut self) {
         self.clear_epoch = self.clear_epoch.wrapping_add(1);
         self.hover_path = None;
         self.clear_hover_storage();
+        self.first_frame_images.clear();
+        self.first_frame_failed.clear();
+        self.first_frame_photo_inflight = None;
         self.thumb_images.clear();
         if let Some(svc) = &self.service {
             svc.clear_all();
+        }
+    }
+
+    /// Side-effect-free lookup of a decoded playlist first-frame preview.
+    pub(in crate::ui) fn cached_first_frame(&self, path: &Path) -> Option<Arc<RenderImage>> {
+        self.first_frame_images.get(path).cloned()
+    }
+
+    /// Side-effect-free check whether first-frame preview decoding failed for `path`.
+    pub(in crate::ui) fn is_first_frame_failed(&self, path: &Path) -> bool {
+        self.first_frame_failed.contains(path)
+            || self
+                .service
+                .as_ref()
+                .is_some_and(|svc| svc.is_first_frame_failed(path))
+    }
+
+    /// Side-effect-free check whether a first-frame decode is actively queued or running for `path`.
+    pub(in crate::ui) fn is_first_frame_loading(&self, path: &Path) -> bool {
+        self.first_frame_photo_inflight.as_deref() == Some(path)
+            || self
+                .service
+                .as_ref()
+                .is_some_and(|svc| svc.is_first_frame_loading(path))
+    }
+
+    pub(in crate::ui) fn insert_first_frame_image(&mut self, path: PathBuf, img: Arc<RenderImage>) {
+        self.first_frame_failed.remove(&path);
+        self.first_frame_images
+            .insert_bounded(path, img, MAX_FIRST_FRAME_CACHE);
+    }
+
+    pub(in crate::ui) fn mark_first_frame_failed(&mut self, path: PathBuf) {
+        const MAX_FAILED: usize = 64;
+        if self.first_frame_failed.len() >= MAX_FAILED {
+            self.first_frame_failed.clear();
+        }
+        self.first_frame_failed.insert(path);
+    }
+
+    pub(in crate::ui) fn begin_photo_first_frame(&mut self, path: &Path) -> Option<u64> {
+        if iris_core::library::is_slow_network_path(path)
+            || self.first_frame_images.contains_key(path)
+            || self.first_frame_failed.contains(path)
+            || self.first_frame_photo_inflight.as_deref() == Some(path)
+        {
+            return None;
+        }
+        self.first_frame_photo_inflight = Some(path.to_path_buf());
+        Some(self.clear_epoch)
+    }
+
+    pub(in crate::ui) fn finish_photo_first_frame(
+        &mut self,
+        epoch: u64,
+        path: PathBuf,
+        img: Option<Arc<RenderImage>>,
+    ) -> bool {
+        if self.first_frame_photo_inflight.as_deref() == Some(path.as_path()) {
+            self.first_frame_photo_inflight = None;
+        }
+        if epoch != self.clear_epoch {
+            return false;
+        }
+        match img {
+            Some(img) => {
+                self.insert_first_frame_image(path, img);
+                true
+            }
+            None => {
+                self.mark_first_frame_failed(path);
+                true
+            }
         }
     }
 
@@ -1975,6 +2057,16 @@ impl VideoPreviewUiState {
                         changed = true;
                     }
                 }
+                PreviewEvent::FirstFrameReady { path, frame } => {
+                    if let Some(img) = preview_frame_to_render_image(frame) {
+                        self.insert_first_frame_image(path, img);
+                        changed = true;
+                    }
+                }
+                PreviewEvent::FirstFrameFailed { path } => {
+                    self.mark_first_frame_failed(path);
+                    changed = true;
+                }
                 PreviewEvent::ThumbnailReady { path, frame } => {
                     if let Some(img) = preview_frame_to_render_image(frame) {
                         self.insert_thumb_image(path, img);
@@ -2013,6 +2105,7 @@ impl LiveImageSet for VideoPreviewUiState {
 
     fn for_each_live_image<'a>(&'a self, f: &mut dyn FnMut(&'a Arc<RenderImage>)) {
         self.hover_images.for_each_live_image(f);
+        self.first_frame_images.for_each_live_image(f);
         self.thumb_images.for_each_live_image(f);
         if let Some(latest) = self.hover_latest.as_ref() {
             f(latest);
@@ -2858,5 +2951,37 @@ mod tests {
         assert!(ov.close_all_with_inputs(&mut buf));
         assert!(!ov.dir_popup.is_open());
         assert!(!ov.close_all_with_inputs(&mut buf));
+    }
+
+    #[test]
+    fn first_frame_cache_retires_via_presented_images_and_fences_photo_decodes() {
+        let make = || crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
+        let svgs = super::BoundedImageCache::<u32>::default();
+        let mut presented = super::PresentedImages::default();
+        let photos = ThumbCache::default();
+        let mut video = VideoPreviewUiState::default();
+
+        let clip = PathBuf::from("queue_clip.mp4");
+        let img = make();
+        let img_id = img.id;
+        video.insert_first_frame_image(clip.clone(), img);
+        assert!(video.cached_first_frame(&clip).is_some());
+        assert!(presented.take_retired(&video, &photos, &svgs).is_empty());
+
+        // Photo decode is epoch-fenced across privacy/history cache clears.
+        let pic = PathBuf::from("queue_pic.png");
+        let epoch = video.begin_photo_first_frame(&pic).expect("start decode");
+        assert!(video.begin_photo_first_frame(&pic).is_none());
+        video.clear_caches();
+        let retired = presented.take_retired(&video, &photos, &svgs);
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].id, img_id);
+        assert!(!video.finish_photo_first_frame(epoch, pic.clone(), Some(make())));
+        assert!(video.cached_first_frame(&pic).is_none());
+
+        let fresh_epoch = video.begin_photo_first_frame(&pic).expect("retry decode");
+        assert!(video.finish_photo_first_frame(fresh_epoch, pic.clone(), None));
+        assert!(video.is_first_frame_failed(&pic));
+        assert!(video.begin_photo_first_frame(&pic).is_none());
     }
 }

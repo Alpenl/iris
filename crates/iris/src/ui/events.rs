@@ -468,7 +468,7 @@ impl WindowShell {
             }
         }
         if self.catalog_ui.sidebar_kb_active {
-            self.sync_sidebar_kb_cursor();
+            self.sync_sidebar_kb_cursor(cx);
         }
         self.notify_ui(cx);
     }

@@ -153,7 +153,7 @@ impl WindowManager {
                     if shell.app.accept_shared_photo_annotations(snapshot.clone()) {
                         shell.ensure_filmstrip_thumbnails(cx);
                         if shell.catalog_ui.sidebar_kb_active {
-                            shell.sync_sidebar_kb_cursor();
+                            shell.sync_sidebar_kb_cursor(cx);
                         }
                         shell.notify_ui(cx);
                     }

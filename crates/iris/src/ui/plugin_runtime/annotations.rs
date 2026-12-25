@@ -100,7 +100,7 @@ impl WindowShell {
         self.catalog_ui.dir_focus_index = None;
         self.reset_directory_scroll();
         if self.catalog_ui.sidebar_kb_active {
-            self.sync_sidebar_kb_cursor();
+            self.sync_sidebar_kb_cursor(cx);
         }
         self.ensure_filmstrip_thumbnails(cx);
         self.notify_ui(cx);

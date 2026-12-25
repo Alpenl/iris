@@ -834,6 +834,32 @@ impl WindowShell {
             .map(|(row, id)| format!("[{row},{id}]"))
             .collect::<Vec<_>>()
             .join(",");
+        let (playlist_selected_slot, playlist_preview_ready, playlist_upcoming_expanded) = {
+            let view = self.app.playlist_view();
+            let upcoming = self.playlist_expansion(&view).upcoming;
+            let selected = if self.catalog_ui.sidebar_kb_active {
+                match self.focused_playlist_target(&view) {
+                    Some(super::sidebar::playlist::PlaylistFocusTarget::Queue(qix)) => {
+                        let slot = view.queue_slot(qix);
+                        let ready =
+                            view.queue_item_by_index(qix)
+                                .is_some_and(|item| match &item.uri {
+                                    iris_core::media_uri::MediaUri::Local(path) => {
+                                        self.cached_playlist_first_frame(path).is_some()
+                                    }
+                                    _ => false,
+                                });
+                        (slot, ready)
+                    }
+                    _ => (None, false),
+                }
+            } else {
+                (None, false)
+            };
+            (selected.0, selected.1, upcoming)
+        };
+        let playlist_selected_slot =
+            playlist_selected_slot.map_or_else(|| "null".to_owned(), |slot| slot.to_string());
         eprintln!(
             concat!(
                 "[iris/control] interaction {{\"window_id\":{},\"viewport_focus\":{},",
@@ -850,6 +876,7 @@ impl WindowShell {
                 "\"photo_width_index\":{},\"photo_fit_width\":{},\"photo_scroll_y\":{},",
                 "\"photo_sort_button\":{},\"photo_sort\":\"{}\",\"photo_sorting\":{},",
                 "\"directory_covers\":[{}],\"photo_culling\":{},\"retry_settings\":{},",
+                "\"playlist_selected_slot\":{},\"playlist_preview_ready\":{},\"playlist_upcoming_expanded\":{},",
                 "\"painted_preview\":{},\"timeline\":{}}}"
             ),
             self.window_id,
@@ -903,6 +930,9 @@ impl WindowShell {
             covers,
             culling,
             json_bounds(self.chrome.probes.retry_settings.get()),
+            playlist_selected_slot,
+            playlist_preview_ready,
+            playlist_upcoming_expanded,
             painted.as_deref().unwrap_or("null"),
             json_bounds(self.chrome.probes.progress_bounds.get()),
         );
