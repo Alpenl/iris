@@ -523,7 +523,13 @@ impl Store {
                     }
                 }
             }
-            Err(e) => log::error!("locking media store failed: {e}"),
+            Err(e) => {
+                // Neither snapshot was read. Keep both refresh requests pending
+                // so a later locked save can recover the original files.
+                store.records.write_guard.mark_load_error();
+                store.recent.write_guard.mark_load_error();
+                log::error!("locking media store failed: {e}");
+            }
         }
         store
     }
