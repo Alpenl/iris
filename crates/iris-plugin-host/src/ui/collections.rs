@@ -1195,7 +1195,7 @@ mod tests {
         activate_ws(&mut window, PID);
         wait(|| {
             window.poll();
-            window.binding(PID).is_some()
+            window.enabled(PID)
         });
         let one = window.open_panel(PID, "one").unwrap();
         let two = window.open_panel(PID, "two").unwrap();
