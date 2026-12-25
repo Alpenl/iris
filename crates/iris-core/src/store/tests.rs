@@ -338,12 +338,16 @@ fn unified_store_roundtrips_local_and_plugin_tsvs() {
     assert!(reloaded.is_favorite(&webdav_uri));
     assert_eq!(reloaded.resume(&cloud_item), 15.0);
 
-    // EOF prunes non-favorite progress while keeping favorites.
+    // EOF persists 100% completion (`watched_ratio == 1.0`) while suppressing `resume` (`0.0`).
     assert!(reloaded.remember(&cloud_item, 60.0, 60.0, true));
-    assert_eq!(reloaded.clear_progress().unwrap(), 2);
+    assert_eq!(reloaded.watched_ratio(&cloud_item), Some(1.0));
+    assert_eq!(reloaded.progress_ratio(&cloud_item), None);
+    assert_eq!(reloaded.resume(&cloud_item), 0.0);
+    assert_eq!(reloaded.clear_progress().unwrap(), 3);
     assert!(reloaded.is_favorite(&webdav_uri));
     assert_eq!(reloaded.resume(&webdav_uri), 0.0);
     assert_eq!(reloaded.resume(&cloud_item), 0.0);
+    assert_eq!(reloaded.watched_ratio(&cloud_item), None);
 }
 
 #[test]
@@ -1144,7 +1148,7 @@ fn overlapping_aborted_flush_receipt_cannot_steal_new_flush_or_drop_edits() {
     let receipt1 = flush1.run();
     assert!(receipt1.is_committed());
 
-    // EOF aborts flush #1 and queues a progress reset, allowing flush #2 to be prepared.
+    // EOF aborts flush #1 and queues 100% completion, allowing flush #2 to be prepared.
     assert!(store.remember(&clip, 100., 100., true));
     let flush2 = store.prepare_progress_flush().unwrap();
     assert!(flush2.id() > flush1_id);
@@ -1163,13 +1167,16 @@ fn overlapping_aborted_flush_receipt_cannot_steal_new_flush_or_drop_edits() {
     assert!(!store.is_records_write_blocked());
     assert!(store.has_in_flight_flush());
 
-    // Flush #2 sees flush #1's disk write (30.0) in `prior_in_flight` and commits EOF reset cleanly.
+    // Flush #2 sees flush #1's disk write (30.0) in `prior_in_flight` and commits EOF completion cleanly.
     let receipt2 = flush2.run();
     assert!(receipt2.is_committed());
     store.finish_progress_flush(receipt2);
     assert!(!store.has_in_flight_flush());
     assert!(!store.is_dirty());
-    assert_eq!(Store::load_from_dir(dir.path()).resume(&clip), 0.);
+    let reopened = Store::load_from_dir(dir.path());
+    assert_eq!(reopened.resume(&clip), 0.);
+    assert_eq!(reopened.progress_ratio(&clip), None);
+    assert_eq!(reopened.watched_ratio(&clip), Some(1.0));
 }
 
 #[test]
@@ -1245,9 +1252,11 @@ fn reverted_or_sub_millisecond_identical_progress_edits_do_not_rewrite_records_t
     let clip = MediaUri::parse("https://example.test/movie.mkv");
     let key = hex_str(&clip.to_uri_string());
     let path = dir.join("records.tsv");
+    let completed_clip = MediaUri::parse("https://example.test/completed.mkv");
+    let completed_key = hex_str(&completed_clip.to_uri_string());
     // Use 4-decimal formatting as a sentinel: `read_records` accepts it without `needs_rewrite`,
     // whereas `write_records` would rewrite it to 3 decimals (`42.123\t120.456`).
-    let sentinel = format!("{key}\t0\t42.1230\t120.4560\n");
+    let sentinel = format!("{completed_key}\t0\t60.0000\t60.0000\n{key}\t0\t42.1230\t120.4560\n");
     std::fs::write(&path, &sentinel).unwrap();
 
     let mut store = Store::load_from_dir(dir.path());
@@ -1263,12 +1272,13 @@ fn reverted_or_sub_millisecond_identical_progress_edits_do_not_rewrite_records_t
     store.save();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), sentinel);
 
-    // 2. Unsaved new-item progress followed by EOF before any flush -> cancels out without dirtying.
-    let short_clip = MediaUri::parse("https://example.test/short.mkv");
-    assert!(store.remember(&short_clip, 15.0, 60.0, false));
+    // 2. Replaying an already-completed item partway and reaching EOF again before any flush ->
+    //    edit cancels out back to `(60.0, 60.0)` without dirtying or rewriting `records.tsv`.
+    assert!(store.remember(&completed_clip, 15.0, 60.0, false));
     assert!(store.is_dirty());
-    assert!(store.remember(&short_clip, 60.0, 60.0, true));
+    assert!(store.remember(&completed_clip, 60.0, 60.0, true));
     assert!(!store.is_dirty());
+    assert!(!store.remember(&completed_clip, 60.0, 60.0, true));
     assert!(store.prepare_progress_flush().is_none());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), sentinel);
 
@@ -1312,4 +1322,38 @@ fn reverted_or_sub_millisecond_identical_progress_edits_do_not_rewrite_records_t
     store.save();
     assert!(!store.is_dirty());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), sentinel);
+}
+
+#[test]
+fn eof_persists_full_watched_ratio_across_reloads_including_short_clips_without_enabling_resume() {
+    let dir = TestDir::new("store-eof-watched-ratio");
+    let ep = MediaUri::Plugin {
+        plugin_id: "community.bilibili".into(),
+        source_id: "recommend".into(),
+        entry_id: "ugc:BV1xx:1001".into(),
+    };
+    let short_ep = MediaUri::Plugin {
+        plugin_id: "community.bilibili".into(),
+        source_id: "recommend".into(),
+        entry_id: "ugc:BV1xx:1002".into(),
+    };
+
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(store.remember(&ep, 120.0, 600.0, false));
+    assert_eq!(store.progress_ratio(&ep), Some(0.2));
+    assert_eq!(store.watched_ratio(&ep), Some(0.2));
+    assert_eq!(store.resume(&ep), 120.0);
+
+    // Reaching EOF upgrades watched_ratio to 1.0 while clearing resume / progress_ratio.
+    assert!(store.remember(&ep, 600.0, 600.0, true));
+    // Short clips (< 5s) with no prior mid-stream sample also record 1.0 on EOF.
+    assert!(store.remember(&short_ep, 3.2, 3.2, true));
+    store.save();
+
+    let reopened = Store::load_from_dir(dir.path());
+    for completed in [&ep, &short_ep] {
+        assert_eq!(reopened.watched_ratio(completed), Some(1.0));
+        assert_eq!(reopened.progress_ratio(completed), None);
+        assert_eq!(reopened.resume(completed), 0.0);
+    }
 }

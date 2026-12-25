@@ -128,6 +128,13 @@ pub(in crate::ui) const fn capability_label(locale: UiLocale, cap: Capability) -
             "确认后向指定服务发送音频转写",
             "Send audio to a confirmed transcription service",
         ),
+        Capability::ReadMediaAudio => {
+            locale.pick("读取当前影片的声音", "Read audio from the current video")
+        }
+        Capability::ReadLocalFiles => locale.pick(
+            "读取安装时列出的本机文件",
+            "Read the local files listed at installation",
+        ),
         Capability::UiTextChanges => {
             locale.pick("自动接收编辑中的文本", "Receive text while you type")
         }
@@ -238,6 +245,7 @@ mod tests {
             Capability::NetWs,
             Capability::NetTcp,
             Capability::ReadChapters,
+            Capability::ReadMediaAudio,
             Capability::SubtitleTranslate,
         ];
         for cap in all {

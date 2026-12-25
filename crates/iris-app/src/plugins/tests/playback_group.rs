@@ -2450,7 +2450,12 @@ fn check_resolved_cover(queued: bool, different_row_cover: bool) {
             ));
             wait_for_queued_open(app);
             confirm_queued_open(app);
-            assert!(app.playlist_view().played_source_range().contains(&0));
+            assert!(app.playlist_view().played_slots().contains(&0));
+            assert!(app.playlist_view().source_row(0).unwrap().watched);
+            assert_eq!(
+                app.playlist_view().source_row(0).unwrap().watched_ratio,
+                Some(1.0)
+            );
             assert_eq!(
                 cache
                     .playback_cover(&app.plugins, Some(0), 1)

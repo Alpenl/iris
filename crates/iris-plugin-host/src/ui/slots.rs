@@ -147,7 +147,8 @@ pub(super) struct Slots {
     pub binding: Arc<Binding>,
     pub(super) content_owner: Option<u64>,
     sidebar: Option<Slot>,
-    pub(super) collection: Option<Box<super::collections::Mount>>,
+    /// Keyed by dock panel mount. `None` is the sidebar.
+    pub(super) collections: BTreeMap<Option<iris_api::v2::Id>, Box<super::collections::Mount>>,
     status: Option<Slot>,
     toolbar: Option<Slot>,
     overlay: Option<Slot>,
@@ -163,7 +164,7 @@ impl Slots {
             binding,
             content_owner: crate::instance::next_id().ok(),
             sidebar: None,
-            collection: None,
+            collections: BTreeMap::new(),
             status: None,
             toolbar: None,
             overlay: None,
@@ -215,7 +216,7 @@ impl Slots {
         }
     }
     pub(crate) fn clear_component(&mut self) {
-        self.collection = None;
+        self.collections.remove(&None);
         self.sidebar = None;
         self.status = None;
         self.overlay = None;

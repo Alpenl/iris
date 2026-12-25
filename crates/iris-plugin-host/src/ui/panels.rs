@@ -54,8 +54,25 @@ pub struct PanelMount {
     pub widgets: Arc<[Widget]>,
     pub layout_file: Option<std::path::PathBuf>,
     owner: Owner,
+    generation: iris_api::v2::Generation,
 }
 impl PanelMount {
+    pub(super) fn declare(
+        &mut self,
+        b: &Arc<Binding>,
+        revision: WireU64,
+        widgets: &[Widget],
+        generation: iris_api::v2::Generation,
+    ) {
+        self.owner.binding = Some(Arc::downgrade(b));
+        self.revision = revision;
+        self.generation = generation;
+        self.widgets = widgets.into();
+    }
+    /// The generation of the current widget tree, for its own plugin only.
+    pub(super) fn declared_in(&self, b: &Arc<Binding>) -> Option<iris_api::v2::Generation> {
+        self.owner.matches(b).then_some(self.generation)
+    }
     pub fn plugin(&self) -> &str {
         &self.owner.plugin
     }
@@ -157,6 +174,7 @@ impl Panels {
                     layout_file: client.panel_layout_path(&owner.installation, &spec.id),
                     spec,
                     owner,
+                    generation: Default::default(),
                     revision: WireU64(0),
                     widgets: Arc::from([]),
                 },
@@ -199,9 +217,7 @@ impl Panels {
                 if needs_service && m.spec.speech.is_none() {
                     return false;
                 }
-                m.owner.binding = Some(Arc::downgrade(b));
-                m.revision = *revision;
-                m.widgets = widgets.clone().into();
+                m.declare(b, *revision, widgets, update.generation);
                 return true;
             }
             HostCommand::CloseDockPanel { mount_id }
@@ -391,6 +407,9 @@ impl WindowSession {
             },
             None,
         )
+    }
+    pub fn has_panel(&self, id: Id) -> bool {
+        self.panels.borrow().mounts.contains_key(&id)
     }
     pub fn panel_mounts(&self) -> Vec<PanelMount> {
         self.panels.borrow().mounts.values().cloned().collect()

@@ -46,7 +46,7 @@ Rust 包 `iris-api` 和 `iris-plugin-sdk` 使用 Cargo 版本 `0.5.0`。清单�
 | `example.nordic-glass` | 纯声明式冰蓝暗色 Theme v2（保留半透明 `dock_bg`、显式 `danger` 与圆润静态 SVG 图标包），无 Wasm 实例 |
 | `example.pot-studio` | 纯声明式高对比工作台 Theme v2（显式 `danger` 与几何静态 SVG 图标包），无 Wasm 实例 |
 
-官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，采用与宿主版本解耦的独立版本（Guides `0.1.3`、WebDAV `0.1.5`，目标接口 `api_version: "0.1.5"`），在构建前生成到 `Resources/Plugins/` 并嵌入宿主（宿主版本号递增不会改动 `Resources/Plugins/` 的源码哈希）。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件放在作者自己的仓库里（Bilibili、红果短剧、YouTube、百度网盘、Slate 等目前在 [`iris-plugins`](https://github.com/iris-plugins) 组织下），通过公开 `iris-plugin-sdk`（面向 v0.0.43 的发布包使用 `0.0.3`）构建并发布 `.irisplugin` 归档包。
+官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，采用与宿主版本解耦的独立版本（Guides `0.1.4`、WebDAV `0.1.6`，目标接口 `api_version: "0.1.5"`），在构建前生成到 `Resources/Plugins/` 并嵌入宿主（宿主版本号递增不会改动 `Resources/Plugins/` 的源码哈希）。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件放在作者自己的仓库里（Bilibili、红果短剧、YouTube、百度网盘、Slate 等目前在 [`iris-plugins`](https://github.com/iris-plugins) 组织下），通过公开 `iris-plugin-sdk`（面向 v0.0.43 的发布包使用 `0.0.3`）构建并发布 `.irisplugin` 归档包。
 
 用户包存放于应用数据目录 `plugins-v2/`（开发时可用 `IRIS_PLUGINS_V2` 指定受管安装目录；初始化故障隔离记录存于 `plugins-v2/faults/<installation_id>.json`）；不要手工修改其中的安装授权记录。状态位于 `plugin-v2-state/`（含不透明源条目摘要 `<installation_id>.summaries.json`），临时产物位于 `plugin-v2-temp/`。敏感凭据按安装身份保存在系统凭据库，不降级写明文。
 
@@ -224,7 +224,9 @@ Guest 输出和 Blob 需遵循转移/关闭约定；任何跨 Guest 调用保存
 
 NAS 等私有服务经宿主确认具体 Origin 与地址集合（每插件持久化 `OriginStore` 上限提升至 **64** 条；`RequestOrigin` 仅需 `net_http`/`net_ws`/`net_tcp` 不再强绑 `ui_modal`，`BeginAuth`/`OpenAuth` 允许 `net_http` 或 `ui_modal` 触发）。HTTP 明文凭据另行确认，DNS 改变不能悄悄扩大授权。跨源时剥离敏感头；凭据、Cookie、OAuth state/PKCE 均受各自作用域、配额和期限约束：私网 `ConfirmedOrigin` CookieJar 保持严格精确源匹配，公网 `NetworkExecutor` CookieJar 支持受 `NetworkGrant`、≥ 2 级非公共后缀及 `Secure`/`__Secure-`/`__Host-` 不变量约束的 RFC 6265 `Domain=` 子域共享（绝不泄露至私网）。插件表单和域名匹配声明本身不算授权。
 
-`read_state` 仅授予播放快照及当前授权媒体指纹（`HashCurrentMedia`），不授予任意文件读取；仅需读取章节列表（如工作台章节刻度区域）时应改申请更窄的 `read_chapters`。`annotations` 仅操作用户选定媒体的应用标记；私有临时产物（`ArtifactBegin` / `ArtifactWrite` / `ArtifactRead`）受配额目录隔离，仅作为惰性数据句柄使用。
+`read_media_audio`（清单接口 `0.1.5` 起，须同时声明 `read_state`）允许插件用 `ops::read_media_audio` 分段读取当前本地文件所选内置音轨的原始声音，每次最多 15 秒。它可以与 `net_http` 同用，因此用户授权后插件能把声音发往自己获准访问的地址；请在插件界面写明发给谁。网络媒体、外置音轨、私密媒体和隐私模式下不可读。`read_state` 仅授予播放快照及当前授权媒体指纹（`HashCurrentMedia`），不授予任意文件读取；仅需读取章节列表（如工作台章节刻度区域）时应改申请更窄的 `read_chapters`。`annotations` 仅操作用户选定媒体的应用标记；私有临时产物（`ArtifactBegin` / `ArtifactWrite` / `ArtifactRead`）受配额目录隔离，仅作为惰性数据句柄使用。
+
+`read_local_files`（清单接口 `0.1.5` 起）用于读取本机其他工具已有的登录信息。清单必须在 `local_files` 里逐个写明文件，例如 `["~/.demo/auth.json"]`：只接受用户主目录下的完整路径，最多 8 个，不能写目录、通配符或 `..`。安装时，宿主会把这些路径逐条列给用户；升级后清单有变化时须重新确认。插件用 `ops::read_local_file` 按清单里的原文读取，每个文件最多 256 KiB，只读，不跟随文件本身的符号链接。文件不存在时返回 `IoError`。读到的内容可以随网络请求发出，请只声明必需的文件，并把其中的密钥字段名加进 `sensitive_keys`。
 
 ## 5. 三种流源与媒体增强
 

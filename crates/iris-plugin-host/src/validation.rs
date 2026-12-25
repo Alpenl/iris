@@ -417,6 +417,9 @@ pub(crate) fn prepare_content(
                     prepare_widgets(&mut expansion, &mut section.widgets, enabled, uploads, 0)?;
                 }
             }
+            HostCommand::SetDockPanel { widgets, .. } => {
+                prepare_widgets(&mut expansion, widgets, enabled, uploads, 0)?
+            }
             HostCommand::OpenModal { modal } => {
                 prepare_widgets(&mut expansion, &mut modal.widgets, enabled, uploads, 0)?
             }

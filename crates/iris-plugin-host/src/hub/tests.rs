@@ -104,6 +104,7 @@ impl Fixture {
                     digest: package.digest,
                     grants: package.manifest.permissions.into_iter().collect(),
                     network: Default::default(),
+                    local_files: vec![],
                     subtitle_transfer: None,
                     previous: None,
                 },

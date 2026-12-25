@@ -1322,7 +1322,7 @@ impl PluginController {
         out.merge(adv_out);
         self.window.clear_active_stream();
         self.stream.scoped_released = false;
-        self.bind_current_file(ctx.player);
+        self.bind_current_file(ctx.player, ctx.settings);
         out.domain.stream_meta_cleared = true;
         out.domain.playback_changed = true;
         out.playback_mutation = Some(PluginPlaybackMutation::Stopped);

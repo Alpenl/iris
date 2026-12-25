@@ -645,6 +645,22 @@ fn control_http_survives_media_advance_and_cancels_on_context_or_request_cancel(
         Role::Stream,
         &sample_http
     ));
+    assert!(super::super::mailbox::is_context_scoped_task(
+        Role::Control,
+        &Task::ReadLocalFile {
+            path: "~/.demo/auth.json".into()
+        }
+    ));
+    // The file executor ends an audio read when its media or track changes.
+    assert!(super::super::mailbox::is_context_scoped_task(
+        Role::Control,
+        &Task::ReadMediaAudio {
+            media: Id(1),
+            track: 1,
+            start_ms: iris_api::v2::WireU64(0),
+            duration_ms: 1000,
+        }
+    ));
 
     let captured = Arc::new(Mutex::new(Vec::new()));
     let shared = Arc::new(

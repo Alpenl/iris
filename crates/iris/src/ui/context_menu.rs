@@ -1123,7 +1123,7 @@ fn media_context_entries(
     let mut out = Vec::new();
     let is_fav = m.catalog().store().is_favorite(uri);
     let in_queue = m.catalog().queue().contains(uri);
-    let has_prog = m.catalog().store().progress_ratio(uri).is_some();
+    let has_prog = m.catalog().store().watched_ratio(uri).is_some();
     let is_folder = kind.is_none();
 
     out.push(ContextEntry::item(

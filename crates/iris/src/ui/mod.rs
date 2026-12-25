@@ -144,7 +144,8 @@ pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) exclusive_pull: Option<(String, u64)>,
     /// Auto-continue source section (`PlaylistSection::Upcoming`) disclosure preference:
     /// `None` uses `PlaylistView::default_upcoming_expanded` (collapsed by default for regular
-    /// folders/sources; expanded for >30-episode number grids when the manual queue is empty).
+    /// local folders; expanded for multi-item plugin playlists and >30-episode number grids
+    /// when the manual queue is empty).
     pub(in crate::ui) upcoming_expanded: Option<bool>,
     /// 已播放 section of the playlist page is expanded.
     pub(in crate::ui) played_expanded: bool,
