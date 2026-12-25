@@ -1622,3 +1622,48 @@ fn screenshot_copy_clipboard_persists_and_syncs_across_sibling_windows() {
     assert!(synced_back.changed);
     assert!(win_a.settings().screenshot_copy_clipboard);
 }
+
+#[test]
+fn open_window_size_persists_syncs_and_reports_preset_window_ownership() {
+    use iris_core::preset::PresetLayout;
+    use iris_core::settings::OpenWindowSize;
+
+    let dir = TempWorkbenchDir::new("open-window-size");
+    let settings_file = dir.join("settings.conf");
+    let keymap_file = dir.join("keymap.json");
+
+    let mut win_a =
+        StartupWorkbench::from_paths(settings_file.clone(), keymap_file.clone()).workbench;
+    let mut win_b = win_a.clone_for_secondary_window().workbench;
+
+    assert_eq!(win_a.settings().open_window_size, OpenWindowSize::Default);
+    assert!(!win_a.preset_owns_window_size());
+    assert_eq!(
+        win_a.set_open_window_size(OpenWindowSize::Default),
+        WorkbenchDomainChanges::empty()
+    );
+
+    for size in [
+        OpenWindowSize::Scale50,
+        OpenWindowSize::Scale100,
+        OpenWindowSize::Scale150,
+        OpenWindowSize::Scale200,
+        OpenWindowSize::Fullscreen,
+    ] {
+        let delta = win_a.set_open_window_size(size);
+        assert!(delta.changed);
+        assert!(!delta.layout_changed);
+        assert_eq!(win_a.settings().open_window_size, size);
+        assert_eq!(Settings::load_from(&settings_file).open_window_size, size);
+
+        let synced = win_b.apply_sync_snapshot(&win_a.export_sync_snapshot());
+        assert!(synced.changed);
+        assert_eq!(win_b.settings().open_window_size, size);
+    }
+
+    let compact = win_a.presets().get("compact").cloned().unwrap();
+    let _ = win_a.switch_to_resolved_preset("compact", Some(&compact), PresetLayout::default());
+    assert!(win_a.preset_owns_window_size());
+    let _ = win_a.switch_to_resolved_preset("default", None, PresetLayout::default());
+    assert!(!win_a.preset_owns_window_size());
+}

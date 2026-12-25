@@ -374,8 +374,8 @@ pub(in crate::ui) const fn single_window_copy(loc: UiLocale) -> (&'static str, &
     (
         loc.pick("单窗口模式", "Single-Window Mode"),
         loc.pick(
-            "开启后从文件管理器、打开文件或拖放打开新媒体时，始终在当前窗口替换播放，不再新建窗口",
-            "When enabled, opening media from the file manager, File → Open, or drag-and-drop reuses the current window instead of opening a new one",
+            "开启后从文件管理器或「打开文件」打开新媒体时，始终在当前窗口替换播放，不再新建窗口（拖放到窗口始终直接打开）",
+            "When enabled, opening media from the file manager or File → Open reuses the current window instead of opening a new one (dropping onto a window always opens in that window)",
         ),
     )
 }

@@ -88,7 +88,7 @@ pub use sidebar_pages::{BrowseRecentItem, browse_home_recent_items};
 pub use updater::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterController, UpdaterTransition};
 pub use window_routing::{
     OpenBatchTarget, OpenOrigin, OpenRouteDecision, WindowOccupancy, classify_open_paths,
-    is_plugin_package_path, route_open_request,
+    drop_media_opens_new_window, is_plugin_package_path, route_open_request,
 };
 pub use workbench::{
     BOTTOM_DRAWER_HEIGHT_RATIO, BOTTOM_DRAWER_MIN_H, BOTTOM_DRAWER_TOP_CLEARANCE,

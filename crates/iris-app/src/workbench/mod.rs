@@ -541,6 +541,12 @@ impl WorkbenchController {
         &self.settings
     }
 
+    /// Returns `true` when the active workspace preset explicitly owns window dimensions
+    /// (e.g. Compact 640×360), so open-window sizing yields to the preset.
+    pub fn preset_owns_window_size(&self) -> bool {
+        self.preset_rt.owns_window_size()
+    }
+
     pub fn keymap(&self) -> &Keymap {
         &self.keymap
     }

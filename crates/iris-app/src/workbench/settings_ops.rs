@@ -6,9 +6,9 @@ use iris_core::settings::{
     AlwaysOnTopMode, AutoUpdateMode, DEFAULT_DIRECTORY_WIDTH, DEFAULT_SUB_SCALE,
     DEFAULT_WINDOW_SIZE, DockStyle, FitWindowToVideoPreference, HoldSpeedBoostRate, Hwdec,
     MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SUB_SCALE, MIN_DIRECTORY_WIDTH,
-    MIN_FULLSCREEN_HIDE_MS, MIN_SUB_SCALE, MouseAction, OnEof, OsdAnchor, PhotoDefault, Settings,
-    Side, SideButtonsMode, SidebarRowDensity, SpeedStep, SubLang, UiSize, VideoWheel, WheelAction,
-    WindowFrame,
+    MIN_FULLSCREEN_HIDE_MS, MIN_SUB_SCALE, MouseAction, OnEof, OpenWindowSize, OsdAnchor,
+    PhotoDefault, Settings, Side, SideButtonsMode, SidebarRowDensity, SpeedStep, SubLang, UiSize,
+    VideoWheel, WheelAction, WindowFrame,
 };
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
@@ -348,6 +348,16 @@ impl WorkbenchController {
         self.settings.fit_window_to_video = pref;
         self.save_settings();
         WorkbenchDomainChanges::layout()
+    }
+
+    /// Updates persisted `settings.open_window_size` cleanly.
+    pub fn set_open_window_size(&mut self, size: OpenWindowSize) -> WorkbenchDomainChanges {
+        if self.settings.open_window_size == size {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.open_window_size = size;
+        self.save_settings();
+        WorkbenchDomainChanges::changed()
     }
 
     /// Resets all appearance fields (`theme_id`, `window_frame`, `dock_style`,

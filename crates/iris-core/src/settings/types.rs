@@ -147,6 +147,48 @@ pub enum FitWindowToVideoPreference {
     Off,
 }
 
+/// Initial window / display size applied when opening a video.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenWindowSize {
+    /// Keep the current window size and mode (existing default behavior).
+    #[default]
+    Default,
+    /// Resize windowed frame to 50% of video pixel dimensions (bounded by min size and desktop work area).
+    Scale50,
+    /// Resize windowed frame to 100% of video pixel dimensions (shrinking proportionally if larger than work area).
+    Scale100,
+    /// Resize windowed frame to 150% of video pixel dimensions (clamped to desktop work area).
+    Scale150,
+    /// Resize windowed frame to 200% of video pixel dimensions (clamped to desktop work area).
+    Scale200,
+    /// Enter fullscreen when opening a video.
+    Fullscreen,
+}
+
+impl OpenWindowSize {
+    pub const ALL: [Self; 6] = [
+        Self::Default,
+        Self::Scale50,
+        Self::Scale100,
+        Self::Scale150,
+        Self::Scale200,
+        Self::Fullscreen,
+    ];
+
+    /// Physical-pixel video scale factor for scaled variants, or `None` for [`Self::Default`]
+    /// and [`Self::Fullscreen`].
+    pub const fn pixel_scale(self) -> Option<f32> {
+        match self {
+            Self::Scale50 => Some(0.5),
+            Self::Scale100 => Some(1.0),
+            Self::Scale150 => Some(1.5),
+            Self::Scale200 => Some(2.0),
+            Self::Default | Self::Fullscreen => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
@@ -948,6 +990,17 @@ impl ConfEnum for FitWindowToVideoPreference {
     const NAMES: &'static [(&'static str, Self)] = &[
         ("on", FitWindowToVideoPreference::On),
         ("off", FitWindowToVideoPreference::Off),
+    ];
+}
+
+impl ConfEnum for OpenWindowSize {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("default", OpenWindowSize::Default),
+        ("50%", OpenWindowSize::Scale50),
+        ("100%", OpenWindowSize::Scale100),
+        ("150%", OpenWindowSize::Scale150),
+        ("200%", OpenWindowSize::Scale200),
+        ("fullscreen", OpenWindowSize::Fullscreen),
     ];
 }
 

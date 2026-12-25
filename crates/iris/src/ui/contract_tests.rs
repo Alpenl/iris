@@ -2707,3 +2707,44 @@ fn stats_hud_and_info_card_stay_mutually_exclusive_share_polling_and_bind_cleanl
         }
     });
 }
+
+#[test]
+fn drop_overlay_label_tracks_window_routing_and_never_claims_new_window() {
+    use iris_app::WindowOccupancy;
+    use iris_core::locale::UiLocale;
+
+    use super::drop_overlay_label;
+
+    let occupancies = [
+        WindowOccupancy::Idle,
+        WindowOccupancy::Failed,
+        WindowOccupancy::Photo,
+        WindowOccupancy::AudioPaused,
+        WindowOccupancy::AudioPlaying,
+        WindowOccupancy::Video,
+        WindowOccupancy::Loading,
+    ];
+    for single_window in [false, true] {
+        for occ in occupancies {
+            for (playlist_visible, expected_zh, expected_en) in [
+                (
+                    false,
+                    "松开以打开媒体或字幕",
+                    "Drop to Open Media or Subtitles",
+                ),
+                (
+                    true,
+                    "拖到播放列表加入队列，其他位置直接打开",
+                    "Drop on Playlist to queue, elsewhere to open",
+                ),
+            ] {
+                let zh = drop_overlay_label(UiLocale::ZhHans, playlist_visible, occ, single_window);
+                let en = drop_overlay_label(UiLocale::En, playlist_visible, occ, single_window);
+                assert_eq!(zh, expected_zh);
+                assert_eq!(en, expected_en);
+                assert!(!zh.contains("新窗口"));
+                assert!(!en.to_ascii_lowercase().contains("new window"));
+            }
+        }
+    }
+}
