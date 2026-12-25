@@ -29,6 +29,25 @@ use crate::theme::{ThemeFonts, ThemeTokens};
 const VIEWS: [GeneralView; 2] = [GeneralView::Basic, GeneralView::DataBackup];
 
 impl WindowShell {
+    pub(in crate::ui) fn confirm_prune_missing(&mut self, cx: &mut Context<Self>) {
+        if !self.confirm_destructive("prune-missing", cx) {
+            return;
+        }
+        let result = self.app.prune_missing_local_records();
+        if !matches!(result, Ok(0)) {
+            let wid = self.window_id;
+            cx.defer(move |cx| {
+                super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
+            });
+        }
+        self.notify_ui(cx);
+        let loc = self.ui_locale();
+        match result {
+            Ok(count) => self.show_toast(s_str::pruned_missing_toast(loc, count), cx),
+            Err(_) => self.show_error_toast(s_str::prune_missing_failed(loc), cx),
+        }
+    }
+
     pub(in crate::ui) fn refresh_portable_import_probe(&mut self) {
         self.overlays.portable_import_probe = iris_core::portable_import::probe_manual_import();
     }
@@ -277,18 +296,7 @@ fn data_section(
         t,
     )
     .on_click(model_listener(model, |this, _, _, cx| {
-        if this.confirm_destructive("prune-missing", cx) {
-            let pruned = this.app.prune_missing_local_records();
-            if pruned > 0 {
-                let wid = this.window_id;
-                cx.defer(move |cx| {
-                    super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
-                });
-            }
-            let cur = this.ui_locale();
-            this.notify_ui(cx);
-            this.show_toast(s_str::pruned_missing_toast(cur, pruned), cx);
-        }
+        this.confirm_prune_missing(cx);
     }));
     let clear_recent = confirm_button(
         "clear-recent-btn",

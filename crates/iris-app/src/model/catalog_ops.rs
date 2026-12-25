@@ -701,9 +701,10 @@ impl<S: SessionPort> AppModel<S> {
         self.catalog.remove_recent(uri)
     }
 
-    pub fn prune_missing_local_records(&mut self) -> usize {
-        let pruned = self.catalog.prune_missing_local_records();
-        if pruned > 0 {
+    pub fn prune_missing_local_records(&mut self) -> std::io::Result<usize> {
+        let pruned = self.with_progress_sync(CatalogController::prune_missing_local_records);
+        // A recent-list failure can follow a committed records change.
+        if !matches!(pruned, Ok(0)) {
             self.rebuild_directory_rows();
         }
         pruned
