@@ -142,12 +142,6 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                     pause_failed = *error < 0;
                 }
                 SessionEvent::Duration(_) => changes.duration_changed = true,
-                SessionEvent::Seekable(value) => {
-                    if let Some(active) = self.folder_playback.as_mut() {
-                        active.unseekable = !value;
-                    }
-                    changes.other_session_changed = true;
-                }
                 SessionEvent::Paused(p) => {
                     changes.pause_or_speed_changed = true;
                     if *p {

@@ -31,6 +31,7 @@ use super::{
 struct FakeSession {
     state: PlaybackState,
     loaded: bool,
+    seekable: Option<bool>,
     kind: Option<Kind>,
     local_path: Option<PathBuf>,
     uri: Option<String>,
@@ -71,6 +72,7 @@ impl Default for FakeSession {
                 ..Default::default()
             },
             loaded: true,
+            seekable: None,
             kind: Some(Kind::Video),
             local_path: None,
             uri: None,
@@ -117,6 +119,10 @@ impl SessionPort for FakeSession {
 
     fn is_loaded(&self) -> bool {
         self.loaded
+    }
+
+    fn seekable(&self) -> Option<bool> {
+        self.seekable
     }
 
     fn kind(&self) -> Option<Kind> {
@@ -200,6 +206,7 @@ impl SessionPort for FakeSession {
                     self.state.paused = true;
                 }
             }
+            SessionEvent::Seekable(value) => self.seekable = Some(*value),
             SessionEvent::Paused(p) => self.state.paused = *p,
             SessionEvent::Speed(s) => self.state.speed = *s,
             SessionEvent::Position(t) => self.state.time_pos = *t,
@@ -2792,6 +2799,31 @@ fn folder_skip_waits_for_seek_barrier_before_accepting_new_crossings() {
             "SeekAbsolute(180)"
         ]
     );
+}
+
+#[test]
+fn folder_skip_uses_resynced_seekability_after_overflow() {
+    for seekable in [true, false] {
+        let mut ctrl = episode(0.);
+        episode_tick(
+            &mut ctrl,
+            OnEof::Next,
+            vec![SessionEvent::Seekable(!seekable)],
+        );
+        // Overflow refreshes the session snapshot without emitting another Seekable event.
+        ctrl.session_mut().seekable = Some(seekable);
+        episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::QueueOverflow]);
+        episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(0.)]);
+        if !seekable {
+            assert!(ctrl.session().commands.is_empty());
+            episode_tick(
+                &mut ctrl,
+                OnEof::Next,
+                vec![SessionEvent::Seekable(true), SessionEvent::Position(0.2)],
+            );
+        }
+        assert_eq!(ctrl.session().commands, ["SeekAbsolute(10)"]);
+    }
 }
 
 #[test]
