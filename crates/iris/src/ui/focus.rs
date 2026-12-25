@@ -1343,7 +1343,7 @@ mod tests {
         kit::text_buffer::TextInputState,
         state::{
             BuiltinDialog, ContextMenu, ContextTarget, EscapeStep, OverlayFocus, OverlayState,
-            PluginModalLayer, PopoverKind, SettingsTab,
+            PluginFormLayer, PopoverKind, SettingsTab,
         },
     };
 
@@ -1376,7 +1376,7 @@ mod tests {
             .capture(&mut inputs, false, false, false, false);
         assert!(!inputs.sync_plugin_modal(None));
         assert_eq!(
-            overlays.dismiss_next_escape(&mut inputs, PluginModalLayer::None, false, true),
+            overlays.dismiss_next_escape(&mut inputs, PluginFormLayer::None, false, true),
             EscapeStep::ClosePalette
         );
         let target = overlays
@@ -1410,7 +1410,7 @@ mod tests {
             inputs.active_form_key = key.map(str::to_owned);
             assert!(!inputs.sync_plugin_modal(None));
             assert_eq!(
-                overlays.dismiss_next_escape(&mut inputs, PluginModalLayer::None, false, false),
+                overlays.dismiss_next_escape(&mut inputs, PluginFormLayer::None, false, false),
                 EscapeStep::CloseBuiltinDialog
             );
             assert_eq!(inputs.active_form_key.as_deref(), key);
@@ -1426,6 +1426,30 @@ mod tests {
             );
             assert!(!overlays.focus.active());
         }
+    }
+
+    #[test]
+    fn dismissing_player_menu_keeps_newer_settings_field() {
+        let mut focus = OverlayFocus::default();
+        let mut inputs = TextInputBuffers::default();
+        let key = "modal:iris.webdav:webdav.add:name";
+        inputs
+            .form_fields
+            .insert(key.into(), TextInputState::default());
+        inputs.active_form_key = Some(key.into());
+        focus.capture(&mut inputs, false, false, true, false);
+        inputs.active_form_key = Some(settings_keys::UI_FONT.into());
+
+        // The player still owns the overlay handle, but has no focused field.
+        let target = focus.release(false, false, false, true, None).unwrap();
+        assert_eq!(
+            target.validated(&inputs, false, false, |_| true),
+            FocusTarget::Viewport
+        );
+        assert_eq!(
+            inputs.active_form_key.as_deref(),
+            Some(settings_keys::UI_FONT)
+        );
     }
 
     #[test]

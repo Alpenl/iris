@@ -161,8 +161,10 @@ impl WindowShell {
                 .open_dialog_with_inputs(dialog, &mut self.text_inputs);
             self.finish_overlay_transition_from_dir_popup(was_dir_open, false, Some(window), cx);
         }
-        self.text_inputs.active_form_key = initial_field.map(str::to_owned);
-        if initial_field.is_some() {
+        // begin_overlay_focus already parked this window's field. A confirmation
+        // without a text input must leave the other window's field alone.
+        if let Some(key) = initial_field {
+            self.text_inputs.active_form_key = Some(key.into());
             self.text_inputs.focus_active_form(window, cx);
         }
         self.notify_ui(cx);
