@@ -548,6 +548,15 @@ impl PresetManager {
         }
     }
 
+    /// Validates raw persisted `presets.json` bytes using the canonical preset reader.
+    pub(crate) fn validate_persisted_bytes(bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() > MAX_PRESETS_FILE_BYTES {
+            return Err("presets.json exceeds size limit".into());
+        }
+        let mut sink = Self::builtin_presets();
+        read_custom_presets(bytes, &mut sink)
+    }
+
     /// The 4 built-in presets aligned with `Theme × WindowFrame × DockStyle × FitWindowToVideo`.
     pub fn builtin_presets() -> Vec<WorkspacePreset> {
         vec![

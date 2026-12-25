@@ -5,11 +5,14 @@
 use std::path::Path;
 
 use iris_api::v2::ErrorCode;
+use iris_core::bookmarks::LocationStore;
 use iris_core::catalog::{PlayQueue, QueueItem};
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
+use iris_core::portable_import::PortableProfileFile;
 use iris_core::store::{
-    AnnotationEdit, AnnotationSnapshot, ProgressFlush, ProgressFlushReceipt, QueueStoreError, Store,
+    AnnotationEdit, AnnotationSnapshot, ProgressFlush, ProgressFlushReceipt, QueueStore,
+    QueueStoreError, Store,
 };
 
 use super::CatalogController;
@@ -489,5 +492,69 @@ impl CatalogController {
         self.store
             .apply_annotation_snapshot(snapshot)
             .unwrap_or(false)
+    }
+
+    /// Reloads imported bookmarks, media store (`records.tsv`, `recent.tsv`,
+    /// `annotations.json`), and queue store (`queue.json`) directly from `dir`.
+    pub(crate) fn reload_imported_stores(
+        &mut self,
+        dir: &Path,
+        copied_files: &[PortableProfileFile],
+        privacy_mode: bool,
+    ) -> (bool, bool, bool) {
+        let mut bookmarks_changed = false;
+        let mut store_changed = false;
+        let mut queue_changed = false;
+
+        if copied_files.contains(&PortableProfileFile::Bookmarks) {
+            let path = self
+                .locations
+                .persistence_path()
+                .unwrap_or_else(|| dir.join(PortableProfileFile::Bookmarks.file_name()));
+            self.locations = LocationStore::load_from(&path);
+            bookmarks_changed = true;
+        }
+
+        if copied_files.iter().any(|f| {
+            matches!(
+                f,
+                PortableProfileFile::Records
+                    | PortableProfileFile::Recent
+                    | PortableProfileFile::Annotations
+            )
+        }) {
+            self.jobs.flush.slot.clear();
+            let mut reloaded = Store::load_from_dir(dir);
+            reloaded.suppress_playback_progress(privacy_mode || self.current_media_private);
+            self.store = reloaded;
+            self.invalidate_photo_filter();
+            if self.sync_favorites_from_store() {
+                self.cache.built_rows_key = None;
+            }
+            store_changed = true;
+        }
+
+        if copied_files.contains(&PortableProfileFile::Queue) {
+            let path = self
+                .queue_store
+                .backing_path()
+                .map(Path::to_owned)
+                .unwrap_or_else(|| dir.join(PortableProfileFile::Queue.file_name()));
+            let queue_store = QueueStore::load_from(&path);
+            let loaded_queue = queue_store.to_play_queue();
+            self.queue_store = queue_store;
+            self.jobs.flush.queue_error = None;
+            if self.queue_before_privacy.is_some() {
+                self.queue_before_privacy = Some(loaded_queue);
+            } else {
+                self.queue.replace(loaded_queue);
+                self.queue_metadata.clear();
+                self.queue_played.clear();
+                self.queue_return = None;
+            }
+            queue_changed = true;
+        }
+
+        (bookmarks_changed, store_changed, queue_changed)
     }
 }

@@ -18,7 +18,9 @@ use super::actions::{
     ToggleStatsHud, ToggleVFlip, ToggleWindowFrame, TriggerPluginCommand, ZoomIn, ZoomOut,
 };
 use super::chrome::DirectoryPopup;
-use super::state::{ActiveOverlayLayer, BrowsePage, BuiltinDialog, EscapeStep};
+use super::state::{
+    ActiveOverlayLayer, BrowsePage, BuiltinDialog, EscapeStep, PortableImportPromptMode,
+};
 use super::window_manager::WindowManager;
 use crate::platform;
 
@@ -876,12 +878,24 @@ impl WindowShell {
         } else {
             super::state::PluginModalLayer::None
         };
+        let portable_startup_target = match &self.overlays.dialog {
+            Some(BuiltinDialog::PortableConfigImport {
+                mode: PortableImportPromptMode::Startup,
+                candidate,
+            }) if !self.overlays.dialog_in_settings => Some(candidate.target_dir.clone()),
+            _ => None,
+        };
         let step = self.overlays.dismiss_next_escape(
             &mut self.text_inputs,
             modal_layer,
             self.catalog_ui.source_tab_dropdown_open,
             window.is_fullscreen(),
         );
+        if step == EscapeStep::CloseBuiltinDialog
+            && let Some(target_dir) = portable_startup_target
+        {
+            self.record_portable_startup_declined(&target_dir);
+        }
         // Plugin cancellation reconciles after the host actually removes the modal.
         if step != EscapeStep::CancelPluginModal {
             self.reconcile_input_focus(window, cx);

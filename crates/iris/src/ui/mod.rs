@@ -1032,6 +1032,29 @@ impl WindowShell {
         }
     }
 
+    /// Checks on cold startup of the primary window whether portable mode is running
+    /// against a fresh `portable_data/` directory while standard user config exists,
+    /// opening the explicit user-confirmed inheritance prompt when applicable.
+    pub(in crate::ui) fn maybe_prompt_portable_import(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app.is_safe_mode() {
+            return;
+        }
+        if let Some(candidate) = iris_core::portable_import::detect_startup_import() {
+            self.open_builtin_dialog(
+                state::BuiltinDialog::PortableConfigImport {
+                    mode: state::PortableImportPromptMode::Startup,
+                    candidate,
+                },
+                window,
+                cx,
+            );
+        }
+    }
+
     /// Rebuilds this window's versioned content-addressed [`crate::assets::ScopedAssetLease`]
     /// for the active custom workbench (`plugin-assets/{scope}/{digest}/{path}`).
     /// Dropping any previous lease immediately invalidates old URIs so stale/uninstalled assets

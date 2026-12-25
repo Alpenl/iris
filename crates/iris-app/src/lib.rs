@@ -36,8 +36,9 @@ pub use catalog::{
 pub use iris_updater::{UpdaterEvent, UpdaterState};
 pub use model::{
     AppModel, EffectiveShellConfig, GuardedPresetSwitchOutcome, HostAnnotationCompletion,
-    LocalOpenIntent, MediaOpenCommit, PhotoHistoryAction, PresetDeleteOutcome, PresetSaveOutcome,
-    PresetSwitchOutcome, ResetAppearanceOutcome, ThemeSelectError,
+    LocalOpenIntent, MediaOpenCommit, PhotoHistoryAction, PortableImportOutcome,
+    PresetDeleteOutcome, PresetSaveOutcome, PresetSwitchOutcome, ResetAppearanceOutcome,
+    ThemeSelectError,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub use model::{

@@ -339,6 +339,14 @@ impl super::Store {
 
 type ReadQueueSnapshot = (Vec<QueueItem>, QueueOrder, Option<FileVersion>);
 
+pub(super) fn validate_persisted_bytes(bytes: &[u8]) -> Result<(), String> {
+    let decoded: PersistedQueue =
+        bounded_json::decode(bytes, MAX_QUEUE_BYTES).map_err(|e| e.to_string())?;
+    validate_persisted_queue(decoded)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 fn read_queue_file(path: &Path) -> Result<Option<ReadQueueSnapshot>, QueueStoreError> {
     let Some(file) = fs_util::open_regular_file(path).map_err(|_| QueueStoreError::Io)? else {
         return Ok(None);

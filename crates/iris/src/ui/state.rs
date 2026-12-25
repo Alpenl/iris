@@ -549,7 +549,18 @@ pub(crate) enum SettingsSubView {
     Plugins(PluginsView),
 }
 
-/// Host built-in lightweight modals (`OpenUrl`, `JumpToTime`, `EditTimeMarker`, `InstallGithubPlugin`, `ConfirmUninstallPlugin`).
+/// Entry context for [`BuiltinDialog::PortableConfigImport`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PortableImportPromptMode {
+    /// Automatic first-launch prompt for a fresh `portable_data/` directory.
+    /// Dismissing or choosing "Start Fresh" persists `declined` so it never reappears.
+    Startup,
+    /// Explicit manual trigger from Settings -> General -> Data & Backup.
+    /// Cancelling closes the confirmation dialog without modifying disk state.
+    SettingsManual,
+}
+
+/// Host built-in lightweight modals (`OpenUrl`, `JumpToTime`, `EditTimeMarker`, `InstallGithubPlugin`, `ConfirmUninstallPlugin`, `PortableConfigImport`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BuiltinDialog {
     OpenUrl,
@@ -572,6 +583,10 @@ pub(crate) enum BuiltinDialog {
     EditPreset {
         id: String,
     },
+    PortableConfigImport {
+        mode: PortableImportPromptMode,
+        candidate: iris_core::portable_import::PortableImportCandidate,
+    },
 }
 
 impl BuiltinDialog {
@@ -584,7 +599,7 @@ impl BuiltinDialog {
             Self::SavePreset { .. } | Self::EditPreset { .. } => {
                 matches!(key, dialog_keys::PRESET_NAME | dialog_keys::PRESET_DESC)
             }
-            Self::ConfirmUninstallPlugin { .. } => false,
+            Self::ConfirmUninstallPlugin { .. } | Self::PortableConfigImport { .. } => false,
         }
     }
 }
@@ -711,6 +726,7 @@ pub(super) struct OverlayState {
     pub(super) pending_confirm_task: Option<Task<()>>,
     pub(super) thumbnail_status: Option<crate::platform::thumbnails::Status>,
     pub(super) file_association_status: Option<FileAssociationStatus>,
+    pub(super) portable_import_probe: Option<iris_core::portable_import::PortableImportCandidate>,
     pub(super) backup_selection: iris_core::backup::BackupSelection,
 }
 
@@ -756,6 +772,7 @@ impl Default for OverlayState {
             pending_confirm_task: None,
             thumbnail_status: None,
             file_association_status: None,
+            portable_import_probe: None,
             backup_selection: Default::default(),
         }
     }
@@ -1007,6 +1024,7 @@ impl OverlayState {
         self.shortcut_conflict = None;
         self.shortcut_filter = ShortcutFilter::All;
         self.file_association_status = None;
+        self.portable_import_probe = None;
         self.clear_pending_confirm();
         self.reset_settings_scroll();
     }
