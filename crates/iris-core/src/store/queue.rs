@@ -1133,21 +1133,20 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"");
         std::fs::remove_file(&path).unwrap();
 
-        // Normal clean saves advance disk_version and stay in sync.
+        // Normal clean saves advance the file version and stay in sync.
+        let local_version = |store: &QueueStore| match &store.disk {
+            super::DiskBaseline::Local(Some(version)) => version.clone(),
+            other => panic!("expected a versioned local queue, got {other:?}"),
+        };
         let mut store = QueueStore::load_from(&path);
         let mut q = PlayQueue::new();
         q.push(item("one"));
         assert_eq!(store.sync_from_queue(&q), Ok(true));
-        let v1 = store.disk_version.clone();
-        assert!(v1.is_some());
-        assert!(store.disk_matches_local);
+        let v1 = local_version(&store);
 
         q.push(item("two"));
         assert_eq!(store.sync_from_queue(&q), Ok(true));
-        let v2 = store.disk_version.clone();
-        assert!(v2.is_some());
-        assert_ne!(v1, v2);
-        assert!(store.disk_matches_local);
+        assert_ne!(v1, local_version(&store));
         assert_eq!(QueueStore::load_from(&path).items(), q.items());
 
         // Late external corruption invalidates FileVersion and fails closed.
