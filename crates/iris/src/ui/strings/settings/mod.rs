@@ -10,8 +10,8 @@ pub(in crate::ui) use system::*;
 
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::settings::{
-    DockStyle, FitWindowToVideoPreference, OsdAnchor, Side, SidebarRowDensity, TimelineVisibility,
-    WindowFrame,
+    DockStyle, FitWindowToVideoPreference, OpenWindowSize, OsdAnchor, Side, SidebarRowDensity,
+    TimelineVisibility, WindowFrame,
 };
 
 use crate::ui::state::{
@@ -192,6 +192,13 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         title_zh: "窗口贴合视频比例（去黑边与等比缩放）",
         title_en: "Fit Window to Video Aspect Ratio",
         keywords: "贴合 窗口 比例 黑边 缩放 fit window video aspect ratio lock resize letterbox borderless",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Appearance,
+        sub_view: Some(SettingsSubView::Appearance(AppearanceView::LayoutOverlays)),
+        title_zh: "打开视频时的窗口尺寸（默认 / 50% / 100% / 150% / 200% / 全屏）",
+        title_en: "Video Window Size on Open (Default / 50% / 100% / 150% / 200% / Fullscreen)",
+        keywords: "打开 视频 媒体 文件 画面 尺寸 窗口 初始 倍率 原始 像素 50% 100% 150% 200% 全屏 open video media file window size initial scale pixel 50 100 150 200 fullscreen",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
@@ -624,6 +631,26 @@ pub(in crate::ui) const fn fit_window_to_video_options(
 
 l10n! {
     pub(in crate::ui), {
+        open_window_size_title => ("打开视频时的窗口尺寸", "Video Window Size on Open");
+        open_window_size_hint => ("打开新视频时的初始窗口尺寸；按倍率超出桌面可用空间时等比缩小至适合桌面（仅视频；预设锁定窗口尺寸时保持预设）", "Initial window size when opening a video; scaled sizes shrink proportionally to fit the desktop work area when larger (video only; yields to size-locked presets)");
+    }
+}
+
+pub(in crate::ui) const fn open_window_size_options(
+    loc: UiLocale,
+) -> [(&'static str, OpenWindowSize); 6] {
+    [
+        (loc.pick("默认", "Default"), OpenWindowSize::Default),
+        ("50%", OpenWindowSize::Scale50),
+        ("100%", OpenWindowSize::Scale100),
+        ("150%", OpenWindowSize::Scale150),
+        ("200%", OpenWindowSize::Scale200),
+        (loc.pick("全屏", "Fullscreen"), OpenWindowSize::Fullscreen),
+    ]
+}
+
+l10n! {
+    pub(in crate::ui), {
         osd_anchor_title => ("OSD 提示位置", "OSD Position");
         osd_anchor_hint => ("音量、倍速与提示消息在视口中的停靠锚点", "Viewport anchor for volume, speed, and status OSD notifications");
     }
@@ -779,7 +806,8 @@ mod tests {
         config_paths_section_label, dock_precision_controls_hint, dock_precision_controls_label,
         dock_style_options, fit_window_to_video_hint, fit_window_to_video_options,
         general_view_label, history_cleanup_section_label, language_row_desc,
-        locale_switched_toast, media, osd_anchor_options, prune_missing_btn, pruned_missing_toast,
+        locale_switched_toast, media, open_window_size_hint, open_window_size_options,
+        open_window_size_title, osd_anchor_options, prune_missing_btn, pruned_missing_toast,
         search_target_badge, side_options, sidebar_row_density_hint, sidebar_row_density_options,
         sidebar_row_density_title, sidebar_width_auto_label, sidebar_width_hint, sub_view_label,
         tab_label, timeline_visibility_hint, timeline_visibility_label,
@@ -952,6 +980,11 @@ mod tests {
                     .into_iter()
                     .map(|(l, _)| l),
             )
+            .chain(
+                open_window_size_options(UiLocale::En)
+                    .into_iter()
+                    .map(|(l, _)| l),
+            )
             .chain(side_options(UiLocale::En).into_iter().map(|(l, _)| l))
             .chain(
                 sidebar_row_density_options(UiLocale::En)
@@ -1033,6 +1066,8 @@ mod tests {
             windowed_edge_hover_sidebar_title(UiLocale::En),
             windowed_edge_hover_sidebar_hint(UiLocale::En),
             fit_window_to_video_hint(UiLocale::En),
+            open_window_size_title(UiLocale::En),
+            open_window_size_hint(UiLocale::En),
             dock_precision_controls_label(UiLocale::En),
             dock_precision_controls_hint(UiLocale::En),
             timeline_visibility_label(UiLocale::En),

@@ -19,8 +19,8 @@ use iris_core::portable_import::{
     PortableImportError, PortableImportReport, PortableProfileFile, copy_portable_profile_in,
 };
 use iris_core::settings::{
-    AutoUpdateMode, DockStyle, FitWindowToVideoPreference, Hwdec, OnEof, OsdAnchor, Settings,
-    SubLang, TimelineVisibility, WindowFrame,
+    AutoUpdateMode, DockStyle, FitWindowToVideoPreference, Hwdec, OnEof, OpenWindowSize, OsdAnchor,
+    Settings, SubLang, TimelineVisibility, WindowFrame,
 };
 use iris_plugin_host::PluginStatus;
 
@@ -610,6 +610,16 @@ impl<S> AppModel<S> {
         pref: FitWindowToVideoPreference,
     ) -> WorkbenchDomainChanges {
         self.workbench.set_fit_window_to_video(pref)
+    }
+
+    /// Updates persisted `settings.open_window_size` cleanly.
+    pub fn set_open_window_size(&mut self, size: OpenWindowSize) -> WorkbenchDomainChanges {
+        self.workbench.set_open_window_size(size)
+    }
+
+    /// Returns `true` when the active workspace preset explicitly owns window dimensions.
+    pub fn preset_owns_window_size(&self) -> bool {
+        self.workbench.preset_owns_window_size()
     }
 
     /// Returns the active OSD anchor directly from user settings (single source of truth).

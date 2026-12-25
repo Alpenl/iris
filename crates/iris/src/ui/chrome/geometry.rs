@@ -12,9 +12,10 @@ use iris_app::{
     FIT_ASPECT_DEADBAND, FitWindowRect, InitialWindowMode, InitialWindowState, MIN_WINDOW_SIZE,
     WindowFitAnchor, WindowStateSnapshot, aspect_within_deadband, compute_fitted_window_rect,
 };
-use iris_core::settings::DEFAULT_WINDOW_SIZE;
+use iris_core::settings::{DEFAULT_WINDOW_SIZE, OpenWindowSize};
 
 use crate::platform;
+use crate::ui::actions::VideoScale;
 
 /// Logical pixel tolerance used to deduplicate State 1 (`DefaultCentered`) and State 2 (`LastCustom`).
 pub(super) const WINDOW_CYCLE_TOLERANCE: f32 = 8.0;
@@ -288,11 +289,61 @@ fn resolve_window_bounds_apply(
     }
 }
 
+/// Computes the target windowed frame for a [`VideoScale`] (`Fit`, `Pixels(ratio)`, or
+/// `Relative(ratio)`) on `work`, accounting for HiDPI `backing` scale and dynamic chrome
+/// `insets` (docked sidebar, titlebar, and dock).
+///
+/// Single source of truth shared by `Alt+Shift+0/1/2/3/4` / `-/=` window scaling and
+/// [`OpenWindowSize`] initial media sizing.
+pub(super) fn video_window_target(
+    scale: VideoScale,
+    video: (f32, f32),
+    backing: f32,
+    work: iris_app::WorkRect,
+    current: WindowRect,
+    insets: impl Fn(f32, f32) -> (f32, f32),
+) -> WindowRect {
+    let backing = if backing.is_finite() && backing > 0.0 {
+        backing
+    } else {
+        1.0
+    };
+    let factor = match scale {
+        VideoScale::Fit => (work.w / video.0).max(work.h / video.1),
+        VideoScale::Pixels(ratio) => ratio / backing,
+        VideoScale::Relative(ratio) => {
+            let (cw, ch) = insets(current.w, current.h);
+            ratio * ((current.w - cw) / video.0).min((current.h - ch) / video.1)
+        }
+    };
+    let mut target = current;
+    // The sidebar can switch between docked and floating (or refine auto width) at the target size.
+    for _ in 0..8 {
+        let chrome = insets(target.w, target.h);
+        target = compute_fitted_window_rect(
+            video,
+            Some((video.0 * factor, video.1 * factor)),
+            chrome,
+            work,
+            MIN_WINDOW_SIZE,
+            WindowFitAnchor::KeepCenter(current),
+        );
+        let next = insets(target.w, target.h);
+        if (next.0 - chrome.0).abs() < 0.5 && (next.1 - chrome.1).abs() < 0.5 {
+            break;
+        }
+    }
+    target
+}
+
 /// Runtime tracking for `#155` window fit-to-video and interactive aspect locking.
 #[derive(Default)]
 struct FitTracker {
     /// A single frameless layout gesture, scoped to the load awaiting its video dimensions.
     snap_generation: Option<u64>,
+    /// Last loaded-video `load_generation` for which [`OpenWindowSize`] was observed/applied,
+    /// ensuring initial open sizing fires at most once per video load.
+    open_size_applied_generation: Option<u64>,
     fitted_video: Option<(u64, u32, u32)>,
     /// Unclamped user-chosen video viewport size (from manual drag resize or `LastCustom`),
     /// preserved across video switches so clamping a tall portrait video never shrinks
@@ -332,6 +383,32 @@ pub(super) struct WindowFitInput {
     pub(super) chrome_insets: (f32, f32),
     pub(super) active_video: Option<ActiveVideoFit>,
     pub(super) actual_bounds: WindowRect,
+}
+
+/// Inputs for evaluating [`OpenWindowSize`] on a newly loaded video.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OpenWindowSizeInput {
+    pub(super) preference: OpenWindowSize,
+    /// Active `load_generation` when a video load has completed (`Kind::Video`, not pending/failed).
+    pub(super) loaded_video_generation: Option<u64>,
+    pub(super) backing_scale: f32,
+    pub(super) preset_owns_window_size: bool,
+    pub(super) custom_workbench: bool,
+}
+
+/// Decision emitted by [`WindowGeometryState::plan_open_window_size`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum OpenWindowSizePlan {
+    /// No open-size transition needed right now; continue to normal [`WindowGeometryState::plan_window_fit`].
+    Continue,
+    /// Open-size handled this video load; apply the returned [`WindowFitPlan`] and skip
+    /// [`WindowGeometryState::plan_window_fit`] on this pass so it never double-resizes.
+    Handled(WindowFitPlan),
+    /// Schedule entering fullscreen asynchronously for `generation` (clearing aspect lock if needed).
+    EnterFullscreen {
+        generation: u64,
+        aspect_lock: Option<Option<platform::WindowAspectLock>>,
+    },
 }
 
 /// Side effects emitted by [`WindowGeometryState::plan_window_fit`].
@@ -646,6 +723,140 @@ impl WindowGeometryState {
         input.active_video.is_some() && rect_has_positive_geometry(input.actual_bounds)
     }
 
+    /// Evaluates [`OpenWindowSize`] once per loaded video `load_generation`, reusing
+    /// [`video_window_target`] so scaled sizes match `Alt+Shift+1/2/3/4` pixel-for-pixel
+    /// while respecting fullscreen, maximized, size-locked presets, custom workbenches,
+    /// and docked sidebar bounds.
+    pub(super) fn plan_open_window_size(
+        &mut self,
+        open: OpenWindowSizeInput,
+        fit: WindowFitInput,
+        raw_display: impl FnOnce() -> platform::DisplayWorkBounds,
+        insets: &dyn Fn(f32, f32) -> (f32, f32),
+        now: Instant,
+    ) -> OpenWindowSizePlan {
+        let Some(generation) = open.loaded_video_generation else {
+            return OpenWindowSizePlan::Continue;
+        };
+        if self.fit.open_size_applied_generation == Some(generation) {
+            return OpenWindowSizePlan::Continue;
+        }
+        if open.preference == OpenWindowSize::Default {
+            self.fit.open_size_applied_generation = Some(generation);
+            return OpenWindowSizePlan::Continue;
+        }
+        if open.custom_workbench || open.preset_owns_window_size {
+            self.fit.open_size_applied_generation = Some(generation);
+            return OpenWindowSizePlan::Continue;
+        }
+        if fit.resizing_sidebar || self.has_pending_exit_bounds() {
+            return OpenWindowSizePlan::Continue;
+        }
+
+        match open.preference {
+            OpenWindowSize::Default => unreachable!(),
+            OpenWindowSize::Fullscreen => {
+                self.fit.open_size_applied_generation = Some(generation);
+                if fit.fullscreen || self.is_pending_startup_fullscreen() {
+                    return OpenWindowSizePlan::Continue;
+                }
+                self.fit.snap_generation = None;
+                self.fit.settle_task = None;
+                self.cancel_pending_bounds_apply();
+                let aspect_lock = self.take_aspect_lock_update(None);
+                OpenWindowSizePlan::EnterFullscreen {
+                    generation,
+                    aspect_lock,
+                }
+            }
+            OpenWindowSize::Scale50
+            | OpenWindowSize::Scale100
+            | OpenWindowSize::Scale150
+            | OpenWindowSize::Scale200 => {
+                if fit.fullscreen || fit.maximized || self.is_pending_startup() {
+                    self.fit.open_size_applied_generation = Some(generation);
+                    return OpenWindowSizePlan::Continue;
+                }
+                let Some(video) = fit.active_video else {
+                    return OpenWindowSizePlan::Continue;
+                };
+                if !rect_has_positive_geometry(fit.actual_bounds) {
+                    return OpenWindowSizePlan::Continue;
+                }
+                let ratio = open.preference.pixel_scale().expect("scaled variant");
+                self.fit.open_size_applied_generation = Some(generation);
+                self.fit.snap_generation = None;
+
+                let effective_current = self.fit.pending_bounds_target.unwrap_or(fit.actual_bounds);
+                let display = self.effective_windowed_display(raw_display(), false, now);
+                let work = display.usable_work_rect();
+                let target = video_window_target(
+                    VideoScale::Pixels(ratio),
+                    video.size,
+                    open.backing_scale,
+                    work,
+                    effective_current,
+                    insets,
+                );
+                let (target_cw, target_ch) = insets(target.w, target.h);
+
+                self.fit.settle_task = None;
+                self.fit.user_desired_video_size = Some((
+                    (target.w - target_cw).max(1.0),
+                    (target.h - target_ch).max(1.0),
+                ));
+                self.fit.fitted_video = Some(video.key);
+                self.fit.applied_chrome_h = target_ch;
+                self.fit.last_enabled = fit.enabled;
+
+                let desired_lock = if fit.enabled {
+                    Some(platform::WindowAspectLock {
+                        aspect: video.size.0 / video.size.1,
+                        chrome_w: target_cw,
+                        chrome_h: target_ch,
+                    })
+                } else {
+                    None
+                };
+
+                let plan = match resolve_window_bounds_apply(
+                    fit.actual_bounds,
+                    Some(target),
+                    self.fit.pending_bounds_target.is_some(),
+                ) {
+                    WindowBoundsApplyAction::Schedule(target) => {
+                        let aspect_lock = if self.fit.last_aspect_lock.is_some() {
+                            self.fit.last_aspect_lock = None;
+                            Some(None)
+                        } else {
+                            None
+                        };
+                        WindowFitPlan {
+                            aspect_lock,
+                            schedule_bounds: Some(target),
+                        }
+                    }
+                    WindowBoundsApplyAction::CancelPending => {
+                        self.cancel_pending_bounds_apply();
+                        WindowFitPlan {
+                            aspect_lock: self.take_aspect_lock_update(desired_lock),
+                            schedule_bounds: None,
+                        }
+                    }
+                    WindowBoundsApplyAction::Keep => WindowFitPlan {
+                        aspect_lock: if self.fit.pending_bounds_target.is_none() {
+                            self.take_aspect_lock_update(desired_lock)
+                        } else {
+                            None
+                        },
+                        schedule_bounds: None,
+                    },
+                };
+                OpenWindowSizePlan::Handled(plan)
+            }
+        }
+    }
+
     /// A frameless layout change can request a single fit using the insets of the
     /// proposed window. Only continuous fit owns the native aspect lock.
     pub(super) fn plan_window_fit(
@@ -676,6 +887,7 @@ impl WindowGeometryState {
             || input.active_video.is_none()
         {
             let aspect_lock = self.take_aspect_lock_update(desired_lock);
+            let turned_off = !input.enabled && self.fit.last_enabled;
             self.fit.last_enabled = input.enabled;
             self.fit.applied_chrome_h = chrome_h;
             if input.active_video.is_none() {
@@ -684,10 +896,13 @@ impl WindowGeometryState {
             if !input.enabled || input.fullscreen || input.maximized || input.active_video.is_none()
             {
                 self.fit.settle_task = None;
-                // A previously planned native resize belongs to the old fit state.  If fit is
+            }
+            if turned_off || input.fullscreen || input.maximized || input.active_video.is_none() {
+                // A previously planned native resize belongs to the old fit state. If fit is
                 // disabled, the window enters a managed mode, or the media disappears, let the
                 // current state supersede that request before its async task can apply stale
-                // geometry.
+                // geometry. Keep in-flight one-shot resizes (open-window sizing or scale shortcuts)
+                // intact when continuous fit was already disabled.
                 self.cancel_pending_bounds_apply();
             }
             return WindowFitPlan {
@@ -2893,5 +3108,369 @@ mod tests {
             snapped.h,
             snapped.w / snapped.h,
         );
+    }
+
+    #[test]
+    fn open_window_size_scales_clamps_to_work_area_and_fires_once_per_generation() {
+        use super::{OpenWindowSizeInput, OpenWindowSizePlan};
+        use iris_core::settings::OpenWindowSize;
+
+        let now = Instant::now();
+        let fhd = DisplayWorkBounds {
+            x: 0.,
+            y: 0.,
+            w: 1920.,
+            h: 1080.,
+            top_inset: 0.,
+            left_inset: 0.,
+            right_inset: 0.,
+            bottom_inset: 40.,
+        };
+        let current = WindowRect {
+            x: 320.,
+            y: 120.,
+            w: 1280.,
+            h: 800.,
+        };
+        let no_insets = |_: f32, _: f32| (0., 0.);
+        let mut geom = WindowGeometryState::new(1.0, initial_normal(), false);
+
+        // 1. Scale100 on 1280x720 (< 1920x1040 work area) opens at exact 1280x720.
+        let fit_720 = WindowFitInput {
+            enabled: false,
+            fullscreen: false,
+            maximized: false,
+            resizing_sidebar: false,
+            chrome_insets: (0., 0.),
+            active_video: Some(ActiveVideoFit {
+                size: (1280., 720.),
+                key: (1, 1280, 720),
+            }),
+            actual_bounds: current,
+        };
+        let plan = geom.plan_open_window_size(
+            OpenWindowSizeInput {
+                preference: OpenWindowSize::Scale100,
+                loaded_video_generation: Some(1),
+                backing_scale: 1.0,
+                preset_owns_window_size: false,
+                custom_workbench: false,
+            },
+            fit_720,
+            || fhd,
+            &no_insets,
+            now,
+        );
+        let OpenWindowSizePlan::Handled(fit_plan) = plan else {
+            panic!("expected Handled plan, got {plan:?}");
+        };
+        let target = fit_plan.schedule_bounds.expect("should resize to 1280x720");
+        assert_eq!((target.w, target.h), (1280., 720.));
+
+        // Register pending resize: a concurrent `plan_window_fit` before `apply()` runs must
+        // preserve the pending open-size resize when continuous fit is already off.
+        let seq = geom.register_bounds_apply_target(target);
+        assert_eq!(
+            geom.plan_open_window_size(
+                OpenWindowSizeInput {
+                    preference: OpenWindowSize::Scale100,
+                    loaded_video_generation: Some(1),
+                    backing_scale: 1.0,
+                    preset_owns_window_size: false,
+                    custom_workbench: false,
+                },
+                fit_720,
+                || fhd,
+                &no_insets,
+                now,
+            ),
+            OpenWindowSizePlan::Continue
+        );
+        let concurrent = geom.plan_window_fit(fit_720, || fhd, None, now);
+        assert_eq!(concurrent.schedule_bounds, None);
+        assert!(geom.claim_bounds_apply(seq));
+
+        // 2. Scale100 on 3840x2160 (> 1920x1040 work area) shrinks proportionally to fit work area.
+        let fit_4k = WindowFitInput {
+            active_video: Some(ActiveVideoFit {
+                size: (3840., 2160.),
+                key: (2, 3840, 2160),
+            }),
+            actual_bounds: target,
+            ..fit_720
+        };
+        let OpenWindowSizePlan::Handled(plan_4k) = geom.plan_open_window_size(
+            OpenWindowSizeInput {
+                preference: OpenWindowSize::Scale100,
+                loaded_video_generation: Some(2),
+                backing_scale: 1.0,
+                preset_owns_window_size: false,
+                custom_workbench: false,
+            },
+            fit_4k,
+            || fhd,
+            &no_insets,
+            now,
+        ) else {
+            panic!("expected Handled plan for 4K video");
+        };
+        let rect_4k = plan_4k.schedule_bounds.expect("4K video should resize");
+        assert!(rect_4k.w <= 1920. && rect_4k.h <= 1040.);
+        assert!((rect_4k.h - 1040.).abs() <= 1.0);
+        assert!(((rect_4k.w / rect_4k.h) - (16.0 / 9.0)).abs() < 0.01);
+
+        // 3. Scale50 on small 640x360 video (320x180 target) respects MIN_WINDOW_SIZE (480x300).
+        let fit_small = WindowFitInput {
+            active_video: Some(ActiveVideoFit {
+                size: (640., 360.),
+                key: (3, 640, 360),
+            }),
+            actual_bounds: current,
+            ..fit_720
+        };
+        let OpenWindowSizePlan::Handled(plan_small) = geom.plan_open_window_size(
+            OpenWindowSizeInput {
+                preference: OpenWindowSize::Scale50,
+                loaded_video_generation: Some(3),
+                backing_scale: 1.0,
+                preset_owns_window_size: false,
+                custom_workbench: false,
+            },
+            fit_small,
+            || fhd,
+            &no_insets,
+            now,
+        ) else {
+            panic!("expected Handled plan for small video");
+        };
+        let rect_small = plan_small
+            .schedule_bounds
+            .expect("small video should resize");
+        assert!(rect_small.w >= MIN_WINDOW_SIZE.0 && rect_small.h >= MIN_WINDOW_SIZE.1);
+        assert!(((rect_small.w / rect_small.h) - (16.0 / 9.0)).abs() < 0.01);
+
+        // 4. HiDPI backing=2.0 with Scale150/Scale200 sizes in physical pixels + chrome insets.
+        let chrome_insets = |_: f32, _: f32| (288., 72.);
+        let fit_hidpi = WindowFitInput {
+            chrome_insets: (288., 72.),
+            active_video: Some(ActiveVideoFit {
+                size: (1920., 1080.),
+                key: (4, 1920, 1080),
+            }),
+            actual_bounds: current,
+            ..fit_720
+        };
+        let OpenWindowSizePlan::Handled(plan_150) = geom.plan_open_window_size(
+            OpenWindowSizeInput {
+                preference: OpenWindowSize::Scale150,
+                loaded_video_generation: Some(4),
+                backing_scale: 2.0,
+                preset_owns_window_size: false,
+                custom_workbench: false,
+            },
+            fit_hidpi,
+            || fhd,
+            &chrome_insets,
+            now,
+        ) else {
+            panic!("expected Handled plan for HiDPI Scale150");
+        };
+        let rect_150 = plan_150.schedule_bounds.expect("HiDPI 150% should resize");
+        // 1920*1.5/2 = 1440, 1080*1.5/2 = 810, plus (288, 72) chrome = (1728, 882).
+        assert_eq!((rect_150.w, rect_150.h), (1728., 882.));
+    }
+
+    #[test]
+    fn open_window_size_respects_fullscreen_maximized_presets_and_fullscreen_mode() {
+        use super::{OpenWindowSizeInput, OpenWindowSizePlan};
+        use iris_core::settings::OpenWindowSize;
+
+        let now = Instant::now();
+        let desktop = macos_desktop_display();
+        let no_insets = |_: f32, _: f32| (0., 0.);
+        let base_fit = WindowFitInput {
+            enabled: true,
+            fullscreen: false,
+            maximized: false,
+            resizing_sidebar: false,
+            chrome_insets: (0., 0.),
+            active_video: Some(ActiveVideoFit {
+                size: (1280., 720.),
+                key: (1, 1280, 720),
+            }),
+            actual_bounds: WindowRect {
+                x: 80.,
+                y: 80.,
+                w: 960.,
+                h: 600.,
+            },
+        };
+
+        // Default observes generation without resizing, so changing preference mid-video
+        // never surprises the currently playing video.
+        let mut geom = WindowGeometryState::new(1.0, initial_normal(), false);
+        assert_eq!(
+            geom.plan_open_window_size(
+                OpenWindowSizeInput {
+                    preference: OpenWindowSize::Default,
+                    loaded_video_generation: Some(1),
+                    backing_scale: 1.0,
+                    preset_owns_window_size: false,
+                    custom_workbench: false,
+                },
+                base_fit,
+                || desktop,
+                &no_insets,
+                now,
+            ),
+            OpenWindowSizePlan::Continue
+        );
+        assert_eq!(
+            geom.plan_open_window_size(
+                OpenWindowSizeInput {
+                    preference: OpenWindowSize::Fullscreen,
+                    loaded_video_generation: Some(1),
+                    backing_scale: 1.0,
+                    preset_owns_window_size: false,
+                    custom_workbench: false,
+                },
+                base_fit,
+                || desktop,
+                &no_insets,
+                now,
+            ),
+            OpenWindowSizePlan::Continue
+        );
+
+        // Next video (gen 2) with Fullscreen enters fullscreen cleanly once.
+        let fs_plan = geom.plan_open_window_size(
+            OpenWindowSizeInput {
+                preference: OpenWindowSize::Fullscreen,
+                loaded_video_generation: Some(2),
+                backing_scale: 1.0,
+                preset_owns_window_size: false,
+                custom_workbench: false,
+            },
+            WindowFitInput {
+                active_video: Some(ActiveVideoFit {
+                    size: (1280., 720.),
+                    key: (2, 1280, 720),
+                }),
+                ..base_fit
+            },
+            || desktop,
+            &no_insets,
+            now,
+        );
+        assert!(matches!(
+            fs_plan,
+            OpenWindowSizePlan::EnterFullscreen { generation: 2, .. }
+        ));
+        // Exiting fullscreen on the same generation does NOT bounce back to fullscreen.
+        assert_eq!(
+            geom.plan_open_window_size(
+                OpenWindowSizeInput {
+                    preference: OpenWindowSize::Fullscreen,
+                    loaded_video_generation: Some(2),
+                    backing_scale: 1.0,
+                    preset_owns_window_size: false,
+                    custom_workbench: false,
+                },
+                base_fit,
+                || desktop,
+                &no_insets,
+                now,
+            ),
+            OpenWindowSizePlan::Continue
+        );
+
+        // Already fullscreen or pending startup fullscreen must NOT toggle fullscreen off!
+        let mut startup_fs = WindowGeometryState::new(
+            1.0,
+            InitialWindowState {
+                origin: None,
+                size: DEFAULT_WINDOW_SIZE,
+                mode: InitialWindowMode::Fullscreen,
+            },
+            false,
+        );
+        assert_eq!(
+            startup_fs.plan_open_window_size(
+                OpenWindowSizeInput {
+                    preference: OpenWindowSize::Fullscreen,
+                    loaded_video_generation: Some(1),
+                    backing_scale: 1.0,
+                    preset_owns_window_size: false,
+                    custom_workbench: false,
+                },
+                base_fit,
+                || desktop,
+                &no_insets,
+                now,
+            ),
+            OpenWindowSizePlan::Continue
+        );
+
+        // Maximized, fullscreen, size-locked preset, and custom workbench all suppress Scale100.
+        for (fit_mod, preset_owns, custom_wb) in [
+            (
+                WindowFitInput {
+                    maximized: true,
+                    ..base_fit
+                },
+                false,
+                false,
+            ),
+            (
+                WindowFitInput {
+                    fullscreen: true,
+                    ..base_fit
+                },
+                false,
+                false,
+            ),
+            (base_fit, true, false),
+            (base_fit, false, true),
+        ] {
+            let mut g = WindowGeometryState::new(1.0, initial_normal(), false);
+            assert_eq!(
+                g.plan_open_window_size(
+                    OpenWindowSizeInput {
+                        preference: OpenWindowSize::Scale100,
+                        loaded_video_generation: Some(5),
+                        backing_scale: 1.0,
+                        preset_owns_window_size: preset_owns,
+                        custom_workbench: custom_wb,
+                    },
+                    fit_mod,
+                    || desktop,
+                    &no_insets,
+                    now,
+                ),
+                OpenWindowSizePlan::Continue
+            );
+        }
+
+        // Fullscreen preference DOES transition cleanly from maximized when opening a video.
+        let mut max_g = WindowGeometryState::new(1.0, initial_normal(), false);
+        assert!(matches!(
+            max_g.plan_open_window_size(
+                OpenWindowSizeInput {
+                    preference: OpenWindowSize::Fullscreen,
+                    loaded_video_generation: Some(6),
+                    backing_scale: 1.0,
+                    preset_owns_window_size: false,
+                    custom_workbench: false,
+                },
+                WindowFitInput {
+                    maximized: true,
+                    ..base_fit
+                },
+                || desktop,
+                &no_insets,
+                now,
+            ),
+            OpenWindowSizePlan::EnterFullscreen { generation: 6, .. }
+        ));
     }
 }

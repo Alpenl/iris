@@ -79,8 +79,8 @@ use gpui::{
 };
 use iris_app::{
     AppModel, CatalogController, InitialWindowMode, MediaKeyInput, MediaKeyOutcome, OpenOrigin,
-    PlaybackController, PlaybackView, PluginController, StartupWorkbench,
-    WindowShutdownCoordinator,
+    PlaybackController, PlaybackView, PluginController, StartupWorkbench, WindowOccupancy,
+    WindowShutdownCoordinator, drop_media_opens_new_window,
 };
 use iris_core::catalog::SidebarMode;
 use iris_core::input::{self, PointerCommand, PointerInput};
@@ -1841,6 +1841,33 @@ pub(in crate::ui) fn build_root_key_context(
     root_ctx
 }
 
+/// Derives the drag-drop overlay prompt from [`drop_media_opens_new_window`] (single
+/// source of truth shared with `route_open_request`) so overlay copy never diverges from
+/// actual drop routing.
+pub(in crate::ui) fn drop_overlay_label(
+    loc: UiLocale,
+    playlist_drop_visible: bool,
+    occupancy: WindowOccupancy,
+    single_window: bool,
+) -> &'static str {
+    let opens_new_window = drop_media_opens_new_window(occupancy, single_window);
+    match (playlist_drop_visible, opens_new_window) {
+        (true, true) => loc.pick(
+            "拖到播放列表加入队列，其他位置在新窗口打开",
+            "Drop on Playlist to queue, elsewhere to open in a new window",
+        ),
+        (true, false) => loc.pick(
+            "拖到播放列表加入队列，其他位置直接打开",
+            "Drop on Playlist to queue, elsewhere to open",
+        ),
+        (false, true) => loc.pick(
+            "松开以在新窗口打开媒体，或加载字幕",
+            "Drop to Open Media in New Window or Load Subtitles",
+        ),
+        (false, false) => loc.pick("松开以打开媒体或字幕", "Drop to Open Media or Subtitles"),
+    }
+}
+
 pub(super) use iris_app::contains_lowercased_needle;
 
 /// Returns whether every whitespace-separated lowercased token in `tokens` matches at least
@@ -2004,24 +2031,12 @@ impl Render for IrisWindow {
         let show_app_menu = m.app_menu_visible();
         let url_drop_hover = m.url_drop_hover;
         let show_drop_overlay = (has_active_drag || url_drop_hover) && !m.has_active_modal();
-        let new_window = m.app.window_occupancy().is_protected();
-        let drop_label = match (has_active_drag && m.playlist_drop_visible(), new_window) {
-            (true, true) => m.ui_locale().pick(
-                "拖到播放列表加入队列，其他位置在新窗口打开",
-                "Drop on Playlist to queue, elsewhere to open in a new window",
-            ),
-            (true, false) => m.ui_locale().pick(
-                "拖到播放列表加入队列，其他位置直接打开",
-                "Drop on Playlist to queue, elsewhere to open",
-            ),
-            (false, true) => m.ui_locale().pick(
-                "松开以在新窗口打开媒体，或加载字幕",
-                "Drop to Open Media in New Window or Load Subtitles",
-            ),
-            (false, false) => m
-                .ui_locale()
-                .pick("松开以打开媒体或字幕", "Drop to Open Media or Subtitles"),
-        };
+        let drop_label = drop_overlay_label(
+            m.ui_locale(),
+            has_active_drag && m.playlist_drop_visible(),
+            m.app.window_occupancy(),
+            m.settings().single_window,
+        );
 
         let root = div()
             .id("root")

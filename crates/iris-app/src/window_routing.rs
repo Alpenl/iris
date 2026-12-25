@@ -170,8 +170,9 @@ pub enum OpenRouteDecision {
 /// - `target`: semantic batch kind (media, standalone subtitles, `.irisplugin`, empty)
 /// - `current_index`: index of the initiating/dropped-on window inside `occupancies_mru` (if in-app)
 /// - `occupancies_mru`: open windows ordered from most-recently-focused (`0`) to least-recently-focused
-/// - `single_window`: when `true`, external/explicit/drop media opens reuse the current or MRU
-///   window instead of spawning a second window (while `ForceNewWindow` still opens a new window).
+/// - `single_window`: when `true`, external/explicit media opens reuse the current or MRU
+///   window instead of spawning a second window (while `DropOnWindow` always opens in the
+///   target window, and `ForceNewWindow` still opens a new window).
 pub fn route_open_request(
     origin: OpenOrigin,
     target: OpenBatchTarget,
@@ -241,7 +242,7 @@ pub fn route_open_request(
         OpenBatchTarget::Media => match origin {
             OpenOrigin::ForceNewWindow => OpenRouteDecision::OpenNewWindow,
 
-            OpenOrigin::InWindowNav => {
+            OpenOrigin::InWindowNav | OpenOrigin::DropOnWindow => {
                 if valid_current.is_some() {
                     OpenRouteDecision::UseCurrentWindow
                 } else if !occupancies_mru.is_empty() {
@@ -251,7 +252,7 @@ pub fn route_open_request(
                 }
             }
 
-            OpenOrigin::InAppExplicit | OpenOrigin::DropOnWindow => {
+            OpenOrigin::InAppExplicit => {
                 if single_window {
                     if valid_current.is_some() {
                         OpenRouteDecision::UseCurrentWindow
@@ -296,6 +297,24 @@ pub fn route_open_request(
     }
 }
 
+/// Returns whether dropping media onto an existing window with `occupancy` will open a
+/// new window instead of replacing that window's current media.
+///
+/// Derived directly from [`route_open_request`] so drag-drop overlays always stay in sync
+/// with the routing policy.
+pub fn drop_media_opens_new_window(occupancy: WindowOccupancy, single_window: bool) -> bool {
+    matches!(
+        route_open_request(
+            OpenOrigin::DropOnWindow,
+            OpenBatchTarget::Media,
+            Some(0),
+            &[occupancy],
+            single_window,
+        ),
+        OpenRouteDecision::OpenNewWindow
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -304,7 +323,7 @@ mod tests {
 
     use super::{
         OpenBatchTarget, OpenOrigin, OpenRouteDecision, WindowOccupancy, classify_open_paths,
-        route_open_request,
+        drop_media_opens_new_window, route_open_request,
     };
 
     #[test]
@@ -528,53 +547,119 @@ mod tests {
     }
 
     #[test]
-    fn in_app_explicit_and_drop_respect_current_window_protection() {
-        for origin in [OpenOrigin::InAppExplicit, OpenOrigin::DropOnWindow] {
-            // Current window protected -> open new window (never hijacks another idle window).
+    fn in_app_explicit_respects_current_window_protection() {
+        // Current window protected -> open new window (never hijacks another idle window).
+        assert_eq!(
+            route_open_request(
+                OpenOrigin::InAppExplicit,
+                OpenBatchTarget::Media,
+                Some(0),
+                &[WindowOccupancy::Video, WindowOccupancy::Idle],
+                false,
+            ),
+            OpenRouteDecision::OpenNewWindow
+        );
+        assert_eq!(
+            route_open_request(
+                OpenOrigin::InAppExplicit,
+                OpenBatchTarget::Media,
+                Some(1),
+                &[WindowOccupancy::Idle, WindowOccupancy::AudioPlaying],
+                false,
+            ),
+            OpenRouteDecision::OpenNewWindow
+        );
+
+        // Current window showing a photo -> protected: open a new window (#327).
+        assert_eq!(
+            route_open_request(
+                OpenOrigin::InAppExplicit,
+                OpenBatchTarget::Media,
+                Some(0),
+                &[WindowOccupancy::Photo],
+                false,
+            ),
+            OpenRouteDecision::OpenNewWindow
+        );
+
+        // Current window reusable -> use current window in-place.
+        for occ in [
+            WindowOccupancy::Idle,
+            WindowOccupancy::Failed,
+            WindowOccupancy::AudioPaused,
+        ] {
             assert_eq!(
                 route_open_request(
-                    origin,
+                    OpenOrigin::InAppExplicit,
                     OpenBatchTarget::Media,
                     Some(0),
-                    &[WindowOccupancy::Video, WindowOccupancy::Idle],
+                    &[occ],
                     false,
                 ),
-                OpenRouteDecision::OpenNewWindow
+                OpenRouteDecision::UseCurrentWindow
             );
-            assert_eq!(
-                route_open_request(
-                    origin,
-                    OpenBatchTarget::Media,
-                    Some(1),
-                    &[WindowOccupancy::Idle, WindowOccupancy::AudioPlaying],
-                    false,
-                ),
-                OpenRouteDecision::OpenNewWindow
-            );
+        }
+    }
 
-            // Current window showing a photo -> protected: open a new window (#327).
-            assert_eq!(
-                route_open_request(
-                    origin,
-                    OpenBatchTarget::Media,
-                    Some(0),
-                    &[WindowOccupancy::Photo],
-                    false,
-                ),
-                OpenRouteDecision::OpenNewWindow
-            );
-
-            // Current window reusable -> use current window in-place.
-            for occ in [
-                WindowOccupancy::Idle,
-                WindowOccupancy::Failed,
-                WindowOccupancy::AudioPaused,
-            ] {
+    #[test]
+    fn drop_on_window_always_replaces_target_window_regardless_of_single_window() {
+        let all_occupancies = [
+            WindowOccupancy::Idle,
+            WindowOccupancy::Failed,
+            WindowOccupancy::Photo,
+            WindowOccupancy::AudioPaused,
+            WindowOccupancy::AudioPlaying,
+            WindowOccupancy::Video,
+            WindowOccupancy::Loading,
+        ];
+        for single_window in [false, true] {
+            for occ in all_occupancies {
+                // Dropping onto an existing window always replaces that window (#369).
                 assert_eq!(
-                    route_open_request(origin, OpenBatchTarget::Media, Some(0), &[occ], false),
+                    route_open_request(
+                        OpenOrigin::DropOnWindow,
+                        OpenBatchTarget::Media,
+                        Some(0),
+                        &[occ, WindowOccupancy::Idle],
+                        single_window,
+                    ),
                     OpenRouteDecision::UseCurrentWindow
                 );
+                assert_eq!(
+                    route_open_request(
+                        OpenOrigin::DropOnWindow,
+                        OpenBatchTarget::Media,
+                        Some(1),
+                        &[WindowOccupancy::Idle, occ],
+                        single_window,
+                    ),
+                    OpenRouteDecision::UseCurrentWindow
+                );
+                // Overlay helper stays strictly synchronized with `route_open_request`.
+                assert!(!drop_media_opens_new_window(occ, single_window));
             }
+
+            // Missing current index falls back to ReuseWindow(0) if any window exists, else OpenNewWindow.
+            assert_eq!(
+                route_open_request(
+                    OpenOrigin::DropOnWindow,
+                    OpenBatchTarget::Media,
+                    None,
+                    &[WindowOccupancy::Video],
+                    single_window,
+                ),
+                OpenRouteDecision::ReuseWindow(0)
+            );
+            assert_eq!(
+                route_open_request(
+                    OpenOrigin::DropOnWindow,
+                    OpenBatchTarget::Media,
+                    None,
+                    &[],
+                    single_window,
+                ),
+                OpenRouteDecision::OpenNewWindow
+            );
         }
     }
 

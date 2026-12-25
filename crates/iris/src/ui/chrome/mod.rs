@@ -17,12 +17,13 @@ use iris_app::{
     effective_video_display_size,
 };
 use iris_core::library::Kind;
-use iris_core::settings::{DEFAULT_WINDOW_SIZE, Side};
+use iris_core::settings::{DEFAULT_WINDOW_SIZE, OpenWindowSize, Side};
 
 use self::geometry::{
-    ActiveVideoFit, FullscreenExitContext, FullscreenTransitionAction, PresetResizeInput,
-    WindowCyclePlan, WindowFitInput, WindowGeometryState, WindowRect, WindowSnapshotInput,
-    rect_approx_eq_within, rect_has_positive_geometry,
+    ActiveVideoFit, FullscreenExitContext, FullscreenTransitionAction, OpenWindowSizeInput,
+    OpenWindowSizePlan, PresetResizeInput, WindowCyclePlan, WindowFitInput, WindowGeometryState,
+    WindowRect, WindowSnapshotInput, rect_approx_eq_within, rect_has_positive_geometry,
+    video_window_target,
 };
 pub(super) use self::pointer::render_top_pill;
 use self::shell::should_poll_titlebar_hover;
@@ -1016,6 +1017,15 @@ impl WindowShell {
         })
     }
 
+    fn loaded_video_generation(&self) -> Option<u64> {
+        let session = self.playback_view();
+        (!self.media_load_pending()
+            && session.kind() == Some(Kind::Video)
+            && !session.is_failed()
+            && (session.is_loaded() || self.active_video_display_size().is_some()))
+        .then(|| self.playback().load_generation())
+    }
+
     /// Fit-to-Video pauses automatically while the docked sidebar is open so browsing feeds
     /// never teleports the OS window or sidebar under the pointer; closing the sidebar resumes it.
     #[inline]
@@ -1241,6 +1251,41 @@ impl WindowShell {
             active_video: self.active_video_with_key(),
             actual_bounds: bounds_to_window_rect(window.bounds()),
         };
+        let open_input = OpenWindowSizeInput {
+            preference: self.settings().open_window_size,
+            loaded_video_generation: self.loaded_video_generation(),
+            backing_scale: window.scale_factor(),
+            preset_owns_window_size: self.app.preset_owns_window_size(),
+            custom_workbench: self.app.active_custom_workbench().is_some(),
+        };
+        match self.chrome.geometry.plan_open_window_size(
+            open_input,
+            input,
+            || active_display_work_bounds(window, cx),
+            &insets,
+            Instant::now(),
+        ) {
+            OpenWindowSizePlan::Continue => {}
+            OpenWindowSizePlan::Handled(plan) => {
+                if let Some(lock) = plan.aspect_lock {
+                    platform::sync_window_aspect_lock(window, lock);
+                }
+                if let Some(target) = plan.schedule_bounds {
+                    self.schedule_set_window_bounds(window, target, cx);
+                }
+                return;
+            }
+            OpenWindowSizePlan::EnterFullscreen {
+                generation,
+                aspect_lock,
+            } => {
+                if let Some(lock) = aspect_lock {
+                    platform::sync_window_aspect_lock(window, lock);
+                }
+                self.schedule_enter_fullscreen_for_open(generation, cx);
+                return;
+            }
+        }
         let generation = self.frameless_video_generation();
         let snap = self.chrome.geometry.video_snap_ready(generation, input);
         let plan = self.chrome.geometry.plan_window_fit(
@@ -1255,6 +1300,32 @@ impl WindowShell {
         if let Some(target) = plan.schedule_bounds {
             self.schedule_set_window_bounds(window, target, cx);
         }
+    }
+
+    fn schedule_enter_fullscreen_for_open(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let window_handle = self.window_handle;
+        cx.spawn(async move |this, cx| {
+            let _ = window_handle.update(cx, |_, window, app| {
+                let _ = this.update(app, |this, cx| {
+                    if this.loaded_video_generation() != Some(generation)
+                        || this.settings().open_window_size != OpenWindowSize::Fullscreen
+                        || this.app.preset_owns_window_size()
+                        || this.app.active_custom_workbench().is_some()
+                        || window.is_fullscreen()
+                        || this.chrome.geometry.is_pending_startup_fullscreen()
+                    {
+                        return;
+                    }
+                    this.overlays.close_menus();
+                    if this.chrome.geometry.prepare_manual_fullscreen_toggle(false) {
+                        this.record_windowed_display(window, cx);
+                        platform::sync_window_aspect_lock(window, None);
+                    }
+                    platform::toggle_fullscreen(window, this.always_on_top_target());
+                });
+            });
+        })
+        .detach();
     }
 
     /// Retries Fit-to-Video after native live resize ends. On both platforms the
@@ -1931,41 +2002,6 @@ fn active_display_work_bounds(window: &Window, cx: &App) -> platform::DisplayWor
         right_inset: 0.,
         bottom_inset: 0.,
     }
-}
-
-fn video_window_target(
-    scale: VideoScale,
-    video: (f32, f32),
-    backing: f32,
-    work: iris_app::WorkRect,
-    current: WindowRect,
-    insets: impl Fn(f32, f32) -> (f32, f32),
-) -> WindowRect {
-    let factor = match scale {
-        VideoScale::Fit => (work.w / video.0).max(work.h / video.1),
-        VideoScale::Pixels(ratio) => ratio / backing,
-        VideoScale::Relative(ratio) => {
-            let (cw, ch) = insets(current.w, current.h);
-            ratio * ((current.w - cw) / video.0).min((current.h - ch) / video.1)
-        }
-    };
-    let mut target = current;
-    // The sidebar can switch between docked and floating at the requested size.
-    for _ in 0..3 {
-        let chrome = insets(target.w, target.h);
-        target = compute_fitted_window_rect(
-            video,
-            Some((video.0 * factor, video.1 * factor)),
-            chrome,
-            work,
-            MIN_WINDOW_SIZE,
-            WindowFitAnchor::KeepCenter(current),
-        );
-        if insets(target.w, target.h) == chrome {
-            break;
-        }
-    }
-    target
 }
 
 fn pointer_distance(a: Point<Pixels>, b: Point<Pixels>) -> f32 {
