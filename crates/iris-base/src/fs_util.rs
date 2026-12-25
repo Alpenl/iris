@@ -458,8 +458,12 @@ fn write_impl(
     let mut opened = None;
     for _ in 0..64 {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut tmp_name = base_name.to_os_string();
-        tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
+        // The destination may already use the filesystem's full component limit.
+        // Never stage under the destination itself, even on case-insensitive volumes.
+        let tmp_name = format!(".iris.{}.{seq}.tmp", std::process::id());
+        if base_name.eq_ignore_ascii_case(std::ffi::OsStr::new(&tmp_name)) {
+            continue;
+        }
         let tmp = path.with_file_name(tmp_name);
         match retry_sharing_violation(|| opts.open(&tmp)) {
             Ok(file) => {
