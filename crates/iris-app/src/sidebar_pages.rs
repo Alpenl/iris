@@ -1201,7 +1201,7 @@ mod tests {
             iris_core::library::SortOrder::Asc,
         );
         let uri = MediaUri::Local(clip.clone());
-        catalog.record_media_opened(Some(uri.clone()), true, None, false);
+        catalog.record_media_opened(Some(uri.clone()), true, None);
         assert!(catalog.record_progress(
             Some(crate::plugins::PlayerProgress::Local {
                 path: clip,

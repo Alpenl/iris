@@ -108,8 +108,9 @@ impl PlayerMachine {
         &self,
         update: &'a SessionUpdate,
     ) -> Option<&'a SessionEvent> {
-        if let Some(id) = update.playlist_entry_id
-            && self.source.entry_id() != Some(id)
+        // An idle pause observation is only valid while still idle.
+        if (update.playlist_entry_id.is_some() || matches!(update.event, SessionEvent::Paused(_)))
+            && self.source.entry_id() != update.playlist_entry_id
         {
             return None;
         }
@@ -154,7 +155,10 @@ impl PlayerMachine {
         let mut ops = Vec::new();
         let mut reattach = Vec::new();
         match event {
-            SessionEvent::Seek | SessionEvent::QueueOverflow | SessionEvent::PlaybackRestart => {}
+            SessionEvent::Seek
+            | SessionEvent::QueueOverflow
+            | SessionEvent::PlaybackRestart
+            | SessionEvent::StepObserved { .. } => {}
             SessionEvent::CommandReply { id, error } => {
                 if let Some(pos) = self
                     .pending_screenshots

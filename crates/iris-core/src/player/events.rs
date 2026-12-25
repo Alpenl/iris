@@ -33,6 +33,15 @@ fn loaded_dimensions(mut read: impl FnMut(&str) -> Option<f64>) -> (i64, i64) {
 
 impl Session {
     pub fn apply(&mut self, event: &SessionEvent) {
+        // Ordinary seeks advance the stream at submission. A conditional
+        // step only invalidates guest reads once mpv actually starts a seek.
+        if matches!(event, SessionEvent::Seek)
+            && matches!(self.state().seek_status, super::SeekStatus::Stepping(_))
+            && let Some(playback) = self.machine.source.scoped_playback()
+            && let Err(err) = playback.stream.advance_seek()
+        {
+            log::warn!("advancing scoped playback after a step failed: {err:#}");
+        }
         self.machine.state.observe_transport(event);
         let prev_hwdec =
             matches!(event, SessionEvent::Hardware(_)).then(|| self.machine.state.hwdec.clone());
@@ -40,6 +49,26 @@ impl Session {
 
         let mut plugin_reply_done = false;
         if let SessionEvent::CommandReply { id, error } = event {
+            // mpv acknowledges sub-seek even when there is no next cue. It
+            // runs queued seeks before publishing property observations at
+            // the end of its playloop. A fresh observer after the reply gives
+            // us that boundary even if no seek occurs. The ordinary
+            // time-pos and pause observers precede it in registration order.
+            let status = self.machine.state.seek_status;
+            if status.step_receipt() == Some(*id)
+                && let Err(err) = self.mpv.observe_property(
+                    backend::STEP_OBSERVER_BASE + *id,
+                    if status.advancing_frame() {
+                        "pause"
+                    } else {
+                        "seeking"
+                    },
+                    iris_mpv::Format::Flag,
+                )
+            {
+                self.machine.state.seek_status = super::SeekStatus::Settled;
+                log::warn!("observing step completion failed: {err:#}");
+            }
             for item in self.machine.take_barrier_screenshots(*id) {
                 let resolved_err = if *error < 0 {
                     Some(*error)

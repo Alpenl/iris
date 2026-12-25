@@ -84,6 +84,7 @@ impl CommandReceipts {
     fn next(&self) -> Result<u64> {
         self.0
             .next()
+            .filter(|id| *id < backend::STEP_OBSERVER_BASE)
             .ok_or_else(|| anyhow!("exhausted mpv command receipt identifiers"))
     }
 }

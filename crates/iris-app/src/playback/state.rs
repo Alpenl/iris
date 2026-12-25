@@ -233,10 +233,16 @@ pub const fn should_recover_after_gpu_reset(
     }
 }
 
+// A forward frame step temporarily makes mpv report pause=no. It must
+// neither take playback from a sibling nor invert a subsequent Play.
+const fn running(state: &PlaybackState) -> bool {
+    !state.paused && !state.ended && !state.seek_status.advancing_frame()
+}
+
 /// Pure predicate identifying active timed (`Video` / `Audio`) playback.
 /// Still photos, unloaded/opening media, paused items, and EOF-settled items return `false`.
 pub const fn is_actively_playing(kind: Option<Kind>, loaded: bool, state: &PlaybackState) -> bool {
-    matches!(kind, Some(Kind::Video | Kind::Audio)) && loaded && !state.paused && !state.ended
+    matches!(kind, Some(Kind::Video | Kind::Audio)) && loaded && running(state)
 }
 
 /// Pure target-state calculation for the platform display sleep preventer (`IOPMAssertion` / `SetThreadExecutionState`).
@@ -245,7 +251,7 @@ pub const fn should_prevent_display_sleep(
     loaded: bool,
     state: &PlaybackState,
 ) -> bool {
-    matches!(kind, Some(Kind::Video)) && loaded && !state.paused && !state.ended
+    matches!(kind, Some(Kind::Video)) && loaded && running(state)
 }
 
 /// Computes the target Now Playing metadata snapshot for `session`, or `None` when idle/photo/unloaded.
@@ -315,24 +321,25 @@ impl PlaybackClaimState {
         matches!(self, Self::UnpausePending)
     }
 
-    /// Canonical effective pause predicate combining observed `(paused, ended)`
-    /// with in-flight [`PlaybackClaimState`].
-    pub(crate) const fn is_effectively_paused(self, paused: bool, ended: bool) -> bool {
-        match self {
-            Self::Active => paused || ended,
-            Self::UnpausePending => ended,
-            Self::Yielded {
-                awaiting_pause_ack, ..
-            } => paused || ended || awaiting_pause_ack,
+    pub(crate) const fn is_effectively_paused(self, state: &PlaybackState) -> bool {
+        if self.is_unpause_pending() {
+            state.ended
+        } else {
+            self.is_awaiting_pause_ack() || !running(state)
         }
     }
 
-    pub(crate) fn pause_command_for_target(self, target: bool) -> Command {
-        if self.is_awaiting_pause_ack() || self.is_unpause_pending() {
+    pub(crate) fn toggle_command(self, state: &PlaybackState) -> (Command, bool) {
+        let target = !self.is_effectively_paused(state);
+        let command = if self.is_awaiting_pause_ack()
+            || self.is_unpause_pending()
+            || state.seek_status.advancing_frame()
+        {
             Command::SetPaused(target)
         } else {
             Command::TogglePlayback
-        }
+        };
+        (command, target)
     }
 
     /// Apply a successful command immediately. An old session snapshot may still
@@ -729,6 +736,10 @@ impl<S> PlaybackOrchestrator<S> {
         self.load.generation
     }
 
+    pub(crate) const fn committed_generation(&self) -> u64 {
+        self.load.committed_generation
+    }
+
     pub fn failed_photo(&self) -> Option<&Path> {
         self.load.failed_photo.as_deref()
     }
@@ -1015,15 +1026,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         if media_load_pending || !self.is_timed_media() || self.is_yielded() {
             return false;
         }
-        let st = self.session.state();
-        !st.paused && !st.ended
-    }
-
-    /// Canonical effective pause state for the live session snapshot.
-    pub(super) fn session_effectively_paused(&self) -> bool {
-        let st = self.session.state();
-        self.playback_claim
-            .is_effectively_paused(st.paused, st.ended)
+        running(self.session.state())
     }
 
     /// Returns `true` when this window currently holds a non-yielded active, opening-unpaused,
@@ -1032,8 +1035,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         if !self.is_timed_media() || self.is_yielded() {
             return false;
         }
-        let st = self.session.state();
-        (!st.paused && !st.ended) || self.playback_claim.is_unpause_pending()
+        running(self.session.state()) || self.playback_claim.is_unpause_pending()
     }
 
     /// Concise media badge string (`LIVE · 1920×1080 · 硬解 videotoolbox`, colour profile, or `音频`).

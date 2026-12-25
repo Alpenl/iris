@@ -357,6 +357,11 @@ pub enum SessionEvent {
         id: u64,
         error: i32,
     },
+    /// First playloop observation after the matching step command ran.
+    StepObserved {
+        id: u64,
+        waiting_for_pause: bool,
+    },
     Position(f64),
     Duration(f64),
     Seekable(bool),
@@ -419,15 +424,40 @@ pub enum SeekStatus {
     #[default]
     Settled,
     Submitted(u64),
-    /// Frame and subtitle steps can finish without moving or emitting Seek.
+    /// A subtitle or backward step can finish without emitting Seek.
     Stepping(u64),
+    /// A real step seek has started. A provisional time-pos can be the
+    /// requested subtitle time rather than the frame mpv displays.
+    LandingStep(u64),
+    /// mpv plays a frame and pauses again. A reply can precede both events.
+    AdvancingFrame(u64),
+    AwaitingFramePause,
     AwaitingSeek,
     AwaitingPosition,
+}
+
+impl SeekStatus {
+    pub fn is_step(self) -> bool {
+        matches!(self, Self::Stepping(_) | Self::LandingStep(_)) || self.advancing_frame()
+    }
+
+    pub const fn advancing_frame(self) -> bool {
+        matches!(self, Self::AdvancingFrame(_) | Self::AwaitingFramePause)
+    }
+
+    pub(super) fn step_receipt(self) -> Option<u64> {
+        match self {
+            Self::Stepping(id) | Self::AdvancingFrame(id) | Self::LandingStep(id) => Some(id),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct PlaybackState {
     pub seek_status: SeekStatus,
+    /// A native chapter selection may precede its chapter property update.
+    pub chapter_target: Option<usize>,
     /// Pause property values can be coalesced or repeat across several commands.
     pub pause_receipt: Option<u64>,
     pub time_pos: f64,
@@ -481,6 +511,7 @@ impl Default for PlaybackState {
     fn default() -> Self {
         Self {
             seek_status: SeekStatus::Settled,
+            chapter_target: None,
             pause_receipt: None,
             time_pos: 0.,
             duration: 0.,
@@ -541,7 +572,10 @@ impl PlaybackState {
     ) -> Option<Command> {
         let index = match command {
             Command::SelectChapter(index) => index,
-            Command::NextChapter => usize::try_from(self.current_chapter.saturating_add(1)).ok()?,
+            Command::NextChapter => match self.chapter_target.filter(|_| !plugin_timeline) {
+                Some(target) => target.checked_add(1)?,
+                None => usize::try_from(self.current_chapter.saturating_add(1)).ok()?,
+            },
             // Native previous chapter has a restart-current/rewind-to-zero
             // policy of its own, even when already on chapter zero.
             Command::PrevChapter if !plugin_timeline => {
@@ -554,15 +588,47 @@ impl PlaybackState {
         Some(if plugin_timeline {
             Command::SeekAbsolute(chapter.time)
         } else {
-            // Keep native Next relative. mpv knows about chapter jumps
-            // queued before the previous chapter property reached us.
-            command
+            Command::SelectChapter(index)
         })
     }
 
     pub fn reset_transport(&mut self) {
         self.pause_receipt = None;
         self.seek_status = SeekStatus::Settled;
+        self.chapter_target = None;
+    }
+
+    pub fn track_submission(&mut self, command: &Command, receipt: u64) {
+        match command.transport_effect() {
+            TransportEffect::Pause => {
+                self.pause_receipt = Some(receipt);
+                if self.seek_status.advancing_frame() {
+                    // The new command owns pause now. In particular an explicit
+                    // resume may prevent the automatic frame pause altogether.
+                    self.seek_status = SeekStatus::Stepping(receipt);
+                }
+            }
+            TransportEffect::Seek => {
+                self.chapter_target = match command {
+                    Command::SelectChapter(target)
+                        if usize::try_from(self.current_chapter).ok() != Some(*target) =>
+                    {
+                        Some(*target)
+                    }
+                    _ => None,
+                };
+                self.seek_status = SeekStatus::Submitted(receipt);
+            }
+            TransportEffect::Step => {
+                self.chapter_target = None;
+                self.seek_status = if matches!(command, Command::FrameStep) {
+                    SeekStatus::AdvancingFrame(receipt)
+                } else {
+                    SeekStatus::Stepping(receipt)
+                };
+            }
+            _ => {}
+        }
     }
 
     /// Called for admitted events only, after filtering by playlist entry.
@@ -572,21 +638,60 @@ impl PlaybackState {
                 if self.pause_receipt == Some(id) {
                     self.pause_receipt = None;
                 }
-                if self.seek_status == SeekStatus::Stepping(id) {
+                if self.seek_status.step_receipt() == Some(id) && error < 0 {
                     self.seek_status = SeekStatus::Settled;
                 } else if self.seek_status == SeekStatus::Submitted(id) {
                     self.seek_status = if error < 0 {
+                        self.chapter_target = None;
                         SeekStatus::Settled
                     } else {
                         SeekStatus::AwaitingSeek
                     };
                 }
             }
-            SessionEvent::Seek if !matches!(self.seek_status, SeekStatus::Submitted(_)) => {
+            SessionEvent::StepObserved {
+                id,
+                waiting_for_pause,
+            } if self.seek_status.step_receipt() == Some(id) => {
+                self.seek_status =
+                    if waiting_for_pause && self.seek_status == SeekStatus::AdvancingFrame(id) {
+                        SeekStatus::AwaitingFramePause
+                    } else {
+                        SeekStatus::Settled
+                    };
+            }
+            SessionEvent::Paused(true) if self.seek_status == SeekStatus::AwaitingFramePause => {
+                self.seek_status = SeekStatus::Settled;
+            }
+            SessionEvent::Ended(true) => {
+                self.chapter_target = None;
+                if self.seek_status.is_step() {
+                    self.seek_status = SeekStatus::Settled;
+                }
+            }
+            SessionEvent::ChaptersChanged => self.chapter_target = None,
+            SessionEvent::Chapter(value)
+                if self.chapter_target == usize::try_from(value).ok()
+                    || self.seek_status == SeekStatus::Settled =>
+            {
+                self.chapter_target = None;
+            }
+            SessionEvent::Seek if let SeekStatus::Stepping(id) = self.seek_status => {
+                self.seek_status = SeekStatus::LandingStep(id);
+            }
+            SessionEvent::Seek
+                if !matches!(
+                    self.seek_status,
+                    SeekStatus::Submitted(_) | SeekStatus::LandingStep(_)
+                ) =>
+            {
                 self.seek_status = SeekStatus::AwaitingPosition;
             }
             SessionEvent::Position(_) if self.seek_status == SeekStatus::AwaitingPosition => {
                 self.seek_status = SeekStatus::Settled;
+                if self.chapter_target == usize::try_from(self.current_chapter).ok() {
+                    self.chapter_target = None;
+                }
             }
             SessionEvent::QueueOverflow | SessionEvent::Error(_) => self.reset_transport(),
             _ => {}
@@ -607,7 +712,7 @@ pub enum TransportEffect {
 
 impl TransportEffect {
     pub fn repositions(self) -> bool {
-        matches!(self, Self::Seek | Self::Step)
+        matches!(self, Self::Seek)
     }
 }
 
@@ -741,8 +846,8 @@ mod tests {
     }
 
     #[test]
-    fn native_chapter_steps_stay_relative_until_the_backend_updates_the_chapter() {
-        use super::{Chapter, Command, PlaybackState};
+    fn rapid_native_next_commands_use_the_admitted_target_until_the_property_arrives() {
+        use super::{Chapter, Command, PlaybackState, SeekStatus, SessionEvent};
         let mut state = PlaybackState {
             chapters: (0..3)
                 .map(|n| Chapter {
@@ -753,18 +858,111 @@ mod tests {
             current_chapter: 0,
             ..Default::default()
         };
-        for _ in 0..2 {
+        for index in [1, 2] {
+            let next = state
+                .resolve_chapter_command(Command::NextChapter, false)
+                .unwrap();
             assert!(matches!(
-                state.resolve_chapter_command(Command::NextChapter, false),
-                Some(Command::NextChapter)
+                next,
+                Command::SelectChapter(target) if target == index
             ));
+            state.track_submission(&next, index as u64);
         }
-        state.current_chapter = 2;
+        // Older property updates must not retire the latest target.
+        state.observe_transport(&SessionEvent::Chapter(1));
         assert!(
             state
                 .resolve_chapter_command(Command::NextChapter, false)
                 .is_none()
         );
+        assert_eq!(state.seek_status, SeekStatus::Submitted(2));
+        state.observe_transport(&SessionEvent::Chapter(2));
+        assert_eq!(state.chapter_target, None);
+        assert!(matches!(
+            state.resolve_chapter_command(Command::PrevChapter, false),
+            Some(Command::PrevChapter)
+        ));
+        state.track_submission(&Command::SelectChapter(2), 3);
+        state.observe_transport(&SessionEvent::CommandReply { id: 3, error: -1 });
+        assert_eq!(state.chapter_target, None);
+        assert_eq!(state.seek_status, SeekStatus::Settled);
+        // Re-selecting chapter zero may not emit a Chapter property.
+        state.track_submission(&Command::SelectChapter(0), 4);
+        assert_eq!(state.chapter_target, None);
+        state.current_chapter = 1;
+        assert!(matches!(
+            state.resolve_chapter_command(Command::NextChapter, false),
+            Some(Command::SelectChapter(2))
+        ));
+    }
+
+    #[test]
+    fn explicit_controls_can_take_over_an_unfinished_frame_step() {
+        use super::{Command, PlaybackState, SeekStatus, SessionEvent};
+        let mut state = PlaybackState::default();
+        for paused in [false, true] {
+            state.track_submission(&Command::FrameStep, 1);
+            state.observe_transport(&SessionEvent::StepObserved {
+                id: 1,
+                waiting_for_pause: true,
+            });
+            assert_eq!(state.seek_status, SeekStatus::AwaitingFramePause);
+            state.track_submission(&Command::SetPaused(paused), 2);
+            state.observe_transport(&SessionEvent::CommandReply { id: 2, error: 0 });
+            state.observe_transport(&SessionEvent::StepObserved {
+                id: 2,
+                waiting_for_pause: false,
+            });
+            assert_eq!(state.seek_status, SeekStatus::Settled);
+        }
+        state.track_submission(&Command::FrameStep, 3);
+        state.track_submission(&Command::SeekAbsolute(5.), 4);
+        state.observe_transport(&SessionEvent::StepObserved {
+            id: 3,
+            waiting_for_pause: true,
+        });
+        assert_eq!(state.seek_status, SeekStatus::Submitted(4));
+        state.reset_transport();
+        assert_eq!(state.seek_status, SeekStatus::Settled);
+    }
+
+    #[test]
+    fn only_a_post_reply_step_observation_or_confirmed_seek_can_finish_a_step() {
+        use super::{Command, PlaybackState, SeekStatus, SessionEvent};
+        let mut state = PlaybackState::default();
+        state.track_submission(&Command::SubSeekPrev, 1);
+        state.track_submission(&Command::SubSeekNext, 2);
+        state.observe_transport(&SessionEvent::StepObserved {
+            id: 1,
+            waiting_for_pause: false,
+        });
+        state.observe_transport(&SessionEvent::CommandReply { id: 2, error: 0 });
+        assert_eq!(state.seek_status, SeekStatus::Stepping(2));
+        state.observe_transport(&SessionEvent::StepObserved {
+            id: 2,
+            waiting_for_pause: false,
+        });
+        assert_eq!(state.seek_status, SeekStatus::Settled);
+        state.track_submission(&Command::FrameBackStep, 3);
+        state.observe_transport(&SessionEvent::CommandReply { id: 3, error: 0 });
+        state.observe_transport(&SessionEvent::Seek);
+        state.observe_transport(&SessionEvent::Position(1.));
+        assert_eq!(state.seek_status, SeekStatus::LandingStep(3));
+        state.observe_transport(&SessionEvent::StepObserved {
+            id: 3,
+            waiting_for_pause: false,
+        });
+        assert_eq!(state.seek_status, SeekStatus::Settled);
+        for terminal in [
+            SessionEvent::CommandReply { id: 4, error: -1 },
+            SessionEvent::QueueOverflow,
+            SessionEvent::Ended(true),
+            SessionEvent::Error(-1),
+        ] {
+            state.track_submission(&Command::FrameStep, 4);
+            state.observe_transport(&terminal);
+            assert_eq!(state.seek_status, SeekStatus::Settled);
+        }
     }
 
     #[test]

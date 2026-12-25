@@ -61,15 +61,20 @@ impl<S: SessionPort> AppModel<S> {
 
     /// Cancels any in-flight plugin `resolve` request, remote probe, or local prepare generation.
     pub fn cancel_in_flight_media_loads(&mut self) -> bool {
+        self.catalog.prepare_native_queue_item(None);
         let was_resolving = self.plugins.cancel_resolve_load();
         let was_remote = self.catalog.cancel_remote_load();
         self.playback
             .cancel_in_flight_load(was_resolving || was_remote)
     }
 
-    pub fn cancel_remote_media_load(&mut self) -> bool {
-        let was_remote = self.catalog.cancel_remote_load();
-        self.playback.cancel_in_flight_load(was_remote)
+    /// Clearing local previews invalidates their decode without cancelling an
+    /// unrelated HTTP probe or plugin resolve.
+    pub fn clear_local_preview_load(&mut self) {
+        if self.playback.cancel_in_flight_load(false) {
+            self.catalog.prepare_native_queue_item(None);
+        }
+        self.playback.dismiss_failed_photo();
     }
 
     pub fn save_current_progress_sync(&mut self) {
@@ -103,16 +108,16 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub(crate) fn finish_native_open(&mut self, replay: Option<crate::QueueReplay>) {
+        let queued = self
+            .playback
+            .session()
+            .current_media_uri()
+            .filter(|uri| replay.is_some() || self.catalog.reserve_native_queue_item(uri));
         self.prepare_opened_media();
-        let session = self.playback.session();
-        if let Some(uri) = session.current_media_uri()
-            && (replay.is_some() || self.catalog.is_queue_active(Some(&uri)))
-        {
-            if replay.is_none() {
-                self.catalog.reserve_native_queue_item(&uri);
-            }
-            if !session.is_loaded() {
-                self.opening_native_queue = Some((self.playback.load_generation(), uri, replay));
+        if let Some(uri) = queued {
+            if !self.playback.session().is_loaded() {
+                self.opening_native_queue =
+                    Some((self.playback.committed_generation(), uri, replay));
                 return;
             }
             self.confirm_opened_item(crate::plugins::ConfirmedStreamItem::Queue {
@@ -138,12 +143,17 @@ impl<S: SessionPort> AppModel<S> {
     /// intact until the backend confirms the target, including across failed variant changes.
     pub(super) fn prepare_opened_media(&mut self) {
         self.opening_native_queue = None;
+        self.catalog.prepare_native_queue_item(None);
         let session = self.playback.session();
         let preserve_source = session
             .current_media_uri()
             .as_ref()
             .is_some_and(|uri| self.catalog.is_queue_interruption(uri));
         self.plugins.sync_media_open_state(session, preserve_source);
+        if !self.plugins.opening_variant() {
+            self.catalog
+                .bind_media_privacy(self.workbench.settings.privacy_mode);
+        }
         self.playback
             .on_media_open_succeeded(self.workbench.settings.photo_default);
         self.sync_subtitle_track_revisions_to_plugins();
@@ -161,12 +171,8 @@ impl<S: SessionPort> AppModel<S> {
                 session.current_title().map(str::to_owned),
             )
         };
-        self.catalog.record_media_opened(
-            cur_uri,
-            share_identity,
-            title.as_deref(),
-            self.workbench.settings.privacy_mode,
-        );
+        self.catalog
+            .record_media_opened(cur_uri, share_identity, title.as_deref());
         self.catalog
             .rebuild_rows_for_player(&self.plugins, self.playback.session());
     }
@@ -186,10 +192,16 @@ impl<S: SessionPort> AppModel<S> {
 
     pub fn begin_local_open(&mut self, first: Option<PathBuf>) -> u64 {
         self.plugins.clear_active_stream_meta();
+        self.catalog
+            .prepare_native_queue_item(first.as_deref().map(MediaUri::from).as_ref());
         self.playback.begin_local_load(first)
     }
 
-    pub fn begin_remote_stream_open(&mut self) -> (u64, HttpCancel, Arc<futures::lock::Mutex<()>>) {
+    pub fn begin_remote_stream_open(
+        &mut self,
+        uri: &MediaUri,
+    ) -> (u64, HttpCancel, Arc<futures::lock::Mutex<()>>) {
+        self.catalog.prepare_native_queue_item(Some(uri));
         let generation = self.playback.begin_remote_load();
         let (cancel, slot) = self.catalog.begin_remote_load();
         (generation, cancel, slot)
@@ -1048,6 +1060,7 @@ impl AppModel<Session> {
         batch: bool,
         now: Instant,
     ) -> MediaOpenCommit {
+        self.catalog.prepare_native_queue_item(None);
         let now_playing = self.playback.on_media_open_failed(now);
         let message = match error.downcast::<UnreadablePhoto>() {
             Ok(failed) => {
@@ -1095,6 +1108,7 @@ impl AppModel<Session> {
             return MediaOpenCommit::StaleGeneration;
         }
         if intent == LocalOpenIntent::PhotoFallback {
+            self.catalog.prepare_native_queue_item(None);
             let session = self.playback.session_mut();
             if !session.is_native_photo() {
                 return MediaOpenCommit::StaleGeneration;
@@ -1140,6 +1154,7 @@ impl AppModel<Session> {
             Err(error) => return self.failed_local_open(error, true, now),
         };
         let count = prepared.entries().len();
+        self.catalog.prepare_native_queue_item(None);
         self.catalog.replace_queue_from_entries(prepared.entries());
         self.save_queue_if_allowed();
         let resume = self
@@ -1189,6 +1204,7 @@ impl AppModel<Session> {
                 }
             }
             Err(error) => {
+                self.catalog.prepare_native_queue_item(None);
                 log::warn!("open_remote failed: {error:#}");
                 let now_playing = self.playback.on_media_open_failed(now);
                 MediaOpenCommit::Failed {

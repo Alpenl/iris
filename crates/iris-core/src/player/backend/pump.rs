@@ -548,6 +548,33 @@ impl PumpLoop {
                 next_sample = self.audio.publish(id, value, Instant::now());
                 continue;
             }
+            if let Event::PropertyChange {
+                id,
+                ref name,
+                ref value,
+            } = raw
+                && id >= super::STEP_OBSERVER_BASE
+            {
+                // A subtitle seek may be queued behind a preceding decode.
+                // Wait for restart before confirming the landed time-pos.
+                if name == "seeking" && matches!(value, Value::Flag(true)) {
+                    continue;
+                }
+                let _ = self.mpv.unobserve_property(id);
+                if name == "seeking" {
+                    // The last time-pos change can still name the requested
+                    // cue (e.g. 4.11s) rather than its displayed frame (4.2s).
+                    self.publish_position(self.playing);
+                }
+                let _ = self.tx.unbounded_send(SessionUpdate {
+                    playlist_entry_id: self.playing,
+                    event: SessionEvent::StepObserved {
+                        id: id - super::STEP_OBSERVER_BASE,
+                        waiting_for_pause: name == "pause" && matches!(value, Value::Flag(false)),
+                    },
+                });
+                continue;
+            }
             let scope = match self.dispatch_event(&raw) {
                 DispatchAction::Forward(scope) => scope,
                 DispatchAction::Continue => continue,
@@ -555,23 +582,25 @@ impl PumpLoop {
             };
             let refresh_audio = audio_parameters_changed(&raw);
             if let Some(event) = SessionEvent::from_backend(raw) {
-                // mpv can omit an unchanged time-pos (e.g. seeking to the
-                // current frame while paused). On restart, confirm the clock
-                // on this pump thread only if the observer hasn't done so.
                 match event {
-                    SessionEvent::Seek => seek_entry = scope,
-                    SessionEvent::Position(_) => seek_entry = None,
-                    SessionEvent::PlaybackRestart
-                        if let Some(entry) = seek_entry.take()
-                            && Some(entry) == scope
-                            && let Ok(position) = self.mpv.get_property_f64("time-pos")
-                            && position.is_finite()
-                            && active_playlist_entry_id(&self.mpv) == scope =>
+                    // mpv keeps pause across files. Scope its observations to the
+                    // entry like position, and seed a new entry even when the value
+                    // did not change or changed before the new StartFile.
+                    SessionEvent::Loaded
+                        if let Ok(paused) = self.mpv.get_property_string("pause") =>
                     {
                         let _ = self.tx.unbounded_send(SessionUpdate {
                             playlist_entry_id: scope,
-                            event: SessionEvent::Position(position),
+                            event: SessionEvent::Paused(paused == "yes"),
                         });
+                    }
+                    // mpv can omit an unchanged time-pos (e.g. seeking to the
+                    // current frame while paused). On restart, confirm the clock
+                    // on this pump thread only if the observer hasn't done so.
+                    SessionEvent::Seek => seek_entry = scope,
+                    SessionEvent::Position(_) => seek_entry = None,
+                    SessionEvent::PlaybackRestart if seek_entry.take() == scope => {
+                        self.publish_position(scope);
                     }
                     _ => {}
                 }
@@ -605,6 +634,19 @@ impl PumpLoop {
         }
         emit_mpv_log_emission(self.log_limiter.drain_suppressed(), None);
         cancel_pending_hooks(&self.mpv, &mut self.pending_hooks, &mut self.hls);
+    }
+
+    fn publish_position(&self, scope: Option<i64>) {
+        if scope.is_some()
+            && let Ok(position) = self.mpv.get_property_f64("time-pos")
+            && position.is_finite()
+            && active_playlist_entry_id(&self.mpv) == scope
+        {
+            let _ = self.tx.unbounded_send(SessionUpdate {
+                playlist_entry_id: scope,
+                event: SessionEvent::Position(position),
+            });
+        }
     }
 
     fn dispatch_event(&mut self, raw: &Event) -> DispatchAction {
@@ -670,11 +712,14 @@ impl PumpLoop {
                 self.audio.invalidate();
                 DispatchAction::Forward(self.playing)
             }
+            // Pause also exists while idle, before StartFile.
+            Event::PropertyChange {
+                id: prop::PAUSE, ..
+            } => DispatchAction::Forward(self.playing),
             Event::PropertyChange { id, .. }
                 if matches!(
                     *id,
-                    prop::PAUSE
-                        | prop::VOLUME
+                    prop::VOLUME
                         | prop::MUTE
                         | prop::SPEED
                         | prop::SUB_VISIBLE

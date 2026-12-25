@@ -47,7 +47,7 @@ fn confirmed_queue_step(rig: &mut CatalogRig, cur: &MediaUri, opts: StepOptions)
             },
         );
         rig.catalog
-            .record_media_opened(Some(uri.clone()), false, None, false);
+            .record_media_opened(Some(uri.clone()), false, None);
     }
     action
 }
@@ -2015,16 +2015,18 @@ fn replace_clear_and_non_queued_open_clear_stale_queue_return_and_played() {
     // 2. Opening a queued item preserves `queue_return`, while opening a non-queued item
     //    (even in privacy mode) clears `queue_return` so a future step won't jump back to `s2`.
     rig.catalog
-        .record_media_opened(Some(q_new.clone()), false, None, false);
+        .record_media_opened(Some(q_new.clone()), false, None);
     assert_eq!(rig.catalog.queue_return_anchor(), Some(&s2));
+    rig.catalog.bind_media_privacy(true);
     rig.catalog
-        .record_media_opened(Some(s3.clone()), false, None, true);
+        .record_media_opened(Some(s3.clone()), false, None);
     assert_eq!(rig.catalog.queue_return_anchor(), None);
 
     // 3. Clearing the queue clears both `queue_return` and `queue_played`.
     //    Re-open s1 in normal (non-private) mode so a public cut-in establishes a return anchor.
+    rig.catalog.bind_media_privacy(false);
     rig.catalog
-        .record_media_opened(Some(s1.clone()), false, None, false);
+        .record_media_opened(Some(s1.clone()), false, None);
     assert!(matches!(
         step_dir(&mut rig, &s1, 1),
         StepAction::OpenMediaUri { ref uri, .. } if uri == &q_new
@@ -2195,7 +2197,7 @@ fn capture_sort_source_switch_bookmark_local_browse_close_and_queue_return_guard
     );
     rig.catalog.begin_queue_cut_in(&rig.plugins, &solo_uri);
     rig.catalog
-        .record_media_opened(Some(q_item.clone()), false, None, false);
+        .record_media_opened(Some(q_item.clone()), false, None);
     assert_eq!(rig.catalog.queue_return_anchor(), Some(&solo_uri));
     // Manual Next wraps back to the solo folder's anchor after the cut-in.
     assert!(

@@ -531,6 +531,13 @@ impl PluginController {
         self.window.change_timed_text(key, delta_ms)
     }
 
+    pub(crate) fn opening_variant(&self) -> bool {
+        self.stream
+            .opening
+            .as_ref()
+            .is_some_and(|opening| opening.request.intent.switching())
+    }
+
     pub fn active_stream_meta(&self) -> Option<&ActiveStreamMeta> {
         self.stream.active_stream_meta.as_ref()
     }

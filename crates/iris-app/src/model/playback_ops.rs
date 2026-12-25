@@ -891,6 +891,8 @@ impl<S: SessionPort> AppModel<S> {
     ) -> PlaybackEventReport {
         let media_load_pending = self.has_media_load_pending();
         let effective_on_eof = self.effective_playback_mode();
+        let step = self.playback.session().state().seek_status;
+        let before_step = self.playback.session().state().time_pos;
         let mut report = self.playback.process_session_updates(
             batch,
             media_load_pending,
@@ -899,6 +901,15 @@ impl<S: SessionPort> AppModel<S> {
             effective_on_eof,
             now,
         );
+        if step.is_step() {
+            let advanced_frame =
+                step.advancing_frame() && report.position.is_some_and(|t| t != before_step);
+            if report.changes.seeked || advanced_frame {
+                self.seek_dispatched();
+            } else if !self.playback.session().state().seek_status.is_step() {
+                self.plugins.resume_variant_after_step();
+            }
+        }
         if let Some(item) = self
             .plugins
             .confirm_new_stream_item(self.playback.session(), &mut report)
@@ -909,7 +920,7 @@ impl<S: SessionPort> AppModel<S> {
         } else if report.changes.loaded
             && self.playback.session().is_loaded()
             && let Some((generation, uri, replay)) = self.opening_native_queue.take()
-            && generation == self.playback.load_generation()
+            && generation == self.playback.committed_generation()
             && self.playback.session().current_media_uri().as_ref() == Some(&uri)
         {
             self.confirm_opened_item(crate::plugins::ConfirmedStreamItem::Queue {

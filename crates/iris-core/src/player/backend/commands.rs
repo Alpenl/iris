@@ -14,9 +14,32 @@ impl Session {
             return Ok(TransportEffect::None);
         };
         let effect = command.transport_effect();
+        if effect == TransportEffect::Step {
+            let state = self.state();
+            // Backstep and subtitle navigation need a settled reference.
+            // Forward steps can accumulate in mpv's native frame counter.
+            if state.seek_status != SeekStatus::Settled
+                && !(matches!(command, Command::FrameStep) && state.seek_status.advancing_frame())
+            {
+                return Ok(TransportEffect::None);
+            }
+            // A source can default to Video even when it has no video
+            // output. mpv then accepts frame-step but never pauses.
+            if matches!(command, Command::FrameStep | Command::FrameBackStep)
+                && (self.kind() != Some(Kind::Video)
+                    || state.video_size.0 <= 0
+                    || state.video_size.1 <= 0
+                    || (state.ended && matches!(command, Command::FrameStep)))
+            {
+                return Ok(TransportEffect::None);
+            }
+        }
         // mpv can accept a queued seek and then reject it in the demuxer
         // without sending a Seek event. Do not retire the current handoff.
-        if effect == TransportEffect::Seek && self.seekable() == Some(false) {
+        if (effect == TransportEffect::Seek
+            || effect == TransportEffect::Step && !matches!(command, Command::FrameStep))
+            && self.seekable() == Some(false)
+        {
             return Err(PlayerActionError::NotSeekable.into());
         }
         if (effect.repositions()
@@ -47,23 +70,19 @@ impl Session {
                 let Some(MpvOp::CommandAsync(args)) = ops.pop() else {
                     unreachable!("transport commands end in an asynchronous mpv command");
                 };
+                // A seek clears mpv's frame counter without restoring pause.
+                // Finish that temporary playback before a seek or an explicit
+                // resume, which otherwise leaves the auto-pause armed.
+                if self.state().seek_status.advancing_frame()
+                    && (effect == TransportEffect::Seek
+                        || matches!(command, Command::SetPaused(false) | Command::TogglePlayback))
+                {
+                    ops.push(MpvOp::cmd_async(&["set", "pause", "yes"]));
+                }
                 let receipt = self.receipts.next()?;
                 ops.push(MpvOp::CommandWithReply { receipt, args });
                 self.run_ops(ops)?;
-                let state = &mut self.machine.state;
-                match effect {
-                    TransportEffect::Pause => state.pause_receipt = Some(receipt),
-                    TransportEffect::Seek => state.seek_status = SeekStatus::Submitted(receipt),
-                    TransportEffect::Step
-                        if matches!(
-                            state.seek_status,
-                            SeekStatus::Settled | SeekStatus::Stepping(_)
-                        ) =>
-                    {
-                        state.seek_status = SeekStatus::Stepping(receipt);
-                    }
-                    _ => {}
-                }
+                self.machine.state.track_submission(&command, receipt);
             } else {
                 self.run_ops(ops)?;
             }

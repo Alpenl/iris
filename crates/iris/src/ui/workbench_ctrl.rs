@@ -423,9 +423,7 @@ impl WindowShell {
         self.photo_transfer.clear();
         // Invalidate the pending local open with its decode. Otherwise its
         // prepared item can still commit through mpv and refill cleared history.
-        let playback = self.app.playback_mut();
-        playback.cancel_in_flight_load(false);
-        playback.dismiss_failed_photo();
+        self.app.clear_local_preview_load();
         self.photos.clear_history();
         self.sync_native_photo(cx);
         self.video_preview.clear_caches();

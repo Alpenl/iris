@@ -265,6 +265,9 @@ impl SessionPort for FakeSession {
             }
             Command::SeekRelative(d) => self.commands.push(format!("SeekRelative({d})")),
             Command::SeekAbsolute(s) => self.commands.push(format!("SeekAbsolute({s})")),
+            Command::FrameStep if self.kind != Some(Kind::Video) => {
+                return Ok(iris_core::player::TransportEffect::None);
+            }
             Command::FrameStep => self.commands.push("FrameStep".into()),
             Command::FrameBackStep => self.commands.push("FrameBackStep".into()),
             Command::VolumeBy(d) => {
@@ -2157,6 +2160,15 @@ fn eof_outcome_covers_all_five_modes_scrub_seek_live_duration_guards_and_replay_
     );
     assert_eq!(r_cross_batch.eof_outcome, EofOutcome::SaveAndSettle);
 
+    let mut audio = PlaybackOrchestrator::new(
+        FakeSession {
+            kind: Some(Kind::Audio),
+            ..Default::default()
+        },
+        t0,
+    );
+    assert!(audio.frame_step(true).osd.is_none());
+    assert!(!audio.eof_advance_guard.is_active());
     let mut step_ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
     let _ = step_ctrl.frame_step(true);
     // An in-flight Position tick before mpv applies FrameStep must not disarm the guard.
@@ -3047,6 +3059,48 @@ fn on_media_open_failed_symmetrically_clears_playback_claim_state() {
 }
 
 #[test]
+fn explicit_media_keys_never_toggle_a_backend_that_already_reached_the_target() {
+    let mut ctrl = PlaybackOrchestrator::new(
+        FakeSession {
+            kind: Some(Kind::Audio),
+            loaded: true,
+            ..Default::default()
+        },
+        Instant::now(),
+    );
+    ctrl.handle_media_key(MediaKeyInput::Pause);
+    ctrl.handle_media_key(MediaKeyInput::Play);
+    assert_eq!(
+        ctrl.session().commands,
+        ["SetPaused(true)", "SetPaused(false)"]
+    );
+}
+
+#[test]
+fn temporary_unpause_for_one_frame_neither_claims_playback_nor_inverts_play() {
+    for key in [MediaKeyInput::Play, MediaKeyInput::Toggle] {
+        let mut session = FakeSession {
+            kind: Some(Kind::Video),
+            loaded: true,
+            ..Default::default()
+        };
+        session.state.paused = false;
+        session.state.seek_status = iris_core::player::SeekStatus::AwaitingFramePause;
+        let mut ctrl = PlaybackOrchestrator::new(session, Instant::now());
+        assert!(!ctrl.is_actively_playing());
+        assert!(!ctrl.holds_active_playback_claim());
+        assert!(!ctrl.yield_playback(false));
+        assert!(matches!(
+            ctrl.handle_media_key(key),
+            MediaKeyOutcome::Executed {
+                claimed_playback: true
+            }
+        ));
+        assert_eq!(ctrl.session().commands, ["SetPaused(false)"]);
+    }
+}
+
+#[test]
 fn canonical_effectively_paused_matches_across_toggle_media_key_and_plugin_toggle() {
     let now = Instant::now();
     let mut session = FakeSession {
@@ -3068,7 +3122,7 @@ fn canonical_effectively_paused_matches_across_toggle_media_key_and_plugin_toggl
     // The same predicate drives plugin toggles, handoff and the media keys.
     assert!(
         ctrl.playback_claim_state()
-            .is_effectively_paused(true, true)
+            .is_effectively_paused(ctrl.session().state())
     );
 
     ctrl.session_mut().commands.clear();

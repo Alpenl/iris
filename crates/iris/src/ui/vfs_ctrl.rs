@@ -447,7 +447,7 @@ impl WindowShell {
             return;
         }
         self.overlays.close_menus();
-        let (generation, worker_cancel, slot) = self.app.begin_remote_stream_open();
+        let (generation, worker_cancel, slot) = self.app.begin_remote_stream_open(&req.uri);
         self.notify_ui(cx);
 
         let sniff_kind = req.kind != Kind::Photo

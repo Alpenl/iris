@@ -332,6 +332,13 @@ impl CatalogController {
         let _ = self.save_queue_if_allowed(privacy_mode);
     }
 
+    /// Bind privacy when the session accepts a new item. The user's setting can
+    /// change before Loaded arrives and a variant switch keeps the same item.
+    pub(crate) fn bind_media_privacy(&mut self, private: bool) {
+        self.current_media_private = private;
+        self.store.suppress_playback_progress(private);
+    }
+
     /// Records a newly opened media item or local folder into `recent.tsv` while strictly
     /// suppressing privacy mode, private-identity streams, and tokenized HTTP URLs
     /// (`!uri.may_share_identity()`).
@@ -340,9 +347,7 @@ impl CatalogController {
         current_uri: Option<MediaUri>,
         may_share_identity: bool,
         current_title: Option<&str>,
-        privacy_mode: bool,
     ) {
-        self.current_media_private = privacy_mode;
         if let Some(ret) = &mut self.queue_return {
             ret.awaiting_load = false;
             match current_uri.as_ref() {
@@ -365,8 +370,7 @@ impl CatalogController {
         {
             self.selected_source = None;
         }
-        self.store.suppress_playback_progress(privacy_mode);
-        if privacy_mode {
+        if self.store.playback_progress_suppressed() {
             return;
         }
         if let Some(uri) = current_uri {

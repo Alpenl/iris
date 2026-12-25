@@ -212,9 +212,8 @@ impl SessionPort for FakePlayer {
             return Err(anyhow::Error::new(err));
         }
         match effect {
-            TransportEffect::Pause => self.state.pause_receipt = Some(self.ops.len() as u64),
             TransportEffect::Seek => self.state.seek_status = SeekStatus::AwaitingSeek,
-            _ => {}
+            _ => self.state.track_submission(&command, self.ops.len() as u64),
         }
         Ok(effect)
     }

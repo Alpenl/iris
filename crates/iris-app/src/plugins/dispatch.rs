@@ -53,7 +53,28 @@ impl PluginController {
         }
         out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
         out.merge(self.drain_pending_intents_ref(&mut ctx, now));
+        if !ctx.player.state().seek_status.is_step()
+            && let Some(candidate) = self
+                .browse
+                .pending_resolve
+                .as_mut()
+                .and_then(|p| p.after_step.take())
+        {
+            out.merge(self.handle_playback_notice(&mut ctx, *candidate, now));
+        }
         out
+    }
+
+    pub(crate) fn resume_variant_after_step(&self) {
+        if self
+            .browse
+            .pending_resolve
+            .as_ref()
+            .is_some_and(|p| p.after_step.is_some())
+            && let Some(wake) = self.window.waker()
+        {
+            wake();
+        }
     }
 
     pub fn broadcast<P: SessionPort>(
@@ -418,9 +439,8 @@ impl PluginController {
                 let (command, pause) = match cmd {
                     Command::SetPaused(target) => (cmd, Some(target)),
                     Command::TogglePlayback => {
-                        let st = ctx.player.state();
-                        let target = !claim.is_effectively_paused(st.paused, st.ended);
-                        (claim.pause_command_for_target(target), Some(target))
+                        let (cmd, target) = claim.toggle_command(ctx.player.state());
+                        (cmd, Some(target))
                     }
                     _ => (cmd, None),
                 };
@@ -817,6 +837,26 @@ impl PluginController {
         now: Instant,
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
+        if !payload.binding.is_live()
+            || payload.generation != self.window.generation()
+            || payload.ticket.cancel.is_cancelled()
+        {
+            return out;
+        }
+        let Some(mut request) = self.browse.accept_stream(
+            &payload.binding.installed.plugin_id,
+            Some(payload.ticket.id),
+            now,
+        ) else {
+            return out;
+        };
+        // The request owns the reply until the outcome of the step is
+        // known. Replay through the same checks after a no-op.
+        if request.intent.awaiting_handoff() && ctx.player.state().seek_status.is_step() {
+            request.after_step = Some(Box::new(payload));
+            self.browse.pending_resolve = Some(request);
+            return out;
+        }
         let PlaybackNoticePayload {
             binding,
             generation,
@@ -825,16 +865,7 @@ impl PluginController {
             playlist,
             timeline,
         } = payload;
-        if !binding.is_live()
-            || generation != self.window.generation()
-            || ticket.cancel.is_cancelled()
-        {
-            return out;
-        }
         let pid = &binding.installed.plugin_id;
-        let Some(mut request) = self.browse.accept_stream(pid, Some(ticket.id), now) else {
-            return out;
-        };
         if playback.title.trim().is_empty() {
             playback.title = request.title.clone().unwrap_or_default();
         }
@@ -870,9 +901,7 @@ impl PluginController {
             let state = ctx.player.state();
             *handoff = Some(ScopedStart {
                 position: if state.is_live { 0. } else { state.time_pos },
-                paused: ctx
-                    .playback_claim()
-                    .is_effectively_paused(state.paused, state.ended),
+                paused: ctx.playback_claim().is_effectively_paused(state),
             });
         }
         let (start_position_secs, chapters, heat, skip) = match timeline {
@@ -1104,7 +1133,7 @@ impl PluginController {
             default_start,
             playlist_index,
             request,
-            playlist,
+            mut playlist,
             heat,
             skip,
         } = meta;
@@ -1124,6 +1153,28 @@ impl PluginController {
         let same_entry = actual.is_none_or(|(source, entry)| {
             *source == request.source_id && *entry == request.entry_id
         });
+        // A resolver's current row describes the actual stream even when the
+        // queue or an existing group owns navigation. Do not adopt its other rows.
+        let resolved_index = playlist_index.map(|i| i as usize).or_else(|| {
+            let requested = matches!(uri, MediaUri::Plugin { .. })
+                .then_some((request.source_id.as_str(), request.entry_id.as_str()));
+            super::resolve_playlist_current(
+                &playlist,
+                playback_source_id.as_deref(),
+                playback_entry_id.as_deref(),
+                requested,
+            )
+        });
+        let matches_actual = |item: &PlaylistEntry| {
+            actual
+                .is_some_and(|(source, entry)| item.source_id == *source && item.entry_id == *entry)
+        };
+        let resolved_row = resolved_index
+            .and_then(|index| playlist.get_mut(index))
+            .filter(|row| matches_actual(row));
+        if let Some(row) = &resolved_row {
+            details = merge_media_details(details, row.details.clone());
+        }
         let start = request
             .intent
             .start
@@ -1158,8 +1209,13 @@ impl PluginController {
                 }
             }
             origin => {
-                let (mut entries, index, budget, snapshot) = match origin {
+                let (entries, index, budget, snapshot) = match origin {
                     PlaybackOrigin::Group(group) => {
+                        if let Some(row) = group.entries.get(group.index)
+                            && matches_actual(row)
+                        {
+                            fallback = row.details.clone();
+                        }
                         // Move the validated summaries and their budget as one unit.
                         (
                             group.entries,
@@ -1169,37 +1225,23 @@ impl PluginController {
                         )
                     }
                     other => {
-                        if let PlaybackOrigin::Selection { details, .. } = other {
-                            fallback = details.map(|d| *d);
+                        if let PlaybackOrigin::Selection {
+                            details: Some(selected),
+                            ..
+                        } = other
+                            && same_entry
+                        {
+                            details = merge_media_details(details, Some(*selected));
+                            if let Some(row) = resolved_row {
+                                // Preserve the selected directory cover and grant for replay.
+                                row.details.clone_from(&details);
+                            }
                         }
-                        let requested = matches!(uri, MediaUri::Plugin { .. })
-                            .then_some((request.source_id.as_str(), request.entry_id.as_str()));
-                        let index = playlist_index.map(|i| i as usize).or_else(|| {
-                            super::resolve_playlist_current(
-                                &playlist,
-                                playback_source_id.as_deref(),
-                                playback_entry_id.as_deref(),
-                                requested,
-                            )
-                        });
-                        (playlist, index, None, None)
+                        (playlist, resolved_index, None, None)
                     }
                 };
                 stream.clear_playlist();
-                if let Some(index) = index
-                    && let Some(item) = entries.get_mut(index)
-                {
-                    if actual.is_some_and(|(source, entry)| {
-                        item.source_id == *source && item.entry_id == *entry
-                    }) {
-                        details = merge_media_details(details, item.details.clone());
-                        if same_entry && fallback.is_some() {
-                            // Only this occurrence can inherit the selected directory
-                            // summary. Preserve its effective cover and grant for replay.
-                            details = merge_media_details(details, fallback.take());
-                            item.details.clone_from(&details);
-                        }
-                    }
+                if let Some(index) = index.filter(|&i| i < entries.len()) {
                     stream.playlist_current = Some(index);
                     stream.playlist_anchor = Some(uri.clone());
                     stream.playlist_binding = Some(binding.clone());
@@ -1468,7 +1510,7 @@ impl PluginController {
     }
 }
 
-struct PlaybackNoticePayload {
+pub(super) struct PlaybackNoticePayload {
     binding: Arc<Binding>,
     generation: Generation,
     ticket: Arc<RequestTicket>,

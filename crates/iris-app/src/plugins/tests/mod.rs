@@ -64,6 +64,7 @@ fn playback_model(
 fn pending_variant(now: Instant) -> super::PendingResolveRequest {
     super::PendingResolveRequest {
         req_id: Id(1),
+        after_step: None,
         deadline: now + SOURCE_TIMEOUT,
         plugin_id: "demo.nas".into(),
         source_id: "nas".into(),

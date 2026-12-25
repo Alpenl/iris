@@ -490,20 +490,33 @@ fn record_removed_anchor(
     removed: &mut Vec<(MediaUri, usize)>,
     uri: MediaUri,
     index: usize,
-    cursor: Option<&MediaUri>,
+    protected: [Option<&MediaUri>; 2],
 ) {
     for (_, saved_ix) in removed.iter_mut() {
         if index < *saved_ix {
             *saved_ix -= 1;
         }
     }
-    // An alias removed later must not replace the playing occurrence's gap.
-    if cursor == Some(&uri) && removed.iter().any(|(u, _)| *u == uri) {
+    remember_gap(removed, uri, index, protected);
+}
+
+fn remember_gap(
+    removed: &mut Vec<(MediaUri, usize)>,
+    uri: MediaUri,
+    index: usize,
+    protected: [Option<&MediaUri>; 2],
+) {
+    // Keep the playing and preparing occurrences even if aliases are deleted.
+    if protected.contains(&Some(&uri)) && removed.iter().any(|(u, _)| *u == uri) {
         return;
     }
     removed.retain(|(u, _)| u != &uri);
     if removed.len() >= 16 {
-        removed.remove(usize::from(Some(&removed[0].0) == cursor));
+        let oldest = removed
+            .iter()
+            .position(|(u, _)| !protected.contains(&Some(u)))
+            .expect("at most two gaps are protected");
+        removed.remove(oldest);
     }
     removed.push((uri, index));
 }
@@ -746,6 +759,14 @@ impl UriIndex {
     }
 }
 
+/// The only outstanding native preparation. A move preserves the row, but
+/// deletion followed by a fresh insertion of the same URI does not.
+#[derive(Clone, Debug)]
+struct PreparingRow {
+    uri: MediaUri,
+    removed: bool,
+}
+
 /// Independent playback queue decoupled from the currently browsed sidebar directory.
 /// Supports mixed local, HTTP(S), and `MediaSource` plugin items.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -769,6 +790,8 @@ pub struct PlayQueue {
     /// authoritative even if another row with the same URI is inserted.
     #[serde(skip)]
     cursor: Option<MediaUri>,
+    #[serde(skip)]
+    preparing: Option<PreparingRow>,
     /// Insertion points left by recent removals, preserving the active item's anchor across consecutive deletes.
     #[serde(skip)]
     removed: Vec<(MediaUri, usize)>,
@@ -807,6 +830,10 @@ impl PlayQueue {
     /// Replace all runtime queue state while preserving the window's revision lineage.
     pub fn replace(&mut self, mut queue: Self) {
         queue.revision = self.revision.wrapping_add(1);
+        queue.preparing = self.preparing.take().map(|mut row| {
+            row.removed = true;
+            row
+        });
         *self = queue;
     }
 
@@ -928,6 +955,33 @@ impl PlayQueue {
         }
     }
 
+    /// Remember the selected row during asynchronous preparation without
+    /// changing which item is currently playing. Cancellation drops the request.
+    pub fn prepare_selection(&mut self, uri: Option<&MediaUri>) {
+        self.preparing = uri
+            .filter(|uri| self.contains(uri))
+            .map(|uri| PreparingRow {
+                uri: uri.clone(),
+                removed: false,
+            });
+    }
+
+    /// Session admission selects either the surviving row or the gap it left.
+    pub fn select_prepared(&mut self, uri: &MediaUri) -> bool {
+        if self
+            .preparing
+            .take()
+            .is_some_and(|row| row.uri == *uri && row.removed)
+        {
+            self.select_detached(uri);
+        } else if self.contains(uri) {
+            self.select(Some(uri.clone()));
+        } else {
+            return false;
+        }
+        true
+    }
+
     /// Select the live occurrence, releasing any earlier gap for this URI.
     pub fn select(&mut self, uri: Option<MediaUri>) {
         if let Some(uri) = &uri {
@@ -945,6 +999,17 @@ impl PlayQueue {
         }
         self.cursor = Some(uri.clone());
         true
+    }
+
+    /// A history click may refer to an item older than the bounded gap list.
+    /// It still cannot claim a future alias. With no saved slot, resume at the head.
+    pub fn select_detached(&mut self, uri: &MediaUri) {
+        self.cursor = Some(uri.clone());
+        let protected = [Some(uri), self.preparing.as_ref().map(|row| &row.uri)];
+        remember_gap(&mut self.removed, uri.clone(), 0, protected);
+        if self.order == QueueOrder::Shuffle {
+            remember_gap(&mut self.removed_shuffle, uri.clone(), 0, protected);
+        }
     }
 
     pub fn cursor(&self) -> Option<&MediaUri> {
@@ -1099,6 +1164,7 @@ impl PlayQueue {
         let Some(index) = self.position_of(&item.uri) else {
             return false;
         };
+        self.invalidate_preparing_row(&item.uri);
         self.items[index] = item.clone();
         self.invalidate_rows();
         true
@@ -1205,6 +1271,14 @@ impl PlayQueue {
             .is_some()
     }
 
+    fn invalidate_preparing_row(&mut self, uri: &MediaUri) {
+        if let Some(row) = &mut self.preparing
+            && row.uri == *uri
+        {
+            row.removed = true;
+        }
+    }
+
     pub fn remove_at(&mut self, index: usize) -> Option<QueueItem> {
         if index >= self.items.len() {
             return None;
@@ -1216,24 +1290,20 @@ impl PlayQueue {
         }
         self.invalidate_rows();
         let item = self.items.remove(index);
+        let preparing = self
+            .preparing
+            .as_ref()
+            .filter(|row| row.removed)
+            .map(|row| &row.uri);
+        let protected = [self.cursor.as_ref(), preparing];
         if had_index {
             self.uri_index.shift_after_remove(index);
         }
-        record_removed_anchor(
-            &mut self.removed,
-            item.uri.clone(),
-            index,
-            self.cursor.as_ref(),
-        );
+        record_removed_anchor(&mut self.removed, item.uri.clone(), index, protected);
         if self.order == QueueOrder::Shuffle && !self.shuffle_plan.is_empty() {
             if let Some(slot) = self.shuffle_plan.iter().position(|&ix| ix == index) {
                 self.shuffle_plan.remove(slot);
-                record_removed_anchor(
-                    &mut self.removed_shuffle,
-                    item.uri.clone(),
-                    slot,
-                    self.cursor.as_ref(),
-                );
+                record_removed_anchor(&mut self.removed_shuffle, item.uri.clone(), slot, protected);
             }
             for ix in &mut self.shuffle_plan {
                 if *ix > index {
@@ -1241,6 +1311,7 @@ impl PlayQueue {
                 }
             }
         }
+        self.invalidate_preparing_row(&item.uri);
         Some(item)
     }
 
@@ -1249,6 +1320,9 @@ impl PlayQueue {
         self.items.clear();
         self.uri_index.clear();
         self.cursor = None;
+        if let Some(row) = &mut self.preparing {
+            row.removed = true;
+        }
         self.removed.clear();
         self.shuffle_plan.clear();
         self.removed_shuffle.clear();
@@ -1794,6 +1868,60 @@ mod tests {
             q.step_with_order(&uri(99), 1, false).map(|i| &i.uri),
             Some(&forward[2])
         );
+    }
+
+    #[test]
+    fn preparing_a_row_preserves_both_the_playing_and_pending_gaps() {
+        let item = |n: usize| {
+            QueueItem::new(
+                MediaUri::Local(format!("{n}.mp3").into()),
+                n.to_string(),
+                Kind::Audio,
+            )
+        };
+        for order in [QueueOrder::Sequential, QueueOrder::Shuffle] {
+            let mut queue = PlayQueue::new();
+            queue.extend((0..6).map(item));
+            queue.set_order_with_seed(order, 17);
+            let at = |slot: usize| {
+                queue
+                    .get(queue.shuffle_order().map_or(slot, |plan| plan[slot]))
+                    .unwrap()
+                    .clone()
+            };
+            let [playing, first, pending, next] = [0, 1, 3, 4].map(at);
+            queue.select(Some(playing.uri.clone()));
+            assert!(queue.remove(&playing.uri));
+            queue.prepare_selection(Some(&pending.uri));
+            assert_eq!(queue.cursor(), Some(&playing.uri));
+            assert!(queue.remove(&pending.uri));
+            assert!(queue.push(pending.clone()));
+            assert!(queue.remove(&pending.uri));
+            for index in 6..30 {
+                queue.push(item(index));
+                queue.remove(&item(index).uri);
+            }
+            assert!(queue.push(pending.clone()));
+            assert_eq!(queue.step_with_order(&playing.uri, 1, false), Some(&first));
+            assert!(queue.select_prepared(&pending.uri));
+            assert_eq!(queue.current_position(&pending.uri), None);
+            assert_eq!(queue.step_with_order(&pending.uri, 1, false), Some(&next));
+
+            // A second explicit selection opens the newly inserted occurrence.
+            queue.prepare_selection(Some(&pending.uri));
+            assert!(queue.select_prepared(&pending.uri));
+            assert_eq!(
+                queue.current_position(&pending.uri),
+                queue.position_of(&pending.uri)
+            );
+            queue.prepare_selection(Some(&first.uri));
+            assert!(queue.remove(&first.uri));
+            queue.prepare_selection(None);
+            assert_eq!(queue.cursor(), Some(&pending.uri));
+            assert!(queue.push(first.clone()));
+            assert!(queue.select_prepared(&first.uri));
+            assert!(queue.current_position(&first.uri).is_some());
+        }
     }
 
     #[test]

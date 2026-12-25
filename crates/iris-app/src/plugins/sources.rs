@@ -248,6 +248,7 @@ impl ResolveIntent {
 
 pub struct PendingResolveRequest {
     pub req_id: Id,
+    pub(super) after_step: Option<Box<super::dispatch::PlaybackNoticePayload>>,
     pub deadline: Instant,
     pub plugin_id: String,
     pub source_id: String,
@@ -720,12 +721,13 @@ pub fn resolve_playlist_current(
     playback_entry_id: Option<&str>,
     requested: Option<(&str, &str)>,
 ) -> Option<usize> {
-    let identity = playback_entry_id
-        .map(|id| (playback_source_id.or(requested.map(|r| r.0)), id))
-        .or_else(|| requested.map(|(sid, id)| (Some(sid), id)))?;
-    let mut matching = playlist.iter().enumerate().filter(|(_, p)| {
-        identity.0.is_none_or(|sid| p.source_id == sid) && p.entry_id == identity.1
-    });
+    // The resolver can override either coordinate independently.
+    let source_id = playback_source_id.or(requested.map(|(source, _)| source));
+    let entry_id = playback_entry_id.or(requested.map(|(_, entry)| entry))?;
+    let mut matching = playlist
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| source_id.is_none_or(|sid| p.source_id == sid) && p.entry_id == entry_id);
     match matching.next() {
         Some((index, _)) if matching.next().is_none() => Some(index),
         // The existing parent-entry contract starts at the first child, but a

@@ -721,6 +721,7 @@ impl PluginController {
                     &mut out,
                     PendingResolveRequest {
                         req_id,
+                        after_step: None,
                         deadline: now + SOURCE_TIMEOUT,
                         plugin_id: plugin_id.to_owned(),
                         source_id: source_id.to_owned(),
@@ -916,7 +917,9 @@ impl PluginController {
         ))
     }
 
-    pub(super) fn remember_failed_resolve(&mut self, request: PendingResolveRequest) {
+    pub(super) fn remember_failed_resolve(&mut self, mut request: PendingResolveRequest) {
+        // A retry re-resolves the original ticket, never a retained stream.
+        request.after_step = None;
         // A private URL has no stable, independently authorized source/entry to re-resolve.
         self.stream.retry = self
             .resolve_sources_authorized(&request)
@@ -1279,6 +1282,7 @@ impl PluginController {
                     &mut out,
                     PendingResolveRequest {
                         req_id,
+                        after_step: None,
                         deadline: now + SOURCE_TIMEOUT,
                         plugin_id: plugin.to_owned(),
                         source_id: String::new(),

@@ -399,6 +399,7 @@ impl<S: SessionPort> AppModel<S> {
     ) -> (Option<u64>, Option<Option<NowPlayingSnapshot>>) {
         match effect {
             PluginSideEffect::MediaResolveStarted => {
+                self.catalog.prepare_native_queue_item(None);
                 self.catalog.cancel_remote_load();
                 let generation = self.playback.begin_plugin_resolve();
                 let np = self.playback.poll_now_playing(true, now);
@@ -421,6 +422,8 @@ impl<S: SessionPort> AppModel<S> {
                 (None, np)
             }
             PluginSideEffect::PlaybackStopped => {
+                self.opening_native_queue = None;
+                self.catalog.prepare_native_queue_item(None);
                 self.queue_pause_after_each = false;
                 self.playback.on_media_stopped();
                 self.plugins

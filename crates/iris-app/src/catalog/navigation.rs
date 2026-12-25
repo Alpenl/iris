@@ -664,12 +664,17 @@ impl CatalogController {
             .unwrap_or(uri)
     }
 
-    /// Once a manual native open reaches the session, reserve that occurrence.
-    /// A later removal leaves its gap intact even if the URI is reinserted.
-    pub(crate) fn reserve_native_queue_item(&mut self, uri: &MediaUri) {
-        if self.queue_return.is_none() && self.queue.contains(uri) {
-            self.queue.select(Some(uri.clone()));
+    pub(crate) fn prepare_native_queue_item(&mut self, uri: Option<&MediaUri>) {
+        self.queue
+            .prepare_selection(uri.filter(|_| self.queue_return.is_none()));
+    }
+
+    pub(crate) fn reserve_native_queue_item(&mut self, uri: &MediaUri) -> bool {
+        if self.queue_return.is_some() {
+            return self.is_queue_active(Some(uri));
         }
+        self.selected_source.as_ref().is_none_or(|s| &s.uri != uri)
+            && (self.queue.select_prepared(uri) || self.is_queue_active(Some(uri)))
     }
 
     pub(crate) fn confirm_stream_item(
@@ -1112,6 +1117,10 @@ impl CatalogController {
     fn restore_played_item(&mut self, plugins: &PluginController, index: usize, previous: bool) {
         let item = &self.queue_played[index].item;
         if !self.queue.replace_occurrence(item) && !previous {
+            // A direct click outside the live list ends the former cut-in.
+            // Keep the row in history, even if its old gap has since expired.
+            self.queue_return = None;
+            self.queue.select_detached(&item.uri);
             return;
         }
         let played = self.take_played_item(index);

@@ -600,6 +600,7 @@ impl Session {
         );
         validate_plugin_chapters(chapters)?;
         self.enhancements.timeline_owner = Some(owner);
+        self.machine.state.chapter_target = None;
         self.machine.state.chapters = chapters.to_vec();
         self.update_plugin_chapter();
         Ok(())

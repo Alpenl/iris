@@ -52,7 +52,7 @@ impl PlayerMachine {
             Command::FrameBackStep => Some(Ok(vec![MpvOp::cmd_async(&["frame-back-step"])])),
             Command::SetSpeed(s) => Some(Ok(self.reduce_set_speed(*s))),
             Command::SetLoop(enable) => Some(Ok(self.reduce_set_loop(*enable))),
-            Command::NextChapter => Some(Ok(vec![MpvOp::cmd_async(&["add", "chapter", "1"])])),
+            Command::NextChapter => unreachable!("next chapter resolved before submission"),
             Command::PrevChapter => Some(Ok(vec![MpvOp::cmd_async(&["add", "chapter", "-1"])])),
             Command::SelectChapter(ix) => Some(Ok(vec![MpvOp::cmd_async(&[
                 "set",

@@ -307,8 +307,140 @@ fn accepted_native_navigation_retires_the_candidate_before_any_backend_event() {
             }
         ))
     });
-    dispatch(|app| assert!(app.frame_step(false).error.is_none()));
     dispatch(|app| assert!(app.replay_current().error.is_none()));
+    app.shutdown_plugins();
+}
+
+#[test]
+fn frame_handoff_waits_for_the_final_pause_and_position() {
+    use super::support::RecordedOp;
+    let (_server, mut rig) = nas_fixture();
+    let dir = TempDir::new("variant-frame");
+    let now = Instant::now();
+    let mut app = playback_model(&dir, now);
+    std::mem::swap(&mut app.plugins, &mut rig.ctrl);
+    start_open(&mut app, "ep1");
+    complete_open(&mut app);
+    let player = app.playback.session_mut();
+    player.state.paused = true;
+    player.state.time_pos = 0.1;
+    assert!(app.frame_step(true).error.is_none());
+    let id = app.playback.session().ops.len() as u64;
+    for event in [
+        SessionEvent::CommandReply { id, error: 0 },
+        SessionEvent::Paused(false),
+        SessionEvent::StepObserved {
+            id,
+            waiting_for_pause: true,
+        },
+        SessionEvent::Position(0.2),
+    ] {
+        app.process_session_updates(vec![event], false, now);
+        assert!(app.switch_stream_variant("720p", now).is_none());
+    }
+    app.process_session_updates(vec![SessionEvent::Paused(true)], false, now);
+    app.switch_stream_variant("720p", now).unwrap();
+    complete_open(&mut app);
+    assert!(app.playback.session().state.paused);
+    assert!(
+        app.playback
+            .session()
+            .ops
+            .iter()
+            .any(|op| matches!(op, RecordedOp::OpenScoped { resume, .. } if *resume == 0.2))
+    );
+    app.shutdown_plugins();
+}
+
+#[test]
+fn a_resolved_variant_waits_for_a_cue_result_and_retries_only_without_movement() {
+    use iris_core::player::{Track, TrackKind};
+    let (_server, mut rig) = nas_fixture();
+    let dir = TempDir::new("variant-cue");
+    let now = Instant::now();
+    let mut app = playback_model(&dir, now);
+    std::mem::swap(&mut app.plugins, &mut rig.ctrl);
+    start_open(&mut app, "ep1");
+    complete_open(&mut app);
+    for (next, timed_out, moved) in [
+        (false, false, false),
+        (true, true, false),
+        (true, true, true),
+        (true, false, true),
+    ] {
+        app.playback.session_mut().state.tracks = vec![Track {
+            id: 1,
+            kind: TrackKind::Sub,
+            title: String::new(),
+            lang: String::new(),
+            codec: "srt".into(),
+            selected: true,
+            external: false,
+            external_path: None,
+            is_text_codec: true,
+        }];
+        app.switch_stream_variant("720p", now).unwrap();
+        assert!(!app.seek_subtitle_cue(next).repositioned);
+        let id = app.playback.session().ops.len() as u64;
+        wait_until("reply held while subtitle move is undecided", || {
+            let _ = app.poll_plugins(Instant::now());
+            app.plugins
+                .browse
+                .pending_resolve
+                .as_ref()
+                .is_some_and(|p| p.after_step.is_some())
+        });
+        if timed_out {
+            let request = app.plugins.browse.pending_resolve.as_ref().unwrap().req_id;
+            let _ = app.on_source_request_timeout("demo.nas", request);
+            assert!(app.plugins.can_retry_stream());
+            assert!(
+                app.plugins
+                    .stream
+                    .retry
+                    .as_ref()
+                    .unwrap()
+                    .after_step
+                    .is_none()
+            );
+        }
+        app.process_session_updates(
+            vec![SessionEvent::CommandReply { id, error: 0 }],
+            false,
+            now,
+        );
+        assert!(app.switchable_stream().is_none());
+        if moved {
+            app.process_session_updates(vec![SessionEvent::Seek], false, now);
+            assert!(!app.plugins.has_pending_resolve());
+            assert!(!app.plugins.can_retry_stream());
+            let landed = app.process_session_updates(
+                vec![
+                    SessionEvent::Position(4.2),
+                    SessionEvent::StepObserved {
+                        id,
+                        waiting_for_pause: false,
+                    },
+                ],
+                false,
+                now,
+            );
+            assert!(landed.changes.seek_settled);
+        } else {
+            app.process_session_updates(
+                vec![SessionEvent::StepObserved {
+                    id,
+                    waiting_for_pause: false,
+                }],
+                false,
+                now,
+            );
+            if timed_out {
+                app.retry_stream(now).unwrap();
+            }
+            complete_open(&mut app);
+        }
+    }
     app.shutdown_plugins();
 }
 
@@ -458,4 +590,38 @@ fn removing_the_resolved_child_source_retires_opening_playing_and_retrying_strea
         }
         app.shutdown_plugins();
     }
+}
+
+#[test]
+fn switching_an_item_opened_privately_keeps_progress_private_after_exit() {
+    let (_server, mut rig) = nas_fixture();
+    let dir = TempDir::new("variant-private");
+    let now = Instant::now();
+    let mut app = playback_model(&dir, now);
+    std::mem::swap(&mut app.plugins, &mut rig.ctrl);
+    app.set_privacy_mode(true);
+    start_open(&mut app, "ep1");
+    complete_open(&mut app);
+    app.set_privacy_mode(false);
+    let uri = app.playback.session().uri.clone().unwrap();
+    app.playback.session_mut().progress = Some(crate::PlayerProgress::Uri {
+        uri: uri.clone(),
+        pos: 32.,
+        dur: 120.,
+        eof: false,
+    });
+    let out = app.switch_stream_variant("720p", now).unwrap();
+    for effect in &out.effects {
+        app.apply_plugin_media_side_effect(effect, now);
+    }
+    complete_open(&mut app);
+    assert!(app.catalog.store().playback_progress_suppressed());
+    app.save_current_progress_sync();
+    let disk = iris_core::store::Store::load_from_dir(&dir.0);
+    assert!(disk.recent().is_empty());
+    assert_eq!(disk.resume(&uri), 0.);
+    start_open(&mut app, "ep1");
+    complete_open(&mut app);
+    assert!(!app.catalog.store().playback_progress_suppressed());
+    app.shutdown_plugins();
 }

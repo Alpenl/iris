@@ -639,7 +639,8 @@ fn photo_edits_are_rejected_during_local_and_remote_loads_and_before_decode() {
     app.begin_local_open(Some(dir.join("B.jpg")));
     assert!(app.begin_host_annotation(rate.clone()).is_err());
     app.cancel_in_flight_media_loads();
-    let _remote = app.begin_remote_stream_open();
+    let _remote =
+        app.begin_remote_stream_open(&MediaUri::HttpUrl("https://example.org/probe".into()));
     assert!(app.playback.pending_path().is_none());
     assert!(app.begin_host_annotation(rate).is_err());
     assert!(
@@ -1150,6 +1151,18 @@ fn stream_meta_playlist_search_scoped_guards_and_consent_isolation_contracts() {
         },
     ];
     let private_uri = MediaUri::HttpUrl("https://plugin.invalid/private".into());
+    // A child can change only the source, retaining the parent's entry id.
+    let mut child = playlist[0].clone();
+    child.source_id = "album".into();
+    assert_eq!(
+        resolve_playlist_current(
+            &[playlist[0].clone(), child],
+            Some("album"),
+            None,
+            Some(("recommend", "ugc:BV1xx:101")),
+        ),
+        Some(1)
+    );
     let cur_p2 =
         resolve_playlist_current(&playlist, Some("recommend"), Some("ugc:BV1xx:102"), None);
     assert_eq!(
@@ -4029,13 +4042,14 @@ fn exclusive_playback_coordinates_two_windows_across_opens_photos_and_slow_loads
 
     // 3. Slow remote load on Window 1 yielded while probing stays paused on completion.
     w1.playback.session_mut().commands.clear();
-    let (remote_gen, _cancel, _slot) = w1.begin_remote_stream_open();
+    let url = MediaUri::HttpUrl("https://example.org/probe".into());
+    let (remote_gen, _cancel, _slot) = w1.begin_remote_stream_open(&url);
     assert!(w1.has_media_load_pending());
     assert!(w1.yield_playback_to_sibling());
     assert!(w1.playback.accept_prepared_load(remote_gen));
-    w1.cancel_remote_media_load();
+    w1.cancel_in_flight_media_loads();
     // Simulate `open_remote` resetting the session to `Opening` unpaused before `finish_media_open`.
-    let (remote_gen2, _cancel2, _slot2) = w1.begin_remote_stream_open();
+    let (remote_gen2, _cancel2, _slot2) = w1.begin_remote_stream_open(&url);
     assert!(w1.yield_playback_to_sibling());
     assert!(w1.playback.accept_prepared_load(remote_gen2));
     w1.catalog.cancel_remote_load();
