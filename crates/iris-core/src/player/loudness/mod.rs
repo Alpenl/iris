@@ -247,12 +247,11 @@ impl LoudnessScan {
 
             let target = ((next_probe as f64 + 0.5) * step_secs).min(max_target);
             let target_str = format!("{target:.3}");
-            if session
+            if let Err(err) = session
                 .player
                 .command(&["seek", &target_str, "absolute+keyframes"])
-                .is_err()
             {
-                return self.finish_or_fallback_sparse(probe_hits, cancel);
+                return self.finish_or_fallback_sparse(probe_hits, Err(err.into()), cancel);
             }
 
             match wait_sparse_probe(session, target, cancel)? {
@@ -261,14 +260,18 @@ impl LoudnessScan {
                     probe_hits += 1;
                 }
                 ProbeOutcome::Skipped => {}
-                ProbeOutcome::Eof => {
-                    return self.finish_or_fallback_sparse(probe_hits, cancel);
+                ProbeOutcome::EndFile { reason, error } => {
+                    return self.finish_or_fallback_sparse(
+                        probe_hits,
+                        check_audio_eof(reason, error),
+                        cancel,
+                    );
                 }
             }
 
             next_probe += 1;
             if next_probe == 3 && probe_hits == 0 {
-                return self.finish_or_fallback_sparse(0, cancel);
+                return self.finish_or_fallback_sparse(0, Ok(()), cancel);
             }
         }
 
@@ -278,10 +281,7 @@ impl LoudnessScan {
             probe_hits,
         };
         if next_probe >= total_probes {
-            self.sparse_session = None;
-            self.done = true;
-            ensure!(probe_hits > 0, "sparse loudness scan collected no samples");
-            return Ok(true);
+            return self.finish_or_fallback_sparse(probe_hits, Ok(()), cancel);
         }
         Ok(false)
     }
@@ -289,19 +289,20 @@ impl LoudnessScan {
     fn finish_or_fallback_sparse(
         &mut self,
         probe_hits: usize,
+        result: Result<()>,
         cancel: &CancelToken,
     ) -> Result<bool> {
         self.sparse_session = None;
-        if probe_hits > 0 {
-            self.done = true;
-            return Ok(true);
-        }
-        if self.key.bytes <= LINEAR_FALLBACK_MAX_BYTES {
+        if probe_hits == 0 && self.key.bytes <= LINEAR_FALLBACK_MAX_BYTES {
             self.mode = ScanMode::Linear;
             self.energy.fill((0., 0));
             return self.run_linear(cancel);
         }
-        bail!("loudness seek probes failed");
+        // Only successful scans may extend the last sample to the end and enter the UI cache.
+        result?;
+        ensure!(probe_hits > 0, "loudness seek probes failed");
+        self.done = true;
+        Ok(true)
     }
 }
 
@@ -349,7 +350,15 @@ fn try_fast_scan(
 enum ProbeOutcome {
     Sample { pos: f64, rms: f32 },
     Skipped,
-    Eof,
+    EndFile { reason: EndReason, error: i32 },
+}
+
+fn check_audio_eof(reason: EndReason, error: i32) -> Result<()> {
+    ensure!(
+        reason == EndReason::Eof && error >= 0,
+        "audio decode failed"
+    );
+    Ok(())
 }
 
 pub(super) fn sparse_probe_count(duration: f64) -> usize {
@@ -473,10 +482,8 @@ fn decode_linear_pcm(
                 playlist_entry_id,
                 error,
             }) if playlist_entry_id == entry => {
-                ensure!(
-                    selected && reason == EndReason::Eof && error >= 0,
-                    "audio decode failed"
-                );
+                ensure!(selected, "audio stream ended before load");
+                check_audio_eof(reason, error)?;
                 break;
             }
             Some(Event::Shutdown | Event::QueueOverflow) => {
@@ -595,9 +602,11 @@ fn wait_sparse_probe(
                 }
             }
             Some(Event::EndFile {
-                playlist_entry_id, ..
+                reason,
+                error,
+                playlist_entry_id,
             }) if playlist_entry_id == session.entry => {
-                return Ok(ProbeOutcome::Eof);
+                return Ok(ProbeOutcome::EndFile { reason, error });
             }
             Some(Event::Shutdown | Event::QueueOverflow) => {
                 bail!("loudness decoder unavailable");
@@ -758,6 +767,35 @@ mod tests {
         cancel.cancel();
         let mut stopped = LoudnessScan::new(key, 400.).unwrap();
         assert!(stopped.step(&cancel).is_err());
+    }
+
+    #[test]
+    fn sparse_failures_after_a_sample_keep_the_tail_unscanned_and_allow_retry() {
+        let key = LoudnessKey {
+            path: PathBuf::from("partial.mov"),
+            track: 1,
+            bytes: LINEAR_SCAN_MAX_BYTES + 1,
+            modified: None,
+        };
+        let cancel = CancelToken::default();
+        let mut scan = LoudnessScan::new(key, 120.).unwrap();
+        record_bucket(&mut scan.energy, 10., scan.duration, 0.5);
+        for failure in [
+            Err(anyhow::anyhow!("seek failed")),
+            check_audio_eof(EndReason::Error, -1),
+            check_audio_eof(EndReason::Stop, 0),
+            check_audio_eof(EndReason::Eof, -1),
+        ] {
+            assert!(scan.finish_or_fallback_sparse(1, failure, &cancel).is_err());
+            let partial = scan.curve().unwrap();
+            assert!(partial[20] > 0.9);
+            assert_eq!(partial[230], 0.);
+        }
+        assert!(
+            scan.finish_or_fallback_sparse(1, check_audio_eof(EndReason::Eof, 0), &cancel)
+                .unwrap()
+        );
+        assert!(scan.curve().unwrap()[230] > 0.9);
     }
 
     #[test]
