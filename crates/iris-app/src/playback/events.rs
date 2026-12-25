@@ -57,7 +57,6 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let previous_duration = self.session.state().duration;
         let mut refresh_tracks = false;
         let pause_receipt = self.session.state().pause_receipt;
-        let mut pause_completed = false;
         let mut pause_failed = false;
         let mut changes = PlaybackDomainChanges::default();
         let mut saw_position: Option<f64> = None;
@@ -138,7 +137,6 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                     changes.seek_settled = true;
                 }
                 SessionEvent::CommandReply { id, error } if Some(*id) == pause_receipt => {
-                    pause_completed = true;
                     pause_failed = *error < 0;
                 }
                 SessionEvent::Duration(_) => changes.duration_changed = true,
@@ -310,7 +308,11 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let settled_position = saw_position.filter(|_| position_settled);
         self.apply_folder_skip(settled_position, suppress_folder_skip, now);
 
-        if !stepping_frame && (saw_unpaused_now || (pause_completed && !paused)) {
+        // A reply or overflow resync retires the pause receipt. An explicit
+        // Play during a frame step can leave pause=no unchanged throughout.
+        let pause_resolved =
+            pause_receipt.is_some() && self.session.state().pause_receipt.is_none();
+        if !stepping_frame && (saw_unpaused_now || (pause_resolved && !paused)) {
             self.eof_advance_guard.on_unpaused();
         }
         self.eof_advance_guard.on_playback_progress(
@@ -407,13 +409,13 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         // coalesced property may already have the desired value at reply time.
         if self.session.state().pause_receipt.is_none() {
             if (pause_failed
-                || ((saw_unpaused_now || pause_completed) && !paused)
+                || ((saw_unpaused_now || pause_resolved) && !paused)
                 || (saw_ended_now && ended))
                 && self.playback_claim.is_unpause_pending()
             {
                 self.playback_claim = PlaybackClaimState::Active;
             }
-            if pause_failed || ((saw_paused_true || pause_completed) && paused) {
+            if pause_failed || ((saw_paused_true || pause_resolved) && paused) {
                 self.playback_claim.acknowledge_pause();
             }
         }

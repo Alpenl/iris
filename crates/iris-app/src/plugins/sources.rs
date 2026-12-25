@@ -630,6 +630,8 @@ pub(super) struct StreamPlaybackState {
     pub retry: Option<Box<PendingResolveRequest>>,
     pub stream_plugin: Option<String>,
     pub scoped_released: bool,
+    // Shared by ordinary persistence and the plugin handoff that saves directly to Store.
+    progress_cleared: bool,
     pub playlist: Vec<PlaylistEntry>,
     pub playlist_binding: Option<Arc<Binding>>,
     pub playlist_current: Option<usize>,
@@ -817,7 +819,14 @@ pub(super) fn progress_uri(plugin_id: &str, (source, entry): &(String, String)) 
 }
 
 impl super::PluginController {
+    pub(crate) fn set_player_progress_cleared(&mut self, cleared: bool) {
+        self.stream.progress_cleared = cleared;
+    }
+
     pub(crate) fn player_progress(&self, player: &impl SessionPort) -> Option<PlayerProgress> {
+        if self.stream.progress_cleared {
+            return None;
+        }
         let mut progress = player.progress()?;
         if let PlayerProgress::Uri { uri, .. } = &mut progress
             && let MediaUri::Plugin {

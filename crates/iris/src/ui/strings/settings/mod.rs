@@ -770,6 +770,7 @@ l10n! {
     pub(in crate::ui), {
         recent_history_title => ("最近打开记录", "Recent History");
         recent_history_hint => ("管理欢迎页、侧栏「继续观看」与系统任务栏 / 最近文档中的历史记录，支持清理失效本地条目或全部清除", "Manage recent items shown on the welcome screen, Continue Watching sidebar, and OS taskbar / recent documents; prune missing local files or clear all");
+        prune_missing_failed => ("未能完成清理，请检查记录文件后重试", "Could not finish pruning. Check the records files and retry.");
         prune_missing_btn => ("清理失效", "Prune Missing");
     }
 }

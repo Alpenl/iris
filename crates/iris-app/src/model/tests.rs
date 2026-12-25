@@ -4625,6 +4625,75 @@ fn app_model_syncs_last_non_loop_on_eof_and_stashes_workbench_exits() {
 }
 
 #[test]
+fn sibling_clear_before_pause_receipt_survives_blur_and_window_shutdown() {
+    let dir = TempAppDir::new("sibling-clear-paused");
+    let (mut app, _, store_dir, media) = build_test_app_model(&dir, Rc::default());
+    let uri = MediaUri::from(media);
+    let now = Instant::now();
+    // A removed favorite alone must not suppress this window's first progress sample.
+    assert!(app.toggle_favorite(&uri));
+    let mut peer = Store::load_from_dir(&store_dir);
+    assert!(peer.remove_favorite(&uri));
+    app.refresh_shared_stores();
+    app.process_session_updates(vec![SessionEvent::Paused(true)], false, now);
+    let receipt = app.flush_current_progress().unwrap().run();
+    assert!(receipt.succeeded());
+
+    // The worker committed, but its receipt is still queued when the peer clears.
+    assert_eq!(peer.clear_progress().unwrap(), 1);
+    app.refresh_shared_stores();
+    assert!(app.complete_store_flush(receipt).is_none());
+    app.process_session_updates(
+        vec![SessionEvent::Paused(true), SessionEvent::Position(64.5)],
+        false,
+        now,
+    );
+    assert!(app.flush_current_progress().is_none());
+    let mut coordinator = WindowShutdownCoordinator::default();
+    assert!(app.shutdown_with_coordinator_and_persist(
+        &mut coordinator,
+        None,
+        false,
+        || {},
+        || {},
+        || {},
+    ));
+    assert_eq!(Store::load_from_dir(&store_dir).watched_ratio(&uri), None);
+}
+
+#[test]
+fn cleared_progress_accepts_a_settled_seek_resume_playback_tick_or_new_media() {
+    let dir = TempAppDir::new("cleared-progress");
+    let (mut app, _, store_dir, media) = build_test_app_model(&dir, Rc::default());
+    let uri = MediaUri::from(media);
+    let now = Instant::now();
+    app.process_session_updates(vec![SessionEvent::Paused(true)], false, now);
+    app.save_current_progress_sync();
+    assert!(app.reset_progress(&uri).unwrap());
+    app.process_session_updates(vec![SessionEvent::Seek], false, now);
+    app.save_current_progress_sync();
+    assert_eq!(Store::load_from_dir(&store_dir).watched_ratio(&uri), None);
+    app.process_session_updates(vec![SessionEvent::Position(64.5)], false, now);
+    app.save_current_progress_sync();
+    assert_eq!(Store::load_from_dir(&store_dir).resume(&uri), 64.5);
+
+    assert_eq!(app.clear_progress().unwrap(), 1);
+    app.process_session_updates(vec![SessionEvent::Paused(false)], false, now);
+    app.save_current_progress_sync();
+    assert_eq!(app.clear_progress().unwrap(), 1);
+    app.process_session_updates(vec![SessionEvent::Position(72.)], false, now);
+    app.save_current_progress_sync();
+    assert_eq!(Store::load_from_dir(&store_dir).resume(&uri), 72.);
+
+    assert!(app.reset_progress(&uri).unwrap());
+    let next = dir.join("episode-02.mp4");
+    app.playback.session_mut().local_path = Some(next.clone());
+    app.finish_media_open();
+    app.save_current_progress_sync();
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&next), 72.);
+}
+
+#[test]
 fn event_driven_progress_persistence_zero_steady_writes_and_flushes_on_all_boundaries() {
     use std::time::Duration;
 

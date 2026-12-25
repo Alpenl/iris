@@ -924,7 +924,7 @@ impl WindowShell {
                 // Refreshing an existing inline form must not close a newer menu
                 // or promote the sidebar's first field over the current input.
                 if !self.text_inputs.form_focus.is_focused(window) {
-                    self.text_inputs.active_form_key = None;
+                    self.text_inputs.clear_form_key_here(window);
                 }
                 None
             }

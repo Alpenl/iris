@@ -670,21 +670,6 @@ struct RecentHeaderState {
     confirm_clear: bool,
 }
 
-fn format_prune_toast(loc: UiLocale, pruned: usize) -> String {
-    if pruned == 0 {
-        return loc
-            .pick(
-                "未发现失效的本地媒体记录",
-                "No missing local media records found",
-            )
-            .to_owned();
-    }
-    match loc {
-        UiLocale::ZhHans => format!("已清理 {pruned} 条失效的本地媒体记录"),
-        UiLocale::En => format!("Pruned {pruned} missing local record(s)"),
-    }
-}
-
 fn render_recent_history_header(
     model: &Entity<WindowShell>,
     state: RecentHeaderState,
@@ -757,19 +742,7 @@ fn render_recent_history_header(
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(model_listener(model, |this, _, _, cx| {
-                                if !this.confirm_destructive("prune-missing", cx) {
-                                    return;
-                                }
-                                let loc = this.ui_locale();
-                                let pruned = this.app.prune_missing_local_records();
-                                if pruned > 0 {
-                                    let wid = this.window_id;
-                                    cx.defer(move |cx| {
-                                        WindowManager::broadcast_store_sync(wid, cx);
-                                    });
-                                }
-                                this.notify_ui(cx);
-                                this.show_toast(format_prune_toast(loc, pruned), cx);
+                                this.confirm_prune_missing(cx);
                             })),
                     )
                     .child(

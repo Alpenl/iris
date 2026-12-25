@@ -16,11 +16,11 @@ use iris_core::player::{Prepared, RemoteMediaRequest, Session, UnreadablePhoto};
 
 use super::AppModel;
 use crate::catalog::{
-    BookmarkAction, CaptureSortJob, CompletedCaptureSort, CompletedFavoriteScan, FavoriteScanJob,
-    LocalRefreshOutcome, LocalRefreshTicket, PlaylistImportOutcome, StepAction, StoreFlushIntent,
-    StoreFlushReceipt, TrashedPhotoOutcome, default_playlist_export_dir,
+    BookmarkAction, CaptureSortJob, CatalogController, CompletedCaptureSort, CompletedFavoriteScan,
+    FavoriteScanJob, LocalRefreshOutcome, LocalRefreshTicket, PlaylistImportOutcome, StepAction,
+    StoreFlushIntent, StoreFlushReceipt, TrashedPhotoOutcome, default_playlist_export_dir,
 };
-use crate::playback::{NowPlayingSnapshot, SessionPort, SlideshowState};
+use crate::playback::{NowPlayingSnapshot, PlayerProgress, SessionPort, SlideshowState};
 use crate::plugins::{DialCancelReason, PluginBatchOutcome};
 use crate::workbench::WorkbenchDomainChanges;
 
@@ -101,7 +101,40 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn complete_store_flush(&mut self, receipt: StoreFlushReceipt) -> Option<StoreFlushIntent> {
-        self.catalog.complete_store_flush(receipt)
+        self.with_progress_sync(|catalog| catalog.complete_store_flush(receipt))
+    }
+
+    /// A reset can arrive via a sibling refresh or a conflicting flush receipt.
+    /// Retire the session's cached sample only when its actual watch record
+    /// disappears. A first play and a favorite-only edit have no such transition.
+    pub(super) fn with_progress_sync<T>(
+        &mut self,
+        sync: impl FnOnce(&mut CatalogController) -> T,
+    ) -> T {
+        let Some(progress) = self.plugins.player_progress(self.playback.session()) else {
+            return sync(&mut self.catalog);
+        };
+        let key = match progress {
+            PlayerProgress::Local { path, .. } => MediaUri::from(path),
+            PlayerProgress::Uri { uri, .. } => uri,
+        }
+        .to_uri_string();
+        let has_progress = |catalog: &CatalogController| {
+            catalog
+                .store()
+                .records()
+                .get(&key)
+                .is_some_and(|r| r.position > 0. || r.duration > 0.)
+        };
+        let recorded = has_progress(&self.catalog);
+        let result = sync(&mut self.catalog);
+        if recorded
+            && !self.catalog.store().is_records_write_blocked()
+            && !has_progress(&self.catalog)
+        {
+            self.plugins.set_player_progress_cleared(true);
+        }
+        result
     }
 
     pub fn finish_media_open(&mut self) {
@@ -152,6 +185,7 @@ impl<S: SessionPort> AppModel<S> {
             .is_some_and(|uri| self.catalog.is_queue_interruption(uri));
         self.plugins.sync_media_open_state(session, preserve_source);
         if !self.plugins.opening_variant() {
+            self.plugins.set_player_progress_cleared(false);
             self.catalog
                 .bind_media_privacy(self.workbench.settings.privacy_mode);
         }
@@ -651,7 +685,7 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn reset_progress(&mut self, uri: &MediaUri) -> std::io::Result<bool> {
-        self.catalog.reset_progress(uri)
+        self.with_progress_sync(|catalog| catalog.reset_progress(uri))
     }
 
     pub fn clear_recent(&mut self) -> std::io::Result<()> {
@@ -667,16 +701,17 @@ impl<S: SessionPort> AppModel<S> {
         self.catalog.remove_recent(uri)
     }
 
-    pub fn prune_missing_local_records(&mut self) -> usize {
-        let pruned = self.catalog.prune_missing_local_records();
-        if pruned > 0 {
+    pub fn prune_missing_local_records(&mut self) -> std::io::Result<usize> {
+        let pruned = self.with_progress_sync(CatalogController::prune_missing_local_records);
+        // A recent-list failure can follow a committed records change.
+        if !matches!(pruned, Ok(0)) {
             self.rebuild_directory_rows();
         }
         pruned
     }
 
     pub fn clear_progress(&mut self) -> std::io::Result<usize> {
-        self.catalog.clear_progress()
+        self.with_progress_sync(CatalogController::clear_progress)
     }
 
     pub fn pin_current_location(&mut self) -> std::result::Result<PinnedBookmark, &'static str> {

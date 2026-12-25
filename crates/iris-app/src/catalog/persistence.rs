@@ -447,7 +447,7 @@ impl CatalogController {
         removed
     }
 
-    pub fn prune_missing_local_records(&mut self) -> usize {
+    pub fn prune_missing_local_records(&mut self) -> std::io::Result<usize> {
         let pruned = self.store.prune_missing_local_records();
         self.reconcile_plugin_store_edits();
         pruned
