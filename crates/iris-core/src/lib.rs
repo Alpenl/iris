@@ -17,6 +17,7 @@ pub mod keymap;
 pub mod library;
 pub mod locale;
 pub mod logging;
+pub mod lyrics;
 pub mod media_uri;
 pub mod ownership;
 pub mod photo;

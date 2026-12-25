@@ -244,3 +244,20 @@ fn extended_views_check_each_declaration_against_their_own_api_floor() {
         );
     }
 }
+
+#[test]
+fn resolved_titles_and_playlist_rows_share_a_single_line_byte_limit() {
+    for (title, expected) in [
+        ("剧".repeat(340) + ".mp4", Ok(())),
+        ("剧".repeat(340) + "1.mp4", Err(ErrorCode::QuotaExceeded)),
+        ("a\nb".into(), Err(ErrorCode::InvalidArgument)),
+        ("a\u{202e}b".into(), Err(ErrorCode::InvalidArgument)),
+    ] {
+        let mut media = fixture();
+        media.stream.title = Some(title.clone());
+        assert_eq!(validate_resolved_media(&media), expected);
+        media.stream.title = None;
+        media.playlist[0].title = title;
+        assert_eq!(validate_resolved_media(&media), expected);
+    }
+}

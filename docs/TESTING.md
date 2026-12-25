@@ -1,5 +1,13 @@
 # 测试与实测记录
 
+## 2026-12-26 工作台和 WebDAV 候选构建
+
+- macOS Apple 芯片与 Windows x64 在独立配置中运行 `scripts/test-window-interactions.py --workbench-suite`。macOS 初测发现字幕授权弹窗没有可点击区域，修正受信任弹窗的根节点后复跑 `--workbench-subtitle`，取消、切换媒体、退出工作台与本地字幕提交均通过。Windows 在修正后运行整套 9 项通过。
+- macOS 实窗运行 `scripts/test-study-window.py` 与 `scripts/bench_content.py`，覆盖笔记编辑与重开、字幕回跳和滚动。另运行插件 CLI 35 项测试。实窗脚本没有覆盖物理拔屏、读屏听测或操作系统输入法候选窗。
+- 使用内嵌官方 WebDAV 包复现 512 字节以上的目录标题在准备媒体时被拒绝，加入名为 `official_webdav_browsable_utf8_names_survive_stream_preparation` 的回归测试。对照测试用 180 个汉字的合成标题，不要求本地文件系统能够创建该长度的文件名。
+- 在 NAS 临时目录中放置含中文、空格和井号的测试文件，经只读 rclone WebDAV、Basic 认证与 SSH 隧道访问。两端在宿主中通过来源确认、目录浏览、解析和播放代理读取 MP4、MKV 和 JPEG，逐字节比对通过。macOS 还使用 FFmpeg 从代理地址解码首帧。未连接反馈者的手机，未验证 NAS 自带的 WebDAV 服务及凭据自然过期。
+- BiliSail v0.4.0 对应 API 0.1.3，最低 Iris v0.0.61。[公开目录修正](https://github.com/iris-plugins/.github/pull/7) 合入后，通过 GitHub Contents API 获取线上目录，使用 `scripts/release/community_plugins.py` 的 `check_entry` 校验 6 个正式包的摘要、宿主加载结果与接口声明，全部通过。
+
 ## 学习笔记与语音端点
 
 按[学习笔记指南](PLUGIN_STUDY.md)构建本地 devtools 宿主和 Wasm 示例，运行 `python3 -B scripts/test-study-window.py`。在 macOS 上可用 `uv run --no-project --with pocketsphinx python -B scripts/test-study-window.py --recognize` 验证真实英文识别。可加 `--output` 指定截图目录，加 `--page-only` 只检查大界面。两种模式均使用合成素材和临时配置，需空闲的回环端口 8178。
@@ -558,7 +566,7 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 | 停靠侧栏与布局 | 设置弹窗切换「显示停靠目录」，主窗口立即展开/收起并滚至当前项 | #1 | `R-11`、`R-12` | 未执行 | 未执行 |
 | 停靠侧栏与布局 | 切换停靠目录开关后退出重开，状态与 `settings.conf` 的 `directory_open` 一致 | #1 | `R-12` | 未执行 | 未执行 |
 | 停靠侧栏与布局 | 混用 `Tab`、`⌘F`/`Ctrl+F`、命令面板切换目录/插件侧栏与设置开关保持同步 | #1 | `R-09`、`R-11`、`R-12` | 未执行 | 未执行 |
-| 时间/快捷键与播放控制 | 底栏时间、悬停气泡、章节菜单、OSD、音频卡片及原生 A-B 循环（含 `>1h` `H:MM:SS`）格式一致 | #1 | `R-10` | 未执行 | 未执行 |
+| 时间/快捷键与播放控制 | 底栏时间、悬停气泡、章节菜单、OSD 及原生 A-B 循环（含 `>1h` `H:MM:SS`）格式一致 | #1 | `R-10` | 未执行 | 未执行 |
 | 时间/快捷键与播放控制 | 设置 → 快捷键中 `R / Shift+R / H / Shift+H` 展示与实际视频/看图旋转、水平/垂直翻转行为一致 | #1 | `R-10`、`R-12` | 未执行 | 未执行 |
 | 外观风格与恢复默认 | 内置与示例插件主题（含 `theme.shell`）配合正交外框（`standard` / `frameless`）与控制栏（`standard` / `floating`）切换正常，`Floating` 展开侧栏自动停靠，`⌘⌥⇧R` / `Ctrl+Alt+Shift+R` 恢复默认外观正常 | #38 | `R-12` | 未执行（以 CI 为准） | 待按现行正交壳层复测（v0.0.29 历史实窗验证） |
 | Windows D3D11 视频层 / ICC / 设备重置 | Windows `d3d11va` 硬解、`FLIP_SEQUENTIAL`、窗口/最大化/全屏切换与实时拖拽缩放正常 | #1 | `R-10`、`R-12` | —（Windows 专属） | 未执行 |

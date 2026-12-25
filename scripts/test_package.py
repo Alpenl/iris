@@ -976,6 +976,23 @@ class Avs3SourceTests(unittest.TestCase):
 
 
 class MpvTrackSwitchTests(unittest.TestCase):
+    def test_reloading_the_same_fixture_waits_for_its_own_load(self):
+        m = verify_media
+        events = iter((m.MPV_EVENT_END_FILE, m.MPV_EVENT_AUDIO_RECONFIG,
+                       m.MPV_EVENT_START_FILE, m.MPV_EVENT_AUDIO_RECONFIG,
+                       m.MPV_EVENT_FILE_LOADED, m.MPV_EVENT_COMMAND_REPLY))
+        m.wait_for_file_loaded(lambda timeout: next(events))
+        self.assertEqual(next(events), m.MPV_EVENT_COMMAND_REPLY)
+
+    def test_failed_fixture_cannot_reuse_previous_audio_properties(self):
+        m = verify_media
+        for sequence in ((m.MPV_EVENT_FILE_LOADED, m.MPV_EVENT_NONE),
+                         (m.MPV_EVENT_START_FILE, m.MPV_EVENT_END_FILE),
+                         (m.MPV_EVENT_START_FILE, m.MPV_EVENT_NONE)):
+            with self.subTest(sequence=sequence), self.assertRaises(RuntimeError):
+                events = iter(sequence)
+                m.wait_for_file_loaded(lambda timeout: next(events))
+
     def test_resume_checks_each_clock_against_cut_and_previous_sample(self):
         cut = 3.404
         fixture = Path("audio-switch.mka")
