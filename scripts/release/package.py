@@ -107,7 +107,7 @@ METADATA_LICENSE_CRATES = frozenset("""
 accesskit accesskit_consumer accesskit_macos accesskit_windows block block2
 cranelift-assembler-x64 cranelift-assembler-x64-meta cranelift-bitset
 cranelift-isle cranelift-srcgen dispatch2 dwrote lyon_geom lyon_path
-malloc_buf objc-sys objc2 objc2-app-kit objc2-core-data
+malloc_buf nom-language objc-sys objc2 objc2-app-kit objc2-core-data
 objc2-core-foundation objc2-core-graphics objc2-core-image objc2-core-text
 objc2-core-video objc2-encode objc2-io-surface objc2-metal objc2-quartz-core
 objc2-security objc2-uniform-type-identifiers objc2-user-notifications
