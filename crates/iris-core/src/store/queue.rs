@@ -219,10 +219,7 @@ impl QueueStore {
         queue: &PlayQueue,
         private: bool,
     ) -> Result<(), QueueStoreError> {
-        let items = filter_persistable_items(queue.items())?;
-        if items.len() != queue.len() {
-            return Err(QueueStoreError::InvalidSchema);
-        }
+        let items = complete_persistable_items(queue.items())?;
         if !private {
             if self.is_write_blocked() {
                 return Err(QueueStoreError::WriteBlocked);
@@ -290,10 +287,13 @@ impl QueueStore {
                 let version = write_persisted_queue(path, &next_items, order)?;
                 (version, order == next_order)
             } else {
-                let merged = merge_window_edits(&self.items, &next_items, disk);
-                if merged.len() > MAX_QUEUE_ITEMS {
-                    return Err(QueueStoreError::QuotaExceeded);
-                }
+                // Disk entries can grow when deriving titles or percent-encoding
+                // URIs. Validate the complete merge before replacing the snapshot.
+                let merged = complete_persistable_items(&merge_window_edits(
+                    &self.items,
+                    &next_items,
+                    disk,
+                ))?;
                 let matches_local = merged == next_items && order == next_order;
                 let version = write_persisted_queue(path, &merged, order)?;
                 (version, matches_local)
@@ -506,6 +506,14 @@ fn write_persisted_queue(
     Ok(FileVersion::read_any(path))
 }
 
+fn complete_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, QueueStoreError> {
+    let persisted = filter_persistable_items(items)?;
+    if persisted.len() != items.len() {
+        return Err(QueueStoreError::InvalidSchema);
+    }
+    Ok(persisted)
+}
+
 fn filter_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, QueueStoreError> {
     let mut out = Vec::with_capacity(items.len().min(MAX_QUEUE_ITEMS));
     let mut seen = HashSet::with_capacity(items.len().min(MAX_QUEUE_ITEMS));
@@ -682,6 +690,50 @@ mod tests {
         assert!(first.sync_from_queue(&a).is_err());
         assert!(first.is_write_blocked());
         assert_eq!(std::fs::read(&path).unwrap(), b"invalid");
+    }
+
+    #[test]
+    fn sibling_merge_bounds_derived_titles_and_rejects_oversized_encoded_uris() {
+        let dir = TestDir::new("queue-store-merge-limits");
+        let path = dir.join("queue.json");
+        let snapshot = |uri: String| {
+            serde_json::json!({
+                "version": 1, "order": "sequential",
+                "items": [{"uri": uri, "title": "", "kind": "video"}]
+            })
+            .to_string()
+        };
+        let mut store = QueueStore::load_from(&path);
+        let mut queue = store.to_play_queue();
+        queue.push(QueueItem::new(
+            MediaUri::HttpUrl("https://example.com/local.mp4".into()),
+            "local",
+            Kind::Video,
+        ));
+
+        let oversized = snapshot(format!("iris-plugin://plugin/source/{}", "影".repeat(1000)));
+        std::fs::write(&path, &oversized).unwrap();
+        assert_eq!(QueueStore::load_from(&path).items().len(), 1);
+        assert_eq!(
+            store.sync_from_queue(&queue),
+            Err(QueueStoreError::QuotaExceeded)
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), oversized);
+        assert!(store.items().is_empty());
+        assert!(!store.is_write_blocked());
+
+        let name = "a".repeat(super::MAX_TITLE_BYTES);
+        let url = format!("https://example.com/{name}.mp4");
+        std::fs::write(&path, snapshot(url.clone())).unwrap();
+        assert_eq!(store.sync_from_queue(&queue), Ok(true));
+        let restored = QueueStore::load_from(&path);
+        assert!(!restored.is_write_blocked());
+        assert_eq!(restored.items().len(), 2);
+        assert_eq!(
+            restored.items()[0],
+            QueueItem::new(MediaUri::HttpUrl(url), name, Kind::Video)
+        );
+        assert_eq!(restored.items()[1], queue.items()[0]);
     }
 
     #[test]
