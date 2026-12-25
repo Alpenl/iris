@@ -48,6 +48,7 @@ struct FakeSession {
     fail_subtitle_name: Option<String>,
     failed: bool,
     overflow_load_result: Option<bool>,
+    overflow_at_eof: bool,
     async_pause: bool,
     shutdowns: Cell<usize>,
     next_screenshot_id: u64,
@@ -89,6 +90,7 @@ impl Default for FakeSession {
             fail_subtitle_name: None,
             failed: false,
             overflow_load_result: None,
+            overflow_at_eof: false,
             async_pause: false,
             shutdowns: Cell::new(0),
             next_screenshot_id: 0,
@@ -185,6 +187,10 @@ impl SessionPort for FakeSession {
                 if let Some(loaded) = self.overflow_load_result.take() {
                     self.loaded = loaded;
                     self.failed = !loaded;
+                }
+                if self.overflow_at_eof {
+                    self.state.ended = true;
+                    self.state.paused = true;
                 }
             }
             SessionEvent::Paused(p) => self.state.paused = *p,
@@ -1065,6 +1071,37 @@ fn overflow_reports_recovered_load_and_failure_once_and_clears_pending_pause() {
     assert!(failed.changes.error_surfaced && failed.changes.other_session_changed);
     assert_eq!(failed.error_code, Some(-1));
     assert_eq!(overflow(&mut ctrl).error_code, None);
+}
+
+#[test]
+fn overflow_recovers_eof_once_and_preserves_scrub_suppression() {
+    for scrub in [false, true] {
+        let mut ctrl = PlaybackOrchestrator::new(
+            FakeSession {
+                overflow_at_eof: true,
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        if scrub {
+            ctrl.seek_percent(100., true).unwrap();
+        }
+        let recovered = episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::QueueOverflow]);
+        assert!(recovered.ended);
+        assert_eq!(
+            recovered.eof_outcome,
+            if scrub {
+                EofOutcome::SaveAndSettle
+            } else {
+                EofOutcome::SaveAndStepNext {
+                    wrap: false,
+                    shuffle: false,
+                }
+            }
+        );
+        let late = episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Ended(true)]);
+        assert_eq!(late.eof_outcome, EofOutcome::None);
+    }
 }
 
 #[test]
