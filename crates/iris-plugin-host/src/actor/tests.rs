@@ -545,7 +545,7 @@ fn revoked_request_cannot_overwrite_a_component_projection_before_or_after_queue
             initialization: false,
             user_initiated: false,
             scope: crate::scope::EventScope::ContextScoped,
-            request_cancel: Some(cancel.clone()),
+            request_cancel: Some(EventRequest::Work(cancel.clone())),
             generation: Generation::default(),
             window: Some(Id(2)),
             read: None,

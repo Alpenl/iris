@@ -1038,6 +1038,17 @@ fn context_and_media_scoped_events_survive_advances_per_unified_event_scope() {
         assert_eq!(scope, crate::scope::EventScope::ContextScoped);
     }
 
+    // Revoking a source after enqueue preserves the window's receipt but
+    // prevents the callback from launching work for the cancelled source.
+    let token = HttpCancel::default();
+    shared
+        .send_cancellable(Id(1), gen_media, origin, Some(token.clone()), false)
+        .unwrap();
+    token.cancel();
+    let receipt = shared.next().unwrap();
+    assert!(!receipt.delivery_cancelled());
+    assert!(receipt.request_cancel().unwrap().is_cancelled());
+
     // Context advance drops ContextScoped events too.
     shared.send_window(Id(1), gen_media, browse).unwrap();
     shared.advance_window(Id(1), gen_ctx).unwrap();

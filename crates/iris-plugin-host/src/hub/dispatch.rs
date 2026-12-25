@@ -1081,21 +1081,17 @@ impl Worker {
                     {
                         let request =
                             if let HostCommand::RequestOrigin { request_id, origin } = command {
-                                if let Some(control) =
-                                    self.plugins.get(plugin).and_then(Plugin::control)
-                                {
-                                    let _ = control.send(
-                                        window,
-                                        HostEvent::OriginGranted {
-                                            request_id: *request_id,
-                                            origin: origin.clone(),
-                                            grant: None,
-                                            insecure_auth: false,
-                                        },
-                                    );
-                                }
-                                self.origin_from_source(window, &binding, &update, *request_id)
-                                    .then_some(*request_id)
+                                let from_source =
+                                    self.origin_from_source(window, &binding, &update, *request_id);
+                                let _ = self.reply_origin(
+                                    window,
+                                    &binding,
+                                    *request_id,
+                                    origin.clone(),
+                                    from_source,
+                                    None,
+                                );
+                                from_source.then_some(*request_id)
                             } else {
                                 request
                             };

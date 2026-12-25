@@ -45,6 +45,25 @@ impl OriginReviewMeta {
 }
 
 impl Worker {
+    fn origin_source_cancel(
+        &self,
+        window: Id,
+        binding: &Binding,
+        request: Id,
+    ) -> Option<HttpCancel> {
+        let win = self.active_window(window)?;
+        let state = win.inbox.lock();
+        let ticket = state
+            .requests
+            .checked(
+                &binding.installed.installation_id,
+                request,
+                win.generation.context,
+            )
+            .ok()?;
+        Some(ticket.cancel.clone())
+    }
+
     /// A guest can reuse a live browse ID in a separate command. Only its
     /// actual request turn (or a task started by it) carries the ticket's token.
     pub(super) fn origin_from_source(
@@ -54,17 +73,46 @@ impl Worker {
         update: &Update,
         request: Id,
     ) -> bool {
-        self.active_window(window).is_some_and(|win| {
-            win.inbox
-                .lock()
-                .requests
-                .checked(
-                    &binding.installed.installation_id,
-                    request,
-                    update.generation.context,
-                )
-                .is_ok_and(|ticket| update.is_scoped_to(&ticket.cancel))
-        })
+        self.origin_source_cancel(window, binding, request)
+            .is_some_and(|cancel| update.is_scoped_to(&cancel))
+    }
+
+    pub(super) fn reply_origin(
+        &self,
+        window: Id,
+        binding: &Binding,
+        request: Id,
+        origin: String,
+        from_source: bool,
+        result: Option<OriginResult>,
+    ) -> Result<(), ErrorCode> {
+        let Some(control) = self
+            .plugins
+            .get(&binding.installed.plugin_id)
+            .and_then(Plugin::control)
+        else {
+            return Ok(());
+        };
+        // Review survives the source request. Host IDs are never reused, so
+        // rechecking the live ticket recovers only the original continuation.
+        let cancel = if from_source {
+            self.origin_source_cancel(window, binding, request)
+        } else {
+            None
+        };
+        control.send_with_blob(
+            window,
+            HostEvent::OriginGranted {
+                request_id: request,
+                origin,
+                grant: result.as_ref().map(|r| r.origin_grant),
+                insecure_auth: result.is_some_and(|r| r.insecure_auth),
+            },
+            cancel,
+            false,
+            None,
+            None,
+        )
     }
 
     pub(crate) fn request_origin(
@@ -240,31 +288,23 @@ impl Worker {
             return;
         }
         let plugin = &meta.binding.installed.plugin_id;
-        let (grant, insecure_auth) = match result {
-            Ok(result) => (Some(result.origin_grant), result.insecure_auth),
-            Err(error) => {
-                if error != ErrorCode::Denied {
-                    // An independent review has its own host ID. Its guest ID
-                    // belongs only to OriginGranted, not to a source or modal.
-                    let request = if meta.from_source { meta.request } else { id };
-                    self.error(window, Some(plugin.clone()), Some(request), error, None);
-                }
-                (None, false)
-            }
-        };
-        if let Some(control) = self.plugins.get(plugin).and_then(Plugin::control) {
-            let result = control.send(
-                window,
-                HostEvent::OriginGranted {
-                    request_id: meta.request,
-                    origin: meta.origin,
-                    grant,
-                    insecure_auth,
-                },
-            );
-            if let Err(error) = result {
-                self.fail_plugin(plugin, error);
-            }
+        if let Err(error) = &result
+            && *error != ErrorCode::Denied
+        {
+            // An independent review has its own host ID. Its guest ID
+            // belongs only to OriginGranted, not to a source or modal.
+            let request = if meta.from_source { meta.request } else { id };
+            self.error(window, Some(plugin.clone()), Some(request), *error, None);
+        }
+        if let Err(error) = self.reply_origin(
+            window,
+            &meta.binding,
+            meta.request,
+            meta.origin,
+            meta.from_source,
+            result.ok(),
+        ) {
+            self.fail_plugin(plugin, error);
         }
     }
 
