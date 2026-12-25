@@ -30,10 +30,14 @@ class Service:
         self.received = []
         self.permits = threading.Semaphore(0)
         self.silent = self.broken = False
+        self.failures = 0
 
     def recognize(self, pcm):
         self.received.append(len(pcm))
         assert self.permits.acquire(timeout=40), "request was never released"
+        if self.failures:
+            self.failures -= 1
+            return {}
         if self.broken:
             return {}
         if self.silent:
@@ -347,12 +351,14 @@ def exercise(session, movie, endpoint, service, output):
     service.release()
     assert (kept["saved"], kept["lines"], kept["highlights"], kept["done"]) == (58000, SEGMENTS, True, [0]), kept
     service.broken = True
+    count = len(received)
     click(session, "renew-open")
     click(session, "renew-scratch")
     click(session, "renew")
-    service.release()
+    service.release(3)
     failed = wait(doc, lambda d: "again" in d["controls"] and not d["working"], "failed restart")
     service.broken = False
+    assert len(received) == count + 3, "a segment is sent again twice before the task gives up"
     assert (failed["saved"], failed["highlights"], failed["done"]) == (58000, True, [0]), failed
     snap("failed-restart")
     count = len(received)
@@ -457,10 +463,13 @@ def exercise_reopen(session, movie, service, output):
     click(session, "speech")
     snap("resume-services")
     click(session, "speech-1")
+    service.failures = 2
+    count = len(received)
     click(session, "resume")
-    service.release(SEGMENTS - 1)
+    service.release(SEGMENTS + 1)
     raw = wait(doc, lambda d: d["saved"] == 58000 and not d["working"], "finished without a summary")
-    assert not raw["highlights"], raw
+    assert not raw["highlights"] and raw["lines"] == SEGMENTS, raw
+    assert len(received) == count + SEGMENTS + 1, "two failures are sent again without stopping"
     click(session, "page-summary")
     assert doc()["page"] == "summary"
     snap("transcript-only")

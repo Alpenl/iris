@@ -17,6 +17,7 @@ use iris_plugin_host::speech::{
     voices::Voices,
 };
 use std::path::Path;
+use std::sync::Arc;
 
 pub(in crate::ui::plugin_ui) mod minutes;
 
@@ -402,6 +403,8 @@ impl WindowShell {
 }
 
 const BLOCK: f64 = 8.;
+/// How often a failed segment goes to the same service again before the task stops.
+const RESENDS: u64 = 2;
 const MAX_FOLLOW: f64 = 300.;
 const MAX_WHOLE: f64 = 8. * 3600.;
 
@@ -572,7 +575,7 @@ impl WindowShell {
                 }
             }
             let deadline = Instant::now() + Duration::from_secs(15 * 60);
-            while pos < clip.end && !signal.is_cancelled() {
+            'segments: while pos < clip.end && !signal.is_cancelled() {
                 if !whole && Instant::now() > deadline {
                     message = "授权已到期，请重新开始";
                     break;
@@ -645,19 +648,42 @@ impl WindowShell {
                 let result = if pcm.is_empty() {
                     None
                 } else {
-                    let token = signal.clone();
-                    let service = clip.services[clip.selected].clone();
-                    let response = cx
-                        .background_executor()
-                        .spawn(async move {
-                            iris_plugin_host::speech::transcribe(&service, &pcm, &token)
-                        })
-                        .await;
-                    let Ok(result) = response else {
-                        message = "转写失败，请检查服务和模型";
-                        break;
-                    };
-                    Some(result)
+                    let pcm = Arc::new(pcm);
+                    let mut resent = 0;
+                    loop {
+                        let token = signal.clone();
+                        let service = clip.services[clip.selected].clone();
+                        let pcm = pcm.clone();
+                        let response = cx
+                            .background_executor()
+                            .spawn(async move {
+                                iris_plugin_host::speech::transcribe(&service, &pcm, &token)
+                            })
+                            .await;
+                        match response {
+                            Ok(result) => break Some(result),
+                            Err(error) if resent < RESENDS && !signal.is_cancelled() => {
+                                log::warn!("speech request failed, sending it again: {error:#}");
+                            }
+                            Err(_) => {
+                                message = "转写失败，请检查服务和模型";
+                                break 'segments;
+                            }
+                        }
+                        resent += 1;
+                        cx.background_executor()
+                            .timer(Duration::from_secs(resent))
+                            .await;
+                        // The media or the permission may have changed during the wait.
+                        if !this
+                            .update(cx, |shell, _| shell.same_source(id, &clip.source))
+                            .unwrap_or(false)
+                            || signal.is_cancelled()
+                        {
+                            message = "媒体或授权已变化";
+                            break 'segments;
+                        }
+                    }
                 };
                 let line = result.filter(|r| !r.text.is_empty()).map(|r| Line {
                     ms: (pos * 1000.).round() as u64,
