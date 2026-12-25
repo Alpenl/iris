@@ -745,7 +745,9 @@ impl<S> PlaybackOrchestrator<S> {
         self.load.generation
     }
 
-    pub(crate) const fn committed_generation(&self) -> u64 {
+    /// Generation of the open media item. Data that belongs to the item is fenced by this,
+    /// so it stays valid while another load is still being prepared.
+    pub const fn committed_generation(&self) -> u64 {
         self.load.committed_generation
     }
 

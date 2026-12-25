@@ -213,6 +213,12 @@ impl WorkbenchDevtoolsProbes {
 
 type RegionStamp = (Id, Id, u64, u64);
 
+#[derive(Default)]
+struct CollectionScroll {
+    handle: ScrollHandle,
+    columns: Option<usize>,
+}
+
 /// Lightweight window-local UI state supporting custom declarative workbenches without
 /// polluting `iris_app::AppModel` with GPUI handles or per-frame paint caches.
 #[derive(Default)]
@@ -229,16 +235,34 @@ pub(in crate::ui) struct WorkbenchUiState {
     pub(in crate::ui) startup_settled_notified: bool,
     pub(in crate::ui) entry_menu: Option<EntryMenu>,
     pub(in crate::ui) last_pre_enter_normal_size: Option<(u32, u32)>,
-    pub(super) list_scroll: ScrollHandle,
-    pub(super) grid_scroll: ScrollHandle,
+    collections: RefCell<BTreeMap<(SharedString, Option<u64>), CollectionScroll>>,
     pub(super) last_region_sync: Option<RegionStamp>,
     region_retry: Option<(RegionStamp, u8, Instant)>,
     pub(super) decor_effective_secs: Cell<f64>,
     pub(super) decor_last_instant: Cell<Option<Instant>>,
-    pub(super) last_grid_columns: Cell<Option<usize>>,
 }
 
 impl WorkbenchUiState {
+    // Element IDs include the instance, component slot and page. A page can occur
+    // multiple times in navigation history, once for each live catalog visit.
+    fn collection_scroll(
+        &self,
+        element: SharedString,
+        visit: Option<u64>,
+        columns: Option<usize>,
+        visits: &iris_app::CatalogVisitManager,
+    ) -> (ScrollHandle, bool) {
+        let mut collections = self.collections.borrow_mut();
+        collections.retain(|(_, id), _| id.is_none_or(|id| visits.visit(id).is_some()));
+        let state = collections.entry((element, visit)).or_default();
+        let reflow = state
+            .columns
+            .zip(columns)
+            .is_some_and(|(old, new)| old != new);
+        state.columns = columns;
+        (state.handle.clone(), reflow)
+    }
+
     /// Advances the host-owned monotonic `EffectivePlaybackTime` clock strictly while
     /// actively playing; freezes cleanly on pause/buffering/stop with zero jumps.
     pub(super) fn sample_effective_playback_secs(
@@ -283,9 +307,7 @@ impl WorkbenchUiState {
         self.region_retry = None;
         self.decor_effective_secs.set(0.0);
         self.decor_last_instant.set(None);
-        self.last_grid_columns.set(None);
-        self.list_scroll.set_offset(gpui::point(px(0.), px(0.)));
-        self.grid_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        self.collections.get_mut().clear();
     }
 }
 
@@ -3241,9 +3263,20 @@ mod tests {
         assert!(advanced > 0.1);
         state.last_pre_enter_normal_size = Some((1280, 720));
         state.last_region_sync = Some((Id(1), Id(2), 3, 4));
-        state.last_grid_columns.set(Some(6));
-        state.list_scroll.set_offset(gpui::point(px(0.), px(-120.)));
-        state.grid_scroll.set_offset(gpui::point(px(0.), px(-240.)));
+        let visits = iris_app::CatalogVisitManager::default();
+        let (first, _) = state.collection_scroll("grid-a".into(), None, Some(6), &visits);
+        first.set_offset(gpui::point(px(0.), px(-240.)));
+        let (second, reflow) = state.collection_scroll("grid-b".into(), None, Some(2), &visits);
+        assert!(!reflow);
+        assert_eq!(second.offset().y, px(0.));
+        let (again, reflow) = state.collection_scroll("grid-a".into(), None, Some(3), &visits);
+        assert!(reflow);
+        assert_eq!(again.offset().y, px(-240.));
+        assert!(
+            !state
+                .collection_scroll("grid-b".into(), None, Some(2), &visits)
+                .1
+        );
 
         state.reset_on_exit();
 
@@ -3252,8 +3285,6 @@ mod tests {
         assert!(state.last_region_sync.is_none());
         assert_eq!(state.decor_effective_secs.get(), 0.0);
         assert!(state.decor_last_instant.get().is_none());
-        assert!(state.last_grid_columns.get().is_none());
-        assert_eq!(state.list_scroll.offset(), gpui::point(px(0.), px(0.)));
-        assert_eq!(state.grid_scroll.offset(), gpui::point(px(0.), px(0.)));
+        assert!(state.collections.borrow().is_empty());
     }
 }

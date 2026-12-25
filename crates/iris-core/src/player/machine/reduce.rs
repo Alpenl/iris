@@ -562,6 +562,10 @@ impl PlayerMachine {
             dirty.chapters = false;
             ops.push(MpvOp::RefreshChapters);
         }
+        if dirty.tags {
+            dirty.tags = false;
+            ops.push(MpvOp::RefreshTags);
+        }
         ops
     }
 }

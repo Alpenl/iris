@@ -635,7 +635,7 @@ l10n! {
         fit_window_to_video_title => ("窗口贴合视频", "Fit Window to Video");
         fit_window_to_video_hint => ("窗口模式下按视频比例调整尺寸并在拖边缩放时保持比例（仅视频；展开侧栏浏览时自动暂停）", "Match windowed frame to video aspect ratio and lock proportion while resizing (video only; paused while sidebar is open)");
         music_fit_window_title => ("音乐模式贴合封面", "Fit Window to Album Cover");
-        music_fit_window_hint => ("播放含内嵌封面的本地音频时自动切换为紧凑封面尺寸并保持比例铺满，离开音乐模式时恢复原窗口大小", "Automatically fit the window to embedded cover art when playing local music, and restore your previous window size when leaving music mode");
+        music_fit_window_hint => ("播放带封面的本地音频时，窗口缩成封面的形状，歌词一次显示一句；关闭时显示封面、歌曲信息和滚动歌词", "Shape the window like the cover of local music and show lyrics one line at a time. Turn off to show the cover, song details, and scrolling lyrics.");
     }
 }
 

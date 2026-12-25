@@ -7,7 +7,9 @@ use crate::library::Kind;
 use crate::media_uri::MediaUri;
 
 use super::Session;
-use super::model::{AudioDevice, BackendDiagnostics, Chapter, MediaStats, Track, TrackKind};
+use super::model::{
+    AudioDevice, BackendDiagnostics, Chapter, MediaStats, MediaTags, Track, TrackKind,
+};
 
 const MAX_MPV_JSON_BYTES: usize = 1 << 20;
 /// Bound individual strings copied from mpv metadata so one malformed track or
@@ -825,6 +827,14 @@ impl Session {
         };
     }
 
+    pub(super) fn refresh_tags(&mut self) {
+        self.machine.state.tags = self
+            .mpv
+            .get_property_string("metadata")
+            .map(|raw| parse_tags_json(&raw))
+            .unwrap_or_default();
+    }
+
     pub(super) fn refresh_tracks(&mut self) {
         let Ok(raw) = self.mpv.get_property_string("track-list") else {
             self.machine.state.tracks.clear();
@@ -961,6 +971,40 @@ pub(super) fn parse_track_list_json(raw: &str) -> Vec<Track> {
     tracks
 }
 
+pub(super) fn parse_tags_json(raw: &str) -> MediaTags {
+    let Ok(serde_json::Value::Object(raw)) =
+        crate::bounded_json::decode(raw.as_bytes(), MAX_MPV_JSON_BYTES)
+    else {
+        return MediaTags::default();
+    };
+    // Demuxers keep the case used by the file, and ID3 lyrics carry a language suffix.
+    let find = |wanted: &str| {
+        raw.iter().find_map(|(key, value)| {
+            let key = key.to_ascii_lowercase();
+            let matches = key == wanted || (wanted == "lyrics" && key.starts_with("lyrics-"));
+            value
+                .as_str()
+                .map(str::trim)
+                .filter(|value| matches && !value.is_empty())
+        })
+    };
+    let text = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| find(key))
+            .map(bounded_metadata_string)
+            .filter(|value| !value.is_empty())
+    };
+    MediaTags {
+        title: text(&["title"]),
+        artist: text(&["artist", "album_artist"]),
+        album: text(&["album"]),
+        lyrics: ["lyrics", "unsyncedlyrics", "syncedlyrics"]
+            .into_iter()
+            .find_map(find)
+            .map(Into::into),
+    }
+}
+
 pub(super) fn parse_chapter_list_json(raw: &str) -> Vec<Chapter> {
     let Some(items) = parse_mpv_json_array(raw) else {
         return Vec::new();
@@ -1046,8 +1090,20 @@ mod tests {
     use super::{
         MAX_MPV_JSON_BYTES, MediaStats, Session, TrackKind, VideoColorSummary,
         audio_devices_or_auto, parse_audio_device_list_json, parse_chapter_list_json,
-        parse_track_list_json,
+        parse_tags_json, parse_track_list_json,
     };
+
+    #[test]
+    fn tags_accept_container_key_styles_and_reject_unsafe_values() {
+        let tags = parse_tags_json(
+            r#"{"TITLE":" 歌名 ","album_artist":"歌手","ALBUM":"a\u202eb","lyrics-eng":"[00:01.00]一\r\n二"}"#,
+        );
+        assert_eq!(tags.title.as_deref(), Some("歌名"));
+        assert_eq!(tags.artist.as_deref(), Some("歌手"));
+        assert_eq!(tags.album, None);
+        assert_eq!(tags.lyrics.as_deref(), Some("[00:01.00]一\r\n二"));
+        assert_eq!(parse_tags_json("[]"), Default::default());
+    }
 
     #[test]
     fn downscaled_photo_uses_oriented_source_pixels_only_after_the_surface_is_ready() {
