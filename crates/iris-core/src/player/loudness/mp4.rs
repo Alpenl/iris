@@ -43,6 +43,11 @@ pub(super) fn scan_mp4_file(
     }
     let moov = read_moov(file, file_len)?;
     let stbl = find_selected_audio_stbl(&moov, audio_track_1based as usize)?;
+    // Sample indices are spread over the playback timeline. Even a complete
+    // audio track can end before the video. Allow sub-bucket rounding only.
+    if (stbl.duration_secs - duration).abs() >= duration / CURVE_POINTS as f64 {
+        return None;
+    }
     let codec = parse_audio_stsd(stbl.stsd)?;
     let chunk_offsets = parse_chunk_offsets(stbl.stco, stbl.co64)?;
     let sizes = parse_stsz(stbl.stsz)?;
@@ -156,6 +161,7 @@ fn read_moov(file: &mut File, file_len: u64) -> Option<Vec<u8>> {
 }
 
 struct AudioStbl<'a> {
+    duration_secs: f64,
     stsd: &'a [u8],
     stsc: &'a [u8],
     stsz: &'a [u8],
@@ -187,12 +193,10 @@ fn find_selected_audio_stbl<'a>(moov: &'a [u8], target_1based: usize) -> Option<
         if audio_seen != target_1based {
             continue;
         }
-        if let Some(edts) = find_child(trak, b"edts") {
-            require_full_track_edit(moov, mdia, edts)?;
-        }
         let minf = find_child(mdia, b"minf")?;
         let stbl = find_child(minf, b"stbl")?;
         return Some(AudioStbl {
+            duration_secs: full_track_duration(moov, trak, mdia)?,
             stsd: find_child(stbl, b"stsd")?,
             stsc: find_child(stbl, b"stsc")?,
             stsz: find_child(stbl, b"stsz")?,
@@ -205,7 +209,7 @@ fn find_selected_audio_stbl<'a>(moov: &'a [u8], target_1based: usize) -> Option<
 
 // Sampling by stbl index assumes all stored samples are presented, once, in order.
 // Leave cuts, delays and splices to libmpv. A single whole-track edit is common.
-fn require_full_track_edit(moov: &[u8], mdia: &[u8], edts: &[u8]) -> Option<()> {
+fn full_track_duration(moov: &[u8], trak: &[u8], mdia: &[u8]) -> Option<f64> {
     fn field(data: &[u8], range: std::ops::Range<usize>) -> Option<u128> {
         let data = data.get(range)?;
         match data.len() {
@@ -224,6 +228,10 @@ fn require_full_track_edit(moov: &[u8], mdia: &[u8], edts: &[u8]) -> Option<()> 
         (scale != 0).then_some((scale, duration))
     }
 
+    let (media_scale, media_duration) = timing(find_child(mdia, b"mdhd")?)?;
+    let Some(edts) = find_child(trak, b"edts") else {
+        return Some(media_duration as f64 / media_scale as f64);
+    };
     let elst = find_child(edts, b"elst")?;
     let edit = |range| field(elst, range);
     let (duration, start, rate) = match elst.first()? {
@@ -235,9 +243,9 @@ fn require_full_track_edit(moov: &[u8], mdia: &[u8], edts: &[u8]) -> Option<()> 
         return None;
     }
     let (movie_scale, _) = timing(find_child(moov, b"mvhd")?)?;
-    let (media_scale, media_duration) = timing(find_child(mdia, b"mdhd")?)?;
     // Converting between timescales may round up or down by less than one movie tick.
-    ((duration * media_scale).abs_diff(media_duration * movie_scale) < media_scale).then_some(())
+    ((duration * media_scale).abs_diff(media_duration * movie_scale) < media_scale)
+        .then_some(duration as f64 / movie_scale as f64)
 }
 
 fn parse_audio_stsd(stsd: &[u8]) -> Option<Mp4AudioCodec> {
@@ -530,6 +538,8 @@ mod tests {
         };
         let whole = scan(&[0, 1, 16_000, 0, 1 << 16], 16).unwrap();
         assert!(whole.iter().any(|&(sum, _)| sum > 0.));
+        // The same intact track in a longer movie must not stretch its loud half to 16 s.
+        assert!(scan(&[0, 1, 16_000, 0, 1 << 16], 32).is_none());
         // Only the silent half is presented. Direct probes would include discarded audio.
         assert!(scan(&[0, 1, 8_000, 64_000, 1 << 16], 8).is_none());
         assert!(scan(&[0, 1, 8_000, 0, 1 << 16], 8).is_none());
@@ -574,11 +584,14 @@ mod tests {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&bytes).unwrap();
         let cancel = CancelToken::default();
-        let mut scan =
-            |track| scan_mp4_file(&mut file, bytes.len() as u64, track, 8., &cancel).unwrap();
-        let silent = scan(1);
+        let mut scan = |track, duration| {
+            scan_mp4_file(&mut file, bytes.len() as u64, track, duration, &cancel)
+        };
+        assert!(scan(2, 8.).is_none());
+        assert!(scan(2, 4.1).is_some()); // 4.096 s rounded within one bucket.
+        let silent = scan(1, 192. / 8_000.).unwrap();
         assert!(silent.iter().all(|&(sum, _)| sum == 0.));
-        let stepped = scan(2);
+        let stepped = scan(2, 32_768. / 8_000.).unwrap();
         let levels: Vec<_> = stepped.iter().filter(|(_, count)| *count > 0).collect();
         assert!(levels.len() >= 2);
         assert!((levels.last().unwrap().0 / levels[0].0 - 16.).abs() < 1e-6);
