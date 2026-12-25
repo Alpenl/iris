@@ -4,11 +4,10 @@
 //! resampling belong to the player and never enter this model.
 
 use std::fs::File;
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use image::ImageDecoder as _;
 use lofty::config::{ParseOptions, ParsingMode};
 use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::picture::PictureType;
@@ -22,7 +21,6 @@ const MAX_TEXT_CHARS: usize = 512;
 const MAX_ARTISTS: usize = 32;
 const MAX_TEXT_ITEMS: usize = 64;
 const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
-const MAX_COVER_DECODE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_EMBEDDED_COVER_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_COVER_DIMENSION: u32 = 8_192;
 const MAX_COVER_PIXELS: u64 = 40_000_000;
@@ -85,9 +83,9 @@ pub enum AudioCoverOrigin {
 }
 
 /// Reads current display data, source-file parameters, cover art and automatic
-/// lyrics without modifying the file. Cover art is bounded and validated before
-/// it leaves the core; user-selected lyrics are read separately through
-/// [`read_selected_lyrics`].
+/// lyrics without modifying the file. Cover art is bounded and header-validated
+/// before it leaves the core; full decoding stays in the UI layer. User-selected
+/// lyrics are read separately through [`read_selected_lyrics`].
 pub fn read_audio_source(path: &Path) -> Result<AudioSourceFacts, String> {
     let file_size = std::fs::metadata(path)
         .map_err(|error| format!("could not inspect audio source: {error}"))?
@@ -354,46 +352,28 @@ fn read_embedded_cover(path: &Path) -> Option<Vec<u8>> {
     None
 }
 
+/// Accepts cover bytes with a supported image header and bounded pixel
+/// dimensions. Only the header is parsed here (the core has no image decoder);
+/// the UI layer's `decode_cover_art` performs the bounded full decode and
+/// falls back to the placeholder cover when it fails.
 fn valid_cover_bytes(bytes: &[u8]) -> bool {
     if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
         return false;
     }
-    let Ok(format) = image::guess_format(bytes) else {
+    // `probe_bytes` recognizes PNG, JPEG, WebP, GIF, TIFF, HEIF and BMP from
+    // magic bytes alone; HEIF is not a supported cover format.
+    let photo = crate::photo::probe_bytes(bytes, None);
+    if photo.is_heif() {
+        return false;
+    }
+    let Some((width, height)) = photo.size else {
         return false;
     };
-    if !matches!(
-        format,
-        image::ImageFormat::Png
-            | image::ImageFormat::Jpeg
-            | image::ImageFormat::WebP
-            | image::ImageFormat::Gif
-            | image::ImageFormat::Tiff
-            | image::ImageFormat::Bmp
-    ) {
-        return false;
-    }
-    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_COVER_DECODE_BYTES);
-    limits.max_image_width = Some(MAX_COVER_DIMENSION);
-    limits.max_image_height = Some(MAX_COVER_DIMENSION);
-    reader.limits(limits.clone());
-    let Ok(mut decoder) = reader.into_decoder() else {
-        return false;
-    };
-    let (width, height) = decoder.dimensions();
-    if width == 0
-        || height == 0
-        || width > MAX_COVER_DIMENSION
-        || height > MAX_COVER_DIMENSION
-        || u64::from(width) * u64::from(height) > MAX_COVER_PIXELS
-    {
-        return false;
-    }
-    if limits.reserve(decoder.total_bytes()).is_err() || decoder.set_limits(limits).is_err() {
-        return false;
-    }
-    image::DynamicImage::from_decoder(decoder).is_ok()
+    width > 0
+        && height > 0
+        && width <= MAX_COVER_DIMENSION
+        && height <= MAX_COVER_DIMENSION
+        && u64::from(width) * u64::from(height) <= MAX_COVER_PIXELS
 }
 
 fn collect_artists(tag: &lofty::tag::Tag) -> Vec<String> {
@@ -815,5 +795,26 @@ mod tests {
             facts.cover.as_ref().map(|cover| &cover.origin),
             Some(&AudioCoverOrigin::Embedded)
         );
+    }
+
+    #[test]
+    fn cover_validation_requires_a_supported_header_and_bounded_dimensions() {
+        assert!(!valid_cover_bytes(&[]));
+        assert!(!valid_cover_bytes(b"not an image"));
+        let png = std::fs::read(fixture("cover.png")).unwrap();
+        assert!(valid_cover_bytes(&png));
+        assert!(valid_cover_bytes(
+            &std::fs::read(fixture("cover.jpg")).unwrap()
+        ));
+
+        let mut oversized = png;
+        // PNG IHDR width/height are big-endian 32-bit fields at bytes 16..24.
+        oversized[16..20].copy_from_slice(&(MAX_COVER_DIMENSION + 1).to_be_bytes());
+        assert!(!valid_cover_bytes(&oversized));
+        oversized[16..24].copy_from_slice(&[0, 0, 0, 16, 0, 0, 16, 0]);
+        assert!(valid_cover_bytes(&oversized));
+        oversized[16..20].copy_from_slice(&(MAX_COVER_DIMENSION + 1).to_be_bytes());
+        oversized[20..24].copy_from_slice(&(MAX_COVER_DIMENSION + 1).to_be_bytes());
+        assert!(!valid_cover_bytes(&oversized));
     }
 }

@@ -2368,7 +2368,6 @@ dependencies = [
  "encoding_rs",
  "env_logger",
  "futures",
- "image",
  "iris-base",
  "iris-mpv",
  "libc",

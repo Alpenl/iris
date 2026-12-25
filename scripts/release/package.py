@@ -106,12 +106,12 @@ def create_macos_dmg(app: Path, dmg_path: Path, *, runner=None, sleeper=None):
 METADATA_LICENSE_CRATES = frozenset("""
 accesskit accesskit_consumer accesskit_macos accesskit_windows block block2
 cranelift-assembler-x64 cranelift-assembler-x64-meta cranelift-bitset
-cranelift-isle cranelift-srcgen dispatch2 dwrote lyon_geom lyon_path
-malloc_buf objc-sys objc2 objc2-app-kit objc2-core-data
+cranelift-isle cranelift-srcgen dispatch2 dwrote lofty lofty_attr lyon_geom
+lyon_path malloc_buf objc-sys objc2 objc2-app-kit objc2-core-data
 objc2-core-foundation objc2-core-graphics objc2-core-image objc2-core-text
 objc2-core-video objc2-encode objc2-io-surface objc2-metal objc2-quartz-core
 objc2-security objc2-uniform-type-identifiers objc2-user-notifications
-pathfinder_geometry pathfinder_simd profiling profiling-procmacros
+ogg_pager pathfinder_geometry pathfinder_simd profiling profiling-procmacros
 pulley-interpreter pulley-macros r-efi seahash simd_helpers svg_fmt taffy
 wasmtime-internal-component-util wasmtime-internal-core
 wasmtime-internal-jit-debug wasmtime-internal-jit-icache-coherence
