@@ -2661,6 +2661,7 @@ fn stats_hud_and_info_card_stay_mutually_exclusive_share_polling_and_bind_cleanl
         false,
         false,
         false,
+        false,
     ));
 
     // 3. `toggle_stats_hud` binds to `shift-i` in `Viewport` context across all 4 built-in

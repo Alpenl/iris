@@ -615,6 +615,10 @@ impl WindowShell {
             return;
         }
         self.overlays.close_menus();
+        if self.page_open() {
+            self.toggle_page_column(cx);
+            return;
+        }
         let opening = !self.sidebar_is_visible();
         if opening {
             self.app.apply_default_sidebar_mode_on_open();

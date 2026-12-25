@@ -25,6 +25,8 @@ use iris_api::{
     TextSubmitOutcome, TextSurface, TextWriteResult as ResultCode,
 };
 use iris_plugin_host::{PanelUpdate, TextSession};
+pub(in crate::ui::plugin_ui) use notebook::minutes;
+pub(super) use notebook::minutes::excerpt::Excerpt;
 use std::{
     ops::Range,
     time::{Duration, Instant},
@@ -216,7 +218,8 @@ impl WindowShell {
  format!(r#"{{{},"preview":{},"source":{},"toolbar":{:?},"image":{:?},"cropping":{},"scale":{},"painted":{},"layouts":{},"paints":{},"scroll":{},"session":{},"mount":{},"bytes":{},"revision":{},"accepted":{},"pending":{},"failed":{},"orphan":{},"focused":{},"bounds":{:?}}}"#,d.notebook.diagnostics(),d.preview.show,a.source_mode,d.toolbar.get(),rect,a.crop.is_some(),f.selected_frame().map_or(0,|f|f.picture.percent),a.scroll.painted_revision.get(),a.scroll.layouts.get(),a.scroll.paints.get(),a.scroll.y.get(),d.info.id.0,d.mount().unwrap_or_default().0,f.text().len(),a.revision,d.delivery.accepted,d.delivery.flight.is_some(),d.delivery.error.is_some(),d.orphan,self.text_inputs.active_form_key.as_ref()==Some(&d.key),a.scroll.bounds.get())
  }).collect::<Vec<_>>().join(",");
         eprintln!(
-            r#"[iris/control] panel-state {{"native":[{native}],"panels":[{panels}],"docs":[{docs}],"confirm":{}}}"#,
+            r#"[iris/control] panel-state {{"native":[{native}],"panels":[{panels}],"docs":[{docs}],"page":{},"confirm":{}}}"#,
+            self.debug_page(),
             self.panels.confirm.is_some()
         );
     }
@@ -245,6 +248,7 @@ impl WindowShell {
             .map(|(id, d)| (*id, d.dirty(self)))
             .collect::<Vec<_>>();
         for (id, dirty) in gone {
+            self.flush_edit(id, cx);
             if dirty {
                 let d = self.panels.docs.get_mut(&id).unwrap();
                 d.orphan = true;
@@ -280,7 +284,19 @@ impl WindowShell {
         self.update_limits();
         for update in updates {
             match update {
-                PanelUpdate::Activate(id) => self.activate_panel(Plugin(id), cx),
+                PanelUpdate::Activate(id) if self.opens_for_excerpt(id) => {
+                    self.place_behind(id, cx);
+                }
+                PanelUpdate::Activate(id) => {
+                    self.activate_panel(Plugin(id), cx);
+                    // Nothing is playing, so the note has the window to itself.
+                    if self.playback_view().kind().is_none()
+                        && !self.panels.page.is_set()
+                        && !self.media_load_pending()
+                    {
+                        self.expand_panel(id, cx);
+                    }
+                }
                 PanelUpdate::Close(id) => self.request_panel_close(id, cx),
                 PanelUpdate::Write {
                     session,
@@ -325,7 +341,9 @@ impl WindowShell {
                 } => self.receipt(session, delivery, revision.0, Some(outcome), cx),
             }
         }
+        self.reconcile_page(cx);
         self.reconcile_note_jobs(cx);
+        self.deliver_excerpt(cx);
         self.notify_ui(cx);
     }
     fn update_limits(&mut self) {
@@ -381,6 +399,11 @@ impl WindowShell {
             || self.has_floating_plugin_modal()
         {
             return false;
+        }
+        let edited = |id: &Id| notebook::minutes::edit::keys(*id).iter().any(|k| k == key);
+        if let Some(id) = self.panels.docs.keys().find(|id| edited(id)) {
+            let mount = self.panels.docs[id].mount();
+            return mount.is_some_and(|mount| self.panel_visible(mount));
         }
         if let Some(d) = self.panels.docs.values().find(|d| {
             d.key == key
@@ -513,6 +536,7 @@ impl WindowShell {
             return;
         }
         let again = std::mem::take(&mut d.delivery.again);
+        self.excerpt_receipt(id, outcome, cx);
         let d = &self.panels.docs[&id];
         if !d.dirty(self) && self.panels.confirm == Some(id) {
             self.panels.confirm = None;
@@ -713,18 +737,26 @@ pub(in crate::ui) fn confirmation(model: &Entity<WindowShell>, cx: &App) -> Opti
     )
 }
 
+/// The Markdown editor that fills a panel on its own.
+fn filling_document(m: &PanelMount) -> Option<&String> {
+    match m.widgets.first()? {
+        Widget::Document {
+            id,
+            markdown: Some(_),
+            height: iris_api::TextAreaHeight::Fill,
+            content: Content::Editor { .. },
+            ..
+        } => Some(id),
+        _ => None,
+    }
+}
+/// Only a panel that is one document can expand to the whole window.
+pub(super) fn fills_panel(m: &PanelMount) -> bool {
+    filling_document(m).is_some()
+}
 pub(in crate::ui::plugin_ui) fn primary(shell: &WindowShell, mount: Id) -> Option<&Document> {
     let m = shell.panels.mounts.get(&mount)?;
-    let Widget::Document {
-        id,
-        markdown: Some(_),
-        height: iris_api::TextAreaHeight::Fill,
-        content: Content::Editor { .. },
-        ..
-    } = m.widgets.first()?
-    else {
-        return None;
-    };
+    let id = filling_document(m)?;
     shell.panels.docs.values().find(|d| {
         !d.orphan && d.mount() == Some(mount) && d.info.field == *id && d.revision(shell) > 0
     })
@@ -808,7 +840,7 @@ pub(super) fn document_actions(
             );
         }
         header = header.child(
-            Button::compact_icon(format!("md-preview-{}", session.0), Icon::PanelRight, t)
+            Button::compact_icon(format!("md-preview-{}", session.0), Icon::Preview, t)
                 .selected(preview)
                 .tooltip(tip(if preview { "原文" } else { "预览" }, None))
                 .on_click(model_listener(model, move |shell, _, window, cx| {

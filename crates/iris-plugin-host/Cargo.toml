@@ -35,6 +35,8 @@ rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha1 = "0.10"
+tempfile = "3.27"
+tract-onnx = "0.22"
 tungstenite = { workspace = true, features = ["handshake"] }
 unicode-segmentation = "1.12"
 url.workspace = true

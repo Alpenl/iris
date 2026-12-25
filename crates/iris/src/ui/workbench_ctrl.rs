@@ -108,6 +108,7 @@ impl WindowShell {
         // shell snapshot for the old docked visibility while retaining the window-local floating
         // popup state.
         let sidebar_visible_before = self.app.active_custom_workbench().is_none()
+            && !self.page_open()
             && ((!self.is_fullscreen() && previous.directory_open)
                 || self.overlays.dir_popup.is_open());
         if changes.theme_changed {
@@ -415,6 +416,7 @@ impl WindowShell {
         if was_private != self.settings().privacy_mode {
             self.stop_slideshow();
             self.clear_history_previews(cx);
+            self.reconcile_note_jobs(cx);
         }
     }
 

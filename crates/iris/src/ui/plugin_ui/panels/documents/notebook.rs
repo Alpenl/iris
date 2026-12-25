@@ -3,7 +3,7 @@
 use super::*;
 use anyhow::{Context as _, Result as AnyResult, ensure};
 use iris_api::{
-    MarkdownOptions, SpeechService,
+    MarkdownOptions,
     v2::{Capability, Generation},
 };
 use iris_base::rt::CancelToken;
@@ -11,7 +11,15 @@ use iris_core::{
     media_uri::MediaUri,
     player::{TrackKind, VideoFrame},
 };
+use iris_plugin_host::speech::{
+    SpeechEndpoint,
+    minutes::{Line, Record},
+    voices::Voices,
+};
 use std::path::Path;
+use std::sync::Arc;
+
+pub(in crate::ui::plugin_ui) mod minutes;
 
 pub(super) use crate::ui::kit::text_buffer::markdown::digest;
 pub(super) fn asset_dir(shell: &WindowShell, d: &Document) -> Option<PathBuf> {
@@ -71,10 +79,14 @@ fn anchor(ms: u64, media: &str) -> String {
     format!("[{}](#t={ms}&media={media})", stamp(ms))
 }
 fn quote(s: &str) -> String {
-    let mut out = String::from("> ");
+    format!("> {}", escape(s, "\n> "))
+}
+/// Plain text as Markdown, with `line` for every line break.
+fn escape(s: &str, line: &str) -> String {
+    let mut out = String::new();
     for c in s.chars() {
         if c == '\n' {
-            out.push_str("\n> ");
+            out.push_str(line);
             continue;
         }
         if c.is_ascii_punctuation() {
@@ -92,23 +104,42 @@ pub(super) struct Notebook {
     job: Option<Job>,
     consent: Option<Clip>,
     lines: Vec<Line>,
+    /// What the speakers of the lines are called.
+    people: Vec<String>,
+    line_media: Option<String>,
     message: Option<&'static str>,
+    minutes: minutes::Minutes,
+}
+impl Notebook {
+    fn busy(&self) -> bool {
+        self.job.is_some() || self.minutes.saving
+    }
 }
 #[cfg(any(debug_assertions, feature = "devtools"))]
 impl Notebook {
     pub(super) fn diagnostics(&self) -> String {
         format!(
-            r#""working":{},"consent":{},"lines":{}"#,
+            r#""working":{},"consent":{},"lines":{},{}"#,
             self.job.is_some(),
             self.consent.is_some(),
-            self.lines.len()
+            self.lines.len(),
+            self.minutes.diagnostics(),
         )
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Work {
+    /// Reads the picture or the sound of the media.
+    Media,
+    Summarize,
+    /// Restates one conclusion or action.
+    Revise,
+}
 struct Job {
     cancel: CancelToken,
     source: Source,
+    work: Work,
     _task: gpui::Task<()>,
 }
 impl Drop for Job {
@@ -121,22 +152,29 @@ struct Source {
     generation: Generation,
     load: u64,
     track: Option<i64>,
+    /// The whole transcript and its summary keep running while the viewer seeks or the
+    /// panel is out of sight. Everything else ends with the view that started it.
+    background: bool,
     media: String,
+}
+impl Source {
+    fn same_track(&self, other: &Self) -> bool {
+        self.load == other.load
+            && self.generation.media == other.generation.media
+            && self.generation.context == other.generation.context
+            && self.track == other.track
+            && self.media == other.media
+    }
 }
 #[derive(Clone)]
 struct Clip {
     source: Source,
     path: PathBuf,
-    service: SpeechService,
+    services: Vec<SpeechEndpoint>,
+    selected: usize,
     start: f64,
     end: f64,
-    follow: bool,
-}
-struct Line {
-    ms: u64,
-    media: String,
-    text: String,
-    summary: Option<String>,
+    mode: TranscriptionMode,
 }
 struct Cursor {
     revision: u64,
@@ -144,10 +182,17 @@ struct Cursor {
 }
 
 impl WindowShell {
+    /// What a user gesture may do: the document is on screen and nothing covers it.
     fn note_access(&self, id: Id, cap: Capability) -> Option<MarkdownOptions> {
         let d = self.panels.docs.get(&id)?;
+        self.panel_key_visible(&d.key)
+            .then(|| self.note_grant(id, cap))
+            .flatten()
+    }
+    /// What a task already confirmed by the user may keep doing, on screen or not.
+    fn note_grant(&self, id: Id, cap: Capability) -> Option<MarkdownOptions> {
+        let d = self.panels.docs.get(&id)?;
         if d.orphan
-            || !self.panel_key_visible(&d.key)
             || self.settings().privacy_mode
             || !self.playback_view().is_loaded()
             || self.media_load_pending()
@@ -170,22 +215,28 @@ impl WindowShell {
         .then_some(opts)
     }
     fn note_media(&self, id: Id) -> Option<String> {
+        self.media_key(id, &self.playback_view().current_media_uri()?)
+    }
+    /// How time links in one document name a media file without giving its path away.
+    fn media_key(&self, id: Id, media: &MediaUri) -> Option<String> {
         let d = self.panels.docs.get(&id)?;
         let path = asset_dir(self, d)?;
-        let uri = self.playback_view().current_media_uri()?.to_uri_string();
+        let uri = media.to_uri_string();
         let mut key = path.as_os_str().as_encoded_bytes().to_vec();
         key.extend_from_slice(uri.as_bytes());
         Some(digest(&key))
     }
-    fn note_source(&self, id: Id, audio: bool) -> Option<Source> {
-        self.note_access(
-            id,
-            if audio {
-                Capability::TranscribeAudio
-            } else {
-                Capability::InsertVideoFrame
-            },
-        )?;
+    fn note_source(&self, id: Id, audio: bool, background: bool) -> Option<Source> {
+        let cap = if audio {
+            Capability::TranscribeAudio
+        } else {
+            Capability::InsertVideoFrame
+        };
+        if background {
+            self.note_grant(id, cap)?;
+        } else {
+            self.note_access(id, cap)?;
+        }
         let track = if audio {
             Some(
                 self.playback_view()
@@ -200,16 +251,15 @@ impl WindowShell {
             generation: self.plugins().window().generation(),
             load: self.playback().load_generation(),
             track,
+            background,
             media: self.note_media(id)?,
         })
     }
     fn same_source(&self, id: Id, s: &Source) -> bool {
-        self.note_source(id, s.track.is_some()).is_some_and(|now| {
-            now.load == s.load
-                && now.generation == s.generation
-                && now.track == s.track
-                && now.media == s.media
-        })
+        self.note_source(id, s.track.is_some(), s.background)
+            .is_some_and(|now| {
+                now.same_track(s) && (s.background || now.generation.seek == s.generation.seek)
+            })
     }
     pub(super) fn note_seek(&mut self, id: Id, ms: u64, key: Option<&str>, cx: &mut Context<Self>) {
         let seconds = ms as f64 / 1000.;
@@ -296,7 +346,7 @@ impl WindowShell {
             return;
         };
         let (Some(source), Some(dir), Some(cursor)) = (
-            self.note_source(id, false),
+            self.note_source(id, false, false),
             asset_dir(self, doc),
             self.note_cursor(id),
         ) else {
@@ -343,6 +393,7 @@ impl WindowShell {
             d.notebook.job = Some(Job {
                 source,
                 cancel,
+                work: Work::Media,
                 _task: task,
             });
             d.notebook.message = None;
@@ -352,81 +403,193 @@ impl WindowShell {
 }
 
 const BLOCK: f64 = 8.;
+/// How often a failed segment goes to the same service again before the task stops.
+const RESENDS: u64 = 2;
 const MAX_FOLLOW: f64 = 300.;
+const MAX_WHOLE: f64 = 8. * 3600.;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TranscriptionMode {
+    Clip,
+    Follow,
+    /// From the start. A longer record on disk stays until this one passes it.
+    Whole,
+    /// From where the record on disk ends.
+    Resume,
+}
+impl TranscriptionMode {
+    fn archived(self) -> bool {
+        matches!(self, Self::Whole | Self::Resume)
+    }
+}
+
 impl WindowShell {
-    fn ask_transcription(&mut self, id: Id, follow: bool, cx: &mut Context<Self>) {
+    fn speech_services(&self, id: Id) -> Option<Vec<SpeechEndpoint>> {
+        let mount = self.panels.docs.get(&id)?.mount()?;
+        let declared = self.panels.mounts.get(&mount)?.spec.speech.clone()?;
+        iris_plugin_host::speech::services(declared).ok()
+    }
+    /// What a transcription in `mode` would send, or why it cannot start.
+    fn clip(
+        &self,
+        id: Id,
+        mode: TranscriptionMode,
+        services: Vec<SpeechEndpoint>,
+        selected: usize,
+    ) -> Result<Clip, &'static str> {
         let view = self.playback_view();
         let st = view.state();
-        let (Some(source), Some(MediaUri::Local(path)), Some(service)) = (
-            self.note_source(id, true),
+        let (Some(source), Some(MediaUri::Local(path))) = (
+            self.note_access(id, Capability::TranscribeAudio)
+                .and_then(|_| self.note_source(id, true, mode.archived())),
             view.current_media_uri(),
-            self.panels
-                .docs
-                .get(&id)
-                .and_then(Document::mount)
-                .and_then(|mount| self.panels.mounts.get(&mount))
-                .and_then(|m| m.spec.speech.clone()),
         ) else {
-            self.show_error_toast("请选择本地视频的内置音轨，并关闭隐私模式", cx);
-            return;
+            return Err("请选择本地视频的内置音轨，并关闭隐私模式");
         };
-        let start = st.time_pos;
-        let end = st
-            .duration
-            .min(start + if follow { MAX_FOLLOW } else { BLOCK });
+        let (start, end) = match mode {
+            TranscriptionMode::Clip => (st.time_pos, st.duration.min(st.time_pos + BLOCK)),
+            TranscriptionMode::Follow => (st.time_pos, st.duration.min(st.time_pos + MAX_FOLLOW)),
+            TranscriptionMode::Whole => (0., st.duration),
+            TranscriptionMode::Resume => {
+                let (saved, end) = self.panels.docs[&id].notebook.minutes.saved();
+                (saved as f64 / 1000., end as f64 / 1000.)
+            }
+        };
+        if mode.archived() && end > MAX_WHOLE {
+            return Err("整段转写最多支持 8 小时的媒体");
+        }
         if st.is_live
             || !st.duration.is_finite()
             || !start.is_finite()
             || start < 0.
-            || end - start < 0.1
+            || end <= start
+            || (mode != TranscriptionMode::Resume && end - start < 0.1)
         {
-            self.show_error_toast("当前媒体没有可转写的片段", cx);
-            return;
+            return Err("当前媒体没有可转写的片段");
         }
-        if let Some(d) = self.panels.docs.get_mut(&id) {
-            d.notebook.consent = Some(Clip {
-                source,
-                path,
-                service,
-                start,
-                end,
-                follow,
-            });
-            d.notebook.message = None;
-        }
-        self.notify_ui(cx);
+        Ok(Clip {
+            source,
+            path,
+            services,
+            selected,
+            start,
+            end,
+            mode,
+        })
     }
-    fn begin_transcription(&mut self, id: Id, cx: &mut Context<Self>) {
-        let Some(clip) = self
+    fn ask_transcription(&mut self, id: Id, mode: TranscriptionMode, cx: &mut Context<Self>) {
+        let clip = self
+            .speech_services(id)
+            .ok_or("无法读取转写端点，请检查 speech-endpoints.json")
+            .and_then(|services| self.clip(id, mode, services, 0));
+        match clip {
+            Ok(clip) => {
+                if let Some(d) = self.panels.docs.get_mut(&id) {
+                    d.notebook.consent = Some(clip);
+                    d.notebook.message = None;
+                }
+                self.notify_ui(cx);
+            }
+            Err(reason) => self.show_error_toast(reason, cx),
+        }
+    }
+    fn confirm_transcription(
+        &mut self,
+        id: Id,
+        displayed: &SpeechEndpoint,
+        cx: &mut Context<Self>,
+    ) {
+        let clip = self
             .panels
             .docs
             .get_mut(&id)
-            .and_then(|d| d.notebook.consent.take())
-        else {
-            return;
-        };
-        if !self.same_source(id, &clip.source)
-            || self.panels.docs.values().any(|d| d.notebook.job.is_some())
+            .and_then(|d| d.notebook.consent.take());
+        match clip {
+            Some(clip) if &clip.services[clip.selected] == displayed => {
+                self.begin_transcription(id, clip, cx);
+            }
+            _ => self.show_error_toast("转写服务已变化，请重新确认", cx),
+        }
+    }
+    /// The user agreed to send `clip` to its selected service.
+    fn begin_transcription(&mut self, id: Id, clip: Clip, cx: &mut Context<Self>) -> bool {
+        if self.note_access(id, Capability::TranscribeAudio).is_none()
+            || !self.same_source(id, &clip.source)
+            || self.panels.docs.values().any(|d| d.notebook.busy())
         {
             self.show_error_toast("音轨或会话已变化，或有其他任务正在进行", cx);
-            return;
+            return false;
         }
         let Some(track) = clip.source.track else {
-            return;
+            return false;
         };
+        let whole = clip.mode.archived();
+        let duration_ms = (clip.end * 1000.).round() as u64;
+        let mut archive = self
+            .panels
+            .docs
+            .get(&id)
+            .and_then(|d| d.notebook.minutes.archive().cloned())
+            .filter(|_| whole);
+        if whole && archive.is_none() {
+            self.show_error_toast("无法保存此音轨的原文", cx);
+            return false;
+        }
+        let known = self.panels.docs.get_mut(&id).and_then(|d| match clip.mode {
+            TranscriptionMode::Whole => d.notebook.start_over(duration_ms),
+            TranscriptionMode::Resume => d.notebook.known_voices(),
+            _ => None,
+        });
         let source = clip.source.clone();
         let cancel = CancelToken::default();
         let signal = cancel.clone();
         let task = cx.spawn(async move |this, cx| {
             let mut pos = clip.start;
             let mut message = "转写完成";
+            let mut voices = None;
+            if let Some(known) = known {
+                let path = clip.path.clone();
+                let token = signal.clone();
+                let opened = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut voices = Voices::open(known.people)?;
+                        for (person, start, length) in known.samples {
+                            let pcm = iris_core::player::audio_segment(
+                                &path, track, start, length, &token,
+                            )?;
+                            voices.learn(person, &pcm)?;
+                        }
+                        Ok::<_, anyhow::Error>(voices)
+                    })
+                    .await;
+                match opened {
+                    Ok(opened) => voices = Some(opened),
+                    Err(error) if !signal.is_cancelled() => {
+                        log::warn!("cannot tell voices apart: {error:#}");
+                        let _ = this.update(cx, |shell, cx| {
+                            shell.show_error_toast("声纹模型用不了，这次不区分人物", cx);
+                        });
+                    }
+                    Err(_) => {}
+                }
+            }
             let deadline = Instant::now() + Duration::from_secs(15 * 60);
-            while pos + 0.02 < clip.end && !signal.is_cancelled() {
-                if Instant::now() > deadline {
+            'segments: while pos < clip.end && !signal.is_cancelled() {
+                if !whole && Instant::now() > deadline {
                     message = "授权已到期，请重新开始";
                     break;
                 }
-                let next = (pos + BLOCK).min(clip.end);
+                let block = if whole {
+                    iris_plugin_host::speech::LOOKAHEAD
+                } else {
+                    BLOCK
+                };
+                let (length, mut next) = if clip.end - pos <= block {
+                    (clip.end - pos, clip.end)
+                } else {
+                    (block, pos + block)
+                };
                 let Ok(Some((clock, paused))) = this.update(cx, |shell, _| {
                     let st = shell.playback_view().state();
                     shell
@@ -436,7 +599,7 @@ impl WindowShell {
                     message = "媒体或授权已变化";
                     break;
                 };
-                if clip.follow && (clock + 0.05 < next || paused) {
+                if clip.mode == TranscriptionMode::Follow && (clock + 0.05 < next || paused) {
                     cx.background_executor()
                         .timer(Duration::from_millis(200))
                         .await;
@@ -447,13 +610,32 @@ impl WindowShell {
                 let pcm = cx
                     .background_executor()
                     .spawn(async move {
-                        iris_core::player::audio_segment(&path, track, pos, next - pos, &token)
+                        iris_core::player::audio_segment(&path, track, pos, length, &token)
                     })
                     .await;
-                let Ok(pcm) = pcm else {
+                let Ok(mut pcm) = pcm else {
                     message = "音轨解码失败";
                     break;
                 };
+                let mut turn = None;
+                if whole {
+                    let cut;
+                    (pcm, voices, turn, cut) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let turn = voices.as_ref().and_then(|v| v.turn(&pcm).ok());
+                            let cut = (turn.as_ref()).map_or_else(
+                                || iris_plugin_host::speech::split(&pcm),
+                                |turn| turn.bytes,
+                            );
+                            (pcm, voices, turn, cut)
+                        })
+                        .await;
+                    if cut < pcm.len() {
+                        pcm.truncate(cut);
+                        next = pos + cut as f64 / 32_000.;
+                    }
+                }
                 if !this
                     .update(cx, |shell, _| shell.same_source(id, &clip.source))
                     .unwrap_or(false)
@@ -462,18 +644,87 @@ impl WindowShell {
                     message = "媒体或授权已变化";
                     break;
                 }
-                let token = signal.clone();
-                let service = clip.service.clone();
-                let response = cx
-                    .background_executor()
-                    .spawn(
-                        async move { iris_plugin_host::speech::transcribe(&service, &pcm, &token) },
-                    )
-                    .await;
-                let Ok(result) = response else {
-                    message = "转写失败，请检查服务和模型";
-                    break;
+                let audio_end = (pos + pcm.len() as f64 / 32_000.).min(next);
+                let result = if pcm.is_empty() {
+                    None
+                } else {
+                    let pcm = Arc::new(pcm);
+                    let mut resent = 0;
+                    loop {
+                        let token = signal.clone();
+                        let service = clip.services[clip.selected].clone();
+                        let pcm = pcm.clone();
+                        let response = cx
+                            .background_executor()
+                            .spawn(async move {
+                                iris_plugin_host::speech::transcribe(&service, &pcm, &token)
+                            })
+                            .await;
+                        match response {
+                            Ok(result) => break Some(result),
+                            Err(error) if resent < RESENDS && !signal.is_cancelled() => {
+                                log::warn!("speech request failed, sending it again: {error:#}");
+                            }
+                            Err(_) => {
+                                message = "转写失败，请检查服务和模型";
+                                break 'segments;
+                            }
+                        }
+                        resent += 1;
+                        cx.background_executor()
+                            .timer(Duration::from_secs(resent))
+                            .await;
+                        // The media or the permission may have changed during the wait.
+                        if !this
+                            .update(cx, |shell, _| shell.same_source(id, &clip.source))
+                            .unwrap_or(false)
+                            || signal.is_cancelled()
+                        {
+                            message = "媒体或授权已变化";
+                            break 'segments;
+                        }
+                    }
                 };
+                let line = result.filter(|r| !r.text.is_empty()).map(|r| Line {
+                    ms: (pos * 1000.).round() as u64,
+                    end_ms: (audio_end * 1000.).round() as u64,
+                    speaker: (voices.as_mut().zip(turn.as_ref()))
+                        .and_then(|(voices, turn)| voices.who(turn)),
+                    text: r.text,
+                    summary: r.summary,
+                });
+                let covered_ms = (next * 1000.).round() as u64;
+                // Every segment is on disk before it is shown, so a stop, a crash or
+                // another file loses at most the segment being processed.
+                if let Some(current) = archive.clone() {
+                    let record = this.update(cx, |shell, _| {
+                        let n = &shell.panels.docs.get(&id)?.notebook;
+                        (covered_ms >= n.minutes.saved().0).then(|| {
+                            let (highlights, done) = n.minutes.kept();
+                            Record {
+                                duration_ms,
+                                covered_ms,
+                                lines: n.lines.iter().chain(&line).cloned().collect(),
+                                people: n.people_with(line.as_ref()),
+                                highlights,
+                                done,
+                            }
+                        })
+                    });
+                    if let Ok(Some(record)) = record {
+                        let token = signal.clone();
+                        let saved = cx
+                            .background_executor()
+                            .spawn(async move { current.save(&record, &token) })
+                            .await;
+                        let Ok(saved) = saved else {
+                            message = "原文保存失败，磁盘上的记录没有改动";
+                            break;
+                        };
+                        archive = Some(saved);
+                    }
+                }
+                let kept = archive.clone();
                 let applied = this
                     .update(cx, |shell, cx| {
                         if signal.is_cancelled() || !shell.same_source(id, &clip.source) {
@@ -482,19 +733,20 @@ impl WindowShell {
                         let Some(d) = shell.panels.docs.get_mut(&id) else {
                             return false;
                         };
-                        if !result.text.is_empty() {
+                        if let Some(line) = line {
+                            d.notebook.people = d.notebook.people_with(Some(&line));
+                            d.notebook.line_media = Some(clip.source.media.clone());
                             let lines = &mut d.notebook.lines;
-                            if lines.len() >= 64 {
+                            if !whole && lines.len() >= 64 {
                                 lines.remove(0);
                             }
-                            lines.push(Line {
-                                ms: (pos * 1000.).round() as u64,
-                                media: clip.source.media.clone(),
-                                text: result.text,
-                                summary: result.summary,
-                            });
-                            shell.notify_ui(cx);
+                            lines.push(line);
                         }
+                        if whole {
+                            d.notebook.extend_record(kept, covered_ms, duration_ms);
+                            shell.track_minutes(cx);
+                        }
+                        shell.notify_ui(cx);
                         true
                     })
                     .unwrap_or(false);
@@ -504,32 +756,49 @@ impl WindowShell {
                 }
                 pos = next;
             }
+            let completed = pos == clip.end;
             let _ = this.update(cx, |shell, cx| {
-                if let Some(d) = shell.panels.docs.get_mut(&id)
-                    && !signal.is_cancelled()
-                {
-                    d.notebook.job = None;
-                    d.notebook.message = Some(message);
-                    shell.notify_ui(cx);
+                if signal.is_cancelled() {
+                    return;
                 }
+                let Some(d) = shell.panels.docs.get_mut(&id) else {
+                    return;
+                };
+                d.notebook.job = None;
+                d.notebook.message = Some(message);
+                if whole {
+                    shell.transcript_ended(id, completed, cx);
+                }
+                shell.notify_ui(cx);
             });
         });
         if let Some(d) = self.panels.docs.get_mut(&id) {
             d.notebook.job = Some(Job {
                 cancel,
                 source,
+                work: Work::Media,
                 _task: task,
             });
         }
         self.notify_ui(cx);
+        true
     }
     fn stop_note_job(&mut self, id: Id, cx: &mut Context<Self>) {
-        if let Some(d) = self.panels.docs.get_mut(&id) {
-            d.notebook.job = None;
-            d.notebook.consent = None;
-            d.notebook.message = Some("已停止");
-            self.notify_ui(cx);
+        let Some(d) = self.panels.docs.get_mut(&id) else {
+            return;
+        };
+        let n = &mut d.notebook;
+        n.consent = None;
+        if let Some(job) = n.job.take() {
+            if job.source.background {
+                n.message = None;
+                drop(job);
+                self.load_minutes(id, cx);
+            } else {
+                n.message = Some("已停止");
+            }
         }
+        self.notify_ui(cx);
     }
     pub(in crate::ui) fn reconcile_note_jobs(&mut self, cx: &mut Context<Self>) {
         let stale = self
@@ -549,31 +818,32 @@ impl WindowShell {
         for id in stale {
             self.stop_note_job(id, cx);
         }
+        self.restore_minutes(cx);
     }
-    pub(in crate::ui) fn reset_note_media(&mut self) {
+    pub(in crate::ui) fn reset_note_media(&mut self, cx: &mut Context<Self>) {
+        for id in self.panels.docs.keys().copied().collect::<Vec<_>>() {
+            self.flush_edit(id, cx);
+        }
         for d in self.panels.docs.values_mut() {
-            d.notebook = Notebook::default();
+            d.notebook.forget();
         }
     }
     fn insert_transcript(&mut self, id: Id, index: usize, cx: &mut Context<Self>) {
-        let Some(line) = self
-            .panels
-            .docs
-            .get(&id)
-            .and_then(|d| d.notebook.lines.get(index))
-        else {
+        let Some(n) = self.panels.docs.get(&id).map(|d| &d.notebook) else {
             return;
         };
-        if self.note_media(id).as_ref() != Some(&line.media)
+        let Some(line) = n.lines.get(index) else {
+            return;
+        };
+        let Some(media) = n.line_media.as_deref() else {
+            return;
+        };
+        if self.note_media(id).as_deref() != Some(media)
             || self.note_access(id, Capability::TranscribeAudio).is_none()
         {
             return;
         }
-        let mut text = format!(
-            "\n{}\n{}\n\n",
-            anchor(line.ms, &line.media),
-            quote(&line.text)
-        );
+        let mut text = format!("\n{}\n{}\n\n", anchor(line.ms, media), quote(&line.text));
         if let Some(summary) = &line.summary {
             text += &format!("**摘要**\n\n{}\n\n", quote(summary));
         }
@@ -612,10 +882,26 @@ pub(super) fn tools(
         Button::compact_icon(format!("note-{}-{key}", id.0), icon, t).tooltip(tip(hint, None))
     };
     if let Some(clip) = &n.consent {
-        let mode = if clip.follow {
-            "跟播转写，每 8 秒发送一次"
-        } else {
-            "发送一个音频片段"
+        let service = clip.services[clip.selected].clone();
+        if clip.services.len() > 1 {
+            row = row.child(button("endpoint", "切换端点").on_click(model_listener(
+                model,
+                move |s, _, _, cx| {
+                    if let Some(clip) = s
+                        .panels
+                        .docs
+                        .get_mut(&id)
+                        .and_then(|d| d.notebook.consent.as_mut())
+                    {
+                        clip.selected = (clip.selected + 1) % clip.services.len();
+                        s.notify_ui(cx);
+                    }
+                },
+            )));
+        }
+        let mode = match clip.mode {
+            TranscriptionMode::Clip => "发送一个音频片段",
+            _ => "跟播转写，每 8 秒发送一次",
         };
         section = section.child(
             vstack(4.)
@@ -630,15 +916,26 @@ pub(super) fn tools(
                     stamp((clip.start * 1000.) as u64),
                     stamp((clip.end * 1000.) as u64)
                 ))
-                .child(format!("模型   {}", clip.service.model))
+                .child(format!(
+                    "端点 {}/{} · 模型 {}",
+                    clip.selected + 1,
+                    clip.services.len(),
+                    service.model
+                ))
                 .child(
                     div()
                         .id(("speech-endpoint", id.0))
                         .w_full()
                         .overflow_x_scroll()
                         .whitespace_nowrap()
-                        .child(clip.service.endpoint.clone()),
+                        .child(service.endpoint.clone()),
                 )
+                .when(service.codex_login, |card| {
+                    card.child("使用本机 Codex 的 ChatGPT 登录")
+                })
+                .when_some(service.language.clone(), |card, language| {
+                    card.child(format!("语言提示 {language}"))
+                })
                 .child("仅发送选中音轨的声音。停止后无法撤回已发出的片段。"),
         );
         row = row
@@ -650,7 +947,7 @@ pub(super) fn tools(
             .child(
                 button("confirm", "确认发送")
                     .on_click(model_listener(model, move |s, _, _, cx| {
-                        s.begin_transcription(id, cx)
+                        s.confirm_transcription(id, &service, cx)
                     })),
             );
     } else if let Some(job) = &n.job {
@@ -672,7 +969,8 @@ pub(super) fn tools(
                     s.note_timestamp(id, false, cx)
                 })),
         );
-        if options.video_frame {
+        let audio = model.read(cx).playback_view().kind() == Some(iris_core::library::Kind::Audio);
+        if options.video_frame && !audio {
             row = row.child(
                 action("frame", Icon::Camera, "插入帧")
                     .on_click(model_listener(model, move |s, _, _, cx| {
@@ -693,13 +991,13 @@ pub(super) fn tools(
                 .child(
                     action("clip", Icon::Audio, "转写 8 秒")
                         .on_click(model_listener(model, move |s, _, _, cx| {
-                            s.ask_transcription(id, false, cx)
+                            s.ask_transcription(id, TranscriptionMode::Clip, cx)
                         })),
                 )
                 .child(
                     action("follow", Icon::Repeat, "跟播")
                         .on_click(model_listener(model, move |s, _, _, cx| {
-                            s.ask_transcription(id, true, cx)
+                            s.ask_transcription(id, TranscriptionMode::Follow, cx)
                         })),
                 );
         }
@@ -712,13 +1010,13 @@ pub(super) fn tools(
     }
     if !n.lines.is_empty() {
         let mut transcript = vstack(6.)
-            .id(("asr", id.0))
+            .id(format!("asr-{}", id.0))
             .w_full()
             .max_h(px(138.))
             .overflow_y_scroll();
         for (i, line) in n.lines.iter().enumerate().rev() {
             let ms = line.ms;
-            let media = line.media.clone();
+            let media = n.line_media.clone();
             transcript = transcript.child(
                 vstack(3.)
                     .w_full()
@@ -735,7 +1033,9 @@ pub(super) fn tools(
                                     .text_color(t.accent)
                                     .child(stamp(ms))
                                     .on_click(model_listener(model, move |s, _, _, cx| {
-                                        s.note_seek(id, ms, Some(&media), cx)
+                                        if let Some(media) = &media {
+                                            s.note_seek(id, ms, Some(media), cx);
+                                        }
                                     })),
                             )
                             .child(button(&format!("add-{i}"), "加入笔记").on_click(

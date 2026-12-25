@@ -59,7 +59,9 @@ impl PlayerMachine {
             matches!(transport, LoadedTransport::PluginScoped { .. }) || has_any_plugin_tracks;
         dirty.tracks = true;
         self.state.subs_visible = true;
-        Ok(local_subtitle_ops(&utf8, restore_policy))
+        let mut ops = local_subtitle_ops(&utf8, restore_policy);
+        ops.push(self.sub_visibility_op());
+        Ok(ops)
     }
 
     /// Drains `deferred_local_subs` once all scoped and plugin track adds have settled.
@@ -95,6 +97,7 @@ impl PlayerMachine {
         }
         dirty.tracks = true;
         self.state.subs_visible = true;
+        ops.push(self.sub_visibility_op());
         ops
     }
 
@@ -217,7 +220,9 @@ impl PlayerMachine {
             SessionEvent::Height(_) => {}
             SessionEvent::VideoCodec(v) => self.state.video_codec.clone_from(v),
             SessionEvent::Hardware(v) => self.state.hwdec.clone_from(v),
-            SessionEvent::Subtitles(v) => self.state.subs_visible = *v,
+            // While withheld, mpv reports the host's "no", not the user's choice.
+            SessionEvent::Subtitles(v) if !self.subs_withheld => self.state.subs_visible = *v,
+            SessionEvent::Subtitles(_) => {}
             SessionEvent::SubtitleTrack(v) => {
                 if self.state.tracks.is_empty() {
                     if let MediaSourceState::Loaded { dirty, .. } = &mut self.source {
@@ -350,7 +355,6 @@ fn local_subtitle_ops(utf8_path: &str, restore_attachment_policy: bool) -> Vec<M
     if restore_attachment_policy {
         ops.push(MpvOp::RestoreAttachmentPolicy);
     }
-    ops.push(MpvOp::cmd_async(&["set", "sub-visibility", "yes"]));
     ops
 }
 
