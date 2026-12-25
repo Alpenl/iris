@@ -350,8 +350,25 @@ struct ActiveProgressFlush {
     publication: Arc<Mutex<Option<ProgressFlushOutcome>>>,
 }
 
+/// A paused sample belongs to one playable item, even when a plugin resolves
+/// a different child under the same catalog entry. Only an observed removal
+/// of watch data invalidates it. A favorite-only edit is not a reset.
+#[derive(Debug)]
+struct PlaybackRecord {
+    key: String,
+    state: SampleState,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SampleState {
+    FirstPlay,
+    Recorded,
+    Cleared,
+}
+
 #[derive(Debug)]
 struct RecordsStore {
+    playback: Option<PlaybackRecord>,
     records: Records,
     /// O(1) lookup mirror of `records` for zero-alloc `is_favorite` / `progress_ratio` / `resume`.
     fast: HashMap<String, Record>,
@@ -365,6 +382,7 @@ struct RecordsStore {
 impl Default for RecordsStore {
     fn default() -> Self {
         Self {
+            playback: None,
             records: Records::new(),
             fast: HashMap::new(),
             edits: BTreeMap::new(),
@@ -381,21 +399,44 @@ impl RecordsStore {
         self.refresh || (!self.write_guard.is_blocked() && !self.edits.is_empty())
     }
 
+    // Only committed snapshots can invalidate a paused sample. An unreadable
+    // file gives us no information about whether the user cleared progress.
+    fn observe_playback(&mut self) {
+        let Some(sample) = &mut self.playback else {
+            return;
+        };
+        if self.write_guard.is_blocked() || sample.state == SampleState::Cleared {
+            return;
+        }
+        if self
+            .fast
+            .get(&sample.key)
+            .is_some_and(|r| r.position > 0. || r.duration > 0.)
+        {
+            sample.state = SampleState::Recorded;
+        } else if sample.state == SampleState::Recorded {
+            sample.state = SampleState::Cleared;
+        }
+    }
+
     fn rebuild_fast(&mut self) {
         self.fast.clear();
         self.fast.reserve(self.records.len());
         for (k, &v) in &self.records {
             self.fast.insert(k.clone(), v);
         }
+        self.observe_playback();
     }
 
     fn set(&mut self, key: String, record: Record) {
         self.fast.insert(key.clone(), record);
         self.records.insert(key, record);
+        self.observe_playback();
     }
 
     fn remove(&mut self, key: &str) -> Option<Record> {
         self.fast.remove(key);
+        self.observe_playback();
         self.records.remove(key)
     }
 
@@ -558,6 +599,8 @@ impl Store {
                 &mut self.records.next_flush_id,
                 &mut imported.records.next_flush_id,
             );
+            imported.records.playback = self.records.playback.take();
+            imported.records.observe_playback();
             self.records = imported.records;
         }
         if recent {
@@ -917,9 +960,9 @@ impl Store {
         // A read-only profile can still supply a valid snapshot even when its
         // canonical rewrite fails. Never publish a failed prune or reset.
         if write.is_ok() || (self.records.refresh && matches!(op, RecordSync::Save)) {
+            self.records.write_guard.clear();
             self.records.records = records;
             self.records.rebuild_fast();
-            self.records.write_guard.clear();
         }
         write?;
         self.records.clear_in_flight();
@@ -1051,6 +1094,27 @@ impl Store {
         self.resume(&MediaUri::from(path))
     }
 
+    /// Bind the resolved playable identity once per newly opened item.
+    pub fn bind_playback_record(&mut self, uri: Option<&MediaUri>) {
+        self.records.playback =
+            uri.filter(|uri| uri.may_share_identity())
+                .map(|uri| PlaybackRecord {
+                    key: uri.to_uri_string(),
+                    state: SampleState::FirstPlay,
+                });
+        self.records.observe_playback();
+    }
+
+    /// An intentional seek, resume, step or a new EOF supersedes a cached paused sample.
+    pub fn playback_advanced(&mut self) {
+        if let Some(sample) = &mut self.records.playback
+            && sample.state == SampleState::Cleared
+        {
+            sample.state = SampleState::FirstPlay;
+            self.records.observe_playback();
+        }
+    }
+
     /// This window's current media stays private through stop, shutdown and plugin
     /// handoff, until another media open succeeds outside privacy mode.
     pub fn suppress_playback_progress(&mut self, suppress: bool) {
@@ -1072,7 +1136,14 @@ impl Store {
             return false;
         }
         let key = uri.to_uri_string();
-        if key.is_empty() || key.len() > MAX_RECORD_KEY {
+        if key.is_empty()
+            || key.len() > MAX_RECORD_KEY
+            || self
+                .records
+                .playback
+                .as_ref()
+                .is_some_and(|sample| sample.state == SampleState::Cleared && sample.key == key)
+        {
             return false;
         }
         let previous = self.records.fast.get(&key).copied();

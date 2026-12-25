@@ -338,6 +338,21 @@ impl CatalogController {
         let _ = self.save_queue_if_allowed(privacy_mode);
     }
 
+    pub(crate) fn bind_playback_record(
+        &mut self,
+        plugins: &PluginController,
+        uri: Option<MediaUri>,
+    ) {
+        self.store.bind_playback_record(
+            uri.and_then(|uri| plugins.playback_record_uri(uri))
+                .as_ref(),
+        );
+    }
+
+    pub(crate) fn playback_advanced(&mut self) {
+        self.store.playback_advanced();
+    }
+
     /// Bind privacy when the session accepts a new item. The user's setting can
     /// change before Loaded arrives and a variant switch keeps the same item.
     pub(crate) fn bind_media_privacy(&mut self, private: bool) {

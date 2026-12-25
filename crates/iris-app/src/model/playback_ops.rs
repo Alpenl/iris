@@ -1278,7 +1278,7 @@ impl<S: SessionPort> AppModel<S> {
                 && (was_playing || step.is_step())
                 && self.playback.session().state().seek_status == SeekStatus::Settled)
         {
-            self.plugins.set_player_progress_cleared(false);
+            self.catalog.playback_advanced();
         }
         if step.is_step() {
             if report.changes.seeked || advanced_frame {

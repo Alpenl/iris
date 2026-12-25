@@ -307,6 +307,26 @@ fn progress_pending_before_another_instances_reset_does_not_undo_it() {
 }
 
 #[test]
+fn a_paused_sample_stays_retired_across_import_and_later_sibling_progress() {
+    let dir = TestDir::new("store-playback-import");
+    let episode = MediaUri::parse("iris-plugin://iris.webdav/home/episode");
+    let mut store = Store::load_from_dir(dir.path());
+    store.bind_playback_record(Some(&episode));
+    assert!(store.remember(&episode, 30., 100., false));
+    store.save();
+    let mut sibling = Store::load_from_dir(dir.path());
+    assert!(sibling.reset_progress(&episode).unwrap());
+    store.reload_imported_history(dir.path(), true, false);
+    assert!(sibling.remember(&episode, 55., 100., false));
+    sibling.save();
+    store.refresh_from_disk();
+    assert!(!store.remember(&episode, 30., 100., false));
+    assert_eq!(store.resume(&episode), 55.);
+    store.playback_advanced();
+    assert!(store.remember(&episode, 30., 100., false));
+}
+
+#[test]
 fn unified_store_roundtrips_local_and_plugin_tsvs() {
     let dir = TestDir::new("store-unified");
 
