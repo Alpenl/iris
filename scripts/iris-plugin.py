@@ -33,7 +33,7 @@ ROOT = SCRIPT_DIR.parent
 
 PROTOCOL_VERSION = 2
 ABI_VERSION = 2
-PLUGIN_API_VERSION = "0.1.4"
+PLUGIN_API_VERSION = "0.1.5"
 SDK_CRATE_VERSION = "0.4.0"
 MESSAGE_LIMIT = 64 * 1024
 WASM_LIMIT = 16 * 1024 * 1024
@@ -61,6 +61,7 @@ KNOWN_CAPABILITIES = frozenset({
     "ui_dock_panel",
     "ui_text_changes",
     "insert_video_frame", "read_subtitle_cue", "transcribe_audio",
+    "read_media_audio",
     "ui_status",
     "ui_overlay",
     "ui_toolbar",
@@ -384,6 +385,10 @@ def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
             or (text and not dock and "ui_sidebar" not in permissions)
             or ((dock or text) and (not entry or not compatible_api("0.1.4", manifest["api_version"])))):
         raise ValueError("invalid panel permissions, subscriptions, entry or API version")
+    if "read_media_audio" in permissions and (
+            not entry or "read_state" not in permissions
+            or not compatible_api("0.1.5", manifest["api_version"])):
+        raise ValueError("read_media_audio requires API 0.1.5, a Wasm entry and read_state")
     seen = set()
     for panel in panels:
         key, title = panel.get("id"), panel.get("title")

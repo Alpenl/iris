@@ -254,6 +254,9 @@ pub const fn capability_label(locale: UiLocale, cap: Capability) -> &'static str
             "确认后向指定服务发送音频转写",
             "Send audio to a confirmed transcription service",
         ),
+        Capability::ReadMediaAudio => {
+            locale.pick("读取当前影片的声音", "Read audio from the current video")
+        }
         Capability::UiTextChanges => {
             locale.pick("自动接收编辑中的文本", "Receive text while you type")
         }

@@ -538,6 +538,15 @@ class IrisPluginCliTests(unittest.TestCase):
             with self.subTest(patch=patch), self.assertRaises(ValueError):
                 iris_plugin.validate_manifest(notes | patch)
 
+    def test_media_audio_requires_api_entry_and_state(self):
+        notes = json.loads((SCRIPT_DIR.parent / "examples/plugins/notes/plugin.json").read_bytes())
+        manifest = notes | {"permissions": ["ui_dock_panel", "read_state", "read_media_audio", "net_http"]}
+        iris_plugin.validate_manifest(manifest)
+        for patch in ({"api_version": "0.1.4"},
+                      {"permissions": ["ui_dock_panel", "read_media_audio"]}):
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                iris_plugin.validate_manifest(manifest | patch)
+
     def test_notebook_service_is_bound_to_permission_and_version(self):
         manifest = json.loads((SCRIPT_DIR.parent / "examples/plugins/study/plugin.json").read_bytes())
         panel = manifest["dock_panels"][0]

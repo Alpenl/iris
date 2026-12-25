@@ -159,7 +159,7 @@ crates/
 ├── iris-updater/          客户端自动更新（只依赖 iris-base）：Ed25519 签名清单校验、
 │                          流式 SHA-256 下载暂存与跨平台原地替换
 │  # 插件接口与官方插件
-├── iris-api/              宿主与插件共用的协议（protocol 2 / ABI 2，源码接口 0.1.4，仅依赖 serde）
+├── iris-api/              宿主与插件共用的协议（protocol 2 / ABI 2，源码接口 0.1.5，仅依赖 serde）
 ├── iris-plugin-sdk/       Wasm 插件开发 SDK（API 0.1 系列）
 ├── iris-plugin-webdav/    官方 WebDAV 数据源插件（iris.webdav，独立版本 0.1.5）
 └── iris-plugin-guides/    官方构图辅助线插件（iris.guides，独立版本 0.1.3）

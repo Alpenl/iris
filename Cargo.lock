@@ -2439,7 +2439,7 @@ version = "0.0.61"
 
 [[package]]
 name = "iris-plugin-guides"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "iris-plugin-sdk",
 ]
@@ -2492,7 +2492,7 @@ dependencies = [
 
 [[package]]
 name = "iris-plugin-webdav"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

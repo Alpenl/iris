@@ -5,6 +5,7 @@ All notable changes to Iris are documented in this file.
 ## [Unreleased]
 
 - Expand a notebook panel over the whole window. The video moves into a left column with its subtitle as text below, audio shows only its name and subtitle, and the sidebar button folds the column. Opening a notebook with nothing playing starts expanded.
+- Plugins can ask for a separate permission to read audio from the current local video, in segments of up to 15 seconds. Reading stops when the video or audio track changes and is unavailable in privacy mode. The host supports manifest API 0.1.5.
 
 ## [v0.0.61] — 2026-12-25
 

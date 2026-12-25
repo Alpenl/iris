@@ -29,6 +29,8 @@ pub enum Capability {
     InsertVideoFrame,
     ReadSubtitleCue,
     TranscribeAudio,
+    /// Read bounded PCM segments of the current local file's selected audio track.
+    ReadMediaAudio,
     UiStatus,
     UiOverlay,
     UiToolbar,
@@ -172,6 +174,9 @@ impl Manifest {
     }
     /// Dock panels, documents and media notes.
     pub fn supports_documents(&self) -> bool {
+        self.requires_api_at_least(4)
+    }
+    fn requires_api_at_least(&self, patch: u64) -> bool {
         self.api_version
             .as_deref()
             .and_then(crate::ApiVersion::parse)
@@ -179,7 +184,7 @@ impl Manifest {
                 v >= crate::ApiVersion {
                     major: 0,
                     minor: 1,
-                    patch: 4,
+                    patch,
                 }
             })
     }
@@ -297,6 +302,13 @@ impl Manifest {
                     })))
         {
             return Err("media notes require API 0.1.4, panel, read_state and no raw network");
+        }
+        if self.permissions.contains(&Capability::ReadMediaAudio)
+            && (!self.requires_api_at_least(5)
+                || self.entry.is_none()
+                || !self.permissions.contains(&Capability::ReadState))
+        {
+            return Err("read_media_audio requires API 0.1.5, a Wasm entry and read_state");
         }
         let mut panel_ids = std::collections::BTreeSet::new();
         for panel in &self.dock_panels {

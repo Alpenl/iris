@@ -18,7 +18,8 @@ use iris_api::{
     ToolbarButton, UiThemeSpec, WorkbenchSpec,
 };
 use iris_core::catalog::{QueueOrder, SidebarMode};
-use iris_core::player::AspectMode;
+use iris_core::player::{AspectMode, TrackKind};
+use iris_core::settings::Settings;
 use iris_core::store::Store;
 use iris_plugin_host::{OriginSummary, OverlayFrame, ReviewSummary, ValidatedWorkbenchBundle};
 
@@ -67,6 +68,17 @@ impl<'a> PluginMediaSource<'a> {
             removable: desc.removable,
         }
     }
+}
+
+/// Audio stays unreadable in privacy mode, for private media and for external tracks.
+pub(super) fn readable_audio_track<P: SessionPort>(player: &P, settings: &Settings) -> Option<i64> {
+    if settings.privacy_mode || !player.may_share_current_identity() {
+        return None;
+    }
+    player
+        .selected_track(TrackKind::Audio)
+        .filter(|track| !track.external)
+        .map(|track| track.id)
 }
 
 impl PluginController {
@@ -630,9 +642,10 @@ impl PluginController {
         snap
     }
 
-    pub fn bind_current_file<P: SessionPort>(&self, player: &P) {
+    pub fn bind_current_file<P: SessionPort>(&self, player: &P, settings: &Settings) {
         let path = player.current().map(std::path::Path::to_owned);
-        self.window.set_current_local_file(path);
+        let track = readable_audio_track(player, settings);
+        self.window.set_current_local_file(path, track);
     }
 
     pub fn precheck_capability(

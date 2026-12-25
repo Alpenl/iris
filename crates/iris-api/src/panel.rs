@@ -231,6 +231,29 @@ mod tests {
         }
     }
     #[test]
+    fn media_audio_requires_its_api_version_entry_and_state() {
+        let base = json!({"id":"demo.test","name":"Test","version":"1","entry":"plugin.wasm","api_version":"0.1.5","protocol":2,"abi":2,
+ "permissions":["read_state","read_media_audio","net_http"]});
+        assert!(
+            from_value::<Manifest>(base.clone())
+                .unwrap()
+                .validate()
+                .is_ok()
+        );
+        for (key, value) in [
+            ("api_version", json!("0.1.4")),
+            ("entry", json!(null)),
+            ("permissions", json!(["read_media_audio"])),
+        ] {
+            let mut bad = base.clone();
+            bad[key] = value;
+            assert!(
+                from_value::<Manifest>(bad).unwrap().validate().is_err(),
+                "{key}"
+            );
+        }
+    }
+    #[test]
     fn strict_edits_and_document_modes() {
         let area = json!({"kind":"document","id":"body","label":"Body","content":{"kind":"editor","document_id":"a"}});
         let mut wrong = area.clone();

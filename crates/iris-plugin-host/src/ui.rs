@@ -181,13 +181,17 @@ impl WindowSession {
     }
 
     /// Synchronizes the currently playing local file path across attached `FileExecutor`s.
-    pub fn set_current_local_file(&self, path: Option<PathBuf>) {
+    /// `audio_track` is the selected embedded track that plugins may read, if any.
+    pub fn set_current_local_file(&self, path: Option<PathBuf>, audio_track: Option<i64>) {
         let media = self.generation().media;
         for info in self.list() {
             if let Ok(access) = self.client.access(&info.id) {
-                let _ = access
-                    .files
-                    .set_current_path(media, access.generation, path.clone());
+                let _ = access.files.set_current_path(
+                    media,
+                    access.generation,
+                    path.clone(),
+                    audio_track,
+                );
             }
         }
     }

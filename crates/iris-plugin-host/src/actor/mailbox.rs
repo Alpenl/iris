@@ -35,6 +35,7 @@ pub(super) fn is_context_scoped_task(role: Role, task: &Task) -> bool {
         && matches!(
             task,
             Task::OriginLookup { .. }
+                | Task::ReadMediaAudio { .. }
                 | Task::HttpStart { .. }
                 | Task::HttpRead { .. }
                 | Task::HttpWriteSelection { .. }

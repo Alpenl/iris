@@ -401,6 +401,23 @@ pub fn hash_current_media(
     host.submit(&Task::HashCurrentMedia { media, algorithm })
 }
 
+/// Reads up to [`iris_api::v2::task::MEDIA_AUDIO_MAX_MS`] of the current local file as
+/// 16 kHz mono s16le PCM. Completes with [`iris_api::v2::task_result::ReadResult`].
+pub fn read_media_audio(
+    host: &mut impl Host,
+    media: Id,
+    track: i64,
+    start_ms: u64,
+    duration_ms: u32,
+) -> Result<Id, ErrorCode> {
+    host.submit(&Task::ReadMediaAudio {
+        media,
+        track,
+        start_ms: WireU64(start_ms),
+        duration_ms,
+    })
+}
+
 /// Like [`crate::client::completed`], but preserves any host-supplied diagnostic
 /// message from [`TaskError`].
 pub fn completed_with_message<T: DeserializeOwned>(
@@ -497,7 +514,8 @@ mod tests {
         let _ =
             super::hash_current_media(&mut host, Id(8), iris_api::v2::task::FileHash::FullSha256)
                 .unwrap();
-        assert_eq!(host.tasks.len(), 19);
+        let _ = super::read_media_audio(&mut host, Id(8), 1, 0, 15_000).unwrap();
+        assert_eq!(host.tasks.len(), 20);
         assert!(
             host.blobs.is_empty(),
             "http_post_json must close its temporary body blob"

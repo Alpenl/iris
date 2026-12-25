@@ -1,6 +1,11 @@
 use super::{Capability, Id, WireU64};
 use serde::{Deserialize, Serialize};
 
+/// Longest segment accepted by [`Task::ReadMediaAudio`].
+pub const MEDIA_AUDIO_MAX_MS: u32 = 15_000;
+/// Sample rate of the PCM returned by [`Task::ReadMediaAudio`].
+pub const MEDIA_AUDIO_SAMPLE_RATE: u32 = 16_000;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Task {
@@ -97,6 +102,18 @@ pub enum Task {
         media: Id,
         algorithm: FileHash,
     },
+    /// Decodes a segment of the current local file as 16 kHz mono s16le PCM and
+    /// completes with a [`super::task_result::ReadResult`]. `track` must be the
+    /// selected embedded audio track. Seeking does not interrupt the read; changing
+    /// media or track, or entering privacy mode, fails it with `StaleHandle`. Without a
+    /// readable track it fails with `BadState`, and starting past the end with `IoError`.
+    ReadMediaAudio {
+        media: Id,
+        track: i64,
+        start_ms: WireU64,
+        /// 1 to [`MEDIA_AUDIO_MAX_MS`].
+        duration_ms: u32,
+    },
     ArtifactRead {
         handle: Id,
         offset: WireU64,
@@ -132,6 +149,7 @@ impl Task {
             }
             Self::BeginAuth { .. } | Self::OpenAuth { .. } => Capability::UiModal,
             Self::HashCurrentMedia { .. } => Capability::ReadState,
+            Self::ReadMediaAudio { .. } => Capability::ReadMediaAudio,
             Self::ArtifactRead { .. } | Self::ArtifactBegin { .. } | Self::ArtifactWrite { .. } => {
                 Capability::MediaEnhance
             }
@@ -227,6 +245,17 @@ mod tests {
         assert!(task.authorized(&BTreeSet::from([Capability::NetWs])));
         assert!(task.authorized(&BTreeSet::from([Capability::NetTcp])));
         assert!(!task.authorized(&BTreeSet::from([Capability::UiModal])));
+        assert!(!task.allowed_in_stream());
+    }
+
+    #[test]
+    fn media_audio_needs_its_own_grant_and_stays_out_of_streams() {
+        let task: Task = serde_json::from_str(
+            r#"{"operation":"read_media_audio","media":"1","track":2,"start_ms":"0","duration_ms":500}"#,
+        )
+        .unwrap();
+        assert!(!task.authorized(&BTreeSet::from([Capability::ReadState])));
+        assert!(task.authorized(&BTreeSet::from([Capability::ReadMediaAudio])));
         assert!(!task.allowed_in_stream());
     }
 

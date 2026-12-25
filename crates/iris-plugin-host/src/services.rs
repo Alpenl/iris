@@ -277,6 +277,7 @@ impl Executor for ControlServices {
                 network.prepare(task, blobs, context)
             }
             Task::HashCurrentMedia { .. }
+            | Task::ReadMediaAudio { .. }
             | Task::ArtifactBegin { .. }
             | Task::ArtifactWrite { .. }
             | Task::ArtifactRead { .. } => {
