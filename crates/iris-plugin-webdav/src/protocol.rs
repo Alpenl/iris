@@ -85,14 +85,14 @@ pub(super) struct WebDavListResult {
 
 impl WebDavListResult {
     pub(super) fn matching_subtitles(&self, video_name: &str) -> Vec<&WebDavSubtitle> {
-        fn stem(name: &str) -> Option<String> {
-            Some(Path::new(name).file_stem()?.to_str()?.to_lowercase())
+        fn stem(name: &str) -> Option<&str> {
+            Path::new(name).file_stem()?.to_str()
         }
 
         if self.subtitles.is_empty() {
             return Vec::new();
         }
-        let Some(selected) = stem(video_name) else {
+        let Some(selected) = stem(video_name).map(str::to_lowercase) else {
             return Vec::new();
         };
         // Match against the whole directory, before search or paging. Containers
@@ -102,20 +102,23 @@ impl WebDavListResult {
             .iter()
             .filter(|entry| entry.kind == Kind::Video)
             .filter_map(|entry| stem(&entry.name))
+            .map(str::to_lowercase)
             .collect();
         self.subtitles
             .iter()
             .filter(|sub| {
-                let Some(name) = stem(&sub.name) else {
+                let Some(mut candidate) = stem(&sub.name) else {
                     return false;
                 };
-                if !name.starts_with(&selected) {
-                    return false;
-                }
-                let mut candidate = name.as_str();
+                // Lowercase each complete candidate, just as for a video stem.
+                // In Greek, appending ".en" changes the lowercase form of a final Σ.
                 loop {
-                    if videos.contains(candidate) {
-                        return candidate == selected;
+                    let key = candidate.to_lowercase();
+                    if videos.contains(&key) {
+                        return key == selected;
+                    }
+                    if key.len() <= selected.len() {
+                        return false;
                     }
                     let Some((prefix, _)) = candidate.rsplit_once(['.', '_', '-', ' ']) else {
                         return false;

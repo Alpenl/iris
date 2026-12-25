@@ -272,6 +272,26 @@ fn stale_instances_merge_fields_and_never_restore_unrelated_deletes() {
 }
 
 #[test]
+fn removing_a_favorite_without_progress_preserves_a_siblings_first_play() {
+    let dir = TestDir::new("store-first-play-unfavorite");
+    let clip = MediaUri::parse("episode.mkv");
+    let mut sibling = Store::load_from_dir(dir.path());
+    assert!(sibling.toggle_favorite(&clip));
+    let mut player = Store::load_from_dir(dir.path());
+    assert!(player.remember(&clip, 25., 100., false));
+    let queued = player.prepare_progress_flush().unwrap();
+    assert!(sibling.remove_favorite(&clip));
+
+    player.refresh_from_disk();
+    let receipt = queued.run();
+    assert_eq!(receipt.outcome, super::ProgressFlushOutcome::Cancelled);
+    player.finish_progress_flush(receipt);
+    let reopened = Store::load_from_dir(dir.path());
+    assert!(!reopened.is_favorite(&clip));
+    assert_eq!(reopened.resume(&clip), 25.);
+}
+
+#[test]
 fn progress_pending_before_another_instances_reset_does_not_undo_it() {
     let dir = TestDir::new("store-pending-reset");
     let x = MediaUri::parse("episode.mkv");
@@ -572,6 +592,31 @@ fn in_flight_progress_flush_never_resurrects_first_play_progress_after_reset_or_
     assert_eq!(store.resume(&first_play), 0.);
     assert!(!store.has_in_flight_flush());
     assert!(Store::load_from_dir(dir.path()).records().is_empty());
+}
+
+#[test]
+fn sibling_clear_before_first_play_receipt_survives_refresh_and_shutdown() {
+    let dir = TestDir::new("store-clear-before-receipt");
+    let clip = MediaUri::parse("first-play.mkv");
+    let other = MediaUri::parse("other.mkv");
+    let mut player = Store::load_from_dir(dir.path());
+    let mut sibling = Store::load_from_dir(dir.path());
+    assert!(player.remember(&clip, 25., 100., false));
+    let receipt = player.prepare_progress_flush().unwrap().run();
+    assert!(receipt.is_committed());
+    assert!(player.remember(&clip, 30., 100., false));
+    assert!(player.remember(&other, 40., 100., false));
+
+    // The worker has released records.lock but the UI has not handled its
+    // receipt yet. A sibling clears progress and broadcasts a store refresh.
+    assert_eq!(sibling.clear_progress().unwrap(), 1);
+    player.refresh_from_disk();
+    assert_eq!(player.resume(&clip), 0.);
+    player.finish_progress_flush(receipt);
+    player.save_on_shutdown();
+    let reopened = Store::load_from_dir(dir.path());
+    assert_eq!(reopened.resume(&clip), 0.);
+    assert_eq!(reopened.resume(&other), 40.);
 }
 
 #[test]
@@ -941,7 +986,7 @@ fn prune_missing_local_records_prunes_missing_and_preserves_existing_and_network
     assert!(store.remember(&unc_share, 40.0, 120.0, false));
     store.save();
 
-    let pruned = store.prune_missing_local_records();
+    let pruned = store.prune_missing_local_records().unwrap();
     assert_eq!(pruned, 1);
     assert!(!store.records().contains_key(&gone_uri.to_uri_string()));
     assert!(!store.recent().contains(&gone_uri));
@@ -957,6 +1002,148 @@ fn prune_missing_local_records_prunes_missing_and_preserves_existing_and_network
     assert!(reloaded.recent().contains(&live_uri));
     assert!(reloaded.recent().contains(&unc_share));
     assert!(reloaded.recent().contains(&remote_http));
+}
+
+#[test]
+fn pruning_a_missing_recent_item_removes_progress_saved_by_a_sibling() {
+    let dir = TestDir::new("store-prune-sibling-progress");
+    let path = dir.join("movie.mp4");
+    std::fs::write(&path, b"ok").unwrap();
+    let clip = MediaUri::from(path.as_path());
+    let mut player = Store::load_from_dir(dir.path());
+    player.push_recent(&clip);
+    let mut sibling = Store::load_from_dir(dir.path());
+    assert!(player.remember(&clip, 20., 100., false));
+    let receipt = player.prepare_progress_flush().unwrap().run();
+    assert!(receipt.is_committed());
+    player.finish_progress_flush(receipt);
+
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(sibling.prune_missing_local_records().unwrap(), 1);
+    let disk = Store::load_from_dir(dir.path());
+    assert!(disk.records().is_empty());
+    assert!(disk.recent().is_empty());
+}
+
+#[test]
+fn prune_rejects_an_empty_snapshot_after_a_failed_load_until_refresh() {
+    for file in ["records.tsv", "recent.tsv"] {
+        let dir = TestDir::new("store-prune-failed-load");
+        let path = dir.join(file);
+        std::fs::write(&path, b"not-hex\n").unwrap();
+        let mut store = Store::load_from_dir(dir.path());
+        assert!(store.records().is_empty());
+        assert!(store.recent().is_empty());
+        assert!(store.prune_missing_local_records().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"not-hex\n");
+
+        std::fs::write(&path, b"").unwrap();
+        store.refresh_from_disk();
+        assert_eq!(store.prune_missing_local_records().unwrap(), 0);
+    }
+}
+
+#[test]
+fn prune_rejects_unread_history_when_the_lock_cannot_open() {
+    let dir = TestDir::new("store-prune-lock-open");
+    let lock = dir.join("records.lock");
+    std::fs::create_dir(&lock).unwrap();
+    let clip = MediaUri::from(dir.join("missing.mp4").as_path());
+    let key = hex_str(&clip.to_uri_string());
+    let records = format!("{key}\t1\t15.000\t100.000\n");
+    let recent = format!("{key}\n");
+    std::fs::write(dir.join("records.tsv"), &records).unwrap();
+    std::fs::write(dir.join("recent.tsv"), &recent).unwrap();
+
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(store.is_records_write_blocked());
+    assert!(store.is_recent_write_blocked());
+    assert!(store.prune_missing_local_records().is_err());
+
+    std::fs::remove_dir(lock).unwrap();
+    store.save();
+    assert_eq!(store.resume(&clip), 15.);
+    assert!(store.recent().contains(&clip));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("records.tsv")).unwrap(),
+        records
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("recent.tsv")).unwrap(),
+        recent
+    );
+    assert_eq!(store.prune_missing_local_records().unwrap(), 1);
+}
+
+#[test]
+fn prune_rejects_corrupt_recent_without_queuing_a_later_removal() {
+    let dir = TestDir::new("store-prune-recent-corrupt");
+    let path = dir.join("movie.mp4");
+    let clip = MediaUri::from(path.as_path());
+    let mut stale = Store::load_from_dir(dir.path());
+    stale.push_recent(&clip);
+    let recent = dir.join("recent.tsv");
+    let saved = std::fs::read(&recent).unwrap();
+    std::fs::write(&recent, b"not-hex\n").unwrap();
+    assert!(stale.prune_missing_local_records().is_err());
+    assert_eq!(std::fs::read(&recent).unwrap(), b"not-hex\n");
+
+    std::fs::write(path, b"restored").unwrap();
+    std::fs::write(&recent, saved).unwrap();
+    stale.refresh_from_disk();
+    stale.save_on_shutdown();
+    assert!(Store::load_from_dir(dir.path()).recent().contains(&clip));
+}
+
+#[test]
+fn failed_prune_never_erases_a_reopened_file_on_shutdown() {
+    let dir = TestDir::new("store-prune-locked");
+    let path = dir.join("movie.mp4");
+    let clip = MediaUri::from(path.as_path());
+    let mut stale = Store::load_from_dir(dir.path());
+    assert!(stale.toggle_favorite(&clip));
+    stale.push_recent(&clip);
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    assert_eq!(
+        stale.prune_missing_local_records().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(stale.is_favorite(&clip));
+    drop(lock);
+
+    std::fs::write(path, b"ok").unwrap();
+    let mut player = Store::load_from_dir(dir.path());
+    assert!(player.remember(&clip, 30., 100., false));
+    player.push_recent(&clip);
+    stale.save_on_shutdown();
+    let disk = Store::load_from_dir(dir.path());
+    assert!(disk.is_favorite(&clip));
+    assert_eq!(disk.resume(&clip), 30.);
+    assert!(disk.recent().contains(&clip));
+}
+
+#[test]
+fn pruning_a_missing_file_supersedes_a_committed_progress_receipt() {
+    let dir = TestDir::new("store-prune-before-receipt");
+    let path = dir.join("movie.mp4");
+    std::fs::write(&path, b"ok").unwrap();
+    let clip = MediaUri::from(path.as_path());
+    let mut player = Store::load_from_dir(dir.path());
+    player.push_recent(&clip);
+    assert!(player.remember(&clip, 20., 100., false));
+    let receipt = player.prepare_progress_flush().unwrap().run();
+    assert!(receipt.is_committed());
+
+    let mut sibling = Store::load_from_dir(dir.path());
+    assert!(sibling.remember(&clip, 30., 100., false));
+    sibling.save();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(player.prune_missing_local_records().unwrap(), 1);
+    player.finish_progress_flush(receipt);
+    assert!(player.records().is_empty());
+    let disk = Store::load_from_dir(dir.path());
+    assert!(disk.records().is_empty());
+    assert!(disk.recent().is_empty());
 }
 
 #[test]
@@ -1167,7 +1354,7 @@ fn overlapping_aborted_flush_receipt_cannot_steal_new_flush_or_drop_edits() {
     assert!(!store.is_records_write_blocked());
     assert!(store.has_in_flight_flush());
 
-    // Flush #2 sees flush #1's disk write (30.0) in `prior_in_flight` and commits EOF completion cleanly.
+    // Flush #2 uses flush #1's committed position (30.0) and saves EOF completion cleanly.
     let receipt2 = flush2.run();
     assert!(receipt2.is_committed());
     store.finish_progress_flush(receipt2);
@@ -1232,7 +1419,7 @@ fn clear_progress_aborts_in_flight_before_locking_and_in_memory_clear_drops_in_f
     assert!(!store.has_in_flight_flush());
     assert!(Store::load_from_dir(dir.path()).records().is_empty());
 
-    // In-memory clear path (`target_dir() == None`) must also clear active/prior in-flight state.
+    // In-memory clear path (`target_dir() == None`) must also clear in-flight state.
     assert!(store.remember(&clip, 30., 100., false));
     let flush_mem = store.prepare_progress_flush().unwrap();
     assert_eq!(

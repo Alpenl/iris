@@ -436,25 +436,12 @@ impl Client {
                         false
                     }
                 }
-                Notice::Page {
-                    binding,
-                    generation: g,
-                    page,
-                    ..
-                } => {
-                    binding.is_live()
-                        && g.context == generation.context
-                        && state
-                            .requests
-                            .target(&binding.installed.installation_id, page.view)
-                            .is_ok()
-                }
-                Notice::Playback {
-                    binding,
-                    generation: g,
-                    ticket,
-                    ..
-                } => binding.is_live() && *g == generation && !ticket.cancel.is_cancelled(),
+                Notice::Page { generation: g, .. } if g.context != generation.context => false,
+                Notice::Playback { generation: g, .. } if *g != generation => false,
+                Notice::Page { .. } | Notice::Playback { .. } => notice
+                    .check_source_reply(&mut state.requests, |binding| {
+                        (!binding.is_live()).then_some(ErrorCode::Cancelled)
+                    }),
                 Notice::Browser {
                     binding,
                     generation: g,

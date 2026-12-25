@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::bounded_json;
+use crate::profile_restore::StoreWriteLock;
 use crate::{fs_util, media_uri::MediaUri};
 
 use super::{
@@ -30,6 +31,18 @@ impl AnnotationTarget {
         Self { directory }
     }
 
+    fn lock(&self) -> Result<StoreWriteLock, AnnotationError> {
+        fs_util::lock_file(&self.directory.join("annotations.lock"))
+            .map(StoreWriteLock)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::WouldBlock {
+                    AnnotationError::Backpressure
+                } else {
+                    AnnotationError::Io
+                }
+            })
+    }
+
     /// Background-only. The file lock serializes merge/commit and revision
     /// allocation; cancellation is checked immediately before atomic publication.
     /// After publication a cancellation does not undo the user's stored edit.
@@ -43,13 +56,7 @@ impl AnnotationTarget {
         let _scratch = reserve_bytes(owner, 64 << 20)?;
         check()?;
         std::fs::create_dir_all(&self.directory).map_err(|_| AnnotationError::Io)?;
-        let _lock = fs_util::lock_file(&self.directory.join("annotations.lock")).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::WouldBlock {
-                AnnotationError::Backpressure
-            } else {
-                AnnotationError::Io
-            }
-        })?;
+        let _lock = self.lock()?;
         let path = self.directory.join("annotations.json");
         // Errors while reading the canonical file describe on-disk corruption
         // or an unreadable replacement. Keep those distinct from validation of
@@ -174,6 +181,29 @@ mod tests {
     use std::cell::Cell;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_sees_committed_rating_while_a_duplicate_lock_descriptor_survives() {
+        let dir = TestDir::new("annotation-lock-duplicate");
+        let target = AnnotationTarget::new(dir.path().to_owned());
+        let writer = target.lock().unwrap();
+        // Hold the same open file description across transaction end, as a
+        // concurrent child launch can do until it processes close-on-exec.
+        let inherited = writer.0.try_clone().unwrap();
+        std::fs::write(
+            dir.join("annotations.json"),
+            br#"{"https://example.org/video":{"rating":4}}"#,
+        )
+        .unwrap();
+        assert!(!AnnotationStore::load(dir.path()).loaded);
+        drop(writer);
+
+        let store = AnnotationStore::load(dir.path());
+        let uri = MediaUri::parse("https://example.org/video");
+        assert_eq!(store.get(&uri).map(|value| value.rating), Some(4));
+        drop(inherited);
+    }
 
     #[test]
     fn guarded_photo_edits_preserve_other_fields_and_reject_stale_undo() {

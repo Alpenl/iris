@@ -1146,8 +1146,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let disposable_profile =
-            || platform::is_disposable_devtools_profile(|key| std::env::var_os(key).is_some());
+        let disposable_profile = || platform::is_disposable_devtools_profile(std::env::var_os);
         match cmd {
             "panel-state" if disposable_profile() => self.debug_panels(),
             "panel-page" if disposable_profile() => self.debug_page_action(arg, cx),

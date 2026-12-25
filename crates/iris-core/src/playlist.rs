@@ -201,11 +201,7 @@ pub fn parse_local_playlist(
             continue;
         }
 
-        let Some(resolved) = resolve_local_entry_path(line, base_dir) else {
-            skipped_count += 1;
-            continue;
-        };
-        let Some(kind) = library::kind_of(&resolved) else {
+        let Some((resolved, kind)) = resolve_local_entry(line, base_dir) else {
             skipped_count += 1;
             continue;
         };
@@ -255,12 +251,13 @@ pub fn serialize_m3u8(
     for item in items {
         let location = match &item.uri {
             MediaUri::Local(path) => format_local_export_path(path, base_dir),
-            MediaUri::HttpUrl(raw) if item.uri.may_share_identity() => {
-                validate_stream_url(raw).ok().map(String::from)
-            }
+            MediaUri::HttpUrl(raw) if item.uri.may_share_identity() => validate_stream_url(raw)
+                .ok()
+                .filter(|url| url.as_str().len() <= MAX_ENTRY_LINE_BYTES)
+                .map(String::from),
             _ => None,
         };
-        let Some(location) = location.filter(|line| line.len() <= MAX_ENTRY_LINE_BYTES) else {
+        let Some(location) = location else {
             continue;
         };
         if exported == MAX_PLAYLIST_ENTRIES {
@@ -314,14 +311,16 @@ fn format_local_export_path(path: &Path, base_dir: Option<&Path>) -> Option<Stri
     } else {
         path.to_str()?.to_owned()
     };
-    if text.is_empty()
+    if text.len() > MAX_ENTRY_LINE_BYTES
         || text.ends_with(char::is_whitespace)
         || text.chars().any(is_forbidden_export_char)
-        || has_unc_prefix(&text)
-        || text.contains("://")
     {
         return None;
     }
+    // Directory scans classify symlinks by the link name, but import checks
+    // the resolved target's extension. Validate the emitted line as on import
+    // and keep the link's spelling in the playlist.
+    resolve_local_entry(&text, base_dir.unwrap_or_else(|| Path::new(".")))?;
     Some(text)
 }
 
@@ -332,6 +331,12 @@ fn has_unc_prefix(line: &str) -> bool {
         return line.starts_with("//");
     }
     matches!(line.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..])
+}
+
+fn resolve_local_entry(line: &str, base_dir: &Path) -> Option<(PathBuf, Kind)> {
+    let path = resolve_local_entry_path(line, base_dir)?;
+    let kind = library::kind_of(&path)?;
+    Some((path, kind))
 }
 
 fn resolve_local_entry_path(line: &str, base_dir: &Path) -> Option<PathBuf> {
@@ -824,6 +829,36 @@ mod tests {
         for (entry, item) in parsed.entries.into_iter().zip(items) {
             assert_eq!(entry.into_queue_item().uri, item.uri);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_checks_symlink_targets_without_rewriting_links_or_skipping_offline_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TestDir::new("playlist-symlink");
+        let base = crate::library::safe_resolve_path(dir.path());
+        std::fs::write(base.join("data.bin"), b"data").unwrap();
+        symlink("data.bin", base.join("alias.mp4")).unwrap();
+        let entries = crate::library::scan_local_or_share(&base).entries;
+        assert_eq!(entries.len(), 1);
+        let alias = QueueItem::from_local_entry(&entries[0]);
+        let dest = base.join("mix.m3u8");
+        std::fs::write(&dest, b"keep").unwrap();
+        assert_eq!(super::write_m3u8_file(&[alias], &dest).unwrap(), 0);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
+
+        std::fs::write(base.join("video.mkv"), b"video").unwrap();
+        symlink("video.mkv", base.join("link.mp4")).unwrap();
+        let items = ["link.mp4", "offline.mp4"]
+            .map(|name| QueueItem::new(MediaUri::Local(base.join(name)), name, Kind::Video));
+        assert_eq!(super::write_m3u8_file(&items, &dest).unwrap(), 2);
+        let text = std::fs::read_to_string(&dest).unwrap();
+        assert!(text.contains("\nlink.mp4\n"));
+        assert!(text.contains("\noffline.mp4\n"));
+        let parsed = parse_local_playlist_file(&dest).unwrap();
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.skipped_count, 0);
     }
 
     #[test]

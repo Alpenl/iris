@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::fs_util;
@@ -167,12 +168,6 @@ fn valid_extra_tail(tail: &str) -> bool {
     tail.len() <= MAX_EXTRA_COLUMNS_BYTES && !tail.chars().any(|c| c.is_control() && c != '\t')
 }
 
-fn record_matches_progress(old: Option<Record>, (pos, dur): (f64, f64)) -> bool {
-    old.is_some_and(|record| {
-        (record.position - pos).abs() <= 0.000_501 && (record.duration - dur).abs() <= 0.000_501
-    })
-}
-
 fn tsv_f64_eq(a: f64, b: f64) -> bool {
     if a == b {
         return true;
@@ -192,7 +187,8 @@ fn records_serialize_equal(a: Record, b: Record) -> bool {
 #[derive(Clone, Debug, Default)]
 struct RecordEdit {
     favorite: Option<bool>,
-    progress_before: Option<Option<(f64, f64)>>,
+    // An absent row and a favorite without playback both have zero progress.
+    progress_before: Option<(f64, f64)>,
     progress: Option<(f64, f64)>,
 }
 
@@ -200,7 +196,7 @@ pub struct ProgressFlush {
     flush_id: u64,
     dir: PathBuf,
     edits: BTreeMap<String, RecordEdit>,
-    prior_in_flight: BTreeMap<String, Vec<(f64, f64)>>,
+    publication: Arc<Mutex<Option<ProgressFlushOutcome>>>,
     cancel: CancelToken,
 }
 
@@ -222,7 +218,7 @@ impl ProgressFlushReceipt {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProgressFlushOutcome {
     Committed {
-        conflicts: BTreeMap<String, Option<Record>>,
+        conflicts: Arc<BTreeMap<String, Option<Record>>>,
     },
     Cancelled,
     Retry,
@@ -269,11 +265,7 @@ impl ProgressFlush {
                 continue;
             };
             let old = records.get(key).copied();
-            let matches_prior = self
-                .prior_in_flight
-                .get(key)
-                .is_some_and(|sent| sent.iter().any(|&p| record_matches_progress(old, p)));
-            if !edit.matches_progress(old) && !matches_prior {
+            if !edit.matches_progress(old) {
                 conflicts.insert(key.clone(), old);
                 continue;
             }
@@ -288,19 +280,28 @@ impl ProgressFlush {
             }
         }
         changed |= prune_records(&mut records, &self.edits);
+        // Keep the final cancellation check and publication indivisible to a
+        // superseding flush. A synchronous writer also holds records.lock, so
+        // it always sees the commit before merging a newer disk snapshot.
+        let mut publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
         if self.cancel.is_cancelled() {
             return Ok(ProgressFlushOutcome::Cancelled);
         }
         if changed {
             Store::write_records(&path, &records, &extras)?;
         }
-        Ok(ProgressFlushOutcome::Committed { conflicts })
+        let outcome = ProgressFlushOutcome::Committed {
+            conflicts: Arc::new(conflicts),
+        };
+        *publication = Some(outcome.clone());
+        Ok(outcome)
     }
 }
 
 #[derive(Clone, Copy)]
 enum RecordSync<'a> {
     Save,
+    Prune(&'a [MediaUri]),
     Reset(&'a str),
     ClearAll,
 }
@@ -308,7 +309,7 @@ enum RecordSync<'a> {
 impl RecordSync<'_> {
     fn clears(self, key: &str) -> bool {
         match self {
-            Self::Save => false,
+            Self::Save | Self::Prune(_) => false,
             Self::Reset(target) => key == target,
             Self::ClearAll => true,
         }
@@ -316,7 +317,7 @@ impl RecordSync<'_> {
 }
 
 impl RecordEdit {
-    fn remember_progress(&mut self, before: Option<(f64, f64)>, after: (f64, f64)) {
+    fn remember_progress(&mut self, before: (f64, f64), after: (f64, f64)) {
         if self.progress.is_none() {
             self.progress_before = Some(before);
         }
@@ -324,25 +325,20 @@ impl RecordEdit {
     }
 
     fn is_progress_noop(&self) -> bool {
-        let (Some(before), Some((pos, dur))) = (self.progress_before, self.progress) else {
+        let (Some((old_pos, old_dur)), Some((pos, dur))) = (self.progress_before, self.progress)
+        else {
             return false;
         };
-        match before {
-            None => tsv_f64_eq(pos, 0.) && tsv_f64_eq(dur, 0.),
-            Some((old_pos, old_dur)) => tsv_f64_eq(old_pos, pos) && tsv_f64_eq(old_dur, dur),
-        }
+        tsv_f64_eq(old_pos, pos) && tsv_f64_eq(old_dur, dur)
     }
 
     fn matches_progress(&self, old: Option<Record>) -> bool {
         // TSV rounds to milliseconds. A conflicting on-disk edit, including a
         // reset by another window while this save was pending, takes precedence.
-        match self.progress_before {
-            None => true,
-            Some(None) => old.is_none_or(|record| {
-                record.position.abs() <= 0.000_501 && record.duration.abs() <= 0.000_501
-            }),
-            Some(Some(expected)) => record_matches_progress(old, expected),
-        }
+        let record = old.unwrap_or_default();
+        self.progress_before.is_some_and(|(pos, dur)| {
+            (record.position - pos).abs() <= 0.000_501 && (record.duration - dur).abs() <= 0.000_501
+        })
     }
 }
 
@@ -351,7 +347,7 @@ struct ActiveProgressFlush {
     id: u64,
     sent: BTreeMap<String, (f64, f64)>,
     cancel: CancelToken,
-    aborted: bool,
+    publication: Arc<Mutex<Option<ProgressFlushOutcome>>>,
 }
 
 #[derive(Debug)]
@@ -361,9 +357,6 @@ struct RecordsStore {
     fast: HashMap<String, Record>,
     edits: BTreeMap<String, RecordEdit>,
     active_flush: Option<ActiveProgressFlush>,
-    /// Values sent by previously aborted flushes whose disk commits may have raced
-    /// ahead of cancellation, kept until a subsequent flush/sync succeeds.
-    prior_in_flight: BTreeMap<String, Vec<(f64, f64)>>,
     next_flush_id: CheckedIdCounter,
     refresh: bool,
     write_guard: WriteGuard,
@@ -376,7 +369,6 @@ impl Default for RecordsStore {
             fast: HashMap::new(),
             edits: BTreeMap::new(),
             active_flush: None,
-            prior_in_flight: BTreeMap::new(),
             next_flush_id: CheckedIdCounter::new(1),
             refresh: false,
             write_guard: WriteGuard::default(),
@@ -408,38 +400,23 @@ impl RecordsStore {
     }
 
     fn abort_active_flush(&mut self) {
-        if let Some(active) = self.active_flush.as_mut() {
+        if let Some(active) = &self.active_flush {
             active.cancel.cancel();
-            active.aborted = true;
         }
     }
 
     fn clear_in_flight(&mut self) {
         self.abort_active_flush();
         self.active_flush = None;
-        self.prior_in_flight.clear();
-    }
-
-    fn retire_aborted_into_prior(&mut self) {
-        if let Some(active) = self.active_flush.take() {
-            debug_assert!(active.aborted);
-            for (key, prog) in active.sent {
-                let entry = self.prior_in_flight.entry(key).or_default();
-                if !entry.contains(&prog) {
-                    entry.push(prog);
-                }
-            }
-        }
     }
 
     fn has_in_flight_for(&self, key: &str) -> bool {
         self.active_flush
             .as_ref()
             .is_some_and(|active| active.sent.contains_key(key))
-            || self.prior_in_flight.contains_key(key)
     }
 
-    fn record_progress_edit(&mut self, key: &str, before: Option<(f64, f64)>, after: (f64, f64)) {
+    fn record_progress_edit(&mut self, key: &str, before: (f64, f64), after: (f64, f64)) {
         let in_flight = self.has_in_flight_for(key);
         let edit = self.edits.entry(key.to_owned()).or_default();
         edit.remember_progress(before, after);
@@ -451,17 +428,6 @@ impl RecordsStore {
                 edit.progress_before = None;
             }
         }
-    }
-
-    fn matches_in_flight_progress(&self, key: &str, old: Option<Record>) -> bool {
-        self.active_flush
-            .as_ref()
-            .and_then(|active| active.sent.get(key))
-            .is_some_and(|&prog| record_matches_progress(old, prog))
-            || self
-                .prior_in_flight
-                .get(key)
-                .is_some_and(|sent| sent.iter().any(|&prog| record_matches_progress(old, prog)))
     }
 }
 
@@ -557,7 +523,13 @@ impl Store {
                     }
                 }
             }
-            Err(e) => log::error!("locking media store failed: {e}"),
+            Err(e) => {
+                // Neither snapshot was read. Keep both refresh requests pending
+                // so a later locked save can recover the original files.
+                store.records.write_guard.mark_load_error();
+                store.recent.write_guard.mark_load_error();
+                log::error!("locking media store failed: {e}");
+            }
         }
         store
     }
@@ -721,18 +693,32 @@ impl Store {
         Ok(())
     }
 
+    /// A cancelled worker either has not reached the final check (and can
+    /// no longer write), is publishing, or has already committed. Never guess
+    /// from a position that happened to be sent to the worker.
+    fn settle_cancelled_flush(&mut self) -> io::Result<()> {
+        let Some(active) = &self.records.active_flush else {
+            return Ok(());
+        };
+        if !active.cancel.is_cancelled() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let flush_id = active.id;
+        let outcome = active
+            .publication
+            .try_lock()
+            .map_err(|_| io::ErrorKind::WouldBlock)?
+            .take()
+            .unwrap_or(ProgressFlushOutcome::Cancelled);
+        self.finish_progress_flush(ProgressFlushReceipt { flush_id, outcome });
+        Ok(())
+    }
+
     pub fn prepare_progress_flush(&mut self) -> Option<ProgressFlush> {
+        self.settle_cancelled_flush().ok()?;
         if self.records.write_guard.is_blocked()
             || self.records.refresh
             || self.recent.refresh
-            // A caller must finish a live (un-aborted) transaction before preparing
-            // another one. Aborted transactions may be superseded because each
-            // flush carries a monotonic `flush_id` fencing stale receipts.
-            || self
-                .records
-                .active_flush
-                .as_ref()
-                .is_some_and(|active| !active.aborted)
             || self.recent.has_pending_edits()
             || self.records.edits.is_empty()
             || self.records.edits.values().any(|e| e.favorite.is_some())
@@ -741,7 +727,6 @@ impl Store {
         }
         let dir = self.target_dir()?;
         let flush_id = self.records.next_flush_id.next()?;
-        self.records.retire_aborted_into_prior();
         let mut sent = BTreeMap::new();
         for (k, e) in &self.records.edits {
             if let Some(prog) = e.progress {
@@ -749,17 +734,18 @@ impl Store {
             }
         }
         let cancel = CancelToken::new();
+        let publication = Arc::default();
         self.records.active_flush = Some(ActiveProgressFlush {
             id: flush_id,
             sent,
             cancel: cancel.clone(),
-            aborted: false,
+            publication: Arc::clone(&publication),
         });
         Some(ProgressFlush {
             flush_id,
             dir,
             edits: self.records.edits.clone(),
-            prior_in_flight: self.records.prior_in_flight.clone(),
+            publication,
             cancel,
         })
     }
@@ -779,10 +765,7 @@ impl Store {
             .take()
             .map_or_else(BTreeMap::new, |active| active.sent);
         let conflicts = match receipt.outcome {
-            ProgressFlushOutcome::Committed { conflicts } => {
-                self.records.prior_in_flight.clear();
-                conflicts
-            }
+            ProgressFlushOutcome::Committed { conflicts } => conflicts,
             ProgressFlushOutcome::Blocked => {
                 self.records.write_guard.mark_load_error();
                 return;
@@ -799,8 +782,11 @@ impl Store {
             let reset =
                 disk.is_some_and(|r| r.is_none_or(|r| r.duration == 0. && r.position == 0.));
             if edit.progress != Some(sent) && !reset {
-                edit.progress_before =
-                    Some(disk.map_or(Some(sent), |r| r.map(|r| (r.position, r.duration))));
+                edit.progress_before = Some(
+                    disk.copied()
+                        .flatten()
+                        .map_or(sent, |r| (r.position, r.duration)),
+                );
                 continue;
             }
             let favorite = edit.favorite;
@@ -831,7 +817,7 @@ impl Store {
             log::error!("synchronizing records failed: {e}");
         }
         if self.recent.is_dirty()
-            && let Err(e) = self.sync_recent(dir)
+            && let Err(e) = self.sync_recent(dir, &[])
         {
             log::error!("synchronizing recent list failed: {e}");
         }
@@ -842,6 +828,7 @@ impl Store {
     }
 
     fn sync_records(&mut self, dir: &Path, op: RecordSync<'_>) -> io::Result<usize> {
+        self.settle_cancelled_flush()?;
         if self.records.write_guard.is_blocked()
             && (!self.records.refresh || !matches!(op, RecordSync::Save))
         {
@@ -889,7 +876,7 @@ impl Store {
             }
             if !op.clears(key)
                 && let Some((position, duration)) = edit.progress
-                && (edit.matches_progress(old) || self.records.matches_in_flight_progress(key, old))
+                && edit.matches_progress(old)
             {
                 record.position = position;
                 record.duration = duration;
@@ -902,7 +889,13 @@ impl Store {
             }
         }
         let mut cleared = 0;
-        if !matches!(op, RecordSync::Save) {
+        if let RecordSync::Prune(missing) = op {
+            // A sibling may have saved progress since we loaded the recent
+            // entry. Remove confirmed missing files from the locked snapshot.
+            for uri in missing {
+                changed |= records.remove(&uri.to_uri_string()).is_some();
+            }
+        } else if !matches!(op, RecordSync::Save) {
             // Count what the window showed, including unsaved first plays and
             // completed items.
             let visible = self
@@ -1075,7 +1068,7 @@ impl Store {
             return false;
         }
         let previous = self.records.fast.get(&key).copied();
-        let before = previous.map(|r| (r.position, r.duration));
+        let before = previous.map_or((0., 0.), |r| (r.position, r.duration));
         if eof {
             if let Some(r) = previous
                 && (r.position - duration).abs() < 0.01
@@ -1174,7 +1167,12 @@ impl Store {
     ///
     /// Explicitly skips network/remote paths detected by [`crate::library::is_slow_network_path`]
     /// so offline SMB/UNC/NFS shares are never stat-blocked or erroneously pruned.
-    pub fn prune_missing_local_records(&mut self) -> usize {
+    pub fn prune_missing_local_records(&mut self) -> io::Result<usize> {
+        // A failed load can leave an empty or partial snapshot. It cannot
+        // establish that there are no missing files.
+        if self.is_records_write_blocked() || self.is_recent_write_blocked() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let mut candidates: Vec<MediaUri> = Vec::new();
         let mut seen: HashSet<MediaUri> = HashSet::new();
         for key in self.records.records.keys() {
@@ -1208,26 +1206,29 @@ impl Store {
             }
         }
         if missing.is_empty() {
-            return 0;
+            return Ok(0);
         }
 
-        self.abort_in_flight_flush();
-        for uri in &missing {
-            let key = uri.to_uri_string();
-            if self.records.remove(&key).is_some() {
-                let edit = self.records.edits.entry(key.clone()).or_default();
-                edit.favorite = Some(false);
-                edit.progress = Some((0., 0.));
-                edit.progress_before = None;
+        // Prune only in this transaction. A failure must not schedule a
+        // deletion for the next save after the user reopens the file.
+        if let Some(dir) = self.target_dir() {
+            let _lock = fs_util::lock_file(&dir.join("records.lock"))?;
+            self.abort_in_flight_flush();
+            self.sync_records(&dir, RecordSync::Prune(&missing))?;
+            self.sync_recent(&dir, &missing)?;
+        } else {
+            self.abort_in_flight_flush();
+            for uri in &missing {
+                let key = uri.to_uri_string();
+                self.records.remove(&key);
+                self.records.edits.remove(&key);
+                self.recent.items.retain(|u| u != uri);
+                self.recent.titles.remove(&key);
+                self.recent.pushes.retain(|(u, _)| u != uri);
+                self.recent.title_updates.remove(&key);
             }
-            self.recent.items.retain(|u| u != uri);
-            self.recent.titles.remove(&key);
-            self.recent.pushes.retain(|(u, _)| u != uri);
-            self.recent.title_updates.remove(&key);
-            self.recent.removals.insert(uri.clone());
         }
-        self.save();
-        missing.len()
+        Ok(missing.len())
     }
 }
 

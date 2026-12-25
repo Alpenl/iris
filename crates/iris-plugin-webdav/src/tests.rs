@@ -597,6 +597,23 @@ fn subtitles_follow_the_longest_video_stem_across_browse_pages() {
 }
 
 #[test]
+fn subtitle_language_suffix_preserves_unicode_stem_ownership() {
+    let url = url::Url::parse("https://nas.example/dav/").unwrap();
+    let xml = concat!(
+        "<multistatus xmlns='DAV:'>",
+        "<response><href>/dav/Film.mp4</href></response>",
+        "<response><href>/dav/Film%20İΟΣ.mp4</href></response>",
+        "<response><href>/dav/Film%20İΟΣ.en.srt</href></response>",
+        "<response><href>/dav/film%20i\u{307}ος.srt</href></response>",
+        "</multistatus>"
+    );
+    let listing = parse_listing(xml, &url, "/").unwrap();
+    assert!(listing.matching_subtitles("Film.mp4").is_empty());
+    // İ expands when lowercased, and the final Σ must stay word-final.
+    assert_eq!(listing.matching_subtitles("Film İΟΣ.mp4").len(), 2);
+}
+
+#[test]
 fn directory_children_use_one_authority_and_one_decoded_path_level() {
     let (plugin, _) = fixture("https://nas.example/dav/");
     let (url, _) = plugin.servers[0].root_segments().unwrap();

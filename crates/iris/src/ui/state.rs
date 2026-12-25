@@ -295,7 +295,15 @@ impl FocusTarget {
         match &self {
             Self::Search if inputs.search_open && search_visible => self,
             Self::Palette if palette_visible => self,
-            Self::Form(key) if inputs.form_fields.contains_key(key) && field_visible(key) => self,
+            // The overlay can still own its local handle after another native
+            // window claimed the shared form slot. Do not reclaim that slot.
+            Self::Form(key)
+                if inputs.active_form_key.is_none()
+                    && inputs.form_fields.contains_key(key)
+                    && field_visible(key) =>
+            {
+                self
+            }
             _ => Self::Viewport,
         }
     }
@@ -781,14 +789,30 @@ impl Default for OverlayState {
     }
 }
 
-/// Placement of the active plugin modal for Escape-layer priority.
+/// Plugin form targeted by Escape in the window that received the key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PluginModalLayer {
+pub(super) enum PluginFormLayer {
     None,
     /// Center-screen floating plugin modal (outranks dialogs, Settings, menus, and popovers).
     Floating,
     /// Inline sidebar plugin form (demoted below Settings, dialogs, menus, popovers, and info).
     Inline,
+    /// A plain sidebar field in this window, with no modal to cancel.
+    Sidebar,
+}
+
+impl PluginFormLayer {
+    pub(super) fn sidebar(buffers: &TextInputBuffers, owns_form: bool) -> Self {
+        if owns_form
+            && buffers.active_form_key.as_deref().is_some_and(|key| {
+                matches!(classify_form_key(key), FormKeyScope::SidebarPlugin { .. })
+            })
+        {
+            Self::Sidebar
+        } else {
+            Self::None
+        }
+    }
 }
 
 impl OverlayState {
@@ -1273,12 +1297,12 @@ impl OverlayState {
     pub(super) fn dismiss_next_escape(
         &mut self,
         buffers: &mut TextInputBuffers,
-        plugin_modal: PluginModalLayer,
+        plugin_form: PluginFormLayer,
         source_tab_dropdown_open: bool,
         is_fullscreen: bool,
     ) -> EscapeStep {
         let snapshot = OverlayStackSnapshot {
-            has_floating_plugin_modal: plugin_modal == PluginModalLayer::Floating,
+            has_floating_plugin_modal: plugin_form == PluginFormLayer::Floating,
             has_builtin_dialog: self.dialog.is_some() && !self.dialog_in_settings,
             palette_open: self.palette_open,
             settings_open: false,
@@ -1321,12 +1345,10 @@ impl OverlayState {
                 | ActiveOverlayLayer::WorkbenchEntryMenu,
             ) => unreachable!("trusted security layers are dispatched before dismiss_next_escape"),
             None => {
-                if plugin_modal == PluginModalLayer::Inline {
+                if plugin_form == PluginFormLayer::Inline {
                     buffers.clear_modal_fields();
                     EscapeStep::CancelPluginModal
-                } else if buffers.active_form_key.as_deref().is_some_and(|k| {
-                    matches!(classify_form_key(k), FormKeyScope::SidebarPlugin { .. })
-                }) {
+                } else if plugin_form == PluginFormLayer::Sidebar {
                     buffers.active_form_key = None;
                     EscapeStep::BlurSidebarForm
                 } else if buffers.search_open && !buffers.search_input.is_empty() {

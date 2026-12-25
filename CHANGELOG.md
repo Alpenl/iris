@@ -37,6 +37,23 @@ All notable changes to Iris are documented in this file.
 - Keep Settings shortcuts working after an appearance reset in the player. Report a failed plugin playback request once, including when the normal message queue is full.
 - Restore the native chapter position together with the chapter list when a plugin releases the timeline or player events overflow.
 - Prevent background plugin screenshots from replacing the clipboard while keeping file saves available.
+- Resume automatic outro skips and continuous playback when a player event overflow follows frame stepping.
+- Return a cancellation when a window reads a pending reply just after a plugin has been disabled.
+- Ignore an empty IRIS_SETTINGS value consistently at startup and keep disposable test commands disabled for incomplete test profiles.
+- Scan the whole timeline in fragmented MOV files and use the track’s PCM byte order when calculating loudness.
+- Keep Tab in Settings from taking focus away from a form in the player.
+- Respect progress clears from another window even while a save receipt is pending. Keep first-play progress when another window removes a favorite.
+- Skip unplayable symlink targets when exporting M3U8 playlists. Match WebDAV subtitle names correctly when a language suffix affects Unicode casing (WebDAV 0.1.10).
+- Release the annotation lock explicitly so launching another process on macOS cannot hide a newly saved rating from the next refresh.
+- Keep progress cleared across window changes and shutdown until playback resumes or moves. Prune missing items against current records, and report incomplete cleanup in Settings and the sidebar.
+- Preserve input focus across Settings clicks and plugin form refreshes. Keep cancellation notices distinct when two plugins use the same request number.
+- Exclude audio cut from the MOV playback timeline when calculating loudness.
+- Restore automatic outro skipping and continuous playback after an explicit Play command interrupts frame stepping, even if player events overflow.
+- Report an unreadable history file when pruning missing items. Keep cleared progress from reappearing if another window has to retry reading the change.
+- Avoid pausing a second window when an event overflow occurs during frame stepping. Keep explicit Play and manual seeking available.
+- Keep the initial error visible when a plugin replies after an origin approval has failed.
+- Use the playback timeline for loudness when a MOV audio track ends before the video.
+- Refresh imported ratings even when another process starts during the import. Keep the active field in the right window when submitting sidebar forms or dismissing menus.
 - Keep the directory scroll position steady across background plugin task state updates during pagination, and retain played items in place in the source playlist with progressive grayed titles and progress underlines reflecting watched progress across sessions.
 - Keep playlist episode ranges aligned with episode numbers when an episode is missing. Scrolling and keyboard navigation now follow the same rows.
 - Preserve user `On End` playback settings (such as Play Next) when using the built-in Cinema preset across restarts (#393). Open a collapsed sidebar as an auto-dismissing overlay drawer when Windowed Edge-Hover Sidebar or Fit Window to Video is active so browsing WebDAV/plugin sources hides on playback and keeps window fitting enabled (#392, #394). Render toast notifications inside the Settings window and fall back to the default directory with error feedback when the native save dialog rejects an initial directory (#376). Create the shared Windows D3D11 video device with `VIDEO_SUPPORT` and multithread protection and pin Windows `hwdec-threads` to `1` to prevent intermittent `d3d11va` frame corruption (#391).

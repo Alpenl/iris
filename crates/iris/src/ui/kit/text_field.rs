@@ -185,6 +185,10 @@ impl TextInputHub {
             .is_none_or(|id| id == window.window_handle().window_id())
     }
 
+    pub(in crate::ui) fn clear_form_key_here(&mut self, window: &Window) -> bool {
+        self.form_belongs_here(window) && self.active_form_key.take().is_some()
+    }
+
     pub(in crate::ui) fn form_focused_here(&self, window: &Window) -> bool {
         self.form_belongs_here(window) && self.form_focus.is_focused(window)
     }

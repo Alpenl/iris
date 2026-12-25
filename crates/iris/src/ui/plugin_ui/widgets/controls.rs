@@ -726,7 +726,7 @@ impl WidgetCx<'_> {
                 .map_or_else(|| seed_sub.clone(), |s| s.text().to_string());
             pid_owned.dispatch(this, &target_act, Some(val), w, cx);
             if had_modal || this.plugins().active_modal().is_none() {
-                this.text_inputs.active_form_key = None;
+                this.text_inputs.clear_form_key_here(w);
                 this.focus.focus(w, cx);
             }
             this.notify_ui(cx);

@@ -5,9 +5,10 @@
 mod parse;
 mod types;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::fs_util;
+pub use crate::fs_util::{data_dir, settings_path as path};
 use crate::library::{SortBy, SortOrder};
 pub use crate::locale::AppLocale;
 pub use crate::photo::PhotoBackground;
@@ -326,17 +327,6 @@ impl Default for Settings {
             hold_speed_boost_rate: HoldSpeedBoostRate::Three,
         }
     }
-}
-
-pub fn path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("IRIS_SETTINGS") {
-        return Some(PathBuf::from(p));
-    }
-    fs_util::data_dir().map(|d| d.join("settings.conf"))
-}
-
-pub fn data_dir() -> Option<PathBuf> {
-    fs_util::data_dir()
 }
 
 /// Result of loading `settings.conf` with Fail-Closed write protection state.

@@ -11,7 +11,7 @@ use iris_core::ownership::{
     AutomationOutcome, AutomationOwner, ControlledStateKey, SessionOwnership,
 };
 use iris_core::photo::PhotoBackground;
-use iris_core::player::{Command, PlaybackState, TrackKind};
+use iris_core::player::{Command, PlaybackState, SeekStatus, TrackKind};
 use iris_core::settings::{
     AssOverride, AudioChannelsMode, AudioEqPreset, AudioPassthroughMode, DEFAULT_AUDIO_GAIN_DB,
     DEFAULT_AUDIO_MIX_DB, DEFAULT_SECONDARY_SUB_GAP, DEFAULT_SECONDARY_SUB_POS,
@@ -26,8 +26,8 @@ use iris_core::store::FolderSkip;
 
 use super::AppModel;
 use crate::playback::{
-    EqChannel, MediaKeyInput, MediaKeyOutcome, PlaybackActionOutcome, PlaybackEventReport,
-    PlaybackOrchestrator, SessionPort, SubtitleFlushOutcome,
+    EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, PlaybackActionOutcome,
+    PlaybackEventReport, PlaybackOrchestrator, SessionPort, SubtitleFlushOutcome,
 };
 use crate::workbench::{PersistMode, WorkbenchDomainChanges};
 
@@ -1252,8 +1252,10 @@ impl<S: SessionPort> AppModel<S> {
     ) -> PlaybackEventReport {
         let media_load_pending = self.has_media_load_pending();
         let effective_on_eof = self.effective_playback_mode();
-        let step = self.playback.session().state().seek_status;
-        let before_step = self.playback.session().state().time_pos;
+        let before = self.playback.session().state();
+        let step = before.seek_status;
+        let previous_position = before.time_pos;
+        let was_playing = self.playback.is_actively_playing();
         let mut report = self.playback.process_session_updates(
             batch,
             media_load_pending,
@@ -1262,9 +1264,23 @@ impl<S: SessionPort> AppModel<S> {
             effective_on_eof,
             now,
         );
+        // Repeated paused observations are still the cleared sample. A new
+        // seek can intentionally land on that same timestamp.
+        let moved = report
+            .position
+            .is_some_and(|t| t.is_finite() && t != previous_position);
+        let advanced_frame = step.advancing_frame() && moved;
+        if report.became_actively_playing
+            || report.changes.seek_settled
+            || report.eof_outcome != EofOutcome::None
+            || advanced_frame
+            || (moved
+                && (was_playing || step.is_step())
+                && self.playback.session().state().seek_status == SeekStatus::Settled)
+        {
+            self.plugins.set_player_progress_cleared(false);
+        }
         if step.is_step() {
-            let advanced_frame =
-                step.advancing_frame() && report.position.is_some_and(|t| t != before_step);
             if report.changes.seeked || advanced_frame {
                 self.seek_dispatched();
             } else if !self.playback.session().state().seek_status.is_step() {

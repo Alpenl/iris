@@ -19,7 +19,8 @@ use super::actions::{
 };
 use super::chrome::DirectoryPopup;
 use super::state::{
-    ActiveOverlayLayer, BrowsePage, BuiltinDialog, EscapeStep, PortableImportPromptMode,
+    ActiveOverlayLayer, BrowsePage, BuiltinDialog, EscapeStep, PluginFormLayer,
+    PortableImportPromptMode,
 };
 use super::window_manager::WindowManager;
 use crate::platform;
@@ -948,12 +949,15 @@ impl WindowShell {
             let _ = self.cancel_workbench_interactions(iris_app::DialCancelReason::EscapeKey, cx);
             return;
         }
-        let modal_layer = if self.has_floating_plugin_modal() {
-            super::state::PluginModalLayer::Floating
+        let plugin_form = if self.has_floating_plugin_modal() {
+            PluginFormLayer::Floating
         } else if self.is_active_plugin_modal_inline() || self.catalog_ui.inline_form.is_some() {
-            super::state::PluginModalLayer::Inline
+            PluginFormLayer::Inline
         } else {
-            super::state::PluginModalLayer::None
+            PluginFormLayer::sidebar(
+                &self.text_inputs,
+                self.text_inputs.form_belongs_here(window),
+            )
         };
         let portable_startup_target = match &self.overlays.dialog {
             Some(BuiltinDialog::PortableConfigImport {
@@ -964,7 +968,7 @@ impl WindowShell {
         };
         let step = self.overlays.dismiss_next_escape(
             &mut self.text_inputs,
-            modal_layer,
+            plugin_form,
             self.catalog_ui.source_tab_dropdown_open,
             window.is_fullscreen(),
         );
