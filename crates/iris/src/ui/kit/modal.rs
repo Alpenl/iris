@@ -221,6 +221,28 @@ pub(in crate::ui) fn modal_shell(
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
+    modal_root(entity, spec, t, cx).into_any_element()
+}
+
+// Set the trusted font on the positioned scrim itself. A flow wrapper around an
+// absolute scrim has no intrinsic height and can clip the entire consent dialog.
+pub(in crate::ui) fn trusted_modal_shell(
+    entity: &Entity<WindowShell>,
+    spec: ModalShellSpec<WindowShell>,
+    t: ThemeTokens,
+    cx: &App,
+) -> AnyElement {
+    modal_root(entity, spec, t, cx)
+        .font_family(ThemeFonts::builtin().ui)
+        .into_any_element()
+}
+
+fn modal_root(
+    entity: &Entity<WindowShell>,
+    spec: ModalShellSpec<WindowShell>,
+    t: ThemeTokens,
+    cx: &App,
+) -> Stateful<Div> {
     let scrim_top = entity.read(cx).modal_scrim_top(ThemeTokens::of(cx));
     let weak = entity.downgrade();
     let weak_surface = weak.clone();
@@ -452,7 +474,6 @@ pub(in crate::ui) fn modal_shell(
                 .children(status_banner)
                 .children(footer),
         )
-        .into_any_element()
 }
 
 /// Full-window transparent click/scroll backdrop for anchored menus (`ContextMenu`,

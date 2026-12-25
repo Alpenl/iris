@@ -18,7 +18,7 @@ use super::super::super::WindowShell;
 use super::super::super::kit::form::chip_button;
 use super::super::super::kit::{
     hstack,
-    modal::{ModalCallback, ModalShellSpec, modal_shell},
+    modal::{ModalCallback, ModalShellSpec, trusted_modal_shell},
     section_label, surface_card, vstack,
 };
 use super::super::super::plugin_runtime::{format_digest_chunks, meta_field as meta_line};
@@ -296,13 +296,6 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
         max_height: (f32::from(vp.height) - scrim_top - 24.).clamp(0., 580.),
     };
 
-    let lock_font = |el: AnyElement| {
-        div()
-            .font_family(builtin_fonts.ui.clone())
-            .child(el)
-            .into_any_element()
-    };
-
     if let Some(top) = m.trusted_modals.top() {
         let modal = match top {
             TrustedModal::AutomationConflict {
@@ -332,11 +325,11 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
                 render_preset_stream_guard_modal(model, m, preset_id, affected_plugins, &chrome, cx)
             }
         };
-        return vec![lock_font(modal)];
+        return vec![modal];
     }
 
     if let Some(menu) = m.workbench_ui.entry_menu.as_ref() {
-        return vec![lock_font(render_entry_menu_modal(model, menu, &chrome, cx))];
+        return vec![render_entry_menu_modal(model, menu, &chrome, cx)];
     }
 
     Vec::new()
@@ -407,7 +400,7 @@ fn render_preset_stream_guard_modal(
         Rc::new(|this, window, cx| this.cancel_preset_stream_guard(window, cx));
     let confirm: ModalCallback<WindowShell> =
         Rc::new(|this, window, cx| this.confirm_preset_stream_guard(window, cx));
-    modal_shell(
+    trusted_modal_shell(
         model,
         ModalShellSpec::dialog(
             "host-preset-stream-guard",
@@ -524,7 +517,7 @@ fn render_workbench_consent_modal(
         Rc::new(|this, window, cx| this.cancel_custom_workbench_consent(window, cx));
     let confirm: ModalCallback<WindowShell> =
         Rc::new(|this, window, cx| this.confirm_custom_workbench_consent(window, cx));
-    modal_shell(
+    trusted_modal_shell(
         model,
         ModalShellSpec::dialog(
             "host-workbench-consent",
@@ -574,7 +567,7 @@ fn render_entry_menu_modal(
             })),
         );
     }
-    modal_shell(
+    trusted_modal_shell(
         model,
         ModalShellSpec::dialog(
             "host-entry-menu",
@@ -834,7 +827,7 @@ fn render_subtitle_transfer_modal(
     .with_submit_busy(!sub.can_submit());
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let spec = spec.with_footer_probes(probes.modal_cancel, probes.modal_submit);
-    modal_shell(model, spec, t, cx)
+    trusted_modal_shell(model, spec, t, cx)
 }
 
 fn render_automation_conflict_modal(
@@ -899,7 +892,7 @@ fn render_automation_conflict_modal(
             cx,
         );
     });
-    modal_shell(
+    trusted_modal_shell(
         model,
         ModalShellSpec::dialog(
             "host-automation-conflict",

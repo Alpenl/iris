@@ -513,6 +513,19 @@ pub(super) fn render_pages(
         .into_any_element()
 }
 
+/// The scroll extent and the painted card must use the same clamped cover
+/// and single-line caption metrics, including the button border.
+pub(super) fn poster_height(width: f32, aspect: Option<[u32; 2]>) -> f32 {
+    let ratio = aspect
+        .filter(|[w, h]| *w > 0 && *h > 0)
+        .map_or(1.5, |[w, h]| h as f32 / w as f32);
+    (width.clamp(64.0, 360.0) * ratio).clamp(64.0, 380.0)
+}
+
+pub(super) fn caption_height(text_size: Pixels) -> f32 {
+    (f32::from(text_size) * 1.5).ceil() + 12.0
+}
+
 pub(super) struct FlowButtonSpec<'a> {
     pub(super) toggled: Option<bool>,
     pub(super) node_id: &'a str,
@@ -631,12 +644,7 @@ pub(super) fn render_flow_button(
     }
 
     if let Some(image_spec) = spec.image {
-        let aspect = image_spec
-            .aspect
-            .filter(|[w, h]| *w > 0 && *h > 0)
-            .map_or(1.5, |[w, h]| (h as f32) / (w as f32));
-        let poster_w = ctx.allocated_w.clamp(64.0, 360.0);
-        let poster_h = (poster_w * aspect).clamp(64.0, 380.0);
+        let poster_h = poster_height(ctx.allocated_w, image_spec.aspect);
         let glyph = if item.is_some_and(|it| it.is_folder) {
             Icon::Folder
         } else {
@@ -693,12 +701,15 @@ pub(super) fn render_flow_button(
                         )
                     }),
             )
-            .when(!label_text.is_empty(), |d| {
+            .when(spec.label.is_some(), |d| {
+                let caption = caption_height(t.text_sm);
                 d.child(
                     div()
                         .w_full()
                         .px(px(8.))
                         .py(px(6.))
+                        .h(px(caption))
+                        .line_height(px(caption - 12.0))
                         .text_size(t.text_sm)
                         .text_color(fg)
                         .when(rctx.layout_direction.is_rtl(), |el| el.text_right())
