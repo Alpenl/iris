@@ -412,7 +412,7 @@ impl<S: SessionPort> AppModel<S> {
             PluginSideEffect::MediaOpenSucceeded => {
                 self.catalog.cancel_remote_load();
                 self.playback.commit_media_open_generation();
-                self.prepare_opened_media();
+                self.prepare_opened_media(None);
                 (None, None)
             }
             PluginSideEffect::MediaOpenFailed { .. } => {

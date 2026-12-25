@@ -169,8 +169,7 @@ impl CatalogController {
             .unwrap_or_default();
         let intent = crate::plugins::ResolveIntent {
             origin: crate::plugins::PlaybackOrigin::Queue {
-                interrupted: replay.is_some_and(|target| target.previous)
-                    || self.is_queue_interruption(uri),
+                interrupted: self.retains_interrupted_source(uri, replay),
                 entry,
                 replay,
             },
