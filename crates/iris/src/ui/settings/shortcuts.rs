@@ -15,10 +15,11 @@ use super::super::kit::form::{chip_button, segmented};
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::super::kit::{
     Button, ButtonSize, ButtonVariant, IconSize, badge_pill, ellipsis_text, hstack, icon, icon_px,
-    section_label, tip_in, vstack,
+    section_label, stable_element_id, tip_in, vstack,
 };
 use super::super::state::{
-    RecordingShortcut, SettingsTab, ShortcutConflictInfo, ShortcutFilter, settings_keys,
+    RESET_ALL_SHORTCUTS, RecordingShortcut, SettingsTab, ShortcutConflictInfo, ShortcutFilter,
+    settings_keys,
 };
 use super::super::strings::presets as p_str;
 use super::super::strings::settings::{self as s_str, workspace as s_ws};
@@ -245,17 +246,17 @@ fn scheme_header(
     } else {
         (s_ws::reset_all_shortcuts_btn(loc), ButtonVariant::Secondary)
     };
-    let reset_all_btn = Button::text("reset-all-shortcuts", label, variant, ButtonSize::Sm, t)
+    let reset_all_btn = Button::text(RESET_ALL_SHORTCUTS, label, variant, ButtonSize::Sm, t)
         .disabled_with_tip(
             !reset_enabled,
             s_ws::shortcuts_already_default(loc),
             crate::ui::kit::tip_in(t, label, None),
         )
         .on_click(model_listener(model, |this, _, w, cx| {
-            if !this.keymap().has_overrides() && !this.is_confirming("reset-all-shortcuts") {
+            if !this.keymap().has_overrides() && !this.is_confirming(RESET_ALL_SHORTCUTS) {
                 return;
             }
-            if !this.confirm_destructive("reset-all-shortcuts", cx) {
+            if !this.confirm_destructive(RESET_ALL_SHORTCUTS, cx) {
                 return;
             }
             this.stop_recording_shortcut(w, cx);
@@ -447,11 +448,10 @@ fn conflict_banner(
     t: ThemeTokens,
 ) -> impl IntoElement {
     let is_reserved = matches!(conflict.conflict_target, ConflictTarget::Reserved(_));
-    let target_for_override = conflict.target_id.clone();
-    let ctx_for_override = conflict.context_pred.clone();
-    let mode_for_override = conflict.mode.clone();
-    let canon_for_override = conflict.canonical.clone();
-    let disp_for_override = conflict.display.clone();
+    let override_id = stable_element_id(
+        "override-conflict-banner",
+        (&conflict.target_id, &conflict.canonical),
+    );
     let conflict_target_locate = conflict.conflict_target.clone();
 
     banner(t.danger, t.window_bg, t)
@@ -461,7 +461,7 @@ fn conflict_banner(
                 .min_w(px(160.))
                 .text_size(t.text_sm)
                 .text_color(t.danger)
-                .child(conflict.message),
+                .child(conflict.message.clone()),
         )
         .child(
             hstack(6.)
@@ -470,34 +470,29 @@ fn conflict_banner(
                 .flex_wrap()
                 .when(!is_reserved, |d| {
                     d.child(
-                        chip_button(
-                            "override-conflict-banner",
-                            s_ws::override_conflict_btn(loc),
-                            true,
-                            t,
-                        )
-                        .on_click(model_listener(
-                            model,
-                            move |this, _, w, cx| {
+                        chip_button(override_id, s_ws::override_conflict_btn(loc), true, t)
+                            .on_click(model_listener(model, move |this, _, w, cx| {
+                                if this.overlays.shortcut_conflict.as_ref() != Some(&conflict) {
+                                    return;
+                                }
                                 if let Some(wb) = this.app.workbench_mut().force_override_shortcut(
-                                    &target_for_override,
-                                    &ctx_for_override,
-                                    &mode_for_override,
-                                    &canon_for_override,
+                                    &conflict.target_id,
+                                    &conflict.context_pred,
+                                    &conflict.mode,
+                                    &conflict.canonical,
                                 ) {
                                     this.stop_recording_shortcut(w, cx);
                                     this.overlays.shortcut_conflict = None;
                                     this.apply_workbench_changes(wb, Some(w), cx);
                                     let cur = this.ui_locale();
                                     this.show_toast(
-                                        s_ws::overrode_shortcut_toast(cur, &disp_for_override),
+                                        s_ws::overrode_shortcut_toast(cur, &conflict.display),
                                         cx,
                                     );
                                 } else {
                                     this.shortcut_save_failed(cx);
                                 }
-                            },
-                        )),
+                            })),
                     )
                     .child(
                         chip_button(
@@ -867,7 +862,7 @@ pub(super) fn settings_shortcuts(
     let loc = m.ui_locale();
     let cur_scheme = m.keymap().scheme;
     let has_any_overrides = m.keymap().has_overrides();
-    let confirm_reset_all = m.is_confirming("reset-all-shortcuts");
+    let confirm_reset_all = m.is_confirming(RESET_ALL_SHORTCUTS);
     let cur_filter = m.overlays.shortcut_filter;
     let recording = m.overlays.recording_shortcut.clone();
     let filter_raw = m
