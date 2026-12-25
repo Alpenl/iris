@@ -220,90 +220,84 @@ pub fn parse_local_playlist(
     })
 }
 
-/// Counts `(exportable, skipped)` items when serializing `items` to `.m3u8`.
-pub fn count_exportable_m3u8(items: &[QueueItem]) -> (usize, usize) {
-    let mut exported = 0usize;
-    let mut skipped = 0usize;
+/// Serialize an extended UTF-8 playlist and return the number of entries actually emitted.
+/// The destination directory determines which paths can be represented losslessly.
+pub fn serialize_m3u8(
+    items: &[QueueItem],
+    base_dir: Option<&Path>,
+) -> Result<(String, usize), PlaylistError> {
+    let mut out = String::from("#EXTM3U\n");
+    let mut exported = 0;
     for item in items {
-        if format_m3u8_entry(item, None).is_some() {
-            exported += 1;
-        } else {
-            skipped += 1;
-        }
-    }
-    (exported, skipped)
-}
-
-/// Serializes `items` into an extended UTF-8 `.m3u8` playlist (`#EXTM3U` + `#EXTINF:-1,<title>`).
-///
-/// Local paths inside `base_dir` are emitted as portable forward-slash relative paths;
-/// non-exportable entries (such as `MediaUri::Plugin` or control-bearing paths) are skipped.
-pub fn serialize_m3u8(items: &[QueueItem], base_dir: Option<&Path>) -> String {
-    let mut out = String::with_capacity(items.len() * 96 + 16);
-    out.push_str("#EXTM3U\n");
-    for item in items {
-        let Some((title, location)) = format_m3u8_entry(item, base_dir) else {
+        let location = match &item.uri {
+            MediaUri::Local(path) => format_local_export_path(path, base_dir),
+            MediaUri::HttpUrl(raw) if !raw.chars().any(is_forbidden_export_char) => {
+                validate_stream_url(raw).ok().map(String::from)
+            }
+            _ => None,
+        };
+        let Some(location) = location.filter(|line| line.len() <= MAX_ENTRY_LINE_BYTES) else {
             continue;
         };
-        if let Some(title) = title {
+        if exported == MAX_PLAYLIST_ENTRIES {
+            return Err(PlaylistError::TooManyEntries {
+                limit: MAX_PLAYLIST_ENTRIES,
+            });
+        }
+        if let Some(title) =
+            sanitize_title(&item.title).or_else(|| sanitize_title(&item.uri.display_name()))
+        {
             out.push_str("#EXTINF:-1,");
             out.push_str(&title);
             out.push('\n');
         }
         out.push_str(&location);
         out.push('\n');
-    }
-    out
-}
-
-fn format_m3u8_entry(
-    item: &QueueItem,
-    base_dir: Option<&Path>,
-) -> Option<(Option<String>, String)> {
-    let location = match &item.uri {
-        MediaUri::Local(path) => format_local_export_path(path, base_dir)?,
-        MediaUri::HttpUrl(raw) => {
-            if raw.chars().any(is_forbidden_export_char) {
-                return None;
-            }
-            validate_stream_url(raw).ok()?.to_string()
+        if out.len() > MAX_PLAYLIST_BYTES {
+            return Err(PlaylistError::TooLarge {
+                limit: MAX_PLAYLIST_BYTES,
+            });
         }
-        MediaUri::Archive { .. } | MediaUri::Plugin { .. } => return None,
-    };
-    let title = sanitize_title(&item.title).or_else(|| sanitize_title(&item.uri.display_name()));
-    Some((title, location))
+        exported += 1;
+    }
+    Ok((out, exported))
 }
 
 fn format_local_export_path(path: &Path, base_dir: Option<&Path>) -> Option<String> {
-    if path.as_os_str().is_empty() {
+    // A relative queue URI would be reinterpreted against the playlist's directory.
+    if !path.is_absolute() {
         return None;
     }
-    let rel_candidate = base_dir.and_then(|dir| path.strip_prefix(dir).ok());
-    let mut text = if let Some(rel) = rel_candidate {
+    library::kind_of(path)?;
+    let relative = base_dir.and_then(|dir| path.strip_prefix(dir).ok());
+    let text = if let Some(rel) = relative {
         let raw = rel.to_str()?;
-        let normalized = raw.replace('\\', "/");
-        if normalized.is_empty() {
-            return None;
-        }
-        if normalized.starts_with('#') || has_rfc3986_scheme_prefix(&normalized) {
-            format!("./{normalized}")
+        // The importer accepts Windows separators in relative entries on Unix.
+        // Only an absolute Unix path preserves a literal backslash.
+        if cfg!(unix) && raw.contains('\\') {
+            path.to_str()?.to_owned()
         } else {
-            normalized
+            let mut line = raw.replace('\\', "/");
+            if line.starts_with(char::is_whitespace)
+                || line.starts_with('#')
+                || starts_with_drive_letter_colon(&line)
+                || has_rfc3986_scheme_prefix(&line)
+            {
+                line.insert_str(0, "./");
+            }
+            line
         }
     } else {
         path.to_str()?.to_owned()
     };
     if text.is_empty()
-        || text.len() > MAX_ENTRY_LINE_BYTES
+        || text.ends_with(char::is_whitespace)
         || text.chars().any(is_forbidden_export_char)
         || text.starts_with(r"\\")
         || text.starts_with("//")
         || text.contains("://")
     {
         return None;
-    }
-    if text.starts_with('#') {
-        text.insert_str(0, "./");
     }
     Some(text)
 }
@@ -454,8 +448,7 @@ fn sanitize_title(raw: &str) -> Option<String> {
 mod tests {
     use super::{
         MAX_PLAYLIST_BYTES, MAX_PLAYLIST_ENTRIES, ParsedPlaylist, PlaylistEntry, PlaylistError,
-        count_exportable_m3u8, is_playlist_path, parse_local_playlist, parse_local_playlist_file,
-        serialize_m3u8,
+        is_playlist_path, parse_local_playlist, parse_local_playlist_file, serialize_m3u8,
     };
     use crate::catalog::QueueItem;
     use crate::library::Kind;
@@ -641,7 +634,8 @@ mod tests {
                 )
             })
             .collect();
-        let playlist = serialize_m3u8(&entries, None);
+        let (playlist, exported) = serialize_m3u8(&entries, None).unwrap();
+        assert_eq!(exported, entries.len());
         let parsed = parse_local_playlist(playlist.as_bytes(), Path::new(".")).unwrap();
         assert_eq!(parsed.skipped_count, 0);
         assert_eq!(parsed.entries.len(), entries.len());
@@ -688,8 +682,8 @@ mod tests {
             ),
         ];
 
-        assert_eq!(count_exportable_m3u8(&items), (3, 1));
-        let m3u8 = serialize_m3u8(&items, Some(&base));
+        let (m3u8, exported) = serialize_m3u8(&items, Some(&base)).unwrap();
+        assert_eq!(exported, 3);
         assert!(m3u8.starts_with("#EXTM3U\n"));
         assert!(m3u8.contains("./#01_intro.mp4\n"));
         assert!(m3u8.contains("Disk 1/track.flac\n"));
@@ -733,6 +727,48 @@ mod tests {
                 title: Some("Live Channel".into()),
             }
         );
+    }
+
+    #[test]
+    fn m3u8_preserves_ambiguous_relative_names_and_counts_only_readable_entries() {
+        let dir = TestDir::new("playlist-ambiguous");
+        let base = crate::library::safe_resolve_path(dir.path());
+        let names = [
+            " movie.mp4",
+            "movie.mp4",
+            " #a.mp4",
+            #[cfg(unix)]
+            "x:a.mp4",
+            #[cfg(unix)]
+            r"a\b.mp4",
+        ];
+        let mut items = Vec::new();
+        for name in names {
+            let path = base.join(name);
+            std::fs::write(&path, b"v").unwrap();
+            items.push(QueueItem::new(MediaUri::Local(path), name, Kind::Video));
+        }
+        items.push(QueueItem::new(
+            MediaUri::Local(base.join("bad.txt")),
+            "bad",
+            Kind::Video,
+        ));
+        items.push(QueueItem::new(
+            MediaUri::HttpUrl(format!(
+                "https://example.org/{}",
+                "a".repeat(super::MAX_ENTRY_LINE_BYTES)
+            )),
+            "long",
+            Kind::Video,
+        ));
+        let (text, count) = serialize_m3u8(&items, Some(&base)).unwrap();
+        assert_eq!(count, names.len());
+        let parsed = parse_local_playlist(text.as_bytes(), &base).unwrap();
+        assert_eq!(parsed.skipped_count, 0);
+        assert_eq!(parsed.entries.len(), count);
+        for (entry, item) in parsed.entries.into_iter().zip(items) {
+            assert_eq!(entry.into_queue_item().uri, item.uri);
+        }
     }
 
     #[test]

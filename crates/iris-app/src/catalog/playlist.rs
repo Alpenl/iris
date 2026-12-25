@@ -2,14 +2,12 @@
 //! for [`CatalogController`].
 
 use std::ffi::OsString;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use iris_core::catalog::QueueItem;
 use iris_core::fs_util;
 use iris_core::playlist::{
-    PlaylistEntry, PlaylistError, count_exportable_m3u8, is_playlist_path,
-    parse_local_playlist_file, serialize_m3u8,
+    PlaylistEntry, PlaylistError, is_playlist_path, parse_local_playlist_file, serialize_m3u8,
 };
 use iris_core::store::QueueStore;
 
@@ -72,14 +70,16 @@ pub fn default_playlist_export_dir(local_folder: Option<&Path>) -> PathBuf {
 pub fn export_queue_to_m3u8_file(
     items: &[QueueItem],
     dest: &Path,
-) -> io::Result<PlaylistExportOutcome> {
-    let (exported, skipped) = count_exportable_m3u8(items);
-    if exported == 0 {
-        return Ok(PlaylistExportOutcome { exported, skipped });
+) -> Result<PlaylistExportOutcome, PlaylistError> {
+    let (content, exported) = serialize_m3u8(items, dest.parent())?;
+    if exported > 0 {
+        fs_util::atomic_write(dest, content.as_bytes())
+            .map_err(|err| PlaylistError::Io(err.to_string()))?;
     }
-    let content = serialize_m3u8(items, dest.parent());
-    fs_util::atomic_write(dest, content.as_bytes())?;
-    Ok(PlaylistExportOutcome { exported, skipped })
+    Ok(PlaylistExportOutcome {
+        exported,
+        skipped: items.len() - exported,
+    })
 }
 
 impl CatalogController {
@@ -145,6 +145,56 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn playlist_export_rejects_overflow_before_replacing_the_destination() {
+        use iris_core::playlist::{MAX_PLAYLIST_BYTES, MAX_PLAYLIST_ENTRIES};
+        let dir = TempPlaylistDir::new("limits");
+        let dest = dir.0.join("playlist.m3u8");
+        let entries: Vec<_> = (0..=MAX_PLAYLIST_ENTRIES)
+            .map(|i| {
+                QueueItem::new(
+                    MediaUri::HttpUrl(format!("https://example.org/{i}.mp4")),
+                    "clip",
+                    Kind::Video,
+                )
+            })
+            .collect();
+        let boundary = &entries[..MAX_PLAYLIST_ENTRIES];
+        export_queue_to_m3u8_file(boundary, &dest).unwrap();
+        let (loaded, skipped) = load_playlist_from_path(&dest).unwrap();
+        assert_eq!(loaded.len(), MAX_PLAYLIST_ENTRIES);
+        assert_eq!(skipped, 0);
+        let original = std::fs::read(&dest).unwrap();
+        assert_eq!(
+            export_queue_to_m3u8_file(&entries, &dest),
+            Err(PlaylistError::TooManyEntries {
+                limit: MAX_PLAYLIST_ENTRIES
+            })
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), original);
+
+        let long = "a".repeat(4096);
+        let oversized: Vec<_> = (0..MAX_PLAYLIST_BYTES / long.len())
+            .map(|i| {
+                QueueItem::new(
+                    MediaUri::HttpUrl(format!("https://example.org/{i}/{long}.mp4")),
+                    "clip",
+                    Kind::Video,
+                )
+            })
+            .collect();
+        for file in [&dest, &dir.0.join("missing.m3u8")] {
+            assert_eq!(
+                export_queue_to_m3u8_file(&oversized, file),
+                Err(PlaylistError::TooLarge {
+                    limit: MAX_PLAYLIST_BYTES
+                })
+            );
+        }
+        assert!(!dir.0.join("missing.m3u8").exists());
+        assert_eq!(std::fs::read(dest).unwrap(), original);
     }
 
     #[test]

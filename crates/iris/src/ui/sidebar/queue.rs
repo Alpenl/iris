@@ -164,7 +164,7 @@ enum QueueInput<'a> {
     Paths(Vec<QueueItem>),
 }
 
-use iris_core::playlist::{PlaylistError, count_exportable_m3u8, is_playlist_path};
+use iris_core::playlist::{PlaylistError, is_playlist_path};
 
 use iris_core::store::QueueStoreError;
 
@@ -396,7 +396,7 @@ impl WindowShell {
 
     fn report_exported_playlist(
         &mut self,
-        result: std::io::Result<PlaylistExportOutcome>,
+        result: Result<PlaylistExportOutcome, PlaylistError>,
         cx: &mut Context<Self>,
     ) {
         let loc = self.ui_locale();
@@ -404,10 +404,13 @@ impl WindowShell {
             Ok(out) => out,
             Err(err) => {
                 log::warn!("exporting playlist failed: {err}");
-                self.show_error_toast(
-                    loc.pick("导出播放列表失败", "Failed to export playlist"),
-                    cx,
-                );
+                let message = match &err {
+                    PlaylistError::Io(_) => {
+                        loc.pick("导出播放列表失败", "Failed to export playlist")
+                    }
+                    _ => playlist_error_label(loc, &err),
+                };
+                self.show_error_toast(message, cx);
                 return;
             }
         };
@@ -424,11 +427,11 @@ impl WindowShell {
         let msg = if out.skipped > 0 {
             match loc {
                 UiLocale::ZhHans => format!(
-                    "已导出 {} 个项目为 .m3u8（跳过 {} 个插件项）",
+                    "已导出 {} 个项目为 .m3u8（跳过 {} 项）",
                     out.exported, out.skipped
                 ),
                 UiLocale::En => format!(
-                    "Exported {} item(s) to .m3u8 ({} plugin item(s) skipped)",
+                    "Exported {} item(s) to .m3u8 ({} item(s) skipped)",
                     out.exported, out.skipped
                 ),
             }
@@ -508,7 +511,10 @@ impl WindowShell {
             );
             return;
         }
-        if count_exportable_m3u8(&items).0 == 0 {
+        if !items
+            .iter()
+            .any(|item| matches!(&item.uri, MediaUri::Local(_) | MediaUri::HttpUrl(_)))
+        {
             self.show_toast(
                 loc.pick(
                     "当前队列无可导出的本地或直链项目",
