@@ -2305,14 +2305,19 @@ mod tests {
             km.save_to(&file).unwrap();
             let mut imported = Keymap::default();
             imported.import_json(&km.export_json().unwrap()).unwrap();
-            for mut copy in [Keymap::load_from(&file), imported] {
-                assert!(copy.set_scheme(KeymapScheme::IrisDefault));
-                assert_eq!(copy.effective_keys(action), original);
-            }
-
+            // Changing a disk-backed copy's scheme also rewrites its file.
+            // Exercise replacement on the temporary scheme before switching back.
             let mut edited = Keymap::load_from(&file);
+            assert_eq!(edited.scheme, temporary);
             assert!(edited.replace_binding(action, extra, "alt-5".into()));
-            assert_eq!(edited.effective_keys(action), ["alt-5"]);
+            assert_eq!(Keymap::load_from(&file).effective_keys(action), ["alt-5"]);
+
+            assert!(imported.set_scheme(KeymapScheme::IrisDefault));
+            assert_eq!(imported.effective_keys(action), original);
+            km.save_to(&file).unwrap();
+            let mut reloaded = Keymap::load_from(&file);
+            assert!(reloaded.set_scheme(KeymapScheme::IrisDefault));
+            assert_eq!(Keymap::load_from(&file).effective_keys(action), original);
 
             for key in ["alt-7", "alt-8", "alt-6"] {
                 assert!(km.add_binding(action, key.into()));
