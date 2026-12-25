@@ -1,13 +1,12 @@
 //! Headless `.m3u`/`.m3u8` playlist import/export and persistent `QueueStore` helpers
 //! for [`CatalogController`].
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use iris_core::catalog::QueueItem;
 use iris_core::fs_util;
 use iris_core::playlist::{
-    PlaylistEntry, PlaylistError, is_playlist_path, parse_local_playlist_file, serialize_m3u8,
+    PlaylistEntry, PlaylistError, parse_local_playlist_file, write_m3u8_file,
 };
 use iris_core::store::QueueStore;
 
@@ -45,16 +44,6 @@ pub fn load_playlist_from_path(path: &Path) -> Result<(Vec<QueueItem>, usize), P
     ))
 }
 
-/// Ensures `path` carries a `.m3u` or `.m3u8` suffix without clobbering interior dots.
-pub fn ensure_m3u8_extension(path: PathBuf) -> PathBuf {
-    if path.as_os_str().is_empty() || is_playlist_path(&path) {
-        return path;
-    }
-    let mut os: OsString = path.into_os_string();
-    os.push(".m3u8");
-    PathBuf::from(os)
-}
-
 /// Picks a valid initial directory for the native `.m3u8` save dialog.
 pub fn default_playlist_export_dir(local_folder: Option<&Path>) -> PathBuf {
     if let Some(dir) = local_folder.filter(|p| p.is_dir()) {
@@ -66,16 +55,12 @@ pub fn default_playlist_export_dir(local_folder: Option<&Path>) -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// Atomically writes `items` to `dest` as a UTF-8 `.m3u8` playlist.
+/// Export using the path chosen in the save dialog, before adding an extension.
 pub fn export_queue_to_m3u8_file(
     items: &[QueueItem],
     dest: &Path,
 ) -> Result<PlaylistExportOutcome, PlaylistError> {
-    let (content, exported) = serialize_m3u8(items, dest.parent())?;
-    if exported > 0 {
-        fs_util::atomic_write(dest, content.as_bytes())
-            .map_err(|err| PlaylistError::Io(err.to_string()))?;
-    }
+    let exported = write_m3u8_file(items, dest)?;
     Ok(PlaylistExportOutcome {
         exported,
         skipped: items.len() - exported,
@@ -118,8 +103,8 @@ impl CatalogController {
 #[cfg(test)]
 mod tests {
     use super::{
-        PlaylistExportOutcome, default_playlist_export_dir, ensure_m3u8_extension,
-        export_queue_to_m3u8_file, load_playlist_from_path,
+        PlaylistExportOutcome, default_playlist_export_dir, export_queue_to_m3u8_file,
+        load_playlist_from_path,
     };
     use iris_core::catalog::QueueItem;
     use iris_core::library::Kind;
@@ -230,20 +215,36 @@ mod tests {
     }
 
     #[test]
-    fn ensure_extension_and_export_import_roundtrip() {
-        assert_eq!(
-            ensure_m3u8_extension(PathBuf::from("/tmp/my.mix")),
-            PathBuf::from("/tmp/my.mix.m3u8")
-        );
-        assert_eq!(
-            ensure_m3u8_extension(PathBuf::from("/tmp/list.M3U")),
-            PathBuf::from("/tmp/list.M3U")
-        );
-        assert_eq!(
-            ensure_m3u8_extension(PathBuf::from("/tmp/list.m3u8")),
-            PathBuf::from("/tmp/list.m3u8")
-        );
+    fn playlist_export_only_replaces_the_confirmed_path() {
+        let dir = TempPlaylistDir::new("suffix");
+        let items = [QueueItem::new(
+            MediaUri::HttpUrl("https://example.org/clip.mp4".into()),
+            "Clip",
+            Kind::Video,
+        )];
+        for name in ["mix", "my.mix"] {
+            let chosen = dir.0.join(name);
+            let dest = dir.0.join(format!("{name}.m3u8"));
+            export_queue_to_m3u8_file(&items, &chosen).unwrap();
+            assert!(!chosen.exists());
+            assert_eq!(load_playlist_from_path(&dest).unwrap().0, items);
 
+            std::fs::write(&dest, b"keep").unwrap();
+            assert_eq!(
+                export_queue_to_m3u8_file(&items, &chosen),
+                Err(PlaylistError::DestinationExists)
+            );
+            assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
+            export_queue_to_m3u8_file(&items, &dest).unwrap();
+            assert_eq!(load_playlist_from_path(&dest).unwrap().0, items);
+        }
+        let m3u = dir.0.join("list.M3U");
+        export_queue_to_m3u8_file(&items, &m3u).unwrap();
+        assert_eq!(load_playlist_from_path(&m3u).unwrap().0, items);
+    }
+
+    #[test]
+    fn playlist_export_import_roundtrip() {
         let dir = TempPlaylistDir::new("roundtrip");
         let clip = dir.0.join("ep01.mp4");
         std::fs::write(&clip, b"v").unwrap();

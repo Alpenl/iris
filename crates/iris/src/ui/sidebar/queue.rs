@@ -153,8 +153,8 @@ fn drop_target(
 }
 
 use iris_app::{
-    PlaylistExportOutcome, UiLocale, ensure_m3u8_extension, export_queue_to_m3u8_file,
-    load_playlist_from_path, resolve_queue_paths,
+    PlaylistExportOutcome, UiLocale, export_queue_to_m3u8_file, load_playlist_from_path,
+    resolve_queue_paths,
 };
 use iris_core::catalog::QueueItem;
 use iris_core::media_uri::MediaUri;
@@ -195,6 +195,10 @@ fn playlist_error_label(loc: UiLocale, err: &PlaylistError) -> &'static str {
         PlaylistError::UnsupportedFormat => {
             loc.pick("不支持的播放列表格式", "Unsupported playlist format")
         }
+        PlaylistError::DestinationExists => loc.pick(
+            "同名播放列表已存在。如需替换，请在保存时选中该文件。",
+            "Playlist already exists. To replace it, select that file in the save dialog.",
+        ),
         PlaylistError::Io(_) => loc.pick("读取播放列表文件失败", "Failed to read playlist file"),
     }
 }
@@ -551,10 +555,9 @@ impl WindowShell {
             if this.update(cx, |this, _| this.app.privacy_epoch()).ok() != Some(epoch) {
                 return;
             }
-            let dest = ensure_m3u8_extension(raw_path);
             let result = cx
                 .background_executor()
-                .spawn(async move { export_queue_to_m3u8_file(&items, &dest) })
+                .spawn(async move { export_queue_to_m3u8_file(&items, &raw_path) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.report_exported_playlist(result, cx);

@@ -4,7 +4,7 @@
 //! Raw `.m3u`/`.m3u8` paths are NEVER passed to `libmpv` (`access-references=no` remains intact).
 
 use std::fmt;
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use iris_base::net::http_client::validate_stream_url;
@@ -29,6 +29,7 @@ pub enum PlaylistError {
     ForbiddenControlOrBidi,
     HlsManifestNotSupported,
     UnsupportedFormat,
+    DestinationExists,
     Io(String),
 }
 
@@ -49,12 +50,19 @@ impl fmt::Display for PlaylistError {
                 "HLS segment/master manifests are not local playlists; open as a stream URL instead",
             ),
             Self::UnsupportedFormat => f.write_str("unsupported playlist format"),
+            Self::DestinationExists => f.write_str("auto-suffixed playlist already exists"),
             Self::Io(msg) => write!(f, "playlist I/O error: {msg}"),
         }
     }
 }
 
 impl std::error::Error for PlaylistError {}
+
+impl From<io::Error> for PlaylistError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err.to_string())
+    }
+}
 
 /// Single validated entry extracted from a local `.m3u` / `.m3u8` playlist.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,12 +117,10 @@ pub fn is_playlist_path(path: &Path) -> bool {
 
 /// Reads and parses a local `.m3u` / `.m3u8` file with strict byte-size bounds.
 pub fn parse_local_playlist_file(path: &Path) -> Result<ParsedPlaylist, PlaylistError> {
-    let file = fs_util::retry_sharing_violation(|| std::fs::File::open(path))
-        .map_err(|e| PlaylistError::Io(e.to_string()))?;
+    let file = fs_util::retry_sharing_violation(|| std::fs::File::open(path))?;
     let mut bytes = Vec::new();
     file.take(MAX_PLAYLIST_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| PlaylistError::Io(e.to_string()))?;
+        .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_PLAYLIST_BYTES {
         return Err(PlaylistError::TooLarge {
             limit: MAX_PLAYLIST_BYTES,
@@ -218,6 +224,38 @@ pub fn parse_local_playlist(
         entries,
         skipped_count,
     })
+}
+
+/// Write the playlist using the exact path returned by the save dialog.
+/// The dialog can only authorize replacement of an existing file at that path.
+/// If Iris adds an extension, publish the result without replacing any file.
+pub fn write_m3u8_file(items: &[QueueItem], path: &Path) -> Result<usize, PlaylistError> {
+    let (content, exported) = serialize_m3u8(items, path.parent())?;
+    if exported == 0 {
+        return Ok(0);
+    }
+    if is_playlist_path(path) {
+        fs_util::atomic_write(path, content.as_bytes())?;
+    } else {
+        let mut name = path
+            .file_name()
+            .ok_or(io::Error::from(io::ErrorKind::InvalidInput))?
+            .to_os_string();
+        name.push(".m3u8");
+        let dest = path.with_file_name(name);
+        fs_util::create_parent(&dest)?;
+        let mut stage = tempfile::NamedTempFile::new_in(dest.parent().unwrap_or(Path::new(".")))?;
+        stage.write_all(content.as_bytes())?;
+        stage.as_file().sync_data()?;
+        stage.persist_noclobber(dest).map_err(|err| {
+            if err.error.kind() == io::ErrorKind::AlreadyExists {
+                PlaylistError::DestinationExists
+            } else {
+                err.error.into()
+            }
+        })?;
+    }
+    Ok(exported)
 }
 
 /// Serialize an extended UTF-8 playlist and return the number of entries actually emitted.
