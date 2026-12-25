@@ -486,15 +486,24 @@ pub fn build_shuffle_plan_avoiding_last(
     plan
 }
 
-fn record_removed_anchor(removed: &mut Vec<(MediaUri, usize)>, uri: MediaUri, index: usize) {
+fn record_removed_anchor(
+    removed: &mut Vec<(MediaUri, usize)>,
+    uri: MediaUri,
+    index: usize,
+    cursor: Option<&MediaUri>,
+) {
     for (_, saved_ix) in removed.iter_mut() {
         if index < *saved_ix {
             *saved_ix -= 1;
         }
     }
+    // An alias removed later must not replace the playing occurrence's gap.
+    if cursor == Some(&uri) && removed.iter().any(|(u, _)| *u == uri) {
+        return;
+    }
     removed.retain(|(u, _)| u != &uri);
     if removed.len() >= 16 {
-        removed.remove(0);
+        removed.remove(usize::from(Some(&removed[0].0) == cursor));
     }
     removed.push((uri, index));
 }
@@ -756,6 +765,10 @@ pub struct PlayQueue {
     /// Permuted indices into `items` (always a bijection over `0..items.len()` while shuffled).
     #[serde(skip)]
     shuffle_plan: Vec<usize>,
+    /// The selected occurrence can outlive its row. Its removal gap remains
+    /// authoritative even if another row with the same URI is inserted.
+    #[serde(skip)]
+    cursor: Option<MediaUri>,
     /// Insertion points left by recent removals, preserving the active item's anchor across consecutive deletes.
     #[serde(skip)]
     removed: Vec<(MediaUri, usize)>,
@@ -770,6 +783,7 @@ impl PartialEq for PlayQueue {
             && self.order == other.order
             && self.shuffle_seed == other.shuffle_seed
             && self.shuffle_plan == other.shuffle_plan
+            && self.cursor == other.cursor
             && self.removed == other.removed
             && self.removed_shuffle == other.removed_shuffle
     }
@@ -869,7 +883,7 @@ impl PlayQueue {
         let Some(cur) = current else {
             return 0;
         };
-        if let Some(cur_base) = self.position_of(cur)
+        if let Some(cur_base) = self.current_position(cur)
             && let Some(cur_slot) = self.shuffle_plan.iter().position(|&ix| ix == cur_base)
         {
             return cur_slot + 1;
@@ -914,6 +928,38 @@ impl PlayQueue {
         }
     }
 
+    /// Select the live occurrence, releasing any earlier gap for this URI.
+    pub fn select(&mut self, uri: Option<MediaUri>) {
+        if let Some(uri) = &uri {
+            self.removed.retain(|(u, _)| u != uri);
+            self.removed_shuffle.retain(|(u, _)| u != uri);
+        }
+        self.cursor = uri;
+    }
+
+    /// A manual opening may finish after its exact occurrence was deleted.
+    /// Keep the existing gap, even if another occurrence now has this URI.
+    pub fn select_removed(&mut self, uri: &MediaUri) -> bool {
+        if !self.removed.iter().any(|(u, _)| u == uri) {
+            return false;
+        }
+        self.cursor = Some(uri.clone());
+        true
+    }
+
+    pub fn cursor(&self) -> Option<&MediaUri> {
+        self.cursor.as_ref()
+    }
+
+    /// Navigation follows the selected occurrence. Editing and deduplication
+    /// always use position_of, which locates the live row.
+    pub fn current_position(&self, uri: &MediaUri) -> Option<usize> {
+        if self.cursor() == Some(uri) && self.removed.iter().any(|(u, _)| u == uri) {
+            return None;
+        }
+        self.position_of(uri)
+    }
+
     pub fn contains(&self, uri: &MediaUri) -> bool {
         self.position_of(uri).is_some()
     }
@@ -928,12 +974,6 @@ impl PlayQueue {
         self.ensure_uri_index();
         if self.uri_index.get(&self.items, &item.uri).is_some() {
             return false;
-        }
-        if !self.removed.is_empty() {
-            self.removed.retain(|(u, _)| u != &item.uri);
-        }
-        if !self.removed_shuffle.is_empty() {
-            self.removed_shuffle.retain(|(u, _)| u != &item.uri);
         }
         self.ensure_shuffle_plan();
         self.invalidate_rows();
@@ -968,13 +1008,6 @@ impl PlayQueue {
         let added = self.items.len() - start;
         if added > 0 {
             self.invalidate_rows();
-            if !self.removed.is_empty() || !self.removed_shuffle.is_empty() {
-                let added_uris: HashSet<&MediaUri> =
-                    self.items[start..].iter().map(|i| &i.uri).collect();
-                self.removed.retain(|(u, _)| !added_uris.contains(u));
-                self.removed_shuffle
-                    .retain(|(u, _)| !added_uris.contains(u));
-            }
             if self.order == QueueOrder::Shuffle {
                 if start == 0 {
                     self.rebuild_shuffle_plan();
@@ -1075,13 +1108,11 @@ impl PlayQueue {
     /// Returns the item's resulting base index in the queue.
     pub fn insert_next(&mut self, current: Option<&MediaUri>, item: QueueItem) -> usize {
         self.ensure_shuffle_plan();
-        self.removed.retain(|(u, _)| u != &item.uri);
-        self.removed_shuffle.retain(|(u, _)| u != &item.uri);
         if let Some(existing) = self.position_of(&item.uri) {
             let mut anchored_gap = false;
             let target_base = match current {
                 Some(cur) => {
-                    if let Some(cur_ix) = self.position_of(cur) {
+                    if let Some(cur_ix) = self.current_position(cur) {
                         if cur_ix == existing {
                             return cur_ix;
                         }
@@ -1122,7 +1153,7 @@ impl PlayQueue {
         }
         let insert_base = match current {
             Some(cur) => {
-                if let Some(cur_ix) = self.position_of(cur) {
+                if let Some(cur_ix) = self.current_position(cur) {
                     cur_ix + 1
                 } else if let Some((_, gap)) = self.removed.iter().rfind(|(u, _)| u == cur) {
                     (*gap).min(self.items.len())
@@ -1188,11 +1219,21 @@ impl PlayQueue {
         if had_index {
             self.uri_index.shift_after_remove(index);
         }
-        record_removed_anchor(&mut self.removed, item.uri.clone(), index);
+        record_removed_anchor(
+            &mut self.removed,
+            item.uri.clone(),
+            index,
+            self.cursor.as_ref(),
+        );
         if self.order == QueueOrder::Shuffle && !self.shuffle_plan.is_empty() {
             if let Some(slot) = self.shuffle_plan.iter().position(|&ix| ix == index) {
                 self.shuffle_plan.remove(slot);
-                record_removed_anchor(&mut self.removed_shuffle, item.uri.clone(), slot);
+                record_removed_anchor(
+                    &mut self.removed_shuffle,
+                    item.uri.clone(),
+                    slot,
+                    self.cursor.as_ref(),
+                );
             }
             for ix in &mut self.shuffle_plan {
                 if *ix > index {
@@ -1207,6 +1248,7 @@ impl PlayQueue {
         self.invalidate_rows();
         self.items.clear();
         self.uri_index.clear();
+        self.cursor = None;
         self.removed.clear();
         self.shuffle_plan.clear();
         self.removed_shuffle.clear();
@@ -1248,7 +1290,7 @@ impl PlayQueue {
     pub fn step(&self, current: &MediaUri, delta: isize, wrap: bool) -> Option<&QueueItem> {
         let target = resolve_step_slot(
             self.items.len(),
-            self.position_of(current),
+            self.current_position(current),
             &self.removed,
             current,
             delta,
@@ -1278,7 +1320,7 @@ impl PlayQueue {
                     return None;
                 }
                 self.ensure_shuffle_plan();
-                let cur_base = self.position_of(current);
+                let cur_base = self.current_position(current);
                 let cur_slot =
                     cur_base.and_then(|base| self.shuffle_plan.iter().position(|&ix| ix == base));
                 if let Some(target_slot) =
@@ -1331,7 +1373,7 @@ impl PlayQueue {
             return None;
         }
         let plan = (self.order == QueueOrder::Shuffle).then(|| self.read_shuffle_plan());
-        let base = self.position_of(current);
+        let base = self.current_position(current);
         let (slot, removed) = match plan.as_deref() {
             Some(order) => (
                 base.and_then(|ix| order.iter().position(|&p| p == ix)),
@@ -1369,7 +1411,7 @@ impl PlayQueue {
                 let len = self.items.len();
                 let plan = self.read_shuffle_plan();
                 let cur_slot = self
-                    .position_of(current)
+                    .current_position(current)
                     .and_then(|base| plan.iter().position(|&ix| ix == base));
                 let target_slot =
                     resolve_step_slot(len, cur_slot, &self.removed_shuffle, current, delta, wrap)?;
@@ -1752,6 +1794,42 @@ mod tests {
             q.step_with_order(&uri(99), 1, false).map(|i| &i.uri),
             Some(&forward[2])
         );
+    }
+
+    #[test]
+    fn deleted_cursor_keeps_its_gap_across_same_uri_insertions_in_both_orders() {
+        let item = |n: usize| {
+            QueueItem::new(
+                MediaUri::Local(format!("{n}.mp3").into()),
+                n.to_string(),
+                Kind::Audio,
+            )
+        };
+        for order in [QueueOrder::Sequential, QueueOrder::Shuffle] {
+            let mut queue = PlayQueue::new();
+            queue.extend((0..4).map(item));
+            queue.set_order_with_seed(order, 17);
+            let index = queue.shuffle_order().map_or(1, |plan| plan[1]);
+            let current = queue.get(index).unwrap().uri.clone();
+            let successor = queue.step_with_order(&current, 1, false).unwrap().clone();
+            queue.select(Some(current.clone()));
+            let mut alias = queue.remove_at(index).unwrap();
+            alias.title = "alias".into();
+
+            assert!(queue.push(alias.clone()));
+            assert_eq!(queue.current_position(&current), None);
+            assert_eq!(queue.step_with_order(&current, 1, false), Some(&successor));
+            // Removing the alias must leave the original gap intact.
+            assert!(queue.remove(&current));
+            assert_eq!(queue.insert_next(Some(&current), alias.clone()), index);
+            assert_eq!(queue.step_with_order(&current, 1, false), Some(&alias));
+            assert_eq!(queue.current_position(&current), None);
+            assert_eq!(queue.position_of(&current), Some(index));
+
+            queue.select(Some(current.clone()));
+            assert_eq!(queue.current_position(&current), Some(index));
+            assert_eq!(queue.step_with_order(&current, 1, false), Some(&successor));
+        }
     }
 
     #[test]

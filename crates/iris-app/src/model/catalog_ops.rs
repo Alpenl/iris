@@ -28,6 +28,7 @@ use crate::workbench::WorkbenchDomainChanges;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalOpenIntent {
     Select,
+    Replay(crate::QueueReplay),
     PhotoFallback,
 }
 
@@ -98,13 +99,45 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn finish_media_open(&mut self) {
+        self.finish_native_open(None);
+    }
+
+    pub(crate) fn finish_native_open(&mut self, replay: Option<crate::QueueReplay>) {
         self.prepare_opened_media();
+        let session = self.playback.session();
+        if let Some(uri) = session.current_media_uri()
+            && (replay.is_some() || self.catalog.is_queue_active(Some(&uri)))
+        {
+            if replay.is_none() {
+                self.catalog.reserve_native_queue_item(&uri);
+            }
+            if !session.is_loaded() {
+                self.opening_native_queue = Some((self.playback.load_generation(), uri, replay));
+                return;
+            }
+            self.confirm_opened_item(crate::plugins::ConfirmedStreamItem::Queue {
+                uri,
+                replay,
+                entry: None,
+            });
+        } else {
+            self.record_opened_item();
+        }
+    }
+
+    pub(super) fn confirm_opened_item(&mut self, item: crate::plugins::ConfirmedStreamItem) {
+        let revision = self.catalog.queue().revision();
+        self.catalog.confirm_stream_item(&self.plugins, item);
+        if self.catalog.queue().revision() != revision {
+            self.save_queue_if_allowed();
+        }
         self.record_opened_item();
     }
 
     /// Stream admission starts a load. Keep the current history and stop-after-item policy
     /// intact until the backend confirms the target, including across failed variant changes.
     pub(super) fn prepare_opened_media(&mut self) {
+        self.opening_native_queue = None;
         let session = self.playback.session();
         let preserve_source = session
             .current_media_uri()
@@ -138,8 +171,12 @@ impl<S: SessionPort> AppModel<S> {
             .rebuild_rows_for_player(&self.plugins, self.playback.session());
     }
 
-    pub(super) fn finish_local_media_open(&mut self, resume: f64) {
-        self.finish_media_open();
+    pub(super) fn finish_local_media_open(
+        &mut self,
+        resume: f64,
+        replay: Option<crate::QueueReplay>,
+    ) {
+        self.finish_native_open(replay);
         if !self.settings().privacy_mode {
             self.playback.bind_folder_skip(resume, |folder| {
                 self.catalog.store().folder_skip(folder).ok()
@@ -226,14 +263,18 @@ impl<S: SessionPort> AppModel<S> {
         action
     }
 
-    /// Zero-clone indexed view of the 播放列表 sidebar page for the media now playing or loading.
+    /// An admitted URI or pending path alone cannot identify a playing queue row.
+    pub(super) fn loaded_media_uri(&self) -> Option<MediaUri> {
+        let session = self.playback.session();
+        if session.is_loaded() {
+            session.current_media_uri()
+        } else {
+            None
+        }
+    }
+
     pub fn playlist_view(&self) -> crate::sidebar_pages::PlaylistView<'_> {
-        let cur = self
-            .playback
-            .pending_path()
-            .map(Path::to_path_buf)
-            .map(MediaUri::Local)
-            .or_else(|| self.playback.session().current_media_uri());
+        let cur = self.loaded_media_uri();
         crate::sidebar_pages::PlaylistView::with_mode(
             &self.catalog,
             &self.plugins,
@@ -957,6 +998,7 @@ impl<S: SessionPort> AppModel<S> {
                 slides.shuffled_target(self.catalog.photo_paths(), current)
             }?;
             StepAction::OpenMediaUri {
+                replay: None,
                 uri: MediaUri::Local(path),
                 title: None,
             }
@@ -1068,7 +1110,11 @@ impl AppModel<Session> {
                 .resume_for_local(self.workbench.settings.resume_playback, prepared.target());
             let dir = self.playback.session_mut().open(prepared, resume)?;
             self.catalog.install_local_directory(dir);
-            self.finish_local_media_open(resume);
+            let replay = match intent {
+                LocalOpenIntent::Replay(replay) => Some(replay),
+                _ => None,
+            };
+            self.finish_local_media_open(resume, replay);
             Ok(())
         });
         match result {
@@ -1102,7 +1148,7 @@ impl AppModel<Session> {
         match self.playback.session_mut().open(prepared, resume) {
             Ok(dir) => {
                 self.catalog.install_local_directory(dir);
-                self.finish_local_media_open(resume);
+                self.finish_local_media_open(resume, None);
                 MediaOpenCommit::Opened {
                     queued_count: Some(count),
                     flush_idle_subtitles: false,
@@ -1116,6 +1162,7 @@ impl AppModel<Session> {
         &mut self,
         generation: u64,
         req: RemoteMediaRequest,
+        replay: Option<crate::QueueReplay>,
         now: Instant,
     ) -> MediaOpenCommit {
         if !self.playback.accept_prepared_load(generation) {
@@ -1135,7 +1182,7 @@ impl AppModel<Session> {
             .open_remote(req, &settings, resume)
         {
             Ok(()) => {
-                self.finish_media_open();
+                self.finish_native_open(replay);
                 MediaOpenCommit::Opened {
                     queued_count: None,
                     flush_idle_subtitles: false,

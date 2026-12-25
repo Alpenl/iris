@@ -117,8 +117,11 @@ impl SessionPort for FakePlayer {
         self.progress.clone()
     }
 
-    fn execute(&mut self, _command: PlayerCommand) -> anyhow::Result<()> {
-        Ok(())
+    fn execute(
+        &mut self,
+        command: PlayerCommand,
+    ) -> anyhow::Result<iris_core::player::TransportEffect> {
+        Ok(command.transport_effect())
     }
 
     fn open_scoped(

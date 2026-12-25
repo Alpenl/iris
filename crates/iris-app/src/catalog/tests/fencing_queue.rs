@@ -27,6 +27,31 @@ use crate::catalog::{
 };
 use crate::plugins::{PluginContext, ResolveEntryParams, SourceBrowseParams};
 
+/// Model the native open completing between navigation gestures.
+fn confirmed_queue_step(rig: &mut CatalogRig, cur: &MediaUri, opts: StepOptions) -> StepAction {
+    let action = rig.catalog.step(
+        &mut rig.plugins,
+        &mut rig.player,
+        &rig.settings,
+        Some(cur),
+        opts,
+        Instant::now(),
+    );
+    if let StepAction::OpenMediaUri { uri, replay, .. } = &action {
+        rig.catalog.confirm_stream_item(
+            &rig.plugins,
+            crate::plugins::ConfirmedStreamItem::Queue {
+                uri: uri.clone(),
+                entry: None,
+                replay: *replay,
+            },
+        );
+        rig.catalog
+            .record_media_opened(Some(uri.clone()), false, None, false);
+    }
+    action
+}
+
 #[test]
 fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorite_scan() {
     let mut rig = CatalogRig::new("catalog-fencing");
@@ -505,7 +530,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         },
         Instant::now(),
     ) {
-        StepAction::OpenMediaUri { uri, title } => {
+        StepAction::OpenMediaUri { uri, title, .. } => {
             assert_eq!(uri, http_uri);
             assert_eq!(title.as_deref(), Some("EP3"));
         }
@@ -610,17 +635,14 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
             .can_step_media(&rig.plugins, Some(&p1_uri), 1, false)
     );
     let next = |rig: &mut CatalogRig, cur: &MediaUri| {
-        rig.catalog.step(
-            &mut rig.plugins,
-            &mut rig.player,
-            &rig.settings,
-            Some(cur),
+        confirmed_queue_step(
+            rig,
+            cur,
             StepOptions {
                 delta: 1,
                 wrap: false,
                 shuffle: false,
             },
-            Instant::now(),
         )
     };
     match next(&mut rig, &p1_uri) {
@@ -1691,17 +1713,14 @@ fn inserted_queue_previous_steps_through_played_items_and_returns_to_anchor() {
     );
 
     let step_dir = |rig: &mut CatalogRig, cur: &MediaUri, delta: isize| {
-        rig.catalog.step(
-            &mut rig.plugins,
-            &mut rig.player,
-            &rig.settings,
-            Some(cur),
+        confirmed_queue_step(
+            rig,
+            cur,
             StepOptions {
                 delta,
                 wrap: false,
                 shuffle: false,
             },
-            Instant::now(),
         )
     };
 
@@ -1841,17 +1860,14 @@ fn previous_from_a_removed_cut_in_uses_history_or_the_source_instead_of_wrapping
             rig.catalog
                 .can_step_media(&rig.plugins, Some(cur), delta, false)
         );
-        match rig.catalog.step(
-            &mut rig.plugins,
-            &mut rig.player,
-            &rig.settings,
-            Some(cur),
+        match confirmed_queue_step(
+            rig,
+            cur,
             StepOptions {
                 delta,
                 wrap: true,
                 shuffle: false,
             },
-            Instant::now(),
         ) {
             StepAction::OpenMediaUri { uri, .. } => uri,
             StepAction::OpenCatalogItem(item) => item.uri,
@@ -1954,17 +1970,14 @@ fn replace_clear_and_non_queued_open_clear_stale_queue_return_and_played() {
 
     // Cut in from s1 -> q1 -> q2 so both `queue_return` and `queue_played` are populated.
     let step_dir = |rig: &mut CatalogRig, cur: &MediaUri, delta: isize| {
-        rig.catalog.step(
-            &mut rig.plugins,
-            &mut rig.player,
-            &rig.settings,
-            Some(cur),
+        confirmed_queue_step(
+            rig,
+            cur,
             StepOptions {
                 delta,
                 wrap: false,
                 shuffle: false,
             },
-            Instant::now(),
         )
     };
     assert!(matches!(
@@ -2181,6 +2194,8 @@ fn capture_sort_source_switch_bookmark_local_browse_close_and_queue_return_guard
             .push_queue_item(QueueItem::new(q_item.clone(), "CutIn", Kind::Video,))
     );
     rig.catalog.begin_queue_cut_in(&rig.plugins, &solo_uri);
+    rig.catalog
+        .record_media_opened(Some(q_item.clone()), false, None, false);
     assert_eq!(rig.catalog.queue_return_anchor(), Some(&solo_uri));
     // Manual Next wraps back to the solo folder's anchor after the cut-in.
     assert!(
@@ -2371,17 +2386,14 @@ fn displayed_shuffle_slots_are_read_only_and_survive_cut_in_and_previous() {
     }
     assert_eq!(rig.catalog.play_source_shuffle(), &round);
     assert_eq!(rig.catalog.queue().revision(), rev);
-    let step = |rig: &mut CatalogRig, cur: &MediaUri, delta| match rig.catalog.step(
-        &mut rig.plugins,
-        &mut rig.player,
-        &rig.settings,
-        Some(cur),
+    let step = |rig: &mut CatalogRig, cur: &MediaUri, delta| match confirmed_queue_step(
+        rig,
+        cur,
         StepOptions {
             delta,
             wrap: true,
             shuffle: true,
         },
-        Instant::now(),
     ) {
         StepAction::OpenMediaUri { uri, .. } => uri,
         StepAction::OpenCatalogItem(item) => item.uri,

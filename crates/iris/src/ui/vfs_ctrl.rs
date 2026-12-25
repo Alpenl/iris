@@ -401,6 +401,16 @@ impl WindowShell {
         title: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.open_direct_stream(raw_url, title, None, cx);
+    }
+
+    fn open_direct_stream(
+        &mut self,
+        raw_url: &str,
+        title: Option<String>,
+        replay: Option<iris_app::QueueReplay>,
+        cx: &mut Context<Self>,
+    ) {
         let loc = self.ui_locale();
         match parse_direct_stream_input(loc, raw_url, title) {
             DirectStreamTarget::Empty => {}
@@ -419,12 +429,17 @@ impl WindowShell {
                 self.apply_plugin_outcome(out, None, cx);
                 self.overlays.close_variants_popover();
                 self.sync_favorite_scan_handle();
-                self.open_remote_media(*req, cx);
+                self.open_remote_media(*req, replay, cx);
             }
         }
     }
 
-    fn open_remote_media(&mut self, mut req: RemoteMediaRequest, cx: &mut Context<Self>) {
+    fn open_remote_media(
+        &mut self,
+        mut req: RemoteMediaRequest,
+        replay: Option<iris_app::QueueReplay>,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_media_loads();
         self.end_photo_peek(None, cx);
         self.save_progress_sync();
@@ -471,9 +486,9 @@ impl WindowShell {
         let completion = cx.spawn(async move |this, cx| {
             let Some(req) = task.await else { return };
             let _ = this.update(cx, |this, cx| {
-                let commit = this
-                    .app
-                    .commit_prepared_remote_open(generation, req, Instant::now());
+                let commit =
+                    this.app
+                        .commit_prepared_remote_open(generation, req, replay, Instant::now());
                 if matches!(commit, MediaOpenCommit::StaleGeneration) {
                     return;
                 }
@@ -511,9 +526,18 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         match action {
-            StepAction::OpenMediaUri { uri, title } => {
-                self.open_media_uri(&uri, title, cx);
-            }
+            StepAction::OpenMediaUri { uri, title, replay } => match (&uri, replay) {
+                (MediaUri::Local(path), Some(replay)) => {
+                    self.start_local_open(
+                        path,
+                        iris_app::LocalOpenIntent::Replay(replay),
+                        None,
+                        cx,
+                    );
+                }
+                (MediaUri::HttpUrl(url), replay) => self.open_direct_stream(url, title, replay, cx),
+                _ => self.open_media_uri(&uri, title, cx),
+            },
             StepAction::OpenCatalogItem(item) => {
                 self.open_catalog_item(item, cx);
             }

@@ -136,7 +136,9 @@ impl SessionPort for FakePlayer {
     type Update = SessionEvent;
 
     fn apply_update<'a>(&mut self, event: &'a SessionEvent) -> Option<&'a SessionEvent> {
+        self.state.observe_transport(event);
         match event {
+            SessionEvent::Position(position) => self.state.time_pos = *position,
             SessionEvent::Ended(ended) => self.state.ended = *ended,
             SessionEvent::Paused(paused) => self.state.paused = *paused,
             _ => {}
@@ -184,7 +186,16 @@ impl SessionPort for FakePlayer {
         self.progress.clone()
     }
 
-    fn execute(&mut self, command: PlayerCommand) -> anyhow::Result<()> {
+    fn execute(
+        &mut self,
+        command: PlayerCommand,
+    ) -> anyhow::Result<iris_core::player::TransportEffect> {
+        use iris_core::player::{SeekStatus, TransportEffect};
+        let plugin_timeline = self.scoped.as_ref().is_some_and(|s| s.chapters.is_some());
+        let Some(command) = self.state.resolve_chapter_command(command, plugin_timeline) else {
+            return Ok(TransportEffect::None);
+        };
+        let effect = command.transport_effect();
         let label = match command {
             PlayerCommand::TogglePlayback => "TogglePlayback".into(),
             PlayerCommand::SetSpeed(s) => format!("SetSpeed({s})"),
@@ -200,7 +211,12 @@ impl SessionPort for FakePlayer {
         if let Some(err) = self.fail_execute {
             return Err(anyhow::Error::new(err));
         }
-        Ok(())
+        match effect {
+            TransportEffect::Pause => self.state.pause_receipt = Some(self.ops.len() as u64),
+            TransportEffect::Seek => self.state.seek_status = SeekStatus::AwaitingSeek,
+            _ => {}
+        }
+        Ok(effect)
     }
 
     fn open_scoped(
@@ -224,6 +240,7 @@ impl SessionPort for FakePlayer {
             uri: uri.clone(),
             resume: start.position,
         });
+        self.state.reset_transport();
         self.state.paused = start.paused;
         self.state.is_live = scoped.is_live;
         // Mirrors real `Session::open_scoped` -> `PlayerMachine::begin_load`.

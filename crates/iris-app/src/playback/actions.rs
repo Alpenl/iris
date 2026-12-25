@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use iris_core::library::{self, Kind};
 use iris_core::ownership::{AutomationOutcome, AutomationOwner, ControlledStateKey};
 use iris_core::player::{
-    AspectMode, Command, TrackKind, format_time, step_speed, step_speed_by_cents,
+    AspectMode, Command, TrackKind, TransportEffect, format_time, step_speed, step_speed_by_cents,
 };
 use iris_core::settings::{
     AudioChannelsMode, AudioEqPreset, BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME, DeinterlaceMode,
@@ -59,14 +59,14 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     fn execute_transport(&mut self, command: Command) -> anyhow::Result<bool> {
-        let seek = command.is_seek();
-        let repositions = command.repositions();
-        self.session.execute(command)?;
-        if repositions && let Some(active) = self.folder_playback.as_mut() {
+        let effect = self.session.execute(command)?;
+        if effect.repositions()
+            && let Some(active) = self.folder_playback.as_mut()
+        {
             active.interrupt();
-            active.awaiting_seek |= seek;
+            active.awaiting_seek |= effect == TransportEffect::Seek;
         }
-        Ok(repositions)
+        Ok(effect.repositions())
     }
 
     fn execute_with_osd(&mut self, command: Command, osd: Option<String>) -> PlaybackActionOutcome {
@@ -543,7 +543,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.speed_ramp = None;
         let pre_boost_speed = self.sanitized_current_speed();
         match self.session.execute(Command::SetSpeed(rate.multiplier())) {
-            Ok(()) => {
+            Ok(_) => {
                 self.temp_speed_boost
                     .enter_active(trigger, key, pre_boost_speed, rate);
                 (SpeedBoostInputOutcome::BoostEngaged { rate }, None)
@@ -1075,7 +1075,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             return PlaybackActionOutcome::default();
         }
         match self.session.execute(Command::RotateMedia(degrees)) {
-            Ok(()) => PlaybackActionOutcome {
+            Ok(_) => PlaybackActionOutcome {
                 osd: Some(label.into()),
                 reset_image_view: true,
                 ..Default::default()
@@ -1187,6 +1187,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
         }
         match self.execute_transport(command) {
+            Ok(false) if pause_intent.is_none() => MediaKeyOutcome::Ignored,
             Ok(_) => {
                 let claimed_playback = pause_intent.is_some_and(|target_paused| {
                     self.playback_claim

@@ -52,8 +52,9 @@ pub use machine::coalesce_updates;
 pub use model::{
     AspectMode, AudioDevice, BackendDiagnostics, Chapter, Command, MAX_SUB_TEXT_BYTES, MediaStats,
     PlaybackState, PlayerActionError, RemoteMediaRequest, RemoteSubtitle, SPEED_STEPS,
-    ScreenshotCompletion, SessionEvent, SessionUpdate, Track, TrackKind, format_time,
-    mpv_volume_to_ui, step_speed, step_speed_by_cents, ui_volume_to_mpv,
+    ScreenshotCompletion, SeekStatus, SessionEvent, SessionUpdate, Track, TrackKind,
+    TransportEffect, format_time, mpv_volume_to_ui, step_speed, step_speed_by_cents,
+    ui_volume_to_mpv,
 };
 pub use prepare::{Prepared, UnreadablePhoto, prepare, prepare_queue};
 pub use preview::{

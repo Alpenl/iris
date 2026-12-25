@@ -157,21 +157,21 @@ impl CatalogController {
             Some(target) => self.queue_played[target.index].metadata.as_ref(),
             None => self.queue_metadata.get(uri),
         };
-        let (entry_variants, details, folder) = metadata
-            .and_then(|grant| grant.metadata(plugins, uri))
-            .map(|(item, folder)| {
-                (
+        let (entry_variants, entry, folder) = metadata
+            .and_then(|grant| {
+                let (item, folder) = grant.metadata(plugins, uri)?;
+                Some((
                     item.variants.clone(),
-                    item.details.clone().map(Box::new),
+                    Some(grant.clone()),
                     folder.map(str::to_owned),
-                )
+                ))
             })
             .unwrap_or_default();
         let intent = crate::plugins::ResolveIntent {
             origin: crate::plugins::PlaybackOrigin::Queue {
                 interrupted: replay.is_some_and(|target| target.previous)
                     || self.is_queue_interruption(uri),
-                details,
+                entry,
                 replay,
             },
             entry_variants,
@@ -186,10 +186,7 @@ impl CatalogController {
         let removed = self
             .queue_return
             .as_mut()
-            .and_then(|ret| match &mut ret.cursor {
-                super::CutInCursor::Removed(row) => Some(row),
-                super::CutInCursor::Queued(_) => None,
-            });
+            .and_then(|ret| ret.removed.as_mut());
         self.queue_played.iter_mut().chain(removed)
     }
 

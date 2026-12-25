@@ -525,6 +525,7 @@ fn audio_parameters_changed(event: &Event) -> bool {
 impl PumpLoop {
     fn run(mut self) {
         let mut next_sample: Option<Instant> = None;
+        let mut seek_entry = None;
         while !self.shutdown.is_cancelled() {
             drain_ready_load_hooks(&self.mpv, &mut self.pending_hooks, &mut self.hls);
             if next_sample.is_some_and(|due| due <= Instant::now()) {
@@ -554,6 +555,26 @@ impl PumpLoop {
             };
             let refresh_audio = audio_parameters_changed(&raw);
             if let Some(event) = SessionEvent::from_backend(raw) {
+                // mpv can omit an unchanged time-pos (e.g. seeking to the
+                // current frame while paused). On restart, confirm the clock
+                // on this pump thread only if the observer hasn't done so.
+                match event {
+                    SessionEvent::Seek => seek_entry = scope,
+                    SessionEvent::Position(_) => seek_entry = None,
+                    SessionEvent::PlaybackRestart
+                        if let Some(entry) = seek_entry.take()
+                            && Some(entry) == scope
+                            && let Ok(position) = self.mpv.get_property_f64("time-pos")
+                            && position.is_finite()
+                            && active_playlist_entry_id(&self.mpv) == scope =>
+                    {
+                        let _ = self.tx.unbounded_send(SessionUpdate {
+                            playlist_entry_id: scope,
+                            event: SessionEvent::Position(position),
+                        });
+                    }
+                    _ => {}
+                }
                 let _ = self.tx.unbounded_send(SessionUpdate {
                     playlist_entry_id: scope,
                     event,
@@ -889,8 +910,8 @@ impl SessionEvent {
             Event::Seek => Self::Seek,
             Event::CommandReply { id, error } => Self::CommandReply { id, error },
             Event::PropertyChange { id, value, .. } => match (id, value) {
-                (prop::TIME_POS, Value::Double(v)) => Self::Position(v),
-                (prop::TIME_POS, Value::None) => Self::Position(0.),
+                // Unavailable is not a confirmed seek to zero.
+                (prop::TIME_POS, Value::Double(v)) if v.is_finite() => Self::Position(v),
                 (prop::DURATION, Value::Double(v)) => Self::Duration(v),
                 (prop::PAUSE, Value::Flag(v)) => Self::Paused(v),
                 (prop::VOLUME, Value::Double(v)) => Self::Volume(mpv_volume_to_ui(v)),

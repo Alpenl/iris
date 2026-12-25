@@ -168,11 +168,11 @@ pub(crate) struct SelectedSource {
 
 /// An explicit selection or Previous may restore a consumed row only after
 /// its own stream loads, while that exact history and queue are still current.
-#[derive(Clone, Copy)]
-pub(crate) struct QueueReplay {
-    pub revision: u64,
-    pub index: usize,
-    pub previous: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueReplay {
+    pub(crate) revision: u64,
+    pub(crate) index: usize,
+    pub(crate) previous: bool,
 }
 
 /// A confirmed new item either selects a source or continues the explicit queue.
@@ -180,6 +180,7 @@ pub(crate) enum ConfirmedStreamItem {
     Source(SelectedSource),
     Queue {
         uri: MediaUri,
+        entry: Option<super::QueuedSourceEntry>,
         replay: Option<QueueReplay>,
     },
 }
@@ -201,7 +202,7 @@ pub(crate) enum PlaybackOrigin {
     },
     Queue {
         interrupted: bool,
-        details: Option<Box<MediaDetails>>,
+        entry: Option<super::QueuedSourceEntry>,
         replay: Option<QueueReplay>,
     },
     Switch {

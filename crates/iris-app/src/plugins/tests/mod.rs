@@ -377,12 +377,14 @@ fn nas_fixture() -> (LoopbackMediaServer, AppRig) {
         configurable: false,
         removable: true,
     };
-    let init_sources = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::SetSources {
-            sources: vec![source("nas"), source("courses")],
-        }],
-    })
-    .unwrap();
+    let set_sources = |sources| {
+        serde_json::to_string(&Reply::Ok {
+            ok: vec![HostCommand::SetSources { sources }],
+        })
+        .unwrap()
+    };
+    let init_sources = set_sources(vec![source("nas"), source("courses")]);
+    let removed_courses = set_sources(vec![source("nas")]);
     let req_origin = serde_json::to_string(&Reply::Ok {
         ok: vec![HostCommand::RequestOrigin {
             request_id: Id(1),
@@ -565,6 +567,7 @@ fn nas_fixture() -> (LoopbackMediaServer, AppRig) {
     let wat = build_routed_wat(
         &[
             (b"w_opened", &init_sources),
+            (b"e_manage", &removed_courses),
             (b"auth_org", &req_origin),
             (b"ce_brows", &page_reply),
             (b"id\":\"mix", &resolve_child),
@@ -1318,6 +1321,12 @@ fn assert_seek_and_variant_change(rig: &mut AppRig, uri: &MediaUri) {
         &rig.player.ops[before..],
         &[RecordedOp::Execute("SeekAbsolute(0)".into())]
     );
+    use crate::playback::SessionPort;
+    use iris_core::player::SessionEvent;
+    assert!(!switch(rig, "720p"));
+    rig.player.apply_update(&SessionEvent::Seek);
+    assert!(!switch(rig, "720p"));
+    rig.player.apply_update(&SessionEvent::Position(0.));
     assert!(!switch(rig, "unknown"));
     assert!(!switch(rig, "1080p"));
     assert!(switch(rig, "720p"));

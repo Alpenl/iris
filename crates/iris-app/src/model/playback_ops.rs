@@ -580,7 +580,7 @@ impl<S: SessionPort> AppModel<S> {
 
     pub fn handle_media_key(&mut self, key: MediaKeyInput) -> MediaKeyOutcome {
         let outcome = self.playback.handle_media_key(key);
-        if matches!(key, MediaKeyInput::Seek(s) if s.is_finite())
+        if matches!(key, MediaKeyInput::Seek(_))
             && matches!(outcome, MediaKeyOutcome::Executed { .. })
         {
             self.seek_dispatched();
@@ -903,12 +903,20 @@ impl<S: SessionPort> AppModel<S> {
             .plugins
             .confirm_new_stream_item(self.playback.session(), &mut report)
         {
-            let revision = self.catalog.queue().revision();
-            self.catalog.confirm_stream_item(&self.plugins, item);
-            if self.catalog.queue().revision() != revision {
-                self.save_queue_if_allowed();
-            }
-            self.record_opened_item();
+            self.confirm_opened_item(item);
+        } else if report.error_code.is_some() {
+            self.opening_native_queue = None;
+        } else if report.changes.loaded
+            && self.playback.session().is_loaded()
+            && let Some((generation, uri, replay)) = self.opening_native_queue.take()
+            && generation == self.playback.load_generation()
+            && self.playback.session().current_media_uri().as_ref() == Some(&uri)
+        {
+            self.confirm_opened_item(crate::plugins::ConfirmedStreamItem::Queue {
+                uri,
+                replay,
+                entry: None,
+            });
         }
         if report.changes.loaded_or_reconfigured || report.changes.subtitle_track_changed {
             self.sync_subtitle_track_revisions_to_plugins();

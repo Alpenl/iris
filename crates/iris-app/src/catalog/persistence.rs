@@ -346,13 +346,19 @@ impl CatalogController {
         if let Some(ret) = &mut self.queue_return {
             ret.awaiting_load = false;
             match current_uri.as_ref() {
-                // The selected row may be removed between resolve and Loaded.
-                Some(uri) if ret.cursor.uri() == uri => {}
+                // A row removed during opening remains the selected gap.
+                Some(uri) if self.queue.cursor() == Some(uri) => {}
                 Some(uri) if self.queue.contains(uri) => {
-                    ret.cursor = super::CutInCursor::Queued(uri.clone());
+                    self.queue.select(Some(uri.clone()));
+                    ret.removed = None;
                 }
-                _ => self.queue_return = None,
+                _ => {
+                    self.queue_return = None;
+                    self.queue.select(None);
+                }
             }
+        } else if self.queue.cursor() != current_uri.as_ref() {
+            self.queue.select(None);
         }
         if self.queue_return.is_none()
             && self.selected_source.as_ref().map(|s| &s.uri) != current_uri.as_ref()

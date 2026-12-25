@@ -301,6 +301,7 @@ impl PluginController {
             out.domain.workbench_region_changed = true;
         }
         if dirty.sources {
+            out.merge(self.reconcile_playback_sources(ctx, now));
             out.merge(self.reconcile_active_source(ctx.active_source));
             if !ctx.active_source.is_local() {
                 out.domain.catalog_changed = true;
@@ -423,14 +424,18 @@ impl PluginController {
                     }
                     _ => (cmd, None),
                 };
-                let repositions = command.repositions();
-                if let Err(err) = ctx.player.execute(command) {
-                    log::warn!("player command failed: {err:#}");
-                    out.push_toast(
-                        crate::i18n::player_action_error_label(self.locale, &err),
-                        true,
-                    );
-                } else if let Some(paused) = pause {
+                let effect = match ctx.player.execute(command) {
+                    Ok(effect) => effect,
+                    Err(err) => {
+                        log::warn!("player command failed: {err:#}");
+                        out.push_toast(
+                            crate::i18n::player_action_error_label(self.locale, &err),
+                            true,
+                        );
+                        return out;
+                    }
+                };
+                if let Some(paused) = pause {
                     out.claimed_playback = claim.record_pause_intent(ctx.player, paused);
                     if let Some(control) = ctx.ownership.as_mut() {
                         *control.playback_claim = claim;
@@ -440,7 +445,7 @@ impl PluginController {
                     } else {
                         PluginPlaybackMutation::Resumed
                     });
-                } else if repositions && self.cancel_pending_variant() {
+                } else if effect.repositions() && self.cancel_pending_variant() {
                     // Retire the candidate before this poll's notices. The backend
                     // seek event will advance the plugin epoch after this command batch.
                     out.effects.push(PluginSideEffect::MediaLoadCancelled);
@@ -848,6 +853,10 @@ impl PluginController {
             );
             return out;
         }
+        if !private && !self.resolve_sources_authorized(&request) {
+            out.effects.push(PluginSideEffect::MediaLoadCancelled);
+            return out;
+        }
         if let super::PlaybackOrigin::Switch { handoff, .. } = &mut request.intent.origin
             && handoff.is_none()
         {
@@ -1036,9 +1045,10 @@ impl PluginController {
         let opening = self.stream.opening.take().expect("checked opening");
         let item = match &opening.request.intent.origin {
             PlaybackOrigin::Switch { .. } => None,
-            PlaybackOrigin::Queue { replay, .. } => Some(ConfirmedStreamItem::Queue {
+            PlaybackOrigin::Queue { replay, entry, .. } => Some(ConfirmedStreamItem::Queue {
                 uri,
                 replay: *replay,
+                entry: entry.clone(),
             }),
             origin => {
                 let row = match origin {
@@ -1100,13 +1110,20 @@ impl PluginController {
         } = meta;
         use super::PlaybackOrigin;
         let pid = &binding.installed.plugin_id;
+        let mut fallback = match &request.intent.origin {
+            PlaybackOrigin::Queue {
+                entry: Some(entry), ..
+            } => entry
+                .metadata(self, &uri)
+                .and_then(|(row, _)| row.details.clone()),
+            _ => None,
+        };
         let stream = &mut self.stream;
         let switching = request.intent.switching();
-        let resolved_child = request
-            .intent
-            .expected_entry
-            .filter(|(source, entry)| *source != request.source_id || *entry != request.entry_id);
-        let mut fallback = None;
+        let actual = request.intent.expected_entry.as_ref();
+        let same_entry = actual.is_none_or(|(source, entry)| {
+            *source == request.source_id && *entry == request.entry_id
+        });
         let start = request
             .intent
             .start
@@ -1114,15 +1131,10 @@ impl PluginController {
             .filter(|start| !matches!(start, PlaybackStart::At { .. }));
         match request.intent.origin {
             PlaybackOrigin::Switch { previous, .. } => fallback = previous.map(|d| *d),
-            PlaybackOrigin::Queue {
-                interrupted,
-                details,
-                ..
-            } => {
+            PlaybackOrigin::Queue { interrupted, .. } => {
                 if !interrupted {
                     stream.clear_playlist();
                 }
-                fallback = details.map(|d| *d);
             }
             PlaybackOrigin::Occurrence {
                 revision,
@@ -1146,7 +1158,7 @@ impl PluginController {
                 }
             }
             origin => {
-                let (entries, index, budget, snapshot) = match origin {
+                let (mut entries, index, budget, snapshot) = match origin {
                     PlaybackOrigin::Group(group) => {
                         // Move the validated summaries and their budget as one unit.
                         (
@@ -1175,15 +1187,18 @@ impl PluginController {
                 };
                 stream.clear_playlist();
                 if let Some(index) = index
-                    && let Some(item) = entries.get(index)
+                    && let Some(item) = entries.get_mut(index)
                 {
-                    if resolved_child.is_none()
-                        && item.source_id == request.source_id
-                        && item.entry_id == request.entry_id
-                    {
-                        // Resolve the final resource before borrowing a revision
-                        // from the selected directory row.
+                    if actual.is_some_and(|(source, entry)| {
+                        item.source_id == *source && item.entry_id == *entry
+                    }) {
                         details = merge_media_details(details, item.details.clone());
+                        if same_entry && fallback.is_some() {
+                            // Only this occurrence can inherit the selected directory
+                            // summary. Preserve its effective cover and grant for replay.
+                            details = merge_media_details(details, fallback.take());
+                            item.details.clone_from(&details);
+                        }
                     }
                     stream.playlist_current = Some(index);
                     stream.playlist_anchor = Some(uri.clone());
@@ -1197,7 +1212,8 @@ impl PluginController {
                 }
             }
         }
-        let details = if resolved_child.is_none() || switching {
+        let resolved_child = request.intent.expected_entry.filter(|_| !same_entry);
+        let details = if same_entry || switching {
             merge_media_details(details, fallback)
         } else {
             details

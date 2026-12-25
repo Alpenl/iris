@@ -16,7 +16,7 @@ use iris_core::photo::PhotoBackground;
 use iris_core::player::{
     AudioAnalysisFrame, AudioAnalysisMode, Chapter, Command, ExternalTrack, MediaStats,
     MonitorLutFilter, PlaybackSnapshotInput, PlaybackState, ScopedPlayback, ScreenshotCompletion,
-    Session, SessionEvent, SessionUpdate, Track, TrackKind, coalesce_updates,
+    Session, SessionEvent, SessionUpdate, Track, TrackKind, TransportEffect, coalesce_updates,
 };
 use iris_core::settings::{Hwdec, OnEof, Settings, SubLang};
 
@@ -72,7 +72,7 @@ pub trait SessionPort {
     fn current_media_uri(&self) -> Option<MediaUri>;
     fn current_title(&self) -> Option<&str>;
     fn may_share_current_identity(&self) -> bool;
-    fn execute(&mut self, command: Command) -> Result<()>;
+    fn execute(&mut self, command: Command) -> Result<TransportEffect>;
 
     fn request_screenshot(&mut self, path: PathBuf, with_subs: bool) -> Result<u64> {
         self.execute(Command::Screenshot { path, with_subs })?;
@@ -299,7 +299,7 @@ impl SessionPort for Session {
         Session::flush_deferred(self);
     }
 
-    fn execute(&mut self, command: Command) -> Result<()> {
+    fn execute(&mut self, command: Command) -> Result<TransportEffect> {
         Session::execute(self, command)
     }
 

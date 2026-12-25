@@ -276,9 +276,8 @@ pub enum PlaybackClaimState {
     /// No pending explicit unpause or sibling yield suppression.
     #[default]
     Active,
-    /// An explicit unpause was sent while `paused || ended || awaiting_pause_ack`
-    /// remained true asynchronously, so a sibling yield before mpv's `Paused(false)`
-    /// ack must still send `SetPaused(true)`.
+    /// An explicit unpause is pending. A sibling yield before its reply and
+    /// matching observation must still send `SetPaused(true)`.
     UnpausePending,
     /// Timed playback or an in-flight timed media load was yielded to a sibling
     /// window, or an explicit pause is awaiting acknowledgement.
@@ -286,9 +285,8 @@ pub enum PlaybackClaimState {
         /// Load generation of an in-flight timed prepare/open that must stay paused
         /// once opened/loaded.
         load_generation: Option<u64>,
-        /// `true` while a `SetPaused(true)` command is awaiting mpv's
-        /// `SessionEvent::Paused(true)` ack (suppresses stale `Paused(false)` /
-        /// `Loaded` bounce-backs).
+        /// Suppress stale unpause and load notifications until both the
+        /// latest pause command and its matching property are confirmed.
         awaiting_pause_ack: bool,
     },
 }
@@ -351,8 +349,10 @@ impl PlaybackClaimState {
         let st = session.state();
         *self = if paused {
             let load_generation = self.yielded_load_generation();
-            let awaiting_pause_ack =
-                !st.paused || self.is_unpause_pending() || self.is_awaiting_pause_ack();
+            let awaiting_pause_ack = st.pause_receipt.is_some()
+                || !st.paused
+                || self.is_unpause_pending()
+                || self.is_awaiting_pause_ack();
             if awaiting_pause_ack || load_generation.is_some() {
                 Self::Yielded {
                     load_generation,
@@ -361,7 +361,11 @@ impl PlaybackClaimState {
             } else {
                 Self::Active
             }
-        } else if st.paused || st.ended || self.is_awaiting_pause_ack() {
+        } else if st.pause_receipt.is_some()
+            || st.paused
+            || st.ended
+            || self.is_awaiting_pause_ack()
+        {
             Self::UnpausePending
         } else {
             Self::Active
@@ -495,17 +499,6 @@ impl EofAdvanceGuard {
     }
 }
 
-/// Tracks post-seek position settlement so `records.tsv` flushes once after a
-/// discrete seek or scrub release without writing stale pre-seek timestamps or
-/// spamming disk during timeline drags.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum SeekProgressFlush {
-    #[default]
-    Idle,
-    AwaitingPosition,
-    Ready,
-}
-
 /// Single authoritative owner of playback session state, `load_generation` fencing,
 /// deferred external subtitles, stats and audio-device caches, track/volume OSD
 /// announcement flags, and Now Playing throttle state.
@@ -536,7 +529,8 @@ pub struct PlaybackOrchestrator<S = Session> {
     speed_before_automation: Option<f64>,
     requests: AutomationRequests,
     pub(super) playback_claim: PlaybackClaimState,
-    pub(super) seek_progress_flush: SeekProgressFlush,
+    /// A confirmed seek position is ready to persist on scrub release.
+    pub(super) seek_progress_ready: bool,
     pub(super) pending_screenshot_clipboard: BTreeMap<u64, bool>,
 }
 
@@ -595,7 +589,7 @@ impl<S> PlaybackOrchestrator<S> {
             speed_before_automation: None,
             requests: AutomationRequests::default(),
             playback_claim: PlaybackClaimState::Active,
-            seek_progress_flush: SeekProgressFlush::Idle,
+            seek_progress_ready: false,
             pending_screenshot_clipboard: BTreeMap::new(),
         }
     }
@@ -604,9 +598,7 @@ impl<S> PlaybackOrchestrator<S> {
     /// non-drag timeline release, window blur, file switch, or shutdown) while leaving
     /// an in-flight `AwaitingPosition` seek armed for its incoming post-seek timestamp.
     pub(crate) fn clear_ready_seek_progress_flush(&mut self) {
-        if self.seek_progress_flush == SeekProgressFlush::Ready {
-            self.seek_progress_flush = SeekProgressFlush::Idle;
-        }
+        self.seek_progress_ready = false;
     }
 
     pub fn set_privacy_mode(&mut self, enabled: bool) {
@@ -858,7 +850,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         if let Some((speed, staged)) = self.requests.held_speed.take() {
             self.speed_before_automation.get_or_insert(restore);
             match self.session.execute(Command::SetSpeed(speed)) {
-                Ok(()) => {
+                Ok(_) => {
                     self.ownership.commit_key_from(SPEED, &staged);
                     return Ok(());
                 }

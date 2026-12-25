@@ -1,18 +1,25 @@
 use anyhow::Result;
 
 use crate::library::Kind;
+use crate::player::{SeekStatus, TransportEffect, machine::MpvOp};
 
 use super::{Command, PlayerActionError, Session};
 
 impl Session {
-    pub fn execute(&mut self, command: Command) -> Result<()> {
-        if let Some(target_time) = self.plugin_chapter_seek(&command) {
-            return match target_time {
-                Some(time) => self.execute(Command::SeekAbsolute(time)),
-                None => Ok(()),
-            };
+    pub fn execute(&mut self, command: Command) -> Result<TransportEffect> {
+        let Some(command) = self
+            .state()
+            .resolve_chapter_command(command, self.enhancements.timeline_owner.is_some())
+        else {
+            return Ok(TransportEffect::None);
+        };
+        let effect = command.transport_effect();
+        // mpv can accept a queued seek and then reject it in the demuxer
+        // without sending a Seek event. Do not retire the current handoff.
+        if effect == TransportEffect::Seek && self.seekable() == Some(false) {
+            return Err(PlayerActionError::NotSeekable.into());
         }
-        if (command.repositions()
+        if (effect.repositions()
             || (matches!(command, Command::TogglePlayback | Command::SetPaused(false))
                 && self.machine.state.ended))
             && let Some(playback) = self.machine.source.scoped_playback()
@@ -30,8 +37,37 @@ impl Session {
         }
 
         if let Some(pure_res) = self.machine.reduce_pure_command(&command) {
-            let ops = pure_res?;
-            return self.run_ops(ops);
+            let mut ops = pure_res?;
+            if ops.is_empty() {
+                return Ok(TransportEffect::None);
+            }
+            if effect != TransportEffect::None {
+                // Playing from EOF emits a seek followed by unpause. The last
+                // command fences all earlier operations in this submission.
+                let Some(MpvOp::CommandAsync(args)) = ops.pop() else {
+                    unreachable!("transport commands end in an asynchronous mpv command");
+                };
+                let receipt = self.receipts.next()?;
+                ops.push(MpvOp::CommandWithReply { receipt, args });
+                self.run_ops(ops)?;
+                let state = &mut self.machine.state;
+                match effect {
+                    TransportEffect::Pause => state.pause_receipt = Some(receipt),
+                    TransportEffect::Seek => state.seek_status = SeekStatus::Submitted(receipt),
+                    TransportEffect::Step
+                        if matches!(
+                            state.seek_status,
+                            SeekStatus::Settled | SeekStatus::Stepping(_)
+                        ) =>
+                    {
+                        state.seek_status = SeekStatus::Stepping(receipt);
+                    }
+                    _ => {}
+                }
+            } else {
+                self.run_ops(ops)?;
+            }
+            return Ok(effect);
         }
 
         match command {
@@ -62,7 +98,7 @@ impl Session {
             Command::RotateMedia(_) | Command::ToggleHFlip | Command::ToggleVFlip
                 if !matches!(self.kind(), Some(Kind::Photo | Kind::Video)) || self.is_failed() =>
             {
-                return Ok(());
+                return Ok(TransportEffect::None);
             }
             Command::RotateMedia(delta_deg) => {
                 let next = (self.visual.extra_rotate + delta_deg.rem_euclid(360) as u16) % 360;
@@ -99,7 +135,7 @@ impl Session {
             }
             _ => unreachable!("handled by PlayerMachine::reduce_pure_command"),
         }
-        Ok(())
+        Ok(effect)
     }
 }
 

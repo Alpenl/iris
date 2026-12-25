@@ -649,6 +649,7 @@ impl PlayerMachine {
     }
 
     fn reset_media_state(&mut self, photo: Option<&Photo>, is_live: bool, loop_file: bool) {
+        self.state.reset_transport();
         self.state.is_live = is_live;
         self.state.loop_file = loop_file;
         self.seekable = None;

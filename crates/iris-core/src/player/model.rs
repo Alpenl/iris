@@ -412,8 +412,24 @@ pub struct SessionUpdate {
     pub(super) event: SessionEvent,
 }
 
+/// Only the latest accepted seek can settle the playback clock. mpv's command
+/// reply precedes Seek, and positions already queued before Seek are stale.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SeekStatus {
+    #[default]
+    Settled,
+    Submitted(u64),
+    /// Frame and subtitle steps can finish without moving or emitting Seek.
+    Stepping(u64),
+    AwaitingSeek,
+    AwaitingPosition,
+}
+
 #[derive(Clone, Debug)]
 pub struct PlaybackState {
+    pub seek_status: SeekStatus,
+    /// Pause property values can be coalesced or repeat across several commands.
+    pub pause_receipt: Option<u64>,
     pub time_pos: f64,
     pub duration: f64,
     pub paused: bool,
@@ -464,6 +480,8 @@ pub struct PlaybackState {
 impl Default for PlaybackState {
     fn default() -> Self {
         Self {
+            seek_status: SeekStatus::Settled,
+            pause_receipt: None,
             time_pos: 0.,
             duration: 0.,
             paused: false,
@@ -509,6 +527,87 @@ impl Default for PlaybackState {
             audio_eq_preset: AudioEqPreset::Flat,
             audio_device: "auto".into(),
         }
+    }
+}
+
+impl PlaybackState {
+    /// Resolve the chapter before notifying scoped streams or retiring a
+    /// candidate. With keep-open=yes mpv accepts "add chapter 1" past the
+    /// last chapter without seeking. Submit only a validated target.
+    pub fn resolve_chapter_command(
+        &self,
+        command: Command,
+        plugin_timeline: bool,
+    ) -> Option<Command> {
+        let index = match command {
+            Command::SelectChapter(index) => index,
+            Command::NextChapter => usize::try_from(self.current_chapter.saturating_add(1)).ok()?,
+            // Native previous chapter has a restart-current/rewind-to-zero
+            // policy of its own, even when already on chapter zero.
+            Command::PrevChapter if !plugin_timeline => {
+                return (!self.chapters.is_empty()).then_some(command);
+            }
+            Command::PrevChapter => usize::try_from(self.current_chapter.saturating_sub(1)).ok()?,
+            _ => return Some(command),
+        };
+        let chapter = self.chapters.get(index)?;
+        Some(if plugin_timeline {
+            Command::SeekAbsolute(chapter.time)
+        } else {
+            // Keep native Next relative. mpv knows about chapter jumps
+            // queued before the previous chapter property reached us.
+            command
+        })
+    }
+
+    pub fn reset_transport(&mut self) {
+        self.pause_receipt = None;
+        self.seek_status = SeekStatus::Settled;
+    }
+
+    /// Called for admitted events only, after filtering by playlist entry.
+    pub fn observe_transport(&mut self, event: &SessionEvent) {
+        match *event {
+            SessionEvent::CommandReply { id, error } => {
+                if self.pause_receipt == Some(id) {
+                    self.pause_receipt = None;
+                }
+                if self.seek_status == SeekStatus::Stepping(id) {
+                    self.seek_status = SeekStatus::Settled;
+                } else if self.seek_status == SeekStatus::Submitted(id) {
+                    self.seek_status = if error < 0 {
+                        SeekStatus::Settled
+                    } else {
+                        SeekStatus::AwaitingSeek
+                    };
+                }
+            }
+            SessionEvent::Seek if !matches!(self.seek_status, SeekStatus::Submitted(_)) => {
+                self.seek_status = SeekStatus::AwaitingPosition;
+            }
+            SessionEvent::Position(_) if self.seek_status == SeekStatus::AwaitingPosition => {
+                self.seek_status = SeekStatus::Settled;
+            }
+            SessionEvent::QueueOverflow | SessionEvent::Error(_) => self.reset_transport(),
+            _ => {}
+        }
+    }
+}
+
+/// Timeline and pause effects of a successful submission, after chapter
+/// resolution and validation. A consumed no-op has no transport effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportEffect {
+    None,
+    Pause,
+    Seek,
+    /// Discrete navigation such as a frame step may emit no Seek event.
+    Step,
+}
+
+impl TransportEffect {
+    pub fn repositions(self) -> bool {
+        matches!(self, Self::Seek | Self::Step)
     }
 }
 
@@ -584,37 +683,89 @@ pub enum Command {
 }
 
 impl Command {
-    /// A finite timeline seek can be acknowledged by a later position event.
-    pub fn is_seek(&self) -> bool {
-        matches!(
-            self,
+    pub fn transport_effect(&self) -> TransportEffect {
+        match self {
+            Self::SetPaused(_) | Self::TogglePlayback => TransportEffect::Pause,
             Self::SeekRelative(v)
-                | Self::SeekAbsolute(v)
-                | Self::SeekPercent(v)
-                | Self::SeekPercentFast(v) if v.is_finite()
-        )
-    }
-
-    /// Discrete navigation also supersedes a pending stream handoff, even if
-    /// the backend will not emit a numeric seek event (e.g. a frame step).
-    pub fn repositions(&self) -> bool {
-        self.is_seek()
-            || matches!(
-                self,
-                Self::FrameStep
-                    | Self::FrameBackStep
-                    | Self::SubSeekNext
-                    | Self::SubSeekPrev
-                    | Self::NextChapter
-                    | Self::PrevChapter
-                    | Self::SelectChapter(_)
-            )
+            | Self::SeekAbsolute(v)
+            | Self::SeekPercent(v)
+            | Self::SeekPercentFast(v)
+                if v.is_finite() =>
+            {
+                TransportEffect::Seek
+            }
+            Self::FrameStep | Self::FrameBackStep | Self::SubSeekNext | Self::SubSeekPrev => {
+                TransportEffect::Step
+            }
+            Self::NextChapter | Self::PrevChapter | Self::SelectChapter(_) => TransportEffect::Seek,
+            _ => TransportEffect::None,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::subtitle_text;
+
+    #[test]
+    fn only_a_position_after_the_latest_seek_reply_and_seek_event_can_settle() {
+        use super::{PlaybackState, SeekStatus, SessionEvent};
+        let mut state = PlaybackState {
+            seek_status: SeekStatus::Submitted(2),
+            ..Default::default()
+        };
+        for event in [
+            SessionEvent::CommandReply { id: 1, error: 0 },
+            SessionEvent::Seek,
+            SessionEvent::Position(3.),
+        ] {
+            state.observe_transport(&event);
+            assert_eq!(state.seek_status, SeekStatus::Submitted(2));
+        }
+        state.observe_transport(&SessionEvent::CommandReply { id: 2, error: 0 });
+        state.observe_transport(&SessionEvent::Position(4.));
+        assert_eq!(state.seek_status, SeekStatus::AwaitingSeek);
+        state.observe_transport(&SessionEvent::Seek);
+        assert_eq!(state.seek_status, SeekStatus::AwaitingPosition);
+        state.observe_transport(&SessionEvent::Position(9.));
+        assert_eq!(state.seek_status, SeekStatus::Settled);
+        for event in [
+            SessionEvent::CommandReply { id: 3, error: -1 },
+            SessionEvent::QueueOverflow,
+            SessionEvent::Error(-1),
+        ] {
+            state.seek_status = SeekStatus::Submitted(3);
+            state.observe_transport(&event);
+            assert_eq!(state.seek_status, SeekStatus::Settled);
+        }
+    }
+
+    #[test]
+    fn native_chapter_steps_stay_relative_until_the_backend_updates_the_chapter() {
+        use super::{Chapter, Command, PlaybackState};
+        let mut state = PlaybackState {
+            chapters: (0..3)
+                .map(|n| Chapter {
+                    time: n as f64,
+                    title: n.to_string(),
+                })
+                .collect(),
+            current_chapter: 0,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            assert!(matches!(
+                state.resolve_chapter_command(Command::NextChapter, false),
+                Some(Command::NextChapter)
+            ));
+        }
+        state.current_chapter = 2;
+        assert!(
+            state
+                .resolve_chapter_command(Command::NextChapter, false)
+                .is_none()
+        );
+    }
 
     #[test]
     fn external_subtitle_text_rejects_controls_and_bidi_overrides() {

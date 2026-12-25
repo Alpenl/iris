@@ -196,6 +196,7 @@ impl SessionPort for MockAppSession {
     fn refresh_dynamic_stats(&self, _stats: &mut MediaStats) {}
 
     fn apply_update<'a>(&mut self, update: &'a SessionEvent) -> Option<&'a SessionEvent> {
+        self.state.observe_transport(update);
         match update {
             SessionEvent::Loaded => {
                 self.loaded = true;
@@ -214,7 +215,7 @@ impl SessionPort for MockAppSession {
 
     fn flush_deferred(&mut self) {}
 
-    fn execute(&mut self, command: Command) -> Result<()> {
+    fn execute(&mut self, command: Command) -> Result<iris_core::player::TransportEffect> {
         let tag = match &command {
             Command::SetSpeed(sp) => {
                 self.state.speed = *sp;
@@ -330,7 +331,7 @@ impl SessionPort for MockAppSession {
             _ => "Command".into(),
         };
         self.commands.push(tag);
-        Ok(())
+        Ok(command.transport_effect())
     }
 
     fn set_hwdec(&mut self, hwdec: Hwdec) {
@@ -3732,7 +3733,7 @@ fn folder_skip_sibling_edits_are_scoped_and_private_opens_leave_no_trace() {
         outro_seconds: 12,
     };
     let path = profile.join("folder-skips.json");
-    app.finish_local_media_open(0.);
+    app.finish_local_media_open(0., None);
     assert_eq!(app.current_folder_skip(), Some((folder, Some(zero))));
     assert!(!app.set_folder_skip(&folder.join("other"), zero, skip));
     assert!(!path.exists());
@@ -3748,7 +3749,7 @@ fn folder_skip_sibling_edits_are_scoped_and_private_opens_leave_no_trace() {
 
     app.set_privacy_mode(true);
     assert_eq!(app.current_folder_skip(), None);
-    app.finish_local_media_open(0.);
+    app.finish_local_media_open(0., None);
     app.playback.session_mut().commands.clear();
     app.process_session_updates(vec![SessionEvent::Position(0.)], false, Instant::now());
     assert!(app.playback.session().commands.is_empty());
@@ -3758,7 +3759,7 @@ fn folder_skip_sibling_edits_are_scoped_and_private_opens_leave_no_trace() {
     assert_eq!(app.current_folder_skip(), None);
     assert!(!app.set_folder_skip(folder, skip, zero));
     assert_eq!(std::fs::read(&path).unwrap(), original);
-    app.finish_local_media_open(0.);
+    app.finish_local_media_open(0., None);
     assert_eq!(app.current_folder_skip(), Some((folder, Some(skip))));
     std::fs::write(&path, b"malformed").unwrap();
     assert!(!app.set_folder_skip(folder, skip, zero));
@@ -3784,7 +3785,7 @@ fn folder_skip_single_and_batch_preserve_resume_until_a_real_eof() {
     let now = Instant::now();
     let generation = app.begin_local_open(Some(media.clone()));
     assert!(app.playback.accept_prepared_load(generation));
-    app.finish_local_media_open(0.);
+    app.finish_local_media_open(0., None);
     app.playback.session_mut().commands.clear();
     app.process_session_updates(vec![SessionEvent::Position(0.)], false, now);
     assert_eq!(app.playback.session().commands, ["SeekAbsolute(35.0)"]);
@@ -3807,7 +3808,7 @@ fn folder_skip_single_and_batch_preserve_resume_until_a_real_eof() {
         "02",
         Kind::Video
     )));
-    app.finish_local_media_open(resume);
+    app.finish_local_media_open(resume, None);
     app.playback.session_mut().commands.clear();
     for p in [0., 67., 229.8, 230.1] {
         app.playback.session_mut().state.time_pos = p;
@@ -3859,7 +3860,7 @@ fn apply_plugin_playback_stopped_clears_playback_orchestrator_and_rebuilds_rows(
         Some(&MediaUri::Local(media.clone())),
         Some(&media),
     );
-    app.finish_local_media_open(0.0);
+    app.finish_local_media_open(0.0, None);
     assert!(app.set_folder_skip(
         &folder,
         FolderSkip::default(),

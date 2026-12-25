@@ -33,6 +33,7 @@ fn loaded_dimensions(mut read: impl FnMut(&str) -> Option<f64>) -> (i64, i64) {
 
 impl Session {
     pub fn apply(&mut self, event: &SessionEvent) {
+        self.machine.state.observe_transport(event);
         let prev_hwdec =
             matches!(event, SessionEvent::Hardware(_)).then(|| self.machine.state.hwdec.clone());
         let was_loaded = self.is_loaded();
@@ -174,11 +175,13 @@ impl Session {
                                 transport: LoadedTransport::PluginScoped { in_flight_adds, .. },
                                 ..
                             } = &mut self.machine.source
+                                && in_flight_adds.remove(&receipt)
                             {
-                                in_flight_adds.remove(&receipt);
+                                log::warn!("could not attach scoped media track: {err}");
+                                Ok(())
+                            } else {
+                                Err(err.into())
                             }
-                            log::warn!("could not attach scoped media track: {err}");
-                            Ok(())
                         }
                     }
                 }

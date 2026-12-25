@@ -1403,6 +1403,77 @@ mod tests {
     }
 
     #[test]
+    fn paused_same_position_seeks_confirm_even_when_mpv_coalesces_the_clock() {
+        use crate::player::{SeekStatus, SessionEvent, TransportEffect};
+
+        let dir = crate::test_util::TestDir::new("transport-replies");
+        let path = dir.join("chapters.mkv");
+        std::fs::write(&path, build_zlib_subtitle_mkv("First", "Second")).unwrap();
+        let mut session = Session::new_headless(true).unwrap();
+        let mut events = session.events().unwrap();
+        session
+            .load(&path, Some(Kind::Video), None, 0., true)
+            .unwrap();
+        let mut settle = |session: &mut Session| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                while let Ok(update) = events.try_recv() {
+                    session.apply_update(&update);
+                }
+                session.flush_deferred();
+                let state = session.state();
+                if session.is_loaded()
+                    && state.paused
+                    && state.current_chapter == 0
+                    && !state.chapters.is_empty()
+                    && state.seek_status == SeekStatus::Settled
+                    && state.pause_receipt.is_none()
+                {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "transport did not settle: {state:?}"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        settle(&mut session);
+        assert_eq!(session.state().chapters.len(), 1);
+        for command in [Command::NextChapter, Command::SelectChapter(1)] {
+            assert_eq!(session.execute(command).unwrap(), TransportEffect::None);
+            assert_eq!(session.state().seek_status, SeekStatus::Settled);
+        }
+        session.apply(&SessionEvent::Seekable(false));
+        assert!(session.execute(Command::SeekRelative(30.)).is_err());
+        assert_eq!(session.state().seek_status, SeekStatus::Settled);
+        session.apply(&SessionEvent::Seekable(true));
+        // An empty subtitle step must block immediate handoff while queued,
+        // but mustn't wait for a Seek event that will never arrive.
+        session.execute(Command::SubSeekPrev).unwrap();
+        assert!(matches!(
+            session.state().seek_status,
+            SeekStatus::Stepping(_)
+        ));
+        settle(&mut session);
+        session.execute(Command::SetPaused(true)).unwrap();
+        assert!(session.state().pause_receipt.is_some());
+        for target in [1., 1., 2., 2.] {
+            assert_eq!(
+                session.execute(Command::SeekAbsolute(target)).unwrap(),
+                TransportEffect::Seek
+            );
+            assert!(matches!(
+                session.state().seek_status,
+                SeekStatus::Submitted(_)
+            ));
+            settle(&mut session);
+            assert!((session.state().time_pos - target).abs() < 0.01);
+        }
+        session.shutdown();
+    }
+
+    #[test]
     fn embedded_zlib_mkv_subtitles_load_and_decode_cues() {
         let dir = crate::test_util::TestDir::new("mkv-zlib-subs");
         let mkv_path = dir.join("sample.mkv");

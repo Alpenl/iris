@@ -7,7 +7,7 @@ use std::time::Instant;
 use iris_api::v2::source::PlaybackStart;
 use iris_api::v2::{Capability, ErrorCode, Id, SourceErrorKind};
 use iris_core::media_uri::MediaUri;
-use iris_core::player::{Command, ScopedStart};
+use iris_core::player::{Command, ScopedStart, SeekStatus};
 use iris_plugin_host::{PluginStatus, SourceError};
 
 use super::lifecycle::PendingIntentKind;
@@ -753,9 +753,26 @@ impl PluginController {
     }
 
     fn current_stream_owned_by(&self, plugin_id: &str, source_id: &str) -> bool {
-        self.stream
-            .current_binding()
-            .is_some_and(|binding| self.source_authorized(binding, plugin_id, source_id))
+        self.stream.current_binding().is_some_and(|binding| {
+            self.stream_sources_authorized(
+                binding,
+                plugin_id,
+                source_id,
+                self.active_stream_meta()
+                    .and_then(|meta| meta.resolved_child.as_ref()),
+            )
+        })
+    }
+
+    pub(super) fn resolve_sources_authorized(&self, request: &PendingResolveRequest) -> bool {
+        request.binding.as_ref().is_some_and(|binding| {
+            self.stream_sources_authorized(
+                binding,
+                &request.plugin_id,
+                &request.source_id,
+                request.intent.expected_entry.as_ref(),
+            )
+        })
     }
 
     pub(super) fn source_authorized(
@@ -764,18 +781,65 @@ impl PluginController {
         plugin_id: &str,
         source_id: &str,
     ) -> bool {
-        binding.is_live()
-            && binding.installed.plugin_id == plugin_id
-            && self.plugin_identity(plugin_id)
-                == Some((&binding.installed.installation_id, binding.installed.digest))
-            && self
+        self.stream_sources_authorized(binding, plugin_id, source_id, None)
+    }
+
+    fn stream_sources_authorized(
+        &self,
+        binding: &iris_plugin_host::Binding,
+        plugin_id: &str,
+        source_id: &str,
+        actual: Option<&(String, String)>,
+    ) -> bool {
+        use super::dispatch::owns_media_source;
+
+        if !binding.is_live()
+            || binding.installed.plugin_id != plugin_id
+            || self.plugin_identity(plugin_id)
+                != Some((&binding.installed.installation_id, binding.installed.digest))
+            || self
                 .window
                 .precheck_capability(plugin_id, Capability::MediaSource)
-                .is_ok()
-            && self
-                .media_sources()
-                .iter()
-                .any(|(pid, _, desc)| *pid == plugin_id && desc.id == source_id)
+                .is_err()
+        {
+            return false;
+        }
+        let sources = self.media_sources();
+        owns_media_source(&sources, plugin_id, source_id)
+            && actual.is_none_or(|(source, _)| {
+                source == source_id || owns_media_source(&sources, plugin_id, source)
+            })
+    }
+
+    pub(super) fn reconcile_playback_sources<P: SessionPort>(
+        &mut self,
+        ctx: &mut PluginContext<'_, P>,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        // New tickets can still be waiting for a lazy provider's first SetSources.
+        // Admission checks those once resolved. Recheck every known stable target
+        // here, including a child discovered after its source removal was requested.
+        let withdrawn = |request: &PendingResolveRequest| {
+            request.intent.expected_entry.is_some() && !self.resolve_sources_authorized(request)
+        };
+        if self
+            .stream
+            .opening
+            .as_ref()
+            .is_some_and(|opening| withdrawn(&opening.request))
+            || (self.active_stream_meta().is_some()
+                && matches!(ctx.player.current_media_uri(), Some(MediaUri::Plugin { plugin_id, source_id, .. })
+                    if !self.current_stream_owned_by(&plugin_id, &source_id)))
+        {
+            return self.stop_active_playback_ref(ctx, now);
+        }
+        let mut out = PluginBatchOutcome::default();
+        if self.browse.pending_resolve.as_ref().is_some_and(withdrawn) && self.cancel_resolve_load()
+        {
+            out.effects.push(PluginSideEffect::MediaLoadCancelled);
+            out.domain.playback_changed = true;
+        }
+        out
     }
 
     pub(crate) fn switchable_stream<P: SessionPort>(
@@ -794,6 +858,7 @@ impl PluginController {
         let state = player.state();
         (!self.has_pending_resolve()
             && !state.ended
+            && state.seek_status == SeekStatus::Settled
             && player.is_loaded()
             && player.has_scoped_stream()
             && (state.is_live || ScopedStart::valid_position(state.time_pos))
@@ -853,12 +918,8 @@ impl PluginController {
 
     pub(super) fn remember_failed_resolve(&mut self, request: PendingResolveRequest) {
         // A private URL has no stable, independently authorized source/entry to re-resolve.
-        self.stream.retry = request
-            .binding
-            .as_ref()
-            .is_some_and(|binding| {
-                self.source_authorized(binding, &request.plugin_id, &request.source_id)
-            })
+        self.stream.retry = self
+            .resolve_sources_authorized(&request)
             .then(|| Box::new(request));
     }
 
@@ -867,11 +928,10 @@ impl PluginController {
     }
 
     pub fn can_retry_stream(&self) -> bool {
-        self.stream.retry.as_ref().is_some_and(|request| {
-            request.binding.as_ref().is_some_and(|binding| {
-                self.source_authorized(binding, &request.plugin_id, &request.source_id)
-            })
-        })
+        self.stream
+            .retry
+            .as_ref()
+            .is_some_and(|request| self.resolve_sources_authorized(request))
     }
 
     pub(crate) fn retry_stream<P: SessionPort>(

@@ -173,6 +173,7 @@ impl SessionPort for FakeSession {
     }
 
     fn apply_update<'a>(&mut self, ev: &'a SessionEvent) -> Option<&'a SessionEvent> {
+        self.state.observe_transport(ev);
         match ev {
             SessionEvent::Loaded => {
                 self.loaded = true;
@@ -235,7 +236,7 @@ impl SessionPort for FakeSession {
         self.flushed_deferred += 1;
     }
 
-    fn execute(&mut self, command: Command) -> Result<()> {
+    fn execute(&mut self, command: Command) -> Result<iris_core::player::TransportEffect> {
         if let Some(err) = self.fail_next.take() {
             return Err(anyhow::Error::new(err));
         }
@@ -445,7 +446,7 @@ impl SessionPort for FakeSession {
             )),
             _ => self.commands.push("Other".into()),
         }
-        Ok(())
+        Ok(command.transport_effect())
     }
 
     fn recover_unloaded_after_gpu_reset(&mut self, _settings: &Settings, zoom: f64, pan: [f64; 2]) {
@@ -3531,6 +3532,8 @@ fn event_driven_progress_flush_triggers_on_pause_and_settled_seek_only() {
         OnEof::Pause,
         t0 + Duration::from_secs(75),
     );
+    // Mirror PlayerMachine::begin_load replacing the media before the app callback.
+    ctrl.session_mut().state.reset_transport();
     ctrl.on_media_open_succeeded(PhotoDefault::Fit);
     assert!(
         !ctrl

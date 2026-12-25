@@ -82,10 +82,11 @@ pub use queries::PluginMediaSource;
 pub use queue::QueuedSourceEntry;
 pub use sources::{
     ActiveSource, ActiveStreamMeta, PendingBrowseRequest, PendingResolveRequest, PluginSourceView,
-    ResolveIntent, SOURCE_TIMEOUT, SourceHealth, find_plugin_playlist_index, remote_search_query,
-    resolve_playlist_current, should_record_progress, should_suppress_playback_error_toast,
+    QueueReplay, ResolveIntent, SOURCE_TIMEOUT, SourceHealth, find_plugin_playlist_index,
+    remote_search_query, resolve_playlist_current, should_record_progress,
+    should_suppress_playback_error_toast,
 };
-pub(crate) use sources::{ConfirmedStreamItem, PlaybackOrigin, QueueReplay, SelectedSource};
+pub(crate) use sources::{ConfirmedStreamItem, PlaybackOrigin, SelectedSource};
 pub use thumbnails::{
     CoverRequest, MAX_REMOTE_THUMB_CONCURRENT, QUOTA_RETRY_COOLDOWN, StartedThumbnailFetch,
     ThumbKey, ThumbnailCache, ThumbnailFetchKey,
