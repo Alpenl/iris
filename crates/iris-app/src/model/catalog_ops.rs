@@ -346,18 +346,22 @@ impl<S: SessionPort> AppModel<S> {
             .or_else(|| self.playback.session().current_media_uri());
         let queue_revision = self.catalog.queue().revision();
         let (wrap, shuffle) = self.source_step_mode(wrap, shuffle);
-        let mut action = self.catalog.step(
-            &mut self.plugins,
-            self.playback.session_mut(),
-            &self.workbench.settings,
-            cur.as_ref(),
-            crate::catalog::StepOptions {
-                delta,
-                wrap,
-                shuffle,
-            },
-            now,
-        );
+        // Queue navigation can start a plugin resolve directly. Its synchronous
+        // save may observe a sibling reset while the old item is still loaded.
+        let mut action = self.with_progress_sync(|app, _| {
+            app.catalog.step(
+                &mut app.plugins,
+                app.playback.session_mut(),
+                &app.workbench.settings,
+                cur.as_ref(),
+                crate::catalog::StepOptions {
+                    delta,
+                    wrap,
+                    shuffle,
+                },
+                now,
+            )
+        });
         if self.catalog.queue().revision() != queue_revision {
             // A restored occurrence can replace an alias without changing the length.
             self.save_queue_if_allowed();
@@ -420,14 +424,16 @@ impl<S: SessionPort> AppModel<S> {
             return None;
         }
         self.sync_plugin_context_meta();
-        let mut action = self.catalog.replay_played_item(
-            &mut self.plugins,
-            self.playback.session_mut(),
-            &self.workbench.settings,
-            played_index,
-            false,
-            now,
-        )?;
+        let mut action = self.with_progress_sync(|app, _| {
+            app.catalog.replay_played_item(
+                &mut app.plugins,
+                app.playback.session_mut(),
+                &app.workbench.settings,
+                played_index,
+                false,
+                now,
+            )
+        })?;
         if let StepAction::PluginPlaylist(out) = &mut action {
             self.reconcile_plugin_outcome(out);
         }
