@@ -161,8 +161,8 @@ crates/
 │  # 插件接口与官方插件
 ├── iris-api/              宿主与插件共用的协议（protocol 2 / ABI 2，源码接口 0.1.5，仅依赖 serde）
 ├── iris-plugin-sdk/       Wasm 插件开发 SDK（API 0.1 系列）
-├── iris-plugin-webdav/    官方 WebDAV 数据源插件（iris.webdav，独立版本 0.1.5）
-└── iris-plugin-guides/    官方构图辅助线插件（iris.guides，独立版本 0.1.3）
+├── iris-plugin-webdav/    官方 WebDAV 数据源插件（iris.webdav）
+└── iris-plugin-guides/    官方构图辅助线插件（iris.guides）
 examples/
 ├── registry.json          社区发现目录样例（schema_version = 1，api_version = 0.0.3）
 └── plugins/               宿主回归测试夹具（写插件请用 iris-plugins 组织的模板）
@@ -176,6 +176,8 @@ examples/
 docs/                      架构、决策与插件规范
 scripts/                   项目检查与构建工具
 ```
+
+官方插件的版本号独立于宿主，当前版本和校验摘要见[内嵌包索引](Resources/Plugins/index.json)。
 
 依赖方向单向：`iris` → `iris-app` → `iris-plugin-host` → `iris-core` → `iris-base`。`iris-app` 另外依赖 `iris-updater`，后者只依赖 `iris-base`；`iris-mpv` 只由 `iris-core` 和 `iris` 的视频层使用。只有 `iris` 使用 GPUI，宿主侧 crate 都不依赖 Guest SDK；`scripts/check-project.py` 在 CI 中检查依赖图。模块级职责与完整规则见 [架构文档](docs/ARCHITECTURE.md)。
 
