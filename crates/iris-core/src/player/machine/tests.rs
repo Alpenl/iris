@@ -578,6 +578,13 @@ fn deferred_local_subtitles_reject_non_unicode_synchronously_and_flush_after_las
                 mode: "select"
             },
             MpvOp::RestoreAttachmentPolicy,
+        ]
+    );
+    push_external_sub_track(&mut machine, 7, "/subs/user.srt", true);
+    assert_eq!(
+        machine.resolve_pending_external_subtitles(),
+        vec![
+            MpvOp::cmd_async(&["set", "sid", "7"]),
             MpvOp::cmd_async(&["set", "sub-visibility", "yes"]),
         ]
     );
@@ -2775,6 +2782,76 @@ fn reselecting_an_unresolved_file_submits_it_only_once() {
         );
         assert!(machine.pending_external_subtitles.is_empty());
     }
+}
+
+#[test]
+fn failed_primary_add_keeps_hidden_subtitles_hidden_and_resolves_the_secondary() {
+    let mut machine = loaded_local_machine();
+    push_sub_track(&mut machine, 1, true);
+    machine
+        .reduce_pure_command(&Command::ToggleSubtitles)
+        .unwrap()
+        .unwrap();
+    for (path, slot) in [
+        ("/subs/broken.srt", SubtitleSlot::Primary),
+        ("/subs/other.srt", SubtitleSlot::Secondary),
+    ] {
+        machine
+            .queue_or_emit_local_subtitle(Path::new(path), slot, true, true)
+            .unwrap();
+    }
+    let ops = machine.drain_deferred_local_subs(false, true);
+    assert!(!ops.contains(&MpvOp::cmd_async(&["set", "sub-visibility", "yes"])));
+    machine.rollback_pending_external_subtitle("/subs/broken.srt");
+    push_external_sub_track(&mut machine, 2, "/subs/other.srt", false);
+    assert_eq!(
+        machine.resolve_pending_external_subtitles(),
+        vec![
+            MpvOp::cmd_async(&["set", "secondary-sid", "2"]),
+            MpvOp::cmd_async(&["set", "secondary-sub-visibility", "yes"]),
+        ]
+    );
+    assert_eq!(machine.selected_primary_subtitle_id(), Some(1));
+    assert!(!machine.state.subs_visible);
+    assert!(machine.state.secondary_subs_visible);
+}
+
+#[test]
+fn hiding_subtitles_while_loading_preserves_both_pending_track_choices() {
+    let mut machine = loaded_local_machine();
+    push_sub_track(&mut machine, 1, true);
+    machine
+        .queue_or_emit_local_subtitle(
+            Path::new("/subs/a.srt"),
+            SubtitleSlot::Primary,
+            false,
+            false,
+        )
+        .unwrap();
+    machine
+        .queue_or_emit_local_subtitle(
+            Path::new("/subs/b.srt"),
+            SubtitleSlot::Secondary,
+            true,
+            true,
+        )
+        .unwrap();
+    machine
+        .reduce_pure_command(&Command::ToggleSubtitles)
+        .unwrap()
+        .unwrap();
+    machine.drain_deferred_local_subs(false, true);
+    push_external_sub_track(&mut machine, 2, "/subs/a.srt", false);
+    push_external_sub_track(&mut machine, 3, "/subs/b.srt", false);
+    assert_eq!(
+        machine.resolve_pending_external_subtitles(),
+        vec![
+            MpvOp::cmd_async(&["set", "sid", "2"]),
+            MpvOp::cmd_async(&["set", "secondary-sid", "3"]),
+        ]
+    );
+    assert!(!machine.state.subs_visible);
+    assert!(!machine.state.secondary_subs_visible);
 }
 
 #[test]

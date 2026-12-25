@@ -404,6 +404,8 @@ pub(in crate::player) struct PlayerMachine {
 pub(in crate::player) struct PendingExternalSubtitle {
     pub utf8_path: String,
     pub slot: Option<SubtitleSlot>,
+    /// A later visibility command can cancel showing the track without cancelling selection.
+    pub show_on_select: bool,
 }
 
 impl PlayerMachine {
