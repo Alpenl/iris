@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Execute the source-built media SDK's own license/configuration APIs.
 
-Runs on the target Windows/macOS host. Decodes one local synthetic AVS3 frame
+Runs on the target Windows/macOS host. Checks a synthetic AVS3 frame and switches silent AAC tracks
 without a window, network access or user mpv configuration.
 """
 import argparse
@@ -43,14 +43,11 @@ def stage_relocated_mac_sdk(prefix, manifest, stage_dir, *, bind_mpv_abs_id=Fals
     return stage_dir
 
 
-def check_avs3(mpv, handle, read):
+def check_avs3(command, read):
     # One 10-bit SMPTE bars frame encoded with uavs3e and remuxed to MPEG-TS.
     # Measure decoded luma so an audio-only load or parsed headers cannot pass.
     fixture = Path(__file__).resolve().with_name("fixtures") / "avs3-8k.ts"
-    mpv.mpv_command.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_char_p)]
-    command = (ctypes.c_char_p * 3)(b"loadfile", str(fixture).encode(), None)
-    if mpv.mpv_command(handle, command) < 0:
-        raise RuntimeError("Unable to load AVS3 fixture")
+    command("loadfile", str(fixture))
 
     prefix = "vf-metadata/probe/by-key/lavfi.signalstats."
     deadline = time.monotonic() + 30
@@ -70,6 +67,49 @@ def check_avs3(mpv, handle, read):
     if frame != expected:
         raise RuntimeError(f"Incorrect or missing AVS3 frame: {frame}")
     return frame
+
+
+def check_audio_switch(command, read):
+    # A small local file lets the demuxer finish prefetching before the
+    # decoder asks for the first packet of each newly selected track.
+    fixture = Path(__file__).resolve().with_name("fixtures") / "audio-switch.m4a"
+
+    def wait_for_audio(track, minimum, *, paused=False):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if (read("aid") == track and read("audio-params/samplerate") == "48000"
+                    and read("pause") == ("yes" if paused else "no")
+                    and json.loads(read("demuxer-cache-state") or "{}").get("eof")):
+                pts, position = read("audio-pts"), read("time-pos")
+                # A synchronous pause can precede the play loop's time-pos
+                # update. Compare settled clocks, including after each switch.
+                if pts is not None and position is not None and (not paused or pts == position):
+                    clocks = float(pts), float(position)
+                    if min(clocks) >= minimum:
+                        return max(clocks)
+            time.sleep(0.02)
+        state = {key: read(key) for key in ("aid", "audio-params/samplerate", "pause", "audio-pts", "time-pos")}
+        raise RuntimeError(f"Audio did not become ready on track {track} at {minimum:.3f}s: {state}")
+
+    # Exercise a non-frame-aligned cut. Truncating the fractional sample
+    # index in this range used to move the clock back on successive cuts.
+    command("loadfile", str(fixture), "replace", "-1", "start=3.3")
+    command("set", "pause", "no")
+    wait_for_audio("1", 3.4)
+    command("set", "pause", "yes")
+    paused = wait_for_audio("1", 0, paused=True)
+    for track in ("2", "1", "2", "1"):
+        command("set", "aid", track)
+        actual = wait_for_audio(track, 0, paused=True)
+        if abs(actual - paused) > 1 / 48000:
+            raise RuntimeError(f"Paused audio moved from {paused} to {actual} on track {track}")
+
+    command("set", "pause", "no")
+    position = wait_for_audio("1", paused + 0.1)
+    for track in ("2", "1", "2", "1"):
+        command("set", "aid", track)
+        position = wait_for_audio(track, position + 0.1)
+    return {"paused": paused, "resumed": position}
 
 
 def verify_directory(directory, manifest, windows):
@@ -102,6 +142,7 @@ def verify_directory(directory, manifest, windows):
     mpv = ctypes.CDLL(str(paths[0]))
     mpv.mpv_create.restype = ctypes.c_void_p
     mpv.mpv_set_option_string.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    mpv.mpv_command.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_char_p)]
     mpv.mpv_initialize.argtypes = [ctypes.c_void_p]
     mpv.mpv_get_property_string.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     mpv.mpv_get_property_string.restype = ctypes.c_void_p
@@ -112,12 +153,18 @@ def verify_directory(directory, manifest, windows):
         raise RuntimeError("mpv_create failed")
     try:
         for name, value in ((b"config", b"no"), (b"vo", b"null"), (b"ao", b"null"),
-                            (b"pause", b"yes"), (b"hwdec", b"no"),
+                            (b"pause", b"yes"), (b"hwdec", b"no"), (b"cache", b"yes"),
+                            (b"demuxer-readahead-secs", b"20"),
                             (b"vf", b"@probe:lavfi=[signalstats]")):
             if mpv.mpv_set_option_string(handle, name, value) < 0:
                 raise RuntimeError("mpv option failed: " + name.decode())
         if mpv.mpv_initialize(handle) < 0:
             raise RuntimeError("mpv_initialize failed")
+
+        def command(*args):
+            argv = (ctypes.c_char_p * (len(args) + 1))(*(s.encode() for s in args), None)
+            if mpv.mpv_command(handle, argv) < 0:
+                raise RuntimeError(f"mpv command failed: {args[0]}")
 
         def read(name):
             value = mpv.mpv_get_property_string(handle, name.encode())
@@ -138,7 +185,8 @@ def verify_directory(directory, manifest, windows):
                 raise RuntimeError("Missing runtime mpv configuration: " + required)
         if windows and "-Dd3d11=enabled" not in configuration:
             raise RuntimeError("Windows libmpv lacks native D3D11")
-        result["avs3"] = check_avs3(mpv, handle, read)
+        result["avs3"] = check_avs3(command, read)
+        result["audio_switch"] = check_audio_switch(command, read)
     finally:
         mpv.mpv_terminate_destroy(handle)
     return result

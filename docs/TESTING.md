@@ -198,6 +198,20 @@ macOS 仅使用本轮独享的 UUID 命名板，由系统 clang 编译的独立�
 
 测试用合成素材检查方向、透明度、隐私标签、原生截图、Unicode 文件名、筛选、同名改名、源替换及部分失败。先导出两张未评分照片，再淘汰当前照片并隐藏，确认第二次只导出另一张。撤销淘汰后两张都应再次导出。每次均核对目标文件名和字节内容。命令由真实右键菜单触发。测试配置把文件夹选择结果固定到临时目录，仍需手动确认系统文件夹选择器及取消交互。测试只输出摘要，验收文件位于 `target/v2-contracts/photo-transfer.json`。本地调试加 `--standalone` 可仅执行验证，不发布验收记录。
 
+### libmpv 切换音轨
+
+在目标平台运行 `python3 -B scripts/release/verify-media.py --sdk media-sdk`。同一个无头播放器先解码 AVS3，再加载[双轨静音样本](../scripts/release/fixtures/audio-switch.m4a)。两轨都是 48 kHz 单声道 AAC。从 3.3 秒开始，等播放超过 3.4 秒、解复用器已预读到末尾时，暂停并交替切换四次，再恢复播放并切换四次。检查实际所选音轨、采样率、暂停状态和解码时钟。等暂停后的播放位置与音频时钟对齐，四次切轨相对于该位置的偏差均不得超过一个采样周期（约 20.8 微秒），恢复后每次须推进至少 100 ms。可按以下命令生成样本。
+
+```sh
+ffmpeg -f lavfi -i 'anullsrc=r=48000:cl=mono:d=8' -map 0:a -map 0:a -c:a aac -fflags +bitexact -flags:a +bitexact audio-switch.m4a
+```
+
+在 mpv `d11ffba` 上复现了三种切轨问题，修改位于[媒体配方](../scripts/release/build-media.py)的 `prepare_mpv_track_switch`，两端使用相同源码。更换上游版本时应逐项核对，已在上游解决的改动直接删除。
+
+- 刷新定位已入队时，旧预读的 EOF 会挡住新读者发出的首次读包请求。受控复现可在 `execute_trackswitch` 释放锁后、重新加锁前延时 30 ms，使 `dequeue_packet` 先于 `execute_seek` 运行。旧逻辑定位完成后仍为 `reading=false`，选中音轨却没有解码数据。修复在入队锁内清除旧 EOF，保持按需读取。延时只用于本地诊断。另在无插桩的 macOS arm64 预编译包上，用 20 秒双轨静音样本、12 个独立句柄、每个至多 50 次、间隔至少 80 ms 复测，v5 有两个句柄停住，v6 的 600 次切换均选中目标、读到参数并推进超过 45 ms。
+- 对 `ao=null` 等推送式输出，暂停后重置音频缓冲区还会留下重置前的设备延迟，导致新时钟重复扣减。macOS arm64 无头对照中，空输出缓冲设为 50、200 和 400 ms，连续四次切换分别回退约 137、738 和 1,571 ms。清除失效快照后，SDK v6 的 macOS arm64 包同组累计偏差分别为 +4、−1 和 +6 微秒。CoreAudio 与 WASAPI 使用拉取式输出，不经过这条延迟读取路径。
+- PCM 裁剪会把浮点数算出的采样点下标直接截断。macOS arm64 选择 CoreAudio，用上述双轨样本在 3.4 秒附近暂停，连续切换 120 次，三组均累计回退约 2.5 ms，接近每次一个采样点。按最近采样点同时取整首尾边界，保持相邻片段的切点一致。只改起点的本地对照三组累计偏差为 +6、+1、0 微秒。SDK v6 的 macOS arm64 包同时取整起止点，三组累计偏差为 −8、+6、+5 微秒。Windows 的 WASAPI 设备回调及外接设备切换仍需另验。
+
 ### #325 AVS3 软件解码
 
 在与 SDK 架构一致的 Mac 或 Windows 主机解压对应的媒体包，执行 `python3 -B scripts/release/verify-media.py --sdk media-sdk`。验证程序直接加载包内 libmpv，关闭硬解和用户配置，通过空视频输出解码 [8K 彩条](../scripts/release/fixtures/avs3-8k.ts)。测试片由 uavs3e 单线程编码一帧 7680×4320、10 位 SMPTE 彩条，再用 FFmpeg 无损重封装为 MPEG-TS。预期像素格式为 `yuv420p10`，`signalstats` 的亮度最小值和最大值分别为 19 和 964。

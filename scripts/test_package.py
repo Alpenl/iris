@@ -975,6 +975,36 @@ class Avs3SourceTests(unittest.TestCase):
                 build_media.uavs3d_version_script(changed, revision)
 
 
+class MpvTrackSwitchTests(unittest.TestCase):
+    def test_track_state_reset_is_unambiguous_and_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mpv = Path(tmp)
+            seek = mpv / "demux/demux.c"
+            reset = mpv / "audio/out/buffer.c"
+            clip = mpv / "audio/aframe.c"
+            seek.parent.mkdir()
+            reset.parent.mkdir(parents=True)
+            clip.write_text("int skip = (start - f->pts) * rate;\nint new = (end - f->pts) * rate;")
+            original = "    in->seeking = true;\n    in->seek_flags = SEEK_HR;\n    in->seek_pts = start_ts;"
+            seek.write_text(original)
+            reset.write_text("    p->hw_paused = false;\n    p->end_time_ns = 0;")
+            for _ in range(2):
+                build_media.prepare_mpv_track_switch(mpv)
+                self.assertEqual(seek.read_text().count("in->eof = false;"), 1)
+                self.assertEqual(reset.read_text().count("p->prepause_state = (struct mp_pcm_state){0};"), 1)
+                self.assertIn("int skip = lrint((start - f->pts) * rate);", clip.read_text())
+                self.assertIn("int new = lrint((end - f->pts) * rate);", clip.read_text())
+            clip.write_text("changed")
+            with self.assertRaisesRegex(RuntimeError, "aframe.c"):
+                build_media.prepare_mpv_track_switch(mpv)
+            reset.write_text("changed")
+            with self.assertRaisesRegex(RuntimeError, "buffer.c"):
+                build_media.prepare_mpv_track_switch(mpv)
+            seek.write_text(original + "\n" + original)
+            with self.assertRaisesRegex(RuntimeError, "demux.c"):
+                build_media.prepare_mpv_track_switch(mpv)
+
+
 class MacLibmpvSourceTests(unittest.TestCase):
     meson = """if posix and not features['cocoa']
     sources += files('osdep/language-posix.c')
