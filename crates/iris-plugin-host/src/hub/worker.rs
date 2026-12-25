@@ -738,13 +738,12 @@ impl Worker {
         let req_id = request.as_ref().map(|r| r.id);
         let was_cancelled = request.as_ref().is_some_and(|r| r.cancel.is_cancelled());
         if let Some(req) = request {
-            req.cancel.cancel();
             if let Some(win) = self.active_window(window) {
-                let _ = win
-                    .inbox
-                    .lock()
-                    .requests
-                    .fail(&req.owner, req.id, req.generation);
+                // This is the host's own ticket. Retire it even when the
+                // token was already cancelled before the send was rejected.
+                let _ = win.inbox.lock().requests.cancel_request(&req.owner, req.id);
+            } else {
+                req.cancel.cancel();
             }
         }
         if !suppress_stale_or_cancelled
@@ -2003,6 +2002,48 @@ mod state_machine_tests {
             "cancelled Work::Loaded must never install stopped Control into Running"
         );
         assert!(rig.worker.dirty);
+    }
+
+    #[test]
+    fn rejected_source_send_releases_its_ticket_before_plugin_cleanup() {
+        let mut rig = HubRig::new("rejected-source-send");
+        let generation = Generation::default();
+        let inbox = rig.open_window(Id(1), generation);
+        let owner = "source-installation";
+        let url = "https://example.org/video";
+        let ticket = inbox
+            .lock()
+            .requests
+            .issue(
+                owner,
+                generation.context,
+                crate::requests::RequestTarget::Url { url: url.into() },
+            )
+            .unwrap();
+        let request_id = ticket.id;
+        // The provider disappeared between ticket allocation and dispatch.
+        rig.worker.command(Command::Send {
+            queue_revision: 0,
+            window: Id(1),
+            plugin: "vendor.source".into(),
+            event: Box::new(HostEvent::ResolveUrl {
+                request_id,
+                url: url.into(),
+            }),
+            generation,
+            request: Some(ticket),
+            origin: crate::hub::EventOrigin::Ordinary {
+                user_initiated: false,
+            },
+            wake_if_dormant: true,
+            attachment: None,
+        });
+        assert!(matches!(inbox.lock().notices.pop_front(),
+            Some(Notice::Error { request: Some(id), code: ErrorCode::StaleHandle, .. }) if id == request_id));
+        assert_eq!(rig.resources.ledger.used(Some(owner), Resource::Handle), 0);
+        rig.worker
+            .fail_plugin_requests("vendor.source", owner, ErrorCode::Cancelled);
+        assert!(inbox.lock().notices.is_empty());
     }
 
     #[test]

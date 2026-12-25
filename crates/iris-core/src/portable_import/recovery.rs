@@ -144,6 +144,7 @@ pub(super) fn install(dir: &Path, plan: &[TargetBackup]) -> Result<(), PortableI
             }
             fs_util::atomic_write_private_checked(&item.path, &item.payload, || {
                 require_current(&item.path, item.file.max_bytes(), item.original.as_deref())
+                    .map_err(|_| invalid())
             })
             .map_err(|e| match e.kind() {
                 io::ErrorKind::InvalidData => {

@@ -1118,8 +1118,7 @@ impl Keymap {
             return false;
         };
         let Some(old_chord) = canonicalize_for_host(old_key, is_macos) else {
-            self.apply_set_primary(target, clean, is_macos);
-            return true;
+            return false;
         };
         let primary = canonicalize_for_host(before.primary_key_raw(target, is_macos), is_macos);
         if primary.as_ref() == Some(&old_chord) {
@@ -1146,8 +1145,9 @@ impl Keymap {
             }
             return true;
         }
-        self.apply_add_binding(before, target, clean, is_macos)
-            .is_some()
+        // A reset or a sibling edit can invalidate the recorded slot. Never
+        // turn a stale replacement into an add or commit its cleared conflicts.
+        false
     }
 
     pub fn set_binding(&mut self, target_id: &str, keystroke: String) -> bool {
@@ -2319,6 +2319,25 @@ mod tests {
                 [extra, "alt-7", "alt-8", "alt-6"]
             );
         }
+    }
+
+    #[test]
+    fn resetting_a_recorded_slot_rejects_stale_replacements_and_preserves_conflicts() {
+        let dir = TestDir::new("keymap-stale-replacement");
+        let file = dir.join("keymap.json");
+        let mut km = Keymap::load_from(&file);
+        let video = "Viewport && media == video";
+        assert!(km.set_binding("seek_back", "alt-9".into()));
+        assert_eq!(
+            km.find_conflict(video, "a", "seek_back"),
+            Some(ConflictTarget::Action("cycle_audio"))
+        );
+        assert!(km.reset_binding("seek_back"));
+        assert!(!km.replace_binding("seek_back", "alt-9", "alt-8".into()));
+        assert!(!km.force_replace_binding("seek_back", video, "alt-9", "a".into()));
+        assert_eq!(km.effective_keys("seek_back"), ["left"]);
+        assert_eq!(km.effective_keys("cycle_audio"), ["a"]);
+        assert_eq!(Keymap::load_from(&file), km);
     }
 
     #[test]

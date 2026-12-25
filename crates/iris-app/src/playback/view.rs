@@ -139,6 +139,13 @@ impl<'a, S: SessionPort> PlaybackView<'a, S> {
         })
     }
 
+    /// A playlist or plugin title can contain private details even when the
+    /// screenshot filename omits the playback URL itself.
+    pub fn screenshot_title(&self) -> Option<&'a str> {
+        self.current_title()
+            .filter(|_| self.may_share_current_identity())
+    }
+
     pub fn may_share_current_identity(&self) -> bool {
         self.session.may_share_current_identity()
     }

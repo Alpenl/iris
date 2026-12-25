@@ -78,6 +78,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 // also recover a lost FILE_LOADED or END_FILE for this entry.
                 pause_failed = true;
                 changes.other_session_changed = true;
+                // The same snapshot can already be at EOF, even when it also
+                // recovers FILE_LOADED. There may be no later property event.
+                saw_ended_now |= self.session.state().ended;
                 if !loaded_before && self.session.is_loaded() {
                     ev = &SessionEvent::Loaded;
                 } else if !failed_before && self.session.is_failed() {

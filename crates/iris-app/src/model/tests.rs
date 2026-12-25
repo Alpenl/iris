@@ -770,6 +770,50 @@ fn failed_restore_guards_survive_sibling_refresh_pending_edits_and_new_windows()
     }
 }
 
+#[test]
+fn failed_portable_import_protects_repaired_settings_from_both_windows() {
+    use iris_core::portable_import::PortableImportError;
+
+    let target = TempAppDir::new("portable-target");
+    let source = TempAppDir::new("portable-source");
+    let (mut app, settings, _, _) = build_test_app_model(&target, Rc::default());
+    let peer_dir = TempAppDir::new("portable-peer");
+    let (mut peer, _, _, _) = build_test_app_model(&peer_dir, Rc::default());
+    peer.workbench = app.clone_workbench_for_secondary_window().workbench;
+
+    let import = |app: &mut AppModel<MockAppSession>| {
+        app.import_portable_profile_from(&source.path, &target.path, Instant::now())
+            .unwrap_err()
+    };
+    std::fs::write(source.join("settings.conf"), "invalid").unwrap();
+    assert!(matches!(
+        import(&mut app),
+        PortableImportError::InvalidSourceFile { .. }
+    ));
+    assert!(app.write_blocked_configs().is_empty());
+
+    // A target damaged after both windows loaded must stay protected after repair.
+    std::fs::write(source.join("settings.conf"), "theme_id = daylight\n").unwrap();
+    std::fs::write(&settings, "invalid").unwrap();
+    assert_eq!(
+        import(&mut app),
+        PortableImportError::TargetWriteBlocked(vec!["settings.conf"])
+    );
+    peer.apply_workbench_sync_snapshot(&app.export_workbench_sync_snapshot());
+    let repaired = "privacy_mode = true\n";
+    std::fs::write(&settings, repaired).unwrap();
+    for window in [&mut app, &mut peer] {
+        assert_eq!(window.write_blocked_configs(), vec!["settings.conf"]);
+        window.persist_shutdown_state(Some(WindowStateSnapshot {
+            normal_origin: None,
+            normal_size: Some((1100.0, 700.0)),
+            maximized: false,
+            fullscreen: false,
+        }));
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), repaired);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn failed_restore_protects_a_new_keymap_symlink_from_edits_in_both_windows() {

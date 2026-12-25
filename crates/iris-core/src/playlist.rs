@@ -4,12 +4,13 @@
 //! Raw `.m3u`/`.m3u8` paths are NEVER passed to `libmpv` (`access-references=no` remains intact).
 
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use iris_base::net::http_client::validate_stream_url;
 
 use crate::catalog::QueueItem;
+use crate::export::{self, ExportError};
 use crate::fs_util;
 use crate::library::{self, Kind};
 use crate::media_uri::MediaUri;
@@ -234,27 +235,11 @@ pub fn write_m3u8_file(items: &[QueueItem], path: &Path) -> Result<usize, Playli
     if exported == 0 {
         return Ok(0);
     }
-    if is_playlist_path(path) {
-        fs_util::atomic_write(path, content.as_bytes())?;
-    } else {
-        let mut name = path
-            .file_name()
-            .ok_or(io::Error::from(io::ErrorKind::InvalidInput))?
-            .to_os_string();
-        name.push(".m3u8");
-        let dest = path.with_file_name(name);
-        fs_util::create_parent(&dest)?;
-        let mut stage = tempfile::NamedTempFile::new_in(dest.parent().unwrap_or(Path::new(".")))?;
-        stage.write_all(content.as_bytes())?;
-        stage.as_file().sync_data()?;
-        stage.persist_noclobber(dest).map_err(|err| {
-            if err.error.kind() == io::ErrorKind::AlreadyExists {
-                PlaylistError::DestinationExists
-            } else {
-                err.error.into()
-            }
-        })?;
-    }
+    let extension = (!is_playlist_path(path)).then_some("m3u8");
+    export::write_file(path, content.as_bytes(), extension).map_err(|err| match err {
+        ExportError::DestinationExists => PlaylistError::DestinationExists,
+        ExportError::Io(err) => err.into(),
+    })?;
     Ok(exported)
 }
 
@@ -332,8 +317,7 @@ fn format_local_export_path(path: &Path, base_dir: Option<&Path>) -> Option<Stri
     if text.is_empty()
         || text.ends_with(char::is_whitespace)
         || text.chars().any(is_forbidden_export_char)
-        || text.starts_with(r"\\")
-        || text.starts_with("//")
+        || has_unc_prefix(&text)
         || text.contains("://")
     {
         return None;
@@ -341,9 +325,17 @@ fn format_local_export_path(path: &Path, base_dir: Option<&Path>) -> Option<Stri
     Some(text)
 }
 
+fn has_unc_prefix(line: &str) -> bool {
+    // Only absolute Unix paths treat backslashes literally. Windows and
+    // portable relative entries interpret both slash styles as separators.
+    if cfg!(unix) && line.starts_with('/') {
+        return line.starts_with("//");
+    }
+    matches!(line.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..])
+}
+
 fn resolve_local_entry_path(line: &str, base_dir: &Path) -> Option<PathBuf> {
-    if line.is_empty() || line.starts_with(r"\\") || line.starts_with("//") || line.contains("://")
-    {
+    if line.is_empty() || has_unc_prefix(line) || line.contains("://") {
         return None;
     }
     if is_windows_drive_abs(line) {
@@ -600,6 +592,30 @@ mod tests {
                 kind: Kind::Video,
             }
         );
+    }
+
+    #[test]
+    fn mixed_unc_prefixes_are_rejected_except_for_literal_unix_backslashes() {
+        let base = Path::new(".");
+        let paths = [r"\/nas/share/a.mp4", r"/\nas/share/b.mp4"];
+        let parsed = parse_local_playlist(paths.join("\n").as_bytes(), base).unwrap();
+        let items =
+            paths.map(|path| QueueItem::new(MediaUri::Local(path.into()), "Clip", Kind::Video));
+        let (text, exported) = serialize_m3u8(&items, None).unwrap();
+        let expected = usize::from(cfg!(unix));
+        assert_eq!(parsed.skipped_count, paths.len() - expected);
+        assert_eq!(exported, expected);
+        let reloaded = parse_local_playlist(text.as_bytes(), base).unwrap();
+        assert_eq!(reloaded.skipped_count, 0);
+        assert_eq!(reloaded.entries.len(), expected);
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                parsed.entries[0].clone().into_queue_item().uri,
+                items[1].uri
+            );
+            assert_eq!(reloaded.entries[0].clone().into_queue_item(), items[1]);
+        }
     }
 
     #[test]

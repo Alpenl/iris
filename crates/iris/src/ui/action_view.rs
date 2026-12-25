@@ -582,7 +582,7 @@ impl WindowShell {
                 }
                 stem.push(ch);
             }
-        } else if let Some(title) = session.current_title() {
+        } else if let Some(title) = session.screenshot_title() {
             stem.extend(
                 title
                     .chars()

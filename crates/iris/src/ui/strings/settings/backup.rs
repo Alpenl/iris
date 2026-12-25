@@ -140,6 +140,12 @@ pub(in crate::ui) fn backup_error_message(loc: UiLocale, err: &BackupError) -> S
                 ),
             }
         }
+        BackupError::DestinationExists => loc
+            .pick(
+                "同名 JSON 文件已存在。如需替换，请在保存时选中该文件。",
+                "A JSON file with that name already exists. To replace it, select that file in the save dialog.",
+            )
+            .to_owned(),
         BackupError::Io(_) => loc
             .pick("备份文件读写失败", "Backup file I/O failed")
             .to_owned(),
