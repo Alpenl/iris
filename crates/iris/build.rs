@@ -26,6 +26,38 @@ fn windows_resource_compiler() -> std::ffi::OsString {
 }
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        // Build against the active macOS SDK, including for Intel cross-builds.
+        let source = "src/platform/macos/web_window.m";
+        let object =
+            std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("web_window.o");
+        let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+            Ok("aarch64") => "arm64",
+            Ok("x86_64") => "x86_64",
+            _ => panic!("unsupported macOS architecture"),
+        };
+        let status = std::process::Command::new("xcrun")
+            .args([
+                "clang",
+                "-arch",
+                arch,
+                "-mmacosx-version-min=11.0",
+                "-fobjc-arc",
+                "-Wall",
+                "-c",
+                source,
+                "-o",
+            ])
+            .arg(&object)
+            .status()
+            .expect("run Apple clang");
+        assert!(status.success(), "failed to compile WebKit window");
+        println!("cargo:rerun-if-changed={source}");
+        println!("cargo:rustc-link-arg={}", object.display());
+        // The native window uses AppKit directly, including in targets without GPUI.
+        println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=framework=WebKit");
+    }
     let version = env!("CARGO_PKG_VERSION");
     let patch = version
         .strip_prefix("0.0.")

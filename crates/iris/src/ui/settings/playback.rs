@@ -495,6 +495,7 @@ fn render_gestures_page(
 ) -> AnyElement {
     let mouse_opts = s_media::mouse_action_options(loc);
     let (click_t, click_h) = s_media::single_click_pause_copy(loc);
+    let (gesture_t, gesture_h) = s_media::plugin_gestures_copy(loc);
     let (wheel_t, wheel_h) = s_media::video_wheel_copy(loc);
     let (ctrl_t, ctrl_h) = s_media::ctrl_wheel_copy(loc, IS_MACOS);
     let (shift_t, shift_h) = s_media::shift_wheel_copy(loc);
@@ -514,6 +515,20 @@ fn render_gestures_page(
                 None,
                 wb_listener(model, |this| {
                     this.app.workbench_mut().toggle_single_click_pause()
+                }),
+            ),
+            t,
+        ))
+        .child(setting_row(
+            gesture_t,
+            gesture_h,
+            toggle(
+                "set-plugin-gestures",
+                s.plugin_gestures,
+                t,
+                None,
+                wb_listener(model, |this| {
+                    this.app.workbench_mut().toggle_plugin_gestures()
                 }),
             ),
             t,

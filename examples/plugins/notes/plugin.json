@@ -2,7 +2,7 @@
   "id": "example.notes",
   "name": "随手记",
   "version": "0.1.0",
-  "api_version": "0.1.5",
+  "api_version": "0.1.7",
   "protocol": 2,
   "abi": 2,
   "entry": "plugin.wasm",

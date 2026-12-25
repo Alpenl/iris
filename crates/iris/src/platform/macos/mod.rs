@@ -40,6 +40,16 @@ pub(crate) fn set_cursor_hidden(hidden: bool) {
     }
 }
 
+pub(crate) fn open_web_window(url: &url::Url) {
+    unsafe extern "C" {
+        fn iris_web_open(address: *const c_char);
+    }
+    if let Ok(address) = std::ffi::CString::new(url.as_str()) {
+        // SAFETY: Called on the UI thread. WebKit's wrapper copies the URL before returning.
+        unsafe { iris_web_open(address.as_ptr()) };
+    }
+}
+
 pub(crate) use drop_target::install_external_drop_target;
 pub(crate) use imageio::{PhotoPixels, decode_photo, decode_photo_bytes, photo_from_bgra};
 pub(super) use imageio::{decode_thumbnail_imageio, decode_thumbnail_imageio_bytes};
@@ -1567,4 +1577,29 @@ mod trash_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// GPUI 0.3 flattens cancelled and momentum events into Moved, and reports
+/// logical scrolling deltas. Normalize to finger motion only for source swipes.
+pub(crate) fn trackpad_phase(phase: gpui::TouchPhase) -> (gpui::TouchPhase, f64) {
+    // SAFETY: called synchronously in the main-thread scroll handler. NSEvent
+    // is borrowed for this callback only. Check its type before scroll selectors.
+    unsafe {
+        let app: id = msg_send![class!(NSApplication), sharedApplication];
+        let ev: id = msg_send![app, currentEvent];
+        if ev != nil {
+            let kind: usize = msg_send![ev, type];
+            if kind == 22 {
+                let inverted: BOOL = msg_send![ev, isDirectionInvertedFromDevice];
+                let native: usize = msg_send![ev, phase];
+                let phase = if native & 16 != 0 {
+                    gpui::TouchPhase::Cancelled
+                } else {
+                    phase
+                };
+                return (phase, if inverted == YES { 1. } else { -1. });
+            }
+        }
+    }
+    (phase, 1.)
 }

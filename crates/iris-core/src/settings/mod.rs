@@ -147,6 +147,7 @@ pub struct Settings {
     pub side_buttons: SideButtonsMode,
     /// Single-click on the video viewport pauses / resumes playback.
     pub single_click_pause: bool,
+    pub plugin_gestures: bool,
     /// Double-clicking a photo toggles 1:1 actual size (otherwise fullscreen).
     pub photo_double_click_actual: bool,
     /// Milliseconds of idle mouse before hiding fullscreen chrome.
@@ -286,6 +287,7 @@ impl Default for Settings {
             video_double_click: MouseAction::ToggleFullscreen,
             side_buttons: SideButtonsMode::MediaPrevNext,
             single_click_pause: true,
+            plugin_gestures: true,
             photo_double_click_actual: true,
             fullscreen_hide_ms: DEFAULT_FULLSCREEN_HIDE_MS,
             photo_default: PhotoDefault::Fit,
@@ -793,6 +795,7 @@ const FIELDS: &[Field] = &[
     field!(video_double_click: enum),
     field!(side_buttons: enum),
     field!(single_click_pause: bool),
+    field!(plugin_gestures: bool),
     field!(photo_double_click_actual: bool),
     field!(fullscreen_hide_ms: clamped_int u64, MIN_FULLSCREEN_HIDE_MS, MAX_FULLSCREEN_HIDE_MS),
     field!(photo_default: enum),
@@ -1015,6 +1018,7 @@ mod tests {
             video_double_click: MouseAction::TogglePlayback,
             side_buttons: SideButtonsMode::SeekStep,
             single_click_pause: false,
+            plugin_gestures: false,
             photo_double_click_actual: false,
             fullscreen_hide_ms: 3000,
             photo_default: PhotoDefault::Actual,
@@ -1254,7 +1258,7 @@ mod tests {
              video_eq_brightness = 0\nvideo_eq_contrast = 0\nvideo_eq_saturation = 0\nvideo_eq_gamma = 0\n\
              video_wheel = volume\nctrl_wheel = zoom\nshift_wheel = seek\n\
              middle_click = toggle_fullscreen\nvideo_double_click = toggle_fullscreen\n\
-             side_buttons = media_prev_next\nsingle_click_pause = true\nphoto_double_click_actual = true\n\
+             side_buttons = media_prev_next\nsingle_click_pause = true\nplugin_gestures = true\nphoto_double_click_actual = true\n\
              fullscreen_hide_ms = 2000\nphoto_default = fit\nsort_by = name\nsort_order = asc\n\
              screenshot_subs = true\nscreenshot_format = png\nscreenshot_copy_clipboard = true\nalways_on_top_mode = never\nphoto_filmstrip = true\n\
              photo_background = dark\nphoto_keep_view = false\nslideshow_interval = 5s\nslideshow_shuffle = false\n\

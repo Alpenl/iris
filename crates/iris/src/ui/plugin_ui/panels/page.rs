@@ -21,7 +21,7 @@ impl Page {
     }
     /// Whether the expanded panel is this one. `None` when nothing is expanded.
     pub(super) fn shows(&self, key: PanelKey) -> Option<bool> {
-        self.expanded.map(|id| key == Plugin(id))
+        self.expanded.map(|id| key == Mounted(id))
     }
 }
 
@@ -53,11 +53,11 @@ impl WindowShell {
             && self.app.active_custom_workbench().is_none()
             && !self.gallery_open()
             && documents::fills_panel(mount)
-            && self.app.plugin_surface_visible(mount.plugin())
+            && mount.visible(self)
             && self
                 .panels
                 .deck
-                .get(Plugin(id))
+                .get(Mounted(id))
                 .is_some_and(|p| p.mode != Placement::Detached))
         .then_some(id)
     }
@@ -143,9 +143,9 @@ impl WindowShell {
             return;
         };
         // The user just left this document, so its panel must not come back collapsed.
-        if let Some(p) = self.panels.deck.get(Plugin(id)) {
+        if let Some(p) = self.panels.deck.get(Mounted(id)) {
             self.panels.deck.put(
-                Plugin(id),
+                Mounted(id),
                 PanelLayout {
                     collapsed: false,
                     ..p
@@ -222,7 +222,7 @@ impl WindowShell {
 }
 
 pub(super) fn expand_button(model: &Entity<WindowShell>, id: Id, t: ThemeTokens) -> AnyElement {
-    Button::compact_icon(Plugin(id).element("expand"), Icon::Expand, t)
+    Button::compact_icon(Mounted(id).element("expand"), Icon::Expand, t)
         .tooltip(tip("展开", None))
         .on_click(model_listener(model, move |s, _, _, cx| {
             s.expand_panel(id, cx)
@@ -239,7 +239,7 @@ pub(in crate::ui) fn note(
 ) -> Option<AnyElement> {
     let shell = model.read(cx);
     let mount = shell.page_mount()?;
-    let id = Plugin(mount);
+    let id = Mounted(mount);
     let body_w = width.min(BODY_W);
     let mut header = hstack(3.)
         .h(px(40.))

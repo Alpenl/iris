@@ -91,7 +91,7 @@ fn quote(s: &str) -> String {
 pub(super) struct Notebook {
     job: Option<Job>,
     consent: Option<Clip>,
-    lines: Vec<Line>,
+    pub(super) lines: Vec<Line>,
     message: Option<&'static str>,
 }
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -118,7 +118,7 @@ impl Drop for Job {
 }
 #[derive(Clone)]
 struct Source {
-    generation: Generation,
+    generation: Option<Generation>,
     load: u64,
     track: Option<i64>,
     media: String,
@@ -132,11 +132,11 @@ struct Clip {
     end: f64,
     follow: bool,
 }
-struct Line {
-    ms: u64,
-    media: String,
-    text: String,
-    summary: Option<String>,
+pub(super) struct Line {
+    pub(super) ms: u64,
+    pub(super) media: String,
+    pub(super) text: String,
+    pub(super) summary: Option<String>,
 }
 struct Cursor {
     revision: u64,
@@ -153,12 +153,19 @@ impl WindowShell {
         {
             return None;
         }
-        let host = self.plugins().window();
-        let live = host.document(id).ok()?;
-        host.precheck_capability(live.plugin(), cap).ok()?;
-        host.precheck_capability(live.plugin(), Capability::ReadState)
-            .ok()?;
-        let opts = live.markdown?;
+        let opts = if let Some(note) = &d.info.local {
+            if !note.matches(self) {
+                return None;
+            }
+            d.info.markdown?
+        } else {
+            let host = self.plugins().window();
+            let live = host.document(id).ok()?;
+            host.precheck_capability(live.plugin(), cap).ok()?;
+            host.precheck_capability(live.plugin(), Capability::ReadState)
+                .ok()?;
+            live.markdown?
+        };
         (match cap {
             Capability::ControlPlayback => opts.time_links,
             Capability::InsertVideoFrame => opts.video_frame,
@@ -168,7 +175,7 @@ impl WindowShell {
         })
         .then_some(opts)
     }
-    fn note_media(&self, id: Id) -> Option<String> {
+    pub(super) fn note_media(&self, id: Id) -> Option<String> {
         let d = self.panels.docs.get(&id)?;
         let path = asset_dir(self, d)?;
         let uri = self.playback_view().current_media_uri()?.to_uri_string();
@@ -196,7 +203,14 @@ impl WindowShell {
             None
         };
         Some(Source {
-            generation: self.plugins().window().generation(),
+            generation: self
+                .panels
+                .docs
+                .get(&id)?
+                .info
+                .local
+                .is_none()
+                .then(|| self.plugins().window().generation()),
             load: self.playback().load_generation(),
             track,
             media: self.note_media(id)?,
@@ -530,6 +544,19 @@ impl WindowShell {
             self.notify_ui(cx);
         }
     }
+    // Seeking invalidates both pending consent and running capture, even when
+    // the player has no active plugin session. Keep completed transcript lines.
+    pub(in crate::ui) fn cancel_note_jobs_on_seek(&mut self, cx: &mut Context<Self>) {
+        for doc in self.panels.docs.values_mut() {
+            let note = &mut doc.notebook;
+            if note.job.is_some() || note.consent.is_some() {
+                note.job = None;
+                note.consent = None;
+                note.message = Some("已停止");
+                cx.notify();
+            }
+        }
+    }
     pub(in crate::ui) fn reconcile_note_jobs(&mut self, cx: &mut Context<Self>) {
         let stale = self
             .panels
@@ -554,7 +581,7 @@ impl WindowShell {
             d.notebook = Notebook::default();
         }
     }
-    fn insert_transcript(&mut self, id: Id, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn insert_transcript(&mut self, id: Id, index: usize, cx: &mut Context<Self>) {
         let Some(line) = self
             .panels
             .docs
@@ -576,7 +603,13 @@ impl WindowShell {
         if let Some(summary) = &line.summary {
             text += &format!("**摘要**\n\n{}\n\n", quote(summary));
         }
+        let revision = self.panels.docs[&id].revision(self);
         self.insert_note(id, self.note_cursor(id), &text, cx);
+        if self.panels.docs[&id].revision(self) != revision
+            && self.panels.docs[&id].info.local.is_some()
+        {
+            self.select_note_tab(id, reading::Tab::Body, cx);
+        }
     }
 }
 
@@ -593,7 +626,13 @@ pub(super) fn tools(
     let t = ThemeTokens::of(cx);
     let id = d.info.id;
     let n = &d.notebook;
-    if d.focus_mode && n.job.is_none() && n.consent.is_none() {
+    let native = d.info.local.is_some();
+    let shell = model.read(cx);
+    let available = shell.note_access(id, Capability::ControlPlayback).is_some();
+    if (d.focus_mode || (native && (d.tab() == reading::Tab::History || !available)))
+        && n.job.is_none()
+        && n.consent.is_none()
+    {
         return None;
     }
     let mut section = vstack(4.)
@@ -622,7 +661,7 @@ pub(super) fn tools(
                 .w_full()
                 .bg(t.selected)
                 .rounded(t.radius_sm)
-                .child(format!("{} · {mode}", d.info.plugin()))
+                .child(format!("{} · {mode}", d.info.owner))
                 .child(format!(
                     "音轨 {}   {} – {}",
                     clip.source.track.unwrap_or_default(),
@@ -665,52 +704,115 @@ pub(super) fn tools(
                 })),
             );
     } else {
-        row = row.child(
-            action("time", Icon::Bookmark, "插入当前时间")
-                .on_click(model_listener(model, move |s, _, _, cx| {
-                    s.note_timestamp(id, false, cx)
-                })),
-        );
-        let audio = model.read(cx).playback_view().kind() == Some(iris_core::library::Kind::Audio);
-        if options.video_frame && !audio {
+        if native && d.tab() == reading::Tab::Body {
             row = row.child(
-                action("frame", Icon::Camera, "插入帧")
-                    .on_click(model_listener(model, move |s, _, _, cx| {
-                        s.note_capture(id, cx)
-                    })),
+                div()
+                    .text_size(t.text_xs)
+                    .text_color(t.text_muted)
+                    .px(px(5.))
+                    .child(reading::clock(shell)),
             );
         }
-        if options.subtitle_cue {
-            row = row.child(
-                action("cue", Icon::Subtitles, "摘录字幕")
-                    .on_click(model_listener(model, move |s, _, _, cx| {
-                        s.note_timestamp(id, true, cx)
-                    })),
-            );
-        }
-        if options.transcription {
-            row = row
-                .child(
-                    action("clip", Icon::Audio, "转写 8 秒")
+        if d.tab() == reading::Tab::Body {
+            row = row.child(action("time", Icon::Bookmark, "插入当前时间").on_click(
+                model_listener(model, move |s, _, _, cx| s.note_timestamp(id, false, cx)),
+            ));
+            let audio =
+                model.read(cx).playback_view().kind() == Some(iris_core::library::Kind::Audio);
+            if options.video_frame && !audio {
+                row = row.child(
+                    action("frame", Icon::Camera, "插入帧")
                         .on_click(model_listener(model, move |s, _, _, cx| {
-                            s.ask_transcription(id, false, cx)
-                        })),
-                )
-                .child(
-                    action("follow", Icon::Repeat, "跟播")
-                        .on_click(model_listener(model, move |s, _, _, cx| {
-                            s.ask_transcription(id, true, cx)
+                            s.note_capture(id, cx)
                         })),
                 );
+            }
+            if options.subtitle_cue {
+                row = row.child(action("cue", Icon::Subtitles, "摘录字幕").on_click(
+                    model_listener(model, move |s, _, _, cx| s.note_timestamp(id, true, cx)),
+                ));
+            }
+        }
+        if options.transcription && (!native || d.tab() == reading::Tab::Transcript) {
+            if native {
+                row = row
+                    .child(
+                        button("clip", "转写 8 秒")
+                            .on_click(model_listener(model, move |s, _, _, cx| {
+                                s.ask_transcription(id, false, cx)
+                            })),
+                    )
+                    .child(
+                        button("follow", "跟播转写")
+                            .on_click(model_listener(model, move |s, _, _, cx| {
+                                s.ask_transcription(id, true, cx)
+                            })),
+                    );
+            } else {
+                row = row
+                    .child(
+                        action("clip", Icon::Audio, "转写 8 秒")
+                            .on_click(model_listener(model, move |s, _, _, cx| {
+                                s.ask_transcription(id, false, cx)
+                            })),
+                    )
+                    .child(
+                        action("follow", Icon::Repeat, "跟播")
+                            .on_click(model_listener(model, move |s, _, _, cx| {
+                                s.ask_transcription(id, true, cx)
+                            })),
+                    );
+            }
         }
     }
     if n.consent.is_none() {
+        if native && d.tab() == reading::Tab::Body && n.job.is_none() {
+            let expanded = d.info.local.as_ref().unwrap().reader.more;
+            row = row.child(
+                action("more", Icon::More, "逐帧和字幕定位")
+                    .selected(expanded)
+                    .on_click(model_listener(model, move |s, _, _, cx| {
+                        if let Some(reader) = s.note_reader(id) {
+                            reader.more = !reader.more;
+                            s.notify_ui(cx);
+                        }
+                    })),
+            );
+            if expanded {
+                let mut navigation = hstack(1.).flex_wrap();
+                for (key, label, frame, forward) in [
+                    ("back", "上一帧", true, false),
+                    ("forward", "下一帧", true, true),
+                    ("prev", "上一句", false, false),
+                    ("next", "下一句", false, true),
+                ] {
+                    navigation = navigation.child(
+                        button(key, label)
+                            .border_0()
+                            .px(px(4.))
+                            .text_size(t.text_xs)
+                            .on_click(model_listener(model, move |s, _, _, cx| {
+                                if s.note_access(id, Capability::ControlPlayback).is_none() {
+                                    return;
+                                }
+                                let out = if frame {
+                                    s.app.frame_step(forward)
+                                } else {
+                                    s.app.seek_subtitle_cue(forward)
+                                };
+                                s.apply_playback_action(out, cx);
+                            })),
+                    );
+                }
+                section = section.child(navigation.justify_center());
+            }
+        }
         row = row.children(extra);
     }
     if let Some(text) = n.message {
         section = section.child(div().text_color(t.text_dim).child(text));
     }
-    if !n.lines.is_empty() {
+    if !native && !n.lines.is_empty() {
         let mut transcript = vstack(6.)
             .id(("asr", id.0))
             .w_full()

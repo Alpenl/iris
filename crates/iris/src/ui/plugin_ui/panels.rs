@@ -25,15 +25,43 @@ use iris_base::fs_util;
 use iris_core::{catalog::SidebarMode, settings::Side};
 mod native;
 pub(in crate::ui) mod page;
-use PanelKey::{Native, Plugin};
-use iris_plugin_host::PanelMount;
+use PanelKey::{Mounted, Native};
+/// A rendered panel can belong to the player or to a Wasm instance.
+/// Host bindings and event capabilities stay in the plugin host.
+pub(super) struct PanelMount {
+    pub mount_id: Id,
+    pub spec: iris_api::DockPanelSpec,
+    pub revision: WireU64,
+    pub widgets: std::sync::Arc<[Widget]>,
+    layout_file: Option<PathBuf>,
+    pub plugin: Option<String>,
+}
+impl PanelMount {
+    fn visible(&self, shell: &WindowShell) -> bool {
+        self.plugin
+            .as_deref()
+            .is_none_or(|pid| shell.app.plugin_surface_visible(pid))
+    }
+}
+impl From<iris_plugin_host::PanelMount> for PanelMount {
+    fn from(m: iris_plugin_host::PanelMount) -> Self {
+        Self {
+            plugin: Some(m.plugin().to_owned()),
+            mount_id: m.mount_id,
+            spec: m.spec,
+            revision: m.revision,
+            widgets: m.widgets,
+            layout_file: m.layout_file,
+        }
+    }
+}
 use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
 
 /// Native identities are scoped to their player, independent of Wasm mount ids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) enum PanelKey {
     Native(SidebarMode),
-    Plugin(Id),
+    Mounted(Id),
 }
 
 impl PanelKey {
@@ -41,7 +69,7 @@ impl PanelKey {
         match self {
             Native(SidebarMode::Browse) => "files".into(),
             Native(SidebarMode::Playlist) => "playlist".into(),
-            Plugin(id) => id.0.to_string(),
+            Mounted(id) => id.0.to_string(),
         }
     }
     /// Tabs keep this order. Activating one only changes the selection.
@@ -49,7 +77,7 @@ impl PanelKey {
         match self {
             Native(SidebarMode::Browse) => (0, 0),
             Native(SidebarMode::Playlist) => (1, 0),
-            Plugin(id) => (2, id.0),
+            Mounted(id) => (2, id.0),
         }
     }
     fn element(self, action: &str) -> gpui::SharedString {
@@ -165,7 +193,7 @@ impl WindowShell {
     ) {
         if let Native(mode) = id {
             self.app.set_sidebar_mode(mode);
-        } else if let Plugin(mount) = id
+        } else if let Mounted(mount) = id
             && !self.panels.mounts.contains_key(&mount)
         {
             return;
@@ -221,16 +249,12 @@ impl WindowShell {
         }
     }
     fn panel_visible(&self, id: Id) -> bool {
-        self.visible_deck().active(Plugin(id))
-            && self
-                .panels
-                .mounts
-                .get(&id)
-                .is_some_and(|m| self.app.plugin_surface_visible(m.plugin()))
+        self.visible_deck().active(Mounted(id))
+            && self.panels.mounts.get(&id).is_some_and(|m| m.visible(self))
             && (self
                 .panels
                 .deck
-                .get(Plugin(id))
+                .get(Mounted(id))
                 .is_some_and(|p| p.mode == Placement::Detached)
                 || (!self.is_fullscreen() && self.app.active_custom_workbench().is_none()))
     }
@@ -245,7 +269,7 @@ impl WindowShell {
             // The page is the whole player area, not a frame around the picture.
             deck.entries.clear();
         } else if self.floating_sidebar_open() {
-            deck.entries.retain(|(k, _)| matches!(k, Plugin(_)));
+            deck.entries.retain(|(k, _)| matches!(k, Mounted(_)));
         }
         move |w, h| PanelInsets::from_rects(&deck.clone().for_viewport(w, h).rectangles(w, h))
     }
@@ -741,7 +765,7 @@ fn panel_body(
             #[cfg(any(debug_assertions, feature = "devtools"))]
             let tab = match k {
                 Native(mode) => native::measure(tab, &shell.panels.bounds(mode).tab),
-                Plugin(_) => tab,
+                Mounted(_) => tab,
             };
             let tab = tab.id(k.element("tab"));
             tabs = tabs.child(if k == Native(SidebarMode::Playlist) {
@@ -777,7 +801,7 @@ fn panel_body(
     }
     // Beside several tabs, document actions get their own row.
     let mut actions = None;
-    if let Plugin(mount) = id
+    if let Mounted(mount) = id
         && let Some(doc) = documents::primary(shell, mount)
     {
         let width = (width - 24.).max(1.);
@@ -798,7 +822,7 @@ fn panel_body(
                 })),
         );
     } else {
-        if let Plugin(mount) = id
+        if let Mounted(mount) = id
             && documents::fills_panel(&shell.panels.mounts[&mount])
         {
             header = header.child(page::expand_button(model, mount, t));
@@ -866,7 +890,7 @@ fn panel_body(
                 &shell.panels.bounds(mode).detach,
             )
             .into_any_element(),
-            Plugin(_) => detach.into_any_element(),
+            Mounted(_) => detach.into_any_element(),
         };
         controls =
             controls.child(
@@ -888,7 +912,7 @@ fn panel_body(
     }
     let content = match id {
         Native(mode) => sidebar::render_panel(model, mode, width, height, window, cx),
-        Plugin(mount) => {
+        Mounted(mount) => {
             plugin_ui::render_panel_contents(model, &shell.panels.mounts[&mount], width, window, cx)
         }
     };

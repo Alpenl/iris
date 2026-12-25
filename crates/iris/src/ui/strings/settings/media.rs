@@ -898,3 +898,13 @@ pub(in crate::ui) const fn photo_filmstrip_copy(loc: UiLocale) -> (&'static str,
         ),
     )
 }
+
+pub(in crate::ui) const fn plugin_gestures_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("插件手势", "Plugin gestures"),
+        loc.pick(
+            "允许当前视频来源在画面上使用双指滑动和双击。",
+            "Allow the current video source to handle swipes and double-clicks.",
+        ),
+    )
+}

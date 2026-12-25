@@ -40,6 +40,87 @@ fn manifest_of(info: &PluginInfo) -> Option<&Manifest> {
         .or(info.manifest.as_deref())
 }
 
+/// A live snapshot for one declared feature. Reading it never wakes a plugin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DependencyStatus {
+    Missing,
+    DifferentSource,
+    InvalidPackage,
+    Outdated { pinned: bool },
+    Disabled,
+    Suspended,
+    UnsupportedContract,
+    Available,
+}
+
+pub fn dependency_status(
+    dep: &iris_api::v2::PluginDependency,
+    info: Option<&PluginInfo>,
+) -> DependencyStatus {
+    use DependencyStatus as Status;
+    use iris_plugin_host::{PluginStatus, RuntimeState};
+    let Some(info) = info.filter(|i| i.id.eq_ignore_ascii_case(&dep.id)) else {
+        return Status::Missing;
+    };
+    let source = info
+        .installed
+        .as_ref()
+        .or_else(|| info.binding.as_ref().map(|b| &b.installed))
+        .and_then(|installed| installed.github.as_deref());
+    if let Some(gh) = source
+        && !dep
+            .github_spec
+            .as_deref()
+            .and_then(|spec| spec.split_once('/'))
+            .is_some_and(|(owner, repo)| {
+                owner.eq_ignore_ascii_case(&gh.owner) && repo.eq_ignore_ascii_case(&gh.repo)
+            })
+    {
+        return Status::DifferentSource;
+    }
+    let Some(manifest) = manifest_of(info) else {
+        return Status::InvalidPackage;
+    };
+    if !manifest.id.eq_ignore_ascii_case(&dep.id)
+        || !info.api_compatibility().is_compatible()
+        || matches!(info.status, PluginStatus::Failed(_))
+        || matches!(info.runtime_state, RuntimeState::SecurityBlocked { .. })
+    {
+        return Status::InvalidPackage;
+    }
+    let (Some(current), Some(min)) = (
+        iris_api::ApiVersion::parse(&manifest.version),
+        iris_api::ApiVersion::parse(&dep.min_version),
+    ) else {
+        return Status::InvalidPackage;
+    };
+    if current < min {
+        return Status::Outdated {
+            pinned: source.is_some_and(|gh| gh.is_pinned()),
+        };
+    }
+    if !info.enabled
+        || matches!(info.status, PluginStatus::Disabled | PluginStatus::Stopping)
+        || matches!(info.runtime_state, RuntimeState::Disabled)
+    {
+        return Status::Disabled;
+    }
+    if info.runtime_auto_paused
+        || matches!(info.status, PluginStatus::FaultSuspended)
+        || matches!(info.runtime_state, RuntimeState::FaultSuspended { .. })
+    {
+        return Status::Suspended;
+    }
+    if dep
+        .contract
+        .as_ref()
+        .is_some_and(|required| !manifest.delivery_contracts.contains(required))
+    {
+        return Status::UnsupportedContract;
+    }
+    Status::Available
+}
+
 /// Lists enabled plugins that BOTH declare a theme AND hold an active [`Capability::UiTheme`] grant.
 pub fn plugin_theme_options(plugins: &[PluginInfo]) -> Vec<PluginThemeOption> {
     plugins
@@ -448,9 +529,95 @@ mod tests {
         filtered_registry_entries, plugin_theme_options, plugin_theme_status_for,
     };
 
+    #[test]
+    fn optional_feature_status_follows_live_installation_in_priority_order() {
+        use super::{DependencyStatus as State, dependency_status};
+        use serde_json::json;
+        let dep = serde_json::from_value(json!({
+            "id":"vendor.notes","github_spec":"Author/Notes","min_version":"1.2.0",
+            "feature":"Notes","contract":{"id":"append","version":1}
+        }))
+        .unwrap();
+        let state = |i: &PluginInfo| dependency_status(&dep, Some(i));
+        let mut plugin = PluginInfo {
+            id:"vendor.notes".into(),enabled:false,status:PluginStatus::Disabled,
+            runtime_state:RuntimeState::Disabled,runtime_auto_paused:false,
+            installed:Some(serde_json::from_value(json!({
+                "plugin_id":"vendor.notes","installation_id":"inst-notes","digest":vec![1u8;32],
+                "object":"","grants":[],"network":{},"github":{"owner":"wrong","repo":"notes","pinned_tag":"v1.1.0","auto_update":false}
+            })).unwrap()),
+            manifest:None, binding:None, workbench:None, sources:None, source_summaries:Default::default()
+        };
+        assert_eq!(dependency_status(&dep, None), State::Missing);
+        assert_eq!(state(&plugin), State::DifferentSource);
+        plugin
+            .installed
+            .as_mut()
+            .unwrap()
+            .github
+            .as_mut()
+            .unwrap()
+            .owner = "author".into();
+        assert_eq!(state(&plugin), State::InvalidPackage);
+        let mut manifest: Manifest = serde_json::from_value(json!({
+            "id":"vendor.notes","name":"Notes","version":"1.1.0","protocol":2,"abi":2,
+            "entry":"plugin.wasm","api_version":"9.0.0"
+        }))
+        .unwrap();
+        plugin.manifest = Some(Arc::new(manifest.clone()));
+        assert_eq!(state(&plugin), State::InvalidPackage);
+        manifest.api_version = Some("0.1.7".into());
+        plugin.manifest = Some(Arc::new(manifest.clone()));
+        assert_eq!(state(&plugin), State::Outdated { pinned: true });
+        plugin
+            .installed
+            .as_mut()
+            .unwrap()
+            .github
+            .as_mut()
+            .unwrap()
+            .pinned_tag = None;
+        assert_eq!(state(&plugin), State::Outdated { pinned: false });
+        manifest.version = "1.10.0".into();
+        plugin.manifest = Some(Arc::new(manifest.clone()));
+        assert_eq!(state(&plugin), State::Disabled);
+        plugin.enabled = true;
+        plugin.status = PluginStatus::FaultSuspended;
+        plugin.runtime_state = RuntimeState::Dormant;
+        assert_eq!(state(&plugin), State::Suspended);
+        plugin.status = PluginStatus::Dormant;
+        assert_eq!(state(&plugin), State::UnsupportedContract);
+        manifest
+            .delivery_contracts
+            .push(iris_api::v2::DeliveryContract {
+                id: "append".into(),
+                version: 2,
+            });
+        plugin.manifest = Some(Arc::new(manifest.clone()));
+        assert_eq!(state(&plugin), State::UnsupportedContract);
+        manifest.delivery_contracts[0].version = 1;
+        plugin.manifest = Some(Arc::new(manifest));
+        for status in [
+            PluginStatus::Dormant,
+            PluginStatus::Loading,
+            PluginStatus::Ready,
+        ] {
+            plugin.status = status;
+            assert_eq!(state(&plugin), State::Available);
+        }
+        plugin.installed.as_mut().unwrap().github = None;
+        plugin.runtime_state = RuntimeState::Standby { since_ms: 1 };
+        assert_eq!(state(&plugin), State::Available);
+        plugin.runtime_auto_paused = true;
+        assert_eq!(state(&plugin), State::Suspended);
+        plugin.runtime_auto_paused = false;
+        Arc::make_mut(plugin.manifest.as_mut().unwrap()).version = "1.0.0".into();
+        assert_eq!(state(&plugin), State::Outdated { pinned: false });
+    }
+
     fn sample_registry() -> PluginRegistry {
         PluginRegistry {
-            schema_version: 1,
+            schema_version: 2,
             updated_at: Some("2026-12-04".into()),
             entries: vec![
                 RegistryEntry {
@@ -466,6 +633,7 @@ mod tests {
                     homepage: None,
                     min_iris_version: Some("0.0.10".into()),
                     api_version: Some(iris_api::PLUGIN_API_VERSION.into()),
+                    dependencies: vec![],
                     permissions_hint: vec![Capability::UiTheme],
                 },
                 RegistryEntry {
@@ -481,6 +649,7 @@ mod tests {
                     homepage: None,
                     min_iris_version: Some("0.0.7".into()),
                     api_version: None,
+                    dependencies: vec![],
                     permissions_hint: vec![Capability::ReadState, Capability::ControlPlayback],
                 },
             ],
@@ -534,7 +703,7 @@ mod tests {
             super::PluginController::open_window(host, &[], "graphite", Instant::now());
         ctrl.set_locale(super::UiLocale::En);
         ctrl.directory.registry = Some(PluginRegistry {
-            schema_version: 1,
+            schema_version: 2,
             updated_at: None,
             entries: vec![RegistryEntry {
                 id: "example.future".into(),
@@ -549,6 +718,7 @@ mod tests {
                 homepage: None,
                 min_iris_version: None,
                 api_version: Some("9.0.0".into()),
+                dependencies: vec![],
                 permissions_hint: Vec::new(),
             }],
         });
@@ -745,10 +915,11 @@ mod tests {
             homepage: None,
             min_iris_version: None,
             api_version: None,
+            dependencies: vec![],
             permissions_hint: Vec::new(),
         };
         let registry = PluginRegistry {
-            schema_version: 1,
+            schema_version: 2,
             updated_at: None,
             entries: vec![
                 mk("p.turkish", "İstanbul", "中文插件", &["theme"]),

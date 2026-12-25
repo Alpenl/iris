@@ -103,6 +103,16 @@ pub(super) fn render_titlebar(
                     .window_control_area(WindowControlArea::Drag),
             )
         })
+        .when(!compact && breadcrumb.is_some(), |d| {
+            d.when_some(m.theme_illustration.as_ref(), |d, art| {
+                d.child(
+                    gpui::img(art.clone())
+                        .flex_none()
+                        .size(t.titlebar_h * 0.68)
+                        .rounded_full(),
+                )
+            })
+        })
         .child(render_brand_version(show_version, t, cx))
         .when_some(breadcrumb, |d, bc| {
             d.child(titlebar_divider(hide_dividers, t, 0.))

@@ -179,6 +179,61 @@ const EMPTY_PILL_GAP: f32 = 6.;
 const EMPTY_PILL_PAD_X: f32 = 10.;
 const EMPTY_PILL_MT: f32 = 2.;
 
+/// Leave room for the native actions and history before sizing decorative art.
+fn empty_illustration(m: &WindowShell, t: ThemeTokens, recents: usize) -> Option<Div> {
+    let image = m.theme_illustration.as_ref()?;
+    let ([width, height], _) = m.image_geometry();
+    let row = (f32::from(t.row_h) + 4.).max(32.);
+    let history = if recents == 0 {
+        0.
+    } else {
+        (recents + 1) as f32 * row + EMPTY_STACK_GAP + SPACE_XS
+    };
+    let mut reserved = 164. * t.ui_scale + history;
+    if m.settings().privacy_mode {
+        reserved += row + EMPTY_STACK_GAP;
+    }
+    if width < f64::from(500. * t.ui_scale) {
+        reserved += row + EMPTY_STACK_GAP;
+    }
+    let space = height as f32 - reserved;
+    let side = space
+        .min(196. * t.ui_scale)
+        .min(width as f32 - 2. * EMPTY_PAD_X)
+        .floor();
+    if side < 64. {
+        return None;
+    }
+    let frame = (width as f32 >= 3. * side + 2. * EMPTY_PAD_X)
+        .then(|| crate::assets::custom_icon_path("illustration-frame"))
+        .flatten();
+    Some(
+        div()
+            .relative()
+            .flex_none()
+            .w(px(if frame.is_some() { 3. * side } else { side }))
+            .h(px(side))
+            .flex()
+            .justify_center()
+            .when_some(frame, |d, path| {
+                d.child(
+                    gpui::svg()
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .path(path)
+                        .text_color(t.accent),
+                )
+            })
+            .child(
+                img(image.clone())
+                    .size(px(side))
+                    .rounded(t.radius_lg)
+                    .object_fit(ObjectFit::Contain),
+            ),
+    )
+}
+
 fn render_empty_shortcut_link(
     id: &'static str,
     glyph: Icon,
@@ -647,6 +702,7 @@ pub(super) fn render_empty_state(
                         .flex_col()
                         .items_center()
                         .gap(px(EMPTY_STACK_GAP))
+                        .children(empty_illustration(m, t, recents.len()))
                         .child(
                             div()
                                 .text_size(t.text_lg)

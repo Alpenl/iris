@@ -55,9 +55,9 @@ pub use custom_workbench::{
     format_workbench_numeric_binding, resolve_workbench_text,
 };
 pub use directory::{
-    AuditCapabilityGroup, CapabilityAuditEntry, CapabilityAuditGroup, PluginDirectoryState,
-    PluginThemeOption, PluginThemeStatus, capability_audit_groups, filtered_registry_entries,
-    plugin_theme_options, plugin_theme_status_for,
+    AuditCapabilityGroup, CapabilityAuditEntry, CapabilityAuditGroup, DependencyStatus,
+    PluginDirectoryState, PluginThemeOption, PluginThemeStatus, capability_audit_groups,
+    dependency_status, filtered_registry_entries, plugin_theme_options, plugin_theme_status_for,
 };
 pub(crate) use dispatch::queue_item_from_entry;
 pub use enhance::{PendingHostAnnotation, can_seek_skip_range};

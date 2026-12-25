@@ -724,6 +724,12 @@ impl WorkbenchController {
         (DEFAULT_SUB_SCALE, WorkbenchDomainChanges::changed())
     }
 
+    pub fn toggle_plugin_gestures(&mut self) -> WorkbenchDomainChanges {
+        self.settings.plugin_gestures = !self.settings.plugin_gestures;
+        self.save_settings();
+        WorkbenchDomainChanges::changed()
+    }
+
     pub fn set_video_wheel(&mut self, val: VideoWheel) -> WorkbenchDomainChanges {
         self.settings.video_wheel = val;
         self.save_settings();

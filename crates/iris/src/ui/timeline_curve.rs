@@ -606,13 +606,13 @@ mod tests {
         let audio = AudioCoverState::default();
         assert!(
             presented
-                .take_retired(&video, &photos, &svgs, &audio, &state)
+                .take_retired(&video, &photos, &svgs, &audio, &state, None)
                 .is_empty()
         );
 
         state.sync_sprites_for_curve(Some(first), t, 1.);
         assert!(state.live_image_revision() > rev_after_create);
-        let retired = presented.take_retired(&video, &photos, &svgs, &audio, &state);
+        let retired = presented.take_retired(&video, &photos, &svgs, &audio, &state, None);
         assert_eq!(retired.len(), 2);
         assert!(retired.iter().any(|img| img.id == sp1.played.id));
         assert!(retired.iter().any(|img| img.id == sp1.rest.id));
@@ -621,7 +621,7 @@ mod tests {
         let sp2 = state.sprites().unwrap();
         state.stop();
         assert!(state.sprites().is_none());
-        let retired = presented.take_retired(&video, &photos, &svgs, &audio, &state);
+        let retired = presented.take_retired(&video, &photos, &svgs, &audio, &state, None);
         assert_eq!(retired.len(), 2);
         assert!(retired.iter().any(|img| img.id == sp2.played.id));
         assert!(retired.iter().any(|img| img.id == sp2.rest.id));

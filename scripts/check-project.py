@@ -1532,8 +1532,8 @@ def main():
         registry_path = ROOT / "examples/registry.json"
         registry_data = json.loads(registry_path.read_text(encoding="utf-8"))
         _require(
-            registry_data.get("schema_version") == 1,
-            f"{registry_path}: schema_version must be 1",
+            registry_data.get("schema_version") == 2,
+            f"{registry_path}: schema_version must be 2",
         )
         registry_entries = registry_data.get("entries")
         _require(isinstance(registry_entries, list), f"{registry_path}: entries must be a list")

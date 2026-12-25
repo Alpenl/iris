@@ -1035,6 +1035,55 @@ impl WidgetCx<'_> {
                 }
             }))
         });
+        // Only a physical host-owned button can launch the WebKit window.
+        // Keep external browser and copy actions available on all platforms.
+        let actions = hstack(6.).w_full().flex_wrap();
+        let actions = if let Some(open_web_window) = crate::platform::WEB_WINDOW
+            && let Ok(target) = url::Url::parse(&url)
+            && target.scheme() == "https"
+            && target.domain().is_some()
+            && target.port().is_none()
+            && target.username().is_empty()
+            && target.password().is_none()
+        {
+            let domain = target.host_str().unwrap_or_default().to_owned();
+            let key = format!("web-window:{}:{target}", self.scope);
+            let active = self.model.read(self.cx).is_confirming(&key);
+            let title = if active {
+                format!("{} {domain}", loc.pick("确认打开", "Confirm"))
+            } else {
+                loc.pick("在 Iris 内打开", "Open in Iris").to_owned()
+            };
+            actions.child(
+                icon_pill_button(
+                    widget_element_id("pl-lnk-embedded", &self.scope, None),
+                    title,
+                    PillButtonStyle {
+                        icon_path: None,
+                        accent: true,
+                        color: None,
+                        disabled: false,
+                        tooltip: None,
+                    },
+                    t.control_h_md,
+                    t.panel,
+                    t,
+                    loc,
+                )
+                .on_click(model_listener(self.model, move |this, _, _, cx| {
+                    if this.confirm_destructive(key.clone(), cx) {
+                        open_web_window(&target);
+                    } else {
+                        let label = this
+                            .ui_locale()
+                            .pick("再次点击以在 Iris 内打开", "Click again to open in Iris");
+                        this.show_toast(format!("{label} https://{domain}"), cx);
+                    }
+                })),
+            )
+        } else {
+            actions
+        };
         let copy_btn = icon_pill_button(
             widget_element_id("pl-lnk-copy", &self.scope, None),
             loc.pick("复制链接", "Copy Link"),
@@ -1070,13 +1119,7 @@ impl WidgetCx<'_> {
                         .font_family(mono),
                 ),
             )
-            .child(
-                hstack(6.)
-                    .w_full()
-                    .flex_wrap()
-                    .children(open_btn)
-                    .child(copy_btn),
-            )
+            .child(actions.children(open_btn).child(copy_btn))
             .into_any_element()
     }
 }

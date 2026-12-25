@@ -244,6 +244,38 @@ impl PluginController {
             })
     }
 
+    pub fn viewport_gestures(
+        &self,
+    ) -> Option<(
+        &str,
+        &std::collections::BTreeMap<iris_api::v2::ViewportGesture, String>,
+    )> {
+        if self.safe_mode {
+            return None;
+        }
+        let owner = self.active_stream_meta()?.plugin_id.as_deref()?;
+        if self.stream.current_binding()?.installed.plugin_id != owner {
+            return None;
+        }
+        Some((owner, self.window.viewport_gestures(owner)?))
+    }
+
+    pub fn gesture_neighbor(&self, next: bool) -> Option<usize> {
+        let i = self.stream.playlist_current?;
+        if !Arc::ptr_eq(
+            self.stream.current_binding()?,
+            self.stream.playlist_binding.as_ref()?,
+        ) {
+            return None;
+        }
+        let index = if next {
+            i.checked_add(1)?
+        } else {
+            i.checked_sub(1)?
+        };
+        (index < self.stream.playlist.len()).then_some(index)
+    }
+
     pub fn commands(&self) -> Vec<(&str, &str, &CommandSpec)> {
         if self.safe_mode {
             return Vec::new();

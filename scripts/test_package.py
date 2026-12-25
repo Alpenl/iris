@@ -529,6 +529,8 @@ class CommunityPluginTests(unittest.TestCase):
                 check(payload=raw + b"changed")
             with self.assertRaisesRegex(ValueError, "API differ"):
                 check(api_version="0.0.2")
+            with self.assertRaisesRegex(ValueError, "dependencies differ"):
+                check(dependencies=[{"id": "different.plugin"}])
             with self.assertRaisesRegex(ValueError, "must declare api_version"):
                 check(api_version=None)
             with self.assertRaisesRegex(ValueError, "newer Iris"):

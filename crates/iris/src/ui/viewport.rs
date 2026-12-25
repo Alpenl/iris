@@ -2,6 +2,8 @@
 //! `ImageView`, pointer zoom/pan & frameless drag origins), HUD overlays, and
 //! floating chrome slots.
 
+mod swipe;
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -393,6 +395,7 @@ pub(in crate::ui) fn build_viewport_key_context_with_sidebar_modes(
 /// and native teardown order (`VideoSurface` dropped BEFORE `Session::shutdown()`) is enforced by
 /// [`WindowShell::shutdown`].
 pub(in crate::ui) struct Viewport {
+    swipe: Option<swipe::Swipe>,
     pub(super) video: Rc<RefCell<Option<VideoSurface>>>,
     pub(super) probe: Rc<Cell<SurfaceProbeState>>,
     pub(super) workbench_hidden: Rc<Cell<bool>>,
@@ -405,6 +408,7 @@ pub(in crate::ui) struct Viewport {
 impl Viewport {
     pub(super) fn new(video: Option<VideoSurface>) -> Self {
         Self {
+            swipe: None,
             video: Rc::new(RefCell::new(video)),
             probe: Rc::default(),
             workbench_hidden: Rc::new(Cell::new(false)),
@@ -751,6 +755,11 @@ impl WindowShell {
     fn on_viewport_wheel(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let context = self.input_context();
         let fits_width = self.active().image.fits_width();
+        if self.handle_swipe(ev, window, cx) {
+            self.chrome.scrub.clear_wheel();
+            cx.stop_propagation();
+            return;
+        }
         match resolve_viewport_wheel(ev, context, fits_width, &mut self.chrome.scrub) {
             ViewportWheelOutcome::Ignored => {}
             ViewportWheelOutcome::Consumed => cx.stop_propagation(),
@@ -864,7 +873,13 @@ impl WindowShell {
             if self.active_mut().clear_viewport_gestures() {
                 self.notify_ui(cx);
             }
-            if let Some(cmd) = input::resolve_pointer_input(PointerInput::DoubleClick, ctx) {
+            if ev.click_count == 2
+                && !ev.modifiers.modified()
+                && let Some((owner, id)) =
+                    self.gesture_command(iris_api::v2::ViewportGesture::DoubleClick)
+            {
+                self.invoke_plugin_command(&owner, &id, window, cx);
+            } else if let Some(cmd) = input::resolve_pointer_input(PointerInput::DoubleClick, ctx) {
                 self.execute_pointer_command(cmd, ev.position, window, cx);
             }
             cx.stop_propagation();
@@ -934,9 +949,14 @@ fn bounds_probe(
             window.on_next_frame(move |w, cx| {
                 let _ = weak.update(cx, |this, cx| {
                     this.sync_window_and_viewport(w, cx);
-                    if (prev.rect != next.rect || prev.scale != next.scale)
-                        && this.playback_view().kind() == Some(Kind::Photo)
-                    {
+                    // Photos and illustrated cards lay out against the measured media
+                    // area. Invalidate them after the first probe and on size changes.
+                    let uses_bounds = match this.playback_view().kind() {
+                        Some(Kind::Photo) => true,
+                        Some(Kind::Audio) | None => this.theme_illustration.is_some(),
+                        _ => false,
+                    };
+                    if uses_bounds && (prev.rect != next.rect || prev.scale != next.scale) {
                         this.notify_ui(cx);
                     }
                 });
@@ -1221,6 +1241,7 @@ pub(in crate::ui) fn render_viewport(
             d.cursor(CursorStyle::OpenHand)
         })
         .child(probe)
+        .children(m.swipe_preview(t))
         .when(m.app.active_custom_workbench().is_none(), |d| {
             d.key_context(m.surface_key_context(window))
         })

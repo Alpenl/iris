@@ -10,7 +10,7 @@
 
 ## 学习笔记与语音端点
 
-按[学习笔记指南](PLUGIN_STUDY.md)构建本地 devtools 宿主和 Wasm 示例，运行 `python3 -B scripts/test-study-window.py`。在 macOS 上可用 `uv run --no-project --with pocketsphinx python -B scripts/test-study-window.py --recognize` 验证真实英文识别。可加 `--output` 指定截图目录，加 `--page-only` 只检查大界面。两种模式均使用合成素材和临时配置，需空闲的回环端口 8178。
+按[笔记指南](PLUGIN_STUDY.md)构建本地 devtools 本体，无需安装插件，运行 `python3 -B scripts/test-study-window.py`。在 macOS 上可用 `uv run --no-project --with pocketsphinx python -B scripts/test-study-window.py --recognize` 验证真实英文识别。可加 `--output` 指定截图目录，加 `--page-only` 只检查大界面。两种模式均使用合成素材和临时配置，需空闲的回环端口 8178。
 
 macOS 实窗覆盖前后逐帧、JPEG 附件、SRT 摘录、Markdown 预览与时间回跳、拒绝授权零请求、确认发送、手动插入、提交与重开、跟播及跳转取消。本地 PocketSphinx 模式用英语语音验证识别链路，固定响应模式另测摘要展示和插入。2026-12-25 已在 Windows 11 Build 26300（`3840×2160 @ 175% DPI`）补跑固定响应模式并修复 175% 分数 DPI 图像题注 `clamp` 崩溃与 devtools 选区工具栏探针过期坐标（`test-study-window.py` 全量通过：`10 keys 47.7 ms`、`wheel 26.1 ms`、`extra layouts 0`），详见下文 [2026-12-25 Windows 11 综合验收](#2026-12-25-windows-11-175-dpi-综合验收与缺陷收口350--353--259--269)。未验证线上模型、中文识别准确率与 Windows 本地 PocketSphinx `--recognize`。
 

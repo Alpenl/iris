@@ -1158,6 +1158,10 @@ impl WindowShell {
         match cmd {
             "panel-state" if disposable_profile() => self.debug_panels(),
             "panel-page" if disposable_profile() => self.debug_page_action(arg, cx),
+            "notes-open" if disposable_profile() => {
+                self.open_notes(arg == "media", cx);
+                self.debug_panels();
+            }
             "panel-open" if disposable_profile() => {
                 if let Some((pid, panel)) = arg.split_once(' ') {
                     self.open_panel(pid, panel, cx);

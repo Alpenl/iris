@@ -14,6 +14,16 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ViewportGesture {
+    SwipeUp,
+    SwipeDown,
+    SwipeLeft,
+    SwipeRight,
+    DoubleClick,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Capability {
     ReadState,
     ControlPlayback,
@@ -127,6 +137,9 @@ pub struct Manifest {
     pub local_files: Vec<String>,
     #[serde(default)]
     pub commands: Vec<CommandSpec>,
+    /// Playback surface bindings to declared commands, scoped to the current source.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub viewport_gestures: std::collections::BTreeMap<ViewportGesture, String>,
     #[serde(default)]
     pub dock_panels: Vec<crate::DockPanelSpec>,
     #[serde(default)]
@@ -165,6 +178,11 @@ pub struct Manifest {
     /// Optional playback automation rules subject to host per-session ownership & manual takeover arbitration.
     #[serde(default)]
     pub auto_rules: Vec<AutoRuleSpec>,
+    /// Optional functionality only. A declaration grants no permissions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<super::PluginDependency>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivery_contracts: Vec<super::DeliveryContract>,
 }
 
 impl Manifest {
@@ -250,6 +268,15 @@ impl Manifest {
         {
             return Err("invalid plugin identity");
         }
+        super::PluginDependency::validate_all(
+            &self.id,
+            &self.dependencies,
+            self.api_version.as_deref(),
+        )?;
+        super::DeliveryContract::validate_receivers(
+            &self.delivery_contracts,
+            self.api_version.as_deref(),
+        )?;
         if self
             .entry
             .as_deref()
@@ -296,6 +323,20 @@ impl Manifest {
             || ((text || dock) && (!self.supports_documents() || self.entry.is_none()))
         {
             return Err("invalid panel permissions, subscriptions, entry or API version");
+        }
+        if !self.viewport_gestures.is_empty()
+            && (!self.requires_api_at_least(6)
+                || self.entry.is_none()
+                || !self.permissions.contains(&Capability::MediaSource)
+                || !self.permissions.contains(&Capability::ControlPlayback)
+                || self
+                    .viewport_gestures
+                    .values()
+                    .any(|id| !self.commands.iter().any(|c| &c.id == id)))
+        {
+            return Err(
+                "viewport_gestures requires API 0.1.6, a Wasm media source, control_playback and declared commands",
+            );
         }
         let speech = self.permissions.contains(&Capability::TranscribeAudio);
         let media_notes = speech
@@ -783,6 +824,30 @@ pub fn validate_url_pattern(pattern: &str) -> Result<(), &'static str> {
 mod tests {
     use super::Manifest;
 
+    #[test]
+    fn optional_dependencies_and_receivers_require_their_api() {
+        let mut m = sample_manifest();
+        m.dependencies = serde_json::from_str(
+            r#"[{"id":"iris.guides","min_version":"0.1.0","feature":"Help"}]"#,
+        )
+        .unwrap();
+        m.api_version = Some("0.1.5".into());
+        assert!(m.validate().is_err());
+        m.api_version = Some("0.1.7".into());
+        assert!(m.validate().is_ok());
+        m.dependencies.clear();
+        m.delivery_contracts.push(super::super::DeliveryContract {
+            id: "notes.append".into(),
+            version: 1,
+        });
+        assert!(m.validate().is_ok());
+        m.api_version = None;
+        assert!(m.validate().is_err());
+        m.api_version = Some("0.1.7".into());
+        m.delivery_contracts.push(m.delivery_contracts[0].clone());
+        assert!(m.validate().is_err());
+    }
+
     fn sample_manifest() -> Manifest {
         serde_json::from_str(
             r#"{
@@ -942,6 +1007,30 @@ mod tests {
         m.source_provider.as_mut().unwrap().short_name = Some("a".repeat(65));
         assert!(m.validate().is_err());
         m.source_provider.as_mut().unwrap().short_name = Some("bad\nname".into());
+        assert!(m.validate().is_err());
+    }
+
+    #[test]
+    fn viewport_gestures_require_a_declared_command_and_source_permissions() {
+        use super::{Capability, ViewportGesture};
+        let mut m = sample_manifest();
+        m.api_version = Some("0.1.6".into());
+        m.permissions = vec![Capability::ControlPlayback, Capability::MediaSource];
+        m.viewport_gestures
+            .insert(ViewportGesture::SwipeUp, "next".into());
+        assert!(m.validate().is_err());
+        m.commands.push(crate::CommandSpec {
+            id: "next".into(),
+            title: "Next".into(),
+            subtitle: None,
+            shortcut_hint: None,
+            context_menu: false,
+        });
+        m.validate().unwrap();
+        m.api_version = Some("0.1.5".into());
+        assert!(m.validate().is_err());
+        m.api_version = Some("0.1.6".into());
+        m.permissions.clear();
         assert!(m.validate().is_err());
     }
 

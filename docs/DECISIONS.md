@@ -173,6 +173,12 @@
 - **全插件化远程数据源与中期工程收敛**（2026-11-22，后于 `0.0.2` 统一演进为 `protocol: 2`）：`Keymap` 多方案与 `!TextInput` 打字安全防火墙、`ThemeTokens` GPUI 全局令牌、三元 `MediaUri`（`Local | HttpUrl | Plugin`）+ 统一 `CatalogItem` + 独立 `PlayQueue` + 单表 `Store`、慢速共享盘免 `stat` 扫描、`mpv_command_node_async` 零注入远程流直通、`CredentialVault` 系统凭据分桶托管、`photo::probe_bytes` 远程照片色彩与方向探测、音频输出设备切换、画面均衡器、缓冲条/直播状态 UI；原 v1 插件底座与示例已于 `0.0.2` 统一切换为 Wasm `protocol: 2`（官方包 `iris.guides`、`iris.webdav`，原生 `Session` A-B 循环，以及 `examples/plugins/{cinema-ui,daylight-studio,nordic-glass,pot-studio,watch-stats,virtual-audio}`）；同期试验的 `PresetManager`/`PresetRuntime` 与 `hide_titlebar` 无边框方案已于下方 A1 + B2 阶段退役。
 - **宿主 UI 壳层收口与插件能力自由度解绑（A1 + B2 → #141 / #142，2026-12-04 – 2026-12-06）**：先在 A1 + B2 退役 `PresetManager`/`PresetRuntime`、`layout.json`、`ShellLayoutSpec`、`ChromeLayoutSpec` 与 `layout_editor`（`settings.conf` 将 6 个旧键记入 `RETIRED_KEYS` 保持零报错前向兼容），确立单顶栏侧栏、6 标签设置中心与窄窗 `MoreMenu` 溢出闭环；随后在 #141 / #142 校准为两层哲学——本体内置 6 套配色继续守卫 WCAG AA，插件侧彻底解除家长式审美钳制并解锁 `ChromeStyle::Minimal` + 声明式 `UiShellSpec`（隐藏标题栏/macOS 红绿灯、零分割线、底缘热区悬浮底栏、视口与空态拖拽、侧栏兜底入口条）、响应式多槽位（`UiStatus` 2..=6 + `SetStatuses`、`UiToolbar` 按归一化宽度取 2/4/8/12）、增量 `Widget`/`OverlayNode`/可调尺寸 `PluginModal`/可折叠分区、全量播放/队列/数据源/内联 Blob 字幕/剪贴板/`settings_command_id` 与 1 MiB 状态存储，同时以加固的 `ResetAppearance` 逃生网（清空全部静/动态叠层并自动禁用大面积不透明遮罩循环插件）、`decode_exact_with_open_keys`、`HostEvent::Unknown`、`Init.features` 与 opt-in `subscribe_events` 守住安全与双向兼容；新增 `examples/plugins/slate-minimal` 无边框示例并升级 `watch-stats`、`virtual-audio` 与 `scripts/plugin-ui-harness.py`。
 
+### 9.1 可选依赖与用户授权（#395 本地候选）
+
+插件可以声明哪些功能依赖其他插件，但主插件始终可以单独安装和启用。目录只提供发现页预览，安装包清单提供审核依据。依赖状态从当前安装记录、来源、版本和运行状态计算，避免为停用、回退或重装另存一套容易过期的关系数据。
+
+声明本身不触发下载、启用、授权或跨插件数据传输。本阶段只提供[依赖信息与受影响功能提示](PLUGIN_DEPENDENCIES.md)。正式切换须等宿主、已有客户端、SDK、示例及真实社区包通过升级验收，并另行确认发布。
+
 ## 10. 待决问题
 
 - **版权安排**：许可证已定为 `MIT OR Apache-2.0`；是否需要 CLA 或版权归属安排仍待决（5.9）。

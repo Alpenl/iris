@@ -93,12 +93,12 @@ impl WindowShell {
                     format!("{label} · {count}")
                 }
             }
-            Plugin(id) => self.panels.mounts.get(&id)?.spec.title.clone(),
+            Mounted(id) => self.panels.mounts.get(&id)?.spec.title.clone(),
         })
     }
     pub(super) fn layout_file(&self, key: PanelKey) -> Option<PathBuf> {
         match key {
-            Plugin(id) => self.panels.mounts.get(&id)?.layout_file.clone(),
+            Mounted(id) => self.panels.mounts.get(&id)?.layout_file.clone(),
             Native(_) => Some(
                 fs_util::data_dir()?
                     .join("panel-layout")
@@ -122,7 +122,7 @@ impl WindowShell {
     fn default_layout(&self, key: PanelKey) -> Option<PanelLayout> {
         Some(match key {
             Native(_) => self.native_default(),
-            Plugin(id) => PanelLayout::new(self.panels.mounts.get(&id)?.spec.default_edge),
+            Mounted(id) => PanelLayout::new(self.panels.mounts.get(&id)?.spec.default_edge),
         })
     }
     pub(super) fn reset_panel_layout(&mut self, key: PanelKey, cx: &mut Context<Self>) {
@@ -227,7 +227,7 @@ impl WindowShell {
     }
     pub(super) fn close_panel_key(&mut self, key: PanelKey, cx: &mut Context<Self>) {
         let mode = match key {
-            Plugin(id) => return self.request_panel_close(id, cx),
+            Mounted(id) => return self.request_panel_close(id, cx),
             Native(mode) => mode,
         };
         self.dismiss_detached_menu();
@@ -295,13 +295,9 @@ impl WindowShell {
         }
         let main = !self.is_fullscreen() && self.app.active_custom_workbench().is_none();
         deck.entries.retain(|(key, p)| match key {
-            Plugin(id) => {
+            Mounted(id) => {
                 (main || p.mode == Placement::Detached)
-                    && self
-                        .panels
-                        .mounts
-                        .get(id)
-                        .is_some_and(|m| self.app.plugin_surface_visible(m.plugin()))
+                    && self.panels.mounts.get(id).is_some_and(|m| m.visible(self))
             }
             Native(_) => {
                 p.mode == Placement::Detached
@@ -335,7 +331,7 @@ impl WindowShell {
             return deck.rectangles(w, h);
         }
         let mut transient = deck.clone();
-        transient.entries.retain(|(k, _)| matches!(k, Plugin(_)));
+        transient.entries.retain(|(k, _)| matches!(k, Mounted(_)));
         let mut rects = transient.rectangles(w, h);
         for mut rect in deck
             .rectangles(w, h)

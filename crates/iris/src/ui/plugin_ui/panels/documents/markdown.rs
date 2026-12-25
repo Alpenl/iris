@@ -393,9 +393,39 @@ pub(super) fn render(
     body.into_any_element()
 }
 
+/// Use the same Markdown parser as the preview. A subtitle or transcript quote
+/// belongs to the preceding timestamp, never to a timestamp in a code block.
+pub(super) fn excerpts(text: &str) -> Vec<(u64, Option<String>, String)> {
+    let blocks = parse(text, true, None);
+    let mut rows = Vec::new();
+    for (i, b) in blocks.iter().enumerate() {
+        for (j, (range, ms, key)) in b.links.iter().enumerate() {
+            let end = b.links.get(j + 1).map_or(b.text.len(), |next| next.0.start);
+            let mut words = b.text[range.end..end].trim();
+            if words.is_empty()
+                && j + 1 == b.links.len()
+                && let Some(next) = blocks.get(i + 1).filter(|b| b.quote)
+            {
+                words = next.text.trim();
+            }
+            if !words.is_empty() {
+                rows.push((*ms, key.clone(), words.to_owned()));
+            }
+        }
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reading_excerpts_use_real_links_and_preserve_chinese_quotes() {
+        assert_eq!(
+            excerpts("[1](#t=1000) 笔记\n\n[2](#t=2000)\n> 一句字幕\n\n`[3](#t=3000)`"),
+            vec![(1000, None, "笔记".into()), (2000, None, "一句字幕".into())]
+        );
+    }
     #[test]
     fn table_preserves_time_links_and_image_labels() {
         let blocks = parse(

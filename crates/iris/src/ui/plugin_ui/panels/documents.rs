@@ -1,4 +1,8 @@
 mod find;
+mod local;
+mod reading;
+use local::DocumentInfo;
+pub(in crate::ui::plugin_ui) use reading::native_contents;
 mod selection;
 fn tool(
     id: impl Into<gpui::ElementId>,
@@ -24,7 +28,7 @@ use iris_api::{
     EditorTarget, TextAreaContent as Content, TextDelivery, TextEdit, TextSubmitCause as Cause,
     TextSubmitOutcome, TextSurface, TextWriteResult as ResultCode,
 };
-use iris_plugin_host::{PanelUpdate, TextSession};
+use iris_plugin_host::PanelUpdate;
 use std::{
     ops::Range,
     time::{Duration, Instant},
@@ -59,7 +63,7 @@ impl Delivery {
     }
 }
 pub(in crate::ui::plugin_ui) struct Document {
-    pub info: TextSession,
+    pub info: DocumentInfo,
     pub key: String,
     delivery: Delivery,
     orphan: bool,
@@ -75,7 +79,7 @@ pub(in crate::ui::plugin_ui) struct Document {
     notebook: notebook::Notebook,
 }
 impl Document {
-    fn new(info: TextSession) -> Self {
+    fn new(info: DocumentInfo) -> Self {
         Self {
             key: format!("doc:{}", info.id.0),
             info,
@@ -99,6 +103,9 @@ impl Document {
         self.key == key || (self.caption_target.is_some() && self.caption_key() == key)
     }
     fn visible_field(&self, key: &str, shell: &WindowShell) -> bool {
+        if self.tab() != reading::Tab::Body {
+            return self.reader_key() == key;
+        }
         if self.editor_mounted.get() && self.owns_editor_field(key) {
             // A caption bar disappears when focus moves to another field.
             // An overlay can temporarily clear the form slot and restore it.
@@ -238,7 +245,7 @@ impl WindowShell {
     pub(in crate::ui) fn debug_panels(&self) {
         let native = self.debug_native_panels();
         let panels=self.panels.deck.entries.iter().filter_map(|(key,p)|{
- let Plugin(id)=key else {return None;};
+ let Mounted(id)=key else {return None;};
  let m=&self.panels.mounts[id];
  let mode=match p.mode{Placement::Docked=>"dock",Placement::Floating{..}=>"float",Placement::Detached=>"window"};
  Some(format!(r#"{{"id":{},"panel":"{}","mode":"{}","edge":"{}","width":{},"height":{},"collapsed":{},"revision":{}}}"#,id.0,m.spec.id,mode,edge_key(p.edge),p.width,p.height,p.collapsed,m.revision.0))
@@ -246,7 +253,7 @@ impl WindowShell {
         let docs=self.panels.docs.values().map(|d|{
  let f=&self.text_inputs.form_fields[&d.key];let a=f.area.as_ref().unwrap();
  let rect=a.scroll.image_rect.get().map(|r|[f32::from(r.origin.x),r.origin.y.into(),r.size.width.into(),r.size.height.into()]).unwrap_or_default();
- format!(r#"{{{},"preview":{},"source":{},"toolbar":{:?},"image":{:?},"cropping":{},"scale":{},"painted":{},"layouts":{},"paints":{},"scroll":{},"session":{},"mount":{},"bytes":{},"revision":{},"accepted":{},"pending":{},"failed":{},"orphan":{},"focused":{},"bounds":{:?}}}"#,d.notebook.diagnostics(),d.preview.show,a.source_mode,d.toolbar.get(),rect,a.crop.is_some(),f.selected_frame().map_or(0,|f|f.picture.percent),a.scroll.painted_revision.get(),a.scroll.layouts.get(),a.scroll.paints.get(),a.scroll.y.get(),d.info.id.0,d.mount().unwrap_or_default().0,f.text().len(),a.revision,d.delivery.accepted,d.delivery.flight.is_some(),d.delivery.error.is_some(),d.orphan,self.text_inputs.active_form_key.as_ref()==Some(&d.key),a.scroll.bounds.get())
+ format!(r#"{{{},"preview":{},"source":{},"toolbar":{:?},"image":{:?},"cropping":{},"scale":{},"painted":{},"layouts":{},"paints":{},"scroll":{},"session":{},"mount":{},"bytes":{},"revision":{},"accepted":{},"pending":{},"failed":{},"orphan":{},"focused":{},"bounds":{:?}}}"#,d.diagnostics(),d.preview.show,a.source_mode,d.toolbar.get(),rect,a.crop.is_some(),f.selected_frame().map_or(0,|f|f.picture.percent),a.scroll.painted_revision.get(),a.scroll.layouts.get(),a.scroll.paints.get(),a.scroll.y.get(),d.info.id.0,d.mount().unwrap_or_default().0,f.text().len(),a.revision,d.delivery.accepted,d.delivery.flight.is_some(),d.delivery.error.is_some(),d.orphan,self.text_inputs.active_form_key.as_ref()==Some(&d.key),a.scroll.bounds.get())
  }).collect::<Vec<_>>().join(",");
         eprintln!(
             r#"[iris/control] panel-state {{"native":[{native}],"panels":[{panels}],"docs":[{docs}],"page":{},"confirm":{}}}"#,
@@ -259,10 +266,14 @@ impl WindowShell {
         let mounts = session.panel_mounts();
         let docs = session.text_sessions();
         let updates = session.take_panel_updates();
-        self.panels.deck.entries.retain(|(key, _)| {
-            matches!(key, Native(_)) || mounts.iter().any(|m| *key == Plugin(m.mount_id))
+        self.panels.mounts.retain(|_, m| m.plugin.is_none());
+        self.panels
+            .mounts
+            .extend(mounts.into_iter().map(|m| (m.mount_id, m.into())));
+        self.panels.deck.entries.retain(|(key, _)| match key {
+            Native(_) => true,
+            Mounted(id) => self.panels.mounts.contains_key(id),
         });
-        self.panels.mounts = mounts.into_iter().map(|m| (m.mount_id, m)).collect();
         self.text_inputs.form_fields.retain(|k, _| {
             !k.starts_with("dock:")
                 || self
@@ -275,7 +286,9 @@ impl WindowShell {
             .panels
             .docs
             .iter()
-            .filter(|(id, d)| !d.orphan && !docs.iter().any(|s| s.id == **id))
+            .filter(|(id, d)| {
+                d.info.local.is_none() && !d.orphan && !docs.iter().any(|s| s.id == **id)
+            })
             .map(|(id, d)| (*id, d.dirty(self)))
             .collect::<Vec<_>>();
         for (id, dirty) in gone {
@@ -304,7 +317,7 @@ impl WindowShell {
                 }
             }
             self.panels.docs.entry(info.id).or_insert_with(|| {
-                let d = Document::new(info);
+                let d = Document::new(info.into());
                 self.text_inputs.form_fields.insert(
                     d.key.clone(),
                     TextInputState::document(
@@ -319,16 +332,7 @@ impl WindowShell {
         self.update_limits();
         for update in updates {
             match update {
-                PanelUpdate::Activate(id) => {
-                    self.activate_panel(Plugin(id), cx);
-                    // Nothing is playing, so the note has the window to itself.
-                    if self.playback_view().kind().is_none()
-                        && !self.panels.page.is_set()
-                        && !self.media_load_pending()
-                    {
-                        self.expand_panel(id, cx);
-                    }
-                }
+                PanelUpdate::Activate(id) => self.activate_mounted_panel(id, cx),
                 PanelUpdate::Close(id) => self.request_panel_close(id, cx),
                 PanelUpdate::Write {
                     session,
@@ -377,11 +381,21 @@ impl WindowShell {
         self.reconcile_note_jobs(cx);
         self.notify_ui(cx);
     }
+    fn activate_mounted_panel(&mut self, id: Id, cx: &mut Context<Self>) {
+        self.activate_panel(Mounted(id), cx);
+        // Nothing is playing, so the note has the window to itself.
+        if self.playback_view().kind().is_none()
+            && !self.panels.page.is_set()
+            && !self.media_load_pending()
+        {
+            self.expand_panel(id, cx);
+        }
+    }
     fn update_limits(&mut self) {
         let mut sizes = BTreeMap::<&str, (usize, usize)>::new();
         for d in self.panels.docs.values() {
             if let Some(f) = self.text_inputs.form_fields.get(&d.key) {
-                let (bytes, editors) = sizes.entry(d.info.plugin()).or_default();
+                let (bytes, editors) = sizes.entry(d.info.owner.as_str()).or_default();
                 *bytes += f.text().len();
                 *editors += usize::from(matches!(d.info.content, Content::Editor { .. }));
             }
@@ -394,7 +408,7 @@ impl WindowShell {
                 .and_then(|_| notebook::asset_dir(self, d));
             if let Some(f) = self.text_inputs.form_fields.get_mut(&d.key) {
                 let len = f.text().len();
-                let (size, editors) = sizes[d.info.plugin()];
+                let (size, editors) = sizes[d.info.owner.as_str()];
                 if matches!(d.info.content, Content::Editor { .. }) {
                     f.trim_history(2 * iris_api::TEXT_WINDOW_BYTES / editors);
                 }
@@ -414,7 +428,11 @@ impl WindowShell {
             self.panels.closing = None;
         }
         if let Some(d) = self.panels.docs.remove(&id) {
-            for key in d.search_keys().into_iter().chain([d.caption_key(), d.key]) {
+            for key in d
+                .search_keys()
+                .into_iter()
+                .chain([d.caption_key(), d.reader_key(), d.key])
+            {
                 self.text_inputs.form_fields.remove(&key);
                 if self.text_inputs.active_form_key.as_ref() == Some(&key) {
                     self.text_inputs.clear_active_form();
@@ -441,9 +459,9 @@ impl WindowShell {
             return None;
         }
         match d.mount() {
-            Some(id) => self.panel_visible(id).then_some(Plugin(id)),
+            Some(id) => self.panel_visible(id).then_some(Mounted(id)),
             None => self
-                .is_form_key_visible(&format!("sb:{}:{}", d.info.plugin(), d.info.field))
+                .is_form_key_visible(&format!("sb:{}:{}", d.info.owner.as_str(), d.info.field))
                 .then_some(Native(SidebarMode::Browse)),
         }
     }
@@ -465,7 +483,7 @@ impl WindowShell {
             .keys()
             .copied()
             .find(|id| key.starts_with(&format!("dock:{}:", id.0)) && self.panel_visible(*id))
-            .map(Plugin)
+            .map(Mounted)
     }
     pub(in crate::ui) fn seek_active_document(
         &mut self,
@@ -542,6 +560,10 @@ impl WindowShell {
         if f.marked_range.is_some() || revision == 0 {
             return;
         }
+        if d.info.local.is_some() {
+            self.save_note(id, revision, cx);
+            return;
+        }
         let result = self
             .plugins()
             .window()
@@ -581,12 +603,9 @@ impl WindowShell {
         }
         let again = std::mem::take(&mut d.delivery.again);
         let d = &self.panels.docs[&id];
-        if !d.dirty(self) && self.panels.confirm == Some(id) {
-            self.panels.confirm = None;
-            if let Some(mount) = self.panels.closing.take() {
-                self.request_panel_close(mount, cx);
-            }
-        } else if d.dirty(self) && outcome == Some(TextSubmitOutcome::Accepted) {
+        if !d.dirty(self) {
+            self.finish_document_save(id, cx);
+        } else if outcome == Some(TextSubmitOutcome::Accepted) {
             if again {
                 self.submit_document(id, Cause::Submit, cx);
             } else {
@@ -594,6 +613,14 @@ impl WindowShell {
             }
         }
         self.notify_ui(cx);
+    }
+    fn finish_document_save(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.panels.confirm == Some(id) {
+            self.panels.confirm = None;
+            if let Some(mount) = self.panels.closing.take() {
+                self.request_panel_close(mount, cx);
+            }
+        }
     }
     pub(in crate::ui) fn invoke_panel_widget(
         &mut self,
@@ -658,6 +685,13 @@ impl WindowShell {
         {
             self.panels.confirm = Some(doc);
             self.panels.closing = Some(id);
+        } else if self
+            .panels
+            .mounts
+            .get(&id)
+            .is_some_and(|m| m.plugin.is_none())
+        {
+            self.close_note(id, cx);
         } else {
             self.plugins().window().close_panel(id);
             self.sync_panels(cx);
@@ -668,7 +702,10 @@ impl WindowShell {
         self.panels.confirm = None;
         if discard {
             if let Some(d) = self.panels.docs.get(&id) {
-                if d.orphan {
+                if d.info.local.is_some() {
+                    self.close_note(id, cx);
+                    self.panels.closing = None;
+                } else if d.orphan {
                     self.remove_document(id);
                 } else {
                     let key = d.key.clone();
@@ -713,7 +750,7 @@ pub(in crate::ui) fn confirmation(model: &Entity<WindowShell>, cx: &App) -> Opti
     let title = if d.orphan {
         "文档已失效，请复制保留草稿"
     } else {
-        "有尚未提交的编辑"
+        "有尚未保存的编辑"
     };
     let key = d.key.clone();
     Some(
@@ -736,7 +773,7 @@ pub(in crate::ui) fn confirmation(model: &Entity<WindowShell>, cx: &App) -> Opti
                     .child(title)
                     .child(format!(
                         "{} / {} · {} B",
-                        d.info.plugin(),
+                        d.info.owner.as_str(),
                         d.info.field,
                         shell.text_inputs.form_fields[&key].text().len()
                     ))
@@ -821,6 +858,9 @@ pub(super) fn document_actions(
 ) -> gpui::Div {
     let shell = model.read(cx);
     let t = ThemeTokens::of(cx);
+    if d.tab() != reading::Tab::Body {
+        return header;
+    }
     let markdown = d.info.markdown.is_some();
     let session = d.info.id;
     if matches!(d.info.content, Content::Editor { .. }) {
@@ -829,9 +869,17 @@ pub(super) fn document_actions(
         } else if let Some(e) = d.delivery.error {
             e
         } else if d.dirty(shell) {
-            "未提交"
+            if d.info.local.is_some() {
+                "未保存"
+            } else {
+                "未提交"
+            }
         } else if d.delivery.accepted > 1 {
-            "已提交"
+            if d.info.local.is_some() {
+                "已保存"
+            } else {
+                "已提交"
+            }
         } else {
             ""
         };
@@ -922,7 +970,14 @@ pub(super) fn document_actions(
                     px(16.),
                     if d.dirty(shell) { t.text } else { t.text_dim },
                 ))
-                .tooltip(tip("提交笔记", None))
+                .tooltip(tip(
+                    if d.info.local.is_some() {
+                        "保存笔记"
+                    } else {
+                        "提交笔记"
+                    },
+                    None,
+                ))
         } else {
             chip_button(format!("submit-{}", session.0), "提交", true, t)
         };
@@ -935,7 +990,7 @@ pub(super) fn document_actions(
 
 pub(in crate::ui) fn text_area(
     model: &Entity<WindowShell>,
-    pid: &str,
+    pid: Option<&str>,
     surface: TextSurface,
     widget: &Widget,
     window: &Window,
@@ -959,7 +1014,7 @@ pub(in crate::ui) fn text_area(
     let doc = shell.panels.docs.values().find(|d| {
         !matches!(content, Content::Form { .. })
             && !d.orphan
-            && d.info.plugin() == pid
+            && d.info.local.is_none().then_some(d.info.owner.as_str()) == pid
             && d.info.surface == surface
             && d.info.field == *id
     });
@@ -1115,8 +1170,8 @@ pub(in crate::ui) fn text_area(
             doc.filter(|d| d.searching(shell))
                 .map(|d| find::bar(model, d, window, cx)),
         )
-        .when(doc.is_some_and(|d| d.automatic()), |v| {
-            v.child(format!("编辑内容会自动发给 {pid}"))
+        .when_some(doc.filter(|d| d.automatic()), |v, d| {
+            v.child(format!("编辑内容会自动发给 {}", d.info.owner))
         })
         .children(
             doc.filter(|d| {
