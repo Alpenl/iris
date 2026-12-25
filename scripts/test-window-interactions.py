@@ -438,6 +438,8 @@ def check_inline_focus(session):
     settings_window(session)
     check(reply(session, f"settings-window key {MOD}-5") == "key true", "Shortcuts tab")
     check(reply(session, "settings-window key tab") == "key true", "Tab in Settings")
+    # Click the empty navigation rail below the tabs in the standard-size profile.
+    check(reply(session, "settings-window click 80 380") == "pointer true", "Settings background")
     close_settings(session)
     field(first)
     key(session, "tab")
@@ -489,6 +491,17 @@ def check_inline_focus(session):
     click(session, first)
     field(first)
     check("popover=None" in reply(session, "state"), "preset popover stayed open")
+
+    # A refresh of the same inline form (e.g. WebDAV test result) must leave Settings alone.
+    key(session, f"{MOD}-,")
+    settings_window(session)
+    check(reply(session, f"settings-window key {MOD}-2") == "key true", "Appearance tab")
+    check(reply(session, "settings-window key tab") == "key true", "focus UI font")
+    wait(lambda: interaction(session), lambda s: not s["form_focus"], "player releases form focus")
+    check(reply(session, "refresh-plugin-modal") == "true", "modal refresh was not consumed")
+    check(reply(session, "settings-window key left") == "key true", "font focus after form refresh")
+    check(reply(session, "settings-window key escape") == "key true", "blur font field")
+    close_settings(session)
     return {"single_click": True, "field_after_refresh": 2, "escape_and_backdrop": True,
             "right_click_preserved_focus": True, "popover_switch": True}
 

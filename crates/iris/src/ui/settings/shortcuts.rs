@@ -68,7 +68,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.overlays.shortcut_filter = filter;
-        self.text_inputs.active_form_key = None;
+        self.text_inputs.clear_form_key_here(window);
         self.stop_recording_shortcut(window, cx);
         self.overlays.reset_settings_scroll();
         self.notify_ui(cx);

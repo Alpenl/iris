@@ -1730,7 +1730,7 @@ impl WindowShell {
         if self.overlays.recording_shortcut.is_some() {
             return;
         }
-        let cleared = self.text_inputs.active_form_key.take().is_some();
+        let cleared = self.text_inputs.clear_form_key_here(window);
         let was_form_focused = self.text_inputs.form_focus.is_focused(window);
         if was_form_focused {
             self.focus_surface(window, cx);
@@ -2435,9 +2435,7 @@ impl Render for IrisWindow {
                         this.blur_modal_form_focus(window, cx);
                         return;
                     }
-                    if this.text_inputs.form_belongs_here(window)
-                        && this.text_inputs.active_form_key.take().is_some()
-                    {
+                    if this.text_inputs.clear_form_key_here(window) {
                         this.notify_ui(cx);
                     }
                     // A GPUI focusable child prevents the default after taking focus.
