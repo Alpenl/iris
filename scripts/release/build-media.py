@@ -185,7 +185,54 @@ def prepare_mpv_track_switch(mpv):
             ("int skip = (start - f->pts) * rate;", "int skip = lrint((start - f->pts) * rate);"),
             ("int new = (end - f->pts) * rate;", "int new = lrint((end - f->pts) * rate);"),
         ]),
+        # The resampler emits output seconds. Both its delay and the
+        # duration of the new frame must be converted to media seconds.
+        (mpv / "filters/f_swresample.c", [
+            ("    if (out_samples) {\n        if (p->current_pts != MP_NOPTS_VALUE) {",
+             "    if (out_samples) {\n        mp_aframe_mul_speed(out, p->speed);\n"
+             "        if (p->current_pts != MP_NOPTS_VALUE) {"),
+            ("            mp_aframe_set_pts(out, p->current_pts - delay);\n"
+             "            mp_aframe_mul_speed(out, p->speed);\n        }",
+             "            mp_aframe_set_pts(out, p->current_pts - delay);\n        }"),
+        ]),
+        # Changing the requested speed does not retime samples already
+        # queued. Keep their time base with the written PTS on the AO chain.
+        (mpv / "player/core.h", [
+            ("    bool underrun;      // for cache pause logic\n};",
+             """    bool underrun;      // for cache pause logic
+    struct ao_speed_span {
+        double speed, seconds;
+    } *speeds;
+    int num_speeds;
+};"""),
+        ]),
         (mpv / "player/audio.c", [
+            ("    ao_c->last_out_pts = MP_NOPTS_VALUE;\n    ao_c->out_eof = false;",
+             "    ao_c->last_out_pts = MP_NOPTS_VALUE;\n    ao_c->num_speeds = 0;\n    ao_c->out_eof = false;"),
+            ("    return pts - mpctx->audio_speed * ao_get_delay(mpctx->ao);",
+             """    struct ao_chain *c = mpctx->ao_chain;
+    double delay = ao_get_delay(mpctx->ao);
+    for (int i = 0; i < c->num_speeds && delay > 0; i++) {
+        double part = i + 1 == c->num_speeds ? delay : MPMIN(delay, c->speeds[i].seconds);
+        pts -= part * c->speeds[i].speed;
+        delay -= part;
+    }
+    return pts;"""),
+            ("        double real_samplerate = mp_aframe_get_rate(af) / mpctx->audio_speed;",
+             """        double real_samplerate = mp_aframe_get_effective_rate(af);
+        // AO latency is in output seconds. Keep only the speed changes
+        // within that latency, newest first, including any device buffer.
+        double speed = mp_aframe_get_speed(af);
+        if (!ao_c->num_speeds || ao_c->speeds[0].speed != speed) {
+            double left = ao_c->num_speeds ? ao_get_delay(ao_c->ao) : 0;
+            int n = 0;
+            while (n < ao_c->num_speeds && left > 0)
+                left -= ao_c->speeds[n++].seconds;
+            ao_c->num_speeds = n;
+            MP_TARRAY_INSERT_AT(ao_c, ao_c->speeds, ao_c->num_speeds, 0,
+                                (struct ao_speed_span){.speed = speed});
+        }
+        ao_c->speeds[0].seconds += samples / (double)mp_aframe_get_rate(af);"""),
             # Reusing the AO skips the normal open path. Notify clients when
             # the new input parameters are ready, just as for a new AO.
             ("        ao_chain_set_ao(ao_c, mpctx->ao);\n        talloc_free(out_fmt);",

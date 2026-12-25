@@ -984,7 +984,17 @@ class MpvTrackSwitchTests(unittest.TestCase):
             clip = mpv / "audio/aframe.c"
             player = mpv / "player/audio.c"
             player.parent.mkdir()
-            player.write_text("        ao_chain_set_ao(ao_c, mpctx->ao);\n        talloc_free(out_fmt);\n"
+            header = mpv / "player/core.h"
+            header.write_text("    bool underrun;      // for cache pause logic\n};")
+            resample = mpv / "filters/f_swresample.c"
+            resample.parent.mkdir()
+            resample.write_text("    if (out_samples) {\n        if (p->current_pts != MP_NOPTS_VALUE) {\n"
+                                "            mp_aframe_set_pts(out, p->current_pts - delay);\n"
+                                "            mp_aframe_mul_speed(out, p->speed);\n        }")
+            player.write_text("    ao_c->last_out_pts = MP_NOPTS_VALUE;\n    ao_c->out_eof = false;\n"
+                              "    return pts - mpctx->audio_speed * ao_get_delay(mpctx->ao);\n"
+                              "        double real_samplerate = mp_aframe_get_rate(af) / mpctx->audio_speed;\n"
+                              "        ao_chain_set_ao(ao_c, mpctx->ao);\n        talloc_free(out_fmt);\n"
                               "        ao_c->last_out_pts = mp_aframe_end_pts(af);\n        update_throttle(mpctx);")
             seek.parent.mkdir()
             reset.parent.mkdir(parents=True)
@@ -1000,6 +1010,12 @@ class MpvTrackSwitchTests(unittest.TestCase):
                 self.assertIn("int new = lrint((end - f->pts) * rate);", clip.read_text())
                 self.assertEqual(player.read_text().count("MPV_EVENT_AUDIO_RECONFIG"), 1)
                 self.assertEqual(player.read_text().count("prev + samples / real_samplerate"), 1)
+                self.assertEqual(header.read_text().count("struct ao_speed_span"), 1)
+                self.assertEqual(player.read_text().count("ao_c->num_speeds = 0;"), 1)
+                self.assertNotIn("mpctx->audio_speed", player.read_text())
+                swr = resample.read_text()
+                self.assertEqual(swr.count("mp_aframe_mul_speed"), 1)
+                self.assertLess(swr.index("mp_aframe_mul_speed"), swr.index("mp_aframe_set_pts"))
             player.write_text("changed")
             with self.assertRaisesRegex(RuntimeError, "audio.c"):
                 build_media.prepare_mpv_track_switch(mpv)
