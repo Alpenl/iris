@@ -69,7 +69,6 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             && let Some(active) = self.folder_playback.as_mut()
         {
             active.interrupt();
-            active.awaiting_seek |= effect == TransportEffect::Seek;
         }
         Ok(effect)
     }

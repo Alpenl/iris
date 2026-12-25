@@ -20,6 +20,7 @@ pub const MPV_FORMAT_STRING: mpv_format = 1;
 pub const MPV_FORMAT_FLAG: mpv_format = 3;
 pub const MPV_FORMAT_INT64: mpv_format = 4;
 pub const MPV_FORMAT_DOUBLE: mpv_format = 5;
+pub const MPV_FORMAT_NODE: mpv_format = 6;
 pub const MPV_FORMAT_NODE_ARRAY: mpv_format = 7;
 pub const MPV_FORMAT_NODE_MAP: mpv_format = 8;
 pub const MPV_FORMAT_BYTE_ARRAY: mpv_format = 9;

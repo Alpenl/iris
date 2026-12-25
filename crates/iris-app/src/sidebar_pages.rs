@@ -49,7 +49,7 @@ pub fn is_row_watched(
 pub const NUMBER_GRID_MIN_ENTRIES: usize = 30;
 /// Number grid columns.
 pub const NUMBER_GRID_COLUMNS: usize = 6;
-/// Number grid segment size (one titled block per 30 entries).
+/// Number grid segment size in episode numbers, including missing episodes.
 pub const NUMBER_GRID_SEGMENT: usize = 30;
 
 /// Tab label of a source inside its plugin's location: the text after the last
@@ -215,14 +215,6 @@ pub fn episode_number(title: &str) -> Option<u32> {
     digits(rest)
 }
 
-/// Whether a list renders as a number grid: more than 30 entries, all sequence-style.
-pub fn wants_number_grid<'a>(titles: impl ExactSizeIterator<Item = &'a str>) -> bool {
-    titles.len() > NUMBER_GRID_MIN_ENTRIES && {
-        let mut titles = titles;
-        titles.all(|t| episode_number(t).is_some())
-    }
-}
-
 /// What clicking a playlist-page row opens.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlaylistTarget {
@@ -344,7 +336,64 @@ enum PlaylistSourceRef<'a> {
     Catalog(&'a [CatalogItem]),
 }
 
-const GRID_ROWS_PER_FULL_SEGMENT: usize = 1 + NUMBER_GRID_SEGMENT.div_ceil(NUMBER_GRID_COLUMNS);
+/// Rows and their inverse share a single layout. A missing episode shortens a
+/// row without pulling the next numbered segment into it. Keep source slots in
+/// provider order so duplicate titles and playback targets remain distinct.
+struct EpisodeGrid {
+    rows: Vec<PlaylistVirtualRow>,
+    row_for_slot: Vec<usize>,
+}
+
+impl EpisodeGrid {
+    fn new<'a>(titles: impl ExactSizeIterator<Item = &'a str>) -> Option<Self> {
+        if titles.len() <= NUMBER_GRID_MIN_ENTRIES {
+            return None;
+        }
+        let mut rows = Vec::new();
+        let mut row_for_slot = Vec::new();
+        let mut segment = None;
+        let mut max_number = 0;
+        for (slot, title) in titles.enumerate() {
+            let number = episode_number(title)? as usize;
+            let group = number.checked_sub(1)? / NUMBER_GRID_SEGMENT;
+            max_number = max_number.max(number);
+            if segment != Some(group) {
+                let from = group * NUMBER_GRID_SEGMENT + 1;
+                rows.push(PlaylistVirtualRow::GridLabel {
+                    from,
+                    to: from.saturating_add(NUMBER_GRID_SEGMENT - 1),
+                });
+                segment = Some(group);
+            }
+            match rows.last_mut() {
+                Some(PlaylistVirtualRow::Grid { start, end })
+                    if *end - *start < NUMBER_GRID_COLUMNS =>
+                {
+                    *end += 1;
+                }
+                _ => rows.push(PlaylistVirtualRow::Grid {
+                    start: slot,
+                    end: slot + 1,
+                }),
+            }
+            row_for_slot.push(rows.len() - 1);
+        }
+        for row in &mut rows {
+            if let PlaylistVirtualRow::GridLabel { to, .. } = row {
+                *to = (*to).min(max_number);
+            }
+        }
+        Some(Self { rows, row_for_slot })
+    }
+
+    fn row(&self, slot: usize) -> Option<Range<usize>> {
+        let index = *self.row_for_slot.get(slot)?;
+        match self.rows[index] {
+            PlaylistVirtualRow::Grid { start, end } => Some(start..end),
+            _ => None,
+        }
+    }
+}
 
 /// Zero-clone, borrowed indexed view over the 播放列表 sidebar page.
 ///
@@ -365,7 +414,7 @@ pub struct PlaylistView<'a> {
     queue_items: &'a [QueueItem],
     current_queue_index: Option<usize>,
     played_queue: &'a [crate::catalog::PlayedQueueItem],
-    number_grid: bool,
+    grid: Option<EpisodeGrid>,
 }
 
 impl<'a> PlaylistView<'a> {
@@ -405,12 +454,10 @@ impl<'a> PlaylistView<'a> {
         let mut source_title = None;
         let mut source = PlaylistSourceRef::Empty;
         let mut anchor = None;
-        let mut number_grid = false;
 
         if let Some((pid, ix)) = plugins.playlist_position(anchor_uri) {
             source_title = plugin_playlist_source_title(plugins, pid);
             let entries = plugins.playlist();
-            number_grid = wants_number_grid(entries.iter().map(|e| e.title.as_str()));
             source = PlaylistSourceRef::Plugin {
                 plugin_id: pid,
                 entries,
@@ -420,7 +467,6 @@ impl<'a> PlaylistView<'a> {
             && (pos.is_some() || anchor_uri.is_none() || playing_queue_item)
         {
             source_title = Some(title);
-            number_grid = wants_number_grid(items.iter().map(|it| it.name.as_str()));
             source = PlaylistSourceRef::Catalog(items);
             anchor = pos;
         }
@@ -444,8 +490,17 @@ impl<'a> PlaylistView<'a> {
         });
         if let Some(order) = source_order {
             anchor = anchor.and_then(|ix| order.iter().position(|&entry| entry == ix));
-            number_grid = false;
         }
+        let grid = match &source {
+            _ if shuffled => None,
+            PlaylistSourceRef::Plugin { entries, .. } => {
+                EpisodeGrid::new(entries.iter().map(|e| e.title.as_str()))
+            }
+            PlaylistSourceRef::Catalog(items) => {
+                EpisodeGrid::new(items.iter().map(|it| it.name.as_str()))
+            }
+            PlaylistSourceRef::Empty => None,
+        };
         let revision = PlaylistRevision {
             queue: catalog.queue().revision(),
             source: source_revision,
@@ -467,7 +522,7 @@ impl<'a> PlaylistView<'a> {
             queue_items,
             current_queue_index,
             played_queue: catalog.queue_played(),
-            number_grid,
+            grid,
         }
     }
 
@@ -488,7 +543,12 @@ impl<'a> PlaylistView<'a> {
     }
 
     pub fn number_grid(&self) -> bool {
-        self.number_grid
+        self.grid.is_some()
+    }
+
+    /// Cells in the same displayed row as this source occurrence, excluding labels.
+    pub fn episode_row(&self, source_index: usize) -> Option<Range<usize>> {
+        self.grid.as_ref()?.row(source_index)
     }
 
     pub fn source_len(&self) -> usize {
@@ -522,7 +582,7 @@ impl<'a> PlaylistView<'a> {
     /// playing the final item); a 1-item source is disclosed only when idle so a standalone
     /// single file does not duplicate `Now Playing`.
     pub fn has_upcoming(&self) -> bool {
-        if self.number_grid {
+        if self.number_grid() {
             self.source_len() > 0
         } else {
             let len = self.visible_source_len();
@@ -535,7 +595,7 @@ impl<'a> PlaylistView<'a> {
     /// automatically for multi-item plugin playlists and multi-episode number grids when
     /// the manual queue is empty.
     pub fn default_upcoming_expanded(&self) -> bool {
-        let auto_expand_source = self.number_grid
+        let auto_expand_source = self.number_grid()
             || matches!(
                 self.source,
                 PlaylistSourceRef::Plugin { entries, .. } if entries.len() > 1
@@ -549,7 +609,7 @@ impl<'a> PlaylistView<'a> {
         if !upcoming_expanded || !self.has_upcoming() {
             return 0..0;
         }
-        if self.number_grid {
+        if self.number_grid() {
             0..self.source_len()
         } else {
             0..self.visible_source_len()
@@ -744,18 +804,6 @@ impl<'a> PlaylistView<'a> {
         }
     }
 
-    fn grid_body_rows(&self) -> usize {
-        let total = self.source_len();
-        let full_segs = total / NUMBER_GRID_SEGMENT;
-        let rem = total % NUMBER_GRID_SEGMENT;
-        full_segs * GRID_ROWS_PER_FULL_SEGMENT
-            + if rem > 0 {
-                1 + rem.div_ceil(NUMBER_GRID_COLUMNS)
-            } else {
-                0
-            }
-    }
-
     fn section_offsets(
         &self,
         has_now_playing: bool,
@@ -772,8 +820,8 @@ impl<'a> PlaylistView<'a> {
             0
         } else if !upcoming_expanded {
             1
-        } else if self.number_grid {
-            1 + self.grid_body_rows()
+        } else if let Some(grid) = &self.grid {
+            1 + grid.rows.len()
         } else {
             1 + self.visible_source_len()
         };
@@ -831,46 +879,21 @@ impl<'a> PlaylistView<'a> {
         }
         if upcoming_total > 0 && flat_index < played_start {
             let rel = flat_index - upcoming_start;
-            if self.number_grid {
-                let total = self.source_len();
-                if rel == 0 {
-                    return Some(PlaylistVirtualRow::Section(
-                        PlaylistSection::Upcoming,
-                        total,
-                    ));
-                }
-                if !expansion.upcoming {
-                    return None;
-                }
-                let grid_offset = rel - 1;
-                let seg_idx = grid_offset / GRID_ROWS_PER_FULL_SEGMENT;
-                let within = grid_offset % GRID_ROWS_PER_FULL_SEGMENT;
-                let seg_start = seg_idx * NUMBER_GRID_SEGMENT;
-                let seg_end = (seg_start + NUMBER_GRID_SEGMENT).min(total);
-                if within == 0 {
-                    return Some(PlaylistVirtualRow::GridLabel {
-                        from: seg_start + 1,
-                        to: seg_end,
-                    });
-                }
-                let start = seg_start + (within - 1) * NUMBER_GRID_COLUMNS;
-                let end = (start + NUMBER_GRID_COLUMNS).min(seg_end);
-                return Some(PlaylistVirtualRow::Grid { start, end });
-            } else {
-                let total = self.visible_source_len();
-                if rel == 0 {
-                    return Some(PlaylistVirtualRow::Section(
-                        PlaylistSection::Upcoming,
-                        total,
-                    ));
-                }
-                if !expansion.upcoming {
-                    return None;
-                }
-                let source_index = rel - 1;
-                return (source_index < total)
-                    .then_some(PlaylistVirtualRow::Source { source_index });
+            if rel == 0 {
+                return Some(PlaylistVirtualRow::Section(
+                    PlaylistSection::Upcoming,
+                    self.visible_source_len(),
+                ));
             }
+            if !expansion.upcoming {
+                return None;
+            }
+            if let Some(grid) = &self.grid {
+                return grid.rows.get(rel - 1).copied();
+            }
+            return Some(PlaylistVirtualRow::Source {
+                source_index: rel - 1,
+            });
         }
         let played_count = self.played_queue.len();
         if played_count == 0 {
@@ -914,15 +937,8 @@ impl<'a> PlaylistView<'a> {
             return None;
         }
         let (_, upcoming_start, _, _) = self.section_offsets(has_now_playing, expansion.upcoming);
-        if self.number_grid {
-            if source_index >= self.source_len() {
-                return None;
-            }
-            let seg_idx = source_index / NUMBER_GRID_SEGMENT;
-            let in_seg = source_index % NUMBER_GRID_SEGMENT;
-            let grid_offset =
-                seg_idx * GRID_ROWS_PER_FULL_SEGMENT + 1 + (in_seg / NUMBER_GRID_COLUMNS);
-            return Some(upcoming_start + 1 + grid_offset);
+        if let Some(grid) = &self.grid {
+            return Some(upcoming_start + 1 + grid.row_for_slot.get(source_index)?);
         }
         (source_index < self.visible_source_len()).then_some(upcoming_start + 1 + source_index)
     }
@@ -1139,14 +1155,40 @@ mod tests {
     #[test]
     fn number_grid_needs_more_than_thirty_sequence_titles() {
         let thirty: Vec<String> = (1..=30).map(|n| format!("第{n}集")).collect();
-        assert!(!wants_number_grid(thirty.iter().map(String::as_str)));
+        assert!(EpisodeGrid::new(thirty.iter().map(String::as_str)).is_none());
         let thirty_one: Vec<String> = (1..=31).map(|n| format!("第{n}集")).collect();
-        assert!(wants_number_grid(thirty_one.iter().map(String::as_str)));
+        assert!(EpisodeGrid::new(thirty_one.iter().map(String::as_str)).is_some());
         let mut mixed = thirty_one.clone();
         mixed[5] = "花絮".into();
-        assert!(!wants_number_grid(mixed.iter().map(String::as_str)));
+        assert!(EpisodeGrid::new(mixed.iter().map(String::as_str)).is_none());
         let parts: Vec<String> = (1..=40).map(|n| format!("P{n}")).collect();
-        assert!(wants_number_grid(parts.iter().map(String::as_str)));
+        assert!(EpisodeGrid::new(parts.iter().map(String::as_str)).is_some());
+    }
+
+    #[test]
+    fn sparse_grid_keeps_provider_order_and_skips_empty_number_ranges() {
+        for last in [31, 100, 101, 398, 1000] {
+            let mut episodes: Vec<_> = (1..=last)
+                .filter(|n| last == 31 || !(31..=60).contains(n))
+                .map(|n| format!("P{n}"))
+                .collect();
+            for _ in 0..2 {
+                let grid = EpisodeGrid::new(episodes.iter().map(String::as_str)).unwrap();
+                for (i, title) in episodes.iter().enumerate() {
+                    let row = grid.row(i).unwrap();
+                    assert!(row.contains(&i) && row.len() <= NUMBER_GRID_COLUMNS);
+                    let group = (episode_number(title).unwrap() - 1) / NUMBER_GRID_SEGMENT as u32;
+                    assert!(
+                        row.into_iter()
+                            .all(|ix| (episode_number(&episodes[ix]).unwrap() - 1)
+                                / NUMBER_GRID_SEGMENT as u32
+                                == group)
+                    );
+                }
+                assert_eq!(grid.row(episodes.len()), None);
+                episodes.reverse();
+            }
+        }
     }
 
     #[test]

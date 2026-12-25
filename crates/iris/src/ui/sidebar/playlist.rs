@@ -164,7 +164,14 @@ fn step_grid_focus(
     key: PlaylistNavKey,
     first_target: impl FnOnce() -> Option<PlaylistFocusTarget>,
 ) -> Option<PlaylistFocusTarget> {
-    let cols = NUMBER_GRID_COLUMNS;
+    let row = view.episode_row(six)?;
+    let col = six - row.start;
+    let same_column = |slot| {
+        let adjacent = view.episode_row(slot)?;
+        Some(PlaylistFocusTarget::Source(
+            (adjacent.start + col).min(adjacent.end - 1),
+        ))
+    };
     match key {
         PlaylistNavKey::Right if six + 1 < total => Some(PlaylistFocusTarget::Source(six + 1)),
         PlaylistNavKey::Right => first_target(),
@@ -173,29 +180,16 @@ fn step_grid_focus(
             .last_queue_index()
             .map(PlaylistFocusTarget::Queue)
             .or(Some(PlaylistFocusTarget::Source(total - 1))),
-        PlaylistNavKey::Down if six + cols < total => Some(PlaylistFocusTarget::Source(six + cols)),
-        PlaylistNavKey::Down => {
-            let cur_row = six / cols;
-            let last_row = (total - 1) / cols;
-            if cur_row < last_row {
-                Some(PlaylistFocusTarget::Source(total - 1))
-            } else if let Some(first_q) = view.first_queue_index() {
-                Some(PlaylistFocusTarget::Queue(first_q))
-            } else {
-                Some(PlaylistFocusTarget::Source((six % cols).min(total - 1)))
-            }
-        }
-        PlaylistNavKey::Up if six >= cols => Some(PlaylistFocusTarget::Source(six - cols)),
+        PlaylistNavKey::Down if row.end < total => same_column(row.end),
+        PlaylistNavKey::Down => view
+            .first_queue_index()
+            .map(PlaylistFocusTarget::Queue)
+            .or_else(|| same_column(0)),
+        PlaylistNavKey::Up if row.start > 0 => same_column(row.start - 1),
         PlaylistNavKey::Up => view
             .last_queue_index()
             .map(PlaylistFocusTarget::Queue)
-            .or_else(|| {
-                let col = six % cols;
-                let last_row_start = ((total - 1) / cols) * cols;
-                Some(PlaylistFocusTarget::Source(
-                    (last_row_start + col).min(total - 1),
-                ))
-            }),
+            .or_else(|| same_column(total - 1)),
         PlaylistNavKey::Home | PlaylistNavKey::End => unreachable!(),
     }
 }
@@ -1964,6 +1958,60 @@ mod tests {
             .collect();
         assert_eq!(labels, [(1, 30), (31, 40)]);
         assert!(!kinds(&rows).contains(&"sec-played"));
+    }
+
+    #[test]
+    fn missing_episode_keeps_number_ranges_scroll_and_keyboard_in_agreement() {
+        let titles: Vec<_> = (1..=101)
+            .filter(|&n| n != 57)
+            .map(|n| format!("第{n}集"))
+            .collect();
+        let refs: Vec<_> = titles.iter().map(String::as_str).collect();
+        let (rig, cur) = TestPlaylistRig::new("missing-episode", &refs, Some(59), &[]);
+        let view = rig.view(cur.as_ref());
+        let expanded = PlaylistExpansion {
+            upcoming: true,
+            played: false,
+        };
+        let rows = virtual_rows(&view, true, expanded);
+        let labels: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                PlaylistVirtualRow::GridLabel { from, to } => Some((*from, *to)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels, [(1, 30), (31, 60), (61, 90), (91, 101)]);
+        // Episode 61 is source slot 59, immediately after a five-cell row.
+        let row = view.flat_row_index_for_source(59, true, expanded).unwrap();
+        assert_eq!(rows[row], PlaylistVirtualRow::Grid { start: 59, end: 65 });
+        assert_eq!(
+            rows[row - 1],
+            PlaylistVirtualRow::GridLabel { from: 61, to: 90 }
+        );
+        for (index, descriptor) in rows.iter().enumerate() {
+            if let PlaylistVirtualRow::Grid { start, end } = *descriptor {
+                for slot in start..end {
+                    assert_eq!(
+                        view.flat_row_index_for_source(slot, true, expanded),
+                        Some(index)
+                    );
+                }
+            }
+        }
+        for (from, key, to) in [
+            (54, PlaylistNavKey::Down, 59),
+            (59, PlaylistNavKey::Up, 54),
+            (64, PlaylistNavKey::Up, 58),
+            (53, PlaylistNavKey::Down, 58),
+            (58, PlaylistNavKey::Right, 59),
+            (59, PlaylistNavKey::Left, 58),
+        ] {
+            assert_eq!(
+                step_playlist_focus(&view, Some(PlaylistFocusTarget::Source(from)), key, true),
+                Some(PlaylistFocusTarget::Source(to))
+            );
+        }
     }
 
     #[test]

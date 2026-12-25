@@ -161,6 +161,29 @@ impl TimelineCurveState {
         self.image_rev = self.image_rev.wrapping_add(1);
     }
 
+    /// Returns whether this job should stop. Keep partial data visible on error,
+    /// but only cache a successful final step (including a silent track).
+    fn apply_scan_step(
+        &mut self,
+        key: &LoudnessKey,
+        step: anyhow::Result<bool>,
+        curve: Option<Arc<[f32]>>,
+    ) -> bool {
+        self.curve = curve;
+        match step {
+            Ok(false) => false,
+            Ok(true) => {
+                self.remember(key.clone(), self.curve.clone());
+                true
+            }
+            Err(err) => {
+                // Keep the source bound so only a new selection retries a failed scan.
+                log::debug!("timeline curve scan stopped: {err:#}");
+                true
+            }
+        }
+    }
+
     fn recall(&mut self, key: &LoudnessKey) -> Option<Option<Arc<[f32]>>> {
         let index = self.finished.iter().position(|(known, _)| known == key)?;
         let entry = self.finished.remove(index)?;
@@ -301,23 +324,13 @@ impl WindowShell {
                 if signal.is_cancelled() {
                     return;
                 }
-                let done = match step {
-                    Ok(done) => done,
-                    Err(err) => {
-                        // Audio may end before the video. Keep the scanned part.
-                        log::debug!("timeline curve scan stopped: {err:#}");
-                        true
-                    }
-                };
-                let curve: Option<Arc<[f32]>> = scan.curve().map(Into::into);
-                let applied = this.update(cx, |shell, cx| {
-                    shell.timeline_curve.curve.clone_from(&curve);
-                    if done {
-                        shell.timeline_curve.remember(key.clone(), curve);
-                    }
+                let curve = scan.curve().map(Into::into);
+                let stopped = this.update(cx, |shell, cx| {
+                    let stopped = shell.timeline_curve.apply_scan_step(&key, step, curve);
                     shell.notify_ui(cx);
+                    stopped
                 });
-                if done || applied.is_err() {
+                if stopped.unwrap_or(true) {
                     return;
                 }
                 cx.background_executor().timer(STEP_PACING).await;
@@ -499,6 +512,30 @@ mod tests {
         assert!(state.recall(&key(1)).is_some());
         state.clear();
         assert!(state.recall(&key(1)).is_none());
+    }
+
+    #[test]
+    fn failed_scans_stay_visible_without_poisoning_reselection_or_retrying_in_place() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let key = LoudnessKey::read(&path, 1).unwrap();
+        let source = Some((path, 1));
+        let mut state = TimelineCurveState {
+            source: source.clone(),
+            ..Default::default()
+        };
+        for curve in [None, Some(Arc::<[f32]>::from([0.5, 0.]))] {
+            assert!(state.apply_scan_step(&key, Err(anyhow::anyhow!("timeout")), curve.clone()));
+            assert_eq!(state.curve, curve);
+            assert_eq!(state.source, source);
+            state.stop();
+            assert!(state.recall(&key).is_none());
+            state.source.clone_from(&source);
+        }
+        assert!(!state.apply_scan_step(&key, Ok(false), None));
+        assert!(state.recall(&key).is_none());
+        assert!(state.apply_scan_step(&key, Ok(true), None));
+        state.stop();
+        assert_eq!(state.recall(&key), Some(None));
     }
 
     #[test]

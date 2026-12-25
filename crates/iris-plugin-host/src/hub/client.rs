@@ -930,8 +930,10 @@ impl Client {
             ClientState::Unavailable { .. } => return Err(ErrorCode::StaleHandle),
         };
         let owner = self.target_installation(plugin)?;
-        inbox.lock().requests.cancel_request(&owner, request)?;
-        Self::cancel_notices(hub, inbox, plugin, vec![request]);
+        let cancelled = inbox.lock().requests.cancel_request(&owner, request)?;
+        if cancelled {
+            Self::cancel_notices(hub, inbox, plugin, vec![request]);
+        }
         Ok(())
     }
 

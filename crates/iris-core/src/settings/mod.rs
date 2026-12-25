@@ -403,6 +403,16 @@ impl Settings {
             && self.audio_device == other.audio_device
     }
 
+    /// Paths must survive the line-based settings format without any edits.
+    /// The empty string is the explicit reset to the system default.
+    pub fn valid_screenshot_dir(dir: &str) -> bool {
+        dir.is_empty()
+            || (Path::new(dir).is_absolute()
+                && dir.len() <= 1024
+                && dir.trim() == dir
+                && !dir.chars().any(char::is_control))
+    }
+
     pub fn load() -> Self {
         Self::load_checked().settings
     }
@@ -503,7 +513,7 @@ impl Settings {
         validate_conf_text(text)?;
         let mut s = Self::default();
         for line in text.lines() {
-            let line = line.trim();
+            let line = line.trim_start();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -511,9 +521,8 @@ impl Settings {
                 continue;
             };
             let key = k.trim();
-            let val = v.trim();
             if let Some(field) = FIELDS.iter().find(|f| f.key == key) {
-                (field.load)(&mut s, val);
+                (field.load)(&mut s, parse::conf_value(key, v));
             }
         }
         Ok(s)
@@ -550,6 +559,12 @@ impl Settings {
     /// Render the exact bytes for either a regular save or a backup restore
     /// while keeping unknown fields from the version being replaced.
     pub fn to_conf_text_preserving(&self, existing: &str) -> std::io::Result<String> {
+        if !Self::valid_screenshot_dir(&self.screenshot_dir) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "screenshot directory cannot be saved losslessly",
+            ));
+        }
         validate_conf_text(existing).map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -795,7 +810,18 @@ const FIELDS: &[Field] = &[
     field!(sort_order: enum),
     field!(screenshot_subs: bool),
     field!(screenshot_format: enum),
-    field!(screenshot_dir: opt_text max 1024),
+    Field {
+        key: "screenshot_dir",
+        load: |s, dir| {
+            if Settings::valid_screenshot_dir(dir) {
+                dir.clone_into(&mut s.screenshot_dir);
+            }
+        },
+        save: |s| {
+            (!s.screenshot_dir.is_empty() && Settings::valid_screenshot_dir(&s.screenshot_dir))
+                .then(|| s.screenshot_dir.clone())
+        },
+    },
     field!(screenshot_copy_clipboard: bool),
     field!(always_on_top_mode: enum),
     field!(photo_filmstrip: bool),
@@ -1006,7 +1032,7 @@ mod tests {
             sort_order: SortOrder::Desc,
             screenshot_subs: false,
             screenshot_format: ScreenshotFormat::Webp,
-            screenshot_dir: "/tmp/iris-shots".into(),
+            screenshot_dir: dir.join("iris-shots").to_str().unwrap().to_owned(),
             screenshot_copy_clipboard: false,
             always_on_top_mode: AlwaysOnTopMode::Always,
             photo_filmstrip: false,

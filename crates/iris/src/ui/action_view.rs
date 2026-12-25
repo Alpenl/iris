@@ -1,6 +1,6 @@
 //! Window, sidebar, overlay, screenshot, and photo-view action handlers.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{Context, PathPromptOptions, Window};
@@ -23,6 +23,7 @@ use super::state::{
 };
 use super::window_manager::WindowManager;
 use crate::platform;
+use crate::platform::photo_transfer::{Target, screenshot_directory};
 
 fn format_screenshot_stamp() -> String {
     let dur = SystemTime::now()
@@ -543,6 +544,15 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.capture_screenshot(true, window, cx);
+    }
+
+    pub(super) fn capture_screenshot(
+        &mut self,
+        allow_clipboard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let session = self.playback_view();
         let loc = self.ui_locale();
         if self.gallery_open()
@@ -581,7 +591,7 @@ impl WindowShell {
                 }
                 stem.push(ch);
             }
-        } else if let Some(title) = session.current_title() {
+        } else if let Some(title) = session.screenshot_title() {
             stem.extend(
                 title
                     .chars()
@@ -592,28 +602,26 @@ impl WindowShell {
         let stem = if stem.is_empty() { "iris" } else { &stem };
         let ext = self.settings().screenshot_format.extension();
         let filename = format!("Iris-{stem}-{}.{ext}", format_screenshot_stamp());
-        if session.native_photo_rotation().is_some() {
-            self.save_native_screenshot(PathBuf::from(filename), window, cx);
+        // Resolve test isolation before either backend can touch a user's folder.
+        let unavailable = loc.pick("截图保存目录不可用", "Screenshot folder unavailable");
+        let Some(dir) = screenshot_directory(Target::resolve(), &self.settings().screenshot_dir)
+        else {
+            self.show_error_toast(unavailable, cx);
             return;
-        }
-        let custom_dir = self.settings().screenshot_dir.trim();
-        let dir = if !custom_dir.is_empty() {
-            let candidate = PathBuf::from(custom_dir);
-            if candidate.is_absolute()
-                && (candidate.is_dir() || std::fs::create_dir_all(&candidate).is_ok())
-            {
-                candidate
-            } else {
-                log::warn!("custom screenshot dir unavailable; falling back to default");
-                platform::default_screenshot_dir()
-            }
-        } else {
-            platform::default_screenshot_dir()
         };
         let out = dir.join(filename);
+        let copy_to_clipboard = allow_clipboard
+            && self.settings().screenshot_copy_clipboard
+            && !self.settings().privacy_mode;
+        if session.native_photo_rotation().is_some() {
+            self.save_native_screenshot(out, copy_to_clipboard, window, cx);
+            return;
+        }
+        if !dir.is_dir() && std::fs::create_dir_all(&dir).is_err() {
+            self.show_error_toast(unavailable, cx);
+            return;
+        }
         let with_subs = self.settings().screenshot_subs;
-        let copy_to_clipboard =
-            self.settings().screenshot_copy_clipboard && !self.settings().privacy_mode;
         let clipboard = if copy_to_clipboard && window.is_window_active() {
             platform::photo_transfer::Clipboard::snapshot()
         } else {
@@ -1232,7 +1240,13 @@ impl WindowShell {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                let wb = this.app.set_screenshot_dir(&utf8);
+                let wb = match this.app.set_screenshot_dir(&utf8) {
+                    Ok(wb) => wb,
+                    Err(message) => {
+                        this.show_error_toast(message, cx);
+                        return;
+                    }
+                };
                 this.apply_workbench_changes(wb, None, cx);
                 let loc = this.ui_locale();
                 this.show_toast(

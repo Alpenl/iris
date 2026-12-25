@@ -83,33 +83,48 @@ pub(super) struct WebDavListResult {
     pub subtitles: Vec<WebDavSubtitle>,
 }
 
-pub(super) fn matching_subtitles<'a>(
-    subtitles: &'a [WebDavSubtitle],
-    video_name: &str,
-) -> Vec<&'a WebDavSubtitle> {
-    let Some(stem) = Path::new(video_name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-    else {
-        return Vec::new();
-    };
-    let stem_low = stem.to_lowercase();
-    subtitles
-        .iter()
-        .filter(|sub| {
-            let Some(s) = Path::new(&sub.name).file_stem().and_then(|s| s.to_str()) else {
-                return false;
-            };
-            let low = s.to_lowercase();
-            low == stem_low
-                || (low.starts_with(&stem_low)
-                    && matches!(
-                        low.as_bytes().get(stem_low.len()),
-                        Some(b'.' | b'_' | b'-' | b' ')
-                    ))
-        })
-        .collect()
+impl WebDavListResult {
+    pub(super) fn matching_subtitles(&self, video_name: &str) -> Vec<&WebDavSubtitle> {
+        fn stem(name: &str) -> Option<String> {
+            Some(Path::new(name).file_stem()?.to_str()?.to_lowercase())
+        }
+
+        if self.subtitles.is_empty() {
+            return Vec::new();
+        }
+        let Some(selected) = stem(video_name) else {
+            return Vec::new();
+        };
+        // Match against the whole directory, before search or paging. Containers
+        // with the same stem share subtitles, but "Film 2" takes precedence over "Film".
+        let videos: HashSet<_> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == Kind::Video)
+            .filter_map(|entry| stem(&entry.name))
+            .collect();
+        self.subtitles
+            .iter()
+            .filter(|sub| {
+                let Some(name) = stem(&sub.name) else {
+                    return false;
+                };
+                if !name.starts_with(&selected) {
+                    return false;
+                }
+                let mut candidate = name.as_str();
+                loop {
+                    if videos.contains(candidate) {
+                        return candidate == selected;
+                    }
+                    let Some((prefix, _)) = candidate.rsplit_once(['.', '_', '-', ' ']) else {
+                        return false;
+                    };
+                    candidate = prefix;
+                }
+            })
+            .collect()
+    }
 }
 
 pub(super) fn normalize_dav_path(raw: &str) -> String {
@@ -301,12 +316,22 @@ fn parse_month(m: &str) -> Option<u32> {
     const MONTHS: [&str; 12] = [
         "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
     ];
-    let p = m.get(..3)?.to_ascii_lowercase();
-    MONTHS.iter().position(|&k| k == p).map(|i| i as u32 + 1)
+    MONTHS
+        .iter()
+        .position(|k| k.eq_ignore_ascii_case(m))
+        .map(|i| i as u32 + 1)
 }
 
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || !(1970..=9999).contains(&year) {
+    // Civil-day conversion alone would roll an impossible date into the next month.
+    let last_day = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return None,
+    };
+    if !(1..=last_day).contains(&day) || !(1970..=9999).contains(&year) {
         return None;
     }
     let y = year - i64::from(month <= 2);
@@ -324,15 +349,14 @@ pub(super) fn parse_http_date(raw: &str) -> Option<u64> {
             (y.parse().ok()?, parse_month(mon)?, d.parse().ok()?, *t)
         }
         [_, dmy, t, tz] if matches!(*tz, "GMT" | "UTC") => {
-            let mut sp = dmy.split('-');
-            let (d, mon) = (sp.next()?.parse().ok()?, parse_month(sp.next()?)?);
-            let yy: i64 = sp.next()?.parse().ok()?;
-            let y = match yy {
-                0..=69 => 2000 + yy,
-                70..=99 => 1900 + yy,
-                _ => yy,
-            };
-            (y, mon, d, *t)
+            let (d, rest) = dmy.split_once('-')?;
+            let (mon, yy) = rest.split_once('-')?;
+            if yy.len() != 2 || !yy.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let yy: i64 = yy.parse().ok()?;
+            let y = if yy < 70 { 2000 + yy } else { 1900 + yy };
+            (y, parse_month(mon)?, d.parse().ok()?, *t)
         }
         [_, mon, d, t, y] => (y.parse().ok()?, parse_month(mon)?, d.parse().ok()?, *t),
         _ => return None,
@@ -831,6 +855,6 @@ mod batches {
         assert_eq!(listing.entries[0].name, long_video);
         assert_eq!(listing.subtitles.len(), 1);
         assert_eq!(listing.subtitles[0].name, long_sub);
-        assert_eq!(matching_subtitles(&listing.subtitles, &long_video).len(), 1);
+        assert_eq!(listing.matching_subtitles(&long_video).len(), 1);
     }
 }

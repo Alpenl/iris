@@ -120,36 +120,6 @@ impl PluginEnhancements {
     }
 }
 
-/// Tracks arrival of separate mpv width/height reconfiguration notifications during a photo refit.
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-enum RefitDims {
-    #[default]
-    Pending,
-    GotWidth,
-    GotHeight,
-    Ready,
-}
-
-impl RefitDims {
-    fn mark_width(&mut self) {
-        *self = match *self {
-            Self::Pending | Self::GotWidth => Self::GotWidth,
-            Self::GotHeight | Self::Ready => Self::Ready,
-        };
-    }
-
-    fn mark_height(&mut self) {
-        *self = match *self {
-            Self::Pending | Self::GotHeight => Self::GotHeight,
-            Self::GotWidth | Self::Ready => Self::Ready,
-        };
-    }
-
-    fn is_ready(self) -> bool {
-        matches!(self, Self::Ready)
-    }
-}
-
 #[derive(Clone, Copy, Default)]
 enum PhotoResolution {
     #[default]
@@ -161,11 +131,6 @@ enum PhotoResolution {
         detail_edge: i64,
         zoom: f64,
         pan: [f64; 2],
-        // mpv reports output width and height as separate property events. Keep
-        // the pending transform until both events from this reconfiguration have
-        // arrived, so a stale dimension cannot make the old detail surface look
-        // ready for the fit transform.
-        dims: RefitDims,
     },
 }
 
@@ -1248,6 +1213,81 @@ mod tests {
     }
 
     #[test]
+    fn photo_overflow_waits_for_scoped_restart_or_fails_at_barrier() {
+        use std::time::{Duration, Instant};
+
+        let mut session = Session::new_headless(true).unwrap();
+        let mut events = session.events().unwrap();
+        let dir = crate::test_util::TestDir::new("photo-overflow");
+        for (name, drop_restart) in [("ok.png", false), ("lost.png", true)] {
+            let path = dir.join(name);
+            std::fs::write(&path, tiny_rgb_png()).unwrap();
+            session
+                .open(super::prepare(&path, None).unwrap(), 0.)
+                .unwrap();
+            let id = session.machine.source.entry_id().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            // Hold the actual restart back while mpv already has dimensions.
+            let restart = loop {
+                assert!(Instant::now() < deadline, "missing photo restart");
+                let Ok(update) = events.try_recv() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                if update.playlist_entry_id == Some(id)
+                    && matches!(update.event, SessionEvent::PlaybackRestart)
+                {
+                    break update;
+                }
+                session.apply_update(&update);
+            };
+            assert_eq!(
+                session.mpv.get_property_f64("video-out-params/dw").unwrap(),
+                16.
+            );
+            session.apply_update(&SessionUpdate {
+                playlist_entry_id: None,
+                event: SessionEvent::QueueOverflow,
+            });
+            assert!(session.machine.opening_local_photo());
+            assert!(
+                session
+                    .apply_update(&SessionUpdate {
+                        playlist_entry_id: Some(id - 1),
+                        event: SessionEvent::PlaybackRestart,
+                    })
+                    .is_none()
+            );
+            let MediaSourceState::Opening {
+                photo_restart_barrier: Some(barrier),
+                ..
+            } = session.machine.source
+            else {
+                panic!("missing photo recovery barrier");
+            };
+            if !drop_restart {
+                assert_eq!(session.apply_update(&restart), Some(&SessionEvent::Loaded));
+            }
+            loop {
+                assert!(Instant::now() < deadline, "missing photo recovery reply");
+                let Ok(update) = events.try_recv() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                if matches!(update.event, SessionEvent::CommandReply { id, .. } if id == barrier) {
+                    let result = session.apply_update(&update);
+                    assert_eq!(matches!(result, Some(SessionEvent::Error(_))), drop_restart);
+                    break;
+                }
+            }
+            assert!(session.apply_update(&restart).is_none());
+            assert_eq!(session.is_loaded(), !drop_restart);
+            assert_eq!(session.is_failed(), drop_restart);
+        }
+        session.shutdown();
+    }
+
+    #[test]
     fn switching_between_same_resolution_videos_preserves_video_size() {
         use std::time::{Duration, Instant};
 
@@ -1296,6 +1336,16 @@ mod tests {
                 }
             }
             assert_eq!(session.state().video_size, (16, 16));
+            // Either notification must recover the whole current output, even
+            // when its own queued value belongs to an earlier configuration.
+            for axis in [SessionEvent::Width(1280), SessionEvent::Height(720)] {
+                session.machine.state.video_size = (1920, 1080);
+                session.apply_update(&SessionUpdate {
+                    playlist_entry_id: Some(entry_id),
+                    event: axis,
+                });
+                assert_eq!(session.state().video_size, (16, 16));
+            }
         }
         session.shutdown();
     }
@@ -1384,6 +1434,11 @@ mod tests {
             MpvOp::RefreshTags,
         ];
         assert_eq!(session.machine.take_deferred_refresh_ops(), refresh);
+        let late_load = SessionUpdate {
+            playlist_entry_id: Some(active_id),
+            event: SessionEvent::Loaded,
+        };
+        assert!(session.apply_update(&late_load).is_none());
         assert!(session.machine.take_deferred_refresh_ops().is_empty());
         // An overflow while loaded must refresh tracks and chapters and revoke
         // the previous analysis grant even when the final aid is identical.

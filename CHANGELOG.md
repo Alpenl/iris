@@ -10,7 +10,35 @@ All notable changes to Iris are documented in this file.
 - Preserve independent list and grid scroll positions in workbenches. Use the displayed poster and caption sizes when scrolling through virtualized poster grids.
 - Open WebDAV photos and videos with single-line UTF-8 titles up to 1,024 bytes, matching the catalog and playlist limit.
 - Show a smooth curve above the timeline for audio and video. Local files show the loudness of the selected audio track, and online media shows the heat supplied by its plugin. Turn it off with Timeline Curve in the appearance settings. Files over 4 GiB or 4 hours, external audio tracks and network volumes keep the plain timeline.
+- Wait for the current photo's first frame after a playback event overflow and publish video width and height together (#402, #403).
+- Preserve filenames when exporting M3U8 playlists and leave existing files untouched if the playlist exceeds import limits (#404, #405). Keep playback in order when moving the successor of a removed queue entry.
+- Preserve other windows' bookmark edits, refuse to overwrite invalid bookmarks, and recover interrupted portable imports before startup (#406, #407, #409).
+- Match ZIP subtitles consistently across Unicode letter case, discard invalid WebDAV modification dates, and reject screenshot paths that cannot be saved exactly (#408, #410, #411). Keep additional keyboard shortcuts when switching schemes and reloading.
+- Recover playback after dropped events without adding subtitles twice. Separate interleaved MOV audio tracks in loudness scans and allow failed scans to retry when reselecting a track.
+- Recheck the original bookmark before deletion and keep reclaimed keyboard shortcuts after a restart. Bound queue titles and encoded links when combining changes from multiple windows.
+- Omit session-only links from M3U8 exports, cancel pending exports when privacy mode changes, and avoid replacing an unconfirmed file when adding the extension.
+- Finish outstanding requests in all windows when a plugin is uninstalled. Display fractional EXIF exposure times more accurately and respect the test screenshot directory for video as well as photos.
+- Advance once when playback recovers at the end of a file. Keep incomplete loudness scans retriable after a seek or decode error.
+- Keep repaired settings safe after a failed portable import. Avoid overwriting a backup when adding the JSON extension, and check mixed path separators in M3U8 playlists.
+- Preserve queue title and media type changes across windows. Cancel stale shortcut confirmations after resets or edits in another window.
+- Match ZIP subtitles to the longest media name in their folder. Omit session-only stream titles from screenshot names and release failed plugin requests promptly.
+- Preserve manual seeks to the end across video reconfigurations. Refresh the loudness curve when a track list update recovers a missed audio selection.
+- Retire pending progress writes when importing playback records, and preserve them when importing only recent items or annotations.
+- Replace confirmed backups and playlists with full-length filenames, keeping owner-only file permissions on Unix.
+- Cancel shortcut edits when their preset or command disappears. Report rejected plugin pages promptly and avoid duplicate errors after disabling a plugin.
+- Assign WebDAV subtitles to the longest matching video name in the folder, even across pages (WebDAV 0.1.8).
+- Allow another queue title change after synchronizing two windows. Cancel pending screenshot copies when a plugin stops or switches media.
+- Hold the loudness decoder at each probe between scan batches. Base automatic outro skips on the current seek, ignoring progress from before a seek or event overflow.
+- Prevent other windows from writing old playback records back after a portable import. Keep progress saving responsive after lock contention.
+- Preserve the exact filename confirmed in the macOS save panel, including repeated extensions. Restore the owning player’s appearance from the Settings window with the button or shortcut.
+- Report rejected playlist selections without repeating cancellations. On WebDAV, keep the current episode and nearby entries in deep folders when the reply reaches its size limit (WebDAV 0.1.9).
+- Use the current seekability for folder skips after an event overflow. Sample the full timeline for MKV files with very large cue indexes.
+- Keep new windows on the profile chosen at startup. Ask again if the portable import file list changes or a previously empty target would now be overwritten.
+- Keep Settings shortcuts working after an appearance reset in the player. Report a failed plugin playback request once, including when the normal message queue is full.
+- Restore the native chapter position together with the chapter list when a plugin releases the timeline or player events overflow.
+- Prevent background plugin screenshots from replacing the clipboard while keeping file saves available.
 - Keep the directory scroll position steady across background plugin task state updates during pagination, and retain played items in place in the source playlist with progressive grayed titles and progress underlines reflecting watched progress across sessions.
+- Keep playlist episode ranges aligned with episode numbers when an episode is missing. Scrolling and keyboard navigation now follow the same rows.
 - Preserve user `On End` playback settings (such as Play Next) when using the built-in Cinema preset across restarts (#393). Open a collapsed sidebar as an auto-dismissing overlay drawer when Windowed Edge-Hover Sidebar or Fit Window to Video is active so browsing WebDAV/plugin sources hides on playback and keeps window fitting enabled (#392, #394). Render toast notifications inside the Settings window and fall back to the default directory with error feedback when the native save dialog rejects an initial directory (#376). Create the shared Windows D3D11 video device with `VIDEO_SUPPORT` and multithread protection and pin Windows `hwdec-threads` to `1` to prevent intermittent `d3d11va` frame corruption (#391).
 - Show a primary and a secondary subtitle track at once: pick tracks and load files for each slot from the subtitle popover or settings, and set the secondary subtitle position independently. Drop a subtitle file on the upper half of the video for the secondary slot or the lower half for the primary slot; both halves stay labeled while dragging and only the hovered half is highlighted. In fullscreen and frameless windows the secondary subtitle moves below an overlaid titlebar without changing its saved position. When Follow Primary is enabled, the secondary subtitle stacks directly above the primary subtitle and follows its position with an adjustable gap (#371).
 - Expand a notebook panel over the whole window. The video moves into a left column with its subtitle as text below, audio shows only its name and subtitle, and the sidebar button folds the column. Opening a notebook with nothing playing starts expanded.

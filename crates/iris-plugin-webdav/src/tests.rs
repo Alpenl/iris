@@ -492,6 +492,111 @@ fn parse_listing(
 }
 
 #[test]
+fn deep_directory_playlist_keeps_the_selected_episode_and_adjacent_rows_in_order() {
+    let (plugin, _) = fixture("https://nas.example/dav/");
+    let conn = &plugin.servers[0];
+    // Each path and HTTP URL fits 4096 bytes, but the 16 preceding paths
+    // alone exceed the entire 56 KiB resolve reply budget.
+    let folder = format!("/{}", "a".repeat(184)).repeat(20);
+    let url = conn.build_url(&folder, true).unwrap();
+    let mut xml = String::from("<multistatus xmlns='DAV:'>");
+    for i in 0..18 {
+        xml.push_str(&format!("<response><href>ep{i}.mp4</href></response>"));
+    }
+    xml.push_str("</multistatus>");
+    let listing = parse_listing(&xml, &url, &folder).unwrap();
+    let selected = format!("{folder}/ep16.mp4");
+    assert!(conn.build_url(&selected, false).unwrap().as_str().len() <= 4096);
+    let cache = browse::Cache::new(
+        conn.clone(),
+        std::rc::Rc::new(listing),
+        Id(1),
+        None,
+        Some(folder.clone()),
+    )
+    .unwrap();
+    let first = cache.first_page(Id(1), Some(&folder)).unwrap();
+    assert!(matches!(
+        first.as_slice(),
+        [HostCommand::ProvideSourcePage { page, .. }] if page.next_page.is_some()
+    ));
+
+    let commands = cache.resolve(Id(2), &selected, &[], Some(Id(9))).unwrap();
+    let [HostCommand::ResolveStream { media, .. }] = commands.as_slice() else {
+        panic!("expected ResolveStream");
+    };
+    let rows = &media.playlist;
+    assert!((3..18).contains(&rows.len()));
+    let expected = &cache.listing.entries[18 - rows.len()..];
+    for (row, item) in rows.iter().zip(expected) {
+        assert_eq!(row.entry_id, item.path);
+    }
+    assert_eq!(rows[rows.len() - 2].entry_id, selected);
+    let reply = iris_plugin_sdk::api::v2::Reply::Ok { ok: commands };
+    assert!(serde_json::to_vec(&reply).unwrap().len() <= 56 * 1024);
+}
+
+#[test]
+fn subtitles_follow_the_longest_video_stem_across_browse_pages() {
+    let (plugin, _) = fixture("https://nas.example/dav/");
+    let conn = &plugin.servers[0];
+    let (url, _) = conn.root_segments().unwrap();
+    let mut xml = String::from("<multistatus xmlns='DAV:'>");
+    // Put both containers for Film 2 on the first page and Film.mp4 on the next.
+    for i in 0..125 {
+        xml.push_str(&format!("<response><href>/dav/a{i}.mp4</href></response>"));
+    }
+    for name in [
+        "Film.mp4",
+        "Film%202.mp4",
+        "Film%202.mkv",
+        "Film%202.en.mp3",
+        "Film%202.srt",
+        "film%202.en.srt",
+    ] {
+        xml.push_str(&format!("<response><href>/dav/{name}</href></response>"));
+    }
+    xml.push_str("</multistatus>");
+    let listing = parse_listing(&xml, &url, "/").unwrap();
+    let cache =
+        browse::Cache::new(conn.clone(), std::rc::Rc::new(listing), Id(1), None, None).unwrap();
+    let first = cache.first_page(Id(1), None).unwrap();
+    let [HostCommand::ProvideSourcePage { page, .. }] = first.as_slice() else {
+        panic!("expected first page");
+    };
+    let next = cache
+        .page(Id(2), "nas", None, None, page.next_page.as_deref().unwrap())
+        .unwrap();
+    let [HostCommand::ProvideSourcePage { page, .. }] = next.as_slice() else {
+        panic!("expected second page");
+    };
+    assert_eq!(page.entries[0].name, "Film.mp4");
+
+    let subtitles = |path| {
+        let commands = cache.resolve(Id(3), path, &[], Some(Id(9))).unwrap();
+        let [HostCommand::ResolveStream { media, .. }] = commands.as_slice() else {
+            panic!("expected ResolveStream");
+        };
+        media
+            .stream
+            .subtitles
+            .iter()
+            .map(|sub| (sub.label.clone(), sub.default))
+            .collect::<Vec<_>>()
+    };
+    assert!(subtitles("/Film.mp4").is_empty());
+    for path in ["/Film 2.mp4", "/Film 2.mkv"] {
+        assert_eq!(
+            subtitles(path),
+            [
+                ("film 2.en.srt".to_owned(), true),
+                ("Film 2.srt".to_owned(), false)
+            ]
+        );
+    }
+}
+
+#[test]
 fn directory_children_use_one_authority_and_one_decoded_path_level() {
     let (plugin, _) = fixture("https://nas.example/dav/");
     let (url, _) = plugin.servers[0].root_segments().unwrap();
@@ -540,6 +645,62 @@ fn directory_children_use_one_authority_and_one_decoded_path_level() {
     assert_eq!(listing.subfolders.len(), 2);
     assert_eq!(listing.subfolders[0].path, "/a b");
     assert_eq!(listing.subfolders[1].path, "/dav");
+}
+
+#[test]
+fn http_dates_validate_the_calendar_before_converting_to_unix_seconds() {
+    use protocol::parse_http_date;
+
+    for raw in [
+        "Thu, 29 Feb 2024 00:00:00 GMT",
+        "Thursday, 29-Feb-24 00:00:00 GMT",
+        "Thu Feb 29 00:00:00 2024",
+    ] {
+        assert_eq!(parse_http_date(raw), Some(1_709_164_800), "{raw}");
+    }
+    assert_eq!(
+        parse_http_date("Tue, 29 Feb 2000 00:00:00 GMT"),
+        Some(951_782_400)
+    );
+    for raw in [
+        "Wed, 29 Feb 2023 00:00:00 GMT",
+        "Fri, 31 Feb 2023 00:00:00 GMT",
+        "Mon, 29 Feb 2100 00:00:00 GMT",
+        "Mon Apr 31 00:00:00 2023",
+        "Fri, 03 Marble 2023 00:00:00 GMT",
+        "Friday, 03-Mar-23-extra 00:00:00 GMT",
+        "Friday, 03-Mar-3 00:00:00 GMT",
+    ] {
+        assert_eq!(parse_http_date(raw), None, "{raw}");
+    }
+}
+
+#[test]
+fn invalid_modification_date_does_not_hide_entries_or_affect_other_timestamps() {
+    let (plugin, _) = fixture("https://nas.example/dav/");
+    let conn = &plugin.servers[0];
+    let (url, _) = conn.root_segments().unwrap();
+    let xml = concat!(
+        "<multistatus xmlns='DAV:'>",
+        "<response><href>/dav/a.mp4</href><prop>",
+        "<getlastmodified>Fri, 31 Feb 2023 00:00:00 GMT</getlastmodified>",
+        "</prop></response>",
+        "<response><href>/dav/b.mp4</href><prop>",
+        "<getlastmodified>Fri, 03 Mar 2023 00:00:00 GMT</getlastmodified>",
+        "</prop></response></multistatus>"
+    );
+    let listing = parse_listing(xml, &url, "/").unwrap();
+    let cache =
+        browse::Cache::new(conn.clone(), std::rc::Rc::new(listing), Id(1), None, None).unwrap();
+    let commands = cache.first_page(Id(1), None).unwrap();
+    let [HostCommand::ProvideSourcePage { page, .. }] = commands.as_slice() else {
+        panic!("expected ProvideSourcePage");
+    };
+    assert_eq!(page.entries.len(), 2);
+    assert_eq!(page.entries[0].name, "a.mp4");
+    assert_eq!(page.entries[0].modified_secs, None);
+    assert_eq!(page.entries[1].name, "b.mp4");
+    assert_eq!(page.entries[1].modified_secs, Some(1_677_801_600u64.into()));
 }
 
 #[test]

@@ -27,7 +27,7 @@ struct FolderSkipGuardContext {
     was_paused: bool,
     was_ended: bool,
     saw_ended_now: bool,
-    seeked: bool,
+    timeline_interrupted: bool,
     has_error: bool,
     loop_file_mode: bool,
 }
@@ -54,11 +54,15 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let was_paused = self.session.state().paused;
         let stepping_frame = self.session.state().seek_status.advancing_frame();
         let was_live = self.session.state().is_live;
+        let previous_duration = self.session.state().duration;
+        let mut refresh_tracks = false;
         let pause_receipt = self.session.state().pause_receipt;
         let mut pause_completed = false;
         let mut pause_failed = false;
         let mut changes = PlaybackDomainChanges::default();
         let mut saw_position: Option<f64> = None;
+        let mut position_settled = false;
+        let mut timeline_interrupted = false;
         let mut clock_changed = false;
         let mut saw_ended_now = false;
         let mut saw_paused_true = false;
@@ -68,9 +72,34 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
         for update in &batch {
             let seek_before = self.session.state().seek_status;
-            let Some(ev) = self.session.apply_update(update) else {
+            let loaded_before = self.session.is_loaded();
+            let failed_before = self.session.is_failed();
+            let Some(mut ev) = self.session.apply_update(update) else {
                 continue;
             };
+            refresh_tracks |= matches!(
+                ev,
+                SessionEvent::QueueOverflow | SessionEvent::TracksChanged
+            );
+            if matches!(ev, SessionEvent::Seek | SessionEvent::QueueOverflow) {
+                // A seek or lost events break continuity with earlier position samples.
+                timeline_interrupted = true;
+                saw_position = None;
+            }
+            if matches!(ev, SessionEvent::QueueOverflow) {
+                // A resync invalidates pending pause acknowledgements and can
+                // also recover a lost FILE_LOADED or END_FILE for this entry.
+                pause_failed = true;
+                changes.other_session_changed = true;
+                // The same snapshot can already be at EOF, even when it also
+                // recovers FILE_LOADED. There may be no later property event.
+                saw_ended_now |= self.session.state().ended;
+                if !loaded_before && self.session.is_loaded() {
+                    ev = &SessionEvent::Loaded;
+                } else if !failed_before && self.session.is_failed() {
+                    ev = &SessionEvent::Error(-1);
+                }
+            }
             clock_changed |= matches!(
                 ev,
                 SessionEvent::Position(_)
@@ -86,9 +115,6 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             );
             match ev {
                 SessionEvent::Seek => {
-                    if let Some(active) = self.folder_playback.as_mut() {
-                        active.awaiting_seek = false;
-                    }
                     self.seek_progress_ready = false;
                     changes.seek_settled = false;
                     changes.seeked = true;
@@ -96,6 +122,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 }
                 SessionEvent::Position(t) => {
                     saw_position = Some(*t);
+                    // A tick queued before scrub release can precede the seek reply.
+                    // Check here, before a later overflow can clear the receipt.
+                    position_settled = self.session.state().seek_status == SeekStatus::Settled;
                     if seek_before == SeekStatus::AwaitingPosition {
                         self.seek_progress_ready = true;
                         changes.seek_settled = true;
@@ -112,18 +141,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                     pause_completed = true;
                     pause_failed = *error < 0;
                 }
-                SessionEvent::QueueOverflow => {
-                    // The session has resynchronized the actual backend properties.
-                    pause_failed = true;
-                    changes.other_session_changed = true;
-                }
                 SessionEvent::Duration(_) => changes.duration_changed = true,
-                SessionEvent::Seekable(value) => {
-                    if let Some(active) = self.folder_playback.as_mut() {
-                        active.unseekable = !value;
-                    }
-                    changes.other_session_changed = true;
-                }
                 SessionEvent::Paused(p) => {
                     changes.pause_or_speed_changed = true;
                     if *p {
@@ -168,7 +186,18 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 _ => changes.other_session_changed = true,
             }
         }
+        // A track-list refresh can recover a lost aid event. Compare the actual
+        // selection so an unrelated refresh doesn't announce a track switch.
+        let selected_audio = |session: &S| {
+            session
+                .selected_track(TrackKind::Audio)
+                .map(|track| (track.id, track.external))
+        };
+        let before_refresh = refresh_tracks.then(|| selected_audio(&self.session));
         self.session.flush_deferred();
+        if let Some(previous) = before_refresh {
+            changes.audio_track_changed |= previous != selected_audio(&self.session);
+        }
         let completed_screenshots: Vec<CompletedScreenshot> = self
             .session
             .take_completed_screenshots()
@@ -191,7 +220,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         } else if changes.subtitle_track_changed {
             self.bump_all_subtitle_track_revisions(false);
         }
-        if self.session.state().is_live != was_live {
+        if self.session.state().is_live != was_live
+            || self.session.state().duration != previous_duration
+        {
             clock_changed = true;
             changes.duration_changed = true;
         }
@@ -224,11 +255,10 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let sleep_prevent_active =
             should_prevent_display_sleep(kind, is_loaded, self.session.state());
 
+        // Media replacement resets the guard at open commit. A later backend
+        // load confirmation or video reconfiguration belongs to that same entry.
         if scrub_seeking {
             self.eof_advance_guard.arm_scrub_seek();
-        }
-        if changes.loaded_or_reconfigured {
-            self.eof_advance_guard.reset();
         }
 
         let (duration, paused, ended, loop_file, cache_end) = {
@@ -271,11 +301,14 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             was_paused,
             was_ended,
             saw_ended_now,
-            seeked: changes.seeked,
+            timeline_interrupted,
             has_error: last_error.is_some(),
             loop_file_mode: on_eof.is_loop_file(),
         });
-        self.apply_folder_skip(saw_position, suppress_folder_skip, now);
+        // An older Seek can arrive while the latest command is still pending.
+        // Only the transport's settled samples can cross an outro or release a scrub.
+        let settled_position = saw_position.filter(|_| position_settled);
+        self.apply_folder_skip(settled_position, suppress_folder_skip, now);
 
         if !stepping_frame && (saw_unpaused_now || (pause_completed && !paused)) {
             self.eof_advance_guard.on_unpaused();
@@ -286,7 +319,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             ended,
             saw_ended_now,
             duration,
-            saw_position,
+            settled_position,
         );
 
         let mut eof_outcome = EofOutcome::None;
@@ -426,7 +459,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     const fn should_suppress_folder_skip(&self, guard: FolderSkipGuardContext) -> bool {
         let transitioning = guard.media_load_pending || guard.scoped_released;
         let user_interacting =
-            guard.scrub_seeking || self.eof_advance_guard.is_active() || guard.seeked;
+            guard.scrub_seeking || self.eof_advance_guard.is_active() || guard.timeline_interrupted;
         let non_advancing_state = guard.was_paused
             || guard.was_ended
             || guard.saw_ended_now

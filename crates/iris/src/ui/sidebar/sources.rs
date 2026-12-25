@@ -22,7 +22,7 @@ use super::super::kit::list_row::{
 };
 use super::super::kit::{
     Button, ButtonSize, ButtonVariant, badge_pill, ellipsis_text, hbetween, hstack, icon,
-    section_label, stable_element_id, tip, vstack,
+    section_label, stable_element_id, stable_ui_hash, tip, vstack,
 };
 use super::super::state::{BrowsePage, BuiltinDialog, SettingsTab};
 use super::super::views::model_listener;
@@ -457,7 +457,6 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
 
     let bookmarks: Vec<PinnedBookmark> = m.catalog().bookmarks().to_vec();
     let bookmark_rows = bookmarks.into_iter().map(|bm| {
-        let confirming = m.is_confirming_parts(&["rm-bm:", &bm.id]);
         let glyph = match &bm.uri {
             MediaUri::Local(_) | MediaUri::Archive { .. } => Icon::Bookmark,
             MediaUri::Plugin {
@@ -467,7 +466,7 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
             } => m.plugin_source_icon(plugin_id, source_id),
             MediaUri::HttpUrl(_) => Icon::Link,
         };
-        bookmark_card(model, bm, glyph, confirming, loc, t)
+        bookmark_card(model, m, bm, glyph, t)
     });
 
     let providers = m.plugins().source_providers();
@@ -1064,21 +1063,28 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
     )
 }
 
+// A peer can reuse a bookmark ID during the confirmation window. Keep the
+// pending press and confirmation tied to the same record without exposing its URL.
+fn bookmark_removal_key(bm: &PinnedBookmark) -> String {
+    format!("rm-bm:{}", stable_ui_hash(bm))
+}
+
 fn bookmark_card(
     model: &Entity<WindowShell>,
+    m: &WindowShell,
     bm: PinnedBookmark,
     glyph: Icon,
-    confirming: bool,
-    loc: UiLocale,
     t: ThemeTokens,
 ) -> Stateful<Div> {
-    let confirm_key = format!("rm-bm:{}", bm.id);
-    let row_id = stable_home_row_id("bm-card", &bm.id);
-    let remove_id = stable_home_row_id("bm-del", &bm.id);
-    let bm_id = bm.id.clone();
+    let loc = m.ui_locale();
+    let confirm_key = bookmark_removal_key(&bm);
+    let confirming = m.is_confirming(&confirm_key);
+    let row_id = stable_home_row_id("bm-card", &confirm_key);
+    let remove_id = stable_home_row_id("bm-del", &confirm_key);
+    let target = bm.clone();
     let on_remove = model_listener(model, move |this, _, _, cx| {
         if this.confirm_destructive(confirm_key.clone(), cx) {
-            this.remove_bookmark(&bm_id, cx);
+            this.remove_bookmark(&target, cx);
         }
     });
     let remove_el = if confirming {
@@ -1126,6 +1132,31 @@ mod tests {
 
     use super::{format_add_provider_label, recent_row_matches};
     use iris_core::media_uri::MediaUri;
+
+    #[test]
+    fn bookmark_removal_confirmation_does_not_follow_a_reused_id() {
+        use super::{PinnedBookmark, bookmark_removal_key};
+        use crate::ui::state::OverlayState;
+        use std::time::{Duration, Instant};
+
+        let original = PinnedBookmark {
+            id: "bm-1".into(),
+            name: "Live".into(),
+            uri: MediaUri::HttpUrl("https://example.org/first".into()),
+            folder_id: None,
+        };
+        let replacement = PinnedBookmark {
+            uri: MediaUri::HttpUrl("https://example.org/second".into()),
+            ..original.clone()
+        };
+        let mut pending = OverlayState::default();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(3);
+        assert!(!pending.confirm_or_arm(bookmark_removal_key(&original), now, ttl));
+        assert!(!pending.is_confirming(&bookmark_removal_key(&replacement), now));
+        assert!(!pending.confirm_or_arm(bookmark_removal_key(&replacement), now, ttl));
+        assert!(pending.confirm_or_arm(bookmark_removal_key(&replacement), now, ttl));
+    }
 
     #[test]
     fn recent_actions_reject_replacements_and_privacy_changes() {

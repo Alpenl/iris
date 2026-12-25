@@ -242,7 +242,8 @@ impl WindowShell {
     }
 
     pub(super) fn save_progress_sync(&mut self) {
-        self.catalog_ui.store_flush = None;
+        // A contended synchronous save leaves the background slot occupied.
+        // Its receipt must still arrive to release the slot for the next pause.
         self.app.save_current_progress_sync();
     }
 
@@ -289,6 +290,8 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) -> bool {
         self.reset_note_media();
+        // Plugin stops and media replacements can bypass the local open path.
+        self.photo_transfer.cancel_current();
         {
             let vp = self.active_mut();
             vp.clear_viewport_gestures();

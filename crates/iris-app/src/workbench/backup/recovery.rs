@@ -10,9 +10,10 @@ use std::io;
 use std::path::Path;
 
 use iris_core::backup::BackupError;
-use iris_core::profile_restore::{checksum, journal_path, lock, pending};
-use iris_core::{bounded_json, fs_util};
-use serde::{Deserialize, Serialize};
+use iris_core::fs_util;
+use iris_core::profile_restore::{
+    self, Entry, checksum, clear_journal, destination, journal_path, lock, pending,
+};
 
 use super::{MAX_RESTORE_BYTES, SectionWrite, backup_io, read_section};
 
@@ -23,42 +24,12 @@ pub(super) const NAMES: [&str; 4] = [
     "presets.json",
 ];
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Journal {
-    version: u8,
-    // Slot order is part of v1. None means the section was not changed.
-    sections: [Option<Entry>; 4],
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Entry {
-    destination: [u8; 32],
-    #[serde(deserialize_with = "Option::deserialize")]
-    original: Option<String>,
-    installed: [u8; 32],
-}
-
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
-fn destination(path: &Path) -> io::Result<[u8; 32]> {
-    // Resolve the parent, including symlinks and relative overrides, but never
-    // follow a link that has replaced the config itself.
-    let mut path = std::path::absolute(path)?;
-    let name = path.file_name().ok_or_else(invalid)?.to_owned();
-    path.pop();
-    let target = path.canonicalize()?.join(name);
-    Ok(checksum(target.as_os_str().as_encoded_bytes()))
-}
-
 fn encode(files: &[SectionWrite]) -> io::Result<Vec<u8>> {
-    let mut journal = Journal {
-        version: 1,
-        sections: [const { None }; 4],
-    };
+    let mut sections: [Option<Entry>; 4] = [const { None }; 4];
     for file in files.iter().filter(|file| file.changed()) {
         if file.installed.len() > MAX_RESTORE_BYTES {
             return Err(invalid());
@@ -68,74 +39,31 @@ fn encode(files: &[SectionWrite]) -> io::Result<Vec<u8>> {
             .iter()
             .position(|&n| n == file.name)
             .ok_or_else(invalid)?;
-        let target = destination(&file.path)?;
-        if journal
-            .sections
+        let entry = Entry::capture(&file.path, file.original.as_deref(), &file.installed)?;
+        if sections
             .iter()
             .flatten()
-            .any(|entry| entry.destination == target)
+            .any(|e| e.destination == entry.destination)
         {
             return Err(invalid());
         }
-        journal.sections[slot] = Some(Entry {
-            destination: target,
-            original: file
-                .original
-                .as_deref()
-                .map(std::str::from_utf8)
-                .transpose()
-                .map_err(|_| invalid())?
-                .map(str::to_owned),
-            installed: checksum(&file.installed),
-        });
+        sections[slot] = Some(entry);
     }
-    let mut bytes =
-        bounded_json::encode(&journal, MAX_RESTORE_BYTES - 32).map_err(|_| invalid())?;
-    bytes.extend(checksum(&bytes));
-    Ok(bytes)
+    profile_restore::encode_journal(sections, MAX_RESTORE_BYTES)
 }
 
-fn read_journal(path: &Path) -> io::Result<Vec<u8>> {
-    read_section(path)?.ok_or_else(invalid)
-}
-
-fn clear_journal(path: &Path, expected: &[u8]) -> io::Result<()> {
-    fs_util::retry_sharing_violation(|| {
-        if read_journal(path)? != expected {
-            return Err(invalid());
-        }
-        fs::remove_file(path)
-    })
-}
-
-fn require_current(path: &Path, expected: Option<&[u8]>) -> io::Result<()> {
+fn before_replace(_path: &Path) -> io::Result<()> {
     #[cfg(test)]
-    super::interruptions::checkpoint("replace", path)?;
-    match read_section(path) {
-        Ok(current) if current.as_deref() == expected => Ok(()),
-        _ => Err(invalid()),
-    }
+    super::interruptions::checkpoint("replace", _path)?;
+    Ok(())
 }
 
 fn revert(path: &Path, original: Option<&[u8]>, installed: [u8; 32]) -> io::Result<()> {
     #[cfg(test)]
     super::interruptions::checkpoint("undo", path)?;
-    let current = read_section(path)?;
-    if current.as_deref() == original {
-        return Ok(());
-    }
-    if current.as_deref().map(checksum) != Some(installed) {
-        return Err(invalid());
-    }
-    match original {
-        Some(bytes) => fs_util::atomic_write_private_checked(path, bytes, || {
-            require_current(path, current.as_deref())
-        }),
-        None => fs_util::retry_sharing_violation(|| {
-            require_current(path, current.as_deref())?;
-            fs::remove_file(path)
-        }),
-    }
+    profile_restore::revert(path, MAX_RESTORE_BYTES, original, installed, || {
+        before_replace(path)
+    })
 }
 
 pub(super) fn rollback(written: &[SectionWrite]) -> Vec<&'static str> {
@@ -211,7 +139,15 @@ pub(super) fn install(profile: Option<&Path>, files: &[SectionWrite]) -> Result<
             #[cfg(test)]
             super::interruptions::checkpoint("install", &file.path).map_err(backup_io)?;
             fs_util::atomic_write_private_checked(&file.path, &file.installed, || {
-                require_current(&file.path, file.original.as_deref())
+                before_replace(&file.path)?;
+                // Losing read access to the original is a restore conflict too.
+                // A later save must not replace it once the path becomes readable.
+                profile_restore::require_current(
+                    &file.path,
+                    MAX_RESTORE_BYTES,
+                    file.original.as_deref(),
+                )
+                .map_err(|_| invalid())
             })
             .map_err(|err| {
                 if err.kind() == io::ErrorKind::InvalidData {
@@ -266,20 +202,20 @@ pub(in crate::workbench) fn recover_before_load(
         return Ok(Some(guard));
     }
     let path = journal_path(settings);
-    let bytes = read_journal(&path)?;
-    let (data, digest) = bytes.split_at(bytes.len().checked_sub(32).ok_or_else(invalid)?);
-    if checksum(data) != digest {
-        return Err(invalid());
+    iris_core::portable_import::recover_before_load(settings, &guard)?;
+    if !pending(settings)? {
+        return Ok(Some(guard));
     }
-    let journal: Journal = bounded_json::decode(data, MAX_RESTORE_BYTES).map_err(|_| invalid())?;
-    if journal.version != 1 || journal.sections.iter().all(Option::is_none) {
+    let bytes = read_section(&path)?.ok_or_else(invalid)?;
+    let sections: [Option<Entry>; 4] = profile_restore::decode_journal(&bytes, MAX_RESTORE_BYTES)?;
+    if sections.iter().all(Option::is_none) {
         return Err(invalid());
     }
     let locations = settings.with_file_name("locations.json");
     let paths = [settings, keymap, locations.as_path(), presets];
     // Check every binding before touching even one file. Changed overrides,
     // redirected directories and records copied from another profile fail closed.
-    for (entry, target) in journal.sections.iter().zip(paths) {
+    for (entry, target) in sections.iter().zip(paths) {
         if let Some(entry) = entry
             && entry.destination != destination(target)?
         {
@@ -287,7 +223,7 @@ pub(in crate::workbench) fn recover_before_load(
         }
     }
     let mut failed = false;
-    for (slot, entry) in journal.sections.into_iter().enumerate().rev() {
+    for (slot, entry) in sections.into_iter().enumerate().rev() {
         let Some(entry) = entry else { continue };
         let original = entry.original.as_deref().map(str::as_bytes);
         if let Err(err) = revert(paths[slot], original, entry.installed) {

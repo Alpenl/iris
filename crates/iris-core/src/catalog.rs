@@ -558,7 +558,9 @@ impl RemovalGaps {
         for slot in self.positions_mut() {
             if from < to && *slot > from && *slot <= to {
                 *slot -= 1;
-            } else if to < from && *slot >= to && *slot < from {
+            } else if to < from && *slot >= to && *slot <= from {
+                // The row at the gap is its successor. Moving that row
+                // earlier crosses the gap just like any later row does.
                 *slot += 1;
             }
         }
@@ -1919,6 +1921,35 @@ mod tests {
             n.to_string(),
             Kind::Audio,
         )
+    }
+
+    #[test]
+    fn moving_the_successor_before_a_removed_row_keeps_the_queue_gap() {
+        for order in [QueueOrder::Sequential, QueueOrder::Shuffle] {
+            let mut queue = PlayQueue::new();
+            queue.extend((0..4).map(audio_item));
+            queue.set_order_with_seed(order, 17);
+            let [a, b, c, d] = [0, 1, 2, 3].map(|slot| {
+                queue
+                    .get(queue.shuffle_order().map_or(slot, |plan| plan[slot]))
+                    .unwrap()
+                    .clone()
+            });
+            queue.select(Some(b.uri.clone()));
+            queue.prepare_selection(Some(&b.uri));
+            assert!(queue.remove(&b.uri));
+            // A | C D -> C A | D. A must not play again when B ends.
+            assert!(queue.move_slot(1, 0));
+            assert_eq!(queue.first_for_step(1), Some(&c));
+            assert_eq!(queue.step_with_order(&b.uri, 1, false), Some(&d));
+            assert_eq!(queue.step_with_order(&b.uri, -1, false), Some(&a));
+            assert!(queue.select_prepared(&b.uri));
+            assert_eq!(queue.step_with_order(&b.uri, 1, false), Some(&d));
+            // Moving C past the gap in the other direction restores A | D C.
+            assert!(queue.move_slot(0, 2));
+            assert_eq!(queue.step_with_order(&b.uri, 1, false), Some(&d));
+            assert_eq!(queue.step_with_order(&b.uri, -1, false), Some(&a));
+        }
     }
 
     #[test]

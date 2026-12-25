@@ -1,0 +1,183 @@
+//! Install and recover portable data under the same profile and store locks.
+//! Committing means unlinking the exact undo record. The optional user decision
+//! marker is written only after commit, so a fresh target stays fresh on undo.
+
+use std::fs::File;
+use std::io;
+use std::path::Path;
+
+use super::{PortableImportError, PortableProfileFile as Slot, TargetBackup, validate_real_dir};
+use crate::fs_util;
+use crate::profile_restore::{self, Entry, clear_journal, portable_journal_path, require_current};
+
+// Slot order in the record is PortableProfileFile::ALL, never a path from disk.
+// The cap includes JSON escaping of original UTF-8 files and their metadata.
+type Sections = [Option<Entry>; Slot::ALL.len()];
+const JOURNAL_LIMIT: usize = 128 << 20;
+
+fn invalid() -> io::Error {
+    io::ErrorKind::InvalidData.into()
+}
+
+fn io_error(err: io::Error) -> PortableImportError {
+    PortableImportError::Io(err.kind().to_string())
+}
+
+/// Always take the profile lock first. Data locks have the same order on
+/// import and restart. Recent and records share a single writer lock.
+pub(super) fn lock_stores(dir: &Path, includes: impl Fn(Slot) -> bool) -> io::Result<Vec<File>> {
+    [
+        (
+            "records.lock",
+            includes(Slot::Records) || includes(Slot::Recent),
+        ),
+        ("queue.lock", includes(Slot::Queue)),
+        ("annotations.lock", includes(Slot::Annotations)),
+        ("folder-skips.lock", includes(Slot::FolderSkips)),
+    ]
+    .into_iter()
+    .filter(|(_, needed)| *needed)
+    .map(|(name, _)| fs_util::lock_file(&dir.join(name)))
+    .collect()
+}
+
+fn rollback(dir: &Path, sections: &[Option<Entry>]) -> Vec<&'static str> {
+    let mut failed = Vec::new();
+    for (file, entry) in Slot::ALL.into_iter().zip(sections).rev() {
+        let Some(entry) = entry else { continue };
+        let path = dir.join(file.file_name());
+        if let Err(err) = profile_restore::revert(
+            &path,
+            file.max_bytes(),
+            entry.original.as_deref().map(str::as_bytes),
+            entry.installed,
+            || Ok(()),
+        ) {
+            log::error!(
+                "cannot undo portable import of {}: {:?}",
+                file.file_name(),
+                err.kind()
+            );
+            failed.push(file.file_name());
+        }
+        #[cfg(test)]
+        checkpoint("undo", file);
+    }
+    failed
+}
+
+/// Called by startup while holding the same lock used to load the workbench.
+/// Do not guess the order of two conflicting transactions.
+pub fn recover_before_load(settings: &Path, _profile_lock: &File) -> io::Result<()> {
+    let path = portable_journal_path(settings);
+    if !profile_restore::journal_exists(&path)? {
+        return Ok(());
+    }
+    if profile_restore::journal_exists(&profile_restore::journal_path(settings))? {
+        return Err(invalid());
+    }
+    let dir = settings.parent().ok_or_else(invalid)?;
+    validate_real_dir(dir, "target").map_err(|_| invalid())?;
+    let bytes = fs_util::read_regular_file_bounded(&path, JOURNAL_LIMIT)?.ok_or_else(invalid)?;
+    let sections: Sections = profile_restore::decode_journal(&bytes, JOURNAL_LIMIT)?;
+    if sections.iter().all(Option::is_none) {
+        return Err(invalid());
+    }
+    let _locks = lock_stores(dir, |file| sections[file as usize].is_some())?;
+    // Validate every binding and original before changing any file. A copied
+    // journal, a moved directory, or a damaged record must not permit writes.
+    for (file, entry) in Slot::ALL.into_iter().zip(&sections) {
+        let Some(entry) = entry else { continue };
+        if profile_restore::destination(&dir.join(file.file_name()))? != entry.destination {
+            return Err(invalid());
+        }
+        if let Some(original) = &entry.original {
+            if original.len() > file.max_bytes() {
+                return Err(invalid());
+            }
+            file.validate_bytes(original.as_bytes())
+                .map_err(|_| invalid())?;
+        }
+    }
+    if !rollback(dir, &sections).is_empty() {
+        return Err(invalid());
+    }
+    clear_journal(&path, &bytes)
+}
+
+pub(super) fn install(dir: &Path, plan: &[TargetBackup]) -> Result<(), PortableImportError> {
+    let settings = dir.join(Slot::Settings.file_name());
+    let path = portable_journal_path(&settings);
+    let mut sections: Sections = [const { None }; Slot::ALL.len()];
+    for item in plan {
+        if item.original.as_deref() != Some(item.payload.as_slice()) {
+            sections[item.file as usize] = Some(
+                Entry::capture(&item.path, item.original.as_deref(), &item.payload)
+                    .map_err(io_error)?,
+            );
+        }
+    }
+    let verify = || {
+        for item in plan {
+            require_current(&item.path, item.file.max_bytes(), Some(&item.payload)).map_err(
+                |_| PortableImportError::TargetWriteBlocked(vec![item.file.file_name()]),
+            )?;
+        }
+        Ok(())
+    };
+    if sections.iter().all(Option::is_none) {
+        return verify();
+    }
+    let bytes = profile_restore::encode_journal(&sections, JOURNAL_LIMIT).map_err(io_error)?;
+    fs_util::atomic_write_private_checked(&path, &bytes, || {
+        if profile_restore::pending(&settings)? {
+            return Err(invalid());
+        }
+        Ok(())
+    })
+    .map_err(io_error)?;
+    let mut written_end = 0;
+    let result = (|| {
+        for item in plan {
+            if sections[item.file as usize].is_none() {
+                continue;
+            }
+            fs_util::atomic_write_private_checked(&item.path, &item.payload, || {
+                require_current(&item.path, item.file.max_bytes(), item.original.as_deref())
+                    .map_err(|_| invalid())
+            })
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::InvalidData => {
+                    PortableImportError::TargetWriteBlocked(vec![item.file.file_name()])
+                }
+                io::ErrorKind::InvalidInput => {
+                    PortableImportError::UnsafeTargetEntry(item.file.file_name())
+                }
+                _ => io_error(e),
+            })?;
+            written_end = item.file as usize + 1;
+            #[cfg(test)]
+            checkpoint("install", item.file);
+        }
+        verify()?;
+        clear_journal(&path, &bytes).map_err(io_error)
+    })();
+    if let Err(cause) = result {
+        let failed = rollback(dir, &sections[..written_end]);
+        if !failed.is_empty() {
+            return Err(PortableImportError::RollbackIncomplete(failed));
+        }
+        clear_journal(&path, &bytes).map_err(io_error)?;
+        return Err(cause);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn checkpoint(phase: &str, file: Slot) {
+    if std::env::var("IRIS_TEST_PORTABLE_STOP").ok()
+        == Some(format!("{phase}:{}", file.file_name()))
+    {
+        std::process::exit(91);
+    }
+}

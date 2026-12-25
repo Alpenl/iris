@@ -2,6 +2,7 @@
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -36,7 +37,10 @@ pub fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
 fn resolve_portable_dir_from_exe(exe_path: &Path) -> Option<PathBuf> {
     let exe_dir = exe_path.parent()?;
     let base_dir = macos_app_bundle_parent(exe_dir).unwrap_or(exe_dir);
-    let candidate = base_dir.join(PORTABLE_DATA_DIR_NAME);
+    checked_portable_dir(base_dir.join(PORTABLE_DATA_DIR_NAME))
+}
+
+fn checked_portable_dir(candidate: PathBuf) -> Option<PathBuf> {
     let meta = std::fs::symlink_metadata(&candidate).ok()?;
     (meta.file_type().is_dir() && !is_symlink_or_reparse(&meta)).then_some(candidate)
 }
@@ -69,23 +73,56 @@ fn normalize_override_dir(dir: &Path) -> Option<PathBuf> {
     }
 }
 
-fn resolve_data_dir_with(
+// The instance lock, workbench and plugin host keep their original paths. A
+// later window or import must never switch to a profile this process didn't lock.
+static PROFILE: LazyLock<ProfileDir> = LazyLock::new(|| {
+    resolve_profile_dir_with(
+        std::env::var_os("IRIS_SETTINGS").as_deref(),
+        std::env::var_os("IRIS_DATA_DIR").as_deref(),
+        std::env::current_exe().ok().as_deref(),
+        platform_default_data_dir(),
+    )
+});
+
+enum ProfileDir {
+    NonPortable(Option<PathBuf>),
+    Portable(PathBuf),
+}
+
+impl ProfileDir {
+    fn path(&self) -> Option<PathBuf> {
+        match self {
+            Self::NonPortable(dir) => dir.clone(),
+            // Recheck the selected root without falling back to the standard
+            // profile if it disappeared or became a symlink/reparse point.
+            Self::Portable(dir) => checked_portable_dir(dir.clone()),
+        }
+    }
+
+    fn portable_path(&self) -> Option<PathBuf> {
+        match self {
+            Self::NonPortable(_) => None,
+            Self::Portable(_) => self.path(),
+        }
+    }
+}
+
+fn resolve_profile_dir_with(
     iris_settings: Option<&std::ffi::OsStr>,
     iris_data_dir: Option<&std::ffi::OsStr>,
     exe_path: Option<&Path>,
     platform_default: Option<PathBuf>,
-) -> Option<PathBuf> {
+) -> ProfileDir {
     if let Some(p) = iris_settings.filter(|v| !v.is_empty()) {
-        let dir = Path::new(p).parent()?;
-        return normalize_override_dir(dir);
+        return ProfileDir::NonPortable(Path::new(p).parent().and_then(normalize_override_dir));
     }
     if let Some(d) = iris_data_dir.filter(|v| !v.is_empty()) {
-        return normalize_override_dir(Path::new(d));
+        return ProfileDir::NonPortable(normalize_override_dir(Path::new(d)));
     }
     if let Some(portable) = exe_path.and_then(resolve_portable_dir_from_exe) {
-        return Some(portable);
+        return ProfileDir::Portable(portable);
     }
-    platform_default
+    ProfileDir::NonPortable(platform_default)
 }
 
 /// The current user's home directory.
@@ -128,13 +165,7 @@ pub fn standard_data_dir() -> Option<PathBuf> {
 /// `portable_data` folder beside the executable (or beside `Iris.app` on macOS) and
 /// neither `IRIS_SETTINGS` nor `IRIS_DATA_DIR` overrides the profile location.
 pub fn portable_data_dir() -> Option<PathBuf> {
-    if std::env::var_os("IRIS_SETTINGS").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("IRIS_DATA_DIR").is_some_and(|v| !v.is_empty())
-    {
-        return None;
-    }
-    let exe = std::env::current_exe().ok()?;
-    resolve_portable_dir_from_exe(&exe)
+    PROFILE.portable_path()
 }
 
 /// Returns `true` when Iris is currently storing all profile data in portable mode.
@@ -142,7 +173,8 @@ pub fn is_portable_mode() -> bool {
     portable_data_dir().is_some()
 }
 
-/// Returns the application data directory:
+/// Returns the application data directory selected on first use. Creating a
+/// portable directory takes effect on the next launch. Resolution order:
 /// 1. Parent directory of `IRIS_SETTINGS` when explicitly set;
 /// 2. `IRIS_DATA_DIR` when explicitly set;
 /// 3. Portable `portable_data` directory beside the executable (or beside `Iris.app` on macOS);
@@ -151,18 +183,7 @@ pub fn is_portable_mode() -> bool {
 ///    - Windows: `%APPDATA%\Iris`;
 ///    - Other Unix: `$XDG_CONFIG_HOME/iris` or `~/.config/iris`.
 pub fn data_dir() -> Option<PathBuf> {
-    let settings_env = std::env::var_os("IRIS_SETTINGS");
-    let data_env = std::env::var_os("IRIS_DATA_DIR");
-    let exe = (settings_env.as_deref().is_none_or(|v| v.is_empty())
-        && data_env.as_deref().is_none_or(|v| v.is_empty()))
-    .then(|| std::env::current_exe().ok())
-    .flatten();
-    resolve_data_dir_with(
-        settings_env.as_deref(),
-        data_env.as_deref(),
-        exe.as_deref(),
-        platform_default_data_dir(),
-    )
+    PROFILE.path()
 }
 
 /// Keep the lock on a stable sibling: the data files themselves are replaced by rename.
@@ -458,8 +479,12 @@ fn write_impl(
     let mut opened = None;
     for _ in 0..64 {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut tmp_name = base_name.to_os_string();
-        tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
+        // The destination may already use the filesystem's full component limit.
+        // Never stage under the destination itself, even on case-insensitive volumes.
+        let tmp_name = format!(".iris.{}.{seq}.tmp", std::process::id());
+        if base_name.eq_ignore_ascii_case(std::ffi::OsStr::new(&tmp_name)) {
+            continue;
+        }
         let tmp = path.with_file_name(tmp_name);
         match retry_sharing_violation(|| opts.open(&tmp)) {
             Ok(file) => {
@@ -687,6 +712,35 @@ mod tests {
     }
 
     #[test]
+    fn portable_directory_changes_cannot_switch_the_running_profile() {
+        let root = TestDir::new("portable-switch");
+        let exe = root.join("iris.exe");
+        let standard = root.join("standard");
+        let portable = root.join(super::PORTABLE_DATA_DIR_NAME);
+        let launch =
+            || super::resolve_profile_dir_with(None, None, Some(&exe), Some(standard.clone()));
+
+        let first = launch();
+        std::fs::create_dir(&portable).unwrap();
+        assert_eq!(first.path().as_ref(), Some(&standard));
+        assert_eq!(first.portable_path(), None);
+
+        let second = launch();
+        assert_eq!(second.path().as_ref(), Some(&portable));
+        assert_eq!(second.portable_path().as_ref(), Some(&portable));
+        std::fs::remove_dir(&portable).unwrap();
+        assert_eq!(second.path(), None);
+        assert_eq!(second.portable_path(), None);
+        #[cfg(unix)]
+        {
+            std::fs::create_dir(&standard).unwrap();
+            std::os::unix::fs::symlink(&standard, &portable).unwrap();
+            assert_eq!(second.path(), None);
+            assert_eq!(second.portable_path(), None);
+        }
+    }
+
+    #[test]
     fn portable_data_dir_resolves_beside_exe_or_macos_app_bundle_with_strict_precedence() {
         use std::ffi::OsStr;
 
@@ -698,7 +752,8 @@ mod tests {
         std::fs::create_dir_all(&usb).unwrap();
         let exe = usb.join("iris.exe");
         assert_eq!(
-            super::resolve_data_dir_with(None, None, Some(&exe), Some(default_dir.clone())),
+            super::resolve_profile_dir_with(None, None, Some(&exe), Some(default_dir.clone()))
+                .path(),
             Some(default_dir.clone())
         );
 
@@ -719,39 +774,40 @@ mod tests {
             Some(portable_path.clone())
         );
         assert_eq!(
-            super::resolve_data_dir_with(None, None, Some(&exe), Some(default_dir.clone())),
+            super::resolve_profile_dir_with(None, None, Some(&exe), Some(default_dir.clone()))
+                .path(),
             Some(portable_path.clone())
         );
 
         // Explicit env overrides take strict precedence over portable mode.
         let env_data = dir.join("env_data");
-        assert_eq!(
-            super::resolve_data_dir_with(
-                None,
-                Some(env_data.as_os_str()),
-                Some(&exe),
-                Some(default_dir.clone()),
-            ),
-            Some(env_data.clone())
+        let data_override = super::resolve_profile_dir_with(
+            None,
+            Some(env_data.as_os_str()),
+            Some(&exe),
+            Some(default_dir.clone()),
         );
+        assert_eq!(data_override.path(), Some(env_data.clone()));
+        assert_eq!(data_override.portable_path(), None);
+
         let env_settings = dir.join("env_settings/settings.conf");
-        assert_eq!(
-            super::resolve_data_dir_with(
-                Some(env_settings.as_os_str()),
-                Some(env_data.as_os_str()),
-                Some(&exe),
-                Some(default_dir.clone()),
-            ),
-            Some(dir.join("env_settings"))
+        let settings_override = super::resolve_profile_dir_with(
+            Some(env_settings.as_os_str()),
+            Some(env_data.as_os_str()),
+            Some(&exe),
+            Some(default_dir.clone()),
         );
+        assert_eq!(settings_override.path(), Some(dir.join("env_settings")));
+        assert_eq!(settings_override.portable_path(), None);
         // Empty env strings are ignored so portable mode still applies.
         assert_eq!(
-            super::resolve_data_dir_with(
+            super::resolve_profile_dir_with(
                 Some(OsStr::new("")),
                 Some(OsStr::new("")),
                 Some(&exe),
                 Some(default_dir.clone()),
-            ),
+            )
+            .path(),
             Some(portable_path.clone())
         );
 

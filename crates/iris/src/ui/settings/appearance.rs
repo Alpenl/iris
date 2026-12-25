@@ -213,8 +213,8 @@ fn theme_section(
                 false,
                 t,
             )
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.reset_appearance(w, cx);
+            .on_click(model_listener(model, |this, _, _, cx| {
+                this.reset_appearance_from_settings(cx);
             })),
         );
     let active_plugin_id = theme_id.strip_prefix("plugin:");

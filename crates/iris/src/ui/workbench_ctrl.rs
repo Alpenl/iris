@@ -155,6 +155,7 @@ impl WindowShell {
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.reconcile_shortcut_edits(changes.keymap_changed, cx);
         if !changes.theme_changed && !changes.layout_changed {
             if let Some(size) = changes.window_resize {
                 self.apply_preset_window_resize(size, window, cx);
@@ -1289,6 +1290,7 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.reconcile_shortcut_edits(false, cx);
         let win_size = self.current_window_size_for_preset(window.as_deref());
         let Some(outcome) = self.app.reconcile_plugin_presets(win_size, Instant::now()) else {
             return;

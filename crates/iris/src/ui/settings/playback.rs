@@ -469,7 +469,13 @@ fn render_video_page(
                     d.child(
                         chip_button("set-shot-dir-reset", s_str::reset_default(loc), false, t)
                             .on_click(model_listener(model, |this, _, _, cx| {
-                                let wb = this.app.set_screenshot_dir("");
+                                let wb = match this.app.set_screenshot_dir("") {
+                                    Ok(wb) => wb,
+                                    Err(message) => {
+                                        this.show_error_toast(message, cx);
+                                        return;
+                                    }
+                                };
                                 this.apply_workbench_changes(wb, None, cx);
                                 let cur = this.ui_locale();
                                 this.show_toast(s_media::shot_dir_reset_toast(cur), cx);

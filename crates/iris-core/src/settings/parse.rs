@@ -48,6 +48,16 @@ pub(super) fn read_conf(path: &Path) -> std::io::Result<String> {
     }
 }
 
+/// Spaces after '=' separate the key from the value. A trailing space can
+/// belong to an actual filename, so let path validation see it.
+pub(super) fn conf_value<'a>(key: &str, raw: &'a str) -> &'a str {
+    if key == "screenshot_dir" {
+        raw.trim_start()
+    } else {
+        raw.trim()
+    }
+}
+
 /// Collect borrowed entries from syntactically validated text. Never silently
 /// truncate future data when an older build saves an unrelated preference.
 pub(super) fn preserved_unknown_entries(text: &str) -> Result<Vec<(&str, &str)>, &'static str> {
@@ -56,7 +66,7 @@ pub(super) fn preserved_unknown_entries(text: &str) -> Result<Vec<(&str, &str)>,
     let mut entries: Vec<(&str, &str)> = Vec::new();
     let mut ui_size = None;
     for line in text.lines() {
-        let line = line.trim();
+        let line = line.trim_start();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -64,7 +74,10 @@ pub(super) fn preserved_unknown_entries(text: &str) -> Result<Vec<(&str, &str)>,
             continue;
         };
         let key = raw_k.trim();
-        let value = raw_v.trim();
+        let value = conf_value(key, raw_v);
+        if key == "screenshot_dir" && !super::Settings::valid_screenshot_dir(value) {
+            return Err("cannot preserve an invalid screenshot directory");
+        }
         if key == "ui_size" {
             ui_size = Some(value);
             continue;

@@ -101,6 +101,7 @@ impl AnnotationTarget {
         if mutation.is_some() {
             let bytes = bounded_json::encode(&records, BYTE_LIMIT)?;
             check()?;
+            crate::profile_restore::guard_store_write(&path).map_err(|_| AnnotationError::Io)?;
             fs_util::atomic_write_private(&path, &bytes).map_err(|_| AnnotationError::Io)?;
         } else {
             check()?;

@@ -31,6 +31,7 @@ use super::{
 struct FakeSession {
     state: PlaybackState,
     loaded: bool,
+    seekable: Option<bool>,
     kind: Option<Kind>,
     local_path: Option<PathBuf>,
     uri: Option<String>,
@@ -47,6 +48,10 @@ struct FakeSession {
     fail_next: Option<PlayerActionError>,
     fail_subtitle_name: Option<String>,
     failed: bool,
+    overflow_load_result: Option<bool>,
+    overflow_at_eof: bool,
+    overflow_duration: Option<f64>,
+    deferred_tracks: Option<Vec<Track>>,
     async_pause: bool,
     shutdowns: Cell<usize>,
     next_screenshot_id: u64,
@@ -67,6 +72,7 @@ impl Default for FakeSession {
                 ..Default::default()
             },
             loaded: true,
+            seekable: None,
             kind: Some(Kind::Video),
             local_path: None,
             uri: None,
@@ -87,6 +93,10 @@ impl Default for FakeSession {
             fail_next: None,
             fail_subtitle_name: None,
             failed: false,
+            overflow_load_result: None,
+            overflow_at_eof: false,
+            overflow_duration: None,
+            deferred_tracks: None,
             async_pause: false,
             shutdowns: Cell::new(0),
             next_screenshot_id: 0,
@@ -109,6 +119,10 @@ impl SessionPort for FakeSession {
 
     fn is_loaded(&self) -> bool {
         self.loaded
+    }
+
+    fn seekable(&self) -> Option<bool> {
+        self.seekable
     }
 
     fn kind(&self) -> Option<Kind> {
@@ -179,6 +193,20 @@ impl SessionPort for FakeSession {
                 self.loaded = true;
                 self.state.ended = false;
             }
+            SessionEvent::QueueOverflow => {
+                if let Some(loaded) = self.overflow_load_result.take() {
+                    self.loaded = loaded;
+                    self.failed = !loaded;
+                }
+                if let Some(duration) = self.overflow_duration.take() {
+                    self.state.duration = duration;
+                }
+                if self.overflow_at_eof {
+                    self.state.ended = true;
+                    self.state.paused = true;
+                }
+            }
+            SessionEvent::Seekable(value) => self.seekable = Some(*value),
             SessionEvent::Paused(p) => self.state.paused = *p,
             SessionEvent::Speed(s) => self.state.speed = *s,
             SessionEvent::Position(t) => self.state.time_pos = *t,
@@ -235,6 +263,9 @@ impl SessionPort for FakeSession {
 
     fn flush_deferred(&mut self) {
         self.flushed_deferred += 1;
+        if let Some(tracks) = self.deferred_tracks.take() {
+            self.tracks = tracks;
+        }
     }
 
     fn execute(&mut self, command: Command) -> Result<iris_core::player::TransportEffect> {
@@ -1026,6 +1057,141 @@ fn paused_video_clock_follows_late_position_and_overflow_resync() {
     assert_eq!(ctrl.view().state().time_pos, 4.8);
     let recovered = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::QueueOverflow]);
     assert!(recovered.clock_changed);
+}
+
+#[test]
+fn deferred_track_refresh_reports_recovered_timeline_changes_only_once() {
+    let track = |id, selected| Track {
+        id,
+        kind: TrackKind::Audio,
+        title: String::new(),
+        lang: String::new(),
+        codec: "aac".into(),
+        selected,
+        external: false,
+        external_path: None,
+        is_text_codec: false,
+    };
+    let mut ctrl = PlaybackOrchestrator::new(
+        FakeSession {
+            tracks: vec![track(1, true), track(2, false)],
+            ..Default::default()
+        },
+        Instant::now(),
+    );
+    assert!(ctrl.cycle_audio_track().error.is_none());
+    ctrl.session_mut().deferred_tracks = Some(vec![track(1, false), track(2, true)]);
+    let recovered = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::QueueOverflow]);
+    assert!(recovered.changes.audio_track_changed);
+    assert!(!recovered.changes.duration_changed);
+    assert_eq!(recovered.osd_messages.len(), 1);
+
+    ctrl.session_mut().overflow_duration = Some(240.);
+    let duration = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::QueueOverflow]);
+    assert!(!duration.changes.audio_track_changed);
+    assert!(duration.changes.duration_changed);
+
+    ctrl.session_mut().deferred_tracks = Some(vec![track(1, true), track(2, false)]);
+    let refreshed = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::TracksChanged]);
+    assert!(refreshed.changes.audio_track_changed);
+    assert!(!refreshed.changes.duration_changed);
+}
+
+#[test]
+fn overflow_reports_recovered_load_and_failure_once_and_clears_pending_pause() {
+    let mut ctrl = PlaybackOrchestrator::new(
+        FakeSession {
+            loaded: false,
+            overflow_load_result: Some(true),
+            ..Default::default()
+        },
+        Instant::now(),
+    );
+    ctrl.playback_claim = PlaybackClaimState::UnpausePending;
+    let overflow = |ctrl: &mut PlaybackOrchestrator<FakeSession>| {
+        episode_tick(ctrl, OnEof::Pause, vec![SessionEvent::QueueOverflow])
+    };
+
+    let loaded = overflow(&mut ctrl);
+    assert!(loaded.changes.loaded && loaded.changes.loaded_or_reconfigured);
+    assert!(loaded.changes.other_session_changed && loaded.clock_changed);
+    assert!(loaded.should_flush_subtitles);
+    assert_eq!(ctrl.playback_claim_state(), PlaybackClaimState::Active);
+    let unchanged = overflow(&mut ctrl);
+    assert!(!unchanged.changes.loaded && !unchanged.should_flush_subtitles);
+    assert!(unchanged.changes.other_session_changed && unchanged.clock_changed);
+
+    ctrl.session_mut().overflow_load_result = Some(false);
+    let failed = overflow(&mut ctrl);
+    assert!(failed.changes.error_surfaced && failed.changes.other_session_changed);
+    assert_eq!(failed.error_code, Some(-1));
+    assert_eq!(overflow(&mut ctrl).error_code, None);
+}
+
+#[test]
+fn overflow_recovers_eof_once_and_preserves_scrub_suppression() {
+    for scrub in [false, true] {
+        let mut ctrl = PlaybackOrchestrator::new(
+            FakeSession {
+                overflow_at_eof: true,
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        if scrub {
+            ctrl.seek_percent(100., true).unwrap();
+        }
+        let recovered = episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::QueueOverflow]);
+        assert!(recovered.ended);
+        assert_eq!(
+            recovered.eof_outcome,
+            if scrub {
+                EofOutcome::SaveAndSettle
+            } else {
+                EofOutcome::SaveAndStepNext {
+                    wrap: false,
+                    shuffle: false,
+                }
+            }
+        );
+        let late = episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Ended(true)]);
+        assert_eq!(late.eof_outcome, EofOutcome::None);
+    }
+}
+
+#[test]
+fn scrub_to_end_survives_queued_ticks_and_video_reconfiguration_until_eof() {
+    for (updates, end) in [
+        (vec![SessionEvent::Position(20.)], SessionEvent::Ended(true)),
+        (
+            vec![SessionEvent::Position(20.), SessionEvent::QueueOverflow],
+            SessionEvent::Ended(true),
+        ),
+        (
+            vec![SessionEvent::Reconfigured],
+            SessionEvent::QueueOverflow,
+        ),
+    ] {
+        let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+        ctrl.seek_percent(100., true).unwrap();
+        // Mirror the receipt recorded by the asynchronous mpv session.
+        ctrl.session_mut()
+            .state
+            .track_submission(&Command::SeekPercent(100.), 7);
+        episode_tick(&mut ctrl, OnEof::Next, updates);
+        episode_tick(
+            &mut ctrl,
+            OnEof::Next,
+            vec![
+                SessionEvent::CommandReply { id: 7, error: 0 },
+                SessionEvent::Seek,
+                SessionEvent::Position(180.),
+            ],
+        );
+        ctrl.session_mut().overflow_at_eof = true;
+        let ended = episode_tick(&mut ctrl, OnEof::Next, vec![end]);
+        assert_eq!(ended.eof_outcome, EofOutcome::SaveAndSettle);
+    }
 }
 
 #[test]
@@ -2278,8 +2444,16 @@ fn eof_outcome_covers_all_five_modes_scrub_seek_live_duration_guards_and_replay_
 
     scrub_ctrl.session_mut().state.ended = false;
     scrub_ctrl.seek_percent(50.0, true).unwrap();
+    scrub_ctrl
+        .session_mut()
+        .state
+        .track_submission(&Command::SeekPercent(50.), 8);
     let _ = scrub_ctrl.process_session_updates(
-        vec![SessionEvent::Position(60.0)],
+        vec![
+            SessionEvent::CommandReply { id: 8, error: 0 },
+            SessionEvent::Seek,
+            SessionEvent::Position(90.0),
+        ],
         false,
         false,
         false,
@@ -2595,25 +2769,97 @@ fn folder_skip_waits_for_seek_barrier_before_accepting_new_crossings() {
         episode_tick(ctrl, OnEof::Next, vec![SessionEvent::Position(pos)]);
     };
     tick(&mut ctrl, 164.6);
-    ctrl.seek_absolute(168.);
-    // Two already queued ticks for the same file arrive before mpv acknowledges the seek.
-    tick(&mut ctrl, 164.9);
-    tick(&mut ctrl, 165.1);
-    episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Seek]);
-    tick(&mut ctrl, 168.);
-    assert_eq!(ctrl.session().commands, ["SeekAbsolute(168)"]);
-    ctrl.seek_absolute(160.);
-    episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Seek]);
+    for (id, target) in [(1, 164.8), (2, 160.)] {
+        ctrl.seek_absolute(target);
+        ctrl.session_mut()
+            .state
+            .track_submission(&Command::SeekAbsolute(target), id);
+    }
+    for id in [1, 2] {
+        // Ticks before the first reply and ticks following the older seek are both stale.
+        tick(&mut ctrl, 164.9);
+        tick(&mut ctrl, 165.1);
+        assert_eq!(ctrl.session().commands.len(), 2);
+        episode_tick(
+            &mut ctrl,
+            OnEof::Next,
+            vec![
+                SessionEvent::CommandReply { id, error: 0 },
+                SessionEvent::Seek,
+            ],
+        );
+    }
     tick(&mut ctrl, 164.9);
     tick(&mut ctrl, 165.1);
     assert_eq!(
         ctrl.session().commands,
         [
-            "SeekAbsolute(168)",
+            "SeekAbsolute(164.8)",
             "SeekAbsolute(160)",
             "SeekAbsolute(180)"
         ]
     );
+}
+
+#[test]
+fn folder_skip_uses_resynced_seekability_after_overflow() {
+    for seekable in [true, false] {
+        let mut ctrl = episode(0.);
+        episode_tick(
+            &mut ctrl,
+            OnEof::Next,
+            vec![SessionEvent::Seekable(!seekable)],
+        );
+        // Overflow refreshes the session snapshot without emitting another Seekable event.
+        ctrl.session_mut().seekable = Some(seekable);
+        episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::QueueOverflow]);
+        episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(0.)]);
+        if !seekable {
+            assert!(ctrl.session().commands.is_empty());
+            episode_tick(
+                &mut ctrl,
+                OnEof::Next,
+                vec![SessionEvent::Seekable(true), SessionEvent::Position(0.2)],
+            );
+        }
+        assert_eq!(ctrl.session().commands, ["SeekAbsolute(10)"]);
+    }
+}
+
+#[test]
+fn folder_skip_does_not_join_position_samples_across_an_overflow() {
+    let mut ctrl = episode(0.);
+    episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(164.9)]);
+    let report = episode_tick(
+        &mut ctrl,
+        OnEof::Next,
+        vec![SessionEvent::Position(165.1), SessionEvent::QueueOverflow],
+    );
+    assert!(report.position.is_none());
+    episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(165.2)]);
+    assert!(ctrl.session().commands.is_empty());
+}
+
+#[test]
+fn folder_skip_recovers_when_a_seek_is_lost_or_fails_without_a_seek_event() {
+    for recovery in [
+        SessionEvent::QueueOverflow,
+        SessionEvent::CommandReply { id: 1, error: -1 },
+    ] {
+        let mut ctrl = episode(0.);
+        ctrl.seek_absolute(160.);
+        ctrl.session_mut()
+            .state
+            .track_submission(&Command::SeekAbsolute(160.), 1);
+        episode_tick(&mut ctrl, OnEof::Next, vec![recovery]);
+        for pos in [164.9, 165.1] {
+            episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(pos)]);
+        }
+        assert_eq!(
+            ctrl.session().commands,
+            ["SeekAbsolute(160)", "SeekAbsolute(180)"]
+        );
+    }
 }
 
 #[test]
@@ -4277,6 +4523,24 @@ fn reset_volume_restores_100_when_muted_quiet_or_boosted_and_emits_osd() {
     assert_eq!(boost_off.osd.as_deref(), Some("Volume Boost · Off"));
     assert_eq!(ctrl.session().state().max_volume, DEFAULT_MAX_VOLUME);
     assert_eq!(ctrl.session().state().volume, DEFAULT_MAX_VOLUME);
+}
+
+#[test]
+fn screenshot_title_excludes_session_only_stream_metadata() {
+    for (url, expected) in [
+        ("https://example.org/video.mp4?token=secret", None),
+        ("https://example.org/video.mp4", Some("Episode")),
+    ] {
+        let session = FakeSession {
+            uri: Some(url.into()),
+            title: Some("Episode".into()),
+            share_identity: MediaUri::parse(url).may_share_identity(),
+            ..Default::default()
+        };
+        let ctrl = PlaybackOrchestrator::new(session, Instant::now());
+        assert_eq!(ctrl.view().current_title(), Some("Episode"));
+        assert_eq!(ctrl.view().screenshot_title(), expected);
+    }
 }
 
 #[test]

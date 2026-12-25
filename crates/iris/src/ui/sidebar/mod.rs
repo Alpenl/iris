@@ -22,7 +22,7 @@ use iris_core::locale::UiLocale;
 use super::WindowShell;
 use super::context_menu::ContextTarget;
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::kit::{Button, ellipsis_text, icon, tip};
+use super::kit::{Button, ellipsis_text, icon, stable_element_id, tip};
 use super::state::BrowsePage;
 use super::views::model_listener;
 use crate::assets::Icon;
@@ -167,7 +167,8 @@ fn files_action_bar(
         .on_click(model_listener(model, |this, _, _, cx| this.cycle_sort(cx)));
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let sort_button = super::controls::anchor_wrap(m.chrome.probes.photo_sort.clone(), sort_button);
-    let is_bookmarked = m.catalog().current_location_bookmark_id().is_some();
+    let bookmark = m.catalog().current_location_bookmark().cloned();
+    let is_bookmarked = bookmark.is_some();
     let comfortable_rows = m.settings().sidebar_row_density.is_comfortable();
     let folder_menu_open = matches!(
         m.overlays.context_menu.as_ref().map(|cm| &cm.target),
@@ -290,7 +291,7 @@ fn files_action_bar(
                     )
                     .child(
                         Button::compact_icon(
-                            ("sb-pin", usize::from(is_bookmarked)),
+                            stable_element_id("sb-pin", &bookmark),
                             Icon::Bookmark,
                             t,
                         )
@@ -306,8 +307,8 @@ fn files_action_bar(
                         ))
                         .on_click(model_listener(
                             model,
-                            |this, _, _, cx| {
-                                this.toggle_current_location_bookmark(cx);
+                            move |this, _, _, cx| {
+                                this.toggle_current_location_bookmark(bookmark.as_ref(), cx);
                             },
                         )),
                     )

@@ -808,11 +808,23 @@ impl Session {
         if self.enhancements.timeline_owner.is_some() {
             return;
         }
-        let Ok(raw) = self.mpv.get_property_string("chapter-list") else {
-            self.machine.state.chapters.clear();
-            return;
+        self.machine.state.chapters = self
+            .mpv
+            .get_property_string("chapter-list")
+            .map(|raw| parse_chapter_list_json(&raw))
+            .unwrap_or_default();
+        // Revoking a plugin timeline or losing a chapter event leaves no
+        // further notification while paused. Restore the native index too.
+        self.machine.state.current_chapter = if self.machine.state.chapters.is_empty() {
+            -1
+        } else {
+            self.mpv
+                .get_property_string("chapter")
+                .ok()
+                .and_then(|value| value.parse::<i64>().ok())
+                .unwrap_or(-1)
+                .max(-1)
         };
-        self.machine.state.chapters = parse_chapter_list_json(&raw);
     }
 
     pub(super) fn refresh_tags(&mut self) {

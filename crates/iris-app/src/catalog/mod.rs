@@ -46,8 +46,7 @@ pub use photo_prefetch::{
 };
 pub use playlist::{
     PlaylistExportOutcome, PlaylistImportOutcome, default_playlist_export_dir,
-    ensure_m3u8_extension, export_queue_to_m3u8_file, load_playlist_from_path,
-    playlist_entries_to_queue_items,
+    export_queue_to_m3u8_file, load_playlist_from_path, playlist_entries_to_queue_items,
 };
 pub use sync::{
     CompletedFavoriteScan, FavoriteScanJob, LocalRefreshOutcome, LocalRefreshTicket,

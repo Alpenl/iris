@@ -1997,6 +1997,54 @@ fn plugins_cannot_read_private_or_external_audio() {
 }
 
 #[test]
+fn plugin_screenshots_allow_clipboard_only_for_user_initiated_events() {
+    let mut rig = AppRig::new("screenshot-gesture");
+    let response = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::TakeScreenshot],
+    })
+    .unwrap();
+    let wat = build_routed_wat(&[(b"shot_now", &response)], r#"{"ok":[]}"#);
+    let pid = "demo.screenshot";
+    let zip = package_zip(
+        pid,
+        &[Capability::ControlPlayback, Capability::UiSidebar],
+        &[],
+        &[],
+        None,
+        &wat,
+    );
+    rig.install_zip(pid, &zip);
+
+    // A view timer and a widget click send the same Action to the guest.
+    // Both can save the screenshot, but only a click can copy the pixels.
+    for clicked in [false, true] {
+        let ctx = PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        };
+        if clicked {
+            rig.ctrl
+                .invoke_widget_action(ctx, pid, "shot_now", None, Instant::now());
+        } else {
+            rig.ctrl
+                .fire_view_timer_tick(ctx, pid, "shot_now", Instant::now());
+        }
+        wait_until("screenshot effect", || {
+            rig.poll(Instant::now()).effects.iter().any(|effect| {
+                let PluginSideEffect::TakeScreenshot { allow_clipboard } = effect else {
+                    return false;
+                };
+                assert_eq!(*allow_clipboard, clicked);
+                true
+            })
+        });
+    }
+}
+
+#[test]
 fn wasm_queue_indices_cannot_follow_a_reordered_row() {
     use crate::catalog::CatalogController;
     use crate::model::AppModel;

@@ -30,11 +30,16 @@ pub(in crate::ui) fn stable_element_id(
     prefix: &'static str,
     key: impl std::hash::Hash,
 ) -> ElementId {
+    (prefix, stable_ui_hash(key)).into()
+}
+
+/// Process-local identity for controls and their associated confirmations.
+pub(in crate::ui) fn stable_ui_hash(key: impl std::hash::Hash) -> u64 {
     use std::hash::{BuildHasher, RandomState};
     use std::sync::LazyLock;
 
     static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-    (prefix, HASHER.hash_one(key)).into()
+    HASHER.hash_one(key)
 }
 
 #[inline]

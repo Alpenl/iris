@@ -4,7 +4,7 @@
 //! full pre-validation and Fail-Closed `write_blocked` checks across ALL targeted stores
 //! BEFORE mutating any in-memory or on-disk configuration.
 
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use iris_core::backup::{
@@ -41,28 +41,7 @@ fn backup_io(err: io::Error) -> BackupError {
 }
 
 fn read_section(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    fs_util::retry_sharing_violation(|| {
-        // Following a symlink would capture its target, then replace the link
-        // itself on rollback. Only regular files can be restored byte-for-byte.
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) if !meta.is_file() || meta.len() > MAX_RESTORE_BYTES as u64 => {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-            Ok(_) => {}
-        }
-        // Bound both the undo record and any section encountered on restart,
-        // including a replacement that grew after the metadata check.
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)?
-            .take(MAX_RESTORE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_RESTORE_BYTES {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(Some(bytes))
-    })
+    fs_util::read_regular_file_bounded(path, MAX_RESTORE_BYTES)
 }
 
 fn prepare_section(
@@ -111,30 +90,6 @@ fn prepare_section(
     Ok(())
 }
 
-fn protect_failure(
-    cause: BackupError,
-    workbench: &mut WorkbenchController,
-    locations: &mut LocationStore,
-) -> BackupError {
-    let blocked = match &cause {
-        BackupError::WriteBlocked(files) => files.as_slice(),
-        // An unresolved journal is retried on startup. No window may replace
-        // even an already reverted file while it remains part of that record.
-        BackupError::RollbackIncomplete(_) => &recovery::NAMES,
-        _ => &[],
-    };
-    for &name in blocked {
-        match name {
-            "settings.conf" => workbench.preset_rt.block_settings_writes(),
-            "keymap.json" => workbench.keymap.block_writes(),
-            "locations.json" => locations.block_writes(),
-            "presets.json" => workbench.presets.block_writes(),
-            _ => {}
-        }
-    }
-    cause
-}
-
 /// Result of restoring a validated portable configuration backup bundle.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BackupImportOutcome {
@@ -146,6 +101,29 @@ pub struct BackupImportOutcome {
 }
 
 impl WorkbenchController {
+    fn block_failed_restore(&mut self, locations: &mut LocationStore, cause: &BackupError) {
+        let blocked = match cause {
+            BackupError::WriteBlocked(files) => files.as_slice(),
+            // No window may replace even an already reverted file while
+            // it remains part of an unresolved journal.
+            BackupError::RollbackIncomplete(_) => &recovery::NAMES,
+            _ => &[],
+        };
+        self.block_profile_writes(locations, blocked);
+    }
+
+    pub(crate) fn block_profile_writes(&mut self, locations: &mut LocationStore, files: &[&str]) {
+        for &name in files {
+            match name {
+                "settings.conf" => self.preset_rt.block_settings_writes(),
+                "keymap.json" => self.keymap.block_writes(),
+                "locations.json" => locations.block_writes(),
+                "presets.json" => self.presets.block_writes(),
+                _ => {}
+            }
+        }
+    }
+
     /// Exports selected user configuration sections into a portable UTF-8 JSON backup bundle.
     pub fn export_profile_bundle_json(
         &self,
@@ -258,7 +236,7 @@ impl WorkbenchController {
             }
             recovery::install(self.preset_rt.settings_path(), &staged)
         })();
-        result.map_err(|cause| protect_failure(cause, self, locations))?;
+        result.inspect_err(|cause| self.block_failed_restore(locations, cause))?;
 
         let prev_locale = self.settings.locale;
         let prev_on_top = self.settings.always_on_top_mode;
@@ -908,8 +886,8 @@ mod tests {
         std::fs::create_dir(&locations).unwrap();
         std::fs::write(dir.join("keymap.json"), "independent edit").unwrap();
         let failed = super::recovery::rollback(&written);
-        let err =
-            super::protect_failure(BackupError::RollbackIncomplete(failed), &mut wb, &mut store);
+        let err = BackupError::RollbackIncomplete(failed);
+        wb.block_failed_restore(&mut store, &err);
         assert_eq!(
             err,
             BackupError::RollbackIncomplete(vec!["locations.json", "keymap.json"])

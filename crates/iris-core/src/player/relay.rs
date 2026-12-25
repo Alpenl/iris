@@ -501,10 +501,15 @@ impl Service {
                 return;
             };
             let mut committed = false;
-            if let Err(err) = service.serve(&mut socket, &mut committed)
-                && !committed
-            {
-                write_error_response(&mut socket, err);
+            match service.serve(&mut socket, &mut committed) {
+                Ok(()) => {
+                    // Signal EOF after queued bytes, before releasing the worker’s
+                    // socket handles. On Windows a slow loopback reader can otherwise
+                    // see a reset after the final chunk instead of a clean EOF.
+                    let _ = socket.shutdown(std::net::Shutdown::Write);
+                }
+                Err(err) if !committed => write_error_response(&mut socket, err),
+                Err(_) => {}
             }
         }) {
             Ok(handle) => Some(handle),

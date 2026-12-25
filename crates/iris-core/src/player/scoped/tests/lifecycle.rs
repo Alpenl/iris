@@ -1066,6 +1066,7 @@ fn open_scoped_rejects_oversized_chapters_and_preserves_valid_chapters_across_lo
     session.flush_deferred();
     assert!(session.enhancements.timeline_owner.is_none());
     assert!(session.state().chapters.is_empty());
+    assert_eq!(session.state().current_chapter, -1);
     session.shutdown();
 }
 

@@ -451,32 +451,69 @@ impl Inbox {
     }
 
     fn push(&self, notice: Notice) -> Result<(), ErrorCode> {
-        let should_wake = {
-            let mut state = self.lock();
-            if state.closed {
-                return Err(ErrorCode::Cancelled);
+        self.push_locked(self.lock(), notice)
+    }
+
+    fn finish_playback(
+        &self,
+        binding: &Binding,
+        generation: Generation,
+        ticket: &RequestTicket,
+        result: Result<Notice, ErrorCode>,
+    ) -> Result<(), ErrorCode> {
+        // Cancellation and plugin cleanup must see either the running job or
+        // its queued reply. An error notice does not retain the ticket.
+        let state = self.lock();
+        if state.closed || generation != state.generation || ticket.cancel.is_cancelled() {
+            return Ok(());
+        }
+        let (code, overflow) = match result {
+            _ if !binding.is_live() => (ErrorCode::Cancelled, false),
+            Ok(notice) if state.notices.len() < INBOX_NORMAL_LIMIT => {
+                return self.push_locked(state, notice);
             }
-            let lifecycle = notice.is_lifecycle();
-            let limit = if lifecycle {
-                INBOX_TOTAL_LIMIT
-            } else {
-                INBOX_NORMAL_LIMIT
-            };
-            if state.notices.len() >= limit {
-                if lifecycle {
-                    state.lifecycle_overflow = true;
-                }
-                return Err(ErrorCode::Backpressure);
-            }
-            state.notices.push_back(notice);
-            if state.wake_pending {
-                false
-            } else {
-                state.wake_pending = true;
-                true
-            }
+            // The prepared relay cannot fit. Use a reserved lifecycle slot for
+            // the request error and still signal the plugin's backpressure fault.
+            Ok(_) => (ErrorCode::Backpressure, true),
+            Err(code) => (code, false),
         };
-        if should_wake {
+        ticket.cancel.cancel();
+        self.push_locked(
+            state,
+            Notice::Error {
+                plugin: Some(binding.installed.plugin_id.clone()),
+                request: Some(ticket.id),
+                code,
+                message: None,
+            },
+        )?;
+        if overflow { Err(code) } else { Ok(()) }
+    }
+
+    fn push_locked(
+        &self,
+        mut state: MutexGuard<'_, InboxState>,
+        notice: Notice,
+    ) -> Result<(), ErrorCode> {
+        if state.closed {
+            return Err(ErrorCode::Cancelled);
+        }
+        let lifecycle = notice.is_lifecycle();
+        let limit = if lifecycle {
+            INBOX_TOTAL_LIMIT
+        } else {
+            INBOX_NORMAL_LIMIT
+        };
+        if state.notices.len() >= limit {
+            if lifecycle {
+                state.lifecycle_overflow = true;
+            }
+            return Err(ErrorCode::Backpressure);
+        }
+        state.notices.push_back(notice);
+        if !state.wake_pending {
+            state.wake_pending = true;
+            drop(state);
             let _ = self.wake.unbounded_send(());
         }
         Ok(())

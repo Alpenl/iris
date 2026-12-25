@@ -9,7 +9,10 @@ use iris_core::bookmarks::LocationStore;
 use iris_core::catalog::{PlayQueue, QueueItem};
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
-use iris_core::portable_import::PortableProfileFile;
+use iris_core::portable_import::{
+    PortableImportCandidate, PortableImportError, PortableImportReport, PortableProfileFile,
+    copy_portable_profile_in,
+};
 use iris_core::store::{
     AnnotationEdit, AnnotationSnapshot, ProgressFlush, ProgressFlushReceipt, QueueStore,
     QueueStoreError, Store,
@@ -514,8 +517,34 @@ impl CatalogController {
             .unwrap_or(false)
     }
 
-    /// Reloads imported bookmarks, media store (`records.tsv`, `recent.tsv`,
-    /// `annotations.json`), and queue store (`queue.json`) directly from `dir`.
+    /// Called synchronously under records.lock. No disk I/O or view refresh
+    /// until the importer releases the lock and broadcasts the store sync.
+    pub(crate) fn retire_imported_edits(&mut self, files: &[PortableProfileFile]) {
+        if files.contains(&PortableProfileFile::Records) {
+            self.store.retire_replaced_records();
+            self.jobs.flush.slot.clear();
+        }
+        if files.contains(&PortableProfileFile::Recent) {
+            self.store.observe_recent_clear();
+        }
+    }
+
+    pub(crate) fn copy_portable_profile(
+        &mut self,
+        candidate: &PortableImportCandidate,
+        blocked: &[&'static str],
+        retire_peer_edits: impl FnOnce(&[PortableProfileFile]),
+    ) -> Result<PortableImportReport, PortableImportError> {
+        let report =
+            copy_portable_profile_in(candidate, blocked, &mut self.store, retire_peer_edits)?;
+        if report.copied_files.contains(&PortableProfileFile::Records) {
+            self.jobs.flush.slot.clear();
+        }
+        Ok(report)
+    }
+
+    /// Reloads imported bookmarks and queue, and updates views of the media
+    /// data already adopted during the copy.
     pub(crate) fn reload_imported_stores(
         &mut self,
         dir: &Path,
@@ -543,10 +572,8 @@ impl CatalogController {
                     | PortableProfileFile::Annotations
             )
         }) {
-            self.jobs.flush.slot.clear();
-            let mut reloaded = Store::load_from_dir(dir);
-            reloaded.suppress_playback_progress(privacy_mode || self.current_media_private);
-            self.store = reloaded;
+            self.store
+                .suppress_playback_progress(privacy_mode || self.current_media_private);
             self.invalidate_photo_filter();
             if self.sync_favorites_from_store() {
                 self.cache.built_rows_key = None;

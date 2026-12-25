@@ -17,6 +17,7 @@ use super::{CURVE_POINTS, record_bucket, sparse_probe_count};
 const MAX_TOP_BOXES: usize = 128;
 const MAX_MOOV_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SAMPLE_READ_BYTES: usize = 64 * 1024;
+const PCM_WINDOW_FRAMES: usize = 512;
 
 enum Mp4AudioCodec {
     Pcm {
@@ -44,64 +45,55 @@ pub(super) fn scan_mp4_file(
     let stbl = find_selected_audio_stbl(&moov, audio_track_1based as usize)?;
     let codec = parse_audio_stsd(stbl.stsd)?;
     let chunk_offsets = parse_chunk_offsets(stbl.stco, stbl.co64)?;
-    if chunk_offsets.is_empty() {
-        return None;
-    }
-    let (default_size, sample_sizes) = parse_stsz(stbl.stsz)?;
-    let stsc = parse_stsc(stbl.stsc)?;
-    if stsc.is_empty() {
-        return None;
-    }
-
+    let sizes = parse_stsz(stbl.stsz)?;
+    let runs = parse_stsc(stbl.stsc, chunk_offsets.len(), sizes.count)?;
     let probes = if duration < 60. {
         (duration as usize * 2).clamp(32, 96)
     } else {
         sparse_probe_count(duration)
     }
-    .min(chunk_offsets.len());
+    .min(sizes.count);
 
     let mut energy = vec![(0_f64, 0_u64); CURVE_POINTS];
     let mut buf = Vec::with_capacity(MAX_SAMPLE_READ_BYTES);
     let mut hits = 0usize;
 
+    // A chunk may hold an entire track, or just a few frames interleaved
+    // with another track. Probe by sample and stay inside its owning chunk.
     for i in 0..probes {
         if cancel.is_cancelled() {
             return None;
         }
         let frac = (i as f64 + 0.5) / probes as f64;
-        let chunk_idx =
-            ((frac * chunk_offsets.len() as f64).floor() as usize).min(chunk_offsets.len() - 1);
-        let offset = chunk_offsets[chunk_idx];
-        if offset >= file_len {
-            continue;
-        }
-        let samples_in_chunk = samples_per_chunk_at(&stsc, (chunk_idx + 1) as u32);
-        let read_len = match &codec {
+        let sample = (frac * sizes.count as f64) as usize;
+        let run = &runs[runs.partition_point(|run| run.first_sample <= sample) - 1];
+        let relative = sample - run.first_sample;
+        let chunk = run.first_chunk + relative / run.samples_per_chunk;
+        let first = sample - relative % run.samples_per_chunk;
+        let (start, count) = match &codec {
             Mp4AudioCodec::Pcm { frame_bytes, .. } => {
-                let want = (samples_in_chunk as usize)
-                    .saturating_mul(*frame_bytes)
-                    .max(*frame_bytes * 256);
-                want.min(MAX_SAMPLE_READ_BYTES)
-            }
-            Mp4AudioCodec::Flac(_) | Mp4AudioCodec::Mp3 => {
-                if default_size > 0 {
-                    (default_size as usize).min(MAX_SAMPLE_READ_BYTES)
-                } else {
-                    let first_sample = first_sample_of_chunk(&stsc, chunk_idx as u32);
-                    sample_sizes
-                        .get(first_sample)
-                        .copied()
-                        .unwrap_or(8_192)
-                        .min(MAX_SAMPLE_READ_BYTES as u32) as usize
+                if sizes.default_size != *frame_bytes || *frame_bytes > MAX_SAMPLE_READ_BYTES {
+                    return None;
                 }
+                let frames = run
+                    .samples_per_chunk
+                    .min(PCM_WINDOW_FRAMES)
+                    .min(MAX_SAMPLE_READ_BYTES / *frame_bytes);
+                let start = sample
+                    .saturating_sub(frames / 2)
+                    .clamp(first, first + run.samples_per_chunk - frames);
+                (start, frames)
             }
+            Mp4AudioCodec::Flac(_) | Mp4AudioCodec::Mp3 => (sample, 1),
         };
-        let clamped = (read_len as u64).min(file_len - offset) as usize;
-        if clamped < 16 {
-            continue;
+        let offset = chunk_offsets[chunk].checked_add(sizes.offset(start) - sizes.offset(first))?;
+        let read_len = usize::try_from(sizes.offset(start + count) - sizes.offset(start)).ok()?;
+        if !(1..=MAX_SAMPLE_READ_BYTES).contains(&read_len)
+            || offset.checked_add(read_len as u64)? > file_len
+        {
+            return None;
         }
-        buf.clear();
-        buf.resize(clamped, 0);
+        buf.resize(read_len, 0);
         file.seek(SeekFrom::Start(offset)).ok()?;
         file.read_exact(&mut buf).ok()?;
 
@@ -297,63 +289,82 @@ fn parse_chunk_offsets(stco: Option<&[u8]>, co64: Option<&[u8]>) -> Option<Vec<u
     None
 }
 
-fn parse_stsz(stsz: &[u8]) -> Option<(u32, Vec<u32>)> {
-    let default_size = u32::from_be_bytes(stsz.get(4..8)?.try_into().ok()?);
-    let count = u32::from_be_bytes(stsz.get(8..12)?.try_into().ok()?) as usize;
-    if default_size != 0 {
-        return Some((default_size, Vec::new()));
+struct SampleSizes {
+    count: usize,
+    default_size: usize,
+    // Cumulative bytes for variable-size packets. No table for fixed-size PCM.
+    offsets: Vec<u64>,
+}
+
+impl SampleSizes {
+    fn offset(&self, sample: usize) -> u64 {
+        if self.default_size == 0 {
+            self.offsets[sample]
+        } else {
+            sample as u64 * self.default_size as u64
+        }
     }
-    let body = stsz.get(12..12 + count.checked_mul(4)?)?;
-    Some((
-        0,
-        body.as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_be_bytes(*c))
-            .collect(),
-    ))
+}
+
+fn parse_stsz(stsz: &[u8]) -> Option<SampleSizes> {
+    let default_size = u32::from_be_bytes(stsz.get(4..8)?.try_into().ok()?) as usize;
+    let count = u32::from_be_bytes(stsz.get(8..12)?.try_into().ok()?) as usize;
+    let mut offsets = Vec::new();
+    if default_size == 0 {
+        let body = stsz.get(12..)?.get(..count.checked_mul(4)?)?;
+        offsets.reserve(count + 1);
+        offsets.push(0);
+        for size in body.as_chunks::<4>().0 {
+            offsets.push(offsets.last()? + u64::from(u32::from_be_bytes(*size)));
+        }
+    }
+    Some(SampleSizes {
+        count,
+        default_size,
+        offsets,
+    })
 }
 
 struct StscEntry {
-    first_chunk: u32,
-    samples_per_chunk: u32,
+    first_chunk: usize,
+    first_sample: usize,
+    samples_per_chunk: usize,
 }
 
-fn parse_stsc(stsc: &[u8]) -> Option<Vec<StscEntry>> {
+fn parse_stsc(stsc: &[u8], chunks: usize, samples: usize) -> Option<Vec<StscEntry>> {
     let count = u32::from_be_bytes(stsc.get(4..8)?.try_into().ok()?) as usize;
-    let body = stsc.get(8..8 + count.checked_mul(12)?)?;
-    Some(
-        body.as_chunks::<12>()
-            .0
-            .iter()
-            .map(|c| StscEntry {
-                first_chunk: u32::from_be_bytes([c[0], c[1], c[2], c[3]]),
-                samples_per_chunk: u32::from_be_bytes([c[4], c[5], c[6], c[7]]),
-            })
-            .collect(),
-    )
-}
-
-fn samples_per_chunk_at(stsc: &[StscEntry], chunk_1based: u32) -> u32 {
-    let idx = stsc.partition_point(|e| e.first_chunk <= chunk_1based);
-    stsc.get(idx.saturating_sub(1))
-        .map_or(1, |e| e.samples_per_chunk.max(1))
-}
-
-fn first_sample_of_chunk(stsc: &[StscEntry], chunk_0based: u32) -> usize {
-    let target_1based = chunk_0based + 1;
-    let mut sample = 0usize;
-    for (i, entry) in stsc.iter().enumerate() {
-        if entry.first_chunk >= target_1based {
-            break;
+    let body = stsc.get(8..)?.get(..count.checked_mul(12)?)?;
+    let entries = body.as_chunks::<12>().0;
+    let mut runs = Vec::with_capacity(count);
+    let mut first_sample = 0usize;
+    for (i, entry) in entries.iter().enumerate() {
+        let first_chunk =
+            (u32::from_be_bytes(entry[..4].try_into().ok()?) as usize).checked_sub(1)?;
+        let samples_per_chunk = u32::from_be_bytes(entry[4..8].try_into().ok()?) as usize;
+        let next = match entries.get(i + 1) {
+            Some(next) => {
+                (u32::from_be_bytes(next[..4].try_into().ok()?) as usize).checked_sub(1)?
+            }
+            None => chunks,
+        };
+        // Only the first sample description was decoded from stsd.
+        if (i == 0 && first_chunk != 0)
+            || next <= first_chunk
+            || next > chunks
+            || samples_per_chunk == 0
+            || entry[8..] != 1u32.to_be_bytes()
+        {
+            return None;
         }
-        let next_start = stsc
-            .get(i + 1)
-            .map_or(target_1based, |n| n.first_chunk.min(target_1based));
-        let chunks = next_start.saturating_sub(entry.first_chunk) as usize;
-        sample = sample.saturating_add(chunks.saturating_mul(entry.samples_per_chunk as usize));
+        runs.push(StscEntry {
+            first_chunk,
+            first_sample,
+            samples_per_chunk,
+        });
+        first_sample =
+            first_sample.checked_add((next - first_chunk).checked_mul(samples_per_chunk)?)?;
     }
-    sample
+    (samples > 0 && first_sample == samples).then_some(runs)
 }
 
 fn find_child<'a>(parent: &'a [u8], target: &[u8; 4]) -> Option<&'a [u8]> {
@@ -401,5 +412,82 @@ impl<'a> Iterator for BoxIter<'a> {
         let body = &self.data[body_start..end];
         self.pos = end;
         Some((kind, body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn atom(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut bytes = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        bytes.extend_from_slice(kind);
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    fn words(values: &[u32]) -> Vec<u8> {
+        values.iter().flat_map(|n| n.to_be_bytes()).collect()
+    }
+
+    fn pcm_track(chunks: &[(u32, u32)]) -> Vec<u8> {
+        let mut entry = vec![0; 28];
+        entry[17] = 1; // mono
+        entry[19] = 16;
+        let stsd = atom(b"stsd", &[words(&[0, 1]), atom(b"sowt", &entry)].concat());
+        let mut stsc = words(&[0, chunks.len() as u32]);
+        let mut stco = stsc.clone();
+        let mut samples = 0;
+        for (index, &(offset, frames)) in chunks.iter().enumerate() {
+            stsc.extend(words(&[index as u32 + 1, frames, 1]));
+            stco.extend(offset.to_be_bytes());
+            samples += frames;
+        }
+        let stsz = atom(b"stsz", &words(&[0, 2, samples]));
+        let stbl = atom(
+            b"stbl",
+            &[stsd, atom(b"stsc", &stsc), atom(b"stco", &stco), stsz].concat(),
+        );
+        let hdlr = atom(b"hdlr", b"\0\0\0\0\0\0\0\0soun");
+        let mdia = atom(b"mdia", &[hdlr, atom(b"minf", &stbl)].concat());
+        atom(b"trak", &mdia)
+    }
+
+    #[test]
+    fn mov_pcm_probes_isolate_interleaved_tracks_and_follow_single_chunk_levels() {
+        let mut bytes = atom(b"ftyp", b"qt  ");
+        let first = bytes.len() as u32 + 8;
+        let mut mdat = vec![0; 128 * 2];
+        let second = first + mdat.len() as u32;
+        for level in [3_000i16, 12_000] {
+            mdat.extend(level.to_le_bytes().repeat(16_384));
+        }
+        let last = first + mdat.len() as u32;
+        mdat.extend([0; 64 * 2]);
+        bytes.extend(atom(b"mdat", &mdat));
+        let silent = pcm_track(&[(first, 128), (last, 64)]);
+        let stepped = pcm_track(&[(second, 32_768)]);
+        bytes.extend(atom(b"moov", &[silent, stepped].concat()));
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&bytes).unwrap();
+        let cancel = CancelToken::default();
+        let mut scan =
+            |track| scan_mp4_file(&mut file, bytes.len() as u64, track, 8., &cancel).unwrap();
+        let silent = scan(1);
+        assert!(silent.iter().all(|&(sum, _)| sum == 0.));
+        let stepped = scan(2);
+        let levels: Vec<_> = stepped.iter().filter(|(_, count)| *count > 0).collect();
+        assert!(levels.len() >= 2);
+        assert!((levels.last().unwrap().0 / levels[0].0 - 16.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mov_rejects_inconsistent_chunk_runs_and_indexes_variable_packets() {
+        let sizes = parse_stsz(&words(&[0, 0, 3, 43, 51, 17])).unwrap();
+        assert_eq!(sizes.offset(3) - sizes.offset(1), 68);
+        assert!(parse_stsc(&words(&[0, 1, 1, 2, 1]), 2, sizes.count).is_none());
+        assert!(parse_stsc(&words(&[0, 1, 1, 3, 2]), 1, sizes.count).is_none());
+        assert!(parse_stsc(&words(&[0, 1, 2, 3, 1]), 2, sizes.count).is_none());
     }
 }

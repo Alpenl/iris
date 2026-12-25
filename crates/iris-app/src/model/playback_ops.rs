@@ -38,17 +38,34 @@ impl<S> AppModel<S> {
         WorkbenchDomainChanges::changed()
     }
 
-    pub fn set_screenshot_dir(&mut self, dir: &str) -> WorkbenchDomainChanges {
-        let mut clean = String::new();
-        for ch in dir.trim().chars().filter(|c| !c.is_control()) {
-            if clean.len() + ch.len_utf8() > 1024 {
-                break;
-            }
-            clean.push(ch);
+    pub fn set_screenshot_dir(
+        &mut self,
+        dir: &str,
+    ) -> Result<WorkbenchDomainChanges, &'static str> {
+        if !Settings::valid_screenshot_dir(dir) {
+            return Err(self.active_locale.pick(
+                "无法原样保存此路径，请选择其他目录",
+                "This path cannot be saved exactly. Choose a different folder.",
+            ));
         }
-        self.workbench.settings.screenshot_dir = clean;
-        self.workbench.save_settings();
-        WorkbenchDomainChanges::changed()
+        // Do not publish a new destination or leave it queued for a later retry
+        // unless the user's personal baseline can be saved.
+        let mut settings = self.workbench.settings.clone();
+        dir.clone_into(&mut settings.screenshot_dir);
+        let mut runtime = self.workbench.preset_rt.clone();
+        runtime.record_user_edit(&settings);
+        if runtime.is_settings_write_blocked() || runtime.settings_save_pending() {
+            if runtime.is_settings_write_blocked() {
+                self.workbench.preset_rt.block_settings_writes();
+            }
+            return Err(self.active_locale.pick(
+                "截图目录未更改，请检查设置文件",
+                "Screenshot folder unchanged. Check settings.conf.",
+            ));
+        }
+        self.workbench.settings = settings;
+        self.workbench.preset_rt = runtime;
+        Ok(WorkbenchDomainChanges::changed())
     }
 
     /// Returns `true` when deferred high-frequency global memory edits await a disk flush.
