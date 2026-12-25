@@ -2193,12 +2193,15 @@ def check_playback_desk(binary, examples):
             def metrics():
                 return json.loads(reply(session, "workbench-playback"))
 
-            def press(name, index=0):
+            def button_bounds(name, index=0):
                 def bounds():
                     hits = [b["bounds"] for b in document()["buttons"]
                             if b["id"] == name and b["bounds"] and not b["disabled"]]
                     return hits[index] if len(hits) > index else None
-                click(session, wait(bounds, bool, f"visible playback button {name}"))
+                return wait(bounds, bool, f"visible playback button {name}")
+
+            def press(name, index=0):
+                click(session, button_bounds(name, index))
 
             analysis = {}
             fixture = os.environ.get("IRIS_AUDIO_PROBE_FIXTURE")
@@ -2256,6 +2259,13 @@ def check_playback_desk(binary, examples):
             view("sources")
             press("source")
             view("catalog")
+            # Both rows use the same template button. Releasing on a different
+            # entry must cancel the press even though the queue did not change.
+            first, second = button_bounds("add"), button_bounds("add", 1)
+            for action, rect in (("drag-start", first), ("drag-move", second), ("drag-end", second)):
+                x, y = rect["x"] + rect["w"] / 2, rect["y"] + rect["h"] / 2
+                reply(session, f"{action} {x:.1f} {y:.1f}")
+            check(metrics()["queued"] == 0, "cross-row release queued a different entry")
             press("select")
             view("selection")
             check(session.get_prop("mute") == "yes" and number(session, "volume") == 0,
@@ -2282,10 +2292,19 @@ def check_playback_desk(binary, examples):
             press("nav-course")
             view("course")
             wait(metrics, lambda v: v["translation"], "translation visible")
+            session.resize(620, 590)
+            view("course")
+            press("read-1")
+            button_bounds("segments-back")
             press("hide-translation")
             wait(metrics, lambda v: not v["translation"], "translation hidden")
             press("show-translation")
             wait(metrics, lambda v: v["translation"], "translation restored")
+            press("segments-back")
+            button_bounds("segment-1")
+            check(metrics()["seeks"] == initial["seeks"], "reading a segment caused a seek")
+            session.resize(920, 660)
+            view("course")
             press("segment-1")
             landed = wait(metrics, lambda v: v["active"] == 1, "re-anchor to confirmed native position")
             check(landed["seeks"] == initial["seeks"] + 1, "segment activated more than once")

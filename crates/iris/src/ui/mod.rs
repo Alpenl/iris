@@ -759,27 +759,20 @@ impl WindowShell {
                     .update(cx, |this, cx| {
                         let wb_before = this.app.active_custom_workbench().is_some().then(|| {
                             let view = this.playback_view();
-                            let st = view.state();
-                            let sec = if st.time_pos.is_finite() {
-                                st.time_pos.max(0.0).floor() as i64
-                            } else {
-                                -1
-                            };
-                            (sec, view.current_sub_text().map(str::to_owned))
+                            (
+                                view.state().time_pos,
+                                view.current_sub_text().map(str::to_owned),
+                            )
                         });
                         this.on_events(batch, cx);
-                        if let Some((prev_sec, prev_sub)) = wb_before
+                        if let Some((position, prev_sub)) = wb_before
                             && this.app.active_custom_workbench().is_some()
                         {
                             let view = this.playback_view();
-                            let st = view.state();
-                            let cur_sec = if st.time_pos.is_finite() {
-                                st.time_pos.max(0.0).floor() as i64
-                            } else {
-                                -1
-                            };
                             let sub_changed = view.current_sub_text() != prev_sub.as_deref();
-                            if cur_sec != prev_sec || sub_changed {
+                            if sub_changed
+                                || this.workbench_ui.position_changed(position, view.state())
+                            {
                                 this.notify_ui(cx);
                             }
                         }
@@ -981,7 +974,7 @@ impl WindowShell {
             MediaKey::Prev => MediaKeyInput::Prev,
             MediaKey::Seek(seconds) => MediaKeyInput::Seek(seconds),
         };
-        match self.app.playback_mut().handle_media_key(input) {
+        match self.app.handle_media_key(input) {
             MediaKeyOutcome::Ignored
             | MediaKeyOutcome::Executed {
                 claimed_playback: false,

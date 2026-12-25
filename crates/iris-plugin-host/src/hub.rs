@@ -410,6 +410,8 @@ impl InboxState {
 
 struct Inbox {
     id: Id,
+    // Runtime-generated events and UI requests share the same window revision.
+    queue_revision: Arc<std::sync::atomic::AtomicU64>,
     state: Mutex<InboxState>,
     wake: UnboundedSender<()>,
     _lease: Reservation,
@@ -504,6 +506,7 @@ enum Command {
         generation: Generation,
     },
     Send {
+        queue_revision: u64,
         window: Id,
         plugin: String,
         event: Box<HostEvent<serde_json::Value>>,
@@ -702,6 +705,7 @@ impl Hub {
         let (wake, rx) = unbounded();
         let inbox = Arc::new(Inbox {
             id,
+            queue_revision: Default::default(),
             state: Mutex::new(InboxState {
                 media_triggers: BTreeMap::new(),
                 generation,

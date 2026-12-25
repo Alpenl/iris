@@ -134,6 +134,7 @@ fn operation_cancellation_cannot_cross_window_scope() {
         },
     );
     let mut bridge = Bridge {
+        queue_revision: None,
         shared: shared.clone(),
         io: IoPool::new().unwrap(),
         generation: Generation::default(),
@@ -676,6 +677,7 @@ fn control_http_survives_media_advance_and_cancels_on_context_or_request_cancel(
     shared.open_window(Id(1), gen0).unwrap();
 
     let mut bridge = Bridge {
+        queue_revision: Some(41),
         shared: shared.clone(),
         io: IoPool::new().unwrap(),
         generation: gen0,
@@ -686,6 +688,7 @@ fn control_http_survives_media_advance_and_cancels_on_context_or_request_cancel(
     let sync_op = bridge
         .submit(sample_http.clone(), &BTreeMap::new())
         .unwrap();
+    bridge.on_event(gen0, None, Some(42));
 
     let resolve_cancel = HttpCancel::default();
     bridge.on_request(Some(resolve_cancel.clone()));
@@ -726,6 +729,7 @@ fn control_http_survives_media_advance_and_cancels_on_context_or_request_cancel(
                 operation,
                 window: Some(Id(1)),
                 context_scoped: true,
+                queue_revision: Some(41),
                 result: Ok(_),
                 ..
             }) if operation == sync_op => {
@@ -739,7 +743,7 @@ fn control_http_survives_media_advance_and_cancels_on_context_or_request_cancel(
     assert!(saw_sync_completion);
 
     // Context advance cancels in-flight Control HTTP cleanly.
-    bridge.on_event(gen_next_media, None);
+    bridge.on_event(gen_next_media, None, None);
     let _ctx_op = bridge.submit(sample_http, &BTreeMap::new()).unwrap();
     shared.advance_window(Id(1), gen_next_context).unwrap();
     let (ctx_ctx, ctx_done) = captured.lock().unwrap().pop().unwrap();
@@ -821,6 +825,7 @@ fn mailbox_next_holds_context_completion_until_advance_window_becomes_ready() {
     shared.open_window(Id(1), gen0).unwrap();
 
     let mut bridge = Bridge {
+        queue_revision: None,
         shared: shared.clone(),
         io: IoPool::new().unwrap(),
         generation: gen0,

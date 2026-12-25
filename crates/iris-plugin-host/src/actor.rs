@@ -109,6 +109,7 @@ pub(crate) enum Status {
 }
 
 pub(crate) struct Update {
+    pub queue_revision: Option<u64>,
     pub commands: Vec<HostCommand>,
     pub blobs: BTreeMap<Id, DetachedBlob>,
     pub generation: Generation,
@@ -195,6 +196,7 @@ impl Actor {
             &format!("{:?}", config.role),
             move || {
                 let bridge = Bridge {
+                    queue_revision: None,
                     shared: thread_shared.clone(),
                     io: config.io,
                     generation: config.generation,
@@ -590,7 +592,13 @@ fn run(
         {
             continue;
         }
-        instance.begin_event(generation, read);
+        let queue_revision = match &message {
+            Message::Event { queue_revision, .. } | Message::Completed { queue_revision, .. } => {
+                *queue_revision
+            }
+            _ => None,
+        };
+        instance.begin_event(generation, read, queue_revision);
         let initialization = matches!(
             &message,
             Message::Event {
@@ -782,6 +790,7 @@ fn run(
                     &[(Resource::HostBytes, (MESSAGE_LIMIT * 32) as u64)],
                 )?;
                 let update = Update {
+                    queue_revision,
                     commands: ok,
                     blobs,
                     generation,
@@ -796,6 +805,14 @@ fn run(
             }
             Reply::Error { error } => {
                 let code = ErrorCode::from_i32(error.code).unwrap_or(ErrorCode::Internal);
+                // A demuxer may abandon a range while the guest is still filling it.
+                // An expired read's reply is local to that request. Terminating the
+                // stream actor here would also cancel the replacement range.
+                if matches!(code, ErrorCode::StaleHandle | ErrorCode::Cancelled)
+                    && read.is_some_and(|id| !shared.has_read(id))
+                {
+                    continue;
+                }
                 let detail = if error.message.trim().is_empty() {
                     format!("Plugin returned error ({code:?})")
                 } else {

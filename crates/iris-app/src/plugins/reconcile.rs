@@ -140,10 +140,23 @@ impl PluginController {
 
     /// Advances the seek generation on `WindowSession` without advancing media generation
     /// (preserving active full-track subtitle translation grants across ordinary seeks).
-    pub fn notify_seek_advanced(&mut self) {
-        if !self.safe_mode {
-            let _ = self.window.advance_seek();
+    /// Returns whether the new position superseded a pending variant change.
+    pub fn notify_seek_advanced(&mut self) -> bool {
+        !self.safe_mode && self.window.advance_seek().is_ok() && self.cancel_pending_variant()
+    }
+
+    pub(super) fn cancel_pending_variant(&mut self) -> bool {
+        // Supersede a timeout on the live stream, but keep the frozen start
+        // if a decoder failed after that stream was already released.
+        if self
+            .stream
+            .retry
+            .as_ref()
+            .is_some_and(|r| r.intent.awaiting_handoff())
+        {
+            self.stream.retry = None;
         }
+        self.awaiting_variant_handoff() && self.cancel_resolve_load()
     }
 
     /// Synchronizes plugin stream ownership after a non-plugin or plugin media open finishes.
@@ -201,10 +214,12 @@ impl PluginController {
         {
             out.merge(self.close_browse(active_source));
         }
-        if self.stream.retry.as_ref().is_some_and(|request| {
-            pid.is_none_or(|id| id == request.plugin_id)
-                && sid.is_none_or(|id| id == request.source_id)
-        }) {
+        if self
+            .stream
+            .retry
+            .as_ref()
+            .is_some_and(|request| request.uses_source(pid, sid))
+        {
             self.stream.retry = None;
             out.domain.playback_changed = true;
         }
@@ -295,16 +310,30 @@ impl PluginController {
     /// consent prompts. On `WindowSession::advance_media` failure while media remains loaded,
     /// preserves `subtitle_track_revisions` so subtitle translation does not hit `StaleHandle`.
     pub fn advance_media<P: SessionPort>(&mut self, player: &mut P) -> (bool, PluginBatchOutcome) {
+        let released = self.release_scoped_player(player);
+        let (advanced, mut out) = self.advance_media_epoch(player);
+        out.domain.playback_changed |= released;
+        (advanced, out)
+    }
+
+    pub(super) fn release_scoped_player(&mut self, player: &mut impl SessionPort) -> bool {
+        if !player.has_scoped_stream() {
+            return false;
+        }
+        player.release_scoped();
+        self.stream.scoped_released = true;
+        true
+    }
+
+    pub(super) fn advance_media_epoch(
+        &mut self,
+        player: &impl SessionPort,
+    ) -> (bool, PluginBatchOutcome) {
         self.stream.opening = None;
         self.stream.retry = None;
         self.annotations.media_changed();
         self.clear_last_state_snapshot();
         let mut out = PluginBatchOutcome::default();
-        if player.has_scoped_stream() {
-            player.release_scoped();
-            self.stream.scoped_released = true;
-            out.domain.playback_changed = true;
-        }
         self.stream.stream_plugin = None;
         if self.stream.active_stream_meta.take().is_some() {
             out.domain.stream_meta_cleared = true;
@@ -382,7 +411,12 @@ impl PluginController {
         }
         out.effects.push(PluginSideEffect::ClearAllGlyphs);
         out.effects.push(PluginSideEffect::ClearOverlayWake);
-        if let Some(report) = self.window.advance_overlay_seek() {
+        let before = self.window.generation();
+        let report = self.window.advance_overlay_seek();
+        if self.window.generation() != before && self.cancel_pending_variant() {
+            out.effects.push(PluginSideEffect::MediaLoadCancelled);
+        }
+        if let Some(report) = report {
             out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
         }
         out

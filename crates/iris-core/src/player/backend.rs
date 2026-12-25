@@ -25,6 +25,10 @@ pub(in crate::player) use pump::HLS_PROBE_TEST_LOCK;
 pub(super) use pump::{EventPump, active_playlist_entry_id, spawn_event_pump};
 use pump::{HOOK_LOAD, HOOK_PRELOADED, prop};
 
+// Dynamic property subscriptions below audio::OBSERVER_BASE are reserved for
+// one playloop observation per accepted frame/subtitle step.
+pub(super) const STEP_OBSERVER_BASE: u64 = 1 << 62;
+
 pub(in crate::player) fn disable_hls_policy(mpv: &Mpv) -> Result<()> {
     references::disable_hls(mpv)
 }
@@ -969,8 +973,6 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use iris_mpv::Mpv;
-
     use crate::library::Kind;
     use crate::player::machine::{MediaIdentity, OpeningTransport};
     use crate::player::{Command, MonitorLutFilter, Session};
@@ -1144,54 +1146,134 @@ mod tests {
     }
 
     #[test]
-    fn subtitle_cue_commands_seek_between_cues_while_paused() {
-        let mut session = Session::new().unwrap();
-        session.mpv.set_property_string("vo", "null").unwrap();
-        // Six seconds of 2x2 YUV420 video. ASCII samples keep the memory URL NUL-free.
-        let video = format!(
-            "memory://YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
-            "FRAME\nxxxxxx".repeat(60)
-        );
-        let subs = concat!(
-            "memory://1\n00:00:01,000 --> 00:00:02,000\nFirst\n\n",
-            "2\n00:00:04,000 --> 00:00:05,000\nSecond\n"
-        );
+    fn frame_and_subtitle_steps_confirm_real_landings_and_empty_cues() {
+        use crate::player::{SeekStatus, TransportEffect};
+        let dir = crate::test_util::TestDir::new("step-landing");
+        let path = dir.join("steps.y4m");
+        std::fs::write(
+            &path,
+            format!(
+                "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
+                "FRAME\nxxxxxx".repeat(60)
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            path.with_extension("srt"),
+            concat!(
+                "1\n00:00:01,000 --> 00:00:02,000\nFirst\n\n",
+                "2\n00:00:04,000 --> 00:00:05,000\nSecond\n"
+            ),
+        )
+        .unwrap();
+        let mut session = Session::new_headless(true).unwrap();
+        let mut events = session.events().unwrap();
         session
-            .mpv
-            .loadfile_with_options(
-                &video,
-                "replace",
-                &[
-                    ("pause", "yes"),
-                    ("start", "1.1"),
-                    ("sub-files-append", subs),
-                ],
-            )
+            .load(&path, Some(Kind::Video), None, 1.1, true)
             .unwrap();
-
-        let wait_for_cue = |mpv: &Mpv, text: &str, start: f64| {
+        let mut settle = |session: &mut Session, text: &str, target: f64| {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                let position = mpv.get_property_f64("time-pos").ok();
-                let subtitle = mpv.get_property_string("sub-text").ok();
-                if position.is_some_and(|pos| (pos - start).abs() <= 0.2)
-                    && subtitle.as_deref() == Some(text)
+                if let Ok(update) = events.try_recv() {
+                    session.apply_update(&update);
+                    session.flush_deferred();
+                    let state = session.state();
+                    if session.is_loaded()
+                        && state.paused
+                        && state.seek_status == SeekStatus::Settled
+                        && state.current_sub_text.as_deref() == Some(text)
+                    {
+                        assert!((state.time_pos - target).abs() < 0.01, "{state:?}");
+                        assert_eq!(session.mpv.get_property_string("pause").unwrap(), "yes");
+                        return;
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "expected {text} at {target}s, got {:?}",
+                    session.state()
+                );
+            }
+        };
+        settle(&mut session, "First", 1.1);
+        session.execute(Command::SeekAbsolute(1.1)).unwrap();
+        for step in [Command::SubSeekNext, Command::FrameBackStep] {
+            assert_eq!(session.execute(step).unwrap(), TransportEffect::None);
+        }
+        settle(&mut session, "First", 1.1);
+        for (command, cue, time) in [
+            (Command::SubSeekPrev, "First", 1.1),
+            (Command::FrameStep, "First", 1.2),
+            (Command::FrameBackStep, "First", 1.1),
+            (Command::SubSeekNext, "Second", 4.1),
+            (Command::SubSeekNext, "Second", 4.1),
+            (Command::SubSeekPrev, "First", 1.1),
+        ] {
+            assert_eq!(session.execute(command).unwrap(), TransportEffect::Step);
+            assert!(session.state().seek_status.is_step());
+            assert_eq!(
+                session.execute(Command::SubSeekNext).unwrap(),
+                TransportEffect::None
+            );
+            settle(&mut session, cue, time);
+        }
+        // Seeking takes over the position and preserves the pending pause.
+        session.execute(Command::FrameStep).unwrap();
+        session.execute(Command::SeekAbsolute(4.3)).unwrap();
+        settle(&mut session, "Second", 4.3);
+        // An explicit resume cancels mpv's pending automatic frame pause.
+        session.execute(Command::FrameStep).unwrap();
+        session.execute(Command::SetPaused(false)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            while let Ok(update) = events.try_recv() {
+                session.apply_update(&update);
+            }
+            let state = session.state();
+            if state.seek_status == SeekStatus::Settled && !state.paused && state.time_pos > 4.6 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "resume did not take over: {state:?}"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        // At EOF it must still be possible to go back to the previous frame.
+        session.execute(Command::SeekAbsolute(5.9)).unwrap();
+        for expected_end in [true, false] {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                while let Ok(update) = events.try_recv() {
+                    session.apply_update(&update);
+                }
+                let state = session.state();
+                if state.ended == expected_end
+                    && state.paused
+                    && state.seek_status == SeekStatus::Settled
                 {
                     break;
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "expected {text} at {start}s, got {subtitle:?} at {position:?}"
+                    "EOF transition did not settle: {state:?}"
                 );
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(2));
             }
-        };
-        wait_for_cue(&session.mpv, "First", 1.0);
-        session.execute(Command::SubSeekNext).unwrap();
-        wait_for_cue(&session.mpv, "Second", 4.0);
-        session.execute(Command::SubSeekPrev).unwrap();
-        wait_for_cue(&session.mpv, "First", 1.0);
-        assert_eq!(session.mpv.get_property_string("pause").unwrap(), "yes");
+            if expected_end {
+                assert_eq!(
+                    session.execute(Command::FrameStep).unwrap(),
+                    TransportEffect::None
+                );
+                assert_eq!(
+                    session.execute(Command::FrameBackStep).unwrap(),
+                    TransportEffect::Step
+                );
+            }
+        }
+        assert!(session.state().time_pos < 5.9);
         session.shutdown();
     }
 
@@ -1240,6 +1322,10 @@ mod tests {
     /// track, a chapter, and two zlib-compressed (`ContentCompAlgo=0`) embedded
     /// subtitle tracks (`S_TEXT/UTF8` and `S_TEXT/ASS`).
     pub(super) fn build_zlib_subtitle_mkv(utf8_cue: &str, ass_cue: &str) -> Vec<u8> {
+        chapter_fixture(utf8_cue, ass_cue, 1)
+    }
+
+    fn chapter_fixture(utf8_cue: &str, ass_cue: &str, count: u64) -> Vec<u8> {
         let mut ebml_body = Vec::new();
         ebml_body.extend_from_slice(&ebml_uint(&[0x42, 0x86], 1));
         ebml_body.extend_from_slice(&ebml_uint(&[0x42, 0xF7], 1));
@@ -1313,14 +1399,14 @@ mod tests {
         tracks_body.extend_from_slice(&ass_sub_track);
         let tracks = ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &tracks_body);
 
-        let mut chap_atom = Vec::new();
-        chap_atom.extend_from_slice(&ebml_uint(&[0x73, 0xC4], 1));
-        chap_atom.extend_from_slice(&ebml_uint(&[0x91], 0));
-        chap_atom.extend_from_slice(&ebml_elem(&[0x80], &ebml_str(&[0x85], "Opening")));
-        let chapters = ebml_elem(
-            &[0x10, 0x43, 0xA7, 0x70],
-            &ebml_elem(&[0x45, 0xB9], &ebml_elem(&[0xB6], &chap_atom)),
-        );
+        let mut atoms = Vec::new();
+        for index in 0..count {
+            let mut atom = ebml_uint(&[0x73, 0xC4], index + 1);
+            atom.extend_from_slice(&ebml_uint(&[0x91], index * 1_000_000_000));
+            atom.extend_from_slice(&ebml_elem(&[0x80], &ebml_str(&[0x85], "Opening")));
+            atoms.extend_from_slice(&ebml_elem(&[0xB6], &atom));
+        }
+        let chapters = ebml_elem(&[0x10, 0x43, 0xA7, 0x70], &ebml_elem(&[0x45, 0xB9], &atoms));
 
         let simple_block = |track_num: u8, rel_ts: i16, data: &[u8]| {
             let mut payload = Vec::with_capacity(4 + data.len());
@@ -1400,6 +1486,141 @@ mod tests {
         let opaque_url = url::Url::parse("https://cdn.example.com/stream/42").unwrap();
         assert!(super::is_matroska_remote(&opaque_url, "Episode 01.MKV"));
         assert!(!super::is_matroska_remote(&opaque_url, "Episode 01.mp4"));
+    }
+
+    #[test]
+    fn consecutive_chapter_selections_keep_the_last_real_target_on_audio() {
+        use crate::player::{SeekStatus, TransportEffect};
+        let dir = crate::test_util::TestDir::new("chapter-target");
+        for count in [2, 3] {
+            let path = dir.join(format!("chapters-{count}.mka"));
+            std::fs::write(&path, chapter_fixture("one", "two", count)).unwrap();
+            let mut session = Session::new_headless(true).unwrap();
+            let mut events = session.events().unwrap();
+            // Sources without an explicit kind default to video. Frame commands
+            // must also check that a video output was actually negotiated.
+            session
+                .load(&path, Some(Kind::Video), None, 0., true)
+                .unwrap();
+            let mut settle = |session: &mut Session, target: i64| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    while let Ok(update) = events.try_recv() {
+                        session.apply_update(&update);
+                    }
+                    session.flush_deferred();
+                    let state = session.state();
+                    if session.is_loaded()
+                        && state.paused
+                        && state.chapters.len() as u64 == count
+                        && state.current_chapter == target
+                        && state.seek_status == SeekStatus::Settled
+                        && state.chapter_target.is_none()
+                        && (state.time_pos - target as f64).abs() < 0.01
+                    {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "{state:?}");
+                    thread::sleep(Duration::from_millis(2));
+                }
+            };
+            settle(&mut session, 0);
+            assert_eq!(
+                session.execute(Command::FrameStep).unwrap(),
+                TransportEffect::None
+            );
+            assert_eq!(
+                session.execute(Command::NextChapter).unwrap(),
+                TransportEffect::Seek
+            );
+            // Do not consume the first notification before the next key.
+            assert_eq!(
+                session.execute(Command::NextChapter).unwrap(),
+                if count == 2 {
+                    TransportEffect::None
+                } else {
+                    TransportEffect::Seek
+                }
+            );
+            settle(&mut session, count as i64 - 1);
+            assert_eq!(
+                session.execute(Command::NextChapter).unwrap(),
+                TransportEffect::None
+            );
+            session.shutdown();
+        }
+    }
+
+    #[test]
+    fn paused_same_position_seeks_confirm_even_when_mpv_coalesces_the_clock() {
+        use crate::player::{SeekStatus, SessionEvent, TransportEffect};
+
+        let dir = crate::test_util::TestDir::new("transport-replies");
+        let path = dir.join("chapters.mkv");
+        std::fs::write(&path, build_zlib_subtitle_mkv("First", "Second")).unwrap();
+        let mut session = Session::new_headless(true).unwrap();
+        let mut events = session.events().unwrap();
+        session
+            .load(&path, Some(Kind::Video), None, 0., true)
+            .unwrap();
+        let mut settle = |session: &mut Session| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                while let Ok(update) = events.try_recv() {
+                    session.apply_update(&update);
+                }
+                session.flush_deferred();
+                let state = session.state();
+                if session.is_loaded()
+                    && state.paused
+                    && state.current_chapter == 0
+                    && !state.chapters.is_empty()
+                    && state.seek_status == SeekStatus::Settled
+                    && state.pause_receipt.is_none()
+                {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "transport did not settle: {state:?}"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        settle(&mut session);
+        assert_eq!(session.state().chapters.len(), 1);
+        for command in [Command::NextChapter, Command::SelectChapter(1)] {
+            assert_eq!(session.execute(command).unwrap(), TransportEffect::None);
+            assert_eq!(session.state().seek_status, SeekStatus::Settled);
+        }
+        session.apply(&SessionEvent::Seekable(false));
+        assert!(session.execute(Command::SeekRelative(30.)).is_err());
+        assert!(session.execute(Command::SubSeekNext).is_err());
+        assert_eq!(session.state().seek_status, SeekStatus::Settled);
+        session.apply(&SessionEvent::Seekable(true));
+        // An empty subtitle step must block immediate handoff while queued,
+        // but mustn't wait for a Seek event that will never arrive.
+        session.execute(Command::SubSeekPrev).unwrap();
+        assert!(matches!(
+            session.state().seek_status,
+            SeekStatus::Stepping(_)
+        ));
+        settle(&mut session);
+        session.execute(Command::SetPaused(true)).unwrap();
+        assert!(session.state().pause_receipt.is_some());
+        for target in [1., 1., 2., 2.] {
+            assert_eq!(
+                session.execute(Command::SeekAbsolute(target)).unwrap(),
+                TransportEffect::Seek
+            );
+            assert!(matches!(
+                session.state().seek_status,
+                SeekStatus::Submitted(_)
+            ));
+            settle(&mut session);
+            assert!((session.state().time_pos - target).abs() < 0.01);
+        }
+        session.shutdown();
     }
 
     #[test]
@@ -1955,6 +2176,115 @@ mod tests {
         wav.extend_from_slice(&data_bytes.to_le_bytes());
         wav.resize(44 + data_bytes as usize, 0);
         wav
+    }
+
+    #[test]
+    fn a_delayed_pause_observation_cannot_override_a_replacement_entry() {
+        use crate::player::SessionEvent;
+
+        let dir = crate::test_util::TestDir::new("pause-handoff");
+        let path = dir.join("song.wav");
+        std::fs::write(&path, silent_wav(1)).unwrap();
+        let mut session = Session::new_headless(true).unwrap();
+        let mut events = session.events().unwrap();
+        let mut receive = || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(update) = events.try_recv() {
+                    return update;
+                }
+                assert!(Instant::now() < deadline, "expected player update");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        session
+            .load(&path, Some(Kind::Audio), None, 0., true)
+            .unwrap();
+        while !session.is_loaded() {
+            session.apply_update(&receive());
+        }
+        let old_entry = session.machine.source.entry_id().unwrap();
+        session.execute(Command::SetPaused(false)).unwrap();
+        let delayed = loop {
+            let update = receive();
+            if matches!(update.event, SessionEvent::Paused(false)) {
+                break update;
+            }
+            session.apply_update(&update);
+        };
+
+        // A paused handoff sets the global property before replacing the entry.
+        session.mpv.set_property_string("pause", "yes").unwrap();
+        session
+            .load(&path, Some(Kind::Audio), None, 0., true)
+            .unwrap();
+        let new_entry = session.machine.source.entry_id().unwrap();
+        assert_ne!(old_entry, new_entry);
+        assert_eq!(delayed.playlist_entry_id, Some(old_entry));
+        session.apply_update(&delayed);
+        assert!(session.state().paused);
+        session.apply_update(&crate::player::SessionUpdate {
+            playlist_entry_id: None,
+            event: SessionEvent::Paused(false),
+        });
+        assert!(session.state().paused);
+        let mut confirmed = false;
+        while !session.is_loaded() {
+            let update = receive();
+            confirmed |= update.playlist_entry_id == Some(new_entry)
+                && matches!(update.event, SessionEvent::Paused(true));
+            session.apply_update(&update);
+        }
+        assert!(confirmed && session.state().paused);
+        session.shutdown();
+    }
+
+    #[test]
+    fn buffering_suspends_analysis_and_track_commands_revoke_before_aid_arrives() {
+        use crate::player::{AudioAnalysisMode, SessionEvent};
+
+        let dir = crate::test_util::TestDir::new("audio-commands");
+        let path = dir.join("song.wav");
+        std::fs::write(&path, silent_wav(1)).unwrap();
+        let mut session = Session::new_headless(false).unwrap();
+        let mut events = session.events().unwrap();
+        session
+            .load(&path, Some(Kind::Audio), None, 0., true)
+            .unwrap();
+        let mode = AudioAnalysisMode::Levels;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !session.is_loaded()
+            || session.state().audio != "1"
+            || !session.state().audio_parameters.supports_analysis(mode)
+        {
+            while let Ok(update) = events.try_recv() {
+                session.apply_update(&update);
+            }
+            assert!(Instant::now() < deadline, "decoder not ready");
+            thread::sleep(Duration::from_millis(5));
+        }
+        session.set_audio_analysis_mode(mode);
+        assert!(session.machine.audio_filter.is_some());
+        session.apply(&SessionEvent::Buffering(true));
+        assert!(session.machine.audio_filter.is_none());
+        assert!(session.audio_analysis_frame().is_none());
+        session.apply(&SessionEvent::Buffering(false));
+        assert!(session.machine.audio_filter.is_some());
+
+        // Do not deliver any aid changes after dispatch; mpv may coalesce
+        // the entire round trip. Selecting the already-active track is inert.
+        for command in [Command::SelectAudio(None), Command::NextAudio] {
+            session.set_audio_analysis_mode(mode);
+            let revision = session.state().audio_track_revision;
+            session.execute(Command::SelectAudio(Some(1))).unwrap();
+            assert_eq!(session.analysis_mode, mode);
+            session.execute(command).unwrap();
+            session.execute(Command::SelectAudio(Some(1))).unwrap();
+            assert_ne!(session.state().audio_track_revision, revision);
+            assert_eq!(session.analysis_mode, AudioAnalysisMode::Off);
+            assert!(session.machine.audio_filter.is_none());
+        }
+        session.shutdown();
     }
 
     #[test]

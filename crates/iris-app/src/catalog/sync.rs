@@ -1143,6 +1143,7 @@ impl CatalogController {
                 self.photo_filter.matches(uri, &self.store)
             })?;
             return Some(StepAction::OpenMediaUri {
+                replay: None,
                 uri: next.uri.clone(),
                 title: Some(next.title.clone()),
             });
@@ -1157,6 +1158,7 @@ impl CatalogController {
                 None => self.step_from_excluded_photo(current, dir)?,
             };
             return Some(StepAction::OpenMediaUri {
+                replay: None,
                 uri: MediaUri::Local(photos[next].clone()),
                 title: None,
             });
@@ -1219,7 +1221,7 @@ impl CatalogController {
     ) -> (String, String) {
         if self.is_queue_active(current_uri) {
             let pos = current_uri
-                .and_then(|u| self.queue.position_of(u))
+                .and_then(|u| self.current_queue_index(u))
                 .map_or_else(|| "—".to_string(), |i| (i + 1).to_string());
             return (pos, self.queue.len().to_string());
         }

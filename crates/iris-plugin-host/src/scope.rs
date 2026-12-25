@@ -13,6 +13,7 @@ use std::{
 /// Single source of truth for generation monotonicity across hub, runtime,
 /// actor mailboxes, and timed overlays.
 pub(crate) trait GenerationExt {
+    fn next_media(self) -> Result<Generation, ErrorCode>;
     /// Returns `true` iff `next` strictly advances `self`:
     /// - `media` never decreases,
     /// - `context` never decreases (even across `media` bumps),
@@ -25,6 +26,18 @@ pub(crate) trait GenerationExt {
 }
 
 impl GenerationExt for Generation {
+    fn next_media(self) -> Result<Generation, ErrorCode> {
+        Ok(Generation {
+            media: Id(self
+                .media
+                .0
+                .checked_add(1)
+                .ok_or(ErrorCode::QuotaExceeded)?),
+            seek: Id(0),
+            context: self.context,
+        })
+    }
+
     fn can_advance_to(self, next: Generation) -> bool {
         next != self && self.can_stay_or_advance_to(next)
     }

@@ -40,7 +40,7 @@ impl WindowShell {
         if report.clock_changed {
             self.sync_overlay_clock();
         }
-        if changes.seeked {
+        if changes.seek_settled {
             let pos = self.playback_view().state().time_pos;
             let seek_out = self.app.broadcast_plugin_seeked(pos, now);
             self.apply_plugin_outcome(seek_out, None, cx);
@@ -598,7 +598,7 @@ impl WindowShell {
         }
     }
 
-    fn start_local_open(
+    pub(super) fn start_local_open(
         &mut self,
         path: &Path,
         intent: LocalOpenIntent,
@@ -606,7 +606,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.end_photo_peek(None, cx);
-        let selecting = intent == LocalOpenIntent::Select;
+        let selecting = intent != LocalOpenIntent::PhotoFallback;
         let coalesce = selecting && self.playback().should_coalesce_photo_open(path);
         if self.settings().privacy_mode {
             platform::clear_os_recent_documents();

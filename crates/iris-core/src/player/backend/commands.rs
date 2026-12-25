@@ -1,40 +1,92 @@
 use anyhow::Result;
 
 use crate::library::Kind;
+use crate::player::{SeekStatus, TransportEffect, machine::MpvOp};
 
 use super::{Command, PlayerActionError, Session};
 
 impl Session {
-    pub fn execute(&mut self, command: Command) -> Result<()> {
-        if let Some(target_time) = self.plugin_chapter_seek(&command) {
-            return match target_time {
-                Some(time) => self.execute(Command::SeekAbsolute(time)),
-                None => Ok(()),
-            };
+    pub fn execute(&mut self, command: Command) -> Result<TransportEffect> {
+        let Some(command) = self
+            .state()
+            .resolve_chapter_command(command, self.enhancements.timeline_owner.is_some())
+        else {
+            return Ok(TransportEffect::None);
+        };
+        let effect = command.transport_effect();
+        if effect == TransportEffect::Step {
+            let state = self.state();
+            // Backstep and subtitle navigation need a settled reference.
+            // Forward steps can accumulate in mpv's native frame counter.
+            if state.seek_status != SeekStatus::Settled
+                && !(matches!(command, Command::FrameStep) && state.seek_status.advancing_frame())
+            {
+                return Ok(TransportEffect::None);
+            }
+            // A source can default to Video even when it has no video
+            // output. mpv then accepts frame-step but never pauses.
+            if matches!(command, Command::FrameStep | Command::FrameBackStep)
+                && (self.kind() != Some(Kind::Video)
+                    || state.video_size.0 <= 0
+                    || state.video_size.1 <= 0
+                    || (state.ended && matches!(command, Command::FrameStep)))
+            {
+                return Ok(TransportEffect::None);
+            }
         }
-        if (matches!(
-            command,
-            Command::SeekRelative(_)
-                | Command::SeekAbsolute(_)
-                | Command::SeekPercent(_)
-                | Command::SeekPercentFast(_)
-                | Command::FrameStep
-                | Command::FrameBackStep
-                | Command::SubSeekPrev
-                | Command::SubSeekNext
-                | Command::NextChapter
-                | Command::PrevChapter
-                | Command::SelectChapter(_)
-        ) || (matches!(command, Command::TogglePlayback | Command::SetPaused(false))
-            && self.machine.state.ended))
+        // mpv can accept a queued seek and then reject it in the demuxer
+        // without sending a Seek event. Do not retire the current handoff.
+        if (effect == TransportEffect::Seek
+            || effect == TransportEffect::Step && !matches!(command, Command::FrameStep))
+            && self.seekable() == Some(false)
+        {
+            return Err(PlayerActionError::NotSeekable.into());
+        }
+        if (effect.repositions()
+            || (matches!(command, Command::TogglePlayback | Command::SetPaused(false))
+                && self.machine.state.ended))
             && let Some(playback) = self.machine.source.scoped_playback()
         {
             playback.stream.advance_seek()?;
         }
 
+        // mpv can coalesce 1 → 2 → 1 before emitting any aid notification.
+        // Revoke before dispatch without clearing a still-valid decoder snapshot.
+        if matches!(command, Command::NextAudio)
+            || matches!(command, Command::SelectAudio(id) if id != self.state().audio.parse().ok())
+        {
+            self.machine.advance_audio_revision();
+            self.set_audio_analysis_mode(crate::player::AudioAnalysisMode::Off);
+        }
+
         if let Some(pure_res) = self.machine.reduce_pure_command(&command) {
-            let ops = pure_res?;
-            return self.run_ops(ops);
+            let mut ops = pure_res?;
+            if ops.is_empty() {
+                return Ok(TransportEffect::None);
+            }
+            if effect != TransportEffect::None {
+                // Playing from EOF emits a seek followed by unpause. The last
+                // command fences all earlier operations in this submission.
+                let Some(MpvOp::CommandAsync(args)) = ops.pop() else {
+                    unreachable!("transport commands end in an asynchronous mpv command");
+                };
+                // A seek clears mpv's frame counter without restoring pause.
+                // Finish that temporary playback before a seek or an explicit
+                // resume, which otherwise leaves the auto-pause armed.
+                if self.state().seek_status.advancing_frame()
+                    && (effect == TransportEffect::Seek
+                        || matches!(command, Command::SetPaused(false) | Command::TogglePlayback))
+                {
+                    ops.push(MpvOp::cmd_async(&["set", "pause", "yes"]));
+                }
+                let receipt = self.receipts.next()?;
+                ops.push(MpvOp::CommandWithReply { receipt, args });
+                self.run_ops(ops)?;
+                self.machine.state.track_submission(&command, receipt);
+            } else {
+                self.run_ops(ops)?;
+            }
+            return Ok(effect);
         }
 
         match command {
@@ -65,7 +117,7 @@ impl Session {
             Command::RotateMedia(_) | Command::ToggleHFlip | Command::ToggleVFlip
                 if !matches!(self.kind(), Some(Kind::Photo | Kind::Video)) || self.is_failed() =>
             {
-                return Ok(());
+                return Ok(TransportEffect::None);
             }
             Command::RotateMedia(delta_deg) => {
                 let next = (self.visual.extra_rotate + delta_deg.rem_euclid(360) as u16) % 360;
@@ -102,7 +154,7 @@ impl Session {
             }
             _ => unreachable!("handled by PlayerMachine::reduce_pure_command"),
         }
-        Ok(())
+        Ok(effect)
     }
 }
 

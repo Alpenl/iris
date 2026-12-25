@@ -327,7 +327,7 @@ pub(super) fn render_view_node(
             target,
             label,
             ..
-        } => tools::switch(ctx, id, field, target, label, window, cx),
+        } => tools::switch(ctx, id, field, target, label, cx),
         ViewNode::Button {
             id,
             action,
@@ -352,7 +352,6 @@ pub(super) fn render_view_node(
                 foreground: foreground.as_ref(),
                 icon: icon.as_deref(),
             },
-            window,
             cx,
         ),
         ViewNode::Text {
@@ -785,7 +784,6 @@ mod tests {
             source_id: Some("library".into()),
             source_installation_id: Some("install-a".into()),
             entry_key: None,
-            thumbnail_uri: None,
             is_folder: true,
         };
         let first = item_stable_key("sources", 0, &item);

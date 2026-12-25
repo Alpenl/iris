@@ -173,6 +173,7 @@ impl SessionPort for FakeSession {
     }
 
     fn apply_update<'a>(&mut self, ev: &'a SessionEvent) -> Option<&'a SessionEvent> {
+        self.state.observe_transport(ev);
         match ev {
             SessionEvent::Loaded => {
                 self.loaded = true;
@@ -235,7 +236,7 @@ impl SessionPort for FakeSession {
         self.flushed_deferred += 1;
     }
 
-    fn execute(&mut self, command: Command) -> Result<()> {
+    fn execute(&mut self, command: Command) -> Result<iris_core::player::TransportEffect> {
         if let Some(err) = self.fail_next.take() {
             return Err(anyhow::Error::new(err));
         }
@@ -264,6 +265,9 @@ impl SessionPort for FakeSession {
             }
             Command::SeekRelative(d) => self.commands.push(format!("SeekRelative({d})")),
             Command::SeekAbsolute(s) => self.commands.push(format!("SeekAbsolute({s})")),
+            Command::FrameStep if self.kind != Some(Kind::Video) => {
+                return Ok(iris_core::player::TransportEffect::None);
+            }
             Command::FrameStep => self.commands.push("FrameStep".into()),
             Command::FrameBackStep => self.commands.push("FrameBackStep".into()),
             Command::VolumeBy(d) => {
@@ -445,7 +449,7 @@ impl SessionPort for FakeSession {
             )),
             _ => self.commands.push("Other".into()),
         }
-        Ok(())
+        Ok(command.transport_effect())
     }
 
     fn recover_unloaded_after_gpu_reset(&mut self, _settings: &Settings, zoom: f64, pan: [f64; 2]) {
@@ -952,6 +956,49 @@ fn video_eq_extreme_steps_clamp_and_preserve_other_channels() {
 }
 
 #[test]
+fn paused_video_clock_follows_late_position_and_overflow_resync() {
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+    let seek = episode_tick(
+        &mut ctrl,
+        OnEof::Pause,
+        vec![
+            SessionEvent::Paused(true),
+            SessionEvent::Position(4.2),
+            SessionEvent::Seek,
+        ],
+    );
+    assert!(seek.paused && seek.changes.seeked && seek.clock_changed);
+    assert!(!seek.changes.seek_settled);
+    let landed = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::Position(4.8)]);
+    assert!(landed.paused && !landed.changes.seeked && landed.clock_changed);
+    assert!(landed.changes.seek_settled);
+    assert_eq!(ctrl.view().state().time_pos, 4.8);
+    let recovered = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::QueueOverflow]);
+    assert!(recovered.clock_changed);
+}
+
+#[test]
+fn only_the_last_seek_settles_once_even_in_the_same_second_while_playing() {
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+    let pending = episode_tick(
+        &mut ctrl,
+        OnEof::Pause,
+        vec![
+            SessionEvent::Paused(false),
+            SessionEvent::Seek,
+            SessionEvent::Position(4.8),
+            SessionEvent::Seek,
+        ],
+    );
+    assert!(pending.changes.seeked && !pending.changes.seek_settled);
+    let landed = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::Position(4.2)]);
+    assert!(!landed.paused && !landed.changes.seeked && landed.changes.seek_settled);
+    assert_eq!(ctrl.view().state().time_pos, 4.2);
+    let next = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::Position(4.3)]);
+    assert!(!next.changes.seek_settled);
+}
+
+#[test]
 fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_targets() {
     let t0 = Instant::now();
     let mut session = FakeSession {
@@ -1058,6 +1105,7 @@ fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_tar
         PlaybackDomainChanges {
             media_kind: Some(Kind::Video),
             seeked: true,
+            seek_settled: true,
             ..Default::default()
         }
     );
@@ -2112,6 +2160,15 @@ fn eof_outcome_covers_all_five_modes_scrub_seek_live_duration_guards_and_replay_
     );
     assert_eq!(r_cross_batch.eof_outcome, EofOutcome::SaveAndSettle);
 
+    let mut audio = PlaybackOrchestrator::new(
+        FakeSession {
+            kind: Some(Kind::Audio),
+            ..Default::default()
+        },
+        t0,
+    );
+    assert!(audio.frame_step(true).osd.is_none());
+    assert!(!audio.eof_advance_guard.is_active());
     let mut step_ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
     let _ = step_ctrl.frame_step(true);
     // An in-flight Position tick before mpv applies FrameStep must not disarm the guard.
@@ -3002,6 +3059,48 @@ fn on_media_open_failed_symmetrically_clears_playback_claim_state() {
 }
 
 #[test]
+fn explicit_media_keys_never_toggle_a_backend_that_already_reached_the_target() {
+    let mut ctrl = PlaybackOrchestrator::new(
+        FakeSession {
+            kind: Some(Kind::Audio),
+            loaded: true,
+            ..Default::default()
+        },
+        Instant::now(),
+    );
+    ctrl.handle_media_key(MediaKeyInput::Pause);
+    ctrl.handle_media_key(MediaKeyInput::Play);
+    assert_eq!(
+        ctrl.session().commands,
+        ["SetPaused(true)", "SetPaused(false)"]
+    );
+}
+
+#[test]
+fn temporary_unpause_for_one_frame_neither_claims_playback_nor_inverts_play() {
+    for key in [MediaKeyInput::Play, MediaKeyInput::Toggle] {
+        let mut session = FakeSession {
+            kind: Some(Kind::Video),
+            loaded: true,
+            ..Default::default()
+        };
+        session.state.paused = false;
+        session.state.seek_status = iris_core::player::SeekStatus::AwaitingFramePause;
+        let mut ctrl = PlaybackOrchestrator::new(session, Instant::now());
+        assert!(!ctrl.is_actively_playing());
+        assert!(!ctrl.holds_active_playback_claim());
+        assert!(!ctrl.yield_playback(false));
+        assert!(matches!(
+            ctrl.handle_media_key(key),
+            MediaKeyOutcome::Executed {
+                claimed_playback: true
+            }
+        ));
+        assert_eq!(ctrl.session().commands, ["SetPaused(false)"]);
+    }
+}
+
+#[test]
 fn canonical_effectively_paused_matches_across_toggle_media_key_and_plugin_toggle() {
     let now = Instant::now();
     let mut session = FakeSession {
@@ -3020,12 +3119,10 @@ fn canonical_effectively_paused_matches_across_toggle_media_key_and_plugin_toggl
     );
     ctrl.session_mut().state.ended = true;
 
-    // Under `UnpausePending` with `ended = true`, canonical `is_effectively_paused(true, true)`
-    // is `true` across `reconcile_plugin_toggle`, `toggle_pause`, and `handle_media_key`.
-    assert!(ctrl.reconcile_plugin_toggle(true, true));
-    assert_eq!(
-        ctrl.playback_claim_state(),
-        PlaybackClaimState::UnpausePending
+    // The same predicate drives plugin toggles, handoff and the media keys.
+    assert!(
+        ctrl.playback_claim_state()
+            .is_effectively_paused(ctrl.session().state())
     );
 
     ctrl.session_mut().commands.clear();
@@ -3108,23 +3205,18 @@ fn yield_on_in_flight_load_survives_old_video_paused_ack_pre_loaded_pause_and_ex
             awaiting_pause_ack: false,
         }
     );
-    // Case 3: `note_explicit_pause_sent` also preserves `load_generation`.
-    ctrl.note_explicit_pause_sent(true);
-    assert_eq!(
-        ctrl.playback_claim_state(),
-        PlaybackClaimState::Yielded {
-            load_generation: Some(committed_gen),
-            awaiting_pause_ack: true,
-        }
-    );
-    ctrl.note_explicit_pause_sent(false);
-    assert_eq!(
-        ctrl.playback_claim_state(),
-        PlaybackClaimState::Yielded {
-            load_generation: Some(committed_gen),
-            awaiting_pause_ack: true,
-        }
-    );
+    // A repeated pause while the new load is yielded preserves its generation.
+    ctrl.session_mut().state.paused = false;
+    for _ in 0..2 {
+        assert!(!ctrl.playback_claim.record_pause_intent(&ctrl.session, true));
+        assert_eq!(
+            ctrl.playback_claim_state(),
+            PlaybackClaimState::Yielded {
+                load_generation: Some(committed_gen),
+                awaiting_pause_ack: true,
+            }
+        );
+    }
     // Simulate a late unpaused Loaded event -> still suppressed by preserved `load_generation`!
     ctrl.session_mut().state.paused = false;
     let loaded = ctrl.process_session_updates(
@@ -3494,6 +3586,8 @@ fn event_driven_progress_flush_triggers_on_pause_and_settled_seek_only() {
         OnEof::Pause,
         t0 + Duration::from_secs(75),
     );
+    // Mirror PlayerMachine::begin_load replacing the media before the app callback.
+    ctrl.session_mut().state.reset_transport();
     ctrl.on_media_open_succeeded(PhotoDefault::Fit);
     assert!(
         !ctrl

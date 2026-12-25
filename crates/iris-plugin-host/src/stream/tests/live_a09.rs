@@ -680,6 +680,16 @@ fn a09_guest_virtual_hls_rolling_context_evolution_rollback_rejection_control_fa
         Some(Arc::clone(&store)),
     )
     .unwrap();
+    // The window context is independent of the guest's StreamContext version.
+    assert!(sess.prepared_for(Generation::default()));
+    assert!(!sess.prepared_for(Generation {
+        media: Id(1),
+        ..Default::default()
+    }));
+    assert!(!sess.prepared_for(Generation {
+        seek: Id(1),
+        ..Default::default()
+    }));
     sess.enable_guest_manifest_updates();
     assert!(sess.allows_guest_manifest_updates());
 

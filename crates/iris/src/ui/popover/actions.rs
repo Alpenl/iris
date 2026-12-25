@@ -34,10 +34,7 @@ pub(in crate::ui) enum PopoverAction {
     ComparePhotos,
     Gallery,
     SetPlaybackMode(OnEof),
-    SelectVariant {
-        id: String,
-        label: String,
-    },
+    SelectVariant(String),
     PluginToolbar {
         plugin_id: String,
         action_id: String,
@@ -181,12 +178,7 @@ impl WindowShell {
                 self.dismiss_popover(cx);
                 self.apply_playback_mode_selection(mode, Some(window), cx);
             }
-            PopoverAction::SelectVariant { id, label } => {
-                let loc = self.ui_locale();
-                self.switch_stream_variant(&id, cx);
-                self.show_osd(format!("{} · {label}", loc.pick("清晰度", "Quality")), cx);
-                self.notify_ui(cx);
-            }
+            PopoverAction::SelectVariant(id) => self.switch_stream_variant(&id, cx),
             PopoverAction::PluginToolbar {
                 plugin_id,
                 action_id,
@@ -272,7 +264,7 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             PopoverAction::SelectChapter(i) => {
-                let out = self.app.playback_mut().select_chapter(i);
+                let out = self.app.select_chapter(i);
                 self.dismiss_popover(cx);
                 self.apply_playback_action(out, cx);
                 self.notify_ui(cx);

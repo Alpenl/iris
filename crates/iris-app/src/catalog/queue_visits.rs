@@ -68,12 +68,18 @@ impl CatalogController {
     ) {
         let item = metadata.item();
         let uri = item.uri.clone();
-        if play_next {
+        let added = if play_next {
+            // An existing URI only changes position. Keep its row, folder and
+            // scoped summary together even when the new alias has richer data.
+            let before = self.queue.len();
             self.insert_queue_next(current, item);
-        } else if !self.push_queue_item(item) {
-            return;
+            self.queue.len() > before
+        } else {
+            self.push_queue_item(item)
+        };
+        if added {
+            self.queue_metadata.insert(uri, metadata);
         }
-        self.queue_metadata.insert(uri, metadata);
     }
 
     pub(crate) fn replace_queue_from_visit(
@@ -140,10 +146,65 @@ impl CatalogController {
         self.queue_metadata.get(uri)?.metadata(plugins, uri)
     }
 
+    pub(crate) fn queue_intent(
+        &self,
+        plugins: &PluginController,
+        uri: &MediaUri,
+        replay: Option<crate::plugins::QueueReplay>,
+    ) -> (crate::plugins::ResolveIntent, Option<String>) {
+        // A history selection must not inherit the grant of a live alias.
+        let metadata = match replay {
+            Some(target) => self.queue_played[target.index].metadata.as_ref(),
+            None => self.queue_metadata.get(uri),
+        };
+        let (entry_variants, entry, folder) = metadata
+            .and_then(|grant| {
+                let (item, folder) = grant.metadata(plugins, uri)?;
+                Some((
+                    item.variants.clone(),
+                    Some(grant.clone()),
+                    folder.map(str::to_owned),
+                ))
+            })
+            .unwrap_or_default();
+        let intent = crate::plugins::ResolveIntent {
+            origin: crate::plugins::PlaybackOrigin::Queue {
+                interrupted: replay.is_some_and(|target| target.previous)
+                    || self.is_queue_interruption(uri),
+                entry,
+                replay,
+            },
+            entry_variants,
+            ..Default::default()
+        };
+        (intent, folder)
+    }
+
+    pub(super) fn retained_queue_rows(
+        &mut self,
+    ) -> impl Iterator<Item = &mut super::PlayedQueueItem> {
+        let removed = self
+            .queue_return
+            .as_mut()
+            .and_then(|ret| ret.removed.as_mut());
+        self.queue_played.iter_mut().chain(removed)
+    }
+
     pub(crate) fn reconcile_queue_metadata(&mut self, plugins: &PluginController) {
         let before = self.queue_metadata.len();
         self.queue_metadata.retain(|_, grant| grant.live(plugins));
-        if before != self.queue_metadata.len() {
+        let mut changed = before != self.queue_metadata.len();
+        for played in self.retained_queue_rows() {
+            if played
+                .metadata
+                .as_ref()
+                .is_some_and(|grant| !grant.live(plugins))
+            {
+                played.metadata = None;
+                changed = true;
+            }
+        }
+        if changed {
             self.queue.invalidate_rows();
         }
     }

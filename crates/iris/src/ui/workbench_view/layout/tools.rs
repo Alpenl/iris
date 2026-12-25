@@ -140,7 +140,6 @@ pub(super) fn switch(
     field: &str,
     target: &str,
     label: &TextSpec,
-    window: &mut Window,
     cx: &mut Context<IrisWindow>,
 ) -> AnyElement {
     let shell = ctx.model.read(cx);
@@ -186,7 +185,6 @@ pub(super) fn switch(
             foreground: None,
             icon: None,
         },
-        window,
         cx,
     )
 }

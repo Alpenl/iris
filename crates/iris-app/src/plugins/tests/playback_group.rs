@@ -199,6 +199,88 @@ fn loaded_group() -> (LoopbackMediaServer, AppRig) {
 }
 
 #[test]
+fn playlist_buttons_preview_the_committed_shuffle_round_without_advancing_it() {
+    let (_server, mut rig) = loaded_group();
+    let current = rig.player.uri.as_ref();
+    let plan = rig.ctrl.stream.playlist_shuffle.clone();
+    assert_eq!(plan.order(), &[0, 2, 1]);
+    let unavailable =
+        Some(serde_json::from_value(json!({"unavailable_reason":"missing"})).unwrap());
+    rig.ctrl.stream.playlist[1].details = unavailable;
+    rig.ctrl.stream.playlist_current = Some(0);
+    assert!(!rig.ctrl.can_step_playlist(current, 1, false));
+    assert!(rig.ctrl.can_step_playlist(current, 1, true));
+    rig.ctrl.stream.playlist_current = Some(2);
+    assert!(rig.ctrl.can_step_playlist(current, 1, false));
+    assert!(!rig.ctrl.can_step_playlist(current, 1, true));
+    assert!(!rig.ctrl.can_step_playlist(current, -1, false));
+    assert!(rig.ctrl.can_step_playlist(current, -1, true));
+    assert_eq!(rig.ctrl.stream.playlist_shuffle, plan);
+}
+
+#[test]
+fn manual_next_returns_from_a_cut_in_to_a_single_occurrence() {
+    use crate::catalog::{StepAction, StepOptions};
+    use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri};
+
+    let server = LoopbackMediaServer::start(b"media-fixture".to_vec());
+    let first = page(
+        json!([{"kind":"audio","id":"row-1","name":"A1","playback_id":"song-A"}]),
+        Some("cursor02"),
+    );
+    let last = page(json!([]), None);
+    let (mut rig, id) = first_page(&server, &first, &[(b"cursor02", &last)]);
+    let key = rig.ctrl.catalog_visits.visit(id).unwrap().entries[0]
+        .key
+        .clone();
+    rig.ctrl
+        .begin_playback_group(id, &key, None, Instant::now());
+    wait_until("solo album", || {
+        rig.poll(Instant::now());
+        rig.ctrl.stream.opening.is_some()
+    });
+    assert!(rig.confirm_loaded());
+    assert_eq!(rig.ctrl.playlist().len(), 1);
+    let mut catalog = catalog_for_visit(&rig);
+    let anchor = rig.player.uri.clone().unwrap();
+    let cut = MediaUri::Local("interlude.mp3".into());
+    let next =
+        |catalog: &mut crate::catalog::CatalogController, rig: &mut AppRig, current: &MediaUri| {
+            catalog.step(
+                &mut rig.ctrl,
+                &mut rig.player,
+                &rig.settings,
+                Some(current),
+                StepOptions {
+                    delta: 1,
+                    wrap: true,
+                    shuffle: true,
+                },
+                Instant::now(),
+            )
+        };
+    assert!(!catalog.can_step_media(&rig.ctrl, Some(&anchor), 1, true));
+    assert!(catalog.push_queue_item(QueueItem::new(cut.clone(), "Cut", Kind::Audio)));
+    assert!(
+        matches!(next(&mut catalog, &mut rig, &anchor), StepAction::OpenMediaUri {uri, ..} if uri == cut)
+    );
+    rig.player.uri = Some(cut.clone());
+    catalog.record_media_opened(Some(cut.clone()), false, None);
+    assert!(catalog.can_step_media(&rig.ctrl, Some(&cut), 1, true));
+    assert!(matches!(
+        next(&mut catalog, &mut rig, &cut),
+        StepAction::PluginPlaylist(_)
+    ));
+    wait_until("return to solo album", || {
+        rig.poll(Instant::now());
+        rig.ctrl.stream.opening.is_some()
+    });
+    assert!(rig.confirm_loaded());
+    assert_eq!(rig.player.uri.as_ref(), Some(&anchor));
+    assert!(!catalog.can_step_media(&rig.ctrl, Some(&anchor), 1, true));
+}
+
+#[test]
 fn playback_group_keeps_occurrences_and_transfers_summary_budget_only_on_loaded() {
     let (_server, mut rig) = loaded_group();
     assert_eq!(rig.ctrl.stream.playlist_current, Some(2));
@@ -361,7 +443,7 @@ fn check_live_cover(rig: &mut AppRig) {
         })
         .unwrap();
     let result = block_on(private_fetch.rx);
-    cache.retain_covers(&Default::default());
+    cache.select_visible_covers(Vec::new());
     let visible = cache.playback_cover(&rig.ctrl, None, 8).unwrap();
     assert!(!cache.finish_cover_fetch(
         Some(&visible),
@@ -471,7 +553,7 @@ fn native_directory_uses_row_identity_for_navigation_and_target_identity_for_que
     use iris_core::catalog::QueueItem;
     use iris_core::media_uri::MediaUri;
 
-    let (_server, mut rig, _, _) = group_visit();
+    let (_server, mut rig, visit, key) = group_visit();
     let mut catalog = catalog_for_visit(&rig);
     for (cursor, expected) in [(None, 4), (Some("cursor02".into()), 5)] {
         let (started, _) = rig.ctrl.browse_source(
@@ -538,6 +620,19 @@ fn native_directory_uses_row_identity_for_navigation_and_target_identity_for_que
         queued.details.as_ref().unwrap().creator.as_deref(),
         Some("Creator")
     );
+    // The same target and resource can share work across surfaces, but the
+    // native page alone cannot keep a closed visit's row authorized.
+    let cache = crate::ThumbnailCache::<Vec<u8>>::default();
+    let artwork = cache
+        .queue_cover(&rig.ctrl, &second.uri, queued, 0)
+        .unwrap();
+    assert_eq!(
+        cache.visit_cover(&rig.ctrl, visit, &key, 0).unwrap().key(),
+        artwork.key()
+    );
+    assert!(rig.ctrl.catalog_visits.close_visit(visit));
+    assert!(rig.ctrl.page_binding().is_some());
+    assert!(cache.visit_cover(&rig.ctrl, visit, &key, 0).is_none());
     assert!(!catalog.push_queue_item(QueueItem::from_catalog_item(&second).unwrap()));
     catalog.save_queue().unwrap();
     let persisted = std::fs::read_to_string(rig.dir.0.join("queue.json")).unwrap();
@@ -579,11 +674,11 @@ fn native_directory_uses_row_identity_for_navigation_and_target_identity_for_que
     rig.player.simulate_loaded();
     let mut report = crate::playback::PlaybackEventReport::default();
     report.changes.loaded = true;
-    catalog.confirm_stream_item(
-        rig.ctrl
-            .confirm_new_stream_item(&rig.player, &mut report)
-            .unwrap(),
-    );
+    let item = rig
+        .ctrl
+        .confirm_new_stream_item(&rig.player, &mut report)
+        .unwrap();
+    catalog.confirm_stream_item(&rig.ctrl, item);
     assert_eq!(
         rig.ctrl
             .active_stream_meta()
@@ -595,7 +690,7 @@ fn native_directory_uses_row_identity_for_navigation_and_target_identity_for_que
             .as_deref(),
         Some("Creator")
     );
-    catalog.record_media_opened(Some(second.uri.clone()), true, Some("A2"), false);
+    catalog.record_media_opened(Some(second.uri.clone()), true, Some("A2"));
     catalog.rebuild_rows(&rig.ctrl, Some(&second.uri), None);
     let row_index = catalog.current_row_index(Some(&second.uri)).unwrap();
     assert!(
@@ -607,7 +702,7 @@ fn native_directory_uses_row_identity_for_navigation_and_target_identity_for_que
     assert!(!catalog.is_queue_active(Some(&second.uri)));
     catalog.begin_queue_cut_in(&rig.ctrl, &second.uri);
     assert!(catalog.is_queue_active(Some(&second.uri)));
-    catalog.record_media_opened(Some(second.uri.clone()), true, Some("queued"), false);
+    catalog.record_media_opened(Some(second.uri.clone()), true, Some("queued"));
     let prev = catalog.step(
         &mut rig.ctrl,
         &mut rig.player,
@@ -668,7 +763,7 @@ fn confirmed_group_takes_ownership_from_cut_in_after_retry_even_with_the_same_ur
         .ctrl
         .confirm_new_stream_item(&rig.player, &mut report)
         .unwrap();
-    catalog.confirm_stream_item(item);
+    catalog.confirm_stream_item(&rig.ctrl, item);
     assert!(catalog.queue_return_anchor().is_none());
     assert!(!catalog.is_queue_active(Some(&queued)));
     assert_eq!(rig.ctrl.playlist_position(Some(&queued)), Some((PLUGIN, 2)));
@@ -717,6 +812,18 @@ fn wasm_queue_add_preserves_scoped_metadata_order_and_revocation_without_persist
     assert_eq!(catalog.queue().len(), 2);
     let first = &catalog.queue().items()[0];
     assert_eq!(first.title, "B");
+    // The command's plain "A" alias only moves the visit's existing "A2".
+    let second = &catalog.queue().items()[1];
+    let (alias, folder) = catalog
+        .queue_visit_metadata(&rig.ctrl, &second.uri)
+        .unwrap();
+    assert_eq!(second.title, "A2");
+    assert_eq!(alias.title, second.title);
+    assert_eq!(folder, Some("disc"));
+    assert_eq!(
+        alias.details.as_ref().unwrap().creator.as_deref(),
+        Some("Creator")
+    );
     let uri = first.uri.clone();
     let (entry, folder) = catalog.queue_visit_metadata(&rig.ctrl, &uri).unwrap();
     assert_eq!(folder, None);
@@ -799,6 +906,16 @@ fn explicit_queue_from_completed_visit_deduplicates_and_keeps_authorized_metadat
         ["A1", "B"]
     );
     assert_eq!(catalog.queue().get(0).unwrap().kind, Kind::Audio);
+    assert!(catalog.move_queue_slot(0, 1));
+    catalog
+        .queue_visit_entry(&rig.ctrl, visit, &key, true, None)
+        .unwrap();
+    assert_eq!(catalog.queue().len(), 2);
+    let first = catalog.queue().get(0).unwrap();
+    let (alias, _) = catalog.queue_visit_metadata(&rig.ctrl, &first.uri).unwrap();
+    assert_eq!(first.title, "A1");
+    assert_eq!(alias.title, first.title);
+    assert!(alias.details.is_none());
     assert!(
         catalog
             .replace_queue_from_visit(&rig.ctrl, visit, revision)
@@ -886,7 +1003,7 @@ fn delayed_cover_does_not_replace_another_item_or_a_new_revision_of_the_same_ite
     select_occurrence(&mut rig, 1);
     assert_eq!(rig.player.title.as_deref(), Some("Resolved B"));
     assert!(cache.playback_cover(&rig.ctrl, None, 1).is_none());
-    cache.retain_covers(&Default::default());
+    cache.select_visible_covers(Vec::new());
     select_occurrence(&mut rig, 2);
     assert_eq!(rig.player.title.as_deref(), Some("Resolved A"));
     let details = rig
@@ -946,7 +1063,7 @@ fn delayed_cover_does_not_replace_another_item_or_a_new_revision_of_the_same_ite
         assert!(!rig.ctrl.format_plugin_diagnostics(PLUGIN).contains(secret));
     }
     let bytes = rig.ctrl.host().host_bytes_used();
-    cache.retain_covers(&Default::default());
+    cache.select_visible_covers(Vec::new());
     assert!(weak.upgrade().is_none());
     assert!(
         rig.ctrl.host().host_bytes_used() + iris_plugin_host::REMOTE_THUMB_LEASE_BYTES <= bytes
@@ -972,7 +1089,9 @@ fn attached_sibling(rig: &AppRig) -> AppRig {
         settings: Default::default(),
         active_source: super::ActiveSource::Local,
     };
-    let _ = sibling.ctrl.activate_plugin(PLUGIN);
+    let _ = sibling
+        .ctrl
+        .activate_plugin(PLUGIN, &sibling.player, &sibling.store);
     wait_until("second window attached to the same installation", || {
         sibling.poll(Instant::now());
         sibling
@@ -1156,5 +1275,1586 @@ fn playback_group_stops_on_last_page_failure_or_stagnation_without_committing() 
         assert!(rig.ctrl.playback_group_progress().is_none());
         assert!(!rig.ctrl.has_pending_resolve());
         assert!(rig.ctrl.stream.opening.is_none());
+    }
+}
+
+#[test]
+fn refresh_retires_a_pressed_target_even_when_the_new_page_reuses_its_row_id() {
+    let (_server, mut rig, id, _) = group_visit();
+    let original = rig.ctrl.catalog_visits.visit_mut(id).unwrap();
+    original.revision = Some("snapshot-0".into());
+    original.entries[1].entry.playback_id = Some("song-B".into());
+    rig.ctrl.catalog_visits.record_visit_error(id, "retry");
+    assert!(rig.ctrl.catalog_visits.retry_visit(id));
+    rig.ctrl.browse_visit(id, None, Instant::now());
+    let button = |rig: &AppRig| {
+        let visit = rig.ctrl.catalog_visits.visit(id).unwrap();
+        crate::ButtonMeaning {
+            node_id: "add".into(),
+            action: iris_api::ViewAction::QueueNext,
+            target: None,
+            entry: Some(visit.entry_target(visit.entries[1].key.clone())),
+            semantic_token: "same-queue".into(),
+        }
+    };
+    let old = button(&rig);
+    let mut state = crate::WorkbenchButtonState::default();
+    state.press(old.clone());
+    wait_until("new album snapshot", || {
+        rig.poll(Instant::now());
+        rig.ctrl
+            .catalog_visits
+            .visit(id)
+            .unwrap()
+            .revision
+            .as_deref()
+            == Some("snapshot-1")
+    });
+    let fresh = button(&rig);
+    assert_eq!(old.entry.unwrap().key, fresh.entry.as_ref().unwrap().key);
+    assert_eq!(
+        rig.ctrl.catalog_visits.visit(id).unwrap().entries[1]
+            .entry
+            .playback_id(),
+        "song-A"
+    );
+    assert_eq!(
+        state.release(&fresh, true),
+        crate::ButtonReleaseOutcome::CancelledMeaningChanged
+    );
+    state.press(fresh.clone());
+    rig.ctrl
+        .browse_visit(id, Some("cursor02".into()), Instant::now());
+    wait_until("continued album snapshot", || {
+        rig.poll(Instant::now());
+        rig.ctrl.catalog_visits.visit(id).unwrap().is_exhausted()
+    });
+    assert_eq!(
+        state.release(&button(&rig), true),
+        crate::ButtonReleaseOutcome::Execute(fresh)
+    );
+}
+
+fn queue_model(rig: &mut AppRig) -> crate::model::AppModel<super::support::FakePlayer> {
+    let now = Instant::now();
+    let (idle, _) = crate::PluginController::open_shared_window(
+        rig.ctrl.shared_host(),
+        std::sync::Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled()),
+        &[],
+        "graphite",
+        now,
+    );
+    crate::model::AppModel::from_parts(
+        crate::playback::PlaybackOrchestrator::new(std::mem::take(&mut rig.player), now),
+        catalog_for_visit(rig),
+        std::mem::replace(&mut rig.ctrl, idle),
+        crate::workbench::WorkbenchController::new(rig.settings.clone(), Default::default()),
+    )
+}
+
+fn start_queued_plugin_row(
+    app: &mut crate::model::AppModel<super::support::FakePlayer>,
+    row: crate::sidebar_pages::PlaylistVirtualRow,
+) {
+    use crate::sidebar_pages::PlaylistVirtualRow;
+
+    let key = app.playlist_view().row_key(row).unwrap();
+    match row {
+        PlaylistVirtualRow::PlayedQueue { .. } => {
+            assert!(matches!(
+                app.replay_queue_item(&key, Instant::now()),
+                Some(crate::catalog::StepAction::PluginPlaylist(_))
+            ));
+        }
+        PlaylistVirtualRow::Queue { queue_index } => {
+            let item = app.catalog.queue().get(queue_index).unwrap().clone();
+            let iris_core::media_uri::MediaUri::Plugin {
+                plugin_id,
+                source_id,
+                entry_id,
+            } = &item.uri
+            else {
+                panic!("expected a plugin row")
+            };
+            app.resolve_plugin_uri(
+                plugin_id,
+                source_id,
+                entry_id,
+                Some(item.title),
+                Instant::now(),
+            );
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn wait_for_queued_open(app: &mut crate::model::AppModel<super::support::FakePlayer>) {
+    wait_until("queued plugin row starts loading", || {
+        let now = Instant::now();
+        let (out, _) = app.poll_plugins(now);
+        for effect in &out.effects {
+            app.apply_plugin_media_side_effect(effect, now);
+        }
+        app.plugins.stream.opening.is_some()
+    });
+}
+
+fn confirm_queued_open(app: &mut crate::model::AppModel<super::support::FakePlayer>) {
+    use iris_core::player::SessionEvent;
+
+    app.playback.session_mut().simulate_loaded();
+    app.process_session_updates(vec![SessionEvent::Loaded], false, Instant::now());
+    assert!(app.plugins.stream.opening.is_none());
+}
+
+fn play_queued_plugin_row(
+    app: &mut crate::model::AppModel<super::support::FakePlayer>,
+    row: crate::sidebar_pages::PlaylistVirtualRow,
+) {
+    start_queued_plugin_row(app, row);
+    wait_for_queued_open(app);
+    confirm_queued_open(app);
+}
+
+fn native_queue_open(
+    app: &mut crate::model::AppModel<super::support::FakePlayer>,
+    delta: isize,
+) -> (iris_core::media_uri::MediaUri, Option<crate::QueueReplay>) {
+    let crate::StepAction::OpenMediaUri { uri, replay, .. } =
+        app.step_media(delta, true, Instant::now())
+    else {
+        panic!("expected native queue step")
+    };
+    (uri, replay)
+}
+
+fn start_http_probe(
+    app: &mut crate::model::AppModel<super::support::FakePlayer>,
+    uri: &iris_core::media_uri::MediaUri,
+) {
+    let _ = app.prepare_direct_remote_entry();
+    app.cancel_in_flight_media_loads();
+    app.save_current_progress_sync();
+    assert!(app.advance_plugin_media().0);
+    let _probe = app.begin_remote_stream_open(uri);
+}
+
+#[test]
+fn native_cut_in_can_only_consume_an_item_after_it_loaded() {
+    use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri, player::SessionEvent};
+
+    let (_server, mut rig, _, _) = group_visit();
+    let mut app = queue_model(&mut rig);
+    let a = MediaUri::Local("A.mp3".into());
+    let b = MediaUri::HttpUrl("https://example.org/pending".into());
+    let c = MediaUri::Local("C.mp3".into());
+    for (uri, title) in [(&a, "A"), (&b, "B"), (&c, "C")] {
+        assert!(app.push_queue_item(QueueItem::new(uri.clone(), title, Kind::Audio)));
+    }
+    app.playback.session_mut().uri = Some(MediaUri::Local("source.mp3".into()));
+    assert_eq!(native_queue_open(&mut app, 1), (a.clone(), None));
+    app.playback.session_mut().uri = Some(a.clone());
+    app.finish_media_open();
+    assert_eq!(native_queue_open(&mut app, 1), (b.clone(), None));
+    start_http_probe(&mut app, &b);
+    let path = rig.dir.0.join("queue.json");
+    let saved = std::fs::read(&path).unwrap();
+    assert_eq!(app.playback.session_mut().uri, Some(a));
+    assert_eq!(native_queue_open(&mut app, 1), (b.clone(), None));
+    assert!(app.cancel_in_flight_media_loads());
+
+    // Admission and even a subsequent decoder failure are not confirmation.
+    app.playback.session_mut().uri = Some(b.clone());
+    app.playback.session_mut().loaded = false;
+    app.finish_media_open();
+    assert_eq!(app.playlist_view().current_queue_index(), None);
+    app.process_session_updates(vec![SessionEvent::Error(-13)], false, Instant::now());
+    assert_eq!(native_queue_open(&mut app, 1), (b.clone(), None));
+    assert_eq!(app.catalog.queue_played().len(), 1);
+    assert_eq!(app.catalog.queue().get(0).unwrap().uri, b);
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+
+    app.finish_media_open();
+    app.playback.session_mut().simulate_loaded();
+    app.process_session_updates(vec![SessionEvent::Loaded], false, Instant::now());
+    assert_eq!(app.playlist_view().current_queue_index(), Some(0));
+    assert_eq!(native_queue_open(&mut app, 1), (c, None));
+    assert_eq!(app.catalog.queue_played()[1].item.uri, b);
+    assert_ne!(std::fs::read(&path).unwrap(), saved);
+    app.shutdown_plugins();
+}
+
+#[test]
+fn native_previous_restores_only_the_confirmed_current_history_occurrence() {
+    use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri, player::SessionEvent};
+
+    enum Case {
+        Confirm,
+        Edit,
+        CancelNextProbe,
+        Supersede,
+        Fail,
+    }
+    use Case::*;
+    for case in [Confirm, Edit, CancelNextProbe, Supersede, Fail] {
+        let (_server, mut rig, _, _) = group_visit();
+        let mut app = queue_model(&mut rig);
+        let a = MediaUri::HttpUrl("https://example.org/pending".into());
+        let b = MediaUri::Local("B.mp3".into());
+        for (uri, title) in [(&a, "A"), (&b, "B")] {
+            assert!(app.push_queue_item(QueueItem::new(uri.clone(), title, Kind::Audio)));
+        }
+        app.playback.session_mut().uri = Some(MediaUri::Local("source.mp3".into()));
+        for target in [&a, &b] {
+            assert_eq!(native_queue_open(&mut app, 1), (target.clone(), None));
+            app.playback.session_mut().uri = Some(target.clone());
+            app.finish_media_open();
+        }
+        let path = rig.dir.0.join("queue.json");
+        let saved = std::fs::read(&path).unwrap();
+        let (uri, replay) = native_queue_open(&mut app, -1);
+        assert_eq!(uri, a);
+        assert!(replay.is_some());
+        start_http_probe(&mut app, &a);
+        assert!(app.cancel_in_flight_media_loads());
+        assert_eq!(app.playlist_view().current_queue_index(), Some(0));
+        assert_eq!(app.catalog.queue_played()[0].item.uri, a);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+
+        let (uri, replay) = native_queue_open(&mut app, -1);
+        app.playback.session_mut().uri = Some(uri);
+        app.playback.session_mut().loaded = false;
+        app.finish_native_open(replay);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        match case {
+            Confirm => {}
+            Edit => assert!(app.push_queue_item(QueueItem::new(
+                MediaUri::Local("C.mp3".into()),
+                "C",
+                Kind::Audio
+            ))),
+            CancelNextProbe => {
+                start_http_probe(&mut app, &a);
+                assert!(app.cancel_in_flight_media_loads());
+            }
+            Supersede => {
+                // Reopening the same URI replaces the session, whereas merely
+                // probing and cancelling a second request leaves it intact.
+                start_http_probe(&mut app, &a);
+                app.catalog.cancel_remote_load();
+                app.playback.commit_media_open_generation();
+                app.finish_media_open();
+            }
+            Fail => {
+                app.process_session_updates(vec![SessionEvent::Error(-13)], false, Instant::now());
+            }
+        }
+        let before_load = std::fs::read(&path).unwrap();
+        app.playback.session_mut().simulate_loaded();
+        app.process_session_updates(vec![SessionEvent::Loaded], false, Instant::now());
+        if !matches!(case, Confirm | CancelNextProbe) {
+            assert_eq!(app.catalog.queue_played()[0].item.uri, a);
+            assert_eq!(app.catalog.queue().get(0).unwrap().uri, b);
+            assert_eq!(std::fs::read(&path).unwrap(), before_load);
+        } else {
+            assert!(app.catalog.queue_played().is_empty());
+            assert_eq!(app.catalog.queue().get(0).unwrap().uri, a);
+            assert_eq!(app.catalog.queue().get(1).unwrap().uri, b);
+            assert_ne!(std::fs::read(&path).unwrap(), before_load);
+        }
+        app.shutdown_plugins();
+    }
+}
+
+#[test]
+fn native_queue_only_highlights_the_confirmed_occurrence() {
+    use crate::sidebar_pages::PlaylistVirtualRow;
+    use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri, player::SessionEvent};
+
+    for history in [false, true] {
+        let (_server, mut rig, _, _) = group_visit();
+        let mut app = queue_model(&mut rig);
+        let source = MediaUri::Local("source.mp3".into());
+        let a = MediaUri::HttpUrl("https://example.org/stream".into());
+        let item = |title| QueueItem::new(a.clone(), title, Kind::Audio);
+        app.playback.session_mut().uri = Some(source.clone());
+        assert!(app.push_queue_item(item("A2")));
+        let replay = if history {
+            assert_eq!(native_queue_open(&mut app, 1), (a.clone(), None));
+            app.playback.session_mut().uri = Some(a.clone());
+            app.finish_media_open();
+            app.step_media(1, true, Instant::now());
+            assert!(app.catalog.queue().is_empty());
+            app.playback.session_mut().uri = Some(source);
+            assert!(app.push_queue_item(item("A1")));
+            let key = app
+                .playlist_view()
+                .row_key(PlaylistVirtualRow::PlayedQueue { played_index: 0 })
+                .unwrap();
+            let Some(crate::StepAction::OpenMediaUri {
+                replay: Some(target),
+                ..
+            }) = app.replay_queue_item(&key, Instant::now())
+            else {
+                panic!("expected native history")
+            };
+            Some(target)
+        } else {
+            app.select_manual_queue();
+            None
+        };
+        app.playback.session_mut().uri = Some(a.clone());
+        app.playback.session_mut().loaded = false;
+        app.finish_native_open(replay);
+        if !history {
+            assert_eq!(app.remove_queue_at(0).unwrap().title, "A2");
+            assert!(app.push_queue_item(item("A1")));
+        }
+        app.broadcast_plugin_queue_changed(Instant::now());
+        assert_eq!(
+            app.playlist_view().current_queue_index(),
+            None,
+            "history={history}"
+        );
+        assert_eq!(app.plugins.workspace_meta_mut().queue_index, None);
+
+        app.playback.session_mut().simulate_loaded();
+        app.process_session_updates(vec![SessionEvent::Loaded], false, Instant::now());
+        app.broadcast_plugin_queue_changed(Instant::now());
+        assert_eq!(
+            app.playlist_view().current_queue_index(),
+            history.then_some(0)
+        );
+        assert_eq!(
+            app.plugins.workspace_meta_mut().queue_index,
+            history.then_some(0)
+        );
+        assert_eq!(
+            app.catalog.queue().get(0).unwrap().title,
+            if history { "A2" } else { "A1" }
+        );
+        app.shutdown_plugins();
+    }
+}
+
+#[test]
+fn manual_open_cannot_select_a_reinserted_alias_or_displace_a_playing_row_on_cancel() {
+    use crate::sidebar_pages::PlaylistVirtualRow;
+    for cancel in [false, true] {
+        let (_server, mut rig, visit, first) = group_visit();
+        let rows = &rig.ctrl.catalog_visits.visit(visit).unwrap().entries;
+        let alias = rows[1].key.clone();
+        let other = rows[2].key.clone();
+        let mut app = queue_model(&mut rig);
+        for key in [&first, &other] {
+            app.queue_visit_entry(visit, key, false);
+        }
+        let a = PlaylistVirtualRow::Queue { queue_index: 0 };
+        app.select_manual_queue();
+        if cancel {
+            play_queued_plugin_row(&mut app, a);
+            app.select_manual_queue();
+            start_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 1 });
+            assert!(app.cancel_in_flight_media_loads());
+            assert_eq!(app.playlist_view().current_queue_index(), Some(0));
+        } else {
+            start_queued_plugin_row(&mut app, a);
+            wait_for_queued_open(&mut app);
+            assert_eq!(app.remove_queue_at(0).unwrap().title, "A2");
+            app.queue_visit_entry(visit, &alias, true);
+            confirm_queued_open(&mut app);
+            assert_eq!(app.catalog.queue().get(0).unwrap().title, "A1");
+            assert_eq!(app.playlist_view().current_queue_index(), None);
+        }
+        app.shutdown_plugins();
+    }
+}
+
+#[test]
+fn manual_and_history_queue_selection_never_report_an_unconfirmed_alias() {
+    use crate::sidebar_pages::PlaylistVirtualRow;
+    use iris_core::media_uri::MediaUri;
+
+    for manual in [true, false] {
+        let (_server, mut rig, visit, first) = group_visit();
+        let rows = &rig.ctrl.catalog_visits.visit(visit).unwrap().entries;
+        let alias = rows[1].key.clone();
+        let other = rows[2].key.clone();
+        let mut app = queue_model(&mut rig);
+        for key in [&first, &other] {
+            app.queue_visit_entry(visit, key, false);
+        }
+        let live = PlaylistVirtualRow::Queue { queue_index: 0 };
+        if manual {
+            app.select_manual_queue();
+            play_queued_plugin_row(&mut app, live);
+            assert_eq!(app.playlist_view().current_queue_index(), Some(0));
+            assert_eq!(app.remove_queue_at(0).unwrap().title, "A2");
+        } else {
+            let source = MediaUri::Local("source.mp3".into());
+            app.playback.session_mut().uri = Some(source.clone());
+            for _ in 0..2 {
+                app.step_media(1, true, Instant::now());
+                play_queued_plugin_row(&mut app, live);
+            }
+            app.step_media(1, true, Instant::now());
+            assert!(app.catalog.queue().is_empty());
+            app.playback.session_mut().uri = Some(source);
+        }
+        app.queue_visit_entry(visit, &alias, true);
+        assert!(app.catalog.queue_return_anchor().is_none());
+        if !manual {
+            start_queued_plugin_row(
+                &mut app,
+                PlaylistVirtualRow::PlayedQueue { played_index: 0 },
+            );
+            wait_for_queued_open(&mut app);
+        }
+        app.broadcast_plugin_queue_changed(Instant::now());
+        assert_eq!(app.catalog.queue().get(0).unwrap().title, "A1");
+        assert_eq!(app.playlist_view().current_queue_index(), None);
+        assert_eq!(app.plugins.workspace_meta_mut().queue_index, None);
+        if manual {
+            assert!(app.can_step_media(1));
+            assert!(matches!(app.step_media(1, true, Instant::now()),
+                crate::StepAction::OpenMediaUri { title: Some(title), .. } if title == "A1"));
+            play_queued_plugin_row(&mut app, live);
+        } else {
+            confirm_queued_open(&mut app);
+            assert_eq!(app.catalog.queue().get(0).unwrap().title, "A2");
+        }
+        app.broadcast_plugin_queue_changed(Instant::now());
+        assert_eq!(app.playlist_view().current_queue_index(), Some(0));
+        assert_eq!(app.plugins.workspace_meta_mut().queue_index, Some(0));
+        app.shutdown_plugins();
+    }
+}
+
+#[test]
+fn previous_restores_the_predecessor_before_the_gap_even_if_the_alias_is_next() {
+    use crate::{StepAction, sidebar_pages::PlaylistVirtualRow};
+    use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri};
+
+    let (_server, mut rig, visit, first) = group_visit();
+    let rows = &rig.ctrl.catalog_visits.visit(visit).unwrap().entries;
+    let alias = rows[1].key.clone();
+    let other = rows[2].key.clone();
+    let mut app = queue_model(&mut rig);
+    for key in [&other, &first] {
+        app.queue_visit_entry(visit, key, false);
+    }
+    assert!(app.push_queue_item(QueueItem::new(
+        MediaUri::Local("C.mp3".into()),
+        "C",
+        Kind::Audio
+    )));
+    let source = MediaUri::Local("source.mp3".into());
+    app.playback.session_mut().uri = Some(source.clone());
+    for expected in ["B", "A2"] {
+        assert!(matches!(app.step_media(1, true, Instant::now()),
+            StepAction::OpenMediaUri { title: Some(title), .. } if title == expected));
+        play_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 0 });
+    }
+    assert_eq!(app.remove_queue_at(0).unwrap().title, "A2");
+    app.queue_visit_entry(visit, &alias, true);
+    assert_eq!(app.playlist_view().current_queue_index(), None);
+    assert!(matches!(
+        app.step_media(-1, true, Instant::now()),
+        StepAction::PluginPlaylist(_)
+    ));
+    wait_for_queued_open(&mut app);
+    confirm_queued_open(&mut app);
+    assert!(app.catalog.queue_played().is_empty());
+    assert_eq!(
+        app.catalog
+            .queue()
+            .items()
+            .iter()
+            .map(|row| row.title.as_str())
+            .collect::<Vec<_>>(),
+        ["B", "A1", "C"]
+    );
+    assert!(
+        matches!(app.step_media(-1, true, Instant::now()), StepAction::OpenMediaUri { uri, .. } if uri == source)
+    );
+    app.shutdown_plugins();
+}
+
+#[test]
+fn previous_restores_the_consumed_source_row_even_if_its_uri_was_queued_again() {
+    use crate::catalog::StepAction;
+    use crate::sidebar_pages::PlaylistVirtualRow;
+    use iris_core::media_uri::MediaUri;
+
+    enum Case {
+        KeepAlias,
+        RemoveAlias,
+        EnterPrivacy,
+        DisableSource,
+        ClickAlias,
+        ClickHistory,
+        ClickAfterReturn,
+    }
+    use Case::*;
+    for case in [
+        KeepAlias,
+        RemoveAlias,
+        EnterPrivacy,
+        DisableSource,
+        ClickAlias,
+        ClickHistory,
+        ClickAfterReturn,
+    ] {
+        let (_server, mut rig, visit, key) = group_visit();
+        let rows = &rig.ctrl.catalog_visits.visit(visit).unwrap().entries;
+        let alias = rows[1].key.clone();
+        let other = rows[2].key.clone();
+        let mut app = queue_model(&mut rig);
+        for k in [&key, &other] {
+            app.queue_visit_entry(visit, k, false);
+        }
+        let a = app.catalog.queue().get(0).unwrap().uri.clone();
+        let b = app.catalog.queue().get(1).unwrap().uri.clone();
+        app.catalog
+            .begin_queue_cut_in(&app.plugins, &MediaUri::Local("anchor.mp3".into()));
+        let current = PlaylistVirtualRow::Queue { queue_index: 0 };
+        play_queued_plugin_row(&mut app, current);
+        assert!(
+            matches!(app.step_media(1, true, Instant::now()), StepAction::OpenMediaUri { uri, .. } if uri == b)
+        );
+        play_queued_plugin_row(&mut app, current);
+        if matches!(case, ClickAfterReturn) {
+            app.step_media(1, true, Instant::now());
+            assert!(app.catalog.queue().is_empty());
+            app.playback.session_mut().uri = Some(MediaUri::Local("anchor.mp3".into()));
+        } else if !matches!(case, ClickHistory) {
+            app.queue_visit_entry(visit, &alias, true);
+            assert_eq!(app.queue_visit_metadata(&a).unwrap().title, "A1");
+        }
+        let history = PlaylistVirtualRow::PlayedQueue { played_index: 0 };
+        let pressed = app.playlist_view().row_key(history).unwrap();
+        match case {
+            KeepAlias => {}
+            RemoveAlias => assert!(app.remove_queue_uri(&a)),
+            EnterPrivacy => {
+                app.catalog.sync_queue_privacy(true);
+            }
+            DisableSource => {
+                app.toggle_plugin_enabled(PLUGIN, false, Instant::now());
+                wait_until("disabled queue provider", || {
+                    app.poll_plugins(Instant::now());
+                    app.plugins.plugin_identity(PLUGIN).is_none()
+                });
+            }
+            ClickAlias | ClickHistory | ClickAfterReturn => {
+                let revision = app.catalog.queue().revision();
+                play_queued_plugin_row(&mut app, history);
+                let details = app
+                    .plugins
+                    .active_stream_meta()
+                    .unwrap()
+                    .details
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(details.creator.as_deref(), Some("Creator"));
+                let view = app.playlist_view();
+                if matches!(case, ClickAlias) {
+                    assert_eq!(view.current_queue_index(), Some(1));
+                    assert_eq!(view.queue_item_by_index(1).unwrap().title, "A2");
+                    assert_eq!(app.queue_visit_metadata(&a).unwrap().title, "A2");
+                    assert!(app.replay_queue_item(&pressed, Instant::now()).is_none());
+                    assert!(
+                        matches!(app.step_media(1,true,Instant::now()),StepAction::OpenMediaUri {uri,..} if uri == b)
+                    );
+                    assert_eq!(app.catalog.queue_played().last().unwrap().item.title, "A2");
+                } else {
+                    assert_eq!(view.current_queue_index(), None);
+                    assert_eq!(app.catalog.queue().revision(), revision);
+                    assert_eq!(
+                        app.catalog.queue().len(),
+                        usize::from(matches!(case, ClickHistory))
+                    );
+                }
+                app.shutdown_plugins();
+                continue;
+            }
+        }
+        let revoked = matches!(case, EnterPrivacy | DisableSource);
+        if revoked {
+            assert!(!app.playlist_view().matches_row(&pressed));
+            assert!(app.replay_queue_item(&pressed, Instant::now()).is_none());
+        }
+        let revision = app.catalog.queue().revision();
+        let StepAction::PluginPlaylist(out) = app.step_media(-1, true, Instant::now()) else {
+            panic!("expected a request to restore A2")
+        };
+        assert_eq!(app.catalog.queue().revision(), revision);
+        assert_eq!(app.catalog.queue_played().len(), 1);
+        if matches!(case, DisableSource) {
+            assert!(out.effects.contains(&PluginSideEffect::MediaLoadCancelled));
+            assert!(!app.plugins.has_pending_resolve());
+            assert!(app.queue_visit_metadata(&a).is_none());
+            assert_eq!(app.catalog.queue().get(1).unwrap().title, "A1");
+            app.shutdown_plugins();
+            continue;
+        }
+        wait_for_queued_open(&mut app);
+        assert_eq!(app.catalog.queue().revision(), revision);
+        confirm_queued_open(&mut app);
+        assert_ne!(app.catalog.queue().revision(), revision);
+        assert_eq!(app.playback.session_mut().uri.as_ref(), Some(&a));
+        assert_eq!(app.catalog.queue().len(), 2);
+        assert_eq!(app.catalog.queue().get(0).unwrap().title, "A2");
+        assert_eq!(app.catalog.queue().get(1).unwrap().uri, b);
+        assert!(app.catalog.queue_played().is_empty());
+        let metadata = app.catalog.queue_visit_metadata(&app.plugins, &a);
+        if revoked {
+            assert!(metadata.is_none());
+        } else {
+            let (row, folder) = metadata.unwrap();
+            assert_eq!(row.title, "A2");
+            assert_eq!(folder, Some("disc"));
+            assert_eq!(
+                row.details.as_ref().unwrap().cover_revision.as_deref(),
+                Some("cover-1")
+            );
+        }
+        assert!(!app.playlist_view().matches_row(&pressed));
+        assert!(app.replay_queue_item(&pressed, Instant::now()).is_none());
+        assert!(!app.plugins.has_pending_resolve());
+        app.shutdown_plugins();
+    }
+}
+
+/// The source offers A2 with a cover and creator, A1 without them (same
+/// playback URI), and B. Start an actual cut-in and confirm A2.
+fn start_cut_in(
+    rig: &mut AppRig,
+    visit: u64,
+    first: &crate::CatalogEntryKey,
+) -> (
+    crate::model::AppModel<super::support::FakePlayer>,
+    crate::CatalogEntryKey,
+) {
+    use crate::sidebar_pages::PlaylistVirtualRow;
+    use iris_core::media_uri::MediaUri;
+
+    let rows = &rig.ctrl.catalog_visits.visit(visit).unwrap().entries;
+    let alias = rows[1].key.clone();
+    let other = rows[2].key.clone();
+    let mut app = queue_model(rig);
+    for key in [first, &other] {
+        app.queue_visit_entry(visit, key, false);
+    }
+    let source = MediaUri::Local("source.mp3".into());
+    app.playback.session_mut().uri = Some(source.clone());
+    assert!(matches!(
+        app.step_media(1, true, Instant::now()),
+        crate::catalog::StepAction::OpenMediaUri { title: Some(title), .. } if title == "A2"
+    ));
+    play_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 0 });
+    assert_eq!(app.catalog.queue_return_anchor(), Some(&source));
+    (app, alias)
+}
+
+#[test]
+fn queue_replay_commits_only_a_current_successful_load_and_preserves_the_file_on_failure() {
+    use crate::catalog::StepAction;
+    use crate::sidebar_pages::PlaylistVirtualRow;
+    use iris_core::player::SessionEvent;
+
+    #[derive(Clone, Copy)]
+    enum Case {
+        RejectOpen,
+        Cancel,
+        Reorder,
+        RetryPrevious,
+        Supersede,
+        Advance,
+    }
+    use Case::*;
+
+    for case in [
+        RejectOpen,
+        Cancel,
+        Reorder,
+        RetryPrevious,
+        Supersede,
+        Advance,
+    ] {
+        let (_server, mut rig, visit, first) = group_visit();
+        let (mut app, alias) = start_cut_in(&mut rig, visit, &first);
+        let a = app.catalog.queue().get(0).unwrap().uri.clone();
+        assert!(matches!(
+            app.step_media(1, true, Instant::now()),
+            StepAction::OpenMediaUri { .. }
+        ));
+        let live = PlaylistVirtualRow::Queue { queue_index: 0 };
+        play_queued_plugin_row(&mut app, live);
+        app.queue_visit_entry(visit, &alias, true);
+        assert_eq!(app.queue_visit_metadata(&a).unwrap().title, "A1");
+        let read = || std::fs::read(rig.dir.0.join("queue.json")).unwrap();
+        let mut saved = read();
+        let revision = app.catalog.queue().revision();
+        app.playback.session_mut().fail_open_scoped = matches!(case, RejectOpen);
+        if matches!(case, RetryPrevious) {
+            assert!(matches!(
+                app.step_media(-1, true, Instant::now()),
+                StepAction::PluginPlaylist(_)
+            ));
+        } else {
+            start_queued_plugin_row(
+                &mut app,
+                PlaylistVirtualRow::PlayedQueue { played_index: 0 },
+            );
+        }
+        assert_eq!(read(), saved);
+        assert_eq!(app.catalog.queue().revision(), revision);
+        assert_eq!(app.catalog.queue_played()[0].item.title, "A2");
+        match case {
+            RejectOpen => wait_until("history open rejected", || {
+                let (out, _) = app.poll_plugins(Instant::now());
+                out.effects
+                    .contains(&PluginSideEffect::MediaOpenFailed { show_toast: true })
+            }),
+            Cancel => {
+                assert!(app.cancel_in_flight_media_loads());
+                assert!(!app.plugins.has_pending_resolve());
+            }
+            Reorder => {
+                wait_for_queued_open(&mut app);
+                assert_eq!(read(), saved);
+                assert!(app.move_queue_slot(0, 1));
+                saved = read();
+                confirm_queued_open(&mut app);
+                assert_eq!(app.playlist_view().current_queue_index(), None);
+            }
+            RetryPrevious => {
+                wait_for_queued_open(&mut app);
+                app.process_session_updates(vec![SessionEvent::Error(-13)], false, Instant::now());
+                assert_eq!(read(), saved);
+                assert_eq!(app.catalog.queue_played()[0].item.title, "A2");
+                assert_eq!(app.queue_visit_metadata(&a).unwrap().title, "A1");
+                app.retry_stream(Instant::now()).unwrap();
+                wait_for_queued_open(&mut app);
+                assert_eq!(read(), saved);
+                confirm_queued_open(&mut app);
+                assert_ne!(read(), saved);
+                assert!(app.catalog.queue_played().is_empty());
+                assert_eq!(app.catalog.queue().get(0).unwrap().title, "A2");
+                assert_eq!(app.queue_visit_metadata(&a).unwrap().title, "A2");
+                app.shutdown_plugins();
+                continue;
+            }
+            Advance => {
+                wait_for_queued_open(&mut app);
+                assert_eq!(app.playlist_view().current_queue_index(), None);
+                assert!(app.can_step_media(1));
+                assert!(
+                    matches!(app.step_media(1, true, Instant::now()), StepAction::OpenMediaUri { title: Some(title), .. } if title == "A1")
+                );
+                assert_eq!(app.catalog.queue_played().last().unwrap().item.title, "B");
+                assert_eq!(app.queue_visit_metadata(&a).unwrap().title, "A1");
+                play_queued_plugin_row(&mut app, live);
+                assert_eq!(app.catalog.queue_played()[0].item.title, "A2");
+                app.shutdown_plugins();
+                continue;
+            }
+            Supersede => {
+                wait_for_queued_open(&mut app);
+                play_queued_plugin_row(&mut app, live);
+                assert_eq!(app.playlist_view().current_queue_index(), Some(0));
+            }
+        }
+        assert_eq!(read(), saved);
+        assert_eq!(app.queue_visit_metadata(&a).unwrap().title, "A1");
+        assert_eq!(app.catalog.queue_played()[0].item.title, "A2");
+        app.shutdown_plugins();
+    }
+}
+
+#[test]
+fn cut_in_next_does_not_consume_a_resolving_or_failed_successor() {
+    use crate::catalog::StepAction;
+    use crate::sidebar_pages::PlaylistVirtualRow;
+    use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri, player::SessionEvent};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        Resolving,
+        Loading,
+        Rejected,
+        DecodeFailed,
+        RemovedBeforeLoad,
+    }
+    use Case::*;
+    for case in [
+        Resolving,
+        Loading,
+        Rejected,
+        DecodeFailed,
+        RemovedBeforeLoad,
+    ] {
+        let (_server, mut rig, visit, first) = group_visit();
+        let (mut app, _) = start_cut_in(&mut rig, visit, &first);
+        assert!(app.push_queue_item(QueueItem::new(
+            MediaUri::Local("C.mp3".into()),
+            "C",
+            Kind::Audio
+        )));
+        assert!(matches!(app.step_media(1, true, Instant::now()),
+            StepAction::OpenMediaUri { title: Some(title), .. } if title == "B"));
+        app.playback.session_mut().fail_open_scoped = matches!(case, Rejected);
+        start_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 0 });
+        match case {
+            Resolving => {}
+            Rejected => wait_until("B rejected", || {
+                app.poll_plugins(Instant::now())
+                    .0
+                    .effects
+                    .contains(&PluginSideEffect::MediaOpenFailed { show_toast: true })
+            }),
+            Loading | DecodeFailed | RemovedBeforeLoad => {
+                wait_for_queued_open(&mut app);
+                if matches!(case, DecodeFailed) {
+                    app.process_session_updates(
+                        vec![SessionEvent::Error(-13)],
+                        false,
+                        Instant::now(),
+                    );
+                }
+                if matches!(case, RemovedBeforeLoad) {
+                    assert_eq!(app.remove_queue_at(0).unwrap().title, "B");
+                }
+            }
+        }
+        let path = rig.dir.0.join("queue.json");
+        let saved = std::fs::read(&path).unwrap();
+        let expected = if matches!(case, RemovedBeforeLoad) {
+            "C"
+        } else {
+            "B"
+        };
+        assert!(app.can_step_media(1), "{case:?}");
+        let action = app.step_media(1, true, Instant::now());
+        assert!(
+            matches!(&action, StepAction::OpenMediaUri { title: Some(title), .. } if title == expected),
+            "{case:?}: {action:?}"
+        );
+        assert_eq!(app.catalog.queue_played().len(), 1, "{case:?}");
+        assert_eq!(app.catalog.queue_played()[0].item.title, "A2");
+        assert_eq!(app.catalog.queue().get(0).unwrap().title, expected);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        app.shutdown_plugins();
+    }
+}
+
+#[test]
+fn explicit_play_next_after_removal_opens_the_requested_alias_before_the_successor() {
+    use crate::catalog::StepAction;
+    use crate::sidebar_pages::PlaylistVirtualRow;
+
+    let (_server, mut rig, visit, first) = group_visit();
+    let (mut app, alias) = start_cut_in(&mut rig, visit, &first);
+    let a = app.remove_queue_at(0).unwrap().uri;
+    app.queue_visit_entry(visit, &alias, true);
+    assert_eq!(app.catalog.queue().get(1).unwrap().title, "B");
+    assert_eq!(app.playlist_view().current_queue_index(), None);
+    assert!(app.can_step_media(1));
+    assert!(matches!(app.step_media(1, true, Instant::now()),
+        StepAction::OpenMediaUri { title: Some(title), .. } if title == "A1"));
+    assert_eq!(app.catalog.queue_played()[0].item.title, "A2");
+    assert_eq!(app.queue_visit_metadata(&a).unwrap().title, "A1");
+    play_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 0 });
+    assert_eq!(app.playlist_view().current_queue_index(), Some(0));
+    assert_eq!(
+        app.plugins
+            .active_stream_meta()
+            .unwrap()
+            .details
+            .as_ref()
+            .unwrap()
+            .creator,
+        None
+    );
+    app.shutdown_plugins();
+}
+
+#[test]
+fn appending_an_alias_of_the_removed_cut_in_preserves_the_successor() {
+    use crate::catalog::StepAction;
+    use crate::sidebar_pages::PlaylistVirtualRow;
+
+    let (_server, mut rig, visit, first) = group_visit();
+    let (mut app, alias) = start_cut_in(&mut rig, visit, &first);
+    let a = app.remove_queue_at(0).unwrap().uri;
+    app.queue_visit_entry(visit, &alias, false);
+    assert_eq!(app.playlist_view().current_queue_index(), None);
+    app.broadcast_plugin_queue_changed(Instant::now());
+    assert_eq!(app.plugins.workspace_meta_mut().queue_index, None);
+    assert_eq!(app.queue_visit_metadata(&a).unwrap().title, "A1");
+    assert!(matches!(app.step_media(1, true, Instant::now()),
+        StepAction::OpenMediaUri { title: Some(title), .. } if title == "B"));
+    assert_eq!(app.catalog.queue_played()[0].item.title, "A2");
+    assert_eq!(app.queue_visit_metadata(&a).unwrap().title, "A1");
+    let queue_index = app
+        .catalog
+        .queue()
+        .items()
+        .iter()
+        .position(|row| row.title == "B")
+        .unwrap();
+    play_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index });
+    assert!(matches!(
+        app.step_media(-1, true, Instant::now()),
+        StepAction::PluginPlaylist(_)
+    ));
+    wait_for_queued_open(&mut app);
+    confirm_queued_open(&mut app);
+    assert_eq!(app.queue_visit_metadata(&a).unwrap().title, "A2");
+    assert_eq!(
+        app.plugins
+            .active_stream_meta()
+            .unwrap()
+            .details
+            .as_ref()
+            .unwrap()
+            .creator
+            .as_deref(),
+        Some("Creator")
+    );
+    app.shutdown_plugins();
+}
+
+#[test]
+fn removing_a_resolving_or_loading_cut_in_keeps_its_predecessor() {
+    use crate::catalog::StepAction;
+    use crate::sidebar_pages::PlaylistVirtualRow;
+    use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri};
+
+    for during_resolve in [true, false] {
+        let (_server, mut rig, visit, first) = group_visit();
+        let (mut app, _) = start_cut_in(&mut rig, visit, &first);
+        assert!(app.push_queue_item(QueueItem::new(
+            MediaUri::Local("C.mp3".into()),
+            "C",
+            Kind::Audio
+        )));
+        assert!(matches!(
+            app.step_media(1, true, Instant::now()),
+            StepAction::OpenMediaUri { .. }
+        ));
+        start_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 0 });
+        if !during_resolve {
+            wait_for_queued_open(&mut app);
+        }
+        assert_eq!(app.remove_queue_at(0).unwrap().title, "B");
+        if during_resolve {
+            wait_for_queued_open(&mut app);
+        }
+        confirm_queued_open(&mut app);
+        assert_eq!(
+            app.catalog.queue_return_anchor(),
+            Some(&MediaUri::Local("source.mp3".into()))
+        );
+        assert!(app.can_step_media(-1));
+        assert!(matches!(
+            app.step_media(-1, true, Instant::now()),
+            StepAction::PluginPlaylist(_)
+        ));
+        wait_for_queued_open(&mut app);
+        confirm_queued_open(&mut app);
+        assert_eq!(app.catalog.queue().get(0).unwrap().title, "A2");
+        assert_eq!(app.catalog.queue().get(1).unwrap().title, "C");
+        app.shutdown_plugins();
+    }
+}
+
+#[test]
+fn previous_after_removing_the_first_cut_in_and_shuffling_returns_to_source() {
+    use crate::catalog::StepAction;
+    use iris_core::{media_uri::MediaUri, settings::OnEof};
+
+    let (_server, mut rig, visit, first) = group_visit();
+    let (mut app, _) = start_cut_in(&mut rig, visit, &first);
+    assert_eq!(app.remove_queue_at(0).unwrap().title, "A2");
+    assert!(app.set_playback_mode(OnEof::Shuffle).1);
+    assert!(app.can_step_media(-1));
+    assert!(
+        matches!(app.step_media(-1, true, Instant::now()), StepAction::OpenMediaUri { uri, .. }
+        if uri == MediaUri::Local("source.mp3".into()))
+    );
+    assert_eq!(app.catalog.queue().get(0).unwrap().title, "B");
+    app.shutdown_plugins();
+}
+
+#[test]
+fn resolved_child_inherits_only_its_current_playlist_occurrence() {
+    for (queued, index) in [(false, Some(1)), (true, Some(1)), (true, None)] {
+        let server = LoopbackMediaServer::start(b"media-fixture".to_vec());
+        let first = page(
+            json!([{"kind":"audio","id":"row-1","name":"Parent","playback_id":"song-A",
+            "details":{"creator":"Parent artist","collection":"Parent collection"}}]),
+            Some("cursor02"),
+        );
+        let resolve = reply(HostCommand::ResolveStream {
+            request_id: Id(999_999_991),
+            media: Box::new(serde_json::from_value(json!({
+                "stream":{"source_id":"album","entry_id":"episode-1","title":"Child","kind":"audio",
+                    "source":{"mode":"direct_http","primary":{
+                        "url":format!("{}/song",server.url),"origin_grant":"999999992"
+                    }}},
+                "playlist_index":index,
+                "playlist":[
+                    {"source_id":"album","entry_id":"episode-1","title":"Other occurrence","kind":"audio",
+                        "details":{"creator":"Other artist","collection":"Other collection"}},
+                    {"source_id":"album","entry_id":"episode-1","title":"Current","kind":"audio",
+                        "details":{"creator":"Artist", "cover":{"url":format!("{}/cover",server.url),"origin_grant":"999999992"}}}
+                ]
+            })).unwrap()),
+        });
+        let (mut rig, id) = first_page(&server, &first, &[(br#""song-A""#, &resolve)]);
+        let visit = rig.ctrl.catalog_visits.visit(id).unwrap();
+        let key = visit.entries[0].key.clone();
+        let target = visit.entry_target(key.clone());
+        let mut app = queue_model(&mut rig);
+        if queued {
+            app.queue_visit_entry(id, &key, false);
+            play_queued_plugin_row(
+                &mut app,
+                crate::sidebar_pages::PlaylistVirtualRow::Queue { queue_index: 0 },
+            );
+        } else {
+            app.resolve_visit_entry(&target, None, Instant::now())
+                .unwrap();
+            wait_for_queued_open(&mut app);
+            confirm_queued_open(&mut app);
+        }
+        let meta = app.plugins.active_stream_meta().unwrap();
+        assert_eq!(
+            meta.resolved_child,
+            Some(("album".into(), "episode-1".into()))
+        );
+        assert_eq!(app.plugins.stream.playlist_current, (!queued).then_some(1));
+        let cache = crate::ThumbnailCache::<Vec<u8>>::default();
+        assert_eq!(
+            cache.playback_cover(&app.plugins, None, 1).is_some(),
+            index.is_some()
+        );
+        if index.is_some() {
+            let details = meta.details.as_ref().expect("current child summary");
+            assert_eq!(details.creator.as_deref(), Some("Artist"));
+            assert_eq!(details.collection, None);
+        } else {
+            // Repeated identities cannot select an occurrence without an index.
+            assert!(meta.details.is_none());
+        }
+        app.shutdown_plugins();
+    }
+}
+
+#[test]
+fn resolved_queue_cover_keeps_the_matching_visit_snapshot_and_rejects_a_late_image() {
+    check_resolved_cover(true, false);
+    check_resolved_cover(true, true);
+}
+
+#[test]
+fn partial_playlist_row_preserves_the_selected_cover_revision_and_rejects_a_late_image() {
+    check_resolved_cover(false, false);
+    check_resolved_cover(false, true);
+}
+
+fn check_resolved_cover(queued: bool, different_row_cover: bool) {
+    use crate::sidebar_pages::PlaylistVirtualRow;
+    use futures::executor::block_on;
+
+    let server = LoopbackMediaServer::start(b"media-fixture".to_vec());
+    let cover = json!({"url":format!("{}/cover",server.url),"origin_grant":"999999992"});
+    let first = page(
+        json!([{"kind":"audio","id":"row-1","name":"A1","playback_id":"song-A","details":{"creator":"Directory author","cover":cover}}]),
+        Some("cursor02"),
+    );
+    let mut row_details = json!({"creator":"Artist"});
+    if different_row_cover {
+        row_details["cover"] =
+            json!({"url":format!("{}/other",server.url),"origin_grant":"999999992"});
+    }
+    let resolve = reply(HostCommand::ResolveStream {
+        request_id: Id(999_999_991),
+        media: Box::new(serde_json::from_value(json!({
+            "stream":{"source_id":"album","entry_id":"song-A","title":"Resolved A","kind":"audio",
+                "source":{"mode":"direct_http","primary":{
+                    "url":format!("{}/song",server.url),"origin_grant":"999999992"
+                }}},
+            "details":{"cover":cover},
+            "playlist_index":0,
+            "playlist":[{"source_id":"album","entry_id":"song-A","title":"Current A","kind":"audio",
+                "details":row_details},
+                {"source_id":"album","entry_id":"song-B","title":"Current B","kind":"audio"}]
+        })).unwrap()),
+    });
+    let second = first.replace("snapshot-1", "snapshot-2");
+    let (mut rig, id) = first_page(
+        &server,
+        &first,
+        &[(b"nextlist", &second), (br#""song-A""#, &resolve)],
+    );
+    let key = rig.ctrl.catalog_visits.visit(id).unwrap().entries[0]
+        .key
+        .clone();
+    let mut app = queue_model(&mut rig);
+    let mut cache = crate::ThumbnailCache::<Vec<u8>>::default();
+    let play = |app: &mut crate::model::AppModel<super::support::FakePlayer>,
+                id,
+                cache: &crate::ThumbnailCache<Vec<u8>>| {
+        if queued {
+            app.queue_visit_entry(id, &key, false);
+            play_queued_plugin_row(app, PlaylistVirtualRow::Queue { queue_index: 0 });
+            let details = app
+                .plugins
+                .active_stream_meta()
+                .unwrap()
+                .details
+                .as_ref()
+                .unwrap();
+            assert_eq!(details.creator.as_deref(), Some("Artist"));
+            assert!(app.plugins.stream.playlist.is_empty());
+        } else {
+            let target = app
+                .plugins
+                .catalog_visits
+                .visit(id)
+                .unwrap()
+                .entry_target(key.clone());
+            app.resolve_visit_entry(&target, None, Instant::now())
+                .unwrap();
+            wait_for_queued_open(app);
+            confirm_queued_open(app);
+            let details = app
+                .plugins
+                .active_stream_meta()
+                .unwrap()
+                .details
+                .as_ref()
+                .unwrap();
+            assert_eq!(details.creator.as_deref(), Some("Artist"));
+            assert_eq!(
+                cache.playback_cover(&app.plugins, None, 1).unwrap().key(),
+                cache.visit_cover(&app.plugins, id, &key, 1).unwrap().key()
+            );
+            app.cancel_in_flight_media_loads();
+            assert!(matches!(
+                app.step_media(1, true, Instant::now()),
+                crate::catalog::StepAction::PluginPlaylist(_)
+            ));
+            wait_for_queued_open(app);
+            confirm_queued_open(app);
+            assert!(app.playlist_view().played_source_range().contains(&0));
+            assert_eq!(
+                cache
+                    .playback_cover(&app.plugins, Some(0), 1)
+                    .unwrap()
+                    .key(),
+                cache.visit_cover(&app.plugins, id, &key, 1).unwrap().key()
+            );
+            app.cancel_in_flight_media_loads();
+            app.play_playlist_occurrence(0, Instant::now());
+            wait_for_queued_open(app);
+            confirm_queued_open(app);
+            assert_eq!(app.playlist_view().anchor(), Some(0));
+        }
+    };
+    play(&mut app, id, &cache);
+    let first_cover = cache.playback_cover(&app.plugins, None, 1).unwrap();
+    assert_eq!(
+        first_cover.key(),
+        cache.visit_cover(&app.plugins, id, &key, 1).unwrap().key()
+    );
+    let fetch = cache
+        .begin_cover_fetch(
+            &app.plugins,
+            first_cover,
+            Instant::now(),
+            |bytes, reserve| reserve(160 * 160 * 4).then(|| bytes.to_vec()),
+        )
+        .unwrap();
+    let result = block_on(fetch.rx);
+    app.plugins.catalog_visits.close_visit(id);
+    let id = app
+        .plugins
+        .catalog_visits
+        .open_visit(crate::NewCatalogVisit {
+            plugin_id: PLUGIN.into(),
+            provider_installation_id: app.plugins.plugin_identity(PLUGIN).unwrap().0.into(),
+            source_id: "album".into(),
+            folder_id: Some("disc".into()),
+            query: Some("nextlist".into()),
+            ..Default::default()
+        });
+    app.browse_workbench_visit(id, None, Instant::now());
+    wait_until("revised album", || {
+        app.poll_plugins(Instant::now());
+        app.plugins
+            .catalog_visits
+            .visit(id)
+            .unwrap()
+            .revision
+            .as_deref()
+            == Some("snapshot-2")
+    });
+    app.clear_queue();
+    play(&mut app, id, &cache);
+    let current = cache.playback_cover(&app.plugins, None, 1).unwrap();
+    assert_eq!(
+        current.key(),
+        cache.visit_cover(&app.plugins, id, &key, 1).unwrap().key()
+    );
+    assert_ne!(current.key(), fetch.key.thumb_key());
+    assert!(!cache.finish_cover_fetch(
+        Some(&current),
+        &fetch.binding,
+        fetch.key,
+        result,
+        Instant::now()
+    ));
+    if !queued {
+        let set_child = |app: &mut crate::model::AppModel<super::support::FakePlayer>, id: &str| {
+            app.plugins
+                .stream
+                .active_stream_meta
+                .as_mut()
+                .unwrap()
+                .resolved_child = Some(("album".into(), id.into()));
+        };
+        set_child(&mut app, "ep1");
+        let first = cache
+            .playback_cover(&app.plugins, None, 1)
+            .unwrap()
+            .key()
+            .clone();
+        set_child(&mut app, "ep2");
+        assert_ne!(
+            &first,
+            cache.playback_cover(&app.plugins, None, 1).unwrap().key()
+        );
+    }
+    app.shutdown_plugins();
+}
+
+#[test]
+fn queue_cover_shares_the_visit_snapshot_and_drops_late_replies_after_replacement() {
+    use futures::executor::block_on;
+
+    let (_server, mut rig, id, _) = group_visit();
+    let mut catalog = catalog_for_visit(&rig);
+    let mut cache = crate::ThumbnailCache::<Vec<u8>>::default();
+    let rows = &mut rig.ctrl.catalog_visits.visit_mut(id).unwrap().entries;
+    let key = rows[1].key.clone();
+    let mut details = rows.last().unwrap().entry.details.clone().unwrap();
+    details.cover_revision = None;
+    rows[1].entry.details = Some(details);
+    catalog
+        .queue_visit_entry(&rig.ctrl, id, &key, false, None)
+        .unwrap();
+    let uri = catalog.queue().get(0).unwrap().uri.clone();
+    let (row, _) = catalog.queue_visit_metadata(&rig.ctrl, &uri).unwrap();
+    let visit = cache.visit_cover(&rig.ctrl, id, &key, 1).unwrap();
+    let queued = cache.queue_cover(&rig.ctrl, &uri, row, 1).unwrap();
+    assert_eq!(visit.key(), queued.key());
+    let decode = |bytes: &[u8], reserve: &mut dyn FnMut(u64) -> bool| {
+        reserve(160 * 160 * 4).then(|| bytes.to_vec())
+    };
+    let now = Instant::now();
+    let fetch = cache
+        .begin_cover_fetch(&rig.ctrl, queued, now, decode)
+        .unwrap();
+    assert!(
+        cache
+            .begin_cover_fetch(&rig.ctrl, visit, now, decode)
+            .is_none()
+    );
+    let delayed = block_on(fetch.rx);
+
+    let visit = rig.ctrl.catalog_visits.visit_mut(id).unwrap();
+    visit.revision = Some("snapshot-2".into());
+    catalog
+        .replace_queue_from_visit(&rig.ctrl, id, catalog.queue().revision())
+        .unwrap();
+    let (row, _) = catalog.queue_visit_metadata(&rig.ctrl, &uri).unwrap();
+    let replaced = cache.queue_cover(&rig.ctrl, &uri, row, 1).unwrap();
+    assert_eq!(
+        replaced.key(),
+        cache.visit_cover(&rig.ctrl, id, &key, 1).unwrap().key()
+    );
+    assert_ne!(replaced.key(), fetch.key.thumb_key());
+    assert!(!cache.finish_cover_fetch(Some(&replaced), &fetch.binding, fetch.key, delayed, now));
+    assert!(cache.cached_cover(&replaced).is_none());
+}
+
+#[test]
+fn visit_thumbnail_resolves_without_a_native_page_and_rechecks_the_live_row_on_completion() {
+    use futures::executor::block_on;
+
+    let server = LoopbackMediaServer::start(b"media-fixture".to_vec());
+    let first = page(
+        json!([
+            {"kind":"audio","id":"row-1","name":"A1","playback_id":"song-A",
+             "thumbnail":{"url":format!("{}/thumbnail",server.url),"origin_grant":"999999992"}},
+            {"kind":"audio","id":"row-2","name":"A2","playback_id":"song-A","details":{
+                "cover":{"url":format!("{}/cover",server.url),"origin_grant":"999999992"},
+                "cover_revision":"v1"
+            }}
+        ]),
+        Some("cursor02"),
+    );
+    let (mut rig, id) = first_page(&server, &first, &[]);
+    assert!(rig.ctrl.page_binding().is_none());
+    let visit = rig.ctrl.catalog_visits.visit(id).unwrap();
+    let key = visit.entries[0].key.clone();
+    let alias = visit.entries[1].key.clone();
+    let mut cache = crate::ThumbnailCache::<Vec<u8>>::default();
+    let now = Instant::now();
+    let thumb = cache.visit_cover(&rig.ctrl, id, &key, 1).unwrap();
+    let cover = cache.visit_cover(&rig.ctrl, id, &alias, 1).unwrap();
+    assert_ne!(thumb.key(), cover.key());
+    assert!(!thumb.key().1.contains("http"));
+    let decode = |bytes: &[u8], reserve: &mut dyn FnMut(u64) -> bool| {
+        reserve(160 * 160 * 4).then(|| bytes.to_vec())
+    };
+    let fetch = cache
+        .begin_cover_fetch(&rig.ctrl, thumb, now, decode)
+        .unwrap();
+    let current = cache.visit_cover(&rig.ctrl, id, &key, 1).unwrap();
+    assert!(cache.finish_cover_fetch(
+        Some(&current),
+        &fetch.binding,
+        fetch.key,
+        block_on(fetch.rx),
+        now
+    ));
+    assert_eq!(cache.cached_cover(&current).unwrap(), b"media-fixture");
+    assert!(cache.cached_cover(&cover).is_none());
+
+    let fetch = cache
+        .begin_cover_fetch(&rig.ctrl, cover, now, decode)
+        .unwrap();
+    let result = block_on(fetch.rx);
+    let row = &mut rig.ctrl.catalog_visits.visit_mut(id).unwrap().entries[1].entry;
+    row.details.as_mut().unwrap().cover_revision = Some("v2".into());
+    let changed = cache.visit_cover(&rig.ctrl, id, &alias, 1).unwrap();
+    assert_ne!(changed.key(), fetch.key.thumb_key());
+    assert!(!cache.finish_cover_fetch(Some(&changed), &fetch.binding, fetch.key, result, now));
+    assert!(cache.cached_cover(&changed).is_none());
+
+    rig.authorize_loopback_origin(PLUGIN, "auth_org");
+    assert!(cache.visit_cover(&rig.ctrl, id, &key, 1).is_none());
+    assert!(cache.visit_cover(&rig.ctrl, id, &alias, 1).is_none());
+}
+
+#[test]
+fn dense_grid_selects_distinct_covers_in_priority_order_within_the_shared_lru() {
+    use crate::plugins::thumbnails::MAX_CACHED_REMOTE_THUMBS;
+
+    let (_server, rig) = loaded_group();
+    let mut cache = crate::ThumbnailCache::<usize>::default();
+    let grid = iris_api::GridMetrics::compute(1200., 72., 4., 7, 0);
+    assert!(grid.materialized_slots as usize > MAX_CACHED_REMOTE_THUMBS);
+    let rows: Vec<_> = (0..grid.materialized_slots)
+        .map(|i| {
+            let mut row = rig.ctrl.playlist()[2].clone();
+            row.details.as_mut().unwrap().cover_revision = Some(format!("poster-{i}"));
+            row
+        })
+        .collect();
+    let current = cache.playback_cover(&rig.ctrl, None, 0).unwrap();
+    let playing = current.key().clone();
+    let mut requests = vec![
+        current,
+        cache.playback_cover(&rig.ctrl, Some(2), 0).unwrap(),
+    ];
+    let uri = rig.player.uri.as_ref().unwrap();
+    requests.extend(
+        rows.iter()
+            .map(|row| cache.queue_cover(&rig.ctrl, uri, row, 0).unwrap()),
+    );
+    let selected = cache.select_visible_covers(requests);
+    assert_eq!(selected.len(), MAX_CACHED_REMOTE_THUMBS);
+    assert_eq!(selected[0].key(), &playing);
+    assert_ne!(selected[1].key(), &playing);
+}
+
+#[test]
+fn manual_http_probe_keeps_the_selected_occurrence_across_queue_edits() {
+    use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri};
+    for removed in [false, true] {
+        let (_server, mut rig, _, _) = group_visit();
+        let mut app = queue_model(&mut rig);
+        let a = MediaUri::HttpUrl("https://example.org/probe".into());
+        let item = |title| QueueItem::new(a.clone(), title, Kind::Audio);
+        app.push_queue_item(item("A2"));
+        app.push_queue_item(QueueItem::new(
+            MediaUri::Local("B.wav".into()),
+            "B",
+            Kind::Audio,
+        ));
+        app.select_manual_queue();
+        start_http_probe(&mut app, &a);
+        assert!(app.move_queue_slot(0, 1));
+        if removed {
+            assert_eq!(app.remove_queue_at(1).unwrap().title, "A2");
+            app.push_queue_item(item("A1"));
+        }
+        assert_eq!(app.remove_queue_at(0).unwrap().title, "B");
+        app.catalog.cancel_remote_load();
+        app.playback.commit_media_open_generation();
+        app.playback.session_mut().uri = Some(a);
+        app.playback.session_mut().loaded = false;
+        app.finish_media_open();
+        confirm_queued_open(&mut app);
+        app.broadcast_plugin_queue_changed(Instant::now());
+        assert_eq!(
+            app.playlist_view().current_queue_index(),
+            (!removed).then_some(0)
+        );
+        assert_eq!(
+            app.plugins.workspace_meta_mut().queue_index,
+            (!removed).then_some(0)
+        );
+        assert_eq!(app.can_step_media(1), removed);
+        app.shutdown_plugins();
+    }
+}
+
+#[test]
+fn history_replay_without_a_live_row_does_not_claim_an_alias_added_later() {
+    use crate::sidebar_pages::PlaylistVirtualRow;
+    use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri};
+    let history = PlaylistVirtualRow::PlayedQueue { played_index: 0 };
+    for plugin in [false, true] {
+        let (_server, mut rig, visit, first) = group_visit();
+        let alias = rig.ctrl.catalog_visits.visit(visit).unwrap().entries[1]
+            .key
+            .clone();
+        let mut app = queue_model(&mut rig);
+        let source = MediaUri::Local("source.mp3".into());
+        let http = MediaUri::HttpUrl("https://example.org/song".into());
+        let item = |title| QueueItem::new(http.clone(), title, Kind::Audio);
+        app.playback.session_mut().uri = Some(source.clone());
+        if plugin {
+            app.queue_visit_entry(visit, &first, false);
+            app.step_media(1, true, Instant::now());
+            play_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 0 });
+        } else {
+            app.push_queue_item(item("A2"));
+            assert_eq!(native_queue_open(&mut app, 1), (http.clone(), None));
+            app.playback.session_mut().uri = Some(http.clone());
+            app.finish_media_open();
+        }
+        app.step_media(1, true, Instant::now());
+        assert!(app.catalog.queue().is_empty());
+        app.playback.session_mut().uri = Some(source);
+        app.finish_media_open();
+        if plugin {
+            play_queued_plugin_row(&mut app, history);
+            app.queue_visit_entry(visit, &alias, true);
+        } else {
+            let key = app.playlist_view().row_key(history).unwrap();
+            let Some(crate::StepAction::OpenMediaUri {
+                uri,
+                replay: Some(target),
+                ..
+            }) = app.replay_queue_item(&key, Instant::now())
+            else {
+                panic!("expected native history")
+            };
+            app.playback.session_mut().uri = Some(uri);
+            app.finish_native_open(Some(target));
+            app.push_queue_item(item("A1"));
+        }
+        let path = rig.dir.0.join("queue.json");
+        let saved = std::fs::read(&path).unwrap();
+        app.broadcast_plugin_queue_changed(Instant::now());
+        assert_eq!(app.playlist_view().current_queue_index(), None);
+        assert_eq!(app.plugins.workspace_meta_mut().queue_index, None);
+        assert!(app.can_step_media(1));
+        assert!(
+            matches!(app.step_media(1, true, Instant::now()), crate::StepAction::OpenMediaUri { title: Some(title), .. } if title == "A1")
+        );
+        assert_eq!(app.catalog.queue_played()[0].item.title, "A2");
+        assert_eq!(app.catalog.queue().get(0).unwrap().title, "A1");
+        assert_eq!(std::fs::read(path).unwrap(), saved);
+        app.shutdown_plugins();
+    }
+}
+
+#[test]
+fn loaded_uses_admission_privacy_for_plugin_and_http_history_and_progress() {
+    use crate::sidebar_pages::PlaylistVirtualRow;
+    use iris_core::{
+        catalog::QueueItem, library::Kind, media_uri::MediaUri, player::SessionEvent, store::Store,
+    };
+    for plugin in [false, true] {
+        for (private, toggle, fail) in [
+            (true, true, false),
+            (false, true, false),
+            (false, false, false),
+            (true, true, true),
+        ] {
+            let (_server, mut rig, visit, key) = group_visit();
+            let mut app = queue_model(&mut rig);
+            app.set_privacy_mode(private);
+            if plugin {
+                app.queue_visit_entry(visit, &key, false);
+            } else {
+                app.push_queue_item(QueueItem::new(
+                    MediaUri::HttpUrl("https://example.org/talk".into()),
+                    "A",
+                    Kind::Audio,
+                ));
+            }
+            app.select_manual_queue();
+            let uri = app.catalog.queue().get(0).unwrap().uri.clone();
+            if plugin {
+                start_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 0 });
+                wait_for_queued_open(&mut app);
+            } else {
+                start_http_probe(&mut app, &uri);
+                app.catalog.cancel_remote_load();
+                app.playback.commit_media_open_generation();
+                app.playback.session_mut().uri = Some(uri.clone());
+                app.playback.session_mut().loaded = false;
+                app.finish_media_open();
+            }
+            assert!(app.catalog.store().recent().is_empty());
+            if toggle {
+                app.set_privacy_mode(!private);
+            }
+            let suppressed = private || toggle;
+            assert_eq!(
+                app.catalog.store().playback_progress_suppressed(),
+                suppressed
+            );
+            if fail {
+                app.process_session_updates(vec![SessionEvent::Error(-13)], false, Instant::now());
+            } else {
+                confirm_queued_open(&mut app);
+            }
+            app.playback.session_mut().progress = Some(crate::PlayerProgress::Uri {
+                uri: uri.clone(),
+                pos: 32.,
+                dur: 120.,
+                eof: false,
+            });
+            app.save_current_progress_sync();
+            let disk = Store::load_from_dir(&rig.dir.0);
+            for store in [app.catalog.store(), &disk] {
+                assert_eq!(store.recent().contains(&uri), !suppressed);
+                assert_eq!(store.resume(&uri), if suppressed { 0. } else { 32. });
+            }
+            app.set_privacy_mode(false);
+            assert_eq!(app.catalog.store().playback_progress_suppressed(), private);
+            app.shutdown_plugins();
+        }
     }
 }

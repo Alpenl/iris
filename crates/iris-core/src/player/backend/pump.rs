@@ -88,7 +88,7 @@ impl Drop for DispatchTimer {
 
 pub(super) const HOOK_LOAD: u64 = 1;
 pub(super) const HOOK_PRELOADED: u64 = 2;
-const EVENT_WAIT_TIMEOUT_SECS: f64 = 0.1;
+const EVENT_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
 const MPV_LOG_COOLDOWN: Duration = Duration::from_secs(5);
 const MPV_LOG_MAX_TRACKED: usize = 32;
 
@@ -508,46 +508,145 @@ struct PumpLoop {
     suppressed_decode_errors: u32,
 }
 
+// The selected track may change before the decoder is ready. Even when
+// audio-params stays identical, mpv notifies once the reused AO is attached.
+fn audio_parameters_changed(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::AudioReconfig
+            | Event::FileLoaded
+            | Event::PropertyChange {
+                id: prop::AUDIO | prop::AUDIO_PARAMS,
+                ..
+            }
+    )
+}
+
 impl PumpLoop {
     fn run(mut self) {
+        let mut next_sample: Option<Instant> = None;
+        let mut seek_entry = None;
         while !self.shutdown.is_cancelled() {
             drain_ready_load_hooks(&self.mpv, &mut self.pending_hooks, &mut self.hls);
-            let Some(raw) = self.mpv.wait_event(EVENT_WAIT_TIMEOUT_SECS) else {
+            if next_sample.is_some_and(|due| due <= Instant::now()) {
+                next_sample = self.audio.flush(Instant::now());
+            }
+            let timeout = next_sample.map_or(EVENT_WAIT_TIMEOUT, |due| {
+                due.saturating_duration_since(Instant::now())
+                    .min(EVENT_WAIT_TIMEOUT)
+            });
+            let Some(raw) = self.mpv.wait_event(timeout.as_secs_f64()) else {
                 continue;
             };
             let _dispatch_timer = DispatchTimer::new(&raw);
+            if let Event::PropertyChange {
+                id: id @ audio::OBSERVER_BASE..,
+                value,
+                ..
+            } = raw
+            {
+                next_sample = self.audio.publish(id, value, Instant::now());
+                continue;
+            }
+            if let Event::PropertyChange {
+                id,
+                ref name,
+                ref value,
+            } = raw
+                && id >= super::STEP_OBSERVER_BASE
+            {
+                // A subtitle seek may be queued behind a preceding decode.
+                // Wait for restart before confirming the landed time-pos.
+                if name == "seeking" && matches!(value, Value::Flag(true)) {
+                    continue;
+                }
+                let _ = self.mpv.unobserve_property(id);
+                if name == "seeking" {
+                    // The last time-pos change can still name the requested
+                    // cue (e.g. 4.11s) rather than its displayed frame (4.2s).
+                    self.publish_position(self.playing);
+                }
+                let _ = self.tx.unbounded_send(SessionUpdate {
+                    playlist_entry_id: self.playing,
+                    event: SessionEvent::StepObserved {
+                        id: id - super::STEP_OBSERVER_BASE,
+                        waiting_for_pause: name == "pause" && matches!(value, Value::Flag(false)),
+                    },
+                });
+                continue;
+            }
             let scope = match self.dispatch_event(&raw) {
                 DispatchAction::Forward(scope) => scope,
                 DispatchAction::Continue => continue,
                 DispatchAction::Break => break,
             };
-            let audio_changed = matches!(
-                raw,
-                Event::AudioReconfig
-                    | Event::FileLoaded
-                    | Event::PropertyChange {
-                        id: prop::AUDIO | prop::AUDIO_PARAMS,
-                        ..
-                    }
-            );
+            let refresh_audio = audio_parameters_changed(&raw);
             if let Some(event) = SessionEvent::from_backend(raw) {
+                match event {
+                    // mpv keeps pause across files. Scope its observations to the
+                    // entry like position, and seed a new entry even when the value
+                    // did not change or changed before the new StartFile.
+                    SessionEvent::Loaded
+                        if let Ok(paused) = self.mpv.get_property_string("pause") =>
+                    {
+                        let _ = self.tx.unbounded_send(SessionUpdate {
+                            playlist_entry_id: scope,
+                            event: SessionEvent::Paused(paused == "yes"),
+                        });
+                    }
+                    // mpv can omit an unchanged time-pos (e.g. seeking to the
+                    // current frame while paused). On restart, confirm the clock
+                    // on this pump thread only if the observer hasn't done so.
+                    SessionEvent::Seek => seek_entry = scope,
+                    SessionEvent::Position(_) => seek_entry = None,
+                    SessionEvent::PlaybackRestart if seek_entry.take() == scope => {
+                        self.publish_position(scope);
+                    }
+                    _ => {}
+                }
                 let _ = self.tx.unbounded_send(SessionUpdate {
                     playlist_entry_id: scope,
                     event,
                 });
             }
-            if audio_changed && scope.is_some() {
-                // Re-read as one snapshot on track/configuration edges. Individual unchanged
-                // properties (e.g. AAC -> AAC) need not emit a new observation on a new track.
+            if refresh_audio && let Some(entry) = scope {
+                // Property reads are synchronous but not atomic. Discard a
+                // snapshot spanning a second selection or a file change.
+                let Ok(track) = self.mpv.get_property_string("aid") else {
+                    continue;
+                };
                 let params = audio::read_parameters(&self.mpv);
-                let _ = self.tx.unbounded_send(SessionUpdate {
-                    playlist_entry_id: scope,
-                    event: SessionEvent::AudioParameters(Box::new(params)),
-                });
+                if self
+                    .mpv
+                    .get_property_string("aid")
+                    .is_ok_and(|aid| aid == track)
+                    && active_playlist_entry_id(&self.mpv) == Some(entry)
+                {
+                    let _ = self.tx.unbounded_send(SessionUpdate {
+                        playlist_entry_id: Some(entry),
+                        event: SessionEvent::AudioParameters {
+                            track,
+                            parameters: Box::new(params),
+                        },
+                    });
+                }
             }
         }
         emit_mpv_log_emission(self.log_limiter.drain_suppressed(), None);
         cancel_pending_hooks(&self.mpv, &mut self.pending_hooks, &mut self.hls);
+    }
+
+    fn publish_position(&self, scope: Option<i64>) {
+        if scope.is_some()
+            && let Ok(position) = self.mpv.get_property_f64("time-pos")
+            && position.is_finite()
+            && active_playlist_entry_id(&self.mpv) == scope
+        {
+            let _ = self.tx.unbounded_send(SessionUpdate {
+                playlist_entry_id: scope,
+                event: SessionEvent::Position(position),
+            });
+        }
     }
 
     fn dispatch_event(&mut self, raw: &Event) -> DispatchAction {
@@ -613,15 +712,14 @@ impl PumpLoop {
                 self.audio.invalidate();
                 DispatchAction::Forward(self.playing)
             }
-            Event::PropertyChange { id, value, .. } if *id >= audio::OBSERVER_BASE => {
-                self.audio.publish(*id, value);
-                DispatchAction::Continue
-            }
+            // Pause also exists while idle, before StartFile.
+            Event::PropertyChange {
+                id: prop::PAUSE, ..
+            } => DispatchAction::Forward(self.playing),
             Event::PropertyChange { id, .. }
                 if matches!(
                     *id,
-                    prop::PAUSE
-                        | prop::VOLUME
+                    prop::VOLUME
                         | prop::MUTE
                         | prop::SPEED
                         | prop::SUB_VISIBLE
@@ -857,8 +955,8 @@ impl SessionEvent {
             Event::Seek => Self::Seek,
             Event::CommandReply { id, error } => Self::CommandReply { id, error },
             Event::PropertyChange { id, value, .. } => match (id, value) {
-                (prop::TIME_POS, Value::Double(v)) => Self::Position(v),
-                (prop::TIME_POS, Value::None) => Self::Position(0.),
+                // Unavailable is not a confirmed seek to zero.
+                (prop::TIME_POS, Value::Double(v)) if v.is_finite() => Self::Position(v),
                 (prop::DURATION, Value::Double(v)) => Self::Duration(v),
                 (prop::PAUSE, Value::Flag(v)) => Self::Paused(v),
                 (prop::VOLUME, Value::Double(v)) => Self::Volume(mpv_volume_to_ui(v)),
@@ -931,6 +1029,23 @@ impl SessionEvent {
 #[cfg(test)]
 mod timing_tests {
     use super::*;
+
+    #[test]
+    fn same_format_track_refreshes_at_selection_and_decoder_ready_even_while_paused() {
+        let selected = Event::PropertyChange {
+            id: prop::AUDIO,
+            name: "aid".into(),
+            value: Value::Str("2".into()),
+        };
+        assert!(audio_parameters_changed(&selected));
+        // No restart, progress or new audio-params value is required.
+        assert!(audio_parameters_changed(&Event::AudioReconfig));
+        assert!(!audio_parameters_changed(&Event::PropertyChange {
+            id: prop::AUDIO_BITRATE,
+            name: "audio-bitrate".into(),
+            value: Value::Int(1500),
+        }));
+    }
 
     #[test]
     fn dispatch_warns_strictly_above_fifty_ms() {

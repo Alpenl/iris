@@ -6,15 +6,30 @@ use crate::files::FileExecutor;
 use crate::json_error;
 use iris_api::v2::{ErrorCode, Generation, HostEvent, Id, source::PlaybackSnapshot};
 use iris_base::net::http_client::HttpCancel;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 /// Per-plugin attached window state owned by [`Control`]; UI-facing presentation
 /// and stream session lifecycles converge through [`crate::WindowSession`].
 pub(crate) struct WindowState {
     pub generation: Generation,
+    pub queue_revision: Arc<AtomicU64>,
     pub files: FileExecutor,
     pub media: HttpCancel,
+    /// Only allocated when a candidate relay is prepared before releasing this media.
+    pub next_media: std::sync::OnceLock<HttpCancel>,
     pub attachments: Arc<AttachmentRegistry>,
+}
+
+impl Drop for WindowState {
+    fn drop(&mut self) {
+        self.media.cancel();
+        if let Some(next) = self.next_media.take() {
+            next.cancel();
+        }
+    }
 }
 
 impl Control {
@@ -25,6 +40,7 @@ impl Control {
         window: Id,
         generation: Generation,
         snapshot: Option<PlaybackSnapshot>,
+        queue_revision: Arc<AtomicU64>,
         browser: BrowserOpen,
     ) -> Result<(), ErrorCode> {
         self.live()?;
@@ -43,7 +59,12 @@ impl Control {
         .map_err(json_error)?;
         let files = self.services.open_window(window, generation, browser)?;
         if let Some(actor) = &self.actor
-            && let Err(error) = actor.open_window_with_trusted_event(window, generation, event)
+            && let Err(error) = actor.open_window_with_trusted_event(
+                window,
+                generation,
+                queue_revision.load(Ordering::Relaxed),
+                event,
+            )
         {
             self.services.window_changed(window, None);
             return Err(error);
@@ -52,8 +73,10 @@ impl Control {
             window,
             WindowState {
                 generation,
+                queue_revision,
                 files,
                 media: HttpCancel::default(),
+                next_media: Default::default(),
                 attachments: Arc::new(AttachmentRegistry::default()),
             },
         );

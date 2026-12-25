@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use iris_mpv::{Format, Mpv, Value};
@@ -104,10 +104,16 @@ pub(super) struct AnalysisFilter {
     format: &'static str,
 }
 
-impl AnalysisFilter {
-    fn select(mode: AudioAnalysisMode, params: &AudioParameters, observer: u64) -> Option<Self> {
-        let channels = params.channel_count.filter(|n| (1..=8).contains(n))?;
-        let format = match params.format.as_deref()? {
+impl AudioParameters {
+    /// A spectrum view cannot consume levels alone. Check each visible view
+    /// before selecting the window's highest requested mode.
+    pub fn supports_analysis(&self, mode: AudioAnalysisMode) -> bool {
+        self.analysis_input(mode).is_some()
+    }
+
+    fn analysis_input(&self, mode: AudioAnalysisMode) -> Option<(u8, &'static str)> {
+        let channels = self.channel_count.filter(|n| (1..=8).contains(n))?;
+        let format = match self.format.as_deref()? {
             "floatp" => "fltp",
             "float" => "flt",
             "doublep" => "dblp",
@@ -118,16 +124,28 @@ impl AnalysisFilter {
             "s32" => "s32",
             _ => return None,
         };
-        let spectrum = mode == AudioAnalysisMode::Spectrum
-            && params.sample_rate.is_some_and(|rate| rate >= 12000)
-            && matches!(
-                (channels, params.channels.as_deref()),
-                (1, Some("mono")) | (2, Some("stereo"))
-            );
-        (mode != AudioAnalysisMode::Off).then_some(Self {
+        let supported = match mode {
+            AudioAnalysisMode::Off => false,
+            AudioAnalysisMode::Levels => true,
+            AudioAnalysisMode::Spectrum => {
+                self.sample_rate.is_some_and(|rate| rate >= 12000)
+                    && matches!(
+                        (channels, self.channels.as_deref()),
+                        (1, Some("mono")) | (2, Some("stereo"))
+                    )
+            }
+        };
+        supported.then_some((channels, format))
+    }
+}
+
+impl AnalysisFilter {
+    fn select(mode: AudioAnalysisMode, params: &AudioParameters, observer: u64) -> Option<Self> {
+        let (channels, format) = params.analysis_input(mode)?;
+        Some(Self {
             observer,
             channels,
-            spectrum,
+            spectrum: mode == AudioAnalysisMode::Spectrum,
             format,
         })
     }
@@ -160,9 +178,6 @@ impl AnalysisFilter {
     }
 
     fn parse(self, raw: &str) -> Option<AudioAnalysisFrame> {
-        if raw.len() > 8192 {
-            return None;
-        }
         let values: HashMap<&str, &str> = serde_json::from_str(raw).ok()?;
         let read = |channel, name| {
             let key = format!("lavfi.astats.{channel}.{name}");
@@ -222,60 +237,72 @@ pub(super) fn filter_chain(
 struct Latest {
     filter: Option<AnalysisFilter>,
     frame: Option<AudioAnalysisFrame>,
+    pending: Option<String>,
     updated: Option<Instant>,
     #[cfg(test)]
     published: u64,
+}
+
+impl Latest {
+    fn clear(&mut self) {
+        self.pending = None;
+        self.frame = None;
+        self.updated = None;
+    }
+
+    // Constant signals (including silence) may produce just one notification.
+    // Keep only the newest raw summary until the event pump can publish it.
+    fn flush(&mut self, now: Instant) -> Option<Instant> {
+        let raw = self.pending.as_deref()?;
+        if let Some(due) = self.updated.map(|last| last + SAMPLE_INTERVAL)
+            && now < due
+        {
+            return Some(due);
+        }
+        self.frame = self.filter?.parse(raw);
+        self.pending = None;
+        #[cfg(test)]
+        if self.frame.is_some() {
+            self.published += 1;
+        }
+        // An initial {} must not delay the first measurement.
+        self.updated = self.frame.as_ref().map(|_| now);
+        None
+    }
 }
 
 #[derive(Default)]
 pub(super) struct AnalysisSlot(Mutex<Latest>);
 
 impl AnalysisSlot {
+    fn lock(&self) -> MutexGuard<'_, Latest> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn select(&self, filter: Option<AnalysisFilter>) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Latest {
+        *self.lock() = Latest {
             filter,
             ..Default::default()
         };
     }
 
     pub(super) fn invalidate(&self) {
-        let mut state = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.frame = None;
-        state.updated = None;
+        self.lock().clear();
     }
 
-    pub(super) fn publish(&self, observer: u64, value: &Value) {
-        let Ok(mut state) = self.0.try_lock() else {
-            return;
-        };
-        let Some(filter) = state.filter.filter(|f| f.observer == observer) else {
-            return;
-        };
-        let Value::Str(raw) = value else {
-            state.frame = None;
-            state.updated = None;
-            return;
-        };
-        if state
-            .updated
-            .is_some_and(|last| last.elapsed() < SAMPLE_INTERVAL)
-        {
-            return;
+    pub(super) fn publish(&self, observer: u64, value: Value, now: Instant) -> Option<Instant> {
+        let mut state = self.lock();
+        if state.filter.is_some_and(|f| f.observer == observer) {
+            match value {
+                Value::Str(raw) if raw.len() <= 8192 => state.pending = Some(raw),
+                _ => state.clear(),
+            }
         }
-        state.frame = filter.parse(raw);
-        #[cfg(test)]
-        if state.frame.is_some() {
-            state.published += 1;
-        }
-        // A new af-metadata observer may deliver {} immediately before the
-        // only change notification for a constant signal. Only throttle frames.
-        state.updated = state.frame.as_ref().map(|_| Instant::now());
+        state.flush(now)
+    }
+
+    pub(super) fn flush(&self, now: Instant) -> Option<Instant> {
+        self.lock().flush(now)
     }
 }
 
@@ -286,8 +313,13 @@ impl Session {
         self.refresh_audio_analysis();
     }
 
+    fn analysis_playing(&self) -> bool {
+        let state = self.state();
+        self.is_loaded() && !state.paused && !state.buffering && !state.ended
+    }
+
     pub fn audio_analysis_frame(&self) -> Option<AudioAnalysisFrame> {
-        if !self.is_loaded() || self.state().paused || self.state().ended {
+        if !self.analysis_playing() {
             return None;
         }
         self.event_pump.audio.0.try_lock().ok()?.frame.clone()
@@ -295,7 +327,7 @@ impl Session {
 
     pub(super) fn refresh_audio_analysis(&mut self) {
         let old = self.machine.audio_filter;
-        let next = if self.is_loaded() && !self.state().paused && !self.state().ended {
+        let next = if self.analysis_playing() {
             AnalysisFilter::select(
                 self.analysis_mode,
                 &self.state().audio_parameters,
@@ -362,32 +394,73 @@ mod tests {
             r#"{"lavfi.astats.1.RMS_level":"-inf","lavfi.astats.1.Peak_level":"-inf"}"#.into(),
         );
         slot.select(Some(filter));
-        slot.publish(OBSERVER_BASE + 1, &data);
-        slot.publish(OBSERVER_BASE, &Value::Str("{}".into()));
-        assert!(slot.0.lock().unwrap().updated.is_none());
-        assert!(slot.0.lock().unwrap().frame.is_none());
-        slot.publish(OBSERVER_BASE, &data);
+        let now = Instant::now();
+        slot.publish(OBSERVER_BASE + 1, data.clone(), now);
+        slot.publish(OBSERVER_BASE, Value::Str("{}".into()), now);
+        assert!(slot.lock().updated.is_none());
+        assert!(slot.lock().frame.is_none());
+        slot.publish(OBSERVER_BASE, data.clone(), now);
         assert_eq!(
-            slot.0.lock().unwrap().frame.as_ref().unwrap().levels,
+            slot.lock().frame.as_ref().unwrap().levels,
             vec![AudioLevel {
                 rms_db: -120.,
                 peak_db: -120.
             }]
         );
         slot.invalidate();
-        assert!(slot.0.lock().unwrap().frame.is_none());
-        slot.publish(OBSERVER_BASE, &data);
-        assert!(slot.0.lock().unwrap().frame.is_some());
-        slot.publish(OBSERVER_BASE, &Value::None);
-        assert!(slot.0.lock().unwrap().frame.is_none());
+        assert!(slot.lock().frame.is_none());
+        slot.publish(OBSERVER_BASE, data.clone(), now);
+        assert!(slot.lock().frame.is_some());
+        slot.publish(OBSERVER_BASE, Value::None, now);
+        assert!(slot.lock().frame.is_none());
         slot.select(None);
-        slot.publish(OBSERVER_BASE, &data);
-        assert!(slot.0.lock().unwrap().frame.is_none());
+        slot.publish(OBSERVER_BASE, data.clone(), now);
+        assert!(slot.lock().frame.is_none());
         assert!(
             filter
                 .parse(r#"{"lavfi.astats.1.Peak_level":"NaN"}"#)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn final_silence_is_published_once_without_another_notification() {
+        let slot = AnalysisSlot::default();
+        let filter = AnalysisFilter::select(AudioAnalysisMode::Levels, &decoder(), OBSERVER_BASE);
+        let now = Instant::now();
+        let due = now + SAMPLE_INTERVAL;
+        let sample = |db: &str| {
+            Value::Str(format!(
+                r#"{{"lavfi.astats.1.RMS_level":"{db}","lavfi.astats.1.Peak_level":"{db}"}}"#
+            ))
+        };
+        let start = || {
+            slot.select(filter);
+            assert_eq!(slot.publish(OBSERVER_BASE, sample("-20"), now), None);
+            assert_eq!(slot.publish(OBSERVER_BASE, sample("-36"), now), Some(due));
+            assert_eq!(slot.publish(OBSERVER_BASE, sample("-inf"), now), Some(due));
+        };
+        start();
+        assert_eq!(
+            slot.publish(OBSERVER_BASE + 1, sample("-10"), now),
+            Some(due)
+        );
+        assert_eq!(slot.flush(due - Duration::from_nanos(1)), Some(due));
+        let rms = || slot.lock().frame.as_ref().unwrap().levels[0].rms_db;
+        assert_eq!(rms(), -20.);
+        assert_eq!(slot.flush(due), None);
+        assert_eq!(rms(), -120.);
+        assert_eq!(slot.flush(due + SAMPLE_INTERVAL), None);
+        assert_eq!(slot.lock().published, 2);
+
+        start();
+        slot.invalidate();
+        assert_eq!(slot.flush(due), None);
+        assert!(slot.lock().frame.is_none());
+        start();
+        slot.select(None);
+        assert_eq!(slot.flush(due), None);
+        assert!(slot.lock().frame.is_none());
     }
 
     #[test]
@@ -402,15 +475,19 @@ mod tests {
             assert!(chain.contains("acrossover"));
             assert_eq!(filter_chain(preset, None), preset.mpv_af());
         }
-        params.channel_count = Some(6);
-        params.channels = Some("5.1".into());
-        assert!(
-            !AnalysisFilter::select(mode, &params, OBSERVER_BASE)
-                .unwrap()
-                .spectrum
-        );
+        for (channels, layout, rate) in [(2, "stereo", 8000), (6, "5.1", 48000)] {
+            params.channel_count = Some(channels);
+            params.channels = Some(layout.into());
+            params.sample_rate = Some(rate);
+            assert!(!params.supports_analysis(mode));
+            assert!(AnalysisFilter::select(mode, &params, OBSERVER_BASE).is_none());
+            assert!(params.supports_analysis(AudioAnalysisMode::Levels));
+            assert!(
+                AnalysisFilter::select(AudioAnalysisMode::Levels, &params, OBSERVER_BASE).is_some()
+            );
+        }
         params.format = Some("spdif-ac3".into());
-        assert!(AnalysisFilter::select(mode, &params, OBSERVER_BASE).is_none());
+        assert!(!params.supports_analysis(AudioAnalysisMode::Levels));
     }
 
     #[test]
@@ -456,7 +533,7 @@ mod tests {
             session.set_audio_analysis_mode(selected);
             let events = drain(&mut session, Duration::from_millis(700));
             let frame = session.audio_analysis_frame();
-            let published = session.event_pump.audio.0.lock().unwrap().published;
+            let published = session.event_pump.audio.lock().published;
             eprintln!(
                 "mode {selected:?}, {published} samples, {events} ordinary events, time {:.3}, parameters {:?}, frame {frame:?}",
                 session.state().time_pos,

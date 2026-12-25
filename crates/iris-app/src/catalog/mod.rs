@@ -192,8 +192,11 @@ impl Default for CatalogJobs {
 
 /// Where playback returns once queued items that cut in (插队) have all played, or when
 /// stepping `Previous` back out of the cut-in queue.
-#[derive(Clone, Debug)]
 struct QueueReturn {
+    /// Keep the removed occurrence's metadata until it enters history.
+    removed: Option<PlayedQueueItem>,
+    /// Opening reserves a position but does not authorize consumption.
+    awaiting_load: bool,
     /// Source item that was playing when the queue cut in.
     anchor: MediaUri,
     /// Optional display title of the anchor item for direct `OpenMediaUri` fallbacks.
@@ -210,6 +213,14 @@ enum ReturnSource {
     Plugin { revision: u64, index: usize },
     Catalog { revision: u64 },
     Standalone,
+}
+
+/// A consumed item owns the exact authorization and budget it had when queued.
+/// A later insertion can have the same URI but a different source row.
+#[derive(Clone)]
+pub(crate) struct PlayedQueueItem {
+    pub(crate) item: QueueItem,
+    metadata: Option<crate::plugins::QueuedSourceEntry>,
 }
 
 /// Session-only cap on the 已播放 (played queue items) list.
@@ -254,7 +265,7 @@ pub struct CatalogController {
     selected_source: Option<crate::plugins::SelectedSource>,
     play_source: Option<PlaySource>,
     queue_return: Option<QueueReturn>,
-    queue_played: Vec<QueueItem>,
+    queue_played: Vec<PlayedQueueItem>,
     queue_metadata: HashMap<MediaUri, crate::plugins::QueuedSourceEntry>,
     favorite_uris: Vec<MediaUri>,
     favorite_items: Vec<CatalogItem>,

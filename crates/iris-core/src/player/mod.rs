@@ -52,8 +52,9 @@ pub use machine::coalesce_updates;
 pub use model::{
     AspectMode, AudioDevice, BackendDiagnostics, Chapter, Command, MAX_SUB_TEXT_BYTES, MediaStats,
     PlaybackState, PlayerActionError, RemoteMediaRequest, RemoteSubtitle, SPEED_STEPS,
-    ScreenshotCompletion, SessionEvent, SessionUpdate, Track, TrackKind, format_time,
-    mpv_volume_to_ui, step_speed, step_speed_by_cents, ui_volume_to_mpv,
+    ScreenshotCompletion, SeekStatus, SessionEvent, SessionUpdate, Track, TrackKind,
+    TransportEffect, format_time, mpv_volume_to_ui, step_speed, step_speed_by_cents,
+    ui_volume_to_mpv,
 };
 pub use prepare::{Prepared, UnreadablePhoto, prepare, prepare_queue};
 pub use preview::{
@@ -83,6 +84,7 @@ impl CommandReceipts {
     fn next(&self) -> Result<u64> {
         self.0
             .next()
+            .filter(|id| *id < backend::STEP_OBSERVER_BASE)
             .ok_or_else(|| anyhow!("exhausted mpv command receipt identifiers"))
     }
 }
@@ -1201,8 +1203,17 @@ mod tests {
         let refresh = [MpvOp::RefreshTracks, MpvOp::RefreshChapters];
         assert_eq!(session.machine.take_deferred_refresh_ops(), refresh);
         assert!(session.machine.take_deferred_refresh_ops().is_empty());
-        // A later overflow while loaded must refresh tracks and chapters too.
+        // An overflow while loaded must refresh tracks and chapters and revoke
+        // the previous analysis grant even when the final aid is identical.
+        let aid = session.state().audio.clone();
+        let previous = session.state().audio_track_revision;
+        session.machine.state.audio_parameters.sample_rate = Some(48000);
+        session.set_audio_analysis_mode(super::AudioAnalysisMode::Levels);
         assert_eq!(session.apply_update(&overflow), Some(&overflow.event));
+        assert_eq!(session.state().audio, aid);
+        assert_ne!(session.state().audio_track_revision, previous);
+        assert_eq!(session.state().audio_parameters.sample_rate, None);
+        assert_eq!(session.analysis_mode, super::AudioAnalysisMode::Off);
         assert_eq!(session.machine.take_deferred_refresh_ops(), refresh);
         assert!(session.machine.take_deferred_refresh_ops().is_empty());
         session.shutdown();

@@ -674,19 +674,16 @@ impl WindowShell {
         flags: &mut PluginEffectFlags,
         cx: &mut Context<Self>,
     ) {
-        use iris_app::sidebar_pages::{PlaylistEdit, PlaylistVirtualRow};
+        use iris_app::sidebar_pages::PlaylistEdit;
         match effect {
-            PluginSideEffect::QueueRemove { index }
-            | PluginSideEffect::QueuePlayIndex { index } => {
-                // The published command identifies a base queue index at execution time.
+            PluginSideEffect::QueueRemove { revision, index }
+            | PluginSideEffect::QueuePlayIndex { revision, index } => {
                 let edit = if matches!(effect, PluginSideEffect::QueueRemove { .. }) {
                     PlaylistEdit::Remove
                 } else {
                     PlaylistEdit::Play
                 };
-                let key = self.app.playlist_view().row_key(PlaylistVirtualRow::Queue {
-                    queue_index: index as usize,
-                });
+                let key = self.app.playlist_view().queue_target(revision, index);
                 if key.is_some_and(|key| self.activate_playlist_row(&key, edit, cx)) {
                     flags.queue_dirty = true;
                     flags.dirty = true;
@@ -730,14 +727,12 @@ impl WindowShell {
             }
             PluginSideEffect::MediaLoadCancelled => {
                 self.plugin_ui.resolve_timeout = None;
-                self.app.catalog_visits_mut().cancel_in_flight_play();
                 flags.dirty = true;
             }
             PluginSideEffect::MediaOpenSucceeded => {
                 self.plugin_ui.resolve_timeout = None;
                 self.plugin_ui.reset_marker_page();
                 self.catalog_ui.remote_load = None;
-                self.app.catalog_visits_mut().cancel_in_flight_play();
                 self.overlays.close_menus();
                 self.active_mut().image.reset();
                 self.on_media_opened_ui(cx);
@@ -746,7 +741,6 @@ impl WindowShell {
             PluginSideEffect::MediaOpenFailed { .. } => {
                 self.plugin_ui.resolve_timeout = None;
                 self.catalog_ui.remote_load = None;
-                self.app.catalog_visits_mut().cancel_in_flight_play();
                 self.overlays.close_menus();
                 self.video_preview.clear_hover();
                 self.on_media_open_failed_ui(cx);

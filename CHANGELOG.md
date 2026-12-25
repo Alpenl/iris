@@ -5,6 +5,10 @@ All notable changes to Iris are documented in this file.
 ## [Unreleased]
 
 - Expand a notebook panel over the whole window. The video moves into a left column with its subtitle as text below, audio shows only its name and subtitle, and the sidebar button folds the column. Opening a notebook with nothing playing starts expanded.
+- Resume long plugin streams without ending early. Retry the same episode after a failed open and resume each episode at its own position. Keep the latest pause and seek position across quality changes. Stop playback when the source of the current episode is removed.
+- Ignore stale directory clicks and queue actions after a refresh or reorder. Keep artwork and playback details consistent across directory, queue and history rows. Return to the right item after removing an interruption. Keep unplayed items in the queue when opening a stream or replaying a history item fails.
+- Save the confirmed position in notes and discussions after rapid seeks. Refresh same-second highlights and keep the reading position and translation choice when switching audio tracks.
+- Revoke audio analysis on rapid track changes, restore decoder details even when paused, and update the meter when the signal falls silent.
 
 ## [v0.0.61] — 2026-12-25
 

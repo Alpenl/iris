@@ -38,10 +38,10 @@ use iris_plugin_host::{
 
 pub use crate::i18n::error_code_label;
 pub use catalog_visits::{
-    CatalogEntryKey, CatalogGridWindow, CatalogHistorySnapshot, CatalogPaginationError,
-    CatalogVisit, CatalogVisitEntry, CatalogVisitManager, InFlightPlayEntry,
-    MAX_STALE_REQUERY_PAGES, NewCatalogVisit, PLAY_ENTRY_IN_FLIGHT_TTL, PageApplyOutcome,
-    PlayEntryGate, StaleCursorRecoveryAction, VisitPaginationState,
+    CatalogEntryKey, CatalogEntryTarget, CatalogGridWindow, CatalogHistorySnapshot,
+    CatalogPaginationError, CatalogVisit, CatalogVisitEntry, CatalogVisitManager,
+    MAX_STALE_REQUERY_PAGES, NewCatalogVisit, PageApplyOutcome, StaleCursorRecoveryAction,
+    VisitPaginationState,
 };
 pub use commands::{PluginPlaylistStep, ResolveEntryParams, SourceBrowseParams};
 pub use consent::REVIEW_EXPIRY;
@@ -82,8 +82,9 @@ pub use queries::PluginMediaSource;
 pub use queue::QueuedSourceEntry;
 pub use sources::{
     ActiveSource, ActiveStreamMeta, PendingBrowseRequest, PendingResolveRequest, PluginSourceView,
-    ResolveIntent, SOURCE_TIMEOUT, SourceHealth, find_plugin_playlist_index, remote_search_query,
-    resolve_playlist_current, should_record_progress, should_suppress_playback_error_toast,
+    QueueReplay, ResolveIntent, SOURCE_TIMEOUT, SourceHealth, find_plugin_playlist_index,
+    remote_search_query, resolve_playlist_current, should_record_progress,
+    should_suppress_playback_error_toast,
 };
 pub(crate) use sources::{ConfirmedStreamItem, PlaybackOrigin, SelectedSource};
 pub use thumbnails::{
@@ -110,6 +111,7 @@ pub(crate) struct WorkspaceSnapshotMeta {
     pub always_on_top: bool,
     pub sidebar_open: bool,
     pub sidebar_mode: SidebarMode,
+    pub queue_revision: u64,
     pub queue_len: u32,
     pub queue_index: Option<u32>,
     pub queue_order: QueueOrder,
@@ -130,8 +132,20 @@ pub(super) struct WorkspaceEventDigest {
     pub sidebar_mode: SidebarMode,
 }
 
+impl WorkspaceSnapshotMeta {
+    fn queue_digest(&self) -> QueueEventDigest {
+        QueueEventDigest {
+            revision: self.queue_revision,
+            len: self.queue_len,
+            current_index: self.queue_index,
+            order: self.queue_order,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct QueueEventDigest {
+    pub revision: u64,
     pub len: u32,
     pub current_index: Option<u32>,
     pub order: QueueOrder,

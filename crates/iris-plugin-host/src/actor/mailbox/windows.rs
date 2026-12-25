@@ -12,6 +12,7 @@ fn same(a: Generation, b: Generation) -> bool {
     a.media == b.media && a.seek == b.seek
 }
 pub(crate) struct WindowSendOpts {
+    pub queue_revision: Option<u64>,
     pub component: Option<crate::actor::component::Turn>,
     pub preset_activation: bool,
     pub request_cancel: Option<HttpCancel>,
@@ -137,7 +138,7 @@ impl Mailbox {
         ) {
             return Err(ErrorCode::InvalidArgument);
         }
-        self.open_window_with_trusted_event(window, generation, bytes)
+        self.open_window_with_trusted_event(window, generation, 0, bytes)
     }
 
     /// Trusted internal path for callers that already encoded a validated
@@ -146,6 +147,7 @@ impl Mailbox {
         &self,
         window: Id,
         generation: Generation,
+        queue_revision: u64,
         bytes: Vec<u8>,
     ) -> Result<(), ErrorCode> {
         if self.role != Role::Control || window.0 == 0 {
@@ -219,6 +221,7 @@ impl Mailbox {
             scope.ready = true;
         }
         state.events.push_back(Message::Event {
+            queue_revision: Some(queue_revision),
             component: None,
             preset_activation: false,
             bytes,
@@ -382,6 +385,7 @@ impl Mailbox {
             generation,
             bytes,
             WindowSendOpts {
+                queue_revision: None,
                 component: None,
                 preset_activation: false,
                 request_cancel,
@@ -401,6 +405,7 @@ impl Mailbox {
         attachment: Option<(Id, DetachedBlob)>,
     ) -> Result<(), ErrorCode> {
         let WindowSendOpts {
+            queue_revision,
             component,
             preset_activation,
             request_cancel,
@@ -432,6 +437,7 @@ impl Mailbox {
             return Err(ErrorCode::Backpressure);
         }
         state.events.push_back(Message::Event {
+            queue_revision,
             component,
             preset_activation,
             bytes,
@@ -506,10 +512,11 @@ impl super::super::Actor {
         &self,
         window: Id,
         generation: Generation,
+        queue_revision: u64,
         bytes: Vec<u8>,
     ) -> Result<(), ErrorCode> {
         self.shared
-            .open_window_with_trusted_event(window, generation, bytes)
+            .open_window_with_trusted_event(window, generation, queue_revision, bytes)
     }
 
     pub(crate) fn send_window_trusted_with_blob(

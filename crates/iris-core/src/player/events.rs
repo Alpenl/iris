@@ -33,12 +33,42 @@ fn loaded_dimensions(mut read: impl FnMut(&str) -> Option<f64>) -> (i64, i64) {
 
 impl Session {
     pub fn apply(&mut self, event: &SessionEvent) {
+        // Ordinary seeks advance the stream at submission. A conditional
+        // step only invalidates guest reads once mpv actually starts a seek.
+        if matches!(event, SessionEvent::Seek)
+            && matches!(self.state().seek_status, super::SeekStatus::Stepping(_))
+            && let Some(playback) = self.machine.source.scoped_playback()
+            && let Err(err) = playback.stream.advance_seek()
+        {
+            log::warn!("advancing scoped playback after a step failed: {err:#}");
+        }
+        self.machine.state.observe_transport(event);
         let prev_hwdec =
             matches!(event, SessionEvent::Hardware(_)).then(|| self.machine.state.hwdec.clone());
         let was_loaded = self.is_loaded();
 
         let mut plugin_reply_done = false;
         if let SessionEvent::CommandReply { id, error } = event {
+            // mpv acknowledges sub-seek even when there is no next cue. It
+            // runs queued seeks before publishing property observations at
+            // the end of its playloop. A fresh observer after the reply gives
+            // us that boundary even if no seek occurs. The ordinary
+            // time-pos and pause observers precede it in registration order.
+            let status = self.machine.state.seek_status;
+            if status.step_receipt() == Some(*id)
+                && let Err(err) = self.mpv.observe_property(
+                    backend::STEP_OBSERVER_BASE + *id,
+                    if status.advancing_frame() {
+                        "pause"
+                    } else {
+                        "seeking"
+                    },
+                    iris_mpv::Format::Flag,
+                )
+            {
+                self.machine.state.seek_status = super::SeekStatus::Settled;
+                log::warn!("observing step completion failed: {err:#}");
+            }
             for item in self.machine.take_barrier_screenshots(*id) {
                 let resolved_err = if *error < 0 {
                     Some(*error)
@@ -70,12 +100,6 @@ impl Session {
             );
         }
 
-        if let SessionEvent::Audio(track) = event
-            && *track != self.state().audio
-        {
-            // A new audio track needs a new authorization, even if its format is identical.
-            self.set_audio_analysis_mode(super::AudioAnalysisMode::Off);
-        }
         if let SessionEvent::SourceRotation(v) = event {
             self.visual.source_rotation = v.rem_euclid(360) as u16;
         }
@@ -100,7 +124,12 @@ impl Session {
             has_any_plugin_tracks: self.enhancements.tracks.has_any_tracks(),
             has_timeline_owner: self.enhancements.timeline_owner.is_some(),
         };
+        let previous_track = self.state().audio_track_revision;
         let (ops, reattach) = self.machine.reduce_event(event, enh_view);
+        if self.state().audio_track_revision != previous_track {
+            // Refresh below must never inherit authorization from a previous selection.
+            self.analysis_mode = super::AudioAnalysisMode::Off;
+        }
 
         if let SessionEvent::Hardware(v) = event
             && let Some(prev_hwdec) = prev_hwdec
@@ -119,9 +148,10 @@ impl Session {
         }
         if matches!(
             event,
-            SessionEvent::AudioParameters(_)
+            SessionEvent::AudioParameters { .. }
                 | SessionEvent::Audio(_)
                 | SessionEvent::Paused(_)
+                | SessionEvent::Buffering(_)
                 | SessionEvent::Ended(_)
                 | SessionEvent::Loaded
         ) {
@@ -174,11 +204,13 @@ impl Session {
                                 transport: LoadedTransport::PluginScoped { in_flight_adds, .. },
                                 ..
                             } = &mut self.machine.source
+                                && in_flight_adds.remove(&receipt)
                             {
-                                in_flight_adds.remove(&receipt);
+                                log::warn!("could not attach scoped media track: {err}");
+                                Ok(())
+                            } else {
+                                Err(err.into())
                             }
-                            log::warn!("could not attach scoped media track: {err}");
-                            Ok(())
                         }
                     }
                 }
@@ -443,6 +475,10 @@ impl Session {
     }
 
     fn resync_after_overflow(&mut self) {
+        // Lost events may include a round-trip to another track. The current
+        // aid alone cannot prove continuity of the user's grant.
+        self.machine.reset_audio_track();
+        self.set_audio_analysis_mode(super::AudioAnalysisMode::Off);
         self.reconcile_retired_luts_after_overflow();
         self.reconcile_pending_screenshots_after_overflow();
         let Some(expected_id) = self.machine.source.entry_id() else {
@@ -468,6 +504,8 @@ impl Session {
         self.enhancements
             .tracks
             .reconcile_after_overflow(&self.mpv, Some(expected_id));
+        self.machine.state.audio = self.mpv.get_property_string("aid").unwrap_or_default();
+        self.machine.state.audio_parameters = super::audio::read_parameters(&self.mpv);
         if let MediaSourceState::Loaded {
             transport: LoadedTransport::PluginScoped { in_flight_adds, .. },
             ..

@@ -24,6 +24,7 @@ fn index_binds_to_the_resolved_identity_or_ticket_not_the_first_equal_title() {
         source: "feed".into(),
         entry: "a".into(),
         variant: None,
+        next_media: false,
     };
     let private = RequestTarget::Url {
         url: "https://example.org/private".into(),

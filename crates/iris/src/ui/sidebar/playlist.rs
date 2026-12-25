@@ -16,7 +16,6 @@ use iris_app::sidebar_pages::{
     NUMBER_GRID_COLUMNS, PlaylistEdit, PlaylistRowKey, PlaylistSection, PlaylistTarget,
     PlaylistView, PlaylistVirtualRow, episode_number, plugin_action_buttons,
 };
-#[cfg(test)]
 use iris_core::media_uri::MediaUri;
 use iris_core::settings::OnEof;
 use iris_core::store::QueueStoreError;
@@ -355,11 +354,16 @@ impl WindowShell {
                     PlaylistTarget::Catalog(item) => self.open_catalog_item(item, cx),
                 }
             }
-            PlaylistVirtualRow::PlayedQueue { played_index } if edit == PlaylistEdit::Play => {
-                let Some(item) = view.played_queue_item(played_index).cloned() else {
+            PlaylistVirtualRow::PlayedQueue { .. } if edit == PlaylistEdit::Play => {
+                if matches!(key.uri(), MediaUri::Plugin { .. }) {
+                    self.cancel_media_loads();
+                    self.end_photo_peek(None, cx);
+                }
+                let Some(action) = self.app.replay_queue_item(key, std::time::Instant::now())
+                else {
                     return false;
                 };
-                self.open_media_uri(&item.uri, Some(item.title), cx);
+                self.apply_step_action(action, false, cx);
             }
             _ => return false,
         }

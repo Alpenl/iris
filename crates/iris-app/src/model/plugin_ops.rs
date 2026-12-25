@@ -43,36 +43,16 @@ impl<S: SessionPort> AppModel<S> {
     /// `AppModel`: reloads bookmarks, repairs removed plugin themes, and rebuilds directory
     /// rows exactly once so UI shells never re-run domain reconciliation or duplicate rebuilds.
     pub(super) fn reconcile_plugin_outcome(&mut self, out: &mut PluginBatchOutcome) {
-        match out.playback_mutation.take() {
-            Some(PluginPlaybackMutation::Resumed) => {
-                out.claimed_playback = self.playback.reconcile_plugin_resume();
-            }
-            Some(PluginPlaybackMutation::Paused { superseded_unpause }) => {
-                self.playback.note_explicit_pause_sent(superseded_unpause);
-                self.playback.cancel_temporary_speed_boost(
-                    crate::playback::SpeedBoostCancelReason::SuppressUntilRelease,
-                );
-                out.claimed_playback = false;
-            }
-            Some(PluginPlaybackMutation::Toggled {
-                was_paused,
-                was_ended,
-            }) => {
-                out.claimed_playback = self.playback.reconcile_plugin_toggle(was_paused, was_ended);
-                if !was_paused && !was_ended {
-                    self.playback.cancel_temporary_speed_boost(
-                        crate::playback::SpeedBoostCancelReason::SuppressUntilRelease,
-                    );
-                }
-            }
-            Some(PluginPlaybackMutation::Stopped) => {
+        if matches!(
+            out.playback_mutation,
+            Some(PluginPlaybackMutation::Paused | PluginPlaybackMutation::Stopped)
+        ) {
+            if out.playback_mutation == Some(PluginPlaybackMutation::Stopped) {
                 self.playback.clear_playback_claim();
-                self.playback.cancel_temporary_speed_boost(
-                    crate::playback::SpeedBoostCancelReason::SuppressUntilRelease,
-                );
-                out.claimed_playback = false;
             }
-            None => {}
+            self.playback.cancel_temporary_speed_boost(
+                crate::playback::SpeedBoostCancelReason::SuppressUntilRelease,
+            );
         }
         if out.domain.locations_reloaded {
             self.catalog.reload_locations();
@@ -132,7 +112,12 @@ impl<S: SessionPort> AppModel<S> {
         if self.plugins.window().has_dynamic_components(plugin_id) {
             return self.set_component_native(plugin_id, true);
         }
-        self.plugins.activate_plugin(plugin_id)
+        self.activate_window_plugin(plugin_id)
+    }
+
+    pub(super) fn activate_window_plugin(&self, plugin_id: &str) -> Result<(), ErrorCode> {
+        self.plugins
+            .activate_plugin(plugin_id, self.playback.session(), self.catalog.store())
     }
 
     /// Releases this window's active UI dependency on `plugin_id`.
@@ -414,13 +399,13 @@ impl<S: SessionPort> AppModel<S> {
     ) -> (Option<u64>, Option<Option<NowPlayingSnapshot>>) {
         match effect {
             PluginSideEffect::MediaResolveStarted => {
+                self.catalog.prepare_native_queue_item(None);
                 self.catalog.cancel_remote_load();
                 let generation = self.playback.begin_plugin_resolve();
                 let np = self.playback.poll_now_playing(true, now);
                 (Some(generation), np)
             }
             PluginSideEffect::MediaLoadCancelled => {
-                self.plugins.catalog_visits.cancel_in_flight_play();
                 let _ = self.playback.cancel_in_flight_load(true);
                 (None, None)
             }
@@ -432,12 +417,13 @@ impl<S: SessionPort> AppModel<S> {
             }
             PluginSideEffect::MediaOpenFailed { .. } => {
                 self.catalog.cancel_remote_load();
-                self.plugins.catalog_visits.cancel_in_flight_play();
                 self.playback.commit_media_open_generation();
                 let np = self.playback.on_media_open_failed(now);
                 (None, np)
             }
             PluginSideEffect::PlaybackStopped => {
+                self.opening_native_queue = None;
+                self.catalog.prepare_native_queue_item(None);
                 self.queue_pause_after_each = false;
                 self.playback.on_media_stopped();
                 self.plugins
@@ -446,7 +432,6 @@ impl<S: SessionPort> AppModel<S> {
                 if let Some(wb) = self.custom_workbench.as_mut() {
                     wb.cancel_interactions(DialCancelReason::MediaChanged);
                 }
-                self.plugins.catalog_visits.cancel_in_flight_play();
                 (None, None)
             }
             _ => (None, None),
@@ -464,49 +449,46 @@ impl<S: SessionPort> AppModel<S> {
         out
     }
 
+    /// Validate and deduplicate before preempting another media load.
     pub fn resolve_visit_entry(
         &mut self,
-        visit: u64,
-        key: &crate::plugins::CatalogEntryKey,
-        now: Instant,
-    ) -> PluginBatchOutcome {
-        self.resolve_visit_entry_with_start(visit, key, None, now)
-    }
-
-    pub fn resolve_visit_entry_with_start(
-        &mut self,
-        visit: u64,
-        key: &crate::plugins::CatalogEntryKey,
+        target: &crate::plugins::CatalogEntryTarget,
         start: Option<iris_api::v2::source::PlaybackStart>,
         now: Instant,
-    ) -> PluginBatchOutcome {
-        let Some(v) = self.plugins.catalog_visits.visit(visit) else {
-            return PluginBatchOutcome::default();
-        };
-        let Some(row) = v.find_entry(key).filter(|r| r.entry.is_playable()) else {
-            return PluginBatchOutcome::default();
-        };
+    ) -> Option<PluginBatchOutcome> {
+        let key = &target.key;
+        let v = self.plugins.catalog_visits.visit(target.visit_id)?;
+        if v.page_generation() != target.page_generation
+            || v.error().is_some()
+            || self.plugins.resolving_visit_entry(target, start)
+        {
+            return None;
+        }
+        let row = v.find_entry(key).filter(|r| r.entry.is_playable())?;
         let pid = v.plugin_id.clone();
         if !self
             .plugins
             .plugin_identity(&pid)
             .is_some_and(|(installation, _)| installation == key.provider_installation_id)
         {
-            return PluginBatchOutcome::default();
+            return None;
         }
         let folder = v.folder_id.clone();
-        let item = row.entry.as_playlist_entry(&key.source_id);
+        let item = v.playlist_entry(row);
         let entry_id = item.entry_id.clone();
         let title = Some(item.title.clone());
         let intent = crate::plugins::ResolveIntent {
             start,
             entry_variants: item.variants,
             origin: crate::plugins::PlaybackOrigin::Selection {
+                visit: Some(Box::new(target.clone())),
                 row: key.distinct_row(&pid, &entry_id),
                 details: item.details.map(Box::new),
             },
+            ..Default::default()
         };
-        self.run_plugin_outcome(|ctrl, mut ctx| {
+        self.cancel_in_flight_media_loads();
+        Some(self.run_plugin_outcome(|ctrl, mut ctx| {
             ctrl.resolve_in_folder_with_intent(
                 &mut ctx,
                 crate::plugins::ResolveEntryParams {
@@ -520,7 +502,7 @@ impl<S: SessionPort> AppModel<S> {
                 intent,
                 now,
             )
-        })
+        }))
     }
 
     pub fn open_plugin_item(
@@ -576,28 +558,17 @@ impl<S: SessionPort> AppModel<S> {
         if !self.catalog.is_queue_active(Some(&uri)) {
             return self.open_plugin_item(params, None, None, now);
         }
-        let (entry_variants, details, folder) = self
-            .catalog
-            .queue_visit_metadata(&self.plugins, &uri)
-            .map(|(item, folder)| {
-                (
-                    item.variants.clone(),
-                    item.details.clone().map(Box::new),
-                    folder.map(str::to_owned),
-                )
-            })
-            .unwrap_or_default();
-        let intent = crate::plugins::ResolveIntent {
-            origin: crate::plugins::PlaybackOrigin::Queue {
-                interrupted: self.catalog.is_queue_interruption(&uri),
-                details,
-            },
-            entry_variants,
-            ..Default::default()
-        };
+        let (intent, folder) = self.catalog.queue_intent(&self.plugins, &uri, None);
         self.run_plugin_outcome(|ctrl, mut ctx| {
             ctrl.resolve_in_folder_with_intent(&mut ctx, params, folder, intent, now)
         })
+    }
+
+    pub fn switchable_stream(&self) -> Option<&crate::plugins::ActiveStreamMeta> {
+        if self.has_media_load_pending() {
+            return None;
+        }
+        self.plugins.switchable_stream(self.playback.session())
     }
 
     pub fn switch_stream_variant(
@@ -605,6 +576,9 @@ impl<S: SessionPort> AppModel<S> {
         variant_id: &str,
         now: Instant,
     ) -> Option<PluginBatchOutcome> {
+        if self.has_media_load_pending() {
+            return None;
+        }
         let mut out =
             self.with_plugin_ctx(|ctrl, ctx| ctrl.switch_stream_variant(ctx, variant_id, now))?;
         self.reconcile_plugin_outcome(&mut out);

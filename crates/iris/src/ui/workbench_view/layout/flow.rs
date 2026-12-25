@@ -3,7 +3,7 @@
 use gpui::{
     AccessibleAction, AnyElement, App, Bounds, Context, Entity, InteractiveElement, IntoElement,
     ObjectFit, ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage, Window, div, fill, img, point, prelude::FluentBuilder, px, svg,
+    Window, div, fill, point, prelude::FluentBuilder, px, svg,
 };
 use iris_api::{
     ButtonShape, Color, FlowDirection, ImageBindSpec, TextFormat, TextSpec, ViewAction,
@@ -470,14 +470,13 @@ pub(super) struct FlowButtonSpec<'a> {
 pub(super) fn render_flow_button(
     ctx: &LayoutNodeCtx<'_>,
     spec: &FlowButtonSpec<'_>,
-    window: &mut Window,
     cx: &mut Context<IrisWindow>,
 ) -> AnyElement {
     let model = ctx.model;
     let rctx = ctx.rctx;
     let item = ctx.item;
     let t = rctx.tokens;
-    let (label_text, icon_uri, disabled, thumb_img, need_thumb_fetch) = {
+    let (label_text, icon_uri, disabled) = {
         let shell = model.read(cx);
         let text = spec
             .label
@@ -502,30 +501,8 @@ pub(super) fn render_flow_button(
                 .is_some_and(|wb| rctx.page_target().read(wb, |p| p.can_go_back()) == Some(true)),
             _ => !shell.workbench_button_enabled(spec.action),
         };
-        let (thumb, need_fetch) = if spec.image.is_some()
-            && let Some(uri) = item.and_then(|it| it.thumbnail_uri.as_ref())
-        {
-            if let Some(cached) = shell.cached_plugin_thumbnail(uri) {
-                (Some(cached), None)
-            } else if shell.needs_plugin_thumbnail(uri) {
-                (None, Some(uri.clone()))
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
-        (text, ic, is_disabled, thumb, need_fetch)
+        (text, ic, is_disabled)
     };
-
-    if let Some(uri) = need_thumb_fetch {
-        let weak = model.downgrade();
-        window.on_next_frame(move |_, cx| {
-            let _ = weak.update(cx, |shell, cx| {
-                shell.request_plugin_thumbnails(vec![uri], cx);
-            });
-        });
-    }
 
     let aria_label = if !label_text.trim().is_empty() {
         label_text.clone()
@@ -601,6 +578,12 @@ pub(super) fn render_flow_button(
             .map_or(1.5, |[w, h]| (h as f32) / (w as f32));
         let poster_w = ctx.allocated_w.clamp(64.0, 360.0);
         let poster_h = (poster_w * aspect).clamp(64.0, 380.0);
+        let glyph = if item.is_some_and(|it| it.is_folder) {
+            Icon::Folder
+        } else {
+            Icon::Video
+        };
+        let cover = item.and_then(|it| it.visit_id.zip(it.entry_key.clone()));
         btn = btn
             .w_full()
             .overflow_hidden()
@@ -615,16 +598,40 @@ pub(super) fn render_flow_button(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when(thumb_img.is_none(), |d| {
-                        let glyph = if item.is_some_and(|it| it.is_folder) {
-                            Icon::Folder
-                        } else {
-                            Icon::Video
-                        };
-                        d.child(kit_icon(glyph, IconSize::Lg, t.text_dim, t))
-                    })
-                    .when_some(thumb_img, |d, image| {
-                        d.child(img(image).size_full().object_fit(ObjectFit::Cover))
+                    .child(kit_icon(glyph, IconSize::Lg, t.text_dim, t))
+                    .when_some(cover, |d, (visit, key)| {
+                        let model = model.clone();
+                        let background = t.window_bg;
+                        // Lists lay out off-screen rows too. Only visible posters
+                        // participate in the window's shared cover demand.
+                        d.relative().child(
+                            gpui::canvas(
+                                move |rect, window, cx| {
+                                    if rect.intersect(&window.content_mask().bounds).is_empty() {
+                                        return None;
+                                    }
+                                    model.read(cx).plugin_visit_cover(visit, key)
+                                },
+                                move |rect, image, window, _| {
+                                    if let Some(image) = image {
+                                        let target =
+                                            ObjectFit::Cover.get_bounds(rect, image.size(0));
+                                        window.paint_quad(fill(rect, background));
+                                        let _ = window.paint_image(
+                                            rect,
+                                            target,
+                                            Default::default(),
+                                            image,
+                                            0,
+                                            false,
+                                        );
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .inset_0()
+                            .size_full(),
+                        )
                     }),
             )
             .when(!label_text.is_empty(), |d| {

@@ -108,8 +108,9 @@ impl PlayerMachine {
         &self,
         update: &'a SessionUpdate,
     ) -> Option<&'a SessionEvent> {
-        if let Some(id) = update.playlist_entry_id
-            && self.source.entry_id() != Some(id)
+        // An idle pause observation is only valid while still idle.
+        if (update.playlist_entry_id.is_some() || matches!(update.event, SessionEvent::Paused(_)))
+            && self.source.entry_id() != update.playlist_entry_id
         {
             return None;
         }
@@ -154,7 +155,10 @@ impl PlayerMachine {
         let mut ops = Vec::new();
         let mut reattach = Vec::new();
         match event {
-            SessionEvent::Seek | SessionEvent::QueueOverflow | SessionEvent::PlaybackRestart => {}
+            SessionEvent::Seek
+            | SessionEvent::QueueOverflow
+            | SessionEvent::PlaybackRestart
+            | SessionEvent::StepObserved { .. } => {}
             SessionEvent::CommandReply { id, error } => {
                 if let Some(pos) = self
                     .pending_screenshots
@@ -258,17 +262,20 @@ impl PlayerMachine {
                     self.set_eof_paused(true);
                 }
             }
-            SessionEvent::AudioParameters(parameters) => {
-                self.state.audio_parameters.clone_from(parameters);
+            SessionEvent::AudioParameters { track, parameters } => {
+                // Synchronous property reads can run ahead of queued aid events.
+                if *track == self.state.audio {
+                    self.state.audio_parameters.clone_from(parameters);
+                }
             }
             SessionEvent::AudioBitrate(bitrate) => {
                 self.state.audio_parameters.bitrate = *bitrate;
             }
             SessionEvent::Audio(v) => {
                 if self.state.audio != *v {
-                    self.state.audio_parameters = Default::default();
+                    self.reset_audio_track();
+                    self.state.audio.clone_from(v);
                 }
-                self.state.audio.clone_from(v);
                 if self.state.tracks.is_empty() {
                     if let MediaSourceState::Loaded { dirty, .. } = &mut self.source {
                         dirty.tracks = true;
@@ -375,7 +382,7 @@ fn property_coalesce_slot(event: &SessionEvent) -> Option<u8> {
         SessionEvent::AbStart(_) => Some(13),
         SessionEvent::AbEnd(_) => Some(14),
         SessionEvent::Chapter(_) => Some(15),
-        SessionEvent::Buffering(_) => Some(16),
+        SessionEvent::AudioParameters { .. } => Some(16),
         SessionEvent::CacheDuration(_) => Some(17),
         SessionEvent::TracksChanged => Some(18),
         SessionEvent::ChaptersChanged => Some(19),
@@ -387,8 +394,7 @@ fn property_coalesce_slot(event: &SessionEvent) -> Option<u8> {
         SessionEvent::SubTextChanged(_) => Some(25),
         SessionEvent::VideoCodec(_) => Some(26),
         SessionEvent::AudioBitrate(_) => Some(27),
-        SessionEvent::AudioParameters(_) => Some(28),
-        // Lifecycle barriers (`Loaded`, `Ended`, `Paused`, `Seek`, `CommandReply`,
+        // Lifecycle barriers (`Loaded`, `Ended`, `Paused`, `Buffering`, `Seek`, `CommandReply`,
         // `Hardware`, `Audio`, `SubtitleTrack`, `Reconfigured`, `QueueOverflow`, `Error`)
         // preserve exact ordering and are never coalesced across.
         _ => None,

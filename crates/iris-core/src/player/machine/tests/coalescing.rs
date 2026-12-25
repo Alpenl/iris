@@ -20,6 +20,7 @@ fn reference(batch: &[SessionUpdate]) -> Vec<SessionUpdate> {
             Seek
             | CommandReply { .. }
             | Paused(_)
+            | Buffering(_)
             | Hardware(_)
             | SubtitleTrack(_)
             | SecondarySubtitleTrack(_)
@@ -132,7 +133,7 @@ fn exhaustive_short_batches_match_forward_model_and_are_idempotent() {
     }
 }
 
-fn properties(tag: u32) -> [SessionEvent; 25] {
+fn properties(tag: u32) -> [SessionEvent; 26] {
     let f = f64::from(tag);
     let n = i64::from(tag);
     let flag = tag % 2 == 1;
@@ -151,6 +152,14 @@ fn properties(tag: u32) -> [SessionEvent; 25] {
         SubPos(n),
         SubTextChanged(flag.then(|| format!("sub-{tag}"))),
         AudioDelay(f),
+        AudioBitrate(Some(u64::from(tag))),
+        AudioParameters {
+            track: "1".into(),
+            parameters: Box::new(crate::player::AudioParameters {
+                sample_rate: Some(tag),
+                ..Default::default()
+            }),
+        },
         Rotation(n),
         SourceRotation(n),
         LoopFile(flag),
@@ -159,7 +168,6 @@ fn properties(tag: u32) -> [SessionEvent; 25] {
         Chapter(n),
         ChaptersChanged,
         TracksChanged,
-        Buffering(flag),
         CacheDuration(f),
         AudioDevices(vec![AudioDevice {
             name: format!("device-{tag}"),
@@ -168,7 +176,7 @@ fn properties(tag: u32) -> [SessionEvent; 25] {
     ]
 }
 
-fn barriers(tag: u32) -> [SessionEvent; 13] {
+fn barriers(tag: u32) -> [SessionEvent; 14] {
     let flag = tag % 2 == 1;
     [
         Seek,
@@ -177,6 +185,7 @@ fn barriers(tag: u32) -> [SessionEvent; 13] {
             error: -3,
         },
         Paused(flag),
+        Buffering(flag),
         Hardware(format!("hw-{tag}")),
         SubtitleTrack(tag.to_string()),
         SecondarySubtitleTrack(tag.to_string()),

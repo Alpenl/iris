@@ -34,16 +34,29 @@ impl Control {
         } else {
             self.services.window_changed(window, Some(generation));
         }
+        // Advance commands can coalesce. A candidate only survives admission
+        // into its intended media and context, never a jump past that media.
+        let mut candidate = state.next_media.take();
         if generation.media != old.media {
-            std::mem::take(&mut state.media).cancel();
+            let next = if old
+                .next_media()
+                .is_ok_and(|next| crate::scope::EventScope::MediaScoped.matches(next, generation))
+            {
+                candidate.take()
+            } else {
+                None
+            };
+            std::mem::replace(&mut state.media, next.unwrap_or_default()).cancel();
             state.attachments = Arc::new(AttachmentRegistry::default());
+        }
+        if let Some(stale) = candidate {
+            stale.cancel();
         }
         state.generation = generation;
         Ok(())
     }
     pub(crate) fn close_window(&mut self, window: Id) -> Result<(), ErrorCode> {
-        let state = self.windows.remove(&window).ok_or(ErrorCode::StaleHandle)?;
-        state.media.cancel();
+        self.windows.remove(&window).ok_or(ErrorCode::StaleHandle)?;
         if let Some(actor) = &self.actor {
             actor.close_window(window)?;
         } else {
@@ -56,7 +69,7 @@ impl Control {
         window: Id,
         event: HostEvent<serde_json::Value>,
     ) -> Result<(), ErrorCode> {
-        self.send_with_blob(window, event, None, false, None)
+        self.send_with_blob(window, event, None, false, None, None)
     }
     pub(crate) fn send_with_blob(
         &self,
@@ -64,36 +77,58 @@ impl Control {
         event: HostEvent<serde_json::Value>,
         cancel: Option<HttpCancel>,
         user_initiated: bool,
+        queue_revision: Option<u64>,
         attachment: Option<(Id, Arc<Blob>)>,
     ) -> Result<(), ErrorCode> {
-        self.enqueue_event(window, event, cancel, user_initiated, attachment, None)
+        let opts = WindowSendOpts {
+            component: None,
+            preset_activation: matches!(event, HostEvent::PresetActivated),
+            request_cancel: cancel,
+            user_initiated,
+            queue_revision,
+            scope: event_scope(&event),
+        };
+        self.enqueue_event(window, event, opts, attachment)
     }
     pub(crate) fn send_component(
         &self,
         window: Id,
         event: HostEvent<serde_json::Value>,
         turn: crate::actor::component::Turn,
+        queue_revision: u64,
     ) -> Result<(), ErrorCode> {
-        self.enqueue_event(window, event, None, false, None, Some(turn))
+        let opts = WindowSendOpts {
+            component: Some(turn),
+            preset_activation: false,
+            request_cancel: None,
+            user_initiated: false,
+            queue_revision: Some(queue_revision),
+            scope: event_scope(&event),
+        };
+        self.enqueue_event(window, event, opts, None)
     }
     fn enqueue_event(
         &self,
         window: Id,
         event: HostEvent<serde_json::Value>,
-        cancel: Option<HttpCancel>,
-        user_initiated: bool,
+        mut opts: WindowSendOpts,
         attachment: Option<(Id, Arc<Blob>)>,
-        component: Option<crate::actor::component::Turn>,
     ) -> Result<(), ErrorCode> {
         if matches!(
             event,
             HostEvent::ComponentUse { .. } | HostEvent::ComponentCommand { .. }
-        ) != component.is_some()
+        ) != opts.component.is_some()
         {
             return Err(ErrorCode::Denied);
         }
         self.live()?;
         let state = self.windows.get(&window).ok_or(ErrorCode::StaleHandle)?;
+        // Only direct runtime notifications lack a UI submission revision.
+        opts.queue_revision.get_or_insert_with(|| {
+            state
+                .queue_revision
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
         let stale = event_generation_stale(&event, state.generation);
         if stale {
             return Err(ErrorCode::StaleHandle);
@@ -108,7 +143,7 @@ impl Control {
             return Ok(());
         };
         let actor = self.actor.as_ref().ok_or(ErrorCode::Unsupported)?;
-        let user_initiated = user_initiated
+        opts.user_initiated = opts.user_initiated
             && matches!(
                 event,
                 HostEvent::Command { .. }
@@ -117,22 +152,9 @@ impl Control {
                     | HostEvent::ModalSubmit { .. }
                     | HostEvent::SourceEntryAction { .. }
             );
-        let scope = event_scope(&event);
         let bytes = iris_core::bounded_json::encode(&event, iris_api::v2::MESSAGE_LIMIT - 512)
             .map_err(json_error)?;
-        actor.send_window_trusted_with_blob(
-            window,
-            state.generation,
-            bytes,
-            WindowSendOpts {
-                component,
-                preset_activation: matches!(event, HostEvent::PresetActivated),
-                request_cancel: cancel,
-                user_initiated,
-                scope,
-            },
-            attachment,
-        )
+        actor.send_window_trusted_with_blob(window, state.generation, bytes, opts, attachment)
     }
     pub(crate) fn status(&self) -> Status {
         if let Some(error) = self.quarantined {
@@ -296,9 +318,7 @@ impl Control {
                 .dec_active_control_instances();
         }
         self.network.revoke();
-        for (_, state) in std::mem::take(&mut self.windows) {
-            state.media.cancel();
-        }
+        self.windows.clear();
         if let Some(actor) = &self.actor {
             actor.stop();
         }

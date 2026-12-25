@@ -58,7 +58,7 @@ impl WindowSession {
             playback.relay.stop();
             return Err(ErrorCode::Cancelled);
         }
-        if self.generation() != generation {
+        if self.generation() != generation || !playback.relay.session().prepared_for(generation) {
             playback.relay.stop();
             return Err(ErrorCode::StaleHandle);
         }

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use iris_core::library::{self, Kind};
 use iris_core::ownership::{AutomationOutcome, AutomationOwner, ControlledStateKey};
 use iris_core::player::{
-    AspectMode, Command, TrackKind, format_time, step_speed, step_speed_by_cents,
+    AspectMode, Command, TrackKind, TransportEffect, format_time, step_speed, step_speed_by_cents,
 };
 use iris_core::settings::{
     AudioChannelsMode, AudioEqPreset, BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME, DeinterlaceMode,
@@ -58,42 +58,33 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         (outcome, playback)
     }
 
-    fn execute_transport(&mut self, command: Command) -> anyhow::Result<()> {
-        let seek = matches!(
-            command,
-            Command::SeekRelative(v)
-                | Command::SeekAbsolute(v)
-                | Command::SeekPercent(v)
-                | Command::SeekPercentFast(v) if v.is_finite()
-        );
-        let repositions = seek
-            || matches!(
-                command,
-                Command::FrameStep
-                    | Command::FrameBackStep
-                    | Command::SubSeekNext
-                    | Command::SubSeekPrev
-                    | Command::NextChapter
-                    | Command::PrevChapter
-                    | Command::SelectChapter(_)
-            );
-        self.session.execute(command)?;
-        if repositions && let Some(active) = self.folder_playback.as_mut() {
-            active.interrupt();
-            active.awaiting_seek |= seek;
+    fn execute_transport(&mut self, command: Command) -> anyhow::Result<TransportEffect> {
+        let forward_frame = matches!(command, Command::FrameStep);
+        let effect = self.session.execute(command)?;
+        if forward_frame && effect == TransportEffect::Step {
+            self.eof_advance_guard.arm_frame_step();
         }
-        Ok(())
+        if matches!(effect, TransportEffect::Seek | TransportEffect::Step)
+            && let Some(active) = self.folder_playback.as_mut()
+        {
+            active.interrupt();
+            active.awaiting_seek |= effect == TransportEffect::Seek;
+        }
+        Ok(effect)
     }
 
     fn execute_with_osd(&mut self, command: Command, osd: Option<String>) -> PlaybackActionOutcome {
         let sets_speed = matches!(command, Command::SetSpeed(_));
+        let is_step = command.transport_effect() == TransportEffect::Step;
         match self.execute_transport(command) {
-            Ok(()) => {
+            Ok(TransportEffect::None) if is_step => PlaybackActionOutcome::default(),
+            Ok(effect) => {
                 // A successful selection takes over even at the same numeric speed.
                 if sets_speed {
                     self.record_user_ownership(ControlledStateKey::PlaybackSpeed);
                 }
                 PlaybackActionOutcome {
+                    repositioned: effect.repositions(),
                     osd,
                     ..Default::default()
                 }
@@ -174,68 +165,6 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.execute_with_osd(Command::ClearAbLoop, Some(osd.into()))
     }
 
-    pub(crate) fn note_explicit_unpause_sent(&mut self, was_awaiting_pause_ack: bool) -> bool {
-        if !self.is_timed_media() {
-            self.clear_playback_claim();
-            return false;
-        }
-        let st = self.session.state();
-        self.playback_claim = if st.paused || st.ended || was_awaiting_pause_ack {
-            PlaybackClaimState::UnpausePending
-        } else {
-            PlaybackClaimState::Active
-        };
-        true
-    }
-
-    pub(crate) fn note_explicit_pause_sent(&mut self, superseded_unpause: bool) {
-        let had_unpause_in_flight = self.is_unpause_pending() || superseded_unpause;
-        let preserved_gen = self.yielded_load_generation();
-        if had_unpause_in_flight && self.is_timed_media() {
-            // Suppress any stale `Paused(false)` ack from the superseded unpause until
-            // mpv delivers `Paused(true)` for this pause command, while preserving any
-            // in-flight load yield generation.
-            self.playback_claim = PlaybackClaimState::Yielded {
-                load_generation: preserved_gen,
-                awaiting_pause_ack: true,
-            };
-        } else if self.is_unpause_pending() {
-            self.playback_claim = PlaybackClaimState::Active;
-        }
-    }
-
-    fn pause_command_for_target(&self, target_paused: bool) -> Command {
-        if self.is_awaiting_pause_ack() || self.is_unpause_pending() {
-            Command::SetPaused(target_paused)
-        } else {
-            Command::TogglePlayback
-        }
-    }
-
-    fn apply_pause_intent_claim(
-        &mut self,
-        target_paused: bool,
-        was_awaiting_pause_ack: bool,
-    ) -> bool {
-        if target_paused {
-            self.note_explicit_pause_sent(false);
-            false
-        } else {
-            self.note_explicit_unpause_sent(was_awaiting_pause_ack)
-        }
-    }
-
-    pub(crate) fn reconcile_plugin_resume(&mut self) -> bool {
-        let was_awaiting_pause_ack = self.is_awaiting_pause_ack();
-        self.note_explicit_unpause_sent(was_awaiting_pause_ack)
-    }
-
-    pub(crate) fn reconcile_plugin_toggle(&mut self, was_paused: bool, was_ended: bool) -> bool {
-        let was_awaiting_pause_ack = self.is_awaiting_pause_ack();
-        let target_paused = !self.is_effectively_paused(was_paused, was_ended);
-        self.apply_pause_intent_claim(target_paused, was_awaiting_pause_ack)
-    }
-
     /// Silently yields active, opening, or pending timed (`Video` / `Audio`) playback to a
     /// sibling window without showing any OSD.
     ///
@@ -244,9 +173,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// for still photos, idle/failed/ended sessions, or already-paused/already-yielded windows.
     pub fn yield_playback(&mut self, media_load_pending: bool) -> bool {
         let mut yielded_any = false;
-        let mut next_gen = self.yielded_load_generation();
-        let mut awaiting_ack = self.is_awaiting_pause_ack();
-        let unpause_pending = self.is_unpause_pending();
+        let mut next_gen = self.playback_claim.yielded_load_generation();
+        let mut awaiting_ack = self.playback_claim.is_awaiting_pause_ack();
+        let unpause_pending = self.playback_claim.is_unpause_pending();
 
         if media_load_pending
             && !self
@@ -261,7 +190,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         }
         if self.is_timed_media() {
             let st = self.session.state();
-            let active_or_starting = (!st.paused && !st.ended && !awaiting_ack) || unpause_pending;
+            let active_or_starting =
+                !self.playback_claim.is_effectively_paused(st) || unpause_pending;
             if active_or_starting {
                 let was_loaded = self.session.is_loaded();
                 if self.session.execute(Command::SetPaused(true)).is_ok() {
@@ -284,8 +214,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn toggle_pause(&mut self) -> PlaybackActionOutcome {
-        let was_awaiting_pause_ack = self.is_awaiting_pause_ack();
-        let next_paused = !self.session_effectively_paused();
+        let (cmd, next_paused) = self.playback_claim.toggle_command(self.session.state());
         if next_paused {
             self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
         }
@@ -294,16 +223,16 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         } else {
             self.locale.pick("播放", "Playing")
         };
-        let cmd = self.pause_command_for_target(next_paused);
         let mut out = self.execute_with_osd(cmd, Some(label.into()));
         if out.error.is_none() {
-            out.claimed_playback =
-                self.apply_pause_intent_claim(next_paused, was_awaiting_pause_ack);
+            out.claimed_playback = self
+                .playback_claim
+                .record_pause_intent(&self.session, next_paused);
         }
         out
     }
 
-    pub fn seek_relative_step(&mut self, step: f64, forward: bool) -> PlaybackActionOutcome {
+    pub(crate) fn seek_relative_step(&mut self, step: f64, forward: bool) -> PlaybackActionOutcome {
         let st = self.session.state();
         if !self.session.is_loaded() || st.is_live {
             return PlaybackActionOutcome::default();
@@ -322,24 +251,27 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.execute_with_osd(Command::SeekRelative(delta), Some(osd))
     }
 
-    pub fn seek_relative_large(&mut self, base_step: f64, forward: bool) -> PlaybackActionOutcome {
+    pub(crate) fn seek_relative_large(
+        &mut self,
+        base_step: f64,
+        forward: bool,
+    ) -> PlaybackActionOutcome {
         let step = (base_step * 6.).clamp(15., 120.);
         self.seek_relative_step(step, forward)
     }
 
-    pub fn seek_absolute(&mut self, seconds: f64) -> PlaybackActionOutcome {
+    pub(crate) fn seek_absolute(&mut self, seconds: f64) -> PlaybackActionOutcome {
         self.execute_with_osd(Command::SeekAbsolute(seconds), None)
     }
 
     /// Replays the active track from `0` without reopening the stream.
-    pub fn replay_current(&mut self) -> PlaybackActionOutcome {
+    pub(crate) fn replay_current(&mut self) -> PlaybackActionOutcome {
         let st = self.session.state();
         if !self.session.is_loaded() || st.is_live || !self.is_timed_media() {
             return PlaybackActionOutcome::default();
         }
         self.eof_advance_guard.reset();
         let was_ended = st.ended;
-        let was_awaiting_pause_ack = self.is_awaiting_pause_ack();
         let cmd = if was_ended {
             Command::SetPaused(false)
         } else {
@@ -347,12 +279,14 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         };
         let mut out = self.execute_with_osd(cmd, None);
         if out.error.is_none() && was_ended {
-            out.claimed_playback = self.note_explicit_unpause_sent(was_awaiting_pause_ack);
+            out.claimed_playback = self
+                .playback_claim
+                .record_pause_intent(&self.session, false);
         }
         out
     }
 
-    pub fn frame_step(&mut self, forward: bool) -> PlaybackActionOutcome {
+    pub(crate) fn frame_step(&mut self, forward: bool) -> PlaybackActionOutcome {
         self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
         let (cmd, label) = if forward {
             (Command::FrameStep, self.locale.pick("下一帧", "Next Frame"))
@@ -362,11 +296,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 self.locale.pick("上一帧", "Prev Frame"),
             )
         };
-        let out = self.execute_with_osd(cmd, Some(label.into()));
-        if forward && out.error.is_none() {
-            self.eof_advance_guard.arm_frame_step();
-        }
-        out
+        self.execute_with_osd(cmd, Some(label.into()))
     }
 
     fn remember_nonzero_volume(&mut self, volume: f64) {
@@ -615,7 +545,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.speed_ramp = None;
         let pre_boost_speed = self.sanitized_current_speed();
         match self.session.execute(Command::SetSpeed(rate.multiplier())) {
-            Ok(()) => {
+            Ok(_) => {
                 self.temp_speed_boost
                     .enter_active(trigger, key, pre_boost_speed, rate);
                 (SpeedBoostInputOutcome::BoostEngaged { rate }, None)
@@ -927,7 +857,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             .map(|tr| format!("{prefix} · {}", crate::i18n::track_label(locale, tr)))
     }
 
-    pub fn seek_subtitle_cue(&mut self, next: bool) -> PlaybackActionOutcome {
+    pub(crate) fn seek_subtitle_cue(&mut self, next: bool) -> PlaybackActionOutcome {
         if self.session.selected_track(TrackKind::Sub).is_none() {
             return PlaybackActionOutcome {
                 osd: Some(
@@ -1065,7 +995,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         out
     }
 
-    pub fn step_chapter(&mut self, next: bool) -> PlaybackActionOutcome {
+    pub(crate) fn step_chapter(&mut self, next: bool) -> PlaybackActionOutcome {
         if self.session.state().chapters.is_empty() {
             return PlaybackActionOutcome {
                 osd: Some(self.locale.pick("当前媒体没有章节", "No chapters").into()),
@@ -1130,7 +1060,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.execute_with_osd(Command::ResetVideoEq, Some(osd.into()))
     }
 
-    pub fn select_chapter(&mut self, index: usize) -> PlaybackActionOutcome {
+    pub(crate) fn select_chapter(&mut self, index: usize) -> PlaybackActionOutcome {
         self.execute_with_osd(Command::SelectChapter(index), None)
     }
 
@@ -1147,7 +1077,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             return PlaybackActionOutcome::default();
         }
         match self.session.execute(Command::RotateMedia(degrees)) {
-            Ok(()) => PlaybackActionOutcome {
+            Ok(_) => PlaybackActionOutcome {
                 osd: Some(label.into()),
                 reset_image_view: true,
                 ..Default::default()
@@ -1206,17 +1136,17 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         Ok(receipt)
     }
 
-    pub fn seek_percent(&mut self, pct: f64, exact: bool) -> anyhow::Result<()> {
+    pub(crate) fn seek_percent(&mut self, pct: f64, exact: bool) -> anyhow::Result<bool> {
         let cmd = if exact {
             Command::SeekPercent(pct)
         } else {
             Command::SeekPercentFast(pct)
         };
-        let res = self.execute_transport(cmd);
-        if res.is_ok() {
+        let repositioned = self.execute_transport(cmd)?.repositions();
+        if repositioned {
             self.eof_advance_guard.arm_scrub_seek();
         }
-        res
+        Ok(repositioned)
     }
 
     pub fn transform_view(&mut self, zoom: f64, pan: [f64; 2]) -> anyhow::Result<()> {
@@ -1228,24 +1158,21 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     /// Resolves a platform [`MediaKeyInput`] against current session state.
-    pub fn handle_media_key(&mut self, key: MediaKeyInput) -> MediaKeyOutcome {
-        let was_awaiting_pause_ack = self.is_awaiting_pause_ack();
-        let effectively_paused = self.session_effectively_paused();
+    pub(crate) fn handle_media_key(&mut self, key: MediaKeyInput) -> MediaKeyOutcome {
+        let state = self.session.state();
+        let effectively_paused = self.playback_claim.is_effectively_paused(state);
         let (cmd, pause_intent) = match key {
             MediaKeyInput::Play if effectively_paused => {
-                (Some(self.pause_command_for_target(false)), Some(false))
+                (Some(Command::SetPaused(false)), Some(false))
             }
             MediaKeyInput::Play => (None, None),
             MediaKeyInput::Pause if !effectively_paused => {
-                (Some(self.pause_command_for_target(true)), Some(true))
+                (Some(Command::SetPaused(true)), Some(true))
             }
             MediaKeyInput::Pause => (None, None),
             MediaKeyInput::Toggle => {
-                let next_paused = !effectively_paused;
-                (
-                    Some(self.pause_command_for_target(next_paused)),
-                    Some(next_paused),
-                )
+                let (cmd, target) = self.playback_claim.toggle_command(state);
+                (Some(cmd), Some(target))
             }
             MediaKeyInput::Next => return MediaKeyOutcome::StepQueue { delta: 1 },
             MediaKeyInput::Prev => return MediaKeyOutcome::StepQueue { delta: -1 },
@@ -1258,9 +1185,11 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
         }
         match self.execute_transport(command) {
-            Ok(()) => {
+            Ok(TransportEffect::None) if pause_intent.is_none() => MediaKeyOutcome::Ignored,
+            Ok(_) => {
                 let claimed_playback = pause_intent.is_some_and(|target_paused| {
-                    self.apply_pause_intent_claim(target_paused, was_awaiting_pause_ack)
+                    self.playback_claim
+                        .record_pause_intent(&self.session, target_paused)
                 });
                 MediaKeyOutcome::Executed { claimed_playback }
             }

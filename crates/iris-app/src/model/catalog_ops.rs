@@ -28,6 +28,7 @@ use crate::workbench::WorkbenchDomainChanges;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalOpenIntent {
     Select,
+    Replay(crate::QueueReplay),
     PhotoFallback,
 }
 
@@ -55,27 +56,30 @@ impl<S: SessionPort> AppModel<S> {
     pub fn has_media_load_pending(&self) -> bool {
         self.playback.pending_path().is_some()
             || self.catalog.has_remote_load()
-            || self.plugins.has_pending_resolve()
+            || self.plugins.has_pending_media_load()
     }
 
     /// Cancels any in-flight plugin `resolve` request, remote probe, or local prepare generation.
     pub fn cancel_in_flight_media_loads(&mut self) -> bool {
+        self.catalog.prepare_native_queue_item(None);
         let was_resolving = self.plugins.cancel_resolve_load();
         let was_remote = self.catalog.cancel_remote_load();
-        self.plugins.catalog_visits.cancel_in_flight_play();
         self.playback
             .cancel_in_flight_load(was_resolving || was_remote)
     }
 
-    pub fn cancel_remote_media_load(&mut self) -> bool {
-        let was_remote = self.catalog.cancel_remote_load();
-        self.plugins.catalog_visits.cancel_in_flight_play();
-        self.playback.cancel_in_flight_load(was_remote)
+    /// Clearing local previews invalidates their decode without cancelling an
+    /// unrelated HTTP probe or plugin resolve.
+    pub fn clear_local_preview_load(&mut self) {
+        if self.playback.cancel_in_flight_load(false) {
+            self.catalog.prepare_native_queue_item(None);
+        }
+        self.playback.dismiss_failed_photo();
     }
 
     pub fn save_current_progress_sync(&mut self) {
         self.playback.clear_ready_seek_progress_flush();
-        let progress = self.playback.session().progress();
+        let progress = self.plugins.player_progress(self.playback.session());
         self.catalog.save_progress_sync(
             progress,
             self.workbench.settings.resume_playback,
@@ -86,7 +90,7 @@ impl<S: SessionPort> AppModel<S> {
 
     pub fn flush_current_progress(&mut self) -> Option<StoreFlushIntent> {
         self.playback.clear_ready_seek_progress_flush();
-        let progress = self.playback.session().progress();
+        let progress = self.plugins.player_progress(self.playback.session());
         self.catalog.flush_progress(
             progress,
             self.workbench.settings.resume_playback,
@@ -100,26 +104,62 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn finish_media_open(&mut self) {
+        self.finish_native_open(None);
+    }
+
+    pub(crate) fn finish_native_open(&mut self, replay: Option<crate::QueueReplay>) {
+        let queued = self
+            .playback
+            .session()
+            .current_media_uri()
+            .filter(|uri| replay.is_some() || self.catalog.reserve_native_queue_item(uri));
         self.prepare_opened_media();
+        if let Some(uri) = queued {
+            if !self.playback.session().is_loaded() {
+                self.opening_native_queue =
+                    Some((self.playback.committed_generation(), uri, replay));
+                return;
+            }
+            self.confirm_opened_item(crate::plugins::ConfirmedStreamItem::Queue {
+                uri,
+                replay,
+                entry: None,
+            });
+        } else {
+            self.record_opened_item();
+        }
+    }
+
+    pub(super) fn confirm_opened_item(&mut self, item: crate::plugins::ConfirmedStreamItem) {
+        let revision = self.catalog.queue().revision();
+        self.catalog.confirm_stream_item(&self.plugins, item);
+        if self.catalog.queue().revision() != revision {
+            self.save_queue_if_allowed();
+        }
         self.record_opened_item();
     }
 
     /// Stream admission starts a load. Keep the current history and stop-after-item policy
     /// intact until the backend confirms the target, including across failed variant changes.
     pub(super) fn prepare_opened_media(&mut self) {
+        self.opening_native_queue = None;
+        self.catalog.prepare_native_queue_item(None);
         let session = self.playback.session();
         let preserve_source = session
             .current_media_uri()
             .as_ref()
             .is_some_and(|uri| self.catalog.is_queue_interruption(uri));
         self.plugins.sync_media_open_state(session, preserve_source);
+        if !self.plugins.opening_variant() {
+            self.catalog
+                .bind_media_privacy(self.workbench.settings.privacy_mode);
+        }
         self.playback
             .on_media_open_succeeded(self.workbench.settings.photo_default);
         self.sync_subtitle_track_revisions_to_plugins();
         if let Some(wb) = self.custom_workbench.as_mut() {
             wb.cancel_interactions(DialCancelReason::MediaChanged);
         }
-        self.plugins.catalog_visits.cancel_in_flight_play();
     }
 
     pub(super) fn record_opened_item(&mut self) {
@@ -131,18 +171,18 @@ impl<S: SessionPort> AppModel<S> {
                 session.current_title().map(str::to_owned),
             )
         };
-        self.catalog.record_media_opened(
-            cur_uri,
-            share_identity,
-            title.as_deref(),
-            self.workbench.settings.privacy_mode,
-        );
+        self.catalog
+            .record_media_opened(cur_uri, share_identity, title.as_deref());
         self.catalog
             .rebuild_rows_for_player(&self.plugins, self.playback.session());
     }
 
-    pub(super) fn finish_local_media_open(&mut self, resume: f64) {
-        self.finish_media_open();
+    pub(super) fn finish_local_media_open(
+        &mut self,
+        resume: f64,
+        replay: Option<crate::QueueReplay>,
+    ) {
+        self.finish_native_open(replay);
         if !self.settings().privacy_mode {
             self.playback.bind_folder_skip(resume, |folder| {
                 self.catalog.store().folder_skip(folder).ok()
@@ -152,18 +192,25 @@ impl<S: SessionPort> AppModel<S> {
 
     pub fn begin_local_open(&mut self, first: Option<PathBuf>) -> u64 {
         self.plugins.clear_active_stream_meta();
+        self.catalog
+            .prepare_native_queue_item(first.as_deref().map(MediaUri::from).as_ref());
         self.playback.begin_local_load(first)
     }
 
-    pub fn begin_remote_stream_open(&mut self) -> (u64, HttpCancel, Arc<futures::lock::Mutex<()>>) {
+    pub fn begin_remote_stream_open(
+        &mut self,
+        uri: &MediaUri,
+    ) -> (u64, HttpCancel, Arc<futures::lock::Mutex<()>>) {
+        self.catalog.prepare_native_queue_item(Some(uri));
         let generation = self.playback.begin_remote_load();
         let (cancel, slot) = self.catalog.begin_remote_load();
         (generation, cancel, slot)
     }
 
     pub fn prepare_direct_remote_entry(&mut self) -> PluginBatchOutcome {
+        // Keep the playing child's identity until the caller saves progress.
+        // Advancing the media epoch then releases the stream metadata.
         let mut out = self.catalog.close_plugin_browse(&mut self.plugins);
-        self.plugins.clear_active_stream_meta();
         self.reconcile_plugin_outcome(&mut out);
         if !out.domain.catalog_changed && !out.domain.favorites_changed {
             self.rebuild_directory_rows();
@@ -174,6 +221,21 @@ impl<S: SessionPort> AppModel<S> {
     pub fn step_media(&mut self, delta: isize, wrap: bool, now: Instant) -> StepAction {
         let shuffle = self.effective_playback_mode() == iris_core::settings::OnEof::Shuffle;
         self.step_media_with_mode(delta, wrap, shuffle, now)
+    }
+
+    fn source_step_mode(&self, wrap: bool, shuffle: bool) -> (bool, bool) {
+        // An interrupted source has its own mode. The explicit queue's order
+        // decides only which queued item goes next, never the source's round.
+        if self.catalog.queue_return_anchor().is_some() {
+            use iris_core::settings::OnEof;
+            let mode = self.workbench.settings.on_eof;
+            (
+                wrap || matches!(mode, OnEof::Shuffle | OnEof::RepeatAll),
+                mode == OnEof::Shuffle,
+            )
+        } else {
+            (wrap, shuffle)
+        }
     }
 
     pub fn step_media_with_mode(
@@ -189,19 +251,8 @@ impl<S: SessionPort> AppModel<S> {
             .map(Path::to_path_buf)
             .map(MediaUri::Local)
             .or_else(|| self.playback.session().current_media_uri());
-        let queue_len = self.catalog.queue().len();
-        // An interrupted source has its own mode. The explicit queue's order
-        // decides only which queued item goes next, never the source's round.
-        let (wrap, shuffle) = if self.catalog.queue_return_anchor().is_some() {
-            use iris_core::settings::OnEof;
-            let mode = self.workbench.settings.on_eof;
-            (
-                wrap || matches!(mode, OnEof::Shuffle | OnEof::RepeatAll),
-                mode == OnEof::Shuffle,
-            )
-        } else {
-            (wrap, shuffle)
-        };
+        let queue_revision = self.catalog.queue().revision();
+        let (wrap, shuffle) = self.source_step_mode(wrap, shuffle);
         let mut action = self.catalog.step(
             &mut self.plugins,
             self.playback.session_mut(),
@@ -214,8 +265,8 @@ impl<S: SessionPort> AppModel<S> {
             },
             now,
         );
-        if self.catalog.queue().len() != queue_len {
-            // A queued item that cut in was consumed.
+        if self.catalog.queue().revision() != queue_revision {
+            // A restored occurrence can replace an alias without changing the length.
             self.save_queue_if_allowed();
         }
         if let StepAction::PluginPlaylist(ref mut out) = action {
@@ -224,14 +275,18 @@ impl<S: SessionPort> AppModel<S> {
         action
     }
 
-    /// Zero-clone indexed view of the 播放列表 sidebar page for the media now playing or loading.
+    /// An admitted URI or pending path alone cannot identify a playing queue row.
+    pub(super) fn loaded_media_uri(&self) -> Option<MediaUri> {
+        let session = self.playback.session();
+        if session.is_loaded() {
+            session.current_media_uri()
+        } else {
+            None
+        }
+    }
+
     pub fn playlist_view(&self) -> crate::sidebar_pages::PlaylistView<'_> {
-        let cur = self
-            .playback
-            .pending_path()
-            .map(Path::to_path_buf)
-            .map(MediaUri::Local)
-            .or_else(|| self.playback.session().current_media_uri());
+        let cur = self.loaded_media_uri();
         crate::sidebar_pages::PlaylistView::with_mode(
             &self.catalog,
             &self.plugins,
@@ -257,6 +312,33 @@ impl<S: SessionPort> AppModel<S> {
     /// is also a source row or was playing as a temporary interruption.
     pub fn select_manual_queue(&mut self) {
         self.catalog.select_manual_queue();
+    }
+
+    pub fn replay_queue_item(
+        &mut self,
+        key: &crate::sidebar_pages::PlaylistRowKey,
+        now: Instant,
+    ) -> Option<StepAction> {
+        let crate::sidebar_pages::PlaylistVirtualRow::PlayedQueue { played_index } = key.row()
+        else {
+            return None;
+        };
+        if !self.playlist_view().matches_row(key) {
+            return None;
+        }
+        self.sync_plugin_context_meta();
+        let mut action = self.catalog.replay_played_item(
+            &mut self.plugins,
+            self.playback.session_mut(),
+            &self.workbench.settings,
+            played_index,
+            false,
+            now,
+        )?;
+        if let StepAction::PluginPlaylist(out) = &mut action {
+            self.reconcile_plugin_outcome(out);
+        }
+        Some(action)
     }
 
     pub fn move_queue_before(
@@ -289,8 +371,10 @@ impl<S: SessionPort> AppModel<S> {
             .map(Path::to_path_buf)
             .map(MediaUri::Local)
             .or_else(|| self.playback.session().current_media_uri());
+        let shuffle = self.effective_playback_mode() == iris_core::settings::OnEof::Shuffle;
+        let (_, shuffle) = self.source_step_mode(true, shuffle);
         self.catalog
-            .can_step_media(&self.plugins, cur.as_ref(), delta)
+            .can_step_media(&self.plugins, cur.as_ref(), delta, shuffle)
     }
 
     pub fn cycle_sort(&mut self) -> (Option<(SortBy, SortOrder)>, WorkbenchDomainChanges) {
@@ -926,6 +1010,7 @@ impl<S: SessionPort> AppModel<S> {
                 slides.shuffled_target(self.catalog.photo_paths(), current)
             }?;
             StepAction::OpenMediaUri {
+                replay: None,
                 uri: MediaUri::Local(path),
                 title: None,
             }
@@ -975,7 +1060,7 @@ impl AppModel<Session> {
         batch: bool,
         now: Instant,
     ) -> MediaOpenCommit {
-        self.plugins.catalog_visits.cancel_in_flight_play();
+        self.catalog.prepare_native_queue_item(None);
         let now_playing = self.playback.on_media_open_failed(now);
         let message = match error.downcast::<UnreadablePhoto>() {
             Ok(failed) => {
@@ -1023,6 +1108,7 @@ impl AppModel<Session> {
             return MediaOpenCommit::StaleGeneration;
         }
         if intent == LocalOpenIntent::PhotoFallback {
+            self.catalog.prepare_native_queue_item(None);
             let session = self.playback.session_mut();
             if !session.is_native_photo() {
                 return MediaOpenCommit::StaleGeneration;
@@ -1038,7 +1124,11 @@ impl AppModel<Session> {
                 .resume_for_local(self.workbench.settings.resume_playback, prepared.target());
             let dir = self.playback.session_mut().open(prepared, resume)?;
             self.catalog.install_local_directory(dir);
-            self.finish_local_media_open(resume);
+            let replay = match intent {
+                LocalOpenIntent::Replay(replay) => Some(replay),
+                _ => None,
+            };
+            self.finish_local_media_open(resume, replay);
             Ok(())
         });
         match result {
@@ -1064,6 +1154,7 @@ impl AppModel<Session> {
             Err(error) => return self.failed_local_open(error, true, now),
         };
         let count = prepared.entries().len();
+        self.catalog.prepare_native_queue_item(None);
         self.catalog.replace_queue_from_entries(prepared.entries());
         self.save_queue_if_allowed();
         let resume = self
@@ -1072,7 +1163,7 @@ impl AppModel<Session> {
         match self.playback.session_mut().open(prepared, resume) {
             Ok(dir) => {
                 self.catalog.install_local_directory(dir);
-                self.finish_local_media_open(resume);
+                self.finish_local_media_open(resume, None);
                 MediaOpenCommit::Opened {
                     queued_count: Some(count),
                     flush_idle_subtitles: false,
@@ -1086,6 +1177,7 @@ impl AppModel<Session> {
         &mut self,
         generation: u64,
         req: RemoteMediaRequest,
+        replay: Option<crate::QueueReplay>,
         now: Instant,
     ) -> MediaOpenCommit {
         if !self.playback.accept_prepared_load(generation) {
@@ -1105,15 +1197,15 @@ impl AppModel<Session> {
             .open_remote(req, &settings, resume)
         {
             Ok(()) => {
-                self.finish_media_open();
+                self.finish_native_open(replay);
                 MediaOpenCommit::Opened {
                     queued_count: None,
                     flush_idle_subtitles: false,
                 }
             }
             Err(error) => {
+                self.catalog.prepare_native_queue_item(None);
                 log::warn!("open_remote failed: {error:#}");
-                self.plugins.catalog_visits.cancel_in_flight_play();
                 let now_playing = self.playback.on_media_open_failed(now);
                 MediaOpenCommit::Failed {
                     message: self

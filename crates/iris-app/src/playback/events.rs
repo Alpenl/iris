@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use iris_core::library::Kind;
-use iris_core::player::{Command, SessionEvent, TrackKind};
+use iris_core::player::{Command, SeekStatus, SessionEvent, TrackKind};
 use iris_core::settings::{OnEof, PhotoDefault, Settings};
 
 use super::ports::{
@@ -15,8 +15,8 @@ use super::ports::{
 use super::speed_boost::SpeedBoostCancelReason;
 use super::state::{
     NOW_PLAYING_MIN_INTERVAL, PlaybackClaimState, PlaybackOrchestrator, STATS_REFRESH_INTERVAL,
-    SeekProgressFlush, VOLUME_ANNOUNCE_WINDOW, compute_now_playing, is_actively_playing,
-    should_prevent_display_sleep, should_recover_after_gpu_reset,
+    VOLUME_ANNOUNCE_WINDOW, compute_now_playing, is_actively_playing, should_prevent_display_sleep,
+    should_recover_after_gpu_reset,
 };
 
 struct FolderSkipGuardContext {
@@ -51,7 +51,11 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         );
         let was_ended = self.session.state().ended;
         let was_paused = self.session.state().paused;
+        let stepping_frame = self.session.state().seek_status.advancing_frame();
         let was_live = self.session.state().is_live;
+        let pause_receipt = self.session.state().pause_receipt;
+        let mut pause_completed = false;
+        let mut pause_failed = false;
         let mut changes = PlaybackDomainChanges::default();
         let mut saw_position: Option<f64> = None;
         let mut clock_changed = false;
@@ -62,6 +66,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let mut last_error: Option<i32> = None;
 
         for update in &batch {
+            let seek_before = self.session.state().seek_status;
             let Some(ev) = self.session.apply_update(update) else {
                 continue;
             };
@@ -74,6 +79,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                     | SessionEvent::Speed(_)
                     | SessionEvent::Buffering(_)
                     | SessionEvent::Ended(_)
+                    | SessionEvent::QueueOverflow
                     | SessionEvent::Error(_)
                     | SessionEvent::Loaded
             );
@@ -82,15 +88,33 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                     if let Some(active) = self.folder_playback.as_mut() {
                         active.awaiting_seek = false;
                     }
-                    self.seek_progress_flush = SeekProgressFlush::AwaitingPosition;
+                    self.seek_progress_ready = false;
+                    changes.seek_settled = false;
                     changes.seeked = true;
                     clock_changed = true;
                 }
                 SessionEvent::Position(t) => {
                     saw_position = Some(*t);
-                    if self.seek_progress_flush == SeekProgressFlush::AwaitingPosition {
-                        self.seek_progress_flush = SeekProgressFlush::Ready;
+                    if seek_before == SeekStatus::AwaitingPosition {
+                        self.seek_progress_ready = true;
+                        changes.seek_settled = true;
                     }
+                }
+                SessionEvent::StepObserved { .. }
+                    if matches!(seek_before, SeekStatus::LandingStep(_))
+                        && self.session.state().seek_status == SeekStatus::Settled =>
+                {
+                    self.seek_progress_ready = true;
+                    changes.seek_settled = true;
+                }
+                SessionEvent::CommandReply { id, error } if Some(*id) == pause_receipt => {
+                    pause_completed = true;
+                    pause_failed = *error < 0;
+                }
+                SessionEvent::QueueOverflow => {
+                    // The session has resynchronized the actual backend properties.
+                    pause_failed = true;
+                    changes.other_session_changed = true;
                 }
                 SessionEvent::Duration(_) => changes.duration_changed = true,
                 SessionEvent::Seekable(value) => {
@@ -127,7 +151,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 SessionEvent::Buffering(_) => changes.buffering_changed = true,
                 SessionEvent::Loaded => {
                     changes.loaded = true;
-                    self.seek_progress_flush = SeekProgressFlush::Idle;
+                    self.seek_progress_ready = false;
+                    changes.seek_settled = false;
                     changes.loaded_or_reconfigured = true;
                 }
                 SessionEvent::Reconfigured => {
@@ -174,10 +199,10 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         changes.media_kind = kind;
         if changes.loaded_or_reconfigured
             && !media_load_pending
-            && self.yielded_load_generation() == Some(self.load.generation)
+            && self.playback_claim.yielded_load_generation() == Some(self.load.generation)
             && self.is_timed_media()
             && !self.session.state().paused
-            && !self.is_awaiting_pause_ack()
+            && !self.playback_claim.is_awaiting_pause_ack()
             && self.session.execute(Command::SetPaused(true)).is_ok()
         {
             self.playback_claim = PlaybackClaimState::Yielded {
@@ -249,7 +274,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         });
         self.apply_folder_skip(saw_position, suppress_folder_skip, now);
 
-        if saw_unpaused_now {
+        if !stepping_frame && (saw_unpaused_now || (pause_completed && !paused)) {
             self.eof_advance_guard.on_unpaused();
         }
         self.eof_advance_guard.on_playback_progress(
@@ -341,18 +366,26 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             && now_actively_playing
             && !media_load_pending
             && !self.is_yielded();
-        if ((saw_unpaused_now && !paused) || (saw_ended_now && ended))
-            && matches!(self.playback_claim, PlaybackClaimState::UnpausePending)
-        {
-            self.playback_claim = PlaybackClaimState::Active;
+        // The same pause value may belong to an older command. Wait for the
+        // latest command reply and the matching property in either order. A
+        // coalesced property may already have the desired value at reply time.
+        if self.session.state().pause_receipt.is_none() {
+            if (pause_failed
+                || ((saw_unpaused_now || pause_completed) && !paused)
+                || (saw_ended_now && ended))
+                && self.playback_claim.is_unpause_pending()
+            {
+                self.playback_claim = PlaybackClaimState::Active;
+            }
+            if pause_failed || ((saw_paused_true || pause_completed) && paused) {
+                self.playback_claim.acknowledge_pause();
+            }
         }
-        if saw_paused_true && paused {
-            self.playback_claim.acknowledge_pause();
-        }
-        let flush_ready_seek =
-            !scrub_seeking && self.seek_progress_flush == SeekProgressFlush::Ready;
+        let flush_ready_seek = !scrub_seeking
+            && self.seek_progress_ready
+            && self.session.state().seek_status == SeekStatus::Settled;
         if flush_ready_seek {
-            self.seek_progress_flush = SeekProgressFlush::Idle;
+            self.seek_progress_ready = false;
         }
         let became_paused = !was_paused && paused;
         let should_flush_progress = !media_load_pending
@@ -405,7 +438,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.speed_ramp = None;
         self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
         self.eof_advance_guard.reset();
-        self.seek_progress_flush = SeekProgressFlush::Idle;
+        self.seek_progress_ready = false;
     }
 
     /// Starts a local path or multi-file queue preparation, advancing `load_generation`.
@@ -484,7 +517,6 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.load.pending_path = None;
         let prev = self.load.generation;
         self.load.generation += 1;
-        self.load.committed_generation = self.load.generation;
         self.pending_subtitles.advance(prev, self.load.generation);
         if let PlaybackClaimState::Yielded {
             load_generation,
@@ -510,6 +542,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// when a new media open succeeds.
     /// A yielded timed load stays paused so it cannot reclaim playback from a sibling.
     pub fn on_media_open_succeeded(&mut self, photo_default: PhotoDefault) {
+        // Accepting a preparation result can still fail before it replaces the session.
+        self.load.committed_generation = self.load.generation;
         self.reset_transient_media_state();
         self.reset_media_ownership();
         self.bump_all_subtitle_track_revisions(true);
@@ -517,7 +551,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.load.pending_photo_actual =
             self.session.kind() == Some(Kind::Photo) && photo_default == PhotoDefault::Actual;
         self.cached_stats = None;
-        if self.yielded_load_generation() == Some(self.load.generation) && self.is_timed_media() {
+        if self.playback_claim.yielded_load_generation() == Some(self.load.generation)
+            && self.is_timed_media()
+        {
             if !self.session.state().paused {
                 let _ = self.session.execute(Command::SetPaused(true));
             }

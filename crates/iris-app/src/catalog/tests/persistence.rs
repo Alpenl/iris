@@ -296,21 +296,16 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
         Some(secret_http.clone()),
         secret_http.may_share_identity(),
         Some("Secret Token Stream"),
-        false,
-    );
-    rig.catalog.record_media_opened(
-        Some(private_plugin.clone()),
-        false,
-        Some("Private Stream"),
-        false,
     );
     rig.catalog
-        .record_media_opened(Some(public_http.clone()), true, Some("Public Talk"), false);
+        .record_media_opened(Some(private_plugin.clone()), false, Some("Private Stream"));
     rig.catalog
-        .record_media_opened(Some(untitled_plugin.clone()), true, None, false);
+        .record_media_opened(Some(public_http.clone()), true, Some("Public Talk"));
+    rig.catalog
+        .record_media_opened(Some(untitled_plugin.clone()), true, None);
     assert!(!rig.catalog.record_progress(
         Some(PlayerProgress::Uri {
-            uri: secret_http.to_uri_string(),
+            uri: secret_http.clone(),
             pos: 50.0,
             dur: 200.0,
             eof: false,
@@ -322,7 +317,7 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
 
     rig.catalog.flush_on_shutdown(
         Some(PlayerProgress::Uri {
-            uri: public_http.to_uri_string(),
+            uri: public_http.clone(),
             pos: 88.0,
             dur: 200.0,
             eof: false,
@@ -357,7 +352,7 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
     let remote_audio = MediaUri::HttpUrl("https://cdn.example.com/podcast.mp3".into());
     assert!(rig.catalog.record_progress(
         Some(PlayerProgress::Uri {
-            uri: remote_audio.to_uri_string(),
+            uri: remote_audio.clone(),
             pos: 73.0,
             dur: 300.0,
             eof: false,
@@ -431,7 +426,7 @@ fn supplied_remote_titles_can_match_translated_labels_without_exposing_private_u
             },
         ] {
             rig.catalog
-                .record_media_opened(Some(uri.clone()), true, Some(title), false);
+                .record_media_opened(Some(uri.clone()), true, Some(title));
             assert_eq!(
                 Store::load_from_dir(&rig.data_dir()).recent_title(&uri),
                 Some(title)
@@ -440,7 +435,7 @@ fn supplied_remote_titles_can_match_translated_labels_without_exposing_private_u
     }
     let private = MediaUri::HttpUrl("https://cdn.example.com/a.mp4?token=secret".into());
     rig.catalog
-        .record_media_opened(Some(private.clone()), true, Some("Plugin Media"), false);
+        .record_media_opened(Some(private.clone()), true, Some("Plugin Media"));
     assert!(
         !Store::load_from_dir(&rig.data_dir())
             .recent()
@@ -464,7 +459,7 @@ fn privacy_mode_suppresses_recent_and_progress_writes_without_wiping_existing_re
 
     // Pre-populate disk history while privacy_mode == false.
     rig.catalog
-        .record_media_opened(Some(existing_uri.clone()), true, None, false);
+        .record_media_opened(Some(existing_uri.clone()), true, None);
     rig.catalog.save_progress_sync(
         Some(PlayerProgress::Local {
             path: existing.clone(),
@@ -488,9 +483,11 @@ fn privacy_mode_suppresses_recent_and_progress_writes_without_wiping_existing_re
         None,
         None,
     );
+    rig.catalog.bind_media_privacy(true);
     rig.catalog
-        .record_media_opened(Some(secret_uri.clone()), true, None, true);
-    rig.catalog.record_media_opened(None, true, None, true);
+        .record_media_opened(Some(secret_uri.clone()), true, None);
+    rig.catalog.bind_media_privacy(true);
+    rig.catalog.record_media_opened(None, true, None);
 
     let secret_prog = Some(PlayerProgress::Local {
         path: secret_clip.clone(),
@@ -665,8 +662,9 @@ fn privacy_guard_holds_progress_and_suppression_for_active_private_media() {
     let uri = MediaUri::Local(clip.clone());
 
     assert!(rig.catalog.sync_queue_privacy(true));
+    rig.catalog.bind_media_privacy(true);
     rig.catalog
-        .record_media_opened(Some(uri.clone()), true, None, true);
+        .record_media_opened(Some(uri.clone()), true, None);
     // Leaving privacy mode while the private media is STILL open keeps progress suppressed.
     assert!(rig.catalog.sync_queue_privacy(false));
     assert!(rig.catalog.store().playback_progress_suppressed());
@@ -683,8 +681,8 @@ fn privacy_guard_holds_progress_and_suppression_for_active_private_media() {
     );
 
     // Opening a public media clears `current_media_private` and re-enables recording.
-    rig.catalog
-        .record_media_opened(Some(uri), true, None, false);
+    rig.catalog.bind_media_privacy(false);
+    rig.catalog.record_media_opened(Some(uri), true, None);
     assert!(!rig.catalog.store().playback_progress_suppressed());
     assert!(rig.catalog.record_progress(prog, true, false, false));
 }
