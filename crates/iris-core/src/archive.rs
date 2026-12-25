@@ -52,6 +52,9 @@ pub const MAX_DECOMPRESSION_RATIO: u64 = 100;
 pub const RATIO_EXEMPT_BYTES: u64 = 16 * 1024;
 
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+/// Cap upfront `Vec` pre-allocation from untrusted central-directory headers so a crafted
+/// or truncated archive cannot force large allocations before bytes actually stream in.
+const INITIAL_READ_RESERVE_CAP: usize = 256 * 1024;
 
 /// Structured, fail-closed errors from archive inspection, validation, or extraction.
 #[derive(Debug)]
@@ -316,6 +319,21 @@ fn check_compression(method: CompressionMethod) -> Result<(), ArchiveError> {
     }
 }
 
+fn check_entry_sizes(
+    method: CompressionMethod,
+    uncompressed: u64,
+    compressed: u64,
+    archive_file_len: u64,
+) -> Result<(), ArchiveError> {
+    if compressed > archive_file_len {
+        return Err(ArchiveError::Corrupt);
+    }
+    if method == CompressionMethod::Stored && uncompressed != compressed {
+        return Err(ArchiveError::Corrupt);
+    }
+    check_ratio(method, uncompressed, compressed)
+}
+
 fn check_ratio(
     method: CompressionMethod,
     uncompressed: u64,
@@ -358,12 +376,13 @@ fn map_zip_error(err: ZipError) -> ArchiveError {
 
 fn open_zip_file(
     archive_path: &Path,
-) -> Result<(ZipArchive<File>, Option<FileVersion>), ArchiveError> {
+) -> Result<(ZipArchive<File>, Option<FileVersion>, u64), ArchiveError> {
     let file = File::open(archive_path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(ArchiveError::Corrupt);
     }
+    let archive_file_len = meta.len();
     let version = (!library::is_slow_network_path(archive_path))
         .then(|| FileVersion::from_file_any(&file, &meta))
         .flatten();
@@ -371,7 +390,7 @@ fn open_zip_file(
     if archive.len() > MAX_ARCHIVE_ENTRIES {
         return Err(ArchiveError::LimitExceeded);
     }
-    Ok((archive, version))
+    Ok((archive, version, archive_file_len))
 }
 
 fn dos_datetime_to_unix_secs(dt: Option<zip::DateTime>) -> u64 {
@@ -455,7 +474,7 @@ fn sanitize_subtitle_title(entry_path: &str) -> String {
 /// Fails closed on encrypted archives, path traversal, symlinks, duplicate normalized paths,
 /// unsupported compression methods on media/subtitle entries, and zip-bomb size/ratio limits.
 pub fn index_archive(archive_path: &Path) -> Result<ArchiveDirectory, ArchiveError> {
-    let (mut archive, version) = open_zip_file(archive_path)?;
+    let (mut archive, version, archive_file_len) = open_zip_file(archive_path)?;
     let mut seen_files: HashSet<String> = HashSet::with_capacity(archive.len().min(256));
     let mut media_entries: Vec<ArchiveEntry> = Vec::new();
     let mut subtitles_by_dir: HashMap<String, Vec<String>> = HashMap::new();
@@ -476,7 +495,7 @@ pub fn index_archive(archive_path: &Path) -> Result<ArchiveDirectory, ArchiveErr
         validate_entry_path_allow_dir(raw_name)?;
 
         if is_dir {
-            if file.size() != 0 {
+            if file.size() != 0 || file.compressed_size() > archive_file_len {
                 return Err(ArchiveError::Corrupt);
             }
             continue;
@@ -498,7 +517,12 @@ pub fn index_archive(archive_path: &Path) -> Result<ArchiveDirectory, ArchiveErr
             if size > max_bytes_for_kind(kind) {
                 return Err(ArchiveError::LimitExceeded);
             }
-            check_ratio(file.compression(), size, file.compressed_size())?;
+            check_entry_sizes(
+                file.compression(),
+                size,
+                file.compressed_size(),
+                archive_file_len,
+            )?;
             if media_entries.len() >= MAX_MEDIA_ENTRIES {
                 return Err(ArchiveError::LimitExceeded);
             }
@@ -517,7 +541,12 @@ pub fn index_archive(archive_path: &Path) -> Result<ArchiveDirectory, ArchiveErr
             if size > MAX_SUBTITLE_ENTRY_BYTES {
                 return Err(ArchiveError::LimitExceeded);
             }
-            check_ratio(file.compression(), size, file.compressed_size())?;
+            check_entry_sizes(
+                file.compression(),
+                size,
+                file.compressed_size(),
+                archive_file_len,
+            )?;
             let (parent, _) = split_parent_and_name(raw_name);
             subtitles_by_dir
                 .entry(parent.to_owned())
@@ -560,6 +589,7 @@ fn inspect_target_raw(
     archive: &mut ZipArchive<File>,
     entry_path: &str,
     max_bytes: u64,
+    archive_file_len: u64,
 ) -> Result<(usize, CompressionMethod, u64, u64), ArchiveError> {
     validate_entry_path(entry_path)?;
     let target_index = archive
@@ -581,7 +611,7 @@ fn inspect_target_raw(
     if declared_size > max_bytes {
         return Err(ArchiveError::LimitExceeded);
     }
-    check_ratio(method, declared_size, compressed_size)?;
+    check_entry_sizes(method, declared_size, compressed_size, archive_file_len)?;
     Ok((target_index, method, declared_size, compressed_size))
 }
 
@@ -631,13 +661,15 @@ pub fn read_entry_bytes(
     entry_path: &str,
     max_bytes: u64,
 ) -> Result<Vec<u8>, ArchiveError> {
-    let (mut archive, _) = open_zip_file(archive_path)?;
+    let (mut archive, _, archive_file_len) = open_zip_file(archive_path)?;
     let (index, method, declared_size, compressed_size) =
-        inspect_target_raw(&mut archive, entry_path, max_bytes)?;
+        inspect_target_raw(&mut archive, entry_path, max_bytes, archive_file_len)?;
     let mut file = archive.by_index(index).map_err(map_zip_error)?;
-    let cap = usize::try_from(declared_size).map_err(|_| ArchiveError::LimitExceeded)?;
+    let initial_cap = usize::try_from(declared_size)
+        .map_err(|_| ArchiveError::LimitExceeded)?
+        .min(INITIAL_READ_RESERVE_CAP);
     let mut out = Vec::new();
-    out.try_reserve_exact(cap)
+    out.try_reserve(initial_cap)
         .map_err(|_| ArchiveError::LimitExceeded)?;
     stream_checked(
         &mut file,
@@ -646,6 +678,8 @@ pub fn read_entry_bytes(
         compressed_size,
         max_bytes,
         |chunk| {
+            out.try_reserve(chunk.len())
+                .map_err(|_| ArchiveError::LimitExceeded)?;
             out.extend_from_slice(chunk);
             Ok(())
         },
@@ -667,7 +701,7 @@ pub fn stage_media_entry(
     let Some(media_ext) = library::safe_timed_media_extension(Path::new(entry_path)) else {
         return Err(ArchiveError::UnsafeEntry);
     };
-    let (mut archive, _) = open_zip_file(archive_path)?;
+    let (mut archive, _, archive_file_len) = open_zip_file(archive_path)?;
     let temp_dir = tempfile::Builder::new().prefix("iris-archive-").tempdir()?;
 
     let mut total_staged = 0u64;
@@ -679,7 +713,7 @@ pub fn stage_media_entry(
             .saturating_sub(total_staged)
             .min(MAX_STAGED_MEDIA_ENTRY_BYTES);
         let (index, method, declared_size, compressed_size) =
-            inspect_target_raw(&mut archive, entry_path, remaining)?;
+            inspect_target_raw(&mut archive, entry_path, remaining, archive_file_len)?;
         let mut entry = archive.by_index(index).map_err(map_zip_error)?;
         let mut out_file = File::create_new(&media_path)?;
         let written = stream_checked(
@@ -714,7 +748,7 @@ pub fn stage_media_entry(
             .saturating_sub(total_staged)
             .min(MAX_SUBTITLE_ENTRY_BYTES);
         let Ok((index, method, declared_size, compressed_size)) =
-            inspect_target_raw(&mut archive, sub_entry, remaining)
+            inspect_target_raw(&mut archive, sub_entry, remaining, archive_file_len)
         else {
             continue;
         };
@@ -1148,6 +1182,84 @@ mod tests {
         assert!(matches!(index_archive(&bad), Err(ArchiveError::Corrupt)));
         assert!(matches!(
             read_entry_bytes(&bad, "a.jpg", MAX_PHOTO_ENTRY_BYTES),
+            Err(ArchiveError::Corrupt)
+        ));
+    }
+
+    #[test]
+    fn rejects_forged_stored_and_oversized_declared_header_sizes() {
+        let dir = TestDir::new("archive-forged-sizes");
+        let patch_sizes = |bytes: &mut [u8], compressed: Option<u32>, uncompressed: u32| {
+            let cd_pos = bytes
+                .windows(4)
+                .position(|w| w == b"PK\x01\x02")
+                .expect("central directory signature");
+            if let Some(comp) = compressed {
+                bytes[18..22].copy_from_slice(&comp.to_le_bytes());
+                bytes[cd_pos + 20..cd_pos + 24].copy_from_slice(&comp.to_le_bytes());
+            }
+            bytes[22..26].copy_from_slice(&uncompressed.to_le_bytes());
+            bytes[cd_pos + 24..cd_pos + 28].copy_from_slice(&uncompressed.to_le_bytes());
+        };
+
+        // 1. Forged Stored entry where uncompressed_size (64 MiB) != compressed_size (4 B).
+        let stored_mismatch = dir.join("forged-stored-mismatch.zip");
+        write_zip(
+            &stored_mismatch,
+            &[("fake.jpg", b"tiny", CompressionMethod::Stored, None)],
+        );
+        let mut bytes = std::fs::read(&stored_mismatch).unwrap();
+        patch_sizes(&mut bytes, None, MAX_PHOTO_ENTRY_BYTES as u32);
+        std::fs::write(&stored_mismatch, &bytes).unwrap();
+        assert!(matches!(
+            index_archive(&stored_mismatch),
+            Err(ArchiveError::Corrupt)
+        ));
+        assert!(matches!(
+            read_entry_bytes(&stored_mismatch, "fake.jpg", MAX_PHOTO_ENTRY_BYTES),
+            Err(ArchiveError::Corrupt)
+        ));
+
+        // 2. Forged Stored entry where compressed_size == uncompressed_size == 64 MiB
+        //    but archive file itself is only ~120 bytes (`compressed_size > archive_file_len`).
+        let stored_past_eof = dir.join("forged-stored-eof.zip");
+        write_zip(
+            &stored_past_eof,
+            &[("giant.jpg", b"tiny", CompressionMethod::Stored, None)],
+        );
+        let mut bytes = std::fs::read(&stored_past_eof).unwrap();
+        let forged_len = MAX_PHOTO_ENTRY_BYTES as u32;
+        patch_sizes(&mut bytes, Some(forged_len), forged_len);
+        std::fs::write(&stored_past_eof, &bytes).unwrap();
+        assert!(matches!(
+            index_archive(&stored_past_eof),
+            Err(ArchiveError::Corrupt)
+        ));
+        assert!(matches!(
+            read_entry_bytes(&stored_past_eof, "giant.jpg", MAX_PHOTO_ENTRY_BYTES),
+            Err(ArchiveError::Corrupt)
+        ));
+
+        // 3. Forged Deflated entry whose compressed_size fits within the file and passes the
+        //    100:1 ratio check, but whose declared uncompressed size (4 MiB) exceeds the real
+        //    payload (64 KiB). Streaming must stay bounded and fail closed with Corrupt.
+        let deflated_forged = dir.join("forged-deflated-size.zip");
+        let mut state = 0x1234_5678u32;
+        let payload: Vec<u8> = (0..(64 * 1024))
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect();
+        write_zip(
+            &deflated_forged,
+            &[("photo.jpg", &payload, CompressionMethod::Deflated, None)],
+        );
+        let mut bytes = std::fs::read(&deflated_forged).unwrap();
+        patch_sizes(&mut bytes, None, 4 * 1024 * 1024);
+        std::fs::write(&deflated_forged, &bytes).unwrap();
+        assert!(matches!(
+            read_entry_bytes(&deflated_forged, "photo.jpg", MAX_PHOTO_ENTRY_BYTES),
             Err(ArchiveError::Corrupt)
         ));
     }
