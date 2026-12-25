@@ -13,18 +13,21 @@ use iris_core::ownership::{
 use iris_core::photo::PhotoBackground;
 use iris_core::player::{Command, PlaybackState, TrackKind};
 use iris_core::settings::{
-    AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_SUB_BACK_OPACITY,
-    DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode,
+    AssOverride, AudioChannelsMode, AudioEqPreset, AudioPassthroughMode, DEFAULT_AUDIO_GAIN_DB,
+    DEFAULT_AUDIO_MIX_DB, DEFAULT_SECONDARY_SUB_GAP, DEFAULT_SECONDARY_SUB_POS,
+    DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET,
+    DeinterlaceMode, MAX_AUDIO_GAIN_DB, MAX_AUDIO_MIX_DB, MAX_SECONDARY_SUB_GAP,
     MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET,
-    MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, OnEof,
-    ScreenshotFormat, Settings, SlideshowInterval, SubLang, sanitize_sub_font,
+    MIN_AUDIO_GAIN_DB, MIN_AUDIO_MIX_DB, MIN_SECONDARY_SUB_GAP, MIN_SUB_BACK_OPACITY,
+    MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, OnEof, ScreenshotFormat, Settings,
+    SlideshowInterval, SubLang, sanitize_sub_font,
 };
 use iris_core::store::FolderSkip;
 
 use super::AppModel;
 use crate::playback::{
-    EqChannel, PlaybackActionOutcome, PlaybackEventReport, PlaybackOrchestrator, SessionPort,
-    SubtitleFlushOutcome,
+    EqChannel, MediaKeyInput, MediaKeyOutcome, PlaybackActionOutcome, PlaybackEventReport,
+    PlaybackOrchestrator, SessionPort, SubtitleFlushOutcome,
 };
 use crate::workbench::{PersistMode, WorkbenchDomainChanges};
 
@@ -238,6 +241,12 @@ impl<S: SessionPort> AppModel<S> {
         )
     }
 
+    /// Clears the current media's primary subtitle slot without altering persisted
+    /// global `settings.sub_visible` (symmetric with clearing the secondary slot).
+    pub fn clear_primary_subtitle(&mut self) -> PlaybackActionOutcome {
+        self.playback.clear_primary_subtitle()
+    }
+
     fn sync_remembered_sub_lang_from_track(
         &mut self,
         lang: &str,
@@ -361,15 +370,191 @@ impl<S: SessionPort> AppModel<S> {
             .clamp(MIN_SUB_POS, MAX_SUB_POS);
         self.workbench.settings.sub_pos = pos;
         self.workbench.save_settings();
-        let out = self.playback.set_sub_pos(pos);
+        let mut out = self.playback.set_sub_pos(pos);
+        if out.error.is_none() {
+            out.error = self.sync_stacked_secondary_sub_pos().error;
+        }
         (out, WorkbenchDomainChanges::changed())
     }
 
     pub fn reset_sub_pos(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         self.workbench.settings.sub_pos = DEFAULT_SUB_POS;
         self.workbench.save_settings();
-        let out = self.playback.set_sub_pos(DEFAULT_SUB_POS);
+        let mut out = self.playback.set_sub_pos(DEFAULT_SUB_POS);
+        if out.error.is_none() {
+            out.error = self.sync_stacked_secondary_sub_pos().error;
+        }
         (out, WorkbenchDomainChanges::changed())
+    }
+
+    pub fn step_secondary_sub_pos(
+        &mut self,
+        delta: i64,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let pos = self
+            .workbench
+            .settings
+            .secondary_sub_pos
+            .saturating_add(delta)
+            .clamp(MIN_SUB_POS, MAX_SUB_POS);
+        self.workbench.settings.secondary_sub_pos = pos;
+        self.workbench.save_settings();
+        let out = self.push_independent_secondary_sub_pos(pos);
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    pub fn reset_secondary_sub_pos(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.workbench.settings.secondary_sub_pos = DEFAULT_SECONDARY_SUB_POS;
+        self.workbench.save_settings();
+        let out = self.push_independent_secondary_sub_pos(DEFAULT_SECONDARY_SUB_POS);
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    /// Announces an independent secondary position step. While the secondary
+    /// subtitle is stacked above the primary one the announcement is kept, but
+    /// the stacked position stays in effect.
+    fn push_independent_secondary_sub_pos(&mut self, pos: i64) -> PlaybackActionOutcome {
+        if !self.workbench.settings.secondary_sub_follow_primary {
+            return self
+                .playback
+                .set_secondary_sub_pos(pos, self.secondary_sub_titlebar_clearance);
+        }
+        let announced = pos.clamp(MIN_SUB_POS, MAX_SUB_POS);
+        let prefix = self
+            .playback
+            .locale()
+            .pick("副字幕位置", "Secondary Sub Position");
+        self.playback.push_secondary_sub_pos(
+            self.effective_secondary_sub_pos(),
+            Some(format!("{prefix} · {announced}%")),
+        )
+    }
+
+    /// Enables or disables stacking the secondary subtitle directly above the
+    /// primary subtitle. Re-pushes the effective position and ASS vertical-position
+    /// override so embedded ASS soft subtitles also stack and move together.
+    pub fn set_secondary_sub_follow_primary(
+        &mut self,
+        follow: bool,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        if follow == self.workbench.settings.secondary_sub_follow_primary {
+            return (
+                PlaybackActionOutcome::default(),
+                WorkbenchDomainChanges::empty(),
+            );
+        }
+        let before_pos = self.effective_secondary_sub_pos();
+        let before_ass = self.session_settings().sub_ass_override;
+        self.workbench.settings.secondary_sub_follow_primary = follow;
+        self.workbench.save_settings();
+        let live = self.session_settings();
+        let mut out = if live.secondary_sub_pos == before_pos {
+            PlaybackActionOutcome::default()
+        } else {
+            self.playback
+                .apply_secondary_sub_pos(live.secondary_sub_pos)
+        };
+        if live.sub_ass_override != before_ass {
+            let style_out = self.playback.apply_sub_style(&live, None);
+            if out.error.is_none() {
+                out.error = style_out.error;
+            }
+        }
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    pub fn step_secondary_sub_gap(
+        &mut self,
+        delta: i64,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let gap = self
+            .workbench
+            .settings
+            .secondary_sub_gap
+            .saturating_add(delta)
+            .clamp(MIN_SECONDARY_SUB_GAP, MAX_SECONDARY_SUB_GAP);
+        self.workbench.settings.secondary_sub_gap = gap;
+        self.workbench.save_settings();
+        let out = self.push_stacked_secondary_sub_gap(gap);
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    pub fn reset_secondary_sub_gap(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.workbench.settings.secondary_sub_gap = DEFAULT_SECONDARY_SUB_GAP;
+        self.workbench.save_settings();
+        let out = self.push_stacked_secondary_sub_gap(DEFAULT_SECONDARY_SUB_GAP);
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    /// Pushes the stacked secondary position after its gap changed; the gap has
+    /// no effect (and no OSD) while the secondary subtitle uses its own position.
+    fn push_stacked_secondary_sub_gap(&mut self, gap: i64) -> PlaybackActionOutcome {
+        if !self.workbench.settings.secondary_sub_follow_primary {
+            return PlaybackActionOutcome::default();
+        }
+        let prefix = self.playback.locale().pick("副字幕间距", "Secondary Gap");
+        self.playback.push_secondary_sub_pos(
+            self.effective_secondary_sub_pos(),
+            Some(format!("{prefix} · {gap}%")),
+        )
+    }
+
+    /// Re-pushes the stacked secondary position after the primary subtitle moved.
+    fn sync_stacked_secondary_sub_pos(&mut self) -> PlaybackActionOutcome {
+        if !self.workbench.settings.secondary_sub_follow_primary {
+            return PlaybackActionOutcome::default();
+        }
+        self.playback
+            .apply_secondary_sub_pos(self.effective_secondary_sub_pos())
+    }
+
+    pub fn secondary_subtitle_clearance(&self) -> i64 {
+        self.secondary_sub_titlebar_clearance
+    }
+
+    /// Effective mpv `secondary-sub-pos` percent. When the secondary subtitle is
+    /// stacked above the primary one it follows `sub_pos` minus the configured
+    /// gap; otherwise it is the persisted position plus the transient
+    /// overlay-titlebar clearance. Always clamped to the supported range.
+    pub fn effective_secondary_sub_pos(&self) -> i64 {
+        let settings = &self.workbench.settings;
+        if settings.secondary_sub_follow_primary {
+            (settings.sub_pos - settings.secondary_sub_gap).clamp(MIN_SUB_POS, MAX_SUB_POS)
+        } else {
+            (settings.secondary_sub_pos + self.secondary_sub_titlebar_clearance)
+                .clamp(MIN_SUB_POS, MAX_SUB_POS)
+        }
+    }
+
+    /// Records the transient overlay-titlebar clearance in percent points and pushes
+    /// the effective secondary subtitle position to mpv without an OSD. A stacked
+    /// secondary subtitle follows its primary anchor, so clearance does not move it.
+    pub fn set_secondary_subtitle_clearance(&mut self, clearance: i64) -> PlaybackActionOutcome {
+        let clearance = clearance.clamp(0, MAX_SUB_POS);
+        if clearance == self.secondary_sub_titlebar_clearance {
+            return PlaybackActionOutcome::default();
+        }
+        let before = self.effective_secondary_sub_pos();
+        self.secondary_sub_titlebar_clearance = clearance;
+        let after = self.effective_secondary_sub_pos();
+        if after == before {
+            return PlaybackActionOutcome::default();
+        }
+        self.playback.apply_secondary_sub_pos(after)
+    }
+
+    /// Settings snapshot for live mpv config: identical to the persisted workbench
+    /// settings except `secondary_sub_pos` carries the effective position
+    /// (stacked layout or transient titlebar clearance) and `sub_ass_override`
+    /// upgrades `No -> Scale` while Follow Primary is enabled so embedded ASS
+    /// soft subtitles honor `sub-pos` together with `secondary-sub-pos`.
+    pub(super) fn session_settings(&self) -> Settings {
+        let mut settings = self.workbench.settings.clone();
+        settings.secondary_sub_pos = self.effective_secondary_sub_pos();
+        if settings.secondary_sub_follow_primary && settings.sub_ass_override == AssOverride::No {
+            settings.sub_ass_override = AssOverride::Scale;
+        }
+        settings
     }
 
     pub fn toggle_volume_boost(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
@@ -413,6 +598,170 @@ impl<S: SessionPort> AppModel<S> {
         self.workbench.save_settings();
         let out = self.playback.set_audio_channels(mode);
         (out, WorkbenchDomainChanges::changed())
+    }
+
+    pub fn set_audio_passthrough(
+        &mut self,
+        mode: AudioPassthroughMode,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.workbench.settings.audio_passthrough = mode;
+        self.workbench.save_settings();
+        let out = self.playback.set_audio_passthrough(mode);
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    pub fn toggle_audio_normalize_downmix(
+        &mut self,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let enabled = !self.workbench.settings.audio_normalize_downmix;
+        self.workbench.settings.audio_normalize_downmix = enabled;
+        self.workbench.save_settings();
+        let out = self.playback.set_audio_normalize_downmix(enabled);
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    fn apply_audio_downmix_levels(
+        &mut self,
+        osd: Option<String>,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.workbench.save_settings();
+        let out = self.playback.set_audio_downmix_levels(
+            self.workbench.settings.audio_center_mix_db,
+            self.workbench.settings.audio_surround_mix_db,
+            self.workbench.settings.audio_lfe_downmix,
+            osd,
+        );
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    fn format_db_osd(prefix: &str, db: f64) -> String {
+        if db == 0.0 {
+            format!("{prefix} · 0.0 dB")
+        } else {
+            format!("{prefix} · {db:+.1} dB")
+        }
+    }
+
+    pub fn toggle_audio_lfe_downmix(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let enabled = !self.workbench.settings.audio_lfe_downmix;
+        self.workbench.settings.audio_lfe_downmix = enabled;
+        let osd = if enabled {
+            self.active_locale
+                .pick("低音 LFE 混入 · 开启", "Mix LFE Channel · On")
+        } else {
+            self.active_locale
+                .pick("低音 LFE 混入 · 关闭", "Mix LFE Channel · Off")
+        };
+        self.apply_audio_downmix_levels(Some(osd.into()))
+    }
+
+    pub fn step_audio_center_mix_db(
+        &mut self,
+        delta: f64,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let next = (((self.workbench.settings.audio_center_mix_db + delta) * 10.0).round() / 10.0)
+            .clamp(MIN_AUDIO_MIX_DB, MAX_AUDIO_MIX_DB);
+        let next = if next.abs() < 0.05 { 0.0 } else { next };
+        self.workbench.settings.audio_center_mix_db = next;
+        let osd = Self::format_db_osd(self.active_locale.pick("中央声道", "Center Mix"), next);
+        self.apply_audio_downmix_levels(Some(osd))
+    }
+
+    pub fn reset_audio_center_mix_db(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.workbench.settings.audio_center_mix_db = DEFAULT_AUDIO_MIX_DB;
+        let osd = Self::format_db_osd(
+            self.active_locale.pick("中央声道", "Center Mix"),
+            DEFAULT_AUDIO_MIX_DB,
+        );
+        self.apply_audio_downmix_levels(Some(osd))
+    }
+
+    pub fn step_audio_surround_mix_db(
+        &mut self,
+        delta: f64,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let next = (((self.workbench.settings.audio_surround_mix_db + delta) * 10.0).round()
+            / 10.0)
+            .clamp(MIN_AUDIO_MIX_DB, MAX_AUDIO_MIX_DB);
+        let next = if next.abs() < 0.05 { 0.0 } else { next };
+        self.workbench.settings.audio_surround_mix_db = next;
+        let osd = Self::format_db_osd(self.active_locale.pick("环绕声道", "Surround Mix"), next);
+        self.apply_audio_downmix_levels(Some(osd))
+    }
+
+    pub fn reset_audio_surround_mix_db(
+        &mut self,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.workbench.settings.audio_surround_mix_db = DEFAULT_AUDIO_MIX_DB;
+        let osd = Self::format_db_osd(
+            self.active_locale.pick("环绕声道", "Surround Mix"),
+            DEFAULT_AUDIO_MIX_DB,
+        );
+        self.apply_audio_downmix_levels(Some(osd))
+    }
+
+    pub fn step_audio_gain_db(
+        &mut self,
+        delta: f64,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let next = (((self.workbench.settings.audio_gain_db + delta) * 10.0).round() / 10.0)
+            .clamp(MIN_AUDIO_GAIN_DB, MAX_AUDIO_GAIN_DB);
+        let next = if next.abs() < 0.05 { 0.0 } else { next };
+        self.workbench.settings.audio_gain_db = next;
+        self.workbench.save_settings();
+        let out = self.playback.set_audio_gain_db(next);
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    pub fn reset_audio_gain_db(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.workbench.settings.audio_gain_db = DEFAULT_AUDIO_GAIN_DB;
+        self.workbench.save_settings();
+        let out = self.playback.set_audio_gain_db(DEFAULT_AUDIO_GAIN_DB);
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    /// Resets audio processing parameters (downmix normalization, LFE mix, center/surround
+    /// mix levels, audio gain, and EQ preset) to neutral defaults while preserving the
+    /// user's output speaker layout and passthrough topology.
+    pub fn reset_audio_processing(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.workbench.settings.audio_normalize_downmix = false;
+        self.workbench.settings.audio_lfe_downmix = false;
+        self.workbench.settings.audio_center_mix_db = DEFAULT_AUDIO_MIX_DB;
+        self.workbench.settings.audio_surround_mix_db = DEFAULT_AUDIO_MIX_DB;
+        self.workbench.settings.audio_gain_db = DEFAULT_AUDIO_GAIN_DB;
+        self.workbench.settings.audio_eq_preset = AudioEqPreset::Flat;
+        self.workbench.save_settings();
+        let mut first_err = self.playback.set_audio_normalize_downmix(false).error;
+        let swr = self.playback.set_audio_downmix_levels(
+            DEFAULT_AUDIO_MIX_DB,
+            DEFAULT_AUDIO_MIX_DB,
+            false,
+            None,
+        );
+        if first_err.is_none() {
+            first_err = swr.error;
+        }
+        let gain = self.playback.set_audio_gain_db(DEFAULT_AUDIO_GAIN_DB);
+        if first_err.is_none() {
+            first_err = gain.error;
+        }
+        let eq = self.playback.set_audio_eq_preset(AudioEqPreset::Flat);
+        if first_err.is_none() {
+            first_err = eq.error;
+        }
+        let osd = first_err.is_none().then(|| {
+            self.active_locale
+                .pick("声音处理已重置", "Audio Processing Reset")
+                .to_owned()
+        });
+        (
+            PlaybackActionOutcome {
+                osd,
+                error: first_err,
+                ..Default::default()
+            },
+            WorkbenchDomainChanges::changed(),
+        )
     }
 
     pub fn set_audio_eq_preset(
@@ -485,7 +834,8 @@ impl<S: SessionPort> AppModel<S> {
         osd: Option<String>,
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         self.workbench.save_settings();
-        let out = self.playback.apply_sub_style(&self.workbench.settings, osd);
+        let live = self.session_settings();
+        let out = self.playback.apply_sub_style(&live, osd);
         (out, WorkbenchDomainChanges::changed())
     }
 
@@ -557,32 +907,79 @@ impl<S: SessionPort> AppModel<S> {
         self.workbench.settings.sub_ass_override = AssOverride::No;
         self.commit_sub_style(None)
     }
-    pub fn seek_absolute(&mut self, seconds: f64) -> PlaybackActionOutcome {
-        let out = self.playback.seek_absolute(seconds);
-        if out.error.is_none() {
-            self.plugins.notify_seek_advanced();
+
+    fn seek_dispatched(&mut self) {
+        if self.plugins.notify_seek_advanced() {
+            self.playback.cancel_in_flight_load(true);
+        }
+    }
+
+    fn finish_seek(&mut self, out: PlaybackActionOutcome) -> PlaybackActionOutcome {
+        if out.repositioned {
+            self.seek_dispatched();
         }
         out
+    }
+
+    pub fn seek_percent(&mut self, pct: f64, exact: bool) -> anyhow::Result<()> {
+        if self.playback.seek_percent(pct, exact)? {
+            self.seek_dispatched();
+        }
+        Ok(())
+    }
+
+    pub fn handle_media_key(&mut self, key: MediaKeyInput) -> MediaKeyOutcome {
+        let outcome = self.playback.handle_media_key(key);
+        if matches!(key, MediaKeyInput::Seek(_))
+            && matches!(outcome, MediaKeyOutcome::Executed { .. })
+        {
+            self.seek_dispatched();
+        }
+        outcome
+    }
+
+    pub fn replay_current(&mut self) -> PlaybackActionOutcome {
+        let out = self.playback.replay_current();
+        self.finish_seek(out)
+    }
+
+    pub fn frame_step(&mut self, forward: bool) -> PlaybackActionOutcome {
+        let out = self.playback.frame_step(forward);
+        self.finish_seek(out)
+    }
+
+    pub fn seek_subtitle_cue(&mut self, next: bool) -> PlaybackActionOutcome {
+        let out = self.playback.seek_subtitle_cue(next);
+        self.finish_seek(out)
+    }
+
+    pub fn step_chapter(&mut self, next: bool) -> PlaybackActionOutcome {
+        let out = self.playback.step_chapter(next);
+        self.finish_seek(out)
+    }
+
+    pub fn select_chapter(&mut self, index: usize) -> PlaybackActionOutcome {
+        let out = self.playback.select_chapter(index);
+        self.finish_seek(out)
+    }
+
+    pub fn seek_absolute(&mut self, seconds: f64) -> PlaybackActionOutcome {
+        let out = self.playback.seek_absolute(seconds);
+        self.finish_seek(out)
     }
 
     pub fn seek_relative_step(&mut self, forward: bool) -> PlaybackActionOutcome {
         let out = self
             .playback
             .seek_relative_step(self.workbench.settings.seek_step, forward);
-        if out.error.is_none() {
-            self.plugins.notify_seek_advanced();
-        }
-        out
+        self.finish_seek(out)
     }
 
     pub fn seek_relative_large(&mut self, forward: bool) -> PlaybackActionOutcome {
         let out = self
             .playback
             .seek_relative_large(self.workbench.settings.seek_step, forward);
-        if out.error.is_none() {
-            self.plugins.notify_seek_advanced();
-        }
-        out
+        self.finish_seek(out)
     }
 
     /// Returns this window's per-session playback automation ownership arbiter.
@@ -648,17 +1045,11 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     /// Flushes deferred external subtitles onto playback, propagates bumped track revisions
-    /// to `WindowSession`, and remembers `sub_visible = true` when at least one track loaded.
+    /// to `WindowSession`, and remembers `sub_visible = true` when a Primary track loaded.
     pub fn flush_pending_subtitles(&mut self) -> (SubtitleFlushOutcome, WorkbenchDomainChanges) {
-        let out = self.playback.flush_pending_subtitles();
+        let (out, loaded_primary) = self.playback.flush_pending_subtitles_detailed();
         self.sync_subtitle_track_revisions_to_plugins();
-        let loaded_any = matches!(
-            &out,
-            SubtitleFlushOutcome::Loaded { count }
-                | SubtitleFlushOutcome::PartialFailure { count, .. }
-                if *count > 0
-        );
-        let wb = if loaded_any {
+        let wb = if loaded_primary {
             self.workbench
                 .commit_settings_edit(PersistMode::Immediate, |s| s.sub_visible = true)
         } else {
@@ -683,7 +1074,7 @@ impl<S: SessionPort> AppModel<S> {
         zoom: f64,
         pan: [f64; 2],
     ) -> bool {
-        let settings = self.workbench.settings.clone();
+        let settings = self.session_settings();
         self.playback
             .recover_after_gpu_reset(reset_gen, restored_vid, &settings, zoom, pan)
     }
@@ -844,6 +1235,8 @@ impl<S: SessionPort> AppModel<S> {
     ) -> PlaybackEventReport {
         let media_load_pending = self.has_media_load_pending();
         let effective_on_eof = self.effective_playback_mode();
+        let step = self.playback.session().state().seek_status;
+        let before_step = self.playback.session().state().time_pos;
         let mut report = self.playback.process_session_updates(
             batch,
             media_load_pending,
@@ -852,12 +1245,33 @@ impl<S: SessionPort> AppModel<S> {
             effective_on_eof,
             now,
         );
+        if step.is_step() {
+            let advanced_frame =
+                step.advancing_frame() && report.position.is_some_and(|t| t != before_step);
+            if report.changes.seeked || advanced_frame {
+                self.seek_dispatched();
+            } else if !self.playback.session().state().seek_status.is_step() {
+                self.plugins.resume_variant_after_step();
+            }
+        }
         if let Some(item) = self
             .plugins
             .confirm_new_stream_item(self.playback.session(), &mut report)
         {
-            self.catalog.confirm_stream_item(item);
-            self.record_opened_item();
+            self.confirm_opened_item(item);
+        } else if report.error_code.is_some() {
+            self.opening_native_queue = None;
+        } else if report.changes.loaded
+            && self.playback.session().is_loaded()
+            && let Some((generation, uri, replay)) = self.opening_native_queue.take()
+            && generation == self.playback.committed_generation()
+            && self.playback.session().current_media_uri().as_ref() == Some(&uri)
+        {
+            self.confirm_opened_item(crate::plugins::ConfirmedStreamItem::Queue {
+                uri,
+                replay,
+                entry: None,
+            });
         }
         if report.changes.loaded_or_reconfigured || report.changes.subtitle_track_changed {
             self.sync_subtitle_track_revisions_to_plugins();
@@ -877,7 +1291,10 @@ impl<S: SessionPort> AppModel<S> {
     /// Silently yields active, opening, or pending timed (`Video` / `Audio`) playback in this
     /// window to a sibling window that claimed playback (no OSD).
     pub fn yield_playback_to_sibling(&mut self) -> bool {
-        self.playback.yield_playback(self.has_media_load_pending())
+        // Resolving a variant keeps current controls enabled, but the incoming
+        // stream still inherits a sibling's claim on this generation.
+        self.playback
+            .yield_playback(self.has_media_load_pending() || self.plugins.has_pending_resolve())
     }
 
     /// Returns `true` right after a media open commits iff this window opened timed (`Video` /

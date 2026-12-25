@@ -55,10 +55,12 @@ pub enum ActionKind {
         enabled: bool,
     },
     QueueRemove {
+        revision: u64,
         index: u32,
     },
     QueueClear,
     QueuePlayIndex {
+        revision: u64,
         index: u32,
     },
     SetQueueOrder {
@@ -315,9 +317,15 @@ pub(super) fn classify_command(
         HostCommand::OpenNext => ActionKind::StepQueue { delta: 1 },
         HostCommand::OpenPrevious => ActionKind::StepQueue { delta: -1 },
         HostCommand::ToggleFavorite => ActionKind::ToggleFavorite,
-        HostCommand::QueueRemove { index } => ActionKind::QueueRemove { index: *index },
+        HostCommand::QueueRemove { index } => ActionKind::QueueRemove {
+            revision: update.queue_revision?,
+            index: *index,
+        },
         HostCommand::QueueClear => ActionKind::QueueClear,
-        HostCommand::QueuePlayIndex { index } => ActionKind::QueuePlayIndex { index: *index },
+        HostCommand::QueuePlayIndex { index } => ActionKind::QueuePlayIndex {
+            revision: update.queue_revision?,
+            index: *index,
+        },
         HostCommand::SetQueueOrder { order } => ActionKind::SetQueueOrder {
             order: map_queue_order(*order),
         },

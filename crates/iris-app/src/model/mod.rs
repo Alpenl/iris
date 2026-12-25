@@ -54,7 +54,9 @@ pub use photo_edits::{HostAnnotationCompletion, PhotoHistoryAction};
 pub use presets_ops::{
     GuardedPresetSwitchOutcome, PresetDeleteOutcome, PresetSaveOutcome, PresetSwitchOutcome,
 };
-pub use workbench_ops::{EffectiveShellConfig, ResetAppearanceOutcome, ThemeSelectError};
+pub use workbench_ops::{
+    EffectiveShellConfig, PortableImportOutcome, ResetAppearanceOutcome, ThemeSelectError,
+};
 
 /// Unified headless application model for a single player window.
 ///
@@ -77,6 +79,15 @@ pub struct AppModel<S = Session> {
     pub(crate) active_locale: UiLocale,
     pub(crate) last_non_loop_on_eof: OnEof,
     pub(crate) queue_pause_after_each: bool,
+    /// Transient percent offset that moves the secondary subtitle below the
+    /// overlay titlebar. Never persisted; the user setting stays untouched.
+    pub(crate) secondary_sub_titlebar_clearance: i64,
+    /// Admitted native queue loads can still fail before the session reports Loaded.
+    opening_native_queue: Option<(
+        u64,
+        iris_core::media_uri::MediaUri,
+        Option<crate::QueueReplay>,
+    )>,
     privacy_epoch: u64,
     photo_edits: photo_edits::PhotoEdits,
 }
@@ -234,6 +245,8 @@ impl<S> AppModel<S> {
             active_locale: UiLocale::default(),
             last_non_loop_on_eof,
             queue_pause_after_each: false,
+            secondary_sub_titlebar_clearance: 0,
+            opening_native_queue: None,
             privacy_epoch: 0,
             photo_edits: Default::default(),
         }
@@ -475,7 +488,7 @@ impl<S: SessionPort> AppModel<S> {
     /// device, remembered volume/mute/speed/subtitle visibility, and any cold-startup
     /// preset transition (`speed` / `aspect`) onto the playback session.
     pub fn apply_startup_session_settings(&mut self) {
-        let settings = self.workbench.settings.clone();
+        let settings = self.session_settings();
         let startup_tr = self.workbench.startup_preset_transition.take();
         let session = self.playback.session_mut();
         session.apply_settings(&settings);
@@ -514,7 +527,7 @@ impl<S: SessionPort> AppModel<S> {
     /// global memory edits to `settings.conf`.
     pub fn persist_shutdown_state(&mut self, window_state_to_save: Option<WindowStateSnapshot>) {
         self.playback.clear_ready_seek_progress_flush();
-        let progress = self.playback.session().progress();
+        let progress = self.plugins.player_progress(self.playback.session());
         self.catalog.flush_on_shutdown(
             progress,
             self.workbench.settings.resume_playback,
@@ -581,9 +594,10 @@ impl<S: SessionPort> AppModel<S> {
             .settings
             .live_session_config_eq(&previous_settings)
         {
+            let session_settings = self.session_settings();
             self.playback
                 .session_mut()
-                .apply_settings(&self.workbench.settings);
+                .apply_settings(&session_settings);
         }
         changes
     }
@@ -649,7 +663,7 @@ impl<S: SessionPort> AppModel<S> {
                 plugins.shutdown();
             },
             || {
-                let progress = playback.session().progress();
+                let progress = plugins.player_progress(playback.session());
                 catalog.flush_on_shutdown(
                     progress,
                     workbench.settings.resume_playback,
@@ -707,18 +721,21 @@ impl<S: SessionPort> AppModel<S> {
         let queue_index = if queue_len == 0 {
             None
         } else {
-            self.playback
-                .session()
-                .current_media_uri()
+            self.loaded_media_uri()
                 .filter(|u| self.catalog.is_queue_active(Some(u)))
-                .and_then(|u| self.catalog.queue().position_of(&u))
+                .and_then(|u| self.catalog.current_queue_index(&u))
                 .map(|ix| ix as u32)
         };
         let queue_order = self.catalog.queue_order();
+        let revision = self.catalog.queue().revision();
         let meta = self.plugins.workspace_meta_mut();
         meta.queue_len = queue_len;
         meta.queue_index = queue_index;
         meta.queue_order = queue_order;
+        if meta.queue_revision != revision {
+            meta.queue_revision = revision;
+            self.plugins.window().set_queue_revision(revision);
+        }
     }
 
     pub(super) fn sync_plugin_context_meta(&mut self) {

@@ -12,7 +12,7 @@ use iris_api::v2::{Capability, ErrorCode, Generation, HostEvent, Id, source::Pla
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
 };
 
 pub(super) enum ClientState {
@@ -85,6 +85,12 @@ impl Client {
         match &self.state {
             ClientState::Connected { inbox, .. } => inbox.id,
             ClientState::Unavailable { .. } => Id(0),
+        }
+    }
+
+    pub(crate) fn set_queue_revision(&self, revision: u64) {
+        if let Ok((_, inbox)) = self.live() {
+            inbox.queue_revision.store(revision, Ordering::Relaxed);
         }
     }
 
@@ -609,14 +615,18 @@ impl Client {
         let (_, inbox) = self.live()?;
         super::super::validation::identifier(plugin)?;
         crate::json_fits(&event, iris_api::v2::MESSAGE_LIMIT - 1024)?;
-        let generation = {
+        let (generation, queue_revision) = {
             let state = inbox.lock();
             if state.closed {
                 return Err(ErrorCode::Cancelled);
             }
-            state.generation
+            (
+                state.generation,
+                inbox.queue_revision.load(Ordering::Relaxed),
+            )
         };
         self.queue(Command::Send {
+            queue_revision,
             window: inbox.id,
             plugin: plugin.into(),
             event: Box::new(event),
@@ -825,6 +835,7 @@ impl Client {
         folder: Option<String>,
         entry: &str,
         variant: Option<String>,
+        next_media: bool,
     ) -> Result<Id, ErrorCode> {
         self.issue(
             plugin,
@@ -832,6 +843,7 @@ impl Client {
                 source: source.into(),
                 entry: entry.into(),
                 variant: variant.clone(),
+                next_media,
             },
             |id| HostEvent::SourceResolve {
                 request_id: id,

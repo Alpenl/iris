@@ -336,7 +336,24 @@ impl WindowShell {
             .kw("plugins manage cj chajian"),
         ]);
 
-        let maintenance = vec![
+        #[cfg(feature = "devtools")]
+        let devtools_entries = [PaletteEntry::new(
+            loc.pick(
+                "开发工具：模拟场景与工作台诊断面板",
+                "Devtools: Mock Scenario & Workbench Inspector",
+            ),
+            loc.pick("开发工具", "Devtools"),
+            Host("toggle_devtools_mock_panel"),
+        )
+        .sub(loc.pick(
+            "注入确定性播放/RTL/语言/视口/主题预览状态并检查隔离字体与布局诊断",
+            "Inject deterministic playback/RTL/locale/viewport/theme mock states and inspect workbench diagnostics",
+        ))
+        .kw("devtools mock scenario rtl inspector debug 模拟 场景 诊断")];
+        #[cfg(not(feature = "devtools"))]
+        let devtools_entries: [PaletteEntry; 0] = [];
+
+        let maintenance: Vec<PaletteEntry> = [
             PaletteEntry::new(
                 loc.pick("检查客户端更新", "Check for App Updates"),
                 loc.pick("更新", "Update"),
@@ -374,7 +391,10 @@ impl WindowShell {
                 "Disable theme plugins and restore the titlebar and default Graphite theme",
             ))
             .kw("reset appearance theme restore huifu waiguan"),
-        ];
+        ]
+        .into_iter()
+        .chain(devtools_entries)
+        .collect();
 
         (primary, maintenance)
     }
@@ -805,6 +825,10 @@ impl WindowShell {
                 "check_plugin_updates" => {
                     self.trigger_github_plugin_update_check(None, cx);
                 }
+                #[cfg(feature = "devtools")]
+                "toggle_devtools_mock_panel" => {
+                    self.toggle_devtools_mock_panel(cx);
+                }
                 _ => {}
             },
             PaletteTarget::ResetAppearance => self.reset_appearance(window, cx),
@@ -845,11 +869,11 @@ impl WindowShell {
             }
             PaletteTarget::PinLocation => self.pin_current_location(cx),
             PaletteTarget::Chapter(ix) => {
-                let out = self.app.playback_mut().select_chapter(ix);
+                let out = self.app.select_chapter(ix);
                 self.apply_playback_action(out, cx);
             }
             PaletteTarget::SeekSeconds(secs) => {
-                let out = self.app.playback_mut().seek_absolute(secs);
+                let out = self.app.seek_absolute(secs);
                 self.apply_playback_action(out, cx);
             }
             PaletteTarget::OpenPanel(pid, panel) => self.open_panel(&pid, &panel, cx),

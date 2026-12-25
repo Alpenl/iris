@@ -7,7 +7,7 @@ use std::time::Instant;
 use iris_api::v2::source::PlaybackStart;
 use iris_api::v2::{Capability, ErrorCode, Id, SourceErrorKind};
 use iris_core::media_uri::MediaUri;
-use iris_core::player::{Command, ScopedStart};
+use iris_core::player::{Command, ScopedStart, SeekStatus};
 use iris_plugin_host::{PluginStatus, SourceError};
 
 use super::lifecycle::PendingIntentKind;
@@ -18,7 +18,7 @@ use super::ports::{
 use super::sources::{
     ActiveSource, PendingBrowseRequest, PendingResolveRequest, PendingSourceErrorTarget,
     PluginSourceView, SOURCE_TIMEOUT, build_browse_target, find_plugin_playlist_index_any,
-    remote_search_query, save_player_progress_sync, select_url_resolver, validate_resolve_args,
+    remote_search_query, select_url_resolver, validate_resolve_args,
 };
 use super::{PluginController, ResolveIntent};
 use crate::state_util::IndexedStep;
@@ -121,17 +121,17 @@ impl PluginController {
         &mut self,
         ctx: &mut PluginContext<'_, P>,
         out: &mut PluginBatchOutcome,
+        switching: bool,
     ) -> bool {
         if self.cancel_resolve_load() {
             out.effects.push(PluginSideEffect::MediaLoadCancelled);
         }
-        save_player_progress_sync(
-            ctx.player,
-            ctx.store,
-            ctx.settings.resume_playback,
-            self.stream.scoped_released,
-            ctx.settings.privacy_mode,
-        );
+        // A replacement must prove that it resolves to the same item before
+        // advancing the generation and releasing the current media.
+        if switching {
+            return true;
+        }
+        self.save_player_progress_sync(ctx);
         let (advanced, adv_out) = self.advance_media(ctx.player);
         out.merge(adv_out);
         advanced
@@ -144,8 +144,10 @@ impl PluginController {
     ) {
         let plugin_id = pending.plugin_id.clone();
         let request_id = pending.req_id;
+        if !pending.intent.awaiting_handoff() {
+            out.effects.push(PluginSideEffect::MediaResolveStarted);
+        }
         self.browse.pending_resolve = Some(pending);
-        out.effects.push(PluginSideEffect::MediaResolveStarted);
         out.effects.push(PluginSideEffect::ScheduleResolveTimeout {
             plugin_id,
             request_id,
@@ -526,12 +528,20 @@ impl PluginController {
                     );
                     return out;
                 }
-                let item = entry.as_playlist_entry(sid);
+                let snapshot = self
+                    .pages()
+                    .first()
+                    .and_then(|page| page.page.revision.as_deref());
+                let item = super::sources::page_playlist_entry(entry, sid, snapshot);
                 intent.entry_variants = item.variants;
                 details = item.details.map(Box::new);
             }
         }
-        intent.origin = super::PlaybackOrigin::Selection { row, details };
+        intent.origin = super::PlaybackOrigin::Selection {
+            visit: None,
+            row,
+            details,
+        };
         self.resolve_in_folder_with_intent(&mut ctx, params, folder, intent, now)
     }
 
@@ -571,6 +581,7 @@ impl PluginController {
             return out;
         }
         if let Some(PlaybackStart::At { seconds }) = intent.start
+            && intent.expected_entry.is_none()
             && matches!(
                 intent.origin,
                 super::PlaybackOrigin::Standalone
@@ -594,7 +605,9 @@ impl PluginController {
                     true,
                 );
             } else {
-                self.notify_seek_advanced();
+                if self.notify_seek_advanced() {
+                    out.effects.push(PluginSideEffect::MediaLoadCancelled);
+                }
                 out.domain.playback_changed = true;
             }
             return out;
@@ -608,10 +621,11 @@ impl PluginController {
             intent.entry_variants.clone_from(&entry.variants);
         }
         if !self.window.is_ready(plugin_id) && self.can_lazy_wake_media_source(plugin_id) {
-            if !self.prepare_resolve_media(ctx, &mut out) {
+            if !self.prepare_resolve_media(ctx, &mut out, intent.switching()) {
                 out.effects.push(PluginSideEffect::MediaLoadCancelled);
                 return out;
             }
+            let awaiting_handoff = intent.awaiting_handoff();
             if let Err(error) = self.enqueue_pending_intent_for_plugin(
                 plugin_id,
                 PendingIntentKind::ResolveEntry {
@@ -634,7 +648,9 @@ impl PluginController {
                 out.domain.playback_changed = true;
                 return out;
             }
-            out.effects.push(PluginSideEffect::MediaResolveStarted);
+            if !awaiting_handoff {
+                out.effects.push(PluginSideEffect::MediaResolveStarted);
+            }
             out.domain.playback_changed = true;
             return out;
         }
@@ -658,7 +674,7 @@ impl PluginController {
             out.effects.push(PluginSideEffect::MediaLoadCancelled);
             return out;
         }
-        if !self.prepare_resolve_media(ctx, &mut out) {
+        if !self.prepare_resolve_media(ctx, &mut out, intent.switching()) {
             out.effects.push(PluginSideEffect::MediaLoadCancelled);
             return out;
         }
@@ -698,12 +714,14 @@ impl PluginController {
             folder_id.clone(),
             entry_id,
             variant.clone(),
+            intent.switching(),
         ) {
             Ok(req_id) => {
                 self.record_pending_resolve(
                     &mut out,
                     PendingResolveRequest {
                         req_id,
+                        after_step: None,
                         deadline: now + SOURCE_TIMEOUT,
                         plugin_id: plugin_id.to_owned(),
                         source_id: source_id.to_owned(),
@@ -736,9 +754,26 @@ impl PluginController {
     }
 
     fn current_stream_owned_by(&self, plugin_id: &str, source_id: &str) -> bool {
-        self.stream
-            .current_binding()
-            .is_some_and(|binding| self.source_authorized(binding, plugin_id, source_id))
+        self.stream.current_binding().is_some_and(|binding| {
+            self.stream_sources_authorized(
+                binding,
+                plugin_id,
+                source_id,
+                self.active_stream_meta()
+                    .and_then(|meta| meta.resolved_child.as_ref()),
+            )
+        })
+    }
+
+    pub(super) fn resolve_sources_authorized(&self, request: &PendingResolveRequest) -> bool {
+        request.binding.as_ref().is_some_and(|binding| {
+            self.stream_sources_authorized(
+                binding,
+                &request.plugin_id,
+                &request.source_id,
+                request.intent.expected_entry.as_ref(),
+            )
+        })
     }
 
     pub(super) fn source_authorized(
@@ -747,18 +782,95 @@ impl PluginController {
         plugin_id: &str,
         source_id: &str,
     ) -> bool {
-        binding.is_live()
-            && binding.installed.plugin_id == plugin_id
-            && self.plugin_identity(plugin_id)
-                == Some((&binding.installed.installation_id, binding.installed.digest))
-            && self
+        self.stream_sources_authorized(binding, plugin_id, source_id, None)
+    }
+
+    fn stream_sources_authorized(
+        &self,
+        binding: &iris_plugin_host::Binding,
+        plugin_id: &str,
+        source_id: &str,
+        actual: Option<&(String, String)>,
+    ) -> bool {
+        use super::dispatch::owns_media_source;
+
+        if !binding.is_live()
+            || binding.installed.plugin_id != plugin_id
+            || self.plugin_identity(plugin_id)
+                != Some((&binding.installed.installation_id, binding.installed.digest))
+            || self
                 .window
                 .precheck_capability(plugin_id, Capability::MediaSource)
-                .is_ok()
-            && self
-                .media_sources()
+                .is_err()
+        {
+            return false;
+        }
+        let sources = self.media_sources();
+        owns_media_source(&sources, plugin_id, source_id)
+            && actual.is_none_or(|(source, _)| {
+                source == source_id || owns_media_source(&sources, plugin_id, source)
+            })
+    }
+
+    pub(super) fn reconcile_playback_sources<P: SessionPort>(
+        &mut self,
+        ctx: &mut PluginContext<'_, P>,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        // New tickets can still be waiting for a lazy provider's first SetSources.
+        // Admission checks those once resolved. Recheck every known stable target
+        // here, including a child discovered after its source removal was requested.
+        let withdrawn = |request: &PendingResolveRequest| {
+            request.intent.expected_entry.is_some() && !self.resolve_sources_authorized(request)
+        };
+        if self
+            .stream
+            .opening
+            .as_ref()
+            .is_some_and(|opening| withdrawn(&opening.request))
+            || (self.active_stream_meta().is_some()
+                && matches!(ctx.player.current_media_uri(), Some(MediaUri::Plugin { plugin_id, source_id, .. })
+                    if !self.current_stream_owned_by(&plugin_id, &source_id)))
+        {
+            return self.stop_active_playback_ref(ctx, now);
+        }
+        let mut out = PluginBatchOutcome::default();
+        if self.browse.pending_resolve.as_ref().is_some_and(withdrawn) && self.cancel_resolve_load()
+        {
+            out.effects.push(PluginSideEffect::MediaLoadCancelled);
+            out.domain.playback_changed = true;
+        }
+        out
+    }
+
+    pub(crate) fn switchable_stream<P: SessionPort>(
+        &self,
+        player: &P,
+    ) -> Option<&super::ActiveStreamMeta> {
+        let meta = self.stream.active_stream_meta.as_ref()?;
+        let MediaUri::Plugin {
+            plugin_id,
+            source_id,
+            entry_id,
+        } = player.current_media_uri()?
+        else {
+            return None;
+        };
+        let state = player.state();
+        (!self.has_pending_resolve()
+            && !state.ended
+            && state.seek_status == SeekStatus::Settled
+            && player.is_loaded()
+            && player.has_scoped_stream()
+            && (state.is_live || ScopedStart::valid_position(state.time_pos))
+            && meta.matches_source(Some(&plugin_id), Some(&source_id))
+            && meta.entry_id.as_ref() == Some(&entry_id)
+            && meta
+                .variants
                 .iter()
-                .any(|(pid, _, desc)| *pid == plugin_id && desc.id == source_id)
+                .any(|variant| Some(&variant.id) != meta.active_variant.as_ref())
+            && self.current_stream_owned_by(&plugin_id, &source_id))
+        .then_some(meta)
     }
 
     pub fn switch_stream_variant<P: SessionPort>(
@@ -767,35 +879,25 @@ impl PluginController {
         variant_id: &str,
         now: Instant,
     ) -> Option<PluginBatchOutcome> {
-        let meta = self.stream.active_stream_meta.as_ref()?;
-        let MediaUri::Plugin {
-            plugin_id,
-            source_id,
-            entry_id,
-        } = ctx.player.current_media_uri()?
-        else {
-            return None;
-        };
-        if !ctx.player.is_loaded()
-            || !ctx.player.has_scoped_stream()
-            || !meta.matches_source(Some(&plugin_id), Some(&source_id))
-            || meta.entry_id.as_ref() != Some(&entry_id)
-            || meta.active_variant.as_deref() == Some(variant_id)
+        let meta = self.switchable_stream(ctx.player)?;
+        if meta.active_variant.as_deref() == Some(variant_id)
             || !meta.variants.iter().any(|variant| variant.id == variant_id)
-            || !self.current_stream_owned_by(&plugin_id, &source_id)
         {
             return None;
         }
-        let state = ctx.player.state();
-        let position = if state.is_live { 0. } else { state.time_pos };
-        if !ScopedStart::valid_position(position) {
-            return None;
-        }
+        let plugin_id = meta.plugin_id.clone()?;
+        let source_id = meta.source_id.clone()?;
+        let entry_id = meta.entry_id.clone()?;
         let intent = ResolveIntent {
-            origin: self.stream.current_origin(ScopedStart {
-                position,
-                paused: state.paused,
-            }),
+            origin: super::PlaybackOrigin::Switch {
+                previous: meta.details.clone().map(Box::new),
+                handoff: None,
+            },
+            expected_entry: Some(
+                meta.resolved_child
+                    .clone()
+                    .unwrap_or_else(|| (source_id.clone(), entry_id.clone())),
+            ),
             entry_variants: meta.variants.clone(),
             start: None,
         };
@@ -815,14 +917,12 @@ impl PluginController {
         ))
     }
 
-    pub(super) fn remember_failed_resolve(&mut self, request: PendingResolveRequest) {
+    pub(super) fn remember_failed_resolve(&mut self, mut request: PendingResolveRequest) {
+        // A retry re-resolves the original ticket, never a retained stream.
+        request.after_step = None;
         // A private URL has no stable, independently authorized source/entry to re-resolve.
-        self.stream.retry = request
-            .binding
-            .as_ref()
-            .is_some_and(|binding| {
-                self.source_authorized(binding, &request.plugin_id, &request.source_id)
-            })
+        self.stream.retry = self
+            .resolve_sources_authorized(&request)
             .then(|| Box::new(request));
     }
 
@@ -831,11 +931,10 @@ impl PluginController {
     }
 
     pub fn can_retry_stream(&self) -> bool {
-        self.stream.retry.as_ref().is_some_and(|request| {
-            request.binding.as_ref().is_some_and(|binding| {
-                self.source_authorized(binding, &request.plugin_id, &request.source_id)
-            })
-        })
+        self.stream
+            .retry
+            .as_ref()
+            .is_some_and(|request| self.resolve_sources_authorized(request))
     }
 
     pub(crate) fn retry_stream<P: SessionPort>(
@@ -909,15 +1008,51 @@ impl PluginController {
         .then_some(item)
     }
 
-    pub fn can_step_playlist(&self, current: Option<&MediaUri>, delta: isize) -> bool {
-        let Some((_, index)) = self.playlist_position(current) else {
-            return false;
+    fn playlist_step(
+        &self,
+        current: Option<&MediaUri>,
+        delta: isize,
+        wrap: bool,
+        shuffle: bool,
+    ) -> Option<(IndexedStep, crate::state_util::ShufflePlan)> {
+        let (_, index) = self.playlist_position(current)?;
+        let mut plan = self.stream.playlist_shuffle.clone();
+        let step = plan.step(
+            self.stream.playlist.len(),
+            Some(index),
+            delta,
+            wrap,
+            shuffle,
+        );
+        Some((step, plan))
+    }
+
+    pub fn can_step_playlist(
+        &self,
+        current: Option<&MediaUri>,
+        delta: isize,
+        shuffle: bool,
+    ) -> bool {
+        self.playlist_step_target(current, delta, shuffle, None)
+            .is_some()
+    }
+
+    // Manual navigation wraps. A replay opens a row only when returning
+    // from a cut-in, where the playing item is no longer the anchor.
+    pub(crate) fn playlist_step_target(
+        &self,
+        current: Option<&MediaUri>,
+        delta: isize,
+        shuffle: bool,
+        return_index: Option<usize>,
+    ) -> Option<usize> {
+        let (step, _) = self.playlist_step(current, delta, true, shuffle)?;
+        let target = match step {
+            IndexedStep::Open(target) => target,
+            IndexedStep::Replay => return_index?,
+            IndexedStep::End => return None,
         };
-        let len = self.stream.playlist.len() as isize;
-        len > 1
-            && self
-                .playable_occurrence((index as isize + delta).rem_euclid(len) as usize)
-                .is_some()
+        self.playable_occurrence(target).map(|_| target)
     }
 
     pub(crate) fn resolve_playlist_occurrence<P: SessionPort>(
@@ -956,6 +1091,7 @@ impl PluginController {
             },
             start: self.stream.playlist_start,
             entry_variants: item.variants,
+            ..Default::default()
         };
         self.resolve_in_folder_with_intent(
             &mut ctx,
@@ -1002,6 +1138,7 @@ impl PluginController {
             start: group.start,
             entry_variants: item.variants,
             origin: super::PlaybackOrigin::Group(Box::new(group)),
+            ..Default::default()
         };
         self.resolve_in_folder_with_intent(
             ctx,
@@ -1027,15 +1164,8 @@ impl PluginController {
         shuffle: bool,
         now: Instant,
     ) -> Option<PluginPlaylistStep> {
-        let (_, index) = self.playlist_position(current)?;
-        let mut plan = self.stream.playlist_shuffle.clone();
-        let out = match plan.step(
-            self.stream.playlist.len(),
-            Some(index),
-            delta,
-            wrap,
-            shuffle,
-        ) {
+        let (step, plan) = self.playlist_step(current, delta, wrap, shuffle)?;
+        let out = match step {
             IndexedStep::Replay => return Some(PluginPlaylistStep::ReplayCurrent),
             IndexedStep::End => {
                 let mut out = PluginBatchOutcome::default();
@@ -1071,7 +1201,7 @@ impl PluginController {
                 out,
             );
         };
-        if !self.prepare_resolve_media(&mut ctx, &mut out) {
+        if !self.prepare_resolve_media(&mut ctx, &mut out, false) {
             return (
                 OpenUrlOutcome::ValidationError(
                     self.locale
@@ -1152,6 +1282,7 @@ impl PluginController {
                     &mut out,
                     PendingResolveRequest {
                         req_id,
+                        after_step: None,
                         deadline: now + SOURCE_TIMEOUT,
                         plugin_id: plugin.to_owned(),
                         source_id: String::new(),
@@ -1183,13 +1314,7 @@ impl PluginController {
         if self.cancel_resolve_load() {
             out.effects.push(PluginSideEffect::MediaLoadCancelled);
         }
-        save_player_progress_sync(
-            ctx.player,
-            ctx.store,
-            ctx.settings.resume_playback,
-            self.stream.scoped_released,
-            ctx.settings.privacy_mode,
-        );
+        self.save_player_progress_sync(ctx);
         if let Err(err) = ctx.player.stop() {
             log::warn!("stop playback command failed: {err:#}");
         }
@@ -1246,17 +1371,23 @@ impl PluginController {
                 ..
             }) if pid.is_none_or(|p| p == plugin_id) && sid.is_none_or(|s| s == source_id)
         );
-        let meta_matches = self
+        let meta_matches = self.stream.active_stream_meta.as_ref().is_some_and(|meta| {
+            meta.matches_source(pid, None)
+                && super::sources::uses_source(
+                    meta.source_id.as_deref(),
+                    meta.resolved_child.as_ref(),
+                    sid,
+                )
+        });
+        let opening_matches = self
             .stream
-            .active_stream_meta
+            .opening
             .as_ref()
-            .is_some_and(|m| m.matches_source(pid, sid));
+            .is_some_and(|opening| opening.request.uses_source(pid, sid));
         // A retained playlist can belong to a different provider than the current cut-in.
         let owner_matches = sid.is_none() && self.window.has_active_stream_for(pid);
-        if uri_matches || meta_matches || owner_matches {
+        if uri_matches || meta_matches || opening_matches || owner_matches {
             out.merge(self.stop_active_playback_ref(ctx, now));
-        } else if self.stream.clear_meta_for(pid, sid) {
-            out.domain.stream_meta_cleared = true;
         }
         if self
             .stream

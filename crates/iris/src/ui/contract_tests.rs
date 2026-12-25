@@ -9,6 +9,7 @@ use std::sync::Arc;
 use gpui::{Point, RenderImage, px};
 use image::{Frame, RgbaImage};
 use iris_api::{PluginModal, Widget};
+use iris_core::media_uri::MediaUri;
 
 use super::chrome::DirectoryPopup;
 use super::context_menu::{ContextMenu, ContextTarget};
@@ -68,65 +69,65 @@ fn sample_plugin_modal() -> PluginModal {
 #[test]
 fn thumb_cache_enforces_concurrency_and_lru_eviction() {
     let mut cache = ThumbCache::default();
-    let paths: Vec<PathBuf> = (0..(MAX_THUMB_CACHE + 4))
-        .map(|i| PathBuf::from(format!("/p/{i}.jpg")))
+    let uris: Vec<MediaUri> = (0..(MAX_THUMB_CACHE + 4))
+        .map(|i| MediaUri::Local(PathBuf::from(format!("/p/{i}.jpg"))))
         .collect();
-    cache.enqueue_window(paths[..8].to_vec());
+    cache.enqueue_window(uris[..8].to_vec());
     let first = cache.pop_next_batch();
     assert_eq!(first.len(), MAX_THUMB_CONCURRENT);
     assert!(cache.pop_next_batch().is_empty());
-    for (job, p) in first {
-        cache.finish(job, p, Some(dummy_img()));
+    for (job, u) in first {
+        cache.finish(job, u, Some(dummy_img()));
     }
-    for p in &paths[3..MAX_THUMB_CACHE] {
-        cache.enqueue_window(vec![p.clone()]);
+    for u in &uris[3..MAX_THUMB_CACHE] {
+        cache.enqueue_window(vec![u.clone()]);
         for (job, n) in cache.pop_next_batch() {
             cache.finish(job, n, Some(dummy_img()));
         }
     }
-    cache.enqueue_window(vec![paths[0].clone()]);
+    cache.enqueue_window(vec![uris[0].clone()]);
     assert!(cache.pop_next_batch().is_empty());
-    for p in &paths[MAX_THUMB_CACHE..] {
-        cache.enqueue_window(vec![p.clone()]);
+    for u in &uris[MAX_THUMB_CACHE..] {
+        cache.enqueue_window(vec![u.clone()]);
         for (job, n) in cache.pop_next_batch() {
             cache.finish(job, n, Some(dummy_img()));
         }
     }
-    assert!(cache.get(&paths[0]).is_some());
-    assert!(cache.get(&paths[1]).is_none());
+    assert!(cache.get(&uris[0]).is_some());
+    assert!(cache.get(&uris[1]).is_none());
 }
 
 #[test]
 fn gallery_pins_a_large_viewport_and_reuses_overlap_before_shrinking_back() {
     let mut cache = ThumbCache::default();
     let screen = MAX_THUMB_CACHE + 32;
-    let paths: Vec<_> = (0..=screen)
-        .map(|i| PathBuf::from(format!("{i}.jpg")))
+    let uris: Vec<_> = (0..=screen)
+        .map(|i| MediaUri::Local(PathBuf::from(format!("{i}.jpg"))))
         .collect();
-    cache.enqueue_window(paths[..screen].to_vec());
+    cache.enqueue_window(uris[..screen].to_vec());
     loop {
         let batch = cache.pop_next_batch();
         if batch.is_empty() {
             break;
         }
         assert!(batch.len() <= MAX_THUMB_CONCURRENT);
-        for (job, path) in batch {
-            assert!(cache.finish(job, path, Some(dummy_img())));
+        for (job, uri) in batch {
+            assert!(cache.finish(job, uri, Some(dummy_img())));
         }
     }
-    assert!(paths[..screen].iter().all(|p| cache.get(p).is_some()));
-    cache.enqueue_window(paths[1..].to_vec());
+    assert!(uris[..screen].iter().all(|u| cache.get(u).is_some()));
+    cache.enqueue_window(uris[1..].to_vec());
     let batch = cache.pop_next_batch();
     assert_eq!(batch.len(), 1);
-    for (job, path) in batch {
-        assert!(cache.finish(job, path, Some(dummy_img())));
+    for (job, uri) in batch {
+        assert!(cache.finish(job, uri, Some(dummy_img())));
     }
-    assert!(cache.get(&paths[0]).is_none());
-    assert!(paths[1..].iter().all(|p| cache.get(p).is_some()));
-    cache.enqueue_window(vec![paths[1].clone()]);
-    assert!(cache.get(&paths[1]).is_some());
+    assert!(cache.get(&uris[0]).is_none());
+    assert!(uris[1..].iter().all(|u| cache.get(u).is_some()));
+    cache.enqueue_window(vec![uris[1].clone()]);
+    assert!(cache.get(&uris[1]).is_some());
     assert_eq!(
-        paths.iter().filter(|p| cache.get(p).is_some()).count(),
+        uris.iter().filter(|u| cache.get(u).is_some()).count(),
         MAX_THUMB_CACHE
     );
 }
@@ -134,14 +135,14 @@ fn gallery_pins_a_large_viewport_and_reuses_overlap_before_shrinking_back() {
 #[test]
 fn thumb_cache_reuses_the_same_request_across_consecutive_windows() {
     let mut cache = ThumbCache::default();
-    let path = PathBuf::from("/p/a.jpg");
-    cache.enqueue_window(vec![path.clone()]);
+    let uri = MediaUri::Local(PathBuf::from("/p/a.jpg"));
+    cache.enqueue_window(vec![uri.clone()]);
     let (job, pending) = cache.pop_next_batch().pop().unwrap();
-    cache.enqueue_window(vec![path.clone()]);
+    cache.enqueue_window(vec![uri.clone()]);
     assert!(cache.pop_next_batch().is_empty());
     assert!(cache.finish(job, pending, Some(dummy_img())));
     assert!(cache.pop_next_batch().is_empty());
-    assert!(cache.get(&path).is_some());
+    assert!(cache.get(&uri).is_some());
 }
 
 #[test]
@@ -802,6 +803,7 @@ fn stream_meta_cleanup_clears_matching_plugin_or_source_and_variants_popover() {
     use iris_app::ActiveStreamMeta;
 
     let sample_meta = || ActiveStreamMeta {
+        resolved_child: None,
         folder_id: None,
         details: None,
         plugin_id: Some("plugin.demo".into()),
@@ -2707,4 +2709,171 @@ fn stats_hud_and_info_card_stay_mutually_exclusive_share_polling_and_bind_cleanl
             }
         }
     });
+}
+
+#[test]
+fn drop_overlay_label_tracks_window_routing_and_never_claims_new_window() {
+    use iris_app::WindowOccupancy;
+    use iris_core::locale::UiLocale;
+
+    use super::drop_overlay_label;
+
+    let occupancies = [
+        WindowOccupancy::Idle,
+        WindowOccupancy::Failed,
+        WindowOccupancy::Photo,
+        WindowOccupancy::AudioPaused,
+        WindowOccupancy::AudioPlaying,
+        WindowOccupancy::Video,
+        WindowOccupancy::Loading,
+    ];
+    for single_window in [false, true] {
+        for occ in occupancies {
+            for (playlist_visible, expected_zh, expected_en) in [
+                (
+                    false,
+                    "松开以打开媒体或字幕",
+                    "Drop to Open Media or Subtitles",
+                ),
+                (
+                    true,
+                    "拖到播放列表加入队列，其他位置直接打开",
+                    "Drop on Playlist to queue, elsewhere to open",
+                ),
+            ] {
+                let zh = drop_overlay_label(UiLocale::ZhHans, playlist_visible, occ, single_window);
+                let en = drop_overlay_label(UiLocale::En, playlist_visible, occ, single_window);
+                assert_eq!(zh, expected_zh);
+                assert_eq!(en, expected_en);
+                assert!(!zh.contains("新窗口"));
+                assert!(!en.to_ascii_lowercase().contains("new window"));
+            }
+        }
+    }
+}
+
+#[test]
+fn photo_trash_binding_fires_only_in_unblocked_image_viewport_and_thumb_cache_evicts_trashed_path()
+{
+    use gpui::{Action, Keystroke};
+    use iris_core::keymap::{Keymap, KeymapScheme};
+    use iris_core::library::Kind;
+
+    use super::actions::TrashPhoto;
+    use super::build_root_key_context;
+    use super::viewport::build_viewport_key_context_with_sidebar_modes;
+
+    // 1. Keymap & focus firewall: `photo_trash` (`Delete`) fires ONLY when viewing an image
+    //    in an unblocked viewport (never in Video/Audio/idle, text inputs, modals, dir popup,
+    //    photo gallery, sidebar keyboard nav, or shortcut recorder).
+    let delete_ks = Keystroke::parse("delete").unwrap();
+    crate::with_test_app(|cx| {
+        for &scheme in KeymapScheme::ALL {
+            let mut km = Keymap::default();
+            km.scheme = scheme;
+            let bindings = super::actions::runtime_bindings(&km, cx);
+            let trash_bindings: Vec<_> = bindings
+                .iter()
+                .filter(|b| TrashPhoto.partial_eq(b.action()))
+                .collect();
+            assert_eq!(
+                trash_bindings.len(),
+                1,
+                "expected single runtime binding for photo_trash in {scheme:?}"
+            );
+            assert_eq!(
+                trash_bindings[0].match_keystrokes(std::slice::from_ref(&delete_ks)),
+                Some(false),
+                "photo_trash must bind to `delete` in {scheme:?}"
+            );
+            let pred = trash_bindings[0]
+                .predicate()
+                .expect("photo_trash predicate");
+
+            // Allowed: unblocked image viewport (both fit and zoomed).
+            for zoomed in [false, true] {
+                let ok_ctx = [
+                    build_root_key_context(false, false, false),
+                    build_viewport_key_context_with_sidebar_modes(
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        Some(Kind::Photo),
+                        zoomed,
+                    ),
+                ];
+                assert!(
+                    pred.depth_of(&ok_ctx).is_some(),
+                    "photo_trash must match unblocked image viewport (zoomed={zoomed}) in {scheme:?}"
+                );
+            }
+
+            // Blocked: non-photo media kinds (Video, Audio, Idle).
+            for kind in [Some(Kind::Video), Some(Kind::Audio), None] {
+                let non_photo_ctx = [
+                    build_root_key_context(false, false, false),
+                    build_viewport_key_context_with_sidebar_modes(
+                        false, false, false, false, false, kind, false,
+                    ),
+                ];
+                assert!(
+                    pred.depth_of(&non_photo_ctx).is_none(),
+                    "photo_trash must not match non-photo kind {kind:?} in {scheme:?}"
+                );
+            }
+
+            // Blocked: TextInput, Modal, DirPopup/Gallery, SidebarNav, and ShortcutRecorder.
+            for (label, recording, modal, dir_or_gallery, sidebar_nav, typing) in [
+                ("text_input", false, false, false, false, true),
+                ("modal", false, true, false, false, false),
+                ("dir_popup_or_gallery", false, false, true, false, false),
+                ("sidebar_nav", false, false, false, true, false),
+                ("shortcut_recorder", true, true, false, false, false),
+            ] {
+                let blocked_ctx = [
+                    build_root_key_context(recording, modal, typing),
+                    build_viewport_key_context_with_sidebar_modes(
+                        modal,
+                        dir_or_gallery,
+                        sidebar_nav,
+                        false,
+                        typing,
+                        Some(Kind::Photo),
+                        false,
+                    ),
+                ];
+                assert!(
+                    pred.depth_of(&blocked_ctx).is_none(),
+                    "photo_trash must be blocked by {label} in {scheme:?}"
+                );
+            }
+        }
+    });
+
+    // 2. `ThumbCache::evict` removes a cached thumbnail, drops pending work, bumps revision,
+    //    and prevents a stale in-flight decode from re-inserting the trashed photo.
+    use iris_core::media_uri::MediaUri;
+    let mut cache = ThumbCache::default();
+    let p1 = MediaUri::Local(PathBuf::from("/album/1.jpg"));
+    let p2 = MediaUri::Local(PathBuf::from("/album/2.jpg"));
+    cache.enqueue_window(vec![p1.clone(), p2.clone()]);
+    let batch = cache.pop_next_batch();
+    assert_eq!(batch.len(), 2);
+    let (job1, uri1) = batch[0].clone();
+    let (job2, uri2) = batch[1].clone();
+    assert!(cache.finish(job1, uri1, Some(dummy_img())));
+    assert!(cache.get(&p1).is_some());
+
+    // Evicting cached `p1` removes it immediately and bumps `image_revision`.
+    let rev_before = cache.image_revision();
+    cache.evict(&p1);
+    assert!(cache.get(&p1).is_none());
+    assert_ne!(cache.image_revision(), rev_before);
+
+    // Evicting in-flight `p2` causes its late completion to be rejected.
+    cache.evict(&p2);
+    assert!(!cache.finish(job2, uri2, Some(dummy_img())));
+    assert!(cache.get(&p2).is_none());
 }

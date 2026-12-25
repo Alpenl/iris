@@ -99,7 +99,10 @@ impl WindowShell {
         self.overlays
             .sync_closed_overlay_inputs(&mut self.text_inputs.buffers);
         let ti = &self.text_inputs;
-        let form_focused = ti.form_focused_here(window);
+        let form_focused_any = ti.form_focus.is_focused(window);
+        let form_belongs = ti.form_belongs_here(window);
+        let form_focused = form_belongs && form_focused_any;
+        let foreign_form_focused = form_focused_any && !form_belongs;
         let form_visible = form_focused
             && ti.active_form_key.as_deref().is_some_and(|key| {
                 ti.form_fields.contains_key(key) && self.is_form_key_visible(key)
@@ -131,9 +134,11 @@ impl WindowShell {
             owns_handle,
             focused_field,
         );
-        let mut dirty = !form_visible
-            && ti.form_belongs_here(window)
-            && self.text_inputs.active_form_key.take().is_some();
+        let mut dirty =
+            !form_visible && form_belongs && self.text_inputs.active_form_key.take().is_some();
+        if !form_visible && form_belongs {
+            self.text_inputs.form_window = None;
+        }
         if settings && !recording && self.overlays.recording_shortcut.take().is_some() {
             self.overlays.shortcut_conflict = None;
             dirty = true;
@@ -157,6 +162,15 @@ impl WindowShell {
                 _ => self.focus_surface(window, cx),
             }
             dirty = true;
+        } else if foreign_form_focused {
+            // Another native window (e.g. a detached panel or settings window) owns
+            // `form_focus`. Return this window's own GPUI focus to its root surface
+            // without disturbing the active field owned by that other window.
+            self.focus_surface(window, cx);
+            dirty = true;
+        }
+        if !settings {
+            self.sync_secondary_subtitle_titlebar_clearance(cx);
         }
         if dirty {
             self.notify_ui(cx);

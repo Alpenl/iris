@@ -341,10 +341,10 @@ impl WindowShell {
         item: &iris_core::player::Prepared,
     ) -> Option<ImageView> {
         let session = self.playback_view();
-        let same_album = session
-            .current()?
-            .parent()
-            .is_some_and(|folder| Some(folder) == item.folder());
+        let same_album = match (session.current_media_uri(), item.target_uri()) {
+            (Some(cur), Some(next)) => super::native_photo::same_photo_album(&cur, &next),
+            _ => false,
+        };
         let keep = (self.photos.keep_view || self.photos.comparing_or_pending())
             && !self.catalog_ui.slideshow.is_active();
         (same_album

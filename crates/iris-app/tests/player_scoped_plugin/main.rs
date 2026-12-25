@@ -25,6 +25,7 @@ use iris_core::{
 use ring::digest::{self, Context, SHA256};
 
 mod ab_marker;
+mod queue;
 mod support;
 
 use support::{

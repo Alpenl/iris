@@ -1,4 +1,4 @@
-//! Three-primitive unified media addressing (`Local`, `HttpUrl`, `Plugin`).
+//! Four-primitive unified media addressing (`Local`, `Archive`, `HttpUrl`, `Plugin`).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -54,10 +54,14 @@ const COMPONENT_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'|')
     .add(b'}');
 
-/// Unified identifier for local files, direct HTTP(S) streams, and `MediaSource` plugin items.
+/// Unified identifier for local files, read-only archive entries, direct HTTP(S) streams, and `MediaSource` plugin items.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MediaUri {
     Local(PathBuf),
+    Archive {
+        archive: PathBuf,
+        entry: String,
+    },
     HttpUrl(String),
     Plugin {
         plugin_id: String,
@@ -111,13 +115,25 @@ fn is_unencoded_component(s: &str) -> bool {
 }
 
 impl MediaUri {
-    /// Checks non-local URI components (`HttpUrl` and `Plugin` fields) for display
+    /// Constructs a normalized [`MediaUri::Archive`] identifier.
+    pub fn archive(archive: impl Into<PathBuf>, entry: impl Into<String>) -> Self {
+        Self::Archive {
+            archive: crate::library::strip_windows_verbatim_disk(archive.into()),
+            entry: entry.into(),
+        }
+    }
+
+    /// Checks non-local URI components (`Archive`, `HttpUrl`, and `Plugin` fields) for display
     /// control or bidi override characters before canonical percent-encoding.
     /// Local paths are hex/percent encoded in TSV and may legally contain tabs or
     /// newlines on Unix, so `Local(_)` returns `false`.
     pub(crate) fn has_forbidden_non_local_char(&self) -> bool {
         match self {
             MediaUri::Local(_) => false,
+            MediaUri::Archive { archive, entry } => {
+                crate::text::has_control_or_bidi(&archive.to_string_lossy())
+                    || crate::text::has_control_or_bidi(entry)
+            }
             MediaUri::HttpUrl(raw) => crate::text::has_control_or_bidi(raw),
             MediaUri::Plugin {
                 plugin_id,
@@ -134,7 +150,9 @@ impl MediaUri {
     pub(crate) fn has_control_or_bidi(&self) -> bool {
         match self {
             MediaUri::Local(path) => crate::text::has_control_or_bidi(&path.to_string_lossy()),
-            MediaUri::HttpUrl(_) | MediaUri::Plugin { .. } => self.has_forbidden_non_local_char(),
+            MediaUri::Archive { .. } | MediaUri::HttpUrl(_) | MediaUri::Plugin { .. } => {
+                self.has_forbidden_non_local_char()
+            }
         }
     }
 
@@ -156,6 +174,10 @@ impl MediaUri {
                     let s = std::str::from_utf8(&buf[..7 + raw.len()]).expect("ASCII file URI");
                     return f(s);
                 }
+                let owned = self.to_uri_string();
+                f(&owned)
+            }
+            MediaUri::Archive { .. } => {
                 let owned = self.to_uri_string();
                 f(&owned)
             }
@@ -260,6 +282,17 @@ impl MediaUri {
                     )
                 }
             }
+            MediaUri::Archive { archive, entry } => {
+                let archive_uri = MediaUri::Local(archive.clone()).to_uri_string();
+                if archive_uri.is_empty() || entry.is_empty() {
+                    return String::new();
+                }
+                format!(
+                    "iris-archive://{}/{}",
+                    utf8_percent_encode(&archive_uri, COMPONENT_ENCODE_SET),
+                    utf8_percent_encode(entry, COMPONENT_ENCODE_SET),
+                )
+            }
             MediaUri::HttpUrl(url) => url.trim_end_matches([' ', '\t', '\r', '\n']).to_owned(),
             MediaUri::Plugin {
                 plugin_id,
@@ -276,6 +309,42 @@ impl MediaUri {
 
     /// Parses a canonical URI string (`file://`, `iris-plugin://`, `http(s)://`) or local path.
     pub fn parse(s: &str) -> Self {
+        if let Some(rest) = strip_prefix_ci(s, "iris-archive://") {
+            let parsed = (|| -> Option<(PathBuf, String)> {
+                let (enc_archive, enc_entry) = rest.split_once('/')?;
+                if enc_archive.is_empty()
+                    || enc_entry.is_empty()
+                    || enc_entry.contains('/')
+                    || has_malformed_percent_escape(enc_archive)
+                    || has_malformed_percent_escape(enc_entry)
+                {
+                    return None;
+                }
+                let archive_str = percent_decode_str(enc_archive).decode_utf8().ok()?;
+                let entry = percent_decode_str(enc_entry)
+                    .decode_utf8()
+                    .ok()?
+                    .into_owned();
+                if crate::archive::validate_entry_path(&entry).is_err() {
+                    return None;
+                }
+                let MediaUri::Local(archive) = MediaUri::parse(&archive_str) else {
+                    return None;
+                };
+                if archive.as_os_str().is_empty() {
+                    return None;
+                }
+                Some((archive, entry))
+            })();
+            return match parsed {
+                Some((archive, entry)) => MediaUri::archive(archive, entry),
+                None => MediaUri::Archive {
+                    archive: PathBuf::new(),
+                    entry: String::new(),
+                },
+            };
+        }
+
         if let Some(rest) = strip_prefix_ci(s, "iris-plugin://") {
             let mut parts = rest.splitn(3, '/');
             let plugin_id = parts
@@ -409,6 +478,11 @@ impl MediaUri {
                     && !contains_forbidden_url_char(raw)
             }),
             Self::Local(path) => !path.as_os_str().is_empty(),
+            Self::Archive { archive, entry } => {
+                !archive.as_os_str().is_empty()
+                    && crate::archive::validate_entry_path(entry).is_ok()
+                    && !crate::text::has_control_or_bidi(&archive.to_string_lossy())
+            }
             Self::Plugin {
                 plugin_id,
                 source_id,
@@ -423,9 +497,20 @@ impl MediaUri {
         matches!(self, MediaUri::Local(_))
     }
 
+    pub fn is_archive(&self) -> bool {
+        matches!(self, MediaUri::Archive { .. })
+    }
+
     pub fn as_local_path(&self) -> Option<&Path> {
         match self {
             MediaUri::Local(p) => Some(p.as_path()),
+            _ => None,
+        }
+    }
+
+    pub fn as_archive(&self) -> Option<(&Path, &str)> {
+        match self {
+            MediaUri::Archive { archive, entry } => Some((archive.as_path(), entry.as_str())),
             _ => None,
         }
     }
@@ -437,6 +522,17 @@ impl MediaUri {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| p.to_string_lossy().into_owned()),
+            MediaUri::Archive { archive, entry } => entry
+                .rsplit('/')
+                .find(|seg| !seg.is_empty() && !crate::text::has_control_or_bidi(seg))
+                .map(String::from)
+                .or_else(|| {
+                    archive
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|n| !n.is_empty() && !crate::text::has_control_or_bidi(n))
+                })
+                .unwrap_or_else(|| "Archive item".into()),
             MediaUri::Plugin {
                 source_id,
                 entry_id,
@@ -551,6 +647,7 @@ fn starts_with_known_scheme(s: &str) -> bool {
         "file://",
         "http://",
         "https://",
+        "iris-archive://",
         "iris-plugin://",
         "iris-local:",
         "iris-local-windows:",
@@ -801,6 +898,46 @@ mod tests {
                 entry_id: s,
             };
             assert_eq!(uri.with_uri_str(str::to_owned), uri.to_uri_string());
+        }
+    }
+
+    #[test]
+    fn archive_uri_roundtrips_and_rejects_malformed_or_traversal_entries() {
+        #[cfg(windows)]
+        let archive_path = PathBuf::from(r"C:\Iris Media\漫画 #1 %20.cbz");
+        #[cfg(not(windows))]
+        let archive_path = PathBuf::from("/tmp/Iris Media/漫画 #1 %20.cbz");
+
+        let uri = MediaUri::archive(&archive_path, "ch 1/01 #cover.jpg");
+        assert!(uri.is_archive());
+        assert!(!uri.is_local());
+        assert_eq!(uri.as_local_path(), None);
+        assert_eq!(
+            uri.as_archive(),
+            Some((archive_path.as_path(), "ch 1/01 #cover.jpg"))
+        );
+        assert_eq!(uri.display_name(), "01 #cover.jpg");
+        assert!(uri.may_share_identity());
+
+        let encoded = uri.to_uri_string();
+        assert!(encoded.starts_with("iris-archive://"), "{encoded}");
+        assert_eq!(MediaUri::parse(&encoded), uri);
+        let json = serde_json::to_string(&uri).unwrap();
+        assert_eq!(serde_json::from_str::<MediaUri>(&json).unwrap(), uri);
+
+        for bad in [
+            "iris-archive://",
+            "iris-archive://only-archive",
+            "iris-archive://file%3A%2F%2F%2Ftmp%2Fa.zip/..%2Fevil.jpg",
+            "iris-archive://file%3A%2F%2F%2Ftmp%2Fa.zip/a/b",
+            "iris-archive://file%3A%2F%2F%2Ftmp%2Fa.zip/%ZZ",
+            "iris-archive://https%3A%2F%2Fexample.com%2Fa.zip/01.jpg",
+            "iris-archive://file%3A%2F%2F%2Ftmp%2Fa.zip/bad%00.jpg",
+        ] {
+            let parsed = MediaUri::parse(bad);
+            assert!(parsed.is_archive(), "{bad}");
+            assert!(!parsed.may_share_identity(), "{bad}");
+            assert_eq!(parsed.to_uri_string(), "", "{bad}");
         }
     }
 }

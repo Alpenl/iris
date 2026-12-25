@@ -10,14 +10,16 @@ use crate::player::machine::{
     MAX_PENDING_SCREENSHOTS, MediaSourceState, MpvOp, PendingScreenshot, PlayerMachine,
 };
 use crate::player::model::{
-    AspectMode, Command, PlayerActionError, sanitize_audio_device, ui_volume_to_mpv,
+    AspectMode, Command, PlayerActionError, SubtitleSlot, sanitize_audio_device, ui_volume_to_mpv,
 };
 use crate::player::mpv_path;
 use crate::settings::{
-    AssOverride, BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME, DEFAULT_SUB_BORDER_SIZE,
-    DEFAULT_SUB_SHADOW_OFFSET, MAX_AUDIO_DELAY, MAX_SPEED, MAX_SUB_BORDER_SIZE, MAX_SUB_DELAY,
-    MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ, MIN_SPEED, MIN_SUB_BORDER_SIZE, MIN_SUB_POS,
-    MIN_SUB_SHADOW_OFFSET, sanitize_sub_font, sub_back_color_hex,
+    AssOverride, BOOST_MAX_VOLUME, DEFAULT_AUDIO_GAIN_DB, DEFAULT_AUDIO_MIX_DB, DEFAULT_MAX_VOLUME,
+    DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_SHADOW_OFFSET, MAX_AUDIO_DELAY, MAX_AUDIO_GAIN_DB,
+    MAX_AUDIO_MIX_DB, MAX_SPEED, MAX_SUB_BORDER_SIZE, MAX_SUB_DELAY, MAX_SUB_POS,
+    MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ, MIN_AUDIO_GAIN_DB, MIN_AUDIO_MIX_DB, MIN_SPEED,
+    MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, audio_swresample_opts,
+    sanitize_sub_font, sub_back_color_hex,
 };
 
 fn apply_delay(slot: &mut f64, prop: &str, value: f64, max_abs: f64) -> Vec<MpvOp> {
@@ -27,6 +29,21 @@ fn apply_delay(slot: &mut f64, prop: &str, value: f64, max_abs: f64) -> Vec<MpvO
         name: prop.into(),
         value: next,
     }]
+}
+
+fn apply_sub_delay(slot: &mut f64, value: f64, max_abs: f64) -> Vec<MpvOp> {
+    let next = ((value * 100.).round() / 100.).clamp(-max_abs, max_abs);
+    *slot = next;
+    vec![
+        MpvOp::SetPropertyF64Async {
+            name: "sub-delay".into(),
+            value: next,
+        },
+        MpvOp::SetPropertyF64Async {
+            name: "secondary-sub-delay".into(),
+            value: next,
+        },
+    ]
 }
 
 impl PlayerMachine {
@@ -52,7 +69,7 @@ impl PlayerMachine {
             Command::FrameBackStep => Some(Ok(vec![MpvOp::cmd_async(&["frame-back-step"])])),
             Command::SetSpeed(s) => Some(Ok(self.reduce_set_speed(*s))),
             Command::SetLoop(enable) => Some(Ok(self.reduce_set_loop(*enable))),
-            Command::NextChapter => Some(Ok(vec![MpvOp::cmd_async(&["add", "chapter", "1"])])),
+            Command::NextChapter => unreachable!("next chapter resolved before submission"),
             Command::PrevChapter => Some(Ok(vec![MpvOp::cmd_async(&["add", "chapter", "-1"])])),
             Command::SelectChapter(ix) => Some(Ok(vec![MpvOp::cmd_async(&[
                 "set",
@@ -110,9 +127,71 @@ impl PlayerMachine {
                     mode.mpv_value(),
                 ])]))
             }
+            Command::SetAudioPassthrough(mode) => {
+                self.state.audio_passthrough = *mode;
+                Some(Ok(vec![MpvOp::cmd_async(&[
+                    "set",
+                    "audio-spdif",
+                    mode.mpv_spdif(),
+                ])]))
+            }
+            Command::SetAudioNormalizeDownmix(enable) => {
+                self.state.audio_normalize_downmix = *enable;
+                Some(Ok(vec![MpvOp::cmd_async(&[
+                    "set",
+                    "audio-normalize-downmix",
+                    if *enable { "yes" } else { "no" },
+                ])]))
+            }
+            Command::SetAudioDownmixLevels {
+                center_db,
+                surround_db,
+                lfe_downmix,
+            } => {
+                let norm = |raw: f64| {
+                    if raw.is_finite() {
+                        let rounded = (raw * 10.0).round() / 10.0;
+                        let clamped = rounded.clamp(MIN_AUDIO_MIX_DB, MAX_AUDIO_MIX_DB);
+                        if clamped.abs() < 0.05 { 0.0 } else { clamped }
+                    } else {
+                        DEFAULT_AUDIO_MIX_DB
+                    }
+                };
+                let center = norm(*center_db);
+                let surround = norm(*surround_db);
+                self.state.audio_center_mix_db = center;
+                self.state.audio_surround_mix_db = surround;
+                self.state.audio_lfe_downmix = *lfe_downmix;
+                let opts = audio_swresample_opts(center, surround, *lfe_downmix);
+                Some(Ok(vec![MpvOp::cmd_async(&[
+                    "set",
+                    "audio-swresample-o",
+                    &opts,
+                ])]))
+            }
+            Command::SetAudioGainDb(gain_db) => {
+                let gain = if gain_db.is_finite() {
+                    let rounded = (gain_db * 10.0).round() / 10.0;
+                    let clamped = rounded.clamp(MIN_AUDIO_GAIN_DB, MAX_AUDIO_GAIN_DB);
+                    if clamped.abs() < 0.05 { 0.0 } else { clamped }
+                } else {
+                    DEFAULT_AUDIO_GAIN_DB
+                };
+                self.state.audio_gain_db = gain;
+                let af = crate::player::audio::filter_chain(
+                    self.state.audio_eq_preset,
+                    gain,
+                    self.audio_filter,
+                );
+                Some(Ok(vec![MpvOp::cmd_async(&["set", "af", &af])]))
+            }
             Command::SetAudioEqPreset(preset) => {
                 self.state.audio_eq_preset = *preset;
-                let af = crate::player::audio::filter_chain(*preset, self.audio_filter);
+                let af = crate::player::audio::filter_chain(
+                    *preset,
+                    self.state.audio_gain_db,
+                    self.audio_filter,
+                );
                 Some(Ok(vec![MpvOp::cmd_async(&["set", "af", &af])]))
             }
 
@@ -120,43 +199,31 @@ impl PlayerMachine {
             Command::SetSubVisibility(visible) => {
                 Some(Ok(self.reduce_set_sub_visibility(*visible)))
             }
-            Command::ToggleSubtitles => {
-                Some(Ok(self.reduce_set_sub_visibility(!self.state.subs_visible)))
-            }
+            Command::ToggleSubtitles => Some(Ok(self.reduce_toggle_subtitles())),
             Command::NextSubtitle => Some(Ok(self.reduce_next_subtitle())),
-            Command::SelectSubtitle(Some(id)) => {
-                let mut ops = vec![MpvOp::cmd_async(&["set", "sid", &id.to_string()])];
-                ops.extend(self.reduce_set_sub_visibility(true));
-                Some(Ok(ops))
-            }
-            Command::SelectSubtitle(None) => Some(Ok(self.reduce_set_sub_visibility(false))),
+            Command::SelectSubtitle(id) => Some(Ok(self.reduce_select_subtitle(*id))),
             Command::SelectSecondarySubtitle(id) => {
                 Some(Ok(self.reduce_select_secondary_subtitle(*id)))
             }
-            Command::ToggleSecondarySubtitles => Some(Ok(vec![MpvOp::cmd_async(&[
-                "cycle",
-                "secondary-sub-visibility",
-            ])])),
+            Command::ToggleSecondarySubtitles => {
+                self.state.secondary_subs_visible = !self.state.secondary_subs_visible;
+                Some(Ok(vec![self.secondary_sub_visibility_op()]))
+            }
             Command::SubSeekPrev => Some(Ok(vec![MpvOp::cmd_async(&["sub-seek", "-1"])])),
             Command::SubSeekNext => Some(Ok(vec![MpvOp::cmd_async(&["sub-seek", "1"])])),
             Command::SubDelayBy(delta) => Some(Ok(if delta.is_finite() {
                 let target = self.state.sub_delay + delta;
-                apply_delay(
-                    &mut self.state.sub_delay,
-                    "sub-delay",
-                    target,
-                    MAX_SUB_DELAY,
-                )
+                apply_sub_delay(&mut self.state.sub_delay, target, MAX_SUB_DELAY)
             } else {
                 Vec::new()
             })),
-            Command::SetSubDelay(d) => Some(Ok(apply_delay(
+            Command::SetSubDelay(d) => Some(Ok(apply_sub_delay(
                 &mut self.state.sub_delay,
-                "sub-delay",
                 if d.is_finite() { *d } else { 0. },
                 MAX_SUB_DELAY,
             ))),
             Command::SetSubPos(pos) => Some(Ok(self.reduce_set_sub_pos(*pos))),
+            Command::SetSecondarySubPos(pos) => Some(Ok(self.reduce_set_secondary_sub_pos(*pos))),
             Command::SetSubStyle {
                 font,
                 border_size,
@@ -202,7 +269,7 @@ impl PlayerMachine {
             }
 
             // Stateful/IO commands handled outside the pure reducer
-            Command::LoadSubtitle(_)
+            Command::LoadSubtitle { .. }
             | Command::RotateMedia(_)
             | Command::ToggleHFlip
             | Command::ToggleVFlip => None,
@@ -409,19 +476,54 @@ impl PlayerMachine {
     }
 
     /// The only place that decides whether mpv draws the primary subtitle.
-    pub(super) fn sub_visibility_op(&self) -> MpvOp {
+    pub(in crate::player) fn sub_visibility_op(&self) -> MpvOp {
         let drawn = self.state.subs_visible && !self.subs_withheld;
         MpvOp::cmd_async(&["set", "sub-visibility", if drawn { "yes" } else { "no" }])
     }
 
-    /// Keeps the subtitle out of the picture while the host shows its text elsewhere.
-    /// The user's own choice stays in `subs_visible`.
-    pub fn withhold_subtitles(&mut self, withheld: bool) -> Option<MpvOp> {
+    /// The only place that decides whether mpv draws the secondary subtitle.
+    pub(in crate::player) fn secondary_sub_visibility_op(&self) -> MpvOp {
+        let drawn = self.state.secondary_subs_visible && !self.subs_withheld;
+        MpvOp::cmd_async(&[
+            "set",
+            "secondary-sub-visibility",
+            if drawn { "yes" } else { "no" },
+        ])
+    }
+
+    /// Keeps both subtitle slots out of the picture while the host shows text elsewhere.
+    /// The user's own choices stay in `subs_visible` / `secondary_subs_visible`.
+    pub fn withhold_subtitles(&mut self, withheld: bool) -> Vec<MpvOp> {
         if self.subs_withheld == withheld {
-            return None;
+            return Vec::new();
         }
         self.subs_withheld = withheld;
-        Some(self.sub_visibility_op())
+        vec![self.sub_visibility_op(), self.secondary_sub_visibility_op()]
+    }
+
+    fn reduce_toggle_subtitles(&mut self) -> Vec<MpvOp> {
+        let has_primary = self.selected_primary_subtitle_id().is_some();
+        let has_secondary = !self.state.secondary_sub.is_empty();
+        let next = if has_primary || has_secondary {
+            let primary_on = has_primary && self.state.subs_visible;
+            let secondary_on = has_secondary && self.state.secondary_subs_visible;
+            !(primary_on || secondary_on)
+        } else {
+            !self.state.subs_visible
+        };
+        self.state.subs_visible = next;
+        self.state.secondary_subs_visible = next;
+        vec![self.sub_visibility_op(), self.secondary_sub_visibility_op()]
+    }
+
+    pub(in crate::player) fn reduce_select_subtitle(&mut self, id: Option<i64>) -> Vec<MpvOp> {
+        match id {
+            Some(id) => self.assign_subtitle_to_slot(SubtitleSlot::Primary, id),
+            None => {
+                self.clear_primary_subtitle_selected();
+                vec![MpvOp::cmd_async(&["set", "sid", "no"])]
+            }
+        }
     }
 
     fn reduce_next_subtitle(&mut self) -> Vec<MpvOp> {
@@ -433,17 +535,12 @@ impl PlayerMachine {
         ops
     }
 
-    fn reduce_select_secondary_subtitle(&mut self, id: Option<i64>) -> Vec<MpvOp> {
+    pub(in crate::player) fn reduce_select_secondary_subtitle(
+        &mut self,
+        id: Option<i64>,
+    ) -> Vec<MpvOp> {
         match id {
-            Some(id) => {
-                let id_str = id.to_string();
-                self.state.secondary_sub.clone_from(&id_str);
-                self.state.secondary_subs_visible = true;
-                vec![
-                    MpvOp::cmd_async(&["set", "secondary-sid", &id_str]),
-                    MpvOp::cmd_async(&["set", "secondary-sub-visibility", "yes"]),
-                ]
-            }
+            Some(id) => self.assign_subtitle_to_slot(SubtitleSlot::Secondary, id),
             None => {
                 self.state.secondary_sub.clear();
                 vec![MpvOp::cmd_async(&["set", "secondary-sid", "no"])]
@@ -455,6 +552,16 @@ impl PlayerMachine {
         let clamped = pos.clamp(MIN_SUB_POS, MAX_SUB_POS);
         self.state.sub_pos = clamped;
         vec![MpvOp::cmd_async(&["set", "sub-pos", &clamped.to_string()])]
+    }
+
+    fn reduce_set_secondary_sub_pos(&mut self, pos: i64) -> Vec<MpvOp> {
+        let clamped = pos.clamp(MIN_SUB_POS, MAX_SUB_POS);
+        self.state.secondary_sub_pos = clamped;
+        vec![MpvOp::cmd_async(&[
+            "set",
+            "secondary-sub-pos",
+            &clamped.to_string(),
+        ])]
     }
 
     fn reduce_set_sub_style(
@@ -494,6 +601,11 @@ impl PlayerMachine {
             },
             MpvOp::cmd_async(&["set", "sub-back-color", &back_color]),
             MpvOp::cmd_async(&["set", "sub-ass-override", ass_override.mpv_value()]),
+            MpvOp::cmd_async(&[
+                "set",
+                "secondary-sub-ass-override",
+                ass_override.secondary_mpv_value(),
+            ]),
         ]
     }
 

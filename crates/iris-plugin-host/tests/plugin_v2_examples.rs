@@ -894,6 +894,7 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
                     None,
                     repeated.playback_id(),
                     Some("quiet".into()),
+                    false,
                 )
                 .unwrap();
             let mut playback = None;
@@ -1055,6 +1056,7 @@ fn check_content_package(host: &PluginHost, manager: &mut WindowSession, pid: &s
                     media: Some(generation.media),
                     kind: Some(MediaKind::Video),
                     position: 13.25,
+                    paused: true,
                     duration: 120.0,
                     uri: Some("file:///iris-content-fixture.mp4".into()),
                     ..Default::default()
@@ -1104,6 +1106,17 @@ fn check_content_package(host: &PluginHost, manager: &mut WindowSession, pid: &s
             _ => None,
         })
         .expect("example provides an editor");
+    if name == "notebook" {
+        // Two paused seeks can both finish inside a single 200 ms Tick window.
+        // Only the opt-in Seeked events carry these confirmed positions.
+        for position in [18.25, 23.25] {
+            manager.advance_seek().unwrap();
+            manager.broadcast(&HostEvent::Seeked {
+                generation: manager.generation(),
+                position,
+            });
+        }
+    }
     let invocation = manager
         .send_content_action(
             pid,
@@ -1177,6 +1190,10 @@ fn check_content_package(host: &PluginHost, manager: &mut WindowSession, pid: &s
         }
     }
     if name == "notebook" {
+        assert!(added.widgets.iter().any(|widget| {
+            matches!(widget, Widget::RichText { content, .. } if content.spans().any(|span|
+                span.action == Some(iris_api::content::TextAction::Seek { seconds: 23.25 })))
+        }));
         // Another window has a fresh guest session. It can find the saved
         // note only through the plugin-private state API.
         let (mut reopened, _wake) = host.open_window(&[], "");

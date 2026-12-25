@@ -650,17 +650,28 @@ impl Session {
             .map_or(0, |m| m.len());
         if self.is_native_photo() {
             let (w, h) = self.display_size();
+            let file_format = path
+                .and_then(Path::extension)
+                .and_then(|ext| ext.to_str())
+                .map(str::to_ascii_lowercase)
+                .or_else(|| {
+                    self.current_media_uri().and_then(|uri| {
+                        uri.as_archive().and_then(|(_, entry)| {
+                            Path::new(entry)
+                                .extension()
+                                .and_then(|ext| ext.to_str())
+                                .map(str::to_ascii_lowercase)
+                        })
+                    })
+                })
+                .unwrap_or_default();
             return MediaStats {
                 file_name,
                 file_size,
                 resolution: (w > 0 && h > 0).then_some((w, h)),
                 photo_colour: self.machine.state.photo_colour,
                 photo_exif: self.machine.state.photo_exif.clone(),
-                file_format: path
-                    .and_then(Path::extension)
-                    .and_then(|ext| ext.to_str())
-                    .unwrap_or_default()
-                    .to_ascii_lowercase(),
+                file_format,
                 ..Default::default()
             };
         }
@@ -808,6 +819,12 @@ impl Session {
             return;
         };
         self.machine.state.tracks = parse_track_list_json(&raw);
+        let ops = self.machine.resolve_pending_external_subtitles();
+        if !ops.is_empty()
+            && let Err(err) = self.run_ops(ops)
+        {
+            log::warn!("could not assign pending external subtitle: {err:#}");
+        }
     }
 }
 
@@ -909,13 +926,21 @@ pub(super) fn parse_track_list_json(raw: &str) -> Vec<Track> {
             .map(str::to_owned);
         let is_text_codec = kind == TrackKind::Sub
             && is_text_subtitle_codec(&codec, external, external_path.as_deref());
+        // mpv reports `"selected": true` for both `sid` (`"main-selection": 0`)
+        // and `secondary-sid` (`"main-selection": 1`). `Track.selected` tracks
+        // only the primary slot; secondary selection lives in `state.secondary_sub`.
+        let is_primary_selection = obj
+            .get("main-selection")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            == 0;
         tracks.push(Track {
             id,
             kind,
             title: str_field("title"),
             lang: str_field("lang"),
             codec,
-            selected: bool_field("selected"),
+            selected: bool_field("selected") && (kind != TrackKind::Sub || is_primary_selection),
             external,
             external_path,
             is_text_codec,
@@ -1621,5 +1646,20 @@ mod tests {
         assert!(stats.dropped_frames.is_some());
         assert!(stats.decoder_dropped_frames.is_some());
         session.shutdown();
+    }
+
+    #[test]
+    fn parse_track_list_json_distinguishes_primary_and_secondary_subtitle_selections() {
+        let tracks = super::parse_track_list_json(
+            r#"[
+                {"id": 1, "type": "sub", "title": "Primary", "codec": "subrip", "selected": true, "main-selection": 0},
+                {"id": 2, "type": "sub", "title": "Secondary", "codec": "ass", "selected": true, "main-selection": 1},
+                {"id": 3, "type": "sub", "title": "Unselected", "codec": "subrip", "selected": false}
+            ]"#,
+        );
+        assert_eq!(tracks.len(), 3);
+        assert!(tracks[0].selected);
+        assert!(!tracks[1].selected);
+        assert!(!tracks[2].selected);
     }
 }

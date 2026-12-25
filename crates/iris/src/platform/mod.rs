@@ -6,11 +6,13 @@ mod photo;
 pub(crate) mod photo_transfer;
 mod preview;
 pub(crate) mod thumbnails;
+mod trash;
 pub(crate) use photo::{
-    Charge as PhotoCharge, PhotoAllocError, PhotoPixels, decode_photo,
+    Charge as PhotoCharge, PhotoAllocError, PhotoPixels, decode_photo, decode_photo_bytes,
     forecast_bytes as photo_forecast_bytes, photo_from_rgba, try_photo_from_rgba,
 };
 pub(crate) use preview::{PreviewInfo, decode_preview};
+pub(crate) use trash::{TrashError, capture_and_trash_local_photo};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
@@ -57,6 +59,27 @@ pub(crate) fn prepare_move_window_to_display(
     }
 }
 
+/// Enters fullscreen directly on `display_id` while keeping the pre-fullscreen restore bounds,
+/// display, and maximized flag anchored on the window's original monitor. Windows uses this for
+/// display-targeted fullscreen controls (`F11`/`F12`); other platforms return `false`.
+pub(crate) fn enter_fullscreen_on_display(
+    window: &gpui::Window,
+    display_id: gpui::DisplayId,
+    always_on_top: bool,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::enter_fullscreen_on_display(window, display_id, always_on_top)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, display_id, always_on_top);
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+use macos::sync_window_appearance_with_border;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
     MediaKeyBridge, SleepPreventer, begin_window_drag, exit_fullscreen_unmaximized,
@@ -72,6 +95,8 @@ pub(crate) use macos::{
     snapshot_backend, snapshot_window, synth_key_up, synth_mouse, window_visibility,
 };
 #[cfg(target_os = "windows")]
+use windows::sync_window_appearance_with_border;
+#[cfg(target_os = "windows")]
 pub(crate) use windows::{
     MediaKeyBridge, SleepPreventer, WinVideoHost, begin_window_drag, exit_fullscreen_unmaximized,
     hide_window_for_close, is_cursor_inside_window, is_window_resizing, mark_app_menus_dirty,
@@ -80,6 +105,87 @@ pub(crate) use windows::{
     sync_traffic_lights, sync_window_appearance, sync_window_aspect_lock, sync_window_icon,
     titlebar_double_click, toggle_fullscreen, toggle_maximize, touchscreen_pinches,
 };
+
+/// Win11 `DWMWA_BORDER_COLOR` sentinel suppressing the 1px window frame border (fullscreen).
+pub(crate) const DWM_BORDER_COLOR_NONE: u32 = 0xFFFF_FFFE;
+/// Win11 `DWMWA_BORDER_COLOR` sentinel restoring the OS default border color.
+pub(crate) const DWM_BORDER_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+
+#[inline]
+fn blend_rgba_over(fg: gpui::Rgba, bg: [f32; 3]) -> [f32; 3] {
+    let a = fg.a.clamp(0.0, 1.0);
+    [
+        fg.r.clamp(0.0, 1.0) * a + bg[0] * (1.0 - a),
+        fg.g.clamp(0.0, 1.0) * a + bg[1] * (1.0 - a),
+        fg.b.clamp(0.0, 1.0) * a + bg[2] * (1.0 - a),
+    ]
+}
+
+/// Resolves the Win32 `COLORREF` (`0x00BBGGRR`) for a window's 1px DWM frame border
+/// from [`crate::theme::ThemeTokens`].
+///
+/// Fullscreen windows use [`DWM_BORDER_COLOR_NONE`] so monitor edges stay borderless.
+/// Windowed surfaces composite `line_strong` (falling back to `line` if transparent)
+/// over `panel` / `window_bg`, giving overlapping dark/OLED windows a crisp 1px boundary.
+pub(crate) fn resolve_window_border_colorref(
+    tokens: &crate::theme::ThemeTokens,
+    fullscreen: bool,
+) -> u32 {
+    if fullscreen {
+        return DWM_BORDER_COLOR_NONE;
+    }
+    let base = [
+        tokens.window_bg.r.clamp(0.0, 1.0),
+        tokens.window_bg.g.clamp(0.0, 1.0),
+        tokens.window_bg.b.clamp(0.0, 1.0),
+    ];
+    let surface = blend_rgba_over(tokens.panel, base);
+    let stroke = if tokens.line_strong.a > 0.0 {
+        tokens.line_strong
+    } else if tokens.line.a > 0.0 {
+        tokens.line
+    } else {
+        return DWM_BORDER_COLOR_DEFAULT;
+    };
+    let rgb = blend_rgba_over(stroke, surface);
+    let r = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u32;
+    (b << 16) | (g << 8) | r
+}
+
+/// Cached OS window polarity + DWM border state so windows re-sync native appearance
+/// across dark/light flips, same-polarity theme switches (e.g. Graphite <-> OLED), and
+/// fullscreen transitions without redundant syscalls per frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WindowAppearanceState {
+    pub(crate) dark: bool,
+    pub(crate) border_colorref: u32,
+    pub(crate) native_border: bool,
+}
+
+pub(crate) fn sync_window_appearance_for_tokens(
+    window: &gpui::Window,
+    tokens: &crate::theme::ThemeTokens,
+    cached: &mut Option<WindowAppearanceState>,
+    cx: &gpui::App,
+) -> bool {
+    let dark = tokens.is_dark();
+    let border_colorref = resolve_window_border_colorref(tokens, window.is_fullscreen());
+    if let Some(prev) = *cached
+        && prev.dark == dark
+        && prev.border_colorref == border_colorref
+    {
+        return prev.native_border;
+    }
+    let native_border = sync_window_appearance_with_border(window, dark, border_colorref, cx);
+    *cached = Some(WindowAppearanceState {
+        dark,
+        border_colorref,
+        native_border,
+    });
+    native_border
+}
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{synth_key_up, synth_mouse, window_visibility};
@@ -119,32 +225,49 @@ pub(crate) fn application() -> gpui::Application {
     gpui::Application::with_platform(platform)
 }
 
-/// GPUI 0.3.0 only carries local paths. URL drags use the same validated
-/// network-open route as the Open URL dialog, never the file/queue handlers.
-pub(crate) enum UrlDropEvent {
-    Hover(bool),
-    Drop(String),
+/// Events from the native window drop target that GPUI's file-only pipeline
+/// cannot express: browser URL drags and the pointer position while dragging
+/// local subtitle files. Local file drops themselves still travel through
+/// GPUI's `FileDropEvent` → `.on_drop`.
+pub(crate) enum NativeDropEvent {
+    /// A browser image/link URL drag entered (`true`) or left (`false`) the window.
+    UrlHover(bool),
+    /// A validated `http(s)` media URL was dropped on the window.
+    UrlDrop(String),
+    /// Window-logical pointer position (top-left origin) while dragging local
+    /// subtitle files; `None` once the drag leaves or carries anything else.
+    /// Which slot that position targets is decided by the UI from the video
+    /// area geometry, never by the platform.
+    SubtitleHover(Option<gpui::Point<gpui::Pixels>>),
+}
+
+/// True when a drag payload is a non-empty set of supported subtitle files.
+pub(crate) fn is_subtitle_drop<P: AsRef<Path>>(paths: &[P]) -> bool {
+    !paths.is_empty()
+        && paths
+            .iter()
+            .all(|path| iris_core::library::is_subtitle(path.as_ref()))
 }
 
 pub(crate) fn install_external_drop_target(
     window: &gpui::Window,
     cx: &gpui::App,
-    on_url: impl Fn(UrlDropEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_event: impl Fn(NativeDropEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) {
     let context = window.to_async(cx);
-    let on_event = move |event| {
+    let forward = move |event| {
         let _ = context
             .clone()
-            .update(|window, cx| on_url(event, window, cx));
+            .update(|window, cx| on_event(event, window, cx));
     };
     #[cfg(target_os = "macos")]
-    macos::install_external_drop_target(window, on_event);
+    macos::install_external_drop_target(window, forward);
     #[cfg(target_os = "windows")]
     {
         // The OLE target replaces GPUI's native registration. Dispatch file
         // events before borrowing WindowShell so GPUI can hit-test child targets.
         let files = window.to_async(cx);
-        windows::install_external_drop_target(window, on_event, move |event| {
+        windows::install_external_drop_target(window, forward, move |event| {
             let _ = files.clone().update(|window, cx| {
                 window.dispatch_event(gpui::PlatformInput::FileDrop(event), cx);
             });
@@ -828,6 +951,73 @@ pub(crate) fn default_screenshot_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
+/// Decodes a compact straight-BGRA `RenderImage` thumbnail from a local path or read-only
+/// archive photo URI entirely in memory (ZERO temp files).
+pub(crate) fn decode_thumbnail_uri(
+    uri: &iris_core::media_uri::MediaUri,
+    max_dim: u32,
+) -> Option<Arc<RenderImage>> {
+    match uri {
+        iris_core::media_uri::MediaUri::Local(path) => decode_thumbnail(path, max_dim),
+        iris_core::media_uri::MediaUri::Archive { archive, entry } => {
+            let bytes = iris_core::archive::read_entry_bytes(
+                archive,
+                entry,
+                iris_core::archive::MAX_PHOTO_ENTRY_BYTES,
+            )
+            .ok()?;
+            decode_thumbnail_bytes(&bytes, max_dim)
+        }
+        _ => None,
+    }
+}
+
+/// Decodes a compact straight-BGRA `RenderImage` thumbnail from bounded in-memory bytes.
+pub(crate) fn decode_thumbnail_bytes(bytes: &[u8], max_dim: u32) -> Option<Arc<RenderImage>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let max_dim = max_dim.clamp(1, 2048);
+    #[cfg(target_os = "macos")]
+    if let Some(img) = macos::decode_thumbnail_imageio_bytes(bytes, max_dim) {
+        return Some(img);
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(img) = windows::decode_thumbnail_wic_bytes(bytes, max_dim) {
+        return Some(img);
+    }
+    decode_thumbnail_bytes_fallback(bytes, max_dim)
+}
+
+fn decode_thumbnail_bytes_fallback(bytes: &[u8], max_dim: u32) -> Option<Arc<RenderImage>> {
+    const MAX_BYTES: u64 = 128 * 1024 * 1024;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_BYTES);
+    limits.max_image_width = Some(MAX_SOURCE_DIM);
+    limits.max_image_height = Some(MAX_SOURCE_DIM);
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    if !valid_thumbnail_source(width.into(), height.into()) {
+        return None;
+    }
+    limits.reserve(decoder.total_bytes()).ok()?;
+    decoder.set_limits(limits).ok()?;
+    let img = image::DynamicImage::from_decoder(decoder).ok()?;
+    let thumb = apply_exif_orientation(
+        img.thumbnail(max_dim, max_dim),
+        iris_core::photo::exif_orientation_bytes(bytes, None),
+    );
+    let mut rgba = thumb.into_rgba8();
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px.swap(0, 2); // GPUI RenderImage expects straight BGRA.
+    }
+    Some(Arc::new(RenderImage::new([image::Frame::new(rgba)])))
+}
+
 /// Decodes a compact straight-BGRA `RenderImage` thumbnail entirely in memory.
 pub(crate) fn decode_thumbnail(path: &Path, max_dim: u32) -> Option<Arc<RenderImage>> {
     let max_dim = max_dim.clamp(1, 2048);
@@ -892,6 +1082,73 @@ pub(crate) fn render_image_from_bgra(
     }
     let buf = image::RgbaImage::from_raw(width, height, bgra)?;
     Some(Arc::new(RenderImage::new([image::Frame::new(buf)])))
+}
+
+/// Decoded embedded cover art for a local audio file, ready for GPUI rendering
+/// and aspect-ratio-preserving music-mode window fitting.
+#[derive(Clone)]
+pub(crate) struct DecodedAudioCover {
+    pub(crate) image: Arc<RenderImage>,
+    /// Oriented cover dimensions `(width, height)` in pixels (both `>= 1`).
+    pub(crate) display_size: (u32, u32),
+}
+
+const MAX_AUDIO_COVER_SOURCE_DIM: u32 = 8192;
+const MAX_AUDIO_COVER_DECODE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_AUDIO_COVER_RENDER_DIM: u32 = 1440;
+
+/// Extracts and decodes embedded cover art from a local audio file off the UI thread.
+pub(crate) fn decode_audio_cover(path: &Path) -> Option<DecodedAudioCover> {
+    let cover = iris_core::audio_cover::extract_embedded_cover(path)?;
+    decode_audio_cover_bytes(&cover.bytes)
+}
+
+/// Decodes raw embedded cover-art image bytes (JPEG / PNG / WebP / GIF / TIFF)
+/// under strict dimension and memory caps into a straight-BGRA [`RenderImage`].
+pub(crate) fn decode_audio_cover_bytes(bytes: &[u8]) -> Option<DecodedAudioCover> {
+    if bytes.is_empty() || bytes.len() > iris_core::audio_cover::MAX_AUDIO_COVER_BYTES {
+        return None;
+    }
+    let format = image::guess_format(bytes).ok()?;
+    if !matches!(
+        format,
+        image::ImageFormat::Jpeg
+            | image::ImageFormat::Png
+            | image::ImageFormat::WebP
+            | image::ImageFormat::Gif
+            | image::ImageFormat::Tiff
+    ) {
+        return None;
+    }
+    let (decoded, orientation) = decode_image_bytes(
+        bytes,
+        format,
+        MAX_AUDIO_COVER_SOURCE_DIM,
+        MAX_AUDIO_COVER_DECODE_BYTES,
+        |alloc| alloc <= MAX_AUDIO_COVER_DECODE_BYTES,
+    )?;
+    let mut scaled = if decoded.width() > MAX_AUDIO_COVER_RENDER_DIM
+        || decoded.height() > MAX_AUDIO_COVER_RENDER_DIM
+    {
+        decoded.resize(
+            MAX_AUDIO_COVER_RENDER_DIM,
+            MAX_AUDIO_COVER_RENDER_DIM,
+            image::imageops::FilterType::Lanczos3,
+        )
+    } else {
+        decoded
+    };
+    scaled.apply_orientation(orientation);
+    let display_size = (scaled.width().max(1), scaled.height().max(1));
+    let mut rgba = scaled.into_rgba8();
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2); // GPUI RenderImage expects straight BGRA.
+    }
+    let image = Arc::new(RenderImage::new([image::Frame::new(rgba)]));
+    Some(DecodedAudioCover {
+        image,
+        display_size,
+    })
 }
 
 /// Network thumbnails never become native file paths or GPU-loaded URLs.
@@ -1032,9 +1289,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        ComInitAction, classify_com_init_hr, decode_remote_thumbnail, dropped_url_from_text,
-        macos_cocoa_frame, render_image_from_bgra, step_sleep_preventer_refcount,
-        win32_outer_rect_for_client,
+        ComInitAction, classify_com_init_hr, decode_audio_cover_bytes, decode_remote_thumbnail,
+        dropped_url_from_text, macos_cocoa_frame, render_image_from_bgra,
+        step_sleep_preventer_refcount, win32_outer_rect_for_client,
     };
 
     #[test]
@@ -1509,5 +1766,95 @@ mod tests {
             f32::INFINITY,
             480.
         ));
+    }
+
+    #[test]
+    fn subtitle_drop_detection_accepts_only_subtitle_files() {
+        assert!(super::is_subtitle_drop(&[
+            "a.srt".to_string(),
+            "b.ass".to_string()
+        ]));
+        assert!(!super::is_subtitle_drop(&["a.mp4".to_string()]));
+        assert!(!super::is_subtitle_drop(&Vec::<String>::new()));
+    }
+
+    #[test]
+    fn decode_audio_cover_bytes_decodes_valid_png_tiff_and_rejects_corrupt_or_unsupported() {
+        let mut png = Vec::new();
+        let img = image::RgbaImage::from_pixel(32, 20, image::Rgba([220, 40, 20, 255]));
+        image::DynamicImage::ImageRgba8(img.clone())
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let cover = decode_audio_cover_bytes(&png).expect("valid PNG cover");
+        assert_eq!(cover.display_size, (32, 20));
+        assert_eq!(
+            cover.image.size(0),
+            gpui::size(gpui::DevicePixels(32), gpui::DevicePixels(20))
+        );
+
+        let mut tiff = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut tiff),
+                image::ImageFormat::Tiff,
+            )
+            .unwrap();
+        assert!(iris_core::audio_cover::is_supported_cover_image_magic(
+            &tiff
+        ));
+        let tiff_cover = decode_audio_cover_bytes(&tiff).expect("valid TIFF cover");
+        assert_eq!(tiff_cover.display_size, (32, 20));
+
+        assert!(decode_audio_cover_bytes(&[]).is_none());
+        assert!(decode_audio_cover_bytes(b"not an image").is_none());
+        assert!(
+            decode_audio_cover_bytes(b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn resolve_window_border_colorref_contrasts_dark_oled_light_and_hides_in_fullscreen() {
+        use crate::theme::ThemeTokens;
+        use iris_core::settings::UiSize;
+
+        let graphite = ThemeTokens::resolve_scaled("graphite", None, UiSize::default());
+        let oled = ThemeTokens::resolve_scaled("oled", None, UiSize::default());
+        let daylight = ThemeTokens::resolve_scaled("daylight", None, UiSize::default());
+
+        // Graphite `line_strong` (#3A3F46) -> COLORREF 0x00BBGGRR = 0x00463F3A.
+        assert_eq!(
+            super::resolve_window_border_colorref(&graphite, false),
+            0x0046_3F3A
+        );
+        // OLED `line_strong` (#343A45) -> COLORREF 0x00453A34 (distinct from #000000 background).
+        assert_eq!(
+            super::resolve_window_border_colorref(&oled, false),
+            0x0045_3A34
+        );
+        assert_ne!(super::resolve_window_border_colorref(&oled, false), 0);
+        // Daylight `line_strong` (#BFC6D1) -> COLORREF 0x00D1C6BF.
+        assert_eq!(
+            super::resolve_window_border_colorref(&daylight, false),
+            0x00D1_C6BF
+        );
+        // Fullscreen always suppresses the DWM border (`DWMWA_COLOR_NONE`).
+        assert_eq!(
+            super::resolve_window_border_colorref(&graphite, true),
+            super::DWM_BORDER_COLOR_NONE
+        );
+
+        // Transparent `line_strong` falls back to `line`, then `DWM_BORDER_COLOR_DEFAULT`.
+        let mut custom = oled;
+        custom.line_strong = gpui::rgba(0x0000_0000);
+        assert_eq!(
+            super::resolve_window_border_colorref(&custom, false),
+            0x0030_2824
+        );
+        custom.line = gpui::rgba(0x0000_0000);
+        assert_eq!(
+            super::resolve_window_border_colorref(&custom, false),
+            super::DWM_BORDER_COLOR_DEFAULT
+        );
     }
 }

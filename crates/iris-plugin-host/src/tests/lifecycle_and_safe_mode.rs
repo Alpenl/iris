@@ -284,9 +284,13 @@ fn declarative_workbench_archive(
     let view = WorkbenchViewDoc::new(ViewNode::Flow {
         id: Some("root".into()),
         direction: FlowDirection::Column,
+        layout_direction: None,
+        align: None,
         compact_below: None,
         gap: Some(8.0),
         padding: Some(8.0),
+        padding_start: None,
+        padding_end: None,
         background: None,
         children: vec![
             ViewNode::Viewport { id: "stage".into() },
@@ -320,6 +324,8 @@ fn declarative_workbench_archive(
         view: "assets/main.json".into(),
         window: None,
         icons: BTreeMap::from([("play".into(), "assets/icon.svg".into())]),
+        fonts: BTreeMap::new(),
+        direction: None,
         auxiliary: Vec::new(),
     };
     let locales = PluginLocalesSpec {
@@ -1971,9 +1977,13 @@ fn bundle_validation_rejects_message_key_without_locales() {
     let view = WorkbenchViewDoc::new(ViewNode::Flow {
         id: Some("root".into()),
         direction: FlowDirection::Column,
+        layout_direction: None,
+        align: None,
         compact_below: None,
         gap: None,
         padding: None,
+        padding_start: None,
+        padding_end: None,
         background: None,
         children: vec![
             ViewNode::Viewport { id: "stage".into() },

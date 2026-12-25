@@ -225,6 +225,7 @@ impl PluginController {
             .may_share_current_identity()
             .then(|| ctx.player.current_media_uri())
             .flatten()
+            .filter(|uri| !uri.is_archive())
         else {
             return PluginBatchOutcome::default();
         };
@@ -571,8 +572,17 @@ impl PluginController {
             PendingIntentKind::ResolveUrl { .. } => {
                 !(sid.is_none() && pid.is_none_or(|p| p == intent.plugin_id))
             }
-            PendingIntentKind::ResolveEntry { source_id, .. } => {
-                !(pid.is_none_or(|p| p == intent.plugin_id) && sid.is_none_or(|s| s == source_id))
+            PendingIntentKind::ResolveEntry {
+                source_id,
+                intent: request,
+                ..
+            } => {
+                !(pid.is_none_or(|p| p == intent.plugin_id)
+                    && super::sources::uses_source(
+                        Some(source_id),
+                        request.expected_entry.as_ref(),
+                        sid,
+                    ))
             }
             _ => true,
         });
@@ -616,6 +626,38 @@ impl PluginController {
             PendingIntentKind::BrowseSource { .. } | PendingIntentKind::CatalogVisit { .. } => true,
             _ => intent.generation.media == cur_media,
         });
+    }
+
+    /// The same intent travels from lazy activation to the actual resolver. Its
+    /// cancellation, timeout or reply also ends duplicate suppression.
+    pub(crate) fn resolving_visit_entry(
+        &self,
+        target: &super::CatalogEntryTarget,
+        start: Option<iris_api::v2::source::PlaybackStart>,
+    ) -> bool {
+        self.pending_entry_intent().is_some_and(|intent| {
+            intent.start == start
+                && matches!(&intent.origin,
+                super::PlaybackOrigin::Selection { visit: Some(v), .. } if v.as_ref() == target)
+        })
+    }
+
+    fn pending_entry_intent(&self) -> Option<&super::ResolveIntent> {
+        self.browse
+            .pending_resolve
+            .as_ref()
+            .map(|r| &r.intent)
+            .or_else(|| {
+                self.pending_intents.iter().find_map(|p| match &p.kind {
+                    PendingIntentKind::ResolveEntry { intent, .. } => Some(intent.as_ref()),
+                    _ => None,
+                })
+            })
+    }
+
+    pub(super) fn awaiting_variant_handoff(&self) -> bool {
+        self.pending_entry_intent()
+            .is_some_and(super::ResolveIntent::awaiting_handoff)
     }
 
     pub(super) fn has_pending_resolve_intent(&self) -> bool {
@@ -680,7 +722,7 @@ impl PluginController {
             let report = self.window.send_preset_activated(plugin_id);
             self.apply_poll_report_ref(&mut ctx, report, now)
         } else {
-            let _ = self.window.activate_plugin(plugin_id);
+            let _ = self.activate_plugin(plugin_id, ctx.player, ctx.store);
             self.deferred_preset_activation = Some(plugin_id.to_owned());
             PluginBatchOutcome::default()
         }

@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
+use crate::archive::{ArchiveStaging, StagedSubtitle};
 use crate::library::Kind;
 use crate::media_uri::MediaUri;
 use crate::photo::Photo;
@@ -19,7 +20,9 @@ use crate::settings::{Hwdec, OnEof};
 use super::CommandReceipts;
 use super::MonitorLutFilter;
 use super::enhance::ExternalTrack;
-use super::model::{AspectMode, Chapter, PlaybackState, RemoteMediaRequest, ScreenshotCompletion};
+use super::model::{
+    AspectMode, Chapter, PlaybackState, RemoteMediaRequest, ScreenshotCompletion, SubtitleSlot,
+};
 use super::relay::PlaybackRelay;
 use super::scoped::{ScopedAttachment, ScopedPlayback, ScopedStream};
 
@@ -105,6 +108,10 @@ pub(in crate::player) struct MediaIdentity {
 /// for the first playback restart, other media use file loaded.
 pub(in crate::player) enum OpeningTransport {
     Local,
+    ArchiveStaged {
+        staging: Arc<ArchiveStaging>,
+        pending_subs: Vec<StagedSubtitle>,
+    },
     DirectRemote {
         relay: PlaybackRelay,
         last_remote: Box<RemoteMediaRequest>,
@@ -120,6 +127,9 @@ pub(in crate::player) enum OpeningTransport {
 /// Transport owned once the entry is ready and initial tracks were dispatched.
 pub(in crate::player) enum LoadedTransport {
     Local,
+    ArchiveStaged {
+        staging: Arc<ArchiveStaging>,
+    },
     DirectRemote {
         relay: PlaybackRelay,
         last_remote: Box<RemoteMediaRequest>,
@@ -133,6 +143,7 @@ pub(in crate::player) enum LoadedTransport {
 /// Recoverable transport retained after `EndReason::Error` or idle queue overflow.
 pub(in crate::player) enum FailedTransport {
     Local,
+    ArchiveStaged,
     StoppedRemote {
         last_remote: Box<RemoteMediaRequest>,
     },
@@ -192,8 +203,8 @@ pub(in crate::player) enum MediaSourceState {
         entry_id: i64,
         identity: MediaIdentity,
         transport: LoadedTransport,
-        /// Validated UTF-8 local subtitle paths waiting for in-flight async track adds.
-        deferred_local_subs: Vec<String>,
+        /// Validated UTF-8 local subtitle attachments waiting for in-flight async track adds.
+        deferred_local_subs: Vec<PendingLocalSubtitle>,
         dirty: DirtyFlags,
     },
     Failed {
@@ -278,6 +289,20 @@ impl MediaSourceState {
         self.scoped_playback().map(|p| Arc::clone(&p.stream))
     }
 
+    pub fn archive_staging(&self) -> Option<&Arc<ArchiveStaging>> {
+        match self {
+            Self::Opening {
+                transport: OpeningTransport::ArchiveStaged { staging, .. },
+                ..
+            }
+            | Self::Loaded {
+                transport: LoadedTransport::ArchiveStaged { staging },
+                ..
+            } => Some(staging),
+            _ => None,
+        }
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn has_in_flight_scoped_adds(&self) -> bool {
         matches!(
@@ -327,6 +352,14 @@ impl MediaSourceState {
                 transport: LoadedTransport::DirectRemote { relay, .. },
                 ..
             } => relay.cancel(),
+            Self::Opening {
+                transport: OpeningTransport::ArchiveStaged { staging, .. },
+                ..
+            }
+            | Self::Loaded {
+                transport: LoadedTransport::ArchiveStaged { staging },
+                ..
+            } => staging.cleanup(),
             _ => {}
         }
     }
@@ -355,6 +388,24 @@ pub(in crate::player) struct PlayerMachine {
     pub(in crate::player) pending_screenshots: Vec<PendingScreenshot>,
     pub(in crate::player) last_screenshot_receipt: Option<u64>,
     pub(in crate::player) completed_screenshots: Vec<ScreenshotCompletion>,
+    /// External subtitles awaiting the next refreshed track list so their mpv ids
+    /// can be resolved and assigned. At most one entry exists per slot; a newer
+    /// request for a slot supersedes an older unresolved one.
+    pub(in crate::player) pending_external_subtitles: Vec<PendingExternalSubtitle>,
+}
+
+/// A validated local subtitle file plus the slot it must occupy once mpv can accept it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::player) struct PendingLocalSubtitle {
+    pub utf8_path: String,
+    pub slot: SubtitleSlot,
+}
+
+/// External subtitle whose mpv track id is resolved from the next track-list refresh.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::player) struct PendingExternalSubtitle {
+    pub utf8_path: String,
+    pub slot: SubtitleSlot,
 }
 
 impl PlayerMachine {
@@ -372,6 +423,7 @@ impl PlayerMachine {
             pending_screenshots: Vec::new(),
             last_screenshot_receipt: None,
             completed_screenshots: Vec::new(),
+            pending_external_subtitles: Vec::new(),
         }
     }
 
@@ -570,8 +622,9 @@ impl PlayerMachine {
             Hwdec::Off => "no",
             Hwdec::AutoSafe => {
                 let kind = self.kind();
-                if (kind == Some(Kind::Video) && (self.state.hflip || self.state.vflip))
-                    || (matches!(kind, Some(Kind::Video | Kind::Photo)) && has_monitor_lut)
+                if kind == Some(Kind::Photo)
+                    || (kind == Some(Kind::Video)
+                        && (self.state.hflip || self.state.vflip || has_monitor_lut))
                 {
                     "auto-copy"
                 } else {
@@ -603,7 +656,19 @@ impl PlayerMachine {
                 .is_some_and(|old_pb| Arc::ptr_eq(old_pb, next_pb)),
             _ => false,
         };
-        if !same_scoped {
+        let same_archive_staging = match (&self.source, &transport) {
+            (
+                state,
+                OpeningTransport::ArchiveStaged {
+                    staging: next_staging,
+                    ..
+                },
+            ) => state
+                .archive_staging()
+                .is_some_and(|old| Arc::ptr_eq(old, next_staging)),
+            _ => false,
+        };
+        if !same_scoped && !same_archive_staging {
             self.source.stop_active_transports();
         }
 
@@ -638,14 +703,25 @@ impl PlayerMachine {
         self.state.video_size = (size.0.into(), size.1.into());
     }
 
+    pub(super) fn advance_audio_revision(&mut self) {
+        self.state.audio_track_revision = self.state.audio_track_revision.wrapping_add(1);
+    }
+
+    pub(super) fn reset_audio_track(&mut self) {
+        self.advance_audio_revision();
+        self.state.audio.clear();
+        self.state.audio_parameters = Default::default();
+    }
+
     fn reset_media_state(&mut self, photo: Option<&Photo>, is_live: bool, loop_file: bool) {
+        self.state.reset_transport();
         self.state.is_live = is_live;
         self.state.loop_file = loop_file;
         self.seekable = None;
         self.state.ab_start = None;
         self.state.ab_end = None;
         self.state.buffering = false;
-        self.state.cache_duration = 0.;
+        self.state.cache_end = None;
         self.state.photo_colour = photo.and_then(|p| p.colour).map(|c| c.display_name());
         self.state.photo_exif = photo.and_then(|p| p.exif.clone());
         self.state.aspect = AspectMode::Original;
@@ -653,9 +729,9 @@ impl PlayerMachine {
         self.state.vflip = false;
         self.state.sub_delay = 0.;
         self.state.secondary_sub.clear();
+        self.pending_external_subtitles.clear();
         self.state.current_sub_text = None;
-        self.state.audio.clear();
-        self.state.audio_parameters = Default::default();
+        self.reset_audio_track();
         self.state.audio_delay = 0.;
         self.state.ended = false;
         self.state.time_pos = 0.;
@@ -709,6 +785,15 @@ impl PlayerMachine {
                     enhancements,
                     recovery: captured,
                 },
+                OpeningTransport::ArchiveStaged { staging, .. } => {
+                    staging.cleanup();
+                    MediaSourceState::Failed {
+                        identity,
+                        transport: FailedTransport::ArchiveStaged,
+                        enhancements,
+                        recovery: captured,
+                    }
+                }
                 OpeningTransport::DirectRemote {
                     relay, last_remote, ..
                 } => {
@@ -752,6 +837,15 @@ impl PlayerMachine {
                     enhancements,
                     recovery: captured,
                 },
+                LoadedTransport::ArchiveStaged { staging } => {
+                    staging.cleanup();
+                    MediaSourceState::Failed {
+                        identity,
+                        transport: FailedTransport::ArchiveStaged,
+                        enhancements,
+                        recovery: captured,
+                    }
+                }
                 LoadedTransport::DirectRemote { relay, last_remote } => {
                     relay.cancel();
                     MediaSourceState::Failed {
@@ -794,12 +888,19 @@ impl PlayerMachine {
                 },
                 recovery,
             },
-            MediaSourceState::NativePhoto { identity } => MediaSourceState::Failed {
-                identity,
-                transport: FailedTransport::Local,
-                enhancements,
-                recovery: captured,
-            },
+            MediaSourceState::NativePhoto { identity } => {
+                let transport = if identity.local_path.is_some() {
+                    FailedTransport::Local
+                } else {
+                    FailedTransport::ArchiveStaged
+                };
+                MediaSourceState::Failed {
+                    identity,
+                    transport,
+                    enhancements,
+                    recovery: captured,
+                }
+            }
             MediaSourceState::Idle => MediaSourceState::Idle,
         };
         self.source = next;
@@ -834,6 +935,19 @@ impl PlayerMachine {
                 reattach = reattach_on_load;
                 let loaded_transport = match transport {
                     OpeningTransport::Local => LoadedTransport::Local,
+                    OpeningTransport::ArchiveStaged {
+                        staging,
+                        pending_subs,
+                    } => {
+                        for sub in pending_subs {
+                            if let Some(sub_utf8) = sub.path.to_str() {
+                                ops.push(MpvOp::cmd_async(&[
+                                    "sub-add", sub_utf8, "auto", &sub.title,
+                                ]));
+                            }
+                        }
+                        LoadedTransport::ArchiveStaged { staging }
+                    }
                     OpeningTransport::DirectRemote {
                         relay,
                         last_remote,

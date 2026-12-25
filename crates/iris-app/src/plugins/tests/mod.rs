@@ -4,6 +4,7 @@ mod modal;
 mod playback_group;
 mod resolver_consent;
 mod support;
+mod variant_handoff;
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -26,8 +27,10 @@ use super::{
 };
 use support::{AppRig, LoopbackMediaServer, RecordedOp, build_routed_wat, package_zip, wait_until};
 
-#[test]
-fn late_decode_cannot_claim_media_opened_during_the_next_prepare() {
+fn playback_model(
+    dir: &support::TempDir,
+    now: Instant,
+) -> crate::model::AppModel<support::FakePlayer> {
     use crate::catalog::CatalogController;
     use crate::model::AppModel;
     use crate::playback::PlaybackOrchestrator;
@@ -35,8 +38,6 @@ fn late_decode_cannot_claim_media_opened_during_the_next_prepare() {
     use iris_core::catalog::SidebarMode;
     use iris_core::library::{SortBy, SortOrder};
 
-    let dir = support::TempDir::new("late-decode");
-    let now = Instant::now();
     let host = iris_plugin_host::PluginHost::open_in(
         &dir.0,
         iris_core::vault::CredentialVault::in_memory(),
@@ -52,12 +53,91 @@ fn late_decode_cannot_claim_media_opened_during_the_next_prepare() {
         SortBy::Name,
         SortOrder::Asc,
     );
-    let mut app = AppModel::from_parts(
+    AppModel::from_parts(
         PlaybackOrchestrator::new(support::FakePlayer::default(), now),
         catalog,
         plugins,
         WorkbenchController::new(Default::default(), Default::default()),
-    );
+    )
+}
+
+fn pending_variant(now: Instant) -> super::PendingResolveRequest {
+    super::PendingResolveRequest {
+        req_id: Id(1),
+        after_step: None,
+        deadline: now + SOURCE_TIMEOUT,
+        plugin_id: "demo.nas".into(),
+        source_id: "nas".into(),
+        entry_id: "ep1".into(),
+        title: None,
+        folder_id: None,
+        intent: super::ResolveIntent {
+            origin: super::PlaybackOrigin::Switch {
+                handoff: None,
+                previous: None,
+            },
+            ..Default::default()
+        },
+        variant: Some("720p".into()),
+        binding: None,
+    }
+}
+
+#[test]
+fn pending_variant_keeps_controls_and_retires_before_the_single_eof_decision() {
+    use crate::playback::EofOutcome;
+    use iris_core::player::SessionEvent;
+    use iris_core::settings::OnEof;
+
+    let dir = support::TempDir::new("variant-eof");
+    let now = Instant::now();
+    let mut app = playback_model(&dir, now);
+    for (mode, scrubbing, expected) in [
+        (
+            OnEof::Next,
+            false,
+            EofOutcome::SaveAndStepNext {
+                wrap: false,
+                shuffle: false,
+            },
+        ),
+        (OnEof::Pause, false, EofOutcome::SaveAndSettle),
+        (OnEof::Next, true, EofOutcome::SaveAndSettle),
+    ] {
+        app.set_playback_mode(mode);
+        let state = &mut app.playback_mut().session_mut().state;
+        state.ended = false;
+        state.paused = false;
+        app.plugins.browse.pending_resolve = Some(pending_variant(now));
+        assert!(app.plugins().has_pending_resolve());
+        assert!(!app.has_media_load_pending());
+        let end = || vec![SessionEvent::Paused(true), SessionEvent::Ended(true)];
+        let report = app.process_session_updates(end(), scrubbing, now);
+        assert_eq!(report.eof_outcome, expected);
+        assert!(!app.plugins().has_pending_resolve());
+        assert!(!app.has_media_load_pending());
+        assert_eq!(
+            app.process_session_updates(end(), false, now).eof_outcome,
+            EofOutcome::None
+        );
+    }
+    // A real replacement owns the next load. The previous EOF cannot advance it.
+    let mut replacement = pending_variant(now);
+    replacement.intent = super::ResolveIntent::default();
+    app.plugins.browse.pending_resolve = Some(replacement);
+    app.playback_mut().session_mut().state.ended = false;
+    assert!(app.has_media_load_pending());
+    let report = app.process_session_updates(vec![SessionEvent::Ended(true)], false, now);
+    assert_eq!(report.eof_outcome, EofOutcome::None);
+    assert!(app.has_media_load_pending());
+    app.shutdown_plugins();
+}
+
+#[test]
+fn late_decode_cannot_claim_media_opened_during_the_next_prepare() {
+    let dir = support::TempDir::new("late-decode");
+    let now = Instant::now();
+    let mut app = playback_model(&dir, now);
     let [a, b] = ["a.jpg", "b.jpg"].map(|name| dir.0.join(name));
     let player = app.playback_mut().session_mut();
     player.loaded = false;
@@ -284,26 +364,28 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
     });
 }
 
-#[test]
-fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success() {
+fn nas_fixture() -> (LoopbackMediaServer, AppRig) {
     let server = LoopbackMediaServer::start(b"FAKEVIDEO".to_vec());
-    let init_sources = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::SetSources {
-            sources: vec![SourceDescriptor {
-                id: "nas".into(),
-                name: "NAS".into(),
-                subtitle: None,
-                badge: Some("NASBadge".into()),
-                icon: Some("server".into()),
-                supports_search: true,
-                requires_auth: false,
-                auth_command_id: None,
-                configurable: false,
-                removable: true,
-            }],
-        }],
-    })
-    .unwrap();
+    let source = |id: &str| SourceDescriptor {
+        id: id.into(),
+        name: id.to_uppercase(),
+        subtitle: None,
+        badge: Some("NASBadge".into()),
+        icon: Some("server".into()),
+        supports_search: true,
+        requires_auth: false,
+        auth_command_id: None,
+        configurable: false,
+        removable: true,
+    };
+    let set_sources = |sources| {
+        serde_json::to_string(&Reply::Ok {
+            ok: vec![HostCommand::SetSources { sources }],
+        })
+        .unwrap()
+    };
+    let init_sources = set_sources(vec![source("nas"), source("courses")]);
+    let removed_courses = set_sources(vec![source("nas")]);
     let req_origin = serde_json::to_string(&Reply::Ok {
         ok: vec![HostCommand::RequestOrigin {
             request_id: Id(1),
@@ -395,7 +477,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     })
     .unwrap()
     .replace("\"request_id\":\"1\"", "\"request_id\":\"{{REQ}}\"");
-    let make_resolve = |entry_id: &str| {
+    let make_resolve = |source_id: &str, entry_id: &str| {
         serde_json::to_string(&Reply::Ok {
             ok: vec![HostCommand::ResolveStream {
                 request_id: Id(999_999_991),
@@ -404,7 +486,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                     playlist_index: None,
                     default_start: None,
                     stream: StreamSpec {
-                        source_id: Some("nas".into()),
+                        source_id: Some(source_id.into()),
                         entry_id: Some(entry_id.into()),
                         title: Some(String::new()),
                         kind: Some(SourceEntryKind::Video),
@@ -426,6 +508,10 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                             StreamVariant {
                                 id: "720p".into(),
                                 label: "720P".into(),
+                            },
+                            StreamVariant {
+                                id: "480p".into(),
+                                label: "480P".into(),
                             },
                         ],
                         active_variant: (entry_id == "ep1").then(|| "1080p".into()),
@@ -474,15 +560,22 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         .replace("999999991", "{{REQ}}")
         .replace("999999992", "{{GRANT}}")
     };
-    let resolve_ep1 = make_resolve("ep1");
-    let resolve_ep2 = make_resolve("ep2");
+    let resolve_ep1 = make_resolve("nas", "ep1");
+    let resolve_ep2 = make_resolve("nas", "ep2");
+    let resolve_child = make_resolve("courses", "ep1");
     let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
 
     let wat = build_routed_wat(
         &[
             (b"w_opened", &init_sources),
+            (b"e_manage", &removed_courses),
             (b"auth_org", &req_origin),
             (b"ce_brows", &page_reply),
+            (b"id\":\"mix", &resolve_child),
+            (b"t\":\"480p", &resolve_ep2),
+            (b"id\":\"box", &resolve_ep1),
+            (b"id\":\"box", &resolve_ep2),
+            (b"id\":\"box", &resolve_ep1),
             (b"id\":\"ep1", &resolve_ep1),
             (b"id\":\"ep2", &resolve_ep2),
         ],
@@ -590,6 +683,100 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         "foreign plugin must not match demo.nas cached entries"
     );
 
+    (server, rig)
+}
+
+#[test]
+fn parent_ticket_resumes_only_the_resolved_child_on_a_fresh_open() {
+    use iris_api::v2::source::PlaybackStart;
+    let (_server, mut rig) = nas_fixture();
+    rig.settings.resume_playback = true;
+    let uri = |id: &str| MediaUri::Plugin {
+        plugin_id: "demo.nas".into(),
+        source_id: "nas".into(),
+        entry_id: id.into(),
+    };
+    let parent = uri("box");
+    // A favorite or a previous position on the parent cannot identify an episode.
+    rig.store.remember(&parent, 75., 120., false);
+    for (episode, start, expected, played) in [
+        ("ep1", Some(PlaybackStart::Resume), 0., 33.),
+        ("ep2", None, 0., 55.),
+        ("ep1", Some(PlaybackStart::Resume), 33., 45.),
+    ] {
+        rig.ctrl.resolve_source_item(
+            PluginContext {
+                player: &mut rig.player,
+                store: &mut rig.store,
+                settings: &rig.settings,
+                active_source: &mut rig.active_source,
+                ownership: None,
+            },
+            ResolveEntryParams {
+                plugin_id: "demo.nas",
+                source_id: "nas",
+                entry_id: "box",
+                title: None,
+                variant: None,
+            },
+            None,
+            start,
+            Instant::now(),
+        );
+        rig.player.progress = None;
+        wait_until("parent admitted", || {
+            rig.poll(Instant::now());
+            rig.ctrl.stream.opening.is_some()
+        });
+        assert!(rig.confirm_loaded());
+        assert_eq!(rig.player.uri.as_ref(), Some(&parent));
+        assert!(
+            rig.player
+                .ops
+                .iter()
+                .rev()
+                .find_map(|op| match op {
+                    RecordedOp::OpenScoped { uri, resume } => Some((uri, *resume)),
+                    _ => None,
+                })
+                .is_some_and(|opened| opened == (&parent, expected)),
+            "{episode}: {:?}",
+            rig.player.ops
+        );
+        rig.player.progress = Some(super::PlayerProgress::Uri {
+            uri: parent.clone(),
+            pos: played,
+            dur: 120.,
+            eof: false,
+        });
+        assert!(matches!(rig.ctrl.player_progress(&rig.player),
+            Some(super::PlayerProgress::Uri { uri: saved, .. }) if saved == uri(episode)));
+    }
+    assert_eq!(rig.store.resume(&uri("ep1")), 33.);
+    assert_eq!(rig.store.resume(&uri("ep2")), 55.);
+    assert_eq!(rig.store.resume(&parent), 75.);
+
+    // The direct URL path closes the catalog before saving the outgoing media.
+    let dir = support::TempDir::new("child-handoff");
+    let mut app = playback_model(&dir, Instant::now());
+    std::mem::swap(&mut app.plugins, &mut rig.ctrl);
+    std::mem::swap(app.playback.session_mut(), &mut rig.player);
+    app.prepare_direct_remote_entry();
+    app.save_current_progress_sync();
+    assert_eq!(app.catalog.store().resume(&uri("ep1")), 45.);
+    assert_eq!(app.catalog.store().resume(&parent), 0.);
+    app.plugins.clear_active_stream_meta();
+    assert!(
+        app.plugins
+            .player_progress(app.playback.session())
+            .is_none()
+    );
+    app.shutdown_plugins();
+}
+
+#[test]
+fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success() {
+    let (_server, mut rig) = nas_fixture();
     // 1. Failure path: `open_scoped` fails -> `admit_playback` rolls back active stream & cancels session!
     let target_uri = MediaUri::Plugin {
         plugin_id: "demo.nas".into(),
@@ -684,10 +871,10 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     assert_eq!(rig.player.state.chapters[1].title, "Main");
     assert_eq!(rig.player.state.chapters[1].time, 30.0);
     let meta = rig.ctrl.active_stream_meta().expect("active stream meta");
-    assert_eq!(meta.variants.len(), 2);
+    assert_eq!(meta.variants.len(), 3);
     assert_eq!(meta.active_variant.as_deref(), Some("1080p"));
     assert_eq!(meta.reported_variant_index(), Some(0));
-    assert!(rig.ctrl.can_step_playlist(Some(&target_uri), 1));
+    assert!(rig.ctrl.can_step_playlist(Some(&target_uri), 1, false));
 
     assert_seek_and_variant_change(&mut rig, &target_uri);
 
@@ -730,7 +917,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     assert!(rig.confirm_loaded());
 
     let meta = rig.ctrl.active_stream_meta().unwrap();
-    assert_eq!(meta.variants.len(), 2);
+    assert_eq!(meta.variants.len(), 3);
     assert!(meta.active_variant.is_none());
     assert_eq!(meta.reported_variant_index(), None);
     // Non-wrapping step past end of playlist emits end-of-playlist toast without resolving.
@@ -863,7 +1050,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     // (`ReplayCurrent`) without calling `resolve_entry` or tearing down the active stream.
     rig.ctrl.stream.playlist.truncate(1);
     rig.ctrl.stream.playlist_shuffle.clear();
-    assert!(!rig.ctrl.can_step_playlist(Some(&target_uri), 1));
+    assert!(!rig.ctrl.can_step_playlist(Some(&target_uri), 1, false));
     for shuffle in [false, true] {
         assert!(matches!(
             rig.ctrl.step_playlist(
@@ -915,6 +1102,25 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         PluginSideEffect::ShowToast { message, .. } if message.contains("已播完插件播放列表")
     )));
     assert!(!rig.ctrl.has_pending_resolve());
+
+    // A stable parent URI may resolve to a distinct child. Only that same child
+    // may inherit the position, even when the provider chooses another quality.
+    assert_parent_decode_retry(&mut rig, false);
+    assert_parent_decode_retry(&mut rig, true);
+    assert_eq!(
+        rig.ctrl.active_stream_meta().unwrap().resolved_child,
+        Some(("nas".into(), "ep1".into()))
+    );
+    assert_wrong_variant_keeps_stream(&mut rig, true);
+    assert!(switch(&mut rig, "720p"));
+    wait_until("parent resolves same child for the new version", || {
+        rig.poll(Instant::now());
+        rig.ctrl.stream.opening.is_some()
+    });
+    assert!(!rig.confirm_loaded());
+    assert!(rig.player.state.paused);
+    assert!(rig.player.ops.iter().any(|op| matches!(op,
+        RecordedOp::OpenScoped { uri: MediaUri::Plugin {entry_id, ..}, resume: 80. } if entry_id == "box")));
 
     // Seed `last_state_snapshot` before disabling the streaming plugin.
     let _ = rig.ctrl.broadcast_state_changed(
@@ -972,6 +1178,114 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     );
 }
 
+fn assert_parent_decode_retry(rig: &mut AppRig, same_episode: bool) {
+    rig.ctrl.resolve_source_item(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        ResolveEntryParams {
+            plugin_id: "demo.nas",
+            source_id: "nas",
+            entry_id: "box",
+            title: None,
+            variant: None,
+        },
+        None,
+        Some(iris_api::v2::source::PlaybackStart::At { seconds: 80. }),
+        Instant::now(),
+    );
+    wait_until("parent resolves first episode", || {
+        rig.poll(Instant::now());
+        rig.ctrl.stream.opening.is_some()
+    });
+    let mut failure = crate::playback::PlaybackEventReport {
+        error_code: Some(-1),
+        ..Default::default()
+    };
+    rig.ctrl.confirm_new_stream_item(&rig.player, &mut failure);
+    let before = rig.player.ops.len();
+    assert!(rig.retry().is_some());
+    let pending = rig.ctrl.browse.pending_resolve.as_mut().unwrap();
+    assert!(!pending.accept_entry(Some("other"), Some("ep1")));
+    assert!(!pending.accept_entry(None, None));
+    wait_until("parent retry settled", || {
+        rig.poll(Instant::now());
+        !rig.ctrl.has_pending_resolve()
+    });
+    let opened = rig.player.ops[before..]
+        .iter()
+        .find(|op| matches!(op, RecordedOp::OpenScoped { .. }));
+    if same_episode {
+        assert!(matches!(
+            opened,
+            Some(RecordedOp::OpenScoped { resume: 80., .. })
+        ));
+        assert!(rig.confirm_loaded());
+    } else {
+        assert!(
+            opened.is_none(),
+            "a changed episode must never inherit the failed start"
+        );
+        assert!(rig.ctrl.stream.opening.is_none());
+        assert!(!rig.ctrl.can_retry_stream());
+    }
+}
+
+fn switch(rig: &mut AppRig, id: &str) -> bool {
+    rig.ctrl
+        .switch_stream_variant(
+            PluginContext {
+                player: &mut rig.player,
+                store: &mut rig.store,
+                settings: &rig.settings,
+                active_source: &mut rig.active_source,
+                ownership: None,
+            },
+            id,
+            Instant::now(),
+        )
+        .is_some()
+}
+
+fn assert_wrong_variant_keeps_stream(rig: &mut AppRig, retry: bool) {
+    let generation = rig.ctrl.generation();
+    let before = rig.player.ops.len();
+    let meta = rig.ctrl.active_stream_meta().unwrap().clone();
+    let playlist = rig.ctrl.stream.playlist_revision;
+    let relay = rig.player.scoped.clone().unwrap();
+    rig.player.state.time_pos = 80.;
+    rig.player.state.paused = true;
+    assert!(switch(rig, "480p"));
+    if retry {
+        let id = rig.ctrl.browse.pending_resolve.as_ref().unwrap().req_id;
+        rig.ctrl
+            .on_source_request_timeout(&mut rig.active_source, "demo.nas", id);
+        assert!(rig.retry().is_some());
+    }
+    let mut cancelled = false;
+    wait_until("reject cross-media replacement", || {
+        let batch = rig.poll(Instant::now());
+        cancelled |= batch
+            .effects
+            .contains(&PluginSideEffect::MediaLoadCancelled);
+        !rig.ctrl.has_pending_resolve()
+    });
+    assert!(cancelled);
+    assert_eq!(rig.ctrl.generation(), generation);
+    assert_eq!(rig.ctrl.active_stream_meta(), Some(&meta));
+    assert_eq!(rig.ctrl.stream.playlist_revision, playlist);
+    assert!(rig.ctrl.window().has_active_stream_for(Some("demo.nas")));
+    assert!(!relay.stream.is_cancelled());
+    assert!(!rig.player.ops[before..].iter().any(|op| matches!(
+        op,
+        RecordedOp::ReleaseScoped | RecordedOp::OpenScoped { .. }
+    )));
+}
+
 fn assert_seek_and_variant_change(rig: &mut AppRig, uri: &MediaUri) {
     use iris_api::v2::source::PlaybackStart;
 
@@ -996,19 +1310,6 @@ fn assert_seek_and_variant_change(rig: &mut AppRig, uri: &MediaUri) {
             Instant::now(),
         )
     };
-    let switch = |rig: &mut AppRig, id: &str| {
-        rig.ctrl.switch_stream_variant(
-            PluginContext {
-                player: &mut rig.player,
-                store: &mut rig.store,
-                settings: &rig.settings,
-                active_source: &mut rig.active_source,
-                ownership: None,
-            },
-            id,
-            Instant::now(),
-        )
-    };
     let initial_gen = rig.ctrl.generation().media;
     let before = rig.player.ops.len();
     rig.settings.resume_playback = false;
@@ -1021,20 +1322,73 @@ fn assert_seek_and_variant_change(rig: &mut AppRig, uri: &MediaUri) {
         &rig.player.ops[before..],
         &[RecordedOp::Execute("SeekAbsolute(0)".into())]
     );
-    assert!(switch(rig, "unknown").is_none());
-    assert!(switch(rig, "1080p").is_none());
+    use crate::playback::SessionPort;
+    use iris_core::player::SessionEvent;
+    assert!(!switch(rig, "720p"));
+    rig.player.apply_update(&SessionEvent::Seek);
+    assert!(!switch(rig, "720p"));
+    rig.player.apply_update(&SessionEvent::Position(0.));
+    assert!(!switch(rig, "unknown"));
+    assert!(!switch(rig, "1080p"));
+    assert!(switch(rig, "720p"));
+    assert!(rig.ctrl.has_pending_resolve());
+    assert!(!rig.ctrl.has_pending_media_load());
+    assert!(!switch(rig, "480p"));
+    assert!(rig.ctrl.notify_seek_advanced());
+    assert!(!rig.ctrl.has_pending_resolve());
+    assert!(rig.ctrl.window().has_active_stream_for(Some("demo.nas")));
+    assert!(!rig.player.scoped.as_ref().unwrap().stream.is_cancelled());
+    assert_wrong_variant_keeps_stream(rig, false);
     assert_eq!(initial_gen, rig.ctrl.generation().media);
 
-    // Re-resolving the same item preserves even a very short position and pause. A late
-    // decoder failure keeps the original target, and the next attempt uses that capture.
+    // Once the user has sought in the still-live stream, the timeout retry is stale.
+    assert!(switch(rig, "720p"));
+    let id = rig.ctrl.browse.pending_resolve.as_ref().unwrap().req_id;
+    rig.ctrl
+        .on_source_request_timeout(&mut rig.active_source, "demo.nas", id);
+    assert!(rig.ctrl.can_retry_stream());
+    rig.player.state.time_pos = 15.;
+    assert!(!rig.ctrl.notify_seek_advanced());
+    assert!(!rig.ctrl.can_retry_stream());
+    assert!(rig.retry().is_none());
+
+    // A timeout must not let a later retry reopen a stream that has since ended.
+    assert!(switch(rig, "720p"));
+    let request = rig.ctrl.browse.pending_resolve.as_ref().unwrap().req_id;
+    rig.ctrl
+        .on_source_request_timeout(&mut rig.active_source, "demo.nas", request);
+    assert!(rig.ctrl.can_retry_stream());
+    rig.player.state.ended = true;
+    rig.ctrl
+        .confirm_new_stream_item(&rig.player, &mut Default::default());
+    assert!(!rig.ctrl.can_retry_stream());
+    assert!(!switch(rig, "720p"));
+    rig.player.state.ended = false;
+
+    // The old stream can progress and be paused while the slow variant resolves.
+    // Capture at handoff, then keep that exact position even after decoder failure.
     let original_playlist = rig.ctrl.stream.playlist_revision;
+    rig.player.state.time_pos = 0.1;
+    rig.player.state.paused = false;
+    let old = rig.player.scoped.clone().unwrap();
+    let before = rig.player.ops.len();
+    assert!(switch(rig, "720p"));
+    assert!(!old.stream.is_cancelled());
     rig.player.state.time_pos = 0.25;
     rig.player.state.paused = true;
-    assert!(switch(rig, "720p").is_some());
     wait_until("variant admitted", || {
         let _ = rig.poll(Instant::now());
         rig.ctrl.stream.opening.is_some()
     });
+    assert!(old.stream.is_cancelled());
+    assert!(rig.player.state.paused);
+    assert!(
+        !rig.player.ops[before..]
+            .iter()
+            .any(|op| matches!(op, RecordedOp::ReleaseScoped | RecordedOp::Stop)),
+        "a queued stop can overtake the replacement"
+    );
+    assert_ne!(initial_gen, rig.ctrl.generation().media);
     let mut failure = crate::playback::PlaybackEventReport {
         error_code: Some(-1),
         ..Default::default()
@@ -1044,20 +1398,30 @@ fn assert_seek_and_variant_change(rig: &mut AppRig, uri: &MediaUri) {
             .confirm_new_stream_item(&rig.player, &mut failure)
             .is_none()
     );
+    assert!(failure.osd_messages.is_empty());
     assert!(rig.ctrl.active_stream_meta().is_none());
     assert!(!rig.ctrl.window().has_active_stream_for(None));
+    assert!(rig.ctrl.can_retry_stream());
+    assert!(!rig.ctrl.notify_seek_advanced());
     assert!(rig.ctrl.can_retry_stream());
     rig.player.state.time_pos = 0.;
     rig.player.state.paused = false;
     assert!(rig.retry().is_some());
+    assert!(rig.ctrl.has_pending_media_load());
     wait_until("variant retry admitted", || {
         let _ = rig.poll(Instant::now());
         rig.ctrl.stream.opening.is_some()
     });
+    let mut loaded = crate::playback::PlaybackEventReport::default();
+    rig.player.simulate_loaded();
+    loaded.changes.loaded = true;
     assert!(
-        !rig.confirm_loaded(),
+        rig.ctrl
+            .confirm_new_stream_item(&rig.player, &mut loaded)
+            .is_none(),
         "switches are not new history entries"
     );
+    assert_eq!(loaded.osd_messages, ["清晰度 · 1080P"]);
     assert_eq!(rig.ctrl.stream.playlist_revision, original_playlist);
     assert_eq!(rig.ctrl.playlist_position(Some(uri)), Some(("demo.nas", 0)));
     assert!(rig.player.state.paused);
@@ -1093,7 +1457,7 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
     rig.player.loaded = true;
     rig.player.state.duration = 600.0;
     rig.player.state.time_pos = 10.0;
-    rig.player.state.cache_duration = 5.0;
+    rig.player.state.cache_end = Some(15.0);
     rig.player.state.volume = 80.0;
     rig.player.state.tracks = vec![Track {
         id: 1,
@@ -1127,7 +1491,7 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
 
     // Position and cache_duration jitter must hit the zero-alloc fast path (snapshot unchanged).
     rig.player.state.time_pos = 123.45;
-    rig.player.state.cache_duration = 99.0;
+    rig.player.state.cache_end = Some(222.45);
     let _ = rig.ctrl.broadcast_state_changed(
         PluginContext {
             player: &mut rig.player,
@@ -1267,6 +1631,7 @@ fn stop_playback_advances_media_cancels_pending_resolve_and_clears_stream_meta()
         .unwrap();
     let gen_before = rig.ctrl.generation();
     rig.ctrl.stream.active_stream_meta = Some(ActiveStreamMeta {
+        resolved_child: None,
         folder_id: None,
         details: None,
         plugin_id: Some("demo.stopper".into()),
@@ -1323,6 +1688,7 @@ fn stop_playback_advances_media_cancels_pending_resolve_and_clears_stream_meta()
 
     // CORE-31: `sync_media_open_state` also clears stale `active_stream_meta` when no scoped stream exists.
     rig.ctrl.stream.active_stream_meta = Some(ActiveStreamMeta {
+        resolved_child: None,
         folder_id: None,
         details: None,
         plugin_id: Some("demo.stopper".into()),
@@ -1336,6 +1702,7 @@ fn stop_playback_advances_media_cancels_pending_resolve_and_clears_stream_meta()
 
     // CORE-31: `advance_media` clears `active_stream_meta` and flags `stream_meta_cleared`.
     rig.ctrl.stream.active_stream_meta = Some(ActiveStreamMeta {
+        resolved_child: None,
         folder_id: None,
         details: None,
         plugin_id: Some("demo.stopper".into()),
@@ -1627,4 +1994,122 @@ fn plugins_cannot_read_private_or_external_audio() {
     player.share_identity = true;
     settings.privacy_mode = true;
     assert_eq!(readable_audio_track(&player, &settings), None);
+}
+
+#[test]
+fn wasm_queue_indices_cannot_follow_a_reordered_row() {
+    use crate::catalog::CatalogController;
+    use crate::model::AppModel;
+    use crate::playback::PlaybackOrchestrator;
+    use crate::workbench::WorkbenchController;
+    use iris_core::catalog::{QueueItem, SidebarMode};
+    use iris_core::library::{Kind, SortBy, SortOrder};
+    let now = Instant::now();
+    let mut rig = AppRig::new("wasm-queue");
+    let response = serde_json::to_string(&Reply::Ok {
+        ok: vec![
+            HostCommand::QueuePlayIndex { index: 1 },
+            HostCommand::QueueRemove { index: 1 },
+        ],
+    })
+    .unwrap();
+    let fallback = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: vec![] }).unwrap();
+    let wat = build_routed_wat(&[(b"queuecmd", &response)], &fallback);
+    let pid = "demo.queue";
+    let zip = package_zip(
+        pid,
+        &[Capability::ControlPlayback],
+        &[CommandSpec {
+            id: "queuecmd".into(),
+            title: "Queue".into(),
+            subtitle: None,
+            shortcut_hint: None,
+            context_menu: false,
+        }],
+        &[],
+        None,
+        &wat,
+    );
+    rig.install_zip(pid, &zip);
+    let dir = support::TempDir::new("model-queue");
+    let host = iris_plugin_host::PluginHost::open_in(
+        &dir.0,
+        iris_core::vault::CredentialVault::in_memory(),
+        &[],
+        false,
+    )
+    .unwrap();
+    let (empty, _rx) = super::PluginController::open_window(host, &[], "graphite", now);
+    let plugins = std::mem::replace(&mut rig.ctrl, empty);
+    let catalog = CatalogController::with_stores(
+        Default::default(),
+        iris_core::store::Store::load_from_dir(&dir.0),
+        SidebarMode::Browse,
+        SortBy::Name,
+        SortOrder::Asc,
+    );
+    let mut app = AppModel::from_parts(
+        PlaybackOrchestrator::new(support::FakePlayer::default(), now),
+        catalog,
+        plugins,
+        WorkbenchController::new(Default::default(), Default::default()),
+    );
+    let [a, b, c] = ["A", "B", "C"].map(|title| {
+        let path = dir.0.join(format!("{title}.mp4"));
+        std::fs::write(&path, b"stub").unwrap();
+        QueueItem::new(MediaUri::Local(path), title, Kind::Video)
+    });
+    app.playback_mut().session_mut().uri = Some(a.uri.clone());
+    app.insert_queue_items(vec![a.clone(), b.clone(), c.clone()], None, false);
+    app.select_manual_queue();
+    let _ = app.broadcast_plugin_queue_changed(Instant::now());
+    let before = app.plugins().last_queue_event.unwrap();
+
+    assert_eq!(before.current_index, Some(0));
+    let original = app
+        .playlist_view()
+        .queue_target(before.revision, 1)
+        .unwrap();
+    assert_eq!(original.uri(), &b.uri);
+    let mut effects = app.invoke_plugin_command(pid, "queuecmd", now).effects;
+    // Swap B and C before polling the actual Wasm reply. No snapshot
+    // field visible to the plugin has changed.
+    assert!(app.move_queue_item(1, 2));
+    app.broadcast_plugin_queue_changed(Instant::now());
+    let after = app.plugins().last_queue_event.unwrap();
+    assert_eq!(
+        before,
+        super::QueueEventDigest {
+            revision: before.revision,
+            ..after
+        }
+    );
+    assert_ne!(before.revision, after.revision);
+    assert!(!app.playlist_view().matches_row(&original));
+    for (expected, current) in [(before, false), (after, true)] {
+        wait_until("Wasm queue commands", || {
+            effects.extend(app.poll_plugins(Instant::now()).0.effects);
+            effects
+                .iter()
+                .any(|e| matches!(e, PluginSideEffect::QueueRemove { .. }))
+        });
+        let mut seen = 0;
+        for effect in effects.drain(..) {
+            if let PluginSideEffect::QueuePlayIndex { revision, index }
+            | PluginSideEffect::QueueRemove { revision, index } = effect
+            {
+                assert_eq!((revision, index), (expected.revision, 1));
+                let key = app.playlist_view().queue_target(revision, index);
+                assert_eq!(key.as_ref().map(|k| k.uri()), current.then_some(&c.uri));
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 2);
+        if !current {
+            effects = app
+                .invoke_plugin_command(pid, "queuecmd", Instant::now())
+                .effects;
+        }
+    }
+    app.shutdown_plugins();
 }

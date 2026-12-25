@@ -202,6 +202,9 @@ def check_playlist_drop(session, movie):
         check(session.get_prop("pause") == "yes", "playlist drop interrupted playback")
         saved = [item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]]
         check(saved == expected, f"unexpected queue order {saved}")
+    # Auto-continue source section starts collapsed so users only see their manual queue.
+    check(not interaction(session)["playlist_upcoming_expanded"],
+          "auto-continue source list should start collapsed")
     # Move the first row after the last row and back, without playing it.
     for start, end, offset in ((224, 304, -1), (296, 224, 1)):
         # File resolution updates the queue before GPUI paints its new row keys.
@@ -217,18 +220,58 @@ def check_playlist_drop(session, movie):
         saved = [item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]]
         check(saved == expected, f"unexpected order after drag {saved}")
         check(session.get_prop("pause") == "yes", "reorder interrupted playback")
-    # Select the last row while the source is active. Let the file reach EOF
+    # Single-click selects a manual queue row and decodes its first frame without playing it.
+    reply(session, f"click {x} 224")
+    wait(lambda: interaction(session),
+         lambda s: s["playlist_selected_slot"] == 0 and s["playlist_preview_ready"],
+         "single-click playlist selection and first-frame preview")
+    check(session.get_prop("pause") == "yes", "single-click interrupted playback")
+    # Delete must NOT remove from the manual queue while a modal / text input owns focus.
+    key(session, f"{MOD}-p")
+    wait(lambda: interaction(session), lambda s: s["palette_open"] and s["palette_focus"],
+         "command palette open over selected playlist")
+    session.send_key("delete")
+    key(session, "escape")
+    wait(lambda: interaction(session), lambda s: not s["palette_open"], "command palette closed")
+    check([item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]] == expected,
+          "Delete inside command palette mutated manual queue")
+    # Delete removes ONLY the selected entry from the manual queue (never from disk) and advances.
+    removed_path = session.private_dir / expected[0]
+    key(session, "delete")
+    expected.pop(0)
+    wait(session.query_ui_line, lambda line: f"queue={len(expected)} " in line, "delete from playlist")
+    check(removed_path.exists(), "Delete removed media file from disk")
+    saved = [item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]]
+    check(saved == expected, f"unexpected queue after delete {saved}")
+    wait(lambda: interaction(session),
+         lambda s: s["playlist_selected_slot"] == 0 and s["playlist_preview_ready"],
+         "selection advanced after delete")
+    # Double-click plays the last row while the source is active. Let the file reach EOF
     # naturally, then verify the manual queue did not become a cut-in.
-    reply(session, f"click {x} 296")
+    reply(session, f"double-click {x} 256")
     last = session.private_dir / expected[-1]
-    wait(lambda: session.media_is_ready(last), bool, "manual queue selection")
+    wait(lambda: session.media_is_ready(last), bool, "manual queue double-click playback")
     check(reply(session, "mpv seek 99 absolute+exact").endswith(" ok"), "seek near end")
     check(reply(session, "mpv set pause no").endswith(" ok"), "resume queue playback")
     wait(lambda: session.get_prop("eof-reached"), lambda value: value == "yes", "natural queue end")
-    wait(lambda: session.query_ui_line(), lambda line: "queue=3 " in line, "preserved manual queue")
+    wait(lambda: session.query_ui_line(), lambda line: f"queue={len(expected)} " in line, "preserved manual queue")
     check([item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]] == expected,
           "last row removed at EOF")
-    return {"queue": expected, "windows": 1, "manual_eof": True}
+    # Deleting the currently playing last row works cleanly and retreats selection to the previous item.
+    # NowPlaying section collapses once the manual queue owns playback, so row 1 ("third clip.mp4") is at y=192.
+    reply(session, f"click {x} 192")
+    wait(lambda: interaction(session),
+         lambda s: s["playlist_selected_slot"] == 1 and s["playlist_preview_ready"],
+         "select currently playing last queue row")
+    key(session, "delete")
+    expected.pop()
+    wait(session.query_ui_line, lambda line: f"queue={len(expected)} " in line, "delete playing last row")
+    check(last.exists(), "Delete removed playing media file from disk")
+    wait(lambda: interaction(session),
+         lambda s: s["playlist_selected_slot"] == 0 and s["playlist_preview_ready"],
+         "selection retreated to previous row after deleting last row")
+    return {"queue": expected, "windows": 1, "manual_eof": True, "single_click_preview": True,
+            "delete_hotkey": True, "delete_playing_last": True, "upcoming_collapsed": True}
 
 
 def check_search_focus(session):
@@ -2193,12 +2236,15 @@ def check_playback_desk(binary, examples):
             def metrics():
                 return json.loads(reply(session, "workbench-playback"))
 
-            def press(name, index=0):
+            def button_bounds(name, index=0):
                 def bounds():
                     hits = [b["bounds"] for b in document()["buttons"]
                             if b["id"] == name and b["bounds"] and not b["disabled"]]
                     return hits[index] if len(hits) > index else None
-                click(session, wait(bounds, bool, f"visible playback button {name}"))
+                return wait(bounds, bool, f"visible playback button {name}")
+
+            def press(name, index=0):
+                click(session, button_bounds(name, index))
 
             analysis = {}
             fixture = os.environ.get("IRIS_AUDIO_PROBE_FIXTURE")
@@ -2256,6 +2302,13 @@ def check_playback_desk(binary, examples):
             view("sources")
             press("source")
             view("catalog")
+            # Both rows use the same template button. Releasing on a different
+            # entry must cancel the press even though the queue did not change.
+            first, second = button_bounds("add"), button_bounds("add", 1)
+            for action, rect in (("drag-start", first), ("drag-move", second), ("drag-end", second)):
+                x, y = rect["x"] + rect["w"] / 2, rect["y"] + rect["h"] / 2
+                reply(session, f"{action} {x:.1f} {y:.1f}")
+            check(metrics()["queued"] == 0, "cross-row release queued a different entry")
             press("select")
             view("selection")
             check(session.get_prop("mute") == "yes" and number(session, "volume") == 0,
@@ -2282,10 +2335,19 @@ def check_playback_desk(binary, examples):
             press("nav-course")
             view("course")
             wait(metrics, lambda v: v["translation"], "translation visible")
+            session.resize(620, 590)
+            view("course")
+            press("read-1")
+            button_bounds("segments-back")
             press("hide-translation")
             wait(metrics, lambda v: not v["translation"], "translation hidden")
             press("show-translation")
             wait(metrics, lambda v: v["translation"], "translation restored")
+            press("segments-back")
+            button_bounds("segment-1")
+            check(metrics()["seeks"] == initial["seeks"], "reading a segment caused a seek")
+            session.resize(920, 660)
+            view("course")
             press("segment-1")
             landed = wait(metrics, lambda v: v["active"] == 1, "re-anchor to confirmed native position")
             check(landed["seeks"] == initial["seeks"] + 1, "segment activated more than once")

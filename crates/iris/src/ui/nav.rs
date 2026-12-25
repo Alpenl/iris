@@ -426,7 +426,10 @@ impl WindowShell {
                 "enter" => {
                     if matches!(
                         self.overlays.dialog,
-                        Some(BuiltinDialog::ConfirmUninstallPlugin { .. })
+                        Some(
+                            BuiltinDialog::ConfirmUninstallPlugin { .. }
+                                | BuiltinDialog::PortableConfigImport { .. }
+                        )
                     ) {
                         true
                     } else {
@@ -532,27 +535,31 @@ impl WindowShell {
 
     pub(in crate::ui) fn sidebar_kb_nav_active(&self) -> bool {
         self.catalog_ui.sidebar_kb_active
-            && self.sidebar_is_visible()
             && match self.app.sidebar_mode() {
-                SidebarMode::Playlist => true,
-                SidebarMode::Browse => self.effective_browse_page() == BrowsePage::Location,
+                SidebarMode::Playlist => self.native_panel_visible(SidebarMode::Playlist),
+                SidebarMode::Browse => {
+                    self.native_panel_visible(SidebarMode::Browse)
+                        && self.effective_browse_page() == BrowsePage::Location
+                }
             }
     }
 
-    /// True when keyboard focus is active on a Playlist page displaying a 6-column episode grid,
-    /// allowing `Left`/`Right` to move horizontally across grid cells without seeking video.
+    /// True when keyboard focus is active on a Playlist page displaying an expanded 6-column
+    /// episode grid, allowing `Left`/`Right` to move horizontally across grid cells without seeking video.
     pub(in crate::ui) fn sidebar_grid_nav_active(&self) -> bool {
-        self.sidebar_kb_nav_active()
-            && self.app.sidebar_mode() == SidebarMode::Playlist
-            && self.app.playlist_view().number_grid()
+        if !self.sidebar_kb_nav_active() || self.app.sidebar_mode() != SidebarMode::Playlist {
+            return false;
+        }
+        let view = self.app.playlist_view();
+        view.number_grid() && self.playlist_expansion(&view).upcoming
     }
 
-    pub(in crate::ui) fn activate_sidebar_kb_nav(&mut self) {
+    pub(in crate::ui) fn activate_sidebar_kb_nav(&mut self, cx: &mut Context<Self>) {
         self.catalog_ui.sidebar_kb_active = true;
-        self.sync_sidebar_kb_cursor();
+        self.sync_sidebar_kb_cursor(cx);
     }
 
-    pub(in crate::ui) fn sync_sidebar_kb_cursor(&mut self) {
+    pub(in crate::ui) fn sync_sidebar_kb_cursor(&mut self, cx: &mut Context<Self>) {
         match self.app.sidebar_mode() {
             SidebarMode::Browse => {
                 let len = self.catalog().rows().len();
@@ -574,12 +581,14 @@ impl WindowShell {
             SidebarMode::Playlist => {
                 let next = {
                     let view = self.app.playlist_view();
-                    initial_playlist_focus(&view, self.focused_playlist_target(&view))
+                    let upcoming = self.playlist_expansion(&view).upcoming;
+                    initial_playlist_focus(&view, self.focused_playlist_target(&view), upcoming)
                 };
                 self.catalog_ui.playlist_focus =
                     next.and_then(|target| target.key(&self.app.playlist_view()));
                 if let Some(target) = next {
                     self.scroll_playlist_to_target(target, ScrollStrategy::Center);
+                    self.request_playlist_preview_for_focus(cx);
                 }
             }
         }
@@ -606,7 +615,7 @@ impl WindowShell {
         self.app.set_sidebar_mode(target_mode);
         self.focus_native_panel(target_mode, cx);
         if self.catalog_ui.sidebar_kb_active {
-            self.sync_sidebar_kb_cursor();
+            self.sync_sidebar_kb_cursor(cx);
         }
         self.sync_exclusive_sidebar_location(cx);
         self.sync_view_timer(cx);
@@ -649,13 +658,20 @@ impl WindowShell {
     fn move_playlist_focus(&mut self, nav_key: PlaylistNavKey, cx: &mut Context<Self>) {
         let Some(next) = ({
             let view = self.app.playlist_view();
-            step_playlist_focus(&view, self.focused_playlist_target(&view), nav_key)
+            let upcoming = self.playlist_expansion(&view).upcoming;
+            step_playlist_focus(
+                &view,
+                self.focused_playlist_target(&view),
+                nav_key,
+                upcoming,
+            )
         }) else {
             self.catalog_ui.playlist_focus = None;
             return;
         };
         self.catalog_ui.playlist_focus = next.key(&self.app.playlist_view());
         self.scroll_playlist_to_target(next, ScrollStrategy::Nearest);
+        self.request_playlist_preview_for_focus(cx);
         self.notify_ui(cx);
     }
 
@@ -721,7 +737,10 @@ impl WindowShell {
             }
             SidebarMode::Browse => false,
             SidebarMode::Playlist => {
-                let number_grid = self.app.playlist_view().number_grid();
+                let grid_nav = {
+                    let view = self.app.playlist_view();
+                    view.number_grid() && self.playlist_expansion(&view).upcoming
+                };
                 match key {
                     "up" => {
                         self.move_playlist_focus(PlaylistNavKey::Up, cx);
@@ -731,11 +750,11 @@ impl WindowShell {
                         self.move_playlist_focus(PlaylistNavKey::Down, cx);
                         true
                     }
-                    "left" if number_grid => {
+                    "left" if grid_nav => {
                         self.move_playlist_focus(PlaylistNavKey::Left, cx);
                         true
                     }
-                    "right" if number_grid => {
+                    "right" if grid_nav => {
                         self.move_playlist_focus(PlaylistNavKey::Right, cx);
                         true
                     }
@@ -747,27 +766,19 @@ impl WindowShell {
                         self.move_playlist_focus(PlaylistNavKey::End, cx);
                         true
                     }
-                    "enter" | "backspace" | "delete" => {
+                    "enter" => {
                         if self
                             .focused_playlist_target(&self.app.playlist_view())
                             .is_some()
                             && let Some(row) = self.catalog_ui.playlist_focus.clone()
                         {
-                            let edit = if key == "enter" {
-                                PlaylistEdit::Play
-                            } else {
-                                PlaylistEdit::Remove
-                            };
-                            if self.activate_playlist_row(&row, edit, cx)
-                                && edit == PlaylistEdit::Remove
-                            {
-                                let view = self.app.playlist_view();
-                                self.catalog_ui.playlist_focus = view
-                                    .row_key(row.row())
-                                    .or_else(|| initial_playlist_focus(&view, None)?.key(&view));
-                                self.broadcast_queue_changed_now(Some(window), cx);
-                                self.notify_ui(cx);
-                            }
+                            self.activate_playlist_row(&row, PlaylistEdit::Play, cx);
+                        }
+                        true
+                    }
+                    "backspace" | "delete" => {
+                        if let Some(row) = self.catalog_ui.playlist_focus.clone() {
+                            self.remove_playlist_queue_row(&row, true, Some(window), cx);
                         }
                         true
                     }

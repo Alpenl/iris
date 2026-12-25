@@ -70,9 +70,14 @@ impl Instance {
             services.on_request(cancel);
         }
     }
-    pub(crate) fn begin_event(&mut self, generation: iris_api::v2::Generation, read: Option<Id>) {
+    pub(crate) fn begin_event(
+        &mut self,
+        generation: iris_api::v2::Generation,
+        read: Option<Id>,
+        queue_revision: Option<u64>,
+    ) {
         if let Some(services) = self.store.data_mut().services.as_mut() {
-            services.on_event(generation, read);
+            services.on_event(generation, read, queue_revision);
         }
     }
     pub(crate) fn adopt_blob(&mut self, id: Id, blob: DetachedBlob) -> Result<(), ErrorCode> {

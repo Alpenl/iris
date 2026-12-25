@@ -20,6 +20,7 @@ pub struct ValidatedWorkbenchBundle {
     pub default_locale: Option<String>,
     pub icon_svgs: BTreeMap<String, Arc<str>>,
     pub decor_svgs: BTreeMap<String, Arc<str>>,
+    pub font_assets: BTreeMap<String, Arc<[u8]>>,
     pub component_scopes: BTreeMap<String, DerivedWorkbenchScope>,
     pub component_slot_views: BTreeMap<String, WorkbenchViewDoc>,
 }
@@ -60,6 +61,31 @@ impl ValidatedWorkbenchBundle {
     /// Returns `true` if `region_id` is declared in this workbench bundle's views.
     pub fn has_region(&self, region_id: &str) -> bool {
         self.derived_scope.region_ids.contains(region_id)
+    }
+}
+
+/// Validates every bundled font file declared in `manifest.theme.fonts` (including
+/// theme-only packages with no `workbench` section).
+pub(super) fn validate_theme_font_assets(
+    manifest: &Manifest,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), Vec<WorkbenchDiagnostic>> {
+    let Some(theme) = &manifest.theme else {
+        return Ok(());
+    };
+    let mut diagnostics = Vec::new();
+    for (slot, asset_path) in &theme.fonts {
+        let _ = load_validated_font(
+            asset_path,
+            &format!("theme.fonts.{slot}"),
+            files,
+            &mut diagnostics,
+        );
+    }
+    if diagnostics.is_empty() {
+        Ok(())
+    } else {
+        Err(diagnostics)
     }
 }
 
@@ -136,6 +162,7 @@ pub(super) fn validate_and_build_bundle(
     let mut auxiliary_views = BTreeMap::new();
     let mut derived_scope = DerivedWorkbenchScope::default();
     let mut icon_svgs = BTreeMap::new();
+    let mut font_assets = BTreeMap::new();
     let mut referenced_decor_assets = BTreeSet::new();
     let mut component_scopes = BTreeMap::new();
     let mut component_slot_views = BTreeMap::new();
@@ -190,6 +217,17 @@ pub(super) fn validate_and_build_bundle(
                 icon_svgs.insert(icon_id.clone(), svg);
             }
         }
+
+        for (slot, asset_path) in &wb.fonts {
+            if let Some(font_bytes) = load_validated_font(
+                asset_path,
+                &format!("workbench.fonts.{slot}"),
+                files,
+                &mut diagnostics,
+            ) {
+                font_assets.insert(slot.clone(), font_bytes);
+            }
+        }
     }
 
     let slot_ctx = WorkbenchValidationContext {
@@ -230,6 +268,7 @@ pub(super) fn validate_and_build_bundle(
         default_locale,
         icon_svgs,
         decor_svgs,
+        font_assets,
         component_scopes,
         component_slot_views,
     })))
@@ -270,6 +309,33 @@ fn decode_and_validate_view(
             None
         }
     }
+}
+
+fn load_validated_font(
+    asset_path: &str,
+    field_path: &str,
+    files: &BTreeMap<String, Vec<u8>>,
+    diagnostics: &mut Vec<WorkbenchDiagnostic>,
+) -> Option<Arc<[u8]>> {
+    let Some(bytes) = files.get(asset_path) else {
+        diagnostics.push(WorkbenchDiagnostic {
+            file: asset_path.to_owned(),
+            path: field_path.to_owned(),
+            code: "missing_font_asset",
+            message: format!("declared font asset `{asset_path}` does not exist in package"),
+        });
+        return None;
+    };
+    if let Err(reason) = iris_api::validate_sfnt_font(bytes) {
+        diagnostics.push(WorkbenchDiagnostic {
+            file: asset_path.to_owned(),
+            path: field_path.to_owned(),
+            code: "invalid_font_asset",
+            message: format!("font asset `{asset_path}` failed SFNT validation: {reason}"),
+        });
+        return None;
+    }
+    Some(Arc::<[u8]>::from(bytes.as_slice()))
 }
 
 fn load_validated_svg(
@@ -370,6 +436,7 @@ fn merge_scope(
     target.slot_accepts.extend(other.slot_accepts);
     target.has_content_panel |= other.has_content_panel;
     target.has_viewport |= other.has_viewport;
+    target.uses_workbench_ext |= other.uses_workbench_ext;
     target.node_count = target.node_count.saturating_add(other.node_count);
 }
 

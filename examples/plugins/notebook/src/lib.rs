@@ -306,4 +306,58 @@ mod tests {
         ));
         assert!(app.windows[&Id(1)].storage.notes.is_empty());
     }
+
+    #[test]
+    fn seeked_event_updates_saved_note_timestamp_while_paused() {
+        let mut app = Notebook::default();
+        let mut host = MockHost::default();
+        let mut generation = Generation {
+            media: Id(5),
+            ..Generation::default()
+        };
+        app.event(
+            &mut host,
+            scoped_event(
+                1,
+                generation,
+                HostEvent::Tick {
+                    generation,
+                    position: 0.25,
+                    duration: 30.0,
+                    paused: true,
+                },
+            ),
+        );
+        generation.seek = Id(1);
+        app.event(
+            &mut host,
+            scoped_event(
+                1,
+                generation,
+                HostEvent::Seeked {
+                    generation,
+                    position: 12.5,
+                },
+            ),
+        );
+        app.event(
+            &mut host,
+            scoped_event(
+                1,
+                generation,
+                HostEvent::ContentAction {
+                    action: demo::submit(9, "save", "c0-m5-note", "暂停后定位"),
+                },
+            ),
+        );
+        let results = app.windows[&Id(1)].results();
+        assert_eq!(results.len(), 1);
+        let Widget::RichText { content, .. } = &results[0].widgets[0] else {
+            panic!()
+        };
+        assert_eq!(
+            content.spans().next().unwrap().action,
+            Some(TextAction::Seek { seconds: 12.5 })
+        );
+    }
 }

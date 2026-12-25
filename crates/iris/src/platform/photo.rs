@@ -115,6 +115,90 @@ pub(crate) fn decode_photo(
     }))
 }
 
+/// Decodes bounded in-memory photo bytes (e.g. from a read-only `.zip`/`.cbz` archive)
+/// directly into a native `PhotoPixels` surface with ZERO temporary files written to disk.
+pub(crate) fn decode_photo_bytes(
+    bytes: &[u8],
+    max_edge: u32,
+    source: Option<(u32, u32)>,
+) -> Option<Arc<PhotoPixels>> {
+    if bytes.is_empty() || !(1..=8192).contains(&max_edge) {
+        return None;
+    }
+    let mut charge = Charge::reserve(&RESIDENT, forecast_bytes(max_edge, source))?;
+    if let Some(pixels) = native::decode_photo_bytes(bytes, max_edge) {
+        if source.is_some_and(|known| known != pixels.source) {
+            return None;
+        }
+        charge.resize(pixels.bytes)?;
+        return Some(Arc::new(PhotoPixels {
+            pixels,
+            preview: None,
+            _charge: charge,
+            #[cfg(windows)]
+            source_id: Arc::new(()),
+        }));
+    }
+    // Release the native reservation before bounded in-memory fallback (e.g. single-frame GIF,
+    // ICC-tagged WebP, PNG with custom gamma, ICO/TGA) so `photo_from_rgba` charges once.
+    drop(charge);
+    decode_photo_bytes_fallback(bytes, max_edge, source)
+}
+
+fn decode_photo_bytes_fallback(
+    bytes: &[u8],
+    max_edge: u32,
+    expected_source: Option<(u32, u32)>,
+) -> Option<Arc<PhotoPixels>> {
+    use image::ImageDecoder as _;
+    use std::io::Cursor;
+
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(SINGLE_LIMIT);
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().ok()?;
+    let (raw_w, raw_h) = decoder.dimensions();
+    if !super::valid_thumbnail_source(raw_w.into(), raw_h.into()) {
+        return None;
+    }
+    let workspace_bytes = decoder
+        .total_bytes()
+        .max(u64::from(raw_w) * u64::from(raw_h) * 4);
+    let _workspace = Charge::workspace(workspace_bytes)?;
+    limits.reserve(decoder.total_bytes()).ok()?;
+    decoder.set_limits(limits).ok()?;
+    let orientation = iris_core::photo::exif_orientation_bytes(bytes, None);
+    let oriented_source =
+        iris_core::geometry::OrientationTransform::from_exif_orientation(orientation)
+            .transformed_dimensions(raw_w, raw_h);
+    if expected_source.is_some_and(|known| known != oriented_source) {
+        return None;
+    }
+    let img = image::DynamicImage::from_decoder(decoder).ok()?;
+    let img = if orientation != 1 {
+        super::apply_exif_orientation(img, orientation)
+    } else {
+        img
+    };
+    let (ow, oh) = (img.width(), img.height());
+    let long = ow.max(oh);
+    let scaled = if long > max_edge {
+        img.resize(max_edge, max_edge, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let mut surface = photo_from_rgba(scaled.into_rgba8())?;
+    if let Some(inner) = Arc::get_mut(&mut surface) {
+        inner.pixels.source = oriented_source;
+    }
+    Some(surface)
+}
+
 pub(crate) enum PhotoAllocError {
     /// Global resident surface budget is temporarily full; caller keeps untouched RGBA pixels.
     BudgetExhausted(image::RgbaImage),

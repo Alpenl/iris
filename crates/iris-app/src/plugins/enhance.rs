@@ -90,6 +90,7 @@ impl AnnotationJobState {
             .may_share_current_identity()
             .then(|| player.current_media_uri())
             .flatten()
+            .filter(|uri| !uri.is_archive())
         else {
             return Ok(None);
         };

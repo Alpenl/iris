@@ -3,8 +3,11 @@ use std::time::Instant;
 
 use iris_api::v2::ErrorCode;
 
-use super::{Connection, Headers, RawRequest, ReceiveError, Response, io_error, unique_header};
-use iris_base::net::http_client::{ChunkedReader, HttpBody, parse_decimal_u64};
+use super::{
+    Connection, Headers, RawRequest, ReceiveError, Response, io_error,
+    parse_content_length_headers, unique_strict_header,
+};
+use iris_base::net::http_client::{ChunkedReader, HttpBody};
 
 fn allows_keep_alive(version: Option<u8>, headers: &Headers) -> bool {
     if version != Some(1) {
@@ -32,26 +35,30 @@ pub(super) fn receive(
         jar.receive(&request.url, &headers)
             .map_err(ReceiveError::Error)?;
     }
-    let content_len = unique_header(&headers, "content-length")
-        .map_err(ReceiveError::Error)?
-        .map(|v| parse_decimal_u64(v).ok_or(ErrorCode::InvalidArgument))
-        .transpose()
-        .map_err(ReceiveError::Error)?;
-    let transfer = unique_header(&headers, "transfer-encoding").map_err(ReceiveError::Error)?;
-    if transfer.is_some() && content_len.is_some() {
+    // RFC 9110 §9.3.2 / RFC 9112 §6.3: HEAD, 204, and 304 responses never carry
+    // a message body regardless of Content-Length or Transfer-Encoding headers.
+    let header_only = request.method == "HEAD" || matches!(status, 204 | 304);
+    let (content_len, had_duplicate_cl) =
+        parse_content_length_headers(&headers).map_err(ReceiveError::Error)?;
+    let transfer =
+        unique_strict_header(&headers, "transfer-encoding").map_err(ReceiveError::Error)?;
+    let te_and_cl = transfer.is_some() && content_len.is_some();
+    if te_and_cl && !header_only {
+        log::warn!("raw http invalid argument: reason=te_and_cl_conflict status={status}");
         return Err(ReceiveError::Error(ErrorCode::InvalidArgument));
     }
     if transfer.is_some_and(|v| !v.eq_ignore_ascii_case("chunked")) {
         return Err(ReceiveError::Error(ErrorCode::Unsupported));
     }
-    let keep_alive_meta = if allows_keep_alive(version, &headers) {
+    // Never recycle a socket after ambiguous TE+CL on a header-only response or
+    // duplicate Content-Length headers, eliminating any keep-alive desync risk.
+    let keep_alive_meta = if !te_and_cl && !had_duplicate_cl && allows_keep_alive(version, &headers)
+    {
         connection.pool_meta.take()
     } else {
         None
     };
-    let empty_body = request.method == "HEAD"
-        || matches!(status, 204 | 304)
-        || (transfer.is_none() && content_len == Some(0));
+    let empty_body = header_only || (transfer.is_none() && content_len == Some(0));
     if empty_body {
         if let Some(meta) = keep_alive_meta
             && prefix.is_empty()
@@ -145,16 +152,27 @@ fn head(
         let end = scan + at + 4;
         let mut slots = [httparse::EMPTY_HEADER; 128];
         let mut response = httparse::Response::new(&mut slots);
-        if !response
-            .parse(&raw[start..end])
-            .map_err(|_| ReceiveError::Error(ErrorCode::InvalidArgument))?
-            .is_complete()
-        {
+        let parsed = response.parse(&raw[start..end]).map_err(|err| {
+            let reason = match err {
+                httparse::Error::HeaderName => "httparse_header_name",
+                httparse::Error::HeaderValue => "httparse_header_value",
+                httparse::Error::NewLine => "httparse_new_line",
+                httparse::Error::Status => "httparse_status",
+                httparse::Error::Token => "httparse_token",
+                httparse::Error::TooManyHeaders => "httparse_too_many_headers",
+                httparse::Error::Version => "httparse_version",
+            };
+            log::warn!("raw http invalid argument: reason={reason}");
+            ReceiveError::Error(ErrorCode::InvalidArgument)
+        })?;
+        if !parsed.is_complete() {
+            log::warn!("raw http invalid argument: reason=httparse_incomplete");
             return Err(ReceiveError::Error(ErrorCode::InvalidArgument));
         }
-        let status = response
-            .code
-            .ok_or(ReceiveError::Error(ErrorCode::InvalidArgument))?;
+        let status = response.code.ok_or_else(|| {
+            log::warn!("raw http invalid argument: reason=missing_status_code");
+            ReceiveError::Error(ErrorCode::InvalidArgument)
+        })?;
         if (100..200).contains(&status) {
             informational += 1;
             if status == 101 || informational > 8 {
@@ -165,6 +183,7 @@ fn head(
             continue;
         }
         if !(200..=599).contains(&status) {
+            log::warn!("raw http invalid argument: reason=invalid_status_code status={status}");
             return Err(ReceiveError::Error(ErrorCode::InvalidArgument));
         }
         let mut headers = Vec::with_capacity(response.headers.len());
@@ -174,6 +193,9 @@ fn head(
                 .iter()
                 .any(|&b| b == 0x7f || (b < 0x20 && b != b'\t'))
             {
+                log::warn!(
+                    "raw http invalid argument: reason=invalid_control_byte status={status}"
+                );
                 return Err(ReceiveError::Error(ErrorCode::InvalidArgument));
             }
             let value: String = header.value.iter().map(|&b| char::from(b)).collect();

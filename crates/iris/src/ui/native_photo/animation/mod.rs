@@ -33,6 +33,33 @@ struct Next {
 }
 
 impl Stream {
+    fn open_bytes(bytes: Arc<[u8]>, photo: &Photo, scope: &DecodeScope) -> Option<Next> {
+        let size = photo.size?;
+        if !scope.live()
+            || photo
+                .colour
+                .is_some_and(|c| c.primaries != "bt.709" || c.gamma != Some("srgb"))
+        {
+            return None;
+        }
+        let memory = PhotoCharge::workspace(decode::workspace(size, bytes.len() as u64)?)?;
+        let stream = Self {
+            frames: decode::Frames::new(bytes, size)?,
+            orientation: photo.exif_orientation.unwrap_or(1),
+            _memory: memory,
+            #[cfg(windows)]
+            source_id: Arc::new(()),
+        };
+        if stream.frames.has_profile() && photo.colour.is_none() {
+            return None;
+        }
+        let (rgba, hold, stream) = stream.decode_next(scope)?;
+        let PublishOutcome::Ready(first) = stream.publish_rgba(rgba, hold) else {
+            return None;
+        };
+        scope.live().then_some(first)
+    }
+
     fn open(prepared: &Prepared, photo: &Photo, scope: &DecodeScope) -> Option<Next> {
         let size = photo.size?;
         let path = prepared.target()?;
@@ -137,15 +164,21 @@ pub(in crate::ui) struct Decoded {
 impl PhotoRequest {
     pub(in crate::ui) async fn decode_open(self, prepared: &Prepared) -> Option<Decoded> {
         let preview = prepared
-            .target()
-            .is_some_and(iris_core::photo::is_preview_format);
+            .target_uri()
+            .as_ref()
+            .is_some_and(super::uri_is_preview_format);
         if !preview && let Some(photo) = prepared.animation_candidate() {
             let _guard = self.scope.lock.lock().await;
-            if let Some(next) = Stream::open(prepared, photo, &self.scope) {
+            let next = if let Some(bytes) = prepared.archive_photo_bytes() {
+                Stream::open_bytes(Arc::clone(bytes), photo, &self.scope)
+            } else {
+                Stream::open(prepared, photo, &self.scope)
+            };
+            if let Some(next) = next {
                 return Some(Decoded {
                     frame: Frame {
-                        path: prepared.target()?.to_owned(),
-                        version: photo.version()?.clone(),
+                        uri: prepared.target_uri()?,
+                        version: photo.version().cloned(),
                         pixels: next.pixels,
                         animated: true,
                     },
@@ -432,8 +465,8 @@ mod tests {
         let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/preview/plain.jxl");
         let frame = Frame {
-            path: std::path::PathBuf::from("anim.gif"),
-            version: FileVersion::read(&sample).unwrap(),
+            uri: iris_core::media_uri::MediaUri::Local(std::path::PathBuf::from("anim.gif")),
+            version: FileVersion::read(&sample),
             pixels: platform::photo_from_rgba(image::RgbaImage::new(1, 1)).unwrap(),
             animated: true,
         };

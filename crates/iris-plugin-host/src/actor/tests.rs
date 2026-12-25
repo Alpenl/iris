@@ -282,6 +282,7 @@ fn operation_cancel_preserves_slots_and_discards_undelivered_handles() {
         .unwrap(),
     );
     let mut bridge = Bridge {
+        queue_revision: None,
         shared: shared.clone(),
         io: IoPool::new().unwrap(),
         generation: Generation::default(),
@@ -357,6 +358,7 @@ fn cancelled_submission_rolls_back_task_slot_and_operation_handle() {
     let request_cancel = HttpCancel::default();
     request_cancel.cancel();
     let mut bridge = Bridge {
+        queue_revision: None,
         shared: shared.clone(),
         io: IoPool::new().unwrap(),
         generation: Generation::default(),
@@ -426,6 +428,7 @@ fn cancelled_during_prepare_and_failed_dispatch_never_underflow_outstanding() {
         .unwrap(),
     );
     let mut bridge1 = Bridge {
+        queue_revision: None,
         shared: shared1.clone(),
         io: IoPool::new().unwrap(),
         generation: Generation::default(),
@@ -457,6 +460,7 @@ fn cancelled_during_prepare_and_failed_dispatch_never_underflow_outstanding() {
         .unwrap(),
     );
     let mut bridge2 = Bridge {
+        queue_revision: None,
         shared: shared2.clone(),
         io: IoPool::new().unwrap(),
         generation: Generation::default(),
@@ -534,6 +538,7 @@ fn revoked_request_cannot_overwrite_a_component_projection_before_or_after_queue
     };
     let project = |cancel: &HttpCancel| {
         let message = Message::Event {
+            queue_revision: None,
             bytes: Vec::new(),
             component: None,
             preset_activation: false,

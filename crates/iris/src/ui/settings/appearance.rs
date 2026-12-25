@@ -457,6 +457,36 @@ fn render_layout_overlays_page(
             t,
         ))
         .child(setting_row(
+            s_str::open_window_size_title(loc),
+            s_str::open_window_size_hint(loc),
+            segmented(
+                "set-open-window-size",
+                &s_str::open_window_size_options(loc),
+                s.open_window_size,
+                t,
+                model,
+                |this, val, _, cx| {
+                    let wb = this.app.set_open_window_size(val);
+                    this.apply_workbench_changes(wb, None, cx);
+                },
+            ),
+            t,
+        ))
+        .child(setting_row(
+            s_str::music_fit_window_title(loc),
+            s_str::music_fit_window_hint(loc),
+            toggle(
+                "set-music-fit-window",
+                s.music_fit_window,
+                t,
+                None,
+                model_listener(model, |this, next: &bool, w, cx| {
+                    this.set_music_fit_window_pref(*next, Some(w), cx);
+                }),
+            ),
+            t,
+        ))
+        .child(setting_row(
             s_str::sidebar_side_title(loc),
             s_str::sidebar_side_hint(loc),
             segmented(

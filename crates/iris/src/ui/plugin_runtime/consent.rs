@@ -503,9 +503,10 @@ pub(in crate::ui) fn render_host_consent(
     let busy = m.plugins().is_consent_busy(consent_id);
     let loc = m.ui_locale();
     let submitting = loc.pick("正在提交…", "Submitting…");
-    // Authorization uses native colors, unaffected by a plugin's selected theme.
+    // Authorization uses native colors and built-in fonts, unaffected by plugin themes/fonts.
     let t = ThemeTokens::resolve_scaled("graphite", None, m.settings().ui_size);
-    let mono_font = ThemeFonts::of(cx).mono;
+    let builtin_fonts = ThemeFonts::builtin();
+    let mono_font = builtin_fonts.mono;
     let body_ctx = ConsentBodyCtx {
         model,
         shell: m,
@@ -527,27 +528,32 @@ pub(in crate::ui) fn render_host_consent(
         Rc::new(|this, window, cx| this.approve_host_consent(window, cx));
     let viewport = window.viewport_size();
     let scrim_top = f32::from(m.modal_scrim_top(ThemeTokens::of(cx)));
-    Some(modal_shell(
-        model,
-        ModalShellSpec::dialog(
-            "host-plugin-consent",
-            title,
-            (f32::from(viewport.width) - 24.).clamp(0., 620.),
-            (f32::from(viewport.height) - scrim_top - 24.).clamp(0., 620.),
-            loc.pick("取消", "Cancel"),
-            if busy {
-                submitting
-            } else {
-                loc.pick("确认授权", "Approve")
-            },
-            body.into_any_element(),
-            cancel,
-            submit,
-        )
-        .with_submit_busy(busy),
-        t,
-        cx,
-    ))
+    Some(
+        div()
+            .font_family(builtin_fonts.ui)
+            .child(modal_shell(
+                model,
+                ModalShellSpec::dialog(
+                    "host-plugin-consent",
+                    title,
+                    (f32::from(viewport.width) - 24.).clamp(0., 620.),
+                    (f32::from(viewport.height) - scrim_top - 24.).clamp(0., 620.),
+                    loc.pick("取消", "Cancel"),
+                    if busy {
+                        submitting
+                    } else {
+                        loc.pick("确认授权", "Approve")
+                    },
+                    body.into_any_element(),
+                    cancel,
+                    submit,
+                )
+                .with_submit_busy(busy),
+                t,
+                cx,
+            ))
+            .into_any_element(),
+    )
 }
 
 fn format_ports(loc: UiLocale, ports: &[u16]) -> String {

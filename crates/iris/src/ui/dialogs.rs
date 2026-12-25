@@ -2,15 +2,19 @@
 //! `InstallGithubPlugin`, and `ConfirmUninstallPlugin`) built on `kit::modal` and `kit::text_field`,
 //! plus Tab field cycling across plugin modals.
 
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, Pixels, Rgba, SharedString,
-    Styled, Window, div, px,
+    Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_core::locale::UiLocale;
 use iris_core::player::{format_time, parse_jump_timestamp};
+use iris_core::portable_import::{
+    PortableImportCandidate, PortableImportDecision, record_portable_import_decision_in,
+};
 use iris_core::preset::PresetCaptureScope;
 use iris_core::store::{AnnotationEdit, ColorLabel, TimeMarker};
 
@@ -20,9 +24,14 @@ use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
 use super::kit::text_field::{
     FormEnterCallback, TextFieldKind, TextFieldSpec, TextInputState, render_text_field,
 };
+use super::kit::{badge_pill, ellipsis_text, hstack};
 use super::plugin_runtime::annotations::{COLOR_LABELS, color_label_opt_name};
-use super::state::{AppearanceView, BuiltinDialog, SettingsTab, dialog_keys, settings_keys};
+use super::state::{
+    AppearanceView, BuiltinDialog, PortableImportPromptMode, SettingsTab, dialog_keys,
+    settings_keys,
+};
 use super::strings::presets as p_str;
+use super::strings::settings::backup as s_bk;
 use super::views::model_listener;
 use super::window_manager::WindowManager;
 use crate::theme::{ThemeFonts, ThemeTokens};
@@ -120,7 +129,8 @@ impl WindowShell {
                 self.set_form_value(dialog_keys::GITHUB_PLUGIN_SPEC, "");
                 Some(dialog_keys::GITHUB_PLUGIN_SPEC)
             }
-            BuiltinDialog::ConfirmUninstallPlugin { .. } => None,
+            BuiltinDialog::ConfirmUninstallPlugin { .. }
+            | BuiltinDialog::PortableConfigImport { .. } => None,
             BuiltinDialog::SavePreset { .. } => {
                 self.set_form_value(dialog_keys::PRESET_NAME, "");
                 self.set_form_value(dialog_keys::PRESET_DESC, "");
@@ -160,12 +170,32 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    fn close_builtin_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn record_portable_startup_declined(&self, target_dir: &Path) {
+        if let Err(err) =
+            record_portable_import_decision_in(target_dir, PortableImportDecision::Declined)
+        {
+            log::warn!("recording portable startup decline failed: {err}");
+        }
+    }
+
+    fn dismiss_builtin_dialog_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlays.close_dialog(&mut self.text_inputs) {
             self.reconcile_input_focus(window, cx);
             self.touch_dock_if_visible(cx);
             self.notify_ui(cx);
         }
+    }
+
+    fn close_builtin_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(BuiltinDialog::PortableConfigImport {
+            mode: PortableImportPromptMode::Startup,
+            candidate,
+        }) = &self.overlays.dialog
+        {
+            let target_dir = candidate.target_dir.clone();
+            self.record_portable_startup_declined(&target_dir);
+        }
+        self.dismiss_builtin_dialog_only(window, cx);
     }
 
     pub(super) fn cycle_form_field(
@@ -352,7 +382,7 @@ impl WindowShell {
                     return;
                 };
                 self.close_builtin_dialog(w, cx);
-                let out = self.app.playback_mut().seek_absolute(target);
+                let out = self.app.seek_absolute(target);
                 let ok = out.error.is_none();
                 self.apply_playback_action(out, cx);
                 if ok {
@@ -470,6 +500,56 @@ impl WindowShell {
                             p_str::save_preset_failed_error(loc)
                         };
                         self.overlays.dialog_error = Some(msg.into());
+                        self.notify_ui(cx);
+                    }
+                }
+            }
+            BuiltinDialog::PortableConfigImport { candidate, .. } => {
+                let was_privacy = self.settings().privacy_mode;
+                match self.app.import_portable_profile_from(
+                    &candidate.source_dir,
+                    &candidate.target_dir,
+                    Instant::now(),
+                ) {
+                    Ok((outcome, plugin_out)) => {
+                        self.overlays.recording_shortcut = None;
+                        self.overlays.shortcut_conflict = None;
+                        settings_keys::clear_font_drafts(&mut self.text_inputs);
+                        self.dismiss_builtin_dialog_only(w, cx);
+                        self.apply_privacy_transition(was_privacy, cx);
+                        if !was_privacy && self.settings().privacy_mode {
+                            crate::platform::clear_os_recent_documents();
+                        }
+                        self.apply_workbench_changes(outcome.workbench, Some(w), cx);
+                        self.apply_plugin_outcome(plugin_out, Some(w), cx);
+                        self.reconcile_plugin_presets(Some(w), cx);
+                        if outcome.store_changed {
+                            self.sync_favorite_scan_handle();
+                            self.clear_history_previews(cx);
+                        }
+                        self.refresh_portable_import_probe();
+                        let wid = self.window_id;
+                        let sync_stores = outcome.bookmarks_changed || outcome.store_changed;
+                        let sync_folder_skips = outcome.folder_skips_changed;
+                        cx.defer(move |cx| {
+                            if sync_stores {
+                                WindowManager::broadcast_store_sync(wid, cx);
+                            }
+                            if sync_folder_skips {
+                                WindowManager::broadcast_folder_skip(wid, cx);
+                            }
+                        });
+                        let active_loc = self.ui_locale();
+                        self.show_toast(
+                            s_bk::portable_import_success_toast(active_loc, &outcome.report),
+                            cx,
+                        );
+                        self.notify_ui(cx);
+                    }
+                    Err(err) => {
+                        log::warn!("portable config import failed: {err}");
+                        self.overlays.dialog_error =
+                            Some(s_bk::portable_import_error_message(loc, &err).into());
                         self.notify_ui(cx);
                     }
                 }
@@ -958,6 +1038,104 @@ impl DialogCx<'_> {
             content,
         )
     }
+
+    fn portable_config_import(
+        &self,
+        mode: PortableImportPromptMode,
+        candidate: &PortableImportCandidate,
+    ) -> (&'static str, &'static str, &'static str, AnyElement) {
+        let (loc, t) = (self.loc, self.t);
+        let mono = ThemeFonts::of(self.cx).mono;
+        let is_startup = mode == PortableImportPromptMode::Startup;
+        let warn_overwrite = !is_startup && candidate.target_has_existing_data;
+        let lead = if is_startup {
+            s_bk::portable_import_startup_lead(loc)
+        } else {
+            s_bk::portable_import_manual_lead(loc)
+        };
+        let badges =
+            hstack(6.)
+                .w_full()
+                .flex_wrap()
+                .children(candidate.available_files.iter().map(|&file| {
+                    badge_pill(
+                        s_bk::portable_profile_file_label(loc, file),
+                        false,
+                        t,
+                        self.cx,
+                    )
+                }));
+        let content = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(note(lead, t.text_md, t.text))
+            .child(note(
+                s_bk::portable_import_items_label(loc),
+                t.text_xs,
+                t.text_dim,
+            ))
+            .child(badges)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(note(
+                        s_bk::portable_import_source_label(loc),
+                        t.text_xs,
+                        t.text_dim,
+                    ))
+                    .child(
+                        hstack(0.).w_full().child(
+                            ellipsis_text(candidate.source_dir.display().to_string())
+                                .flex_1()
+                                .font_family(mono)
+                                .text_size(t.text_xs)
+                                .text_color(t.text_faint),
+                        ),
+                    ),
+            )
+            .when(warn_overwrite, |d| {
+                d.child(note(
+                    s_bk::portable_import_manual_overwrite_warning(loc),
+                    t.text_sm,
+                    t.danger,
+                ))
+            })
+            .child(note(
+                s_bk::portable_import_copy_safety_note(loc),
+                t.text_xs,
+                t.text_muted,
+            ))
+            .when(is_startup, |d| {
+                d.child(note(
+                    s_bk::portable_import_startup_later_hint(loc),
+                    t.text_xs,
+                    t.text_faint,
+                ))
+            })
+            .into_any_element();
+        let (title, cancel_label, submit_label) = match mode {
+            PortableImportPromptMode::Startup => (
+                s_bk::portable_import_startup_title(loc),
+                s_bk::portable_import_decline_fresh(loc),
+                s_bk::portable_import_submit_copy(loc),
+            ),
+            PortableImportPromptMode::SettingsManual => (
+                s_bk::portable_import_manual_title(loc),
+                loc.pick("取消", "Cancel"),
+                if candidate.target_has_existing_data {
+                    s_bk::portable_import_manual_overwrite_submit(loc)
+                } else {
+                    s_bk::portable_import_manual_submit(loc)
+                },
+            ),
+        };
+        (title, cancel_label, submit_label, content)
+    }
 }
 
 // Change only the requested field. Another checkbox may have been activated
@@ -1046,7 +1224,14 @@ pub(super) fn render_builtin_dialog(
         let st = m.playback_view().state();
         (st.time_pos, st.duration)
     };
-    let is_danger = matches!(dialog, BuiltinDialog::ConfirmUninstallPlugin { .. });
+    let is_danger = match &dialog {
+        BuiltinDialog::ConfirmUninstallPlugin { .. } => true,
+        BuiltinDialog::PortableConfigImport {
+            mode: PortableImportPromptMode::SettingsManual,
+            candidate,
+        } => candidate.target_has_existing_data,
+        _ => false,
+    };
     let scroll_key: SharedString = match &dialog {
         BuiltinDialog::OpenUrl => "open-url".into(),
         BuiltinDialog::JumpToTime => "jump-to-time".into(),
@@ -1057,29 +1242,55 @@ pub(super) fn render_builtin_dialog(
         }
         BuiltinDialog::SavePreset { .. } => "save-preset".into(),
         BuiltinDialog::EditPreset { id } => format!("edit-preset:{id}").into(),
+        BuiltinDialog::PortableConfigImport { mode, .. } => {
+            format!("portable-import:{mode:?}").into()
+        }
     };
     let cur_win_size = m.current_window_size_for_preset(Some(window));
-    let (title, submit_label, body) = match dialog {
-        BuiltinDialog::OpenUrl => dcx.open_url(),
+    let default_cancel = loc.pick("取消", "Cancel");
+    let (title, cancel_label, submit_label, body) = match dialog {
+        BuiltinDialog::OpenUrl => {
+            let (title, submit, body) = dcx.open_url();
+            (title, default_cancel, submit, body)
+        }
         BuiltinDialog::JumpToTime => {
-            dcx.jump_to_time(cur_pos, cur_dur, m.form_value(dialog_keys::JUMP_TIME))
+            let (title, submit, body) =
+                dcx.jump_to_time(cur_pos, cur_dur, m.form_value(dialog_keys::JUMP_TIME));
+            (title, default_cancel, submit, body)
         }
         BuiltinDialog::EditTimeMarker {
             id,
             position_ms,
             color,
             ..
-        } => dcx.edit_time_marker(id, position_ms, color),
+        } => {
+            let (title, submit, body) = dcx.edit_time_marker(id, position_ms, color);
+            (title, default_cancel, submit, body)
+        }
         BuiltinDialog::InstallGithubPlugin => {
-            dcx.install_github_plugin(m.form_value(dialog_keys::GITHUB_PLUGIN_SPEC))
+            let (title, submit, body) =
+                dcx.install_github_plugin(m.form_value(dialog_keys::GITHUB_PLUGIN_SPEC));
+            (title, default_cancel, submit, body)
         }
         BuiltinDialog::ConfirmUninstallPlugin {
             plugin_id,
             plugin_name,
             keep_data,
-        } => dcx.confirm_uninstall(plugin_id, plugin_name, keep_data),
-        BuiltinDialog::SavePreset { scope } => dcx.save_preset(scope, cur_win_size),
-        BuiltinDialog::EditPreset { .. } => dcx.edit_preset(),
+        } => {
+            let (title, submit, body) = dcx.confirm_uninstall(plugin_id, plugin_name, keep_data);
+            (title, default_cancel, submit, body)
+        }
+        BuiltinDialog::SavePreset { scope } => {
+            let (title, submit, body) = dcx.save_preset(scope, cur_win_size);
+            (title, default_cancel, submit, body)
+        }
+        BuiltinDialog::EditPreset { .. } => {
+            let (title, submit, body) = dcx.edit_preset();
+            (title, default_cancel, submit, body)
+        }
+        BuiltinDialog::PortableConfigImport { mode, candidate } => {
+            dcx.portable_config_import(mode, &candidate)
+        }
     };
 
     Some(modal_shell(
@@ -1089,7 +1300,7 @@ pub(super) fn render_builtin_dialog(
             title,
             modal_w,
             max_h,
-            loc.pick("取消", "Cancel"),
+            cancel_label,
             submit_label,
             body,
             cancel_cb,
@@ -1150,5 +1361,32 @@ mod tests {
             false
         ));
         assert!(matches!(dialog, BuiltinDialog::OpenUrl));
+    }
+
+    #[test]
+    fn portable_config_import_dialog_has_no_text_input_and_distinct_modes() {
+        use std::path::PathBuf;
+
+        use iris_core::portable_import::{PortableImportCandidate, PortableProfileFile};
+
+        use super::PortableImportPromptMode;
+
+        let candidate = PortableImportCandidate {
+            source_dir: PathBuf::from("/standard/Iris"),
+            target_dir: PathBuf::from("/usb/portable_data"),
+            available_files: vec![PortableProfileFile::Settings, PortableProfileFile::Keymap],
+            target_has_existing_data: false,
+        };
+        let startup = BuiltinDialog::PortableConfigImport {
+            mode: PortableImportPromptMode::Startup,
+            candidate: candidate.clone(),
+        };
+        let manual = BuiltinDialog::PortableConfigImport {
+            mode: PortableImportPromptMode::SettingsManual,
+            candidate,
+        };
+        assert!(!startup.has_input("url"));
+        assert!(!manual.has_input("url"));
+        assert_ne!(startup, manual);
     }
 }

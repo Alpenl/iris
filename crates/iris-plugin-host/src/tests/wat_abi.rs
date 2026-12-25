@@ -151,6 +151,7 @@ impl WatFixture {
                 win,
                 Generation::default(),
                 None,
+                Default::default(),
                 Arc::new(|_, _, _| Err(ErrorCode::Denied)),
             )
             .unwrap();

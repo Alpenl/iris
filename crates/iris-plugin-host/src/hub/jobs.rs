@@ -216,7 +216,13 @@ impl Worker {
         let Some(control) = state.control_mut() else {
             return;
         };
-        match control.attach_window(window, generation, snapshot, browser) {
+        match control.attach_window(
+            window,
+            generation,
+            snapshot,
+            inbox.queue_revision.clone(),
+            browser,
+        ) {
             Ok(()) => {
                 let access = control.window_access(window).ok();
                 let installation_id = control.installed().installation_id.clone();
@@ -447,6 +453,7 @@ impl Worker {
                     },
                     None,
                     false,
+                    None,
                     attachment,
                 );
             }

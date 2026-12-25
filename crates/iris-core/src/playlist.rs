@@ -268,7 +268,7 @@ fn format_m3u8_entry(
             }
             validate_stream_url(raw).ok()?.to_string()
         }
-        MediaUri::Plugin { .. } => return None,
+        MediaUri::Archive { .. } | MediaUri::Plugin { .. } => return None,
     };
     let title = sanitize_title(&item.title).or_else(|| sanitize_title(&item.uri.display_name()));
     Some((title, location))

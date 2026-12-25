@@ -66,7 +66,7 @@ impl DetachedBlob {
 pub(crate) trait HostCallbacks: Send {
     fn on_request(&mut self, cancel: Option<HttpCancel>);
     fn on_window(&mut self, window: Option<Id>);
-    fn on_event(&mut self, generation: Generation, read: Option<Id>);
+    fn on_event(&mut self, generation: Generation, read: Option<Id>, queue_revision: Option<u64>);
     fn submit(&mut self, task: Task, blobs: &BTreeMap<u64, Arc<Blob>>) -> Result<u64, ErrorCode>;
     fn close(&mut self, handle: u64) -> Result<(), ErrorCode>;
     fn reply(&mut self, request: u64, blob: Arc<Blob>, eof: bool) -> Result<usize, ErrorCode>;

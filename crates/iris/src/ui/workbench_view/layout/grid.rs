@@ -6,9 +6,8 @@ use gpui::{
     px,
 };
 use iris_api::{ImageBindSpec, SourceEntryKind, ViewBinding, ViewNode};
-use iris_app::CatalogPaginationError;
+use iris_app::{CatalogPaginationError, CatalogVisit, CatalogVisitEntry};
 use iris_core::locale::UiLocale;
-use iris_core::media_uri::MediaUri;
 
 use super::super::super::kit::vstack;
 use super::super::super::{IrisWindow, WindowShell};
@@ -43,10 +42,21 @@ fn collect_media_source_items(shell: &WindowShell) -> Vec<ItemBindContext> {
             source_installation_id: inst_map.get(src.plugin_id).cloned(),
             visit_id: None,
             entry_key: None,
-            thumbnail_uri: None,
             is_folder: true,
         })
         .collect()
+}
+
+fn catalog_item(visit: &CatalogVisit, row: &CatalogVisitEntry) -> ItemBindContext {
+    ItemBindContext {
+        item_name: row.entry.name.clone(),
+        source_plugin_id: Some(visit.plugin_id.clone()),
+        source_id: Some(visit.source_id.clone()),
+        source_installation_id: Some(visit.provider_installation_id.clone()),
+        visit_id: Some(visit.visit_id),
+        entry_key: Some(row.key.clone()),
+        is_folder: row.entry.kind == SourceEntryKind::Folder,
+    }
 }
 
 pub(super) struct ListSpec<'a> {
@@ -83,23 +93,7 @@ pub(super) fn render_list(
                 let entries: Vec<ItemBindContext> = visit
                     .entries
                     .iter()
-                    .map(|ve| {
-                        let thumb = ve.entry.thumbnail.as_ref().map(|_| MediaUri::Plugin {
-                            plugin_id: visit.plugin_id.clone(),
-                            source_id: visit.source_id.clone(),
-                            entry_id: ve.entry.id.clone(),
-                        });
-                        ItemBindContext {
-                            item_name: ve.entry.name.clone(),
-                            source_plugin_id: Some(visit.plugin_id.clone()),
-                            source_id: Some(visit.source_id.clone()),
-                            source_installation_id: Some(visit.provider_installation_id.clone()),
-                            visit_id: Some(visit.visit_id),
-                            entry_key: Some(ve.key.clone()),
-                            thumbnail_uri: thumb,
-                            is_folder: ve.entry.kind == SourceEntryKind::Folder,
-                        }
-                    })
+                    .map(|row| catalog_item(visit, row))
                     .collect();
                 let footer = build_visit_footer_state(visit);
                 (entries, loc, scroll, footer)
@@ -309,23 +303,7 @@ pub(super) fn render_grid(
             let (s, e) = grid_win.visible_range;
             let slice: Vec<ItemBindContext> = visit.entries[s..e]
                 .iter()
-                .map(|ve| {
-                    let thumb = ve.entry.thumbnail.as_ref().map(|_| MediaUri::Plugin {
-                        plugin_id: visit.plugin_id.clone(),
-                        source_id: visit.source_id.clone(),
-                        entry_id: ve.entry.id.clone(),
-                    });
-                    ItemBindContext {
-                        item_name: ve.entry.name.clone(),
-                        source_plugin_id: Some(visit.plugin_id.clone()),
-                        source_id: Some(visit.source_id.clone()),
-                        source_installation_id: Some(visit.provider_installation_id.clone()),
-                        visit_id: Some(visit.visit_id),
-                        entry_key: Some(ve.key.clone()),
-                        thumbnail_uri: thumb,
-                        is_folder: ve.entry.kind == SourceEntryKind::Folder,
-                    }
-                })
+                .map(|row| catalog_item(visit, row))
                 .collect();
             (
                 grid_win.metrics.columns.max(1) as usize,
@@ -383,12 +361,15 @@ pub(super) fn render_grid(
                     .into_any_element(),
             );
         }
+        let dir = ctx.rctx.layout_direction;
+        let cells = super::super::bidi::mirror_horizontal_items(dir, cells);
         row_elements.push(
             div()
                 .w_full()
                 .flex_none()
                 .flex()
                 .flex_row()
+                .when(dir.is_rtl(), |r| r.justify_end())
                 .gap(px(safe_gap))
                 .children(cells)
                 .into_any_element(),

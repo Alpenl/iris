@@ -6,10 +6,11 @@ use std::time::Instant;
 
 use gpui::{Context, Keystroke, Modifiers, PathPromptOptions, Window};
 use iris_app::{
-    HOLD_RIGHT_SPEED_BOOST_DELAY, HeldBoostKey, PlaybackActionOutcome, SpeedBoostCancelReason,
-    SpeedBoostInputOutcome,
+    HOLD_RIGHT_SPEED_BOOST_DELAY, HeldBoostKey, PendingSubtitle, PlaybackActionOutcome,
+    SpeedBoostCancelReason, SpeedBoostInputOutcome,
 };
 use iris_core::library::{self, Kind};
+use iris_core::player::SubtitleSlot;
 use iris_core::settings::OnEof;
 
 use super::WindowShell;
@@ -353,7 +354,7 @@ impl WindowShell {
 
     pub(super) fn frame_back(&mut self, _: &FrameBack, _: &mut Window, cx: &mut Context<Self>) {
         self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
-        let out = self.app.playback_mut().frame_step(false);
+        let out = self.app.frame_step(false);
         self.apply_playback_action(out, cx);
     }
 
@@ -364,7 +365,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
-        let out = self.app.playback_mut().frame_step(true);
+        let out = self.app.frame_step(true);
         self.apply_playback_action(out, cx);
     }
 
@@ -528,7 +529,7 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let out = self.app.playback_mut().seek_subtitle_cue(false);
+        let out = self.app.seek_subtitle_cue(false);
         self.apply_playback_action(out, cx);
     }
 
@@ -538,7 +539,7 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let out = self.app.playback_mut().seek_subtitle_cue(true);
+        let out = self.app.seek_subtitle_cue(true);
         self.apply_playback_action(out, cx);
     }
 
@@ -613,10 +614,51 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.prompt_load_subtitles(cx);
+        self.prompt_load_subtitles(SubtitleSlot::Primary, cx);
     }
 
-    pub(in crate::ui) fn prompt_load_subtitles(&mut self, cx: &mut Context<Self>) {
+    /// Loads at most the first subtitle file into `slot`, scrubbing OS recent-documents
+    /// lists in Privacy Mode, and reports how many extra files were ignored.
+    pub(in crate::ui) fn load_subtitles_in_slot(
+        &mut self,
+        paths: Vec<PathBuf>,
+        slot: SubtitleSlot,
+        cx: &mut Context<Self>,
+    ) {
+        let mut subs = paths.into_iter().filter(|p| library::is_subtitle(p));
+        let Some(first) = subs.next() else {
+            return;
+        };
+        if self.settings().privacy_mode {
+            crate::platform::clear_os_recent_documents();
+        }
+        let ignored = subs.count();
+        let pending = self.media_load_pending();
+        if self
+            .app
+            .playback_mut()
+            .enqueue_subtitles(vec![PendingSubtitle { path: first, slot }], pending)
+        {
+            self.flush_pending_subtitles_with_ignored(ignored, cx);
+        } else if ignored > 0 {
+            let loc = self.ui_locale();
+            let msg = match loc {
+                iris_core::locale::UiLocale::ZhHans => {
+                    format!("已排队 1 个字幕文件（忽略其余 {ignored} 个）")
+                }
+                iris_core::locale::UiLocale::En => {
+                    format!("Queued 1 subtitle file (ignored {ignored} extra)")
+                }
+            };
+            self.show_toast(msg, cx);
+        }
+    }
+
+    pub(in crate::ui) fn prompt_load_subtitles(
+        &mut self,
+        slot: SubtitleSlot,
+        cx: &mut Context<Self>,
+    ) {
         if self.has_active_modal() {
             return;
         }
@@ -634,8 +676,8 @@ impl WindowShell {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: true,
-            prompt: Some(loc.pick("加载外挂字幕", "Load External Subtitles").into()),
+            multiple: false,
+            prompt: Some(loc.pick("加载外挂字幕", "Load External Subtitle").into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
@@ -657,7 +699,7 @@ impl WindowShell {
                     );
                     return;
                 }
-                this.open_paths(subs, cx);
+                this.load_subtitles_in_slot(subs, slot, cx);
                 this.notify_ui(cx);
             });
         })
@@ -665,12 +707,12 @@ impl WindowShell {
     }
 
     pub(super) fn prev_chapter(&mut self, _: &PrevChapter, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.playback_mut().step_chapter(false);
+        let out = self.app.step_chapter(false);
         self.apply_playback_action(out, cx);
     }
 
     pub(super) fn next_chapter(&mut self, _: &NextChapter, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.playback_mut().step_chapter(true);
+        let out = self.app.step_chapter(true);
         self.apply_playback_action(out, cx);
     }
 

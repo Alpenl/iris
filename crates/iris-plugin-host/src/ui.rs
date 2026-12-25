@@ -20,6 +20,7 @@ use super::{
     hub::{Binding, Catalog, Client, Notice, PluginInfo, PluginStatus},
     package::ValidatedWorkbenchBundle,
     requests::BrowseTarget,
+    scope::GenerationExt,
     subtitle_transfer::{
         BeginSubtitleTranslationParams, SubtitlePluginIdentity, SubtitleTransferGrant,
     },
@@ -77,6 +78,18 @@ impl PollReport {
 
 type UiOverrides = Option<UiThemeSpec>;
 
+/// Active plugin theme paired with the owning installation identity and
+/// per-window reload generation so UI font registries isolate bundled font
+/// assets per `(plugin_id, installation_id, content_digest, generation, slot)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActivePluginTheme {
+    pub plugin_id: String,
+    pub installation_id: String,
+    pub content_digest: [u8; 32],
+    pub generation: u64,
+    pub spec: UiThemeSpec,
+}
+
 struct RegionUse {
     instance: Id,
     media: Id,
@@ -108,6 +121,8 @@ pub struct WindowSession {
     modal_order: u64,
     selected_theme: Option<String>,
     overrides: RefCell<Option<UiOverrides>>,
+    theme_generations: BTreeMap<String, (String, [u8; 32], usize, u64)>,
+    next_theme_generation: u64,
     active_stream: Mutex<Option<stream_gate::ActiveStream>>,
     enhance: enhance::EnhancementState,
 }
@@ -117,9 +132,9 @@ impl WindowSession {
         let catalog = client.catalog();
         let generation = client.generation();
         let subtitle_session_id = client.window_id();
-        Self {
+        let mut session = Self {
             client,
-            catalog,
+            catalog: catalog.clone(),
             catalog_synced: false,
             ready: BTreeSet::new(),
             panels: RefCell::default(),
@@ -134,9 +149,69 @@ impl WindowSession {
             modal_order: 0,
             selected_theme,
             overrides: RefCell::new(None),
+            theme_generations: BTreeMap::new(),
+            next_theme_generation: 1,
             active_stream: Mutex::new(None),
             enhance: enhance::EnhancementState::new(generation),
+        };
+        let _ = session.sync_theme_generations(&catalog);
+        session
+    }
+
+    fn sync_theme_generations(&mut self, catalog: &Catalog) -> bool {
+        let prev_selected = self
+            .selected_theme
+            .as_deref()
+            .and_then(|id| self.theme_generations.get(id).cloned());
+        let mut next = BTreeMap::new();
+        for info in &catalog.plugins {
+            if !self.is_info_available(info) {
+                continue;
+            }
+            let Some(installed) = info
+                .binding
+                .as_ref()
+                .filter(|b| b.is_live())
+                .map(|b| &b.installed)
+                .or(info.installed.as_ref())
+            else {
+                continue;
+            };
+            let binding_ptr = info
+                .binding
+                .as_ref()
+                .filter(|b| b.is_live())
+                .map_or(0usize, |b| Arc::as_ptr(b) as usize);
+            let generation = match self.theme_generations.get(&info.id) {
+                Some((prev_inst, prev_digest, prev_ptr, prev_gen))
+                    if *prev_inst == installed.installation_id
+                        && *prev_digest == installed.digest
+                        && *prev_ptr == binding_ptr =>
+                {
+                    *prev_gen
+                }
+                _ => {
+                    let g = self.next_theme_generation;
+                    self.next_theme_generation = self.next_theme_generation.saturating_add(1);
+                    g
+                }
+            };
+            next.insert(
+                info.id.clone(),
+                (
+                    installed.installation_id.clone(),
+                    installed.digest,
+                    binding_ptr,
+                    generation,
+                ),
+            );
         }
+        self.theme_generations = next;
+        let now_selected = self
+            .selected_theme
+            .as_deref()
+            .and_then(|id| self.theme_generations.get(id).cloned());
+        prev_selected != now_selected
     }
 
     pub fn is_connected(&self) -> bool {
@@ -161,6 +236,12 @@ impl WindowSession {
 
     pub fn window_id(&self) -> Id {
         self.client.window_id()
+    }
+
+    /// Pin positional queue actions to the revision when their originating
+    /// event was sent. The stamp stays on the host side of the Wasm boundary.
+    pub fn set_queue_revision(&self, revision: u64) {
+        self.client.set_queue_revision(revision);
     }
 
     pub fn generation(&self) -> Generation {
@@ -249,13 +330,7 @@ impl WindowSession {
             self.enhance.reset_for_media(self.generation());
             return Ok(());
         }
-        let old = self.generation();
-        let next_media = old.media.0.checked_add(1).ok_or(ErrorCode::QuotaExceeded)?;
-        let next = Generation {
-            media: Id(next_media),
-            seek: Id(0),
-            context: old.context,
-        };
+        let next = self.generation().next_media()?;
         if let Some(transfers) = self.client.subtitle_transfers() {
             transfers.on_media_changed(self.subtitle_session_id, next.media);
         }
@@ -582,8 +657,10 @@ impl WindowSession {
         folder: Option<String>,
         entry: &str,
         variant: Option<String>,
+        next_media: bool,
     ) -> Result<Id, ErrorCode> {
-        self.client.resolve(plugin, source, folder, entry, variant)
+        self.client
+            .resolve(plugin, source, folder, entry, variant, next_media)
     }
 
     pub fn resolve_url(&self, plugin: &str, url: &str) -> Result<Id, ErrorCode> {
@@ -752,6 +829,10 @@ impl WindowSession {
             }
             report.status_changed = true;
             report.dirty.sources = true;
+            if self.sync_theme_generations(&catalog) {
+                report.dirty.theme = true;
+            }
+            self.overrides.borrow_mut().take();
             self.catalog = catalog;
         }
         let current_generation = self.generation();
@@ -980,6 +1061,11 @@ impl WindowSession {
             .set_media_trigger(plugin, installation, digest, kind)
     }
 
+    /// Refresh the window's snapshot without sending an event to already active plugins.
+    pub fn update_snapshot(&self, snapshot: PlaybackSnapshot) -> Result<(), ErrorCode> {
+        self.client.update_snapshot(snapshot)
+    }
+
     pub fn broadcast(&self, event: &HostEvent<serde_json::Value>) -> PollReport {
         let mut report = PollReport::default();
         if let HostEvent::MediaOpened { snapshot, .. } | HostEvent::StateChanged { snapshot, .. } =
@@ -987,7 +1073,7 @@ impl WindowSession {
         {
             report
                 .notices
-                .extend(Self::sent(None, self.client.update_snapshot(snapshot.clone())).notices);
+                .extend(Self::sent(None, self.update_snapshot(snapshot.clone())).notices);
         }
         for info in &self.catalog.plugins {
             if let HostEvent::MediaOpened { snapshot, .. } = event
@@ -1036,7 +1122,6 @@ impl WindowSession {
             self.clear_active_stream_for_plugin(id);
         }
         let result = self
-            .client
             .update_snapshot(snapshot)
             .and_then(|_| self.client.set_enabled(id, enabled));
         Self::sent(Some(id), result)
@@ -1066,8 +1151,7 @@ impl WindowSession {
         let disabled: BTreeSet<String> = disabled.iter().cloned().collect();
         Self::sent(
             None,
-            self.client
-                .update_snapshot(snapshot)
+            self.update_snapshot(snapshot)
                 .and_then(|_| self.client.reload_with_disabled(disabled)),
         )
     }
@@ -1530,6 +1614,38 @@ impl WindowSession {
         };
         *self.overrides.borrow_mut() = Some(value.clone());
         value
+    }
+
+    /// Returns the active plugin theme paired with its owning installation identity
+    /// and reload generation for per-window scoped font isolation.
+    pub fn active_theme_with_identity(&self) -> Option<ActivePluginTheme> {
+        let selected_id = self.selected_theme.as_deref()?;
+        let info = self
+            .catalog
+            .plugins
+            .iter()
+            .find(|p| p.id == selected_id && self.is_info_available(p))?;
+        if !info.has_ui_theme_grant() {
+            return None;
+        }
+        let installed = info
+            .binding
+            .as_ref()
+            .filter(|b| b.is_live())
+            .map(|b| &b.installed)
+            .or(info.installed.as_ref())?;
+        let spec = self.active_theme()?;
+        let generation = self
+            .theme_generations
+            .get(selected_id)
+            .map_or(0, |(_, _, _, g)| *g);
+        Some(ActivePluginTheme {
+            plugin_id: selected_id.to_owned(),
+            installation_id: installed.installation_id.clone(),
+            content_digest: installed.digest,
+            generation,
+            spec,
+        })
     }
 }
 

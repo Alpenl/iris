@@ -535,6 +535,41 @@ fn missing_jpeg_end(r: &mut BufReader<File>, file_len: u64) -> bool {
     r.read_exact(scan).is_ok() && !scan.windows(2).any(|m| m == [0xff, 0xd9])
 }
 
+/// Reads orientation (`1..=8`, matching EXIF orientation semantics) from in-memory bytes
+/// using magic-byte sniffing first and an optional filename/extension hint as fallback.
+pub fn exif_orientation_bytes(bytes: &[u8], name_or_ext_hint: Option<&str>) -> u16 {
+    let Some(fmt) = detect_photo_format(bytes, name_or_ext_hint) else {
+        return 1;
+    };
+    let mut r = Cursor::new(bytes);
+    let mut h = Header::default();
+    match fmt {
+        PhotoFormat::Jpeg => {
+            let _ = containers::jpeg(&mut r, &mut h, ProbeGoal::OrientationOnly);
+        }
+        PhotoFormat::Gif | PhotoFormat::Bmp => return 1,
+        PhotoFormat::Png => {
+            let _ = containers::png(&mut r, &mut h, ProbeGoal::OrientationOnly);
+        }
+        PhotoFormat::Webp => {
+            let _ = containers::webp(&mut r, &mut h, ProbeGoal::OrientationOnly);
+        }
+        PhotoFormat::Tiff => {
+            let _ = exif::tiff(&mut r, &mut h, exif::Mode::Orientation);
+        }
+        PhotoFormat::Heif => {
+            let _ = heif::probe_with_len(
+                &mut r,
+                bytes.len() as u64,
+                &mut h,
+                ProbeGoal::OrientationOnly,
+            );
+            return source_transform_to_exif(h.mirror, h.rotate_cw);
+        }
+    }
+    h.exif_orientation.unwrap_or(1)
+}
+
 /// Probes a photo header from in-memory bytes (e.g. a Range fetch of a remote photo),
 /// using magic-byte sniffing first and an optional filename/extension hint as fallback.
 pub fn probe_bytes(bytes: &[u8], name_or_ext_hint: Option<&str>) -> Photo {
@@ -542,6 +577,44 @@ pub fn probe_bytes(bytes: &[u8], name_or_ext_hint: Option<&str>) -> Photo {
         return Photo::default();
     };
     finish_header(run_probe(&mut Cursor::new(bytes), fmt), fmt)
+}
+
+/// Rejects conclusive image damage on bounded in-memory bytes (e.g. archive photo entries)
+/// before committing a native photo open.
+pub fn probe_bytes_for_open(bytes: &[u8], name_or_ext_hint: Option<&str>) -> anyhow::Result<Photo> {
+    let signature = detect_photo_format(bytes, None);
+    if signature.is_none()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphabetic() || b.is_ascii_whitespace())
+    {
+        anyhow::bail!("empty or invalid image data");
+    }
+    let Some(fmt) = signature.or_else(|| detect_photo_format(&[], name_or_ext_hint)) else {
+        return Ok(Photo::default());
+    };
+    let still_avif = heif::still_avif_brand(bytes);
+    let mut cursor = Cursor::new(bytes);
+    let h = if fmt == PhotoFormat::Heif {
+        let mut h = Header::default();
+        let _ = heif::probe_with_len(&mut cursor, bytes.len() as u64, &mut h, ProbeGoal::Full);
+        h
+    } else {
+        run_probe(&mut cursor, fmt)
+    };
+    if h.jpeg_scan {
+        let pos = cursor.position() as usize;
+        let remaining = bytes.get(pos..).unwrap_or(&[]);
+        if remaining.len() <= 4096 && !remaining.windows(2).any(|m| m == [0xff, 0xd9]) {
+            anyhow::bail!("incomplete JPEG scan");
+        }
+    }
+    let primary_av1 = still_avif && h.primary_av1 && matches!(h.size, Some((1.., 1..)));
+    let mut photo = finish_header(h, fmt);
+    if primary_av1 {
+        photo.heif = Some(HeifKind::AvifStill);
+    }
+    Ok(photo)
 }
 
 #[cfg(test)]

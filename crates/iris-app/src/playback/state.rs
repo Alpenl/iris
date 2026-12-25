@@ -9,11 +9,13 @@ use anyhow::{Result, anyhow};
 use futures::channel::mpsc::UnboundedReceiver;
 use iris_core::library::{self, Kind};
 use iris_core::locale::UiLocale;
+use iris_core::media_uri::MediaUri;
 use iris_core::ownership::{
     AutomationOutcome, AutomationOwner, ControlledStateKey, SessionOwnership,
 };
 use iris_core::player::{
-    AudioDevice, Command, MediaStats, PlaybackState, Session, SessionUpdate, TrackKind,
+    AudioDevice, Command, MediaStats, PlaybackState, Session, SessionUpdate, SubtitleSlot,
+    TrackKind,
 };
 use iris_core::settings::{HoldSpeedBoostRate, MAX_SPEED, MIN_SPEED};
 
@@ -67,6 +69,9 @@ impl AutomationRequests {
 }
 
 pub struct AutomationContext<'a> {
+    // Actions and stream replies can arrive in the same plugin poll. Borrow the
+    // orchestrator's claim so each reply sees all accepted commands before it.
+    pub(crate) playback_claim: &'a mut PlaybackClaimState,
     ownership: &'a mut SessionOwnership,
     boost: &'a TemporarySpeedBoost,
     baseline: &'a mut Option<f64>,
@@ -161,44 +166,51 @@ pub(super) struct SpeedShortcutRamp {
     pub(super) target_speed: f64,
 }
 
+/// One external subtitle waiting for the current media load to settle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingSubtitle {
+    pub path: PathBuf,
+    pub slot: SubtitleSlot,
+}
+
 /// Subtitle selections follow the load generation that owns them, including across folder scans.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PendingSubtitles {
     generation: u64,
-    paths: Vec<PathBuf>,
+    entries: Vec<PendingSubtitle>,
 }
 
 impl PendingSubtitles {
-    pub fn add(&mut self, generation: u64, paths: Vec<PathBuf>) {
-        if self.generation == generation && !self.paths.is_empty() {
-            self.paths.extend(paths);
+    pub fn add(&mut self, generation: u64, entries: Vec<PendingSubtitle>) {
+        if self.generation == generation && !self.entries.is_empty() {
+            self.entries.extend(entries);
         } else {
             self.generation = generation;
-            self.paths = paths;
+            self.entries = entries;
         }
     }
 
-    pub fn take(&mut self, generation: u64) -> Vec<PathBuf> {
-        let paths = std::mem::take(&mut self.paths);
+    pub fn take(&mut self, generation: u64) -> Vec<PendingSubtitle> {
+        let entries = std::mem::take(&mut self.entries);
         if self.generation == generation {
-            paths
+            entries
         } else {
             Vec::new()
         }
     }
 
     pub fn advance(&mut self, from: u64, to: u64) {
-        if self.generation == from && !self.paths.is_empty() {
+        if self.generation == from && !self.entries.is_empty() {
             self.generation = to;
         }
     }
 
     pub fn clear(&mut self) {
-        self.paths.clear();
+        self.entries.clear();
     }
 
     pub fn is_empty(&self) -> bool {
-        self.paths.is_empty()
+        self.entries.is_empty()
     }
 }
 
@@ -230,10 +242,16 @@ pub const fn should_recover_after_gpu_reset(
     }
 }
 
+// A forward frame step temporarily makes mpv report pause=no. It must
+// neither take playback from a sibling nor invert a subsequent Play.
+const fn running(state: &PlaybackState) -> bool {
+    !state.paused && !state.ended && !state.seek_status.advancing_frame()
+}
+
 /// Pure predicate identifying active timed (`Video` / `Audio`) playback.
 /// Still photos, unloaded/opening media, paused items, and EOF-settled items return `false`.
 pub const fn is_actively_playing(kind: Option<Kind>, loaded: bool, state: &PlaybackState) -> bool {
-    matches!(kind, Some(Kind::Video | Kind::Audio)) && loaded && !state.paused && !state.ended
+    matches!(kind, Some(Kind::Video | Kind::Audio)) && loaded && running(state)
 }
 
 /// Pure target-state calculation for the platform display sleep preventer (`IOPMAssertion` / `SetThreadExecutionState`).
@@ -242,7 +260,7 @@ pub const fn should_prevent_display_sleep(
     loaded: bool,
     state: &PlaybackState,
 ) -> bool {
-    matches!(kind, Some(Kind::Video)) && loaded && !state.paused && !state.ended
+    matches!(kind, Some(Kind::Video)) && loaded && running(state)
 }
 
 /// Computes the target Now Playing metadata snapshot for `session`, or `None` when idle/photo/unloaded.
@@ -273,24 +291,104 @@ pub enum PlaybackClaimState {
     /// No pending explicit unpause or sibling yield suppression.
     #[default]
     Active,
-    /// An explicit unpause was sent while `paused || ended || awaiting_pause_ack`
-    /// remained true asynchronously, so a sibling yield before mpv's `Paused(false)`
-    /// ack must still send `SetPaused(true)`.
+    /// An explicit unpause is pending. A sibling yield before its reply and
+    /// matching observation must still send `SetPaused(true)`.
     UnpausePending,
     /// Timed playback or an in-flight timed media load was yielded to a sibling
-    /// window (or an in-flight unpause was superseded by an explicit pause).
+    /// window, or an explicit pause is awaiting acknowledgement.
     Yielded {
         /// Load generation of an in-flight timed prepare/open that must stay paused
         /// once opened/loaded.
         load_generation: Option<u64>,
-        /// `true` while a `SetPaused(true)` command is awaiting mpv's
-        /// `SessionEvent::Paused(true)` ack (suppresses stale `Paused(false)` /
-        /// `Loaded` bounce-backs).
+        /// Suppress stale unpause and load notifications until both the
+        /// latest pause command and its matching property are confirmed.
         awaiting_pause_ack: bool,
     },
 }
 
 impl PlaybackClaimState {
+    pub(super) const fn yielded_load_generation(self) -> Option<u64> {
+        match self {
+            Self::Yielded {
+                load_generation, ..
+            } => load_generation,
+            Self::Active | Self::UnpausePending => None,
+        }
+    }
+
+    pub(super) const fn is_awaiting_pause_ack(self) -> bool {
+        matches!(
+            self,
+            Self::Yielded {
+                awaiting_pause_ack: true,
+                ..
+            }
+        )
+    }
+
+    pub(super) const fn is_unpause_pending(self) -> bool {
+        matches!(self, Self::UnpausePending)
+    }
+
+    pub(crate) const fn is_effectively_paused(self, state: &PlaybackState) -> bool {
+        if self.is_unpause_pending() {
+            state.ended
+        } else {
+            self.is_awaiting_pause_ack() || !running(state)
+        }
+    }
+
+    pub(crate) fn toggle_command(self, state: &PlaybackState) -> (Command, bool) {
+        let target = !self.is_effectively_paused(state);
+        let command = if self.is_awaiting_pause_ack()
+            || self.is_unpause_pending()
+            || state.seek_status.advancing_frame()
+        {
+            Command::SetPaused(target)
+        } else {
+            Command::TogglePlayback
+        };
+        (command, target)
+    }
+
+    /// Apply a successful command immediately. An old session snapshot may still
+    /// precede both the command and the reply that replaces the playing stream.
+    pub(crate) fn record_pause_intent<S: SessionPort>(
+        &mut self,
+        session: &S,
+        paused: bool,
+    ) -> bool {
+        if !matches!(session.kind(), Some(Kind::Video | Kind::Audio)) || session.is_failed() {
+            *self = Self::Active;
+            return false;
+        }
+        let st = session.state();
+        *self = if paused {
+            let load_generation = self.yielded_load_generation();
+            let awaiting_pause_ack = st.pause_receipt.is_some()
+                || !st.paused
+                || self.is_unpause_pending()
+                || self.is_awaiting_pause_ack();
+            if awaiting_pause_ack || load_generation.is_some() {
+                Self::Yielded {
+                    load_generation,
+                    awaiting_pause_ack,
+                }
+            } else {
+                Self::Active
+            }
+        } else if st.pause_receipt.is_some()
+            || st.paused
+            || st.ended
+            || self.is_awaiting_pause_ack()
+        {
+            Self::UnpausePending
+        } else {
+            Self::Active
+        };
+        !paused
+    }
+
     /// Clears `awaiting_pause_ack` once mpv reports `Paused(true)` while preserving any
     /// `load_generation` yield mark for an in-flight or not-yet-loaded timed file.
     pub(super) fn acknowledge_pause(&mut self) {
@@ -318,9 +416,9 @@ pub(super) struct MediaLoadState {
     /// commit/stop so starting and cancelling a new load keeps `FolderPlayback` alive
     /// for the still-playing file.
     pub(super) committed_generation: u64,
-    pub(super) pending_path: Option<PathBuf>,
+    pub(super) pending_uri: Option<MediaUri>,
     /// Failed preparation is a navigation anchor, never the playing identity.
-    pub(super) failed_photo: Option<PathBuf>,
+    pub(super) failed_photo: Option<MediaUri>,
     pub(super) loading_visible: bool,
     pub(super) pending_photo_actual: bool,
 }
@@ -417,17 +515,6 @@ impl EofAdvanceGuard {
     }
 }
 
-/// Tracks post-seek position settlement so `records.tsv` flushes once after a
-/// discrete seek or scrub release without writing stale pre-seek timestamps or
-/// spamming disk during timeline drags.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum SeekProgressFlush {
-    #[default]
-    Idle,
-    AwaitingPosition,
-    Ready,
-}
-
 /// Single authoritative owner of playback session state, `load_generation` fencing,
 /// deferred external subtitles, stats and audio-device caches, track/volume OSD
 /// announcement flags, and Now Playing throttle state.
@@ -458,7 +545,8 @@ pub struct PlaybackOrchestrator<S = Session> {
     speed_before_automation: Option<f64>,
     requests: AutomationRequests,
     pub(super) playback_claim: PlaybackClaimState,
-    pub(super) seek_progress_flush: SeekProgressFlush,
+    /// A confirmed seek position is ready to persist on scrub release.
+    pub(super) seek_progress_ready: bool,
     pub(super) pending_screenshot_clipboard: BTreeMap<u64, bool>,
 }
 
@@ -517,7 +605,7 @@ impl<S> PlaybackOrchestrator<S> {
             speed_before_automation: None,
             requests: AutomationRequests::default(),
             playback_claim: PlaybackClaimState::Active,
-            seek_progress_flush: SeekProgressFlush::Idle,
+            seek_progress_ready: false,
             pending_screenshot_clipboard: BTreeMap::new(),
         }
     }
@@ -526,9 +614,7 @@ impl<S> PlaybackOrchestrator<S> {
     /// non-drag timeline release, window blur, file switch, or shutdown) while leaving
     /// an in-flight `AwaitingPosition` seek armed for its incoming post-seek timestamp.
     pub(crate) fn clear_ready_seek_progress_flush(&mut self) {
-        if self.seek_progress_flush == SeekProgressFlush::Ready {
-            self.seek_progress_flush = SeekProgressFlush::Idle;
-        }
+        self.seek_progress_ready = false;
     }
 
     pub fn set_privacy_mode(&mut self, enabled: bool) {
@@ -629,6 +715,7 @@ impl<S> PlaybackOrchestrator<S> {
         (
             &mut self.session,
             AutomationContext {
+                playback_claim: &mut self.playback_claim,
                 ownership: &mut self.ownership,
                 boost: &self.temp_speed_boost,
                 baseline: &mut self.speed_before_automation,
@@ -658,12 +745,23 @@ impl<S> PlaybackOrchestrator<S> {
         self.load.generation
     }
 
-    pub fn failed_photo(&self) -> Option<&Path> {
-        self.load.failed_photo.as_deref()
+    pub(crate) const fn committed_generation(&self) -> u64 {
+        self.load.committed_generation
     }
 
-    pub(crate) fn remember_failed_photo(&mut self, path: PathBuf) {
-        self.load.failed_photo = Some(path);
+    pub fn failed_photo(&self) -> Option<&Path> {
+        self.load
+            .failed_photo
+            .as_ref()
+            .and_then(MediaUri::as_local_path)
+    }
+
+    pub fn failed_photo_uri(&self) -> Option<&MediaUri> {
+        self.load.failed_photo.as_ref()
+    }
+
+    pub(crate) fn remember_failed_photo(&mut self, uri: MediaUri) {
+        self.load.failed_photo = Some(uri);
     }
 
     pub fn dismiss_failed_photo(&mut self) {
@@ -671,12 +769,24 @@ impl<S> PlaybackOrchestrator<S> {
     }
 
     pub fn pending_path(&self) -> Option<&Path> {
-        self.load.pending_path.as_deref()
+        self.load
+            .pending_uri
+            .as_ref()
+            .and_then(MediaUri::as_local_path)
+    }
+
+    pub fn pending_uri(&self) -> Option<&MediaUri> {
+        self.load.pending_uri.as_ref()
     }
 
     /// A superseded prepare must not borrow the newer target.
     pub fn pending_path_for(&self, generation: u64) -> Option<&Path> {
         self.pending_path()
+            .filter(|_| self.load.generation == generation)
+    }
+
+    pub fn pending_uri_for(&self, generation: u64) -> Option<&MediaUri> {
+        self.pending_uri()
             .filter(|_| self.load.generation == generation)
     }
 
@@ -722,29 +832,6 @@ impl<S> PlaybackOrchestrator<S> {
         }
     }
 
-    pub(super) const fn yielded_load_generation(&self) -> Option<u64> {
-        match self.playback_claim {
-            PlaybackClaimState::Yielded {
-                load_generation, ..
-            } => load_generation,
-            PlaybackClaimState::Active | PlaybackClaimState::UnpausePending => None,
-        }
-    }
-
-    pub(super) const fn is_awaiting_pause_ack(&self) -> bool {
-        matches!(
-            self.playback_claim,
-            PlaybackClaimState::Yielded {
-                awaiting_pause_ack: true,
-                ..
-            }
-        )
-    }
-
-    pub(super) const fn is_unpause_pending(&self) -> bool {
-        matches!(self.playback_claim, PlaybackClaimState::UnpausePending)
-    }
-
     pub(super) const fn is_yielded(&self) -> bool {
         match self.playback_claim {
             PlaybackClaimState::Yielded {
@@ -755,18 +842,6 @@ impl<S> PlaybackOrchestrator<S> {
                     || matches!(load_generation, Some(generation) if generation == self.load.generation)
             }
             PlaybackClaimState::Active | PlaybackClaimState::UnpausePending => false,
-        }
-    }
-
-    /// Canonical effective pause predicate combining observed `(paused, ended)`
-    /// with in-flight [`PlaybackClaimState`].
-    pub(super) const fn is_effectively_paused(&self, paused: bool, ended: bool) -> bool {
-        match self.playback_claim {
-            PlaybackClaimState::Active => paused || ended,
-            PlaybackClaimState::UnpausePending => ended,
-            PlaybackClaimState::Yielded {
-                awaiting_pause_ack, ..
-            } => paused || ended || awaiting_pause_ack,
         }
     }
 }
@@ -814,7 +889,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         if let Some((speed, staged)) = self.requests.held_speed.take() {
             self.speed_before_automation.get_or_insert(restore);
             match self.session.execute(Command::SetSpeed(speed)) {
-                Ok(()) => {
+                Ok(_) => {
                     self.ownership.commit_key_from(SPEED, &staged);
                     return Ok(());
                 }
@@ -916,17 +991,30 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         updated
     }
 
-    /// Only repeated local photo turns contend with an earlier still decode.
+    fn uri_is_photo(uri: &MediaUri) -> bool {
+        match uri {
+            MediaUri::Local(path) => library::kind_of(path) == Some(Kind::Photo),
+            MediaUri::Archive { entry, .. } => {
+                library::kind_of(Path::new(entry)) == Some(Kind::Photo)
+            }
+            MediaUri::HttpUrl(_) | MediaUri::Plugin { .. } => false,
+        }
+    }
+
+    /// Only repeated local or archive photo turns contend with an earlier still decode.
     /// The first turn, other media and remote opens stay immediate.
-    pub fn should_coalesce_photo_open(&self, target: &Path) -> bool {
+    pub fn should_coalesce_photo_uri(&self, target: &MediaUri) -> bool {
         let view = self.view();
         view.kind() == Some(Kind::Photo)
-            && view.current().is_some()
-            && (view.photo_decode_pending()
-                || self
-                    .pending_path()
-                    .is_some_and(|p| library::kind_of(p) == Some(Kind::Photo)))
-            && library::kind_of(target) == Some(Kind::Photo)
+            && view
+                .current_media_uri()
+                .is_some_and(|u| u.as_local_path().is_some() || u.is_archive())
+            && (view.photo_decode_pending() || self.pending_uri().is_some_and(Self::uri_is_photo))
+            && Self::uri_is_photo(target)
+    }
+
+    pub fn should_coalesce_photo_open(&self, target: &Path) -> bool {
+        self.should_coalesce_photo_uri(&MediaUri::Local(target.to_path_buf()))
     }
 
     /// Target state for the platform display sleep preventer.
@@ -979,14 +1067,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         if media_load_pending || !self.is_timed_media() || self.is_yielded() {
             return false;
         }
-        let st = self.session.state();
-        !st.paused && !st.ended
-    }
-
-    /// Canonical effective pause state for the live session snapshot.
-    pub(super) fn session_effectively_paused(&self) -> bool {
-        let st = self.session.state();
-        self.is_effectively_paused(st.paused, st.ended)
+        running(self.session.state())
     }
 
     /// Returns `true` when this window currently holds a non-yielded active, opening-unpaused,
@@ -995,8 +1076,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         if !self.is_timed_media() || self.is_yielded() {
             return false;
         }
-        let st = self.session.state();
-        (!st.paused && !st.ended) || self.is_unpause_pending()
+        running(self.session.state()) || self.playback_claim.is_unpause_pending()
     }
 
     /// Concise media badge string (`LIVE · 1920×1080 · 硬解 videotoolbox`, colour profile, or `音频`).
@@ -1040,6 +1120,29 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             }
         }
         (!out.is_empty()).then_some(out)
+    }
+
+    /// Transitions playback cleanly back to idle/welcome state (cancelling in-flight loads,
+    /// clearing failed-photo anchors, subtitles, speed boosts, and ownership before calling
+    /// [`SessionPort::stop`]).
+    pub fn stop_to_idle(&mut self) -> Result<()> {
+        self.load.generation = self.load.generation.wrapping_add(1);
+        self.load.committed_generation = self.load.generation;
+        self.load.pending_uri = None;
+        self.load.failed_photo = None;
+        self.load.loading_visible = false;
+        self.load.pending_photo_actual = false;
+        self.pending_subtitles.clear();
+        self.cached_stats = None;
+        self.deferred_osd.clear();
+        self.speed_ramp = None;
+        self.temp_speed_boost.reset_idle();
+        self.eof_advance_guard.reset();
+        self.folder_playback = None;
+        self.seek_progress_ready = false;
+        self.playback_claim = PlaybackClaimState::Active;
+        self.reset_media_ownership();
+        self.session.stop()
     }
 
     /// Shuts down the owned playback session (MUST be called only after `VideoSurface` is dropped).

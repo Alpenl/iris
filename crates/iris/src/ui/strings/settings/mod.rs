@@ -10,8 +10,8 @@ pub(in crate::ui) use system::*;
 
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::settings::{
-    DockStyle, FitWindowToVideoPreference, OsdAnchor, Side, SidebarRowDensity, TimelineVisibility,
-    WindowFrame,
+    DockStyle, FitWindowToVideoPreference, OpenWindowSize, OsdAnchor, Side, SidebarRowDensity,
+    TimelineVisibility, WindowFrame,
 };
 
 use crate::ui::state::{
@@ -146,7 +146,7 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         sub_view: Some(SettingsSubView::General(GeneralView::DataBackup)),
         title_zh: "配置目录、便携模式、日志与历史清理",
         title_en: "Config Folder, Portable Mode, Logs & History Cleanup",
-        keywords: "配置 便携 便携版 便携模式 u盘 日志 清除 清理 失效 最近 进度 portable usb data log recent progress history prune missing",
+        keywords: "配置 便携 便携版 便携模式 继承 导入 默认目录 portable_data u盘 日志 清除 清理 失效 最近 进度 portable usb import standard default data log recent progress history prune missing",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
@@ -192,6 +192,20 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         title_zh: "窗口贴合视频比例（去黑边与等比缩放）",
         title_en: "Fit Window to Video Aspect Ratio",
         keywords: "贴合 窗口 比例 黑边 缩放 fit window video aspect ratio lock resize letterbox borderless",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Appearance,
+        sub_view: Some(SettingsSubView::Appearance(AppearanceView::LayoutOverlays)),
+        title_zh: "打开视频时的窗口尺寸（默认 / 50% / 100% / 150% / 200% / 全屏）",
+        title_en: "Video Window Size on Open (Default / 50% / 100% / 150% / 200% / Fullscreen)",
+        keywords: "打开 视频 媒体 文件 画面 尺寸 窗口 初始 倍率 原始 像素 50% 100% 150% 200% 全屏 open video media file window size initial scale pixel 50 100 150 200 fullscreen",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Appearance,
+        sub_view: Some(SettingsSubView::Appearance(AppearanceView::LayoutOverlays)),
+        title_zh: "音乐模式贴合封面窗口（按封面比例铺满）",
+        title_en: "Fit Window to Album Cover in Music Mode",
+        keywords: "音乐 音频 封面 专辑 贴合 窗口 比例 music audio cover art album fit window aspect ratio",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
@@ -289,14 +303,21 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         sub_view: Some(SettingsSubView::Tracks(TracksView::Subtitles)),
         title_zh: "字幕语言、字号、位置与样式",
         title_en: "Subtitle Language, Scale, Position & Styling",
-        keywords: "字幕 语言 简中 繁中 英文 字号 字体 描边 阴影 背景 ass subtitle slang style font",
+        keywords: "字幕 主字幕 语言 简中 繁中 英文 字号 位置 字体 描边 阴影 背景 ass subtitle primary slang style font position",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Tracks,
+        sub_view: Some(SettingsSubView::Tracks(TracksView::Subtitles)),
+        title_zh: "双字幕：副字幕垂直位置、副字幕紧跟主字幕与副字幕间距",
+        title_en: "Dual Subtitles: Secondary Position, Follow Primary & Secondary Gap",
+        keywords: "双字幕 副字幕 第二字幕 垂直位置 紧跟主字幕 紧贴 上下排列 间距 顶栏避让 ass dual secondary subtitle position follow primary stack gap",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Tracks,
         sub_view: Some(SettingsSubView::Tracks(TracksView::Audio)),
-        title_zh: "声道输出、音效均衡、音量增益与音频输出设备",
-        title_en: "Audio Channels, EQ Presets, Volume Boost & Output Device",
-        keywords: "音频 输出 设备 扬声器 耳机 声道 均衡 音量 增益 200 音调 audio device channels eq volume boost 200 pitch",
+        title_zh: "声道输出（5.1 / 7.1）、杜比 / DTS 透传、混音增益、音效均衡与输出设备",
+        title_en: "Audio Channels (5.1 / 7.1), Dolby / DTS Passthrough, Downmix & Gain, EQ & Output Device",
+        keywords: "音频 输出 设备 扬声器 耳机 声道 5.1 7.1 环绕 杜比 dts 透传 源码 混音 归一化 lfe 低音 中央 增益 均衡 音量 200 音调 audio device channels surround 5.1 7.1 dolby ac3 eac3 dts truehd passthrough spdif downmix normalize lfe center gain eq volume boost 200 pitch",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Shortcuts,
@@ -610,6 +631,8 @@ l10n! {
     pub(in crate::ui), {
         fit_window_to_video_title => ("窗口贴合视频", "Fit Window to Video");
         fit_window_to_video_hint => ("窗口模式下按视频比例调整尺寸并在拖边缩放时保持比例（仅视频；展开侧栏浏览时自动暂停）", "Match windowed frame to video aspect ratio and lock proportion while resizing (video only; paused while sidebar is open)");
+        music_fit_window_title => ("音乐模式贴合封面", "Fit Window to Album Cover");
+        music_fit_window_hint => ("播放含内嵌封面的本地音频时自动切换为紧凑封面尺寸并保持比例铺满，离开音乐模式时恢复原窗口大小", "Automatically fit the window to embedded cover art when playing local music, and restore your previous window size when leaving music mode");
     }
 }
 
@@ -619,6 +642,26 @@ pub(in crate::ui) const fn fit_window_to_video_options(
     [
         (loc.pick("开启", "On"), FitWindowToVideoPreference::On),
         (loc.pick("关闭", "Off"), FitWindowToVideoPreference::Off),
+    ]
+}
+
+l10n! {
+    pub(in crate::ui), {
+        open_window_size_title => ("打开视频时的窗口尺寸", "Video Window Size on Open");
+        open_window_size_hint => ("打开新视频时的初始窗口尺寸；按倍率超出桌面可用空间时等比缩小至适合桌面（仅视频；预设锁定窗口尺寸时保持预设）", "Initial window size when opening a video; scaled sizes shrink proportionally to fit the desktop work area when larger (video only; yields to size-locked presets)");
+    }
+}
+
+pub(in crate::ui) const fn open_window_size_options(
+    loc: UiLocale,
+) -> [(&'static str, OpenWindowSize); 6] {
+    [
+        (loc.pick("默认", "Default"), OpenWindowSize::Default),
+        ("50%", OpenWindowSize::Scale50),
+        ("100%", OpenWindowSize::Scale100),
+        ("150%", OpenWindowSize::Scale150),
+        ("200%", OpenWindowSize::Scale200),
+        (loc.pick("全屏", "Fullscreen"), OpenWindowSize::Fullscreen),
     ]
 }
 
@@ -779,7 +822,8 @@ mod tests {
         config_paths_section_label, dock_precision_controls_hint, dock_precision_controls_label,
         dock_style_options, fit_window_to_video_hint, fit_window_to_video_options,
         general_view_label, history_cleanup_section_label, language_row_desc,
-        locale_switched_toast, media, osd_anchor_options, prune_missing_btn, pruned_missing_toast,
+        locale_switched_toast, media, open_window_size_hint, open_window_size_options,
+        open_window_size_title, osd_anchor_options, prune_missing_btn, pruned_missing_toast,
         search_target_badge, side_options, sidebar_row_density_hint, sidebar_row_density_options,
         sidebar_row_density_title, sidebar_width_auto_label, sidebar_width_hint, sub_view_label,
         tab_label, timeline_visibility_hint, timeline_visibility_label,
@@ -952,6 +996,11 @@ mod tests {
                     .into_iter()
                     .map(|(l, _)| l),
             )
+            .chain(
+                open_window_size_options(UiLocale::En)
+                    .into_iter()
+                    .map(|(l, _)| l),
+            )
             .chain(side_options(UiLocale::En).into_iter().map(|(l, _)| l))
             .chain(
                 sidebar_row_density_options(UiLocale::En)
@@ -1033,6 +1082,8 @@ mod tests {
             windowed_edge_hover_sidebar_title(UiLocale::En),
             windowed_edge_hover_sidebar_hint(UiLocale::En),
             fit_window_to_video_hint(UiLocale::En),
+            open_window_size_title(UiLocale::En),
+            open_window_size_hint(UiLocale::En),
             dock_precision_controls_label(UiLocale::En),
             dock_precision_controls_hint(UiLocale::En),
             timeline_visibility_label(UiLocale::En),
@@ -1326,5 +1377,50 @@ mod tests {
         ] {
             assert!(!s.is_empty() && !has_cjk(&s), "CJK in EN string: {s}");
         }
+
+        // Verify bilingual parity for new music cover fit & audio processing copy.
+        for (zh, en) in [
+            (
+                super::music_fit_window_title(UiLocale::ZhHans),
+                super::music_fit_window_title(UiLocale::En),
+            ),
+            (
+                super::music_fit_window_hint(UiLocale::ZhHans),
+                super::music_fit_window_hint(UiLocale::En),
+            ),
+            (
+                media::reset_audio_processing_btn(UiLocale::ZhHans),
+                media::reset_audio_processing_btn(UiLocale::En),
+            ),
+            (
+                media::audio_passthrough_copy(UiLocale::ZhHans).0,
+                media::audio_passthrough_copy(UiLocale::En).0,
+            ),
+            (
+                media::audio_normalize_downmix_copy(UiLocale::ZhHans).0,
+                media::audio_normalize_downmix_copy(UiLocale::En).0,
+            ),
+            (
+                media::audio_lfe_downmix_copy(UiLocale::ZhHans).0,
+                media::audio_lfe_downmix_copy(UiLocale::En).0,
+            ),
+            (
+                media::audio_center_mix_copy(UiLocale::ZhHans).0,
+                media::audio_center_mix_copy(UiLocale::En).0,
+            ),
+            (
+                media::audio_surround_mix_copy(UiLocale::ZhHans).0,
+                media::audio_surround_mix_copy(UiLocale::En).0,
+            ),
+            (
+                media::audio_gain_copy(UiLocale::ZhHans).0,
+                media::audio_gain_copy(UiLocale::En).0,
+            ),
+        ] {
+            assert!(!zh.is_empty() && !en.is_empty() && zh != en);
+            assert!(!has_cjk(en), "unexpected CJK in EN string: {en}");
+        }
+        assert_eq!(media::audio_channels_options(UiLocale::En).len(), 5);
+        assert_eq!(media::audio_passthrough_options(UiLocale::En).len(), 3);
     }
 }

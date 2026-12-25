@@ -133,24 +133,72 @@ fn next_presenter_speed(current: f64) -> f64 {
     PRESENTER_SPEED_STEPS[0]
 }
 
-/// Returns the display index whose fullscreen shortcut in the user's keymap matches `key`.
-fn fullscreen_display_for_key(keymap: &Keymap, key: &Keystroke) -> Option<usize> {
+/// Keymap-driven navigation actions dispatched from [`PresenterControlWindow::on_key_down`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresenterNavKey {
+    FullscreenDisplay(usize),
+    StepMedia(isize),
+    StepPhoto(isize),
+}
+
+fn normalized_host_binding(spec: &str) -> Option<String> {
+    let canonical = canonical_binding(spec)?;
+    if canonical.starts_with("secondary-") {
+        return Some(canonical);
+    }
+    let host_primary = if crate::platform::IS_MACOS {
+        "cmd-"
+    } else {
+        "ctrl-"
+    };
+    if let Some(pos) = canonical.find(host_primary) {
+        let mut rebuilt = String::with_capacity(canonical.len() + 6);
+        rebuilt.push_str("secondary-");
+        rebuilt.push_str(&canonical[..pos]);
+        rebuilt.push_str(&canonical[pos + host_primary.len()..]);
+        return canonical_binding(&rebuilt);
+    }
+    Some(canonical)
+}
+
+/// Resolves display-fullscreen and prev/next navigation shortcuts against the parent shell's
+/// active [`Keymap`], honoring scheme defaults (e.g. `PageUp`/`PageDown`, `Shift+,`/`.`,
+/// `Ctrl/Cmd+Left/Right`) and user overrides (#324, #347).
+fn presenter_nav_key(
+    keymap: &Keymap,
+    media_kind: Option<Kind>,
+    key: &Keystroke,
+) -> Option<PresenterNavKey> {
     let mods = key.modifiers;
-    let typed = canonical_binding(&normalize_gpui_keystroke(
-        &key.key,
-        mods.platform,
-        mods.control,
-        mods.alt,
-        mods.shift,
-    )?)?;
-    ["fullscreen_display_1", "fullscreen_display_2"]
+    let typed =
+        normalize_gpui_keystroke(&key.key, mods.platform, mods.control, mods.alt, mods.shift)?;
+    let matches_action = |action: &str| {
+        keymap
+            .effective_keys(action)
+            .iter()
+            .any(|spec| normalized_host_binding(spec).as_deref() == Some(typed.as_str()))
+    };
+    if let Some(display) = ["fullscreen_display_1", "fullscreen_display_2"]
         .iter()
-        .position(|action| {
-            keymap
-                .effective_keys(action)
-                .iter()
-                .any(|spec| canonical_binding(spec).as_ref() == Some(&typed))
-        })
+        .position(|action| matches_action(action))
+    {
+        return Some(PresenterNavKey::FullscreenDisplay(display));
+    }
+    if matches_action("open_prev") {
+        return Some(PresenterNavKey::StepMedia(-1));
+    }
+    if matches_action("open_next") {
+        return Some(PresenterNavKey::StepMedia(1));
+    }
+    if media_kind == Some(Kind::Photo) {
+        if matches_action("photo_prev") {
+            return Some(PresenterNavKey::StepPhoto(-1));
+        }
+        if matches_action("photo_next") {
+            return Some(PresenterNavKey::StepPhoto(1));
+        }
+    }
+    None
 }
 
 /// Project the active list in playback order. Queue slots and source
@@ -261,6 +309,8 @@ pub(in crate::ui) struct PresenterControlWindow {
     target_display_num: usize,
     focus: FocusHandle,
     focused_once: bool,
+    appearance: Option<crate::platform::WindowAppearanceState>,
+    appearance_obs: Option<Subscription>,
     parent_obs: Option<Subscription>,
     shell_obs: Option<Subscription>,
     progress_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -286,6 +336,8 @@ impl PresenterControlWindow {
             target_display_num,
             focus: cx.focus_handle(),
             focused_once: false,
+            appearance: None,
+            appearance_obs: None,
             parent_obs: None,
             shell_obs: None,
             progress_bounds: Rc::new(Cell::new(None)),
@@ -440,11 +492,24 @@ impl PresenterControlWindow {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        let display = self
-            .parent_shell(cx)
-            .and_then(|shell| fullscreen_display_for_key(shell.read(cx).keymap(), &ev.keystroke));
-        if let Some(display) = display {
-            self.throw_parent_to_display(display, cx);
+        let nav = self.parent_shell(cx).and_then(|shell| {
+            let s = shell.read(cx);
+            presenter_nav_key(s.keymap(), s.playback_view().kind(), &ev.keystroke)
+        });
+        if let Some(nav) = nav {
+            match nav {
+                PresenterNavKey::FullscreenDisplay(display) => {
+                    self.throw_parent_to_display(display, cx);
+                }
+                PresenterNavKey::StepMedia(delta) => {
+                    self.with_parent_shell(cx, |shell, cx| shell.step(delta, true, cx));
+                }
+                PresenterNavKey::StepPhoto(delta) => {
+                    self.with_parent_shell(cx, |shell, cx| {
+                        shell.step_photo(delta, cx);
+                    });
+                }
+            }
             cx.stop_propagation();
             return;
         }
@@ -515,6 +580,13 @@ impl Render for PresenterControlWindow {
             return div().size_full().into_any_element();
         };
         let shell_entity = parent_view.read(cx).shell_entity();
+        if self.appearance_obs.is_none() {
+            self.appearance_obs = Some(super::observe_native_window_appearance(
+                window,
+                |this: &mut Self| this.appearance = None,
+                cx,
+            ));
+        }
         if self.parent_obs.is_none() {
             self.parent_obs = Some(cx.observe(&parent_view, |_, _, cx| cx.notify()));
         }
@@ -527,6 +599,12 @@ impl Render for PresenterControlWindow {
         }
 
         let t = ThemeTokens::of(cx);
+        let _ = crate::platform::sync_window_appearance_for_tokens(
+            window,
+            &t,
+            &mut self.appearance,
+            cx,
+        );
         let fonts = ThemeFonts::of(cx);
         let ui_font = fonts.ui;
         let mono_font = fonts.mono;
@@ -548,6 +626,8 @@ impl Render for PresenterControlWindow {
             current_uri,
             playable_items,
             target_display_num,
+            prev_hint,
+            next_hint,
         ) = {
             let shell = shell_entity.read(cx);
             let loc = shell.ui_locale();
@@ -578,6 +658,8 @@ impl Render for PresenterControlWindow {
                 .chrome
                 .presenter_target_display_num
                 .unwrap_or(self.target_display_num);
+            let prev_hint = shell.key_hint("open_prev");
+            let next_hint = shell.key_hint("open_next");
             (
                 presenting,
                 loc,
@@ -595,6 +677,8 @@ impl Render for PresenterControlWindow {
                 current_uri,
                 playable_items,
                 display_num,
+                prev_hint,
+                next_hint,
             )
         };
 
@@ -788,7 +872,7 @@ impl Render for PresenterControlWindow {
 
         // Transport + Volume + Speed + Open
         let prev_btn = Button::icon("presenter-prev", Icon::Prev, t)
-            .tooltip(tip(loc.pick("上一个", "Previous"), None))
+            .tooltip(tip(loc.pick("上一个", "Previous"), prev_hint))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.with_parent_shell(cx, |shell, cx| shell.step(-1, true, cx));
             }));
@@ -840,7 +924,7 @@ impl Render for PresenterControlWindow {
             });
         }));
         let next_btn = Button::icon("presenter-next", Icon::Next, t)
-            .tooltip(tip(loc.pick("下一个", "Next"), None))
+            .tooltip(tip(loc.pick("下一个", "Next"), next_hint))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.with_parent_shell(cx, |shell, cx| shell.step(1, true, cx));
             }));
@@ -1125,12 +1209,13 @@ impl Render for PresenterControlWindow {
 #[cfg(test)]
 mod tests {
     use gpui::{Bounds, DisplayId, Keystroke, point, px, size};
-    use iris_core::keymap::Keymap;
+    use iris_core::keymap::{Keymap, KeymapScheme};
+    use iris_core::library::Kind;
 
     use super::{
-        PRESENTER_DEFAULT_H, PRESENTER_DEFAULT_W, PresenterThrowPlan,
-        clamp_presenter_window_bounds, fullscreen_display_for_key, next_presenter_speed,
-        plan_presenter_throw, pointer_bar_ratio,
+        PRESENTER_DEFAULT_H, PRESENTER_DEFAULT_W, PresenterNavKey, PresenterThrowPlan,
+        clamp_presenter_window_bounds, next_presenter_speed, plan_presenter_throw,
+        pointer_bar_ratio, presenter_nav_key,
     };
 
     fn disp(raw: u64) -> DisplayId {
@@ -1173,6 +1258,16 @@ mod tests {
             PresenterThrowPlan::CloseControl
         );
 
+        // After F12 -> F11 closes the control on Screen 1, throwing F12 again opens the console
+        // on Screen 1 once more without losing Screen 1 as the operator display.
+        assert_eq!(
+            plan_presenter_throw(Some(screen1), screen2, None),
+            PresenterThrowPlan::OpenControl {
+                control_display: screen1,
+                return_display: Some(screen1),
+            }
+        );
+
         // 3-monitor case: presenting on Screen 2 (operator on Screen 1), throw to Screen 3 keeps
         // the presenter console anchored on operator Screen 1.
         let screen3 = disp(3);
@@ -1186,18 +1281,103 @@ mod tests {
     }
 
     #[test]
-    fn presenter_fullscreen_keys_follow_the_keymap_and_leave_escape_to_exit() {
-        let display = |keymap: &Keymap, key| {
-            fullscreen_display_for_key(keymap, &Keystroke::parse(key).unwrap())
+    fn presenter_nav_keys_respect_keymap_schemes_and_custom_bindings() {
+        let resolve = |keymap: &Keymap, kind: Option<Kind>, key: &'static str| {
+            presenter_nav_key(keymap, kind, &Keystroke::parse(key).unwrap())
         };
         let mut keymap = Keymap::default();
-        assert_eq!(display(&keymap, "f11"), Some(0));
-        assert_eq!(display(&keymap, "f12"), Some(1));
-        assert_eq!(display(&keymap, "escape"), None);
-        assert_eq!(display(&keymap, "shift-f11"), None);
 
+        // Fullscreen display keys match F11/F12 and leave Escape to exit fullscreen.
+        assert_eq!(
+            resolve(&keymap, Some(Kind::Video), "f11"),
+            Some(PresenterNavKey::FullscreenDisplay(0))
+        );
+        assert_eq!(
+            resolve(&keymap, Some(Kind::Video), "f12"),
+            Some(PresenterNavKey::FullscreenDisplay(1))
+        );
+        assert_eq!(resolve(&keymap, Some(Kind::Video), "escape"), None);
+        assert_eq!(resolve(&keymap, Some(Kind::Video), "shift-f11"), None);
+
+        // Default PageUp / PageDown navigate queue/playlist across video, photo, and idle (#347 c9).
+        for kind in [
+            Some(Kind::Video),
+            Some(Kind::Audio),
+            Some(Kind::Photo),
+            None,
+        ] {
+            assert_eq!(
+                resolve(&keymap, kind, "pageup"),
+                Some(PresenterNavKey::StepMedia(-1))
+            );
+            assert_eq!(
+                resolve(&keymap, kind, "pagedown"),
+                Some(PresenterNavKey::StepMedia(1))
+            );
+        }
+
+        // Photo prev/next (`left`/`right`) only trigger for photos; videos keep seeking on arrows.
+        assert_eq!(resolve(&keymap, Some(Kind::Video), "left"), None);
+        assert_eq!(resolve(&keymap, Some(Kind::Video), "right"), None);
+        assert_eq!(
+            resolve(&keymap, Some(Kind::Photo), "left"),
+            Some(PresenterNavKey::StepPhoto(-1))
+        );
+        assert_eq!(
+            resolve(&keymap, Some(Kind::Photo), "right"),
+            Some(PresenterNavKey::StepPhoto(1))
+        );
+
+        // Custom overrides and extra bindings (including host primary modifier) are honored.
         assert!(keymap.add_binding("fullscreen_display_1", "alt-9".into()));
-        assert_eq!(display(&keymap, "alt-9"), Some(0));
+        assert_eq!(
+            resolve(&keymap, Some(Kind::Video), "alt-9"),
+            Some(PresenterNavKey::FullscreenDisplay(0))
+        );
+        let primary_prev = if crate::platform::IS_MACOS {
+            "cmd-pageup"
+        } else {
+            "ctrl-pageup"
+        };
+        assert!(keymap.add_binding("open_prev", primary_prev.into()));
+        assert_eq!(
+            resolve(&keymap, Some(Kind::Video), primary_prev),
+            Some(PresenterNavKey::StepMedia(-1))
+        );
+        assert!(keymap.set_binding("open_next", "alt-]".into()));
+        assert_eq!(
+            resolve(&keymap, Some(Kind::Video), "alt-]"),
+            Some(PresenterNavKey::StepMedia(1))
+        );
+        assert_eq!(resolve(&keymap, Some(Kind::Video), "pagedown"), None);
+
+        // Alternate schemes (`MpvClassic` `<`/`>`, `Iina` `secondary-left/right`) resolve cleanly.
+        let mut mpv_km = Keymap::default();
+        mpv_km.scheme = KeymapScheme::MpvClassic;
+        assert_eq!(
+            resolve(&mpv_km, Some(Kind::Video), "<"),
+            Some(PresenterNavKey::StepMedia(-1))
+        );
+        assert_eq!(
+            resolve(&mpv_km, Some(Kind::Video), ">"),
+            Some(PresenterNavKey::StepMedia(1))
+        );
+
+        let mut iina_km = Keymap::default();
+        iina_km.scheme = KeymapScheme::Iina;
+        let (iina_prev, iina_next) = if crate::platform::IS_MACOS {
+            ("cmd-left", "cmd-right")
+        } else {
+            ("ctrl-left", "ctrl-right")
+        };
+        assert_eq!(
+            resolve(&iina_km, Some(Kind::Video), iina_prev),
+            Some(PresenterNavKey::StepMedia(-1))
+        );
+        assert_eq!(
+            resolve(&iina_km, Some(Kind::Video), iina_next),
+            Some(PresenterNavKey::StepMedia(1))
+        );
     }
 
     #[test]

@@ -18,6 +18,7 @@ use iris_app::{
     OpenBatchPlan, OpenBatchTarget, OpenMediaBatchAction, OpenOrigin, OpenRouteDecision,
     StartupWorkbench, WindowOccupancy, classify_open_paths, plan_open_paths, route_open_request,
 };
+use iris_core::archive::ArchiveDirectory;
 use iris_core::catalog::LocalDirectory;
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
@@ -163,6 +164,18 @@ impl<H: Copy + PartialEq> AuxiliaryWindowRegistry<H> {
 
     fn contains_key(&self, key: &AuxWindowKey) -> bool {
         self.slots.contains_key(key)
+    }
+
+    fn for_parent(&self, parent_window_id: u64) -> Vec<H> {
+        self.slots
+            .iter()
+            .filter_map(|((pid, _, _), slot)| match slot {
+                AuxiliaryWindowSlot::Open { handle, .. } if *pid == parent_window_id => {
+                    Some(*handle)
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     fn take_for_parent(&mut self, parent_window_id: u64) -> Vec<H> {
@@ -374,6 +387,7 @@ impl<H: Copy + PartialEq> PresenterWindowRegistry<H> {
 pub(in crate::ui) struct LocalOpen {
     prepared: anyhow::Result<player::Prepared>,
     decoded: Option<(DecodeScope, Decoded)>,
+    audio_cover: Option<platform::DecodedAudioCover>,
 }
 
 impl LocalOpen {
@@ -389,6 +403,19 @@ impl LocalOpen {
         })
     }
 
+    pub(in crate::ui) fn spawn_archive(
+        archive: PathBuf,
+        entry: String,
+        cached: Option<Arc<ArchiveDirectory>>,
+        request: Option<PhotoRequest>,
+        executor: &BackgroundExecutor,
+    ) -> Task<Self> {
+        executor.spawn(async move {
+            let prepared = player::prepare_archive(&archive, Some(&entry), cached);
+            Self::decode(prepared, request).await
+        })
+    }
+
     pub(in crate::ui) async fn decode(
         prepared: anyhow::Result<player::Prepared>,
         request: Option<PhotoRequest>,
@@ -400,11 +427,27 @@ impl LocalOpen {
             }
             _ => None,
         };
-        Self { prepared, decoded }
+        let audio_cover = match &prepared {
+            Ok(item) if item.kind() == Some(iris_core::library::Kind::Audio) => {
+                item.target().and_then(platform::decode_audio_cover)
+            }
+            _ => None,
+        };
+        Self {
+            prepared,
+            decoded,
+            audio_cover,
+        }
     }
 
     // Clearing history can revoke an already completed decode before UI commit.
-    pub(in crate::ui) fn select(mut self) -> (anyhow::Result<player::Prepared>, Option<Decoded>) {
+    pub(in crate::ui) fn select(
+        mut self,
+    ) -> (
+        anyhow::Result<player::Prepared>,
+        Option<Decoded>,
+        Option<platform::DecodedAudioCover>,
+    ) {
         let frame = self.decoded.and_then(|(scope, result)| {
             (scope.live()
                 && self
@@ -413,7 +456,7 @@ impl LocalOpen {
                     .is_ok_and(|item| result.frame.select(item)))
             .then_some(result)
         });
-        (self.prepared, frame)
+        (self.prepared, frame, self.audio_cover)
     }
 }
 
@@ -577,8 +620,9 @@ impl WindowManager {
         let Some(parent_shell) = parent.shell.upgrade() else {
             return;
         };
-        let (initial_size, aux_title) = {
+        let (initial_size, aux_title, owner_pinned) = {
             let shell = parent_shell.read(cx);
+            let owner_pinned = shell.is_native_always_on_top();
             let Some(wb) = shell.app.active_custom_workbench().filter(|wb| {
                 wb.workbench_instance_id == workbench_id && wb.auxiliary_open.contains(&target_id)
             }) else {
@@ -593,7 +637,11 @@ impl WindowManager {
                 .map(|[w, h]| size(px(w as f32), px(h as f32)))
                 .unwrap_or_else(|| size(px(420.), px(320.)));
             let plugin_name = shell.plugins().display_name(&wb.plugin_id);
-            (initial_size, format!("{plugin_name} · {target_id} — Iris"))
+            (
+                initial_size,
+                format!("{plugin_name} · {target_id} — Iris"),
+                owner_pinned,
+            )
         };
 
         let attempt_id = match cx
@@ -602,10 +650,23 @@ impl WindowManager {
             .begin_open(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS)
         {
             AuxiliaryOpenReserve::AlreadyOpen(handle) => {
-                let _ = handle.update(cx, |_, window, cx| {
-                    window.activate_window();
-                    cx.activate(true);
-                });
+                if let Some(typed) =
+                    handle.downcast::<crate::ui::workbench_view::AuxiliaryWorkbenchWindow>()
+                {
+                    let _ = typed.update(cx, |view, window, cx| {
+                        view.apply_always_on_top(window, owner_pinned, owner_pinned);
+                        window.activate_window();
+                        cx.activate(true);
+                    });
+                } else {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        if owner_pinned {
+                            platform::set_always_on_top(window, true);
+                        }
+                        window.activate_window();
+                        cx.activate(true);
+                    });
+                }
                 return;
             }
             AuxiliaryOpenReserve::AlreadyPending => return,
@@ -633,11 +694,22 @@ impl WindowManager {
         let parent_root = parent.root.clone();
         let key_in_builder = key.clone();
         let open_task = cx.open_window(options, move |window, cx| {
+            platform::sync_window_icon(window);
+            let initial_pinned = parent_root.upgrade().map_or(owner_pinned, |root| {
+                root.read(cx)
+                    .shell_entity()
+                    .read(cx)
+                    .is_native_always_on_top()
+            });
+            if initial_pinned {
+                platform::set_always_on_top(window, true);
+            }
             let view = cx.new(|cx| {
                 crate::ui::workbench_view::AuxiliaryWorkbenchWindow::new(
                     parent_root,
                     target_id,
                     workbench_id,
+                    initial_pinned,
                     cx,
                 )
             });
@@ -972,6 +1044,16 @@ impl WindowManager {
         }
     }
 
+    /// Returns all currently open auxiliary workbench window handles belonging to `parent_window_id`.
+    pub(in crate::ui) fn auxiliary_windows_for_parent(
+        parent_window_id: u64,
+        cx: &App,
+    ) -> Vec<AnyWindowHandle> {
+        cx.try_global::<Self>()
+            .map(|mgr| mgr.auxiliary_windows.for_parent(parent_window_id))
+            .unwrap_or_default()
+    }
+
     /// Returns whether `parent_window_id` currently has an open Presenter Control Window.
     pub(in crate::ui) fn has_open_presenter_control(parent_window_id: u64, cx: &App) -> bool {
         cx.try_global::<Self>()
@@ -1193,6 +1275,9 @@ impl WindowManager {
             }
             shell.update(cx, |m, cx| {
                 m.finish_startup(launch_action, window, cx);
+                if !is_secondary {
+                    m.maybe_prompt_portable_import(window, cx);
+                }
                 let _ = m.app.mirror_updater_state(current_updater_state);
                 if let Some(mirror) = gh_mirror {
                     let _ = m.app.apply_plugin_github_mirror(&mirror);

@@ -404,7 +404,7 @@ fn admitted_playback_survives_request_cancel_and_control_timeout_until_explicit_
     install_and_wait_ready(&mut session, &pkg_path, "test.runtime");
 
     let req = session
-        .resolve("test.runtime", "fixture.source", None, "av", None)
+        .resolve("test.runtime", "fixture.source", None, "av", None, false)
         .unwrap();
     let mut playback_notice = None;
     until(
@@ -527,7 +527,7 @@ fn coordinator_routes_live_source_requests_and_stops_stream_on_window_close() {
     ));
 
     let request = first
-        .resolve("test.runtime", "fixture.source", None, "av", None)
+        .resolve("test.runtime", "fixture.source", None, "av", None, false)
         .unwrap();
     let mut playback = None;
     until(

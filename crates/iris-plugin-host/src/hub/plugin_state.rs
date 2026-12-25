@@ -17,6 +17,7 @@ use std::{
 };
 
 pub(super) struct PendingSend {
+    pub queue_revision: u64,
     pub(super) media_trigger: Option<super::MediaTrigger>,
     pub window: Id,
     pub event: HostEvent<serde_json::Value>,

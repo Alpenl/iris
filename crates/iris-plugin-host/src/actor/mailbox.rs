@@ -51,6 +51,7 @@ pub(super) enum Message {
         _lease: Reservation,
     },
     Event {
+        queue_revision: Option<u64>,
         bytes: Vec<u8>,
         component: Option<super::component::Turn>,
         preset_activation: bool,
@@ -65,6 +66,7 @@ pub(super) enum Message {
         _memory: Reservation,
     },
     Completed {
+        queue_revision: Option<u64>,
         operation: u64,
         result: Result<IoOutcome, ErrorCode>,
         generation: Generation,
@@ -355,6 +357,7 @@ impl Mailbox {
         }
         let generation = state.generation;
         state.events.push_back(Message::Event {
+            queue_revision: None,
             component: None,
             preset_activation: false,
             bytes,
@@ -414,6 +417,7 @@ impl Mailbox {
         // Commit queue admission and version together. A concurrent read cannot
         // observe the new version before the context event is queued.
         state.events.push_back(Message::Event {
+            queue_revision: None,
             component: None,
             preset_activation: false,
             bytes,
@@ -615,6 +619,7 @@ impl Mailbox {
             },
         );
         state.events.push_back(Message::Event {
+            queue_revision: None,
             component: None,
             preset_activation: false,
             bytes,

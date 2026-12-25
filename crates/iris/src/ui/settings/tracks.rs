@@ -12,10 +12,13 @@ use iris_app::{PlaybackActionOutcome, WorkbenchDomainChanges};
 use iris_core::locale::UiLocale;
 use iris_core::player::AudioDevice;
 use iris_core::settings::{
-    AssOverride, DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS,
-    DEFAULT_SUB_SHADOW_OFFSET, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_POS,
-    MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS,
-    MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET, Settings,
+    AssOverride, AudioEqPreset, DEFAULT_AUDIO_GAIN_DB, DEFAULT_AUDIO_MIX_DB,
+    DEFAULT_SECONDARY_SUB_GAP, DEFAULT_SECONDARY_SUB_POS, DEFAULT_SUB_BACK_OPACITY,
+    DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET, MAX_AUDIO_GAIN_DB,
+    MAX_AUDIO_MIX_DB, MAX_SECONDARY_SUB_GAP, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE,
+    MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MIN_AUDIO_GAIN_DB, MIN_AUDIO_MIX_DB,
+    MIN_SECONDARY_SUB_GAP, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE,
+    MIN_SUB_SHADOW_OFFSET, Settings,
 };
 
 use super::super::WindowShell;
@@ -321,17 +324,62 @@ fn sub_style_section(
         .into_any_element()
 }
 
+fn format_db_value(db: f64) -> String {
+    if db.abs() < 0.05 {
+        "0.0 dB".into()
+    } else {
+        format!("{db:+.1} dB")
+    }
+}
+
 fn audio_processing_section(
     model: &Entity<WindowShell>,
     s: &Settings,
     loc: UiLocale,
     t: ThemeTokens,
+    cx: &App,
 ) -> AnyElement {
     let (ch_t, ch_h) = s_media::audio_channels_copy(loc);
+    let (pt_t, pt_h) = s_media::audio_passthrough_copy(loc);
+    let (norm_t, norm_h) = s_media::audio_normalize_downmix_copy(loc);
+    let (lfe_t, lfe_h) = s_media::audio_lfe_downmix_copy(loc);
+    let (center_t, center_h) = s_media::audio_center_mix_copy(loc);
+    let (surr_t, surr_h) = s_media::audio_surround_mix_copy(loc);
+    let (gain_t, gain_h) = s_media::audio_gain_copy(loc);
     let (eq_t, eq_h) = s_media::audio_eq_copy(loc);
+    let has_custom_processing = s.audio_normalize_downmix
+        || s.audio_lfe_downmix
+        || (s.audio_center_mix_db - DEFAULT_AUDIO_MIX_DB).abs() >= 0.05
+        || (s.audio_surround_mix_db - DEFAULT_AUDIO_MIX_DB).abs() >= 0.05
+        || (s.audio_gain_db - DEFAULT_AUDIO_GAIN_DB).abs() >= 0.05
+        || s.audio_eq_preset != AudioEqPreset::Flat;
+
     vstack(10.)
         .w_full()
-        .child(section_label(s_media::audio_processing_section(loc), t))
+        .child(
+            hbetween(SPACE_SM)
+                .w_full()
+                .flex_wrap()
+                .gap_y(px(SUB_STYLE_GAP_Y))
+                .child(
+                    section_label(s_media::audio_processing_section(loc), t)
+                        .flex_1()
+                        .min_w_0(),
+                )
+                .when(has_custom_processing, |d| {
+                    d.child(
+                        chip_button(
+                            "reset-audio-processing",
+                            s_media::reset_audio_processing_btn(loc),
+                            false,
+                            t,
+                        )
+                        .on_click(playback_setting_listener(model, |this| {
+                            this.app.reset_audio_processing()
+                        })),
+                    )
+                }),
+        )
         .child(setting_row(
             ch_t,
             ch_h,
@@ -346,6 +394,106 @@ fn audio_processing_section(
                     this.apply_playback_action(out, cx);
                     this.apply_workbench_changes(wb, None, cx);
                 },
+            ),
+            t,
+        ))
+        .child(setting_row(
+            pt_t,
+            pt_h,
+            segmented(
+                "set-audio-passthrough",
+                &s_media::audio_passthrough_options(loc),
+                s.audio_passthrough,
+                t,
+                model,
+                |this, val, _, cx| {
+                    let (out, wb) = this.app.set_audio_passthrough(val);
+                    this.apply_playback_action(out, cx);
+                    this.apply_workbench_changes(wb, None, cx);
+                },
+            ),
+            t,
+        ))
+        .child(setting_row(
+            norm_t,
+            norm_h,
+            toggle(
+                "set-audio-normalize-downmix",
+                s.audio_normalize_downmix,
+                t,
+                None,
+                playback_setting_listener(model, |this| this.app.toggle_audio_normalize_downmix()),
+            ),
+            t,
+        ))
+        .child(setting_row(
+            lfe_t,
+            lfe_h,
+            toggle(
+                "set-audio-lfe-downmix",
+                s.audio_lfe_downmix,
+                t,
+                None,
+                playback_setting_listener(model, |this| this.app.toggle_audio_lfe_downmix()),
+            ),
+            t,
+        ))
+        .child(setting_row(
+            center_t,
+            center_h,
+            stepper_for(
+                "set-audio-center-mix",
+                format_db_value(s.audio_center_mix_db),
+                StepAvailability::between(
+                    s.audio_center_mix_db,
+                    MIN_AUDIO_MIX_DB,
+                    MAX_AUDIO_MIX_DB,
+                ),
+                (s.audio_center_mix_db - DEFAULT_AUDIO_MIX_DB).abs() >= 0.05,
+                loc,
+                t,
+                cx,
+                playback_setting_listener(model, |this| this.app.step_audio_center_mix_db(-0.5)),
+                playback_setting_listener(model, |this| this.app.step_audio_center_mix_db(0.5)),
+                playback_setting_listener(model, |this| this.app.reset_audio_center_mix_db()),
+            ),
+            t,
+        ))
+        .child(setting_row(
+            surr_t,
+            surr_h,
+            stepper_for(
+                "set-audio-surround-mix",
+                format_db_value(s.audio_surround_mix_db),
+                StepAvailability::between(
+                    s.audio_surround_mix_db,
+                    MIN_AUDIO_MIX_DB,
+                    MAX_AUDIO_MIX_DB,
+                ),
+                (s.audio_surround_mix_db - DEFAULT_AUDIO_MIX_DB).abs() >= 0.05,
+                loc,
+                t,
+                cx,
+                playback_setting_listener(model, |this| this.app.step_audio_surround_mix_db(-0.5)),
+                playback_setting_listener(model, |this| this.app.step_audio_surround_mix_db(0.5)),
+                playback_setting_listener(model, |this| this.app.reset_audio_surround_mix_db()),
+            ),
+            t,
+        ))
+        .child(setting_row(
+            gain_t,
+            gain_h,
+            stepper_for(
+                "set-audio-gain",
+                format_db_value(s.audio_gain_db),
+                StepAvailability::between(s.audio_gain_db, MIN_AUDIO_GAIN_DB, MAX_AUDIO_GAIN_DB),
+                (s.audio_gain_db - DEFAULT_AUDIO_GAIN_DB).abs() >= 0.05,
+                loc,
+                t,
+                cx,
+                playback_setting_listener(model, |this| this.app.step_audio_gain_db(-0.5)),
+                playback_setting_listener(model, |this| this.app.step_audio_gain_db(0.5)),
+                playback_setting_listener(model, |this| this.app.reset_audio_gain_db()),
             ),
             t,
         ))
@@ -380,6 +528,9 @@ fn render_subtitles_page(
     let (slang_t, slang_h) = s_media::sub_lang_copy(loc);
     let (scale_t, scale_h) = s_media::sub_scale_copy(loc);
     let (pos_t, pos_h) = s_media::sub_pos_copy(loc);
+    let (secondary_pos_t, secondary_pos_h) = s_media::secondary_sub_pos_copy(loc);
+    let (secondary_follow_t, secondary_follow_h) = s_media::secondary_sub_follow_copy(loc);
+    let (secondary_gap_t, secondary_gap_h) = s_media::secondary_sub_gap_copy(loc);
 
     vstack(14.)
         .w_full()
@@ -433,6 +584,65 @@ fn render_subtitles_page(
             ),
             t,
         ))
+        .child(setting_row(
+            secondary_follow_t,
+            secondary_follow_h,
+            segmented(
+                "set-secondary-sub-follow",
+                &s_media::secondary_sub_follow_options(loc),
+                s.secondary_sub_follow_primary,
+                t,
+                model,
+                |this, val, _, cx| {
+                    let (out, wb) = this.app.set_secondary_sub_follow_primary(val);
+                    this.apply_playback_action(out, cx);
+                    this.apply_workbench_changes(wb, None, cx);
+                },
+            ),
+            t,
+        ))
+        .when(s.secondary_sub_follow_primary, |d| {
+            d.child(setting_row(
+                secondary_gap_t,
+                secondary_gap_h,
+                stepper_for(
+                    "set-secondary-sub-gap",
+                    format!("{}%", s.secondary_sub_gap),
+                    StepAvailability::between(
+                        s.secondary_sub_gap,
+                        MIN_SECONDARY_SUB_GAP,
+                        MAX_SECONDARY_SUB_GAP,
+                    ),
+                    s.secondary_sub_gap != DEFAULT_SECONDARY_SUB_GAP,
+                    loc,
+                    t,
+                    cx,
+                    playback_setting_listener(model, |this| this.app.step_secondary_sub_gap(-1)),
+                    playback_setting_listener(model, |this| this.app.step_secondary_sub_gap(1)),
+                    playback_setting_listener(model, |this| this.app.reset_secondary_sub_gap()),
+                ),
+                t,
+            ))
+        })
+        .when(!s.secondary_sub_follow_primary, |d| {
+            d.child(setting_row(
+                secondary_pos_t,
+                secondary_pos_h,
+                stepper_for(
+                    "set-secondary-sub-pos",
+                    format!("{}%", s.secondary_sub_pos),
+                    StepAvailability::between(s.secondary_sub_pos, MIN_SUB_POS, MAX_SUB_POS),
+                    s.secondary_sub_pos != DEFAULT_SECONDARY_SUB_POS,
+                    loc,
+                    t,
+                    cx,
+                    playback_setting_listener(model, |this| this.app.step_secondary_sub_pos(-5)),
+                    playback_setting_listener(model, |this| this.app.step_secondary_sub_pos(5)),
+                    playback_setting_listener(model, |this| this.app.reset_secondary_sub_pos()),
+                ),
+                t,
+            ))
+        })
         .child(sub_style_section(model, s, window, loc, t, cx))
         .into_any_element()
 }
@@ -467,7 +677,7 @@ fn render_audio_page(
 
     vstack(14.)
         .w_full()
-        .child(audio_processing_section(model, s, loc, t))
+        .child(audio_processing_section(model, s, loc, t, cx))
         .child(setting_row(
             boost_t,
             boost_h,

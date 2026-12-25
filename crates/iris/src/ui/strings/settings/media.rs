@@ -3,9 +3,9 @@
 
 use iris_core::locale::UiLocale;
 use iris_core::settings::{
-    AssOverride, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, HoldSpeedBoostRate, Hwdec,
-    MouseAction, OnEof, PhotoDefault, ScreenshotFormat, SideButtonsMode, SubLang, VideoWheel,
-    WheelAction,
+    AssOverride, AudioChannelsMode, AudioEqPreset, AudioPassthroughMode, DeinterlaceMode,
+    HoldSpeedBoostRate, Hwdec, MouseAction, OnEof, PhotoDefault, ScreenshotFormat, SideButtonsMode,
+    SubLang, VideoWheel, WheelAction,
 };
 
 use crate::ui::state::{PlaybackView, TracksView};
@@ -374,8 +374,8 @@ pub(in crate::ui) const fn single_window_copy(loc: UiLocale) -> (&'static str, &
     (
         loc.pick("单窗口模式", "Single-Window Mode"),
         loc.pick(
-            "开启后从文件管理器、打开文件或拖放打开新媒体时，始终在当前窗口替换播放，不再新建窗口",
-            "When enabled, opening media from the file manager, File → Open, or drag-and-drop reuses the current window instead of opening a new one",
+            "开启后从文件管理器或「打开文件」打开新媒体时，始终在当前窗口替换播放，不再新建窗口（拖放到窗口始终直接打开）",
+            "When enabled, opening media from the file manager or File → Open reuses the current window instead of opening a new one (dropping onto a window always opens in that window)",
         ),
     )
 }
@@ -577,21 +577,26 @@ pub(in crate::ui) const fn ass_override_options(loc: UiLocale) -> [(&'static str
     ]
 }
 
-l10n!(pub(in crate::ui) audio_processing_section => ("音频处理", "Audio Processing"););
+l10n! {
+    pub(in crate::ui), {
+        audio_processing_section => ("音频处理", "Audio Processing");
+        reset_audio_processing_btn => ("重置声音处理", "Reset Processing");
+    }
+}
 
 pub(in crate::ui) const fn audio_channels_copy(loc: UiLocale) -> (&'static str, &'static str) {
     (
         loc.pick("声道输出", "Audio Channels"),
         loc.pick(
-            "耳机和双扬声器建议用立体声。自动模式按设备报告的声道输出，若对白偏弱请切换到立体声",
-            "Use Stereo for headphones or two speakers. Auto follows the device layout. If dialogue sounds faint, switch to Stereo.",
+            "耳机和双扬声器建议用立体声；多声道音箱或功放可手动指定 5.1 / 7.1，自动模式跟随设备报告的声道布局",
+            "Use Stereo for headphones or two speakers, or select 5.1 / 7.1 manually for surround setups. Auto follows the device layout.",
         ),
     )
 }
 
 pub(in crate::ui) const fn audio_channels_options(
     loc: UiLocale,
-) -> [(&'static str, AudioChannelsMode); 3] {
+) -> [(&'static str, AudioChannelsMode); 5] {
     [
         (
             iris_app::audio_channels_label(loc, AudioChannelsMode::AutoSafe),
@@ -605,7 +610,96 @@ pub(in crate::ui) const fn audio_channels_options(
             iris_app::audio_channels_label(loc, AudioChannelsMode::Mono),
             AudioChannelsMode::Mono,
         ),
+        (
+            iris_app::audio_channels_label(loc, AudioChannelsMode::Surround51),
+            AudioChannelsMode::Surround51,
+        ),
+        (
+            iris_app::audio_channels_label(loc, AudioChannelsMode::Surround71),
+            AudioChannelsMode::Surround71,
+        ),
     ]
+}
+
+pub(in crate::ui) const fn audio_passthrough_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("杜比 / DTS 源码透传", "Dolby / DTS Passthrough"),
+        loc.pick(
+            "将 AC-3 / E-AC-3 / DTS / DTS-HD / TrueHD 原始比特流直通给支持解码的功放或回音壁（透传生效时软件混音与均衡将被绕过）",
+            "Pass Dolby and DTS bitstreams directly to a compatible AVR or soundbar (software downmix and EQ are bypassed while passthrough is active)",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn audio_passthrough_options(
+    loc: UiLocale,
+) -> [(&'static str, AudioPassthroughMode); 3] {
+    [
+        (
+            iris_app::audio_passthrough_label(loc, AudioPassthroughMode::Off),
+            AudioPassthroughMode::Off,
+        ),
+        (
+            iris_app::audio_passthrough_label(loc, AudioPassthroughMode::Ac3Dts),
+            AudioPassthroughMode::Ac3Dts,
+        ),
+        (
+            iris_app::audio_passthrough_label(loc, AudioPassthroughMode::All),
+            AudioPassthroughMode::All,
+        ),
+    ]
+}
+
+pub(in crate::ui) const fn audio_normalize_downmix_copy(
+    loc: UiLocale,
+) -> (&'static str, &'static str) {
+    (
+        loc.pick("混音音量归一化", "Normalize Downmix"),
+        loc.pick(
+            "将多声道（5.1 / 7.1）混音到立体声或单声道时自动平衡响度，避免爆音或忽大忽小",
+            "Normalize volume when downmixing surround audio (5.1 / 7.1) to stereo or mono to prevent clipping",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn audio_lfe_downmix_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("低音重定向到 LFE 混入", "Mix LFE Channel in Downmix"),
+        loc.pick(
+            "多声道下混到立体声时将独立低音炮（LFE）声道按标准 -3 dB 混入主声道，增强低频厚度",
+            "Fold the dedicated LFE subwoofer channel into stereo downmix at -3 dB for fuller bass",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn audio_center_mix_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("中央声道水平", "Center Channel Mix Level"),
+        loc.pick(
+            "调整多声道下混时中央声道（人声对白）的混音增益（-12.0 至 +12.0 dB，默认 0.0 dB）",
+            "Adjust center (dialogue) channel level during surround downmix (-12.0 to +12.0 dB, default 0.0 dB)",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn audio_surround_mix_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("环绕声道水平", "Surround Channel Mix Level"),
+        loc.pick(
+            "调整多声道下混时环绕声道（环境音效）的混音增益（-12.0 至 +12.0 dB，默认 0.0 dB）",
+            "Adjust surround (ambience) channel level during surround downmix (-12.0 to +12.0 dB, default 0.0 dB)",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn audio_gain_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("音频增益", "Audio Gain"),
+        loc.pick(
+            "前置线性音频增益调节（-12.0 至 +12.0 dB，默认 0.0 dB，与音效预设叠加生效）",
+            "Pre-output audio gain adjustment (-12.0 to +12.0 dB, default 0.0 dB; composes with EQ presets)",
+        ),
+    )
 }
 
 pub(in crate::ui) const fn audio_eq_copy(loc: UiLocale) -> (&'static str, &'static str) {
@@ -675,6 +769,47 @@ pub(in crate::ui) const fn sub_pos_copy(loc: UiLocale) -> (&'static str, &'stati
         loc.pick(
             "纯音频字幕从顶部（0%）移到底部（100%）。视频字幕 0% 在顶部，100% 是字幕原始位置，超过 100% 可移入下方黑边；PGS/SUP 图片字幕无法调整。ASS/SSA 需开启样式覆盖",
             "Audio-only captions move from top (0%) to bottom (100%). For video, 0% is the top, 100% is the subtitle's original position, and values above 100% move it into the lower letterbox. PGS/SUP image subtitles cannot be moved. ASS/SSA needs style override",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn secondary_sub_pos_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("副字幕垂直位置", "Secondary Subtitle Position"),
+        loc.pick(
+            "副字幕使用独立位置时生效，默认 0%（贴近画面顶部）。0% 在顶部，100% 在底部，可调范围 0%–150%，与主字幕位置互相独立；全屏或无边框顶栏浮出遮挡画面顶部时会自动按字号行高下移避让",
+            "Used while the secondary subtitle keeps its own position; defaults to 0% (top edge). 0% is the top, 100% is the bottom, and the range is 0%–150%. Independent of the primary subtitle position; automatically shifts down by rendered line height while an overlaid titlebar covers the top of the video",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn secondary_sub_follow_copy(
+    loc: UiLocale,
+) -> (&'static str, &'static str) {
+    (
+        loc.pick("副字幕紧跟主字幕", "Secondary Follows Primary"),
+        loc.pick(
+            "开启后副字幕紧贴主字幕上方排列并随主字幕位置同步移动（内封 ASS 软字幕保留原有字体与配色并自动接管垂直位置），译文和原文可按槽位选择上下顺序；关闭时副字幕使用独立的垂直位置",
+            "Place the secondary subtitle directly above the primary subtitle and move them together (embedded ASS soft subtitles keep their fonts and colors while allowing vertical stacking); assign either slot to choose top/bottom order. Off uses the independent secondary position",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn secondary_sub_follow_options(
+    loc: UiLocale,
+) -> [(&'static str, bool); 2] {
+    [
+        (loc.pick("独立位置", "Independent"), false),
+        (loc.pick("紧跟主字幕", "Follow Primary"), true),
+    ]
+}
+
+pub(in crate::ui) const fn secondary_sub_gap_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("副字幕间距", "Secondary Subtitle Gap"),
+        loc.pick(
+            "紧跟主字幕时，副字幕在主字幕上方留出的间距（百分点，默认 10%）；字号放大或主字幕换行时可调大",
+            "Gap in percent points kept above the primary subtitle while following (default 10%); increase it when the font is scaled up or the primary subtitle wraps",
         ),
     )
 }

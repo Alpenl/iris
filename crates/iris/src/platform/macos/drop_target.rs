@@ -13,12 +13,13 @@ use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cocoa::base::{BOOL, YES, id, nil};
-use cocoa::foundation::NSString;
+use cocoa::foundation::{NSPoint, NSRect, NSString};
+use gpui::{Pixels, Point, point, px};
 use objc::declare::ClassDecl;
 use objc::runtime::{Class, Imp, Object, Sel, class_getInstanceMethod, method_setImplementation};
 use objc::{class, msg_send, sel, sel_impl};
 
-use crate::platform::{UrlDropEvent, dropped_url_from_text};
+use crate::platform::{NativeDropEvent, dropped_url_from_text, is_subtitle_drop};
 
 use super::{ns_window, nsstring_to_string};
 
@@ -26,21 +27,44 @@ use super::{ns_window, nsstring_to_string};
 const NSDRAG_OPERATION_COPY: usize = 1;
 const RETAIN_NONATOMIC: usize = 1;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragKind {
+    Url,
+    SubtitleFiles,
+    Passthrough,
+}
+
 struct DropContext {
-    callback: Box<dyn Fn(UrlDropEvent)>,
+    callback: Box<dyn Fn(NativeDropEvent)>,
+    active: Cell<Option<DragKind>>,
     url_hovering: Cell<bool>,
+    subtitle_hover: Cell<Option<Point<Pixels>>>,
 }
 
 impl DropContext {
-    fn set_hover(&self, active: bool) {
+    fn set_url_hover(&self, active: bool) {
         if self.url_hovering.replace(active) != active {
-            (self.callback)(UrlDropEvent::Hover(active));
+            (self.callback)(NativeDropEvent::UrlHover(active));
         }
     }
 
-    fn submit(&self, url: String) {
+    fn set_subtitle_hover(&self, pointer: Option<Point<Pixels>>) {
+        if self.subtitle_hover.replace(pointer) != pointer {
+            (self.callback)(NativeDropEvent::SubtitleHover(pointer));
+        }
+    }
+
+    fn submit_url(&self, url: String) {
+        self.active.set(None);
         self.url_hovering.set(false);
-        (self.callback)(UrlDropEvent::Drop(url));
+        self.set_subtitle_hover(None);
+        (self.callback)(NativeDropEvent::UrlDrop(url));
+    }
+
+    fn leave(&self) {
+        self.active.set(None);
+        self.set_url_hover(false);
+        self.set_subtitle_hover(None);
     }
 }
 
@@ -152,15 +176,102 @@ fn extract_url(info: id) -> Option<String> {
     }
 }
 
+/// Local file paths offered by a Finder drag, or `None` when the pasteboard
+/// does not carry the `NSFilenamesPboardType` string array.
+unsafe fn dragged_file_paths(info: id) -> Option<Vec<String>> {
+    if info == nil {
+        return None;
+    }
+    let pb: id = unsafe { msg_send![info, draggingPasteboard] };
+    if pb == nil {
+        return None;
+    }
+    let filenames: id =
+        unsafe { msg_send![pb, propertyListForType: ns_type("NSFilenamesPboardType")] };
+    if filenames == nil {
+        return None;
+    }
+    let is_array: BOOL = unsafe { msg_send![filenames, isKindOfClass: class!(NSArray)] };
+    if is_array != YES {
+        return None;
+    }
+    let count: usize = unsafe { msg_send![filenames, count] };
+    let mut paths = Vec::with_capacity(count.min(1024));
+    for index in 0..count.min(1024) {
+        let item: id = unsafe { msg_send![filenames, objectAtIndex: index] };
+        if let Some(path) = unsafe { nsstring_to_string(item) } {
+            paths.push(path);
+        }
+    }
+    Some(paths)
+}
+
+/// Classifies a Finder drag payload once on `draggingEntered:`.
+fn classify_drag(info: id) -> DragKind {
+    if extract_url(info).is_some() {
+        return DragKind::Url;
+    }
+    if unsafe { dragged_file_paths(info) }.is_some_and(|paths| is_subtitle_drop(&paths)) {
+        return DragKind::SubtitleFiles;
+    }
+    DragKind::Passthrough
+}
+
+/// Window-logical pointer position (top-left origin) for the current drag
+/// session without re-reading `NSPasteboard`.
+fn window_logical_drag_point(window: id, info: id) -> Option<Point<Pixels>> {
+    if window == nil || info == nil {
+        return None;
+    }
+    unsafe {
+        let content: id = msg_send![window, contentView];
+        if content == nil {
+            return None;
+        }
+        let bounds: NSRect = msg_send![content, bounds];
+        let width = bounds.size.width as f32;
+        let height = bounds.size.height as f32;
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let location: NSPoint = msg_send![info, draggingLocation];
+        // `draggingLocation` and the content bounds share the window's base
+        // coordinate system, whose origin sits at the bottom-left corner;
+        // GPUI pointer positions use top-left logical coordinates.
+        Some(point(px(location.x as f32), px(height - location.y as f32)))
+    }
+}
+
 type DragImp = unsafe extern "C" fn(id, Sel, id) -> usize;
 type BoolDragImp = unsafe extern "C" fn(id, Sel, id) -> BOOL;
 type VoidDragImp = unsafe extern "C" fn(id, Sel, id);
 
 extern "C" fn dragging_entered(this: id, _: Sel, info: id) -> usize {
-    if extract_url(info).is_some() && with_context(this, |ctx| ctx.set_hover(true)).is_some() {
+    let kind = classify_drag(info);
+    let handled_url = with_context(this, |ctx| {
+        ctx.active.set(Some(kind));
+        match kind {
+            DragKind::Url => {
+                ctx.set_url_hover(true);
+                ctx.set_subtitle_hover(None);
+                true
+            }
+            DragKind::SubtitleFiles => {
+                ctx.set_url_hover(false);
+                ctx.set_subtitle_hover(window_logical_drag_point(this, info));
+                false
+            }
+            DragKind::Passthrough => {
+                ctx.set_url_hover(false);
+                ctx.set_subtitle_hover(None);
+                false
+            }
+        }
+    })
+    .unwrap_or(false);
+    if handled_url {
         return NSDRAG_OPERATION_COPY;
     }
-    with_context(this, |ctx| ctx.set_hover(false));
     let orig = ORIG_ENTERED.load(Ordering::Relaxed);
     if orig == 0 {
         return 0;
@@ -169,10 +280,28 @@ extern "C" fn dragging_entered(this: id, _: Sel, info: id) -> usize {
 }
 
 extern "C" fn dragging_updated(this: id, _: Sel, info: id) -> usize {
-    if extract_url(info).is_some() && with_context(this, |ctx| ctx.set_hover(true)).is_some() {
+    let handled_url = with_context(this, |ctx| {
+        let kind = ctx.active.get().unwrap_or_else(|| {
+            let classified = classify_drag(info);
+            ctx.active.set(Some(classified));
+            classified
+        });
+        match kind {
+            DragKind::Url => {
+                ctx.set_url_hover(true);
+                true
+            }
+            DragKind::SubtitleFiles => {
+                ctx.set_subtitle_hover(window_logical_drag_point(this, info));
+                false
+            }
+            DragKind::Passthrough => false,
+        }
+    })
+    .unwrap_or(false);
+    if handled_url {
         return NSDRAG_OPERATION_COPY;
     }
-    with_context(this, |ctx| ctx.set_hover(false));
     let orig = ORIG_UPDATED.load(Ordering::Relaxed);
     if orig == 0 {
         return 0;
@@ -181,7 +310,7 @@ extern "C" fn dragging_updated(this: id, _: Sel, info: id) -> usize {
 }
 
 extern "C" fn dragging_exited(this: id, _: Sel, info: id) {
-    with_context(this, |ctx| ctx.set_hover(false));
+    with_context(this, DropContext::leave);
     let orig = ORIG_EXITED.load(Ordering::Relaxed);
     if orig != 0 {
         unsafe {
@@ -191,11 +320,21 @@ extern "C" fn dragging_exited(this: id, _: Sel, info: id) {
 }
 
 extern "C" fn perform_drag_operation(this: id, _: Sel, info: id) -> BOOL {
-    if let Some(url) = extract_url(info)
-        && with_context(this, |ctx| ctx.submit(url)).is_some()
+    let check_url = with_context(this, |ctx| {
+        ctx.active.get() != Some(DragKind::SubtitleFiles)
+            && ctx.active.get() != Some(DragKind::Passthrough)
+    })
+    .unwrap_or(true);
+    if check_url
+        && let Some(url) = extract_url(info)
+        && with_context(this, |ctx| {
+            ctx.submit_url(url);
+        })
+        .is_some()
     {
         return YES;
     }
+    with_context(this, DropContext::leave);
     let orig = ORIG_PERFORM.load(Ordering::Relaxed);
     if orig == 0 {
         return cocoa::base::NO;
@@ -206,6 +345,7 @@ extern "C" fn perform_drag_operation(this: id, _: Sel, info: id) -> BOOL {
 }
 
 extern "C" fn conclude_drag_operation(this: id, _: Sel, info: id) {
+    with_context(this, DropContext::leave);
     let orig = ORIG_CONCLUDE.load(Ordering::Relaxed);
     if orig != 0 {
         unsafe {
@@ -296,7 +436,7 @@ fn replace_methods_once() {
 
 pub(crate) fn install_external_drop_target(
     window: &gpui::Window,
-    on_event: impl Fn(UrlDropEvent) + 'static,
+    on_event: impl Fn(NativeDropEvent) + 'static,
 ) {
     replace_methods_once();
     let Some(win) = ns_window(window) else { return };
@@ -305,7 +445,9 @@ pub(crate) fn install_external_drop_target(
         let holder: id = msg_send![holder, init];
         let ctx: *mut c_void = Box::into_raw(Box::new(DropContext {
             callback: Box::new(on_event),
+            active: Cell::new(None),
             url_hovering: Cell::new(false),
+            subtitle_hover: Cell::new(None),
         }))
         .cast();
         // Store context pointer in the holder ivar directly without ObjC round-trip.

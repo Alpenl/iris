@@ -11,7 +11,7 @@ use crate::media_uri::MediaUri;
 use crate::text::has_control_or_bidi;
 use crate::write_guard::{WriteBlock, WriteGuard, commit_shadow_write, save_fail_closed_json};
 
-const MAX_LOCATIONS_JSON_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_LOCATIONS_JSON_BYTES: usize = 512 * 1024;
 pub(crate) const MAX_LOCATIONS_BOOKMARKS: usize = 256;
 
 /// User-pinned local folder, network share, or `MediaSource` plugin folder.
@@ -115,6 +115,13 @@ impl Eq for LocationStore {}
 impl LocationStore {
     pub fn file_path() -> Option<PathBuf> {
         fs_util::data_dir().map(|d| d.join("locations.json"))
+    }
+
+    /// Validates raw persisted `locations.json` bytes using the canonical bounded schema.
+    pub(crate) fn validate_persisted_bytes(bytes: &[u8]) -> Result<(), String> {
+        let parsed: PersistedLocations =
+            bounded_json::decode(bytes, MAX_LOCATIONS_JSON_BYTES).map_err(|e| e.to_string())?;
+        validate_bookmarks(&parsed.bookmarks).map_err(|e| e.to_string())
     }
 
     pub fn load() -> Self {

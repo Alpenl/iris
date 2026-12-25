@@ -16,8 +16,8 @@ mod state;
 mod view;
 
 pub use crate::i18n::{
-    aspect_label, audio_channels_label, audio_eq_preset_label, deinterlace_label,
-    player_action_error_label, track_label, video_eq_profile_label,
+    aspect_label, audio_channels_label, audio_eq_preset_label, audio_passthrough_label,
+    deinterlace_label, player_action_error_label, track_label, video_eq_profile_label,
 };
 pub use ports::{
     CompletedScreenshot, EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot,
@@ -31,9 +31,9 @@ pub use speed_boost::{
     SpeedBoostTrigger,
 };
 pub use state::{
-    AutomationContext, NOW_PLAYING_MIN_INTERVAL, PendingSubtitles, PlaybackClaimState,
-    PlaybackController, PlaybackOrchestrator, STATS_REFRESH_INTERVAL, VOLUME_ANNOUNCE_WINDOW,
-    compute_now_playing, is_actively_playing, should_prevent_display_sleep,
+    AutomationContext, NOW_PLAYING_MIN_INTERVAL, PendingSubtitle, PendingSubtitles,
+    PlaybackClaimState, PlaybackController, PlaybackOrchestrator, STATS_REFRESH_INTERVAL,
+    VOLUME_ANNOUNCE_WINDOW, compute_now_playing, is_actively_playing, should_prevent_display_sleep,
     should_recover_after_gpu_reset, split_open_paths,
 };
 pub use view::{PlaybackView, ReadableSubtitleTrack};

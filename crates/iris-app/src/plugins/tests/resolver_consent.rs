@@ -53,7 +53,10 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
                         fallback_urls: Vec::new(),
                         identity: None,
                     },
-                    variants: Vec::new(),
+                    variants: vec![iris_api::StreamVariant {
+                        id: "hd".into(),
+                        label: "HD".into(),
+                    }],
                     active_variant: None,
                     audio_tracks: Vec::new(),
                     subtitles: Vec::new(),
@@ -180,6 +183,9 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
         rig.player.ops.contains(&RecordedOp::SetPrivate(true))
     });
     assert!(!rig.player.share_identity);
+    assert!(rig.confirm_loaded());
+    assert_eq!(rig.ctrl.active_stream_meta().unwrap().variants.len(), 1);
+    assert!(rig.ctrl.switchable_stream(&rig.player).is_none());
 }
 
 #[test]

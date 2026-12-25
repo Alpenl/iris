@@ -26,18 +26,20 @@ pub use text_match::{CaseInsensitiveNeedle, contains_lowercased_needle};
 
 pub use catalog::{
     BookmarkAction, CatalogController, CatalogCounts, CompletedFavoriteScan, DirRow,
-    DirectStreamTarget, FavoriteScanJob, LocalRefreshTicket, OpenBatchPlan, OpenMediaBatchAction,
-    PhotoColorFilter, PhotoFilter, PhotoRatingFilter, PlaylistExportOutcome, PlaylistImportOutcome,
-    QueueOrder, StepAction, StepOptions, StoreFlushIntent, StoreFlushReceipt, can_step_queue,
-    default_playlist_export_dir, ensure_m3u8_extension, export_queue_to_m3u8_file,
-    fav_uri_to_catalog_item, load_playlist_from_path, parse_direct_stream_input, plan_open_paths,
+    DirectStreamTarget, FavoriteScanJob, LocalRefreshOutcome, LocalRefreshTicket, OpenBatchPlan,
+    OpenMediaBatchAction, PhotoColorFilter, PhotoFilter, PhotoRatingFilter, PlaylistExportOutcome,
+    PlaylistImportOutcome, QueueOrder, StepAction, StepOptions, StoreFlushIntent,
+    StoreFlushReceipt, TrashedPhotoOutcome, can_step_queue, default_playlist_export_dir,
+    ensure_m3u8_extension, export_queue_to_m3u8_file, fav_uri_to_catalog_item,
+    load_playlist_from_path, parse_direct_stream_input, plan_open_paths,
     playlist_entries_to_queue_items, resolve_queue_paths,
 };
 pub use iris_updater::{UpdaterEvent, UpdaterState};
 pub use model::{
     AppModel, EffectiveShellConfig, GuardedPresetSwitchOutcome, HostAnnotationCompletion,
-    LocalOpenIntent, MediaOpenCommit, PhotoHistoryAction, PresetDeleteOutcome, PresetSaveOutcome,
-    PresetSwitchOutcome, ResetAppearanceOutcome, ThemeSelectError,
+    LocalOpenIntent, MediaOpenCommit, PhotoHistoryAction, PortableImportOutcome,
+    PresetDeleteOutcome, PresetSaveOutcome, PresetSwitchOutcome, ResetAppearanceOutcome,
+    ThemeSelectError,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub use model::{
@@ -47,33 +49,34 @@ pub use model::{
 };
 pub use playback::{
     CompletedScreenshot, EofOutcome, EqChannel, HOLD_RIGHT_SPEED_BOOST_DELAY, HeldBoostKey,
-    MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PendingSubtitles, PlaybackActionOutcome,
-    PlaybackClaimState, PlaybackController, PlaybackDomainChanges, PlaybackEventReport,
-    PlaybackOrchestrator, PlaybackView, PlayerProgress, ReadableSubtitleTrack, SessionPort,
-    SlideshowContext, SlideshowInterval, SlideshowState, SlideshowTick, SpeedBoostCancelReason,
-    SpeedBoostInputOutcome, SpeedBoostTrigger, SubtitleFlushOutcome, VideoAttachSlot,
-    WindowShutdownCoordinator, aspect_label, audio_channels_label, audio_eq_preset_label,
-    compute_now_playing, controlled_state_key_for_command, deinterlace_label, is_actively_playing,
+    MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PendingSubtitle, PendingSubtitles,
+    PlaybackActionOutcome, PlaybackClaimState, PlaybackController, PlaybackDomainChanges,
+    PlaybackEventReport, PlaybackOrchestrator, PlaybackView, PlayerProgress, ReadableSubtitleTrack,
+    SessionPort, SlideshowContext, SlideshowInterval, SlideshowState, SlideshowTick,
+    SpeedBoostCancelReason, SpeedBoostInputOutcome, SpeedBoostTrigger, SubtitleFlushOutcome,
+    VideoAttachSlot, WindowShutdownCoordinator, aspect_label, audio_channels_label,
+    audio_eq_preset_label, audio_passthrough_label, compute_now_playing,
+    controlled_state_key_for_command, deinterlace_label, is_actively_playing,
     player_action_error_label, should_prevent_display_sleep, should_recover_after_gpu_reset,
     split_open_paths, track_label, video_eq_profile_label,
 };
 pub use plugins::{
-    ActiveCustomWorkbench, ActiveSource, ActiveStreamMeta, AuditCapabilityGroup, AuxiliaryAction,
-    ButtonMeaning, ButtonReleaseOutcome, CapabilityAuditEntry, CapabilityAuditGroup,
-    CatalogEntryKey, CatalogGridWindow, CatalogHistorySnapshot, CatalogPaginationError,
-    CatalogVisit, CatalogVisitEntry, CatalogVisitManager, CoverRequest,
-    DEFAULT_PLUGIN_REGISTRY_URL, DIAL_CONFIRM_TIMEOUT, DIAL_CONFIRM_TOLERANCE_SECS,
-    DiagnosticSource, DialAdjustment, DialCancelReason, DialPendingConfirm, DialReleaseOutcome,
-    DialStepOutcome, InFlightPlayEntry, MAX_AUXILIARY_WINDOWS_PER_WORKBENCH,
+    ActiveCustomWorkbench, ActivePluginTheme, ActiveSource, ActiveStreamMeta, AuditCapabilityGroup,
+    AuxiliaryAction, ButtonMeaning, ButtonReleaseOutcome, CapabilityAuditEntry,
+    CapabilityAuditGroup, CatalogEntryKey, CatalogEntryTarget, CatalogGridWindow,
+    CatalogHistorySnapshot, CatalogPaginationError, CatalogVisit, CatalogVisitEntry,
+    CatalogVisitManager, CoverRequest, DEFAULT_PLUGIN_REGISTRY_URL, DIAL_CONFIRM_TIMEOUT,
+    DIAL_CONFIRM_TOLERANCE_SECS, DiagnosticSource, DialAdjustment, DialCancelReason,
+    DialPendingConfirm, DialReleaseOutcome, DialStepOutcome, MAX_AUXILIARY_WINDOWS_PER_WORKBENCH,
     MAX_DIAGNOSTIC_LOGS_PER_PLUGIN, MAX_DIAGNOSTIC_PLUGINS, MAX_PENDING_INTENTS,
     MAX_STALE_REQUERY_PAGES, NewCatalogVisit, OpenUrlOutcome, PENDING_INTENT_TTL,
-    PLAY_ENTRY_IN_FLIGHT_TTL, PLUGIN_AUTO_CHECK_INTERVAL, PageApplyOutcome, PendingHostAnnotation,
-    PendingIntentKind, PlayEntryGate, PluginBatchOutcome, PluginContext, PluginController,
-    PluginDiagnosticsSnapshot, PluginDirectoryState, PluginDomainChanges, PluginGithubCardState,
-    PluginGithubMirror, PluginLogEntry, PluginMediaSource, PluginModalState, PluginRegistry,
-    PluginSideEffect, PluginSourceView, PluginThemeOption, PluginThemeStatus, QuotaItem,
-    RangeDragState, RangeGeometry, RangeScale, RegistryEntry, RegistryKind, ResolveEntryParams,
-    RuntimeReason, RuntimeState, SafeModePluginRecord, ScopedPendingIntent, SourceBrowseParams,
+    PLUGIN_AUTO_CHECK_INTERVAL, PageApplyOutcome, PendingHostAnnotation, PendingIntentKind,
+    PluginBatchOutcome, PluginContext, PluginController, PluginDiagnosticsSnapshot,
+    PluginDirectoryState, PluginDomainChanges, PluginGithubCardState, PluginGithubMirror,
+    PluginLogEntry, PluginMediaSource, PluginModalState, PluginRegistry, PluginSideEffect,
+    PluginSourceView, PluginThemeOption, PluginThemeStatus, QueueReplay, QuotaItem, RangeDragState,
+    RangeGeometry, RangeScale, RegistryEntry, RegistryKind, ResolveEntryParams, RuntimeReason,
+    RuntimeState, SafeModePluginRecord, ScopedPendingIntent, SourceBrowseParams,
     SourceEntryActionParams, SourceError, SourceErrorKind, SourceHealth, StaleCursorRecoveryAction,
     StartedThumbnailFetch, ThumbKey, ThumbnailCache, ThumbnailFetchKey, ViewTimerSlot,
     VisitPaginationState, WorkbenchButtonState, WorkbenchConsentPrompt, WorkbenchEnterOutcome,
@@ -88,7 +91,7 @@ pub use sidebar_pages::{BrowseRecentItem, browse_home_recent_items};
 pub use updater::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterController, UpdaterTransition};
 pub use window_routing::{
     OpenBatchTarget, OpenOrigin, OpenRouteDecision, WindowOccupancy, classify_open_paths,
-    is_plugin_package_path, route_open_request,
+    drop_media_opens_new_window, is_plugin_package_path, route_open_request,
 };
 pub use workbench::{
     BOTTOM_DRAWER_HEIGHT_RATIO, BOTTOM_DRAWER_MIN_H, BOTTOM_DRAWER_TOP_CLEARANCE,

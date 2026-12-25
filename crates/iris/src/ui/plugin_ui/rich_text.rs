@@ -85,6 +85,31 @@ pub(super) fn render(
     .into_any_element()
 }
 
+/// Host-owned playback text can be selected and copied but has no embedded
+/// actions, rich markup or remote resources.
+pub(in crate::ui) fn plain_text(
+    id: impl Into<ElementId>,
+    text: String,
+    theme: ThemeTokens,
+    locale: UiLocale,
+) -> AnyElement {
+    RichText {
+        id: id.into(),
+        content: TextContent::Plain { text },
+        images: Vec::new(),
+        identity: None,
+        max_lines: None,
+        expandable: false,
+        theme,
+        locale,
+        preview_copy: None,
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        probe: None,
+        activate: Rc::new(|_, _, _| {}),
+    }
+    .into_any_element()
+}
+
 struct RichText {
     id: ElementId,
     content: TextContent,

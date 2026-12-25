@@ -85,7 +85,7 @@ pub(in crate::ui) fn plugin_timeline_ranges(
                             this.plugins().generation(),
                             this.plugins().timeline_ranges().is_some(),
                         ) {
-                            let out = this.app.playback_mut().seek_absolute(target);
+                            let out = this.app.seek_absolute(target);
                             let ok = out.error.is_none();
                             this.apply_playback_action(out, cx);
                             if ok {

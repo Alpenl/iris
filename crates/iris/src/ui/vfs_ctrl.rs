@@ -24,15 +24,15 @@ use super::window_manager::WindowManager;
 impl WindowShell {
     /// Cancels in-flight remote/plugin media loads without interrupting directory browsing.
     pub(super) fn cancel_media_loads(&mut self) {
+        self.clear_media_load_ui();
+        let _ = self.app.cancel_in_flight_media_loads();
+    }
+
+    pub(super) fn clear_media_load_ui(&mut self) {
         self.photo_transfer.cancel_current();
         self.photos.cancel();
-        if self.plugins().has_pending_resolve() {
-            self.plugin_ui.resolve_timeout = None;
-        }
-        if self.catalog().has_remote_load() {
-            self.catalog_ui.remote_load = None;
-        }
-        let _ = self.app.cancel_in_flight_media_loads();
+        self.plugin_ui.resolve_timeout = None;
+        self.catalog_ui.remote_load = None;
     }
 
     pub(in crate::ui) fn clear_search_on_navigation(&mut self) {
@@ -196,6 +196,11 @@ impl WindowShell {
                 self.notify_ui(cx);
                 self.open_path(&path, cx);
             }
+            BookmarkAction::OpenArchiveEntry { archive, entry } => {
+                self.sync_view_timer(cx);
+                self.notify_ui(cx);
+                self.open_archive_entry(&archive, &entry, cx);
+            }
             BookmarkAction::BrowsePlugin {
                 plugin_id,
                 source_id,
@@ -218,6 +223,7 @@ impl WindowShell {
     ) {
         match uri {
             MediaUri::Local(path) => self.open_path(path, cx),
+            MediaUri::Archive { archive, entry } => self.open_archive_entry(archive, entry, cx),
             MediaUri::HttpUrl(url) => self.open_direct_stream_url(url, fallback_title, cx),
             MediaUri::Plugin {
                 plugin_id,
@@ -249,6 +255,9 @@ impl WindowShell {
                 self.open_path(&path, cx);
             }
             (_, MediaUri::Local(path)) => self.open_path(&path, cx),
+            (_, MediaUri::Archive { archive, entry }) => {
+                self.open_archive_entry(&archive, &entry, cx);
+            }
             (_, MediaUri::HttpUrl(url)) => self.open_direct_stream_url(&url, Some(item.name), cx),
             (
                 CatalogItemKind::Folder { folder_id },
@@ -401,6 +410,16 @@ impl WindowShell {
         title: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.open_direct_stream(raw_url, title, None, cx);
+    }
+
+    fn open_direct_stream(
+        &mut self,
+        raw_url: &str,
+        title: Option<String>,
+        replay: Option<iris_app::QueueReplay>,
+        cx: &mut Context<Self>,
+    ) {
         let loc = self.ui_locale();
         match parse_direct_stream_input(loc, raw_url, title) {
             DirectStreamTarget::Empty => {}
@@ -419,12 +438,17 @@ impl WindowShell {
                 self.apply_plugin_outcome(out, None, cx);
                 self.overlays.close_variants_popover();
                 self.sync_favorite_scan_handle();
-                self.open_remote_media(*req, cx);
+                self.open_remote_media(*req, replay, cx);
             }
         }
     }
 
-    fn open_remote_media(&mut self, mut req: RemoteMediaRequest, cx: &mut Context<Self>) {
+    fn open_remote_media(
+        &mut self,
+        mut req: RemoteMediaRequest,
+        replay: Option<iris_app::QueueReplay>,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_media_loads();
         self.end_photo_peek(None, cx);
         self.save_progress_sync();
@@ -432,7 +456,7 @@ impl WindowShell {
             return;
         }
         self.overlays.close_menus();
-        let (generation, worker_cancel, slot) = self.app.begin_remote_stream_open();
+        let (generation, worker_cancel, slot) = self.app.begin_remote_stream_open(&req.uri);
         self.notify_ui(cx);
 
         let sniff_kind = req.kind != Kind::Photo
@@ -471,9 +495,9 @@ impl WindowShell {
         let completion = cx.spawn(async move |this, cx| {
             let Some(req) = task.await else { return };
             let _ = this.update(cx, |this, cx| {
-                let commit = this
-                    .app
-                    .commit_prepared_remote_open(generation, req, Instant::now());
+                let commit =
+                    this.app
+                        .commit_prepared_remote_open(generation, req, replay, Instant::now());
                 if matches!(commit, MediaOpenCommit::StaleGeneration) {
                     return;
                 }
@@ -511,9 +535,26 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         match action {
-            StepAction::OpenMediaUri { uri, title } => {
-                self.open_media_uri(&uri, title, cx);
-            }
+            StepAction::OpenMediaUri { uri, title, replay } => match (&uri, replay) {
+                (MediaUri::Local(path), Some(replay)) => {
+                    self.start_local_open(
+                        path,
+                        iris_app::LocalOpenIntent::Replay(replay),
+                        None,
+                        cx,
+                    );
+                }
+                (MediaUri::Archive { archive, entry }, Some(replay)) => {
+                    self.open_archive_entry_with_intent(
+                        archive,
+                        entry,
+                        iris_app::LocalOpenIntent::Replay(replay),
+                        cx,
+                    );
+                }
+                (MediaUri::HttpUrl(url), replay) => self.open_direct_stream(url, title, replay, cx),
+                _ => self.open_media_uri(&uri, title, cx),
+            },
             StepAction::OpenCatalogItem(item) => {
                 self.open_catalog_item(item, cx);
             }
@@ -521,7 +562,7 @@ impl WindowShell {
                 self.apply_plugin_outcome(out, None, cx);
             }
             StepAction::ReplayCurrent => {
-                let out = self.app.playback_mut().replay_current();
+                let out = self.app.replay_current();
                 self.apply_playback_action(out, cx);
                 self.notify_ui(cx);
             }

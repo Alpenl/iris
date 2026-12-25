@@ -5,11 +5,14 @@
 use std::path::Path;
 
 use iris_api::v2::ErrorCode;
+use iris_core::bookmarks::LocationStore;
 use iris_core::catalog::{PlayQueue, QueueItem};
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
+use iris_core::portable_import::PortableProfileFile;
 use iris_core::store::{
-    AnnotationEdit, AnnotationSnapshot, ProgressFlush, ProgressFlushReceipt, QueueStoreError, Store,
+    AnnotationEdit, AnnotationSnapshot, ProgressFlush, ProgressFlushReceipt, QueueStore,
+    QueueStoreError, Store,
 };
 
 use super::CatalogController;
@@ -110,18 +113,7 @@ impl CatalogController {
         let Some(progress) = progress else {
             return false;
         };
-        let changed = match progress {
-            PlayerProgress::Local {
-                path,
-                pos,
-                dur,
-                eof,
-            } => self.store.remember_path(&path, pos, dur, eof),
-            PlayerProgress::Uri { uri, pos, dur, eof } => {
-                let parsed = MediaUri::parse(&uri);
-                self.store.remember(&parsed, pos, dur, eof)
-            }
-        };
+        let changed = progress.remember(&mut self.store);
         if changed && self.jobs.flush.slot.is_active() && self.store.is_dirty() {
             self.jobs.flush.slot.mark_rerun();
         }
@@ -235,6 +227,9 @@ impl CatalogController {
         }
         // Visit grants must never outlive the privacy context that admitted them.
         self.queue_metadata.clear();
+        for played in self.retained_queue_rows() {
+            played.metadata = None;
+        }
         // The history store uses the same privacy gate as queue snapshots.
         // Restore it immediately when leaving privacy mode unless the still-playing
         // item itself was opened privately (`current_media_private`).
@@ -340,6 +335,13 @@ impl CatalogController {
         let _ = self.save_queue_if_allowed(privacy_mode);
     }
 
+    /// Bind privacy when the session accepts a new item. The user's setting can
+    /// change before Loaded arrives and a variant switch keeps the same item.
+    pub(crate) fn bind_media_privacy(&mut self, private: bool) {
+        self.current_media_private = private;
+        self.store.suppress_playback_progress(private);
+    }
+
     /// Records a newly opened media item or local folder into `recent.tsv` while strictly
     /// suppressing privacy mode, private-identity streams, and tokenized HTTP URLs
     /// (`!uri.may_share_identity()`).
@@ -348,29 +350,39 @@ impl CatalogController {
         current_uri: Option<MediaUri>,
         may_share_identity: bool,
         current_title: Option<&str>,
-        privacy_mode: bool,
     ) {
-        self.current_media_private = privacy_mode;
-        if current_uri
-            .as_ref()
-            .is_none_or(|uri| !self.queue.contains(uri))
-        {
-            self.queue_return = None;
+        if let Some(ret) = &mut self.queue_return {
+            ret.awaiting_load = false;
+            match current_uri.as_ref() {
+                // A row removed during opening remains the selected gap.
+                Some(uri) if self.queue.cursor() == Some(uri) => {}
+                Some(uri) if self.queue.contains(uri) => {
+                    self.queue.select(Some(uri.clone()));
+                    ret.removed = None;
+                }
+                _ => {
+                    self.queue_return = None;
+                    self.queue.select(None);
+                }
+            }
+        } else if self.queue.cursor() != current_uri.as_ref() {
+            self.queue.select(None);
         }
         if self.queue_return.is_none()
             && self.selected_source.as_ref().map(|s| &s.uri) != current_uri.as_ref()
         {
             self.selected_source = None;
         }
-        self.store.suppress_playback_progress(privacy_mode);
-        if privacy_mode {
+        if self.store.playback_progress_suppressed() {
             return;
         }
         if let Some(uri) = current_uri {
             if may_share_identity {
                 let title = match &uri {
                     MediaUri::Local(_) => None,
-                    MediaUri::Plugin { .. } | MediaUri::HttpUrl(_) => current_title,
+                    MediaUri::Archive { .. } | MediaUri::Plugin { .. } | MediaUri::HttpUrl(_) => {
+                        current_title
+                    }
                 };
                 self.store.push_recent_with_title(&uri, title);
                 self.reconcile_plugin_store_edits();
@@ -450,6 +462,17 @@ impl CatalogController {
         }
     }
 
+    pub fn resume_for_uri(&self, resume_playback: bool, target: Option<&MediaUri>) -> f64 {
+        if !resume_playback {
+            return 0.;
+        }
+        match target {
+            Some(MediaUri::Local(path)) => self.store.resume_path(path),
+            Some(uri) => self.store.resume(uri),
+            None => 0.,
+        }
+    }
+
     pub fn resume_for_remote(
         &self,
         resume_playback: bool,
@@ -489,5 +512,69 @@ impl CatalogController {
         self.store
             .apply_annotation_snapshot(snapshot)
             .unwrap_or(false)
+    }
+
+    /// Reloads imported bookmarks, media store (`records.tsv`, `recent.tsv`,
+    /// `annotations.json`), and queue store (`queue.json`) directly from `dir`.
+    pub(crate) fn reload_imported_stores(
+        &mut self,
+        dir: &Path,
+        copied_files: &[PortableProfileFile],
+        privacy_mode: bool,
+    ) -> (bool, bool, bool) {
+        let mut bookmarks_changed = false;
+        let mut store_changed = false;
+        let mut queue_changed = false;
+
+        if copied_files.contains(&PortableProfileFile::Bookmarks) {
+            let path = self
+                .locations
+                .persistence_path()
+                .unwrap_or_else(|| dir.join(PortableProfileFile::Bookmarks.file_name()));
+            self.locations = LocationStore::load_from(&path);
+            bookmarks_changed = true;
+        }
+
+        if copied_files.iter().any(|f| {
+            matches!(
+                f,
+                PortableProfileFile::Records
+                    | PortableProfileFile::Recent
+                    | PortableProfileFile::Annotations
+            )
+        }) {
+            self.jobs.flush.slot.clear();
+            let mut reloaded = Store::load_from_dir(dir);
+            reloaded.suppress_playback_progress(privacy_mode || self.current_media_private);
+            self.store = reloaded;
+            self.invalidate_photo_filter();
+            if self.sync_favorites_from_store() {
+                self.cache.built_rows_key = None;
+            }
+            store_changed = true;
+        }
+
+        if copied_files.contains(&PortableProfileFile::Queue) {
+            let path = self
+                .queue_store
+                .backing_path()
+                .map(Path::to_owned)
+                .unwrap_or_else(|| dir.join(PortableProfileFile::Queue.file_name()));
+            let queue_store = QueueStore::load_from(&path);
+            let loaded_queue = queue_store.to_play_queue();
+            self.queue_store = queue_store;
+            self.jobs.flush.queue_error = None;
+            if self.queue_before_privacy.is_some() {
+                self.queue_before_privacy = Some(loaded_queue);
+            } else {
+                self.queue.replace(loaded_queue);
+                self.queue_metadata.clear();
+                self.queue_played.clear();
+                self.queue_return = None;
+            }
+            queue_changed = true;
+        }
+
+        (bookmarks_changed, store_changed, queue_changed)
     }
 }

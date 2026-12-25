@@ -194,24 +194,19 @@ pub(super) fn build_playback_mode_model(
 }
 
 pub(super) fn build_variants_model(m: &WindowShell) -> PopoverModel<VariantStatic, VariantRow> {
-    let (variants, active_var) = match m.plugins().active_stream_meta() {
-        Some(meta) => (meta.variants.clone(), meta.reported_variant_index()),
-        None => (Vec::new(), None),
-    };
-    if variants.is_empty() {
+    let Some(meta) = m.app.switchable_stream() else {
         return PopoverModel::scroll_only(vec![ScrollNode::Static(VariantStatic::Empty)]);
-    }
-    let nodes = variants
-        .into_iter()
+    };
+    let active_var = meta.reported_variant_index();
+    let nodes = meta
+        .variants
+        .iter()
         .enumerate()
         .map(|(index, v)| {
             let active = active_var == Some(index);
             ScrollNode::Action {
                 label: v.label.clone().into(),
-                action: PopoverAction::SelectVariant {
-                    id: v.id,
-                    label: v.label,
-                },
+                action: PopoverAction::SelectVariant(v.id.clone()),
                 row: VariantRow { index, active },
             }
         })
@@ -791,7 +786,7 @@ mod tests {
     use iris_app::WorkbenchController;
     use iris_core::keymap::Keymap;
     use iris_core::locale::UiLocale;
-    use iris_core::player::{SPEED_STEPS, step_speed};
+    use iris_core::player::{SPEED_STEPS, SubtitleSlot, step_speed};
     use iris_core::settings::{HoldSpeedBoostRate, Settings, UiSize};
 
     use super::{
@@ -999,7 +994,7 @@ mod tests {
         let model = PopoverModel {
             leading_fixed: vec![FixedAction {
                 label: "Lead".into(),
-                action: PopoverAction::ToggleSubtitles,
+                action: PopoverAction::SelectSubtitle(9),
                 row: (),
             }],
             scroll_nodes: vec![
@@ -1018,7 +1013,7 @@ mod tests {
             ],
             trailing_fixed: vec![FixedAction {
                 label: "Trail".into(),
-                action: PopoverAction::LoadExternalSubtitle,
+                action: PopoverAction::LoadExternalSubtitle(SubtitleSlot::Primary),
                 row: (),
             }],
         };

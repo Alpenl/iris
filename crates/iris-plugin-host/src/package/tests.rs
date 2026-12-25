@@ -278,3 +278,125 @@ fn explicit_null_preset_and_api_version_parse_cleanly() {
         Package::from_zip(&bytes, Provenance::User).expect("explicit api_version:null must parse");
     assert_eq!(pkg.manifest.api_version, None);
 }
+
+#[test]
+fn theme_and_workbench_font_assets_validate_sfnt_and_api_floor() {
+    let real_ttf = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../Resources/Fonts/IBMPlexMono-Regular.ttf"),
+    )
+    .expect("bundled font fixture must exist");
+
+    // Theme-only package (no workbench section) declaring valid bundled TTF + RTL on API 0.1.5 passes.
+    let valid_theme_manifest = br##"{
+        "id": "test.custom_font_theme",
+        "name": "Custom Font Theme",
+        "version": "1.0.0",
+        "api_version": "0.1.5",
+        "protocol": 2,
+        "abi": 2,
+        "entry": null,
+        "permissions": ["ui_theme"],
+        "theme": {
+            "name": "Arabic Mono",
+            "direction": "rtl",
+            "fonts": { "mono": "assets/mono.ttf" }
+        }
+    }"##;
+    let valid_bytes = archive(&[
+        ("plugin.json", valid_theme_manifest),
+        ("assets/mono.ttf", &real_ttf),
+    ]);
+    assert!(Package::from_zip(&valid_bytes, Provenance::User).is_ok());
+
+    // Missing font asset is rejected.
+    let missing_font = archive(&[("plugin.json", valid_theme_manifest)]);
+    let missing_err = Package::from_zip_detailed(&missing_font, Provenance::User)
+        .err()
+        .expect("missing theme font must fail");
+    assert!(
+        missing_err
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "missing_font_asset")
+    );
+
+    // Malformed / TTC / truncated font payloads are rejected before installation.
+    for bad_font in [
+        b"ttcf\0\x01\0\0\0\0\0\x01\0\0\0\x10".as_slice(),
+        b"wOFF\0\x01\0\0\0\0\0\x20",
+        &real_ttf[..64],
+    ] {
+        let bad_bytes = archive(&[
+            ("plugin.json", valid_theme_manifest),
+            ("assets/mono.ttf", bad_font),
+        ]);
+        let err = Package::from_zip_detailed(&bad_bytes, Provenance::User)
+            .err()
+            .expect("invalid font must fail");
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.code == "invalid_font_asset")
+        );
+    }
+
+    // Older API version (0.1.4) declaring theme.fonts or direction is rejected.
+    let old_api_manifest = br##"{
+        "id": "test.old_api_font",
+        "name": "Old API Font",
+        "version": "1.0.0",
+        "api_version": "0.1.4",
+        "protocol": 2,
+        "abi": 2,
+        "entry": null,
+        "permissions": ["ui_theme"],
+        "theme": {
+            "name": "Too Old",
+            "direction": "rtl",
+            "fonts": { "mono": "assets/mono.ttf" }
+        }
+    }"##;
+    let old_bytes = archive(&[
+        ("plugin.json", old_api_manifest),
+        ("assets/mono.ttf", &real_ttf),
+    ]);
+    assert!(Package::from_zip(&old_bytes, Provenance::User).is_err());
+
+    // Workbench package with RTL Flow + bundled workbench.fonts on API 0.1.5 validates and stores font_assets.
+    let wb_manifest = br##"{
+        "id": "test.rtl_wb",
+        "name": "RTL Workbench",
+        "version": "1.0.0",
+        "api_version": "0.1.5",
+        "protocol": 2,
+        "abi": 2,
+        "entry": null,
+        "workbench": {
+            "view": "assets/view.json",
+            "direction": "rtl",
+            "fonts": { "ui": "assets/ui.ttf" }
+        }
+    }"##;
+    let rtl_view = r##"{
+        "kind": "flow",
+        "direction": "row",
+        "layout_direction": "rtl",
+        "align": "start",
+        "padding_start": 16.0,
+        "padding_end": 8.0,
+        "children": [
+            { "kind": "text", "value": "مرحبا بالعالم" }
+        ]
+    }"##
+    .as_bytes();
+    let wb_bytes = archive(&[
+        ("plugin.json", wb_manifest),
+        ("assets/view.json", rtl_view),
+        ("assets/ui.ttf", &real_ttf),
+    ]);
+    let pkg = Package::from_zip(&wb_bytes, Provenance::User).expect("valid RTL workbench");
+    let bundle = pkg.workbench.expect("bundle present");
+    assert!(bundle.font_assets.contains_key("ui"));
+    assert!(bundle.derived_scope.uses_workbench_ext);
+}

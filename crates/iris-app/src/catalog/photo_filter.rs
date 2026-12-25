@@ -106,6 +106,18 @@ impl CatalogController {
         })
     }
 
+    pub(crate) fn queue_photos(&self) -> impl Iterator<Item = &MediaUri> {
+        self.queue
+            .items()
+            .iter()
+            .filter(|item| {
+                item.kind == Kind::Photo
+                    && (item.uri.as_local_path().is_some() || item.uri.is_archive())
+                    && self.photo_filter.matches(&item.uri, &self.store)
+            })
+            .map(|item| &item.uri)
+    }
+
     pub(crate) fn local_queue_photos(&self) -> impl Iterator<Item = &Path> {
         self.queue
             .items()
@@ -124,7 +136,7 @@ impl CatalogController {
     /// in the original sort order. Membership follows the filtered rows, so text
     /// search, favorites and the user's current sort all remain in force.
     pub(super) fn step_from_excluded_photo(&self, current: &MediaUri, dir: isize) -> Option<usize> {
-        if !self.photo_filter.active() || self.cache.photo_paths.is_empty() {
+        if !self.photo_filter.active() || self.cache.photo_uris.is_empty() {
             return None;
         }
         let source = if self.filter == MediaFilter::FavoritesOnly {

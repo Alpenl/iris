@@ -367,8 +367,8 @@ mod tests {
             false
         }
 
-        fn execute(&mut self, _command: Command) -> Result<()> {
-            Ok(())
+        fn execute(&mut self, command: Command) -> Result<iris_core::player::TransportEffect> {
+            Ok(command.transport_effect())
         }
     }
 

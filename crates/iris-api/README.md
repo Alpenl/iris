@@ -2,7 +2,7 @@
 
 Wire protocol, manifest and capability types for [Iris](https://github.com/Alpenl/iris) Wasm plugins (protocol 2 / ABI 2). Only depends on `serde`: no GPUI, no libmpv.
 
-Rust crate 0.4.0 exposes wire API 0.1.5. See the [panel and text area guide](https://github.com/Alpenl/iris/blob/main/docs/PLUGIN_PANELS.md) and the [Markdown notebook example](https://github.com/Alpenl/iris/tree/main/examples/plugins/study) alongside `examples/plugins/notes` and `examples/plugins/text-preview` in the same checkout. Use the minimum wire API required by your plugin in its manifest.
+Rust crate 0.5.0 exposes wire API 0.1.5. See the [panel and text area guide](https://github.com/Alpenl/iris/blob/main/docs/PLUGIN_PANELS.md) and the [Markdown notebook example](https://github.com/Alpenl/iris/tree/main/examples/plugins/study) alongside `examples/plugins/notes` and `examples/plugins/text-preview` in the same checkout. Use the minimum wire API required by your plugin in its manifest.
 
 See the [content panel guide](https://github.com/Alpenl/iris/blob/main/docs/PLUGIN_CONTENT.md) for rich text, collection reads, scoped editor submissions and optional file uploads.
 

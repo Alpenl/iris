@@ -13,7 +13,7 @@ use crate::fs_util;
 use crate::text::{has_control_or_bidi, is_control_or_bidi};
 use crate::write_guard::{WriteGuard, commit_shadow_write, save_fail_closed_json};
 
-const MAX_KEYMAP_JSON_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_KEYMAP_JSON_BYTES: usize = 256 * 1024;
 
 /// Maximum total bindings (primary + extras) allowed on a single action/preset/plugin target.
 pub const MAX_BINDINGS_PER_ACTION: usize = 4;
@@ -828,6 +828,13 @@ impl Keymap {
             }
         }
         km
+    }
+
+    /// Validates raw persisted `keymap.json` bytes using the canonical bounded JSON schema.
+    pub(crate) fn validate_persisted_bytes(bytes: &[u8]) -> Result<(), String> {
+        crate::bounded_json::decode::<PersistedKeymap>(bytes, MAX_KEYMAP_JSON_BYTES)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
     }
 
     pub fn is_write_blocked(&self) -> bool {
@@ -1646,7 +1653,7 @@ mod tests {
 
     #[test]
     fn builtin_schemes_have_zero_conflicts_and_lock_text_input_firewall() {
-        assert_eq!(ACTIONS.len(), 96);
+        assert_eq!(ACTIONS.len(), 97);
         for &scheme in KeymapScheme::ALL {
             let km = Keymap {
                 scheme,
@@ -2439,5 +2446,36 @@ mod tests {
         assert_eq!(super::unmodified_single_key("+"), None);
         assert_eq!(super::unmodified_single_key("!"), None);
         assert_eq!(super::unmodified_single_key(""), None);
+    }
+
+    #[test]
+    fn photo_trash_binds_delete_in_image_viewport_without_conflicts_or_typing_leaks() {
+        let entry = find_action("photo_trash").expect("photo_trash action registered");
+        assert_eq!(entry.category, super::ActionCategory::Photo);
+        assert_eq!(entry.context, "Viewport && media == image");
+        assert_eq!(entry.scope_mask(), 0b0100);
+        for &scheme in KeymapScheme::ALL {
+            let km = Keymap {
+                scheme,
+                ..Keymap::default()
+            };
+            assert_eq!(km.effective_key("photo_trash"), "delete");
+            for is_macos in [true, false] {
+                assert_eq!(
+                    km.find_conflict_for_os(entry.context, "delete", "photo_trash", is_macos),
+                    None
+                );
+                assert_eq!(
+                    entry.gpui_contexts_for_os("delete", is_macos),
+                    &["Viewport && media == image"]
+                );
+                assert!(!safe_while_typing(
+                    &canonicalize_for_host("delete", is_macos).unwrap(),
+                    is_macos
+                ));
+            }
+        }
+        assert_eq!(format_keystroke_display("delete", false), "Del");
+        assert_eq!(format_keystroke_display("delete", true), "⌦");
     }
 }

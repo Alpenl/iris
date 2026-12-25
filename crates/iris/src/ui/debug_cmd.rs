@@ -658,6 +658,7 @@ impl WindowShell {
                 eprintln!("[iris/control] sidebar {arg}");
             }
             "filter" => {
+                self.catalog_ui.dir_focus_index = None;
                 let applied = self.app.debug_apply_filter(arg);
                 self.sync_favorite_scan_handle();
                 self.scan_visible_favorites(cx);
@@ -834,6 +835,32 @@ impl WindowShell {
             .map(|(row, id)| format!("[{row},{id}]"))
             .collect::<Vec<_>>()
             .join(",");
+        let (playlist_selected_slot, playlist_preview_ready, playlist_upcoming_expanded) = {
+            let view = self.app.playlist_view();
+            let upcoming = self.playlist_expansion(&view).upcoming;
+            let selected = if self.catalog_ui.sidebar_kb_active {
+                match self.focused_playlist_target(&view) {
+                    Some(super::sidebar::playlist::PlaylistFocusTarget::Queue(qix)) => {
+                        let slot = view.queue_slot(qix);
+                        let ready =
+                            view.queue_item_by_index(qix)
+                                .is_some_and(|item| match &item.uri {
+                                    iris_core::media_uri::MediaUri::Local(path) => {
+                                        self.cached_playlist_first_frame(path).is_some()
+                                    }
+                                    _ => false,
+                                });
+                        (slot, ready)
+                    }
+                    _ => (None, false),
+                }
+            } else {
+                (None, false)
+            };
+            (selected.0, selected.1, upcoming)
+        };
+        let playlist_selected_slot =
+            playlist_selected_slot.map_or_else(|| "null".to_owned(), |slot| slot.to_string());
         eprintln!(
             concat!(
                 "[iris/control] interaction {{\"window_id\":{},\"viewport_focus\":{},",
@@ -850,6 +877,7 @@ impl WindowShell {
                 "\"photo_width_index\":{},\"photo_fit_width\":{},\"photo_scroll_y\":{},",
                 "\"photo_sort_button\":{},\"photo_sort\":\"{}\",\"photo_sorting\":{},",
                 "\"directory_covers\":[{}],\"photo_culling\":{},\"retry_settings\":{},",
+                "\"playlist_selected_slot\":{},\"playlist_preview_ready\":{},\"playlist_upcoming_expanded\":{},",
                 "\"painted_preview\":{},\"timeline\":{}}}"
             ),
             self.window_id,
@@ -903,6 +931,9 @@ impl WindowShell {
             covers,
             culling,
             json_bounds(self.chrome.probes.retry_settings.get()),
+            playlist_selected_slot,
+            playlist_preview_ready,
+            playlist_upcoming_expanded,
             painted.as_deref().unwrap_or("null"),
             json_bounds(self.chrome.probes.progress_bounds.get()),
         );
@@ -1338,6 +1369,49 @@ impl WindowShell {
                         }
                         Err(e) => eprintln!("[iris/control] plugin_dev_open {arg} failed: {e:?}"),
                     }
+                }
+            }
+            #[cfg(feature = "devtools")]
+            "mock-panel" => {
+                let trimmed = arg.trim();
+                let mut err: Option<&str> = None;
+                match trimmed {
+                    "" | "state" => {}
+                    "open" => self.mock_scenario.panel_open = true,
+                    "close" => self.mock_scenario.panel_open = false,
+                    "toggle" => self.mock_scenario.panel_open = !self.mock_scenario.panel_open,
+                    "reset" => self.mock_scenario.reset_overrides(),
+                    _ => {
+                        if let Some(preset_name) = trimmed.strip_prefix("preset ") {
+                            if let Some(preset) =
+                                super::devtools_mock::MockScenarioPreset::parse(preset_name)
+                            {
+                                self.mock_scenario.apply_preset(preset);
+                            } else {
+                                err = Some("unknown preset");
+                            }
+                        } else if let Some(rest) = trimmed.strip_prefix("set ") {
+                            if let Some((k, v)) = rest.split_once(' ') {
+                                if let Err(msg) = self.mock_scenario.apply_set(k, v) {
+                                    err = Some(msg);
+                                }
+                            } else {
+                                err = Some("expected: mock-panel set <key> <value>");
+                            }
+                        } else {
+                            err = Some("unknown mock-panel subcommand");
+                        }
+                    }
+                }
+                self.notify_ui(cx);
+                if let Some(msg) = err {
+                    eprintln!("[iris/control] mock-panel error: {msg}");
+                } else {
+                    let diag = self.workbench_diag_summary(window);
+                    eprintln!(
+                        "[iris/control] mock-panel {}",
+                        self.mock_scenario.to_json(&diag)
+                    );
                 }
             }
             "plugin_reload" => {

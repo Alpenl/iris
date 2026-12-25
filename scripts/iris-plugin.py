@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Iris protocol-2 plugin developer CLI: scaffold (`init`), validate (`check`),
-package (`pack`), preview in an isolated profile (`preview`), and trigger devtools
-hot-reload (`reload` / `open`) over `IRIS_CONTROL`.
+package (`pack`), preview in an isolated profile (`preview`, optionally with `--watch`),
+watch & auto-rebuild/reload (`watch`), and trigger devtools hot-reload (`reload` / `open`)
+over `IRIS_CONTROL`.
 
 `check` and `pack` run the canonical Rust validator (the same `iris-api` contracts the
 host loader enforces). When it is disabled or unavailable the result is reported as
@@ -34,7 +35,7 @@ ROOT = SCRIPT_DIR.parent
 PROTOCOL_VERSION = 2
 ABI_VERSION = 2
 PLUGIN_API_VERSION = "0.1.5"
-SDK_CRATE_VERSION = "0.4.0"
+SDK_CRATE_VERSION = "0.5.0"
 MESSAGE_LIMIT = 64 * 1024
 WASM_LIMIT = 16 * 1024 * 1024
 EXPANDED_LIMIT = 64 * 1024 * 1024
@@ -136,7 +137,7 @@ MANIFEST_FIELDS = {
     "commands": "id title subtitle shortcut_hint context_menu",
     "sources": "id name subtitle icon badge supports_search requires_auth auth_command_id configurable removable",
     "source_provider": "label short_name add_command_id",
-    "workbench": "view window icons auxiliary",
+    "workbench": "view window icons fonts direction auxiliary",
     "workbench.window": "frame initial_size",
     "workbench.auxiliary": "id view initial_size",
     "locales": "default_locale files",
@@ -164,6 +165,7 @@ UI_FIELD_TYPES = {
         **dict.fromkeys("""titlebar_height dock_height row_height corner_radius
                            corner_radius_md corner_radius_sm""".split(), "f32"),
         "mode": "ThemeMode", "shell": "UiShellSpec", "icons": "BTreeMap<String, String>",
+        "fonts": "BTreeMap<String, String>", "direction": "LayoutDirection",
     },
     "theme.shell": {"hide_dividers": "bool", "floating_dock_max_width": "f32", "dock_margin": "f32"},
     "preset": {
@@ -187,9 +189,10 @@ UI_FIELD_TYPES = {
     },
 }
 MANIFEST_FIELDS.update({section: " ".join(fields) for section, fields in UI_FIELD_TYPES.items()})
-UI_NON_OPTIONAL = {"theme.icons", "preset.name"}
+UI_NON_OPTIONAL = {"theme.icons", "theme.fonts", "preset.name"}
 UI_ENUMS = {
     "ThemeMode": ("dark", "light"),
+    "LayoutDirection": ("ltr", "rtl"),
     "PresetThemeSpec": ("self", "graphite", "oled", "studio", "glacier", "daylight", "paper"),
     "PresetWindowFrame": ("standard", "frameless"),
     "PresetDockStyle": ("standard", "floating"),
@@ -423,6 +426,44 @@ def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
                 or panel.get("default_edge", "right") not in ("left", "right", "top", "bottom")):
             raise ValueError("invalid dock panel")
         seen.add(key)
+
+    def _validate_font_map(fonts: object, label: str) -> None:
+        if not isinstance(fonts, dict):
+            raise ValueError(f"{label} must be an object mapping font slots to asset paths")
+        if len(fonts) > 2:
+            raise ValueError(f"{label} allows at most 2 slots ('ui', 'mono')")
+        for slot, asset_path in fonts.items():
+            if slot not in ("ui", "mono"):
+                raise ValueError(f"{label} slot {slot!r} must be 'ui' or 'mono'")
+            if not isinstance(asset_path, str):
+                raise ValueError(f"{label}.{slot} must be a string path")
+            validate_archive_path(asset_path)
+            lower = asset_path.lower()
+            if not lower.startswith("assets/") or not (lower.endswith(".ttf") or lower.endswith(".otf")):
+                raise ValueError(f"{label}.{slot} must point to a bundled assets/*.ttf or assets/*.otf file")
+
+    theme = manifest.get("theme")
+    if isinstance(theme, dict):
+        for font_field in ("ui_font", "mono_font"):
+            val = theme.get(font_field)
+            if isinstance(val, str) and val.strip().lower().startswith("irf-"):
+                raise ValueError(f"theme.{font_field} uses reserved scoped font prefix 'irf-'")
+        theme_fonts = theme.get("fonts") or {}
+        if theme_fonts:
+            _validate_font_map(theme_fonts, "theme.fonts")
+        if (theme_fonts or theme.get("direction") is not None) and not compatible_api("0.1.5", manifest["api_version"]):
+            raise ValueError("theme.fonts and theme.direction require api_version >= 0.1.5")
+
+    workbench = manifest.get("workbench")
+    if isinstance(workbench, dict):
+        wb_fonts = workbench.get("fonts") or {}
+        if wb_fonts:
+            _validate_font_map(wb_fonts, "workbench.fonts")
+        wb_dir = workbench.get("direction")
+        if wb_dir is not None and wb_dir not in ("ltr", "rtl"):
+            raise ValueError("workbench.direction must be 'ltr' or 'rtl'")
+        if (wb_fonts or wb_dir is not None) and not compatible_api("0.1.5", manifest["api_version"]):
+            raise ValueError("workbench.fonts and workbench.direction require api_version >= 0.1.5")
 
 
 def canonical_manifest_bytes(manifest: dict) -> bytes:
@@ -1654,11 +1695,13 @@ def cmd_preview(args: argparse.Namespace) -> dict:
 
     env = preview_environment(profile)
     iris_bin = _resolve_iris_bin(args.iris_bin)
+    watch_enabled = bool(getattr(args, "watch", False))
     plan = {
         "id": manifest["id"],
         "profile": str(profile),
         "dev_dir": str(dev_dir),
         "offline": not args.online,
+        "watch": watch_enabled,
         "env": {k: v for k, v in env.items() if k.startswith("IRIS_")},
         "command": [str(iris_bin)] if iris_bin is not None else None,
         "control_command": f"plugin_dev_open {dev_dir}",
@@ -1682,10 +1725,289 @@ def cmd_preview(args: argparse.Namespace) -> dict:
                 raise RuntimeError(f"Iris preview did not accept the dev plugin: {err}") from err
             time.sleep(0.25)
     plan["launched"] = True
+    if watch_enabled:
+        interval = float(getattr(args, "interval", DEFAULT_WATCH_INTERVAL))
+        debounce = float(getattr(args, "debounce", DEFAULT_WATCH_DEBOUNCE))
+        watch_args = argparse.Namespace(
+            dir=plugin_dir,
+            plugin_id=manifest["id"],
+            out=None,
+            dev_dir=dev_dir,
+            debug=args.debug,
+            no_build=args.no_build,
+            no_reload=False,
+            control=env["IRIS_CONTROL"],
+            timeout=args.timeout,
+            interval=interval,
+            debounce=debounce,
+            once=False,
+            skip_initial=True,
+            validator=args.validator,
+            iris_bin=None,
+            no_verify=args.no_verify,
+            require_verified=args.require_verified,
+        )
+        plan["watch_reloads"] = _watch_loop(
+            plugin_dir,
+            watch_args,
+            control_endpoint=env["IRIS_CONTROL"],
+            should_stop=lambda: proc.poll() is not None,
+            allow_iris_bin=False,
+            write_archive=False,
+        )
     plan["exit_code"] = proc.wait()
     if args.profile_dir is None and not args.keep_profile:
         shutil.rmtree(profile, ignore_errors=True)
     return plan
+
+
+DEFAULT_WATCH_INTERVAL = 0.25
+DEFAULT_WATCH_DEBOUNCE = 0.35
+WATCH_IGNORE_DIRS = frozenset({
+    "target",
+    "dist",
+    ".git",
+    ".github",
+    "__pycache__",
+    "node_modules",
+    "vendor",
+})
+
+
+def _is_ignored_watch_file(name: str) -> bool:
+    return (
+        name.startswith(".#")
+        or name.endswith("~")
+        or name.endswith(".swp")
+        or name.endswith(".swo")
+        or name.endswith(".tmp")
+    )
+
+
+def snapshot_plugin_tree(plugin_dir: Path) -> dict[str, tuple[int, int]]:
+    """Capture `(mtime_ns, size)` for plugin manifest, Rust sources, and assets."""
+    snap: dict[str, tuple[int, int]] = {}
+    if not plugin_dir.is_dir():
+        return snap
+    for top_file in ("plugin.json", "Cargo.toml", "Cargo.lock", "plugin.wasm"):
+        p = plugin_dir / top_file
+        try:
+            if not p.is_symlink() and p.is_file():
+                st = p.stat()
+                snap[top_file] = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            continue
+    for sub in ("src", "assets"):
+        root = plugin_dir / sub
+        if root.is_symlink() or not root.is_dir():
+            continue
+        stack: list[tuple[Path, str, int]] = [(root, sub, 0)]
+        while stack:
+            current, prefix, depth = stack.pop()
+            if depth > 16:
+                continue
+            try:
+                with os.scandir(current) as it:
+                    entries = sorted(it, key=lambda e: e.name)
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.is_symlink():
+                    continue
+                name = entry.name
+                if entry.is_dir(follow_symlinks=False):
+                    if name in WATCH_IGNORE_DIRS or name.startswith("."):
+                        continue
+                    stack.append((Path(entry.path), f"{prefix}/{name}", depth + 1))
+                elif entry.is_file(follow_symlinks=False):
+                    if _is_ignored_watch_file(name):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                        snap[f"{prefix}/{name}"] = (st.st_mtime_ns, st.st_size)
+                    except OSError:
+                        continue
+    return snap
+
+
+class WatchDebouncer:
+    """Coalesce rapid filesystem edits until the tree stays quiet for `debounce_s`."""
+
+    def __init__(self, initial_snapshot: dict[str, tuple[int, int]], *, debounce_s: float):
+        if debounce_s < 0:
+            raise ValueError("--debounce must be >= 0")
+        self._last_snapshot = dict(initial_snapshot)
+        self._debounce_s = debounce_s
+        self._dirty_since: float | None = None
+
+    def observe(self, snapshot: dict[str, tuple[int, int]], now: float) -> bool:
+        if snapshot != self._last_snapshot:
+            self._last_snapshot = dict(snapshot)
+            self._dirty_since = now
+            if self._debounce_s == 0:
+                self._dirty_since = None
+                return True
+            return False
+        if self._dirty_since is not None and (now - self._dirty_since) >= self._debounce_s:
+            self._dirty_since = None
+            return True
+        return False
+
+
+def run_watch_cycle(
+    plugin_dir: Path,
+    args: argparse.Namespace,
+    *,
+    control_endpoint: str | None,
+    allow_iris_bin: bool = True,
+    write_archive: bool = True,
+) -> dict:
+    """Run one canonical check + pack/stage + live devtools `plugin_reload` cycle."""
+    manifest, parts = collect_package_parts(
+        plugin_dir,
+        release=not args.debug,
+        no_build=args.no_build,
+    )
+    validation = validate_parts(parts, args, allow_iris_bin=allow_iris_bin)
+    _enforce_validation(validation, args, str(plugin_dir))
+
+    plugin_id = getattr(args, "plugin_id", None) or manifest["id"]
+    validate_plugin_id(plugin_id)
+
+    archive_path: Path | None = None
+    archive_sha256: str | None = None
+    sums_path: Path | None = None
+    if write_archive:
+        out_dir = Path(args.out) if getattr(args, "out", None) is not None else (plugin_dir / "dist")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        archive_name = f"{manifest['id']}-v{manifest['version']}.irisplugin"
+        archive_path = out_dir / archive_name
+        _write_archive(archive_path, parts)
+        archive_bytes = archive_path.read_bytes()
+        if len(archive_bytes) > PACKAGE_LIMIT:
+            archive_path.unlink(missing_ok=True)
+            raise ValueError(f"archive exceeds PACKAGE_LIMIT ({PACKAGE_LIMIT} bytes)")
+        archive_sha256 = hashlib.sha256(archive_bytes).hexdigest()
+        sums_path = _write_sha256sums(out_dir, archive_name, archive_sha256)
+
+    dev_dir = Path(args.dev_dir) if getattr(args, "dev_dir", None) is not None else None
+    if dev_dir is not None:
+        _stage_dev_dir(dev_dir, parts)
+
+    reload_target = dev_dir if dev_dir is not None else archive_path
+    control_command: str | None = None
+    reloaded = False
+    if control_endpoint is not None and not getattr(args, "no_reload", False):
+        if reload_target is not None:
+            resolved = str(reload_target.resolve())
+            if "\n" in resolved or "\r" in resolved:
+                raise ValueError("reload path must not contain newline characters")
+            control_command = f"plugin_reload {plugin_id} {resolved}"
+        else:
+            control_command = f"plugin_reload {plugin_id}"
+        _send_control_command(control_command, control_endpoint, float(args.timeout))
+        reloaded = True
+
+    return {
+        "ok": True,
+        "id": plugin_id,
+        "version": manifest["version"],
+        "archive": str(archive_path) if archive_path is not None else None,
+        "sha256": archive_sha256,
+        "sha256sums": str(sums_path) if sums_path is not None else None,
+        "dev_dir": str(dev_dir) if dev_dir is not None else None,
+        "validation": validation.status,
+        "validator": validation.validator,
+        "reloaded": reloaded,
+        "control_command": control_command,
+    }
+
+
+def _watch_loop(
+    plugin_dir: Path,
+    args: argparse.Namespace,
+    *,
+    control_endpoint: str | None,
+    should_stop=None,
+    max_cycles: int | None = None,
+    sleep_fn=time.sleep,
+    clock_fn=time.monotonic,
+    allow_iris_bin: bool = True,
+    write_archive: bool = True,
+) -> list[dict]:
+    interval = float(args.interval)
+    debounce = float(args.debounce)
+    if interval <= 0:
+        raise ValueError("--interval must be > 0")
+    if debounce < 0:
+        raise ValueError("--debounce must be >= 0")
+
+    events: list[dict] = []
+
+    def run_once(trigger: str) -> bool:
+        try:
+            res = run_watch_cycle(
+                plugin_dir,
+                args,
+                control_endpoint=control_endpoint,
+                allow_iris_bin=allow_iris_bin,
+                write_archive=write_archive,
+            )
+            res["trigger"] = trigger
+            events.append(res)
+            print(json.dumps(res, ensure_ascii=False), flush=True)
+            return True
+        except (
+            ValueError,
+            FileNotFoundError,
+            RuntimeError,
+            TimeoutError,
+            OSError,
+            subprocess.CalledProcessError,
+        ) as err:
+            err_rec = {"ok": False, "trigger": trigger, "error": str(err)}
+            events.append(err_rec)
+            print(f"[watch] {trigger} failed: {err}", file=sys.stderr, flush=True)
+            return False
+
+    if not getattr(args, "skip_initial", False):
+        ok = run_once("initial")
+        if getattr(args, "once", False):
+            if not ok:
+                raise RuntimeError(events[-1]["error"])
+            return events
+    elif getattr(args, "once", False):
+        return events
+
+    debouncer = WatchDebouncer(snapshot_plugin_tree(plugin_dir), debounce_s=debounce)
+    cycles = 0
+    try:
+        while True:
+            if should_stop is not None and should_stop():
+                break
+            if max_cycles is not None and cycles >= max_cycles:
+                break
+            sleep_fn(interval)
+            snap = snapshot_plugin_tree(plugin_dir)
+            if debouncer.observe(snap, clock_fn()):
+                run_once("change")
+                cycles += 1
+    except KeyboardInterrupt:
+        pass
+    return events
+
+
+def cmd_watch(args: argparse.Namespace) -> list[dict]:
+    plugin_dir = Path(args.dir)
+    if plugin_dir.is_symlink() or not plugin_dir.is_dir():
+        raise FileNotFoundError(f"plugin directory not found: {plugin_dir}")
+    control_endpoint = None if args.no_reload else _resolve_control_endpoint(args.control)
+    return _watch_loop(
+        plugin_dir,
+        args,
+        control_endpoint=control_endpoint,
+        max_cycles=getattr(args, "max_cycles", None),
+    )
 
 
 def _load_control_client_class():
@@ -1794,12 +2116,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_preview.add_argument("--keep-profile", action="store_true", help="Keep the temporary profile after Iris exits")
     p_preview.add_argument("--online", action="store_true", help="Allow automatic update checks (offline by default)")
     p_preview.add_argument("--dry-run", action="store_true", help="Prepare the profile and print the launch plan only")
+    p_preview.add_argument("--watch", action="store_true",
+                           help="Watch plugin source/manifest/assets and auto-rebuild/reload while Iris runs")
+    p_preview.add_argument("--interval", type=float, default=DEFAULT_WATCH_INTERVAL,
+                           help="Watch polling interval in seconds (used with --watch)")
+    p_preview.add_argument("--debounce", type=float, default=DEFAULT_WATCH_DEBOUNCE,
+                           help="Watch quiet debounce window in seconds (used with --watch)")
     p_preview.add_argument("--no-build", action="store_true", help="Skip cargo build and use existing Wasm artifact")
     p_preview.add_argument("--debug", action="store_true", help="Use the debug Wasm profile")
     p_preview.add_argument("--timeout", type=float, default=30.0, help="Seconds to wait for the control endpoint")
     p_preview.add_argument("--validator", type=Path, default=None, help="Canonical validator executable")
     p_preview.add_argument("--no-verify", action="store_true", help="Skip canonical validation (reports UNVERIFIED)")
     p_preview.add_argument("--require-verified", action="store_true", help="Fail unless canonically VERIFIED")
+
+    p_watch = sub.add_parser(
+        "watch",
+        help="Watch plugin files with debounce, run check + pack, and trigger live reload via IRIS_CONTROL",
+    )
+    p_watch.add_argument("dir", type=Path, help="Plugin project directory containing plugin.json")
+    p_watch.add_argument("--plugin-id", default=None, help="Override installed plugin ID for reload (defaults to plugin.json id)")
+    p_watch.add_argument("--out", type=Path, default=None, help="Output directory for packed .irisplugin (default: <dir>/dist)")
+    p_watch.add_argument("--dev-dir", type=Path, default=None, help="Also stage unpacked files and reload from this dev dir")
+    watch_profile = p_watch.add_mutually_exclusive_group()
+    watch_profile.add_argument("--release", action="store_true", help="Build Wasm in release profile (default)")
+    watch_profile.add_argument("--debug", action="store_true", help="Build Wasm in debug profile")
+    p_watch.add_argument("--no-build", action="store_true", help="Skip cargo build and use existing Wasm artifact")
+    p_watch.add_argument("--no-reload", action="store_true", help="Check and pack on edits without sending IRIS_CONTROL reload")
+    p_watch.add_argument("--control", default=None, help="IRIS_CONTROL socket/pipe endpoint (defaults to $IRIS_CONTROL)")
+    p_watch.add_argument("--timeout", type=float, default=10.0, help="Control endpoint timeout in seconds")
+    p_watch.add_argument("--interval", type=float, default=DEFAULT_WATCH_INTERVAL, help="Polling interval in seconds")
+    p_watch.add_argument("--debounce", type=float, default=DEFAULT_WATCH_DEBOUNCE, help="Debounce window in seconds")
+    p_watch.add_argument("--once", action="store_true", help="Run a single check + pack + reload cycle and exit")
+    p_watch.add_argument("--skip-initial", action="store_true", help="Wait for the first file edit instead of running immediately")
+    _add_validator_args(p_watch)
 
     p_reload = sub.add_parser("reload", help="Trigger devtools hot-reload via IRIS_CONTROL")
     p_reload.add_argument("plugin_id", help="Installed user plugin ID to hot-reload")
@@ -1832,6 +2181,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.subcommand == "preview":
             result = cmd_preview(args)
             print(json.dumps(result, ensure_ascii=False, indent=2))
+        elif args.subcommand == "watch":
+            cmd_watch(args)
         elif args.subcommand == "reload":
             sent = cmd_reload(args)
             print(f"Sent: {sent}")

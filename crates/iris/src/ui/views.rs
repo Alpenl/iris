@@ -73,6 +73,7 @@ pub(in crate::ui) const fn should_repaint_playback(
         || changes.duration_changed
         || changes.pause_or_speed_changed
         || changes.seeked
+        || changes.seek_settled
         || changes.audio_track_changed
         || changes.subtitle_track_changed
         || changes.volume_changed
@@ -159,6 +160,15 @@ mod tests {
             false,
             false,
             false
+        ));
+        // The first position after a seek must also re-anchor a visible reader
+        // in an auxiliary window when no dock or timeline timer would repaint.
+        let landed = PlaybackDomainChanges {
+            seek_settled: true,
+            ..idle_video
+        };
+        assert!(should_repaint_playback(
+            &landed, false, false, false, false, false, false
         ));
         // Visible dock or active stats overlay still repaints.
         assert!(should_repaint_playback(

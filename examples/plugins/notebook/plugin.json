@@ -14,7 +14,8 @@
     "control_playback"
   ],
   "subscribe_events": [
-    "content"
+    "content",
+    "seeked"
   ],
   "commands": [
     {
