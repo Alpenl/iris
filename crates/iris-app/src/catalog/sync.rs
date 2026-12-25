@@ -14,7 +14,7 @@ use iris_core::media_uri::MediaUri;
 use iris_core::player::PreparedDirectory;
 use iris_plugin_host::catalog_item_from_source_entry;
 
-use super::{CatalogController, DirRow, FilteredItems, PhotoFilter, StepAction};
+use super::{CatalogController, DirRow, FilteredItems, PhotoFilter, PlaySourceOrigin, StepAction};
 use crate::playback::SessionPort;
 use crate::plugins::{ActiveSource, PluginController};
 use crate::text_match::CaseInsensitiveNeedle;
@@ -306,6 +306,53 @@ impl CatalogController {
         }
     }
 
+    fn shows_parent_row(&self, trimmed_query: &str, photo_filter: PhotoFilter) -> bool {
+        trimmed_query.is_empty()
+            && self.filter != MediaFilter::FavoritesOnly
+            && !photo_filter.active()
+    }
+
+    fn current_play_source_origin(&self) -> Option<PlaySourceOrigin> {
+        if self.filter == MediaFilter::FavoritesOnly {
+            return Some(PlaySourceOrigin::Favorites);
+        }
+        match &self.active_source {
+            ActiveSource::Local => self
+                .local_dir
+                .folder()
+                .map(|p| PlaySourceOrigin::LocalFolder(p.to_path_buf())),
+            ActiveSource::Archive => self
+                .archive_dir
+                .as_ref()
+                .map(|dir| PlaySourceOrigin::Archive(dir.archive_path().to_path_buf())),
+            ActiveSource::Plugin(ps) => Some(PlaySourceOrigin::PluginFolder {
+                plugin_id: ps.plugin_id.clone(),
+                source_id: ps.source_id.clone(),
+                folder_id: ps.folder_id.clone(),
+            }),
+        }
+    }
+
+    /// Drops a captured `play_source` when it belongs to the currently active directory
+    /// and the current item was excluded by the active directory filter/search.
+    /// Leaves `play_source` intact when browsing a different folder or during queue cut-in.
+    fn clear_stale_play_source_for_current_origin(&mut self) {
+        if self.queue_return.is_some() {
+            return;
+        }
+        let Some(origin) = self.current_play_source_origin() else {
+            return;
+        };
+        if self
+            .play_source
+            .as_ref()
+            .is_some_and(|src| src.origin.as_ref() == Some(&origin))
+        {
+            self.play_source = None;
+            self.play_source_revision = self.play_source_revision.wrapping_add(1);
+        }
+    }
+
     fn current_rows_key(&self, source_key: BuiltSourceKey) -> BuiltRowsKey {
         let photo_filter = self.row_photo_filter();
         let trimmed = self.search_query.trim();
@@ -316,32 +363,31 @@ impl CatalogController {
                 ActiveSource::Plugin(ps)
                     if ps.remote_search_query.as_deref() == Some(trimmed)
             );
-        let (has_up_row, up_parent) =
-            if trimmed.is_empty() && self.filter == MediaFilter::All && !photo_filter.active() {
-                match &self.active_source {
-                    ActiveSource::Local => (
-                        self.local_dir.folder().and_then(Path::parent).is_some(),
-                        None,
-                    ),
-                    ActiveSource::Archive => (
-                        self.archive_dir
-                            .as_ref()
-                            .and_then(|dir| dir.archive_path().parent())
-                            .is_some(),
-                        None,
-                    ),
-                    ActiveSource::Plugin(ps) => {
-                        let at_sub = ps.parent_id.is_some()
-                            || ps
-                                .folder_id
-                                .as_deref()
-                                .is_some_and(|f| !f.is_empty() && f != "/");
-                        (at_sub, ps.parent_id.clone())
-                    }
+        let (has_up_row, up_parent) = if self.shows_parent_row(trimmed, photo_filter) {
+            match &self.active_source {
+                ActiveSource::Local => (
+                    self.local_dir.folder().and_then(Path::parent).is_some(),
+                    None,
+                ),
+                ActiveSource::Archive => (
+                    self.archive_dir
+                        .as_ref()
+                        .and_then(|dir| dir.archive_path().parent())
+                        .is_some(),
+                    None,
+                ),
+                ActiveSource::Plugin(ps) => {
+                    let at_sub = ps.parent_id.is_some()
+                        || ps
+                            .folder_id
+                            .as_deref()
+                            .is_some_and(|f| !f.is_empty() && f != "/");
+                    (at_sub, ps.parent_id.clone())
                 }
-            } else {
-                (false, None)
-            };
+            }
+        } else {
+            (false, None)
+        };
         let (load_more_folder, load_more_token) = match &self.active_source {
             ActiveSource::Plugin(ps) if self.filter != MediaFilter::FavoritesOnly => {
                 if let Some(np) = &ps.next_page {
@@ -434,10 +480,13 @@ impl CatalogController {
             self.cache.filmstrip_index = slot.photo_index.unwrap_or(0);
             if slot.playable_pos.is_some() {
                 self.capture_play_source(cur);
+            } else {
+                self.clear_stale_play_source_for_current_origin();
             }
         } else {
             self.cache.current_playable_number = None;
             self.cache.filmstrip_index = 0;
+            self.clear_stale_play_source_for_current_origin();
         }
     }
 
@@ -718,7 +767,7 @@ impl CatalogController {
         } else {
             Vec::with_capacity(est_cap)
         };
-        if trimmed.is_empty() && self.filter == MediaFilter::All && !photo_filter.active() {
+        if self.shows_parent_row(trimmed, photo_filter) {
             match &self.active_source {
                 ActiveSource::Local => {
                     if let Some(parent) = self.local_dir.folder().and_then(Path::parent) {
@@ -803,14 +852,7 @@ impl CatalogController {
         } else {
             let mut scratch = String::new();
             for item in raw_items {
-                let type_ok = match media_filter {
-                    MediaFilter::All => true,
-                    MediaFilter::Video => item.media_kind() == Some(Kind::Video),
-                    MediaFilter::Photo => item.media_kind() == Some(Kind::Photo),
-                    MediaFilter::Audio => item.media_kind() == Some(Kind::Audio),
-                    MediaFilter::FavoritesOnly => store.is_favorite(&item.uri),
-                };
-                if !type_ok
+                if !media_filter.matches_item(item, |uri| store.is_favorite(uri))
                     || (photo_filter.active()
                         && (item.media_kind() != Some(Kind::Photo)
                             || !photo_filter.matches(&item.uri, store)))
@@ -897,6 +939,8 @@ impl CatalogController {
         self.cache.built_rows_key = rows_key;
         if let (Some(_), Some(cur)) = (self.cache.current_playable_number, current_uri) {
             self.capture_play_source(cur);
+        } else if current_uri.is_some() {
+            self.clear_stale_play_source_for_current_origin();
         }
     }
 
@@ -908,10 +952,12 @@ impl CatalogController {
         if self.queue_return.is_some() {
             return;
         }
+        let origin = self.current_play_source_origin();
         let cur_items = self.items();
         let same = self.play_source.as_ref().is_some_and(|src| {
             let slice = src.slice();
-            src.positions.contains_key(self.catalog_row_uri(current))
+            src.origin == origin
+                && src.positions.contains_key(self.catalog_row_uri(current))
                 && slice.len() == self.cache.playable_indices.len()
                 && slice
                     .iter()
@@ -960,6 +1006,7 @@ impl CatalogController {
         shuffle.prepare(slice.len());
         self.play_source = Some(super::PlaySource {
             title: self.sidebar_header_title(),
+            origin,
             items,
             offset,
             positions,

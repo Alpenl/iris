@@ -90,11 +90,27 @@ impl CatalogCounts {
     }
 }
 
+/// Identifies the catalog container that a captured [`PlaySource`] was built from,
+/// so changing the filter on the same active directory invalidates stale snapshots
+/// while browsing a different directory leaves the playing source untouched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PlaySourceOrigin {
+    LocalFolder(PathBuf),
+    Archive(PathBuf),
+    PluginFolder {
+        plugin_id: String,
+        source_id: String,
+        folder_id: Option<String>,
+    },
+    Favorites,
+}
+
 /// Playable list captured from the view the current item was started in, so `Next`
 /// keeps following that list while the user browses other folders.
 #[derive(Debug, Default)]
 struct PlaySource {
     title: String,
+    origin: Option<PlaySourceOrigin>,
     items: Arc<Vec<CatalogItem>>,
     offset: usize,
     positions: HashMap<MediaUri, usize>,
