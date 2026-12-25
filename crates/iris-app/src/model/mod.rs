@@ -191,7 +191,7 @@ impl AppModel<Session> {
     }
 }
 
-impl<S> AppModel<S> {
+impl<S: SessionPort> AppModel<S> {
     /// Deterministic constructor assembling pre-built sub-controllers (used by `open_shared_window`
     /// and headless unit/contract tests).
     pub fn from_parts(
@@ -252,7 +252,9 @@ impl<S> AppModel<S> {
             photo_edits: Default::default(),
         }
     }
+}
 
+impl<S> AppModel<S> {
     /// Returns this window's active [`LaunchMode`] (`Normal` or `SafeMode(reason)`).
     pub const fn launch_mode(&self) -> LaunchMode {
         self.launch_mode
