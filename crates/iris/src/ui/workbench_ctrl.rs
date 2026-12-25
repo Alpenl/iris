@@ -178,6 +178,7 @@ impl WindowShell {
         self.cancel_edge_hover_dwell();
         if self.overlays.dir_popup.is_open()
             && (self.docked_sidebar_open()
+                || !self.opens_sidebar_as_overlay()
                 || (!self.is_fullscreen()
                     && !self.settings().windowed_edge_hover_sidebar
                     && self.overlays.dir_popup == DirectoryPopup::Hover))
@@ -956,7 +957,7 @@ impl WindowShell {
         }
         self.cancel_edge_hover_dwell();
         self.app.set_sidebar_mode(mode);
-        if !self.sidebar_floats() {
+        if !self.opens_sidebar_as_overlay() {
             self.overlays.dir_popup = DirectoryPopup::Hidden;
             if let Some(wb) = self.app.workbench_mut().set_docked_directory_open(true) {
                 self.apply_workbench_changes(wb, None, cx);

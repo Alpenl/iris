@@ -1774,7 +1774,7 @@ impl WindowShell {
         self.chrome.last_viewport_w = w;
         self.chrome.last_viewport_h = h;
         if self.overlays.dir_popup.is_open()
-            && (!self.sidebar_floats()
+            && (!self.opens_sidebar_as_overlay()
                 || (self.sidebar_is_bottom_drawer()
                     && self.overlays.dir_popup == chrome::DirectoryPopup::Hover))
         {
@@ -2751,5 +2751,106 @@ impl Render for IrisWindow {
     }
 }
 
+/// Awaits a native save dialog opened with `initial_dir`, retrying once via `retry_default`
+/// (which should pass an empty initial directory) if the platform rejects `initial_dir` —
+/// for example when Windows `IFileSaveDialog` fails `SHCreateItemFromParsingName` on UNC,
+/// long (`> 260`), or virtual paths (#376).
+pub(in crate::ui) async fn await_save_dialog(
+    initial_dir: &Path,
+    first: futures::channel::oneshot::Receiver<anyhow::Result<Option<PathBuf>>>,
+    retry_default: impl FnOnce() -> Option<
+        futures::channel::oneshot::Receiver<anyhow::Result<Option<PathBuf>>>,
+    >,
+) -> Result<Option<PathBuf>, String> {
+    match first.await {
+        Ok(Ok(path)) => Ok(path),
+        Ok(Err(err)) if !initial_dir.as_os_str().is_empty() => {
+            log::warn!(
+                "native save dialog failed for initial directory ({err:#}); retrying with default directory"
+            );
+            let Some(second) = retry_default() else {
+                return Err(err.to_string());
+            };
+            match second.await {
+                Ok(Ok(path)) => Ok(path),
+                Ok(Err(retry_err)) => {
+                    log::warn!("native save dialog fallback failed: {retry_err:#}");
+                    Err(retry_err.to_string())
+                }
+                Err(_) => {
+                    log::warn!("native save dialog fallback channel closed");
+                    Err("save dialog channel closed".into())
+                }
+            }
+        }
+        Ok(Err(err)) => {
+            log::warn!("native save dialog failed: {err:#}");
+            Err(err.to_string())
+        }
+        Err(_) => {
+            log::warn!("native save dialog channel closed");
+            Err("save dialog channel closed".into())
+        }
+    }
+}
+
 #[cfg(test)]
 mod contract_tests;
+
+#[cfg(test)]
+mod save_dialog_tests {
+    use std::path::{Path, PathBuf};
+
+    use futures::channel::oneshot;
+
+    use super::await_save_dialog;
+
+    #[test]
+    fn await_save_dialog_retries_with_default_dir_when_initial_dir_fails() {
+        let (tx1, rx1) = oneshot::channel();
+        tx1.send(Err(anyhow::anyhow!("SHCreateItemFromParsingName failed")))
+            .unwrap();
+        let mut retried = false;
+        let out =
+            futures::executor::block_on(await_save_dialog(Path::new(r"\\nas\media"), rx1, || {
+                retried = true;
+                let (tx2, rx2) = oneshot::channel();
+                tx2.send(Ok(Some(PathBuf::from("backup.json")))).unwrap();
+                Some(rx2)
+            }));
+        assert!(retried);
+        assert_eq!(out, Ok(Some(PathBuf::from("backup.json"))));
+    }
+
+    #[test]
+    fn await_save_dialog_propagates_cancel_and_errors_without_retrying_empty_dir() {
+        let (tx_cancel, rx_cancel) = oneshot::channel();
+        tx_cancel.send(Ok(None)).unwrap();
+        let mut retried = false;
+        let canceled =
+            futures::executor::block_on(await_save_dialog(Path::new("/tmp"), rx_cancel, || {
+                retried = true;
+                None
+            }));
+        assert!(!retried);
+        assert_eq!(canceled, Ok(None));
+
+        let (tx_empty_err, rx_empty_err) = oneshot::channel();
+        tx_empty_err
+            .send(Err(anyhow::anyhow!("COM failure")))
+            .unwrap();
+        let failed =
+            futures::executor::block_on(await_save_dialog(Path::new(""), rx_empty_err, || {
+                retried = true;
+                None
+            }));
+        assert!(!retried);
+        assert!(failed.is_err());
+
+        let (tx_drop, rx_drop) = oneshot::channel();
+        drop(tx_drop);
+        let closed =
+            futures::executor::block_on(await_save_dialog(Path::new("/tmp"), rx_drop, || None));
+        assert!(closed.is_err());
+    }
+}

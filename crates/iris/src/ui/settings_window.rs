@@ -222,6 +222,7 @@ impl Render for SettingsWindow {
             )
             .child(settings::render_settings(&model, window, cx))
             .children(dialogs::render_builtin_dialog(&model, window, cx))
+            .children(super::chrome::render_toast_overlay(&model, t, cx))
             .into_any_element()
     }
 }

@@ -668,7 +668,7 @@ impl WindowShell {
             if mode.is_none() && !self.sidebar_is_visible() {
                 self.app.apply_default_sidebar_mode_on_open();
             }
-            if self.sidebar_floats() {
+            if self.opens_sidebar_as_overlay() {
                 self.overlays.dir_popup = DirectoryPopup::Manual;
                 self.wake_cursor(cx);
             } else {
