@@ -99,6 +99,26 @@ def exercise(s, movie, received, output):
     wait(doc, lambda d: d["bytes"] == 5, "exit empty item")
     keys(mod + "-a", "backspace")
     wait(doc, lambda d: d["bytes"] == 0, "reset note")
+
+    # The narrow preview keeps both search fields but unmounts the editor.
+    # Check painted focus bounds so a stale field key cannot pass this test.
+    def focused_form():
+        return driver["interaction"](s)["focused_form"]
+
+    keys(mod + "-f")
+    find = wait(focused_form, lambda r: r and r["h"] < 60, "find field")
+    click(989, 54)
+    wait(doc, lambda d: d["preview"], "preview with search bar")
+    driver["click"](s, find)
+    wait(focused_form, lambda r: r == find, "focus find in preview")
+    keys("shift-tab")
+    wait(focused_form, lambda r: r and r["y"] >= find["y"] + find["h"], "wrap to replace")
+    keys("tab")
+    wait(focused_form, lambda r: r == find, "wrap to find")
+    keys("escape")
+    wait(lambda: driver["interaction"](s), lambda u: u["viewport_focus"], "leave search in preview")
+    click(989, 54)
+    wait(doc, lambda d: not d["preview"] and d["bounds"][1] == first["bounds"][1], "return to editor")
     before = float(s.get_prop("time-pos"))
     click(1030, 722)
     wait(lambda: float(s.get_prop("time-pos")), lambda x: x > before, "step forward")

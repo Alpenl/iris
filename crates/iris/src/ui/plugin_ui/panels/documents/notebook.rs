@@ -146,8 +146,7 @@ struct Cursor {
 impl WindowShell {
     fn note_access(&self, id: Id, cap: Capability) -> Option<MarkdownOptions> {
         let d = self.panels.docs.get(&id)?;
-        if d.orphan
-            || !self.panel_key_visible(&d.key)
+        if self.visible_document_panel(d).is_none()
             || self.settings().privacy_mode
             || !self.playback_view().is_loaded()
             || self.media_load_pending()

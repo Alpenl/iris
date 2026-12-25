@@ -283,12 +283,15 @@ def exercise(s, examples, movie):
     assert note()["focused"], "Tab left the detached editor for the player"
     child_event("key shift-tab")
     assert note()["focused"], "Shift-Tab left the detached editor for the player"
+    child_event("key e")
+    wait(note, lambda d: d["bytes"] == 24, "detached input after Tab and Shift-Tab")
     x, y, w, h = reattach_notes()["bounds"]
     click(x + 20, y + 12)
-    key("e")
+    key("f")
+    wait(note, lambda d: d["bytes"] == 25, "input after reattachment")
     click(x + w + 1, y - 63)
     wait(state, lambda a: a["confirm"], "dirty close guard")
-    assert note()["bytes"] == 24
+    assert note()["bytes"] == 25
     print("PASS: input, submission, undo, detach/edit/reattach, 4 edges, resize, float, "
           "seek, simultaneous output, sidebar, collapse, tabs, reload, unsaved close guard")
 

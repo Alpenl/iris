@@ -69,6 +69,8 @@ pub(in crate::ui::plugin_ui) struct Document {
     toolbar: std::rc::Rc<std::cell::Cell<[f32; 4]>>,
     focus_mode: bool,
     preview: markdown::Preview,
+    // A narrow preview can keep the document and search bar without mounting the editor.
+    editor_mounted: std::cell::Cell<bool>,
     notebook: notebook::Notebook,
 }
 impl Document {
@@ -84,8 +86,15 @@ impl Document {
             toolbar: Default::default(),
             focus_mode: false,
             preview: Default::default(),
+            editor_mounted: Default::default(),
             notebook: Default::default(),
         }
+    }
+    fn show_editor(&self, width: f32) -> bool {
+        !self.preview.show || width >= 640.
+    }
+    fn owns_editor_field(&self, key: &str) -> bool {
+        self.key == key || self.caption_key() == key
     }
     fn automatic(&self) -> bool {
         matches!(
@@ -389,28 +398,37 @@ impl WindowShell {
         self.visible_field_panel(key).is_some()
     }
 
-    pub(super) fn visible_field_panel(&self, key: &str) -> Option<PanelKey> {
-        if self.panels.confirm.is_some()
+    fn panel_input_blocked(&self) -> bool {
+        self.panels.confirm.is_some()
             || self.has_trusted_modal()
             || self.overlays.has_menu_or_modal()
             || self.has_floating_plugin_modal()
-        {
+    }
+
+    // Preview links and pending edits belong to the document even when its
+    // text field is absent from the dispatch tree.
+    fn visible_document_panel(&self, d: &Document) -> Option<PanelKey> {
+        if self.panel_input_blocked() || d.orphan || d.revision(self) == 0 {
             return None;
         }
-        if let Some(d) = self.panels.docs.values().find(|d| {
-            d.key == key
-                || d.caption_key() == key
-                || (d.searching(self) && d.search_keys().iter().any(|k| k == key))
-        }) {
-            if d.orphan || d.revision(self) == 0 {
-                return None;
-            }
-            return match d.mount() {
-                Some(id) => self.panel_visible(id).then_some(Plugin(id)),
-                None => self
-                    .is_form_key_visible(&format!("sb:{}:{}", d.info.plugin(), d.info.field))
-                    .then_some(Native(SidebarMode::Browse)),
-            };
+        match d.mount() {
+            Some(id) => self.panel_visible(id).then_some(Plugin(id)),
+            None => self
+                .is_form_key_visible(&format!("sb:{}:{}", d.info.plugin(), d.info.field))
+                .then_some(Native(SidebarMode::Browse)),
+        }
+    }
+
+    pub(super) fn visible_field_panel(&self, key: &str) -> Option<PanelKey> {
+        if key.starts_with("doc:") {
+            let d = self.panels.docs.values().find(|d| {
+                (d.editor_mounted.get() && d.owns_editor_field(key))
+                    || (d.searching(self) && d.search_keys().iter().any(|k| k == key))
+            })?;
+            return self.visible_document_panel(d);
+        }
+        if !key.starts_with("dock:") || self.panel_input_blocked() {
+            return None;
         }
         self.panels
             .mounts
@@ -458,7 +476,7 @@ impl WindowShell {
             || !d.dirty(self)
             || d.delivery.flight.is_some()
             || d.delivery.error.is_some()
-            || !self.panel_key_visible(&d.key)
+            || self.visible_document_panel(d).is_none()
             || self.text_inputs.form_fields[&d.key].marked_range.is_some()
         {
             return;
@@ -472,7 +490,7 @@ impl WindowShell {
             cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |shell, cx| {
                 if let Some(d) = shell.panels.docs.get(&id)
-                    && shell.panel_key_visible(&d.key)
+                    && shell.visible_document_panel(d).is_some()
                 {
                     shell.submit_document(id, Cause::Change, cx);
                 }
@@ -817,7 +835,7 @@ pub(super) fn document_actions(
                     })),
             );
         }
-        if matches!(d.info.content, Content::Editor { .. }) && (!preview || width >= 640.) {
+        if matches!(d.info.content, Content::Editor { .. }) && d.show_editor(width) {
             header = header.child(
                 tool(
                     format!("view-options-{}", session.0),
@@ -847,11 +865,14 @@ pub(super) fn document_actions(
                             return;
                         }
                         doc.preview.show = !doc.preview.show;
-                        if width < 640.
-                            && doc.preview.show
-                            && shell.text_inputs.active_form_key.as_ref() == Some(&doc.key)
+                        if !doc.show_editor(width)
+                            && shell
+                                .text_inputs
+                                .active_form_key
+                                .as_deref()
+                                .is_some_and(|key| doc.owns_editor_field(key))
                         {
-                            shell.text_inputs.active_form_key = None;
+                            shell.text_inputs.clear_active_form();
                             shell.focus.focus(window, cx);
                         }
                         shell.notify_ui(cx);
@@ -1005,9 +1026,11 @@ pub(in crate::ui) fn text_area(
         _ => px(0.),
     };
     let size = spec.height;
-    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let show_editor = doc.is_none_or(|d| d.show_editor(width));
     if let Some(d) = doc {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
         d.toolbar.set([0.; 4]);
+        d.editor_mounted.set(show_editor);
     }
     let editor = || {
         let field = render_text_field(model, spec, Some(window), cx);
@@ -1027,15 +1050,15 @@ pub(in crate::ui) fn text_area(
             .into_any_element()
     };
     let body = if let Some(doc) = doc.filter(|d| d.preview.show && d.info.markdown.is_some()) {
-        let wide = width >= 640.;
-        let preview = markdown::render(model, doc, if wide { width / 2. } else { width }, cx);
+        let preview =
+            markdown::render(model, doc, if show_editor { width / 2. } else { width }, cx);
         hstack(8.)
             .w_full()
             .min_w_0()
             .min_h_0()
             .when(fill, |b| b.flex_1())
             .when(!fill, |b| b.h(size))
-            .when(wide, |b| {
+            .when(show_editor, |b| {
                 b.child(
                     div()
                         .flex_1()
@@ -1067,9 +1090,7 @@ pub(in crate::ui) fn text_area(
         })
         .children(
             doc.filter(|d| {
-                (d.view_options || slash.is_some())
-                    && d.info.markdown.is_some()
-                    && (!d.preview.show || width >= 640.)
+                (d.view_options || slash.is_some()) && d.info.markdown.is_some() && show_editor
             })
             .map(|d| {
                 use crate::ui::kit::text_buffer::markdown::FORMATS;
