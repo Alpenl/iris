@@ -390,16 +390,28 @@ pub(crate) const fn reveal_in_file_manager_label(locale: UiLocale) -> &'static s
 }
 
 #[cfg(any(test, debug_assertions, feature = "devtools"))]
-pub(crate) fn is_disposable_devtools_profile(has: impl Fn(&str) -> bool) -> bool {
-    has("IRIS_CONTROL") && has("IRIS_TEST_VAULT") && has("IRIS_SETTINGS")
+pub(crate) fn is_disposable_devtools_profile(
+    env: impl Fn(&'static str) -> Option<std::ffi::OsString>,
+) -> bool {
+    // Empty overrides select the real profile or OS vault.
+    ["IRIS_CONTROL", "IRIS_TEST_VAULT", "IRIS_SETTINGS"]
+        .into_iter()
+        .all(|name| env(name).is_some_and(|value| !value.is_empty()))
 }
 
-fn interactive_startup(test: bool, has: impl Fn(&str) -> bool) -> bool {
-    if test || has("CI") || has("IRIS_HEADLESS") || has("SSH_CONNECTION") {
+fn interactive_startup(
+    test: bool,
+    env: impl Fn(&'static str) -> Option<std::ffi::OsString>,
+) -> bool {
+    if test
+        || ["CI", "IRIS_HEADLESS", "SSH_CONNECTION"]
+            .into_iter()
+            .any(|name| env(name).is_some())
+    {
         return false;
     }
     #[cfg(any(test, debug_assertions, feature = "devtools"))]
-    if is_disposable_devtools_profile(has) {
+    if is_disposable_devtools_profile(env) {
         return false;
     }
     true
@@ -408,7 +420,7 @@ fn interactive_startup(test: bool, has: impl Fn(&str) -> bool) -> bool {
 /// A double-click launch has no visible stderr and GPUI is not yet initialized.
 /// Only pass the fixed localized message, never a path or an OS error.
 pub(crate) fn show_profile_error(message: &'static str) {
-    if !interactive_startup(cfg!(test), |key| std::env::var_os(key).is_some()) {
+    if !interactive_startup(cfg!(test), std::env::var_os) {
         return;
     }
     #[cfg(target_os = "macos")]
@@ -534,7 +546,7 @@ pub(super) const fn win32_messagebox_result_to_choice(result: i32) -> SafeModePr
 ///
 /// Safe to call before `Application::run` / GPUI event loop initialization.
 pub(crate) fn is_safe_mode_shift_held() -> bool {
-    if !interactive_startup(cfg!(test), |key| std::env::var_os(key).is_some()) {
+    if !interactive_startup(cfg!(test), std::env::var_os) {
         return false;
     }
     #[cfg(target_os = "macos")]
@@ -560,7 +572,7 @@ pub(crate) fn prompt_safe_mode_choice(
     consecutive_failures: u32,
     locale: UiLocale,
 ) -> SafeModePromptChoice {
-    if !interactive_startup(cfg!(test), |key| std::env::var_os(key).is_some()) {
+    if !interactive_startup(cfg!(test), std::env::var_os) {
         return SafeModePromptChoice::SafeMode;
     }
     #[cfg(target_os = "macos")]
@@ -589,7 +601,7 @@ pub(crate) fn prompt_safe_mode_choice(
 /// Displays a native modal alert explaining that another Iris instance is already running,
 /// so Safe Mode was not entered and nothing was forwarded. Never terminates the running instance.
 pub(crate) fn show_safe_mode_instance_conflict(locale: UiLocale) {
-    if !interactive_startup(cfg!(test), |key| std::env::var_os(key).is_some()) {
+    if !interactive_startup(cfg!(test), std::env::var_os) {
         return;
     }
     #[cfg(target_os = "macos")]
@@ -673,7 +685,7 @@ pub(crate) fn relaunch_normal() -> anyhow::Result<()> {
 pub(crate) fn clear_os_recent_documents() {
     // A disposable devtools profile must not clear the user's OS recent list.
     #[cfg(any(debug_assertions, feature = "devtools"))]
-    if is_disposable_devtools_profile(|key| std::env::var_os(key).is_some()) {
+    if is_disposable_devtools_profile(std::env::var_os) {
         return;
     }
     #[cfg(target_os = "macos")]
@@ -1341,9 +1353,10 @@ mod tests {
 
     #[test]
     fn profile_error_dialog_is_only_for_interactive_launches() {
-        assert!(!super::interactive_startup(true, |_| false));
-        let interactive =
-            |vars: &[&str]| super::interactive_startup(false, |key| vars.contains(&key));
+        assert!(!super::interactive_startup(true, |_| None));
+        let interactive = |vars: &[&str]| {
+            super::interactive_startup(false, |key| vars.contains(&key).then(|| "set".into()))
+        };
         assert!(interactive(&[]));
         assert!(interactive(&["IRIS_SETTINGS"]));
         assert!(!interactive(&["CI"]));
@@ -1354,6 +1367,18 @@ mod tests {
             "IRIS_TEST_VAULT",
             "IRIS_SETTINGS"
         ]));
+    }
+
+    #[test]
+    fn empty_overrides_do_not_enable_disposable_profile_commands() {
+        for empty in ["IRIS_CONTROL", "IRIS_TEST_VAULT", "IRIS_SETTINGS"] {
+            assert!(!super::is_disposable_devtools_profile(|key| {
+                Some(if key == empty { "" } else { "set" }.into())
+            }));
+        }
+        assert!(!super::interactive_startup(false, |key| {
+            (key == "CI").then(std::ffi::OsString::new)
+        }));
     }
 
     #[test]

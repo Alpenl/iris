@@ -63,13 +63,11 @@ fn macos_app_bundle_parent(exe_dir: &Path) -> Option<&Path> {
     bundle.parent().filter(|p| !p.as_os_str().is_empty())
 }
 
-fn normalize_override_dir(dir: &Path) -> Option<PathBuf> {
-    if dir.as_os_str().is_empty() {
-        std::env::current_dir().ok()
-    } else if dir.is_relative() {
-        std::env::current_dir().ok().map(|cwd| cwd.join(dir))
+fn normalize_override_path(path: &Path) -> Option<PathBuf> {
+    if path.is_relative() {
+        std::env::current_dir().ok().map(|cwd| cwd.join(path))
     } else {
-        Some(dir.to_path_buf())
+        Some(path.to_path_buf())
     }
 }
 
@@ -85,6 +83,7 @@ static PROFILE: LazyLock<ProfileDir> = LazyLock::new(|| {
 });
 
 enum ProfileDir {
+    SettingsFile(PathBuf),
     NonPortable(Option<PathBuf>),
     Portable(PathBuf),
 }
@@ -92,6 +91,7 @@ enum ProfileDir {
 impl ProfileDir {
     fn path(&self) -> Option<PathBuf> {
         match self {
+            Self::SettingsFile(path) => path.parent().map(Path::to_path_buf),
             Self::NonPortable(dir) => dir.clone(),
             // Recheck the selected root without falling back to the standard
             // profile if it disappeared or became a symlink/reparse point.
@@ -99,9 +99,16 @@ impl ProfileDir {
         }
     }
 
+    fn settings_path(&self) -> Option<PathBuf> {
+        match self {
+            Self::SettingsFile(path) => Some(path.clone()),
+            _ => self.path().map(|dir| dir.join("settings.conf")),
+        }
+    }
+
     fn portable_path(&self) -> Option<PathBuf> {
         match self {
-            Self::NonPortable(_) => None,
+            Self::SettingsFile(_) | Self::NonPortable(_) => None,
             Self::Portable(_) => self.path(),
         }
     }
@@ -114,10 +121,16 @@ fn resolve_profile_dir_with(
     platform_default: Option<PathBuf>,
 ) -> ProfileDir {
     if let Some(p) = iris_settings.filter(|v| !v.is_empty()) {
-        return ProfileDir::NonPortable(Path::new(p).parent().and_then(normalize_override_dir));
+        let path = Path::new(p);
+        // Validate before joining the working directory so "." cannot name a settings file.
+        if path.file_name().is_none() {
+            return ProfileDir::NonPortable(None);
+        }
+        return normalize_override_path(path)
+            .map_or(ProfileDir::NonPortable(None), ProfileDir::SettingsFile);
     }
     if let Some(d) = iris_data_dir.filter(|v| !v.is_empty()) {
-        return ProfileDir::NonPortable(normalize_override_dir(Path::new(d)));
+        return ProfileDir::NonPortable(normalize_override_path(Path::new(d)));
     }
     if let Some(portable) = exe_path.and_then(resolve_portable_dir_from_exe) {
         return ProfileDir::Portable(portable);
@@ -171,6 +184,12 @@ pub fn portable_data_dir() -> Option<PathBuf> {
 /// Returns `true` when Iris is currently storing all profile data in portable mode.
 pub fn is_portable_mode() -> bool {
     portable_data_dir().is_some()
+}
+
+/// The settings file selected with the profile, including any nonempty
+/// `IRIS_SETTINGS` override. Relative paths use the same base as the instance lock.
+pub fn settings_path() -> Option<PathBuf> {
+    PROFILE.settings_path()
 }
 
 /// Returns the application data directory selected on first use. Creating a
@@ -727,9 +746,11 @@ mod tests {
 
         let second = launch();
         assert_eq!(second.path().as_ref(), Some(&portable));
+        assert_eq!(second.settings_path(), Some(portable.join("settings.conf")));
         assert_eq!(second.portable_path().as_ref(), Some(&portable));
         std::fs::remove_dir(&portable).unwrap();
         assert_eq!(second.path(), None);
+        assert_eq!(second.settings_path(), None);
         assert_eq!(second.portable_path(), None);
         #[cfg(unix)]
         {
@@ -738,6 +759,31 @@ mod tests {
             assert_eq!(second.path(), None);
             assert_eq!(second.portable_path(), None);
         }
+    }
+
+    #[test]
+    fn settings_file_and_profile_root_share_override_selection() {
+        use std::ffi::OsStr;
+
+        let root = TestDir::new("settings-profile");
+        let data = root.join("profile");
+        let select = |settings: &str| {
+            super::resolve_profile_dir_with(
+                Some(OsStr::new(settings)),
+                Some(data.as_os_str()),
+                None,
+                None,
+            )
+        };
+        let empty = select("");
+        assert_eq!(empty.path(), Some(data.clone()));
+        assert_eq!(empty.settings_path(), Some(data.join("settings.conf")));
+
+        let custom = select("custom.conf");
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(custom.path(), Some(cwd.clone()));
+        assert_eq!(custom.settings_path(), Some(cwd.join("custom.conf")));
+        assert_eq!(select(".").settings_path(), None);
     }
 
     #[test]

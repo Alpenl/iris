@@ -474,7 +474,7 @@ impl WindowManager {
                     .map(|(id, command)| ("panel-window", Some(id), command))
             });
         if let Some((kind, panel, command)) = child
-            && platform::is_disposable_devtools_profile(|key| std::env::var_os(key).is_some())
+            && platform::is_disposable_devtools_profile(std::env::var_os)
         {
             let Some(handle) = mru.shell.upgrade().and_then(|s| match panel {
                 Some(id) => s.read(cx).panel_window_handle(id, cx),
