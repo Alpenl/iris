@@ -52,7 +52,7 @@ pub use loudness::{CURVE_POINTS, LoudnessKey, LoudnessScan, smooth_curve};
 pub use machine::coalesce_updates;
 pub use model::{
     AspectMode, AudioDevice, BackendDiagnostics, Chapter, Command, MAX_SUB_TEXT_BYTES, MediaStats,
-    PlaybackState, PlayerActionError, RemoteMediaRequest, RemoteSubtitle, SPEED_STEPS,
+    MediaTags, PlaybackState, PlayerActionError, RemoteMediaRequest, RemoteSubtitle, SPEED_STEPS,
     ScreenshotCompletion, SeekStatus, SessionEvent, SessionUpdate, SubtitleSlot, Track, TrackKind,
     TransportEffect, format_time, mpv_volume_to_ui, step_speed, step_speed_by_cents,
     ui_volume_to_mpv,
@@ -1428,7 +1428,11 @@ mod tests {
         assert_eq!(session.apply_update(&overflow), Some(&overflow.event));
         assert!(session.is_loaded());
         assert_eq!(session.state().duration, duration);
-        let refresh = [MpvOp::RefreshTracks, MpvOp::RefreshChapters];
+        let refresh = [
+            MpvOp::RefreshTracks,
+            MpvOp::RefreshChapters,
+            MpvOp::RefreshTags,
+        ];
         assert_eq!(session.machine.take_deferred_refresh_ops(), refresh);
         let late_load = SessionUpdate {
             playlist_entry_id: Some(active_id),

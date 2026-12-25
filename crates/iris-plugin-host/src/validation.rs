@@ -10,6 +10,14 @@ pub(crate) use ui::{
     overlay, overlay_with_limit, theme, validate_safe_svg, widgets, widgets_in_sections,
 };
 
+// A catalog name may also be the stream and playlist title. Apply one UTF-8
+// byte budget from listing through playback, including direct stream preparation.
+const MEDIA_TITLE_BYTES: usize = 1024;
+
+pub(crate) fn media_title(value: &str) -> Result<(), ErrorCode> {
+    single_line(value, MEDIA_TITLE_BYTES)
+}
+
 pub(crate) fn text(value: &str, limit: usize) -> Result<(), ErrorCode> {
     if value.len() > limit {
         return Err(ErrorCode::QuotaExceeded);
@@ -215,7 +223,7 @@ pub(crate) fn page(page: &SourcePage) -> Result<(), ErrorCode> {
                 return Err(ErrorCode::InvalidArgument);
             }
         }
-        text(&entry.name, 1024)?;
+        text(&entry.name, MEDIA_TITLE_BYTES)?;
         if entry.id.is_empty() || entry.name.trim().is_empty() {
             return Err(ErrorCode::InvalidArgument);
         }
@@ -675,7 +683,7 @@ fn validate_source_command(command: &HostCommand) -> Result<(), ErrorCode> {
                 }
             }
             if let Some(title) = title {
-                single_line(title, 1024)?;
+                media_title(title)?;
             }
             Ok(())
         }
@@ -764,8 +772,8 @@ fn validate_resolved_media(media: &iris_api::v2::source::ResolvedMedia) -> Resul
     for value in stream.entry_id.iter() {
         text(value, 4096)?;
     }
-    for value in stream.title.iter() {
-        text(value, 1024)?;
+    if let Some(value) = &stream.title {
+        media_title(value)?;
     }
     variants(&stream.variants)?;
     if stream
@@ -1094,7 +1102,7 @@ fn validate_playlist_entry(entry: &iris_api::v2::source::PlaylistEntry) -> Resul
     if entry.entry_id.is_empty() {
         return Err(ErrorCode::InvalidArgument);
     }
-    single_line(&entry.title, 1024)?;
+    media_title(&entry.title)?;
     if let Some(dur) = entry.duration {
         finite(dur, 0., 7. * 86400.)?;
     }

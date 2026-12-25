@@ -5,7 +5,7 @@ use gpui::{
     Role, SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
     px,
 };
-use iris_api::{ImageBindSpec, SourceEntryKind, ViewBinding, ViewNode};
+use iris_api::{SourceEntryKind, ViewBinding, ViewNode};
 use iris_app::{CatalogPaginationError, CatalogVisit, CatalogVisitEntry};
 use iris_core::locale::UiLocale;
 
@@ -76,11 +76,19 @@ pub(super) fn render_list(
     let (items, loc, list_scroll, visit_footer) = {
         let m = model.read(cx);
         let loc = m.ui_locale();
-        let scroll = m.workbench_ui.list_scroll.clone();
+        let visit = (spec.bind == ViewBinding::SourceEntries)
+            .then(|| ctx.rctx.page_target().visit(m))
+            .flatten();
+        let (scroll, _) = m.workbench_ui.collection_scroll(
+            ctx.rctx.element_id("list", spec.id),
+            visit.map(|v| v.visit_id),
+            None,
+            m.app.catalog_visits(),
+        );
         match spec.bind {
             ViewBinding::MediaSources => (collect_media_source_items(m), loc, scroll, None),
             ViewBinding::SourceEntries => {
-                let Some(visit) = ctx.rctx.page_target().visit(m) else {
+                let Some(visit) = visit else {
                     return div()
                         .id(ctx.rctx.element_id("list-empty", spec.id))
                         .flex_1()
@@ -222,10 +230,6 @@ pub(super) fn render_grid(
     } else {
         8.0
     };
-    let grid_scroll = model.read(cx).workbench_ui.grid_scroll.clone();
-    let scroll_y = (-f32::from(grid_scroll.offset().y)).max(0.0);
-
-    // Estimate poster card row height from item aspect (e.g. 2:3 + label) so row virtualization matches layout.
     let probe_metrics = iris_api::GridMetrics::compute(
         ctx.allocated_w,
         spec.min_column_width,
@@ -234,8 +238,20 @@ pub(super) fn render_grid(
         spec.prefetch_rows,
     );
     let col_w = probe_metrics.column_width.max(48.0);
-    let aspect_ratio = extract_item_image_aspect(spec.item_tpl).unwrap_or(1.5);
-    let card_h = (col_w * aspect_ratio + 34.0).clamp(96.0, 460.0);
+    let columns = probe_metrics.columns.max(1) as usize;
+    let m = model.read(cx);
+    let visit = (spec.bind == ViewBinding::SourceEntries)
+        .then(|| ctx.rctx.page_target().visit(m))
+        .flatten();
+    let (grid_scroll, reflow_keep_focus) = m.workbench_ui.collection_scroll(
+        ctx.rctx.element_id("grid", spec.id),
+        visit.map(|v| v.visit_id),
+        Some(columns),
+        m.app.catalog_visits(),
+    );
+    let scroll_y = (-f32::from(grid_scroll.offset().y)).max(0.0);
+    let card_h = poster_card_height(spec.item_tpl, col_w, t.text_sm)
+        .unwrap_or_else(|| (col_w * 1.5 + 34.0).clamp(96.0, 460.0));
     let row_stride = (card_h + safe_gap).max(1.0);
     let visible_rows = ((ctx.allocated_h / row_stride).ceil() as u32).clamp(1, 32);
     let requested_first_row = (scroll_y / row_stride).floor().max(0.0) as u32;
@@ -274,7 +290,7 @@ pub(super) fn render_grid(
                 loc,
             )
         } else {
-            let Some(visit) = ctx.rctx.page_target().visit(m) else {
+            let Some(visit) = visit else {
                 return div()
                     .id(ctx.rctx.element_id("grid-empty", spec.id))
                     .flex_1()
@@ -284,9 +300,6 @@ pub(super) fn render_grid(
                     .child(loc.pick("正在加载目录或暂无条目…", "Loading catalog or no items…"))
                     .into_any_element();
             };
-            let cur_cols = probe_metrics.columns.max(1) as usize;
-            let prev_cols = m.workbench_ui.last_grid_columns.replace(Some(cur_cols));
-            let reflow_keep_focus = prev_cols.is_some_and(|prev| prev != cur_cols);
             let grid_win = visit.compute_grid_window(
                 ctx.allocated_w,
                 spec.min_column_width,
@@ -331,8 +344,12 @@ pub(super) fn render_grid(
     } else {
         rendered_end_idx.div_ceil(columns)
     };
-    let top_spacer_h = (start_row as f32) * row_stride;
-    let bottom_spacer_h = (total_rows.saturating_sub(rendered_end_row) as f32) * row_stride;
+    let top_spacer_h = spacer_height(start_row, row_stride, safe_gap);
+    let bottom_spacer_h = spacer_height(
+        total_rows.saturating_sub(rendered_end_row),
+        row_stride,
+        safe_gap,
+    );
 
     // Group materialized slice into rows of `columns` width.
     let mut row_elements: Vec<AnyElement> = Vec::new();
@@ -570,17 +587,55 @@ pub(super) fn item_stable_key(
     }
 }
 
-fn extract_item_image_aspect(node: &ViewNode) -> Option<f32> {
+fn poster_card_height(node: &ViewNode, width: f32, text_size: gpui::Pixels) -> Option<f32> {
     match node {
         ViewNode::Button {
-            image:
-                Some(ImageBindSpec {
-                    aspect: Some([aw, ah]),
-                    ..
-                }),
+            image: Some(image),
+            label,
+            shape: None,
             ..
-        } if *aw > 0 && *ah > 0 => Some((*ah as f32) / (*aw as f32)),
-        ViewNode::Flow { children, .. } => children.iter().find_map(extract_item_image_aspect),
+        } => {
+            let caption = if label.is_some() {
+                super::flow::caption_height(text_size)
+            } else {
+                0.0
+            };
+            Some(super::flow::poster_height(width, image.aspect) + caption + 2.0)
+        }
+        ViewNode::Flow { children, .. } => children
+            .iter()
+            .find_map(|n| poster_card_height(n, width, text_size)),
         _ => None,
+    }
+}
+
+// GPUI inserts one gap between a spacer and the adjacent mounted row.
+fn spacer_height(rows: usize, stride: f32, gap: f32) -> f32 {
+    (rows as f32 * stride - gap).max(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtual_poster_extent_is_constant_across_500_items() {
+        let gap = 8.0;
+        for (width, poster) in [(180., 270.), (420., 380.)] {
+            let actual = super::super::flow::poster_height(width, None);
+            assert_eq!(actual, poster);
+            let height = actual + super::super::flow::caption_height(px(14.)) + 2.;
+            let stride = height + gap;
+            for first in 0..=495 {
+                let after = 500 - first - 5;
+                let top = spacer_height(first, stride, gap);
+                let bottom = spacer_height(after, stride, gap);
+                let gaps = 4 + usize::from(first > 0) + usize::from(after > 0);
+                assert_eq!(
+                    top + bottom + 5. * height + gaps as f32 * gap,
+                    500. * stride - gap
+                );
+            }
+        }
     }
 }

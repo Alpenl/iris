@@ -134,6 +134,18 @@ fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>, gate: &mpsc::Receiver
         }
         listing.push_str("</d:multistatus>");
         ("207 Multi-Status", "application/xml", listing.as_bytes())
+    } else if header.starts_with("PROPFIND /dav/long/") {
+        let stem = "剧".repeat(180);
+        listing = format!(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/long/{stem}.mp4</d:href><d:prop/></d:response><d:response><d:href>/dav/long/{stem}.jpg</d:href><d:prop/></d:response></d:multistatus>"#
+        );
+        ("207 Multi-Status", "application/xml", listing.as_bytes())
+    } else if header.starts_with("GET /dav/long/") && header.contains(".jpg ") {
+        (
+            "200 OK",
+            "image/jpeg",
+            b"\xff\xd8\xff\xe0fixture-photo\xff\xd9",
+        )
     } else if header.starts_with("PROPFIND /dav/expired") {
         ("401 Unauthorized", "text/plain", b"")
     } else if header.starts_with("PROPFIND /dav/") {
@@ -370,13 +382,58 @@ fn official_webdav_wasm_requires_host_consent_and_preserves_sources_across_reope
     fixture.shutdown();
 }
 
+#[test]
+#[ignore = "build official packages with scripts/test-plugin-v2-official.py"]
+fn official_webdav_browsable_utf8_names_survive_stream_preparation() {
+    let server = Server::new();
+    let fixture = Fixture::load("IRIS_V2_WEBDAV_PACKAGE");
+    let mut window = fixture.open_window();
+    configure_source(&server, &mut window);
+    let folder = "/long";
+    let (_, request) = window
+        .browse(
+            "iris.webdav",
+            BrowseTarget {
+                folder: Some(folder.into()),
+                ..target()
+            },
+        )
+        .unwrap();
+    let page = await_page(&mut window, request);
+    assert_eq!(page.entries.len(), 2);
+    for entry in &page.entries {
+        assert!(entry.name.len() > 512);
+        let playback = resolve_entry(&mut window, folder, &entry.id);
+        assert_eq!(playback.title, entry.name);
+        let expected: &[u8] = if entry.id.ends_with(".jpg") {
+            assert!(playback.photo.is_some());
+            b"\xff\xd8\xff\xe0fixture-photo\xff\xd9"
+        } else {
+            assert!(entry.id.ends_with(".mp4"));
+            b"fixture-video-content"
+        };
+        assert_eq!(fetch_loopback_body(&playback.url, 4096), expected);
+        window.clear_active_stream();
+    }
+    drop(window);
+    fixture.shutdown();
+}
+
 fn resolve_movie(window: &mut WindowSession) -> Arc<iris_core::player::ScopedPlayback> {
+    resolve_entry(window, "/", "/movie.mp4")
+}
+
+fn resolve_entry(
+    window: &mut WindowSession,
+    folder: &str,
+    entry: &str,
+) -> Arc<iris_core::player::ScopedPlayback> {
     let request = window
         .resolve(
             "iris.webdav",
             "fixture-nas",
-            Some("/".into()),
-            "/movie.mp4",
+            Some(folder.into()),
+            entry,
             None,
             false,
         )
@@ -395,7 +452,7 @@ fn resolve_movie(window: &mut WindowSession) -> Arc<iris_core::player::ScopedPla
             } = notice
             {
                 assert_eq!(ticket.id, request);
-                assert_eq!(playlist[0].entry_id, "/movie.mp4");
+                assert!(playlist.iter().any(|item| item.entry_id == entry));
                 playback = Some(
                     window
                         .admit_playback("iris.webdav", generation, p, Ok::<_, ()>)
