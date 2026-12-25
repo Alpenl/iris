@@ -380,7 +380,9 @@ impl CatalogController {
             if may_share_identity {
                 let title = match &uri {
                     MediaUri::Local(_) => None,
-                    MediaUri::Plugin { .. } | MediaUri::HttpUrl(_) => current_title,
+                    MediaUri::Archive { .. } | MediaUri::Plugin { .. } | MediaUri::HttpUrl(_) => {
+                        current_title
+                    }
                 };
                 self.store.push_recent_with_title(&uri, title);
                 self.reconcile_plugin_store_edits();
@@ -457,6 +459,17 @@ impl CatalogController {
             target.map_or(0., |p| self.store.resume_path(p))
         } else {
             0.
+        }
+    }
+
+    pub fn resume_for_uri(&self, resume_playback: bool, target: Option<&MediaUri>) -> f64 {
+        if !resume_playback {
+            return 0.;
+        }
+        match target {
+            Some(MediaUri::Local(path)) => self.store.resume_path(path),
+            Some(uri) => self.store.resume(uri),
+            None => 0.,
         }
     }
 

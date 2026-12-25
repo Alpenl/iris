@@ -18,6 +18,7 @@ use iris_app::{
     OpenBatchPlan, OpenBatchTarget, OpenMediaBatchAction, OpenOrigin, OpenRouteDecision,
     StartupWorkbench, WindowOccupancy, classify_open_paths, plan_open_paths, route_open_request,
 };
+use iris_core::archive::ArchiveDirectory;
 use iris_core::catalog::LocalDirectory;
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
@@ -386,6 +387,19 @@ impl LocalOpen {
     ) -> Task<Self> {
         executor.spawn(async move {
             let prepared = player::prepare(&path, cached);
+            Self::decode(prepared, request).await
+        })
+    }
+
+    pub(in crate::ui) fn spawn_archive(
+        archive: PathBuf,
+        entry: String,
+        cached: Option<Arc<ArchiveDirectory>>,
+        request: Option<PhotoRequest>,
+        executor: &BackgroundExecutor,
+    ) -> Task<Self> {
+        executor.spawn(async move {
+            let prepared = player::prepare_archive(&archive, Some(&entry), cached);
             Self::decode(prepared, request).await
         })
     }

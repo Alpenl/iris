@@ -66,7 +66,7 @@ impl AnnotationTarget {
                 return Err(AnnotationError::InvalidArgument);
             }
             for uri in uris {
-                if !uri.may_share_identity() {
+                if uri.is_archive() || !uri.may_share_identity() {
                     return Err(AnnotationError::Denied);
                 }
                 let key = uri.to_uri_string();

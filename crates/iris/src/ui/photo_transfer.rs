@@ -691,10 +691,13 @@ impl WindowShell {
 
     pub(super) fn can_export_photos(&self) -> bool {
         let session = self.playback_view();
+        let gallery_has_local = self.gallery_open()
+            && !self.catalog().active_source().is_archive()
+            && !self.app.filtered_local_photos().is_empty();
         !self.settings().privacy_mode
             && !self.media_load_pending()
             && !self.plugins().host_annotation_in_flight()
-            && (self.gallery_open() || session.current().is_some())
+            && (gallery_has_local || session.current().is_some())
             && (session.current().is_none() || session.may_share_current_identity())
     }
 

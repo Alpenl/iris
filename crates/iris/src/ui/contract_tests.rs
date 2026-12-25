@@ -9,6 +9,7 @@ use std::sync::Arc;
 use gpui::{Point, RenderImage, px};
 use image::{Frame, RgbaImage};
 use iris_api::{PluginModal, Widget};
+use iris_core::media_uri::MediaUri;
 
 use super::chrome::DirectoryPopup;
 use super::context_menu::{ContextMenu, ContextTarget};
@@ -68,65 +69,65 @@ fn sample_plugin_modal() -> PluginModal {
 #[test]
 fn thumb_cache_enforces_concurrency_and_lru_eviction() {
     let mut cache = ThumbCache::default();
-    let paths: Vec<PathBuf> = (0..(MAX_THUMB_CACHE + 4))
-        .map(|i| PathBuf::from(format!("/p/{i}.jpg")))
+    let uris: Vec<MediaUri> = (0..(MAX_THUMB_CACHE + 4))
+        .map(|i| MediaUri::Local(PathBuf::from(format!("/p/{i}.jpg"))))
         .collect();
-    cache.enqueue_window(paths[..8].to_vec());
+    cache.enqueue_window(uris[..8].to_vec());
     let first = cache.pop_next_batch();
     assert_eq!(first.len(), MAX_THUMB_CONCURRENT);
     assert!(cache.pop_next_batch().is_empty());
-    for (job, p) in first {
-        cache.finish(job, p, Some(dummy_img()));
+    for (job, u) in first {
+        cache.finish(job, u, Some(dummy_img()));
     }
-    for p in &paths[3..MAX_THUMB_CACHE] {
-        cache.enqueue_window(vec![p.clone()]);
+    for u in &uris[3..MAX_THUMB_CACHE] {
+        cache.enqueue_window(vec![u.clone()]);
         for (job, n) in cache.pop_next_batch() {
             cache.finish(job, n, Some(dummy_img()));
         }
     }
-    cache.enqueue_window(vec![paths[0].clone()]);
+    cache.enqueue_window(vec![uris[0].clone()]);
     assert!(cache.pop_next_batch().is_empty());
-    for p in &paths[MAX_THUMB_CACHE..] {
-        cache.enqueue_window(vec![p.clone()]);
+    for u in &uris[MAX_THUMB_CACHE..] {
+        cache.enqueue_window(vec![u.clone()]);
         for (job, n) in cache.pop_next_batch() {
             cache.finish(job, n, Some(dummy_img()));
         }
     }
-    assert!(cache.get(&paths[0]).is_some());
-    assert!(cache.get(&paths[1]).is_none());
+    assert!(cache.get(&uris[0]).is_some());
+    assert!(cache.get(&uris[1]).is_none());
 }
 
 #[test]
 fn gallery_pins_a_large_viewport_and_reuses_overlap_before_shrinking_back() {
     let mut cache = ThumbCache::default();
     let screen = MAX_THUMB_CACHE + 32;
-    let paths: Vec<_> = (0..=screen)
-        .map(|i| PathBuf::from(format!("{i}.jpg")))
+    let uris: Vec<_> = (0..=screen)
+        .map(|i| MediaUri::Local(PathBuf::from(format!("{i}.jpg"))))
         .collect();
-    cache.enqueue_window(paths[..screen].to_vec());
+    cache.enqueue_window(uris[..screen].to_vec());
     loop {
         let batch = cache.pop_next_batch();
         if batch.is_empty() {
             break;
         }
         assert!(batch.len() <= MAX_THUMB_CONCURRENT);
-        for (job, path) in batch {
-            assert!(cache.finish(job, path, Some(dummy_img())));
+        for (job, uri) in batch {
+            assert!(cache.finish(job, uri, Some(dummy_img())));
         }
     }
-    assert!(paths[..screen].iter().all(|p| cache.get(p).is_some()));
-    cache.enqueue_window(paths[1..].to_vec());
+    assert!(uris[..screen].iter().all(|u| cache.get(u).is_some()));
+    cache.enqueue_window(uris[1..].to_vec());
     let batch = cache.pop_next_batch();
     assert_eq!(batch.len(), 1);
-    for (job, path) in batch {
-        assert!(cache.finish(job, path, Some(dummy_img())));
+    for (job, uri) in batch {
+        assert!(cache.finish(job, uri, Some(dummy_img())));
     }
-    assert!(cache.get(&paths[0]).is_none());
-    assert!(paths[1..].iter().all(|p| cache.get(p).is_some()));
-    cache.enqueue_window(vec![paths[1].clone()]);
-    assert!(cache.get(&paths[1]).is_some());
+    assert!(cache.get(&uris[0]).is_none());
+    assert!(uris[1..].iter().all(|u| cache.get(u).is_some()));
+    cache.enqueue_window(vec![uris[1].clone()]);
+    assert!(cache.get(&uris[1]).is_some());
     assert_eq!(
-        paths.iter().filter(|p| cache.get(p).is_some()).count(),
+        uris.iter().filter(|u| cache.get(u).is_some()).count(),
         MAX_THUMB_CACHE
     );
 }
@@ -134,14 +135,14 @@ fn gallery_pins_a_large_viewport_and_reuses_overlap_before_shrinking_back() {
 #[test]
 fn thumb_cache_reuses_the_same_request_across_consecutive_windows() {
     let mut cache = ThumbCache::default();
-    let path = PathBuf::from("/p/a.jpg");
-    cache.enqueue_window(vec![path.clone()]);
+    let uri = MediaUri::Local(PathBuf::from("/p/a.jpg"));
+    cache.enqueue_window(vec![uri.clone()]);
     let (job, pending) = cache.pop_next_batch().pop().unwrap();
-    cache.enqueue_window(vec![path.clone()]);
+    cache.enqueue_window(vec![uri.clone()]);
     assert!(cache.pop_next_batch().is_empty());
     assert!(cache.finish(job, pending, Some(dummy_img())));
     assert!(cache.pop_next_batch().is_empty());
-    assert!(cache.get(&path).is_some());
+    assert!(cache.get(&uri).is_some());
 }
 
 #[test]

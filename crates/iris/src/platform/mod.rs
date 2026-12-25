@@ -7,7 +7,7 @@ pub(crate) mod photo_transfer;
 mod preview;
 pub(crate) mod thumbnails;
 pub(crate) use photo::{
-    Charge as PhotoCharge, PhotoAllocError, PhotoPixels, decode_photo,
+    Charge as PhotoCharge, PhotoAllocError, PhotoPixels, decode_photo, decode_photo_bytes,
     forecast_bytes as photo_forecast_bytes, photo_from_rgba, try_photo_from_rgba,
 };
 pub(crate) use preview::{PreviewInfo, decode_preview};
@@ -826,6 +826,73 @@ pub(crate) fn default_screenshot_dir() -> PathBuf {
         }
     }
     std::env::temp_dir()
+}
+
+/// Decodes a compact straight-BGRA `RenderImage` thumbnail from a local path or read-only
+/// archive photo URI entirely in memory (ZERO temp files).
+pub(crate) fn decode_thumbnail_uri(
+    uri: &iris_core::media_uri::MediaUri,
+    max_dim: u32,
+) -> Option<Arc<RenderImage>> {
+    match uri {
+        iris_core::media_uri::MediaUri::Local(path) => decode_thumbnail(path, max_dim),
+        iris_core::media_uri::MediaUri::Archive { archive, entry } => {
+            let bytes = iris_core::archive::read_entry_bytes(
+                archive,
+                entry,
+                iris_core::archive::MAX_PHOTO_ENTRY_BYTES,
+            )
+            .ok()?;
+            decode_thumbnail_bytes(&bytes, max_dim)
+        }
+        _ => None,
+    }
+}
+
+/// Decodes a compact straight-BGRA `RenderImage` thumbnail from bounded in-memory bytes.
+pub(crate) fn decode_thumbnail_bytes(bytes: &[u8], max_dim: u32) -> Option<Arc<RenderImage>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let max_dim = max_dim.clamp(1, 2048);
+    #[cfg(target_os = "macos")]
+    if let Some(img) = macos::decode_thumbnail_imageio_bytes(bytes, max_dim) {
+        return Some(img);
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(img) = windows::decode_thumbnail_wic_bytes(bytes, max_dim) {
+        return Some(img);
+    }
+    decode_thumbnail_bytes_fallback(bytes, max_dim)
+}
+
+fn decode_thumbnail_bytes_fallback(bytes: &[u8], max_dim: u32) -> Option<Arc<RenderImage>> {
+    const MAX_BYTES: u64 = 128 * 1024 * 1024;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_BYTES);
+    limits.max_image_width = Some(MAX_SOURCE_DIM);
+    limits.max_image_height = Some(MAX_SOURCE_DIM);
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    if !valid_thumbnail_source(width.into(), height.into()) {
+        return None;
+    }
+    limits.reserve(decoder.total_bytes()).ok()?;
+    decoder.set_limits(limits).ok()?;
+    let img = image::DynamicImage::from_decoder(decoder).ok()?;
+    let thumb = apply_exif_orientation(
+        img.thumbnail(max_dim, max_dim),
+        iris_core::photo::exif_orientation_bytes(bytes, None),
+    );
+    let mut rgba = thumb.into_rgba8();
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px.swap(0, 2); // GPUI RenderImage expects straight BGRA.
+    }
+    Some(Arc::new(RenderImage::new([image::Frame::new(rgba)])))
 }
 
 /// Decodes a compact straight-BGRA `RenderImage` thumbnail entirely in memory.

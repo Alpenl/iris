@@ -198,7 +198,7 @@ pub(super) fn build_more_model(
                 pad_x: 6.,
             }),
         });
-        if m.app.photo_selection_path().is_some() {
+        if m.app.photo_selection_uri().is_some() {
             nodes.push(ScrollNode::Action {
                 label: loc.pick("随机播放照片", "Shuffle Photos").into(),
                 action: PopoverAction::ShuffleSlideshow,
@@ -436,7 +436,7 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn toggle_slideshow_shuffle(&mut self, cx: &mut Context<Self>) {
-        if self.app.photo_selection_path().is_none() || self.gallery_open() {
+        if self.app.photo_selection_uri().is_none() || self.gallery_open() {
             return;
         }
         self.catalog_ui.slideshow.toggle_shuffle();
@@ -534,7 +534,7 @@ impl WindowShell {
         &mut self,
         generation: u64,
         from_queue: bool,
-        folder: Option<&std::path::Path>,
+        album_anchor: Option<&iris_core::media_uri::MediaUri>,
         interval: std::time::Duration,
         cx: &mut Context<Self>,
     ) -> Option<std::time::Duration> {
@@ -545,14 +545,16 @@ impl WindowShell {
             .on_tick(generation, ctx, Instant::now())
         {
             SlideshowTick::Advance => {
-                // Clearing the queue or opening another folder must not silently
+                // Clearing the queue or opening another folder/archive must not silently
                 // turn the running slideshow into one of the newly visible photos.
                 let in_queue = self.app.photo_queue_active();
-                let same_folder = folder.is_none_or(|folder| {
-                    self.app.photo_selection_path().and_then(|p| p.parent()) == Some(folder)
+                let same_album = album_anchor.is_none_or(|anchor| {
+                    self.app.photo_selection_uri().as_ref().is_some_and(|cur| {
+                        super::super::native_photo::same_photo_album(anchor, cur)
+                    })
                 });
                 if in_queue == from_queue
-                    && same_folder
+                    && same_album
                     && let Some(target) = self.app.slideshow_target(&mut self.catalog_ui.slideshow)
                 {
                     self.photos.direction = 1;
@@ -580,13 +582,10 @@ impl WindowShell {
         }
         let generation = self.catalog_ui.slideshow.generation();
         let from_queue = self.app.photo_queue_active();
-        let folder = if from_queue || self.catalog().filter() == MediaFilter::FavoritesOnly {
+        let album_anchor = if from_queue || self.catalog().filter() == MediaFilter::FavoritesOnly {
             None
         } else {
-            self.app
-                .photo_selection_path()
-                .and_then(|path| path.parent())
-                .map(|p| p.to_owned())
+            self.app.photo_selection_uri()
         };
         let interval = self.catalog_ui.slideshow.interval().duration();
         self.catalog_ui.slideshow_task = Some(cx.spawn(async move |this, cx| {
@@ -597,7 +596,7 @@ impl WindowShell {
                     this.handle_slideshow_tick(
                         generation,
                         from_queue,
-                        folder.as_deref(),
+                        album_anchor.as_ref(),
                         interval,
                         cx,
                     )

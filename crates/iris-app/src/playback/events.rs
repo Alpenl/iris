@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use iris_core::library::Kind;
+use iris_core::media_uri::MediaUri;
 use iris_core::player::{Command, SeekStatus, SessionEvent, TrackKind};
 use iris_core::settings::{OnEof, PhotoDefault, Settings};
 
@@ -443,9 +444,14 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     /// Starts a local path or multi-file queue preparation, advancing `load_generation`.
     pub fn begin_local_load(&mut self, pending_path: Option<PathBuf>) -> u64 {
+        self.begin_uri_load(pending_path.map(MediaUri::Local))
+    }
+
+    /// Starts a local or archive media preparation, advancing `load_generation`.
+    pub fn begin_uri_load(&mut self, pending_uri: Option<MediaUri>) -> u64 {
         self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
         self.load.generation += 1;
-        self.load.pending_path = pending_path;
+        self.load.pending_uri = pending_uri;
         self.load.loading_visible = false;
         self.clear_yielded_load_generation();
         self.load.generation
@@ -456,27 +462,27 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
         self.load.generation += 1;
         self.load.failed_photo = None;
-        self.load.pending_path = None;
+        self.load.pending_uri = None;
         self.load.loading_visible = true;
         self.clear_yielded_load_generation();
         self.load.generation
     }
 
-    /// Starts an asynchronous plugin stream resolve, clearing `pending_path` and deferred subtitles.
+    /// Starts an asynchronous plugin stream resolve, clearing `pending_uri` and deferred subtitles.
     pub fn begin_plugin_resolve(&mut self) -> u64 {
         self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
         self.load.generation += 1;
         self.load.failed_photo = None;
-        self.load.pending_path = None;
+        self.load.pending_uri = None;
         self.load.loading_visible = true;
         self.pending_subtitles.clear();
         self.clear_yielded_load_generation();
         self.load.generation
     }
 
-    /// Cancels any pending local/remote/plugin media load state and invalidates its `load_generation`.
+    /// Cancels any pending local/archive/remote/plugin media load state and invalidates its `load_generation`.
     pub fn cancel_in_flight_load(&mut self, had_external_load: bool) -> bool {
-        let was_local = self.load.pending_path.take().is_some();
+        let was_local = self.load.pending_uri.take().is_some();
         if was_local || had_external_load {
             self.load.generation += 1;
             self.load.loading_visible = false;
@@ -491,8 +497,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// from either phase must never reveal the pill for a different load.
     pub fn maybe_show_loading_indicator(&mut self, generation: u64) -> bool {
         if self.load.generation == generation
-            && (self.load.pending_path.is_some()
-                || (self.session.current().is_some() && self.view().photo_decode_pending()))
+            && (self.load.pending_uri.is_some()
+                || (self.session.current_media_uri().is_some()
+                    && self.view().photo_decode_pending()))
         {
             self.load.loading_visible = true;
             return true;
@@ -501,7 +508,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     /// Validates an async media preparation result against `generation`, advancing `PendingSubtitles`
-    /// onto the committed open generation and clearing `pending_path` / `loading_visible`.
+    /// onto the committed open generation and clearing `pending_uri` / `loading_visible`.
     pub fn accept_prepared_load(&mut self, generation: u64) -> bool {
         if self.load.generation != generation {
             return false;
@@ -514,7 +521,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// `load_generation` and carrying forward any matching `PendingSubtitles` and yield mark.
     pub fn commit_media_open_generation(&mut self) -> u64 {
         self.load.failed_photo = None;
-        self.load.pending_path = None;
+        self.load.pending_uri = None;
         let prev = self.load.generation;
         self.load.generation += 1;
         self.pending_subtitles.advance(prev, self.load.generation);
@@ -587,7 +594,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.reset_media_ownership();
         self.subtitle_track_revisions.clear();
         self.load.failed_photo = None;
-        self.load.pending_path = None;
+        self.load.pending_uri = None;
         self.load.generation += 1;
         self.load.committed_generation = self.load.generation;
         self.load.loading_visible = false;
@@ -645,7 +652,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     pub fn refresh_cached_stats(&mut self, full: bool, now: Instant) {
         // An open Info panel must not force a synchronous mpv query while a
         // large local image is decoding. Loaded triggers a full refresh.
-        if self.view().photo_decode_pending() && self.session.current().is_some() {
+        if self.view().photo_decode_pending() && self.session.current_media_uri().is_some() {
             self.cached_stats = None;
         } else if full || self.cached_stats.is_none() {
             self.cached_stats = Some(self.session.media_stats());

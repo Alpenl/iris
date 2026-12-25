@@ -259,6 +259,12 @@ fn render_empty_recent_row(
             Some(Kind::Audio) => Icon::Music,
             None => Icon::Folder,
         },
+        MediaUri::Archive { entry, .. } => match library::kind_of(std::path::Path::new(entry)) {
+            Some(Kind::Video) => Icon::Video,
+            Some(Kind::Photo) => Icon::Photo,
+            Some(Kind::Audio) => Icon::Music,
+            None => Icon::Folder,
+        },
         MediaUri::Plugin {
             plugin_id,
             source_id,
@@ -478,6 +484,21 @@ fn render_files_empty_state(
             None,
             t,
         ),
+        ActiveSource::Archive if filter != MediaFilter::All || has_search => empty_list_box(
+            loc.pick("暂无匹配的目录条目", "No matching items"),
+            false,
+            Some(make_reset_btn(loc.pick("重置筛选", "Reset Filter"))),
+            t,
+        ),
+        ActiveSource::Archive => empty_list_box(
+            loc.pick(
+                "当前压缩包没有可播放的媒体",
+                "No playable media in this archive",
+            ),
+            false,
+            None,
+            t,
+        ),
     }
 }
 
@@ -549,10 +570,11 @@ pub(super) fn render_sidebar_files(
 
     let has_source_context = match m.catalog().active_source() {
         ActiveSource::Local => m.catalog().local_dir().folder().is_some(),
+        ActiveSource::Archive => m.catalog().archive_dir().is_some(),
         ActiveSource::Plugin(_) => true,
     };
     let banner = match m.catalog().active_source() {
-        ActiveSource::Local => None,
+        ActiveSource::Local | ActiveSource::Archive => None,
         ActiveSource::Plugin(ps) => Some(source_banner(
             model,
             SourceBannerSpec {
@@ -633,7 +655,7 @@ pub(super) fn render_sidebar_files(
             };
             let (plugin_loading, plugin_has_error) = match m.catalog().active_source() {
                 ActiveSource::Plugin(ps) => (ps.loading, ps.error.is_some()),
-                ActiveSource::Local => (false, false),
+                ActiveSource::Local | ActiveSource::Archive => (false, false),
             };
             let density =
                 effective_sidebar_row_density(m.settings().sidebar_row_density, sidebar_w);

@@ -736,6 +736,13 @@ impl WindowShell {
                         _ => None,
                     }
                 });
+                let archive_err = match &scan {
+                    iris_app::LocalRefreshOutcome::Archive(Err(err)) => {
+                        Some(err.localized_message(this.ui_locale()))
+                    }
+                    _ => None,
+                };
+                let is_archive = ticket.is_archive;
                 let accepted =
                     this.app
                         .finish_local_directory_refresh(&ticket, scan, load_generation);
@@ -747,6 +754,9 @@ impl WindowShell {
                 this.catalog_ui.directory_refresh = None;
                 this.catalog_ui.directory_refresh_gen = None;
                 if !accepted {
+                    if let Some(msg) = archive_err {
+                        this.show_error_toast(msg, cx);
+                    }
                     return;
                 }
                 this.catalog_ui.dir_focus_index = focused
@@ -764,7 +774,14 @@ impl WindowShell {
                 this.ensure_filmstrip_thumbnails(cx);
                 this.notify_ui(cx);
                 let loc = this.ui_locale();
-                this.show_toast(loc.pick("目录已刷新", "Folder Refreshed"), cx);
+                this.show_toast(
+                    if is_archive {
+                        loc.pick("压缩包已刷新", "Archive Refreshed")
+                    } else {
+                        loc.pick("目录已刷新", "Folder Refreshed")
+                    },
+                    cx,
+                );
             });
         }));
     }

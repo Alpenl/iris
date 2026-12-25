@@ -1,12 +1,12 @@
 //! Pure, thread-free photo slideshow state machine (`3s` / `5s` / `10s` intervals)
 //! with automatic pause guards on zoom/pan, blocking overlays, or non-photo media.
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::hash::{BuildHasher, RandomState};
-use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use iris_core::library::Kind;
+use iris_core::media_uri::MediaUri;
 pub use iris_core::settings::SlideshowInterval;
 
 /// Viewport and media conditions sampled on each async slideshow tick.
@@ -39,17 +39,17 @@ pub struct SlideshowState {
     generation: u64,
     ready_at: Option<Instant>,
     shuffled: bool,
-    album: Vec<PathBuf>,
+    album: Vec<MediaUri>,
     remaining: Vec<usize>,
-    unreadable: BTreeSet<PathBuf>,
+    unreadable: HashSet<MediaUri>,
 }
 
 impl SlideshowState {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self::with_preferences(SlideshowInterval::Sec5, false)
     }
 
-    pub const fn with_preferences(interval: SlideshowInterval, shuffled: bool) -> Self {
+    pub fn with_preferences(interval: SlideshowInterval, shuffled: bool) -> Self {
         Self {
             active: false,
             interval,
@@ -58,7 +58,7 @@ impl SlideshowState {
             shuffled,
             album: Vec::new(),
             remaining: Vec::new(),
-            unreadable: BTreeSet::new(),
+            unreadable: HashSet::new(),
         }
     }
 
@@ -114,10 +114,10 @@ impl SlideshowState {
     /// visible queue. A manual turn consumes that item in the current round.
     pub(crate) fn shuffled_target(
         &mut self,
-        photos: &[PathBuf],
-        current: &Path,
-    ) -> Option<PathBuf> {
-        if photos.is_empty() || (photos.len() == 1 && photos[0] == current) {
+        photos: &[MediaUri],
+        current: &MediaUri,
+    ) -> Option<MediaUri> {
+        if photos.is_empty() || (photos.len() == 1 && &photos[0] == current) {
             return None;
         }
         let current = photos.iter().position(|p| p == current);
@@ -149,9 +149,13 @@ impl SlideshowState {
 
     /// Ordered playback stops at the first repeat. Shuffling also uses this
     /// set when drawing a candidate. A good frame clears the failed run.
-    pub(crate) fn can_advance_to(&mut self, failed: Option<&Path>, target: Option<&Path>) -> bool {
-        if let Some(path) = failed {
-            self.unreadable.insert(path.to_owned());
+    pub(crate) fn can_advance_to(
+        &mut self,
+        failed: Option<&MediaUri>,
+        target: Option<&MediaUri>,
+    ) -> bool {
+        if let Some(uri) = failed {
+            self.unreadable.insert(uri.clone());
         } else {
             self.unreadable.clear();
         }
@@ -229,7 +233,7 @@ mod tests {
         use std::collections::HashSet;
         use std::path::PathBuf;
         let photos: Vec<_> = ["a.png", "b.jpg", "c.webp", "d.gif"]
-            .map(PathBuf::from)
+            .map(|name| super::MediaUri::Local(PathBuf::from(name)))
             .into();
         let mut slides = SlideshowState::new();
         slides.toggle_shuffle();
@@ -270,7 +274,8 @@ mod tests {
     #[test]
     fn shuffle_skips_failed_candidates_until_a_frame_is_displayed() {
         use std::path::PathBuf;
-        let photos = ["good.png", "bad-a.png", "bad-b.png"].map(PathBuf::from);
+        let photos = ["good.png", "bad-a.png", "bad-b.png"]
+            .map(|name| super::MediaUri::Local(PathBuf::from(name)));
         let mut slides = SlideshowState::new();
         slides.toggle_shuffle();
         slides.toggle();
@@ -281,7 +286,7 @@ mod tests {
         assert!(slides.can_advance_to(Some(&photos[1]), Some(&photos[2])));
         let next = slides.shuffled_target(&photos, &photos[2]);
         assert_eq!(next.as_ref(), Some(&photos[0]));
-        assert!(slides.can_advance_to(Some(&photos[2]), next.as_deref()));
+        assert!(slides.can_advance_to(Some(&photos[2]), next.as_ref()));
         slides.photo_ready(Instant::now());
         assert_eq!(
             slides.shuffled_target(&photos, &photos[0]),
@@ -292,7 +297,8 @@ mod tests {
     #[test]
     fn shuffled_all_bad_album_stops_at_the_round_boundary() {
         use std::path::PathBuf;
-        let photos = ["a.png", "b.png", "c.png"].map(PathBuf::from);
+        let photos =
+            ["a.png", "b.png", "c.png"].map(|name| super::MediaUri::Local(PathBuf::from(name)));
         let mut slides = SlideshowState::new();
         slides.toggle_shuffle();
         slides.toggle();
@@ -307,13 +313,14 @@ mod tests {
 
     #[test]
     fn a_folder_of_bad_photos_stops_before_retrying_the_first_one() {
-        use std::path::Path;
+        use std::path::PathBuf;
         let mut slides = SlideshowState::new();
-        let (a, b) = (Some(Path::new("a")), Some(Path::new("b")));
-        assert!(slides.can_advance_to(a, b));
-        assert!(!slides.can_advance_to(b, a));
-        assert!(slides.can_advance_to(None, a));
-        assert!(slides.can_advance_to(b, a));
+        let a = super::MediaUri::Local(PathBuf::from("a"));
+        let b = super::MediaUri::Local(PathBuf::from("b"));
+        assert!(slides.can_advance_to(Some(&a), Some(&b)));
+        assert!(!slides.can_advance_to(Some(&b), Some(&a)));
+        assert!(slides.can_advance_to(None, Some(&a)));
+        assert!(slides.can_advance_to(Some(&b), Some(&a)));
     }
 
     #[test]

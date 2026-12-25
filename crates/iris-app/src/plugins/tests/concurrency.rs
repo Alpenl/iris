@@ -262,7 +262,7 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
             assert_eq!(ps.title, "Folder Two");
             assert_eq!(ps.error, None);
         }
-        ActiveSource::Local => panic!("expected plugin active source"),
+        ActiveSource::Local | ActiveSource::Archive => panic!("expected plugin active source"),
     }
 
     // 2. Start a Resolve request AND then close browse -> closing browse must NOT cancel in-flight Resolve!
@@ -1038,7 +1038,9 @@ fn dropped_pending_resolve_and_browse_intents_cancel_loading_and_reconcile_sourc
             assert!(!ps.loading);
             assert!(ps.error.is_some());
         }
-        ActiveSource::Local => panic!("plugin is still enabled, source should remain with error"),
+        ActiveSource::Local | ActiveSource::Archive => {
+            panic!("plugin is still enabled, source should remain with error")
+        }
     }
 
     // 3. Disabling the plugin while ResolveEntry + BrowseSource intents are queued drops both,
@@ -1198,7 +1200,7 @@ fn browse_and_reconcile_refresh_dynamic_source_metadata_and_preserve_view_on_err
             assert!(!ps.supports_search);
             assert_eq!(ps.auth_command_id, None);
         }
-        ActiveSource::Local => panic!("expected plugin source"),
+        ActiveSource::Local | ActiveSource::Archive => panic!("expected plugin source"),
     }
 
     // After waking, SetSources + ProvideSourcePage must refresh `source_name`, `supports_search`,

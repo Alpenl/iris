@@ -544,10 +544,10 @@ impl Session {
     /// newly selected file. A failed native probe must leave mpv untouched.
     pub fn switch_photo_backend(&mut self, prepared: super::Prepared) -> Result<()> {
         if self.kind() != Some(Kind::Photo)
-            || prepared.kind != Some(Kind::Photo)
+            || prepared.kind() != Some(Kind::Photo)
             || prepared.target().is_none()
             || prepared.target() != self.current()
-            || self.is_native_photo() == prepared.native_photo
+            || self.is_native_photo() == prepared.native_photo()
             || self.enhancements.monitor_lut.is_some()
         {
             return Err(PlayerActionError::NoVisualMedia.into());
@@ -845,6 +845,12 @@ impl Session {
                 kind: Option<Kind>,
                 photo: Box<Option<crate::photo::Photo>>,
             },
+            ArchiveStaged {
+                uri: crate::media_uri::MediaUri,
+                title: String,
+                kind: Kind,
+                staging: Arc<crate::archive::ArchiveStaging>,
+            },
             Remote(Box<RemoteMediaRequest>),
             Scoped(Arc<ScopedPlayback>),
             None,
@@ -857,6 +863,25 @@ impl Session {
             }
         } else {
             match &self.machine.source {
+                MediaSourceState::Opening {
+                    transport: OpeningTransport::ArchiveStaged { staging, .. },
+                    ..
+                }
+                | MediaSourceState::Loaded {
+                    transport: LoadedTransport::ArchiveStaged { staging },
+                    ..
+                } if staging.is_alive() => match (self.current_media_uri(), self.kind()) {
+                    (Some(uri), Some(kind)) => ReloadSource::ArchiveStaged {
+                        title: self
+                            .current_title()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| uri.display_name()),
+                        uri,
+                        kind,
+                        staging: Arc::clone(staging),
+                    },
+                    _ => ReloadSource::None,
+                },
                 MediaSourceState::Opening {
                     transport: OpeningTransport::DirectRemote { last_remote, .. },
                     ..
@@ -890,6 +915,14 @@ impl Session {
             ReloadSource::Local { path, kind, photo } => {
                 self.load(&path, kind, *photo, pos, false).is_ok()
             }
+            ReloadSource::ArchiveStaged {
+                uri,
+                title,
+                kind,
+                staging,
+            } => self
+                .load_archive_staged(uri, title, kind, staging, pos, false)
+                .is_ok(),
             ReloadSource::Remote(req) => {
                 self.load_remote(*req, &reload_settings, pos, false).is_ok()
             }

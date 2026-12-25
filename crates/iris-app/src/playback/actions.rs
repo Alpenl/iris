@@ -179,11 +179,15 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let unpause_pending = self.playback_claim.is_unpause_pending();
 
         if media_load_pending
-            && !self
-                .load
-                .pending_path
-                .as_deref()
-                .is_some_and(|p| library::kind_of(p) == Some(Kind::Photo))
+            && !self.load.pending_uri.as_ref().is_some_and(|uri| match uri {
+                iris_core::media_uri::MediaUri::Local(p) => {
+                    library::kind_of(p) == Some(Kind::Photo)
+                }
+                iris_core::media_uri::MediaUri::Archive { entry, .. } => {
+                    library::kind_of(std::path::Path::new(entry)) == Some(Kind::Photo)
+                }
+                _ => false,
+            })
             && next_gen != Some(self.load.generation)
         {
             next_gen = Some(self.load.generation);

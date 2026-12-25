@@ -193,9 +193,9 @@ fn filmstrip_decodes_every_visible_thumbnail_even_at_the_edges() {
         None,
     );
     for pos in 0usize..27 {
-        let current = MediaUri::Local(rig.catalog.photo_paths()[pos].clone());
+        let current = rig.catalog.photo_uris()[pos].clone();
         rig.catalog.sync_current_selection(Some(&current));
-        let photos = rig.catalog.photo_paths();
+        let photos = rig.catalog.photo_uris();
         let work = rig.catalog.prioritized_filmstrip_window(Some(pos), true);
         assert_eq!(work.len(), 13);
         assert_eq!(work[0], photos[pos]);
@@ -449,14 +449,17 @@ fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan()
         Some(5)
     );
 
+    let pic_m_uri = MediaUri::Local(pic_m.clone());
+    let pic_y_uri = MediaUri::Local(pic_y.clone());
+    let pic_z_uri = MediaUri::Local(pic_z.clone());
     assert_eq!(
-        rig.catalog.photo_paths(),
-        &[pic_m.clone(), pic_y.clone(), pic_z.clone()]
+        rig.catalog.photo_uris(),
+        &[pic_m_uri.clone(), pic_y_uri.clone(), pic_z_uri.clone()]
     );
     assert_eq!(rig.catalog.filmstrip_index(), 0);
     assert_eq!(
         rig.catalog.prioritized_filmstrip_window(Some(0), true),
-        vec![pic_m.clone(), pic_y.clone(), pic_z.clone()]
+        vec![pic_m_uri.clone(), pic_y_uri.clone(), pic_z_uri.clone()]
     );
     assert!(
         rig.catalog
@@ -544,19 +547,19 @@ fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan()
     rig.catalog.set_search_query("clip", Some(&current_pic_uri));
     assert_eq!(item_names(&rig.catalog), vec!["b_clip.mp4"]);
     assert_eq!(rig.catalog.current_playable_number(), None);
-    assert!(rig.catalog.photo_paths().is_empty());
+    assert!(rig.catalog.photo_uris().is_empty());
 
-    // Filtering photos updates filmstrip photo_paths and filmstrip_index to match filtered items.
+    // Filtering photos updates filmstrip photo_uris and filmstrip_index to match filtered items.
     rig.catalog
         .set_search_query("pic", Some(&MediaUri::Local(pic_z.clone())));
     assert_eq!(
-        rig.catalog.photo_paths(),
-        &[pic_m.clone(), pic_y.clone(), pic_z.clone()]
+        rig.catalog.photo_uris(),
+        &[pic_m_uri.clone(), pic_y_uri.clone(), pic_z_uri.clone()]
     );
     assert_eq!(rig.catalog.filmstrip_index(), 2);
     rig.catalog
         .set_search_query("z_pic", Some(&MediaUri::Local(pic_z.clone())));
-    assert_eq!(rig.catalog.photo_paths(), std::slice::from_ref(&pic_z));
+    assert_eq!(rig.catalog.photo_uris(), std::slice::from_ref(&pic_z_uri));
     assert_eq!(rig.catalog.filmstrip_index(), 0);
 
     rig.catalog.clear_search_query(Some(&current_pic_uri));
@@ -565,10 +568,7 @@ fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan()
         Some(DirRow::Up { .. })
     ));
     assert_eq!(rig.catalog.current_playable_number(), Some(3));
-    assert_eq!(
-        rig.catalog.photo_paths(),
-        &[pic_m.clone(), pic_y.clone(), pic_z.clone()]
-    );
+    assert_eq!(rig.catalog.photo_uris(), &[pic_m_uri, pic_y_uri, pic_z_uri]);
     assert_eq!(rig.catalog.filmstrip_index(), 0);
 
     let cached = rig
@@ -581,7 +581,7 @@ fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan()
     let ticket = rig.catalog.begin_local_directory_refresh().unwrap();
     assert!(rig.catalog.finish_local_directory_refresh(
         &ticket,
-        library::ScanResult::default(),
+        crate::catalog::LocalRefreshOutcome::Local(library::ScanResult::default()),
         false,
         &rig.plugins,
         None,
@@ -1553,11 +1553,11 @@ fn name_sort_flip_in_place_matches_full_sort_with_case_ties_and_photos() {
         .collect();
     assert_eq!(desc_row_items, expected_desc.iter().collect::<Vec<_>>());
     assert_eq!(
-        rig.catalog.photo_paths(),
+        rig.catalog.photo_uris(),
         &[
-            folder.join("c.png"),
-            folder.join("b_10.jpg"),
-            folder.join("b_2.jpg"),
+            MediaUri::Local(folder.join("c.png")),
+            MediaUri::Local(folder.join("b_10.jpg")),
+            MediaUri::Local(folder.join("b_2.jpg")),
         ]
     );
     assert_eq!(rig.catalog.filmstrip_index(), 1);
@@ -1579,11 +1579,11 @@ fn name_sort_flip_in_place_matches_full_sort_with_case_ties_and_photos() {
     );
     assert_eq!(rig.catalog.items(), expected_asc.as_slice());
     assert_eq!(
-        rig.catalog.photo_paths(),
+        rig.catalog.photo_uris(),
         &[
-            folder.join("b_2.jpg"),
-            folder.join("b_10.jpg"),
-            folder.join("c.png"),
+            MediaUri::Local(folder.join("b_2.jpg")),
+            MediaUri::Local(folder.join("b_10.jpg")),
+            MediaUri::Local(folder.join("c.png")),
         ]
     );
     assert_eq!(rig.catalog.filmstrip_index(), 1);

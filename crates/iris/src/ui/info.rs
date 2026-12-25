@@ -453,7 +453,10 @@ fn collect_info_panel_data(m: &WindowShell, loc: UiLocale) -> InfoPanelData {
         .or(stats.resolution.filter(|&(w, h)| w > 0 && h > 0))
         .unwrap_or_else(|| m.playback_view().display_size());
     let chapters = m.playback_view().state().chapters.len();
-    let is_local = m.playback_view().current().is_some();
+    let is_local = m.playback_view().current().is_some()
+        || m.playback_view()
+            .current_media_uri()
+            .is_some_and(|u| u.is_archive());
     let mut rows = build_media_info_rows(&stats, kind, (w, h), chapters, is_local, loc);
 
     if is_photo {

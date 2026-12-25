@@ -81,7 +81,10 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
     // 1a. Refresh ticket superseded by switching to `folder_b` must be discarded.
     let stale_switch_ticket = rig.catalog.begin_local_directory_refresh().unwrap();
     std::fs::write(&file_a2, b"a2").unwrap();
-    let stale_scan_a = stale_switch_ticket.run_scan();
+    let stale_scan_a = match stale_switch_ticket.run_scan() {
+        crate::catalog::LocalRefreshOutcome::Local(scan) => scan,
+        crate::catalog::LocalRefreshOutcome::Archive(_) => panic!("expected local scan"),
+    };
     rig.catalog.set_local_directory(
         LocalDirectory {
             folder: Some(folder_b.clone()),
@@ -94,7 +97,7 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
     );
     assert!(!rig.catalog.finish_local_directory_refresh(
         &stale_switch_ticket,
-        stale_scan_a.clone(),
+        crate::catalog::LocalRefreshOutcome::Local(stale_scan_a.clone()),
         false,
         &rig.plugins,
         None,
@@ -119,7 +122,7 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
     assert_ne!(older_ticket.generation, newer_ticket.generation);
     assert!(!rig.catalog.finish_local_directory_refresh(
         &older_ticket,
-        ScanResult::default(),
+        crate::catalog::LocalRefreshOutcome::Local(ScanResult::default()),
         false,
         &rig.plugins,
         None,
@@ -127,7 +130,7 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
     ));
     assert!(!rig.catalog.finish_local_directory_refresh(
         &newer_ticket,
-        stale_scan_a.clone(),
+        crate::catalog::LocalRefreshOutcome::Local(stale_scan_a.clone()),
         true,
         &rig.plugins,
         None,
@@ -140,7 +143,7 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
     assert_ne!(retry_ticket.generation, newer_ticket.generation);
     assert!(rig.catalog.finish_local_directory_refresh(
         &retry_ticket,
-        stale_scan_a,
+        crate::catalog::LocalRefreshOutcome::Local(stale_scan_a),
         false,
         &rig.plugins,
         None,

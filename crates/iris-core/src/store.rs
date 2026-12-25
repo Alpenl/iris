@@ -1138,20 +1138,26 @@ impl Store {
         let mut seen: HashSet<MediaUri> = HashSet::new();
         for key in self.records.records.keys() {
             let uri = MediaUri::parse(key);
-            if matches!(uri, MediaUri::Local(_)) && seen.insert(uri.clone()) {
+            if matches!(uri, MediaUri::Local(_) | MediaUri::Archive { .. })
+                && seen.insert(uri.clone())
+            {
                 candidates.push(uri);
             }
         }
         for uri in &self.recent.items {
-            if matches!(uri, MediaUri::Local(_)) && seen.insert(uri.clone()) {
+            if matches!(uri, MediaUri::Local(_) | MediaUri::Archive { .. })
+                && seen.insert(uri.clone())
+            {
                 candidates.push(uri.clone());
             }
         }
 
         let mut missing = Vec::new();
         for uri in candidates {
-            let MediaUri::Local(ref path) = uri else {
-                continue;
+            let path = match &uri {
+                MediaUri::Local(path) => path.as_path(),
+                MediaUri::Archive { archive, .. } => archive.as_path(),
+                _ => continue,
             };
             if crate::library::is_slow_network_path(path) {
                 continue;

@@ -654,7 +654,14 @@ fn viewport_context_entries(
     let kind = session.kind();
     let st = session.state();
     let cur_uri = session.current_media_uri();
-    let cur_local = session.current().map(std::path::Path::to_path_buf);
+    let cur_local = session
+        .current()
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| {
+            cur_uri
+                .as_ref()
+                .and_then(|u| u.as_archive().map(|(archive, _)| archive.to_path_buf()))
+        });
     let pinned = m.always_on_top_target();
 
     let mut out = viewport_playback_context_entries(
@@ -987,18 +994,23 @@ fn sidebar_folder_context_entries(m: &WindowShell, can_select_mixed: bool) -> Ve
         ContextAction::OpenUrl,
     ));
 
-    let local_folder = m
-        .catalog()
-        .active_source()
-        .is_local()
-        .then(|| {
-            m.catalog()
-                .local_dir()
-                .folder()
-                .map(std::path::Path::to_path_buf)
-        })
-        .flatten();
-    let has_active_dir = local_folder.is_some() || !m.catalog().active_source().is_local();
+    let local_folder = match m.catalog().active_source() {
+        iris_app::ActiveSource::Local => m
+            .catalog()
+            .local_dir()
+            .folder()
+            .map(std::path::Path::to_path_buf),
+        iris_app::ActiveSource::Archive => m
+            .catalog()
+            .archive_dir()
+            .map(|d| d.archive_path().to_path_buf()),
+        iris_app::ActiveSource::Plugin(_) => None,
+    };
+    let has_active_dir = local_folder.is_some()
+        || matches!(
+            m.catalog().active_source(),
+            iris_app::ActiveSource::Plugin(_)
+        );
     let has_playable_items = m.catalog().playable_count() > 0;
 
     if has_active_dir {
@@ -1242,7 +1254,12 @@ fn media_context_entries(
 
     out.push(ContextEntry::Divider);
 
-    if let Some(p) = uri.as_local_path().map(std::path::Path::to_path_buf) {
+    let reveal_path = match uri {
+        MediaUri::Local(p) => Some(p.clone()),
+        MediaUri::Archive { archive, .. } => Some(archive.clone()),
+        MediaUri::HttpUrl(_) | MediaUri::Plugin { .. } => None,
+    };
+    if let Some(p) = reveal_path {
         out.push(ContextEntry::item(
             "cm-m-reveal",
             Some(Icon::Folder),
@@ -1647,11 +1664,31 @@ impl WindowShell {
                 .background_executor()
                 .spawn(async move {
                     let resolved = library::safe_resolve_path(&dir_path);
-                    library::scan_local_or_share(&resolved)
-                        .entries
-                        .into_iter()
-                        .map(|e| QueueItem::from_local_entry(&e))
-                        .collect()
+                    if resolved.metadata().is_ok_and(|m| m.is_file())
+                        && iris_core::archive::is_archive(&resolved)
+                    {
+                        iris_core::archive::index_archive(&resolved)
+                            .map(|dir| {
+                                let archive = dir.archive_path().to_path_buf();
+                                dir.entries
+                                    .into_iter()
+                                    .map(|e| {
+                                        QueueItem::new(
+                                            MediaUri::archive(&archive, e.entry_path),
+                                            e.name,
+                                            e.kind,
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        library::scan_local_or_share(&resolved)
+                            .entries
+                            .into_iter()
+                            .map(|e| QueueItem::from_local_entry(&e))
+                            .collect()
+                    }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -1772,6 +1809,9 @@ impl WindowShell {
                 if is_folder {
                     match &uri {
                         MediaUri::Local(p) => self.open_path(p, cx),
+                        MediaUri::Archive { archive, entry } => {
+                            self.open_archive_entry(archive, entry, cx);
+                        }
                         MediaUri::Plugin {
                             plugin_id,
                             source_id,

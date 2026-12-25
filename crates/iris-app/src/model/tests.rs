@@ -41,6 +41,7 @@ use crate::plugins::{
 };
 use crate::workbench::{StartupWorkbench, WindowStateSnapshot};
 
+mod archive;
 mod photo_edits;
 mod photo_fallback;
 mod wave3;
@@ -518,7 +519,10 @@ fn photo_selection_tracks_an_in_flight_turn_without_retargeting_the_player() {
     assert_eq!(app.selected_photo_index(), Some(0));
     let first = app.begin_local_open(Some(b.clone()));
     assert_eq!(app.selected_photo_index(), Some(1));
-    assert_eq!(app.prioritized_filmstrip_window()[0], b);
+    assert_eq!(
+        app.prioritized_filmstrip_window()[0],
+        MediaUri::Local(b.clone())
+    );
     let Some(StepAction::OpenMediaUri { uri, .. }) = app.photo_step_target(1) else {
         panic!("expected third photo");
     };
@@ -526,15 +530,18 @@ fn photo_selection_tracks_an_in_flight_turn_without_retargeting_the_player() {
     app.begin_local_open(Some(c.clone()));
     assert!(!app.playback.accept_prepared_load(first));
     assert_eq!(app.selected_photo_index(), Some(2));
-    assert_eq!(app.prioritized_filmstrip_window()[0], c);
+    assert_eq!(app.prioritized_filmstrip_window()[0], MediaUri::Local(c));
     assert_eq!(app.playback.view().current(), Some(a.as_path()));
     app.cancel_in_flight_media_loads();
     assert_eq!(app.selected_photo_index(), Some(0));
-    assert_eq!(app.prioritized_filmstrip_window()[0], a);
+    assert_eq!(
+        app.prioritized_filmstrip_window()[0],
+        MediaUri::Local(a.clone())
+    );
     let failed = app.begin_local_open(Some(b));
     assert!(app.playback.accept_prepared_load(failed));
     app.playback.on_media_open_failed(Instant::now());
-    assert_eq!(app.prioritized_filmstrip_window()[0], a);
+    assert_eq!(app.prioritized_filmstrip_window()[0], MediaUri::Local(a));
     for outside in [video, dir.join("different-folder/image.jpg")] {
         app.begin_local_open(Some(outside));
         assert_eq!(app.selected_photo_index(), Some(0));

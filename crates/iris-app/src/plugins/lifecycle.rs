@@ -225,6 +225,7 @@ impl PluginController {
             .may_share_current_identity()
             .then(|| ctx.player.current_media_uri())
             .flatten()
+            .filter(|uri| !uri.is_archive())
         else {
             return PluginBatchOutcome::default();
         };

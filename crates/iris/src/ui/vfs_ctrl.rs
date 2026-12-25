@@ -196,6 +196,11 @@ impl WindowShell {
                 self.notify_ui(cx);
                 self.open_path(&path, cx);
             }
+            BookmarkAction::OpenArchiveEntry { archive, entry } => {
+                self.sync_view_timer(cx);
+                self.notify_ui(cx);
+                self.open_archive_entry(&archive, &entry, cx);
+            }
             BookmarkAction::BrowsePlugin {
                 plugin_id,
                 source_id,
@@ -218,6 +223,7 @@ impl WindowShell {
     ) {
         match uri {
             MediaUri::Local(path) => self.open_path(path, cx),
+            MediaUri::Archive { archive, entry } => self.open_archive_entry(archive, entry, cx),
             MediaUri::HttpUrl(url) => self.open_direct_stream_url(url, fallback_title, cx),
             MediaUri::Plugin {
                 plugin_id,
@@ -249,6 +255,9 @@ impl WindowShell {
                 self.open_path(&path, cx);
             }
             (_, MediaUri::Local(path)) => self.open_path(&path, cx),
+            (_, MediaUri::Archive { archive, entry }) => {
+                self.open_archive_entry(&archive, &entry, cx);
+            }
             (_, MediaUri::HttpUrl(url)) => self.open_direct_stream_url(&url, Some(item.name), cx),
             (
                 CatalogItemKind::Folder { folder_id },
@@ -532,6 +541,14 @@ impl WindowShell {
                         path,
                         iris_app::LocalOpenIntent::Replay(replay),
                         None,
+                        cx,
+                    );
+                }
+                (MediaUri::Archive { archive, entry }, Some(replay)) => {
+                    self.open_archive_entry_with_intent(
+                        archive,
+                        entry,
+                        iris_app::LocalOpenIntent::Replay(replay),
                         cx,
                     );
                 }

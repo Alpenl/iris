@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use iris_base::net::http_client::HttpCancel;
+use iris_core::archive::ArchiveDirectory;
 use iris_core::bookmarks::{LocationStore, PinnedBookmark};
 pub use iris_core::catalog::QueueOrder;
 use iris_core::catalog::{
@@ -49,7 +50,8 @@ pub use playlist::{
     playlist_entries_to_queue_items,
 };
 pub use sync::{
-    CompletedFavoriteScan, FavoriteScanJob, LocalRefreshTicket, fav_uri_to_catalog_item,
+    CompletedFavoriteScan, FavoriteScanJob, LocalRefreshOutcome, LocalRefreshTicket,
+    fav_uri_to_catalog_item,
 };
 pub use taken::{CaptureSortJob, CompletedCaptureSort};
 
@@ -124,10 +126,11 @@ struct CatalogRowCache {
     current_playable_number: Option<usize>,
     sorted_source_items: Arc<Vec<CatalogItem>>,
     local_source_rev: u64,
+    archive_source_rev: u64,
     built_source_base: Option<BuiltSourceBase>,
     built_source_key: Option<BuiltSourceKey>,
     built_rows_key: Option<BuiltRowsKey>,
-    photo_paths: Vec<PathBuf>,
+    photo_uris: Vec<MediaUri>,
     filmstrip_index: usize,
     counts: CatalogCounts,
 }
@@ -143,10 +146,11 @@ impl CatalogRowCache {
             current_playable_number: None,
             sorted_source_items: Arc::new(Vec::new()),
             local_source_rev: 0,
+            archive_source_rev: 0,
             built_source_base: None,
             built_source_key: None,
             built_rows_key: None,
-            photo_paths: Vec::new(),
+            photo_uris: Vec::new(),
             filmstrip_index: 0,
             counts: CatalogCounts {
                 favorite: favorite_count,
@@ -252,6 +256,7 @@ pub struct CatalogController {
     sidebar_mode_explicit: bool,
     active_source: ActiveSource,
     local_dir: Arc<LocalDirectory>,
+    archive_dir: Option<Arc<ArchiveDirectory>>,
     filter: MediaFilter,
     photo_filter: PhotoFilter,
     sort_by: SortBy,
@@ -312,6 +317,7 @@ impl CatalogController {
             sidebar_mode_explicit: false,
             active_source: ActiveSource::Local,
             local_dir: Arc::default(),
+            archive_dir: None,
             filter: MediaFilter::All,
             photo_filter: PhotoFilter::default(),
             sort_by,
@@ -388,6 +394,10 @@ impl CatalogController {
         &self.local_dir
     }
 
+    pub fn archive_dir(&self) -> Option<&ArchiveDirectory> {
+        self.archive_dir.as_deref()
+    }
+
     pub fn filter(&self) -> MediaFilter {
         self.filter
     }
@@ -405,6 +415,14 @@ impl CatalogController {
     pub fn active_sort(&self) -> Option<(SortBy, SortOrder)> {
         match self.active_source {
             ActiveSource::Local => Some((self.sort_by, self.sort_order)),
+            ActiveSource::Archive => {
+                let by = if self.sort_by == SortBy::DateTaken {
+                    SortBy::Name
+                } else {
+                    self.sort_by
+                };
+                Some((by, self.sort_order))
+            }
             ActiveSource::Plugin(_) => self.plugin_sort_override,
         }
     }
@@ -433,8 +451,8 @@ impl CatalogController {
         &self.favorite_items
     }
 
-    pub fn photo_paths(&self) -> &[PathBuf] {
-        &self.cache.photo_paths
+    pub fn photo_uris(&self) -> &[MediaUri] {
+        &self.cache.photo_uris
     }
 
     pub fn filmstrip_index(&self) -> usize {
@@ -506,9 +524,9 @@ impl CatalogController {
         &mut self,
         op: impl FnOnce(&mut Store, &mut ActiveSource) -> R,
     ) -> R {
-        let was_plugin = !self.active_source.is_local();
+        let was_plugin = self.active_source.is_plugin();
         let out = op(&mut self.store, &mut self.active_source);
-        if was_plugin && self.active_source.is_local() {
+        if was_plugin && !self.active_source.is_plugin() {
             self.plugin_sort_override = None;
             self.cache.built_rows_key = None;
             self.bump_dir_generation();
@@ -528,6 +546,15 @@ impl CatalogController {
             .folder()
             .filter(|folder| path.parent() == Some(*folder))
             .map(|_| Arc::clone(&self.local_dir))
+    }
+
+    /// Reuses the cached archive directory index across sibling entry opens inside
+    /// the same `.zip` / `.cbz` archive (validated against `FileVersion` off the UI thread).
+    pub fn cached_archive_scan(&self, archive_path: &Path) -> Option<Arc<ArchiveDirectory>> {
+        self.archive_dir
+            .as_ref()
+            .filter(|dir| dir.archive_path() == archive_path)
+            .cloned()
     }
 
     /// Reloads bookmarks (`locations.json`), `Store` (`records.tsv`/`recent.tsv`/annotations),

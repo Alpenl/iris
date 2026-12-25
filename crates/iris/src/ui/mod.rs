@@ -1681,7 +1681,7 @@ impl WindowShell {
     ) -> Option<Arc<RenderImage>> {
         self.video_preview
             .cached_first_frame(path)
-            .or_else(|| self.catalog_ui.thumbs.get(path))
+            .or_else(|| self.catalog_ui.thumbs.get(&MediaUri::from(path)))
     }
 
     pub(in crate::ui) fn is_playlist_first_frame_loading(&self, path: &Path) -> bool {

@@ -9,6 +9,7 @@ use anyhow::{Result, anyhow};
 use futures::channel::mpsc::UnboundedReceiver;
 use iris_core::library::{self, Kind};
 use iris_core::locale::UiLocale;
+use iris_core::media_uri::MediaUri;
 use iris_core::ownership::{
     AutomationOutcome, AutomationOwner, ControlledStateKey, SessionOwnership,
 };
@@ -407,9 +408,9 @@ pub(super) struct MediaLoadState {
     /// commit/stop so starting and cancelling a new load keeps `FolderPlayback` alive
     /// for the still-playing file.
     pub(super) committed_generation: u64,
-    pub(super) pending_path: Option<PathBuf>,
+    pub(super) pending_uri: Option<MediaUri>,
     /// Failed preparation is a navigation anchor, never the playing identity.
-    pub(super) failed_photo: Option<PathBuf>,
+    pub(super) failed_photo: Option<MediaUri>,
     pub(super) loading_visible: bool,
     pub(super) pending_photo_actual: bool,
 }
@@ -741,11 +742,18 @@ impl<S> PlaybackOrchestrator<S> {
     }
 
     pub fn failed_photo(&self) -> Option<&Path> {
-        self.load.failed_photo.as_deref()
+        self.load
+            .failed_photo
+            .as_ref()
+            .and_then(MediaUri::as_local_path)
     }
 
-    pub(crate) fn remember_failed_photo(&mut self, path: PathBuf) {
-        self.load.failed_photo = Some(path);
+    pub fn failed_photo_uri(&self) -> Option<&MediaUri> {
+        self.load.failed_photo.as_ref()
+    }
+
+    pub(crate) fn remember_failed_photo(&mut self, uri: MediaUri) {
+        self.load.failed_photo = Some(uri);
     }
 
     pub fn dismiss_failed_photo(&mut self) {
@@ -753,12 +761,24 @@ impl<S> PlaybackOrchestrator<S> {
     }
 
     pub fn pending_path(&self) -> Option<&Path> {
-        self.load.pending_path.as_deref()
+        self.load
+            .pending_uri
+            .as_ref()
+            .and_then(MediaUri::as_local_path)
+    }
+
+    pub fn pending_uri(&self) -> Option<&MediaUri> {
+        self.load.pending_uri.as_ref()
     }
 
     /// A superseded prepare must not borrow the newer target.
     pub fn pending_path_for(&self, generation: u64) -> Option<&Path> {
         self.pending_path()
+            .filter(|_| self.load.generation == generation)
+    }
+
+    pub fn pending_uri_for(&self, generation: u64) -> Option<&MediaUri> {
+        self.pending_uri()
             .filter(|_| self.load.generation == generation)
     }
 
@@ -963,17 +983,30 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         updated
     }
 
-    /// Only repeated local photo turns contend with an earlier still decode.
+    fn uri_is_photo(uri: &MediaUri) -> bool {
+        match uri {
+            MediaUri::Local(path) => library::kind_of(path) == Some(Kind::Photo),
+            MediaUri::Archive { entry, .. } => {
+                library::kind_of(Path::new(entry)) == Some(Kind::Photo)
+            }
+            MediaUri::HttpUrl(_) | MediaUri::Plugin { .. } => false,
+        }
+    }
+
+    /// Only repeated local or archive photo turns contend with an earlier still decode.
     /// The first turn, other media and remote opens stay immediate.
-    pub fn should_coalesce_photo_open(&self, target: &Path) -> bool {
+    pub fn should_coalesce_photo_uri(&self, target: &MediaUri) -> bool {
         let view = self.view();
         view.kind() == Some(Kind::Photo)
-            && view.current().is_some()
-            && (view.photo_decode_pending()
-                || self
-                    .pending_path()
-                    .is_some_and(|p| library::kind_of(p) == Some(Kind::Photo)))
-            && library::kind_of(target) == Some(Kind::Photo)
+            && view
+                .current_media_uri()
+                .is_some_and(|u| u.as_local_path().is_some() || u.is_archive())
+            && (view.photo_decode_pending() || self.pending_uri().is_some_and(Self::uri_is_photo))
+            && Self::uri_is_photo(target)
+    }
+
+    pub fn should_coalesce_photo_open(&self, target: &Path) -> bool {
+        self.should_coalesce_photo_uri(&MediaUri::Local(target.to_path_buf()))
     }
 
     /// Target state for the platform display sleep preventer.
