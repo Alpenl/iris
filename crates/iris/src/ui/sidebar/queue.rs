@@ -511,10 +511,10 @@ impl WindowShell {
             );
             return;
         }
-        if !items
-            .iter()
-            .any(|item| matches!(&item.uri, MediaUri::Local(_) | MediaUri::HttpUrl(_)))
-        {
+        if !items.iter().any(|item| {
+            matches!(&item.uri, MediaUri::Local(_) | MediaUri::HttpUrl(_))
+                && item.uri.may_share_identity()
+        }) {
             self.show_toast(
                 loc.pick(
                     "当前队列无可导出的本地或直链项目",
@@ -524,6 +524,7 @@ impl WindowShell {
             );
             return;
         }
+        let epoch = self.app.privacy_epoch();
         let dir = self.app.default_playlist_export_dir();
         let rx = cx.prompt_for_new_path(&dir, Some("playlist.m3u8"));
         cx.spawn(async move |this, cx| {
@@ -547,6 +548,9 @@ impl WindowShell {
                     return;
                 }
             };
+            if this.update(cx, |this, _| this.app.privacy_epoch()).ok() != Some(epoch) {
+                return;
+            }
             let dest = ensure_m3u8_extension(raw_path);
             let result = cx
                 .background_executor()

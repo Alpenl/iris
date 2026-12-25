@@ -148,6 +148,38 @@ mod tests {
     }
 
     #[test]
+    fn playlist_export_skips_session_only_links_and_their_titles() {
+        let dir = TempPlaylistDir::new("session-only");
+        let source = dir.0.join("in.m3u8");
+        std::fs::write(
+            &source,
+            concat!(
+                "#EXTM3U\n",
+                "#EXTINF:-1,Private query\nhttps://example.org/a.mp4?token=secret\n",
+                "#EXTINF:-1,Private fragment\nhttps://example.org/b.mp4#secret\n",
+                "#EXTINF:-1,Private login\nhttps://user:secret@example.org/c.mp4\n",
+                "#EXTINF:-1,Public\nhttps://example.org/d.mp4\n",
+            ),
+        )
+        .unwrap();
+        let (items, skipped) = load_playlist_from_path(&source).unwrap();
+        assert_eq!((items.len(), skipped), (4, 0));
+
+        let dest = dir.0.join("out.m3u8");
+        let mixed = export_queue_to_m3u8_file(&items, &dest).unwrap();
+        assert_eq!((mixed.exported, mixed.skipped), (1, 3));
+        let text = std::fs::read_to_string(&dest).unwrap();
+        assert_eq!(
+            text,
+            "#EXTM3U\n#EXTINF:-1,Public\nhttps://example.org/d.mp4\n"
+        );
+
+        let private = export_queue_to_m3u8_file(&items[..3], &dest).unwrap();
+        assert_eq!((private.exported, private.skipped), (0, 3));
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), text);
+    }
+
+    #[test]
     fn playlist_export_rejects_overflow_before_replacing_the_destination() {
         use iris_core::playlist::{MAX_PLAYLIST_BYTES, MAX_PLAYLIST_ENTRIES};
         let dir = TempPlaylistDir::new("limits");

@@ -221,6 +221,7 @@ pub fn parse_local_playlist(
 }
 
 /// Serialize an extended UTF-8 playlist and return the number of entries actually emitted.
+/// Session-only streams and their titles never leave the live queue.
 /// The destination directory determines which paths can be represented losslessly.
 pub fn serialize_m3u8(
     items: &[QueueItem],
@@ -231,7 +232,7 @@ pub fn serialize_m3u8(
     for item in items {
         let location = match &item.uri {
             MediaUri::Local(path) => format_local_export_path(path, base_dir),
-            MediaUri::HttpUrl(raw) if !raw.chars().any(is_forbidden_export_char) => {
+            MediaUri::HttpUrl(raw) if item.uri.may_share_identity() => {
                 validate_stream_url(raw).ok().map(String::from)
             }
             _ => None,
