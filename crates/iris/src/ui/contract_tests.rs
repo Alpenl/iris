@@ -16,7 +16,7 @@ use super::context_menu::{ContextMenu, ContextTarget};
 use super::kit::text_buffer::{TextInputBuffers, TextInputState};
 use super::state::{
     BuiltinDialog, EscapeStep, MAX_THUMB_CACHE, MAX_THUMB_CONCURRENT, OverlayState,
-    PluginModalLayer, PopoverKind, SettingsTab, ThumbCache,
+    PluginFormLayer, PopoverKind, SettingsTab, ThumbCache,
 };
 
 fn dummy_img() -> Arc<RenderImage> {
@@ -472,7 +472,7 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
         EscapeStep::CancelRecording
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::Floating, false, true),
+        ov.dismiss_next_escape(&mut buf, PluginFormLayer::Floating, false, true),
         EscapeStep::CancelPluginModal
     );
     let expected_tail = [
@@ -487,7 +487,7 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
     ];
     for step in expected_tail {
         assert_eq!(
-            ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
+            ov.dismiss_next_escape(&mut buf, PluginFormLayer::None, false, true),
             step
         );
     }
@@ -495,7 +495,7 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
     // once windowed, Esc closes an unpinned Media Info panel.
     assert!(ov.info_open);
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
+        ov.dismiss_next_escape(&mut buf, PluginFormLayer::None, false, false),
         EscapeStep::CloseInfo
     );
     assert!(!ov.info_open);
@@ -503,12 +503,12 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
     ov.info_open = true;
     ov.info_pinned = true;
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
+        ov.dismiss_next_escape(&mut buf, PluginFormLayer::None, false, true),
         EscapeStep::ExitFullscreen
     );
     assert!(ov.info_open);
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
+        ov.dismiss_next_escape(&mut buf, PluginFormLayer::None, false, false),
         EscapeStep::Noop
     );
     assert!(ov.info_open);
@@ -784,15 +784,15 @@ fn five_layer_input_priority_stack_enforces_recorder_text_modal_workspace_and_fu
         EscapeStep::CloseSettings
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
+        ov.dismiss_next_escape(&mut buf, PluginFormLayer::None, false, true),
         EscapeStep::ClosePopover
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
+        ov.dismiss_next_escape(&mut buf, PluginFormLayer::None, false, true),
         EscapeStep::CloseSearch
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
+        ov.dismiss_next_escape(&mut buf, PluginFormLayer::None, false, true),
         EscapeStep::ExitFullscreen
     );
 }
@@ -1253,12 +1253,12 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
     assert_eq!(ov.settings_search_index, None);
     assert!(!ov.settings_tab_kb_focused);
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
+        ov.dismiss_next_escape(&mut buf, PluginFormLayer::None, false, false),
         EscapeStep::CloseContextMenu
     );
     assert_eq!(ov.context_menu_index, None);
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
+        ov.dismiss_next_escape(&mut buf, PluginFormLayer::None, false, false),
         EscapeStep::ClosePopover
     );
     assert_eq!(ov.popover_index, None);
@@ -1728,13 +1728,13 @@ fn app_menu_state_is_mutually_exclusive_with_menus_and_modals_and_dismisses_on_e
     overlay.open_app_menu();
     overlay.info_open = true;
     assert_eq!(
-        overlay.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false, false),
+        overlay.dismiss_next_escape(&mut buffers, PluginFormLayer::None, false, false),
         EscapeStep::CloseAppMenu
     );
     assert!(overlay.app_menu.is_none());
     assert!(overlay.info_open);
     assert_eq!(
-        overlay.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false, false),
+        overlay.dismiss_next_escape(&mut buffers, PluginFormLayer::None, false, false),
         EscapeStep::CloseInfo
     );
 }
@@ -2081,7 +2081,7 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
     assert!(ov.settings_open);
     let mut buffers = TextInputBuffers::default();
     assert_eq!(
-        ov.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false, false),
+        ov.dismiss_next_escape(&mut buffers, PluginFormLayer::None, false, false),
         EscapeStep::ClosePopover
     );
     assert!(ov.popover.is_none());
@@ -2093,7 +2093,7 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
     assert_eq!(ov.popover, Some(PopoverKind::PlaybackMode));
     assert!(ov.settings_open);
     assert_eq!(
-        ov.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false, false),
+        ov.dismiss_next_escape(&mut buffers, PluginFormLayer::None, false, false),
         EscapeStep::ClosePopover
     );
     assert!(ov.popover.is_none());
@@ -2266,7 +2266,7 @@ fn inline_plugin_form_demotes_escape_below_overlays_and_does_not_claim_modal_nav
         EscapeStep::ClosePopover,
     ] {
         assert_eq!(
-            ov.dismiss_next_escape(&mut buf, PluginModalLayer::Inline, false, true),
+            ov.dismiss_next_escape(&mut buf, PluginFormLayer::Inline, false, true),
             expected,
             "foreground overlay {expected:?} must dismiss before inline plugin form"
         );
@@ -2280,7 +2280,7 @@ fn inline_plugin_form_demotes_escape_below_overlays_and_does_not_claim_modal_nav
     // Once foreground overlays are gone, Esc cancels the inline form before closing dir_popup,
     // leaving the passive Media Info inspector open across fullscreen exit (#319).
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::Inline, false, true),
+        ov.dismiss_next_escape(&mut buf, PluginFormLayer::Inline, false, true),
         EscapeStep::CancelPluginModal
     );
     assert!(
@@ -2289,19 +2289,33 @@ fn inline_plugin_form_demotes_escape_below_overlays_and_does_not_claim_modal_nav
     );
     // Next Esc closes the floating sidebar drawer, then exits fullscreen while keeping Media Info open.
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
+        ov.dismiss_next_escape(&mut buf, PluginFormLayer::None, false, true),
         EscapeStep::CloseDirPopup
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
+        ov.dismiss_next_escape(&mut buf, PluginFormLayer::None, false, true),
         EscapeStep::ExitFullscreen
     );
     assert!(ov.info_open);
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
+        ov.dismiss_next_escape(&mut buf, PluginFormLayer::None, false, false),
         EscapeStep::CloseInfo
     );
     assert!(!ov.info_open);
+}
+
+#[test]
+fn player_escape_preserves_detached_sidebar_input() {
+    let mut overlays = OverlayState::default();
+    let mut inputs = TextInputBuffers::default();
+    let key = "sb:example.notebook:query";
+    inputs.active_form_key = Some(key.into());
+    let layer = PluginFormLayer::sidebar(&inputs, false);
+    assert_eq!(
+        overlays.dismiss_next_escape(&mut inputs, layer, false, true),
+        EscapeStep::ExitFullscreen
+    );
+    assert_eq!(inputs.active_form_key.as_deref(), Some(key));
 }
 
 #[test]
@@ -2316,39 +2330,40 @@ fn floating_sidebar_escape_peels_search_and_source_tab_dropdown_before_drawer_an
     buf.search_input = TextInputState::with_text("episode");
     let mut dropdown_open = true;
 
+    let local = PluginFormLayer::sidebar(&buf, true);
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, dropdown_open, true),
+        ov.dismiss_next_escape(&mut buf, local, dropdown_open, true),
         EscapeStep::BlurSidebarForm
     );
     assert!(ov.dir_popup.is_open() && buf.search_open && dropdown_open);
 
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, dropdown_open, true),
+        ov.dismiss_next_escape(&mut buf, PluginFormLayer::None, dropdown_open, true),
         EscapeStep::ClearSearchText
     );
     assert!(ov.dir_popup.is_open() && buf.search_open && buf.search_input.is_empty());
 
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, dropdown_open, true),
+        ov.dismiss_next_escape(&mut buf, PluginFormLayer::None, dropdown_open, true),
         EscapeStep::CloseSearch
     );
     assert!(ov.dir_popup.is_open() && !buf.search_open && dropdown_open);
 
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, dropdown_open, true),
+        ov.dismiss_next_escape(&mut buf, PluginFormLayer::None, dropdown_open, true),
         EscapeStep::CloseSourceTabDropdown
     );
     dropdown_open = false;
     assert!(ov.dir_popup.is_open());
 
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, dropdown_open, true),
+        ov.dismiss_next_escape(&mut buf, PluginFormLayer::None, dropdown_open, true),
         EscapeStep::CloseDirPopup
     );
     assert!(!ov.dir_popup.is_open());
 
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, dropdown_open, true),
+        ov.dismiss_next_escape(&mut buf, PluginFormLayer::None, dropdown_open, true),
         EscapeStep::ExitFullscreen
     );
 }
@@ -2642,7 +2657,7 @@ fn stats_hud_and_info_card_stay_mutually_exclusive_share_polling_and_bind_cleanl
 
     // Escape dismisses Stats HUD cleanly.
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
+        ov.dismiss_next_escape(&mut buf, PluginFormLayer::None, false, false),
         EscapeStep::CloseInfo
     );
     assert!(!ov.stats_hud_open);

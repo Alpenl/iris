@@ -26,6 +26,17 @@ pub fn pending(profile_file: &Path) -> io::Result<bool> {
         || journal_exists(&portable_journal_path(profile_file))?)
 }
 
+pub(crate) struct StoreWriteLock(pub(crate) File);
+
+impl Drop for StoreWriteLock {
+    fn drop(&mut self) {
+        // On macOS a concurrent posix_spawn can briefly hold a duplicate even
+        // with CLOEXEC. Closing our descriptor alone would keep the flock alive
+        // and make the next nonblocking refresh skip a completed transaction.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Called while holding each media store's writer lock. Import and recovery
 /// acquire the same locks before publishing/removing their journal. Do not take
 /// the profile lock here: it precedes those locks and backup does not edit media.

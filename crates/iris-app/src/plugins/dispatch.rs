@@ -1325,13 +1325,11 @@ impl PluginController {
             error.focus_field,
             error.message
         );
-        let detail = error.message.clone();
-        let (matched_source, mut out) =
-            self.handle_source_error(active_source, plugin, request, error);
-        if !matched_source {
-            out.push_toast(format!("{plugin} · {detail}"), false);
-        }
-        out
+        // SourceError always belongs to a host-issued request. The matching
+        // request may already have finished on an origin review error before
+        // the guest received OriginGranted(None) and sent its own failure.
+        self.handle_source_error(active_source, plugin, request, error)
+            .1
     }
 
     fn handle_error_notice(

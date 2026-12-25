@@ -605,7 +605,7 @@ impl<S: SessionPort> AppModel<S> {
     /// Reloads shared bookmarks and `Store` records/recent/annotations from disk (merging
     /// any pending local edits safely under lock) and rebuilds catalog rows.
     pub fn refresh_shared_stores(&mut self) -> bool {
-        let favs_changed = self.with_progress_sync(CatalogController::refresh_shared_stores);
+        let favs_changed = self.with_progress_sync(|app, _| app.catalog.refresh_shared_stores());
         self.photo_edits.observe(self.catalog.store());
         self.rebuild_directory_rows();
         favs_changed
@@ -769,6 +769,19 @@ impl<S: SessionPort> AppModel<S> {
         f: impl FnOnce(&mut PluginController, PluginContext<'_, S>) -> R,
     ) -> R {
         self.sync_plugin_context_meta();
+        // A plugin edit may finish a deferred refresh. Ordinary polls have
+        // no pending edits and need no progress snapshot.
+        if self.catalog.store().is_dirty() {
+            self.with_progress_sync(|app, _| app.run_plugin_ctx(f))
+        } else {
+            self.run_plugin_ctx(f)
+        }
+    }
+
+    fn run_plugin_ctx<R>(
+        &mut self,
+        f: impl FnOnce(&mut PluginController, PluginContext<'_, S>) -> R,
+    ) -> R {
         let plugins = &mut self.plugins;
         let (player, ownership) = self.playback.session_and_ownership_mut();
         let settings = &self.workbench.settings;

@@ -67,6 +67,107 @@ fn activation_after_a_paused_seek_seeds_the_confirmed_position() {
 }
 
 #[test]
+fn origin_review_failure_and_guest_source_error_show_one_browse_error() {
+    use iris_api::v2::ErrorCode;
+    use iris_plugin_host::Notice;
+
+    let mut rig = AppRig::new("origin-browse-error");
+    let pid = "demo.dav";
+    // WebDAV uses the browse ID for RequestOrigin and returns SourceError
+    // when the host sends OriginGranted without a grant.
+    let wat = build_routed_wat(
+        &[
+            (
+                b"source_b",
+                r#"{"ok":[{"command":"request_origin","request_id":"{{REQ}}","origin":"http://127.0.0.1:8080"}]}"#,
+            ),
+            (
+                b"origin_g",
+                r#"{"ok":[{"command":"source_error","request_id":"{{REQ}}","message":"access denied"}]}"#,
+            ),
+        ],
+        r#"{"ok":[]}"#,
+    );
+    let zip = super::support::package_zip_with_sources(
+        pid,
+        &[Capability::MediaSource, Capability::NetHttp],
+        &[],
+        &[],
+        &[SourceDescriptor {
+            id: "nas".into(),
+            name: "NAS".into(),
+            ..Default::default()
+        }],
+        None,
+        &wat,
+    );
+    rig.install_zip(pid, &zip);
+    for approve in [true, false] {
+        let (started, _) = rig.ctrl.browse_source(
+            &mut rig.active_source,
+            SourceBrowseParams {
+                plugin_id: pid,
+                source_id: "nas",
+                folder_id: None,
+                page: None,
+                query: None,
+            },
+            Instant::now(),
+        );
+        assert!(started);
+        wait_until("browse origin prompt", || {
+            rig.poll(Instant::now());
+            rig.ctrl.origin_summary().is_some()
+        });
+        let expected = if approve {
+            // Force approval to fail before it can persist the grant.
+            let (owner, _) = rig.ctrl.plugin_identity(pid).unwrap();
+            std::fs::create_dir_all(
+                rig.dir
+                    .0
+                    .join("plugin-v2-state/origins")
+                    .join(format!("{owner}.lock")),
+            )
+            .unwrap();
+            rig.ctrl.approve_host_consent();
+            crate::i18n::error_code_label(rig.ctrl.locale, ErrorCode::IoError)
+        } else {
+            // Explicit denial produces only the guest error. It must still show.
+            rig.ctrl.cancel_host_consent();
+            "access denied"
+        };
+        let mut toasts = Vec::new();
+        wait_until("guest received the denied origin", || {
+            let report = rig.ctrl.window.poll();
+            let replied = report
+                .notices
+                .iter()
+                .any(|n| matches!(n, Notice::SourceError { .. }));
+            let batch = rig.ctrl.apply_poll_report(
+                PluginContext {
+                    player: &mut rig.player,
+                    store: &mut rig.store,
+                    settings: &rig.settings,
+                    active_source: &mut rig.active_source,
+                    ownership: None,
+                },
+                report,
+                Instant::now(),
+            );
+            for effect in batch.effects {
+                if let PluginSideEffect::ShowToast { message, .. } = effect {
+                    toasts.push(message);
+                }
+            }
+            replied
+        });
+        assert!(!rig.ctrl.has_pending_browse());
+        assert_eq!(toasts.len(), 1, "{toasts:?}");
+        assert!(toasts[0].contains(expected), "{toasts:?}");
+    }
+}
+
+#[test]
 fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_siblings() {
     let init_sources = serde_json::to_string(&Reply::Ok {
         ok: vec![HostCommand::SetSources {

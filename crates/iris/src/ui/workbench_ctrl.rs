@@ -715,7 +715,7 @@ impl WindowShell {
         self.clear_plugin_slider_drag();
         self.catalog_ui.sidebar_kb_active = false;
         self.catalog_ui.source_tab_dropdown_open = false;
-        self.text_inputs.active_form_key = None;
+        self.text_inputs.clear_form_key_here(window);
         settings_keys::clear_all(&mut self.text_inputs);
         self.focus.focus(window, cx);
         let outcome = self.app.reset_appearance(Instant::now());
