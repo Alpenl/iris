@@ -28,7 +28,7 @@ fn fetch(url: &str, package: bool) -> Result<Vec<u8>, String> {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        download_verified_bytes(url, &sha, true, &CancelToken::new())
+        download_verified_plugin_bytes(url, &sha, true, &CancelToken::new())
     } else {
         fetch_small_bytes(url, true, true, &CancelToken::new()).map(|(status, bytes)| {
             assert_eq!(status, 200);
