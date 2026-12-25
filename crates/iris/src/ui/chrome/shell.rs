@@ -234,6 +234,22 @@ pub(in crate::ui) fn compute_dock_available_width(
     floating_geom.max_width.map_or(inner, |cap| inner.min(cap))
 }
 
+/// True when opening a currently collapsed sidebar should present it as a transient
+/// floating drawer (`DirectoryPopup::Manual`) instead of persisting `directory_open = true`:
+/// - Responsive floating layouts (fullscreen, narrow `< 824px`, or portrait);
+/// - Windowed edge-hover auto-hide mode (`windowed_edge_hover_sidebar`), so opening Browse
+///   from a shortcut or command never leaves the sidebar permanently docked;
+/// - Window Fit-to-Video mode (`fit_window_to_video`), so opening Browse for WebDAV/plugin
+///   sources never pauses fitting or persists `directory_open = true` into subsequent opens.
+pub(in crate::ui) const fn sidebar_opens_as_overlay(
+    sidebar_floats: bool,
+    docked_sidebar_open: bool,
+    windowed_edge_hover_sidebar: bool,
+    fit_window_to_video: bool,
+) -> bool {
+    sidebar_floats || (!docked_sidebar_open && (windowed_edge_hover_sidebar || fit_window_to_video))
+}
+
 impl WindowShell {
     pub(in crate::ui) fn dock_width_for(&self, viewport_w: f32) -> f32 {
         compute_dock_available_width(
@@ -352,6 +368,17 @@ impl WindowShell {
     /// windows (`vp_w < 824`), or portrait viewports (`vp_h > vp_w * 1.25`).
     pub(in crate::ui) fn sidebar_floats(&self) -> bool {
         self.sidebar_layout_mode().is_floating()
+    }
+
+    /// True when opening or switching sidebar focus should use a transient floating drawer
+    /// (`DirectoryPopup::Manual`) instead of persisting `directory_open = true`.
+    pub(in crate::ui) fn opens_sidebar_as_overlay(&self) -> bool {
+        sidebar_opens_as_overlay(
+            self.sidebar_floats(),
+            self.docked_sidebar_open(),
+            self.settings().windowed_edge_hover_sidebar,
+            self.effective_shell_config().fit_window_to_video,
+        )
     }
 
     /// The sidebar renders as a full-width bottom drawer (`vp_w < 560` or portrait `vp_h > vp_w * 1.25`).
@@ -852,5 +879,25 @@ mod tests {
                 (0.0, 0.0)
             );
         }
+    }
+
+    #[test]
+    fn sidebar_opens_as_overlay_protects_edge_hover_and_fit_to_video_without_breaking_docking() {
+        // Wide window with neither auto-hide nor fit-to-video still docks normally.
+        assert!(!super::sidebar_opens_as_overlay(false, false, false, false));
+
+        // Responsive floating layouts (fullscreen, narrow, portrait) always open as overlay.
+        assert!(super::sidebar_opens_as_overlay(true, false, false, false));
+        assert!(super::sidebar_opens_as_overlay(true, true, false, false));
+
+        // Collapsed sidebar under windowed edge-hover auto-hide (#394) or fit-to-video (#392)
+        // opens as a transient overlay so picking WebDAV/media auto-hides and preserves fitting.
+        assert!(super::sidebar_opens_as_overlay(false, false, true, false));
+        assert!(super::sidebar_opens_as_overlay(false, false, false, true));
+        assert!(super::sidebar_opens_as_overlay(false, false, true, true));
+
+        // An already-docked sidebar on a wide window stays docked until explicitly collapsed.
+        assert!(!super::sidebar_opens_as_overlay(false, true, true, false));
+        assert!(!super::sidebar_opens_as_overlay(false, true, false, true));
     }
 }

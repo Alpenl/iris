@@ -25,7 +25,7 @@ use self::geometry::{
     WindowGeometryState, WindowRect, WindowSnapshotInput, rect_approx_eq_within,
     rect_has_positive_geometry, video_window_target,
 };
-pub(super) use self::pointer::render_top_pill;
+pub(super) use self::pointer::{render_toast_overlay, render_top_pill};
 use self::shell::should_poll_titlebar_hover;
 pub(in crate::ui) use self::shell::{DockState, FloatingDockGeometry, TitlebarState};
 use super::WindowShell;

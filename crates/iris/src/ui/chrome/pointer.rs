@@ -25,6 +25,111 @@ use crate::ui::views::model_listener;
 
 const SEEK_DRAG_INTERVAL: Duration = Duration::from_millis(40);
 
+#[allow(clippy::too_many_arguments)]
+fn render_feedback_pill(
+    model: &Entity<WindowShell>,
+    id: &'static str,
+    msg: SharedString,
+    is_toast: bool,
+    is_error: bool,
+    loc: iris_core::locale::UiLocale,
+    mono_font: SharedString,
+    t: ThemeTokens,
+) -> AnyElement {
+    let dot_color = if is_error { t.danger } else { t.accent };
+    let border_color = if is_error { t.danger } else { t.line };
+    let copy_msg = (is_toast && is_error).then(|| msg.to_string());
+    let pill = div()
+        .id(id)
+        .max_w_full()
+        .min_w(px(0.))
+        .min_h(t.control_h_md)
+        .px(px(10.))
+        .py(px(4.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .rounded(t.radius_lg)
+        .bg(t.overlay)
+        .border_1()
+        .border_color(border_color)
+        .when(is_toast, |d| {
+            d.cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(model_listener(model, move |this, _, _, cx| {
+                    if let Some(copy_text) = copy_msg.as_ref() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                        let loc = this.ui_locale();
+                        this.show_toast(
+                            loc.pick("已复制错误信息到剪贴板", "Error copied to clipboard"),
+                            cx,
+                        );
+                    } else {
+                        this.chrome.feedback.dismiss_toast();
+                        this.notify_ui(cx);
+                    }
+                }))
+        })
+        .child(div().flex_none().size(px(6.)).bg(dot_color))
+        .child(
+            ellipsis_text(msg)
+                .flex_1()
+                .font_family(mono_font)
+                .text_size(t.text_md)
+                .text_color(t.text),
+        )
+        .when(is_error, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_size(t.text_xs)
+                    .text_color(t.text_dim)
+                    .child(loc.pick("点击复制", "Click to copy")),
+            )
+        });
+    div()
+        .max_w(px(560.))
+        .min_w(px(0.))
+        .flex()
+        .child(pill)
+        .into_any_element()
+}
+
+/// Renders the active toast banner (if any) for secondary windows such as [`SettingsWindow`]
+/// that share [`WindowShell`]'s feedback state without mounting playback OSD/buffering pills.
+pub(in crate::ui) fn render_toast_overlay(
+    model: &Entity<WindowShell>,
+    t: ThemeTokens,
+    cx: &App,
+) -> Option<AnyElement> {
+    let m = model.read(cx);
+    let (msg, is_toast, is_error) = m.chrome.feedback.active_toast()?;
+    let loc = m.ui_locale();
+    let mono_font = ThemeFonts::of(cx).mono;
+    let pill_wrap = render_feedback_pill(
+        model,
+        "settings-toast-pill",
+        msg,
+        is_toast,
+        is_error,
+        loc,
+        mono_font,
+        t,
+    );
+    Some(
+        div()
+            .absolute()
+            .top(px(12.))
+            .left(px(12.))
+            .right(px(12.))
+            .flex()
+            .justify_center()
+            .child(pill_wrap)
+            .into_any_element(),
+    )
+}
+
 /// Renders independent feedback layers:
 /// 1) Persistent status pill (`缓冲中…` / `加载中…`) that never gets clobbered by transient OSD.
 /// 2) Transient OSD / Toast banner anchored according to `OsdAnchor`, with error-toast click-to-copy.
@@ -103,60 +208,16 @@ pub(in crate::ui) fn render_top_pill(
         } else {
             top_margin
         };
-        let dot_color = if is_error { t.danger } else { t.accent };
-        let border_color = if is_error { t.danger } else { t.line };
-        let copy_msg = (is_toast && is_error).then(|| msg.to_string());
-        let pill = div()
-            .id("top-feedback-pill")
-            .max_w_full()
-            .min_w(px(0.))
-            .min_h(t.control_h_md)
-            .px(px(10.))
-            .py(px(4.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .rounded(t.radius_lg)
-            .bg(t.overlay)
-            .border_1()
-            .border_color(border_color)
-            .when(is_toast, |d| {
-                d.cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(model_listener(model, move |this, _, _, cx| {
-                        if let Some(copy_text) = copy_msg.as_ref() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                            let loc = this.ui_locale();
-                            this.show_toast(
-                                loc.pick("已复制错误信息到剪贴板", "Error copied to clipboard"),
-                                cx,
-                            );
-                        } else {
-                            this.chrome.feedback.dismiss_toast();
-                            this.notify_ui(cx);
-                        }
-                    }))
-            })
-            .child(div().flex_none().size(px(6.)).bg(dot_color))
-            .child(
-                ellipsis_text(msg)
-                    .flex_1()
-                    .font_family(mono_font.clone())
-                    .text_size(t.text_md)
-                    .text_color(t.text),
-            )
-            .when(is_error, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_dim)
-                        .child(loc.pick("点击复制", "Click to copy")),
-                )
-            });
-
-        let pill_wrap = div().max_w(px(560.)).min_w(px(0.)).flex().child(pill);
+        let pill_wrap = render_feedback_pill(
+            model,
+            "top-feedback-pill",
+            msg,
+            is_toast,
+            is_error,
+            loc,
+            mono_font.clone(),
+            t,
+        );
         let container = match anchor {
             OsdAnchor::TopCenter => div()
                 .absolute()

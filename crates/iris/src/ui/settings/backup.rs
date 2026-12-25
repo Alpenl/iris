@@ -112,8 +112,25 @@ impl WindowShell {
         let dir = self.app.default_playlist_export_dir();
         let rx = cx.prompt_for_new_path(&dir, Some("iris-profile-backup.json"));
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(raw_path))) = rx.await else {
-                return;
+            let raw_path = match super::super::await_save_dialog(&dir, rx, || {
+                Some(cx.update(|cx| {
+                    cx.prompt_for_new_path(
+                        std::path::Path::new(""),
+                        Some("iris-profile-backup.json"),
+                    )
+                }))
+            })
+            .await
+            {
+                Ok(Some(raw_path)) => raw_path,
+                Ok(None) => return,
+                Err(_) => {
+                    let _ = this.update(cx, |this, cx| {
+                        let loc = this.ui_locale();
+                        this.show_error_toast(s_bk::open_save_dialog_failed(loc), cx);
+                    });
+                    return;
+                }
             };
             let dest = ensure_json_extension(raw_path);
             let res = cx
@@ -144,8 +161,25 @@ impl WindowShell {
             prompt: Some(s_bk::import_dialog_prompt(loc).into()),
         });
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
+            let paths = match rx.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) => return,
+                Ok(Err(err)) => {
+                    log::warn!("opening backup file picker failed: {err:#}");
+                    let _ = this.update(cx, |this, cx| {
+                        let loc = this.ui_locale();
+                        this.show_error_toast(s_bk::open_import_dialog_failed(loc), cx);
+                    });
+                    return;
+                }
+                Err(_) => {
+                    log::warn!("backup file picker channel closed");
+                    let _ = this.update(cx, |this, cx| {
+                        let loc = this.ui_locale();
+                        this.show_error_toast(s_bk::open_import_dialog_failed(loc), cx);
+                    });
+                    return;
+                }
             };
             let Some(path) = paths.into_iter().next() else {
                 return;

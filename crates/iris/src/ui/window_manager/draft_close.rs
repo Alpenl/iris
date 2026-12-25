@@ -177,15 +177,37 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.text_inputs.draft_prompt_pending = true;
-        let rx = cx.prompt_for_new_path(
-            &self.app.default_playlist_export_dir(),
-            Some("Iris-Drafts.txt"),
-        );
+        let dir = self.app.default_playlist_export_dir();
+        let rx = cx.prompt_for_new_path(&dir, Some("Iris-Drafts.txt"));
         let epoch = self.app.privacy_epoch();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(path))) = rx.await else {
-                let _ = this.update(cx, |this, _| this.text_inputs.draft_prompt_pending = false);
-                return;
+            let path = match super::super::await_save_dialog(&dir, rx, || {
+                cx.update(|_, cx| {
+                    cx.prompt_for_new_path(std::path::Path::new(""), Some("Iris-Drafts.txt"))
+                })
+                .ok()
+            })
+            .await
+            {
+                Ok(Some(path)) => path,
+                Ok(None) => {
+                    let _ =
+                        this.update(cx, |this, _| this.text_inputs.draft_prompt_pending = false);
+                    return;
+                }
+                Err(_) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.text_inputs.draft_prompt_pending = false;
+                        this.show_error_toast(
+                            this.ui_locale().pick(
+                                "无法打开保存文件对话框，草稿已保留",
+                                "Could not open save dialog. Drafts kept.",
+                            ),
+                            cx,
+                        );
+                    });
+                    return;
+                }
             };
             let Ok(Some(text)) = this.update(cx, |this, cx| {
                 if !path
