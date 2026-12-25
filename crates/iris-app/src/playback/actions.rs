@@ -11,9 +11,10 @@ use iris_core::player::{
     AspectMode, Command, TrackKind, format_time, step_speed, step_speed_by_cents,
 };
 use iris_core::settings::{
-    AudioChannelsMode, AudioEqPreset, BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME, DeinterlaceMode,
-    HoldSpeedBoostRate, MAX_AUDIO_DELAY, MAX_SUB_DELAY, MAX_SUB_POS, MAX_VIDEO_EQ, MIN_SUB_POS,
-    Settings, SpeedStep, VideoEqProfile,
+    AudioChannelsMode, AudioEqPreset, AudioPassthroughMode, BOOST_MAX_VOLUME,
+    DEFAULT_AUDIO_GAIN_DB, DEFAULT_MAX_VOLUME, DeinterlaceMode, HoldSpeedBoostRate,
+    MAX_AUDIO_DELAY, MAX_AUDIO_GAIN_DB, MAX_SUB_DELAY, MAX_SUB_POS, MAX_VIDEO_EQ,
+    MIN_AUDIO_GAIN_DB, MIN_SUB_POS, Settings, SpeedStep, VideoEqProfile,
 };
 
 use super::ports::{
@@ -1018,6 +1019,60 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             Command::SetAudioChannels(mode),
             Some(format!("{prefix} · {val}")),
         )
+    }
+
+    pub fn set_audio_passthrough(&mut self, mode: AudioPassthroughMode) -> PlaybackActionOutcome {
+        let prefix = self.locale.pick("源码透传", "Passthrough");
+        let val = crate::i18n::audio_passthrough_label(self.locale, mode);
+        self.execute_with_osd(
+            Command::SetAudioPassthrough(mode),
+            Some(format!("{prefix} · {val}")),
+        )
+    }
+
+    pub fn set_audio_normalize_downmix(&mut self, enable: bool) -> PlaybackActionOutcome {
+        let osd = if enable {
+            self.locale
+                .pick("混音音量归一化 · 开启", "Normalize Downmix · On")
+        } else {
+            self.locale
+                .pick("混音音量归一化 · 关闭", "Normalize Downmix · Off")
+        };
+        self.execute_with_osd(Command::SetAudioNormalizeDownmix(enable), Some(osd.into()))
+    }
+
+    pub fn set_audio_downmix_levels(
+        &mut self,
+        center_db: f64,
+        surround_db: f64,
+        lfe_downmix: bool,
+        osd: Option<String>,
+    ) -> PlaybackActionOutcome {
+        self.execute_with_osd(
+            Command::SetAudioDownmixLevels {
+                center_db,
+                surround_db,
+                lfe_downmix,
+            },
+            osd,
+        )
+    }
+
+    pub fn set_audio_gain_db(&mut self, gain_db: f64) -> PlaybackActionOutcome {
+        let gain = if gain_db.is_finite() {
+            let rounded = (gain_db * 10.0).round() / 10.0;
+            let clamped = rounded.clamp(MIN_AUDIO_GAIN_DB, MAX_AUDIO_GAIN_DB);
+            if clamped.abs() < 0.05 { 0.0 } else { clamped }
+        } else {
+            DEFAULT_AUDIO_GAIN_DB
+        };
+        let prefix = self.locale.pick("音频增益", "Audio Gain");
+        let osd = if gain == 0.0 {
+            format!("{prefix} · 0.0 dB")
+        } else {
+            format!("{prefix} · {gain:+.1} dB")
+        };
+        self.execute_with_osd(Command::SetAudioGainDb(gain), Some(osd))
     }
 
     pub fn set_audio_eq_preset(&mut self, preset: AudioEqPreset) -> PlaybackActionOutcome {

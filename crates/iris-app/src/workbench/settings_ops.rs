@@ -263,6 +263,7 @@ pub fn apply_appearance_reset_defaults(settings: &mut Settings) {
     settings.timeline_visibility = iris_core::settings::TimelineVisibility::Auto;
     settings.dock_precision_controls = false;
     settings.fit_window_to_video = FitWindowToVideoPreference::Off;
+    settings.music_fit_window = true;
     settings.osd_anchor = OsdAnchor::TopCenter;
     settings.always_on_top_mode = AlwaysOnTopMode::Never;
     settings.ui_size = UiSize::Standard;
@@ -346,6 +347,16 @@ impl WorkbenchController {
             return WorkbenchDomainChanges::empty();
         }
         self.settings.fit_window_to_video = pref;
+        self.save_settings();
+        WorkbenchDomainChanges::layout()
+    }
+
+    /// Updates persisted `settings.music_fit_window` cleanly.
+    pub fn set_music_fit_window(&mut self, enabled: bool) -> WorkbenchDomainChanges {
+        if self.settings.music_fit_window == enabled {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.music_fit_window = enabled;
         self.save_settings();
         WorkbenchDomainChanges::layout()
     }

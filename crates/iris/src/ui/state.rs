@@ -2020,13 +2020,71 @@ impl LiveImageSet for VideoPreviewUiState {
     }
 }
 
+/// Window-local decoded embedded cover art for the currently playing local audio file,
+/// fenced by `load_generation` and tracked by [`PresentedImages`] for GPU atlas retirement.
+#[derive(Default)]
+pub(in crate::ui) struct AudioCoverState {
+    generation: u64,
+    cover: Option<crate::platform::DecodedAudioCover>,
+    rev: u64,
+}
+
+impl AudioCoverState {
+    pub(in crate::ui) fn set(
+        &mut self,
+        generation: u64,
+        cover: Option<crate::platform::DecodedAudioCover>,
+    ) {
+        let changed = self.cover.is_some() || cover.is_some();
+        self.generation = generation;
+        self.cover = cover;
+        if changed {
+            self.rev = self.rev.wrapping_add(1);
+        }
+    }
+
+    pub(in crate::ui) fn clear(&mut self) {
+        if self.cover.take().is_some() {
+            self.rev = self.rev.wrapping_add(1);
+        }
+        self.generation = 0;
+    }
+
+    pub(in crate::ui) fn clear_if_stale(&mut self, active_generation: u64) {
+        if self.generation != active_generation {
+            self.clear();
+        }
+    }
+
+    pub(in crate::ui) fn current_for(
+        &self,
+        generation: u64,
+    ) -> Option<&crate::platform::DecodedAudioCover> {
+        (self.generation == generation)
+            .then_some(self.cover.as_ref())
+            .flatten()
+    }
+}
+
+impl LiveImageSet for AudioCoverState {
+    fn live_image_revision(&self) -> u64 {
+        self.rev
+    }
+
+    fn for_each_live_image<'a>(&'a self, f: &mut dyn FnMut(&'a Arc<RenderImage>)) {
+        if let Some(cover) = &self.cover {
+            f(&cover.image);
+        }
+    }
+}
+
 /// Tracks the set of live `RenderImage` IDs presented by this window across its
 /// decoder caches so each evicted image calls `Window::drop_image` once per window
 /// (GPUI 0.3.0's `WindowImageAtlasCache` defers atlas removal until neither the
 /// rendered frame nor the next frame references the image).
 #[derive(Default)]
 pub(super) struct PresentedImages {
-    ticks: (u64, u64, u64),
+    ticks: (u64, u64, u64, u64),
     images: HashMap<gpui::ImageId, Arc<RenderImage>>,
 }
 
@@ -2041,11 +2099,13 @@ impl PresentedImages {
         video: &VideoPreviewUiState,
         photos: &ThumbCache,
         svgs: &S,
+        audio_cover: &AudioCoverState,
     ) -> Vec<Arc<RenderImage>> {
         let ticks = (
             video.live_image_revision(),
             photos.live_image_revision(),
             svgs.live_image_revision(),
+            audio_cover.live_image_revision(),
         );
         if self.ticks == ticks {
             return Vec::new();
@@ -2062,6 +2122,7 @@ impl PresentedImages {
         video.for_each_live_image(&mut record);
         photos.for_each_live_image(&mut record);
         svgs.for_each_live_image(&mut record);
+        audio_cover.for_each_live_image(&mut record);
         std::mem::replace(&mut self.images, next)
             .into_values()
             .collect()
@@ -2264,6 +2325,7 @@ mod tests {
         let mut photos = ThumbCache::default();
         let mut video = VideoPreviewUiState::default();
         let svgs = super::BoundedImageCache::<u32>::default();
+        let audio_cover = super::AudioCoverState::default();
         let mut first = super::PresentedImages::default();
         let mut second = super::PresentedImages::default();
         let path = PathBuf::from("clip.mp4");
@@ -2275,26 +2337,46 @@ mod tests {
         photos.enqueue_window(vec![path]);
         let (job_id, path) = photos.pop_next_batch().pop().unwrap();
         photos.finish(job_id, path, Some(image));
-        assert!(first.take_retired(&video, &photos, &svgs).is_empty());
-        assert!(second.take_retired(&video, &photos, &svgs).is_empty());
+        assert!(
+            first
+                .take_retired(&video, &photos, &svgs, &audio_cover)
+                .is_empty()
+        );
+        assert!(
+            second
+                .take_retired(&video, &photos, &svgs, &audio_cover)
+                .is_empty()
+        );
         assert_eq!(first.images.len(), 1);
 
         let replacement = make();
         let replaced_id = replacement.id;
         video.insert_hover_image(4, replacement);
-        assert!(first.take_retired(&video, &photos, &svgs).is_empty());
+        assert!(
+            first
+                .take_retired(&video, &photos, &svgs, &audio_cover)
+                .is_empty()
+        );
         video.prepare_hover_request(&PathBuf::from("new.mp4"), 0);
-        let retired = first.take_retired(&video, &photos, &svgs);
+        let retired = first.take_retired(&video, &photos, &svgs, &audio_cover);
         assert_eq!(retired.len(), 1);
         assert_eq!(retired[0].id, replaced_id);
         video.clear_caches();
-        assert!(first.take_retired(&video, &photos, &svgs).is_empty());
+        assert!(
+            first
+                .take_retired(&video, &photos, &svgs, &audio_cover)
+                .is_empty()
+        );
         photos.clear();
         for window in [&mut first, &mut second] {
-            let retired = window.take_retired(&video, &photos, &svgs);
+            let retired = window.take_retired(&video, &photos, &svgs, &audio_cover);
             assert_eq!(retired.len(), 1);
             assert_eq!(retired[0].id, shared);
-            assert!(window.take_retired(&video, &photos, &svgs).is_empty());
+            assert!(
+                window
+                    .take_retired(&video, &photos, &svgs, &audio_cover)
+                    .is_empty()
+            );
         }
     }
 
@@ -2302,6 +2384,7 @@ mod tests {
     fn preview_lru_eviction_retires_the_oldest_unreferenced_image() {
         let make = || crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
         let svgs = super::BoundedImageCache::<u32>::default();
+        let audio_cover = super::AudioCoverState::default();
         let mut window = super::PresentedImages::default();
         let mut video = VideoPreviewUiState::default();
         let photos = ThumbCache::default();
@@ -2312,17 +2395,23 @@ mod tests {
         }
         let oldest = video.cached_hover(&path, 0).unwrap();
         let next = video.cached_hover(&path, 1).unwrap();
-        assert!(window.take_retired(&video, &photos, &svgs).is_empty());
+        assert!(
+            window
+                .take_retired(&video, &photos, &svgs, &audio_cover)
+                .is_empty()
+        );
         video.prepare_hover_request(&path, 0);
         assert_eq!(video.cached_hover(&path, 999).unwrap().id, oldest.id);
         video.insert_hover_image(999, make());
-        let retired = window.take_retired(&video, &photos, &svgs);
+        let retired = window.take_retired(&video, &photos, &svgs, &audio_cover);
         assert_eq!(retired.len(), 1);
         assert_eq!(retired[0].id, next.id);
         assert!(window.images.contains_key(&oldest.id));
         video.clear_hover();
         assert_eq!(
-            window.take_retired(&video, &photos, &svgs).len(),
+            window
+                .take_retired(&video, &photos, &svgs, &audio_cover)
+                .len(),
             super::MAX_HOVER_CACHE
         );
         assert!(window.images.is_empty());
@@ -2408,6 +2497,7 @@ mod tests {
         let mut window = super::PresentedImages::default();
         let video = VideoPreviewUiState::default();
         let svgs = super::BoundedImageCache::<u32>::default();
+        let audio_cover = super::AudioCoverState::default();
         let decode = |cache: &mut ThumbCache| {
             let (id, path) = cache.pop_next_batch().pop().unwrap();
             let image = crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
@@ -2418,15 +2508,23 @@ mod tests {
             decode(&mut cache);
         }
         let evicted = cache.get(&PathBuf::from("1")).unwrap().id;
-        assert!(window.take_retired(&video, &cache, &svgs).is_empty());
+        assert!(
+            window
+                .take_retired(&video, &cache, &svgs, &audio_cover)
+                .is_empty()
+        );
         cache.enqueue_window(photo_paths(&["0", "new"]));
         decode(&mut cache);
         assert!(cache.pop_next_batch().is_empty());
         assert!(cache.get(&PathBuf::from("0")).is_some());
-        let retired = window.take_retired(&video, &cache, &svgs);
+        let retired = window.take_retired(&video, &cache, &svgs, &audio_cover);
         assert_eq!(retired.len(), 1);
         assert_eq!(retired[0].id, evicted);
-        assert!(window.take_retired(&video, &cache, &svgs).is_empty());
+        assert!(
+            window
+                .take_retired(&video, &cache, &svgs, &audio_cover)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2526,6 +2624,7 @@ mod tests {
         let mut video = VideoPreviewUiState::default();
         let mut photos = ThumbCache::default();
         let svgs = EmptyLiveSet;
+        let mut audio_cover = super::AudioCoverState::default();
 
         // Populate one photo thumbnail and one video hover frame.
         let photo_path = PathBuf::from("photo-0.jpg");
@@ -2541,7 +2640,11 @@ mod tests {
             crate::platform::render_image_from_bgra(1, 1, vec![40, 50, 60, 255]).unwrap();
         video.insert_hover_image(2, Arc::clone(&hover_img));
 
-        assert!(presented.take_retired(&video, &photos, &svgs).is_empty());
+        assert!(
+            presented
+                .take_retired(&video, &photos, &svgs, &audio_cover)
+                .is_empty()
+        );
         let rev_before = (video.image_revision(), photos.image_revision());
         let tick_before = (video.hover_images.tick(), photos.cache.tick());
 
@@ -2554,14 +2657,37 @@ mod tests {
             (video.image_revision(), photos.image_revision()),
             rev_before
         );
-        assert!(presented.take_retired(&video, &photos, &svgs).is_empty());
+
+        // Audio cover replacement and clear retire the previous cover texture cleanly.
+        let cover_a = crate::platform::DecodedAudioCover {
+            image: crate::platform::render_image_from_bgra(2, 2, vec![1; 16]).unwrap(),
+            display_size: (2, 2),
+        };
+        let cover_a_id = cover_a.image.id;
+        audio_cover.set(10, Some(cover_a));
+        assert!(audio_cover.current_for(10).is_some());
+        assert!(audio_cover.current_for(11).is_none());
+        assert!(
+            presented
+                .take_retired(&video, &photos, &svgs, &audio_cover)
+                .is_empty()
+        );
+        audio_cover.clear_if_stale(11);
+        let retired = presented.take_retired(&video, &photos, &svgs, &audio_cover);
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].id, cover_a_id);
+        assert!(
+            presented
+                .take_retired(&video, &photos, &svgs, &audio_cover)
+                .is_empty()
+        );
 
         // Real mutations (clear/evict) DO bump images_rev and retire evicted images.
         photos.clear();
         video.clear_hover();
         assert!(photos.image_revision() > rev_before.1);
         assert!(video.image_revision() > rev_before.0);
-        let retired = presented.take_retired(&video, &photos, &svgs);
+        let retired = presented.take_retired(&video, &photos, &svgs, &audio_cover);
         assert_eq!(retired.len(), 2);
         assert!(retired.iter().any(|img| img.id == photo_img.id));
         assert!(retired.iter().any(|img| img.id == hover_img.id));

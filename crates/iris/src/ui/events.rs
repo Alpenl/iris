@@ -295,6 +295,8 @@ impl WindowShell {
             self.overlays.close_stats_overlays();
             self.stop_slideshow();
             self.photos.clear_viewer();
+            self.audio_cover.clear();
+            self.schedule_sync_window_fit(cx);
         }
         modal_dismissed
     }
@@ -311,8 +313,15 @@ impl WindowShell {
             queue_active,
         );
         self.photos.discard_peek();
-        if self.playback_view().native_photo_rotation().is_some() {
-            self.catalog_ui.slideshow.photo_ready(Instant::now());
+        self.audio_cover
+            .clear_if_stale(self.playback().load_generation());
+        if self.playback_view().native_photo_rotation().is_some()
+            || self.active_audio_cover().is_some()
+            || self.chrome.geometry.is_in_music_fit()
+        {
+            if self.playback_view().native_photo_rotation().is_some() {
+                self.catalog_ui.slideshow.photo_ready(Instant::now());
+            }
             self.schedule_sync_window_fit(cx);
         }
         self.overlays.info_scroll.set_offset(Default::default());
@@ -376,6 +385,9 @@ impl WindowShell {
         // The pending selection may have displaced the current thumbnail
         // window. A late decode can also have finished during preparation.
         self.sync_photo_load_ui(cx);
+        if self.chrome.geometry.is_in_music_fit() {
+            self.schedule_sync_window_fit(cx);
+        }
         self.announce_plugin_media_if_loaded(cx);
     }
 
@@ -661,7 +673,7 @@ impl WindowShell {
                 if this.playback().pending_path_for(generation).is_none() {
                     return;
                 }
-                let (prepared, decoded) = result.select();
+                let (prepared, decoded, audio_cover) = result.select();
                 let view = prepared
                     .as_ref()
                     .ok()
@@ -679,6 +691,9 @@ impl WindowShell {
                     commit,
                     MediaOpenCommit::Opened { .. } | MediaOpenCommit::PhotoRecovered
                 );
+                if matches!(commit, MediaOpenCommit::Opened { .. }) {
+                    this.audio_cover.set(generation, audio_cover);
+                }
                 if opened && let Some(frame) = decoded {
                     this.install_native_photo(
                         frame,
@@ -742,19 +757,20 @@ impl WindowShell {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                let (prepared, decoded) = result.select();
+                let (prepared, decoded, audio_cover) = result.select();
                 let commit =
                     this.app
                         .commit_prepared_batch_open(generation, prepared, Instant::now());
-                if matches!(commit, MediaOpenCommit::Opened { .. })
-                    && let Some(frame) = decoded
-                {
-                    this.install_native_photo(
-                        frame,
-                        !this.settings().privacy_mode,
-                        Some(generation),
-                        cx,
-                    );
+                if matches!(commit, MediaOpenCommit::Opened { .. }) {
+                    this.audio_cover.set(generation, audio_cover);
+                    if let Some(frame) = decoded {
+                        this.install_native_photo(
+                            frame,
+                            !this.settings().privacy_mode,
+                            Some(generation),
+                            cx,
+                        );
+                    }
                 }
                 this.finish_media_open_commit(commit, cx);
                 if this.playback_view().native_photo_rotation().is_some()

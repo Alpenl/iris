@@ -10,8 +10,9 @@ use crate::library::Kind;
 use crate::media_uri::MediaUri;
 use crate::photo::{ExifSummary, Photo};
 use crate::settings::{
-    AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_MAX_VOLUME, DEFAULT_SUB_POS,
-    DeinterlaceMode, MAX_SPEED, MIN_SPEED, VideoEqProfile,
+    AssOverride, AudioChannelsMode, AudioEqPreset, AudioPassthroughMode, DEFAULT_AUDIO_GAIN_DB,
+    DEFAULT_AUDIO_MIX_DB, DEFAULT_MAX_VOLUME, DEFAULT_SUB_POS, DeinterlaceMode, MAX_SPEED,
+    MIN_SPEED, VideoEqProfile,
 };
 
 pub const SPEED_STEPS: &[f64] = &[
@@ -452,6 +453,12 @@ pub struct PlaybackState {
     pub eq_gamma: i64,
     pub deinterlace: DeinterlaceMode,
     pub audio_channels: AudioChannelsMode,
+    pub audio_passthrough: AudioPassthroughMode,
+    pub audio_normalize_downmix: bool,
+    pub audio_lfe_downmix: bool,
+    pub audio_center_mix_db: f64,
+    pub audio_surround_mix_db: f64,
+    pub audio_gain_db: f64,
     pub audio_eq_preset: AudioEqPreset,
     pub audio_device: String,
 }
@@ -500,6 +507,12 @@ impl Default for PlaybackState {
             eq_gamma: 0,
             deinterlace: DeinterlaceMode::Auto,
             audio_channels: AudioChannelsMode::default(),
+            audio_passthrough: AudioPassthroughMode::default(),
+            audio_normalize_downmix: false,
+            audio_lfe_downmix: false,
+            audio_center_mix_db: DEFAULT_AUDIO_MIX_DB,
+            audio_surround_mix_db: DEFAULT_AUDIO_MIX_DB,
+            audio_gain_db: DEFAULT_AUDIO_GAIN_DB,
             audio_eq_preset: AudioEqPreset::Flat,
             audio_device: "auto".into(),
         }
@@ -548,6 +561,14 @@ pub enum Command {
     SetAudioDevice(String),
     SetDeinterlace(DeinterlaceMode),
     SetAudioChannels(AudioChannelsMode),
+    SetAudioPassthrough(AudioPassthroughMode),
+    SetAudioNormalizeDownmix(bool),
+    SetAudioDownmixLevels {
+        center_db: f64,
+        surround_db: f64,
+        lfe_downmix: bool,
+    },
+    SetAudioGainDb(f64),
     SetAudioEqPreset(AudioEqPreset),
     SetLoop(bool),
     SetAbLoop {

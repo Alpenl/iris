@@ -13,11 +13,13 @@ use iris_core::ownership::{
 use iris_core::photo::PhotoBackground;
 use iris_core::player::{Command, PlaybackState, TrackKind};
 use iris_core::settings::{
-    AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_SUB_BACK_OPACITY,
-    DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode,
+    AssOverride, AudioChannelsMode, AudioEqPreset, AudioPassthroughMode, DEFAULT_AUDIO_GAIN_DB,
+    DEFAULT_AUDIO_MIX_DB, DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS,
+    DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode, MAX_AUDIO_GAIN_DB, MAX_AUDIO_MIX_DB,
     MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET,
-    MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, OnEof,
-    ScreenshotFormat, Settings, SlideshowInterval, SubLang, sanitize_sub_font,
+    MIN_AUDIO_GAIN_DB, MIN_AUDIO_MIX_DB, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS,
+    MIN_SUB_SHADOW_OFFSET, OnEof, ScreenshotFormat, Settings, SlideshowInterval, SubLang,
+    sanitize_sub_font,
 };
 use iris_core::store::FolderSkip;
 
@@ -413,6 +415,170 @@ impl<S: SessionPort> AppModel<S> {
         self.workbench.save_settings();
         let out = self.playback.set_audio_channels(mode);
         (out, WorkbenchDomainChanges::changed())
+    }
+
+    pub fn set_audio_passthrough(
+        &mut self,
+        mode: AudioPassthroughMode,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.workbench.settings.audio_passthrough = mode;
+        self.workbench.save_settings();
+        let out = self.playback.set_audio_passthrough(mode);
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    pub fn toggle_audio_normalize_downmix(
+        &mut self,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let enabled = !self.workbench.settings.audio_normalize_downmix;
+        self.workbench.settings.audio_normalize_downmix = enabled;
+        self.workbench.save_settings();
+        let out = self.playback.set_audio_normalize_downmix(enabled);
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    fn apply_audio_downmix_levels(
+        &mut self,
+        osd: Option<String>,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.workbench.save_settings();
+        let out = self.playback.set_audio_downmix_levels(
+            self.workbench.settings.audio_center_mix_db,
+            self.workbench.settings.audio_surround_mix_db,
+            self.workbench.settings.audio_lfe_downmix,
+            osd,
+        );
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    fn format_db_osd(prefix: &str, db: f64) -> String {
+        if db == 0.0 {
+            format!("{prefix} · 0.0 dB")
+        } else {
+            format!("{prefix} · {db:+.1} dB")
+        }
+    }
+
+    pub fn toggle_audio_lfe_downmix(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let enabled = !self.workbench.settings.audio_lfe_downmix;
+        self.workbench.settings.audio_lfe_downmix = enabled;
+        let osd = if enabled {
+            self.active_locale
+                .pick("低音 LFE 混入 · 开启", "Mix LFE Channel · On")
+        } else {
+            self.active_locale
+                .pick("低音 LFE 混入 · 关闭", "Mix LFE Channel · Off")
+        };
+        self.apply_audio_downmix_levels(Some(osd.into()))
+    }
+
+    pub fn step_audio_center_mix_db(
+        &mut self,
+        delta: f64,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let next = (((self.workbench.settings.audio_center_mix_db + delta) * 10.0).round() / 10.0)
+            .clamp(MIN_AUDIO_MIX_DB, MAX_AUDIO_MIX_DB);
+        let next = if next.abs() < 0.05 { 0.0 } else { next };
+        self.workbench.settings.audio_center_mix_db = next;
+        let osd = Self::format_db_osd(self.active_locale.pick("中央声道", "Center Mix"), next);
+        self.apply_audio_downmix_levels(Some(osd))
+    }
+
+    pub fn reset_audio_center_mix_db(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.workbench.settings.audio_center_mix_db = DEFAULT_AUDIO_MIX_DB;
+        let osd = Self::format_db_osd(
+            self.active_locale.pick("中央声道", "Center Mix"),
+            DEFAULT_AUDIO_MIX_DB,
+        );
+        self.apply_audio_downmix_levels(Some(osd))
+    }
+
+    pub fn step_audio_surround_mix_db(
+        &mut self,
+        delta: f64,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let next = (((self.workbench.settings.audio_surround_mix_db + delta) * 10.0).round()
+            / 10.0)
+            .clamp(MIN_AUDIO_MIX_DB, MAX_AUDIO_MIX_DB);
+        let next = if next.abs() < 0.05 { 0.0 } else { next };
+        self.workbench.settings.audio_surround_mix_db = next;
+        let osd = Self::format_db_osd(self.active_locale.pick("环绕声道", "Surround Mix"), next);
+        self.apply_audio_downmix_levels(Some(osd))
+    }
+
+    pub fn reset_audio_surround_mix_db(
+        &mut self,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.workbench.settings.audio_surround_mix_db = DEFAULT_AUDIO_MIX_DB;
+        let osd = Self::format_db_osd(
+            self.active_locale.pick("环绕声道", "Surround Mix"),
+            DEFAULT_AUDIO_MIX_DB,
+        );
+        self.apply_audio_downmix_levels(Some(osd))
+    }
+
+    pub fn step_audio_gain_db(
+        &mut self,
+        delta: f64,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let next = (((self.workbench.settings.audio_gain_db + delta) * 10.0).round() / 10.0)
+            .clamp(MIN_AUDIO_GAIN_DB, MAX_AUDIO_GAIN_DB);
+        let next = if next.abs() < 0.05 { 0.0 } else { next };
+        self.workbench.settings.audio_gain_db = next;
+        self.workbench.save_settings();
+        let out = self.playback.set_audio_gain_db(next);
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    pub fn reset_audio_gain_db(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.workbench.settings.audio_gain_db = DEFAULT_AUDIO_GAIN_DB;
+        self.workbench.save_settings();
+        let out = self.playback.set_audio_gain_db(DEFAULT_AUDIO_GAIN_DB);
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    /// Resets audio processing parameters (downmix normalization, LFE mix, center/surround
+    /// mix levels, audio gain, and EQ preset) to neutral defaults while preserving the
+    /// user's output speaker layout and passthrough topology.
+    pub fn reset_audio_processing(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.workbench.settings.audio_normalize_downmix = false;
+        self.workbench.settings.audio_lfe_downmix = false;
+        self.workbench.settings.audio_center_mix_db = DEFAULT_AUDIO_MIX_DB;
+        self.workbench.settings.audio_surround_mix_db = DEFAULT_AUDIO_MIX_DB;
+        self.workbench.settings.audio_gain_db = DEFAULT_AUDIO_GAIN_DB;
+        self.workbench.settings.audio_eq_preset = AudioEqPreset::Flat;
+        self.workbench.save_settings();
+        let mut first_err = self.playback.set_audio_normalize_downmix(false).error;
+        let swr = self.playback.set_audio_downmix_levels(
+            DEFAULT_AUDIO_MIX_DB,
+            DEFAULT_AUDIO_MIX_DB,
+            false,
+            None,
+        );
+        if first_err.is_none() {
+            first_err = swr.error;
+        }
+        let gain = self.playback.set_audio_gain_db(DEFAULT_AUDIO_GAIN_DB);
+        if first_err.is_none() {
+            first_err = gain.error;
+        }
+        let eq = self.playback.set_audio_eq_preset(AudioEqPreset::Flat);
+        if first_err.is_none() {
+            first_err = eq.error;
+        }
+        let osd = first_err.is_none().then(|| {
+            self.active_locale
+                .pick("声音处理已重置", "Audio Processing Reset")
+                .to_owned()
+        });
+        (
+            PlaybackActionOutcome {
+                osd,
+                error: first_err,
+                ..Default::default()
+            },
+            WorkbenchDomainChanges::changed(),
+        )
     }
 
     pub fn set_audio_eq_preset(

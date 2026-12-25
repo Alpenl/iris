@@ -409,6 +409,16 @@ impl WindowShell {
         self.apply_workbench_changes(wb, window, cx);
     }
 
+    pub(in crate::ui) fn set_music_fit_window_pref(
+        &mut self,
+        enabled: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let wb = self.app.set_music_fit_window(enabled);
+        self.apply_workbench_changes(wb, window, cx);
+    }
+
     /// Both edges invalidate the local preview generation. Only the initiating
     /// window also clears the system's recent documents when entering privacy.
     pub(super) fn apply_privacy_transition(&mut self, was_private: bool, cx: &mut Context<Self>) {

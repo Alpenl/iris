@@ -56,6 +56,7 @@ pub struct EffectiveShellConfig {
     pub directory_open: bool,
     pub hide_dividers: bool,
     pub fit_window_to_video: bool,
+    pub music_fit_window: bool,
     /// Floating dock max width: `Some(0.0)` = full-width, `Some(420.0..=1600.0)` = custom cap, `None` = default.
     pub floating_dock_max_width: Option<f32>,
     /// Outer margin around floating/hover dock clamped to `0.0..=48.0`.
@@ -73,6 +74,7 @@ impl EffectiveShellConfig {
             directory_open: false,
             hide_dividers: frameless,
             fit_window_to_video: false,
+            music_fit_window: true,
             floating_dock_max_width: None,
             dock_margin: None,
         }
@@ -91,6 +93,7 @@ impl EffectiveShellConfig {
         cfg.timeline_visibility = settings.timeline_visibility;
         cfg.directory_open = settings.directory_open;
         cfg.fit_window_to_video = settings.fit_window_to_video == FitWindowToVideoPreference::On;
+        cfg.music_fit_window = settings.music_fit_window;
         if let Some(shell) = shell {
             if let Some(hide_dividers) = shell.hide_dividers {
                 cfg.hide_dividers = hide_dividers;
@@ -572,6 +575,11 @@ impl<S> AppModel<S> {
         pref: FitWindowToVideoPreference,
     ) -> WorkbenchDomainChanges {
         self.workbench.set_fit_window_to_video(pref)
+    }
+
+    /// Updates persisted `settings.music_fit_window` cleanly.
+    pub fn set_music_fit_window(&mut self, enabled: bool) -> WorkbenchDomainChanges {
+        self.workbench.set_music_fit_window(enabled)
     }
 
     /// Returns the active OSD anchor directly from user settings (single source of truth).

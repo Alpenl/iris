@@ -20,9 +20,9 @@ use iris_core::library::Kind;
 use iris_core::settings::{DEFAULT_WINDOW_SIZE, Side};
 
 use self::geometry::{
-    ActiveVideoFit, FullscreenExitContext, FullscreenTransitionAction, PresetResizeInput,
-    WindowCyclePlan, WindowFitInput, WindowGeometryState, WindowRect, WindowSnapshotInput,
-    rect_approx_eq_within, rect_has_positive_geometry,
+    ActiveVideoFit, FullscreenExitContext, FullscreenTransitionAction, MusicCoverFitInput,
+    PresetResizeInput, WindowCyclePlan, WindowFitInput, WindowGeometryState, WindowRect,
+    WindowSnapshotInput, rect_approx_eq_within, rect_has_positive_geometry,
 };
 pub(super) use self::pointer::render_top_pill;
 use self::shell::should_poll_titlebar_hover;
@@ -1015,11 +1015,32 @@ impl WindowShell {
         })
     }
 
+    pub(in crate::ui) fn active_music_cover_display_size(&self) -> Option<(f32, f32)> {
+        let cover = self.active_audio_cover()?;
+        let (w, h) = cover.display_size;
+        (w > 0 && h > 0).then_some((w as f32, h as f32))
+    }
+
+    fn active_music_cover_with_key(&self) -> Option<ActiveVideoFit> {
+        self.active_music_cover_display_size()
+            .map(|size| ActiveVideoFit {
+                size,
+                key: self.fit_video_key(size),
+            })
+    }
+
     /// Fit-to-Video pauses automatically while the docked sidebar is open so browsing feeds
     /// never teleports the OS window or sidebar under the pointer; closing the sidebar resumes it.
     #[inline]
     fn fit_window_to_video_active(&self) -> bool {
         self.effective_shell_config().fit_window_to_video
+            && !self.panels_reserve_space()
+            && self.app.active_custom_workbench().is_none()
+    }
+
+    #[inline]
+    fn music_fit_window_active(&self) -> bool {
+        self.effective_shell_config().music_fit_window
             && !self.panels_reserve_space()
             && self.app.active_custom_workbench().is_none()
     }
@@ -1237,6 +1258,12 @@ impl WindowShell {
             resizing_sidebar: self.panels.drag.is_some(),
             chrome_insets: insets(size.width.into(), size.height.into()),
             active_video: self.active_video_with_key(),
+            music: MusicCoverFitInput {
+                setting_enabled: self.effective_shell_config().music_fit_window,
+                paused_for_layout: self.panels_reserve_space()
+                    || self.app.active_custom_workbench().is_some(),
+                cover: self.active_music_cover_with_key(),
+            },
             actual_bounds: bounds_to_window_rect(window.bounds()),
         };
         let generation = self.frameless_video_generation();
@@ -1288,13 +1315,11 @@ impl WindowShell {
         if !platform::IS_MACOS {
             return;
         }
-        let enabled = self.fit_window_to_video_active();
+        let has_aspect_target = (self.fit_window_to_video_active()
+            && self.active_video_display_size().is_some())
+            || (self.music_fit_window_active() && self.active_music_cover_display_size().is_some());
         let (chrome_w, chrome_h) = self.fit_chrome_insets(window, cx);
-        if !enabled
-            || !is_normal_window(window)
-            || (chrome_w <= 0.5 && chrome_h <= 0.5)
-            || self.active_video_display_size().is_none()
-        {
+        if !has_aspect_target || !is_normal_window(window) || (chrome_w <= 0.5 && chrome_h <= 0.5) {
             self.chrome.geometry.clear_settle_task();
             return;
         }
@@ -1306,13 +1331,17 @@ impl WindowShell {
             let _ = window_handle.update(cx, |_, window, app| {
                 let _ = this.update(app, |this, cx| {
                     this.chrome.geometry.clear_settle_task();
-                    if !this.fit_window_to_video_active()
-                        || !is_normal_window(window)
-                        || this.panels.drag.is_some()
-                    {
+                    if !is_normal_window(window) || this.panels.drag.is_some() {
                         return;
                     }
-                    let Some(video) = this.active_video_display_size() else {
+                    let target_media = if this.fit_window_to_video_active() {
+                        this.active_video_display_size()
+                    } else if this.music_fit_window_active() {
+                        this.active_music_cover_display_size()
+                    } else {
+                        None
+                    };
+                    let Some(video) = target_media else {
                         return;
                     };
                     let (cw, ch) = this.fit_chrome_insets(window, cx);
