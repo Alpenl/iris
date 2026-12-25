@@ -5,10 +5,14 @@ use std::time::Duration;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 use std::{cell::Cell, rc::Rc};
 
-use gpui::{App, Context, ElementId, Entity, IntoElement, RenderOnce, Styled, Task, Window, px};
+use gpui::{
+    App, Context, ElementId, Entity, IntoElement, ParentElement, RenderOnce, Styled, Task, Window,
+    px,
+};
 use iris_core::locale::UiLocale;
 
-use super::form::chip_button;
+use super::{Button, IconSize, form::chip_button, icon};
+use crate::assets::Icon;
 use crate::theme::{SPACE_SM, ThemeTokens};
 
 #[derive(Default)]
@@ -46,6 +50,7 @@ pub(in crate::ui) struct CopyButton {
     loc: UiLocale,
     theme: ThemeTokens,
     request: Box<dyn Fn(&mut App) -> bool>,
+    toolbar: bool,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     probe: Option<Rc<Cell<bool>>>,
 }
@@ -68,9 +73,16 @@ impl CopyButton {
             loc,
             theme,
             request: Box::new(move |cx| model.update(cx, &request).unwrap_or(false)),
+            toolbar: false,
             #[cfg(any(debug_assertions, feature = "devtools"))]
             probe: None,
         }
+    }
+
+    /// An icon and a label without a frame, for a row of tools.
+    pub(in crate::ui) fn toolbar(mut self) -> Self {
+        self.toolbar = true;
+        self
     }
 
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -101,16 +113,27 @@ impl RenderOnce for CopyButton {
         let min_width = width(self.label).max(width(done)).ceil() + px(2. * (SPACE_SM + 1.));
         let label = if copied { done } else { self.label };
         let weak = state.downgrade();
-        chip_button(self.id, label, copied, self.theme)
-            .min_w(min_width)
-            .on_click(move |_, _, cx| {
-                let Some(state) = weak.upgrade() else { return };
-                let requested = (self.request)(cx);
-                state.update(cx, |state, cx| {
-                    state.finish(requested, |delay| Feedback::clear_after(delay, cx));
-                    cx.notify();
-                });
-            })
+        let t = self.theme;
+        let button = if self.toolbar {
+            let glyph = if copied { Icon::Check } else { Icon::Copy };
+            Button::ghost(self.id, t)
+                .px(px(SPACE_SM))
+                .gap(px(6.))
+                .text_size(t.text_sm)
+                .text_color(t.text_muted)
+                .child(icon(glyph, IconSize::Sm, t.text_muted, t))
+                .child(label)
+        } else {
+            chip_button(self.id, label, copied, t).min_w(min_width)
+        };
+        button.on_click(move |_, _, cx| {
+            let Some(state) = weak.upgrade() else { return };
+            let requested = (self.request)(cx);
+            state.update(cx, |state, cx| {
+                state.finish(requested, |delay| Feedback::clear_after(delay, cx));
+                cx.notify();
+            });
+        })
     }
 }
 

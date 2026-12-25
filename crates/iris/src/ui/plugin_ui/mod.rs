@@ -40,6 +40,9 @@ pub(in crate::ui) fn render_panel_contents(
     cx: &App,
 ) -> AnyElement {
     let t = ThemeTokens::of(cx);
+    if let Some(doc) = panels::documents::minutes::document(model.read(cx), m.mount_id) {
+        return panels::documents::minutes::view(model, doc, window, cx);
+    }
     let mut missing = vec![];
     let primary = panels::documents::primary(model.read(cx), m.mount_id);
     let footer_group =

@@ -82,6 +82,7 @@ pub const MPV_END_FILE_REASON_REDIRECT: c_int = 5;
 
 pub const MPV_ERROR_NOMEM: c_int = -2;
 pub const MPV_ERROR_INVALID_PARAMETER: c_int = -4;
+pub const MPV_ERROR_NOTHING_TO_PLAY: c_int = -16;
 pub const MPV_ERROR_PROPERTY_UNAVAILABLE: c_int = -10;
 
 #[repr(C)]

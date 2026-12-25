@@ -2009,6 +2009,41 @@ fn screenshot_command_tracks_receipt_completion_errors_and_overflow_barriers() {
 }
 
 #[test]
+fn withheld_subtitles_stay_out_of_the_picture_without_losing_the_users_choice() {
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    let yes = MpvOp::cmd_async(&["set", "sub-visibility", "yes"]);
+    let no = MpvOp::cmd_async(&["set", "sub-visibility", "no"]);
+    let run = |machine: &mut PlayerMachine, command: Command| {
+        machine.reduce_pure_command(&command).unwrap().unwrap()
+    };
+
+    assert_eq!(machine.withhold_subtitles(false), None);
+    assert_eq!(machine.withhold_subtitles(true), Some(no.clone()));
+    assert_eq!(machine.withhold_subtitles(true), None);
+    assert!(machine.state.subs_visible);
+
+    // mpv echoes the withheld value; it is not a choice the user made.
+    machine.reduce_event(&SessionEvent::Subtitles(false), EnhancementView::default());
+    assert!(machine.state.subs_visible);
+
+    assert!(run(&mut machine, Command::SelectSubtitle(Some(2))).contains(&no));
+    assert!(machine.state.subs_visible);
+    assert_eq!(
+        run(&mut machine, Command::SetSubVisibility(false)),
+        vec![no.clone()]
+    );
+    assert!(!machine.state.subs_visible);
+    let next = run(&mut machine, Command::NextSubtitle);
+    assert!(next.contains(&no) && !next.contains(&yes));
+    assert!(machine.state.subs_visible);
+
+    assert_eq!(machine.withhold_subtitles(false), Some(yes));
+    run(&mut machine, Command::SetSubVisibility(false));
+    machine.withhold_subtitles(true);
+    assert_eq!(machine.withhold_subtitles(false), Some(no));
+}
+
+#[test]
 fn mute_and_subtitle_visibility_commands_update_state_optimistically() {
     let mut machine = PlayerMachine::new(CommandReceipts::new());
     assert!(!machine.state.muted);

@@ -125,16 +125,11 @@ impl PlayerMachine {
             }
             Command::NextSubtitle => Some(Ok(self.reduce_next_subtitle())),
             Command::SelectSubtitle(Some(id)) => {
-                self.state.subs_visible = true;
-                Some(Ok(vec![
-                    MpvOp::cmd_async(&["set", "sid", &id.to_string()]),
-                    MpvOp::cmd_async(&["set", "sub-visibility", "yes"]),
-                ]))
+                let mut ops = vec![MpvOp::cmd_async(&["set", "sid", &id.to_string()])];
+                ops.extend(self.reduce_set_sub_visibility(true));
+                Some(Ok(ops))
             }
-            Command::SelectSubtitle(None) => {
-                self.state.subs_visible = false;
-                Some(Ok(vec![MpvOp::cmd_async(&["set", "sub-visibility", "no"])]))
-            }
+            Command::SelectSubtitle(None) => Some(Ok(self.reduce_set_sub_visibility(false))),
             Command::SelectSecondarySubtitle(id) => {
                 Some(Ok(self.reduce_select_secondary_subtitle(*id)))
             }
@@ -410,18 +405,29 @@ impl PlayerMachine {
 
     fn reduce_set_sub_visibility(&mut self, visible: bool) -> Vec<MpvOp> {
         self.state.subs_visible = visible;
-        vec![MpvOp::cmd_async(&[
-            "set",
-            "sub-visibility",
-            if visible { "yes" } else { "no" },
-        ])]
+        vec![self.sub_visibility_op()]
+    }
+
+    /// The only place that decides whether mpv draws the primary subtitle.
+    pub(super) fn sub_visibility_op(&self) -> MpvOp {
+        let drawn = self.state.subs_visible && !self.subs_withheld;
+        MpvOp::cmd_async(&["set", "sub-visibility", if drawn { "yes" } else { "no" }])
+    }
+
+    /// Keeps the subtitle out of the picture while the host shows its text elsewhere.
+    /// The user's own choice stays in `subs_visible`.
+    pub fn withhold_subtitles(&mut self, withheld: bool) -> Option<MpvOp> {
+        if self.subs_withheld == withheld {
+            return None;
+        }
+        self.subs_withheld = withheld;
+        Some(self.sub_visibility_op())
     }
 
     fn reduce_next_subtitle(&mut self) -> Vec<MpvOp> {
         let mut ops = Vec::new();
         if !self.state.subs_visible {
-            self.state.subs_visible = true;
-            ops.push(MpvOp::cmd_async(&["set", "sub-visibility", "yes"]));
+            ops.extend(self.reduce_set_sub_visibility(true));
         }
         ops.push(MpvOp::cmd_async(&["cycle", "sub"]));
         ops

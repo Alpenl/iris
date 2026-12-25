@@ -113,6 +113,7 @@ pub trait SessionPort {
     fn set_hwdec(&mut self, _hwdec: Hwdec) {}
     fn set_sub_lang(&mut self, _sub_lang: SubLang) {}
     fn set_sub_scale(&mut self, _scale: f64) {}
+    fn withhold_subtitles(&mut self, _withheld: bool) {}
     fn set_on_eof_loop(&mut self, _on_eof: OnEof) {}
     fn set_initial_photo_background(&mut self, _background: PhotoBackground) {}
     fn set_photo_background(&mut self, _background: PhotoBackground) -> Result<()> {
@@ -306,6 +307,10 @@ impl SessionPort for Session {
 
     fn set_sub_scale(&mut self, scale: f64) {
         Session::set_sub_scale(self, scale);
+    }
+
+    fn withhold_subtitles(&mut self, withheld: bool) {
+        Session::withhold_subtitles(self, withheld);
     }
 
     fn set_on_eof_loop(&mut self, on_eof: OnEof) {

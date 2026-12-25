@@ -887,6 +887,11 @@ impl<S: SessionPort> AppModel<S> {
         changes
     }
 
+    /// Whether the host shows the subtitle text itself, so mpv must not draw it.
+    pub fn withhold_subtitles(&mut self, withheld: bool) {
+        self.playback.session_mut().withhold_subtitles(withheld);
+    }
+
     pub fn step_sub_scale(&mut self, delta: f64) -> WorkbenchDomainChanges {
         let (scale, changes) = self.workbench.step_sub_scale(delta);
         self.playback.session_mut().set_sub_scale(scale);

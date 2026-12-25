@@ -208,10 +208,10 @@ impl<'a> WidgetValidator<'a> {
                     use iris_api::{TextAreaContent as Content, TextAreaHeight as Height};
                     if let Some(md) = markdown
                         && (matches!(content, Content::Form { .. })
+                            || ((md.video_frame || md.subtitle_cue)
+                                && !matches!(content, Content::Editor { .. }))
                             || ((md.video_frame || md.subtitle_cue || md.transcription)
-                                && (!matches!(content, Content::Editor { .. })
-                                    || self.surface != Surface::Panel
-                                    || !md.time_links)))
+                                && (self.surface != Surface::Panel || !md.time_links)))
                     {
                         return Err(ErrorCode::InvalidArgument);
                     }
@@ -1183,6 +1183,34 @@ mod panel_tests {
             visible_when: None,
         }
     }
+    #[test]
+    fn read_only_transcription_requires_a_panel_and_time_links() {
+        let transcript = |time_links, video_frame| {
+            let mut widget = area(
+                "transcript",
+                Height::Rows { count: 3 },
+                TextAreaContent::ReadOnly {
+                    document_id: "minutes".into(),
+                    media: None,
+                    follow_tail: false,
+                },
+            );
+            if let Widget::Document { markdown, .. } = &mut widget {
+                *markdown = Some(iris_api::MarkdownOptions {
+                    time_links,
+                    video_frame,
+                    transcription: true,
+                    ..Default::default()
+                });
+            }
+            widget
+        };
+        assert!(panel(&[transcript(true, false)]).is_ok());
+        assert!(panel(&[transcript(false, false)]).is_err());
+        assert!(panel(&[transcript(true, true)]).is_err());
+        assert!(widgets(&[transcript(true, false)]).is_err());
+    }
+
     #[test]
     fn area_surfaces_and_recursive_grants() {
         let doc = TextAreaContent::Editor {

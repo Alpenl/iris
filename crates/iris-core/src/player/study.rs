@@ -2,7 +2,7 @@
 use super::{Mpv, Session};
 use anyhow::{Context, Result, ensure};
 use iris_base::{fs_util, rt::CancelToken};
-use iris_mpv::{EndReason, Event};
+use iris_mpv::{ERROR_NOTHING_TO_PLAY, EndReason, Event};
 use std::{
     path::Path,
     sync::Arc,
@@ -148,12 +148,16 @@ pub fn audio_segment(
                 playlist_entry_id,
                 error,
             }) => {
+                // The video can outlast its audio. With video disabled, libmpv
+                // reports an empty seeked range as NOTHING_TO_PLAY after loading
+                // the selected audio stream.
+                let empty_range =
+                    start > 0. && reason == EndReason::Error && error == ERROR_NOTHING_TO_PLAY;
                 ensure!(
                     selected
                         && playlist_entry_id == entry
-                        && reason == EndReason::Eof
-                        && error >= 0,
-                    "audio decode failed"
+                        && ((reason == EndReason::Eof && error >= 0) || empty_range),
+                    "audio decode failed ({reason:?}, {error}, selected={selected})"
                 );
                 break;
             }
@@ -166,8 +170,8 @@ pub fn audio_segment(
         fs_util::read_regular_file_bounded(output.path(), cap + 8192)?.context("missing audio")?;
     pcm.truncate(cap);
     ensure!(
-        !cancel.is_cancelled() && !pcm.is_empty() && pcm.len().is_multiple_of(2),
-        "empty audio"
+        !cancel.is_cancelled() && pcm.len().is_multiple_of(2),
+        "invalid decoded audio"
     );
     Ok(pcm)
 }
@@ -192,6 +196,7 @@ fn study_audio_selects_and_limits_pcm() -> Result<()> {
     let pcm = audio_segment(&path, 1, 1., 0.5, &token)?;
     assert!((15000..=16000).contains(&pcm.len()), "{}", pcm.len());
     assert!(pcm.contains(&176));
+    assert!(audio_segment(&path, 1, 2.5, 0.5, &token)?.is_empty());
     token.cancel();
     assert!(audio_segment(&path, 1, 0., 1., &token).is_err());
     Ok(())

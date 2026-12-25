@@ -977,6 +977,7 @@ impl WindowShell {
     /// True when the bottom photo thumbnail filmstrip is currently rendered inside `#video`.
     pub(in crate::ui) fn photo_filmstrip_visible(&self) -> bool {
         !self.gallery_open()
+            && !self.page_open()
             && self.settings().photo_filmstrip
             && self.dock_is_visible()
             && self.photo_filmstrip_available()
@@ -1053,6 +1054,7 @@ impl WindowShell {
     pub(in crate::ui) fn frameless_video_generation(&self) -> Option<u64> {
         let view = self.playback_view();
         (self.effective_shell_config().frame == iris_core::settings::WindowFrame::Frameless
+            && !self.page_open()
             && view.kind() == Some(Kind::Video)
             && !view.is_failed()
             && !self.media_load_pending())

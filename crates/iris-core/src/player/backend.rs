@@ -260,6 +260,15 @@ impl Session {
         );
     }
 
+    /// Keeps the subtitle out of the picture while the host shows its text itself.
+    pub fn withhold_subtitles(&mut self, withheld: bool) {
+        if let Some(op) = self.machine.withhold_subtitles(withheld)
+            && let Err(err) = self.run_ops(vec![op])
+        {
+            log::warn!("switching subtitle drawing failed: {err:#}");
+        }
+    }
+
     /// Re-apply subtitle geometry after a file load. mpv may restore an ASS or
     /// bitmap subtitle's file-local defaults after `loadfile`, which otherwise
     /// makes the same UI setting appear ineffective for some containers.
