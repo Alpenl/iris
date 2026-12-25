@@ -44,7 +44,7 @@ impl Lyrics {
         let timed = if text.contains("-->") {
             parse_cues(&text)
         } else {
-            parse_lrc(&text)
+            parse_lrc(&text)?
         };
         if !timed.is_empty() {
             let lines = settle(timed);
@@ -206,7 +206,10 @@ fn lrc_tag(inner: &str) -> Option<(&str, &str)> {
         .map(|name| (name, value.trim()))
 }
 
-fn parse_lrc(text: &str) -> Vec<LyricLine> {
+fn parse_lrc(text: &str) -> Option<Vec<LyricLine>> {
+    // One sung line can carry many timestamps. Bound its expanded text
+    // across the whole track before copying it into the individual rows.
+    let mut remaining = MAX_LYRICS_BYTES;
     let mut lines = Vec::new();
     let mut offset = 0.;
     for raw in text.lines() {
@@ -226,7 +229,11 @@ fn parse_lrc(text: &str) -> Vec<LyricLine> {
             }
             rest = after.trim_start();
         }
+        if first == lines.len() {
+            continue;
+        }
         let sung = strip_word_times(rest);
+        remaining = remaining.checked_sub(sung.len().checked_mul(lines.len() - first)?)?;
         for line in &mut lines[first..] {
             line.text.clone_from(&sung);
         }
@@ -237,7 +244,7 @@ fn parse_lrc(text: &str) -> Vec<LyricLine> {
             line.start = (line.start - offset).max(0.);
         }
     }
-    lines
+    Some(lines)
 }
 
 /// Removes per-word times such as `<00:12.34>` from enhanced LRC.
@@ -364,6 +371,14 @@ mod tests {
 
     fn owned(lines: &[(f64, &str)]) -> Vec<(f64, String)> {
         lines.iter().map(|(t, s)| (*t, (*s).into())).collect()
+    }
+
+    #[test]
+    fn lrc_limits_total_text_after_expanding_repeated_times() {
+        let verse = "a".repeat(MAX_LYRICS_BYTES / 4);
+        let pair = format!("[00:01][00:02]{verse}");
+        assert!(Lyrics::parse(&format!("{pair}\n{pair}")).is_some());
+        assert!(Lyrics::parse(&format!("{pair}\n{pair}\n[00:03]b")).is_none());
     }
 
     #[test]
