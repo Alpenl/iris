@@ -516,13 +516,32 @@ impl CatalogController {
             .unwrap_or(false)
     }
 
+    /// Called synchronously under records.lock. No disk I/O or view refresh
+    /// until the importer releases the lock and broadcasts the store sync.
+    pub(crate) fn retire_imported_edits(&mut self, files: &[PortableProfileFile]) {
+        if files.contains(&PortableProfileFile::Records) {
+            self.store.retire_replaced_records();
+            self.jobs.flush.slot.clear();
+        }
+        if files.contains(&PortableProfileFile::Recent) {
+            self.store.observe_recent_clear();
+        }
+    }
+
     pub(crate) fn copy_portable_profile(
         &mut self,
         source_dir: &Path,
         target_dir: &Path,
         blocked: &[&'static str],
+        retire_peer_edits: impl FnOnce(&[PortableProfileFile]),
     ) -> Result<PortableImportReport, PortableImportError> {
-        let report = copy_portable_profile_in(source_dir, target_dir, blocked, &mut self.store)?;
+        let report = copy_portable_profile_in(
+            source_dir,
+            target_dir,
+            blocked,
+            &mut self.store,
+            retire_peer_edits,
+        )?;
         if report.copied_files.contains(&PortableProfileFile::Records) {
             self.jobs.flush.slot.clear();
         }

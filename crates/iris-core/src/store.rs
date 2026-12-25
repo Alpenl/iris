@@ -562,6 +562,14 @@ impl Store {
         store
     }
 
+    /// A sibling replaced records.tsv. Drop pre-import edits before its normal
+    /// disk refresh can merge them back, without reusing any pending receipt id.
+    pub fn retire_replaced_records(&mut self) {
+        self.records.clear_in_flight();
+        self.records.edits.clear();
+        self.records.refresh = true;
+    }
+
     /// The importer holds records.lock. Only replace the committed sets, so a
     /// recent-only import keeps pending progress and its active receipt.
     pub(crate) fn reload_imported_history(&mut self, dir: &Path, records: bool, recent: bool) {
