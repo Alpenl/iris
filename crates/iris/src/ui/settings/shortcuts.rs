@@ -6,7 +6,7 @@ use gpui::{
     KeyDownEvent, MouseButton, ParentElement, Rgba, SharedString, StatefulInteractiveElement,
     Styled, Window, div, prelude::FluentBuilder, px,
 };
-use iris_app::{ShortcutRecordMode, ShortcutRecordOutcome};
+use iris_app::{AppModel, ShortcutRecordMode, ShortcutRecordOutcome};
 use iris_core::keymap::{self, ConflictTarget, KeymapScheme};
 use iris_core::locale::UiLocale;
 
@@ -46,6 +46,29 @@ impl WindowShell {
         self.reconcile_input_focus(window, cx);
     }
 
+    pub(in crate::ui) fn reconcile_shortcut_edits(
+        &mut self,
+        keymap_changed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .overlays
+            .reconcile_shortcut_edits(keymap_changed, |id| {
+                resolve_shortcut_target(&self.app, id).is_some()
+            })
+            && let Some(settings) = self.settings_window
+        {
+            // Recorder focus belongs to the settings window, even when the
+            // change arrived through the player from a sibling.
+            let shell = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = settings.update(cx, |_, window, cx| {
+                    let _ = shell.update(cx, |this, cx| this.reconcile_input_focus(window, cx));
+                });
+            });
+        }
+    }
+
     fn select_shortcut_filter(
         &mut self,
         filter: ShortcutFilter,
@@ -71,6 +94,7 @@ impl WindowShell {
             || self.overlays.dialog_in_settings
             || self.has_trusted_modal()
             || self.overlays.settings_tab != SettingsTab::Shortcuts
+            || resolve_shortcut_target(&self.app, &target_id).is_none()
         {
             return;
         }
@@ -178,18 +202,16 @@ fn grouped_actions() -> &'static [(keymap::ActionCategory, Vec<&'static keymap::
     &GROUPED_ACTIONS
 }
 
-/// Human label for the target currently being recorded.
-fn recording_label(m: &WindowShell, rec: &str) -> String {
-    let loc = m.ui_locale();
+/// Resolve a shortcut target to its display name only while the action is available.
+fn resolve_shortcut_target(app: &AppModel, rec: &str) -> Option<String> {
+    let loc = app.active_ui_locale();
     if keymap::find_action(rec).is_some() {
-        super::super::strings::actions::action_title(loc, rec).to_string()
+        Some(super::super::strings::actions::action_title(loc, rec).to_string())
     } else if let Some(preset_id) = rec.strip_prefix("preset:") {
-        m.app
-            .find_preset(preset_id)
+        app.find_preset(preset_id)
             .map(|p| p_str::preset_display_name(loc, &p))
-            .unwrap_or_else(|| rec.to_owned())
     } else if let Some(rest) = rec.strip_prefix("plugin:") {
-        m.plugins()
+        app.plugins()
             .commands()
             .into_iter()
             .find(|(pid, _, spec)| {
@@ -198,9 +220,8 @@ fn recording_label(m: &WindowShell, rec: &str) -> String {
                     == Some(spec.id.as_str())
             })
             .map(|(_, pname, spec)| format!("{pname} · {}", spec.title))
-            .unwrap_or_else(|| rec.to_owned())
     } else {
-        rec.to_owned()
+        None
     }
 }
 
@@ -621,9 +642,9 @@ pub(super) fn render_pinned_banners(
     if recording.is_none() && conflict_info.is_none() {
         return None;
     }
-    let rec_banner = recording.map(|rec| {
-        let label = recording_label(m, &rec.target_id);
-        recording_banner(model, rec, label, loc, t)
+    let rec_banner = recording.and_then(|rec| {
+        let label = resolve_shortcut_target(&m.app, &rec.target_id)?;
+        Some(recording_banner(model, rec, label, loc, t))
     });
     Some(
         vstack(8.)

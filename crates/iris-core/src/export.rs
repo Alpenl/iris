@@ -5,6 +5,7 @@ use std::path::Path;
 
 use crate::fs_util;
 
+#[derive(Debug)]
 pub(crate) enum ExportError {
     DestinationExists,
     Io(io::Error),
@@ -25,7 +26,8 @@ pub(crate) fn write_file(
     append_extension: Option<&str>,
 ) -> Result<(), ExportError> {
     let Some(extension) = append_extension else {
-        return fs_util::atomic_write(path, bytes).map_err(Into::into);
+        // Match the owner-only Unix permissions of the auto-suffixed file below.
+        return fs_util::atomic_write_private(path, bytes).map_err(Into::into);
     };
     let mut dest = path.to_owned();
     if !dest.add_extension(extension) {
@@ -43,4 +45,24 @@ pub(crate) fn write_file(
         }
     })?;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::write_file;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn confirmed_export_replaces_full_length_name_without_widening_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let chosen = dir.path().join("a".repeat(250));
+        let dest = chosen.with_extension("json");
+        write_file(&chosen, b"original", Some("json")).unwrap();
+        let mode = || std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o600);
+
+        write_file(&dest, b"replacement", None).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"replacement");
+        assert_eq!(mode(), 0o600);
+    }
 }

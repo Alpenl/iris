@@ -603,6 +603,73 @@ fn pin_and_remove_report_write_failure_and_keep_the_last_committed_bookmarks() {
 }
 
 #[test]
+fn portable_import_retires_only_replaced_progress_and_fences_old_receipts() {
+    let mut rig = CatalogRig::new("portable-import-progress");
+    let target = rig.data_dir();
+    let source = rig.dir.0.join("standard");
+    std::fs::create_dir(&source).unwrap();
+    let movie = rig.dir.0.join("movie.mp4");
+    let progress = |pos| {
+        Some(PlayerProgress::Local {
+            path: movie.clone(),
+            pos,
+            dur: 120.,
+            eof: false,
+        })
+    };
+    let import = |catalog: &mut super::CatalogController| {
+        let report = catalog.copy_portable_profile(&source, &target, &[])?;
+        catalog.reload_imported_stores(&target, &report.copied_files, false);
+        Ok::<_, iris_core::portable_import::PortableImportError>(())
+    };
+
+    let first = rig
+        .catalog
+        .flush_progress(progress(20.), true, false, false)
+        .unwrap();
+    let records = source.join("records.tsv");
+    std::fs::write(&records, b"broken").unwrap();
+    assert!(import(&mut rig.catalog).is_err());
+    std::fs::remove_file(&records).unwrap();
+    std::fs::write(source.join("recent.tsv"), b"").unwrap();
+    import(&mut rig.catalog).unwrap();
+    assert!(rig.catalog.is_store_flush_in_flight());
+    assert_eq!(rig.catalog.store().resume_path(&movie), 20.);
+    let delayed = first.run();
+    assert!(delayed.succeeded());
+
+    // Replacing records invalidates the first receipt, even if it arrives
+    // after a new progress save has already started.
+    std::fs::write(&records, b"").unwrap();
+    import(&mut rig.catalog).unwrap();
+    let second = rig
+        .catalog
+        .flush_progress(progress(40.), true, false, false)
+        .unwrap();
+    assert!(rig.catalog.complete_store_flush(delayed).is_none());
+    assert!(rig.catalog.is_store_flush_in_flight());
+    assert!(rig.catalog.store().is_dirty());
+
+    // This time the old worker has not started yet. A missing record would
+    // otherwise still match its original first-play baseline.
+    import(&mut rig.catalog).unwrap();
+    let cancelled = second.run();
+    assert!(!cancelled.succeeded());
+    assert!(rig.catalog.complete_store_flush(cancelled).is_none());
+    assert!(
+        std::fs::read(target.join("records.tsv"))
+            .unwrap()
+            .is_empty()
+    );
+    let third = rig
+        .catalog
+        .flush_progress(progress(60.), true, false, false)
+        .unwrap();
+    assert!(rig.catalog.complete_store_flush(third.run()).is_none());
+    assert_eq!(Store::load_from_dir(&target).resume_path(&movie), 60.);
+}
+
+#[test]
 fn store_flush_state_keeps_in_flight_fenced_when_clean_blocked_or_wouldblock() {
     let mut rig = CatalogRig::new("store-flush-fencing");
     let ep1 = rig.dir.0.join("ep1.mkv");

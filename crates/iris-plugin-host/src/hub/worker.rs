@@ -735,23 +735,30 @@ impl Worker {
         error: ErrorCode,
         suppress_stale_or_cancelled: bool,
     ) {
-        let req_id = request.as_ref().map(|r| r.id);
-        let was_cancelled = request.as_ref().is_some_and(|r| r.cancel.is_cancelled());
-        if let Some(req) = request {
-            if let Some(win) = self.active_window(window) {
-                // This is the host's own ticket. Retire it even when the
-                // token was already cancelled before the send was rejected.
-                let _ = win.inbox.lock().requests.cancel_request(&req.owner, req.id);
-            } else {
+        let req_id = if let Some(req) = request {
+            let Some(win) = self.active_window(window) else {
                 req.cancel.cancel();
+                return;
+            };
+            let mut state = win.inbox.lock();
+            // Check and retire under the same lock as client cancellation.
+            // A queued send can fail after disabling the plugin already
+            // cancelled the request and notified the window.
+            let was_cancelled = req.cancel.is_cancelled();
+            let _ = state.requests.cancel_request(&req.owner, req.id);
+            if was_cancelled {
+                return;
             }
-        }
-        if !suppress_stale_or_cancelled
-            || !(matches!(error, ErrorCode::StaleHandle | ErrorCode::Cancelled)
-                && (req_id.is_none() || was_cancelled))
-        {
-            self.error(window, Some(plugin.to_owned()), req_id, error, None);
-        }
+            Some(req.id)
+        } else {
+            if suppress_stale_or_cancelled
+                && matches!(error, ErrorCode::StaleHandle | ErrorCode::Cancelled)
+            {
+                return;
+            }
+            None
+        };
+        self.error(window, Some(plugin.to_owned()), req_id, error, None);
     }
 
     pub(super) fn is_waiting_for_source(
@@ -2044,6 +2051,42 @@ mod state_machine_tests {
         rig.worker
             .fail_plugin_requests("vendor.source", owner, ErrorCode::Cancelled);
         assert!(inbox.lock().notices.is_empty());
+    }
+
+    #[test]
+    fn disabling_a_plugin_before_dispatch_reports_only_one_cancellation() {
+        let mut rig = HubRig::new("disabled-before-send");
+        let generation = Generation::default();
+        let inbox = rig.open_window(Id(1), generation);
+        let plugin = "vendor.source";
+        let record = rig.install_plugin(plugin, Some(&minimal_wasm()), &[Capability::MediaSource]);
+        let owner = &record.installation_id;
+        let handles = rig.resources.ledger.used(Some(owner), Resource::Handle);
+        let ticket = inbox
+            .lock()
+            .requests
+            .issue(
+                owner,
+                generation.context,
+                crate::requests::RequestTarget::Url {
+                    url: "https://example.org/video".into(),
+                },
+            )
+            .unwrap();
+        let request_id = ticket.id;
+        rig.worker.command(Command::Enabled {
+            plugin: plugin.into(),
+            enabled: false,
+        });
+        assert!(matches!(inbox.lock().notices.pop_front(),
+            Some(Notice::Error { request: Some(id), code: ErrorCode::Cancelled, .. }) if id == request_id));
+        rig.worker
+            .fail_pending_request(Id(1), plugin, Some(ticket), ErrorCode::Backpressure, true);
+        assert!(inbox.lock().notices.is_empty());
+        assert_eq!(
+            rig.resources.ledger.used(Some(owner), Resource::Handle),
+            handles
+        );
     }
 
     #[test]

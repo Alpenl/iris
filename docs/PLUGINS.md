@@ -46,7 +46,7 @@ Rust 包 `iris-api` 和 `iris-plugin-sdk` 使用 Cargo 版本 `0.5.0`。清单�
 | `example.nordic-glass` | 纯声明式冰蓝暗色 Theme v2（保留半透明 `dock_bg`、显式 `danger` 与圆润静态 SVG 图标包），无 Wasm 实例 |
 | `example.pot-studio` | 纯声明式高对比工作台 Theme v2（显式 `danger` 与几何静态 SVG 图标包），无 Wasm 实例 |
 
-官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，采用与宿主版本解耦的独立版本（Guides `0.1.4`、WebDAV `0.1.7`，目标接口 `api_version: "0.1.5"`），在构建前生成到 `Resources/Plugins/` 并嵌入宿主（宿主版本号递增不会改动 `Resources/Plugins/` 的源码哈希）。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件放在作者自己的仓库里（Bilibili、红果短剧、YouTube、百度网盘、Slate 等目前在 [`iris-plugins`](https://github.com/iris-plugins) 组织下），通过公开 `iris-plugin-sdk`（面向 v0.0.43 的发布包使用 `0.0.3`）构建并发布 `.irisplugin` 归档包。
+官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，采用与宿主版本解耦的独立版本（Guides `0.1.4`、WebDAV `0.1.8`，目标接口 `api_version: "0.1.5"`），在构建前生成到 `Resources/Plugins/` 并嵌入宿主（宿主版本号递增不会改动 `Resources/Plugins/` 的源码哈希）。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件放在作者自己的仓库里（Bilibili、红果短剧、YouTube、百度网盘、Slate 等目前在 [`iris-plugins`](https://github.com/iris-plugins) 组织下），通过公开 `iris-plugin-sdk`（面向 v0.0.43 的发布包使用 `0.0.3`）构建并发布 `.irisplugin` 归档包。
 
 用户包存放于应用数据目录 `plugins-v2/`（开发时可用 `IRIS_PLUGINS_V2` 指定受管安装目录；初始化故障隔离记录存于 `plugins-v2/faults/<installation_id>.json`）；不要手工修改其中的安装授权记录。状态位于 `plugin-v2-state/`（含不透明源条目摘要 `<installation_id>.summaries.json`），临时产物位于 `plugin-v2-temp/`。敏感凭据按安装身份保存在系统凭据库，不降级写明文。
 

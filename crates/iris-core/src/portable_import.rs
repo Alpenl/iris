@@ -38,7 +38,7 @@ use crate::profile_restore;
 use crate::settings::{MAX_SETTINGS_FILE_BYTES, Settings};
 use crate::store::{
     MAX_ANNOTATIONS_FILE_BYTES, MAX_FOLDER_SKIPS_FILE_BYTES, MAX_QUEUE_BYTES,
-    MAX_RECENT_FILE_BYTES, MAX_RECORDS_FILE_BYTES, validate_annotations_json_bytes,
+    MAX_RECENT_FILE_BYTES, MAX_RECORDS_FILE_BYTES, Store, validate_annotations_json_bytes,
     validate_folder_skips_json_bytes, validate_queue_json_bytes, validate_recent_tsv_bytes,
     validate_records_tsv_bytes,
 };
@@ -441,11 +441,12 @@ struct TargetBackup {
 /// - Refuses to overwrite any target file listed in `blocked_target_files` or any
 ///   non-regular/symlinked target entry.
 /// - Uses atomic writes under target store locks and rolls back prior writes if a
-///   subsequent write fails.
+///   subsequent write fails. Updates the live target store only after commit.
 pub fn copy_portable_profile_in(
     source_dir: &Path,
     target_dir: &Path,
     blocked_target_files: &[&'static str],
+    target_store: &mut Store,
 ) -> Result<PortableImportReport, PortableImportError> {
     validate_real_dir(source_dir, "source")?;
     validate_real_dir(target_dir, "target")?;
@@ -547,7 +548,7 @@ pub fn copy_portable_profile_in(
     ) {
         return Err(PortableImportError::PendingProfileRestore("target"));
     }
-    let _store_locks =
+    let store_locks =
         recovery::lock_stores(target_dir, |file| staged.iter().any(|(f, _)| *f == file))
             .map_err(|err| PortableImportError::Io(err.kind().to_string()))?;
 
@@ -582,6 +583,17 @@ pub fn copy_portable_profile_in(
     recovery::install(target_dir, &plan)?;
 
     let copied_files: Vec<PortableProfileFile> = plan.into_iter().map(|item| item.file).collect();
+    // Retire queued progress before releasing records.lock. A worker waiting
+    // for that lock must never replay pre-import edits into the new records.
+    let records = copied_files.contains(&PortableProfileFile::Records);
+    let recent = copied_files.contains(&PortableProfileFile::Recent);
+    if records || recent {
+        target_store.reload_imported_history(target_dir, records, recent);
+    }
+    drop(store_locks);
+    if copied_files.contains(&PortableProfileFile::Annotations) {
+        target_store.reload_imported_annotations(target_dir);
+    }
     if let Err(err) =
         record_portable_import_decision_in(target_dir, PortableImportDecision::Imported)
     {
@@ -751,7 +763,8 @@ mod tests {
         let target = root.join("portable_data");
         let step = std::env::var("IRIS_TEST_PORTABLE_STOP").unwrap();
         if step.starts_with("install:") {
-            copy_portable_profile_in(&root.join("standard"), &target, &[]).unwrap();
+            copy_portable_profile_in(&root.join("standard"), &target, &[], &mut Store::default())
+                .unwrap();
             panic!("missing install checkpoint");
         }
         let settings = target.join("settings.conf");
@@ -1026,7 +1039,8 @@ mod tests {
         fs::write(standard.join("plugin-v2-state/abc.json"), b"{}").unwrap();
 
         let source_before = snapshot_dir_files(&standard);
-        let report = copy_portable_profile_in(&standard, &portable, &[]).expect("import ok");
+        let report = copy_portable_profile_in(&standard, &portable, &[], &mut Store::default())
+            .expect("import ok");
         assert_eq!(report.copied_files, PortableProfileFile::ALL.to_vec());
         assert!(report.skipped_symlinks.is_empty());
 
@@ -1109,7 +1123,8 @@ mod tests {
         let _ = fs::remove_file(standard.join(".iris-profile-restore.lock"));
         fs::write(standard.join("keymap.json"), b"{ broken json").unwrap();
 
-        let err = copy_portable_profile_in(&standard, &portable, &[]).unwrap_err();
+        let err =
+            copy_portable_profile_in(&standard, &portable, &[], &mut Store::default()).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -1125,7 +1140,8 @@ mod tests {
         // Corrupt records.tsv fails closed too.
         fs::remove_file(standard.join("keymap.json")).unwrap();
         fs::write(standard.join("records.tsv"), b"not-valid-hex\t1\t0\t0\n").unwrap();
-        let err = copy_portable_profile_in(&standard, &portable, &[]).unwrap_err();
+        let err =
+            copy_portable_profile_in(&standard, &portable, &[], &mut Store::default()).unwrap_err();
         assert!(matches!(
             err,
             PortableImportError::InvalidSourceFile {
@@ -1139,7 +1155,8 @@ mod tests {
         fs::remove_file(standard.join("records.tsv")).unwrap();
         fs::remove_file(standard.join("settings.conf")).unwrap();
         fs::create_dir(standard.join("settings.conf")).unwrap();
-        let err = copy_portable_profile_in(&standard, &portable, &[]).unwrap_err();
+        let err =
+            copy_portable_profile_in(&standard, &portable, &[], &mut Store::default()).unwrap_err();
         assert!(matches!(
             err,
             PortableImportError::UnreadableSource {
@@ -1164,7 +1181,7 @@ mod tests {
 
         // Same directory rejected.
         assert_eq!(
-            copy_portable_profile_in(&standard, &standard, &[]),
+            copy_portable_profile_in(&standard, &standard, &[], &mut Store::default()),
             Err(PortableImportError::SameDirectory)
         );
         assert_eq!(detect_startup_import_in(&standard, &standard), None);
@@ -1172,7 +1189,7 @@ mod tests {
         // Path traversal rejected.
         let traversed = standard.join("..").join("standard");
         assert_eq!(
-            copy_portable_profile_in(&traversed, &portable, &[]),
+            copy_portable_profile_in(&traversed, &portable, &[], &mut Store::default()),
             Err(PortableImportError::UnsafeDirectory("source"))
         );
         assert_eq!(detect_startup_import_in(&traversed, &portable), None);
@@ -1180,7 +1197,7 @@ mod tests {
         // Pending restore journal in source rejected fail-closed.
         fs::write(standard.join(".iris-profile-restore"), b"pending").unwrap();
         assert_eq!(
-            copy_portable_profile_in(&standard, &portable, &[]),
+            copy_portable_profile_in(&standard, &portable, &[], &mut Store::default()),
             Err(PortableImportError::PendingProfileRestore("source"))
         );
         assert_eq!(detect_startup_import_in(&standard, &portable), None);
@@ -1188,7 +1205,12 @@ mod tests {
 
         // Write-blocked target refuses before writing anything.
         assert_eq!(
-            copy_portable_profile_in(&standard, &portable, &["settings.conf"]),
+            copy_portable_profile_in(
+                &standard,
+                &portable,
+                &["settings.conf"],
+                &mut Store::default()
+            ),
             Err(PortableImportError::TargetWriteBlocked(vec![
                 "settings.conf"
             ]))
@@ -1198,7 +1220,7 @@ mod tests {
         // Corrupt existing target file fails closed even when caller didn't pre-flag it.
         fs::write(portable.join("settings.conf"), "corrupt line no equals").unwrap();
         assert_eq!(
-            copy_portable_profile_in(&standard, &portable, &[]),
+            copy_portable_profile_in(&standard, &portable, &[], &mut Store::default()),
             Err(PortableImportError::TargetWriteBlocked(vec![
                 "settings.conf"
             ]))
@@ -1212,7 +1234,7 @@ mod tests {
         // Directory at target settings.conf refuses as UnsafeTargetEntry.
         fs::create_dir(portable.join("settings.conf")).unwrap();
         assert_eq!(
-            copy_portable_profile_in(&standard, &portable, &[]),
+            copy_portable_profile_in(&standard, &portable, &[], &mut Store::default()),
             Err(PortableImportError::UnsafeTargetEntry("settings.conf"))
         );
     }
@@ -1240,7 +1262,8 @@ mod tests {
         let cand = detect_startup_import_in(&standard, &portable).expect("valid settings detected");
         assert_eq!(cand.available_files, vec![PortableProfileFile::Settings]);
 
-        let report = copy_portable_profile_in(&standard, &portable, &[]).unwrap();
+        let report =
+            copy_portable_profile_in(&standard, &portable, &[], &mut Store::default()).unwrap();
         assert_eq!(report.copied_files, vec![PortableProfileFile::Settings]);
         assert_eq!(report.skipped_symlinks, vec![PortableProfileFile::Keymap]);
         assert!(!portable.join("keymap.json").exists());
@@ -1250,7 +1273,7 @@ mod tests {
         let link_source = root.join("link_source");
         std::os::unix::fs::symlink(&standard, &link_source).unwrap();
         assert_eq!(
-            copy_portable_profile_in(&link_source, &portable, &[]),
+            copy_portable_profile_in(&link_source, &portable, &[], &mut Store::default()),
             Err(PortableImportError::UnsafeDirectory("source"))
         );
     }
@@ -1293,11 +1316,11 @@ mod tests {
         mk_junction(&junction, &standard);
         assert_eq!(detect_startup_import_in(&junction, &portable), None);
         assert_eq!(
-            copy_portable_profile_in(&junction, &portable, &[]),
+            copy_portable_profile_in(&junction, &portable, &[], &mut Store::default()),
             Err(PortableImportError::UnsafeDirectory("source"))
         );
         assert_eq!(
-            copy_portable_profile_in(&standard, &junction, &[]),
+            copy_portable_profile_in(&standard, &junction, &[], &mut Store::default()),
             Err(PortableImportError::UnsafeDirectory("target"))
         );
         let _ = fs::remove_dir(&junction);
@@ -1308,7 +1331,8 @@ mod tests {
         mk_junction(&src_entry_junction, &outside);
         let cand = detect_startup_import_in(&standard, &portable).expect("candidate");
         assert_eq!(cand.available_files, vec![PortableProfileFile::Settings]);
-        let report = copy_portable_profile_in(&standard, &portable, &[]).unwrap();
+        let report =
+            copy_portable_profile_in(&standard, &portable, &[], &mut Store::default()).unwrap();
         assert_eq!(report.copied_files, vec![PortableProfileFile::Settings]);
         assert_eq!(report.skipped_symlinks, vec![PortableProfileFile::Keymap]);
         assert!(!portable.join("keymap.json").exists());
@@ -1320,7 +1344,7 @@ mod tests {
         let dst_entry_junction = portable2.join("settings.conf");
         mk_junction(&dst_entry_junction, &outside);
         assert_eq!(
-            copy_portable_profile_in(&standard, &portable2, &[]),
+            copy_portable_profile_in(&standard, &portable2, &[], &mut Store::default()),
             Err(PortableImportError::UnsafeTargetEntry("settings.conf"))
         );
         let _ = fs::remove_dir(&dst_entry_junction);

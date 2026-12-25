@@ -49,6 +49,8 @@ struct FakeSession {
     failed: bool,
     overflow_load_result: Option<bool>,
     overflow_at_eof: bool,
+    overflow_duration: Option<f64>,
+    deferred_tracks: Option<Vec<Track>>,
     async_pause: bool,
     shutdowns: Cell<usize>,
     next_screenshot_id: u64,
@@ -91,6 +93,8 @@ impl Default for FakeSession {
             failed: false,
             overflow_load_result: None,
             overflow_at_eof: false,
+            overflow_duration: None,
+            deferred_tracks: None,
             async_pause: false,
             shutdowns: Cell::new(0),
             next_screenshot_id: 0,
@@ -188,6 +192,9 @@ impl SessionPort for FakeSession {
                     self.loaded = loaded;
                     self.failed = !loaded;
                 }
+                if let Some(duration) = self.overflow_duration.take() {
+                    self.state.duration = duration;
+                }
                 if self.overflow_at_eof {
                     self.state.ended = true;
                     self.state.paused = true;
@@ -249,6 +256,9 @@ impl SessionPort for FakeSession {
 
     fn flush_deferred(&mut self) {
         self.flushed_deferred += 1;
+        if let Some(tracks) = self.deferred_tracks.take() {
+            self.tracks = tracks;
+        }
     }
 
     fn execute(&mut self, command: Command) -> Result<iris_core::player::TransportEffect> {
@@ -1043,6 +1053,44 @@ fn paused_video_clock_follows_late_position_and_overflow_resync() {
 }
 
 #[test]
+fn deferred_track_refresh_reports_recovered_timeline_changes_only_once() {
+    let track = |id, selected| Track {
+        id,
+        kind: TrackKind::Audio,
+        title: String::new(),
+        lang: String::new(),
+        codec: "aac".into(),
+        selected,
+        external: false,
+        external_path: None,
+        is_text_codec: false,
+    };
+    let mut ctrl = PlaybackOrchestrator::new(
+        FakeSession {
+            tracks: vec![track(1, true), track(2, false)],
+            ..Default::default()
+        },
+        Instant::now(),
+    );
+    assert!(ctrl.cycle_audio_track().error.is_none());
+    ctrl.session_mut().deferred_tracks = Some(vec![track(1, false), track(2, true)]);
+    let recovered = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::QueueOverflow]);
+    assert!(recovered.changes.audio_track_changed);
+    assert!(!recovered.changes.duration_changed);
+    assert_eq!(recovered.osd_messages.len(), 1);
+
+    ctrl.session_mut().overflow_duration = Some(240.);
+    let duration = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::QueueOverflow]);
+    assert!(!duration.changes.audio_track_changed);
+    assert!(duration.changes.duration_changed);
+
+    ctrl.session_mut().deferred_tracks = Some(vec![track(1, true), track(2, false)]);
+    let refreshed = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::TracksChanged]);
+    assert!(refreshed.changes.audio_track_changed);
+    assert!(!refreshed.changes.duration_changed);
+}
+
+#[test]
 fn overflow_reports_recovered_load_and_failure_once_and_clears_pending_pause() {
     let mut ctrl = PlaybackOrchestrator::new(
         FakeSession {
@@ -1101,6 +1149,41 @@ fn overflow_recovers_eof_once_and_preserves_scrub_suppression() {
         );
         let late = episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Ended(true)]);
         assert_eq!(late.eof_outcome, EofOutcome::None);
+    }
+}
+
+#[test]
+fn scrub_to_end_survives_queued_ticks_and_video_reconfiguration_until_eof() {
+    for (updates, end) in [
+        (vec![SessionEvent::Position(20.)], SessionEvent::Ended(true)),
+        (
+            vec![SessionEvent::Position(20.), SessionEvent::QueueOverflow],
+            SessionEvent::Ended(true),
+        ),
+        (
+            vec![SessionEvent::Reconfigured],
+            SessionEvent::QueueOverflow,
+        ),
+    ] {
+        let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+        ctrl.seek_percent(100., true).unwrap();
+        // Mirror the receipt recorded by the asynchronous mpv session.
+        ctrl.session_mut()
+            .state
+            .track_submission(&Command::SeekPercent(100.), 7);
+        episode_tick(&mut ctrl, OnEof::Next, updates);
+        episode_tick(
+            &mut ctrl,
+            OnEof::Next,
+            vec![
+                SessionEvent::CommandReply { id: 7, error: 0 },
+                SessionEvent::Seek,
+                SessionEvent::Position(180.),
+            ],
+        );
+        ctrl.session_mut().overflow_at_eof = true;
+        let ended = episode_tick(&mut ctrl, OnEof::Next, vec![end]);
+        assert_eq!(ended.eof_outcome, EofOutcome::SaveAndSettle);
     }
 }
 
@@ -2354,8 +2437,16 @@ fn eof_outcome_covers_all_five_modes_scrub_seek_live_duration_guards_and_replay_
 
     scrub_ctrl.session_mut().state.ended = false;
     scrub_ctrl.seek_percent(50.0, true).unwrap();
+    scrub_ctrl
+        .session_mut()
+        .state
+        .track_submission(&Command::SeekPercent(50.), 8);
     let _ = scrub_ctrl.process_session_updates(
-        vec![SessionEvent::Position(60.0)],
+        vec![
+            SessionEvent::CommandReply { id: 8, error: 0 },
+            SessionEvent::Seek,
+            SessionEvent::Position(90.0),
+        ],
         false,
         false,
         false,

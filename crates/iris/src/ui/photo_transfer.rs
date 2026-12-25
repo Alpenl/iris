@@ -1324,6 +1324,13 @@ mod tests {
         let single2 = current.clipboard.arm();
         current.cancel_current();
         assert!(single2.load(Ordering::Acquire) && shot.load(Ordering::Acquire));
+        // A video screenshot may already be decoded when playback stops or changes.
+        assert_eq!(
+            finish_screenshot_clipboard(&mut current, &single2, true, Some(()), |()| {
+                panic!("a late screenshot must not reach the clipboard")
+            }),
+            ScreenshotClipboardOutcome::Skipped
+        );
         assert!(current.exporting() && !batch.load(Ordering::Acquire));
 
         // User cancel transitions Running -> Cancelling until completion reports partial counts.

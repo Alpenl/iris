@@ -843,10 +843,28 @@ impl OverlayState {
             || (self.dialog.is_some() && !self.dialog_in_settings)
     }
 
-    /// Local edits and sibling sync both invalidate the keys shown when the
-    /// user started recording or confirming. Return whether focus needs repair.
-    pub(super) fn invalidate_shortcut_edits(&mut self) -> bool {
-        if self
+    /// Deleting an unbound preset or removing a plugin can invalidate the
+    /// recording target without changing the keymap. A conflict may outlive
+    /// its recorder after "Locate". Return whether focus needs repair.
+    pub(super) fn reconcile_shortcut_edits(
+        &mut self,
+        keymap_changed: bool,
+        target_exists: impl FnOnce(&str) -> bool,
+    ) -> bool {
+        if !keymap_changed {
+            let target = self
+                .recording_shortcut
+                .as_ref()
+                .map(|rec| rec.target_id.as_str())
+                .or_else(|| {
+                    self.shortcut_conflict
+                        .as_ref()
+                        .map(|c| c.target_id.as_str())
+                });
+            if target.is_none_or(target_exists) {
+                return false;
+            }
+        } else if self
             .pending_confirm
             .as_ref()
             .is_some_and(|(key, _)| key == RESET_ALL_SHORTCUTS)
@@ -3055,13 +3073,47 @@ mod tests {
             conflict_target: ConflictTarget::Action("cycle_audio"),
         });
         ov.recording_shortcut = Some(rec);
-        assert!(ov.invalidate_shortcut_edits());
+        assert!(ov.reconcile_shortcut_edits(true, |_| true));
         assert!(ov.recording_shortcut.is_none());
         assert!(ov.shortcut_conflict.is_none());
         assert!(!ov.confirm_or_arm(RESET_ALL_SHORTCUTS, now, ttl));
         assert!(!ov.confirm_or_arm("clear-recent", now, ttl));
-        assert!(!ov.invalidate_shortcut_edits());
+        assert!(!ov.reconcile_shortcut_edits(true, |_| true));
         assert!(ov.is_confirming("clear-recent", now));
+    }
+
+    #[test]
+    fn removing_an_unbound_preset_cancels_recording_and_detached_conflict() {
+        use super::{RecordingShortcut, ShortcutConflictInfo};
+        use iris_app::ShortcutRecordMode;
+        use iris_core::keymap::ConflictTarget;
+
+        let rec = RecordingShortcut {
+            target_id: "preset:cinema".into(),
+            context_pred: "Workspace".into(),
+            mode: ShortcutRecordMode::Add,
+        };
+        let mut ov = OverlayState {
+            recording_shortcut: Some(rec.clone()),
+            ..OverlayState::default()
+        };
+        assert!(!ov.reconcile_shortcut_edits(false, |target| target == "preset:cinema"));
+        assert_eq!(ov.recording_shortcut.as_ref(), Some(&rec));
+        assert!(ov.reconcile_shortcut_edits(false, |_| false));
+        assert!(ov.recording_shortcut.is_none());
+
+        // Locate stopped recording, but the conflict still offers an override.
+        ov.shortcut_conflict = Some(ShortcutConflictInfo {
+            message: "conflict".into(),
+            target_id: rec.target_id,
+            context_pred: rec.context_pred,
+            mode: rec.mode,
+            canonical: "a".into(),
+            display: "A".into(),
+            conflict_target: ConflictTarget::Action("cycle_audio"),
+        });
+        assert!(!ov.reconcile_shortcut_edits(false, |_| false));
+        assert!(ov.shortcut_conflict.is_none());
     }
 
     #[test]

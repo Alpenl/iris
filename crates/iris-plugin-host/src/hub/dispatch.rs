@@ -1059,9 +1059,30 @@ impl Worker {
                         self.fail_plugin(plugin, error);
                         return;
                     }
-                    // Late/cancelled source responses are discarded, not allowed
-                    // to replace a newer view or to start unsolicited playback.
-                    if !matches!(error, ErrorCode::StaleHandle | ErrorCode::Cancelled) {
+                    let request = match command {
+                        HostCommand::ProvideSourcePage { request_id, .. }
+                        | HostCommand::ResolveStream { request_id, .. } => Some(*request_id),
+                        _ => None,
+                    };
+                    // A changed page revision also returns StaleHandle. Retire only
+                    // the matching live request and report its rejection immediately.
+                    // A late or cancelled reply has no pending ticket to finish.
+                    let failed_pending = request.is_some_and(|id| {
+                        self.active_window(window).is_some_and(|win| {
+                            win.inbox
+                                .lock()
+                                .requests
+                                .fail(
+                                    &binding.installed.installation_id,
+                                    id,
+                                    update.generation.context,
+                                )
+                                .is_ok()
+                        })
+                    });
+                    if failed_pending
+                        || !matches!(error, ErrorCode::StaleHandle | ErrorCode::Cancelled)
+                    {
                         if let HostCommand::RequestOrigin { request_id, origin } = command {
                             let notified = self
                                 .plugins
@@ -1088,13 +1109,6 @@ impl Worker {
                                 None,
                             );
                         } else {
-                            let request = match command {
-                                HostCommand::ProvideSourcePage { request_id, .. }
-                                | HostCommand::ResolveStream { request_id, .. } => {
-                                    Some(*request_id)
-                                }
-                                _ => None,
-                            };
                             self.error(window, Some(plugin.into()), request, error, None);
                         }
                     }

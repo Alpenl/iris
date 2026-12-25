@@ -289,6 +289,8 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) -> bool {
         self.reset_note_media();
+        // Plugin stops and media replacements can bypass the local open path.
+        self.photo_transfer.cancel_current();
         {
             let vp = self.active_mut();
             vp.clear_viewport_gestures();

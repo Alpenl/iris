@@ -492,6 +492,66 @@ fn parse_listing(
 }
 
 #[test]
+fn subtitles_follow_the_longest_video_stem_across_browse_pages() {
+    let (plugin, _) = fixture("https://nas.example/dav/");
+    let conn = &plugin.servers[0];
+    let (url, _) = conn.root_segments().unwrap();
+    let mut xml = String::from("<multistatus xmlns='DAV:'>");
+    // Put both containers for Film 2 on the first page and Film.mp4 on the next.
+    for i in 0..125 {
+        xml.push_str(&format!("<response><href>/dav/a{i}.mp4</href></response>"));
+    }
+    for name in [
+        "Film.mp4",
+        "Film%202.mp4",
+        "Film%202.mkv",
+        "Film%202.en.mp3",
+        "Film%202.srt",
+        "film%202.en.srt",
+    ] {
+        xml.push_str(&format!("<response><href>/dav/{name}</href></response>"));
+    }
+    xml.push_str("</multistatus>");
+    let listing = parse_listing(&xml, &url, "/").unwrap();
+    let cache =
+        browse::Cache::new(conn.clone(), std::rc::Rc::new(listing), Id(1), None, None).unwrap();
+    let first = cache.first_page(Id(1), None).unwrap();
+    let [HostCommand::ProvideSourcePage { page, .. }] = first.as_slice() else {
+        panic!("expected first page");
+    };
+    let next = cache
+        .page(Id(2), "nas", None, None, page.next_page.as_deref().unwrap())
+        .unwrap();
+    let [HostCommand::ProvideSourcePage { page, .. }] = next.as_slice() else {
+        panic!("expected second page");
+    };
+    assert_eq!(page.entries[0].name, "Film.mp4");
+
+    let subtitles = |path| {
+        let commands = cache.resolve(Id(3), path, &[], Some(Id(9))).unwrap();
+        let [HostCommand::ResolveStream { media, .. }] = commands.as_slice() else {
+            panic!("expected ResolveStream");
+        };
+        media
+            .stream
+            .subtitles
+            .iter()
+            .map(|sub| (sub.label.clone(), sub.default))
+            .collect::<Vec<_>>()
+    };
+    assert!(subtitles("/Film.mp4").is_empty());
+    for path in ["/Film 2.mp4", "/Film 2.mkv"] {
+        assert_eq!(
+            subtitles(path),
+            [
+                ("film 2.en.srt".to_owned(), true),
+                ("Film 2.srt".to_owned(), false)
+            ]
+        );
+    }
+}
+
+#[test]
 fn directory_children_use_one_authority_and_one_decoded_path_level() {
     let (plugin, _) = fixture("https://nas.example/dav/");
     let (url, _) = plugin.servers[0].root_segments().unwrap();

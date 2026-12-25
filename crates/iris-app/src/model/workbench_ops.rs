@@ -15,9 +15,7 @@ use iris_core::backup::{BackupError, BackupSelection};
 use iris_core::catalog::SidebarMode;
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::player::Command;
-use iris_core::portable_import::{
-    PortableImportError, PortableImportReport, PortableProfileFile, copy_portable_profile_in,
-};
+use iris_core::portable_import::{PortableImportError, PortableImportReport, PortableProfileFile};
 use iris_core::settings::{
     AutoUpdateMode, DockStyle, FitWindowToVideoPreference, Hwdec, OnEof, OpenWindowSize, OsdAnchor,
     Settings, SubLang, TimelineVisibility, WindowFrame,
@@ -1119,8 +1117,10 @@ impl<S: SessionPort> AppModel<S> {
             blocked.push(PortableProfileFile::Annotations.file_name());
         }
 
-        let report =
-            copy_portable_profile_in(source_dir, target_dir, &blocked).inspect_err(|err| {
+        let report = self
+            .catalog
+            .copy_portable_profile(source_dir, target_dir, &blocked)
+            .inspect_err(|err| {
                 self.workbench
                     .block_profile_writes(self.catalog.locations_mut(), err.blocked_targets());
             })?;
