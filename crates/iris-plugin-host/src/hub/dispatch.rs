@@ -19,6 +19,7 @@ use iris_api::v2::{Capability, ErrorCode, Generation, HostCommand, HostEvent, Id
 use std::{collections::BTreeSet, sync::Arc};
 
 struct WindowSend {
+    queue_revision: u64,
     window: Id,
     event: HostEvent<serde_json::Value>,
     generation: Generation,
@@ -29,6 +30,7 @@ struct WindowSend {
 }
 
 pub(super) struct AttachedSend<'a> {
+    pub queue_revision: u64,
     pub window: Id,
     pub event: HostEvent<serde_json::Value>,
     pub generation: Generation,
@@ -157,6 +159,7 @@ impl Worker {
                 }
             }
             Command::Send {
+                queue_revision,
                 window,
                 plugin,
                 event,
@@ -169,6 +172,7 @@ impl Worker {
                 let result = self.send(
                     &plugin,
                     WindowSend {
+                        queue_revision,
                         window,
                         event: *event,
                         generation,
@@ -522,6 +526,7 @@ impl Worker {
         send: WindowSend,
     ) -> Result<(), (ErrorCode, Option<Arc<RequestTicket>>)> {
         let WindowSend {
+            queue_revision,
             window,
             event,
             generation,
@@ -566,10 +571,28 @@ impl Worker {
         if closed || !gen_ok {
             return Err((ErrorCode::StaleHandle, request));
         }
-        if let HostEvent::MediaOpened { snapshot, .. } | HostEvent::StateChanged { snapshot, .. } =
-            &event
-        {
-            state.snapshot = Some(snapshot.clone());
+        match &event {
+            HostEvent::MediaOpened { snapshot, .. } | HostEvent::StateChanged { snapshot, .. } => {
+                state.snapshot = Some(snapshot.clone());
+            }
+            HostEvent::Seeked { position, .. } => {
+                if let Some(snapshot) = state.snapshot.as_mut() {
+                    snapshot.position = *position;
+                }
+            }
+            HostEvent::Tick {
+                position,
+                duration,
+                paused,
+                ..
+            } => {
+                if let Some(snapshot) = state.snapshot.as_mut() {
+                    snapshot.position = *position;
+                    snapshot.duration = *duration;
+                    snapshot.paused = *paused;
+                }
+            }
+            _ => {}
         }
         // Observe idleness BEFORE queueing passive work. If the last callback
         // finished between two ticks, sampling only after dispatch can see a
@@ -645,6 +668,7 @@ impl Worker {
                 .send_attached(
                     plugin,
                     AttachedSend {
+                        queue_revision,
                         window,
                         event,
                         generation,
@@ -664,6 +688,7 @@ impl Worker {
         }
         entry.windows.want.insert(window);
         entry.windows.pending_sends.push_back(PendingSend {
+            queue_revision,
             media_trigger,
             window,
             event,
@@ -683,6 +708,7 @@ impl Worker {
         send: AttachedSend<'_>,
     ) -> Result<(), ErrorCode> {
         let AttachedSend {
+            queue_revision,
             window,
             event,
             generation,
@@ -708,7 +734,7 @@ impl Worker {
                 {
                     return Err(ErrorCode::StaleHandle);
                 }
-                return control.send_component(window, event, turn);
+                return control.send_component(window, event, turn, queue_revision);
             }
             crate::hub::EventOrigin::Panel {
                 installation,
@@ -775,10 +801,18 @@ impl Worker {
                 event,
                 Some(request.cancel.clone()),
                 user_initiated,
+                Some(queue_revision),
                 attachment,
             )
         } else {
-            control.send_with_blob(window, event, cancel, user_initiated, attachment)?;
+            control.send_with_blob(
+                window,
+                event,
+                cancel,
+                user_initiated,
+                Some(queue_revision),
+                attachment,
+            )?;
             if let Some(delivery) = &mut preset {
                 delivery.admitted = true;
             }
@@ -1190,20 +1224,18 @@ impl Worker {
             .lock()
             .requests
             .take(&owner, request, update.generation.context)?;
-        if !matches!(
-            ticket.target,
-            super::super::requests::RequestTarget::Resolve { .. }
-                | super::super::requests::RequestTarget::Url { .. }
-        ) {
-            return Err(ErrorCode::Denied);
-        }
+        let next_media = match ticket.target {
+            super::super::requests::RequestTarget::Resolve { next_media, .. } => next_media,
+            super::super::requests::RequestTarget::Url { .. } => false,
+            _ => return Err(ErrorCode::Denied),
+        };
         crate::validation::playlist_selection(media, Some(&ticket.target))?;
         let control = self
             .plugins
             .get(&binding.installed.plugin_id)
             .and_then(Plugin::control)
             .ok_or(ErrorCode::StaleHandle)?;
-        let permit = control.playback_permit(window, update.generation)?;
+        let permit = control.playback_permit(window, update.generation, next_media)?;
         let memory = self.shared.ledger.reserve(
             &owner,
             &[(Resource::HostBytes, 2 << 20), (Resource::Task, 1)],

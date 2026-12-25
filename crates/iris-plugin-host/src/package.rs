@@ -338,6 +338,12 @@ impl Package {
                 }
             }
         }
+        bundle::validate_theme_font_assets(&manifest, &files).map_err(|diagnostics| {
+            PackageError {
+                code: ErrorCode::InvalidArgument,
+                diagnostics,
+            }
+        })?;
         let workbench =
             bundle::validate_and_build_bundle(&manifest, &files).map_err(|diagnostics| {
                 PackageError {

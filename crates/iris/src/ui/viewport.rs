@@ -450,7 +450,7 @@ impl Viewport {
 
 impl WindowShell {
     /// The surface focus handle carries the same bindings with or without a video slot.
-    pub(super) fn surface_key_context(&self, window: &Window) -> KeyContext {
+    pub(in crate::ui) fn surface_key_context(&self, window: &Window) -> KeyContext {
         let gallery = self.gallery_open();
         let mut context = build_viewport_key_context_with_sidebar_modes(
             self.has_blocking_overlay(),
@@ -1168,8 +1168,9 @@ pub(in crate::ui) fn render_viewport(
     let gallery = m.gallery_open();
     let show_filmstrip = m.photo_filmstrip_visible();
     let dir_side = m.settings().directory_side;
-    let info_open = m.overlays.info_open;
-    let stats_hud_open = m.overlays.stats_hud_open;
+    // The page places both over the note, where they fit.
+    let info_open = m.overlays.info_open && !m.page_open();
+    let stats_hud_open = m.overlays.stats_hud_open && !m.page_open();
     let dir_popup = m.overlays.dir_popup;
     let floating_sidebar_open = m.floating_sidebar_open();
     let bottom_drawer_open = m.bottom_drawer_open();

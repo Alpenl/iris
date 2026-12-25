@@ -3,9 +3,9 @@
 
 use iris_core::locale::UiLocale;
 use iris_core::settings::{
-    AssOverride, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, HoldSpeedBoostRate, Hwdec,
-    MouseAction, OnEof, PhotoDefault, ScreenshotFormat, SideButtonsMode, SubLang, VideoWheel,
-    WheelAction,
+    AssOverride, AudioChannelsMode, AudioEqPreset, AudioPassthroughMode, DeinterlaceMode,
+    HoldSpeedBoostRate, Hwdec, MouseAction, OnEof, PhotoDefault, ScreenshotFormat, SideButtonsMode,
+    SubLang, VideoWheel, WheelAction,
 };
 
 use crate::ui::state::{PlaybackView, TracksView};
@@ -374,8 +374,8 @@ pub(in crate::ui) const fn single_window_copy(loc: UiLocale) -> (&'static str, &
     (
         loc.pick("单窗口模式", "Single-Window Mode"),
         loc.pick(
-            "开启后从文件管理器、打开文件或拖放打开新媒体时，始终在当前窗口替换播放，不再新建窗口",
-            "When enabled, opening media from the file manager, File → Open, or drag-and-drop reuses the current window instead of opening a new one",
+            "开启后从文件管理器或「打开文件」打开新媒体时，始终在当前窗口替换播放，不再新建窗口（拖放到窗口始终直接打开）",
+            "When enabled, opening media from the file manager or File → Open reuses the current window instead of opening a new one (dropping onto a window always opens in that window)",
         ),
     )
 }
@@ -577,21 +577,26 @@ pub(in crate::ui) const fn ass_override_options(loc: UiLocale) -> [(&'static str
     ]
 }
 
-l10n!(pub(in crate::ui) audio_processing_section => ("音频处理", "Audio Processing"););
+l10n! {
+    pub(in crate::ui), {
+        audio_processing_section => ("音频处理", "Audio Processing");
+        reset_audio_processing_btn => ("重置声音处理", "Reset Processing");
+    }
+}
 
 pub(in crate::ui) const fn audio_channels_copy(loc: UiLocale) -> (&'static str, &'static str) {
     (
         loc.pick("声道输出", "Audio Channels"),
         loc.pick(
-            "耳机和双扬声器建议用立体声。自动模式按设备报告的声道输出，若对白偏弱请切换到立体声",
-            "Use Stereo for headphones or two speakers. Auto follows the device layout. If dialogue sounds faint, switch to Stereo.",
+            "耳机和双扬声器建议用立体声；多声道音箱或功放可手动指定 5.1 / 7.1，自动模式跟随设备报告的声道布局",
+            "Use Stereo for headphones or two speakers, or select 5.1 / 7.1 manually for surround setups. Auto follows the device layout.",
         ),
     )
 }
 
 pub(in crate::ui) const fn audio_channels_options(
     loc: UiLocale,
-) -> [(&'static str, AudioChannelsMode); 3] {
+) -> [(&'static str, AudioChannelsMode); 5] {
     [
         (
             iris_app::audio_channels_label(loc, AudioChannelsMode::AutoSafe),
@@ -605,7 +610,96 @@ pub(in crate::ui) const fn audio_channels_options(
             iris_app::audio_channels_label(loc, AudioChannelsMode::Mono),
             AudioChannelsMode::Mono,
         ),
+        (
+            iris_app::audio_channels_label(loc, AudioChannelsMode::Surround51),
+            AudioChannelsMode::Surround51,
+        ),
+        (
+            iris_app::audio_channels_label(loc, AudioChannelsMode::Surround71),
+            AudioChannelsMode::Surround71,
+        ),
     ]
+}
+
+pub(in crate::ui) const fn audio_passthrough_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("杜比 / DTS 源码透传", "Dolby / DTS Passthrough"),
+        loc.pick(
+            "将 AC-3 / E-AC-3 / DTS / DTS-HD / TrueHD 原始比特流直通给支持解码的功放或回音壁（透传生效时软件混音与均衡将被绕过）",
+            "Pass Dolby and DTS bitstreams directly to a compatible AVR or soundbar (software downmix and EQ are bypassed while passthrough is active)",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn audio_passthrough_options(
+    loc: UiLocale,
+) -> [(&'static str, AudioPassthroughMode); 3] {
+    [
+        (
+            iris_app::audio_passthrough_label(loc, AudioPassthroughMode::Off),
+            AudioPassthroughMode::Off,
+        ),
+        (
+            iris_app::audio_passthrough_label(loc, AudioPassthroughMode::Ac3Dts),
+            AudioPassthroughMode::Ac3Dts,
+        ),
+        (
+            iris_app::audio_passthrough_label(loc, AudioPassthroughMode::All),
+            AudioPassthroughMode::All,
+        ),
+    ]
+}
+
+pub(in crate::ui) const fn audio_normalize_downmix_copy(
+    loc: UiLocale,
+) -> (&'static str, &'static str) {
+    (
+        loc.pick("混音音量归一化", "Normalize Downmix"),
+        loc.pick(
+            "将多声道（5.1 / 7.1）混音到立体声或单声道时自动平衡响度，避免爆音或忽大忽小",
+            "Normalize volume when downmixing surround audio (5.1 / 7.1) to stereo or mono to prevent clipping",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn audio_lfe_downmix_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("低音重定向到 LFE 混入", "Mix LFE Channel in Downmix"),
+        loc.pick(
+            "多声道下混到立体声时将独立低音炮（LFE）声道按标准 -3 dB 混入主声道，增强低频厚度",
+            "Fold the dedicated LFE subwoofer channel into stereo downmix at -3 dB for fuller bass",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn audio_center_mix_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("中央声道水平", "Center Channel Mix Level"),
+        loc.pick(
+            "调整多声道下混时中央声道（人声对白）的混音增益（-12.0 至 +12.0 dB，默认 0.0 dB）",
+            "Adjust center (dialogue) channel level during surround downmix (-12.0 to +12.0 dB, default 0.0 dB)",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn audio_surround_mix_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("环绕声道水平", "Surround Channel Mix Level"),
+        loc.pick(
+            "调整多声道下混时环绕声道（环境音效）的混音增益（-12.0 至 +12.0 dB，默认 0.0 dB）",
+            "Adjust surround (ambience) channel level during surround downmix (-12.0 to +12.0 dB, default 0.0 dB)",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn audio_gain_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("音频增益", "Audio Gain"),
+        loc.pick(
+            "前置线性音频增益调节（-12.0 至 +12.0 dB，默认 0.0 dB，与音效预设叠加生效）",
+            "Pre-output audio gain adjustment (-12.0 to +12.0 dB, default 0.0 dB; composes with EQ presets)",
+        ),
+    )
 }
 
 pub(in crate::ui) const fn audio_eq_copy(loc: UiLocale) -> (&'static str, &'static str) {

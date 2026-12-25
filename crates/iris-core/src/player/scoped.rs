@@ -249,8 +249,13 @@ impl Session {
         let mut owned = options(playback.profile);
         if playback.kind == Kind::Photo {
             owned.extend(self.photo_load_options(playback.photo.as_ref()));
-        } else if start.position > 0. {
-            owned.push(("start", format!("+{:.3}", start.position)));
+        } else {
+            if playback.kind == Kind::Audio {
+                owned.push(("audio-display", "no".into()));
+            }
+            if start.position > 0. {
+                owned.push(("start", format!("+{:.3}", start.position)));
+            }
         }
         // mpv's pause property is global. Apply it before loadfile so a paused quality
         // change cannot emit audio while the replacement is opening.

@@ -19,6 +19,10 @@ use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
 
+/// Details card over an expanded panel.
+const PAGE_CARD_W: f32 = 300.;
+const PAGE_MARGIN: f32 = 16.;
+const PAGE_GAP: f32 = 12.;
 const MAX_PANEL_WIDTH: f32 = 330.;
 const MAX_STATS_HUD_WIDTH: f32 = 460.;
 const STATS_HUD_SCRIM: u32 = 0x090A0D6E;
@@ -449,7 +453,10 @@ fn collect_info_panel_data(m: &WindowShell, loc: UiLocale) -> InfoPanelData {
         .or(stats.resolution.filter(|&(w, h)| w > 0 && h > 0))
         .unwrap_or_else(|| m.playback_view().display_size());
     let chapters = m.playback_view().state().chapters.len();
-    let is_local = m.playback_view().current().is_some();
+    let is_local = m.playback_view().current().is_some()
+        || m.playback_view()
+            .current_media_uri()
+            .is_some_and(|u| u.is_archive());
     let mut rows = build_media_info_rows(&stats, kind, (w, h), chapters, is_local, loc);
 
     if is_photo {
@@ -592,6 +599,8 @@ struct InfoPanelGeometry {
     default_top: f32,
     left: f32,
     top: f32,
+    /// Anchor to the bottom instead of `top`, so the card grows upward.
+    bottom: Option<f32>,
     panel_w: f32,
     panel_h: f32,
     hud_max_w: f32,
@@ -667,7 +676,12 @@ fn info_panel_viewport_metrics(
     }
     let default_top = pres.inspector_top(fullscreen, &t);
     let avail_w = (video_w - side_margin * 2.).max(0.);
-    let panel_w = avail_w.clamp(140., MAX_PANEL_WIDTH).min(video_w);
+    let max_w = if m.page_open() {
+        PAGE_CARD_W
+    } else {
+        MAX_PANEL_WIDTH
+    };
+    let panel_w = avail_w.clamp(140., max_w).min(video_w);
     let hud_max_w = avail_w.clamp(160., MAX_STATS_HUD_WIDTH).min(video_w);
     let measured_h = m
         .chrome
@@ -702,6 +716,22 @@ fn compute_info_panel_geometry(
     t: ThemeTokens,
 ) -> InfoPanelGeometry {
     let vp = info_panel_viewport_metrics(m, fullscreen, window, t);
+    if m.page_open() && m.overlays.info_pos.is_none() {
+        // Above the control bar button that opened it, over the note and not the picture.
+        let max_h = (vp.video_h - vp.side_margin - PAGE_GAP).max(80.);
+        let panel_h = vp.measured_h.min(max_h);
+        return InfoPanelGeometry {
+            side_margin: vp.side_margin,
+            default_top: vp.default_top,
+            left: (vp.video_w - PAGE_MARGIN - vp.panel_w).max(0.),
+            top: (vp.video_h - PAGE_GAP - panel_h).max(0.),
+            bottom: Some(PAGE_GAP),
+            panel_w: vp.panel_w,
+            panel_h,
+            hud_max_w: vp.hud_max_w,
+            max_h,
+        };
+    }
     let default_left = if panel_on_left(m.settings().directory_side) {
         vp.side_margin.min((vp.video_w - vp.panel_w).max(0.))
     } else {
@@ -732,6 +762,7 @@ fn compute_info_panel_geometry(
         default_top: vp.default_top,
         left,
         top,
+        bottom: None,
         panel_w: vp.panel_w,
         panel_h,
         hud_max_w: vp.hud_max_w,
@@ -920,7 +951,10 @@ pub(super) fn render_info_overlay(
         .id("media-info")
         .absolute()
         .left(px(geom.left))
-        .top(px(geom.top))
+        .map(|d| match geom.bottom {
+            Some(bottom) => d.bottom(px(bottom)),
+            None => d.top(px(geom.top)),
+        })
         .w(px(geom.panel_w))
         .max_w(px(geom.panel_w))
         .max_h(px(geom.max_h))
@@ -1041,8 +1075,10 @@ pub(super) fn render_stats_hud_overlay(
     Some(
         vstack(3.)
             .absolute()
-            .top(px(geom.default_top))
-            .left(px(geom.side_margin))
+            .map(|d| match geom.bottom {
+                Some(bottom) => d.bottom(px(bottom)).right(px(PAGE_MARGIN)),
+                None => d.top(px(geom.default_top)).left(px(geom.side_margin)),
+            })
             .max_w(px(geom.hud_max_w))
             .max_h(px(geom.max_h))
             .overflow_hidden()

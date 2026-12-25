@@ -105,18 +105,10 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn dock_slot_occupancy(&self) -> DockSlotOccupancy {
-        let has_stream_variant = self.plugins().active_stream_meta().is_some_and(|meta| {
-            !meta.variants.is_empty()
-                && self.playback_view().current_media_uri().is_some()
-                && meta
-                    .plugin_id
-                    .as_deref()
-                    .is_none_or(|pid| self.plugins().is_ready(pid))
-        });
         DockSlotOccupancy {
             toolbar_buttons: self.visible_toolbar_buttons().len(),
             status_badges: self.visible_status_badges().len(),
-            has_stream_variant,
+            has_stream_variant: self.app.switchable_stream().is_some(),
         }
     }
 

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::{Result, ensure};
 use iris_mpv::Mpv;
 
-use super::{Chapter, Command, CommandReceipts, Session};
+use super::{Chapter, CommandReceipts, Session};
 
 /// Externally managed subtitle/audio attachment bound to a host playback session.
 pub trait ExternalTrack: Send + Sync {
@@ -600,6 +600,7 @@ impl Session {
         );
         validate_plugin_chapters(chapters)?;
         self.enhancements.timeline_owner = Some(owner);
+        self.machine.state.chapter_target = None;
         self.machine.state.chapters = chapters.to_vec();
         self.update_plugin_chapter();
         Ok(())
@@ -615,34 +616,6 @@ impl Session {
                 .rposition(|c| c.time <= self.machine.state.time_pos)
                 .map_or(-1, |v| v as i64);
         }
-    }
-
-    /// Resolves a chapter navigation command when a plugin owns the timeline.
-    ///
-    /// Returns `None` when no plugin owns the timeline or `command` is not a chapter
-    /// navigation command. Returns `Some(Some(time))` to seek to a valid chapter, or
-    /// `Some(None)` to consume an out-of-bounds / pre-chapter-0 command as a no-op.
-    pub(super) fn plugin_chapter_seek(&self, command: &Command) -> Option<Option<f64>> {
-        self.enhancements.timeline_owner.as_ref()?;
-        let target_index: Option<usize> = match command {
-            Command::SelectChapter(index) => Some(*index),
-            Command::NextChapter => {
-                usize::try_from(self.machine.state.current_chapter.saturating_add(1)).ok()
-            }
-            Command::PrevChapter => {
-                if self.machine.state.current_chapter < 0 {
-                    None
-                } else {
-                    Some(self.machine.state.current_chapter.saturating_sub(1) as usize)
-                }
-            }
-            _ => return None,
-        };
-        Some(
-            target_index
-                .and_then(|index| self.machine.state.chapters.get(index))
-                .map(|c| c.time),
-        )
     }
 }
 
@@ -938,8 +911,8 @@ mod tests {
 
     #[test]
     fn position_normalization_native_photo_guards_and_plugin_chapter_seek() {
-        use super::{Chapter, Command};
         use crate::player::parse_jump_timestamp;
+        use crate::player::{Chapter, Command};
 
         let mut session = Session::new_headless(true).unwrap();
 
@@ -1027,47 +1000,44 @@ mod tests {
         // t=5s -> current_chapter = -1: PrevChapter must NOT jump forward to 10s.
         session.apply(&SessionEvent::Position(5.0));
         assert_eq!(session.state().current_chapter, -1);
-        assert_eq!(
-            session.plugin_chapter_seek(&Command::PrevChapter),
-            Some(None)
-        );
-        assert_eq!(
-            session.plugin_chapter_seek(&Command::NextChapter),
-            Some(Some(10.0))
-        );
-        assert_eq!(
-            session.plugin_chapter_seek(&Command::SelectChapter(99)),
-            Some(None)
-        );
-        session.execute(Command::PrevChapter).unwrap();
+        let mut check = |command, expected| {
+            let effect = session.execute(command).unwrap();
+            assert_eq!(effect, expected);
+        };
+        use crate::player::TransportEffect::{None as NoTransport, Seek};
+        check(Command::PrevChapter, NoTransport);
+        check(Command::SelectChapter(99), NoTransport);
+        check(Command::NextChapter, Seek);
         assert_eq!(session.state().time_pos, 5.0);
+        assert!(matches!(
+            session
+                .state()
+                .resolve_chapter_command(Command::NextChapter, true),
+            Some(Command::SeekAbsolute(10.0))
+        ));
 
         // t=65s -> current_chapter = 1: NextChapter past end is a no-op (no self-seek).
         session.apply(&SessionEvent::Position(65.0));
         assert_eq!(session.state().current_chapter, 1);
-        assert_eq!(
-            session.plugin_chapter_seek(&Command::NextChapter),
-            Some(None)
-        );
-        assert_eq!(
-            session.plugin_chapter_seek(&Command::PrevChapter),
-            Some(Some(10.0))
-        );
+        let pending = session.state().seek_status;
+        assert_eq!(session.execute(Command::NextChapter).unwrap(), NoTransport);
+        assert_eq!(session.state().seek_status, pending);
+        assert!(matches!(
+            session
+                .state()
+                .resolve_chapter_command(Command::PrevChapter, true),
+            Some(Command::SeekAbsolute(10.0))
+        ));
 
         // Empty plugin chapters consume all chapter commands as no-ops.
         session.set_plugin_timeline("plug".into(), &[]).unwrap();
-        assert_eq!(
-            session.plugin_chapter_seek(&Command::PrevChapter),
-            Some(None)
-        );
-        assert_eq!(
-            session.plugin_chapter_seek(&Command::NextChapter),
-            Some(None)
-        );
-        assert_eq!(
-            session.plugin_chapter_seek(&Command::SelectChapter(0)),
-            Some(None)
-        );
+        for command in [
+            Command::PrevChapter,
+            Command::NextChapter,
+            Command::SelectChapter(0),
+        ] {
+            assert_eq!(session.execute(command).unwrap(), NoTransport);
+        }
         session.shutdown();
     }
 }

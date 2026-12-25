@@ -14,7 +14,7 @@ use iris_api::{CommandSpec, UiThemeSpec};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{
     Chapter, Command as PlayerCommand, ExternalTrack, MonitorLutFilter, PlaybackState,
-    PlayerActionError, ScopedPlayback,
+    PlayerActionError, ScopedPlayback, SessionEvent,
 };
 use iris_core::settings::Settings;
 use iris_core::store::Store;
@@ -133,7 +133,18 @@ impl FakePlayer {
 }
 
 impl SessionPort for FakePlayer {
-    type Update = ();
+    type Update = SessionEvent;
+
+    fn apply_update<'a>(&mut self, event: &'a SessionEvent) -> Option<&'a SessionEvent> {
+        self.state.observe_transport(event);
+        match event {
+            SessionEvent::Position(position) => self.state.time_pos = *position,
+            SessionEvent::Ended(ended) => self.state.ended = *ended,
+            SessionEvent::Paused(paused) => self.state.paused = *paused,
+            _ => {}
+        }
+        Some(event)
+    }
 
     fn kind(&self) -> Option<iris_core::library::Kind> {
         Some(iris_core::library::Kind::Video)
@@ -175,7 +186,16 @@ impl SessionPort for FakePlayer {
         self.progress.clone()
     }
 
-    fn execute(&mut self, command: PlayerCommand) -> anyhow::Result<()> {
+    fn execute(
+        &mut self,
+        command: PlayerCommand,
+    ) -> anyhow::Result<iris_core::player::TransportEffect> {
+        use iris_core::player::{SeekStatus, TransportEffect};
+        let plugin_timeline = self.scoped.as_ref().is_some_and(|s| s.chapters.is_some());
+        let Some(command) = self.state.resolve_chapter_command(command, plugin_timeline) else {
+            return Ok(TransportEffect::None);
+        };
+        let effect = command.transport_effect();
         let label = match command {
             PlayerCommand::TogglePlayback => "TogglePlayback".into(),
             PlayerCommand::SetSpeed(s) => format!("SetSpeed({s})"),
@@ -191,7 +211,11 @@ impl SessionPort for FakePlayer {
         if let Some(err) = self.fail_execute {
             return Err(anyhow::Error::new(err));
         }
-        Ok(())
+        match effect {
+            TransportEffect::Seek => self.state.seek_status = SeekStatus::AwaitingSeek,
+            _ => self.state.track_submission(&command, self.ops.len() as u64),
+        }
+        Ok(effect)
     }
 
     fn open_scoped(
@@ -215,6 +239,7 @@ impl SessionPort for FakePlayer {
             uri: uri.clone(),
             resume: start.position,
         });
+        self.state.reset_transport();
         self.state.paused = start.paused;
         self.state.is_live = scoped.is_live;
         // Mirrors real `Session::open_scoped` -> `PlayerMachine::begin_load`.
@@ -386,7 +411,7 @@ impl AppRig {
     pub fn install_zip(&mut self, name: &str, bytes: &[u8]) {
         self.install_zip_dormant(name, bytes);
         if !self.ctrl.is_ready(name) {
-            let _ = self.ctrl.activate_plugin(name);
+            let _ = self.ctrl.activate_plugin(name, &self.player, &self.store);
         }
         wait_until("plugin ready", || {
             let live_ready = self.ctrl.is_ready(name);
@@ -442,6 +467,7 @@ impl Drop for AppRig {
 
 /// Builds a Wasm module matching ordered substring rules `(needle_8_bytes, reply_template)` on `iris_on_event`.
 ///
+/// Repeated needles yield successive replies, then keep yielding the last reply.
 /// Supports dynamic placeholders so parallel tests never depend on global `NEXT_HANDLE` values:
 /// - `{{REQ}}`: echoes `"request_id":"<digits>"` from the incoming `HostEvent` JSON
 /// - `{{SAVE_REQ}}`: records the incoming `"request_id":"<digits>"` and emits nothing
@@ -457,6 +483,7 @@ pub(super) fn build_routed_wat(rules: &[(&[u8; 8], &str)], fallback_json: &str) 
     }
 
     let mut data_defs = String::new();
+    let mut flags = String::new();
     let mut match_arms = String::new();
     // Keep large multi-page response templates away from the guest request,
     // response and saved-ID scratch space in the first two Wasm pages.
@@ -512,7 +539,7 @@ pub(super) fn build_routed_wat(rules: &[(&[u8; 8], &str)], fallback_json: &str) 
         segs
     };
 
-    for (needle, tpl) in rules {
+    for (i, (needle, tpl)) in rules.iter().enumerate() {
         let segs = parse_template(tpl, &mut add_lit);
         let pat = u64::from_le_bytes(**needle);
         let mut build_body = String::from("(local.set $cur (i32.const 16384))\n");
@@ -553,9 +580,15 @@ pub(super) fn build_routed_wat(rules: &[(&[u8; 8], &str)], fallback_json: &str) 
                 }
             }
         }
+        let mut guard = String::new();
+        if rules[i + 1..].iter().any(|(next, _)| next == needle) {
+            flags.push_str(&format!("(global $used{i} (mut i32) (i32.const 0))\n"));
+            guard = format!("global.get $used{i} i32.eqz i32.and");
+            build_body.push_str(&format!("i32.const 1 global.set $used{i}\n"));
+        }
         match_arms.push_str(&format!(
             r#"
-            local.get $ptr local.get $len i64.const {pat} call $has8 i32.const 0 i32.ge_s
+            local.get $ptr local.get $len i64.const {pat} call $has8 i32.const 0 i32.ge_s {guard}
             if
                 {build_body}
                 i64.const 16384 i64.const 32 i64.shl
@@ -579,6 +612,7 @@ pub(super) fn build_routed_wat(rules: &[(&[u8; 8], &str)], fallback_json: &str) 
             (memory (export "memory") 4 8)
             (global $grant_len (mut i32) (i32.const 0))
             (global $saved_req_len (mut i32) (i32.const 0))
+            {flags}
             {data_defs}
             (func (export "iris_abi_version") (result i32) i32.const 2)
             (func (export "iris_alloc") (param i32) (result i32) i32.const 49152)

@@ -5,14 +5,16 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use iris_core::archive::{self, ArchiveDirectory, ArchiveError};
 use iris_core::catalog::{
     CatalogItem, CatalogItemKind, LocalDirectory, MediaFilter, sort_catalog_items_with_order,
 };
 use iris_core::library::{self, FolderEntry, Kind, ScanResult, SortBy, SortOrder};
 use iris_core::media_uri::MediaUri;
+use iris_core::player::PreparedDirectory;
 use iris_plugin_host::catalog_item_from_source_entry;
 
-use super::{CatalogController, DirRow, FilteredItems, PhotoFilter, StepAction};
+use super::{CatalogController, DirRow, FilteredItems, PhotoFilter, PlaySourceOrigin, StepAction};
 use crate::playback::SessionPort;
 use crate::plugins::{ActiveSource, PluginController};
 use crate::text_match::CaseInsensitiveNeedle;
@@ -27,6 +29,7 @@ pub(super) struct CatalogItemSlot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum BuiltSourceBase {
     Local(u64),
+    Archive(u64),
     Plugin {
         plugin_id: String,
         source_id: String,
@@ -83,16 +86,40 @@ impl FavoriteScanJob {
     }
 }
 
-/// Monotonic ticket for an asynchronous local/SMB folder refresh (`scan_local_or_share`).
+/// Completed background refresh output for either a local folder or an open archive.
+#[derive(Debug)]
+pub enum LocalRefreshOutcome {
+    Local(ScanResult),
+    Archive(Result<ArchiveDirectory, ArchiveError>),
+}
+
+/// Monotonic ticket for an asynchronous local/SMB folder or archive refresh.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalRefreshTicket {
     pub generation: u64,
     pub folder: PathBuf,
+    pub is_archive: bool,
+}
+
+/// Result of removing a trashed local photo from the active catalog, queue, and play source.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrashedPhotoOutcome {
+    /// Adjacent photo URI to display next (the next item, or the previous item when the
+    /// trashed photo was last), or `None` if no photos remain or the viewer already moved on.
+    pub next_photo: Option<MediaUri>,
+    /// True when the active `PlayQueue` was modified and must be persisted & broadcast.
+    pub queue_changed: bool,
+    /// True when local directory, favorites cache, or play source entries changed.
+    pub catalog_changed: bool,
 }
 
 impl LocalRefreshTicket {
-    pub fn run_scan(&self) -> ScanResult {
-        library::scan_local_or_share(&self.folder)
+    pub fn run_scan(&self) -> LocalRefreshOutcome {
+        if self.is_archive {
+            LocalRefreshOutcome::Archive(archive::index_archive(&self.folder))
+        } else {
+            LocalRefreshOutcome::Local(library::scan_local_or_share(&self.folder))
+        }
     }
 }
 
@@ -103,6 +130,12 @@ pub fn fav_uri_to_catalog_item((uri, known_title): (MediaUri, Option<String>)) -
             name: uri.display_name(),
             path: p.clone(),
         }),
+        MediaUri::Local(p) if archive::is_archive(p) => {
+            CatalogItem::from_local_folder(&FolderEntry {
+                name: uri.display_name(),
+                path: p.clone(),
+            })
+        }
         MediaUri::Local(p) => {
             let fallback_kind = CatalogItemKind::Media(library::kind_of(p).unwrap_or(Kind::Video));
             library::entry_from_path(p.clone())
@@ -251,6 +284,17 @@ impl CatalogController {
                 base: BuiltSourceBase::Local(self.cache.local_source_rev),
                 sort: Some((self.sort_by, self.sort_order)),
             },
+            ActiveSource::Archive => {
+                let by = if self.sort_by == SortBy::DateTaken {
+                    SortBy::Name
+                } else {
+                    self.sort_by
+                };
+                BuiltSourceKey {
+                    base: BuiltSourceBase::Archive(self.cache.archive_source_rev),
+                    sort: Some((by, self.sort_order)),
+                }
+            }
             ActiveSource::Plugin(view) => BuiltSourceKey {
                 base: BuiltSourceBase::Plugin {
                     plugin_id: view.plugin_id.clone(),
@@ -274,6 +318,53 @@ impl CatalogController {
         }
     }
 
+    fn shows_parent_row(&self, trimmed_query: &str, photo_filter: PhotoFilter) -> bool {
+        trimmed_query.is_empty()
+            && self.filter != MediaFilter::FavoritesOnly
+            && !photo_filter.active()
+    }
+
+    fn current_play_source_origin(&self) -> Option<PlaySourceOrigin> {
+        if self.filter == MediaFilter::FavoritesOnly {
+            return Some(PlaySourceOrigin::Favorites);
+        }
+        match &self.active_source {
+            ActiveSource::Local => self
+                .local_dir
+                .folder()
+                .map(|p| PlaySourceOrigin::LocalFolder(p.to_path_buf())),
+            ActiveSource::Archive => self
+                .archive_dir
+                .as_ref()
+                .map(|dir| PlaySourceOrigin::Archive(dir.archive_path().to_path_buf())),
+            ActiveSource::Plugin(ps) => Some(PlaySourceOrigin::PluginFolder {
+                plugin_id: ps.plugin_id.clone(),
+                source_id: ps.source_id.clone(),
+                folder_id: ps.folder_id.clone(),
+            }),
+        }
+    }
+
+    /// Drops a captured `play_source` when it belongs to the currently active directory
+    /// and the current item was excluded by the active directory filter/search.
+    /// Leaves `play_source` intact when browsing a different folder or during queue cut-in.
+    fn clear_stale_play_source_for_current_origin(&mut self) {
+        if self.queue_return.is_some() {
+            return;
+        }
+        let Some(origin) = self.current_play_source_origin() else {
+            return;
+        };
+        if self
+            .play_source
+            .as_ref()
+            .is_some_and(|src| src.origin.as_ref() == Some(&origin))
+        {
+            self.play_source = None;
+            self.play_source_revision = self.play_source_revision.wrapping_add(1);
+        }
+    }
+
     fn current_rows_key(&self, source_key: BuiltSourceKey) -> BuiltRowsKey {
         let photo_filter = self.row_photo_filter();
         let trimmed = self.search_query.trim();
@@ -284,25 +375,31 @@ impl CatalogController {
                 ActiveSource::Plugin(ps)
                     if ps.remote_search_query.as_deref() == Some(trimmed)
             );
-        let (has_up_row, up_parent) =
-            if trimmed.is_empty() && self.filter == MediaFilter::All && !photo_filter.active() {
-                match &self.active_source {
-                    ActiveSource::Local => (
-                        self.local_dir.folder().and_then(Path::parent).is_some(),
-                        None,
-                    ),
-                    ActiveSource::Plugin(ps) => {
-                        let at_sub = ps.parent_id.is_some()
-                            || ps
-                                .folder_id
-                                .as_deref()
-                                .is_some_and(|f| !f.is_empty() && f != "/");
-                        (at_sub, ps.parent_id.clone())
-                    }
+        let (has_up_row, up_parent) = if self.shows_parent_row(trimmed, photo_filter) {
+            match &self.active_source {
+                ActiveSource::Local => (
+                    self.local_dir.folder().and_then(Path::parent).is_some(),
+                    None,
+                ),
+                ActiveSource::Archive => (
+                    self.archive_dir
+                        .as_ref()
+                        .and_then(|dir| dir.archive_path().parent())
+                        .is_some(),
+                    None,
+                ),
+                ActiveSource::Plugin(ps) => {
+                    let at_sub = ps.parent_id.is_some()
+                        || ps
+                            .folder_id
+                            .as_deref()
+                            .is_some_and(|f| !f.is_empty() && f != "/");
+                    (at_sub, ps.parent_id.clone())
                 }
-            } else {
-                (false, None)
-            };
+            }
+        } else {
+            (false, None)
+        };
         let (load_more_folder, load_more_token) = match &self.active_source {
             ActiveSource::Plugin(ps) if self.filter != MediaFilter::FavoritesOnly => {
                 if let Some(np) = &ps.next_page {
@@ -352,7 +449,7 @@ impl CatalogController {
                     let pp = playable_pos;
                     playable_pos += 1;
                     let ph = if item.media_kind() == Some(Kind::Photo)
-                        && item.uri.as_local_path().is_some()
+                        && (item.uri.as_local_path().is_some() || item.uri.is_archive())
                     {
                         let idx = photo_index;
                         photo_index += 1;
@@ -395,10 +492,13 @@ impl CatalogController {
             self.cache.filmstrip_index = slot.photo_index.unwrap_or(0);
             if slot.playable_pos.is_some() {
                 self.capture_play_source(cur);
+            } else {
+                self.clear_stale_play_source_for_current_origin();
             }
         } else {
             self.cache.current_playable_number = None;
             self.cache.filmstrip_index = 0;
+            self.clear_stale_play_source_for_current_origin();
         }
     }
 
@@ -533,9 +633,9 @@ impl CatalogController {
             reverse_name_partition_stable(&mut items[item_split..], |it| it.name.as_str());
         }
         if !had_media_ties {
-            self.cache.photo_paths.reverse();
+            self.cache.photo_uris.reverse();
         } else {
-            self.rebuild_photo_paths_from_slice(row_split);
+            self.rebuild_photo_uris_from_slice(row_split);
         }
         self.cache.invalidate_uri_slots();
         self.cache.built_source_base = Some(next_source_key.base.clone());
@@ -545,17 +645,17 @@ impl CatalogController {
         true
     }
 
-    fn rebuild_photo_paths_from_slice(&mut self, row_split: usize) {
-        self.cache.photo_paths.clear();
+    fn rebuild_photo_uris_from_slice(&mut self, row_split: usize) {
+        self.cache.photo_uris.clear();
         let media_items: &[CatalogItem] = match &self.cache.filtered {
             FilteredItems::Source => &self.cache.sorted_source_items[row_split..],
             FilteredItems::Owned(items) => &items[row_split..],
         };
         for item in media_items {
             if item.media_kind() == Some(Kind::Photo)
-                && let Some(path) = item.uri.as_local_path()
+                && (item.uri.as_local_path().is_some() || item.uri.is_archive())
             {
-                self.cache.photo_paths.push(path.to_path_buf());
+                self.cache.photo_uris.push(item.uri.clone());
             }
         }
     }
@@ -584,6 +684,21 @@ impl CatalogController {
                 }
                 out
             }
+            ActiveSource::Archive => match self.archive_dir.as_ref() {
+                None => Vec::new(),
+                Some(dir) => {
+                    let mut out = Vec::with_capacity(dir.entries.len());
+                    for entry in &dir.entries {
+                        match entry.kind {
+                            Kind::Video => videos += 1,
+                            Kind::Audio => audio += 1,
+                            Kind::Photo => photos += 1,
+                        }
+                        out.push(CatalogItem::from_archive_entry(dir.archive_path(), entry));
+                    }
+                    out
+                }
+            },
             ActiveSource::Plugin(view) => plugins
                 .source_entries(&view.source_id)
                 .map(|entry| {
@@ -664,10 +779,22 @@ impl CatalogController {
         } else {
             Vec::with_capacity(est_cap)
         };
-        if trimmed.is_empty() && self.filter == MediaFilter::All && !photo_filter.active() {
+        if self.shows_parent_row(trimmed, photo_filter) {
             match &self.active_source {
                 ActiveSource::Local => {
                     if let Some(parent) = self.local_dir.folder().and_then(Path::parent) {
+                        rows.push(DirRow::Up {
+                            parent_local: Some(parent.to_path_buf()),
+                            parent_plugin: None,
+                        });
+                    }
+                }
+                ActiveSource::Archive => {
+                    if let Some(parent) = self
+                        .archive_dir
+                        .as_ref()
+                        .and_then(|dir| dir.archive_path().parent())
+                    {
                         rows.push(DirRow::Up {
                             parent_local: Some(parent.to_path_buf()),
                             parent_plugin: None,
@@ -696,11 +823,10 @@ impl CatalogController {
 
         let store = &self.store;
         let media_filter = self.filter;
-        let current_local = current_uri.and_then(MediaUri::as_local_path);
         let current_row = current_uri.map(|uri| self.catalog_row_uri(uri));
         let mut playable_indices = Vec::with_capacity(est_cap);
         let mut current_playable_number = None;
-        let photo_cap = if self.active_source.is_local()
+        let photo_cap = if (self.active_source.is_local() || self.active_source.is_archive())
             && matches!(media_filter, MediaFilter::All | MediaFilter::Photo)
             && !has_query
             && !photo_filter.active()
@@ -709,7 +835,7 @@ impl CatalogController {
         } else {
             0
         };
-        let mut photo_paths = Vec::with_capacity(photo_cap);
+        let mut photo_uris = Vec::with_capacity(photo_cap);
         let mut filmstrip_index = 0;
 
         if use_source {
@@ -724,13 +850,13 @@ impl CatalogController {
                         current_playable_number = Some(p_ix + 1);
                     }
                     if item.media_kind() == Some(Kind::Photo)
-                        && let Some(path) = item.uri.as_local_path()
+                        && (item.uri.as_local_path().is_some() || item.uri.is_archive())
                     {
-                        let px = photo_paths.len();
-                        if current_local == Some(path) {
+                        let px = photo_uris.len();
+                        if current_uri == Some(&item.uri) {
                             filmstrip_index = px;
                         }
-                        photo_paths.push(path.to_path_buf());
+                        photo_uris.push(item.uri.clone());
                     }
                 }
                 rows.push(DirRow::Item(item.clone()));
@@ -738,14 +864,7 @@ impl CatalogController {
         } else {
             let mut scratch = String::new();
             for item in raw_items {
-                let type_ok = match media_filter {
-                    MediaFilter::All => true,
-                    MediaFilter::Video => item.media_kind() == Some(Kind::Video),
-                    MediaFilter::Photo => item.media_kind() == Some(Kind::Photo),
-                    MediaFilter::Audio => item.media_kind() == Some(Kind::Audio),
-                    MediaFilter::FavoritesOnly => store.is_favorite(&item.uri),
-                };
-                if !type_ok
+                if !media_filter.matches_item(item, |uri| store.is_favorite(uri))
                     || (photo_filter.active()
                         && (item.media_kind() != Some(Kind::Photo)
                             || !photo_filter.matches(&item.uri, store)))
@@ -773,13 +892,13 @@ impl CatalogController {
                         current_playable_number = Some(p_ix + 1);
                     }
                     if item.media_kind() == Some(Kind::Photo)
-                        && let Some(path) = item.uri.as_local_path()
+                        && (item.uri.as_local_path().is_some() || item.uri.is_archive())
                     {
-                        let px = photo_paths.len();
-                        if current_local == Some(path) {
+                        let px = photo_uris.len();
+                        if current_uri == Some(&item.uri) {
                             filmstrip_index = px;
                         }
-                        photo_paths.push(path.to_path_buf());
+                        photo_uris.push(item.uri.clone());
                     }
                 }
                 let cloned = item.clone();
@@ -826,12 +945,14 @@ impl CatalogController {
             FilteredItems::Owned(items)
         };
         self.cache.current_playable_number = current_playable_number;
-        self.cache.photo_paths = photo_paths;
+        self.cache.photo_uris = photo_uris;
         self.cache.filmstrip_index = filmstrip_index;
         self.cache.rows = rows;
         self.cache.built_rows_key = rows_key;
         if let (Some(_), Some(cur)) = (self.cache.current_playable_number, current_uri) {
             self.capture_play_source(cur);
+        } else if current_uri.is_some() {
+            self.clear_stale_play_source_for_current_origin();
         }
     }
 
@@ -843,10 +964,12 @@ impl CatalogController {
         if self.queue_return.is_some() {
             return;
         }
+        let origin = self.current_play_source_origin();
         let cur_items = self.items();
         let same = self.play_source.as_ref().is_some_and(|src| {
             let slice = src.slice();
-            src.positions.contains_key(self.catalog_row_uri(current))
+            src.origin == origin
+                && src.positions.contains_key(self.catalog_row_uri(current))
                 && slice.len() == self.cache.playable_indices.len()
                 && slice
                     .iter()
@@ -895,6 +1018,7 @@ impl CatalogController {
         shuffle.prepare(slice.len());
         self.play_source = Some(super::PlaySource {
             title: self.sidebar_header_title(),
+            origin,
             items,
             offset,
             positions,
@@ -959,10 +1083,16 @@ impl CatalogController {
         current_uri: Option<&MediaUri>,
         current_local: Option<&Path>,
     ) -> Option<(SortBy, SortOrder)> {
-        if self.active_source.is_local() {
-            let next = next_sort_mode(self.sort_by, self.sort_order);
+        if self.active_source.is_local() || self.active_source.is_archive() {
+            let cur_by = if self.active_source.is_archive() && self.sort_by == SortBy::DateTaken {
+                SortBy::Name
+            } else {
+                self.sort_by
+            };
+            let next = next_sort_mode(cur_by, self.sort_order);
             let (next_by, next_ord) = if next.0 == SortBy::DateTaken
-                && (self.cache.counts.photo == 0
+                && (self.active_source.is_archive()
+                    || self.cache.counts.photo == 0
                     || self.local_dir.folder().is_none()
                     || !matches!(self.filter, MediaFilter::All | MediaFilter::Photo))
             {
@@ -981,6 +1111,35 @@ impl CatalogController {
             self.plugin_sort_override = next;
             self.rebuild_rows(plugins, current_uri, current_local);
             next
+        }
+    }
+
+    /// Installs either a scanned local folder or an indexed read-only archive.
+    pub fn install_prepared_directory(&mut self, dir: PreparedDirectory) {
+        match dir {
+            PreparedDirectory::Local(dir) => self.install_local_directory(dir),
+            PreparedDirectory::Archive(dir) => self.install_archive_directory(dir),
+        }
+    }
+
+    /// Installs an indexed read-only [`ArchiveDirectory`] and switches `active_source` to
+    /// [`ActiveSource::Archive`], bumping `dir_generation` to fence any in-flight refresh.
+    pub fn install_archive_directory(&mut self, dir: impl Into<Arc<ArchiveDirectory>>) {
+        let dir = dir.into();
+        self.bump_dir_generation();
+        self.plugin_sort_override = None;
+        self.photo_filter = PhotoFilter::default();
+        let unchanged = self.active_source.is_archive()
+            && self
+                .archive_dir
+                .as_ref()
+                .is_some_and(|existing| Arc::ptr_eq(existing, &dir) || *existing == dir);
+        self.active_source = ActiveSource::Archive;
+        if !unchanged {
+            self.jobs.capture_sort.reset();
+            self.archive_dir = Some(dir);
+            self.cache.archive_source_rev = self.cache.archive_source_rev.wrapping_add(1);
+            self.cache.built_rows_key = None;
         }
     }
 
@@ -1014,14 +1173,22 @@ impl CatalogController {
         self.rebuild_rows(plugins, current_uri, current_local);
     }
 
-    /// Issues a monotonic [`LocalRefreshTicket`] if a local folder is currently active.
+    /// Issues a monotonic [`LocalRefreshTicket`] if a local folder or archive is currently active.
     pub fn begin_local_directory_refresh(&mut self) -> Option<LocalRefreshTicket> {
-        if !self.active_source.is_local() {
-            return None;
-        }
-        let folder = self.local_dir.folder()?.to_path_buf();
-        let generation = self.jobs.local_refresh.start(folder.clone());
-        Some(LocalRefreshTicket { generation, folder })
+        let (target, is_archive) = match self.active_source {
+            ActiveSource::Local => (self.local_dir.folder()?.to_path_buf(), false),
+            ActiveSource::Archive => (
+                self.archive_dir.as_ref()?.archive_path().to_path_buf(),
+                true,
+            ),
+            ActiveSource::Plugin(_) => return None,
+        };
+        let generation = self.jobs.local_refresh.start(target.clone());
+        Some(LocalRefreshTicket {
+            generation,
+            folder: target,
+            is_archive,
+        })
     }
 
     /// Returns whether a local folder scan is still the current refresh request.
@@ -1033,13 +1200,13 @@ impl CatalogController {
         self.jobs.local_refresh.is_active()
     }
 
-    /// Commits a completed background folder scan if and only if its `ticket` still matches
-    /// the current `dir_generation`, active local folder, and non-pending media state.
+    /// Commits a completed background folder or archive scan if and only if its `ticket` still
+    /// matches the current `dir_generation`, active path, and non-pending media state.
     /// Late/stale scans are silently discarded (`false`).
     pub fn finish_local_directory_refresh(
         &mut self,
         ticket: &LocalRefreshTicket,
-        scan: ScanResult,
+        outcome: LocalRefreshOutcome,
         media_load_pending: bool,
         plugins: &PluginController,
         current_uri: Option<&MediaUri>,
@@ -1052,22 +1219,41 @@ impl CatalogController {
             .local_refresh
             .finish_if(ticket.generation, |folder| folder == &ticket.folder)
             .is_some();
-        let valid = !media_load_pending
-            && self.active_source.is_local()
-            && self.local_dir.folder() == Some(ticket.folder.as_path())
-            && ticket_is_current;
-        if !valid {
+        if media_load_pending || !ticket_is_current {
             return false;
         }
-        self.local_dir = Arc::new(LocalDirectory {
-            folder: Some(ticket.folder.clone()),
-            entries: scan.entries,
-            subfolders: scan.subfolders,
-        });
-        self.cache.local_source_rev = self.cache.local_source_rev.wrapping_add(1);
-        self.cache.built_rows_key = None;
-        self.rebuild_rows(plugins, current_uri, current_local);
-        true
+        match outcome {
+            LocalRefreshOutcome::Local(scan) => {
+                if !self.active_source.is_local()
+                    || self.local_dir.folder() != Some(ticket.folder.as_path())
+                {
+                    return false;
+                }
+                self.local_dir = Arc::new(LocalDirectory {
+                    folder: Some(ticket.folder.clone()),
+                    entries: scan.entries,
+                    subfolders: scan.subfolders,
+                });
+                self.cache.local_source_rev = self.cache.local_source_rev.wrapping_add(1);
+                self.cache.built_rows_key = None;
+                self.rebuild_rows(plugins, current_uri, current_local);
+                true
+            }
+            LocalRefreshOutcome::Archive(Ok(dir)) => {
+                if !self.active_source.is_archive()
+                    || self.archive_dir.as_ref().map(|d| d.archive_path())
+                        != Some(ticket.folder.as_path())
+                {
+                    return false;
+                }
+                self.archive_dir = Some(Arc::new(dir));
+                self.cache.archive_source_rev = self.cache.archive_source_rev.wrapping_add(1);
+                self.cache.built_rows_key = None;
+                self.rebuild_rows(plugins, current_uri, current_local);
+                true
+            }
+            LocalRefreshOutcome::Archive(Err(_)) => false,
+        }
     }
 
     /// Prepares a background [`FavoriteScanJob`] when `FavoritesOnly` is active and uncached.
@@ -1118,21 +1304,209 @@ impl CatalogController {
     }
 
     /// The visible photo index may lead the committed selection during key repeat.
-    pub(crate) fn photo_index(&self, path: &Path) -> Option<usize> {
+    pub(crate) fn photo_index(&self, uri: &MediaUri) -> Option<usize> {
         let current = self.filmstrip_index();
-        if self
-            .cache
-            .photo_paths
-            .get(current)
-            .is_some_and(|p| p == path)
-        {
+        if self.cache.photo_uris.get(current) == Some(uri) {
             return Some(current);
         }
-        self.uri_slots().get(&MediaUri::from(path))?.photo_index
+        self.uri_slots().get(uri)?.photo_index
+    }
+
+    /// Computes the adjacent photo URI to display after `uri` is moved to Trash:
+    /// prefers the next photo in viewing order, falls back to the previous photo if `uri`
+    /// was the last item (never wrapping), and returns `None` when no remaining photos exist.
+    fn next_photo_after_trash(&self, uri: &MediaUri) -> Option<MediaUri> {
+        if self.is_queue_active(Some(uri)) {
+            let mut ordered: Vec<MediaUri> = Vec::new();
+            let items = self.queue.items();
+            let push_if_matching = |item: &iris_core::catalog::QueueItem,
+                                    out: &mut Vec<MediaUri>| {
+                if item.kind == Kind::Photo && self.photo_filter.matches(&item.uri, &self.store) {
+                    out.push(item.uri.clone());
+                }
+            };
+            if let Some(order) = self.queue.shuffle_order() {
+                for &ix in order.iter() {
+                    if let Some(item) = items.get(ix) {
+                        push_if_matching(item, &mut ordered);
+                    }
+                }
+            } else {
+                for item in items {
+                    push_if_matching(item, &mut ordered);
+                }
+            }
+            let pos = ordered.iter().position(|u| u == uri)?;
+            return if pos + 1 < ordered.len() {
+                Some(ordered[pos + 1].clone())
+            } else if pos > 0 {
+                Some(ordered[pos - 1].clone())
+            } else {
+                None
+            };
+        }
+
+        let photos = &self.cache.photo_uris;
+        if let Some(pos) = self.photo_index(uri) {
+            return if pos + 1 < photos.len() {
+                Some(photos[pos + 1].clone())
+            } else if pos > 0 {
+                Some(photos[pos - 1].clone())
+            } else {
+                None
+            };
+        }
+
+        // Photo was excluded by an active photo filter (e.g. hide_rejected): pick the first
+        // surviving photo after its original sorted slot, else the last surviving photo before it.
+        if self.photo_filter.active() && !photos.is_empty() {
+            let source = if self.filter == MediaFilter::FavoritesOnly {
+                self.favorite_items.as_slice()
+            } else {
+                self.cache.sorted_source_items.as_slice()
+            };
+            if let Some(anchor) = source.iter().position(|item| &item.uri == uri) {
+                let slots = self.uri_slots();
+                let next_ix = ((anchor + 1)..source.len())
+                    .find_map(|i| slots.get(&source[i].uri)?.photo_index)
+                    .or_else(|| {
+                        (0..anchor)
+                            .rev()
+                            .find_map(|i| slots.get(&source[i].uri)?.photo_index)
+                    });
+                return next_ix.and_then(|ix| photos.get(ix).cloned());
+            }
+        }
+
+        if let Some((_, items, Some(pos))) = self.play_source_view(Some(uri)) {
+            let photo_uri = |item: &CatalogItem| {
+                (item.media_kind() == Some(Kind::Photo)).then(|| item.uri.clone())
+            };
+            return ((pos + 1)..items.len())
+                .find_map(|i| photo_uri(&items[i]))
+                .or_else(|| (0..pos).rev().find_map(|i| photo_uri(&items[i])));
+        }
+        None
+    }
+
+    /// Removes a local photo that was already moved to the OS Recycle Bin / Trash from the
+    /// active directory listing, queue, favorites view cache, and captured play source, then
+    /// rebuilds rows and returns the next photo to display (if `still_viewing`).
+    pub fn remove_trashed_local_photo(
+        &mut self,
+        path: &Path,
+        plugins: &PluginController,
+        current_uri: Option<&MediaUri>,
+        current_local: Option<&Path>,
+        still_viewing: bool,
+    ) -> TrashedPhotoOutcome {
+        let uri = MediaUri::from(path);
+        let canonical_path = uri.as_local_path().unwrap_or(path);
+        let next_photo = if still_viewing {
+            self.next_photo_after_trash(&uri)
+        } else {
+            None
+        };
+
+        let queue_changed = self.remove_queue_uri(&uri);
+        if let Some(pos) = self.queue_played.iter().position(|q| q.item.uri == uri) {
+            self.queue_played.remove(pos);
+            if let Some(ret) = self.queue_return.as_mut()
+                && pos < ret.played_base
+            {
+                ret.played_base = ret.played_base.saturating_sub(1);
+            }
+        }
+        if let Some(ret) = self.queue_return.as_mut()
+            && ret.removed.as_ref().is_some_and(|r| r.item.uri == uri)
+        {
+            ret.removed = None;
+        }
+        if self
+            .queue_return
+            .as_ref()
+            .is_some_and(|ret| ret.anchor == uri)
+        {
+            self.queue_return = None;
+        }
+        if self
+            .selected_source
+            .as_ref()
+            .is_some_and(|sel| sel.uri == uri)
+        {
+            self.selected_source = None;
+        }
+
+        let mut catalog_changed = false;
+        if self
+            .local_dir
+            .entries
+            .iter()
+            .any(|e| e.path == canonical_path || e.path == path)
+        {
+            let dir = Arc::make_mut(&mut self.local_dir);
+            dir.entries
+                .retain(|e| e.path != canonical_path && e.path != path);
+            self.cache.local_source_rev = self.cache.local_source_rev.wrapping_add(1);
+            self.jobs.capture_sort.reset();
+            self.cache.built_rows_key = None;
+            catalog_changed = true;
+        }
+
+        if self.favorite_items.iter().any(|item| item.uri == uri) {
+            self.favorite_items.retain(|item| item.uri != uri);
+            if self.filter == MediaFilter::FavoritesOnly {
+                self.cache.built_rows_key = None;
+            }
+            catalog_changed = true;
+        }
+
+        if let Some(src) = self.play_source.as_mut()
+            && src.slice().iter().any(|item| item.uri == uri)
+        {
+            let filtered: Vec<CatalogItem> = src
+                .slice()
+                .iter()
+                .filter(|item| item.uri != uri)
+                .cloned()
+                .collect();
+            self.play_source_revision = self.play_source_revision.wrapping_add(1);
+            if filtered.is_empty() {
+                self.play_source = None;
+            } else {
+                let mut positions = HashMap::with_capacity(filtered.len());
+                for (pos, item) in filtered.iter().enumerate() {
+                    positions.entry(item.row_uri().clone()).or_insert(pos);
+                }
+                src.items = Arc::new(filtered);
+                src.offset = 0;
+                src.positions = positions;
+                src.shuffle.clear();
+            }
+            catalog_changed = true;
+        }
+
+        let (anchor_uri_owned, anchor_local): (Option<MediaUri>, Option<PathBuf>) = if still_viewing
+        {
+            let local = next_photo
+                .as_ref()
+                .and_then(MediaUri::as_local_path)
+                .map(Path::to_path_buf);
+            (next_photo.clone(), local)
+        } else {
+            (current_uri.cloned(), current_local.map(Path::to_path_buf))
+        };
+        self.rebuild_rows(plugins, anchor_uri_owned.as_ref(), anchor_local.as_deref());
+
+        TrashedPhotoOutcome {
+            next_photo,
+            queue_changed,
+            catalog_changed,
+        }
     }
 
     /// A photo-only step never consumes a pending queue insertion or changes the user's filter.
-    /// Use the in-flight path for rapid key repeats, which can be ahead of the displayed selection.
+    /// Use the in-flight URI for rapid key repeats, which can be ahead of the displayed selection.
     pub(crate) fn photo_step_target(&self, current: &MediaUri, delta: isize) -> Option<StepAction> {
         let dir = delta.signum();
         if dir == 0 {
@@ -1143,13 +1517,14 @@ impl CatalogController {
                 self.photo_filter.matches(uri, &self.store)
             })?;
             return Some(StepAction::OpenMediaUri {
+                replay: None,
                 uri: next.uri.clone(),
                 title: Some(next.title.clone()),
             });
         }
-        if let Some(path) = current.as_local_path() {
-            let photos = &self.cache.photo_paths;
-            let next = match self.photo_index(path) {
+        if current.as_local_path().is_some() || current.is_archive() {
+            let photos = &self.cache.photo_uris;
+            let next = match self.photo_index(current) {
                 Some(pos) if photos.len() > 1 => {
                     (pos as isize + dir).rem_euclid(photos.len() as isize) as usize
                 }
@@ -1157,7 +1532,8 @@ impl CatalogController {
                 None => self.step_from_excluded_photo(current, dir)?,
             };
             return Some(StepAction::OpenMediaUri {
-                uri: MediaUri::Local(photos[next].clone()),
+                replay: None,
+                uri: photos[next].clone(),
                 title: None,
             });
         }
@@ -1178,8 +1554,8 @@ impl CatalogController {
         &self,
         selection: Option<usize>,
         filmstrip_enabled: bool,
-    ) -> Vec<PathBuf> {
-        let len = self.cache.photo_paths.len();
+    ) -> Vec<MediaUri> {
+        let len = self.cache.photo_uris.len();
         let Some(cur) = selection.filter(|&i| filmstrip_enabled && len >= 2 && i < len) else {
             return Vec::new();
         };
@@ -1187,13 +1563,13 @@ impl CatalogController {
         let start = cur.saturating_sub(count / 2).min(len - count);
         let end = start + count;
         let mut prioritized = Vec::with_capacity(count);
-        prioritized.push(self.cache.photo_paths[cur].clone());
+        prioritized.push(self.cache.photo_uris[cur].clone());
         for d in 1..count {
             if cur + d < end {
-                prioritized.push(self.cache.photo_paths[cur + d].clone());
+                prioritized.push(self.cache.photo_uris[cur + d].clone());
             }
             if d <= cur - start {
-                prioritized.push(self.cache.photo_paths[cur - d].clone());
+                prioritized.push(self.cache.photo_uris[cur - d].clone());
             }
         }
         prioritized
@@ -1207,6 +1583,11 @@ impl CatalogController {
                 .and_then(Path::file_name)
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| self.locale.pick("本地目录", "Local Folder").into()),
+            ActiveSource::Archive => self
+                .archive_dir
+                .as_ref()
+                .map(|d| d.display_name())
+                .unwrap_or_else(|| self.locale.pick("压缩包", "Archive").into()),
             ActiveSource::Plugin(ps) => ps.title.clone(),
         }
     }
@@ -1219,13 +1600,15 @@ impl CatalogController {
     ) -> (String, String) {
         if self.is_queue_active(current_uri) {
             let pos = current_uri
-                .and_then(|u| self.queue.position_of(u))
+                .and_then(|u| self.current_queue_index(u))
                 .map_or_else(|| "—".to_string(), |i| (i + 1).to_string());
             return (pos, self.queue.len().to_string());
         }
+        let has_local_or_archive =
+            has_local_current || current_uri.is_some_and(MediaUri::is_archive);
         let standalone_remote = self.cache.current_playable_number.is_none()
-            && !has_local_current
-            && self.active_source.is_local()
+            && !has_local_or_archive
+            && (self.active_source.is_local() || self.active_source.is_archive())
             && self.filter != MediaFilter::FavoritesOnly;
         if standalone_remote {
             if has_any_session_uri {

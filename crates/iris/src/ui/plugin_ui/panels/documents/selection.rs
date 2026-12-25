@@ -294,15 +294,20 @@ pub(super) fn toolbar(
     #[cfg(any(debug_assertions, feature = "devtools"))]
     {
         let probe = d.toolbar.clone();
+        let live_anchor = area.scroll.anchor.clone();
         row = row.child(
             gpui::canvas(
                 move |b, _, _| {
-                    probe.set([
-                        b.origin.x.into(),
-                        b.origin.y.into(),
-                        b.size.width.into(),
-                        b.size.height.into(),
-                    ])
+                    // Only publish bounds if the document paint in this frame
+                    // did not move the anchor out from under this toolbar.
+                    if live_anchor.get() == Some(anchor) {
+                        probe.set([
+                            b.origin.x.into(),
+                            b.origin.y.into(),
+                            b.size.width.into(),
+                            b.size.height.into(),
+                        ]);
+                    }
                 },
                 |_, _, _, _| {},
             )

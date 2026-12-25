@@ -49,6 +49,29 @@ fn plan_native_always_on_top_sync(
     }
 }
 
+/// Returns `(apply_first_pass, defer_until_after_peers)` for a companion window when
+/// its owning player transitions `native_always_on_top`.
+///
+/// When a companion window (e.g. `SettingsWindow`) is currently active (`!player_active`),
+/// it is deferred past inactive peers and the player so toggling Always-on-Top from inside
+/// Settings never buries Settings underneath the player.
+#[inline]
+const fn plan_companion_always_on_top_order(
+    companion_active: bool,
+    player_active: bool,
+) -> (bool, bool) {
+    if companion_active && !player_active {
+        (false, true)
+    } else {
+        (true, false)
+    }
+}
+
+#[inline]
+const fn should_reassert_player_topmost_last(pinned: bool, player_active: bool) -> bool {
+    pinned && player_active
+}
+
 fn reconcile_sidebar_visibility_state(
     visible: bool,
     sidebar_kb_active: &mut bool,
@@ -62,7 +85,8 @@ fn reconcile_sidebar_visibility_state(
 
 impl WindowShell {
     pub(super) fn sync_theme_tokens(&mut self, cx: &mut Context<Self>) {
-        let (theme_id, plugin_theme, scale) = self.app.select_active_theme();
+        let (theme_id, active_plugin_theme, scale) = self.app.select_active_theme_with_identity();
+        let plugin_theme = active_plugin_theme.as_ref().map(|active| &active.spec);
         self.refresh_cached_shell_config();
         // Never let a newly opening secondary window (before plugin replay) or a disconnected
         // 5th+ native-only window clobber sibling windows' active global plugin theme/icons
@@ -77,15 +101,50 @@ impl WindowShell {
         if preserve_peer_plugin_theme {
             return;
         }
-        let _ = crate::assets::set_theme_icon_overrides(plugin_theme.as_ref().map(|p| &p.icons));
-        let tokens = ThemeTokens::resolve_scaled(&theme_id, plugin_theme.as_ref(), scale);
-        let fonts = ThemeFonts::resolve(
+        let mut scoped_ui = None;
+        let mut scoped_mono = None;
+        if let Some(active) = &active_plugin_theme {
+            for (slot, asset_path) in &active.spec.fonts {
+                if let Some(bytes) = self.app.load_plugin_asset(
+                    &active.installation_id,
+                    active.content_digest,
+                    asset_path,
+                ) && let Some(family) = crate::theme::register_scoped_font(
+                    cx,
+                    &active.plugin_id,
+                    active.content_digest,
+                    active.generation,
+                    slot,
+                    &bytes,
+                ) {
+                    match slot.as_str() {
+                        "ui" => scoped_ui = Some(family),
+                        "mono" => scoped_mono = Some(family),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let _ = crate::assets::set_theme_icon_overrides(plugin_theme.map(|p| &p.icons));
+        let tokens = ThemeTokens::resolve_scaled(&theme_id, plugin_theme, scale);
+        // Per-window scoped fonts stay strictly on `WindowShell` so sibling windows
+        // and non-owning views can never observe another window/plugin's `irf-*` family.
+        let window_fonts = ThemeFonts::resolve_with_scoped(
             &self.settings().ui_font,
             &self.settings().mono_font,
-            plugin_theme.as_ref(),
+            plugin_theme,
+            scoped_ui,
+            scoped_mono,
+        );
+        self.window_theme_fonts = window_fonts;
+        self.sync_custom_workbench_fonts(cx);
+        let global_fonts = ThemeFonts::resolve(
+            &self.settings().ui_font,
+            &self.settings().mono_font,
+            plugin_theme,
         );
         cx.set_global(tokens);
-        cx.set_global(fonts);
+        cx.set_global(global_fonts);
     }
 
     /// Sibling windows and local changes use the same chrome and geometry rules.
@@ -108,6 +167,7 @@ impl WindowShell {
         // shell snapshot for the old docked visibility while retaining the window-local floating
         // popup state.
         let sidebar_visible_before = self.app.active_custom_workbench().is_none()
+            && !self.page_open()
             && ((!self.is_fullscreen() && previous.directory_open)
                 || self.overlays.dir_popup.is_open());
         if changes.theme_changed {
@@ -189,10 +249,19 @@ impl WindowShell {
         }
     }
 
+    pub(in crate::ui) fn is_native_always_on_top(&self) -> bool {
+        self.native_always_on_top
+    }
+
     /// Synchronizes OS always-on-top level against `always_on_top_target()` while
     /// respecting macOS fullscreen isolation (never floats an `NSWindow` inside a
-    /// macOS fullscreen Space) and pending startup fullscreen / floating grace.
-    pub(in crate::ui) fn sync_native_always_on_top(&mut self, window: &Window) {
+    /// macOS fullscreen Space) and pending startup fullscreen / floating grace,
+    /// keeping all live companion windows in the same Z-order band.
+    pub(in crate::ui) fn sync_native_always_on_top(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let pending_grace = self.chrome.geometry.is_pending_startup_fullscreen()
             || self.macos_floating_grace_pending;
         if let AlwaysOnTopSyncAction::Apply(pinned) = plan_native_always_on_top_sync(
@@ -204,7 +273,108 @@ impl WindowShell {
         ) {
             self.native_always_on_top = pinned;
             platform::set_always_on_top(window, pinned);
+            self.sync_companion_windows_always_on_top(pinned, window.is_window_active(), cx);
         }
+    }
+
+    /// Synchronizes OS always-on-top level for all live companion windows owned by this
+    /// player (`SettingsWindow`, detached panels, and auxiliary workbench windows) so
+    /// companion windows are never trapped underneath a pinned player window or left
+    /// floating after the player unpins.
+    pub(in crate::ui) fn sync_companion_windows_always_on_top(
+        &self,
+        pinned: bool,
+        player_active: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = self
+            .settings_window
+            .and_then(|h| h.downcast::<super::settings_window::SettingsWindow>());
+        let panels = self.detached_windows(cx);
+        let auxiliaries: Vec<_> = WindowManager::auxiliary_windows_for_parent(self.window_id, cx)
+            .into_iter()
+            .filter_map(|h| h.downcast::<super::workbench_view::AuxiliaryWorkbenchWindow>())
+            .collect();
+        if settings.is_none() && panels.is_empty() && auxiliaries.is_empty() {
+            return;
+        }
+        let player_handle = self.window_handle;
+        cx.defer(move |cx| {
+            let mut active_settings = None;
+            if let Some(h) = settings {
+                let defer_last = h
+                    .update(cx, |view, window, _| {
+                        let (first, defer) = plan_companion_always_on_top_order(
+                            window.is_window_active(),
+                            player_active,
+                        );
+                        if first {
+                            view.apply_always_on_top(window, pinned, true);
+                        }
+                        defer
+                    })
+                    .unwrap_or(false);
+                if defer_last {
+                    active_settings = Some(h);
+                }
+            }
+            let mut active_panel = None;
+            for h in panels {
+                let defer_last = h
+                    .update(cx, |view, window, _| {
+                        let (first, defer) = plan_companion_always_on_top_order(
+                            window.is_window_active(),
+                            player_active,
+                        );
+                        if first {
+                            view.apply_always_on_top(window, pinned, true);
+                        }
+                        defer
+                    })
+                    .unwrap_or(false);
+                if defer_last {
+                    active_panel = Some(h);
+                }
+            }
+            let mut active_aux = None;
+            for h in auxiliaries {
+                let defer_last = h
+                    .update(cx, |view, window, _| {
+                        let (first, defer) = plan_companion_always_on_top_order(
+                            window.is_window_active(),
+                            player_active,
+                        );
+                        if first {
+                            view.apply_always_on_top(window, pinned, true);
+                        }
+                        defer
+                    })
+                    .unwrap_or(false);
+                if defer_last {
+                    active_aux = Some(h);
+                }
+            }
+            if let Some(h) = active_settings {
+                let _ = h.update(cx, |view, window, _| {
+                    view.apply_always_on_top(window, pinned, true);
+                });
+            }
+            if let Some(h) = active_panel {
+                let _ = h.update(cx, |view, window, _| {
+                    view.apply_always_on_top(window, pinned, true);
+                });
+            }
+            if let Some(h) = active_aux {
+                let _ = h.update(cx, |view, window, _| {
+                    view.apply_always_on_top(window, pinned, true);
+                });
+            }
+            if should_reassert_player_topmost_last(pinned, player_active) {
+                let _ = player_handle.update(cx, |_, window, _| {
+                    platform::set_always_on_top(window, true);
+                });
+            }
+        });
     }
 
     /// Applies pure headless [`WorkbenchDomainChanges`] onto GPUI globals, key bindings,
@@ -232,13 +402,13 @@ impl WindowShell {
         }
         if changes.always_on_top_changed.is_some() {
             if let Some(w) = window.as_deref() {
-                self.sync_native_always_on_top(w);
+                self.sync_native_always_on_top(w, cx);
             } else {
                 let window_handle = self.window_handle;
                 cx.spawn(async move |this, cx| {
                     let _ = window_handle.update(cx, |_, window, app| {
-                        let _ = this.update(app, |this, _| {
-                            this.sync_native_always_on_top(window);
+                        let _ = this.update(app, |this, cx| {
+                            this.sync_native_always_on_top(window, cx);
                         });
                     });
                 })
@@ -409,6 +579,16 @@ impl WindowShell {
         self.apply_workbench_changes(wb, window, cx);
     }
 
+    pub(in crate::ui) fn set_music_fit_window_pref(
+        &mut self,
+        enabled: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let wb = self.app.set_music_fit_window(enabled);
+        self.apply_workbench_changes(wb, window, cx);
+    }
+
     /// Both edges invalidate the local preview generation. Only the initiating
     /// window also clears the system's recent documents when entering privacy.
     pub(super) fn apply_privacy_transition(&mut self, was_private: bool, cx: &mut Context<Self>) {
@@ -422,12 +602,11 @@ impl WindowShell {
         self.photo_transfer.clear();
         // Invalidate the pending local open with its decode. Otherwise its
         // prepared item can still commit through mpv and refill cleared history.
-        let playback = self.app.playback_mut();
-        playback.cancel_in_flight_load(false);
-        playback.dismiss_failed_photo();
+        self.app.clear_local_preview_load();
         self.photos.clear_history();
         self.sync_native_photo(cx);
         self.video_preview.clear_caches();
+        self.catalog_ui.playlist_focus = None;
         self.catalog_ui.gallery.reset();
         self.catalog_ui.thumbs.clear();
         self.ensure_filmstrip_thumbnails(cx);
@@ -513,6 +692,7 @@ impl WindowShell {
         self.overlays.focus = Default::default();
         self.trusted_modals.clear_all();
         self.workbench_assets = None;
+        self.window_workbench_fonts = None;
         self.workbench_ui.reset_on_exit();
         self.active_mut().set_hidden_for_workbench(false);
         self.clear_plugin_slider_drag();
@@ -580,6 +760,7 @@ impl WindowShell {
                 .remove_kind(super::workbench_view::TrustedModalKind::SubtitleTransfer);
         }
         self.workbench_assets = None;
+        self.window_workbench_fonts = None;
         self.workbench_ui.reset_on_exit();
         self.active_mut().set_hidden_for_workbench(false);
         self.clear_plugin_slider_drag();
@@ -658,7 +839,7 @@ impl WindowShell {
                         }
                     });
                 }
-                self.sync_custom_workbench_assets();
+                self.sync_custom_workbench_assets(cx);
                 // Window-local shell refresh only: NEVER mutate settings.window_frame
                 // and NEVER call `WindowManager::defer_workbench_sync`.
                 self.refresh_cached_shell_config();
@@ -861,7 +1042,7 @@ impl WindowShell {
         if !self.sidebar_is_visible() {
             self.catalog_ui.sidebar_kb_active = false;
         } else if self.catalog_ui.sidebar_kb_active {
-            self.sync_sidebar_kb_cursor();
+            self.sync_sidebar_kb_cursor(cx);
         }
         self.sync_view_timer(cx);
         self.ensure_filmstrip_thumbnails(cx);
@@ -1143,7 +1324,8 @@ impl WindowShell {
 #[cfg(test)]
 mod tests {
     use super::{
-        AlwaysOnTopSyncAction, plan_native_always_on_top_sync, reconcile_sidebar_visibility_state,
+        AlwaysOnTopSyncAction, plan_companion_always_on_top_order, plan_native_always_on_top_sync,
+        reconcile_sidebar_visibility_state, should_reassert_player_topmost_last,
     };
 
     #[test]
@@ -1185,5 +1367,33 @@ mod tests {
             plan_native_always_on_top_sync(false, false, false, true, true),
             AlwaysOnTopSyncAction::Noop
         );
+    }
+
+    #[test]
+    fn companion_always_on_top_ordering_preserves_whichever_window_is_active() {
+        // Toggling Always-on-Top inside Settings (`companion_active && !player_active`) defers
+        // Settings to the final pass so it stays above the newly pinned player window.
+        assert_eq!(
+            plan_companion_always_on_top_order(true, false),
+            (false, true)
+        );
+        assert_eq!(
+            plan_companion_always_on_top_order(false, false),
+            (true, false)
+        );
+        assert!(!should_reassert_player_topmost_last(true, false));
+
+        // Clicking Pin on the active player (`player_active`) updates companions first and
+        // reasserts the player last so the player remains in front until a companion is clicked.
+        assert_eq!(
+            plan_companion_always_on_top_order(false, true),
+            (true, false)
+        );
+        assert_eq!(
+            plan_companion_always_on_top_order(true, true),
+            (true, false)
+        );
+        assert!(should_reassert_player_topmost_last(true, true));
+        assert!(!should_reassert_player_topmost_last(false, true));
     }
 }

@@ -138,15 +138,23 @@ fn controls_share_global_budget_and_multi_window_media_lifetime_tracks_concurren
     let browser: crate::auth::BrowserOpen = Arc::new(|_, _, _| Err(ErrorCode::Denied));
     for win in [a, b, c, d] {
         control
-            .attach_window(win, gen_a, None, browser.clone())
+            .attach_window(win, gen_a, None, Default::default(), browser.clone())
             .unwrap();
     }
     assert_eq!(
-        control.attach_window(e, gen_a, None, browser.clone()).err(),
+        control
+            .attach_window(e, gen_a, None, Default::default(), browser.clone())
+            .err(),
         Some(ErrorCode::QuotaExceeded)
     );
     let media_a = control.windows[&a].media.clone();
     let media_b = control.windows[&b].media.clone();
+    let candidate = |control: &Control, window| {
+        let generation = control.windows[&window].generation;
+        control.playback_permit(window, generation, true).unwrap();
+        control.windows[&window].next_media.get().unwrap().clone()
+    };
+    let before_seek = candidate(&control, a);
     control
         .advance_window(
             a,
@@ -160,6 +168,8 @@ fn controls_share_global_budget_and_multi_window_media_lifetime_tracks_concurren
         !media_a.is_cancelled(),
         "seeking must not stop the admitted relay"
     );
+    assert!(before_seek.is_cancelled());
+    let admitted = candidate(&control, a);
     control
         .advance_window(
             a,
@@ -170,18 +180,34 @@ fn controls_share_global_budget_and_multi_window_media_lifetime_tracks_concurren
         )
         .unwrap();
     assert!(media_a.is_cancelled());
+    assert!(!admitted.is_cancelled());
+    let skipped = candidate(&control, c);
+    control
+        .advance_window(
+            c,
+            Generation {
+                media: Id(3),
+                ..gen_a
+            },
+        )
+        .unwrap();
+    assert!(skipped.is_cancelled());
     assert!(
         !media_b.is_cancelled(),
         "advancing window A must not cancel window B's media relay"
     );
     control.close_window(a).unwrap();
+    assert!(admitted.is_cancelled());
     assert!(!media_b.is_cancelled());
 
-    control.attach_window(e, gen_a, None, browser).unwrap();
+    control
+        .attach_window(e, gen_a, None, Default::default(), browser)
+        .unwrap();
     let media_e = control.windows[&e].media.clone();
-    assert!(control.playback_permit(b, gen_a).is_ok());
-    assert!(control.playback_permit(e, gen_a).is_ok());
+    assert!(control.playback_permit(b, gen_a, false).is_ok());
+    let pending = candidate(&control, e);
     control.stop();
+    assert!(pending.is_cancelled());
     assert!(media_b.is_cancelled());
     assert!(media_e.is_cancelled());
     wait(|| control.is_quiescent());
@@ -453,13 +479,15 @@ fn attach_window_rollback_on_saturated_actor_allows_clean_retry_with_same_window
     let second = Control::new_window_id().unwrap();
     for _ in 0..9 {
         assert_eq!(
-            control.attach_window(second, gen0, None, browser.clone()),
+            control.attach_window(second, gen0, None, Default::default(), browser.clone()),
             Err(ErrorCode::QuotaExceeded)
         );
     }
     drop(hold);
 
-    control.attach_window(second, gen0, None, browser).unwrap();
+    control
+        .attach_window(second, gen0, None, Default::default(), browser)
+        .unwrap();
 
     control.stop();
     wait(|| control.is_quiescent());

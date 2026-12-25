@@ -173,6 +173,7 @@ impl SessionPort for FakeSession {
     }
 
     fn apply_update<'a>(&mut self, ev: &'a SessionEvent) -> Option<&'a SessionEvent> {
+        self.state.observe_transport(ev);
         match ev {
             SessionEvent::Loaded => {
                 self.loaded = true;
@@ -182,7 +183,7 @@ impl SessionPort for FakeSession {
             SessionEvent::Speed(s) => self.state.speed = *s,
             SessionEvent::Position(t) => self.state.time_pos = *t,
             SessionEvent::Duration(d) => self.state.duration = *d,
-            SessionEvent::CacheDuration(c) => self.state.cache_duration = *c,
+            SessionEvent::CacheEnd(c) => self.state.cache_end = *c,
             SessionEvent::Volume(v) => self.state.volume = *v,
             SessionEvent::Buffering(b) => self.state.buffering = *b,
             SessionEvent::Ended(e) => self.state.ended = *e,
@@ -236,7 +237,7 @@ impl SessionPort for FakeSession {
         self.flushed_deferred += 1;
     }
 
-    fn execute(&mut self, command: Command) -> Result<()> {
+    fn execute(&mut self, command: Command) -> Result<iris_core::player::TransportEffect> {
         if let Some(err) = self.fail_next.take() {
             return Err(anyhow::Error::new(err));
         }
@@ -265,6 +266,9 @@ impl SessionPort for FakeSession {
             }
             Command::SeekRelative(d) => self.commands.push(format!("SeekRelative({d})")),
             Command::SeekAbsolute(s) => self.commands.push(format!("SeekAbsolute({s})")),
+            Command::FrameStep if self.kind != Some(Kind::Video) => {
+                return Ok(iris_core::player::TransportEffect::None);
+            }
             Command::FrameStep => self.commands.push("FrameStep".into()),
             Command::FrameBackStep => self.commands.push("FrameBackStep".into()),
             Command::VolumeBy(d) => {
@@ -432,6 +436,31 @@ impl SessionPort for FakeSession {
                 self.state.audio_channels = *mode;
                 self.commands.push(format!("SetAudioChannels({mode:?})"));
             }
+            Command::SetAudioPassthrough(mode) => {
+                self.state.audio_passthrough = *mode;
+                self.commands.push(format!("SetAudioPassthrough({mode:?})"));
+            }
+            Command::SetAudioNormalizeDownmix(en) => {
+                self.state.audio_normalize_downmix = *en;
+                self.commands
+                    .push(format!("SetAudioNormalizeDownmix({en})"));
+            }
+            Command::SetAudioDownmixLevels {
+                center_db,
+                surround_db,
+                lfe_downmix,
+            } => {
+                self.state.audio_center_mix_db = *center_db;
+                self.state.audio_surround_mix_db = *surround_db;
+                self.state.audio_lfe_downmix = *lfe_downmix;
+                self.commands.push(format!(
+                    "SetAudioDownmixLevels({center_db:.1},{surround_db:.1},{lfe_downmix})"
+                ));
+            }
+            Command::SetAudioGainDb(gain_db) => {
+                self.state.audio_gain_db = *gain_db;
+                self.commands.push(format!("SetAudioGainDb({gain_db:.1})"));
+            }
             Command::SetAudioEqPreset(preset) => {
                 self.state.audio_eq_preset = *preset;
                 self.commands.push(format!("SetAudioEqPreset({preset:?})"));
@@ -453,7 +482,7 @@ impl SessionPort for FakeSession {
             )),
             _ => self.commands.push("Other".into()),
         }
-        Ok(())
+        Ok(command.transport_effect())
     }
 
     fn recover_unloaded_after_gpu_reset(&mut self, _settings: &Settings, zoom: f64, pan: [f64; 2]) {
@@ -960,6 +989,49 @@ fn video_eq_extreme_steps_clamp_and_preserve_other_channels() {
 }
 
 #[test]
+fn paused_video_clock_follows_late_position_and_overflow_resync() {
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+    let seek = episode_tick(
+        &mut ctrl,
+        OnEof::Pause,
+        vec![
+            SessionEvent::Paused(true),
+            SessionEvent::Position(4.2),
+            SessionEvent::Seek,
+        ],
+    );
+    assert!(seek.paused && seek.changes.seeked && seek.clock_changed);
+    assert!(!seek.changes.seek_settled);
+    let landed = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::Position(4.8)]);
+    assert!(landed.paused && !landed.changes.seeked && landed.clock_changed);
+    assert!(landed.changes.seek_settled);
+    assert_eq!(ctrl.view().state().time_pos, 4.8);
+    let recovered = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::QueueOverflow]);
+    assert!(recovered.clock_changed);
+}
+
+#[test]
+fn only_the_last_seek_settles_once_even_in_the_same_second_while_playing() {
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+    let pending = episode_tick(
+        &mut ctrl,
+        OnEof::Pause,
+        vec![
+            SessionEvent::Paused(false),
+            SessionEvent::Seek,
+            SessionEvent::Position(4.8),
+            SessionEvent::Seek,
+        ],
+    );
+    assert!(pending.changes.seeked && !pending.changes.seek_settled);
+    let landed = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::Position(4.2)]);
+    assert!(!landed.paused && !landed.changes.seeked && landed.changes.seek_settled);
+    assert_eq!(ctrl.view().state().time_pos, 4.2);
+    let next = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::Position(4.3)]);
+    assert!(!next.changes.seek_settled);
+}
+
+#[test]
 fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_targets() {
     let t0 = Instant::now();
     let mut session = FakeSession {
@@ -1066,6 +1138,7 @@ fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_tar
         PlaybackDomainChanges {
             media_kind: Some(Kind::Video),
             seeked: true,
+            seek_settled: true,
             ..Default::default()
         }
     );
@@ -2221,6 +2294,15 @@ fn eof_outcome_covers_all_five_modes_scrub_seek_live_duration_guards_and_replay_
     );
     assert_eq!(r_cross_batch.eof_outcome, EofOutcome::SaveAndSettle);
 
+    let mut audio = PlaybackOrchestrator::new(
+        FakeSession {
+            kind: Some(Kind::Audio),
+            ..Default::default()
+        },
+        t0,
+    );
+    assert!(audio.frame_step(true).osd.is_none());
+    assert!(!audio.eof_advance_guard.is_active());
     let mut step_ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
     let _ = step_ctrl.frame_step(true);
     // An in-flight Position tick before mpv applies FrameStep must not disarm the guard.
@@ -3111,6 +3193,48 @@ fn on_media_open_failed_symmetrically_clears_playback_claim_state() {
 }
 
 #[test]
+fn explicit_media_keys_never_toggle_a_backend_that_already_reached_the_target() {
+    let mut ctrl = PlaybackOrchestrator::new(
+        FakeSession {
+            kind: Some(Kind::Audio),
+            loaded: true,
+            ..Default::default()
+        },
+        Instant::now(),
+    );
+    ctrl.handle_media_key(MediaKeyInput::Pause);
+    ctrl.handle_media_key(MediaKeyInput::Play);
+    assert_eq!(
+        ctrl.session().commands,
+        ["SetPaused(true)", "SetPaused(false)"]
+    );
+}
+
+#[test]
+fn temporary_unpause_for_one_frame_neither_claims_playback_nor_inverts_play() {
+    for key in [MediaKeyInput::Play, MediaKeyInput::Toggle] {
+        let mut session = FakeSession {
+            kind: Some(Kind::Video),
+            loaded: true,
+            ..Default::default()
+        };
+        session.state.paused = false;
+        session.state.seek_status = iris_core::player::SeekStatus::AwaitingFramePause;
+        let mut ctrl = PlaybackOrchestrator::new(session, Instant::now());
+        assert!(!ctrl.is_actively_playing());
+        assert!(!ctrl.holds_active_playback_claim());
+        assert!(!ctrl.yield_playback(false));
+        assert!(matches!(
+            ctrl.handle_media_key(key),
+            MediaKeyOutcome::Executed {
+                claimed_playback: true
+            }
+        ));
+        assert_eq!(ctrl.session().commands, ["SetPaused(false)"]);
+    }
+}
+
+#[test]
 fn canonical_effectively_paused_matches_across_toggle_media_key_and_plugin_toggle() {
     let now = Instant::now();
     let mut session = FakeSession {
@@ -3129,12 +3253,10 @@ fn canonical_effectively_paused_matches_across_toggle_media_key_and_plugin_toggl
     );
     ctrl.session_mut().state.ended = true;
 
-    // Under `UnpausePending` with `ended = true`, canonical `is_effectively_paused(true, true)`
-    // is `true` across `reconcile_plugin_toggle`, `toggle_pause`, and `handle_media_key`.
-    assert!(ctrl.reconcile_plugin_toggle(true, true));
-    assert_eq!(
-        ctrl.playback_claim_state(),
-        PlaybackClaimState::UnpausePending
+    // The same predicate drives plugin toggles, handoff and the media keys.
+    assert!(
+        ctrl.playback_claim_state()
+            .is_effectively_paused(ctrl.session().state())
     );
 
     ctrl.session_mut().commands.clear();
@@ -3217,23 +3339,18 @@ fn yield_on_in_flight_load_survives_old_video_paused_ack_pre_loaded_pause_and_ex
             awaiting_pause_ack: false,
         }
     );
-    // Case 3: `note_explicit_pause_sent` also preserves `load_generation`.
-    ctrl.note_explicit_pause_sent(true);
-    assert_eq!(
-        ctrl.playback_claim_state(),
-        PlaybackClaimState::Yielded {
-            load_generation: Some(committed_gen),
-            awaiting_pause_ack: true,
-        }
-    );
-    ctrl.note_explicit_pause_sent(false);
-    assert_eq!(
-        ctrl.playback_claim_state(),
-        PlaybackClaimState::Yielded {
-            load_generation: Some(committed_gen),
-            awaiting_pause_ack: true,
-        }
-    );
+    // A repeated pause while the new load is yielded preserves its generation.
+    ctrl.session_mut().state.paused = false;
+    for _ in 0..2 {
+        assert!(!ctrl.playback_claim.record_pause_intent(&ctrl.session, true));
+        assert_eq!(
+            ctrl.playback_claim_state(),
+            PlaybackClaimState::Yielded {
+                load_generation: Some(committed_gen),
+                awaiting_pause_ack: true,
+            }
+        );
+    }
     // Simulate a late unpaused Loaded event -> still suppressed by preserved `load_generation`!
     ctrl.session_mut().state.paused = false;
     let loaded = ctrl.process_session_updates(
@@ -3426,7 +3543,7 @@ fn event_driven_progress_flush_triggers_on_pause_and_settled_seek_only() {
         let report = ctrl.process_session_updates(
             vec![
                 SessionEvent::Position(step as f64),
-                SessionEvent::CacheDuration(18.0),
+                SessionEvent::CacheEnd(Some(step as f64 + 18.0)),
             ],
             false,
             false,
@@ -3603,6 +3720,8 @@ fn event_driven_progress_flush_triggers_on_pause_and_settled_seek_only() {
         OnEof::Pause,
         t0 + Duration::from_secs(75),
     );
+    // Mirror PlayerMachine::begin_load replacing the media before the app callback.
+    ctrl.session_mut().state.reset_transport();
     ctrl.on_media_open_succeeded(PhotoDefault::Fit);
     assert!(
         !ctrl
@@ -4474,4 +4593,129 @@ fn concurrent_conflicts_are_isolated_and_superseded_callbacks_are_inert() {
         assert_eq!(ctrl.ownership().preferred_owner(key), Some(&b));
         assert_eq!(ctrl.pending_automation_id(key), None);
     }
+}
+
+#[test]
+fn audio_channel_expansion_passthrough_downmix_and_gain_actions_emit_commands_and_osd() {
+    use iris_core::settings::AudioPassthroughMode;
+
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+    ctrl.set_locale(UiLocale::En);
+
+    let out_51 = ctrl.set_audio_channels(AudioChannelsMode::Surround51);
+    assert!(out_51.error.is_none());
+    assert_eq!(out_51.osd.as_deref(), Some("Channels · 5.1"));
+
+    let out_71 = ctrl.set_audio_channels(AudioChannelsMode::Surround71);
+    assert!(out_71.error.is_none());
+    assert_eq!(out_71.osd.as_deref(), Some("Channels · 7.1"));
+
+    let out_pt = ctrl.set_audio_passthrough(AudioPassthroughMode::Ac3Dts);
+    assert!(out_pt.error.is_none());
+    assert_eq!(out_pt.osd.as_deref(), Some("Passthrough · AC-3 / DTS"));
+
+    let out_norm = ctrl.set_audio_normalize_downmix(true);
+    assert!(out_norm.error.is_none());
+    assert_eq!(out_norm.osd.as_deref(), Some("Normalize Downmix · On"));
+
+    let out_swr = ctrl.set_audio_downmix_levels(2.5, -1.5, true, Some("Center · +2.5 dB".into()));
+    assert!(out_swr.error.is_none());
+    assert_eq!(out_swr.osd.as_deref(), Some("Center · +2.5 dB"));
+
+    let out_gain = ctrl.set_audio_gain_db(3.0);
+    assert!(out_gain.error.is_none());
+    assert_eq!(out_gain.osd.as_deref(), Some("Audio Gain · +3.0 dB"));
+
+    let out_gain_zero = ctrl.set_audio_gain_db(f64::NAN);
+    assert!(out_gain_zero.error.is_none());
+    assert_eq!(out_gain_zero.osd.as_deref(), Some("Audio Gain · 0.0 dB"));
+
+    assert_eq!(
+        ctrl.session().commands,
+        vec![
+            "SetAudioChannels(Surround51)",
+            "SetAudioChannels(Surround71)",
+            "SetAudioPassthrough(Ac3Dts)",
+            "SetAudioNormalizeDownmix(true)",
+            "SetAudioDownmixLevels(2.5,-1.5,true)",
+            "SetAudioGainDb(3.0)",
+            "SetAudioGainDb(0.0)",
+        ]
+    );
+}
+
+#[test]
+fn cache_end_report_uses_absolute_demuxer_endpoint_without_position_jitter() {
+    let t0 = Instant::now();
+    let mut sess = FakeSession {
+        local_path: Some(PathBuf::from("/tmp/movie.mkv")),
+        ..Default::default()
+    };
+    sess.state.duration = 120.0;
+    let mut ctrl = PlaybackOrchestrator::new(sess, t0);
+
+    let r0 = ctrl.process_session_updates(
+        vec![
+            SessionEvent::Position(10.0),
+            SessionEvent::CacheEnd(Some(30.0)),
+        ],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0,
+    );
+    assert!(r0.cache_duration_changed);
+    assert_eq!(r0.cache_end, Some(30.0));
+
+    // Subsequent `Position` ticks without a new `CacheEnd` must keep `cache_end`
+    // pinned at 30.0 rather than oscillating via `time_pos + cache_duration`.
+    for pos in [10.1, 10.5, 11.2, 15.0] {
+        let r = ctrl.process_session_updates(
+            vec![SessionEvent::Position(pos)],
+            false,
+            false,
+            false,
+            OnEof::Pause,
+            t0 + Duration::from_millis((pos * 100.0) as u64),
+        );
+        assert!(!r.cache_duration_changed);
+        assert_eq!(r.cache_end, Some(30.0));
+    }
+
+    // `CacheEnd(None)` and `CacheEnd(Some(0.0))` clear the buffered bar cleanly.
+    let cleared = ctrl.process_session_updates(
+        vec![SessionEvent::CacheEnd(None)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(2),
+    );
+    assert!(cleared.cache_duration_changed);
+    assert_eq!(cleared.cache_end, None);
+
+    let zeroed = ctrl.process_session_updates(
+        vec![SessionEvent::CacheEnd(Some(0.0))],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(3),
+    );
+    assert!(zeroed.cache_duration_changed);
+    assert_eq!(zeroed.cache_end, None);
+
+    // Live streams suppress `cache_end` even when mpv reports `demuxer-cache-time`.
+    ctrl.session_mut().state.is_live = true;
+    let live = ctrl.process_session_updates(
+        vec![SessionEvent::CacheEnd(Some(45.0))],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(4),
+    );
+    assert!(live.cache_duration_changed);
+    assert_eq!(live.cache_end, None);
 }

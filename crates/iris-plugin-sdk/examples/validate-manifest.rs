@@ -24,10 +24,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use iris_plugin_sdk::api::{
-    ApiCompatibility, EXPANDED_LIMIT, LOCALE_JSON_LIMIT, LocaleCatalog, PLUGIN_API_VERSION,
-    VIEW_JSON_LIMIT, WASM_LIMIT, WorkbenchDiagnostic, WorkbenchValidationContext, WorkbenchViewDoc,
-    check_api_compatibility, is_reserved_official_id, is_safe_asset_path, v2::Manifest,
-    validate_safe_svg,
+    ApiCompatibility, EXPANDED_LIMIT, LOCALE_JSON_LIMIT, LocaleCatalog, MAX_FONT_BYTES,
+    PLUGIN_API_VERSION, VIEW_JSON_LIMIT, WASM_LIMIT, WorkbenchDiagnostic,
+    WorkbenchValidationContext, WorkbenchViewDoc, check_api_compatibility, is_reserved_official_id,
+    is_safe_asset_path, is_safe_font_asset_path, v2::Manifest, validate_safe_svg,
+    validate_sfnt_font,
 };
 use serde_json::{Value, json};
 
@@ -101,6 +102,59 @@ impl Validator<'_> {
                     );
                 }
             }
+        }
+    }
+
+    fn check_font_asset(&mut self, owner_file: &str, slot: &str, field: &str, path: &str) {
+        if !is_safe_font_asset_path(path) {
+            self.report.push(
+                owner_file,
+                Some(slot.to_owned()),
+                field,
+                "unsafe_font_asset",
+                format!("`{path}` is not a safe assets/*.ttf or assets/*.otf path"),
+                "reference a raw TTF/OTF font under assets/ without `..`, backslashes, or reserved names",
+            );
+            return;
+        }
+        match read_package_file(self.root, path, MAX_FONT_BYTES as u64) {
+            Err(ReadFileError::TooLarge(reason)) => self.report.push(
+                path,
+                Some(slot.to_owned()),
+                field,
+                "too_large",
+                reason,
+                "keep each bundled TTF/OTF font within 4 MiB",
+            ),
+            Err(ReadFileError::Other(reason)) => self.report.push(
+                owner_file,
+                Some(slot.to_owned()),
+                field,
+                "missing_font_asset",
+                reason,
+                "package the font file at exactly this path",
+            ),
+            Ok(bytes) => {
+                if let Err(reason) = validate_sfnt_font(&bytes) {
+                    self.report.push(
+                        path,
+                        Some(slot.to_owned()),
+                        field,
+                        "invalid_font_asset",
+                        reason,
+                        "bundle a single-face TrueType (.ttf) or OpenType CFF (.otf) font with valid table checksums and no TTC/WOFF/SVG tables",
+                    );
+                }
+            }
+        }
+    }
+
+    fn validate_theme_fonts(&mut self, manifest: &Manifest) {
+        let Some(theme) = &manifest.theme else {
+            return;
+        };
+        for (slot, path) in &theme.fonts {
+            self.check_font_asset("plugin.json", slot, "theme.fonts", path);
         }
     }
 
@@ -238,6 +292,9 @@ impl Validator<'_> {
                 "workbench.icons",
                 path,
             );
+        }
+        for (slot, path) in &workbench.fonts {
+            self.check_font_asset("plugin.json", slot, "workbench.fonts", path);
         }
         let base = WorkbenchValidationContext {
             role: iris_plugin_sdk::api::WorkbenchRole::Main,
@@ -462,6 +519,7 @@ fn validate_dir(root: &Path, allow_official: bool) -> Value {
         components: Default::default(),
         scope: ScopeUnion::default(),
     };
+    validator.validate_theme_fonts(&manifest);
     validator.validate_locales(&manifest);
     validator.validate_workbench(&manifest);
     validator.validate_component_slots(&manifest);

@@ -6,7 +6,9 @@ use iris_api::v2::{Capability, ErrorCode};
 pub use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::ownership::{AutomationOwner, ControlledStateKey};
 use iris_core::player::{AspectMode, PlayerActionError, Track};
-use iris_core::settings::{AudioChannelsMode, AudioEqPreset, DeinterlaceMode, VideoEqProfile};
+use iris_core::settings::{
+    AudioChannelsMode, AudioEqPreset, AudioPassthroughMode, DeinterlaceMode, VideoEqProfile,
+};
 use iris_plugin_host::PluginStatus;
 
 /// Fallback display title when a plugin item has no title.
@@ -189,12 +191,23 @@ pub const fn deinterlace_label(locale: UiLocale, mode: DeinterlaceMode) -> &'sta
     }
 }
 
-/// Localized label for an audio channel downmix mode.
+/// Localized label for an audio channel layout / downmix mode.
 pub const fn audio_channels_label(locale: UiLocale, mode: AudioChannelsMode) -> &'static str {
     match mode {
         AudioChannelsMode::AutoSafe => locale.pick("自动", "Auto"),
         AudioChannelsMode::Stereo => locale.pick("立体声", "Stereo"),
         AudioChannelsMode::Mono => locale.pick("单声道", "Mono"),
+        AudioChannelsMode::Surround51 => "5.1",
+        AudioChannelsMode::Surround71 => "7.1",
+    }
+}
+
+/// Localized label for a Dolby / DTS bitstream passthrough mode.
+pub const fn audio_passthrough_label(locale: UiLocale, mode: AudioPassthroughMode) -> &'static str {
+    match mode {
+        AudioPassthroughMode::Off => locale.pick("关闭 (PCM)", "Off (PCM)"),
+        AudioPassthroughMode::Ac3Dts => "AC-3 / DTS",
+        AudioPassthroughMode::All => locale.pick("全部 (Dolby / DTS)", "All (Dolby / DTS)"),
     }
 }
 
@@ -328,12 +341,15 @@ mod tests {
     use iris_api::v2::ErrorCode;
     use iris_core::locale::UiLocale;
     use iris_core::player::{AspectMode, PlayerActionError, Track, TrackKind};
-    use iris_core::settings::{AudioChannelsMode, AudioEqPreset, DeinterlaceMode, VideoEqProfile};
+    use iris_core::settings::{
+        AudioChannelsMode, AudioEqPreset, AudioPassthroughMode, DeinterlaceMode, VideoEqProfile,
+    };
 
     use super::{
         aspect_label, audio_channels_label, audio_eq_preset_label, audio_kind_label,
-        default_plugin_media_title, deinterlace_label, error_code_label, hwdec_badge,
-        player_action_error_label, theme_select_error_label, track_label, video_eq_profile_label,
+        audio_passthrough_label, default_plugin_media_title, deinterlace_label, error_code_label,
+        hwdec_badge, player_action_error_label, theme_select_error_label, track_label,
+        video_eq_profile_label,
     };
 
     #[test]
@@ -418,6 +434,24 @@ mod tests {
                 audio_channels_label(UiLocale::En, m)
             );
         }
+        assert_eq!(
+            audio_channels_label(UiLocale::En, AudioChannelsMode::Surround51),
+            "5.1"
+        );
+        assert_eq!(
+            audio_channels_label(UiLocale::En, AudioChannelsMode::Surround71),
+            "7.1"
+        );
+        for m in [AudioPassthroughMode::Off, AudioPassthroughMode::All] {
+            assert_ne!(
+                audio_passthrough_label(UiLocale::ZhHans, m),
+                audio_passthrough_label(UiLocale::En, m)
+            );
+        }
+        assert_eq!(
+            audio_passthrough_label(UiLocale::En, AudioPassthroughMode::Ac3Dts),
+            "AC-3 / DTS"
+        );
         for p in AudioEqPreset::ALL {
             assert_ne!(
                 audio_eq_preset_label(UiLocale::ZhHans, p),
@@ -567,6 +601,14 @@ mod tests {
         for profile in VideoEqProfile::ALL {
             let en = video_eq_profile_label(UiLocale::En, profile);
             assert!(!en.is_empty() && !contains_cjk(en), "{profile:?}: {en}");
+        }
+        for mode in AudioChannelsMode::ALL {
+            let en = audio_channels_label(UiLocale::En, mode);
+            assert!(!en.is_empty() && !contains_cjk(en), "{mode:?}: {en}");
+        }
+        for mode in AudioPassthroughMode::ALL {
+            let en = audio_passthrough_label(UiLocale::En, mode);
+            assert!(!en.is_empty() && !contains_cjk(en), "{mode:?}: {en}");
         }
         for preset in AudioEqPreset::ALL {
             let en = audio_eq_preset_label(UiLocale::En, preset);

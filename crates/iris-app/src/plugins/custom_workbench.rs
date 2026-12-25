@@ -22,7 +22,7 @@ use iris_core::player::format_time;
 use iris_core::settings::WindowFrame;
 use iris_plugin_host::{PluginInfo, ValidatedWorkbenchBundle};
 
-use super::catalog_visits::CatalogEntryKey;
+use super::catalog_visits::{CatalogEntryKey, CatalogEntryTarget};
 use crate::state_util::{MAX_NAVIGATION_HISTORY_DEPTH, NavigationHistory};
 
 /// Maximum open auxiliary tool/inspector windows allowed for one custom workbench window.
@@ -1104,8 +1104,8 @@ pub struct ButtonMeaning {
     pub node_id: String,
     pub action: ViewAction,
     pub target: Option<String>,
-    /// Semantic polarity/item identity at press time (e.g. `"play"` vs `"pause"`,
-    /// or `"inst:src:entry"`). If this flips before release, execution is cancelled.
+    pub entry: Option<CatalogEntryTarget>,
+    /// Semantic polarity or revision at press time. A change cancels release.
     pub semantic_token: String,
 }
 
@@ -1420,6 +1420,7 @@ mod tests {
             default_locale: Some("en".into()),
             icon_svgs: BTreeMap::new(),
             decor_svgs: BTreeMap::new(),
+            font_assets: BTreeMap::new(),
             component_scopes: Default::default(),
             component_slot_views: BTreeMap::new(),
         }
@@ -1455,6 +1456,8 @@ mod tests {
                     initial_size: Some([360, 220]),
                 }),
                 icons: BTreeMap::new(),
+                fonts: BTreeMap::new(),
+                direction: None,
                 auxiliary: Vec::new(),
             }),
             locales: None,
@@ -1815,6 +1818,7 @@ mod tests {
             node_id: "play-btn".into(),
             action: ViewAction::TogglePlayback,
             target: None,
+            entry: None,
             semantic_token: "play".into(),
         };
         let pause_meaning = ButtonMeaning {
@@ -1841,6 +1845,41 @@ mod tests {
             btn.release(&play_meaning, false),
             ButtonReleaseOutcome::CancelledPointerOutside
         );
+    }
+
+    #[test]
+    fn queue_next_release_requires_the_pressed_occurrence_and_current_revisions() {
+        let mut button = WorkbenchButtonState::default();
+        let meaning = |visit_id, page_generation, row: &str, revision: &str| ButtonMeaning {
+            node_id: "add".into(),
+            action: ViewAction::QueueNext,
+            target: None,
+            entry: Some(CatalogEntryTarget {
+                visit_id,
+                page_generation,
+                key: CatalogEntryKey::new("installation", "album", row),
+            }),
+            semantic_token: revision.into(),
+        };
+        let a = meaning(1, 1, "A", "queue:1");
+        for changed in [
+            meaning(1, 1, "B", "queue:1"),
+            meaning(2, 1, "A", "queue:1"),
+            meaning(1, 2, "A", "queue:1"),
+            meaning(1, 1, "A", "queue:2"),
+        ] {
+            button.press(a.clone());
+            assert_eq!(
+                button.release(&changed, true),
+                ButtonReleaseOutcome::CancelledMeaningChanged
+            );
+        }
+        button.press(a.clone());
+        assert_eq!(
+            button.release(&a, true),
+            ButtonReleaseOutcome::Execute(a.clone())
+        );
+        assert_eq!(button.release(&a, true), ButtonReleaseOutcome::Idle);
     }
 
     #[test]
@@ -1874,6 +1913,8 @@ mod tests {
                 view: "assets/main.json".into(),
                 window: None,
                 icons: BTreeMap::new(),
+                fonts: BTreeMap::new(),
+                direction: None,
                 auxiliary: aux_specs,
             },
             bundle: Arc::new(bundle),
@@ -2189,6 +2230,8 @@ mod tests {
                 view: "assets/main.json".into(),
                 window: None,
                 icons: BTreeMap::new(),
+                fonts: BTreeMap::new(),
+                direction: None,
                 auxiliary: Vec::new(),
             },
             bundle: Arc::new(dummy_bundle_with_locales()),
@@ -2262,6 +2305,7 @@ mod tests {
                 node_id: "play".into(),
                 action: ViewAction::TogglePlayback,
                 target: None,
+                entry: None,
                 semantic_token: "play".into(),
             });
             assert!(wb.cancel_interactions(reason));

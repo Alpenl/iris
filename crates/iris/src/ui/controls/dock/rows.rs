@@ -294,7 +294,7 @@ fn build_photo_tokens(
         step_button(model, "prev", -1, t, cx).into_any_element(),
     ));
     let (pos_str, total_str, counter_tip) = if let Some(index) = m.app.selected_photo_index() {
-        let photo_total = m.catalog().photo_paths().len();
+        let photo_total = m.catalog().photo_uris().len();
         let photo_pos = index + 1;
         let playable_total = m.catalog().playable_count();
         let tip_text = (playable_total > photo_total).then(|| match loc {
@@ -314,17 +314,12 @@ fn build_photo_tokens(
             session.current().is_some(),
             session.current_uri().is_some(),
         );
-        let tip = m
-            .catalog()
-            .is_queue_active(cur_uri.as_ref())
-            .then(|| match loc {
-                iris_core::locale::UiLocale::ZhHans => {
-                    format!("队列位置 {p} / {tot} · 切图时跳过其他媒体")
-                }
-                iris_core::locale::UiLocale::En => {
-                    format!("Queue position {p} / {tot} · Photo navigation skips other media")
-                }
-            });
+        let tip = queue_photo_counter_tooltip(
+            m.catalog().is_queue_active(cur_uri.as_ref()),
+            &p,
+            &tot,
+            loc,
+        );
         (p, tot, tip)
     };
     let filtering = m.catalog().photo_filter().active();
@@ -560,4 +555,39 @@ fn build_photo_tokens(
         ));
     }
     toks
+}
+
+fn queue_photo_counter_tooltip(
+    queue_active: bool,
+    pos: &str,
+    total: &str,
+    loc: iris_core::locale::UiLocale,
+) -> Option<String> {
+    queue_active.then(|| match loc {
+        iris_core::locale::UiLocale::ZhHans => format!("队列位置 {pos} / {total}"),
+        iris_core::locale::UiLocale::En => format!("Queue position {pos} / {total}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use iris_core::locale::UiLocale;
+
+    use super::queue_photo_counter_tooltip;
+
+    #[test]
+    fn queue_photo_counter_tooltip_reflects_queue_position_without_skip_claim() {
+        assert_eq!(
+            queue_photo_counter_tooltip(false, "5", "6", UiLocale::ZhHans),
+            None
+        );
+        assert_eq!(
+            queue_photo_counter_tooltip(true, "5", "6", UiLocale::ZhHans).as_deref(),
+            Some("队列位置 5 / 6")
+        );
+        assert_eq!(
+            queue_photo_counter_tooltip(true, "5", "6", UiLocale::En).as_deref(),
+            Some("Queue position 5 / 6")
+        );
+    }
 }

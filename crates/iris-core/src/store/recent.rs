@@ -13,7 +13,9 @@ use crate::media_uri::MediaUri;
 
 use super::{
     ExtraColumns, MAX_RECORD_KEY, RowStatus, Store, TsvReadOutcome, canonical_hex_matches,
-    decode_any_media_uri, push_hex, read_tsv, tsv::decode_hex_bytes, valid_extra_tail,
+    decode_any_media_uri, push_hex, read_tsv,
+    tsv::{decode_hex_bytes, read_tsv_reader},
+    valid_extra_tail,
 };
 
 pub(super) const MAX_RECENT: usize = 20;
@@ -58,67 +60,87 @@ fn decode_hex_utf8(hex_text: &str, max_bytes: usize) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+fn parse_recent_line(
+    line: &str,
+    out: &mut Vec<MediaUri>,
+    titles: &mut BTreeMap<String, String>,
+    extras: &mut ExtraColumns,
+) -> RowStatus {
+    let mut fields = line.splitn(3, '\t');
+    let (Some(raw_uri), opt_title, extra) = (fields.next(), fields.next(), fields.next()) else {
+        return RowStatus::Corrupt;
+    };
+    let raw_uri = raw_uri.trim();
+    let Some(uri) = decode_any_media_uri(raw_uri) else {
+        return RowStatus::Corrupt;
+    };
+    let key = uri.to_uri_string();
+    if key.is_empty() || key.len() > MAX_RECORD_KEY {
+        return RowStatus::Corrupt;
+    }
+    if uri.has_forbidden_non_local_char() {
+        return RowStatus::Corrupt;
+    }
+    if !uri.may_share_identity() {
+        return RowStatus::NeedsRewrite;
+    }
+    // Validate the whole public row before deduplication or truncation can
+    // authorize a rewrite. A rejected row must not change the first row.
+    if extra.is_some_and(|tail| !valid_extra_tail(tail)) {
+        return RowStatus::Corrupt;
+    }
+    let mut needs_rewrite = !canonical_hex_matches(raw_uri, &key);
+    let title = match opt_title.map(str::trim) {
+        None => None,
+        Some("") if extra.is_some() => None,
+        Some(raw_title) => {
+            let Some(decoded) = decode_hex_utf8(raw_title, MAX_RECENT_TITLE_BYTES)
+                .and_then(|s| sanitize_recent_title(&s))
+            else {
+                return RowStatus::Corrupt;
+            };
+            needs_rewrite |= !canonical_hex_matches(raw_title, &decoded);
+            Some(decoded)
+        }
+    };
+    if out.len() >= MAX_RECENT || out.contains(&uri) {
+        return RowStatus::NeedsRewrite;
+    }
+    if let Some(tail) = extra {
+        extras.insert(key.clone(), tail.to_owned());
+    }
+    if let Some(title) = title {
+        titles.insert(key, title);
+    }
+    out.push(uri);
+    if needs_rewrite {
+        RowStatus::NeedsRewrite
+    } else {
+        RowStatus::Ok
+    }
+}
+
 pub(super) fn read_recent(
     path: &Path,
     out: &mut Vec<MediaUri>,
     titles: &mut BTreeMap<String, String>,
     extras: &mut ExtraColumns,
 ) -> io::Result<TsvReadOutcome> {
-    read_tsv(path, |line| {
-        let mut fields = line.splitn(3, '\t');
-        let (Some(raw_uri), opt_title, extra) = (fields.next(), fields.next(), fields.next())
-        else {
-            return RowStatus::Corrupt;
-        };
-        let raw_uri = raw_uri.trim();
-        let Some(uri) = decode_any_media_uri(raw_uri) else {
-            return RowStatus::Corrupt;
-        };
-        let key = uri.to_uri_string();
-        if key.is_empty() || key.len() > MAX_RECORD_KEY {
-            return RowStatus::Corrupt;
-        }
-        if uri.has_forbidden_non_local_char() {
-            return RowStatus::Corrupt;
-        }
-        if !uri.may_share_identity() {
-            return RowStatus::NeedsRewrite;
-        }
-        // Validate the whole public row before deduplication or truncation can
-        // authorize a rewrite. A rejected row must not change the first row.
-        if extra.is_some_and(|tail| !valid_extra_tail(tail)) {
-            return RowStatus::Corrupt;
-        }
-        let mut needs_rewrite = !canonical_hex_matches(raw_uri, &key);
-        let title = match opt_title.map(str::trim) {
-            None => None,
-            Some("") if extra.is_some() => None,
-            Some(raw_title) => {
-                let Some(decoded) = decode_hex_utf8(raw_title, MAX_RECENT_TITLE_BYTES)
-                    .and_then(|s| sanitize_recent_title(&s))
-                else {
-                    return RowStatus::Corrupt;
-                };
-                needs_rewrite |= !canonical_hex_matches(raw_title, &decoded);
-                Some(decoded)
-            }
-        };
-        if out.len() >= MAX_RECENT || out.contains(&uri) {
-            return RowStatus::NeedsRewrite;
-        }
-        if let Some(tail) = extra {
-            extras.insert(key.clone(), tail.to_owned());
-        }
-        if let Some(title) = title {
-            titles.insert(key, title);
-        }
-        out.push(uri);
-        if needs_rewrite {
-            RowStatus::NeedsRewrite
-        } else {
-            RowStatus::Ok
-        }
+    read_tsv(path, |line| parse_recent_line(line, out, titles, extras))
+}
+
+pub(super) fn validate_recent_bytes(bytes: &[u8]) -> Result<(), String> {
+    let mut out = Vec::new();
+    let mut titles = BTreeMap::new();
+    let mut extras = ExtraColumns::new();
+    let outcome = read_tsv_reader(io::Cursor::new(bytes), |line| {
+        parse_recent_line(line, &mut out, &mut titles, &mut extras)
     })
+    .map_err(|e| e.to_string())?;
+    if outcome.corrupt {
+        return Err("corrupt recent.tsv row".into());
+    }
+    Ok(())
 }
 
 pub(super) fn write_recent(

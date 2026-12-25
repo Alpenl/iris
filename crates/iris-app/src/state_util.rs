@@ -35,10 +35,6 @@ impl<T> SingleFlightSlot<T> {
         self.active.is_some()
     }
 
-    pub(crate) fn active(&self) -> Option<&T> {
-        self.active.as_ref()
-    }
-
     /// Bumps the generation and clears any active job, returning the new generation.
     pub(crate) fn invalidate(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1);
@@ -76,20 +72,6 @@ impl<T> SingleFlightSlot<T> {
         pred: impl FnOnce(&T) -> bool,
     ) -> Option<T> {
         if self.generation == generation && self.active.as_ref().is_some_and(pred) {
-            self.active.take()
-        } else {
-            None
-        }
-    }
-
-    /// Clears the active job without bumping the generation.
-    pub(crate) fn clear_active(&mut self) -> Option<T> {
-        self.active.take()
-    }
-
-    /// Clears the active job if `pred` holds, without bumping the generation.
-    pub(crate) fn clear_if(&mut self, pred: impl FnOnce(&T) -> bool) -> Option<T> {
-        if self.active.as_ref().is_some_and(pred) {
             self.active.take()
         } else {
             None
@@ -439,12 +421,12 @@ mod tests {
 
         let g1 = slot.start("a");
         assert_eq!(slot.generation(), g1);
-        assert_eq!(slot.active(), Some(&"a"));
+        assert_eq!(slot.active.as_ref(), Some(&"a"));
 
         let g2 = slot.start("b");
         assert_ne!(g1, g2);
         assert_eq!(slot.finish_if(g1, |_| true), None);
-        assert_eq!(slot.active(), Some(&"b"));
+        assert_eq!(slot.active.as_ref(), Some(&"b"));
 
         assert_eq!(slot.finish_if(g2, |v| *v == "wrong"), None);
         assert_eq!(slot.finish_if(g2, |v| *v == "b"), Some("b"));

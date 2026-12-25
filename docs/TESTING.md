@@ -2,9 +2,11 @@
 
 ## 学习笔记与语音端点
 
-按[学习笔记指南](PLUGIN_STUDY.md)构建本地 devtools 宿主和 Wasm 示例，运行 `python3 -B scripts/test-study-window.py`。在 macOS 上可用 `uv run --no-project --with pocketsphinx python -B scripts/test-study-window.py --recognize` 验证真实英文识别。可加 `--output` 指定截图目录。两种模式均使用合成素材和临时配置，需空闲的回环端口 8178。
+按[学习笔记指南](PLUGIN_STUDY.md)构建本地 devtools 宿主和 Wasm 示例，运行 `python3 -B scripts/test-study-window.py`。在 macOS 上可用 `uv run --no-project --with pocketsphinx python -B scripts/test-study-window.py --recognize` 验证真实英文识别。可加 `--output` 指定截图目录，加 `--page-only` 只检查大界面。两种模式均使用合成素材和临时配置，需空闲的回环端口 8178。
 
-macOS 实窗覆盖前后逐帧、JPEG 附件、SRT 摘录、Markdown 预览与时间回跳、拒绝授权零请求、确认发送、手动插入、提交与重开、跟播及跳转取消。本地 PocketSphinx 模式用英语语音验证识别链路，固定响应模式另测摘要展示和插入。未验证线上模型、中文识别准确率、Windows 与分数 DPI。
+macOS 实窗覆盖前后逐帧、JPEG 附件、SRT 摘录、Markdown 预览与时间回跳、拒绝授权零请求、确认发送、手动插入、提交与重开、跟播及跳转取消。本地 PocketSphinx 模式用英语语音验证识别链路，固定响应模式另测摘要展示和插入。2026-12-25 已在 Windows 11 Build 26300（`3840×2160 @ 175% DPI`）补跑固定响应模式并修复 175% 分数 DPI 图像题注 `clamp` 崩溃与 devtools 选区工具栏探针过期坐标（`test-study-window.py` 全量通过：`10 keys 47.7 ms`、`wheel 26.1 ms`、`extra layouts 0`），详见下文 [2026-12-25 Windows 11 综合验收](#2026-12-25-windows-11-175-dpi-综合验收与缺陷收口350--353--259--269)。未验证线上模型、中文识别准确率与 Windows 本地 PocketSphinx `--recognize`。
+
+大界面部分检查无媒体打开、画面收进左栏、字幕只画一处、收起左栏和画面后的快捷键、详情卡位置、全屏往返、640 宽窄窗、音频，以及打开播放列表后回到侧边。
 
 ## 可组合面板与多行文本
 
@@ -12,7 +14,7 @@ macOS 实窗覆盖前后逐帧、JPEG 附件、SRT 摘录、Markdown 预览与�
 
 脚本先在 macOS 实窗打开本地合成视频，分别拖动文件目录和播放列表到四边，检查浮动和停靠的面板在 480 × 320 的窗口内合并成底部标签，来回切换后拉宽窗口，确认浮动状态恢复。两个面板能分别拆出，隐藏主窗内的面板时保留独立窗口。测试从播放列表子窗打开第二段视频，再用文件目录子窗切回第一段。每次都检查原播放器实际载入的文件，最后将两个面板停靠到左右两侧并检查单独关闭和重开。另用 `scripts/test-window-interactions.py` 覆盖无边框加载时收放面板与画面比例，用 `--inline-focus` 检查内嵌表单焦点。
 
-本次 macOS 实窗回归覆盖播放中打开便笺、空格与换行、撤销重做、提交、插入、独立窗编辑和回停靠、四边吸附、分隔线、浮动与窄窗、双插件显示、追加和修订、侧栏会话、折叠、同边切换、关闭重开及未提交提示。重开时检查新会话、正文长度和面板宽度。中文输入法组合、回执乱序和字素边界另有单元测试。实窗脚本没有操作系统输入法候选窗，也没有覆盖 Windows、分数 DPI、性能基准及全部换包和异常退出路径。
+本次 macOS 实窗回归覆盖播放中打开便笺、空格与换行、撤销重做、提交、插入、独立窗编辑和回停靠、四边吸附、分隔线、浮动与窄窗、双插件显示、追加和修订、侧栏会话、折叠、同边切换、关闭重开及未提交提示。重开时检查新会话、正文长度和面板宽度。中文输入法组合、回执乱序和字素边界另有单元测试。2026-12-25 已在 Windows 11 Build 26300（`3840×2160 @ 175% DPI`）补跑 `test-panel-windows.py`（`native_panels` 与 `exercise` 全通）、`test-controls.py` 与 `--inline-focus`，并修复独立面板回停靠/关闭后 `TextInputHub::form_window` 残留导致主窗快捷键死锁的根因。实窗脚本没有操作系统输入法候选窗，也未覆盖全部换包与异常退出路径。
 
 ## 插件内容面板
 
@@ -198,6 +200,42 @@ macOS 仅使用本轮独享的 UUID 命名板，由系统 clang 编译的独立�
 
 测试用合成素材检查方向、透明度、隐私标签、原生截图、Unicode 文件名、筛选、同名改名、源替换及部分失败。先导出两张未评分照片，再淘汰当前照片并隐藏，确认第二次只导出另一张。撤销淘汰后两张都应再次导出。每次均核对目标文件名和字节内容。命令由真实右键菜单触发。测试配置把文件夹选择结果固定到临时目录，仍需手动确认系统文件夹选择器及取消交互。测试只输出摘要，验收文件位于 `target/v2-contracts/photo-transfer.json`。本地调试加 `--standalone` 可仅执行验证，不发布验收记录。
 
+### libmpv 切换音轨
+
+在目标平台运行 `python3 -B scripts/release/verify-media.py --sdk media-sdk`。同一个无头播放器先解码 AVS3，再分别加载[双轨 M4A](../scripts/release/fixtures/audio-switch.m4a) 和[无损改封装的 MKA](../scripts/release/fixtures/audio-switch.mka)。两条音轨都是 48 kHz 单声道 AAC 静音。样本可按以下命令生成。
+
+```bash
+ffmpeg -f lavfi -i 'anullsrc=r=48000:cl=mono:d=8' -map 0:a -map 0:a -c:a aac -fflags +bitexact -flags:a +bitexact audio-switch.m4a
+ffmpeg -i audio-switch.m4a -map 0:a -c copy -fflags +bitexact audio-switch.mka
+```
+
+从 3.3 秒开始，等播放超过 3.4 秒、解复用器已预读到末尾时暂停。M4A 在当前位置交替切换四次。MKA 的时间基是 1 毫秒，精确定位到 5.88 秒后交替切换 100 次。每次异步选轨都要求命令回复后收到 `MPV_EVENT_AUDIO_RECONFIG`，且读取到目标音轨和采样率。确认仍在暂停，等播放位置与音频时钟对齐，每次相对于初始暂停点的偏差均不得超过一个采样周期（约 20.8 微秒）。两个样本在同一暂停点分别改至 1.5 和 0.85 倍速，各往返一次。再关闭音调校正，以 0.5 和 0.25 倍速各切换 24 次。每次改速后及每次切轨后都核对原暂停点。从 0.25 改到 4 倍速并直接恢复，再改回原速，边播边交替切换四次，每次须推进至少 100 ms。
+
+MKA 另在 3.404 和 3.465 秒以 0.25 倍速暂停加载，关闭音调校正，各切换 24 次再改到 4 倍速恢复。合计 M4A 56 次、MKA 200 次暂停切轨。空输出还会以 44.1 kHz 开启音调校正，验证 48 kHz 输入经过变速滤镜和重采样器时的恢复点。
+
+每次改到 4 倍速恢复时，首毫秒连续读取 `audio-pts` 和 `time-pos`，之后在音频推进 1 ms 前每轮等待 0.1 ms，再每轮等待 5 ms，直至两个时钟均推进至少 100 ms。每个时钟分别与暂停点和自己的上一次读数比较，回退不得超过一个采样周期。报告的 `resume_clocks` 记录每个切点及恢复后各时钟的最低读数。
+
+CI 默认使用空输出。实机可在同一条命令后加 `--ao coreaudio` 或 `--ao wasapi`，探针核对实际设备类型，仍使用上述静音样本。
+
+在 mpv `d11ffba` 上复现了以下切轨问题，修改位于[媒体配方](../scripts/release/build-media.py)的 `prepare_mpv_track_switch`，两端使用相同源码。更换上游版本时应逐项核对，已在上游解决的改动直接删除。
+
+- 刷新定位已入队时，旧预读的 EOF 会挡住新读者发出的首次读包请求。受控复现可在 `execute_trackswitch` 释放锁后、重新加锁前延时 30 ms，使 `dequeue_packet` 先于 `execute_seek` 运行。旧逻辑定位完成后仍为 `reading=false`，选中音轨却没有解码数据。修复在入队锁内清除旧 EOF，保持按需读取。延时只用于本地诊断。另在无插桩的 macOS arm64 预编译包上，用 20 秒双轨静音样本、12 个独立句柄、每个至多 50 次、间隔至少 80 ms 复测，v5 有两个句柄停住，v6 的 600 次切换均选中目标、读到参数并推进超过 45 ms。
+- 对 `ao=null` 等推送式输出，暂停后重置音频缓冲区还会留下重置前的设备延迟，导致新时钟重复扣减。macOS arm64 无头对照中，空输出缓冲设为 50、200 和 400 ms，连续四次切换分别回退约 137、738 和 1,571 ms。清除失效快照后，SDK v6 的 macOS arm64 包同组累计偏差分别为 +4、−1 和 +6 微秒。CoreAudio 与 WASAPI 使用拉取式输出，不经过这条延迟读取路径。
+- PCM 裁剪会把浮点数算出的采样点下标直接截断。macOS arm64 选择 CoreAudio，用上述双轨样本在 3.4 秒附近暂停，连续切换 120 次，三组均累计回退约 2.5 ms，接近每次一个采样点。按最近采样点同时取整首尾边界，保持相邻片段的切点一致。只改起点的本地对照三组累计偏差为 +6、+1、0 微秒。SDK v6 的 macOS arm64 包同时取整起止点，三组累计偏差为 −8、+6、+5 微秒。Windows 的 WASAPI 设备回调及外接设备切换仍需另验。
+- 复用原有音频输出时，mpv 在绑定新输入后提前返回。此时旧链释放、滤镜重置的通知都已经发出，客户端可能始终读不到新参数。复用分支现在与新设备路径一样在绑定完成后通知。macOS arm64 上用回环 HTTP 将切轨后的范围请求延迟 1.25 秒，双轨 AAC 和 PCM 各切两个方向，不带定时补读的宿主在暂停中均收到参数。单独关轨、重开和连续切换后重新加载文件也已验证。
+- 暂停预填时，队尾时间戳含解码器对容器舍入误差的渐进校正，输出延迟按样本数扣除。两者的差值会进入下次切轨的起点。连续 PCM 在暂停同步阶段改用与输出延迟一致的样本时长，首帧只在半个采样周期内对齐切点，后续帧保留 mpv 的时间戳跳变判定。正常播放、非 PCM 与超出容差的间断沿用原帧时间戳。macOS arm64 的 20 秒双轨 MKA 在 5.87、5.88、5.89 秒各暂停切换 100 次，SDK v6 分别回退 1,048、1,054、1,038 微秒。本地重编后，空输出与 CoreAudio 的各组偏差均为 0 微秒，恢复后均能继续推进。空输出另验 0.75、1、1.5、2.5 倍速及 50、200、400 ms 缓冲。
+- 暂停改速时，设备里还留有按原速度生成的样本。以新速度扣除整段输出延迟会提前或推迟恢复点。只记最后一帧的倍速，在新旧样本同时排队时仍会回退。现在以帧本身的速度和采样率计算时长，媒体时间与输出时长的比率相同才合并计时，在暂停和新增计时区段时按剩余延迟裁掉已播样本，重置输出链时清空。设备启动至首个样本输出前的延迟仍用于音画同步，只有实际送入的样本参与播放位置换算。macOS arm64 在 5.88 秒从 1 改至 1.5 倍速，旧包的 M4A 和 MKA 分别提前了 100,000 和 110,344 微秒。仅修正输出计时后，两组均保持在 5.88 秒。另用相同暂停点及两条相同 PCM 轨，分别直接恢复、切一次、切回后恢复。1.15 倍速不再重播先前的 610 Hz 标记，0.85 倍速不再跳过 1,250 Hz 标记。验证使用文件输出，未采集物理声卡。
+- 关闭音调校正后，重采样器原先先计算时间戳才标记输出倍速，延迟和输出帧时长因而使用了错误的时间单位。将倍速标在输出帧上再换算，未改输入时长和连续性容差。对相同的 M4A 和 MKA，暂停在 5.88 秒以 0.5 倍速切 24 次。仅修输出缓冲时仍有 13,333 和 13,445 微秒偏移。仅修重采样时两组偏差均为零，但从 1 改至 1.5 倍速仍分别回退 100,000 和 110,344 微秒。两处一起修复后，两类回归均通过。
+- 直接从播放状态暂停时，拉取式输出仍按经过的时间扣减设备延迟。CoreAudio 重置会丢弃未输出的设备样本，旧截止时间却继续影响暂停点。v8 在未定位时暂停改速可前跳 34 ms。现在重置就清除截止时间，WASAPI 等硬件暂停保留样本，在锁内将截止时间转成剩余时长，恢复时再转回。未在 Windows 声卡上实测。
+- 重采样器排空旧样本时，下一帧及其倍速可能已经到达。现在用已消费输入的结束时间，输出格式保存对应倍速。上游变速滤镜改变输入倍速且仍有缓冲时，复用已有格式切换流程排空。macOS arm64 对照中，v8 在 0.25 改至 4 倍速后，M4A 的首批读数从 3.415016 秒退至 3.412675 秒。每 10 ms 读一次可能漏检。
+- MKA 的时间戳按毫秒取整，解码器会在后续帧逐渐校正。若队尾已计入校正，扣除输出延迟时却只用标称倍速，后续帧的校正就会提前影响仍在播放的旧样本。现在对播放中时间戳连续且向前推进的 PCM 帧，按相邻队尾时间戳之差与实际输出时长的比率计时。保留解码器校正、暂停预填和原有间断判定。
+
+[v10 的 macOS arm64 构建](https://github.com/Alpenl/iris/actions/runs/51791036720/job/160112312926)与[发布包](https://github.com/Alpenl/iris/releases/tag/media-sdk-v10)摘要一致。用空输出和 CoreAudio 分别实测 M4A 56 次、MKA 200 次暂停切轨，最大偏差均为 0 微秒。MKA 在 3.404 秒和 3.465 秒各切换 24 次再从 0.25 倍恢复到 4 倍。两种输出下，音频时钟和播放位置的最低读数均未早于暂停点，原有的一个采样周期门限保持不变。
+
+[v9 的 macOS arm64 构建](https://github.com/Alpenl/iris/actions/runs/51776508475/job/160065886917)在空输出与 CoreAudio 分别通过 M4A 56 次、MKA 152 次暂停切轨。另在空输出测 168 组，每组切换 24 次。切点为 5.8731 和 5.88 秒，倍速为 0.25、0.5、0.85、1、1.5、2、4，输出为 44.1、48、96 kHz，分别开关音调校正，最大偏移 0 微秒。另测 792 组改速恢复，覆盖暂停加载、换轨后暂停、播放中暂停及非整数倍速，未观察到恢复初期回退。用 CoreAudio 从 5.88 秒开始，分别直接播放后暂停和暂停切轨四次，再以原速或 4 倍速恢复。修正设备启动计时前，原速可退约 24 ms，0.25 倍速可退约 6 ms。修正后 16 组的 `time-pos` 和 `audio-pts` 均未退到暂停点之前。
+
+补测 3.400 至 3.500 秒之间每隔 1 ms 的切点，每处用 0.25 倍速暂停切换两次，再改至 4 倍速恢复，关闭音调校正。macOS arm64 空输出下，v9 在 MKA 的 101 处中有 29 处回退超过一个采样，最大 121 微秒。M4A 对照组未见回退。本地重编和 v10 arm64 发布包分别复测 202 处，均未见回退。另在 3.404、3.465 和 5.88 秒各切换 24 次再改速恢复，两种封装分别重复三轮，空输出和 CoreAudio 各 18 组通过。用 300 秒静音 MKA 以 4 倍速连续播放，空输出缓冲为 50、200、400 ms 时，五个一分钟区间内计时区段数峰值分别保持在 75、76、113。
+
 ### #325 AVS3 软件解码
 
 在与 SDK 架构一致的 Mac 或 Windows 主机解压对应的媒体包，执行 `python3 -B scripts/release/verify-media.py --sdk media-sdk`。验证程序直接加载包内 libmpv，关闭硬解和用户配置，通过空视频输出解码 [8K 彩条](../scripts/release/fixtures/avs3-8k.ts)。测试片由 uavs3e 单线程编码一帧 7680×4320、10 位 SMPTE 彩条，再用 FFmpeg 无损重封装为 MPEG-TS。预期像素格式为 `yuv420p10`，`signalstats` 的亮度最小值和最大值分别为 19 和 964。
@@ -278,6 +316,18 @@ Windows x64（`3840×2160 @ 175% DPI / 168 DPI`，`HEAD 6c7aca21`，Python `3.12
   - **失败（2 项，如实记录）**：① `test-photo-detail.py`（`exit=1`）——175% 分数 DPI 实机发现（`surface=[2100.0, 1099.0]`）：奇数物理高度 `1099` 使居中的 `4096×3072` 产生半像素纵向偏移 `(1099 - 3072) / 2 = -986.5`，1 像素水平光栅清晰（`0/255`）而 1 像素垂直光栅被双线性模糊为 `127`（其余 `colors=YBGR`、`native=True`、`stage=full`、`4096×3072`、`100%` 均一致）；② `test-photo-mode.py`（`exit=1`，停在全景图 `L384`）——全景图之前步骤全部通过，`Solo/long.png`（`400×40000`）现由 Windows WIC 原生解码（`crates/iris/src/platform/windows/photo.rs` 满足 `40000 <= 65535` 与 `64 MiB <= 200 MiB`，缩放至 `max_edge=8192`）而不再回退 mpv，脚本仍等待 mpv 的 `video-params/h` 导致超时。
   - **按设计跳过（1 项）**：`test-photo-transfer.py` 在 Windows 上会改写系统剪贴板且 `scripts/photo_transfer_receivers.py` 仅允许 GitHub 托管 Windows 运行器执行；`CF_DIBV5` / `CF_HDROP` 编码与逻辑已随 `cargo test --locked --workspace` 通过。
 - **未覆盖边界**：本轮未覆盖任何 macOS 正式包/实窗检查，也未从 Windows 正式版手动将图片和文件粘贴到真实第三方应用或资源管理器，且未测正式版交互式 `Shift+P` 随机幻灯片。
+
+### #259 Windows 11 175% DPI 实窗复测与 AVIF 硬件解码修复（2026-12-25）
+
+Windows 11 专业版 `10.0.26300` x64（`3840×2160 @ 175% DPI / 168 DPI`，基线 `aafeb4e3` 加本轮修复，Python `3.12.10`，Pillow `13.0.0`，Rust `1.100.0`，隔离临时配置，未触碰个人配置目录与系统剪贴板）：
+
+- **无头照片回归**：`python -B scripts/dev.py test photo --workspace` 通过 **177 项 / 0 失败**（含本轮新增 2 项 mpv 照片 `auto-copy` 硬件解码单测）。
+- **定位并修复 Windows D3D11VA 零拷贝导致 AVIF/mpv 照片滤镜失效**：在具备 AV1 硬解的 Windows 11 实机上运行 `test-photo-matrix.py` 时，第 33 张 `valid/exif/o1.avif` 经 mpv 回退以 `hwdec=auto-safe` 解出零拷贝 `d3d11` 表面，随后 `vf=hflip` / `vflip` / `lavfi=[sidedata=...]` 在 FFmpeg 滤镜图报错（`src: d3d11`，`Disabling filter hflip.00 because it has failed.`），导致 `o2/o4/o5/o7.avif` 初始方向与交互翻转静默失效（且单帧静图已缓存，事后切 `hwdec` 不会重解）。在 `crates/iris-core/src/player/machine.rs`（`effective_hwdec_str`）与 `crates/iris-core/src/player/mod.rs`（`photo_load_options`）统一将 `Hwdec::AutoSafe` 下经 mpv 呈现的 `Kind::Photo` 保持为 `hwdec=auto-copy`（同时保留 `Hwdec::Off => "no"`）。
+- **全套非剪贴板实窗照片回归（9 / 9 全部通过；其中 `matrix`/`detail`/`mode` 运行于最终构建 `iris.exe` `120,465,408` 字节 SHA-256 `08dd348bf962d6d3ccce2b26824b44b4d7c808dbb9fb3ddf75281a5a486f13de`，`animation` 运行于修复前三项后的构建 `d5c2cc67...`，其余 5 项未受改动的照片路径运行于 `aafeb4e3` 调试构建 `2cb55ef8...`）**：
+  - `test-photo-matrix.py --matrix <portable> --allow-desktop-capture`（`photo_matrix.py generate --portable` 生成并 `verify` 校验 `53` 正例 + `5` 反例）：**55 / 55 渲染行、3 / 3 拒绝与恢复、135 / 135 帧全部通过**（`native=44`, `fallback=11`, `max_error=2`，完整覆盖 8 向 JPG/PNG/WebP/TIFF/AVIF 旋转与镜像、48 MP、`40000×400`/`400×40000` WIC 原生长图、透明通道、灰度/CMYK、中文/Emoji/超长路径与元数据损坏恢复）。
+  - 2026-12-22 失败的两项在 175% 分数 DPI 全部复测通过：`test-photo-detail.py` **通过**（`290.06 ms` 命中 1:1 单像素条纹，确认整数像素对齐修复生效）；`test-photo-mode.py` **通过**（`400×40000` WIC 原生解码 `preview=82×8192`，双击锚点误差 `5.68e-14 source_px`，`manual_to_next_ms=5031`，`ready_to_next_ms=5000`）。
+  - 其余 6 项实窗脚本全部通过：`test-photo-animation.py`（GIF/APNG/动态 WebP 循环暂停与 3 轮静态/mpv 全景 `panorama.bmp` 切换）、`test-photo-pipeline.py`、`test-photo-culling.py`、`test-photo-gallery.py`（2048 张卡片，首屏网格 `65.4 ms`，两次像素确认 `536.4 ms`）、`test-photo-previews.py`（DNG/JXL 方向、内嵌预览与截断恢复）、`test-photo-reading.py`（适应宽度、深/浅/棋盘格 50% 透明、拍摄时间排序、`Shift+P` 随机幻灯片与坏图恢复）。
+- **按设计跳过与未验证边界**：`test-photo-transfer.py` 会覆写 Windows 系统剪贴板，在个人机器上按策略跳过（`CF_DIBV5`/`CF_HDROP` 编码与离线逻辑已随 `cargo test` 及 `test_photo_transfer.py` 通过）；portable 图册不含 `heic`、`icc`、`case_pair`；本轮未运行 macOS，也未验证 Windows 正式版手动剪贴板粘贴至第三方应用/资源管理器及正式版交互式 `Shift+P`。
 
 ### Windows 增量升级实测（2026-12-21）
 
@@ -666,6 +716,23 @@ Windows x64（`3840×2160 @ 175% DPI / 168 DPI`，Python `3.12.10`，Rust `1.100
 - **本地 `main` 基线、插件 V2 CI 与工作台实窗（`6c7aca21`）**：`scripts/check-project.py`（27 个 Python 套件：`440` 项运行 / `422` 执行 / `18` 跳过 / `0` 失败，全部静态门禁通过）、`cargo fmt --all -- --check`、`cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings`（0 警告）、`scripts/build-official-plugins.py --check --output Resources/Plugins`（`source_sha256=a9c5bee7abeb717e6e13c93b61ca8e4fd516b570bc93868eb73828b401fe5202`，`iris.guides 0.1.1`、`iris.webdav 0.1.2`）与 `cargo test --locked --workspace`（**1,775 通过 / 0 失败 / 21 忽略**，23 个非空测试目标）全部通过。`scripts/run-plugin-v2-ci.py` 默认自动选择的 WSL2 后端因 WSL2 内访问 `crates.io` 超时未在本地完成 Linux 容器逐字节重建（由 CI 与内嵌摘要校验守卫）；在 Windows 原生离线环境下，`build-official-plugins.py --native-host` 与 `run-plugin-v2-ci.py`（复用本地工作区测试与内嵌官方包）全部通过：编译 C/Rust 契约夹具与 11 个 API `0.1.1` 示例包，5 组 `iris-plugin-host` Wasm 套件 **17 通过 / 0 失败**，`#[ignore]` 审计 16 项在插件套件执行通过、5 项登记为手动未跑，宿主/SDK/CLI 对 **16 / 16** 份正反归档判断一致。同提交的 Windows `devtools` 实窗 `--workbench-suite` **6 / 6 全部通过**（`recovery`、`lifecycle` [50 无关包 0 编译 / 命中项 1 编译 / 安全模式双窗 0 编译 / 禁用重启生效]、`amber-dial` & `amber-dial-marks` [拖动 75.0s、双环 80.0s/40.0s、原生 Win32 UIA `ControlType=Slider` / `RangeValuePattern` / 切媒后 `ElementNotAvailableException` / 新控件 `SetFocus`+`SetValue(12.5)` `dispatches=4`]、`deep-cinema`、`windows` 双工作台与歌词辅助窗）。
 - **本地 `main` 契约三实窗字幕传输与组件槽 E2E（`0ccc7a5d`，待推送与 CI，未进入 `v0.0.56`）**：修复两处 `workbench_view` 组件槽真实缺陷（以 `slot_scope` + `element_id`/`scoped_node_id` 消除组件槽复用节点 ID 时的 GPUI ID 与按钮按放极性冲突；以 `LayoutNodeCtx::slot` 修复横向工具栏内 `Flow` 组件槽异常撑满宽度），新增纯 Python 确定性夹具（`scripts/tests/subtitle_fixtures.py` 与 `scripts/test_subtitle_fixtures.py` 3 项单测）并将 `--workbench-subtitle` 集成进 `--workbench-suite`（扩展为 **7 / 7** 契约；`crates/iris-plugin-host/` 未改，生产 `HostMediated` HTTPS 校验零放松，新增探针严格限定在 `debug_assertions || devtools` 且不输出外挂路径与字幕明文）。在 Windows x64 验证通过：`check-project.py`（**28** 个 Python 套件，含 `test_subtitle_fixtures.py` 3/3）、`cargo fmt`、`cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings`（0 警告）、非 devtools `--release` 编译与 Clippy 检查（改动文件 0 报错/0 警告）、`cargo test --locked --workspace`（**1,776 通过 / 0 失败 / 21 忽略**，`iris` 454 项含 23/23 `workbench_view::`/`debug_cmd::`）、独立复测 `--workbench-subtitle`（固定 `"graphite"` 弹窗与 `"daylight"` 主窗隔离、组件槽紧凑布局与点击切播放、未装译者时禁用、`HostMediated` 端点披露且译者保持 Dormant `instances=0/calls=0`、未选语言回车/Esc/取消 0 传输、切媒与退出工作台旧弹窗自动失效、多路线默认不预选、真实 `LocalOnly` 提交仅唤醒 `test.local-translator` `instances=1/calls=3` 并挂载独立轨 `#2` `lang=ja` `total_sub_tracks=2` 且 `plaintext_leaked=false`）及全量 **7 / 7** `--workbench-suite`（`recovery`、`lifecycle`、`amber-dial`、`amber-dial-marks`、`deep-cinema`、`subtitle`、`windows`）。
 - **未覆盖边界**：本轮不涵盖 macOS 任何运行/发布包/完整恢复流程/VoiceOver/外接屏/空间/Intel Mac 桌面检查、双端物理 `Shift` 冷启动、人工 Windows 讲述人听测、物理外接屏热拔插重连、实窗运行中图标包热换/共享偏好与本窗覆盖组合、真实外部远程 WebDAV 服务与凭据自然过期，以及 Windows 正式版手动粘贴剪贴板与交互式 `Shift+P` 随机幻灯片。
+
+#### 2026-12-25 Windows 11 175% DPI 综合验收与缺陷收口（#350 / #353 / #259 / #269）
+
+Windows 11 专业版 `10.0.26300` x64（`3840×2160 @ 175% DPI / 168 DPI`，基线 `aafeb4e3` 加本轮 4 项实机根因修复，Python `3.12.10`，Rust `1.100.0`，`libmpv v0.42.0-UNKNOWN` / `ffmpeg=8.0.1`，全部使用隔离临时配置且未改动个人配置与系统剪贴板；完整记录见 [15-platform-verification.md §11](plugin-workbench/15-platform-verification.md#11-2026-12-25-windows-11175-dpi-v0061-发布包核验与-350353259269-综合实窗验收) 与 [playback-verification.md](plugin-design-review/playback-verification.md#2026-12-25-windows-11-x64175-dpi实窗复测与-350353-联调修复)）：
+
+- **已安装 Windows 正式包 v0.0.61 核验**（`iris.exe` `71,242,240` 字节，SHA-256 `9ed76bac0c35d5cbcdcff115c7eac560203dff88a6859ca9f3a6b29da3773b8a`）：`--version` 输出 `Iris 0.0.61`；`--check-plugin-runtime` 通过（`protocol=2`, `abi=2`, `api_version=0.1.4`, `engine=pulley64`, `debug=false`；`iris.guides` `1925.7 ms` / 缓存 `0.67 ms`，`iris.webdav` `5099.3 ms` / 缓存 `0.94 ms`）；`scripts/release/community_plugins.py "<installed>" 0.0.61` **6 / 6 全部通过**（`community.bilibili 0.2.5`、`hongguo.drama 0.3.4`、`community.youtube 0.0.8`、`community.baidupan 0.0.7`、`community.slate 0.1.4`、`community.aurora-glass 0.1.0`，均 `API 0.0.3 → 0.1.4 OK`）。
+- **本轮实机暴露并根因修复的 4 项 Windows / 集成缺陷**：
+  1. **#350 分数 DPI 题注 `clamp` 崩溃与过期探针**（`document.rs` / `selection.rs`）：175% DPI 下浮点舍入导致 100% 宽带题注图片触发 `Ord::clamp` panic 跨 Win32 `WndProc` 崩溃（`0xc0000409`），改用 `caption_left()` 安全上界并补单测；同时门控 devtools `d.toolbar` 探针仅在匹配当前锚点时发布。
+  2. **#350/#351 独立面板回停靠/关闭后键盘焦点死锁**（`focus.rs` / `mod.rs` / `text_field.rs` / `panels.rs` / `documents.rs`）：独立面板窗口聚焦后未在回停靠或关闭时清除 `TextInputHub::form_window`，导致主窗陷入 `form_focus=true` 且快捷键（如 `ctrl-p`）永久失效；现清理 `form_window` 并在检测到异窗焦点残留时归还主窗焦点。
+  3. **#350 + #353 暂停定位后保存笔记时间戳过期**（`iris-plugin-host` / `iris-app` / `examples/plugins/{shared,notebook,video-discussion}`）：修复 [playback-integration.md](plugin-design-review/playback-integration.md) 原记录的待复核项——Hub 窗口快照现于 `Seeked`/`Tick`/`broadcast_seeked`/`activate_plugin` 同步刷新，`shared/playback.rs` 处理 `HostEvent::Seeked` 且两示例包订阅 `"seeked"`，新增 2 项回归单测。
+  4. **#259 Windows D3D11VA 零拷贝导致 AVIF/mpv 照片滤镜失效**（`iris-core/src/player/{machine.rs, mod.rs}`）：详见上方 `#259` 2026-12-25 节。
+- **全量离线门禁与工作区回归**：`cargo fmt --all -- --check`、`python -B scripts/check-project.py`（28 个 Python 套件 + 全部静态门禁）、`python -B scripts/build-official-plugins.py --check --output Resources/Plugins`（`source_sha256=2b37e228471aee60eb5811fbcd71c89d3c4d713ec5cb30b6bd8400e826449355`，`iris.guides 0.1.3` / `iris.webdav 0.1.5`）、双模式严格 Clippy（`--features iris/devtools` 与默认特性均 **0 警告**）、`cargo test --locked --workspace`（**2,040 通过 / 0 失败 / 22 忽略**，28 个非空目标）、`dev.py test photo --workspace`（**177 通过 / 0 失败**）及 `scripts/run-plugin-v2-ci.py`（Windows 原生离线复用工作区与内嵌官方包：Zig `0.14.1` C/Rust 契约与 20 示例包构建、5 组宿主 Wasm 套件、`#[ignore]` 审计 16 项通过 / 6 项手动、宿主/SDK/CLI **41 / 41** 归档判断一致、JIT 冒烟）全部通过；候选调试构建执行 `community_plugins.py` **6 / 6 通过**。
+- **Windows 11（175% DPI）实窗套件结果**：
+  - **#350**：`test-study-window.py`（`10 keys 47.7 ms`、`wheel 26.1 ms`、`extra layouts 0`）、`test-panel-windows.py`（`native_panels` + `exercise`）、`test-controls.py`（32 组布局）、`--inline-focus`、`plugin-ui-harness.py`（132 组矩阵、`slate-minimal`、`reset_appearance` MAD `16.236 → 0.051`、2 秒零重绘）与 `bench_content.py`（5 阶段 0 掉帧，滚动 p50 `6.141 ms` / p95 `7.736 ms` / 168 峰值行）全部通过。
+  - **#353 & #269**：`--workbench-suite` **9 / 9 全部通过**（`recovery`、`lifecycle`、`components`、`amber-dial` + Win32 UIA、`amber-dial-marks` + Win32 UIA、`deep-cinema`、`subtitle` 契约三 E2E、`windows`、`playback-desk` 含 48 kHz 6 频带实窗对照）；`test-plugin-v2-playback.py`（原生 HLS 解码/跳转 `|avsync| p95=0.000013s`）与 Windows 48 kHz `player::audio::`（4/4 通过）全部通过；`#350 + #353` 联合实窗验证确认暂停定位 5s 后首次激活 `example.notebook` 保存笔记记录 `5.0s`、已打开时暂停定位 12s 保存记录 `12.0s`、无 `control_playback` 权限的 `example.video-discussion` 拒绝跳转。
+  - **#259**：9 / 9 非剪贴板实窗照片脚本（含 55 行 portable `test-photo-matrix.py`）全部通过。
+- **明确未验证边界（本轮仅代表 Windows 11 x64，不替代其余关闭条件）**：macOS 实机复跑上述 4 项修复与完整 CI；双端真实读屏（VoiceOver / Windows 讲述人）与 OS 输入法候选窗；物理 `Shift` 冷启动、硬件媒体键与实际声卡输出延迟；物理外接屏热拔插重连；真实远程 WebDAV/平台账号服务联调；Windows 个人剪贴板传输（`test-photo-transfer.py`）与正式版手动粘贴/交互式 `Shift+P`；portable 照片图册省略的 `heic`/`icc`/`case_pair`。
 
 ### 历史实测归档（v0.0.1 – v0.0.29）
 

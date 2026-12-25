@@ -11,6 +11,7 @@ mod smtc;
 mod subclass;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 mod synth;
+mod trash;
 mod wic;
 mod window_ops;
 
@@ -22,7 +23,9 @@ use windows::Win32::{
     UI::WindowsAndMessaging::GetClientRect,
 };
 
-pub(crate) use appearance::{sync_window_appearance, sync_window_icon};
+pub(crate) use appearance::{
+    sync_window_appearance, sync_window_appearance_with_border, sync_window_icon,
+};
 pub(crate) use dialogs::set_desktop_background;
 pub(super) use dialogs::{
     clear_os_recent_documents, is_safe_mode_shift_held, known_screenshot_dir,
@@ -30,19 +33,20 @@ pub(super) use dialogs::{
     system_locale_tag,
 };
 pub(super) use drop_target::install_external_drop_target;
-pub(crate) use photo::{PhotoPixels, decode_photo};
+pub(crate) use photo::{PhotoPixels, decode_photo, decode_photo_bytes};
 pub(crate) use smtc::MediaKeyBridge;
 pub(crate) use subclass::{
     WinVideoHost, is_window_resizing, sync_window_aspect_lock, touchscreen_pinches,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) use synth::{snapshot_window, synth_key_up, synth_mouse, window_visibility};
-pub(super) use wic::decode_thumbnail_wic;
+pub(super) use trash::trash_local_photo;
+pub(super) use wic::{decode_thumbnail_wic, decode_thumbnail_wic_bytes};
 pub(crate) use window_ops::{
-    SleepPreventer, begin_window_drag, exit_fullscreen_unmaximized, hide_window_for_close,
-    is_cursor_inside_window, prepare_move_window_to_display, prepare_set_window_bounds,
-    set_always_on_top, set_cursor_hidden, sync_fullscreen_shell, titlebar_double_click,
-    toggle_fullscreen, toggle_maximize,
+    SleepPreventer, begin_window_drag, enter_fullscreen_on_display, exit_fullscreen_unmaximized,
+    hide_window_for_close, is_cursor_inside_window, prepare_move_window_to_display,
+    prepare_set_window_bounds, set_always_on_top, set_cursor_hidden, sync_fullscreen_shell,
+    titlebar_double_click, toggle_fullscreen, toggle_maximize,
 };
 
 #[link(name = "user32")]

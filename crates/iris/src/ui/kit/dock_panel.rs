@@ -349,13 +349,35 @@ pub(in crate::ui) fn dock_panel(
 /// A second native surface for the same owner. The callback returns None when
 /// the slot is gone or has returned to the main deck. Never retain the owner.
 type PanelContent<P, K> = fn(&Entity<P>, K, &mut Window, &mut App) -> Option<AnyElement>;
+pub(in crate::ui) struct DetachedPanelHooks<P: 'static, K> {
+    pub content: PanelContent<P, K>,
+    pub is_pinned: fn(&Entity<P>, &App) -> bool,
+    pub reattach: fn(&mut P, K, bool, &mut Context<P>),
+}
 pub(in crate::ui) struct DetachedPanel<P: 'static, K> {
     parent: WeakEntity<P>,
     pub owner_root: Option<gpui::EntityId>,
     pub id: K,
     content: PanelContent<P, K>,
+    is_pinned: fn(&Entity<P>, &App) -> bool,
+    appearance: Option<crate::platform::WindowAppearanceState>,
+    pinned: Option<bool>,
+    _appearance_obs: Subscription,
     _observation: Option<Subscription>,
     _release: Option<Subscription>,
+}
+impl<P: 'static, K> DetachedPanel<P, K> {
+    pub(in crate::ui) fn apply_always_on_top(
+        &mut self,
+        window: &Window,
+        pinned: bool,
+        force: bool,
+    ) {
+        if force || self.pinned != Some(pinned) {
+            self.pinned = Some(pinned);
+            crate::platform::set_always_on_top(window, pinned);
+        }
+    }
 }
 impl<P: 'static, K: Copy + 'static> DetachedPanel<P, K> {
     pub fn open<R: 'static>(
@@ -363,10 +385,14 @@ impl<P: 'static, K: Copy + 'static> DetachedPanel<P, K> {
         title: String,
         p: PanelLayout,
         root: Option<WeakEntity<R>>,
-        content: PanelContent<P, K>,
-        reattach: fn(&mut P, K, bool, &mut Context<P>),
+        hooks: DetachedPanelHooks<P, K>,
         cx: &mut Context<P>,
     ) {
+        let DetachedPanelHooks {
+            content,
+            is_pinned,
+            reattach,
+        } = hooks;
         let parent = cx.weak_entity();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -380,15 +406,26 @@ impl<P: 'static, K: Copy + 'static> DetachedPanel<P, K> {
                 appears_transparent: false,
                 traffic_light_position: None,
             }),
+            app_id: Some("app.iris.player".into()),
             ..Default::default()
         };
         let task = cx.open_window(options, move |window, cx| {
+            crate::platform::sync_window_icon(window);
             let weak = parent.clone();
             window.on_window_should_close(cx, move |_, cx| {
                 let _ = weak.update(cx, |s, cx| reattach(s, id, false, cx));
                 true
             });
             cx.new(|cx| {
+                let initial_pinned = parent.upgrade().is_some_and(|s| is_pinned(&s, cx));
+                if initial_pinned {
+                    crate::platform::set_always_on_top(window, true);
+                }
+                let appearance_obs = crate::ui::observe_native_window_appearance(
+                    window,
+                    |this: &mut Self| this.appearance = None,
+                    cx,
+                );
                 let owner_root = root.as_ref().map(|r| r.entity_id());
                 let observation = root
                     .and_then(|r| r.upgrade())
@@ -398,6 +435,10 @@ impl<P: 'static, K: Copy + 'static> DetachedPanel<P, K> {
                     .map(|s| cx.observe_release(&s, |_, _, cx| cx.notify()));
                 Self {
                     content,
+                    is_pinned,
+                    appearance: None,
+                    pinned: Some(initial_pinned),
+                    _appearance_obs: appearance_obs,
                     parent,
                     owner_root,
                     id,
@@ -416,10 +457,19 @@ impl<P: 'static, K: Copy + 'static> DetachedPanel<P, K> {
 }
 impl<P: 'static, K: Copy + 'static> Render for DetachedPanel<P, K> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(parent) = self.parent.upgrade()
-            && let Some(view) = (self.content)(&parent, self.id, window, cx)
-        {
-            return view;
+        if let Some(parent) = self.parent.upgrade() {
+            let owner_pinned = (self.is_pinned)(&parent, cx);
+            self.apply_always_on_top(window, owner_pinned, false);
+            let t = ThemeTokens::of(cx);
+            let _ = crate::platform::sync_window_appearance_for_tokens(
+                window,
+                &t,
+                &mut self.appearance,
+                cx,
+            );
+            if let Some(view) = (self.content)(&parent, self.id, window, cx) {
+                return view;
+            }
         }
         window.remove_window();
         div().into_any_element()

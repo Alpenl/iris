@@ -354,7 +354,7 @@ impl WindowShell {
 
     pub(super) fn frame_back(&mut self, _: &FrameBack, _: &mut Window, cx: &mut Context<Self>) {
         self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
-        let out = self.app.playback_mut().frame_step(false);
+        let out = self.app.frame_step(false);
         self.apply_playback_action(out, cx);
     }
 
@@ -365,7 +365,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
-        let out = self.app.playback_mut().frame_step(true);
+        let out = self.app.frame_step(true);
         self.apply_playback_action(out, cx);
     }
 
@@ -529,7 +529,7 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let out = self.app.playback_mut().seek_subtitle_cue(false);
+        let out = self.app.seek_subtitle_cue(false);
         self.apply_playback_action(out, cx);
     }
 
@@ -539,7 +539,7 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let out = self.app.playback_mut().seek_subtitle_cue(true);
+        let out = self.app.seek_subtitle_cue(true);
         self.apply_playback_action(out, cx);
     }
 
@@ -705,12 +705,12 @@ impl WindowShell {
     }
 
     pub(super) fn prev_chapter(&mut self, _: &PrevChapter, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.playback_mut().step_chapter(false);
+        let out = self.app.step_chapter(false);
         self.apply_playback_action(out, cx);
     }
 
     pub(super) fn next_chapter(&mut self, _: &NextChapter, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.playback_mut().step_chapter(true);
+        let out = self.app.step_chapter(true);
         self.apply_playback_action(out, cx);
     }
 

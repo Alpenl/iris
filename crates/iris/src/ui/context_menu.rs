@@ -51,6 +51,7 @@ enum ContextAction {
     Photo(&'static str),
     CopyPhoto(CopyPhoto, u64),
     SetDesktopBackground(u64),
+    TrashPhoto(u64),
     ExportPhotos,
     CancelPhotoExport,
     RotateCw,
@@ -654,7 +655,14 @@ fn viewport_context_entries(
     let kind = session.kind();
     let st = session.state();
     let cur_uri = session.current_media_uri();
-    let cur_local = session.current().map(std::path::Path::to_path_buf);
+    let cur_local = session
+        .current()
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| {
+            cur_uri
+                .as_ref()
+                .and_then(|u| u.as_archive().map(|(archive, _)| archive.to_path_buf()))
+        });
     let pinned = m.always_on_top_target();
 
     let mut out = viewport_playback_context_entries(
@@ -707,6 +715,16 @@ fn viewport_context_entries(
             None,
             false,
             ContextAction::SetDesktopBackground(m.playback().load_generation()),
+        ));
+    }
+    if m.can_trash_photo() {
+        out.push(ContextEntry::item(
+            "cm-vp-trash-photo",
+            Some(Icon::DeleteImage),
+            super::strings::actions::action_title(loc, "photo_trash"),
+            m.key_hint("photo_trash"),
+            false,
+            ContextAction::TrashPhoto(m.playback().load_generation()),
         ));
     }
     if m.photo_transfer.exporting() {
@@ -848,8 +866,7 @@ fn viewport_context_entries(
         false,
         ContextAction::OpenCommandPalette,
     ));
-    let sidebar_open = m.sidebar_is_visible();
-    let sidebar_icon = if m.settings().directory_side == Side::Left {
+    let sidebar_icon = if m.page_open() || m.settings().directory_side == Side::Left {
         Icon::PanelLeft
     } else {
         Icon::PanelRight
@@ -857,11 +874,7 @@ fn viewport_context_entries(
     out.push(ContextEntry::item(
         "cm-vp-sidebar",
         Some(sidebar_icon),
-        if sidebar_open {
-            loc.pick("收起侧栏", "Hide Sidebar")
-        } else {
-            loc.pick("展开侧栏", "Show Sidebar")
-        },
+        m.sidebar_toggle().1,
         m.key_hint("toggle_directory"),
         false,
         ContextAction::ToggleDirectory,
@@ -992,18 +1005,23 @@ fn sidebar_folder_context_entries(m: &WindowShell, can_select_mixed: bool) -> Ve
         ContextAction::OpenUrl,
     ));
 
-    let local_folder = m
-        .catalog()
-        .active_source()
-        .is_local()
-        .then(|| {
-            m.catalog()
-                .local_dir()
-                .folder()
-                .map(std::path::Path::to_path_buf)
-        })
-        .flatten();
-    let has_active_dir = local_folder.is_some() || !m.catalog().active_source().is_local();
+    let local_folder = match m.catalog().active_source() {
+        iris_app::ActiveSource::Local => m
+            .catalog()
+            .local_dir()
+            .folder()
+            .map(std::path::Path::to_path_buf),
+        iris_app::ActiveSource::Archive => m
+            .catalog()
+            .archive_dir()
+            .map(|d| d.archive_path().to_path_buf()),
+        iris_app::ActiveSource::Plugin(_) => None,
+    };
+    let has_active_dir = local_folder.is_some()
+        || matches!(
+            m.catalog().active_source(),
+            iris_app::ActiveSource::Plugin(_)
+        );
     let has_playable_items = m.catalog().playable_count() > 0;
 
     if has_active_dir {
@@ -1152,7 +1170,13 @@ fn media_context_entries(
             } else {
                 loc.pick("加入播放队列", "Add to Queue")
             },
-            None,
+            queue_row.map(|_| {
+                gpui::SharedString::from(if crate::platform::IS_MACOS {
+                    "⌫"
+                } else {
+                    "Del"
+                })
+            }),
             in_queue,
             match queue_row {
                 Some(key) => ContextAction::Playlist(Box::new(key.clone()), PlaylistEdit::Remove),
@@ -1241,7 +1265,12 @@ fn media_context_entries(
 
     out.push(ContextEntry::Divider);
 
-    if let Some(p) = uri.as_local_path().map(std::path::Path::to_path_buf) {
+    let reveal_path = match uri {
+        MediaUri::Local(p) => Some(p.clone()),
+        MediaUri::Archive { archive, .. } => Some(archive.clone()),
+        MediaUri::HttpUrl(_) | MediaUri::Plugin { .. } => None,
+    };
+    if let Some(p) = reveal_path {
         out.push(ContextEntry::item(
             "cm-m-reveal",
             Some(Icon::Folder),
@@ -1292,6 +1321,7 @@ impl WindowShell {
             ContextAction::CopyPhoto(CopyPhoto::Image, _) => "image",
             ContextAction::CopyPhoto(CopyPhoto::File, _) => "file",
             ContextAction::SetDesktopBackground(_) => "background",
+            ContextAction::TrashPhoto(_) => "trash",
             ContextAction::ExportPhotos => "export",
             ContextAction::CancelPhotoExport => "cancel",
             ContextAction::TakeScreenshot => "screenshot",
@@ -1423,6 +1453,7 @@ impl WindowShell {
             | ContextAction::Photo(_)
             | ContextAction::CopyPhoto(..)
             | ContextAction::SetDesktopBackground(_)
+            | ContextAction::TrashPhoto(_)
             | ContextAction::ExportPhotos
             | ContextAction::CancelPhotoExport
             | ContextAction::RotateCw
@@ -1437,7 +1468,9 @@ impl WindowShell {
                 self.execute_plugin_context_action(action, w, cx);
             }
             ContextAction::Playlist(key, edit) => {
-                if self.activate_playlist_row(&key, edit, cx) && edit != PlaylistEdit::Play {
+                if edit == PlaylistEdit::Remove {
+                    self.remove_playlist_queue_row(&key, false, Some(w), cx);
+                } else if self.activate_playlist_row(&key, edit, cx) && edit != PlaylistEdit::Play {
                     self.clamp_playlist_focus();
                     self.broadcast_queue_changed_now(Some(w), cx);
                     self.notify_ui(cx);
@@ -1510,6 +1543,12 @@ impl WindowShell {
                 self.notify_ui(cx);
                 if generation == self.playback().load_generation() {
                     self.set_desktop_background(w, cx);
+                }
+            }
+            ContextAction::TrashPhoto(generation) => {
+                self.notify_ui(cx);
+                if generation == self.playback().load_generation() {
+                    self.trash_current_photo(w, cx);
                 }
             }
             ContextAction::ExportPhotos => {
@@ -1644,11 +1683,31 @@ impl WindowShell {
                 .background_executor()
                 .spawn(async move {
                     let resolved = library::safe_resolve_path(&dir_path);
-                    library::scan_local_or_share(&resolved)
-                        .entries
-                        .into_iter()
-                        .map(|e| QueueItem::from_local_entry(&e))
-                        .collect()
+                    if resolved.metadata().is_ok_and(|m| m.is_file())
+                        && iris_core::archive::is_archive(&resolved)
+                    {
+                        iris_core::archive::index_archive(&resolved)
+                            .map(|dir| {
+                                let archive = dir.archive_path().to_path_buf();
+                                dir.entries
+                                    .into_iter()
+                                    .map(|e| {
+                                        QueueItem::new(
+                                            MediaUri::archive(&archive, e.entry_path),
+                                            e.name,
+                                            e.kind,
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        library::scan_local_or_share(&resolved)
+                            .entries
+                            .into_iter()
+                            .map(|e| QueueItem::from_local_entry(&e))
+                            .collect()
+                    }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -1769,6 +1828,9 @@ impl WindowShell {
                 if is_folder {
                     match &uri {
                         MediaUri::Local(p) => self.open_path(p, cx),
+                        MediaUri::Archive { archive, entry } => {
+                            self.open_archive_entry(archive, entry, cx);
+                        }
                         MediaUri::Plugin {
                             plugin_id,
                             source_id,

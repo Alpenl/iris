@@ -100,7 +100,7 @@ impl WindowShell {
         self.catalog_ui.dir_focus_index = None;
         self.reset_directory_scroll();
         if self.catalog_ui.sidebar_kb_active {
-            self.sync_sidebar_kb_cursor();
+            self.sync_sidebar_kb_cursor(cx);
         }
         self.ensure_filmstrip_thumbnails(cx);
         self.notify_ui(cx);
@@ -792,7 +792,7 @@ fn render_marker_row(
                     if this.playback().load_generation() != generation {
                         return;
                     }
-                    let out = this.app.playback_mut().seek_absolute(time);
+                    let out = this.app.seek_absolute(time);
                     this.apply_playback_action(out, cx);
                 })),
         )

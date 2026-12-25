@@ -2,7 +2,7 @@
 //! GPUI retains the row offset across the trip to a full-size photo.
 
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, InteractiveElement, IntoElement, MouseButton,
@@ -25,10 +25,26 @@ const CELL_WIDTH: f32 = 156.;
 const ROW_HEIGHT: f32 = 144.;
 
 // The filtered photo list can be rebuilt while the gallery remains mounted.
-// An index-only ElementId would let GPUI carry pointer state onto another path
-// after that rebuild. Keep identity tied to the displayed file.
-fn gallery_photo_id(path: &Path) -> gpui::ElementId {
-    stable_element_id("gallery-photo", path)
+// An index-only ElementId would let GPUI carry pointer state onto another URI
+// after that rebuild. Keep identity tied to the displayed media URI.
+fn gallery_photo_id(uri: &MediaUri) -> gpui::ElementId {
+    stable_element_id("gallery-photo", uri)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GalleryAlbum {
+    LocalFolder(PathBuf),
+    Archive(PathBuf),
+}
+
+fn album_of_uri(uri: &MediaUri) -> Option<GalleryAlbum> {
+    match uri {
+        MediaUri::Local(path) => path
+            .parent()
+            .map(|p| GalleryAlbum::LocalFolder(p.to_path_buf())),
+        MediaUri::Archive { archive, .. } => Some(GalleryAlbum::Archive(archive.clone())),
+        MediaUri::HttpUrl(_) | MediaUri::Plugin { .. } => None,
+    }
 }
 
 #[derive(Default, PartialEq)]
@@ -42,8 +58,8 @@ enum Mode {
 #[derive(Default)]
 pub(super) struct Gallery {
     mode: Mode,
-    paths: Vec<PathBuf>,
-    viewing_folder: Option<PathBuf>,
+    uris: Vec<MediaUri>,
+    viewing_album: Option<GalleryAlbum>,
     viewing_from_queue: bool,
     cursor: usize,
     columns: usize,
@@ -81,43 +97,43 @@ impl Gallery {
         self.visible = 0..0;
     }
 
-    fn replace(&mut self, paths: Vec<PathBuf>, anchor: Option<&Path>) {
-        let anchor = anchor.or_else(|| self.paths.get(self.cursor).map(PathBuf::as_path));
+    fn replace(&mut self, uris: Vec<MediaUri>, anchor: Option<&MediaUri>) {
+        let anchor = anchor.or_else(|| self.uris.get(self.cursor));
         self.cursor = anchor
-            .and_then(|a| paths.iter().position(|path| path == a))
-            .unwrap_or_else(|| self.cursor.min(paths.len().saturating_sub(1)));
-        self.paths = paths;
+            .and_then(|a| uris.iter().position(|uri| uri == a))
+            .unwrap_or_else(|| self.cursor.min(uris.len().saturating_sub(1)));
+        self.uris = uris;
         self.invalidate();
         self.reveal(ScrollStrategy::Center);
     }
 
     fn reveal(&self, strategy: ScrollStrategy) {
-        if !self.paths.is_empty() && self.columns > 0 {
+        if !self.uris.is_empty() && self.columns > 0 {
             self.scroll
                 .scroll_to_item(self.cursor / self.columns, strategy);
         }
     }
 
-    fn enter_viewing(&mut self, path: Option<&Path>, queue_active: bool) {
+    fn enter_viewing(&mut self, uri: Option<&MediaUri>, queue_active: bool) {
         self.mode = Mode::Viewing;
-        self.viewing_folder = path.and_then(Path::parent).map(Path::to_owned);
+        self.viewing_album = uri.and_then(album_of_uri);
         self.viewing_from_queue = queue_active;
         self.invalidate();
     }
 
     pub(super) fn hide_on_failed_open(&mut self, queue_active: bool) {
         if self.mode == Mode::Grid {
-            let anchor = self.paths.get(self.cursor).cloned();
-            self.enter_viewing(anchor.as_deref(), queue_active);
+            let anchor = self.uris.get(self.cursor).cloned();
+            self.enter_viewing(anchor.as_ref(), queue_active);
         }
     }
 
     /// Reconciles gallery mode when new media commits. Resets `Mode::Viewing`
-    /// whenever the user opens a different folder, toggles queue mode, opens a
+    /// whenever the user opens a different folder/archive, toggles queue mode, opens a
     /// non-local/non-photo item, or opens media while the grid was open.
     pub(super) fn sync_for_media_open(
         &mut self,
-        current: Option<&Path>,
+        current: Option<&MediaUri>,
         can_open_gallery: bool,
         queue_active: bool,
     ) {
@@ -126,13 +142,13 @@ impl Gallery {
             return;
         }
         if self.mode == Mode::Viewing {
-            let stays_in_album = current.is_some_and(|path| {
+            let stays_in_album = current.is_some_and(|uri| {
                 if queue_active != self.viewing_from_queue {
                     false
                 } else if queue_active {
-                    self.paths.iter().any(|entry| entry == path)
+                    self.uris.iter().any(|entry| entry == uri)
                 } else {
-                    self.viewing_folder.as_deref() == path.parent()
+                    self.viewing_album.is_some() && self.viewing_album == album_of_uri(uri)
                 }
             });
             if !stays_in_album {
@@ -156,7 +172,9 @@ impl WindowShell {
 
     pub(super) fn can_open_gallery(&self) -> bool {
         (self.playback_view().kind() == Some(Kind::Photo) || self.photo_open_failed())
-            && (self.catalog().active_source().is_local() || self.app.photo_queue_active())
+            && (self.catalog().active_source().is_local()
+                || self.catalog().active_source().is_archive()
+                || self.app.photo_queue_active())
     }
 
     pub(super) fn toggle_gallery(&mut self, cx: &mut Context<Self>) {
@@ -171,11 +189,11 @@ impl WindowShell {
             self.photos.pause_animation_timer();
             self.overlays.close_stats_overlays();
             self.overlays.close_menus();
-            let paths = self.app.filtered_local_photos();
-            let anchor = self.app.photo_selection_path().map(Path::to_owned);
+            let uris = self.app.filtered_photos();
+            let anchor = self.app.photo_selection_uri();
             let grid = &mut self.catalog_ui.gallery;
             grid.mode = Mode::Grid;
-            grid.replace(paths, anchor.as_deref());
+            grid.replace(uris, anchor.as_ref());
             self.catalog_ui.thumbs.enqueue_window(Vec::new());
         } else {
             self.catalog_ui.gallery.reset();
@@ -219,11 +237,11 @@ impl WindowShell {
             self.notify_ui(cx);
             return;
         }
-        let paths = self.app.filtered_local_photos();
+        let uris = self.app.filtered_photos();
         let gallery_open = self.gallery_open();
         let grid = &mut self.catalog_ui.gallery;
-        if grid.paths != paths {
-            grid.replace(paths, None);
+        if grid.uris != uris {
+            grid.replace(uris, None);
             self.catalog_ui.thumbs.enqueue_window(Vec::new());
             self.notify_ui(cx);
         } else if gallery_open {
@@ -231,12 +249,12 @@ impl WindowShell {
             // unchanged while discarding cached thumbnails. Invalidate the visible
             // window whenever any displayed cell is missing from the cache so the
             // next decoration pass re-enqueues and reloads them.
-            let start = (grid.visible.start * grid.columns).min(grid.paths.len());
-            let end = (grid.visible.end * grid.columns).min(grid.paths.len());
+            let start = (grid.visible.start * grid.columns).min(grid.uris.len());
+            let end = (grid.visible.end * grid.columns).min(grid.uris.len());
             let needs_reload = grid.visible.is_empty()
-                || grid.paths[start..end]
+                || grid.uris[start..end]
                     .iter()
-                    .any(|p| self.catalog_ui.thumbs.get(p).is_none());
+                    .any(|u| self.catalog_ui.thumbs.get(u).is_none());
             if needs_reload {
                 grid.invalidate();
                 self.notify_ui(cx);
@@ -247,17 +265,18 @@ impl WindowShell {
     fn view_gallery_photo(&mut self, cx: &mut Context<Self>) {
         let queue_active = self.app.photo_queue_active();
         let grid = &mut self.catalog_ui.gallery;
-        let Some(path) = grid.paths.get(grid.cursor).cloned() else {
+        let Some(uri) = grid.uris.get(grid.cursor).cloned() else {
             return;
         };
-        grid.enter_viewing(Some(&path), queue_active);
+        grid.enter_viewing(Some(&uri), queue_active);
         self.catalog_ui.thumbs.enqueue_window(Vec::new());
         let current = self
             .playback()
-            .pending_path()
-            .or_else(|| self.playback_view().current());
-        if current != Some(path.as_path()) || self.photo_open_failed() {
-            self.open_path(&path, cx);
+            .pending_uri()
+            .cloned()
+            .or_else(|| self.playback_view().current_media_uri());
+        if current.as_ref() != Some(&uri) || self.photo_open_failed() {
+            self.open_media_uri(&uri, None, cx);
         } else {
             self.ensure_filmstrip_thumbnails(cx);
             self.sync_native_photo(cx);
@@ -275,7 +294,7 @@ impl WindowShell {
         }
         let grid = &mut self.catalog_ui.gallery;
         let page = grid.visible.len().saturating_sub(1);
-        if let Some(next) = moved(key, grid.cursor, grid.paths.len(), grid.columns, page) {
+        if let Some(next) = moved(key, grid.cursor, grid.uris.len(), grid.columns, page) {
             grid.cursor = next;
             grid.reveal(ScrollStrategy::Nearest);
             self.notify_ui(cx);
@@ -312,14 +331,14 @@ impl UniformListDecoration for ThumbnailWindow {
             {
                 return;
             }
-            let start = (rows.start * self.columns).min(grid.paths.len());
-            let end = (rows.end * self.columns).min(grid.paths.len());
+            let start = (rows.start * self.columns).min(grid.uris.len());
+            let end = (rows.end * self.columns).min(grid.uris.len());
             let columns_changed = grid.columns != self.columns;
             grid.visible = rows;
             grid.columns = self.columns;
             this.catalog_ui
                 .thumbs
-                .enqueue_window(grid.paths[start..end].to_vec());
+                .enqueue_window(grid.uris[start..end].to_vec());
             this.pump_thumbnail_queue(cx);
             if columns_changed {
                 this.notify_ui(cx);
@@ -349,23 +368,19 @@ fn gallery_row(
         .children((0..columns).map(|column| {
             let index = row * columns + column;
             let slot = div().flex_1().min_w_0().h_full();
-            let Some(path) = grid.paths.get(index) else {
+            let Some(uri) = grid.uris.get(index) else {
                 return slot;
             };
             let selected = grid.cursor == index;
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            let thumb = m.catalog_ui.thumbs.get(path);
+            let name = uri.display_name();
+            let thumb = m.catalog_ui.thumbs.get(uri);
             let mark = marks
-                .and_then(|store| store.annotations(&MediaUri::from(path.as_path())))
+                .and_then(|store| store.annotations(uri))
                 .filter(|a| a.rejected || a.rating != 0 || a.color.is_some());
             let revision = grid.revision;
             slot.child(
                 div()
-                    .id(gallery_photo_id(path))
+                    .id(gallery_photo_id(uri))
                     .size_full()
                     .rounded(t.radius_md)
                     .bg(t.card_bg)
@@ -438,7 +453,7 @@ pub(super) fn render(
     let width = f32::from(window.viewport_size().width);
     let sidebar = m.docked_sidebar_width(width);
     let columns = (((width - sidebar - 16.) / CELL_WIDTH).floor() as usize).max(1);
-    let count = grid.paths.len();
+    let count = grid.uris.len();
     if grid.columns != columns && count != 0 {
         grid.scroll
             .scroll_to_item(grid.cursor / columns, ScrollStrategy::Center);
@@ -608,11 +623,11 @@ impl WindowShell {
         let state = grid.scroll.0.borrow();
         let bounds = state.base_handle.bounds();
         let offset = f32::from(state.base_handle.offset().y);
-        let start = (grid.visible.start * grid.columns).min(grid.paths.len());
-        let end = (grid.visible.end * grid.columns).min(grid.paths.len());
-        let loaded = grid.paths[start..end]
+        let start = (grid.visible.start * grid.columns).min(grid.uris.len());
+        let end = (grid.visible.end * grid.columns).min(grid.uris.len());
+        let loaded = grid.uris[start..end]
             .iter()
-            .filter(|p| cache.get(p).is_some())
+            .filter(|u| cache.get(u).is_some())
             .count();
         format!(
             concat!(
@@ -622,7 +637,7 @@ impl WindowShell {
                 "\"filters\":{},\"filmstrip\":{}}}"
             ),
             self.gallery_open(),
-            grid.paths.len(),
+            grid.uris.len(),
             grid.cursor,
             grid.columns,
             start,
@@ -646,12 +661,13 @@ impl WindowShell {
 #[cfg(test)]
 mod tests {
     use super::gallery_photo_id;
+    use iris_core::media_uri::MediaUri;
     use std::path::PathBuf;
 
     #[test]
     fn gallery_photo_identity_follows_path_across_filter_rebuilds() {
-        let a = PathBuf::from("/photos/a.jpg");
-        let b = PathBuf::from("/photos/b.jpg");
+        let a = MediaUri::Local(PathBuf::from("/photos/a.jpg"));
+        let b = MediaUri::Local(PathBuf::from("/photos/b.jpg"));
         assert_eq!(gallery_photo_id(&a), gallery_photo_id(&a));
         assert_ne!(gallery_photo_id(&a), gallery_photo_id(&b));
     }
@@ -683,73 +699,78 @@ mod tests {
     #[test]
     fn filters_preserve_a_surviving_path_and_clamp_a_removed_one() {
         let mut grid = Gallery::default();
-        let paths = |names: &[&str]| names.iter().map(Into::into).collect();
+        let uris = |names: &[&str]| {
+            names
+                .iter()
+                .map(|n| MediaUri::Local(PathBuf::from(n)))
+                .collect()
+        };
         grid.replace(
-            paths(&["one/A", "two/A", "B"]),
-            Some(std::path::Path::new("two/A")),
+            uris(&["one/A", "two/A", "B"]),
+            Some(&MediaUri::Local(PathBuf::from("two/A"))),
         );
         assert_eq!(grid.cursor, 1);
-        grid.replace(paths(&["B", "one/A", "two/A"]), None);
+        grid.replace(uris(&["B", "one/A", "two/A"]), None);
         assert_eq!(grid.cursor, 2);
-        grid.replace(paths(&["one/A", "B"]), None);
+        grid.replace(uris(&["one/A", "B"]), None);
         assert_eq!(grid.cursor, 1);
         grid.replace(vec![], None);
         assert_eq!(grid.cursor, 0);
         let before = grid.revision;
         grid.reset();
         assert_ne!(grid.revision, before);
-        assert!(grid.paths.is_empty());
+        assert!(grid.uris.is_empty());
     }
 
     #[test]
     fn viewing_mode_resets_across_folders_queue_switches_and_non_local_opens() {
-        use std::path::Path;
+        let u = |s: &str| MediaUri::Local(PathBuf::from(s));
         let mut grid = Gallery {
             mode: super::Mode::Grid,
             filters: true,
             ..Default::default()
         };
-        grid.replace(
-            vec![
-                PathBuf::from("/album-a/1.jpg"),
-                PathBuf::from("/album-a/2.jpg"),
-            ],
-            None,
-        );
-        grid.enter_viewing(Some(Path::new("/album-a/1.jpg")), false);
+        grid.replace(vec![u("/album-a/1.jpg"), u("/album-a/2.jpg")], None);
+        grid.enter_viewing(Some(&u("/album-a/1.jpg")), false);
         assert!(grid.mode == super::Mode::Viewing);
         assert!(grid.filters);
 
         // Navigating to another photo in the same folder preserves Viewing mode.
-        grid.sync_for_media_open(Some(Path::new("/album-a/2.jpg")), true, false);
+        grid.sync_for_media_open(Some(&u("/album-a/2.jpg")), true, false);
         assert!(grid.mode == super::Mode::Viewing);
         assert!(grid.filters);
 
         // Opening a photo in a different folder resets Viewing mode and stale filters.
-        grid.sync_for_media_open(Some(Path::new("/album-b/1.jpg")), true, false);
+        grid.sync_for_media_open(Some(&u("/album-b/1.jpg")), true, false);
         assert!(grid.mode == super::Mode::Closed);
         assert!(!grid.filters);
 
         // Switching to a non-local / remote photo or plugin source also resets Viewing mode.
         grid.mode = super::Mode::Grid;
-        grid.replace(vec![PathBuf::from("/album-a/1.jpg")], None);
-        grid.enter_viewing(Some(Path::new("/album-a/1.jpg")), false);
+        grid.replace(vec![u("/album-a/1.jpg")], None);
+        grid.enter_viewing(Some(&u("/album-a/1.jpg")), false);
         grid.sync_for_media_open(None, true, false);
         assert!(grid.mode == super::Mode::Closed);
 
-        // Queue viewing stays active only for paths inside the queue snapshot.
+        // Queue viewing stays active only for URIs inside the queue snapshot.
         grid.mode = super::Mode::Grid;
-        grid.replace(
-            vec![
-                PathBuf::from("/album-a/1.jpg"),
-                PathBuf::from("/album-b/2.jpg"),
-            ],
-            None,
-        );
-        grid.enter_viewing(Some(Path::new("/album-a/1.jpg")), true);
-        grid.sync_for_media_open(Some(Path::new("/album-b/2.jpg")), true, true);
+        grid.replace(vec![u("/album-a/1.jpg"), u("/album-b/2.jpg")], None);
+        grid.enter_viewing(Some(&u("/album-a/1.jpg")), true);
+        grid.sync_for_media_open(Some(&u("/album-b/2.jpg")), true, true);
         assert!(grid.mode == super::Mode::Viewing);
-        grid.sync_for_media_open(Some(Path::new("/album-c/3.jpg")), true, true);
+        grid.sync_for_media_open(Some(&u("/album-c/3.jpg")), true, true);
+        assert!(grid.mode == super::Mode::Closed);
+
+        // Archive viewing stays active only within the same archive file.
+        let arch_a1 = MediaUri::archive(PathBuf::from("/vol/book.cbz"), "01.jpg");
+        let arch_a2 = MediaUri::archive(PathBuf::from("/vol/book.cbz"), "02.jpg");
+        let arch_b1 = MediaUri::archive(PathBuf::from("/vol/other.cbz"), "01.jpg");
+        grid.mode = super::Mode::Grid;
+        grid.replace(vec![arch_a1.clone(), arch_a2.clone()], None);
+        grid.enter_viewing(Some(&arch_a1), false);
+        grid.sync_for_media_open(Some(&arch_a2), true, false);
+        assert!(grid.mode == super::Mode::Viewing);
+        grid.sync_for_media_open(Some(&arch_b1), true, false);
         assert!(grid.mode == super::Mode::Closed);
     }
 }

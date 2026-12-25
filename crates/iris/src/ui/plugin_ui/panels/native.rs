@@ -280,6 +280,19 @@ impl WindowShell {
     }
     pub(super) fn available_panels(&self) -> PanelDeck<PanelKey> {
         let mut deck = self.panels.deck.clone();
+        if self.page_open() {
+            // The page covers every docked and floating panel. Separate windows stay open.
+            deck.entries.retain(|(key, p)| {
+                p.mode == Placement::Detached || self.panels.page.shows(*key) == Some(true)
+            });
+            for (_, p) in &mut deck.entries {
+                if p.mode != Placement::Detached {
+                    p.mode = Placement::Docked;
+                    p.collapsed = false;
+                }
+            }
+            return deck;
+        }
         let main = !self.is_fullscreen() && self.app.active_custom_workbench().is_none();
         deck.entries.retain(|(key, p)| match key {
             Plugin(id) => {

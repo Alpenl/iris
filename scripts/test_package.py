@@ -975,6 +975,139 @@ class Avs3SourceTests(unittest.TestCase):
                 build_media.uavs3d_version_script(changed, revision)
 
 
+class MpvTrackSwitchTests(unittest.TestCase):
+    def test_resume_checks_each_clock_against_cut_and_previous_sample(self):
+        cut = 3.404
+        fixture = Path("audio-switch.mka")
+        for clock in ("audio-pts", "time-pos"):
+            for offsets in ((-54,), (-15, -30), (200, 100)):
+                with self.subTest(clock=clock, offsets=offsets), self.assertRaisesRegex(RuntimeError, clock):
+                    values = iter(cut + us / 1e6 for us in offsets)
+                    verify_media.check_resume_clocks(
+                        lambda name: next(values) if name == clock else cut, cut, fixture)
+
+    def test_resume_records_minima_without_comparing_asynchronous_clocks(self):
+        cut = 3.465
+        samples = {"audio-pts": iter((cut + 0.02, cut + 0.11)),
+                   "time-pos": iter((cut - 0.00001, cut + 0.1))}
+        result = verify_media.check_resume_clocks(lambda name: next(samples[name]), cut, Path("audio-switch.mka"))
+        self.assertEqual(result, {"cut": cut, "minimum": {"audio-pts": cut + 0.02, "time-pos": cut - 0.00001}})
+
+    def test_track_state_reset_is_unambiguous_and_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mpv = Path(tmp)
+            seek = mpv / "demux/demux.c"
+            reset = mpv / "audio/out/buffer.c"
+            clip = mpv / "audio/aframe.c"
+            player = mpv / "player/audio.c"
+            player.parent.mkdir()
+            header = mpv / "player/core.h"
+            header.write_text("""    bool underrun;      // for cache pause logic
+};
+int reinit_audio_filters(struct MPContext *mpctx);
+double playing_audio_pts(struct MPContext *mpctx);""")
+            playloop = mpv / "player/playloop.c"
+            playloop.write_text("""        if (mpctx->ao) {
+            bool eof = mpctx->audio_status == STATUS_EOF;
+            ao_set_paused(mpctx->ao, internal_paused, eof);
+        }""")
+            resample = mpv / "filters/f_swresample.c"
+            resample.parent.mkdir()
+            resample.write_text("""    double current_pts;
+        p->current_pts = mp_aframe_end_pts(in);
+        mp_aframe_skip_samples(in, consume_in);
+    }
+
+    if (out_samples) {
+        if (p->current_pts != MP_NOPTS_VALUE) {
+            double delay = get_delay(p) * mp_aframe_get_speed(out) +
+                           mp_aframe_duration(out) +
+                           (p->input ? mp_aframe_duration(p->input) : 0);
+            mp_aframe_set_pts(out, p->current_pts - delay);
+            mp_aframe_mul_speed(out, p->speed);
+            !p->avrctx)""")
+            player.write_text("""    bool eof = mpctx->audio_status == STATUS_EOF;
+    ao_set_paused(mpctx->ao, get_internal_paused(mpctx), eof);
+// Return pts value corresponding to the start point of audio written to the
+// ao queue so far.
+"""
+                              "    ao_c->last_out_pts = MP_NOPTS_VALUE;\n    ao_c->out_eof = false;\n"
+                              "    return pts - mpctx->audio_speed * ao_get_delay(mpctx->ao);\n"
+                              "        double real_samplerate = mp_aframe_get_rate(af) / mpctx->audio_speed;\n"
+                              "        ao_chain_set_ao(ao_c, mpctx->ao);\n        talloc_free(out_fmt);\n"
+                              "        ao_c->last_out_pts = mp_aframe_end_pts(af);\n        update_throttle(mpctx);")
+            seek.parent.mkdir()
+            reset.parent.mkdir(parents=True)
+            clip.write_text("int skip = (start - f->pts) * rate;\nint new = (end - f->pts) * rate;")
+            original = "    in->seeking = true;\n    in->seek_flags = SEEK_HR;\n    in->seek_pts = start_ts;"
+            seek.write_text(original)
+            reset.write_text("""    p->hw_paused = false;
+    p->end_time_ns = 0;
+    int64_t end_time_ns;        // absolute output time of last played sample
+    int64_t queued_time_ns;     // duration of samples that have been queued to
+                                // the device but have not been played.
+                                // This field is only set in ao_set_paused(),
+                                // and is considered as a temporary solution;
+                                // DO NOT USE IT IN OTHER PLACES.
+        int64_t now = mp_time_ns();
+                is_hw_paused = p->hw_paused = !!ao->driver->set_pause;
+            }
+            is_hw_paused = p->hw_paused;
+            p->hw_paused = false;
+        if (is_hw_paused) {
+            if (paused) {
+                ao->driver->set_pause(ao, true);
+                p->queued_time_ns = p->end_time_ns - mp_time_ns();
+            } else {
+                p->end_time_ns = p->queued_time_ns + mp_time_ns();
+                ao->driver->set_pause(ao, false);
+            }
+        } else {""")
+            for _ in range(2):
+                build_media.prepare_mpv_track_switch(mpv)
+                self.assertEqual(seek.read_text().count("in->eof = false;"), 1)
+                self.assertEqual(reset.read_text().count("p->prepause_state = (struct mp_pcm_state){0};"), 1)
+                self.assertNotIn("queued_time_ns", reset.read_text())
+                self.assertIn("p->hw_paused ? 0 : mp_time_ns()", reset.read_text())
+                self.assertIn("is_hw_paused ? p->end_time_ns - mp_time_ns() : 0", reset.read_text())
+                self.assertIn("p->end_time_ns += mp_time_ns();", reset.read_text())
+                self.assertIn("int skip = lrint((start - f->pts) * rate);", clip.read_text())
+                self.assertIn("int new = lrint((end - f->pts) * rate);", clip.read_text())
+                self.assertEqual(player.read_text().count("MPV_EVENT_AUDIO_RECONFIG"), 1)
+                self.assertEqual(player.read_text().count("prev + samples / real_samplerate"), 1)
+                self.assertLess(player.read_text().index("speed = (ao_c->last_out_pts - prev) / seconds;"),
+                                player.read_text().index("ao_c->speeds[0].seconds += seconds;"))
+                self.assertEqual(header.read_text().count("struct ao_speed_span"), 1)
+                self.assertEqual(player.read_text().count("ao_c->num_speeds = 0;"), 1)
+                self.assertNotIn("mpctx->audio_speed", player.read_text())
+                self.assertIn("audio_update_pause(mpctx);", playloop.read_text())
+                self.assertIn("trim_audio_spans(mpctx->ao_chain);", player.read_text())
+                self.assertIn("double part = MPMIN(delay, c->speeds[i].seconds);", player.read_text())
+                swr = resample.read_text()
+                self.assertEqual(swr.count("mp_aframe_mul_speed"), 1)
+                self.assertLess(swr.index("mp_aframe_mul_speed"), swr.index("mp_aframe_set_pts"))
+                self.assertIn("mp_aframe_set_speed(p->out_fmt, mp_aframe_get_speed(out))", swr)
+                self.assertIn("p->in_speed != mp_aframe_get_speed(input) && get_delay(p) > 0", swr)
+                self.assertLess(swr.index("mp_aframe_skip_samples"), swr.index("p->current_pts ="))
+                self.assertNotIn("mp_aframe_duration(p->input)", swr)
+            resample.write_text("changed")
+            with self.assertRaisesRegex(RuntimeError, "f_swresample.c"):
+                build_media.prepare_mpv_track_switch(mpv)
+            resample.write_text(swr)
+            player.write_text("changed")
+            with self.assertRaisesRegex(RuntimeError, "audio.c"):
+                build_media.prepare_mpv_track_switch(mpv)
+            clip.write_text("changed")
+            with self.assertRaisesRegex(RuntimeError, "aframe.c"):
+                build_media.prepare_mpv_track_switch(mpv)
+            reset.write_text("changed")
+            with self.assertRaisesRegex(RuntimeError, "buffer.c"):
+                build_media.prepare_mpv_track_switch(mpv)
+            seek.write_text(original + "\n" + original)
+            with self.assertRaisesRegex(RuntimeError, "demux.c"):
+                build_media.prepare_mpv_track_switch(mpv)
+
+
 class MacLibmpvSourceTests(unittest.TestCase):
     meson = """if posix and not features['cocoa']
     sources += files('osdep/language-posix.c')

@@ -16,7 +16,7 @@ use iris_core::photo::PhotoBackground;
 use iris_core::player::{
     AudioAnalysisFrame, AudioAnalysisMode, Chapter, Command, ExternalTrack, MediaStats,
     MonitorLutFilter, PlaybackSnapshotInput, PlaybackState, ScopedPlayback, ScreenshotCompletion,
-    Session, SessionEvent, SessionUpdate, Track, TrackKind, coalesce_updates,
+    Session, SessionEvent, SessionUpdate, Track, TrackKind, TransportEffect, coalesce_updates,
 };
 use iris_core::settings::{Hwdec, OnEof, Settings, SubLang};
 
@@ -30,11 +30,25 @@ pub enum PlayerProgress {
         eof: bool,
     },
     Uri {
-        uri: String,
+        uri: MediaUri,
         pos: f64,
         dur: f64,
         eof: bool,
     },
+}
+
+impl PlayerProgress {
+    pub(crate) fn remember(self, store: &mut iris_core::store::Store) -> bool {
+        match self {
+            Self::Local {
+                path,
+                pos,
+                dur,
+                eof,
+            } => store.remember_path(&path, pos, dur, eof),
+            Self::Uri { uri, pos, dur, eof } => store.remember(&uri, pos, dur, eof),
+        }
+    }
 }
 
 /// Unified headless session port over [`Session`], shared by [`super::PlaybackOrchestrator`],
@@ -58,7 +72,7 @@ pub trait SessionPort {
     fn current_media_uri(&self) -> Option<MediaUri>;
     fn current_title(&self) -> Option<&str>;
     fn may_share_current_identity(&self) -> bool;
-    fn execute(&mut self, command: Command) -> Result<()>;
+    fn execute(&mut self, command: Command) -> Result<TransportEffect>;
 
     fn request_screenshot(&mut self, path: PathBuf, with_subs: bool) -> Result<u64> {
         self.execute(Command::Screenshot { path, with_subs })?;
@@ -113,6 +127,7 @@ pub trait SessionPort {
     fn set_hwdec(&mut self, _hwdec: Hwdec) {}
     fn set_sub_lang(&mut self, _sub_lang: SubLang) {}
     fn set_sub_scale(&mut self, _scale: f64) {}
+    fn withhold_subtitles(&mut self, _withheld: bool) {}
     fn set_on_eof_loop(&mut self, _on_eof: OnEof) {}
     fn set_initial_photo_background(&mut self, _background: PhotoBackground) {}
     fn set_photo_background(&mut self, _background: PhotoBackground) -> Result<()> {
@@ -284,7 +299,7 @@ impl SessionPort for Session {
         Session::flush_deferred(self);
     }
 
-    fn execute(&mut self, command: Command) -> Result<()> {
+    fn execute(&mut self, command: Command) -> Result<TransportEffect> {
         Session::execute(self, command)
     }
 
@@ -306,6 +321,10 @@ impl SessionPort for Session {
 
     fn set_sub_scale(&mut self, scale: f64) {
         Session::set_sub_scale(self, scale);
+    }
+
+    fn withhold_subtitles(&mut self, withheld: bool) {
+        Session::withhold_subtitles(self, withheld);
     }
 
     fn set_on_eof_loop(&mut self, on_eof: OnEof) {
@@ -358,7 +377,7 @@ impl SessionPort for Session {
             })
         } else {
             Session::uri_progress(self).map(|(uri, pos, dur, eof)| PlayerProgress::Uri {
-                uri: uri.to_owned(),
+                uri: MediaUri::parse(uri),
                 pos,
                 dur,
                 eof,
@@ -415,7 +434,10 @@ pub struct PlaybackDomainChanges {
     pub buffering_changed: bool,
     pub duration_changed: bool,
     pub pause_or_speed_changed: bool,
+    /// Backend seek barrier. Advance the seek generation immediately.
     pub seeked: bool,
+    /// First confirmed position after the latest seek, possibly in a later batch.
+    pub seek_settled: bool,
     pub audio_track_changed: bool,
     pub subtitle_track_changed: bool,
     pub sub_text_changed: bool,
@@ -516,6 +538,8 @@ pub struct PlaybackEventReport {
 /// Result of a user-initiated playback or visual-transform command.
 #[derive(Debug, Default)]
 pub struct PlaybackActionOutcome {
+    /// Successful transport dispatch, distinct from a no-op or a rejected action.
+    pub(crate) repositioned: bool,
     pub osd: Option<String>,
     pub error: Option<anyhow::Error>,
     pub reset_image_view: bool,
@@ -524,7 +548,7 @@ pub struct PlaybackActionOutcome {
     pub claimed_playback: bool,
 }
 
-/// Normalized hardware/system media key input routed into [`super::PlaybackOrchestrator`].
+/// Normalized hardware/system media key input routed through `AppModel::handle_media_key`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MediaKeyInput {
     Play,
@@ -535,7 +559,7 @@ pub enum MediaKeyInput {
     Seek(f64),
 }
 
-/// Action taken by [`super::PlaybackOrchestrator::handle_media_key`].
+/// Action taken by `AppModel::handle_media_key`.
 #[derive(Debug)]
 pub enum MediaKeyOutcome {
     Ignored,

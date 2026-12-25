@@ -515,8 +515,13 @@ pub(super) fn render(
                                 if !frame.caption.is_empty() {
                                     let span =
                                         row.line.size(lh).width.max(rect.size.width).min(full);
-                                    let left = (rect.origin.x + (rect.size.width - span) * 0.5)
-                                        .clamp(origin.x, origin.x + full - span);
+                                    let left = caption_left(
+                                        origin.x,
+                                        full,
+                                        rect.origin.x,
+                                        rect.size.width,
+                                        span,
+                                    );
                                     let at = point(left, top + height + px(2.));
                                     let _ = row.line.paint(
                                         at,
@@ -642,4 +647,37 @@ pub(super) fn render(
     .min_w(px(0.))
     .h_full()
     .into_any_element()
+}
+
+fn caption_left(
+    origin_x: Pixels,
+    full: Pixels,
+    rect_x: Pixels,
+    rect_w: Pixels,
+    span: Pixels,
+) -> Pixels {
+    // Compute the nonnegative remaining span first so IEEE-754 rounding under
+    // fractional DPI (e.g. 175%) never makes `(origin_x + full) - span < origin_x`.
+    let max_left = origin_x + (full - span).max(px(0.));
+    (rect_x + (rect_w - span) * 0.5).clamp(origin_x, max_left)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caption_left_never_panics_under_fractional_dpi_rounding() {
+        // Reproduce 175% DPI logical coordinates where `(origin + full) - full < origin`
+        // in f32, which previously panicked inside `Pixels::clamp(origin, origin + full - span)`.
+        let origin = px(842.2857);
+        let full = px(294.85715);
+        assert!(origin + full - full < origin);
+        let left = caption_left(origin, full, origin + px(4.), full, full);
+        assert_eq!(left, origin);
+
+        let narrower = px(120.0);
+        let centered = caption_left(origin, full, origin + px(100.), narrower, narrower);
+        assert!(centered >= origin && centered <= origin + (full - narrower));
+    }
 }

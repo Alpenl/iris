@@ -61,6 +61,7 @@ pub(in crate::ui) const fn should_repaint_playback(
     dock_visible: bool,
     settings_open: bool,
     popover_open: bool,
+    caption_visible: bool,
 ) -> bool {
     let is_audio = matches!(changes.media_kind, Some(Kind::Audio));
     changes.loaded_or_reconfigured
@@ -72,11 +73,12 @@ pub(in crate::ui) const fn should_repaint_playback(
         || changes.duration_changed
         || changes.pause_or_speed_changed
         || changes.seeked
+        || changes.seek_settled
         || changes.audio_track_changed
         || changes.subtitle_track_changed
         || changes.volume_changed
         || stats_refreshed
-        || (changes.sub_text_changed && is_audio)
+        || (changes.sub_text_changed && (is_audio || caption_visible))
         || (timeline_ticked && (dock_visible || is_audio))
         || (popover_open && changes.affects_transport_popover())
 }
@@ -156,7 +158,17 @@ mod tests {
             false,
             false,
             false,
+            false,
             false
+        ));
+        // The first position after a seek must also re-anchor a visible reader
+        // in an auxiliary window when no dock or timeline timer would repaint.
+        let landed = PlaybackDomainChanges {
+            seek_settled: true,
+            ..idle_video
+        };
+        assert!(should_repaint_playback(
+            &landed, false, false, false, false, false, false
         ));
         // Visible dock or active stats overlay still repaints.
         assert!(should_repaint_playback(
@@ -165,12 +177,14 @@ mod tests {
             false,
             true,
             false,
+            false,
             false
         ));
         assert!(should_repaint_playback(
             &idle_video,
             false,
             true,
+            false,
             false,
             false,
             false
@@ -187,6 +201,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             false
         ));
         let audio_sub = PlaybackDomainChanges {
@@ -194,14 +209,14 @@ mod tests {
             ..idle_audio
         };
         assert!(should_repaint_playback(
-            &audio_sub, false, false, false, false, false
+            &audio_sub, false, false, false, false, false, false
         ));
         let video_sub = PlaybackDomainChanges {
             sub_text_changed: true,
             ..idle_video
         };
         assert!(!should_repaint_playback(
-            &video_sub, false, false, false, false, false
+            &video_sub, false, false, false, false, false, false
         ));
 
         // Audio device hotplug only repaints when Settings or a transport popover is open.
@@ -210,13 +225,13 @@ mod tests {
             ..idle_video
         };
         assert!(!should_repaint_playback(
-            &devices, false, false, true, false, false
+            &devices, false, false, true, false, false, false
         ));
         assert!(should_repaint_playback(
-            &devices, false, false, false, true, false
+            &devices, false, false, false, true, false, false
         ));
         assert!(should_repaint_playback(
-            &devices, false, false, false, false, true
+            &devices, false, false, false, false, true, false
         ));
     }
 }

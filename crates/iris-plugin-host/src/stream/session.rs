@@ -639,6 +639,18 @@ impl StreamSession {
             SessionBackend::Guest { store, .. } => store.generation(),
         }
     }
+    /// A guest StreamStore has its own context version (set by StreamInit).
+    /// Only the media and seek epochs belong to the playback window there.
+    pub(crate) fn prepared_for(&self, window: Generation) -> bool {
+        let prepared = self.generation();
+        match &self.backend {
+            SessionBackend::Direct { .. } => prepared == window,
+            SessionBackend::Guest { .. } => {
+                prepared.media == window.media && prepared.seek == window.seek
+            }
+        }
+    }
+
     pub(crate) fn advance_seek(&self) -> Result<Generation, ErrorCode> {
         match &self.backend {
             SessionBackend::Direct { generation } => {

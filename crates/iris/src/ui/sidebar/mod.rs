@@ -58,7 +58,9 @@ fn files_action_bar(
 ) -> Option<Div> {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let is_local = m.catalog().active_source().is_local();
+    let is_local_or_archive =
+        m.catalog().active_source().is_local() || m.catalog().active_source().is_archive();
+    let is_archive = m.catalog().active_source().is_archive();
     let search_open = m.text_inputs.search_open;
     let show_home_crumb = m.app.exclusive_sidebar_plugin().is_none();
     let metrics = sidebar_chrome_metrics(compact_header);
@@ -113,7 +115,7 @@ fn files_action_bar(
     }
 
     let active_sort = m.catalog().active_sort();
-    let sort_active = if is_local {
+    let sort_active = if is_local_or_archive {
         active_sort.is_some_and(|sort| sort != (SortBy::Name, SortOrder::Asc))
     } else {
         active_sort.is_some()
@@ -215,9 +217,19 @@ fn files_action_bar(
                         model_listener(model, open_sidebar_folder_menu),
                     )
                     .child(icon(
-                        if is_local { Icon::Folder } else { Icon::Globe },
+                        if is_local_or_archive {
+                            Icon::Folder
+                        } else {
+                            Icon::Globe
+                        },
                         IconSize::Sm,
-                        if is_local { t.text_dim } else { t.accent },
+                        if is_archive {
+                            t.accent
+                        } else if is_local_or_archive {
+                            t.text_dim
+                        } else {
+                            t.accent
+                        },
                         t,
                     ))
                     .child(
@@ -448,7 +460,10 @@ pub(in crate::ui) fn render_panel(
     let scrollbar_right_inset = 5.;
     let browse_page = m.effective_browse_page();
     let mode_actions = match (mode, &browse_page) {
-        (SidebarMode::Browse, BrowsePage::Location) if m.catalog().active_source().is_local() => {
+        (SidebarMode::Browse, BrowsePage::Location)
+            if m.catalog().active_source().is_local()
+                || m.catalog().active_source().is_archive() =>
+        {
             files_action_bar(model, window, hide_dividers, compact_header, t, cx)
         }
         _ => None,

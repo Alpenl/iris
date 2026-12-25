@@ -621,7 +621,7 @@ pub(super) fn prepare_direct_http_with_chapters_via_facade(
     let (host, mut window) = install_and_ready(root, plugin_id, &zip);
     confirm_loopback_origin(&mut window, plugin_id, "auth_org");
     let req = window
-        .resolve(plugin_id, "fixture", None, entry_name, None)
+        .resolve(plugin_id, "fixture", None, entry_name, None, false)
         .unwrap();
     let mut admitted_scoped = None;
     wait_until(

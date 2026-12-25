@@ -16,6 +16,57 @@ use super::{
 };
 
 #[test]
+fn activation_after_a_paused_seek_seeds_the_confirmed_position() {
+    let mut rig = AppRig::new("late-reader");
+    let pid = "demo.late-reader";
+    let opened = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetSources {
+            sources: vec![SourceDescriptor {
+                id: "confirmed".into(),
+                name: "Confirmed".into(),
+                ..SourceDescriptor::default()
+            }],
+        }],
+    })
+    .unwrap();
+    let wat = build_routed_wat(&[(b"5.291667", &opened)], r#"{"ok":[]}"#);
+    let zip = package_zip(
+        pid,
+        &[Capability::ReadState, Capability::MediaSource],
+        &[],
+        &[],
+        None,
+        &wat,
+    );
+    rig.install_zip_dormant(pid, &zip);
+    rig.player.state.paused = true;
+    rig.player.state.time_pos = 0.291667;
+    rig.ctrl.broadcast_state_changed(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        Instant::now(),
+    );
+    rig.player.state.time_pos = 5.291667;
+    rig.ctrl.notify_seek_advanced();
+    assert!(!rig.ctrl.is_ready(pid));
+    rig.ctrl
+        .activate_plugin(pid, &rig.player, &rig.store)
+        .unwrap();
+    wait_until("WindowOpened includes the new paused position", || {
+        rig.poll(Instant::now());
+        rig.ctrl
+            .media_sources()
+            .iter()
+            .any(|(id, _, s)| *id == pid && s.id == "confirmed")
+    });
+}
+
+#[test]
 fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_siblings() {
     let init_sources = serde_json::to_string(&Reply::Ok {
         ok: vec![HostCommand::SetSources {
@@ -211,7 +262,7 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
             assert_eq!(ps.title, "Folder Two");
             assert_eq!(ps.error, None);
         }
-        ActiveSource::Local => panic!("expected plugin active source"),
+        ActiveSource::Local | ActiveSource::Archive => panic!("expected plugin active source"),
     }
 
     // 2. Start a Resolve request AND then close browse -> closing browse must NOT cancel in-flight Resolve!
@@ -987,7 +1038,9 @@ fn dropped_pending_resolve_and_browse_intents_cancel_loading_and_reconcile_sourc
             assert!(!ps.loading);
             assert!(ps.error.is_some());
         }
-        ActiveSource::Local => panic!("plugin is still enabled, source should remain with error"),
+        ActiveSource::Local | ActiveSource::Archive => {
+            panic!("plugin is still enabled, source should remain with error")
+        }
     }
 
     // 3. Disabling the plugin while ResolveEntry + BrowseSource intents are queued drops both,
@@ -1147,7 +1200,7 @@ fn browse_and_reconcile_refresh_dynamic_source_metadata_and_preserve_view_on_err
             assert!(!ps.supports_search);
             assert_eq!(ps.auth_command_id, None);
         }
-        ActiveSource::Local => panic!("expected plugin source"),
+        ActiveSource::Local | ActiveSource::Archive => panic!("expected plugin source"),
     }
 
     // After waking, SetSources + ProvideSourcePage must refresh `source_name`, `supports_search`,
@@ -1363,7 +1416,9 @@ fn thumbnail_cache_refetches_when_cached_binding_dies_and_fences_stale_fetch() {
         true,
         Instant::now(),
     );
-    let _ = rig.ctrl.activate_plugin("demo.thumb");
+    let _ = rig
+        .ctrl
+        .activate_plugin("demo.thumb", &rig.player, &rig.store);
     wait_until("thumb plugin re-activated with fresh binding", || {
         let _ = rig.poll(Instant::now());
         // The hub can become ready just after poll. Widget lookups also
@@ -1550,7 +1605,8 @@ fn dormant_source_summaries_surface_in_browsable_sources_browse_locations_and_wa
             );
             ctrl.list().iter().any(|p| p.id == "demo.dav_dormant")
         });
-        ctrl.activate_plugin("demo.dav_dormant").unwrap();
+        ctrl.activate_plugin("demo.dav_dormant", &player, &store)
+            .unwrap();
         wait_until("live sources and summaries persisted", || {
             let _ = ctrl.poll(
                 PluginContext {
@@ -1838,4 +1894,75 @@ fn workbench_replies_and_continuations_belong_to_the_issuing_visit() {
     rig.ctrl.catalog_visits.close_visit(c);
     rig.poll(Instant::now());
     assert_eq!(ids(&rig, b), ["b1"]);
+}
+
+#[test]
+fn paused_seek_updates_window_snapshot_for_newly_activated_plugin() {
+    let pid = "demo.seek_snapshot";
+    let matched_reply = serde_json::to_string(&iris_api::v2::Reply::Ok {
+        ok: vec![iris_api::v2::HostCommand::SetStatuses {
+            badges: vec![iris_api::StatusBadge {
+                id: "pos".into(),
+                text: "matched-15.5".into(),
+                tooltip: None,
+                accent: false,
+                color: None,
+                action_id: None,
+            }],
+        }],
+    })
+    .unwrap();
+    let wat = build_routed_wat(&[(b"ion\":15.", &matched_reply)], r#"{"ok":[]}"#);
+    let zip = super::support::package_zip(
+        pid,
+        &[Capability::ReadState, Capability::UiStatus],
+        &[],
+        &[],
+        None,
+        &wat,
+    );
+    let mut rig = AppRig::new("paused-seek-snapshot");
+    rig.player.state.paused = true;
+    rig.player.state.time_pos = 0.25;
+    rig.player.state.duration = 60.0;
+    rig.install_zip_dormant(pid, &zip);
+
+    // Announce initial paused media at 0.25s while the plugin is still dormant.
+    let now = Instant::now();
+    let _ = rig.ctrl.announce_media_if_loaded(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        now,
+    );
+
+    // Seek while paused to 15.5s (no StateChanged, no Tick) before activating the plugin.
+    rig.player.state.time_pos = 15.5;
+    let _ = rig.ctrl.broadcast_seeked(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        15.5,
+        now,
+    );
+
+    // Now activate the dormant plugin; WindowOpened must carry the post-seek 15.5s position.
+    rig.ctrl
+        .activate_plugin(pid, &rig.player, &rig.store)
+        .unwrap();
+    wait_until("newly activated plugin observed post-seek snapshot", || {
+        rig.poll(Instant::now());
+        rig.ctrl
+            .status_badges()
+            .into_iter()
+            .any(|(owner, item)| owner == pid && item.text == "matched-15.5")
+    });
 }

@@ -2,7 +2,7 @@
   "id": "example.notebook",
   "name": "时间笔记示例",
   "version": "0.1.0",
-  "api_version": "0.1.4",
+  "api_version": "0.1.5",
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",
@@ -14,7 +14,8 @@
     "control_playback"
   ],
   "subscribe_events": [
-    "content"
+    "content",
+    "seeked"
   ],
   "commands": [
     {

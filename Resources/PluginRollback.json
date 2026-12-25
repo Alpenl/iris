@@ -24,6 +24,13 @@
     },
     {
       "id": "iris.guides",
+      "version": "0.1.2",
+      "file": "iris.guides.irisplugin",
+      "sha256": "0ca254cf8177417b76959f6686790ea47a380a93cc31d8789d65c8edf8f77fe4",
+      "content_sha256": "8f95d1d108c5ef55c622a5a3fe175912583b7e8348e5257bc336279b3bb1101b"
+    },
+    {
+      "id": "iris.guides",
       "version": "0.1.1",
       "file": "iris.guides.irisplugin",
       "sha256": "276a23618baab69b8831eb3944b6e27c232bd180c1a55aa8da5846bdd2999aca",
@@ -42,6 +49,13 @@
       "file": "iris.webdav.irisplugin",
       "sha256": "4b48d6a6302ef8b2d4aeddec332c6637b397e50d1e378b968ba41fec1588a139",
       "content_sha256": "8bc194a4fb7e24fbc9ee9f2b3495e8a83572aea609c57f4de28c5150fe1954ed"
+    },
+    {
+      "id": "iris.webdav",
+      "version": "0.1.4",
+      "file": "iris.webdav.irisplugin",
+      "sha256": "37cdcd33e9c000e5770e6ebb639ae0d610dbc9ea5851679a96538e936a3836fb",
+      "content_sha256": "8ceaacc178c4803f7ec9f6ceb3bdf56f891742adb230dc2e52c2dc1ce08f65ad"
     },
     {
       "id": "iris.webdav",

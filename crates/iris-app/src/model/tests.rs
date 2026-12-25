@@ -41,6 +41,7 @@ use crate::plugins::{
 };
 use crate::workbench::{StartupWorkbench, WindowStateSnapshot};
 
+mod archive;
 mod photo_edits;
 mod photo_fallback;
 mod wave3;
@@ -198,6 +199,7 @@ impl SessionPort for MockAppSession {
     fn refresh_dynamic_stats(&self, _stats: &mut MediaStats) {}
 
     fn apply_update<'a>(&mut self, update: &'a SessionEvent) -> Option<&'a SessionEvent> {
+        self.state.observe_transport(update);
         match update {
             SessionEvent::Loaded => {
                 self.loaded = true;
@@ -216,7 +218,7 @@ impl SessionPort for MockAppSession {
 
     fn flush_deferred(&mut self) {}
 
-    fn execute(&mut self, command: Command) -> Result<()> {
+    fn execute(&mut self, command: Command) -> Result<iris_core::player::TransportEffect> {
         let tag = match &command {
             Command::SetSpeed(sp) => {
                 self.state.speed = *sp;
@@ -336,7 +338,7 @@ impl SessionPort for MockAppSession {
             _ => "Command".into(),
         };
         self.commands.push(tag);
-        Ok(())
+        Ok(command.transport_effect())
     }
 
     fn set_hwdec(&mut self, hwdec: Hwdec) {
@@ -420,7 +422,13 @@ impl SessionPort for MockAppSession {
     }
 
     fn stop(&mut self) -> Result<()> {
+        // Session::stop enters Idle. An unloaded session with a timed kind
+        // still represents an opening item and can legitimately hold a claim.
         self.loaded = false;
+        self.kind = None;
+        self.local_path = None;
+        self.title = None;
+        self.has_scoped = false;
         Ok(())
     }
 
@@ -518,7 +526,10 @@ fn photo_selection_tracks_an_in_flight_turn_without_retargeting_the_player() {
     assert_eq!(app.selected_photo_index(), Some(0));
     let first = app.begin_local_open(Some(b.clone()));
     assert_eq!(app.selected_photo_index(), Some(1));
-    assert_eq!(app.prioritized_filmstrip_window()[0], b);
+    assert_eq!(
+        app.prioritized_filmstrip_window()[0],
+        MediaUri::Local(b.clone())
+    );
     let Some(StepAction::OpenMediaUri { uri, .. }) = app.photo_step_target(1) else {
         panic!("expected third photo");
     };
@@ -526,15 +537,18 @@ fn photo_selection_tracks_an_in_flight_turn_without_retargeting_the_player() {
     app.begin_local_open(Some(c.clone()));
     assert!(!app.playback.accept_prepared_load(first));
     assert_eq!(app.selected_photo_index(), Some(2));
-    assert_eq!(app.prioritized_filmstrip_window()[0], c);
+    assert_eq!(app.prioritized_filmstrip_window()[0], MediaUri::Local(c));
     assert_eq!(app.playback.view().current(), Some(a.as_path()));
     app.cancel_in_flight_media_loads();
     assert_eq!(app.selected_photo_index(), Some(0));
-    assert_eq!(app.prioritized_filmstrip_window()[0], a);
+    assert_eq!(
+        app.prioritized_filmstrip_window()[0],
+        MediaUri::Local(a.clone())
+    );
     let failed = app.begin_local_open(Some(b));
     assert!(app.playback.accept_prepared_load(failed));
     app.playback.on_media_open_failed(Instant::now());
-    assert_eq!(app.prioritized_filmstrip_window()[0], a);
+    assert_eq!(app.prioritized_filmstrip_window()[0], MediaUri::Local(a));
     for outside in [video, dir.join("different-folder/image.jpg")] {
         app.begin_local_open(Some(outside));
         assert_eq!(app.selected_photo_index(), Some(0));
@@ -639,7 +653,8 @@ fn photo_edits_are_rejected_during_local_and_remote_loads_and_before_decode() {
     app.begin_local_open(Some(dir.join("B.jpg")));
     assert!(app.begin_host_annotation(rate.clone()).is_err());
     app.cancel_in_flight_media_loads();
-    let _remote = app.begin_remote_stream_open();
+    let _remote =
+        app.begin_remote_stream_open(&MediaUri::HttpUrl("https://example.org/probe".into()));
     assert!(app.playback.pending_path().is_none());
     assert!(app.begin_host_annotation(rate).is_err());
     assert!(
@@ -1187,6 +1202,7 @@ fn plugin_modal_async_submit_debounces_and_clears_on_error_or_cancel() {
 fn stream_meta_playlist_search_scoped_guards_and_consent_isolation_contracts() {
     // 1. ActiveStreamMeta source/plugin matching
     let meta = ActiveStreamMeta {
+        resolved_child: None,
         folder_id: None,
         details: None,
         plugin_id: Some("plugin.demo".into()),
@@ -1238,6 +1254,18 @@ fn stream_meta_playlist_search_scoped_guards_and_consent_isolation_contracts() {
         },
     ];
     let private_uri = MediaUri::HttpUrl("https://plugin.invalid/private".into());
+    // A child can change only the source, retaining the parent's entry id.
+    let mut child = playlist[0].clone();
+    child.source_id = "album".into();
+    assert_eq!(
+        resolve_playlist_current(
+            &[playlist[0].clone(), child],
+            Some("album"),
+            None,
+            Some(("recommend", "ugc:BV1xx:101")),
+        ),
+        Some(1)
+    );
     let cur_p2 =
         resolve_playlist_current(&playlist, Some("recommend"), Some("ugc:BV1xx:102"), None);
     assert_eq!(
@@ -1557,6 +1585,67 @@ fn install_plugin_with_grants(
                 .iter()
                 .any(|p| p.id == plugin_id && p.status == PluginStatus::Ready)
     });
+}
+
+#[test]
+fn pending_directory_play_suppresses_only_the_same_row_and_start() {
+    use crate::plugins::PluginSideEffect;
+    use iris_api::v2::source::PlaybackStart::{Beginning, Resume};
+    let dir = TempAppDir::new("slow-source");
+    let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+    let pid = "demo.slow-source";
+    // Acknowledge requests without completing them, as a remote resolver would.
+    let wat = build_simple_routed_wat(&[], r#"{"ok":[]}"#);
+    let zip = package_model_plugin_zip(pid, &[Capability::MediaSource], &[], None, &wat);
+    install_plugin_with_grants(
+        &mut app,
+        &dir,
+        pid,
+        &zip,
+        BTreeSet::from([Capability::MediaSource]),
+    );
+    let installation = app.plugins().plugin_identity(pid).unwrap().0.to_owned();
+    let visits = app.catalog_visits_mut();
+    let visit_id = visits.open_visit(crate::NewCatalogVisit {
+        plugin_id: pid.into(),
+        provider_installation_id: installation.clone(),
+        source_id: "course".into(),
+        ..Default::default()
+    });
+    let page = visits.visit(visit_id).unwrap().page_generation();
+    let row = serde_json::from_str(r#"{"id":"lesson","name":"Lesson","kind":"video"}"#).unwrap();
+    visits.apply_page(visit_id, page, None, vec![row], None);
+    let target = crate::CatalogEntryTarget {
+        visit_id,
+        page_generation: visits.visit(visit_id).unwrap().page_generation(),
+        key: crate::CatalogEntryKey::new(installation, "course", "lesson"),
+    };
+    let now = Instant::now();
+    let mut submit = |start| {
+        app.resolve_visit_entry(&target, Some(start), now)
+            .map(|out| {
+                out.effects
+                    .into_iter()
+                    .find_map(|effect| match effect {
+                        PluginSideEffect::ScheduleResolveTimeout { request_id, .. } => {
+                            Some(request_id)
+                        }
+                        _ => None,
+                    })
+                    .expect("one pending resolver")
+            })
+    };
+    let first = submit(Resume).unwrap();
+    assert_eq!(submit(Resume), None);
+    let replacement = submit(Beginning).unwrap();
+    assert_ne!(first, replacement);
+    assert_eq!(submit(Beginning), None);
+    app.cancel_in_flight_media_loads();
+    assert!(!app.plugins().has_pending_resolve());
+    assert!(
+        app.resolve_visit_entry(&target, Some(Beginning), now)
+            .is_some()
+    );
 }
 
 #[test]
@@ -3760,7 +3849,7 @@ fn folder_skip_sibling_edits_are_scoped_and_private_opens_leave_no_trace() {
         outro_seconds: 12,
     };
     let path = profile.join("folder-skips.json");
-    app.finish_local_media_open(0.);
+    app.finish_local_media_open(0., None);
     assert_eq!(app.current_folder_skip(), Some((folder, Some(zero))));
     assert!(!app.set_folder_skip(&folder.join("other"), zero, skip));
     assert!(!path.exists());
@@ -3776,7 +3865,7 @@ fn folder_skip_sibling_edits_are_scoped_and_private_opens_leave_no_trace() {
 
     app.set_privacy_mode(true);
     assert_eq!(app.current_folder_skip(), None);
-    app.finish_local_media_open(0.);
+    app.finish_local_media_open(0., None);
     app.playback.session_mut().commands.clear();
     app.process_session_updates(vec![SessionEvent::Position(0.)], false, Instant::now());
     assert!(app.playback.session().commands.is_empty());
@@ -3786,7 +3875,7 @@ fn folder_skip_sibling_edits_are_scoped_and_private_opens_leave_no_trace() {
     assert_eq!(app.current_folder_skip(), None);
     assert!(!app.set_folder_skip(folder, skip, zero));
     assert_eq!(std::fs::read(&path).unwrap(), original);
-    app.finish_local_media_open(0.);
+    app.finish_local_media_open(0., None);
     assert_eq!(app.current_folder_skip(), Some((folder, Some(skip))));
     std::fs::write(&path, b"malformed").unwrap();
     assert!(!app.set_folder_skip(folder, skip, zero));
@@ -3812,7 +3901,7 @@ fn folder_skip_single_and_batch_preserve_resume_until_a_real_eof() {
     let now = Instant::now();
     let generation = app.begin_local_open(Some(media.clone()));
     assert!(app.playback.accept_prepared_load(generation));
-    app.finish_local_media_open(0.);
+    app.finish_local_media_open(0., None);
     app.playback.session_mut().commands.clear();
     app.process_session_updates(vec![SessionEvent::Position(0.)], false, now);
     assert_eq!(app.playback.session().commands, ["SeekAbsolute(35.0)"]);
@@ -3835,7 +3924,7 @@ fn folder_skip_single_and_batch_preserve_resume_until_a_real_eof() {
         "02",
         Kind::Video
     )));
-    app.finish_local_media_open(resume);
+    app.finish_local_media_open(resume, None);
     app.playback.session_mut().commands.clear();
     for p in [0., 67., 229.8, 230.1] {
         app.playback.session_mut().state.time_pos = p;
@@ -3887,7 +3976,7 @@ fn apply_plugin_playback_stopped_clears_playback_orchestrator_and_rebuilds_rows(
         Some(&MediaUri::Local(media.clone())),
         Some(&media),
     );
-    app.finish_local_media_open(0.0);
+    app.finish_local_media_open(0.0, None);
     assert!(app.set_folder_skip(
         &folder,
         FolderSkip::default(),
@@ -4056,13 +4145,14 @@ fn exclusive_playback_coordinates_two_windows_across_opens_photos_and_slow_loads
 
     // 3. Slow remote load on Window 1 yielded while probing stays paused on completion.
     w1.playback.session_mut().commands.clear();
-    let (remote_gen, _cancel, _slot) = w1.begin_remote_stream_open();
+    let url = MediaUri::HttpUrl("https://example.org/probe".into());
+    let (remote_gen, _cancel, _slot) = w1.begin_remote_stream_open(&url);
     assert!(w1.has_media_load_pending());
     assert!(w1.yield_playback_to_sibling());
     assert!(w1.playback.accept_prepared_load(remote_gen));
-    w1.cancel_remote_media_load();
+    w1.cancel_in_flight_media_loads();
     // Simulate `open_remote` resetting the session to `Opening` unpaused before `finish_media_open`.
-    let (remote_gen2, _cancel2, _slot2) = w1.begin_remote_stream_open();
+    let (remote_gen2, _cancel2, _slot2) = w1.begin_remote_stream_open(&url);
     assert!(w1.yield_playback_to_sibling());
     assert!(w1.playback.accept_prepared_load(remote_gen2));
     w1.catalog.cancel_remote_load();
@@ -4147,6 +4237,17 @@ fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
         ],
     })
     .unwrap();
+    let double_toggle = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::TogglePlayback, HostCommand::TogglePlayback],
+    })
+    .unwrap();
+    let pause_then_toggle = serde_json::to_string(&Reply::Ok {
+        ok: vec![
+            HostCommand::SetPaused { paused: true },
+            HostCommand::TogglePlayback,
+        ],
+    })
+    .unwrap();
     let stop_reply = serde_json::to_string(&Reply::Ok {
         ok: vec![HostCommand::StopPlayback],
     })
@@ -4158,6 +4259,8 @@ fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
             (b"cmd_paus", &pause_reply),
             (b"cmd_togl", &toggle_reply),
             (b"cmd_both", &resume_then_pause_reply),
+            (b"cmd_pair", &double_toggle),
+            (b"cmd_ptog", &pause_then_toggle),
             (b"cmd_stop", &stop_reply),
         ],
         &empty_reply,
@@ -4170,6 +4273,8 @@ fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
             cmd_spec("cmd_paus"),
             cmd_spec("cmd_togl"),
             cmd_spec("cmd_both"),
+            cmd_spec("cmd_pair"),
+            cmd_spec("cmd_ptog"),
             cmd_spec("cmd_stop"),
         ],
         None,
@@ -4248,6 +4353,22 @@ fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
     );
     let _ = app.process_session_updates(vec![SessionEvent::Paused(true)], false, Instant::now());
 
+    // Successive commands in one poll see the prior accepted intent before
+    // mpv has acknowledged it, including a target opposite the old snapshot.
+    assert!(!run_cmd(&mut app, "cmd_pair").claimed_playback);
+    assert_eq!(
+        app.playback.session().commands,
+        ["TogglePlayback", "SetPaused(true)"]
+    );
+    app.process_session_updates(vec![SessionEvent::Paused(true)], false, Instant::now());
+    app.process_session_updates(vec![SessionEvent::Paused(false)], false, Instant::now());
+    assert!(run_cmd(&mut app, "cmd_ptog").claimed_playback);
+    assert_eq!(
+        app.playback.session().commands,
+        ["SetPaused(true)", "SetPaused(false)"]
+    );
+    app.process_session_updates(vec![SessionEvent::Paused(false)], false, Instant::now());
+
     // 5. Plugin `SetPaused(false)` on a still Photo never claims playback.
     app.playback.session_mut().kind = Some(Kind::Photo);
     let photo_res = run_cmd(&mut app, "cmd_resm");
@@ -4256,18 +4377,27 @@ fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
 
     // 6. Plugin `StopPlayback` clears any pending yield/unpause claim.
     app.playback.session_mut().kind = Some(Kind::Video);
+    app.playback.session_mut().state.paused = true;
     let _ = run_cmd(&mut app, "cmd_resm");
+    assert_eq!(
+        app.playback.playback_claim_state(),
+        crate::PlaybackClaimState::UnpausePending
+    );
     assert!(app.holds_active_playback_claim());
     let stop = run_cmd(&mut app, "cmd_stop");
     assert!(!stop.claimed_playback);
+    assert_eq!(
+        app.playback.playback_claim_state(),
+        crate::PlaybackClaimState::Active
+    );
     assert!(!app.holds_active_playback_claim());
 
     app.shutdown_plugins();
 }
 
 #[test]
-fn app_model_syncs_last_non_loop_on_eof_stashes_workbench_exits_and_cancels_in_flight_play() {
-    use crate::plugins::{CatalogEntryKey, PluginSideEffect, WorkbenchEnterOutcome};
+fn app_model_syncs_last_non_loop_on_eof_and_stashes_workbench_exits() {
+    use crate::plugins::WorkbenchEnterOutcome;
     use iris_core::backup::BackupSelection;
 
     let dir = TempAppDir::new("app-model-regressions");
@@ -4304,44 +4434,7 @@ fn app_model_syncs_last_non_loop_on_eof_stashes_workbench_exits_and_cancels_in_f
     assert_eq!(app.toggle_single_loop().0, OnEof::Loop);
     assert_eq!(app.toggle_single_loop().0, OnEof::Shuffle);
 
-    // 2. `catalog_visits.in_flight_play` is cancelled across local/remote cancels and plugin failures.
-    let key = CatalogEntryKey::new("inst-1", "src-1", "ep-1");
-    assert!(matches!(
-        app.catalog_visits_mut()
-            .begin_play_entry("demo.plug", key.clone(), now),
-        crate::plugins::PlayEntryGate::Submit { .. }
-    ));
-    app.cancel_in_flight_media_loads();
-    assert!(app.catalog_visits().in_flight_play().is_none());
-
-    assert!(matches!(
-        app.catalog_visits_mut()
-            .begin_play_entry("demo.plug", key.clone(), now),
-        crate::plugins::PlayEntryGate::Submit { .. }
-    ));
-    app.cancel_remote_media_load();
-    assert!(app.catalog_visits().in_flight_play().is_none());
-
-    assert!(matches!(
-        app.catalog_visits_mut()
-            .begin_play_entry("demo.plug", key.clone(), now),
-        crate::plugins::PlayEntryGate::Submit { .. }
-    ));
-    let _ = app.apply_plugin_media_side_effect(&PluginSideEffect::MediaLoadCancelled, now);
-    assert!(app.catalog_visits().in_flight_play().is_none());
-
-    assert!(matches!(
-        app.catalog_visits_mut()
-            .begin_play_entry("demo.plug", key, now),
-        crate::plugins::PlayEntryGate::Submit { .. }
-    ));
-    let _ = app.apply_plugin_media_side_effect(
-        &PluginSideEffect::MediaOpenFailed { show_toast: false },
-        now,
-    );
-    assert!(app.catalog_visits().in_flight_play().is_none());
-
-    // 3. Internal custom workbench exit (e.g. `reset_appearance`) stashes `WorkbenchExitOutcome`
+    // 2. Internal custom workbench exit (e.g. `reset_appearance`) stashes `WorkbenchExitOutcome`
     //    so `reconcile_custom_workbench()` delivers `closed_auxiliary` and `restore_normal_size`,
     //    and uninstalling prunes `approved_custom_workbenches`.
     let wb_zip = wave3::make_workbench_zip(
@@ -5000,4 +5093,278 @@ fn global_memory_multi_window_a3_syncs_baseline_without_mutating_open_sibling() 
 
     win_b.shutdown_plugins();
     win_a.shutdown_plugins();
+}
+
+#[test]
+fn portable_profile_import_copies_and_reloads_all_stores_in_memory_without_touching_source() {
+    use iris_core::bookmarks::PinnedBookmark;
+    use iris_core::keymap::{Keymap, KeymapScheme};
+    use iris_core::locale::{AppLocale, UiLocale};
+    use iris_core::portable_import::{
+        PORTABLE_IMPORT_STATE_FILE, PortableImportError, PortableProfileFile,
+        detect_startup_import_in,
+    };
+    use iris_core::preset::{PresetManager, PresetOrigin, WorkspacePreset};
+    use iris_core::store::{FolderSkip, QueueStore};
+
+    let dir = TempAppDir::new("portable-import-reload");
+    let standard_dir = dir.join("standard");
+    let portable_dir = dir.join("portable_data");
+    let media_dir = dir.join("media");
+    std::fs::create_dir_all(&standard_dir).unwrap();
+    std::fs::create_dir_all(&portable_dir).unwrap();
+    std::fs::create_dir_all(&media_dir).unwrap();
+
+    // Populate a rich standard profile.
+    let std_settings = Settings {
+        theme_id: "daylight".into(),
+        window_frame: WindowFrame::Frameless,
+        locale: AppLocale::En,
+        volume: Some(65.0),
+        speed: Some(1.25),
+        sub_visible: false,
+        ..Settings::default()
+    };
+    std_settings
+        .save_to(&standard_dir.join("settings.conf"))
+        .unwrap();
+
+    let mut std_km = Keymap::default();
+    std_km.scheme = KeymapScheme::Iina;
+    std_km.overrides.insert("play_pause".into(), "p".into());
+    std_km.save_to(&standard_dir.join("keymap.json")).unwrap();
+
+    let mut std_presets = PresetManager::load_from(&standard_dir.join("presets.json"));
+    std_presets
+        .save_custom(WorkspacePreset {
+            id: "desk".into(),
+            name: "Desk".into(),
+            description: "Imported desk".into(),
+            origin: PresetOrigin::Custom,
+            layout: None,
+            playback: None,
+            plugins: None,
+            open_source: None,
+        })
+        .unwrap();
+
+    let mut std_loc = LocationStore::load_from(&standard_dir.join("locations.json"));
+    std_loc
+        .add_bookmark(PinnedBookmark {
+            id: "bm-imported".into(),
+            name: "Media".into(),
+            uri: MediaUri::Local(media_dir.clone()),
+            folder_id: None,
+        })
+        .unwrap();
+
+    let clip = MediaUri::parse("https://example.com/episode1.mp4");
+    let mut std_store = Store::load_from_dir(&standard_dir);
+    std_store.toggle_favorite(&clip);
+    std_store.remember(&clip, 95.0, 300.0, false);
+    std_store.push_recent_with_title(&clip, Some("Episode 1"));
+    std_store.save();
+    std_store
+        .save_folder_skip(
+            &media_dir,
+            FolderSkip::default(),
+            FolderSkip {
+                intro_seconds: 88,
+                outro_seconds: 92,
+            },
+        )
+        .unwrap();
+
+    let mut std_queue = iris_core::catalog::PlayQueue::new();
+    std_queue.set_order(QueueOrder::RepeatAll);
+    std_queue.push(QueueItem::new(clip.clone(), "Episode 1", Kind::Video));
+    let mut std_qstore = QueueStore::load_from(&standard_dir.join("queue.json"));
+    std_qstore.sync_from_queue(&std_queue).unwrap();
+
+    let ann = serde_json::json!({
+        "https://example.com/episode1.mp4": {
+            "rating": 5,
+            "color": "green",
+            "rejected": false,
+            "markers": {}
+        }
+    });
+    std::fs::write(standard_dir.join("annotations.json"), ann.to_string()).unwrap();
+
+    // Also place noise files that must never be copied.
+    std::fs::create_dir_all(standard_dir.join("logs")).unwrap();
+    std::fs::write(standard_dir.join("logs/iris.log"), b"log").unwrap();
+    std::fs::write(standard_dir.join("credential_index.json"), b"{}").unwrap();
+
+    // Boot a fresh headless AppModel backed by `portable_dir` (idle window).
+    let now = Instant::now();
+    let startup = StartupWorkbench::from_paths(
+        portable_dir.join("settings.conf"),
+        portable_dir.join("keymap.json"),
+    );
+    let (wb, locations) = startup.into_parts();
+    let host = Arc::new(
+        PluginHost::open_in(&portable_dir, CredentialVault::in_memory(), &[], false).unwrap(),
+    );
+    let (plugins, _) = PluginController::open_shared_window(
+        host,
+        Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled()),
+        &wb.settings().disabled_plugins,
+        &wb.settings().theme_id,
+        now,
+    );
+    let mut sess = MockAppSession::new(media_dir.join("idle.mp4"), Rc::default());
+    sess.loaded = false;
+    sess.local_path = None;
+    sess.kind = None;
+    let mut app = AppModel::from_parts(
+        PlaybackOrchestrator::new(sess, now),
+        CatalogController::with_stores(
+            locations,
+            Store::load_from_dir(&portable_dir),
+            SidebarMode::Browse,
+            SortBy::Name,
+            SortOrder::Asc,
+        ),
+        plugins,
+        wb,
+    );
+    app.set_system_locale_tag(Some("zh-CN".into()));
+    assert_eq!(app.active_ui_locale(), UiLocale::ZhHans);
+    assert!(detect_startup_import_in(&standard_dir, &portable_dir).is_some());
+
+    // Run portable profile import and verify live in-memory reload!
+    let (outcome, _) = app
+        .import_portable_profile_from(&standard_dir, &portable_dir, now)
+        .expect("portable import succeeds");
+    assert_eq!(
+        outcome.report.copied_files,
+        PortableProfileFile::ALL.to_vec()
+    );
+    assert!(outcome.settings_changed);
+    assert!(outcome.bookmarks_changed);
+    assert!(outcome.presets_changed);
+    assert!(outcome.store_changed);
+    assert!(outcome.queue_changed);
+    assert!(outcome.folder_skips_changed);
+    assert!(outcome.workbench.theme_changed);
+    assert!(outcome.workbench.keymap_changed);
+    assert!(outcome.workbench.locale_changed);
+
+    assert_eq!(app.settings().theme_id, "daylight");
+    assert_eq!(app.settings().window_frame, WindowFrame::Frameless);
+    assert_eq!(app.active_ui_locale(), UiLocale::En);
+    assert_eq!(app.keymap().scheme, KeymapScheme::Iina);
+    assert_eq!(
+        app.keymap().overrides.get("play_pause").map(String::as_str),
+        Some("p")
+    );
+    assert!(app.workbench().presets().get("desk").is_some());
+    assert_eq!(app.catalog().bookmarks().len(), 1);
+    assert_eq!(app.catalog().bookmarks()[0].id, "bm-imported");
+    assert!(app.catalog().store().is_favorite(&clip));
+    assert_eq!(app.catalog().store().resume(&clip), 95.0);
+    assert_eq!(app.catalog().store().recent().len(), 1);
+    assert_eq!(
+        app.catalog()
+            .store()
+            .annotations(&clip)
+            .map(|a| (a.rating, a.color)),
+        Some((5, Some(ColorLabel::Green)))
+    );
+    assert_eq!(app.catalog().queue().len(), 1);
+    assert_eq!(app.catalog().queue().order(), QueueOrder::RepeatAll);
+    assert_eq!(
+        app.catalog().store().folder_skip(&media_dir).unwrap(),
+        FolderSkip {
+            intro_seconds: 88,
+            outro_seconds: 92,
+        }
+    );
+    // Idle session received startup baselines from imported settings.
+    assert_eq!(app.playback().session().state().volume, 65.0);
+    assert_eq!(app.playback().session().state().speed, 1.25);
+    assert!(!app.playback().session().state().subs_visible);
+    assert!(
+        app.playback()
+            .session()
+            .commands
+            .iter()
+            .any(|c| c == "SetVolume(65.0)")
+    );
+    assert!(
+        app.playback()
+            .session()
+            .commands
+            .iter()
+            .any(|c| c == "SetSpeed(1.25)")
+    );
+    assert!(
+        app.playback()
+            .session()
+            .commands
+            .iter()
+            .any(|c| c == "SetSubVisibility(false)")
+    );
+    // Marker recorded and transients skipped.
+    assert!(portable_dir.join(PORTABLE_IMPORT_STATE_FILE).is_file());
+    assert!(!portable_dir.join("logs").exists());
+    assert!(!portable_dir.join("credential_index.json").exists());
+    assert_eq!(detect_startup_import_in(&standard_dir, &portable_dir), None);
+    // Original source still intact.
+    assert_eq!(
+        Settings::load_from(&standard_dir.join("settings.conf")).theme_id,
+        "daylight"
+    );
+
+    // Fail-closed: if a target store is write-blocked, import refuses without mutating anything.
+    let blocked_portable = dir.join("portable_blocked");
+    std::fs::create_dir_all(&blocked_portable).unwrap();
+    std::fs::write(blocked_portable.join("keymap.json"), "{ corrupt").unwrap();
+    let blocked_startup = StartupWorkbench::from_paths(
+        blocked_portable.join("settings.conf"),
+        blocked_portable.join("keymap.json"),
+    );
+    let (blocked_wb, blocked_loc) = blocked_startup.into_parts();
+    let blocked_host = Arc::new(
+        PluginHost::open_in(&blocked_portable, CredentialVault::in_memory(), &[], false).unwrap(),
+    );
+    let (blocked_plugins, _) = PluginController::open_shared_window(
+        blocked_host,
+        Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled()),
+        &blocked_wb.settings().disabled_plugins,
+        &blocked_wb.settings().theme_id,
+        now,
+    );
+    let mut blocked_app = AppModel::from_parts(
+        PlaybackOrchestrator::new(
+            MockAppSession::new(media_dir.join("b.mp4"), Rc::default()),
+            now,
+        ),
+        CatalogController::with_stores(
+            blocked_loc,
+            Store::load_from_dir(&blocked_portable),
+            SidebarMode::Browse,
+            SortBy::Name,
+            SortOrder::Asc,
+        ),
+        blocked_plugins,
+        blocked_wb,
+    );
+    let err = blocked_app
+        .import_portable_profile_from(&standard_dir, &blocked_portable, now)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        PortableImportError::TargetWriteBlocked(vec!["keymap.json"])
+    );
+    assert_eq!(blocked_app.settings().theme_id, "graphite");
+    assert!(!blocked_portable.join("settings.conf").exists());
+    assert_eq!(
+        std::fs::read_to_string(blocked_portable.join("keymap.json")).unwrap(),
+        "{ corrupt"
+    );
+
+    blocked_app.shutdown_plugins();
+    app.shutdown_plugins();
 }

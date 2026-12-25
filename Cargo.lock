@@ -2293,7 +2293,7 @@ dependencies = [
 
 [[package]]
 name = "iris-api"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2361,6 +2361,7 @@ dependencies = [
  "tempfile",
  "url",
  "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]
@@ -2483,7 +2484,7 @@ dependencies = [
 
 [[package]]
 name = "iris-plugin-sdk"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "iris-api",
  "serde",

@@ -13,6 +13,7 @@
 //!   `PlaybackView` — ZERO new `Session` or `PluginHost` window sessions.
 
 mod auxiliary;
+mod bidi;
 mod canvas;
 mod layout;
 mod media;
@@ -25,7 +26,7 @@ pub(in crate::ui) use layout::{
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
-use std::rc::Weak;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -41,11 +42,9 @@ use iris_api::v2::{
 use iris_api::{Color, TextFormat, TextSpec, ViewAction, ViewBinding, ViewNode};
 use iris_app::{
     ActiveCustomWorkbench, AuxiliaryAction, ButtonMeaning, ButtonReleaseOutcome, CatalogEntryKey,
-    DialCancelReason, DialReleaseOutcome, DialStepOutcome, NewCatalogVisit, PlayEntryGate,
-    WorkbenchExitReason, WorkbenchPageState, WorkbenchPages, format_workbench_numeric_binding,
-    resolve_workbench_text,
+    DialCancelReason, DialReleaseOutcome, DialStepOutcome, NewCatalogVisit, WorkbenchExitReason,
+    WorkbenchPageState, WorkbenchPages, format_workbench_numeric_binding, resolve_workbench_text,
 };
-use iris_core::media_uri::MediaUri;
 use iris_plugin_host::{
     BeginSubtitleTranslationParams, SUBTITLE_TRANSFER_MAX_BYTES, ValidatedWorkbenchBundle,
 };
@@ -55,7 +54,7 @@ use super::state::PopoverKind;
 use super::views::model_listener;
 use super::window_manager::WindowManager;
 use super::{IrisWindow, WindowShell};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeFonts, ThemeTokens};
 
 /// Default amber progress accent (`#F3B85F`) when a `Range` node omits explicit `fill`.
 pub(super) const DEFAULT_RANGE_FILL: u32 = 0xF3B85FFF;
@@ -299,7 +298,6 @@ pub(super) struct ItemBindContext {
     pub(super) source_id: Option<String>,
     pub(super) source_installation_id: Option<String>,
     pub(super) entry_key: Option<CatalogEntryKey>,
-    pub(super) thumbnail_uri: Option<MediaUri>,
     pub(super) is_folder: bool,
 }
 
@@ -307,10 +305,9 @@ pub(super) struct ItemBindContext {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::ui) struct EntryMenu {
     workbench_id: Id,
-    visit_id: u64,
+    target: iris_app::CatalogEntryTarget,
     pub(super) plugin_id: String,
     digest: [u8; 32],
-    key: CatalogEntryKey,
     folder_id: Option<String>,
     pub(super) name: String,
     pub(super) choices: Vec<iris_api::v2::source::EntryActionSpec>,
@@ -512,6 +509,20 @@ impl PageTarget {
         Some(key)
     }
 
+    fn entry_target(
+        &self,
+        shell: &WindowShell,
+        item: Option<&ItemBindContext>,
+    ) -> Option<iris_app::CatalogEntryTarget> {
+        let visit = self.visit(shell)?;
+        let key = match item {
+            Some(it) if it.visit_id == Some(visit.visit_id) => it.entry_key.clone()?,
+            Some(_) => return None,
+            None => self.selected_entry(shell)?,
+        };
+        Some(visit.entry_target(key))
+    }
+
     fn activate_tab(
         &self,
         shell: &mut WindowShell,
@@ -572,6 +583,8 @@ pub(super) struct WorkbenchRenderCtx {
     pub(super) active_locale: String,
     pub(super) system_locale: Option<String>,
     pub(super) tokens: ThemeTokens,
+    pub(super) fonts: ThemeFonts,
+    pub(super) layout_direction: iris_api::LayoutDirection,
     pub(super) slot_scope: Option<String>,
     pub(super) mount: Option<SlotMount>,
     pub(super) page_path: Option<String>,
@@ -615,6 +628,8 @@ impl WorkbenchRenderCtx {
             active_locale: self.active_locale.clone(),
             system_locale: self.system_locale.clone(),
             tokens: self.tokens,
+            fonts: self.fonts.clone(),
+            layout_direction: self.layout_direction,
             slot_scope: Some(scope),
             mount: None,
             page_path: None,
@@ -655,6 +670,10 @@ pub(super) fn resolve_decor_color(color: &Color, opacity: f32, t: ThemeTokens) -
 /// Single source of truth resolving displayed playback `(seconds, ratio)` across
 /// active linear bar drag, radial dial drag/confirm hold, and live playback state.
 pub(super) fn resolve_displayed_playback(shell: &WindowShell, now: Instant) -> (f64, f64) {
+    #[cfg(feature = "devtools")]
+    if let Some(mock) = shell.mock_scenario.playback.as_ref() {
+        return (mock.clamped_pos(), mock.ratio());
+    }
     let view = shell.playback_view();
     let st = view.state();
     let media_gen = shell.plugins().generation().media;
@@ -687,6 +706,66 @@ fn workbench_binding(
     let view = shell.playback_view();
     let st = view.state();
     let loc = shell.ui_locale();
+    #[cfg(feature = "devtools")]
+    if let Some(mock) = shell.mock_scenario.playback.as_ref() {
+        let mocked = match binding {
+            ViewBinding::PlaybackPosition => {
+                let format = format.unwrap_or(TextFormat::Time);
+                let val = match format {
+                    TextFormat::Time | TextFormat::Plain => mock.clamped_pos(),
+                    TextFormat::Percent => mock.ratio(),
+                    TextFormat::Speed => mock.speed,
+                };
+                Some(format_workbench_numeric_binding(format, val))
+            }
+            ViewBinding::MediaTitle => Some(mock.title.clone()),
+            ViewBinding::LyricsCurrentLine => Some(mock.subtitle_line.clone()),
+            ViewBinding::PlaybackDuration => (!mock.is_live && mock.duration > 0.0).then(|| {
+                format_workbench_numeric_binding(format.unwrap_or(TextFormat::Time), mock.duration)
+            }),
+            ViewBinding::PlaybackPaused => Some(
+                if mock.paused {
+                    loc.pick("已暂停", "Paused")
+                } else {
+                    loc.pick("播放中", "Playing")
+                }
+                .to_owned(),
+            ),
+            ViewBinding::PlaybackBuffering => Some(
+                if mock.buffering {
+                    loc.pick("缓冲中", "Buffering")
+                } else {
+                    loc.pick("已就绪", "Ready")
+                }
+                .to_owned(),
+            ),
+            ViewBinding::PlaybackSeekable => Some(
+                if !mock.is_live && mock.duration > 0.0 {
+                    loc.pick("可定位", "Seekable")
+                } else {
+                    loc.pick("不可定位", "Not seekable")
+                }
+                .to_owned(),
+            ),
+            ViewBinding::PlaybackVolume => Some(if format == Some(TextFormat::Plain) {
+                format_workbench_numeric_binding(TextFormat::Plain, mock.volume)
+            } else {
+                format!("{:.0}%", mock.volume)
+            }),
+            ViewBinding::PlaybackMuted => Some(
+                if mock.muted {
+                    loc.pick("已静音", "Muted")
+                } else {
+                    loc.pick("未静音", "Unmuted")
+                }
+                .to_owned(),
+            ),
+            _ => None,
+        };
+        if let Some(val) = mocked {
+            return Some(val);
+        }
+    }
     let value = match binding {
         ViewBinding::PlaybackPosition => {
             let (secs, ratio) = resolve_displayed_playback(shell, Instant::now());
@@ -917,8 +996,8 @@ pub(super) fn resolve_decor_svg_uri(
         .and_then(|lease| lease.path(&rctx.digest_hex, asset_path))
 }
 
-/// Computes the semantic meaning token for [`iris_app::WorkbenchButtonState`] press/release verification.
-pub(super) fn compute_button_meaning(
+/// Stable target of the painted control, shared by all input paths.
+fn button_target(
     shell: &WindowShell,
     pages: &PageTarget,
     node_id: &str,
@@ -926,47 +1005,44 @@ pub(super) fn compute_button_meaning(
     target: Option<&str>,
     item: Option<&ItemBindContext>,
 ) -> ButtonMeaning {
-    let view = shell.playback_view();
-    let st = view.state();
+    let mut entry = None;
     let semantic_token = match action {
         ViewAction::InvokeComponentCommand => format!(
             "{:?}",
             target.and_then(|name| pages.component_input(shell, name))
         ),
-        ViewAction::TogglePlayback => {
-            if view.is_loaded() && !st.paused {
-                "pause".to_owned()
-            } else {
-                "play".to_owned()
-            }
-        }
+        ViewAction::TogglePlayback
+        | ViewAction::ToggleMute
+        | ViewAction::CyclePlaybackMode
+        | ViewAction::ToggleFullscreen
+        | ViewAction::ChooseSubtitle => String::new(),
         ViewAction::OpenPrevious
         | ViewAction::OpenNext
         | ViewAction::QueueNext
         | ViewAction::ReplaceQueue => {
-            format!(
-                "{}:{}:{}:{:?}",
-                action.as_str(),
-                shell.catalog().queue().revision(),
-                shell.plugins().playlist_revision(),
-                pages
-                    .visit(shell)
-                    .map(|v| (v.visit_id, v.page_generation()))
-            )
+            if action == ViewAction::QueueNext {
+                entry = pages.entry_target(shell, item);
+            }
+            let queue = shell.catalog().queue().revision();
+            let playlist = shell.plugins().playlist_revision();
+            // Replace acts on the whole visit. A single-row operation already
+            // carries its visit and generation in the typed entry target.
+            if action == ViewAction::ReplaceQueue
+                && let Some(visit) = pages.visit(shell)
+            {
+                format!(
+                    "{queue}:{playlist}:{}:{}",
+                    visit.visit_id,
+                    visit.page_generation()
+                )
+            } else {
+                format!("{queue}:{playlist}")
+            }
         }
         ViewAction::ChoosePlaybackMode
         | ViewAction::ChooseVariant
         | ViewAction::RetryStream
         | ViewAction::CancelGroup => action.as_str().to_owned(),
-        ViewAction::ToggleMute => format!("mute:{}", !st.muted),
-        ViewAction::CyclePlaybackMode => format!("mode:{:?}", shell.app.effective_playback_mode()),
-        ViewAction::ToggleFullscreen => {
-            if shell.is_fullscreen() {
-                "exit_fullscreen".to_owned()
-            } else {
-                "enter_fullscreen".to_owned()
-            }
-        }
         ViewAction::BrowseSource => item
             .and_then(|it| {
                 Some(format!(
@@ -981,16 +1057,10 @@ pub(super) fn compute_button_meaning(
         | ViewAction::ResumeEntry
         | ViewAction::PlayFromBeginning
         | ViewAction::PlayGroup
-        | ViewAction::EntryActions => item
-            .and_then(|it| it.entry_key.clone())
-            .or_else(|| pages.selected_entry(shell))
-            .map(|k| {
-                format!(
-                    "{}:{}:{}",
-                    k.provider_installation_id, k.source_id, k.entry_id
-                )
-            })
-            .unwrap_or_else(|| "entry:none".to_owned()),
+        | ViewAction::EntryActions => {
+            entry = pages.entry_target(shell, item);
+            action.as_str().to_owned()
+        }
         ViewAction::TranslateTrack => {
             let tracks = shell.app.readable_subtitle_tracks();
             let translators = shell.app.subtitle_translators();
@@ -1001,7 +1071,6 @@ pub(super) fn compute_button_meaning(
                 .unwrap_or_else(|| "none".to_owned());
             format!("translate:{track_sig}:{}", translators.len())
         }
-        ViewAction::ChooseSubtitle => format!("sub:{}", st.subs_visible),
         ViewAction::OpenAuxiliary => format!("aux:{}", target.unwrap_or("")),
         ViewAction::NavigateBack => {
             let cur = pages
@@ -1023,8 +1092,41 @@ pub(super) fn compute_button_meaning(
         node_id: node_id.to_owned(),
         action,
         target: target.map(str::to_owned),
+        entry,
         semantic_token,
     }
+}
+
+// A second click can arrive after the player changed but before the next
+// paint. Only a polarity change *during* the gesture cancels that click.
+fn pointer_meaning(shell: &WindowShell, target: &ButtonMeaning) -> ButtonMeaning {
+    let mut meaning = target.clone();
+    let view = shell.playback_view();
+    let state = view.state();
+    let token = &mut meaning.semantic_token;
+    match target.action {
+        ViewAction::TogglePlayback => token.push_str(if view.is_loaded() && !state.paused {
+            "pause"
+        } else {
+            "play"
+        }),
+        ViewAction::ToggleMute => token.push_str(if state.muted { "unmute" } else { "mute" }),
+        ViewAction::CyclePlaybackMode => {
+            token.push_str(&format!("{:?}", shell.app.effective_playback_mode()))
+        }
+        ViewAction::ToggleFullscreen => token.push_str(if shell.is_fullscreen() {
+            "exit"
+        } else {
+            "enter"
+        }),
+        ViewAction::ChooseSubtitle => token.push_str(if state.subs_visible {
+            "visible"
+        } else {
+            "hidden"
+        }),
+        _ => {}
+    }
+    meaning
 }
 
 fn button_scope(shell: &WindowShell, action: ViewAction) -> Option<Id> {
@@ -1050,11 +1152,7 @@ impl WindowShell {
             ViewAction::OpenNext => self.workbench_media_ready() && self.app.can_step_media(1),
             ViewAction::ToggleMute => self.workbench_media_ready(),
             ViewAction::ChooseVariant => {
-                self.workbench_media_ready()
-                    && self
-                        .plugins()
-                        .active_stream_meta()
-                        .is_some_and(|m| !m.variants.is_empty())
+                self.workbench_media_ready() && self.app.switchable_stream().is_some()
             }
             ViewAction::RetryStream => self.plugins().can_retry_stream(),
             ViewAction::CancelGroup => self.plugins().playback_group_progress().is_some(),
@@ -1095,56 +1193,35 @@ where
     }
     let t = rctx.tokens;
     let wb_id = rctx.workbench_instance_id;
-    let media = button_scope(shell, action);
     let pages = rctx.page_target();
-    let down_pages = pages.clone();
-    let up_pages = pages.clone();
-    let scoped_id = rctx.scoped_node_id(spec.node_id);
-    let id_down = scoped_id.clone();
-    let id_up = scoped_id;
-    let target = spec.target.map(str::to_owned);
-    let target_down = target.clone();
-    let target_up = target.clone();
-    let item = spec.item.cloned();
-    let item_down = item.clone();
-    let item_up = item.clone();
-    let source_action = matches!(
+    // A directory replacement can reuse both the template and the row id.
+    // Compare the painted target on every activation path, including handlers
+    // still installed between delivery of a new page and the next paint.
+    let painted = Rc::new(button_target(
+        shell,
+        &pages,
+        &rctx.scoped_node_id(spec.node_id),
         action,
-        ViewAction::PlayGroup
-            | ViewAction::PlayFromBeginning
-            | ViewAction::ResumeEntry
-            | ViewAction::PlayEntry
-            | ViewAction::QueueNext
-            | ViewAction::ReplaceQueue
-    );
-    let visit = pages
-        .visit(shell)
-        .map(|v| (v.visit_id, v.page_generation()));
-    let queue_revision = shell.catalog().queue().revision();
+        spec.target,
+        spec.item,
+    ));
+    let down = painted.clone();
+    let up = painted.clone();
+    let item = spec.item.cloned();
     let activate =
         move |shell: &mut WindowShell, window: &mut Window, cx: &mut Context<WindowShell>| {
-            if media == button_scope(shell, action)
-                && (!source_action
-                    || visit
-                        == pages
-                            .visit(shell)
-                            .map(|v| (v.visit_id, v.page_generation())))
-                && (!matches!(
-                    action,
-                    ViewAction::OpenPrevious
-                        | ViewAction::OpenNext
-                        | ViewAction::QueueNext
-                        | ViewAction::ReplaceQueue
-                ) || shell.catalog().queue().revision() == queue_revision)
-            {
-                shell.execute_workbench_action(
+            let target = painted.target.as_deref();
+            if *painted
+                == button_target(
+                    shell,
                     &pages,
+                    &painted.node_id,
                     action,
-                    target.as_deref(),
+                    target,
                     item.as_ref(),
-                    window,
-                    cx,
-                );
+                )
+            {
+                shell.execute_workbench_action(&pages, action, target, item.as_ref(), window, cx);
             }
         };
     let a11y_activate = activate.clone();
@@ -1166,19 +1243,11 @@ where
             model_listener(model, move |shell, ev: &MouseDownEvent, _, cx| {
                 if shell.has_active_modal()
                     || !hit_down(ev.position)
-                    || media != button_scope(shell, action)
                     || !shell.workbench_button_enabled(action)
                 {
                     return;
                 }
-                let meaning = compute_button_meaning(
-                    shell,
-                    &down_pages,
-                    &id_down,
-                    action,
-                    target_down.as_deref(),
-                    item_down.as_ref(),
-                );
+                let meaning = pointer_meaning(shell, &down);
                 if let Some(wb) = shell.app.active_custom_workbench_mut()
                     && wb.workbench_instance_id == wb_id
                 {
@@ -1191,19 +1260,12 @@ where
             MouseButton::Left,
             model_listener(model, move |shell, ev: &MouseUpEvent, window, cx| {
                 let inside = hit_up(ev.position);
-                let current_meaning = compute_button_meaning(
-                    shell,
-                    &up_pages,
-                    &id_up,
-                    action,
-                    target_up.as_deref(),
-                    item_up.as_ref(),
-                );
+                let meaning = pointer_meaning(shell, &up);
                 let outcome = shell
                     .app
                     .active_custom_workbench_mut()
                     .filter(|wb| wb.workbench_instance_id == wb_id)
-                    .map(|wb| wb.button.release(&current_meaning, inside))
+                    .map(|wb| wb.button.release(&meaning, inside))
                     .unwrap_or(ButtonReleaseOutcome::Idle);
                 if let ButtonReleaseOutcome::Execute(_) = outcome {
                     cx.stop_propagation();
@@ -1343,8 +1405,8 @@ pub(in crate::ui) fn render_custom_workbench(
     window: &mut Window,
     cx: &mut Context<IrisWindow>,
 ) -> AnyElement {
-    let t = ThemeTokens::of(cx);
-    let (rctx, main_view, has_visible_viewport, needs_region_sync) = {
+    let base_tokens = ThemeTokens::of(cx);
+    let (rctx, main_view, has_visible_viewport, needs_region_sync, mock_viewport) = {
         let m = model.read(cx);
         let Some(wb) = m.app.active_custom_workbench() else {
             return div().flex_1().size_full().into_any_element();
@@ -1386,14 +1448,49 @@ pub(in crate::ui) fn render_custom_workbench(
                     key != stamp || (count < 4 && Instant::now() >= time)
                 });
 
+        #[cfg(feature = "devtools")]
+        let (devtools_dir, devtools_locale, devtools_theme, devtools_vp) = (
+            m.mock_scenario.direction_override,
+            m.mock_scenario.locale_override.as_deref(),
+            m.mock_scenario.theme_override.as_deref(),
+            m.mock_scenario.viewport_size_override,
+        );
+        #[cfg(not(feature = "devtools"))]
+        let (devtools_dir, devtools_locale, devtools_theme, devtools_vp) = (
+            None::<iris_api::LayoutDirection>,
+            None::<&str>,
+            None::<&str>,
+            None::<[f32; 2]>,
+        );
+
+        let effective_tokens = match devtools_theme {
+            Some(theme_id) => ThemeTokens::resolve_scaled(theme_id, None, m.settings().ui_size),
+            None => base_tokens,
+        };
+        let active_locale = match devtools_locale {
+            Some(tag) => wb
+                .bundle
+                .resolve_locale_tag(Some(tag), &[])
+                .unwrap_or_else(|| tag.to_owned()),
+            None => wb.active_locale.clone(),
+        };
+        let layout_direction = bidi::resolve_workbench_direction(
+            devtools_dir,
+            wb.spec.direction,
+            m.app.active_plugin_theme_direction(),
+            &active_locale,
+        );
+
         let rctx = WorkbenchRenderCtx {
             plugin_id: wb.plugin_id.clone(),
             digest_hex: crate::assets::format_digest_hex(&wb.content_digest),
             workbench_instance_id: wb.workbench_instance_id,
             bundle: Arc::clone(&wb.bundle),
-            active_locale: wb.active_locale.clone(),
+            active_locale,
             system_locale: crate::platform::system_locale_tag(),
-            tokens: t,
+            tokens: effective_tokens,
+            fonts: m.effective_workbench_fonts(),
+            layout_direction,
             slot_scope: None,
             mount: None,
             page_path: None,
@@ -1405,8 +1502,10 @@ pub(in crate::ui) fn render_custom_workbench(
             wb.bundle.main_view.clone(),
             has_vp,
             region_sync.then_some(stamp),
+            devtools_vp,
         )
     };
+    let t = rctx.tokens;
 
     // Hide/show the window's single native VideoSurface WITHOUT unloading media when switching
     // between non-player and player pages. Only mutate when visibility actually flips.
@@ -1434,8 +1533,12 @@ pub(in crate::ui) fn render_custom_workbench(
         } else {
             0.0
         };
-    let allocated_w = f32::from(vp.width).max(1.0);
-    let allocated_h = (f32::from(vp.height) - titlebar_h).max(1.0);
+    let window_w = f32::from(vp.width).max(1.0);
+    let window_h = (f32::from(vp.height) - titlebar_h).max(1.0);
+    let (allocated_w, allocated_h) = match mock_viewport {
+        Some([mw, mh]) => (mw.min(window_w).max(1.0), mh.min(window_h).max(1.0)),
+        None => (window_w, window_h),
+    };
 
     let content = match main_view {
         Some(doc) => layout::render_view_node(
@@ -1446,9 +1549,34 @@ pub(in crate::ui) fn render_custom_workbench(
         ),
         None => layout::render_empty_workbench_fallback(model, t, cx),
     };
+    let content = if let Some([_, _]) = mock_viewport {
+        div()
+            .flex_1()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(base_tokens.window_bg)
+            .child(
+                div()
+                    .w(px(allocated_w))
+                    .h(px(allocated_h))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(t.accent)
+                    .bg(t.window_bg)
+                    .flex()
+                    .flex_col()
+                    .child(content),
+            )
+            .into_any_element()
+    } else {
+        content
+    };
 
     div()
         .id("custom-workbench-root")
+        .font_family(rctx.fonts.ui.clone())
         // A focused range is a sibling of the viewport, not its descendant.
         // Put playback bindings on their common ancestor. Focused controls
         // still consume their own keys before workspace actions.
@@ -1977,24 +2105,19 @@ impl WindowShell {
                 if visit.error().is_some() {
                     return;
                 }
-                let key = match item {
-                    Some(it) if it.visit_id == Some(visit.visit_id) => it.entry_key.clone(),
-                    Some(_) => return,
-                    None => pages.selected_entry(self),
-                };
-                let Some(key) = key else {
+                let Some(row_target) = pages.entry_target(self, item) else {
                     return;
                 };
+                let key = &row_target.key;
                 if !visit
-                    .find_entry(&key)
+                    .find_entry(key)
                     .is_some_and(|row| row.entry.is_playable())
                 {
                     return;
                 }
-                let pid = visit.plugin_id.clone();
                 let visit_id = visit.visit_id;
                 if action == ViewAction::QueueNext {
-                    let out = self.app.queue_visit_entry(visit_id, &key, true);
+                    let out = self.app.queue_visit_entry(visit_id, key, true);
                     self.apply_plugin_outcome(out, None, cx);
                     self.notify_ui(cx);
                     return;
@@ -2003,14 +2126,14 @@ impl WindowShell {
                     self.cancel_media_loads();
                     let out = self
                         .app
-                        .begin_playback_group(visit_id, &key, None, Instant::now());
+                        .begin_playback_group(visit_id, key, None, Instant::now());
                     self.apply_plugin_outcome(out, None, cx);
                     if let Some(dest) = target {
                         self.navigate_workbench_to(
                             pages,
                             dest,
                             Some(visit_id),
-                            Some(key),
+                            Some(key.clone()),
                             window,
                             cx,
                         );
@@ -2018,35 +2141,30 @@ impl WindowShell {
                     self.notify_ui(cx);
                     return;
                 }
-                match self.app.catalog_visits_mut().begin_play_entry(
-                    &pid,
-                    key.clone(),
-                    Instant::now(),
-                ) {
-                    PlayEntryGate::SuppressedDuplicate => return,
-                    PlayEntryGate::Submit { .. } => {}
-                }
-                if let Some(dest) = target {
-                    self.navigate_workbench_to(
-                        pages,
-                        dest,
-                        Some(visit_id),
-                        Some(key.clone()),
-                        window,
-                        cx,
-                    );
-                }
-                self.cancel_media_loads();
-                self.end_photo_peek(None, cx);
                 use iris_api::v2::source::PlaybackStart;
                 let start = match action {
                     ViewAction::ResumeEntry => Some(PlaybackStart::Resume),
                     ViewAction::PlayFromBeginning => Some(PlaybackStart::Beginning),
                     _ => None,
                 };
-                let out =
-                    self.app
-                        .resolve_visit_entry_with_start(visit_id, &key, start, Instant::now());
+                let Some(out) = self
+                    .app
+                    .resolve_visit_entry(&row_target, start, Instant::now())
+                else {
+                    return;
+                };
+                self.clear_media_load_ui();
+                self.end_photo_peek(None, cx);
+                if let Some(dest) = target {
+                    self.navigate_workbench_to(
+                        pages,
+                        dest,
+                        Some(visit_id),
+                        Some(row_target.key),
+                        window,
+                        cx,
+                    );
+                }
                 self.apply_plugin_outcome(out, None, cx);
                 self.notify_ui(cx);
             }
@@ -2085,18 +2203,11 @@ impl WindowShell {
     }
 
     fn entry_menu(&self, pages: &PageTarget, item: Option<&ItemBindContext>) -> Option<EntryMenu> {
-        let key = match item {
-            Some(it) => it.entry_key.clone()?,
-            None => pages.selected_entry(self)?,
-        };
-        let visit = pages.visit(self)?;
-        if item.is_some_and(|it| it.visit_id != Some(visit.visit_id)) {
-            return None;
-        }
-        self.entry_menu_for(visit.visit_id, &key)
+        let target = pages.entry_target(self, item)?;
+        self.entry_menu_for(target.visit_id, target.key)
     }
 
-    fn entry_menu_for(&self, visit_id: u64, key: &CatalogEntryKey) -> Option<EntryMenu> {
+    fn entry_menu_for(&self, visit_id: u64, key: CatalogEntryKey) -> Option<EntryMenu> {
         let wb = self.app.active_custom_workbench()?;
         let visit = self.app.catalog_visits().visit(visit_id)?;
         let (installation, digest) = self.plugins().plugin_identity(&visit.plugin_id)?;
@@ -2107,16 +2218,15 @@ impl WindowShell {
         {
             return None;
         }
-        let entry = &visit.find_entry(key)?.entry;
+        let entry = &visit.find_entry(&key)?.entry;
         if entry.actions.is_empty() {
             return None;
         }
         Some(EntryMenu {
             workbench_id: wb.workbench_instance_id,
-            visit_id: visit.visit_id,
+            target: visit.entry_target(key),
             plugin_id: visit.plugin_id.clone(),
             digest,
-            key: key.clone(),
             folder_id: visit.folder_id.clone(),
             name: entry.name.clone(),
             choices: entry.actions.clone(),
@@ -2148,7 +2258,8 @@ impl WindowShell {
         };
         self.reconcile_input_focus(window, cx);
         self.notify_ui(cx);
-        let Some(action) = menu.confirmed_action(self.entry_menu_for(menu.visit_id, &menu.key))
+        let Some(action) = menu
+            .confirmed_action(self.entry_menu_for(menu.target.visit_id, menu.target.key.clone()))
         else {
             self.show_toast(
                 self.ui_locale().pick(
@@ -2161,9 +2272,9 @@ impl WindowShell {
         };
         self.invoke_plugin_source_entry_action(
             &menu.plugin_id,
-            &menu.key.source_id,
+            &menu.target.key.source_id,
             menu.folder_id.clone(),
-            &menu.key.entry_id,
+            &menu.target.key.entry_id,
             action,
             window,
             cx,
@@ -2647,6 +2758,8 @@ mod tests {
                 view: "assets/cinema.json".into(),
                 window: None,
                 icons: Default::default(),
+                fonts: Default::default(),
+                direction: None,
                 auxiliary: vec![],
             },
             bundle: Arc::new(ValidatedWorkbenchBundle {
@@ -2657,6 +2770,7 @@ mod tests {
                 default_locale: None,
                 icon_svgs: Default::default(),
                 decor_svgs: Default::default(),
+                font_assets: Default::default(),
                 component_scopes: Default::default(),
                 component_slot_views: Default::default(),
             }),
@@ -2871,9 +2985,12 @@ mod tests {
     fn action_confirmation_is_bound_to_the_visible_row_and_exact_choices() {
         let current = EntryMenu {
             workbench_id: Id(4),
-            visit_id: 5,
+            target: iris_app::CatalogEntryTarget {
+                visit_id: 5,
+                page_generation: 3,
+                key: CatalogEntryKey::new("installation", "movies", "one"),
+            },
             plugin_id: "vendor.films".into(),
-            key: CatalogEntryKey::new("installation", "movies", "one"),
             digest: [1; 32],
             folder_id: None,
             name: "Movie".into(),
@@ -2895,7 +3012,19 @@ mod tests {
         assert!(chosen.confirmed_action(None).is_none());
         for changed in [
             EntryMenu {
-                visit_id: 6,
+                target: iris_app::CatalogEntryTarget {
+                    visit_id: 6,
+                    ..current.target.clone()
+                },
+                ..current.clone()
+            },
+            // A retry can replace the first page with another media item
+            // that reuses the row key, title and exact same actions.
+            EntryMenu {
+                target: iris_app::CatalogEntryTarget {
+                    page_generation: 4,
+                    ..current.target.clone()
+                },
                 ..current.clone()
             },
             EntryMenu {
@@ -2907,7 +3036,10 @@ mod tests {
                 ..current.clone()
             },
             EntryMenu {
-                key: CatalogEntryKey::new("other", "movies", "one"),
+                target: iris_app::CatalogEntryTarget {
+                    key: CatalogEntryKey::new("other", "movies", "one"),
+                    ..current.target.clone()
+                },
                 ..current.clone()
             },
             EntryMenu {

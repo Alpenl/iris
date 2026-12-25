@@ -534,6 +534,8 @@ icons! {
     Minimize => "minimize",
     Maximize => "maximize",
     Restore => "restore",
+    Expand => "expand",
+    Preview => "preview",
     Frameless => "frameless",
     Check => "check",
     Pin => "pin",

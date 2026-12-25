@@ -31,13 +31,12 @@ use machine::{
 use relay::PlaybackRelay;
 use serde_json::json;
 
-use crate::catalog::LocalDirectory;
+use crate::archive::ArchiveStaging;
 use crate::library::Kind;
 use crate::logging;
 use crate::media_uri::MediaUri;
 use crate::photo::{Photo, PhotoBackground};
-use crate::settings::DEFAULT_SUB_SCALE;
-use crate::settings::Settings;
+use crate::settings::{DEFAULT_SUB_SCALE, Hwdec, Settings};
 use iris_base::net::http_client::{origin_headers, validate_stream_url};
 
 pub use audio::{
@@ -52,13 +51,16 @@ pub use machine::coalesce_updates;
 pub use model::{
     AspectMode, AudioDevice, BackendDiagnostics, Chapter, Command, MAX_SUB_TEXT_BYTES, MediaStats,
     PlaybackState, PlayerActionError, RemoteMediaRequest, RemoteSubtitle, SPEED_STEPS,
-    ScreenshotCompletion, SessionEvent, SessionUpdate, SubtitleSlot, Track, TrackKind, format_time,
-    mpv_volume_to_ui, step_speed, step_speed_by_cents, ui_volume_to_mpv,
+    ScreenshotCompletion, SeekStatus, SessionEvent, SessionUpdate, SubtitleSlot, Track, TrackKind,
+    TransportEffect, format_time, mpv_volume_to_ui, step_speed, step_speed_by_cents,
+    ui_volume_to_mpv,
 };
-pub use prepare::{Prepared, UnreadablePhoto, prepare, prepare_queue};
+pub use prepare::{
+    Prepared, PreparedDirectory, UnreadablePhoto, prepare, prepare_archive, prepare_queue,
+};
 pub use preview::{
-    MAX_HOVER_CACHE, MAX_THUMB_CACHE, PreviewEvent, PreviewFrame, VideoPreviewService,
-    quantize_preview_secs, thumbnail_target_secs,
+    MAX_FIRST_FRAME_CACHE, MAX_HOVER_CACHE, MAX_THUMB_CACHE, PreviewEvent, PreviewFrame,
+    VideoPreviewService, quantize_preview_secs, thumbnail_target_secs,
 };
 pub use recovery::{ActiveVideoTrack, ActiveVideoTrackRequest, VideoRecoveryHandle};
 #[doc(hidden)]
@@ -83,6 +85,7 @@ impl CommandReceipts {
     fn next(&self) -> Result<u64> {
         self.0
             .next()
+            .filter(|id| *id < backend::STEP_OBSERVER_BASE)
             .ok_or_else(|| anyhow!("exhausted mpv command receipt identifiers"))
     }
 }
@@ -323,10 +326,18 @@ impl Session {
 
     fn photo_load_options(&self, photo: Option<&Photo>) -> Vec<(&'static str, String)> {
         // A remote photo can be recognized before metadata is available.
-        match photo {
+        let mut opts = match photo {
             Some(photo) => photo.mpv_options(self.photo_background),
             None => self.photo_background.mpv_options(),
+        };
+        // Still photos presented by mpv may run CPU lavfi filters (EXIF/user
+        // hflip/vflip, scale, sidedata, monitor LUT) either on load or after
+        // the single frame is cached; zero-copy hardware surfaces (e.g. d3d11)
+        // cannot enter lavfi and cause mpv to disable those filters.
+        if self.machine.user_hwdec == Hwdec::AutoSafe {
+            opts.push(("hwdec", "auto-copy".into()));
         }
+        opts
     }
 
     /// Update a displayed photo without reopening it. File-local options are
@@ -458,16 +469,18 @@ impl Session {
         }
     }
 
-    pub fn open(&mut self, prepared: Prepared, resume: f64) -> Result<Arc<LocalDirectory>> {
+    pub fn open(&mut self, prepared: Prepared, resume: f64) -> Result<PreparedDirectory> {
         let Prepared {
             directory: dir,
             target,
-            kind,
-            photo,
-            native_photo,
         } = prepared;
         match target {
-            Some(path) if native_photo => {
+            prepare::PreparedTarget::Local {
+                path,
+                photo,
+                native_photo: true,
+                ..
+            } => {
                 let size = photo
                     .as_ref()
                     .and_then(|p| p.size)
@@ -497,18 +510,173 @@ impl Session {
             }
             // A thumbnail IFD or an unsupported RAW plane must not be
             // mistaken for a successful open by an unrelated mpv decoder.
-            Some(path) if crate::photo::is_preview_format(&path) => {
+            prepare::PreparedTarget::Local { path, .. }
+                if crate::photo::is_preview_format(&path) =>
+            {
                 return Err(anyhow!("no verified photo preview available").context(
                     UnreadablePhoto {
-                        path,
+                        uri: MediaUri::Local(path),
                         directory: dir,
                     },
                 ));
             }
-            Some(path) => self.load(&path, kind, photo, resume, true)?,
-            None => self.stop()?,
+            prepare::PreparedTarget::Local {
+                path, kind, photo, ..
+            } => self.load(&path, kind, photo, resume, true)?,
+            prepare::PreparedTarget::ArchivePhoto {
+                archive,
+                entry,
+                display_name,
+                photo,
+                native_photo: true,
+                ..
+            } => {
+                let size = photo
+                    .size
+                    .ok_or_else(|| anyhow!("missing native photograph dimensions"))?;
+                if !self.is_native_photo() && self.kind().is_some() {
+                    self.stop()?;
+                }
+                self.enhancements.timeline_owner = None;
+                self.visual.reset_media();
+                self.machine.show_native_photo(
+                    MediaIdentity {
+                        uri: MediaUri::archive(archive, entry).to_uri_string(),
+                        local_path: None,
+                        title: Some(display_name),
+                        private_identity: false,
+                        kind: Kind::Photo,
+                        photo: Some(photo),
+                    },
+                    size,
+                );
+                logging::event(
+                    logging::EventLevel::Info,
+                    "player",
+                    "media_open",
+                    json!({"source":"archive", "kind":"Photo", "native":true, "is_live":false, "has_resume":false}),
+                );
+            }
+            // Archive photos are NEVER written to temp files or passed to libmpv.
+            prepare::PreparedTarget::ArchivePhoto { archive, entry, .. } => {
+                return Err(
+                    anyhow!("unable to decode archive photo natively in memory").context(
+                        UnreadablePhoto {
+                            uri: MediaUri::archive(archive, entry),
+                            directory: dir,
+                        },
+                    ),
+                );
+            }
+            prepare::PreparedTarget::ArchiveMedia {
+                archive,
+                entry,
+                display_name,
+                kind,
+                staging,
+            } => {
+                self.load_archive_staged(
+                    MediaUri::archive(archive, entry),
+                    display_name,
+                    kind,
+                    staging,
+                    resume,
+                    true,
+                )?;
+            }
+            prepare::PreparedTarget::None => self.stop()?,
         }
         Ok(dir)
+    }
+
+    pub(super) fn load_archive_staged(
+        &mut self,
+        uri: MediaUri,
+        title: String,
+        kind: Kind,
+        staging: Arc<ArchiveStaging>,
+        resume: f64,
+        user_open: bool,
+    ) -> Result<()> {
+        let staged_utf8 = match mpv_path(&staging.media_path) {
+            Ok(utf8) => utf8.to_owned(),
+            Err(err) => {
+                staging.cleanup();
+                return Err(err);
+            }
+        };
+        let canonical_uri = uri.to_uri_string();
+        let mut owned_opts: Vec<(&'static str, String)> = Vec::new();
+        owned_opts.push(("autoload-files", "no".into()));
+        if kind == Kind::Audio {
+            owned_opts.push(("audio-display", "no".into()));
+        }
+        owned_opts.extend(
+            backend::LOCAL_MEDIA_CACHE_OPTIONS
+                .iter()
+                .map(|&(k, v)| (k, v.to_owned())),
+        );
+        if resume.is_finite() && resume > 0. {
+            owned_opts.push(("start", format!("+{resume:.3}")));
+        }
+        if !self.mpv_has_zlib && backend::is_matroska_path(&staging.media_path) {
+            owned_opts.push(("demuxer", "lavf".into()));
+        }
+
+        let unpause = self.should_unpause_on_open(kind, user_open);
+        if let Err(err) = self.reset_backend_for_load() {
+            staging.cleanup();
+            return Err(err);
+        }
+        owned_opts.push(("loop-file", self.machine.loop_value(false).into()));
+        let opt_refs: Vec<(&str, &str)> =
+            owned_opts.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let previous_relay = self.event_pump.set_relay(Default::default());
+        let previous_scoped = self.event_pump.set_scoped(scoped::empty_scoped());
+        let entry_id = match self
+            .mpv
+            .loadfile_with_options(&staged_utf8, "replace", &opt_refs)
+        {
+            Ok(id) => id,
+            Err(err) => {
+                self.event_pump.set_relay(previous_relay);
+                self.event_pump.set_scoped(previous_scoped);
+                staging.cleanup();
+                return Err(err.into());
+            }
+        };
+        let pending_subs = staging.subtitles.clone();
+        self.prepare_enhancements_for_load();
+        let ops = self.machine.begin_load(
+            entry_id,
+            MediaIdentity {
+                local_path: None,
+                uri: canonical_uri,
+                title: Some(title),
+                private_identity: false,
+                kind,
+                photo: None,
+            },
+            false,
+            OpeningTransport::ArchiveStaged {
+                staging,
+                pending_subs,
+            },
+            unpause,
+        );
+        let _ = self.run_ops(ops);
+        logging::event(
+            logging::EventLevel::Info,
+            "player",
+            "media_open",
+            json!({
+                "source": "archive",
+                "kind": format!("{kind:?}"),
+                "is_live": false,
+                "has_resume": resume > 0.,
+            }),
+        );
+        Ok(())
     }
 
     /// Opens HTTP(S) media through a cancellable, source-scoped relay.
@@ -544,12 +712,18 @@ impl Session {
         owned_opts.push(("stream-lavf-o", "reconnect_on_http_error=503".into()));
         if req.kind == Kind::Photo {
             owned_opts.extend(self.photo_load_options(req.photo.as_ref()));
-        } else if !req.is_live
-            && matches!(req.kind, Kind::Video | Kind::Audio)
-            && resume.is_finite()
-            && resume > 0.
-        {
-            owned_opts.push(("start", format!("+{resume:.3}")));
+        } else {
+            if req.kind == Kind::Audio {
+                // Iris renders embedded cover art in the GPUI audio card; skip mpv's attached_pic VO.
+                owned_opts.push(("audio-display", "no".into()));
+            }
+            if !req.is_live
+                && matches!(req.kind, Kind::Video | Kind::Audio)
+                && resume.is_finite()
+                && resume > 0.
+            {
+                owned_opts.push(("start", format!("+{resume:.3}")));
+            }
         }
         if !self.mpv_has_zlib
             && req.photo.is_none()
@@ -645,6 +819,10 @@ impl Session {
                     .iter()
                     .map(|&(k, v)| (k, v.to_owned())),
             );
+            if kind == Kind::Audio {
+                // Iris renders embedded cover art in the GPUI audio card; skip mpv's attached_pic VO.
+                owned_opts.push(("audio-display", "no".into()));
+            }
             if resume.is_finite() && resume > 0. {
                 owned_opts.push(("start", format!("{resume:.3}")));
             }
@@ -1201,10 +1379,143 @@ mod tests {
         let refresh = [MpvOp::RefreshTracks, MpvOp::RefreshChapters];
         assert_eq!(session.machine.take_deferred_refresh_ops(), refresh);
         assert!(session.machine.take_deferred_refresh_ops().is_empty());
-        // A later overflow while loaded must refresh tracks and chapters too.
+        // An overflow while loaded must refresh tracks and chapters and revoke
+        // the previous analysis grant even when the final aid is identical.
+        let aid = session.state().audio.clone();
+        let previous = session.state().audio_track_revision;
+        session.machine.state.audio_parameters.sample_rate = Some(48000);
+        session.set_audio_analysis_mode(super::AudioAnalysisMode::Levels);
         assert_eq!(session.apply_update(&overflow), Some(&overflow.event));
+        assert_eq!(session.state().audio, aid);
+        assert_ne!(session.state().audio_track_revision, previous);
+        assert_eq!(session.state().audio_parameters.sample_rate, None);
+        assert_eq!(session.analysis_mode, super::AudioAnalysisMode::Off);
         assert_eq!(session.machine.take_deferred_refresh_ops(), refresh);
         assert!(session.machine.take_deferred_refresh_ops().is_empty());
+        session.shutdown();
+    }
+
+    #[test]
+    fn photo_load_options_selects_auto_copy_only_when_auto_safe() {
+        let mut session = Session::new_headless(true).unwrap();
+        session.machine.user_hwdec = crate::settings::Hwdec::AutoSafe;
+        let opts = session.photo_load_options(None);
+        assert!(opts.iter().any(|(k, v)| *k == "hwdec" && v == "auto-copy"));
+
+        session.machine.user_hwdec = crate::settings::Hwdec::Off;
+        let opts_off = session.photo_load_options(None);
+        assert!(!opts_off.iter().any(|(k, _)| *k == "hwdec"));
+        session.shutdown();
+    }
+
+    #[test]
+    fn headless_mpv_accepts_surround_channels_passthrough_downmix_and_gain() {
+        use std::time::{Duration, Instant};
+
+        use crate::settings::{AudioChannelsMode, AudioEqPreset, AudioPassthroughMode};
+
+        let mut session = Session::new_headless(true).unwrap();
+        let wait_prop = |s: &Session, prop: &str, expected: &str| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Ok(actual) = s.mpv.get_property_string(prop)
+                    && actual == expected
+                {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "mpv property {prop} did not become {expected:?} (last={:?})",
+                    s.mpv.get_property_string(prop)
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        for mode in AudioChannelsMode::ALL {
+            session
+                .execute(super::Command::SetAudioChannels(mode))
+                .unwrap();
+            wait_prop(&session, "audio-channels", mode.mpv_value());
+        }
+        for mode in [
+            AudioPassthroughMode::Ac3Dts,
+            AudioPassthroughMode::All,
+            AudioPassthroughMode::Off,
+        ] {
+            session
+                .execute(super::Command::SetAudioPassthrough(mode))
+                .unwrap();
+            wait_prop(&session, "audio-spdif", mode.mpv_spdif());
+        }
+        session
+            .execute(super::Command::SetAudioNormalizeDownmix(true))
+            .unwrap();
+        wait_prop(&session, "audio-normalize-downmix", "yes");
+        session
+            .execute(super::Command::SetAudioNormalizeDownmix(false))
+            .unwrap();
+        wait_prop(&session, "audio-normalize-downmix", "no");
+
+        session
+            .execute(super::Command::SetAudioDownmixLevels {
+                center_db: 3.0,
+                surround_db: -3.0,
+                lfe_downmix: true,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let swr = session
+                .mpv
+                .get_property_string("audio-swresample-o")
+                .unwrap_or_default();
+            if swr.contains("center_mix_level=")
+                && swr.contains("surround_mix_level=")
+                && swr.contains("lfe_mix_level=0.7071")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "audio-swresample-o did not apply (last={swr:?})"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        session
+            .execute(super::Command::SetAudioDownmixLevels {
+                center_db: 0.0,
+                surround_db: 0.0,
+                lfe_downmix: false,
+            })
+            .unwrap();
+        wait_prop(&session, "audio-swresample-o", "");
+
+        session
+            .execute(super::Command::SetAudioEqPreset(AudioEqPreset::Voice))
+            .unwrap();
+        session
+            .execute(super::Command::SetAudioGainDb(3.5))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let af = session.mpv.get_property_string("af").unwrap_or_default();
+            if af.contains("highpass=f=100") && af.contains("volume=3.5dB") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "af did not contain both EQ and gain (last={af:?})"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        session
+            .execute(super::Command::SetAudioGainDb(0.0))
+            .unwrap();
+        session
+            .execute(super::Command::SetAudioEqPreset(AudioEqPreset::Flat))
+            .unwrap();
+        wait_prop(&session, "af", "");
         session.shutdown();
     }
 }

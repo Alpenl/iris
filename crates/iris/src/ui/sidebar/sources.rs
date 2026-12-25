@@ -340,7 +340,7 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
     let loc = m.ui_locale();
     let active_source: Option<(String, String)> = match m.catalog().active_source() {
         ActiveSource::Plugin(ps) => Some((ps.plugin_id.clone(), ps.source_id.clone())),
-        ActiveSource::Local => None,
+        ActiveSource::Local | ActiveSource::Archive => None,
     };
     let local_title = m
         .catalog()
@@ -459,7 +459,7 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
     let bookmark_rows = bookmarks.into_iter().map(|bm| {
         let confirming = m.is_confirming_parts(&["rm-bm:", &bm.id]);
         let glyph = match &bm.uri {
-            MediaUri::Local(_) => Icon::Bookmark,
+            MediaUri::Local(_) | MediaUri::Archive { .. } => Icon::Bookmark,
             MediaUri::Plugin {
                 plugin_id,
                 source_id,
@@ -838,6 +838,25 @@ fn render_recent_history_row(
                 None => Icon::Folder,
             };
             (g, k, None::<SharedString>, false)
+        }
+        MediaUri::Archive { archive, entry } => {
+            let k = library::kind_of(std::path::Path::new(entry));
+            let g = match k {
+                Some(Kind::Video) => Icon::Video,
+                Some(Kind::Photo) => Icon::Photo,
+                Some(Kind::Audio) => Icon::Music,
+                None => Icon::Folder,
+            };
+            let ext = if archive
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
+            {
+                "CBZ"
+            } else {
+                "ZIP"
+            };
+            (g, k, Some(SharedString::from(ext)), false)
         }
         MediaUri::Plugin {
             plugin_id,

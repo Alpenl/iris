@@ -11,13 +11,13 @@ use std::sync::Arc;
 use gpui::{
     AccessibleAction, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    WeakEntity, Window, div, px,
+    WeakEntity, Window, div, prelude::FluentBuilder, px,
 };
 use iris_api::v2::Id;
 
 use super::super::IrisWindow;
-use super::{WorkbenchRenderCtx, layout};
-use crate::theme::{ThemeFonts, ThemeTokens};
+use super::{WorkbenchRenderCtx, bidi, layout};
+use crate::{platform, theme::ThemeTokens};
 
 /// Standalone GPUI window view rendering a custom workbench's declared auxiliary view
 /// strictly against its parent `IrisWindow`'s playback state.
@@ -27,6 +27,9 @@ pub(in crate::ui) struct AuxiliaryWorkbenchWindow {
     workbench_id: Id,
     focus: FocusHandle,
     focused_once: bool,
+    appearance: Option<platform::WindowAppearanceState>,
+    pinned: Option<bool>,
+    appearance_obs: Option<Subscription>,
     parent_obs: Option<Subscription>,
     visibility: Option<Subscription>,
 }
@@ -36,6 +39,7 @@ impl AuxiliaryWorkbenchWindow {
         parent: WeakEntity<IrisWindow>,
         target_id: String,
         workbench_id: Id,
+        initial_pinned: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
@@ -44,8 +48,23 @@ impl AuxiliaryWorkbenchWindow {
             workbench_id,
             focus: cx.focus_handle(),
             focused_once: false,
+            appearance: None,
+            pinned: Some(initial_pinned),
+            appearance_obs: None,
             parent_obs: None,
             visibility: None,
+        }
+    }
+
+    pub(in crate::ui) fn apply_always_on_top(
+        &mut self,
+        window: &Window,
+        pinned: bool,
+        force: bool,
+    ) {
+        if force || self.pinned != Some(pinned) {
+            self.pinned = Some(pinned);
+            platform::set_always_on_top(window, pinned);
         }
     }
 }
@@ -57,6 +76,13 @@ impl Render for AuxiliaryWorkbenchWindow {
             return div().size_full().into_any_element();
         };
 
+        if self.appearance_obs.is_none() {
+            self.appearance_obs = Some(super::super::observe_native_window_appearance(
+                window,
+                |this: &mut Self| this.appearance = None,
+                cx,
+            ));
+        }
         if self.parent_obs.is_none() {
             self.parent_obs = Some(cx.observe(&parent_view, |_, _, cx| cx.notify()));
             self.visibility = Some(cx.observe_window_visibility(
@@ -80,12 +106,12 @@ impl Render for AuxiliaryWorkbenchWindow {
             window.focus(&self.focus, cx);
         }
         let shell_entity = parent_view.read(cx).shell_entity();
-        let t = ThemeTokens::of(cx);
-        let ui_font = ThemeFonts::of(cx).ui;
+        let base_t = ThemeTokens::of(cx);
         let vp_w = f32::from(window.viewport_size().width).max(160.0);
 
-        let (still_open, loc, rctx) = {
+        let (still_open, owner_pinned, loc, rctx) = {
             let shell = shell_entity.read(cx);
+            let owner_pinned = shell.is_native_always_on_top();
             let loc = shell.ui_locale();
             let Some(wb) = shell.app.active_custom_workbench() else {
                 window.remove_window();
@@ -93,27 +119,63 @@ impl Render for AuxiliaryWorkbenchWindow {
             };
             let is_open = wb.workbench_instance_id == self.workbench_id
                 && wb.auxiliary_open.contains(&self.target_id);
+            #[cfg(feature = "devtools")]
+            let (devtools_dir, devtools_locale, devtools_theme) = (
+                shell.mock_scenario.direction_override,
+                shell.mock_scenario.locale_override.as_deref(),
+                shell.mock_scenario.theme_override.as_deref(),
+            );
+            #[cfg(not(feature = "devtools"))]
+            let (devtools_dir, devtools_locale, devtools_theme) = (
+                None::<iris_api::LayoutDirection>,
+                None::<&str>,
+                None::<&str>,
+            );
+            let tokens = match devtools_theme {
+                Some(id) => ThemeTokens::resolve_scaled(id, None, shell.settings().ui_size),
+                None => base_t,
+            };
+            let active_locale = match devtools_locale {
+                Some(tag) => wb
+                    .bundle
+                    .resolve_locale_tag(Some(tag), &[])
+                    .unwrap_or_else(|| tag.to_owned()),
+                None => wb.active_locale.clone(),
+            };
+            let layout_direction = bidi::resolve_workbench_direction(
+                devtools_dir,
+                wb.spec.direction,
+                shell.app.active_plugin_theme_direction(),
+                &active_locale,
+            );
             let rctx = WorkbenchRenderCtx {
                 plugin_id: wb.plugin_id.clone(),
                 digest_hex: crate::assets::format_digest_hex(&wb.content_digest),
                 workbench_instance_id: wb.workbench_instance_id,
                 bundle: Arc::clone(&wb.bundle),
-                active_locale: wb.active_locale.clone(),
+                active_locale,
                 system_locale: crate::platform::system_locale_tag(),
-                tokens: t,
+                tokens,
+                fonts: shell.effective_workbench_fonts(),
+                layout_direction,
                 mount: None,
                 page_path: None,
                 page_id: None,
                 slot_scope: Some(format!("aux:{}", self.target_id)),
                 render_viewport: None,
             };
-            (is_open, loc, rctx)
+            (is_open, owner_pinned, loc, rctx)
         };
+        let t = rctx.tokens;
+        let ui_font = rctx.fonts.ui.clone();
 
         if !still_open {
             window.remove_window();
             return div().size_full().into_any_element();
         }
+        self.apply_always_on_top(window, owner_pinned, false);
+        let native_border =
+            platform::sync_window_appearance_for_tokens(window, &t, &mut self.appearance, cx);
 
         super::super::WindowShell::begin_cover_frame(
             &shell_entity,
@@ -157,6 +219,8 @@ impl Render for AuxiliaryWorkbenchWindow {
             .flex()
             .flex_col()
             .bg(t.window_bg)
+            .when(native_border, |d| d.border_t_1().border_color(t.line))
+            .when(!native_border, |d| d.border_1().border_color(t.line_strong))
             .font_family(ui_font)
             .text_color(t.text)
             .on_key_down(cx.listener(|_, ev: &KeyDownEvent, window, cx| {
@@ -172,12 +236,14 @@ impl Render for AuxiliaryWorkbenchWindow {
                 }
             }))
             .child(body)
-            .child(
-                div()
-                    .id("wb-aux-close-btn")
-                    .absolute()
-                    .top(px(8.))
-                    .right(px(8.))
+            .child({
+                let mut close_btn = div().id("wb-aux-close-btn").absolute().top(px(8.));
+                if rctx.layout_direction.is_rtl() {
+                    close_btn = close_btn.left(px(8.));
+                } else {
+                    close_btn = close_btn.right(px(8.));
+                }
+                close_btn
                     .px(px(6.))
                     .py(px(2.))
                     .rounded(t.radius_sm)
@@ -194,8 +260,8 @@ impl Render for AuxiliaryWorkbenchWindow {
                     .on_a11y_action(AccessibleAction::Click, |_, window, _| {
                         window.remove_window()
                     })
-                    .child("×"),
-            )
+                    .child("×")
+            })
             .into_any_element()
     }
 }

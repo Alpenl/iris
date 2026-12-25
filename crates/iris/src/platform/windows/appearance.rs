@@ -129,24 +129,25 @@ pub(super) fn disable_window_composition_accent(hwnd: HWND) {
     }
 }
 
-/// Syncs Win32 `DWMWA_USE_IMMERSIVE_DARK_MODE` to the active Iris theme polarity.
+/// Syncs Win32 `DWMWA_USE_IMMERSIVE_DARK_MODE` and Win11 `DWMWA_BORDER_COLOR`
+/// (`34`), returning `true` when DWM accepted the native 1px frame border color.
 ///
 /// Retained on Windows because `gpui_platform_windows` 0.3.0 leaves
 /// `Platform::set_window_appearance` as a no-op and re-applies system dark mode in
 /// `ImmersiveColorSet` (`events.rs`).
-pub(crate) fn sync_window_appearance(window: &gpui::Window, dark: bool, cx: &gpui::App) {
+pub(crate) fn sync_window_appearance_with_border(
+    window: &gpui::Window,
+    dark: bool,
+    border_color: u32,
+    _cx: &gpui::App,
+) -> bool {
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
     const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
-    let Some(hwnd) = hwnd(window) else { return };
-    let enabled: i32 = i32::from(dark);
-    // GPUI owns a borderless client surface, but DWM still paints a one-pixel
-    // window border on Windows 11. Match it to the resolved surface color so
-    // rounded corners remain a clean curve instead of a black outline.
     const DWMWA_BORDER_COLOR: u32 = 34;
-    let bg = crate::theme::ThemeTokens::of(cx).window_bg;
-    let border_color = ((bg.b.clamp(0.0, 1.0) * 255.0).round() as u32) << 16
-        | ((bg.g.clamp(0.0, 1.0) * 255.0).round() as u32) << 8
-        | (bg.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let Some(hwnd) = hwnd(window) else {
+        return false;
+    };
+    let enabled: i32 = i32::from(dark);
     let size = std::mem::size_of::<i32>() as u32;
     // SAFETY: `hwnd` is a live main-thread window handle; `enabled` and `border_color` are
     // stack scalars whose exact sizes are passed to `DwmSetWindowAttribute`.
@@ -165,7 +166,7 @@ pub(crate) fn sync_window_appearance(window: &gpui::Window, dark: bool, cx: &gpu
                 size,
             );
         }
-        let _ = DwmSetWindowAttribute(
+        let border_hr = DwmSetWindowAttribute(
             hwnd,
             DWMWA_BORDER_COLOR,
             (&raw const border_color).cast(),
@@ -180,7 +181,16 @@ pub(crate) fn sync_window_appearance(window: &gpui::Window, dark: bool, cx: &gpu
             0,
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
+        border_hr >= 0
     }
+}
+
+pub(crate) fn sync_window_appearance(window: &gpui::Window, dark: bool, cx: &gpui::App) {
+    let border_color = crate::platform::resolve_window_border_colorref(
+        &crate::theme::ThemeTokens::of(cx),
+        window.is_fullscreen(),
+    );
+    let _ = sync_window_appearance_with_border(window, dark, border_color, cx);
 }
 
 #[cfg(test)]

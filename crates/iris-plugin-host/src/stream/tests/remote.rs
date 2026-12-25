@@ -1448,3 +1448,119 @@ fn hls_preparation_reuses_only_complete_probes_and_resolves_after_redirects() {
         playback.relay.stop();
     }
 }
+
+#[test]
+fn webdav_lan_quirky_identical_duplicate_headers_and_head_fallbacks_stream_cleanly() {
+    use crate::stream::{
+        prepare::{ADAPTIVE_PROBE_LIMIT, PHOTO_PROBE_LIMIT, probe_prefix_eof},
+        relay::BoundRelay,
+    };
+
+    // 1. Video probe_and_stash & photo probe_prefix_eof succeed when a quirky LAN
+    //    WebDAV server emits OWS-padded byte-identical duplicate Content-Length,
+    //    Content-Range, ETag, and Content-Encoding: identity headers.
+    let (factory_a, grant_a, ledger_a) = factory();
+    let payload = b"\x00\x00\x00\x18ftypisom0123456789abcdef";
+    let mut quirky_206 = format!(
+        "HTTP/1.1 206 Partial Content\r\n\
+         Content-Length:  {}\t\r\n\
+         Content-Length: {}\r\n\
+         Content-Range: bytes 0-{}/{} \r\n\
+         Content-Range: bytes 0-{}/{}\r\n\
+         ETag: \"dav-v1\" \r\n\
+         ETag: \"dav-v1\"\r\n\
+         Content-Encoding: identity \r\n\
+         Content-Encoding: identity\r\n\
+         Connection: close\r\n\r\n",
+        payload.len(),
+        payload.len(),
+        payload.len() - 1,
+        payload.len(),
+        payload.len() - 1,
+        payload.len(),
+    )
+    .into_bytes();
+    quirky_206.extend_from_slice(payload);
+    let (url, rx, th) = server(vec![quirky_206.clone(), quirky_206]);
+    let res = resource(&grant_a, &url);
+    let cancel = HttpCancel::default();
+
+    let video_reader = factory_a.reader(&res, None).unwrap();
+    let video_probe = video_reader
+        .probe_and_stash(ADAPTIVE_PROBE_LIMIT, &cancel)
+        .unwrap();
+    assert_eq!(video_probe.prefix, payload);
+    assert!(video_probe.eof);
+
+    let photo_reader: Arc<dyn Reader> = factory_a.reader(&res, None).unwrap();
+    let photo_probe = probe_prefix_eof(&photo_reader, PHOTO_PROBE_LIMIT, &cancel).unwrap();
+    assert_eq!(photo_probe.prefix, payload);
+    assert!(photo_probe.eof);
+
+    rx.recv().unwrap();
+    rx.recv().unwrap();
+    th.join().unwrap();
+    drop((video_reader, photo_reader, factory_a, grant_a));
+    assert_eq!(ledger_a.used(None, Resource::HostBytes), 0);
+
+    // 2. RemoteReader::size() gracefully falls back to GET when HEAD returns 400
+    //    or returns 200 with Transfer-Encoding: chunked + synthetic Content-Length: 0.
+    for head_resp in [
+        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n".to_vec(),
+    ] {
+        let (factory_b, grant_b, ledger_b) = factory();
+        let body = b"abcdefgh";
+        let mut get_200 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        get_200.extend_from_slice(body);
+        let (url, rx, th) = server(vec![head_resp, get_200]);
+        let reader: Arc<dyn Reader> = factory_b.reader(&resource(&grant_b, &url), None).unwrap();
+        let bound = BoundRelay::bind().unwrap();
+        let sess = session(factory_b, bound.authority().unwrap());
+        sess.commit(sess.prepare_reader(reader).unwrap()).unwrap();
+        let relay = bound.start(sess.clone()).unwrap();
+
+        let got = request(&sess.root_url().unwrap(), "GET", "");
+        let split = got.windows(4).position(|p| p == b"\r\n\r\n").unwrap() + 4;
+        let head = std::str::from_utf8(&got[..split]).unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(head.contains("Content-Length: 8\r\n"), "{head}");
+        assert_eq!(&got[split..], body);
+
+        assert!(rx.recv().unwrap().starts_with("HEAD "));
+        assert!(rx.recv().unwrap().starts_with("GET "));
+        relay.stop();
+        until(|| relay.is_quiescent());
+        th.join().unwrap();
+        drop((relay, sess, grant_b));
+        assert_eq!(ledger_b.used(None, Resource::HostBytes), 0);
+        assert_eq!(ledger_b.used(None, Resource::Http), 0);
+    }
+
+    // 3. Conflicting duplicate ETag / Content-Range / Content-Length or GET TE+CL
+    //    MUST remain strictly rejected with InvalidArgument.
+    let conflicts = vec![
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 0-3/8\r\nETag: \"a\"\r\nETag: \"b\"\r\nConnection: close\r\n\r\nabcd".to_vec(),
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 0-3/8\r\nContent-Range: bytes 0-3/9\r\nConnection: close\r\n\r\nabcd".to_vec(),
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Length: 5\r\nContent-Range: bytes 0-3/8\r\nConnection: close\r\n\r\nabcd".to_vec(),
+        b"HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\nContent-Range: bytes 0-3/8\r\nConnection: close\r\n\r\n4\r\nabcd\r\n0\r\n\r\n".to_vec(),
+    ];
+    let (factory_c, grant_c, ledger_c) = factory();
+    let (url, rx, th) = server(conflicts);
+    for _ in 0..4 {
+        let reader = factory_c.reader(&resource(&grant_c, &url), None).unwrap();
+        assert_eq!(
+            reader.read_at(0, 4, &HttpCancel::default()).err(),
+            Some(ErrorCode::InvalidArgument)
+        );
+        rx.recv().unwrap();
+    }
+    th.join().unwrap();
+    drop((factory_c, grant_c));
+    assert_eq!(ledger_c.used(None, Resource::HostBytes), 0);
+    assert_eq!(ledger_c.used(None, Resource::Http), 0);
+}

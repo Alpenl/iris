@@ -26,10 +26,12 @@ use super::state::{BrowsePage, BuiltinDialog};
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const AUDIO_CARD_W: f32 = 400.;
 const AUDIO_SUB_BOTTOM_GAP: f32 = 24.;
+const AUDIO_COVER_SUB_BOTTOM_GAP: f32 = 72.;
+const AUDIO_COVER_META_BOTTOM_GAP: f32 = 14.;
 const AUDIO_SUB_EDGE_PAD: f32 = 16.;
 const MEDIA_ERROR_CARD_W: f32 = 420.;
 const CARD_PAD: f32 = 20.;
@@ -49,10 +51,10 @@ const FILMSTRIP_BORDER_ACTIVE: f32 = 2.;
 const FILMSTRIP_BORDER_IDLE: f32 = 1.;
 
 // The filmstrip window is recentered on every photo change. An index-based
-// ElementId would therefore reuse GPUI pointer state for a different path when
-// `start` moves. Keep identity tied to the media path instead.
-fn filmstrip_thumb_id(path: &Path) -> gpui::ElementId {
-    stable_element_id("photo-filmstrip-thumb", path)
+// ElementId would therefore reuse GPUI pointer state for a different URI when
+// `start` moves. Keep identity tied to the media URI instead.
+fn filmstrip_thumb_id(uri: &MediaUri) -> gpui::ElementId {
+    stable_element_id("photo-filmstrip-thumb", uri)
 }
 
 // Divide only the space left after laying out the wrapped cue. Audio has no
@@ -124,61 +126,123 @@ pub(super) fn render_audio_card(
         .flatten();
     let sub_scale = (m.settings().sub_scale as f32).clamp(0.75, 1.8);
     let sub_font_size = t.text_lg * sub_scale;
+    let cover = m.active_audio_cover().cloned();
+    let has_cover = cover.is_some();
+    let sub_bottom_gap = if has_cover {
+        AUDIO_COVER_SUB_BOTTOM_GAP
+    } else {
+        AUDIO_SUB_BOTTOM_GAP
+    };
     div()
         .id("audio-card")
         .absolute()
         .inset_0()
-        .when(bottom_clearance > 0., |d| d.pb(px(bottom_clearance)))
+        .when(!has_cover && bottom_clearance > 0., |d| {
+            d.pb(px(bottom_clearance))
+        })
         .bg(t.window_bg)
+        .overflow_hidden()
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            div()
-                .w(px(AUDIO_CARD_W))
-                .max_w(gpui::relative(0.88))
-                .p(px(CARD_PAD))
-                .rounded(t.radius_lg)
-                .bg(t.panel)
-                .border_1()
-                .border_color(t.line)
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(SPACE_MD))
-                .child(
-                    div()
-                        .size(px((48. * t.ui_scale).round()))
-                        .rounded(t.radius_md)
-                        .bg(t.window_bg)
-                        .border_1()
-                        .border_color(t.line_strong)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon_px(
-                            Icon::Music,
-                            px((22. * t.ui_scale).round()),
-                            t.accent,
-                        )),
-                )
-                .child(
-                    hstack(0.).w_full().child(
-                        ellipsis_text(name)
-                            .flex_1()
-                            .text_center()
-                            .text_size(t.text_lg)
-                            .text_color(t.text),
+        .when_some(cover, |d, art| {
+            d.child(
+                img(art.image)
+                    .id("audio-cover-art")
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            )
+            .child(
+                div()
+                    .id("audio-cover-meta")
+                    .absolute()
+                    .left(px(AUDIO_SUB_EDGE_PAD))
+                    .right(px(AUDIO_SUB_EDGE_PAD))
+                    .bottom(px(bottom_clearance + AUDIO_COVER_META_BOTTOM_GAP))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .max_w(gpui::relative(0.94))
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(t.radius_md)
+                            .bg(t.overlay)
+                            .border_1()
+                            .border_color(t.line)
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(2.))
+                            .child(
+                                hstack(0.).max_w_full().child(
+                                    ellipsis_text(name.clone())
+                                        .flex_1()
+                                        .text_center()
+                                        .text_size(t.text_md)
+                                        .text_color(t.text),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono_font.clone())
+                                    .text_size(t.text_xs)
+                                    .text_color(if st.is_live { t.accent } else { t.text_dim })
+                                    .child(status.clone()),
+                            ),
                     ),
-                )
-                .child(
-                    div()
-                        .font_family(mono_font)
-                        .text_size(t.text_md)
-                        .text_color(if st.is_live { t.accent } else { t.text_dim })
-                        .child(status),
-                ),
-        )
+            )
+        })
+        .when(!has_cover, |d| {
+            d.child(
+                div()
+                    .w(px(AUDIO_CARD_W))
+                    .max_w(gpui::relative(0.88))
+                    .p(px(CARD_PAD))
+                    .rounded(t.radius_lg)
+                    .bg(t.panel)
+                    .border_1()
+                    .border_color(t.line)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(SPACE_MD))
+                    .child(
+                        div()
+                            .size(px((48. * t.ui_scale).round()))
+                            .rounded(t.radius_md)
+                            .bg(t.window_bg)
+                            .border_1()
+                            .border_color(t.line_strong)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon_px(
+                                Icon::Music,
+                                px((22. * t.ui_scale).round()),
+                                t.accent,
+                            )),
+                    )
+                    .child(
+                        hstack(0.).w_full().child(
+                            ellipsis_text(name)
+                                .flex_1()
+                                .text_center()
+                                .text_size(t.text_lg)
+                                .text_color(t.text),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono_font)
+                            .text_size(t.text_md)
+                            .text_color(if st.is_live { t.accent } else { t.text_dim })
+                            .child(status),
+                    ),
+            )
+        })
         .when_some(sub_text, |d, cue| {
             let (above, below) = audio_subtitle_spacing(m.settings().sub_pos);
             d.child(
@@ -188,7 +252,7 @@ pub(super) fn render_audio_card(
                     .left(px(AUDIO_SUB_EDGE_PAD))
                     .right(px(AUDIO_SUB_EDGE_PAD))
                     .top(px(AUDIO_SUB_BOTTOM_GAP))
-                    .bottom(px(bottom_clearance + AUDIO_SUB_BOTTOM_GAP))
+                    .bottom(px(bottom_clearance + sub_bottom_gap))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -593,6 +657,24 @@ fn render_empty_recent_row(
             };
             (g, None::<SharedString>, false)
         }
+        MediaUri::Archive { archive, entry } => {
+            let g = match library::kind_of(Path::new(entry)) {
+                Some(Kind::Video) => Icon::Video,
+                Some(Kind::Photo) => Icon::Photo,
+                Some(Kind::Audio) => Icon::Music,
+                None => Icon::Folder,
+            };
+            let ext = if archive
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
+            {
+                "CBZ"
+            } else {
+                "ZIP"
+            };
+            (g, Some(SharedString::from(ext)), false)
+        }
         MediaUri::Plugin {
             plugin_id,
             source_id,
@@ -850,14 +932,14 @@ pub(super) fn photo_failure(
 ) -> Option<impl IntoElement> {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let path = m.failed_photo_path()?;
-    let filename = path.file_name()?.to_string_lossy();
+    let uri = m.failed_photo_uri()?;
+    let filename = uri.display_name();
     let position = m
         .app
         .selected_photo_index()
-        .map(|i| format!(" · {} / {}", i + 1, m.catalog().photo_paths().len()))
+        .map(|i| format!(" · {} / {}", i + 1, m.catalog().photo_uris().len()))
         .unwrap_or_default();
-    let message = if m.playback().failed_photo().is_some()
+    let message = if m.playback().failed_photo_uri().is_some()
         && m.playback_view().kind() == Some(Kind::Photo)
         && !m.playback_view().is_failed()
     {
@@ -868,7 +950,7 @@ pub(super) fn photo_failure(
     } else {
         loc.pick("无法读取照片", "Cannot read photo")
     };
-    let retry = path.to_owned();
+    let retry = uri;
     Some(
         div()
             .absolute()
@@ -900,12 +982,12 @@ pub(super) fn photo_failure(
                             .flex()
                             .flex_col()
                             .child(ellipsis_text(format!("{message}{position}")))
-                            .child(ellipsis_text(filename.into_owned()).text_color(t.text_dim)),
+                            .child(ellipsis_text(filename).text_color(t.text_dim)),
                     )
                     .child(
                         bordered_button("retry-photo", loc.pick("重试", "Retry"), false, t)
                             .on_click(model_listener(model, move |this, _, _, cx| {
-                                this.open_path(&retry, cx)
+                                this.open_media_uri(&retry, None, cx)
                             })),
                     )
                     .when(m.can_step_photo(1), |bar| {
@@ -947,14 +1029,14 @@ fn filmstrip_file_label(name: &str, budget: usize) -> String {
 
 /// A click can be delivered from a filmstrip row rendered before a directory refresh.
 /// Require both the same catalog generation and membership in the current photo snapshot
-/// before opening the captured path.
-fn filmstrip_path_is_current(
+/// before opening the captured URI.
+fn filmstrip_uri_is_current(
     expected_generation: u64,
     current_generation: u64,
-    photos: &[PathBuf],
-    path: &Path,
+    photos: &[MediaUri],
+    uri: &MediaUri,
 ) -> bool {
-    expected_generation == current_generation && photos.iter().any(|photo| photo == path)
+    expected_generation == current_generation && photos.iter().any(|photo| photo == uri)
 }
 
 fn filmstrip_position(
@@ -1025,7 +1107,7 @@ pub(super) fn render_photo_filmstrip(
     cx: &App,
 ) -> Option<impl IntoElement> {
     let m = model.read(cx);
-    let photos = m.catalog().photo_paths();
+    let photos = m.catalog().photo_uris();
     if photos.len() < 2 {
         return None;
     }
@@ -1099,12 +1181,12 @@ pub(super) fn render_photo_filmstrip(
                             .inset_0()
                             .size_full(),
                     )
-                    .children(slice.iter().enumerate().map(|(offset, path)| {
+                    .children(slice.iter().enumerate().map(|(offset, uri)| {
                         let is_cur = start + offset == cur_ix;
-                        let p_open = path.clone();
-                        let thumb = m.catalog_ui.thumbs.get(path);
+                        let u_open = uri.clone();
+                        let thumb = m.catalog_ui.thumbs.get(uri);
                         let mark = marks
-                            .and_then(|store| store.annotations(&MediaUri::from(path.as_path())))
+                            .and_then(|store| store.annotations(uri))
                             .filter(|a| a.rejected || a.rating != 0 || a.color.is_some());
                         let position = filmstrip_position(
                             start + offset + 1,
@@ -1115,10 +1197,10 @@ pub(super) fn render_photo_filmstrip(
                         let name_w =
                             vp_w - 56. - position.chars().count() as f32 * f32::from(t.text_sm);
                         let budget = (name_w / f32::from(t.text_md)).clamp(4., 64.) as usize;
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        let name = uri.display_name();
                         let label = filmstrip_file_label(&name, budget);
                         div()
-                            .id(filmstrip_thumb_id(path))
+                            .id(filmstrip_thumb_id(uri))
                             .relative()
                             .w(px(FILMSTRIP_THUMB_W))
                             .h(px(FILMSTRIP_THUMB_H))
@@ -1140,20 +1222,21 @@ pub(super) fn render_photo_filmstrip(
                             .justify_center()
                             .on_click(model_listener(model, move |this, _, _, cx| {
                                 let catalog = this.catalog();
-                                if !filmstrip_path_is_current(
+                                if !filmstrip_uri_is_current(
                                     strip_generation,
                                     catalog.dir_generation(),
-                                    catalog.photo_paths(),
-                                    p_open.as_path(),
+                                    catalog.photo_uris(),
+                                    &u_open,
                                 ) {
                                     return;
                                 }
                                 let selected = this
                                     .playback()
-                                    .pending_path()
-                                    .or_else(|| this.playback_view().current());
-                                if this.photo_open_failed() || selected != Some(p_open.as_path()) {
-                                    this.open_path(&p_open, cx);
+                                    .pending_uri()
+                                    .cloned()
+                                    .or_else(|| this.playback_view().current_media_uri());
+                                if this.photo_open_failed() || selected.as_ref() != Some(&u_open) {
+                                    this.open_media_uri(&u_open, None, cx);
                                 }
                             }))
                             .when_some(thumb.clone(), |d, im| {
@@ -1176,8 +1259,8 @@ fn button_title(loc: iris_core::locale::UiLocale, id: &str) -> &'static str {
 #[cfg(test)]
 mod filmstrip_tests {
     use super::{
-        Annotations, UiLocale, filmstrip_file_label, filmstrip_path_is_current, filmstrip_position,
-        filmstrip_thumb_id,
+        Annotations, MediaUri, UiLocale, filmstrip_file_label, filmstrip_position,
+        filmstrip_thumb_id, filmstrip_uri_is_current,
     };
     use iris_core::store::ColorLabel;
     use std::path::PathBuf;
@@ -1211,19 +1294,19 @@ mod filmstrip_tests {
 
     #[test]
     fn filmstrip_click_requires_current_generation_and_snapshot_membership() {
-        let a = PathBuf::from("/photos/a.jpg");
-        let b = PathBuf::from("/photos/b.jpg");
+        let a = MediaUri::Local(PathBuf::from("/photos/a.jpg"));
+        let b = MediaUri::Local(PathBuf::from("/photos/b.jpg"));
         let current = vec![a.clone(), b];
-        assert!(filmstrip_path_is_current(7, 7, &current, &a));
-        assert!(!filmstrip_path_is_current(7, 8, &current, &a));
-        let old = PathBuf::from("/photos/old.jpg");
-        assert!(!filmstrip_path_is_current(7, 7, &current, &old));
+        assert!(filmstrip_uri_is_current(7, 7, &current, &a));
+        assert!(!filmstrip_uri_is_current(7, 8, &current, &a));
+        let old = MediaUri::Local(PathBuf::from("/photos/old.jpg"));
+        assert!(!filmstrip_uri_is_current(7, 7, &current, &old));
     }
 
     #[test]
     fn filmstrip_thumb_identity_follows_path_when_window_recenters() {
-        let a = PathBuf::from("/photos/a.jpg");
-        let b = PathBuf::from("/photos/b.jpg");
+        let a = MediaUri::Local(PathBuf::from("/photos/a.jpg"));
+        let b = MediaUri::Local(PathBuf::from("/photos/b.jpg"));
         assert_eq!(filmstrip_thumb_id(&a), filmstrip_thumb_id(&a));
         assert_ne!(filmstrip_thumb_id(&a), filmstrip_thumb_id(&b));
     }

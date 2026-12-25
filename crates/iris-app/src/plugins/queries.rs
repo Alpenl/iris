@@ -146,10 +146,19 @@ impl PluginController {
     }
 
     /// Requests on-demand activation of a `Dormant` enabled plugin for this window.
-    pub fn activate_plugin(&self, plugin_id: &str) -> Result<(), ErrorCode> {
+    pub fn activate_plugin<P: SessionPort>(
+        &self,
+        plugin_id: &str,
+        player: &P,
+        store: &Store,
+    ) -> Result<(), ErrorCode> {
         if self.safe_mode {
             return Err(ErrorCode::Denied);
         }
+        // StateChanged deliberately ignores position-only changes. Seed WindowOpened
+        // from the confirmed player position even if the last seek happened while paused.
+        self.window
+            .update_snapshot(self.playback_snapshot(player, store))?;
         self.window.activate_plugin(plugin_id)
     }
 
@@ -321,6 +330,13 @@ impl PluginController {
         self.window.active_theme()
     }
 
+    pub fn active_theme_with_identity(&self) -> Option<iris_plugin_host::ActivePluginTheme> {
+        if self.safe_mode {
+            return None;
+        }
+        self.window.active_theme_with_identity()
+    }
+
     pub fn select_theme(&mut self, theme_id: &str) -> Result<Option<UiThemeSpec>, ErrorCode> {
         let desired = theme_id.strip_prefix("plugin:").map(str::to_owned);
         if self.safe_mode {
@@ -486,6 +502,12 @@ impl PluginController {
         self.browse.pending_resolve.is_some() || self.has_pending_resolve_intent()
     }
 
+    /// A candidate variant is still resolving, but the current stream owns playback
+    /// and its controls and natural end remain live until handoff.
+    pub(crate) fn has_pending_media_load(&self) -> bool {
+        self.has_pending_resolve() && !self.awaiting_variant_handoff()
+    }
+
     pub fn is_browse_pending(&self, id: iris_api::v2::Id) -> bool {
         self.browse
             .pending_browse
@@ -514,6 +536,13 @@ impl PluginController {
 
     pub(crate) fn change_timed_text(&mut self, key: u64, delta_ms: Option<i64>) -> bool {
         self.window.change_timed_text(key, delta_ms)
+    }
+
+    pub(crate) fn opening_variant(&self) -> bool {
+        self.stream
+            .opening
+            .as_ref()
+            .is_some_and(|opening| opening.request.intent.switching())
     }
 
     pub fn active_stream_meta(&self) -> Option<&ActiveStreamMeta> {
@@ -572,11 +601,7 @@ impl PluginController {
     }
 
     pub(crate) fn is_queue_event_dirty(&self) -> bool {
-        self.last_queue_event.as_ref().is_none_or(|prev| {
-            prev.len != self.workspace_meta.queue_len
-                || prev.current_index != self.workspace_meta.queue_index
-                || prev.order != self.workspace_meta.queue_order
-        })
+        self.last_queue_event != Some(self.workspace_meta.queue_digest())
     }
 
     pub(super) fn clear_last_state_snapshot(&mut self) {
@@ -611,7 +636,7 @@ impl PluginController {
         snap.secondary_subs_visible = st.secondary_subs_visible;
         snap.secondary_sub_track = st.secondary_sub.parse::<i64>().ok();
         snap.ended = st.ended;
-        snap.cache_duration = st.cache_duration;
+        snap.cache_duration = st.cache_duration();
         snap.max_volume = st.max_volume;
         snap.video_fps = self.workspace_meta.video_fps;
         snap.video_codec = self.workspace_meta.video_codec.clone();

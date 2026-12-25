@@ -88,7 +88,8 @@ fn failed_selection_is_a_navigation_anchor_but_cannot_edit_the_previous_picture(
     assert!(!app.playback.accept_prepared_load(first));
     assert!(app.playback.accept_prepared_load(failed));
     app.playback.on_media_open_failed(Instant::now());
-    app.playback.remember_failed_photo(b.clone());
+    app.playback
+        .remember_failed_photo(MediaUri::Local(b.clone()));
 
     assert_eq!(app.photo_selection_path(), Some(b.as_path()));
     assert_eq!(app.selected_photo_index(), Some(1));
@@ -726,15 +727,18 @@ fn photo_filters_intersect_search_and_keep_the_current_sort_anchor() {
     label(&mut app, Some(ColorLabel::Red));
     show(&mut app, &b);
     filter(&mut app, Rating::Unrated, Color::Any);
-    assert_eq!(app.catalog.photo_paths(), std::slice::from_ref(&b));
+    assert_eq!(app.catalog.photo_uris(), &[MediaUri::Local(b.clone())]);
     assert_eq!(app.selected_photo_index(), Some(0));
     assert!(!app.can_step_photo(1));
     filter(&mut app, Rating::Exact(3), red);
-    assert_eq!(app.catalog.photo_paths(), std::slice::from_ref(&a));
+    assert_eq!(app.catalog.photo_uris(), &[MediaUri::Local(a.clone())]);
     assert!(app.can_step_photo(1));
     assert_eq!(app.selected_photo_index(), None);
     filter(&mut app, Rating::AtLeast(3), red);
-    assert_eq!(app.catalog.photo_paths(), &[a.clone(), c.clone()]);
+    assert_eq!(
+        app.catalog.photo_uris(),
+        &[MediaUri::Local(a.clone()), MediaUri::Local(c.clone())]
+    );
     assert_eq!(
         destination(app.photo_step_target(-1)),
         Some(MediaUri::Local(a.clone()))
@@ -760,14 +764,14 @@ fn photo_filters_intersect_search_and_keep_the_current_sort_anchor() {
         Some(MediaUri::Local(a.clone()))
     );
     app.set_search_query("c.jpg".into());
-    assert_eq!(app.catalog.photo_paths(), std::slice::from_ref(&c));
+    assert_eq!(app.catalog.photo_uris(), &[MediaUri::Local(c.clone())]);
     assert_eq!(app.matching_photo_count(), 1);
     filter(&mut app, Rating::AtLeast(3), Color::Unlabelled);
     assert_eq!(app.matching_photo_count(), 0);
     assert!(app.photo_step_target(1).is_none());
     assert!(app.catalog.rows().is_empty());
     app.set_photo_filter(PhotoFilter::default());
-    assert_eq!(app.catalog.photo_paths(), std::slice::from_ref(&c));
+    assert_eq!(app.catalog.photo_uris(), &[MediaUri::Local(c)]);
     app.set_search_query(String::new());
     assert_eq!(app.catalog.playable_count(), 4);
 }
@@ -783,7 +787,10 @@ fn photo_filter_reacts_to_save_history_peer_edits_and_privacy() {
     app.set_photo_auto_advance(true);
     let saved = rate(&mut app, 4);
     assert_eq!(destination(saved.advance), Some(MediaUri::Local(c.clone())));
-    assert_eq!(app.catalog.photo_paths(), &[a.clone(), c.clone()]);
+    assert_eq!(
+        app.catalog.photo_uris(),
+        &[MediaUri::Local(a), MediaUri::Local(c.clone())]
+    );
     assert!(app.selected_photo_index().is_none());
     replay(&mut app, Undo);
     assert_eq!(app.selected_photo_index(), Some(1));
@@ -792,7 +799,7 @@ fn photo_filter_reacts_to_save_history_peer_edits_and_privacy() {
     assert_eq!(app.matching_photo_count(), 2);
     let reviewed = rate(&mut peer, 1).shared.unwrap();
     assert!(app.accept_shared_photo_annotations(reviewed));
-    assert_eq!(app.catalog.photo_paths(), std::slice::from_ref(&c));
+    assert_eq!(app.catalog.photo_uris(), &[MediaUri::Local(c.clone())]);
     assert_eq!(
         destination(app.photo_step_target(1)),
         Some(MediaUri::Local(c))

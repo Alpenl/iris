@@ -31,6 +31,8 @@ pub enum RequestTarget {
         source: String,
         entry: String,
         variant: Option<String>,
+        /// Keep the current relay until a replacement has passed admission checks.
+        next_media: bool,
     },
     Url {
         url: String,
@@ -245,6 +247,7 @@ impl SourceRequests {
                 source,
                 entry,
                 variant,
+                ..
             } => {
                 super::validation::identifier(source)?;
                 super::validation::text(entry, 4096)?;

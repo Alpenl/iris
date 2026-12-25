@@ -1,11 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{App, Context, Entity, RenderImage};
 use iris_api::RemoteResource;
 use iris_api::v2::Id;
-use iris_app::{AppModel, CoverRequest, ThumbnailCache};
+use iris_app::{AppModel, CatalogEntryKey, CoverRequest, ThumbnailCache};
 use iris_core::media_uri::MediaUri;
 
 use super::super::WindowShell;
@@ -15,13 +15,13 @@ type CoverSurface = Option<(Id, String)>;
 #[derive(Default)]
 pub(super) struct CoverFrames {
     surface: CoverSurface,
-    visible: HashMap<CoverSurface, HashSet<VisibleCover>>,
+    visible: HashMap<CoverSurface, Vec<VisibleCover>>,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
 enum VisibleCover {
     Playback(Option<usize>),
     Queue(MediaUri),
+    Visit(u64, CatalogEntryKey),
 }
 
 impl VisibleCover {
@@ -40,6 +40,7 @@ impl VisibleCover {
                 app.queue_visit_metadata(uri)?,
                 app.privacy_epoch(),
             ),
+            Self::Visit(id, key) => cache.visit_cover(app.plugins(), *id, key, app.privacy_epoch()),
         }
     }
 }
@@ -66,7 +67,7 @@ impl WindowShell {
         drop(frames);
         let weak = model.downgrade();
         cx.defer(move |cx| {
-            let _ = weak.update(cx, |shell, cx| shell.sync_playback_covers(cx));
+            let _ = weak.update(cx, |shell, cx| shell.sync_visible_covers(cx));
         });
     }
 
@@ -81,38 +82,34 @@ impl WindowShell {
         self.visible_cover(VisibleCover::Queue(uri.clone()))
     }
 
+    pub(in crate::ui) fn plugin_visit_cover(
+        &self,
+        id: u64,
+        key: CatalogEntryKey,
+    ) -> Option<Arc<RenderImage>> {
+        self.visible_cover(VisibleCover::Visit(id, key))
+    }
+
     fn visible_cover(&self, usage: VisibleCover) -> Option<Arc<RenderImage>> {
         let cache = &self.plugin_ui.thumbnails;
         let request = usage.request(&self.app, cache)?;
         let mut frames = self.plugin_ui.covers.borrow_mut();
         let surface = frames.surface.clone();
-        frames.visible.entry(surface).or_default().insert(usage);
+        frames.visible.entry(surface).or_default().push(usage);
         cache.cached_cover(&request).cloned()
     }
 
-    fn sync_playback_covers(&mut self, cx: &mut Context<Self>) {
-        let mut visible: Vec<_> = self
-            .plugin_ui
-            .covers
-            .borrow()
-            .visible
-            .values()
-            .flat_map(|uses| uses.iter().cloned())
-            .collect();
+    fn sync_visible_covers(&mut self, cx: &mut Context<Self>) {
+        let frames = self.plugin_ui.covers.borrow();
+        let mut visible: Vec<_> = frames.visible.values().flatten().collect();
         visible.sort_by_key(|usage| !matches!(usage, VisibleCover::Playback(None)));
         let cache = &mut self.plugin_ui.thumbnails;
-        let mut wanted = HashSet::new();
-        let requests: Vec<_> = visible
+        let requests = visible
             .into_iter()
-            .filter_map(|usage| {
-                let request = usage.request(&self.app, cache)?;
-                wanted
-                    .insert(request.key().clone())
-                    .then_some((usage, request))
-            })
+            .filter_map(|usage| usage.request(&self.app, cache))
             .collect();
-        cache.retain_covers(&wanted);
-        for (usage, request) in requests {
+        drop(frames);
+        for request in cache.select_visible_covers(requests) {
             let Some(started) = cache.begin_cover_fetch(
                 self.app.plugins(),
                 request,
@@ -125,7 +122,17 @@ impl WindowShell {
                 let result = started.rx.await;
                 let _ = this.update(cx, |this, cx| {
                     let cache = &mut this.plugin_ui.thumbnails;
-                    let current = usage.request(&this.app, cache);
+                    // A visit can close while another surface still wants the
+                    // same image. Recheck the live consumers of this exact key.
+                    let current = this
+                        .plugin_ui
+                        .covers
+                        .borrow()
+                        .visible
+                        .values()
+                        .flatten()
+                        .filter_map(|usage| usage.request(&this.app, cache))
+                        .find(|request| request.key() == started.key.thumb_key());
                     if cache.finish_cover_fetch(
                         current.as_ref(),
                         &started.binding,

@@ -447,6 +447,7 @@ impl WindowShell {
             self.overlays
                 .open_settings_with_inputs(tab, &mut self.text_inputs);
             self.refresh_thumbnails(cx);
+            self.refresh_portable_import_probe();
         } else {
             self.overlays.close_all_with_inputs(&mut self.text_inputs);
             if let Some(tab) = tab {
@@ -496,6 +497,7 @@ impl WindowShell {
             self.overlays.file_association_status =
                 Some(crate::platform::file_association_status());
             self.refresh_thumbnails(cx);
+            self.refresh_portable_import_probe();
         }
         match sub_view {
             Some(SettingsSubView::General(view)) => self.overlays.general_view = view,
@@ -533,6 +535,7 @@ impl WindowShell {
             self.overlays.file_association_status =
                 Some(crate::platform::file_association_status());
             self.refresh_thumbnails(cx);
+            self.refresh_portable_import_probe();
         }
         self.notify_ui(cx);
     }
@@ -757,6 +760,7 @@ pub(in crate::ui) fn render_settings(
         .flex_1()
         .min_w(px(0.))
         .h_full()
+        .bg(t.panel)
         .flex()
         .flex_col()
         .when_some(pinned_banners, |d, banners| {

@@ -14,10 +14,12 @@ use crate::player::model::{
 };
 use crate::player::mpv_path;
 use crate::settings::{
-    AssOverride, BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME, DEFAULT_SUB_BORDER_SIZE,
-    DEFAULT_SUB_SHADOW_OFFSET, MAX_AUDIO_DELAY, MAX_SPEED, MAX_SUB_BORDER_SIZE, MAX_SUB_DELAY,
-    MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ, MIN_SPEED, MIN_SUB_BORDER_SIZE, MIN_SUB_POS,
-    MIN_SUB_SHADOW_OFFSET, sanitize_sub_font, sub_back_color_hex,
+    AssOverride, BOOST_MAX_VOLUME, DEFAULT_AUDIO_GAIN_DB, DEFAULT_AUDIO_MIX_DB, DEFAULT_MAX_VOLUME,
+    DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_SHADOW_OFFSET, MAX_AUDIO_DELAY, MAX_AUDIO_GAIN_DB,
+    MAX_AUDIO_MIX_DB, MAX_SPEED, MAX_SUB_BORDER_SIZE, MAX_SUB_DELAY, MAX_SUB_POS,
+    MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ, MIN_AUDIO_GAIN_DB, MIN_AUDIO_MIX_DB, MIN_SPEED,
+    MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, audio_swresample_opts,
+    sanitize_sub_font, sub_back_color_hex,
 };
 
 fn apply_delay(slot: &mut f64, prop: &str, value: f64, max_abs: f64) -> Vec<MpvOp> {
@@ -52,7 +54,7 @@ impl PlayerMachine {
             Command::FrameBackStep => Some(Ok(vec![MpvOp::cmd_async(&["frame-back-step"])])),
             Command::SetSpeed(s) => Some(Ok(self.reduce_set_speed(*s))),
             Command::SetLoop(enable) => Some(Ok(self.reduce_set_loop(*enable))),
-            Command::NextChapter => Some(Ok(vec![MpvOp::cmd_async(&["add", "chapter", "1"])])),
+            Command::NextChapter => unreachable!("next chapter resolved before submission"),
             Command::PrevChapter => Some(Ok(vec![MpvOp::cmd_async(&["add", "chapter", "-1"])])),
             Command::SelectChapter(ix) => Some(Ok(vec![MpvOp::cmd_async(&[
                 "set",
@@ -110,9 +112,71 @@ impl PlayerMachine {
                     mode.mpv_value(),
                 ])]))
             }
+            Command::SetAudioPassthrough(mode) => {
+                self.state.audio_passthrough = *mode;
+                Some(Ok(vec![MpvOp::cmd_async(&[
+                    "set",
+                    "audio-spdif",
+                    mode.mpv_spdif(),
+                ])]))
+            }
+            Command::SetAudioNormalizeDownmix(enable) => {
+                self.state.audio_normalize_downmix = *enable;
+                Some(Ok(vec![MpvOp::cmd_async(&[
+                    "set",
+                    "audio-normalize-downmix",
+                    if *enable { "yes" } else { "no" },
+                ])]))
+            }
+            Command::SetAudioDownmixLevels {
+                center_db,
+                surround_db,
+                lfe_downmix,
+            } => {
+                let norm = |raw: f64| {
+                    if raw.is_finite() {
+                        let rounded = (raw * 10.0).round() / 10.0;
+                        let clamped = rounded.clamp(MIN_AUDIO_MIX_DB, MAX_AUDIO_MIX_DB);
+                        if clamped.abs() < 0.05 { 0.0 } else { clamped }
+                    } else {
+                        DEFAULT_AUDIO_MIX_DB
+                    }
+                };
+                let center = norm(*center_db);
+                let surround = norm(*surround_db);
+                self.state.audio_center_mix_db = center;
+                self.state.audio_surround_mix_db = surround;
+                self.state.audio_lfe_downmix = *lfe_downmix;
+                let opts = audio_swresample_opts(center, surround, *lfe_downmix);
+                Some(Ok(vec![MpvOp::cmd_async(&[
+                    "set",
+                    "audio-swresample-o",
+                    &opts,
+                ])]))
+            }
+            Command::SetAudioGainDb(gain_db) => {
+                let gain = if gain_db.is_finite() {
+                    let rounded = (gain_db * 10.0).round() / 10.0;
+                    let clamped = rounded.clamp(MIN_AUDIO_GAIN_DB, MAX_AUDIO_GAIN_DB);
+                    if clamped.abs() < 0.05 { 0.0 } else { clamped }
+                } else {
+                    DEFAULT_AUDIO_GAIN_DB
+                };
+                self.state.audio_gain_db = gain;
+                let af = crate::player::audio::filter_chain(
+                    self.state.audio_eq_preset,
+                    gain,
+                    self.audio_filter,
+                );
+                Some(Ok(vec![MpvOp::cmd_async(&["set", "af", &af])]))
+            }
             Command::SetAudioEqPreset(preset) => {
                 self.state.audio_eq_preset = *preset;
-                let af = crate::player::audio::filter_chain(*preset, self.audio_filter);
+                let af = crate::player::audio::filter_chain(
+                    *preset,
+                    self.state.audio_gain_db,
+                    self.audio_filter,
+                );
                 Some(Ok(vec![MpvOp::cmd_async(&["set", "af", &af])]))
             }
 
@@ -399,11 +463,23 @@ impl PlayerMachine {
 
     fn reduce_set_sub_visibility(&mut self, visible: bool) -> Vec<MpvOp> {
         self.state.subs_visible = visible;
-        vec![MpvOp::cmd_async(&[
-            "set",
-            "sub-visibility",
-            if visible { "yes" } else { "no" },
-        ])]
+        vec![self.sub_visibility_op()]
+    }
+
+    /// The only place that decides whether mpv draws the primary subtitle.
+    pub(super) fn sub_visibility_op(&self) -> MpvOp {
+        let drawn = self.state.subs_visible && !self.subs_withheld;
+        MpvOp::cmd_async(&["set", "sub-visibility", if drawn { "yes" } else { "no" }])
+    }
+
+    /// Keeps the subtitle out of the picture while the host shows its text elsewhere.
+    /// The user's own choice stays in `subs_visible`.
+    pub fn withhold_subtitles(&mut self, withheld: bool) -> Option<MpvOp> {
+        if self.subs_withheld == withheld {
+            return None;
+        }
+        self.subs_withheld = withheld;
+        Some(self.sub_visibility_op())
     }
 
     fn reduce_toggle_subtitles(&mut self) -> Vec<MpvOp> {
@@ -435,8 +511,7 @@ impl PlayerMachine {
     fn reduce_next_subtitle(&mut self) -> Vec<MpvOp> {
         let mut ops = Vec::new();
         if !self.state.subs_visible {
-            self.state.subs_visible = true;
-            ops.push(MpvOp::cmd_async(&["set", "sub-visibility", "yes"]));
+            ops.extend(self.reduce_set_sub_visibility(true));
         }
         ops.push(MpvOp::cmd_async(&["cycle", "sub"]));
         ops

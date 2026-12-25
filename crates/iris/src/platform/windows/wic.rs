@@ -8,7 +8,7 @@ use gpui::RenderImage;
 use windows::Win32::{
     Foundation::GENERIC_READ,
     Graphics::Imaging::{
-        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource,
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapDecoder, IWICBitmapSource,
         IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
         WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
     },
@@ -21,6 +21,81 @@ use windows::core::{Interface, PCWSTR};
 
 use crate::platform::{apply_exif_orientation, valid_thumbnail_source};
 
+unsafe fn decode_thumbnail_from_decoder(
+    factory: &IWICImagingFactory,
+    decoder: &IWICBitmapDecoder,
+    orientation: u16,
+    max_dim: u32,
+) -> Option<Arc<RenderImage>> {
+    // SAFETY: Caller ensures COM is initialized and all interfaces stay within this thread/scope.
+    unsafe {
+        let frame = decoder.GetFrame(0).ok()?;
+        let source: IWICBitmapSource = frame.cast().ok()?;
+        let (mut sw, mut sh) = (0u32, 0u32);
+        source.GetSize(&mut sw, &mut sh).ok()?;
+        if !valid_thumbnail_source(sw.into(), sh.into()) {
+            return None;
+        }
+        let long = sw.max(sh);
+        let (dw, dh) = if long > max_dim {
+            let ratio = max_dim as f64 / long as f64;
+            (
+                (sw as f64 * ratio).round().max(1.) as u32,
+                (sh as f64 * ratio).round().max(1.) as u32,
+            )
+        } else {
+            (sw, sh)
+        };
+        // Prefer a bounded embedded thumbnail when it has enough pixels
+        // for the request and preserves the source aspect ratio.
+        let (source, sw, sh) = frame
+            .GetThumbnail()
+            .ok()
+            .and_then(|thumbnail| {
+                let (mut w, mut h) = (0u32, 0u32);
+                thumbnail.GetSize(&mut w, &mut h).ok()?;
+                if !valid_thumbnail_source(w.into(), h.into()) || w < dw || h < dh {
+                    return None;
+                }
+                let ratio_error =
+                    (i64::from(w) * i64::from(sh) - i64::from(h) * i64::from(sw)).unsigned_abs();
+                (ratio_error <= u64::from(long)).then_some((thumbnail, w, h))
+            })
+            .unwrap_or((source, sw, sh));
+        let scaled: IWICBitmapSource = if (dw, dh) != (sw, sh) {
+            let scaler = factory.CreateBitmapScaler().ok()?;
+            scaler
+                .Initialize(&source, dw, dh, WICBitmapInterpolationModeFant)
+                .ok()?;
+            scaler.cast().ok()?
+        } else {
+            source
+        };
+        let conv = factory.CreateFormatConverter().ok()?;
+        conv.Initialize(
+            &scaled,
+            &GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+        .ok()?;
+        let stride = dw.checked_mul(4)?;
+        let total = (stride as usize).checked_mul(dh as usize)?;
+        let mut pixels = vec![0u8; total];
+        conv.CopyPixels(std::ptr::null(), stride, &mut pixels)
+            .ok()?;
+        let buf = image::RgbaImage::from_raw(dw, dh, pixels)?;
+        let buf = if orientation != 1 {
+            apply_exif_orientation(image::DynamicImage::ImageRgba8(buf), orientation).into_rgba8()
+        } else {
+            buf
+        };
+        Some(Arc::new(RenderImage::new([image::Frame::new(buf)])))
+    }
+}
+
 /// Fast native WIC thumbnail decoder (supports embedded EXIF thumbnails,
 /// hardware-friendly downscaling, and system HEIC/WebP codecs when installed).
 pub(in crate::platform) fn decode_thumbnail_wic(
@@ -29,8 +104,7 @@ pub(in crate::platform) fn decode_thumbnail_wic(
 ) -> Option<Arc<RenderImage>> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: `wide` is NUL-terminated UTF-16 outliving `CreateDecoderFromFilename`; all COM
-    // interfaces drop inside the closure before `CoUninitialize`, and `pixels` length matches
-    // `stride * dh` before `CopyPixels`.
+    // interfaces drop inside the closure before `CoUninitialize`.
     unsafe {
         let com_init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let res = (|| -> Option<Arc<RenderImage>> {
@@ -44,72 +118,37 @@ pub(in crate::platform) fn decode_thumbnail_wic(
                     WICDecodeMetadataCacheOnDemand,
                 )
                 .ok()?;
-            let frame = decoder.GetFrame(0).ok()?;
-            let source: IWICBitmapSource = frame.cast().ok()?;
-            let (mut sw, mut sh) = (0u32, 0u32);
-            source.GetSize(&mut sw, &mut sh).ok()?;
-            if !valid_thumbnail_source(sw.into(), sh.into()) {
-                return None;
-            }
-            let long = sw.max(sh);
-            let (dw, dh) = if long > max_dim {
-                let ratio = max_dim as f64 / long as f64;
-                (
-                    (sw as f64 * ratio).round().max(1.) as u32,
-                    (sh as f64 * ratio).round().max(1.) as u32,
-                )
-            } else {
-                (sw, sh)
-            };
-            // Prefer a bounded embedded thumbnail when it has enough pixels
-            // for the request and preserves the source aspect ratio.
-            let (source, sw, sh) = frame
-                .GetThumbnail()
-                .ok()
-                .and_then(|thumbnail| {
-                    let (mut w, mut h) = (0u32, 0u32);
-                    thumbnail.GetSize(&mut w, &mut h).ok()?;
-                    if !valid_thumbnail_source(w.into(), h.into()) || w < dw || h < dh {
-                        return None;
-                    }
-                    let ratio_error = (i64::from(w) * i64::from(sh) - i64::from(h) * i64::from(sw))
-                        .unsigned_abs();
-                    (ratio_error <= u64::from(long)).then_some((thumbnail, w, h))
-                })
-                .unwrap_or((source, sw, sh));
-            let scaled: IWICBitmapSource = if (dw, dh) != (sw, sh) {
-                let scaler = factory.CreateBitmapScaler().ok()?;
-                scaler
-                    .Initialize(&source, dw, dh, WICBitmapInterpolationModeFant)
-                    .ok()?;
-                scaler.cast().ok()?
-            } else {
-                source
-            };
-            let conv = factory.CreateFormatConverter().ok()?;
-            conv.Initialize(
-                &scaled,
-                &GUID_WICPixelFormat32bppBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeCustom,
-            )
-            .ok()?;
-            let stride = dw.checked_mul(4)?;
-            let total = (stride as usize).checked_mul(dh as usize)?;
-            let mut pixels = vec![0u8; total];
-            conv.CopyPixels(std::ptr::null(), stride, &mut pixels)
-                .ok()?;
             let orientation = iris_core::photo::exif_orientation(path);
-            let buf = image::RgbaImage::from_raw(dw, dh, pixels)?;
-            let buf = if orientation != 1 {
-                apply_exif_orientation(image::DynamicImage::ImageRgba8(buf), orientation)
-                    .into_rgba8()
-            } else {
-                buf
-            };
-            Some(Arc::new(RenderImage::new([image::Frame::new(buf)])))
+            decode_thumbnail_from_decoder(&factory, &decoder, orientation, max_dim)
+        })();
+        if com_init {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+/// In-memory WIC thumbnail decoder for archive photos (zero temp files).
+pub(in crate::platform) fn decode_thumbnail_wic_bytes(
+    bytes: &[u8],
+    max_dim: u32,
+) -> Option<Arc<RenderImage>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    // SAFETY: `bytes` outlives the WIC stream and decoder within this scope before `CoUninitialize`.
+    unsafe {
+        let com_init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let res = (|| -> Option<Arc<RenderImage>> {
+            let factory: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+            let stream = factory.CreateStream().ok()?;
+            stream.InitializeFromMemory(bytes).ok()?;
+            let decoder = factory
+                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+                .ok()?;
+            let orientation = iris_core::photo::exif_orientation_bytes(bytes, None);
+            decode_thumbnail_from_decoder(&factory, &decoder, orientation, max_dim)
         })();
         if com_init {
             CoUninitialize();

@@ -170,6 +170,13 @@ impl Manifest {
             overlay: self.permissions.contains(&Capability::UiOverlay),
         }
     }
+    /// Isolated bundled plugin fonts and RTL structural layout mirroring (API >= 0.1.5).
+    pub fn supports_workbench_ext(&self) -> bool {
+        self.api_version
+            .as_deref()
+            .and_then(crate::ApiVersion::parse)
+            .is_some_and(|v| v >= crate::WORKBENCH_EXT_API)
+    }
     /// Dock panels, documents and media notes.
     pub fn supports_documents(&self) -> bool {
         self.api_version
@@ -378,7 +385,18 @@ impl Manifest {
         if let Some(preset) = &self.preset {
             preset.validate()?;
         }
+        if let Some(theme) = &self.theme
+            && (!theme.fonts.is_empty() || theme.direction.is_some())
+            && !self.supports_workbench_ext()
+        {
+            return Err("theme fonts and layout direction require API 0.1.5");
+        }
         if let Some(workbench) = &self.workbench {
+            if (!workbench.fonts.is_empty() || workbench.direction.is_some())
+                && !self.supports_workbench_ext()
+            {
+                return Err("workbench fonts and layout direction require API 0.1.5");
+            }
             workbench.validate()?;
         }
         if let Some(locales) = &self.locales {

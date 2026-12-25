@@ -17,12 +17,12 @@ use iris_plugin_host::{
     BackgroundResult, Binding, PluginStatus, RetainedThumbnail, ThumbnailReceiver,
 };
 
-use super::PluginController;
 use super::sources::PairKey;
+use super::{CatalogEntryKey, PluginController};
 
 pub const MAX_REMOTE_THUMB_CONCURRENT: usize = 3;
 pub const QUOTA_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
-const MAX_CACHED_REMOTE_THUMBS: usize = 96;
+pub(super) const MAX_CACHED_REMOTE_THUMBS: usize = 96;
 
 pub type ThumbKey = (String, String);
 
@@ -39,6 +39,13 @@ impl CoverRequest<'_> {
     pub fn key(&self) -> &ThumbKey {
         &self.key
     }
+}
+
+fn media_cover(details: &MediaDetails) -> Option<&RemoteResource> {
+    details
+        .cover
+        .as_ref()
+        .filter(|_| details.unavailable_reason.is_none())
 }
 
 fn is_cover_key(key: &ThumbKey) -> bool {
@@ -487,12 +494,11 @@ impl<T> ThumbnailCache<T> {
             if meta.plugin_id.as_deref() != Some(binding.installed.plugin_id.as_str()) {
                 return None;
             }
-            (
-                binding,
-                meta.source_id.as_deref()?,
-                meta.entry_id.as_deref()?,
-                meta.details.as_ref()?,
-            )
+            let (source, entry) = match &meta.resolved_child {
+                Some((source, entry)) => (source.as_str(), entry.as_str()),
+                None => (meta.source_id.as_deref()?, meta.entry_id.as_deref()?),
+            };
+            (binding, source, entry, meta.details.as_ref()?)
         };
         let snapshot = stream.playlist_snapshot.as_deref().filter(|_| {
             stream
@@ -509,8 +515,8 @@ impl<T> ThumbnailCache<T> {
             ctrl,
             binding,
             (source, entry),
-            details,
-            snapshot,
+            media_cover(details)?,
+            details.cover_revision.as_deref().or(snapshot),
             privacy_epoch,
         )
     }
@@ -539,12 +545,38 @@ impl<T> ThumbnailCache<T> {
             .find(|p| p.id == *plugin_id && p.enabled)?
             .binding
             .as_ref()?;
+        let details = item.details.as_ref()?;
         self.cover(
             ctrl,
             binding,
             (source_id, entry_id),
-            item.details.as_ref()?,
-            None,
+            media_cover(details)?,
+            details.cover_revision.as_deref(),
+            privacy_epoch,
+        )
+    }
+
+    /// A workbench row belongs to its own visit, independent of the native
+    /// browser's current page. Resolve it again on completion and on every draw.
+    pub fn visit_cover<'a>(
+        &self,
+        ctrl: &'a PluginController,
+        visit_id: u64,
+        key: &CatalogEntryKey,
+        privacy_epoch: u64,
+    ) -> Option<CoverRequest<'a>> {
+        let visit = ctrl.catalog_visits.visit(visit_id)?;
+        let entry = &visit.find_entry(key)?.entry;
+        let details = entry.details.as_ref();
+        let resource = entry.thumbnail.as_ref().or_else(|| media_cover(details?))?;
+        self.cover(
+            ctrl,
+            visit.binding(ctrl)?,
+            (&visit.source_id, entry.playback_id()),
+            resource,
+            details
+                .and_then(|d| d.cover_revision.as_deref())
+                .or(visit.revision.as_deref()),
             privacy_epoch,
         )
     }
@@ -554,19 +586,17 @@ impl<T> ThumbnailCache<T> {
         ctrl: &'a PluginController,
         binding: &'a Arc<Binding>,
         media: (&str, &str),
-        details: &'a MediaDetails,
-        snapshot: Option<&str>,
+        resource: &'a RemoteResource,
+        revision: Option<&str>,
         privacy_epoch: u64,
     ) -> Option<CoverRequest<'a>> {
-        let resource = details.cover.as_ref()?;
         let installed = &binding.installed;
         let window = ctrl.window.cover_window(binding, resource)?;
-        if details.unavailable_reason.is_some()
-            || !ctrl
-                .window
-                .media_sources()
-                .iter()
-                .any(|(pid, _, s)| *pid == installed.plugin_id && s.id == media.0)
+        if !ctrl
+            .window
+            .media_sources()
+            .iter()
+            .any(|(pid, _, s)| *pid == installed.plugin_id && s.id == media.0)
         {
             return None;
         }
@@ -576,7 +606,7 @@ impl<T> ThumbnailCache<T> {
             window,
             (&installed.installation_id, installed.digest),
             media,
-            details.cover_revision.as_deref().or(snapshot),
+            revision,
             160u32,
             (&resource.url, &resource.headers, resource.origin_grant),
             ctrl.generation().context,
@@ -597,13 +627,22 @@ impl<T> ThumbnailCache<T> {
             .and_then(|entry| entry.retained.image.as_ref())
     }
 
-    /// The caller unions all rendered surfaces before releasing offscreen demand.
-    pub fn retain_covers(&mut self, visible: &HashSet<ThumbKey>) {
+    /// Keep one demand per resource in caller priority order. A dense grid can
+    /// exceed the LRU, in which case fetching every poster would evict visible
+    /// entries and reschedule them on every completion.
+    pub fn select_visible_covers<'a>(
+        &mut self,
+        mut requests: Vec<CoverRequest<'a>>,
+    ) -> Vec<CoverRequest<'a>> {
+        let mut visible = HashSet::new();
+        requests
+            .retain(|r| visible.len() < MAX_CACHED_REMOTE_THUMBS && visible.insert(r.key.clone()));
         let keep = |key: &ThumbKey| !is_cover_key(key) || visible.contains(key);
         self.pending.retain(|key, _| keep(key));
         self.cooldown.retain(|key, _| keep(key));
         self.cache.retain(|key, _| keep(key));
         self.order.retain(keep);
+        requests
     }
 
     pub fn begin_cover_fetch(

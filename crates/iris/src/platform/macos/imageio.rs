@@ -209,6 +209,33 @@ pub(crate) fn decode_photo(path: &Path, max_edge: u32) -> Option<PhotoPixels> {
     objc::rc::autoreleasepool(|| imageio_pixels(path, max_edge, true))
 }
 
+pub(crate) fn decode_photo_bytes(bytes: &[u8], max_edge: u32) -> Option<PhotoPixels> {
+    if bytes.is_empty() || !(1..=8192).contains(&max_edge) {
+        return None;
+    }
+    objc::rc::autoreleasepool(|| imageio_pixels_bytes(bytes, max_edge, true))
+}
+
+fn imageio_pixels_bytes(bytes: &[u8], max_dim: u32, viewport: bool) -> Option<PhotoPixels> {
+    use cocoa::base::{NO, id};
+    use objc::{class, msg_send, sel, sel_impl};
+    // SAFETY: `bytes` outlives the `NSData` no-copy wrapper (`freeWhenDone: NO`) and the
+    // ImageIO source consumed by `pixels_from_source` within this synchronous call.
+    unsafe {
+        let data: id = msg_send![
+            class!(NSData),
+            dataWithBytesNoCopy: bytes.as_ptr().cast::<c_void>()
+            length: bytes.len()
+            freeWhenDone: NO
+        ];
+        if data.is_null() {
+            return None;
+        }
+        let src = CGImageSourceCreateWithData(data.cast(), ptr::null());
+        pixels_from_source(src, max_dim, viewport)
+    }
+}
+
 // Filmstrip decoding can use an embedded thumbnail. A viewport must always
 // sample the original, otherwise an embedded JPEG can silently limit zoom.
 fn imageio_pixels(path: &Path, max_dim: u32, viewport: bool) -> Option<PhotoPixels> {
@@ -318,6 +345,19 @@ pub(in crate::platform) fn decode_thumbnail_imageio(
     max_dim: u32,
 ) -> Option<Arc<RenderImage>> {
     let image = imageio_pixels(path, max_dim, false)?;
+    Some(Arc::new(RenderImage::new([image::Frame::new(
+        straight_bgra(&image)?,
+    )])))
+}
+
+pub(in crate::platform) fn decode_thumbnail_imageio_bytes(
+    bytes: &[u8],
+    max_dim: u32,
+) -> Option<Arc<RenderImage>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let image = objc::rc::autoreleasepool(|| imageio_pixels_bytes(bytes, max_dim, false))?;
     Some(Arc::new(RenderImage::new([image::Frame::new(
         straight_bgra(&image)?,
     )])))

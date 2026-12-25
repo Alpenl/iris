@@ -157,13 +157,215 @@ def source_archive(source, destination, epoch):
                     tar.add(item, arcname=str(item.relative_to(source)), recursive=False, filter=normalize)
 
 
-def macos_libmpv_sources(meson, stream):
-    # --resume reuses the extracted sources. Fail on a changed or ambiguous site.
-    def adapt(text, upstream, embedded, feature):
-        if text.count(upstream) + text.count(embedded) != 1:
-            raise RuntimeError(f"Review the pinned mpv {feature} build requirements")
-        return text.replace(upstream, embedded)
+# --resume reuses the extracted sources. Fail on a changed or ambiguous site.
+def adapt_mpv(text, upstream, embedded, feature):
+    if text.count(upstream) + text.count(embedded) != 1:
+        raise RuntimeError(f"Review the pinned mpv {feature} source")
+    return text.replace(upstream, embedded)
 
+
+def prepare_mpv_track_switch(mpv):
+    # mpv d11ffba on both targets. Keep the exact changes in the archived sources.
+    seek = "    in->seek_flags = SEEK_HR;\n    in->seek_pts = start_ts;"
+    for path, changes in (
+        # Requesting the first packet can precede execute_seek(). Retire the
+        # old prefetch EOF under the same lock as the new refresh seek.
+        (mpv / "demux/demux.c", [
+            (f"    in->seeking = true;\n{seek}",
+             f"    in->seeking = true;\n    in->eof = false;\n{seek}"),
+        ]),
+        # A paused clock must not subtract the discarded output's saved latency.
+        (mpv / "audio/out/buffer.c", [
+            ("    p->hw_paused = false;\n    p->end_time_ns = 0;",
+             "    p->hw_paused = false;\n    p->prepause_state = (struct mp_pcm_state){0};\n    p->end_time_ns = 0;"),
+            # Pull outputs either keep their samples (WASAPI) or reset
+            # the device (CoreAudio). Neither delay ticks while paused.
+            ("""    int64_t end_time_ns;        // absolute output time of last played sample
+    int64_t queued_time_ns;     // duration of samples that have been queued to
+                                // the device but have not been played.
+                                // This field is only set in ao_set_paused(),
+                                // and is considered as a temporary solution;
+                                // DO NOT USE IT IN OTHER PLACES.""",
+             "    int64_t end_time_ns; // absolute output time, or remaining duration while hw_paused"),
+            ("        int64_t now = mp_time_ns();",
+             "        int64_t now = p->hw_paused ? 0 : mp_time_ns();"),
+            ("""                is_hw_paused = p->hw_paused = !!ao->driver->set_pause;
+            }""",
+             """                is_hw_paused = p->hw_paused = !!ao->driver->set_pause;
+                p->end_time_ns = is_hw_paused ? p->end_time_ns - mp_time_ns() : 0;
+            }"""),
+            ("""            is_hw_paused = p->hw_paused;
+            p->hw_paused = false;""",
+             """            is_hw_paused = p->hw_paused;
+            if (is_hw_paused)
+                p->end_time_ns += mp_time_ns();
+            p->hw_paused = false;"""),
+            ("""        if (is_hw_paused) {
+            if (paused) {
+                ao->driver->set_pause(ao, true);
+                p->queued_time_ns = p->end_time_ns - mp_time_ns();
+            } else {
+                p->end_time_ns = p->queued_time_ns + mp_time_ns();
+                ao->driver->set_pause(ao, false);
+            }
+        } else {""",
+             """        if (is_hw_paused) {
+            ao->driver->set_pause(ao, paused);
+        } else {"""),
+        ]),
+        # Truncating a floating-point sample index can replay one sample per
+        # track switch. Use the nearest sample for both sides of a shared cut.
+        (mpv / "audio/aframe.c", [
+            ("int skip = (start - f->pts) * rate;", "int skip = lrint((start - f->pts) * rate);"),
+            ("int new = (end - f->pts) * rate;", "int new = lrint((end - f->pts) * rate);"),
+        ]),
+        # The resampler emits output seconds. Both its delay and the
+        # duration of the new frame must be converted to media seconds.
+        (mpv / "filters/f_swresample.c", [
+            ("    double current_pts;",
+             "    double current_pts, in_speed;"),
+            ("""        p->current_pts = mp_aframe_end_pts(in);
+        mp_aframe_skip_samples(in, consume_in);
+    }
+
+    if (out_samples) {
+        if (p->current_pts != MP_NOPTS_VALUE) {
+            double delay = get_delay(p) * mp_aframe_get_speed(out) +
+                           mp_aframe_duration(out) +
+                           (p->input ? mp_aframe_duration(p->input) : 0);
+            mp_aframe_set_pts(out, p->current_pts - delay);
+            mp_aframe_mul_speed(out, p->speed);""",
+             """        mp_aframe_mul_speed(out, p->speed);
+        // Draining copies out_fmt without an input. Use the time base and
+        // end of the consumed samples, even if a new frame is pending.
+        mp_aframe_set_speed(p->out_fmt, mp_aframe_get_speed(out));
+        p->in_speed = mp_aframe_get_speed(in);
+        mp_aframe_skip_samples(in, consume_in);
+        p->current_pts = mp_aframe_get_pts(in);
+    }
+
+    if (out_samples) {
+        if (p->current_pts != MP_NOPTS_VALUE) {
+            double delay = mp_aframe_duration(out);
+            if (in)
+                delay += get_delay(p) * mp_aframe_get_speed(out);
+            mp_aframe_set_pts(out, p->current_pts - delay);"""),
+            ("            !p->avrctx)",
+             """            !p->avrctx ||
+            (p->in_speed != mp_aframe_get_speed(input) && get_delay(p) > 0))"""),
+        ]),
+        # Changing the requested speed does not retime samples already
+        # queued. Keep their time base with the written PTS on the AO chain.
+        (mpv / "player/core.h", [
+            ("    bool underrun;      // for cache pause logic\n};",
+             """    bool underrun;      // for cache pause logic
+    struct ao_speed_span {
+        double speed, seconds;
+    } *speeds;
+    int num_speeds;
+};"""),
+            ("""int reinit_audio_filters(struct MPContext *mpctx);
+double playing_audio_pts(struct MPContext *mpctx);""",
+             """int reinit_audio_filters(struct MPContext *mpctx);
+void audio_update_pause(struct MPContext *mpctx);
+double playing_audio_pts(struct MPContext *mpctx);"""),
+        ]),
+        (mpv / "player/playloop.c", [
+            ("""        if (mpctx->ao) {
+            bool eof = mpctx->audio_status == STATUS_EOF;
+            ao_set_paused(mpctx->ao, internal_paused, eof);
+        }""",
+             """        if (mpctx->ao)
+            audio_update_pause(mpctx);"""),
+        ]),
+        (mpv / "player/audio.c", [
+            ("""    bool eof = mpctx->audio_status == STATUS_EOF;
+    ao_set_paused(mpctx->ao, get_internal_paused(mpctx), eof);""",
+             """    audio_update_pause(mpctx);"""),
+            ("""// Return pts value corresponding to the start point of audio written to the
+// ao queue so far.""",
+             """// Only actual samples have media time. A restarted device may report
+// additional latency before the first submitted sample reaches the DAC.
+static void trim_audio_spans(struct ao_chain *c)
+{
+    if (!c->num_speeds)
+        return;
+    double left = ao_get_delay(c->ao);
+    int n = 0;
+    while (n < c->num_speeds && left > 0) {
+        struct ao_speed_span *span = &c->speeds[n++];
+        span->seconds = MPMIN(left, span->seconds);
+        left -= span->seconds;
+    }
+    c->num_speeds = n;
+}
+
+void audio_update_pause(struct MPContext *mpctx)
+{
+    bool paused = get_internal_paused(mpctx);
+    ao_set_paused(mpctx->ao, paused, mpctx->audio_status == STATUS_EOF);
+    if (paused && mpctx->ao_chain && mpctx->ao_chain->ao == mpctx->ao)
+        trim_audio_spans(mpctx->ao_chain);
+}
+
+// End timestamp of the audio submitted to the output queue."""),
+            ("    ao_c->last_out_pts = MP_NOPTS_VALUE;\n    ao_c->out_eof = false;",
+             "    ao_c->last_out_pts = MP_NOPTS_VALUE;\n    ao_c->num_speeds = 0;\n    ao_c->out_eof = false;"),
+            ("    return pts - mpctx->audio_speed * ao_get_delay(mpctx->ao);",
+             """    struct ao_chain *c = mpctx->ao_chain;
+    double delay = ao_get_delay(mpctx->ao);
+    for (int i = 0; i < c->num_speeds && delay > 0; i++) {
+        double part = MPMIN(delay, c->speeds[i].seconds);
+        pts -= part * c->speeds[i].speed;
+        delay -= part;
+    }
+    return pts;"""),
+            ("        double real_samplerate = mp_aframe_get_rate(af) / mpctx->audio_speed;",
+             "        double real_samplerate = mp_aframe_get_effective_rate(af);"),
+            # Reusing the AO skips the normal open path. Notify clients when
+            # the new input parameters are ready, just as for a new AO.
+            ("        ao_chain_set_ao(ao_c, mpctx->ao);\n        talloc_free(out_fmt);",
+             "        ao_chain_set_ao(ao_c, mpctx->ao);\n"
+             "        mp_notify(mpctx, MPV_EVENT_AUDIO_RECONFIG, NULL);\n        talloc_free(out_fmt);"),
+            # During paused prefill no samples have played. AO delay counts
+            # samples, but the decoded tail includes container PTS smoothing.
+            # Advancing from that tail moves the next cut on every switch.
+            ("        ao_c->last_out_pts = mp_aframe_end_pts(af);\n        update_throttle(mpctx);",
+             """        // AO latency is in output seconds. Map each continuous PCM
+        // frame to the media time it covers, including any PTS correction
+        // in that frame, never in samples still playing ahead of it.
+        double seconds = samples / (double)mp_aframe_get_rate(af);
+        double speed = mp_aframe_get_speed(af);
+        bool first = ao_c->last_out_pts == MP_NOPTS_VALUE;
+        double prev = first ? startpts : ao_c->last_out_pts;
+        double pts = mp_aframe_get_pts(af);
+        bool continuous = prev != MP_NOPTS_VALUE && pts != MP_NOPTS_VALUE &&
+            af_fmt_is_pcm(mp_aframe_get_format(af)) &&
+            fabs(pts - prev) <= (first ? 0.5 / real_samplerate : MP_PTS_ROUNDING_TOLERANCE);
+        if (continuous && startpts != MP_NOPTS_VALUE && get_internal_paused(mpctx)) {
+            ao_c->last_out_pts = prev + samples / real_samplerate;
+        } else {
+            ao_c->last_out_pts = mp_aframe_end_pts(af);
+            if (continuous && !first && pts != prev && ao_c->last_out_pts > prev)
+                speed = (ao_c->last_out_pts - prev) / seconds;
+        }
+        if (!ao_c->num_speeds || ao_c->speeds[0].speed != speed) {
+            trim_audio_spans(ao_c);
+            MP_TARRAY_INSERT_AT(ao_c, ao_c->speeds, ao_c->num_speeds, 0,
+                                (struct ao_speed_span){.speed = speed});
+        }
+        ao_c->speeds[0].seconds += seconds;
+        update_throttle(mpctx);"""),
+        ]),
+    ):
+        original = updated = path.read_text(encoding="utf-8")
+        for upstream, embedded in changes:
+            updated = adapt_mpv(updated, upstream, embedded, path.name)
+        if original != updated:
+            path.write_text(updated, encoding="utf-8", newline="\n")
+
+
+def macos_libmpv_sources(meson, stream):
     # mpv d11ffba couples its Swift clipboard and standalone app to Cocoa.
     # Iris supplies its own CGL context. Keep the CoreAudio string helpers and
     # VideoToolbox interop without importing mpv's UI or its Swift runtime.
@@ -177,14 +379,14 @@ videotoolbox_gl = get_option('videotoolbox-gl').require(
     darwin and plain_gl.allowed() and not features['cocoa'],
     error_message: 'Iris requires embedded macOS OpenGL without the mpv application UI',
 )"""
-    meson = adapt(meson, upstream, embedded, "VideoToolbox")
+    meson = adapt_mpv(meson, upstream, embedded, "VideoToolbox")
     # Finder launches need CFLocale preferences for automatic subtitle selection.
-    meson = adapt(meson, "sources += files('osdep/language-posix.c')",
-                  "sources += files('osdep/language-mac.c')", "language")
+    meson = adapt_mpv(meson, "sources += files('osdep/language-posix.c')",
+                      "sources += files('osdep/language-mac.c')", "language")
     # Darwin's network-volume read-ahead control is independent of the UI.
     read_ahead = "\n        if (fcntl(p->fd, F_RDAHEAD, 0) < 0)"
-    stream = adapt(stream, "#if HAVE_COCOA" + read_ahead,
-                   "#if HAVE_DARWIN && defined(F_RDAHEAD)" + read_ahead, "read-ahead")
+    stream = adapt_mpv(stream, "#if HAVE_COCOA" + read_ahead,
+                       "#if HAVE_DARWIN && defined(F_RDAHEAD)" + read_ahead, "read-ahead")
     return meson, stream
 
 
@@ -231,9 +433,11 @@ def main():
     validate_lock(lock)
     epoch = lock["source_date_epoch"]
     identity_path = work / "build-identity.json"
-    identity = {"target": args.target, "output": str(output)}
+    # A completed ninja stamp must never mask a changed source adaptation.
+    identity = {"target": args.target, "output": str(output),
+                "recipe": hashlib.sha256(Path(__file__).read_bytes() + LOCK.read_bytes()).hexdigest()}
     if identity_path.exists() and json.loads(identity_path.read_text(encoding="utf-8")) != identity:
-        parser.error("Resume target/output does not match the original build")
+        parser.error("Resume target/output or recipe does not match the original build")
     identity_path.write_text(json.dumps(identity), encoding="utf-8", newline="\n")
     env = os.environ.copy()
     # Never discover Homebrew, MSYS2 or host media dependencies via pkg-config/CMake.
@@ -316,6 +520,7 @@ def main():
         download(pin, archive)
         if not (src / name).exists():
             extract(archive, src / name)
+    prepare_mpv_track_switch(src / "mpv")
     # Prevent mpv's macOS meson.build from injecting /usr/local/lib ahead of our pinned SDK prefix.
     mpv_meson = src / "mpv/meson.build"
     mpv_meson_text = mpv_meson.read_text(encoding="utf-8")

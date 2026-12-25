@@ -23,9 +23,10 @@ pub use annotations::{
 };
 pub use folder_skip::FolderSkip;
 pub use queue::{MAX_QUEUE_BYTES, MAX_QUEUE_ITEMS, QueueStore, QueueStoreError};
-use recent::read_recent;
+use recent::{read_recent, validate_recent_bytes};
 use tsv::{
     RowStatus, TsvReadOutcome, canonical_hex_matches, decode_any_media_uri, push_hex, read_tsv,
+    read_tsv_reader,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -49,6 +50,118 @@ const MAX_EXTRA_COLUMNS_BYTES: usize = 4096;
 
 type Records = BTreeMap<String, Record>;
 type ExtraColumns = BTreeMap<String, String>;
+
+pub(crate) const MAX_RECORDS_FILE_BYTES: usize = MAX_RECORD_BYTES;
+pub(crate) const MAX_RECENT_FILE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_ANNOTATIONS_FILE_BYTES: usize = annotations::BYTE_LIMIT;
+pub(crate) const MAX_FOLDER_SKIPS_FILE_BYTES: usize = folder_skip::LIMIT;
+
+pub(crate) fn validate_records_tsv_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() > MAX_RECORDS_FILE_BYTES {
+        return Err("records.tsv exceeds size limit".into());
+    }
+    let mut out = Records::new();
+    let mut extras = ExtraColumns::new();
+    let mut total_bytes = 0usize;
+    let outcome = read_tsv_reader(io::Cursor::new(bytes), |line| {
+        parse_record_line(line, &mut out, &mut extras, &mut total_bytes)
+    })
+    .map_err(|e| e.to_string())?;
+    if outcome.corrupt {
+        return Err("corrupt records.tsv row".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_recent_tsv_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() > MAX_RECENT_FILE_BYTES {
+        return Err("recent.tsv exceeds size limit".into());
+    }
+    validate_recent_bytes(bytes)
+}
+
+pub(crate) fn validate_queue_json_bytes(bytes: &[u8]) -> Result<(), String> {
+    queue::validate_persisted_bytes(bytes)
+}
+
+pub(crate) fn validate_annotations_json_bytes(bytes: &[u8]) -> Result<(), String> {
+    annotations::validate_persisted_bytes(bytes)
+}
+
+pub(crate) fn validate_folder_skips_json_bytes(bytes: &[u8]) -> Result<(), String> {
+    folder_skip::validate_persisted_bytes(bytes)
+}
+
+fn parse_record_line(
+    line: &str,
+    out: &mut Records,
+    extras: &mut ExtraColumns,
+    bytes: &mut usize,
+) -> RowStatus {
+    let mut fields = line.splitn(5, '\t');
+    let (Some(raw), Some(favorite @ ("0" | "1")), Some(position), Some(duration), tail) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return RowStatus::Corrupt;
+    };
+    let (Some(uri), Ok(position), Ok(duration)) = (
+        decode_any_media_uri(raw),
+        position.parse::<f64>(),
+        duration.parse::<f64>(),
+    ) else {
+        return RowStatus::Corrupt;
+    };
+    if !position.is_finite() || !duration.is_finite() || position < 0. || duration < 0. {
+        return RowStatus::Corrupt;
+    }
+    let key = uri.to_uri_string();
+    if key.is_empty() || key.len() > MAX_RECORD_KEY {
+        return RowStatus::Corrupt;
+    }
+    if uri.has_forbidden_non_local_char() {
+        return RowStatus::Corrupt;
+    }
+    if !uri.may_share_identity() {
+        return RowStatus::NeedsRewrite;
+    }
+    let mut needs_rewrite = !canonical_hex_matches(raw, &key);
+    if let Some(extra) = tail {
+        if valid_extra_tail(extra) {
+            extras.insert(key.clone(), extra.to_owned());
+        } else {
+            return RowStatus::Corrupt;
+        }
+    } else {
+        extras.remove(&key);
+    }
+    let cost = key.len() * 2 + MAX_RECORD_FIELDS;
+    if out
+        .insert(
+            key,
+            Record {
+                favorite: favorite == "1",
+                position,
+                duration,
+            },
+        )
+        .is_none()
+    {
+        *bytes += cost;
+    }
+    if *bytes > MAX_RECORD_BYTES * 2 || out.len() > MAX_RECORDS * 2 {
+        needs_rewrite |= prune_records(out, &BTreeMap::new());
+        *bytes = record_bytes(out);
+    }
+    if needs_rewrite {
+        RowStatus::NeedsRewrite
+    } else {
+        RowStatus::Ok
+    }
+}
 
 fn valid_extra_tail(tail: &str) -> bool {
     tail.len() <= MAX_EXTRA_COLUMNS_BYTES && !tail.chars().any(|c| c.is_control() && c != '\t')
@@ -462,6 +575,9 @@ impl Store {
     pub fn is_recent_write_blocked(&self) -> bool {
         self.recent.write_guard.is_blocked()
     }
+    pub fn is_annotations_write_blocked(&self) -> bool {
+        self.annotations.is_write_blocked()
+    }
     #[cfg(test)]
     pub(super) fn has_in_flight_flush(&self) -> bool {
         self.records.active_flush.is_some()
@@ -512,69 +628,7 @@ impl Store {
     ) -> io::Result<TsvReadOutcome> {
         let mut bytes = record_bytes(out);
         read_tsv(path, |line| {
-            let mut fields = line.splitn(5, '\t');
-            let (Some(raw), Some(favorite @ ("0" | "1")), Some(position), Some(duration), tail) = (
-                fields.next(),
-                fields.next(),
-                fields.next(),
-                fields.next(),
-                fields.next(),
-            ) else {
-                return RowStatus::Corrupt;
-            };
-            let (Some(uri), Ok(position), Ok(duration)) = (
-                decode_any_media_uri(raw),
-                position.parse::<f64>(),
-                duration.parse::<f64>(),
-            ) else {
-                return RowStatus::Corrupt;
-            };
-            if !position.is_finite() || !duration.is_finite() || position < 0. || duration < 0. {
-                return RowStatus::Corrupt;
-            }
-            let key = uri.to_uri_string();
-            if key.is_empty() || key.len() > MAX_RECORD_KEY {
-                return RowStatus::Corrupt;
-            }
-            if uri.has_forbidden_non_local_char() {
-                return RowStatus::Corrupt;
-            }
-            if !uri.may_share_identity() {
-                return RowStatus::NeedsRewrite;
-            }
-            let mut needs_rewrite = !canonical_hex_matches(raw, &key);
-            if let Some(extra) = tail {
-                if valid_extra_tail(extra) {
-                    extras.insert(key.clone(), extra.to_owned());
-                } else {
-                    return RowStatus::Corrupt;
-                }
-            } else {
-                extras.remove(&key);
-            }
-            let cost = key.len() * 2 + MAX_RECORD_FIELDS;
-            if out
-                .insert(
-                    key,
-                    Record {
-                        favorite: favorite == "1",
-                        position,
-                        duration,
-                    },
-                )
-                .is_none()
-            {
-                bytes += cost;
-            }
-            if bytes > MAX_RECORD_BYTES * 2 || out.len() > MAX_RECORDS * 2 {
-                needs_rewrite |= prune_records(out, &BTreeMap::new());
-                bytes = record_bytes(out);
-            }
-            if needs_rewrite {
-                RowStatus::NeedsRewrite
-            } else {
-                RowStatus::Ok
-            }
+            parse_record_line(line, out, extras, &mut bytes)
         })
     }
 
@@ -1084,20 +1138,26 @@ impl Store {
         let mut seen: HashSet<MediaUri> = HashSet::new();
         for key in self.records.records.keys() {
             let uri = MediaUri::parse(key);
-            if matches!(uri, MediaUri::Local(_)) && seen.insert(uri.clone()) {
+            if matches!(uri, MediaUri::Local(_) | MediaUri::Archive { .. })
+                && seen.insert(uri.clone())
+            {
                 candidates.push(uri);
             }
         }
         for uri in &self.recent.items {
-            if matches!(uri, MediaUri::Local(_)) && seen.insert(uri.clone()) {
+            if matches!(uri, MediaUri::Local(_) | MediaUri::Archive { .. })
+                && seen.insert(uri.clone())
+            {
                 candidates.push(uri.clone());
             }
         }
 
         let mut missing = Vec::new();
         for uri in candidates {
-            let MediaUri::Local(ref path) = uri else {
-                continue;
+            let path = match &uri {
+                MediaUri::Local(path) => path.as_path(),
+                MediaUri::Archive { archive, .. } => archive.as_path(),
+                _ => continue,
             };
             if crate::library::is_slow_network_path(path) {
                 continue;

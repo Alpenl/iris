@@ -171,6 +171,23 @@ def fixtures(out, suffix):
                    "drawbox=w=iw:h=ih:color=black:t=fill:enable='lt(t,0.5)'",
                    "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast",
                    "-g", "16", "-sc_threshold", "0", "-f", "mp4"), (3840, 2160)
+    # DCI 4K matches decoder->max_pixels (4096x2304).
+    yield generate("dci4k", "color=blue:s=4096x2160:d=2:r=8,drawbox=w=iw:h=ih/2:color=red:t=fill",
+                   "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast",
+                   "-g", "8", "-f", "mp4"), (4096, 2160)
+    # Long-GOP 60fps MP4 with B-frames, AAC audio, black opening and trailing moov (#374).
+    yield generate("longgop", "color=blue:s=320x180:d=30:r=60,drawbox=w=iw:h=ih/2:color=red:t=fill,"
+                   "drawbox=w=iw:h=ih:color=black:t=fill:enable='lt(t,0.5)'",
+                   "-f", "lavfi", "-i", "sine=f=440:d=30",
+                   "-c:v", "libx264", "-threads", "1", "-preset", "superfast", "-bf", "3",
+                   "-g", "250", "-sc_threshold", "0", "-c:a", "aac", "-f", "mp4"), (320, 180)
+    # Extreme single-GOP MP4 where target (360 frames) exceeds the video packet cap:
+    # must fall back to the latest decoded non-black frame instead of failing (#374).
+    yield generate("ultragop", "color=blue:s=320x180:d=60:r=60,drawbox=w=iw:h=ih/2:color=red:t=fill,"
+                   "drawbox=w=iw:h=ih:color=black:t=fill:enable='lt(t,0.5)'",
+                   "-f", "lavfi", "-i", "sine=f=440:d=60",
+                   "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast",
+                   "-g", "600", "-sc_threshold", "0", "-c:a", "aac", "-f", "mp4"), (320, 180)
     yield generate("audio", "sine=d=0.5", "-c:a", "aac", "-f", "mp4"), None
     for name, data in (("broken", b"not a media file"), ("truncated", (out / ("h264" + suffix)).read_bytes()[:64]),
                        ("playlist", b"#EXTM3U\n#EXTINF:1,\nother.ts\n")):
@@ -188,7 +205,7 @@ def test(out, mode, path, dimensions, size):
     if dimensions:
         require(proc.returncode == 0, result)
         w, h = dimensions
-        scale = min(1, size / max(w, h))
+        scale = min(1, min(size, 1024) / max(w, h))
         require((result["width"], result["height"]) == (round(w * scale), round(h * scale)), result)
         for key, rgb in (("top", (255, 0, 0)), ("bottom", (0, 0, 255))):
             require(max(abs(a - b) for a, b in zip(result[key], rgb, strict=True)) < 24, result)
@@ -230,12 +247,16 @@ def main():
     print(f"Temporary HKCU registration: {clsid} {suffix}", flush=True)
     with registration(out, clsid, suffix):
         for path, dims in cases:
-            for size in ((96, 256) if dims else (256,)):
+            direct_sizes = (96, 256, 1280) if path.stem == "uhd" else ((96, 256) if dims else (256,))
+            for size in direct_sizes:
                 report["results"].append(test(out, "direct", path, dims, size))
             if args.shell:
                 report["results"].append(test(out, "shell", path, dims, 256))
                 if dims:
                     report["results"].append(test(out, "cache", path, dims, 256))
+                if path.stem == "uhd":
+                    # Windows 10/11 thumbcache rounds requests > 768px into the 1280px bucket.
+                    report["results"].append(test(out, "shell", path, dims, 1024))
     report["registry_clean"] = True
     (out / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"PASS: {len(report['results'])} checks, {report['dll_bytes']} bytes")
