@@ -12,7 +12,9 @@ use gpui::{
 };
 use iris_app::PluginThemeOption;
 use iris_core::locale::UiLocale;
-use iris_core::settings::{MAX_DIRECTORY_WIDTH, MIN_DIRECTORY_WIDTH, Settings, UiSize};
+use iris_core::settings::{
+    MAX_DIRECTORY_WIDTH, MIN_DIRECTORY_WIDTH, Settings, TimelineVisibility, UiSize,
+};
 
 use super::super::WindowShell;
 use super::super::kit::form::{
@@ -343,7 +345,8 @@ fn window_layout_section(
                 "set-timeline-curve",
                 settings.timeline_curve,
                 t,
-                None,
+                (settings.timeline_visibility == TimelineVisibility::Never)
+                    .then(|| s_str::timeline_curve_hidden_reason(loc).into()),
                 model_listener(model, |this, next: &bool, w, cx| {
                     this.set_timeline_curve_pref(*next, Some(w), cx);
                 }),

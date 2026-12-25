@@ -861,10 +861,17 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
         })
         .flatten();
     let label = render_hover_preview_bubble(m, annotations, geom, t, cx);
+    let cursor_bottom = geom.track_top + geom.track + 2.;
     let curve = (curve_enabled && valid_dur)
         .then(|| m.active_timeline_curve(duration))
         .flatten()
         .map(|curve| render_curve(curve, pct, geom, t));
+    // The hover line crosses the curve so a peak can be aimed at directly.
+    let cursor_top = if curve.is_some() {
+        geom.curve_bottom - CURVE_MAX_H
+    } else {
+        geom.track_top - 2.
+    };
     let plugin_ranges = super::super::plugin_runtime::timeline::plugin_timeline_ranges(
         model,
         duration,
@@ -961,10 +968,10 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
             d.child(
                 div()
                     .absolute()
-                    .top(px(geom.track_top - 2.))
+                    .top(px(cursor_top))
                     .left(px((hx - 1.).max(0.)))
                     .w(px(HOVER_CURSOR_W))
-                    .h(px(geom.track + 4.))
+                    .h(px(cursor_bottom - cursor_top))
                     .bg(t.text_muted),
             )
         })
