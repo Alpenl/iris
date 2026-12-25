@@ -416,6 +416,7 @@ impl WindowShell {
             }
         }
         self.apply_shell_changes(&changes, window.as_deref_mut(), cx);
+        self.sync_timeline_curve(cx);
         if changes.locale_changed
             || changes.theme_changed
             || changes.always_on_top_changed.is_some()
@@ -551,6 +552,16 @@ impl WindowShell {
         self.apply_workbench_changes(wb, window, cx);
     }
 
+    pub(in crate::ui) fn set_timeline_curve_pref(
+        &mut self,
+        enabled: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let wb = self.app.set_timeline_curve(enabled);
+        self.apply_workbench_changes(wb, window, cx);
+    }
+
     pub(in crate::ui) fn set_always_on_top_mode_pref(
         &mut self,
         mode: AlwaysOnTopMode,
@@ -608,6 +619,8 @@ impl WindowShell {
         self.photos.clear_history();
         self.sync_native_photo(cx);
         self.video_preview.clear_caches();
+        self.timeline_curve.clear();
+        self.sync_timeline_curve(cx);
         self.catalog_ui.playlist_focus = None;
         self.catalog_ui.gallery.reset();
         self.catalog_ui.thumbs.clear();

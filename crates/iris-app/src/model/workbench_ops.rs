@@ -653,6 +653,11 @@ impl<S> AppModel<S> {
         self.workbench.set_timeline_visibility(visibility)
     }
 
+    /// Updates persisted `settings.timeline_curve`.
+    pub fn set_timeline_curve(&mut self, enabled: bool) -> WorkbenchDomainChanges {
+        self.workbench.set_timeline_curve(enabled)
+    }
+
     /// Updates persisted `settings.dock_precision_controls`.
     pub fn set_dock_precision_controls(&mut self, enabled: bool) -> WorkbenchDomainChanges {
         self.workbench.set_dock_precision_controls(enabled)

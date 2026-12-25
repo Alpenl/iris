@@ -53,6 +53,7 @@ mod settings_window;
 mod sidebar;
 mod state;
 pub(crate) mod strings;
+mod timeline_curve;
 mod titlebar;
 mod updater_ctrl;
 mod vfs_ctrl;
@@ -204,6 +205,7 @@ pub(in crate::ui) struct WindowShell {
     pub(in crate::ui) trusted_modals: workbench_view::TrustedModalStack,
     pub(in crate::ui) workbench_ui: workbench_view::WorkbenchUiState,
     video_preview: VideoPreviewUiState,
+    timeline_curve: timeline_curve::TimelineCurveState,
     audio_cover: state::AudioCoverState,
     shutdown: WindowShutdownCoordinator,
     sleep_preventer: SleepPreventer,
@@ -934,6 +936,7 @@ impl WindowShell {
             trusted_modals: workbench_view::TrustedModalStack::default(),
             workbench_ui: workbench_view::WorkbenchUiState::default(),
             video_preview: VideoPreviewUiState::default(),
+            timeline_curve: Default::default(),
             audio_cover: state::AudioCoverState::default(),
             shutdown: WindowShutdownCoordinator::default(),
             sleep_preventer: SleepPreventer::new(),
@@ -2055,6 +2058,7 @@ impl WindowShell {
         self.photos.clear_viewer();
         self.photo_transfer.clear();
         self.video_preview.shutdown();
+        self.timeline_curve.clear();
         self.plugin_ui.inline_svgs.clear_all();
         self.workbench_assets = None;
         self.workbench_ui.reset_on_exit();
@@ -2231,10 +2235,12 @@ pub(super) fn fields_match_query_tokens(tokens: &[String], fields: &[&str]) -> b
 
 impl Render for IrisWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = ThemeTokens::of(cx);
         WindowShell::begin_cover_frame(&self.model, None, cx);
         WindowShell::begin_media_view(&self.model, None, window.is_visible(), cx);
         self.model.update(cx, |shell, cx| {
-            shell.sync_always_on_top_for_playback(window, cx)
+            shell.sync_always_on_top_for_playback(window, cx);
+            shell.sync_timeline_curve_sprites(t, window.scale_factor());
         });
         let shell = self.model.read(cx);
         let retired = self.presented_images.take_retired(
@@ -2242,6 +2248,7 @@ impl Render for IrisWindow {
             &shell.catalog_ui.thumbs,
             &shell.plugin_ui.inline_svgs,
             &shell.audio_cover,
+            &shell.timeline_curve,
         );
         #[cfg(any(debug_assertions, feature = "devtools"))]
         if let Some(probe) = &shell.render_probe
@@ -2291,7 +2298,6 @@ impl Render for IrisWindow {
                 .update(cx, |m, cx| m.reconcile_pointer_inside_window(window, cx));
         }
 
-        let t = ThemeTokens::of(cx);
         self.model.update(cx, |m, _| m.sync_page_surface());
         let (updated_title, needs_focus_reconcile, needs_exclusive_pull) = {
             let m = self.model.read(cx);

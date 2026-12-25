@@ -4,6 +4,7 @@
 mod rows;
 
 use crate::ui::kit::IconSize;
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, px,
@@ -509,6 +510,15 @@ pub(super) fn timestamp_min_w(
     (chars * font_px * 0.64 + pad * 2.0).ceil()
 }
 
+/// The curve fills the upper part of the row, so labels follow the track at its bottom.
+fn align_to_track(row: gpui::Div, curve: bool) -> gpui::Div {
+    if curve {
+        row.items_end()
+    } else {
+        row.items_center()
+    }
+}
+
 /// Renders row 0 for hover-overlay Video/Audio docks: elapsed + integrated timeline + total/remaining.
 pub(super) fn render_floating_timeline_row(
     model: &Entity<WindowShell>,
@@ -520,7 +530,8 @@ pub(super) fn render_floating_timeline_row(
     let state = m.playback_view().state();
     let mono_font = ThemeFonts::of(cx).mono;
     let pad_x = dock_row_pad_x(compact);
-    let row_h = super::floating_timeline_height(t.ui_scale);
+    let curve = m.settings().timeline_curve;
+    let row_h = super::floating_timeline_height(t.ui_scale, curve);
     if state.is_live {
         return div()
             .flex_none()
@@ -529,7 +540,7 @@ pub(super) fn render_floating_timeline_row(
             .pt(px(2.))
             .px(px(pad_x))
             .flex()
-            .items_center()
+            .map(|row| align_to_track(row, curve))
             .gap(px(8.))
             .child(
                 div()
@@ -565,7 +576,7 @@ pub(super) fn render_floating_timeline_row(
         .pt(px(2.))
         .px(px(pad_x))
         .flex()
-        .items_center()
+        .map(|row| align_to_track(row, curve))
         .gap(px(8.))
         .child(
             div()

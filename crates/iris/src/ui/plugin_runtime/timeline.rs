@@ -15,7 +15,6 @@ fn skip_range_id(start_ms: u64, end_ms: u64, label: &str) -> gpui::ElementId {
 pub(in crate::ui) fn plugin_timeline_ranges(
     model: &Entity<WindowShell>,
     duration: f64,
-    track_top: f32,
     track_bottom: f32,
     hit_h: f32,
     t: ThemeTokens,
@@ -26,30 +25,11 @@ pub(in crate::ui) fn plugin_timeline_ranges(
     }
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let Some((heat, skip)) = m.plugins().timeline_ranges() else {
+    let Some((_, skip)) = m.plugins().timeline_ranges() else {
         return Vec::new();
     };
     let ratio = |ms: u64| ((ms as f64 / 1000.) / duration).clamp(0., 1.) as f32;
-    let heat_top = (track_top - 3.).max(1.);
     let mut marks = Vec::new();
-    for range in heat {
-        let (start, end) = (ratio(range.start_ms.0), ratio(range.end_ms.0));
-        if end <= start {
-            continue;
-        }
-        let mut color = t.accent;
-        color.a = range.intensity as f32 / 100.;
-        marks.push(
-            div()
-                .absolute()
-                .top(px(heat_top))
-                .left(relative(start))
-                .w(relative(end - start))
-                .h(px(2.))
-                .bg(color)
-                .into_any_element(),
-        );
-    }
     let generation = m.plugins().generation();
     for range in skip.iter() {
         let (start, end) = (ratio(range.start_ms.0), ratio(range.end_ms.0));

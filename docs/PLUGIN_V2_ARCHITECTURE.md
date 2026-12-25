@@ -309,7 +309,7 @@ StreamStore 的上下文刷新在同一原始传输能力和 Origin 授权集合
 - Store 持久化 rating(0..5)、color_label、TimeMarker；annotations 授权明确当前媒体/选择集合范围，不能借此枚举整个本地库。
 - 原生媒体详情提供评分、颜色和分页时间标记编辑，时间轴显示已保存标记。用户触发插件命令/控件时，宿主通过 `SelectionGranted { selection, media, count }` 仅授权当前可持久化媒体；句柄绑定安装、控制实例、媒体代次及 5 分钟有效期，撤销时在途作业继续持有配额直到退出。
 - `ReadAnnotation { request_id, selection, index, marker_offset }` 每次返回一个选中项、最多 32 个标记及下一页偏移；不返回 URI/本地路径。`EditAnnotation { request_id, selection, edit }` 通过 `AnnotationResult` 返回空成功列表或明确错误；读取成功列表包含一个 AnnotationPage。所有文件锁、读取、合并和原子写入均在后台完成，提交前复查撤销，提交成功后不因晚到取消回滚。UI 接受不可变快照并拒绝旧修订覆盖新快照；存在本地未提交编辑时拒绝替换。
-- SetTimelineMeta 的章节上限 1,000；heat 最多 256 个区间、intensity 0..100，skip 最多 64 个区间、标签 128 字节。每组区间有序不重叠、start < end、end 至多 7 天；总消息仍限 64 KiB。宿主显示热力和可点击跳过区域，提交元数据不自动跳转。
+- SetTimelineMeta 的章节上限 1,000；heat 最多 256 个区间、intensity 0..100，skip 最多 64 个区间、标签 128 字节。每组区间有序不重叠、start < end、end 至多 7 天；总消息仍限 64 KiB。宿主把热力画成进度条上方的曲线（优先于本地响度，用户可在外观设置里关闭），并显示可点击跳过区域，提交元数据不自动跳转。
 - 主题为全局单选，保留对比度和退出无边框的护栏；命令 `context_menu: true` 仅贡献当前视口右键项，每插件 16 项、菜单总共 32 项。沿用 read_state/annotations 过滤，不授予浏览文件的隐式选择权限；工作区单预设（每插件至多 1 个：`Manifest.preset` / `HostCommand::SetPreset { preset }` / `HostCommand::ActivatePreset { active }` 与单元事件 `HostEvent::{PresetActivated, PresetDeactivated}`，规范 ID `plugin:<plugin_id>`）在禁用/卸载时撤销运行期贡献，保留用户明确保存的个人设置。
 
 ## 9. 权限矩阵与资源账本

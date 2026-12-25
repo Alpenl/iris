@@ -100,6 +100,16 @@ crates/
 - 视频工作线程负责解码和有界队列。取任务和交付结果在同一把锁内核对请求代次，解码在锁外。换片只使悬停请求失效，保留目录封面工作。隐私切换或清空历史使两类请求都失效，并允许同一地址立即重新请求。过期的成功、失败和延迟批次都不能改变新请求的结果。
 - `VideoPreviewUiState`、`ThumbCache` 和 `InlineSvgCache` 均构建在共享的泛型 LRU 图像缓存 `BoundedImageCache<K, V>`（`ui/state.rs`）之上，分别持有视频预览、照片缩略图和插件 SVG（GPUI 0.3.0 `SvgRenderer::render_parsed` 已原生输出 BGRA，宿主不再手工交换 RGBA→BGRA 通道）。`IrisWindow` 经 `LiveImageSet` 按图像 ID 对上次和本次使用的缓存取差集，在渲染时直接调用 `Window::drop_image`（GPUI 0.3.0 `WindowImageAtlasCache` 已原生延迟驱逐至前后端帧均不再引用为止）。同一图像还用于最近预览、封面或相片列表时继续保留。插件重载后，迟到的旧回调不能移除同键的新请求。缓存项数、图集纹理和进程物理内存是三种不同的测量。
 
+### 进度条曲线
+
+- 曲线固定为 256 个等间隔采样点。插件提供的 heat 优先，其次是本地文件所选音轨的响度，都没有时只画进度条。打开开关后，音视频与直播始终预留同样的高度，不随数据到达改变布局。
+- 响度由 `iris-core` 的 `LoudnessScan` 采用两级单实例隔离引擎计算（零全局 `av_log` 依赖）：
+  - **纯 Rust 直读快路径**（零 `libmpv` 启动、零临时文件、零重采样、跳过 100% 视频负载）：支持 `WAV/RF64`、`AIFF/AIFC`、原生 `FLAC`（RFC 9639 完整帧解码 + `SEEKTABLE`/CRC-8 同步）、`MP3`（`nanomp3-core` + ID3/Xing TOC 稀疏探测），以及 `MKV/WebM`（`SeekHead -> Tracks + Cues`）和 `MP4/M4A/MOV`（`moov -> stbl`）内的 PCM/FLAC/MP3 音轨。2 小时 MP3/FLAC 与 2 GiB 视频均可在数毫秒内完成，磁盘读取仅 ~0.2–3 MiB。
+  - **`libmpv` 兜底路径**（覆盖 AAC、Opus、Vorbis、AC-3、DTS、ALAC 或无索引容器等）：短小音频（`<= 32 MiB` 且 `<= 15 min`，或 `< 60 s`）单次 4–8 kHz 单声道低码率 PCM 解码；长音频与大视频在单个持久 headless `libmpv` 实例上以 `ao=null` + `ao-null-untimed=yes` + `hr-seek=no` 沿时间轴单调前向关键帧稀疏探测（32–96 探针，按 `af-metadata/loud` 读取 `astats` RMS，零临时文件写入）；不可 seek 的中小型容器（`<= 256 MiB`）回退线性解码。
+- `ui/timeline_curve.rs` 在换片稳定 150 ms 后于 GPUI 后台执行器启动计算（多批 `libmpv` 稀疏探测间插入短暂节拍让出磁盘与 CPU），每个窗口同时最多一个，换片、换音轨、停止、关闭开关、隐藏进度条和关窗都会取消。不计算网络卷、直播、外挂音轨、超过 4 GiB 的文件和超过 4 小时的媒体。
+- 渲染侧对插件 heat 曲线按内容与时长记忆化缓存，并将生效曲线预光栅化为固定宽度 `512 × phys_h` 的两张直通 BGRA `RenderImage`（已播/未播），仅在曲线、主题色或 DPI 变化时重建；每帧由 GPUI GPU 纹理着色器（Windows D3D11 / macOS Metal）直接合成，窗口缩放、播放、悬停和拖动时零重建且通过 `LiveImageSet` 接入 `PresentedImages` 随帧回收 GPU 图集纹理。
+- 结果只存内存，每个窗口最多 64 条，按路径、大小、修改时间和音轨区分。隐私切换和清除历史会同时清空。
+
 ### 播放器加载、切换与挂载状态机
 
 `PlayerMachine` 在入口丢弃带有过期 `playlist_entry_id` 的事件。打开本地照片时，`FILE_LOADED` 可以早于首帧解码。此时同步查询轨道、尺寸和信息面板统计会让界面等候 mpv。状态机等到当前条目的第一次 `PLAYBACK_RESTART` 才交付 `SessionEvent::Loaded`，并忽略此前的输出重配通知。同尺寸切换也会各自就绪，后续重配照常生效。视频、音频和远程媒体沿用 `FILE_LOADED`。
