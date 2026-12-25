@@ -1,6 +1,7 @@
 //! Persistent pinned location bookmarks (`<data_dir>/locations.json`).
 
 use std::collections::BTreeSet;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -9,7 +10,7 @@ use crate::bounded_json;
 use crate::fs_util;
 use crate::media_uri::MediaUri;
 use crate::text::has_control_or_bidi;
-use crate::write_guard::{WriteBlock, WriteGuard, commit_shadow_write, save_fail_closed_json};
+use crate::write_guard::{WriteGuard, save_fail_closed_json};
 
 pub(crate) const MAX_LOCATIONS_JSON_BYTES: usize = 512 * 1024;
 pub(crate) const MAX_LOCATIONS_BOOKMARKS: usize = 256;
@@ -117,11 +118,17 @@ impl LocationStore {
         fs_util::data_dir().map(|d| d.join("locations.json"))
     }
 
-    /// Validates raw persisted `locations.json` bytes using the canonical bounded schema.
+    fn decode(bytes: &[u8]) -> io::Result<Vec<PinnedBookmark>> {
+        let parsed: PersistedLocations = bounded_json::decode(bytes, MAX_LOCATIONS_JSON_BYTES)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        validate_bookmarks(&parsed.bookmarks)?;
+        Ok(parsed.bookmarks)
+    }
+
     pub(crate) fn validate_persisted_bytes(bytes: &[u8]) -> Result<(), String> {
-        let parsed: PersistedLocations =
-            bounded_json::decode(bytes, MAX_LOCATIONS_JSON_BYTES).map_err(|e| e.to_string())?;
-        validate_bookmarks(&parsed.bookmarks).map_err(|e| e.to_string())
+        Self::decode(bytes)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
     }
 
     pub fn load() -> Self {
@@ -134,58 +141,11 @@ impl LocationStore {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        if crate::profile_restore::is_restore_pending(path) {
-            return Self {
-                backing_path: Some(path.to_owned()),
-                write_guard: WriteGuard::restore_conflict(),
-                ..Self::default()
-            };
-        }
-        let mut store = match fs_util::read_regular_file_bounded(path, MAX_LOCATIONS_JSON_BYTES) {
-            Ok(Some(bytes)) => {
-                match bounded_json::decode::<PersistedLocations>(&bytes, MAX_LOCATIONS_JSON_BYTES) {
-                    Ok(parsed) => match validate_bookmarks(&parsed.bookmarks) {
-                        Ok(()) => Self {
-                            bookmarks: parsed.bookmarks,
-                            backing_path: None,
-                            write_guard: WriteGuard::new(WriteBlock::None),
-                        },
-                        Err(e) => {
-                            log::warn!(
-                                "validating locations from {} failed ({e}); keeping file intact and blocking writes",
-                                path.display()
-                            );
-                            Self {
-                                write_guard: WriteGuard::load_error(),
-                                ..Self::default()
-                            }
-                        }
-                    },
-                    Err(e) => {
-                        log::warn!(
-                            "parsing locations from {} failed ({e}); keeping file intact and blocking writes",
-                            path.display()
-                        );
-                        Self {
-                            write_guard: WriteGuard::load_error(),
-                            ..Self::default()
-                        }
-                    }
-                }
-            }
-            Ok(None) => Self::default(),
-            Err(e) => {
-                log::warn!(
-                    "reading locations from {} failed ({e}); keeping file intact and blocking writes",
-                    path.display()
-                );
-                Self {
-                    write_guard: WriteGuard::load_error(),
-                    ..Self::default()
-                }
-            }
+        let mut store = Self {
+            backing_path: Some(path.to_owned()),
+            ..Self::default()
         };
-        store.backing_path = Some(path.to_path_buf());
+        store.reload();
         store
     }
 
@@ -207,41 +167,19 @@ impl LocationStore {
         let Some(path) = self.refresh_path() else {
             return;
         };
-        match fs_util::read_regular_file_bounded(&path, MAX_LOCATIONS_JSON_BYTES) {
-            Ok(Some(bytes)) => {
-                match bounded_json::decode::<PersistedLocations>(&bytes, MAX_LOCATIONS_JSON_BYTES) {
-                    Ok(disk) => match validate_bookmarks(&disk.bookmarks) {
-                        Ok(()) => {
-                            self.bookmarks = disk.bookmarks;
-                            self.write_guard.clear();
-                        }
-                        Err(e) => {
-                            log::warn!(
-                                "validating reloaded locations from {} failed ({e}); keeping file intact and blocking writes",
-                                path.display()
-                            );
-                            self.write_guard.set(WriteBlock::LoadError);
-                        }
-                    },
-                    Err(e) => {
-                        log::warn!(
-                            "reloading locations from {} failed ({e}); keeping file intact and blocking writes",
-                            path.display()
-                        );
-                        self.write_guard.set(WriteBlock::LoadError);
-                    }
-                }
-            }
-            Ok(None) => {
-                self.bookmarks.clear();
+        match fs_util::read_regular_file_bounded(&path, MAX_LOCATIONS_JSON_BYTES)
+            .and_then(|bytes| bytes.as_deref().map(Self::decode).transpose())
+        {
+            Ok(bookmarks) => {
+                self.bookmarks = bookmarks.unwrap_or_default();
                 self.write_guard.clear();
             }
             Err(e) => {
                 log::warn!(
-                    "reloading locations from {} failed ({e}); keeping file intact and blocking writes",
+                    "reading locations from {} failed ({e}); keeping file intact and blocking writes",
                     path.display()
                 );
-                self.write_guard.set(WriteBlock::LoadError);
+                self.write_guard.mark_load_error();
             }
         }
     }
@@ -267,31 +205,57 @@ impl LocationStore {
     /// Replaces all pinned bookmarks, persisting to `locations.json` BEFORE mutating
     /// in-memory state. Fails closed if the backing file is write-blocked or cannot be written.
     pub fn replace_bookmarks(&mut self, bookmarks: Vec<PinnedBookmark>) -> std::io::Result<usize> {
+        self.edit_bookmarks(|items| {
+            *items = bookmarks;
+            Ok(items.len())
+        })
+    }
+
+    /// Read and edit the current list under the profile lock. Publish only after
+    /// atomic_write succeeds, keeping invalid input distinct from damaged disk data.
+    fn edit_bookmarks<T>(
+        &mut self,
+        edit: impl FnOnce(&mut Vec<PinnedBookmark>) -> io::Result<T>,
+    ) -> io::Result<T> {
         if self.is_write_blocked() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "locations.json is write-blocked",
-            ));
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
-        validate_bookmarks(&bookmarks)?;
-        let next = commit_shadow_write(&self.write_guard, |candidate_guard| {
-            let next = Self {
-                bookmarks,
-                backing_path: self.backing_path.clone(),
-                write_guard: candidate_guard.clone(),
-            };
-            if let Some(path) = next.persistence_path()
-                && let Err(err) = next.save_to(&path)
-            {
-                candidate_guard.merge_from(&next.write_guard);
-                log::error!("saving locations to {} failed: {err}", path.display());
+        let apply = |mut items: Vec<PinnedBookmark>| {
+            let result = edit(&mut items)?;
+            validate_bookmarks(&items)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            Ok::<_, io::Error>((items, result))
+        };
+        let (items, result) = if let Some(path) = &self.backing_path {
+            let mut candidate = None;
+            let saved = save_fail_closed_json(
+                path,
+                &self.write_guard,
+                "locations.json",
+                MAX_LOCATIONS_JSON_BYTES,
+                |existing| {
+                    let disk = existing
+                        .map(|s| Self::decode(s.as_bytes()))
+                        .transpose()?
+                        .unwrap_or_default();
+                    let (items, result) = apply(disk)?;
+                    let json = Self::encode(&items)?;
+                    candidate = Some((items, result));
+                    Ok(json)
+                },
+            );
+            if let Err(err) = saved {
+                if err.kind() == io::ErrorKind::ResourceBusy {
+                    self.reload();
+                }
                 return Err(err);
             }
-            Ok(next)
-        })?;
-        let count = next.bookmarks.len();
-        self.bookmarks = next.bookmarks;
-        Ok(count)
+            candidate.expect("successful save rendered a candidate")
+        } else {
+            apply(self.bookmarks.clone())?
+        };
+        self.bookmarks = items;
+        Ok(result)
     }
 
     pub fn save(&self) {
@@ -320,13 +284,14 @@ impl LocationStore {
     pub fn to_persisted_json(&self, original: Option<&str>) -> std::io::Result<String> {
         validate_bookmarks(&self.bookmarks)?;
         if let Some(text) = original {
-            bounded_json::decode::<PersistedLocations>(text.as_bytes(), MAX_LOCATIONS_JSON_BYTES)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            Self::decode(text.as_bytes())?;
         }
-        let json = serde_json::to_string_pretty(&PersistedLocationsRef {
-            bookmarks: &self.bookmarks,
-        })
-        .map_err(std::io::Error::other)?;
+        Self::encode(&self.bookmarks)
+    }
+
+    fn encode(bookmarks: &[PinnedBookmark]) -> io::Result<String> {
+        let json = serde_json::to_string_pretty(&PersistedLocationsRef { bookmarks })
+            .map_err(std::io::Error::other)?;
         if json.len() > MAX_LOCATIONS_JSON_BYTES {
             return Err(std::io::Error::other(format!(
                 "locations.json exceeds {MAX_LOCATIONS_JSON_BYTES} bytes"
@@ -335,27 +300,65 @@ impl LocationStore {
         Ok(json)
     }
 
-    pub fn add_bookmark(&mut self, bookmark: PinnedBookmark) -> std::io::Result<()> {
-        let mut next = self.bookmarks.clone();
-        if let Some(existing) = next.iter_mut().find(|b| {
-            b.id == bookmark.id || (b.uri == bookmark.uri && b.folder_id == bookmark.folder_id)
-        }) {
-            *existing = bookmark;
-        } else {
-            next.push(bookmark);
-        }
-        self.replace_bookmarks(next)?;
-        Ok(())
+    /// Allocate a deterministic ID from the locked list, keeping an existing
+    /// location's ID stable when it is pinned again.
+    pub fn pin_bookmark(
+        &mut self,
+        name: String,
+        uri: MediaUri,
+        folder_id: Option<String>,
+    ) -> io::Result<PinnedBookmark> {
+        self.edit_bookmarks(|items| {
+            if let Some(existing) = items
+                .iter_mut()
+                .find(|b| b.uri == uri && b.folder_id == folder_id)
+            {
+                existing.name = name;
+                return Ok(existing.clone());
+            }
+            let id = (1..)
+                .map(|n| format!("bm-{n}"))
+                .find(|id| !items.iter().any(|bm| bm.id.trim() == id))
+                .expect("finite bookmark list");
+            let bookmark = PinnedBookmark {
+                id,
+                name,
+                uri,
+                folder_id,
+            };
+            items.push(bookmark.clone());
+            Ok(bookmark)
+        })
     }
 
-    pub fn remove_bookmark(&mut self, id: &str) -> std::io::Result<bool> {
-        let mut next = self.bookmarks.clone();
-        next.retain(|b| b.id != id);
-        if next.len() == self.bookmarks.len() {
+    pub fn add_bookmark(&mut self, bookmark: PinnedBookmark) -> io::Result<()> {
+        let expected = self.bookmarks.iter().find(|b| b.id == bookmark.id).cloned();
+        self.edit_bookmarks(|items| {
+            if items.iter().find(|b| b.id == bookmark.id) != expected.as_ref() {
+                return Err(io::ErrorKind::ResourceBusy.into());
+            }
+            if let Some(existing) = items.iter_mut().find(|b| {
+                b.id == bookmark.id || (b.uri == bookmark.uri && b.folder_id == bookmark.folder_id)
+            }) {
+                *existing = bookmark;
+            } else {
+                items.push(bookmark);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn remove_bookmark(&mut self, id: &str) -> io::Result<bool> {
+        let Some(expected) = self.bookmarks.iter().find(|b| b.id == id).cloned() else {
             return Ok(false);
-        }
-        self.replace_bookmarks(next)?;
-        Ok(true)
+        };
+        self.edit_bookmarks(|items| {
+            let Some(index) = items.iter().position(|b| b == &expected) else {
+                return Err(io::ErrorKind::ResourceBusy.into());
+            };
+            items.remove(index);
+            Ok(true)
+        })
     }
 }
 
@@ -586,6 +589,70 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), future_item);
+    }
+
+    #[test]
+    fn late_semantic_corruption_blocks_bookmark_edits_saves_and_restore_rendering() {
+        let dir = crate::test_util::TestDir::new("loc-late-semantic");
+        let path = dir.join("locations.json");
+        let original = PinnedBookmark {
+            id: "bm-1".into(),
+            name: "Original".into(),
+            uri: MediaUri::from(dir.join("one")),
+            folder_id: None,
+        };
+        let mut live = LocationStore::load_from(&path);
+        live.add_bookmark(original.clone()).unwrap();
+        let too_many = (0..=super::MAX_LOCATIONS_BOOKMARKS)
+            .map(|i| PinnedBookmark {
+                id: format!("bm-{i}"),
+                ..original.clone()
+            })
+            .collect::<Vec<_>>();
+        for damaged in [
+            vec![original.clone(), original.clone()],
+            vec![PinnedBookmark {
+                name: "  ".into(),
+                ..original.clone()
+            }],
+            too_many,
+        ] {
+            let raw = serde_json::json!({"bookmarks": damaged}).to_string();
+            std::fs::write(&path, &raw).unwrap();
+            assert!(LocationStore::load_from(&path).is_write_blocked());
+            assert!(live.to_persisted_json(Some(&raw)).is_err());
+            let direct = live.clone();
+            assert!(direct.save_to(&path).is_err());
+            assert!(direct.is_write_blocked());
+            let mut editor = live.clone();
+            let err = editor
+                .add_bookmark(PinnedBookmark {
+                    name: "New".into(),
+                    ..original.clone()
+                })
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(editor.is_write_blocked());
+            assert_eq!(editor, live);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn invalid_bookmark_candidate_does_not_block_valid_disk_edits() {
+        let dir = crate::test_util::TestDir::new("loc-invalid-input");
+        let path = dir.join("locations.json");
+        let mut store = LocationStore::load_from(&path);
+        let uri = MediaUri::from(dir.join("one"));
+        assert!(store.pin_bookmark(" ".into(), uri.clone(), None).is_err());
+        assert!(!path.exists());
+        assert!(store.bookmarks.is_empty() && !store.is_write_blocked());
+        let first = store
+            .pin_bookmark("First".into(), uri.clone(), None)
+            .unwrap();
+        let updated = store.pin_bookmark("Renamed".into(), uri, None).unwrap();
+        assert_eq!(first.id, updated.id);
+        assert_eq!(LocationStore::load_from(&path).bookmarks, [updated]);
     }
 
     #[test]

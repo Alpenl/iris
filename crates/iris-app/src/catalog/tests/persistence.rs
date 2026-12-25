@@ -530,6 +530,56 @@ fn leaving_privacy_mode_reopens_history_writes_before_the_next_media_open() {
 }
 
 #[test]
+fn bookmark_edits_merge_across_windows_and_reject_reused_ids() {
+    use super::{CatalogController, SidebarMode, SortBy, SortOrder};
+
+    for reverse in [false, true] {
+        let rig = CatalogRig::new("catalog-bookmark-peers");
+        let path = rig.locations_file();
+        let window = || {
+            CatalogController::with_stores(
+                LocationStore::load_from(&path),
+                Store::load_from_dir(&rig.data_dir()),
+                SidebarMode::Browse,
+                SortBy::Name,
+                SortOrder::Asc,
+            )
+        };
+        let mut a = window();
+        let mut b = window();
+        let pin = |catalog: &mut CatalogController, name: &str| {
+            catalog
+                .pin_bookmark(name.into(), MediaUri::from(rig.dir.0.join(name)), None)
+                .unwrap()
+        };
+
+        let (one, two) = if reverse {
+            let second = pin(&mut b, "B");
+            (pin(&mut a, "A"), second)
+        } else {
+            (pin(&mut a, "A"), pin(&mut b, "B"))
+        };
+        assert_ne!(one.id, two.id);
+        let disk = LocationStore::load_from(&path);
+        assert_eq!(disk.bookmarks.len(), 2);
+        assert!(disk.bookmarks.contains(&one) && disk.bookmarks.contains(&two));
+
+        a.reload_locations();
+        b.reload_locations();
+        let mut stale = window();
+        assert!(a.remove_bookmark(&one.id).unwrap());
+        assert!(b.remove_bookmark(&two.id).unwrap());
+        assert!(LocationStore::load_from(&path).bookmarks.is_empty());
+
+        let replacement = pin(&mut b, "C");
+        assert_eq!(replacement.id, "bm-1");
+        assert!(stale.remove_bookmark(&replacement.id).is_err());
+        assert_eq!(stale.locations.bookmarks, [replacement]);
+        assert_eq!(LocationStore::load_from(&path), stale.locations);
+    }
+}
+
+#[test]
 fn pin_and_remove_report_write_failure_and_keep_the_last_committed_bookmarks() {
     let mut rig = CatalogRig::new("catalog-bookmarks-save-failure");
     let uri = MediaUri::Local(rig.dir.0.join("Movies"));

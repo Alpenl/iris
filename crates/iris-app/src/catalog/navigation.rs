@@ -479,29 +479,24 @@ impl CatalogController {
         uri: MediaUri,
         folder_id: Option<String>,
     ) -> Result<PinnedBookmark, &'static str> {
-        let id = (1..)
-            .map(|n| format!("bm-{n}"))
-            .find(|id| !self.locations.bookmarks.iter().any(|bm| &bm.id == id))
-            .expect("finite bookmark list");
-        let bookmark = PinnedBookmark {
-            id,
-            name,
-            uri,
-            folder_id,
-        };
         self.locations
-            .add_bookmark(bookmark.clone())
-            .map_err(|_| self.bookmark_save_error())?;
-        Ok(bookmark)
+            .pin_bookmark(name, uri, folder_id)
+            .map_err(|err| self.bookmark_save_error(err.kind()))
     }
 
     pub fn remove_bookmark(&mut self, id: &str) -> Result<bool, &'static str> {
         self.locations
             .remove_bookmark(id)
-            .map_err(|_| self.bookmark_save_error())
+            .map_err(|err| self.bookmark_save_error(err.kind()))
     }
 
-    fn bookmark_save_error(&self) -> &'static str {
+    fn bookmark_save_error(&self, kind: std::io::ErrorKind) -> &'static str {
+        if kind == std::io::ErrorKind::ResourceBusy {
+            return self.locale.pick(
+                "书签已发生变化，请确认后重试",
+                "Bookmarks changed. Review them and try again.",
+            );
+        }
         self.locale.pick(
             "书签未保存，请检查 locations.json 后重试",
             "Bookmarks were not saved. Check locations.json and retry.",
