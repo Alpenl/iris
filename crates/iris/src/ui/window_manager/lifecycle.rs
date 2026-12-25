@@ -357,11 +357,11 @@ impl<H: Copy + PartialEq> PresenterWindowRegistry<H> {
         }
     }
 
-    fn has_open_for_parent(&self, parent_window_id: u64) -> bool {
-        matches!(
-            self.slots.get(&parent_window_id),
-            Some(PresenterWindowSlot::Open { .. })
-        )
+    fn open_for_parent(&self, parent_window_id: u64) -> Option<H> {
+        match self.slots.get(&parent_window_id)? {
+            PresenterWindowSlot::Open { handle, .. } => Some(*handle),
+            PresenterWindowSlot::Pending { .. } => None,
+        }
     }
 
     fn remove_by_handle(&mut self, mut matches: impl FnMut(&H) -> bool) -> Option<u64> {
@@ -1054,10 +1054,14 @@ impl WindowManager {
             .unwrap_or_default()
     }
 
-    /// Returns whether `parent_window_id` currently has an open Presenter Control Window.
-    pub(in crate::ui) fn has_open_presenter_control(parent_window_id: u64, cx: &App) -> bool {
-        cx.try_global::<Self>()
-            .is_some_and(|mgr| mgr.presenter_windows.has_open_for_parent(parent_window_id))
+    pub(in crate::ui) fn presenter_control(
+        parent_window_id: u64,
+        cx: &App,
+    ) -> Option<WindowHandle<PresenterControlWindow>> {
+        cx.try_global::<Self>()?
+            .presenter_windows
+            .open_for_parent(parent_window_id)?
+            .downcast::<PresenterControlWindow>()
     }
 
     /// Closes the Presenter Control Window belonging to `parent_window_id`, if any.
@@ -1845,6 +1849,8 @@ mod tests {
         );
         assert!(reg.attach_in_builder(7, a1, 101));
         assert!(reg.finish_open_ok(7, a1, 101, true));
+        assert_eq!(reg.open_for_parent(7), Some(101));
+        assert_eq!(reg.open_for_parent(8), None);
         assert_eq!(
             reg.begin_open(7, d1),
             PresenterOpenReserve::AlreadyOpenSameDisplay(101)
@@ -1859,14 +1865,17 @@ mod tests {
             panic!("changing console display should replace old handle");
         };
         assert_ne!(a1, a2);
+        assert_eq!(reg.open_for_parent(7), None);
         // Stale builder/error from a1 cannot disturb a2.
         assert!(!reg.attach_in_builder(7, a1, 999));
         assert!(!reg.finish_open_err(7, a1));
 
         assert!(reg.attach_in_builder(7, a2, 202));
         assert!(reg.finish_open_ok(7, a2, 202, true));
+        assert_eq!(reg.open_for_parent(7), Some(202));
         // Closing via window handle removes cleanly.
         assert_eq!(reg.remove_by_handle(|&h| h == 202), Some(7));
+        assert_eq!(reg.open_for_parent(7), None);
         assert_eq!(reg.remove_for_parent(7), None);
 
         // If parent exited fullscreen before open completed, `finish_open_ok` rejects and cleans slot.

@@ -29,7 +29,7 @@ use iris_app::sidebar_pages::{PlaylistEdit, PlaylistView, PlaylistVirtualRow};
 use iris_core::catalog::CatalogItemKind;
 use iris_core::keymap::{Keymap, canonical_binding, normalize_gpui_keystroke};
 use iris_core::library::Kind;
-use iris_core::player::format_time;
+use iris_core::player::{SeekStatus, format_time};
 
 use super::IrisWindow;
 use super::kit::{Button, ButtonSize, ButtonVariant, ellipsis_text, hstack, tip, vstack};
@@ -301,6 +301,28 @@ fn presenter_list_len(view: &PlaylistView<'_>) -> usize {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PresenterSeek {
+    generation: u64,
+    ratio: f32,
+    last_dispatch: Instant,
+}
+
+impl PresenterSeek {
+    fn preview(self, generation: u64) -> Option<f32> {
+        (self.generation == generation).then_some(self.ratio)
+    }
+
+    fn drag(&mut self, ratio: f32, now: Instant) -> bool {
+        self.ratio = ratio;
+        if now.duration_since(self.last_dispatch) < SEEK_DRAG_INTERVAL {
+            return false;
+        }
+        self.last_dispatch = now;
+        true
+    }
+}
+
 /// Standalone compact GPUI window for controlling a fullscreen parent `IrisWindow`
 /// from another display.
 pub(in crate::ui) struct PresenterControlWindow {
@@ -315,9 +337,7 @@ pub(in crate::ui) struct PresenterControlWindow {
     shell_obs: Option<Subscription>,
     progress_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     vol_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    seeking: bool,
-    seek_preview_ratio: Option<f32>,
-    last_seek_drag: Instant,
+    seek: Option<PresenterSeek>,
     dragging_volume: bool,
     list_scroll: ScrollHandle,
     show_directory: bool,
@@ -342,9 +362,7 @@ impl PresenterControlWindow {
             shell_obs: None,
             progress_bounds: Rc::new(Cell::new(None)),
             vol_bounds: Rc::new(Cell::new(None)),
-            seeking: false,
-            seek_preview_ratio: None,
-            last_seek_drag: Instant::now() - SEEK_DRAG_INTERVAL,
+            seek: None,
             dragging_volume: false,
             list_scroll: ScrollHandle::new(),
             show_directory: false,
@@ -392,10 +410,32 @@ impl PresenterControlWindow {
         });
     }
 
-    fn seek_to_ratio(&self, ratio: f32, exact: bool, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn seek_preview(&self, generation: u64) -> Option<f32> {
+        self.seek?.preview(generation)
+    }
+
+    fn dispatch_seek(&self, seek: PresenterSeek, exact: bool, cx: &mut Context<Self>) {
         self.with_parent_shell(cx, |shell, _cx| {
-            shell.seek_to_ratio(ratio, exact);
+            if let Some(ratio) = seek.preview(shell.playback().load_generation()) {
+                shell.seek_to_ratio(ratio, exact);
+            }
         });
+    }
+
+    fn cancel_seek(&mut self, cx: &mut gpui::App) {
+        // Blur or close may replace mouse-up. Persist only an already landed
+        // preview. An outstanding request will flush at its own seek boundary.
+        if let Some(seek) = self.seek.take()
+            && let Some(shell) = self.parent_shell(cx)
+        {
+            shell.update(cx, |shell, cx| {
+                if seek.generation == shell.playback().load_generation()
+                    && shell.playback_view().state().seek_status == SeekStatus::Settled
+                {
+                    shell.flush_progress_async(cx);
+                }
+            });
+        }
     }
 
     fn set_volume_from_x(&self, x: Pixels, cx: &mut Context<Self>) {
@@ -444,13 +484,12 @@ impl PresenterControlWindow {
     }
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if self.seeking {
+        if let Some(seek) = &mut self.seek {
             if ev.pressed_button == Some(MouseButton::Left) {
                 if let Some(ratio) = pointer_bar_ratio(ev.position.x, self.progress_bounds.get()) {
-                    self.seek_preview_ratio = Some(ratio);
-                    if self.last_seek_drag.elapsed() >= SEEK_DRAG_INTERVAL {
-                        self.last_seek_drag = Instant::now();
-                        self.seek_to_ratio(ratio, false, cx);
+                    if seek.drag(ratio, Instant::now()) {
+                        let preview = *seek;
+                        self.dispatch_seek(preview, false, cx);
                     }
                     cx.notify();
                 }
@@ -471,9 +510,7 @@ impl PresenterControlWindow {
     }
 
     fn on_mouse_up(&mut self, ev: &MouseUpEvent, cx: &mut Context<Self>) {
-        if self.seeking {
-            self.finish_seek(ev.position.x, cx);
-        }
+        self.finish_seek(ev.position.x, cx);
         if self.dragging_volume {
             self.dragging_volume = false;
             self.with_parent_shell(cx, |shell, cx| shell.flush_deferred_memory_save(cx));
@@ -482,13 +519,13 @@ impl PresenterControlWindow {
     }
 
     fn finish_seek(&mut self, x: Pixels, cx: &mut Context<Self>) {
-        self.seeking = false;
-        let ratio = pointer_bar_ratio(x, self.progress_bounds.get()).or(self.seek_preview_ratio);
-        self.seek_preview_ratio = None;
-        if let Some(ratio) = ratio {
-            self.seek_to_ratio(ratio, true, cx);
+        if let Some(mut seek) = self.seek.take() {
+            if let Some(ratio) = pointer_bar_ratio(x, self.progress_bounds.get()) {
+                seek.ratio = ratio;
+            }
+            self.dispatch_seek(seek, true, cx);
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -595,6 +632,14 @@ impl Render for PresenterControlWindow {
         }
         if !self.focused_once {
             self.focused_once = true;
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.cancel_seek(cx);
+                    cx.notify();
+                }
+            })
+            .detach();
+            cx.on_release(|this, cx| this.cancel_seek(cx)).detach();
             window.focus(&self.focus, cx);
         }
 
@@ -611,6 +656,7 @@ impl Render for PresenterControlWindow {
 
         let (
             still_presenting,
+            generation,
             loc,
             title,
             media_meta,
@@ -662,6 +708,7 @@ impl Render for PresenterControlWindow {
             let next_hint = shell.key_hint("open_next");
             (
                 presenting,
+                shell.playback().load_generation(),
                 loc,
                 title,
                 media_meta,
@@ -688,14 +735,15 @@ impl Render for PresenterControlWindow {
         }
 
         let has_duration = is_timed && duration.is_finite() && duration > 0.;
-        let progress_ratio = if let Some(preview) = self.seek_preview_ratio {
+        let seek_preview = self.seek_preview(generation);
+        let progress_ratio = if let Some(preview) = seek_preview {
             preview
         } else if has_duration {
             (time_pos / duration).clamp(0., 1.) as f32
         } else {
             0.
         };
-        let shown_pos = if let Some(preview) = self.seek_preview_ratio
+        let shown_pos = if let Some(preview) = seek_preview
             && has_duration
         {
             f64::from(preview) * duration
@@ -815,10 +863,13 @@ impl Render for PresenterControlWindow {
                             if let Some(ratio) =
                                 pointer_bar_ratio(ev.position.x, this.progress_bounds.get())
                             {
-                                this.seeking = true;
-                                this.seek_preview_ratio = Some(ratio);
-                                this.last_seek_drag = Instant::now();
-                                this.seek_to_ratio(ratio, false, cx);
+                                let seek = PresenterSeek {
+                                    generation,
+                                    ratio,
+                                    last_dispatch: Instant::now(),
+                                };
+                                this.seek = Some(seek);
+                                this.dispatch_seek(seek, false, cx);
                                 cx.notify();
                             }
                         }),
@@ -826,7 +877,7 @@ impl Render for PresenterControlWindow {
                     .child(
                         div()
                             .w_full()
-                            .h(px(if self.seeking { 6. } else { 4. }))
+                            .h(px(if seek_preview.is_some() { 6. } else { 4. }))
                             .rounded(px(2.))
                             .bg(t.line_strong)
                             .overflow_hidden()
@@ -1195,6 +1246,12 @@ impl Render for PresenterControlWindow {
                     this.on_mouse_up(ev, cx);
                 }),
             )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    this.finish_seek(ev.position.x, cx);
+                }),
+            )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 this.on_key_down(ev, cx);
             }))
@@ -1220,6 +1277,22 @@ mod tests {
 
     fn disp(raw: u64) -> DisplayId {
         DisplayId::new(raw)
+    }
+
+    #[test]
+    fn presenter_seek_keeps_throttled_previews_active_only_for_the_dragged_media() {
+        use super::{PresenterSeek, SEEK_DRAG_INTERVAL};
+        let now = std::time::Instant::now();
+        let mut seek = PresenterSeek {
+            generation: 4,
+            ratio: 0.2,
+            last_dispatch: now,
+        };
+        assert!(!seek.drag(0.5, now));
+        assert_eq!(seek.preview(4), Some(0.5));
+        assert!(seek.drag(0.7, now + SEEK_DRAG_INTERVAL));
+        assert_eq!(seek.preview(4), Some(0.7));
+        assert_eq!(seek.preview(5), None);
     }
 
     #[test]
