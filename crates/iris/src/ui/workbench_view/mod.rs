@@ -41,11 +41,9 @@ use iris_api::v2::{
 use iris_api::{Color, TextFormat, TextSpec, ViewAction, ViewBinding, ViewNode};
 use iris_app::{
     ActiveCustomWorkbench, AuxiliaryAction, ButtonMeaning, ButtonReleaseOutcome, CatalogEntryKey,
-    DialCancelReason, DialReleaseOutcome, DialStepOutcome, NewCatalogVisit, PlayEntryGate,
-    WorkbenchExitReason, WorkbenchPageState, WorkbenchPages, format_workbench_numeric_binding,
-    resolve_workbench_text,
+    DialCancelReason, DialReleaseOutcome, DialStepOutcome, NewCatalogVisit, WorkbenchExitReason,
+    WorkbenchPageState, WorkbenchPages, format_workbench_numeric_binding, resolve_workbench_text,
 };
-use iris_core::media_uri::MediaUri;
 use iris_plugin_host::{
     BeginSubtitleTranslationParams, SUBTITLE_TRANSFER_MAX_BYTES, ValidatedWorkbenchBundle,
 };
@@ -299,7 +297,6 @@ pub(super) struct ItemBindContext {
     pub(super) source_id: Option<String>,
     pub(super) source_installation_id: Option<String>,
     pub(super) entry_key: Option<CatalogEntryKey>,
-    pub(super) thumbnail_uri: Option<MediaUri>,
     pub(super) is_folder: bool,
 }
 
@@ -510,6 +507,24 @@ impl PageTarget {
             .or_else(|| visit.selected_entry_id.clone())?;
         visit.find_entry(&key)?;
         Some(key)
+    }
+
+    fn entry_target(
+        &self,
+        shell: &WindowShell,
+        item: Option<&ItemBindContext>,
+    ) -> Option<iris_app::CatalogEntryTarget> {
+        let visit = self.visit(shell)?;
+        let key = match item {
+            Some(it) if it.visit_id == Some(visit.visit_id) => it.entry_key.clone()?,
+            Some(_) => return None,
+            None => self.selected_entry(shell)?,
+        };
+        Some(iris_app::CatalogEntryTarget {
+            visit_id: visit.visit_id,
+            page_generation: visit.page_generation(),
+            key,
+        })
     }
 
     fn activate_tab(
@@ -928,6 +943,7 @@ pub(super) fn compute_button_meaning(
 ) -> ButtonMeaning {
     let view = shell.playback_view();
     let st = view.state();
+    let mut entry = None;
     let semantic_token = match action {
         ViewAction::InvokeComponentCommand => format!(
             "{:?}",
@@ -944,6 +960,9 @@ pub(super) fn compute_button_meaning(
         | ViewAction::OpenNext
         | ViewAction::QueueNext
         | ViewAction::ReplaceQueue => {
+            if action == ViewAction::QueueNext {
+                entry = pages.entry_target(shell, item);
+            }
             format!(
                 "{}:{}:{}:{:?}",
                 action.as_str(),
@@ -981,16 +1000,10 @@ pub(super) fn compute_button_meaning(
         | ViewAction::ResumeEntry
         | ViewAction::PlayFromBeginning
         | ViewAction::PlayGroup
-        | ViewAction::EntryActions => item
-            .and_then(|it| it.entry_key.clone())
-            .or_else(|| pages.selected_entry(shell))
-            .map(|k| {
-                format!(
-                    "{}:{}:{}",
-                    k.provider_installation_id, k.source_id, k.entry_id
-                )
-            })
-            .unwrap_or_else(|| "entry:none".to_owned()),
+        | ViewAction::EntryActions => {
+            entry = pages.entry_target(shell, item);
+            action.as_str().to_owned()
+        }
         ViewAction::TranslateTrack => {
             let tracks = shell.app.readable_subtitle_tracks();
             let translators = shell.app.subtitle_translators();
@@ -1023,6 +1036,7 @@ pub(super) fn compute_button_meaning(
         node_id: node_id.to_owned(),
         action,
         target: target.map(str::to_owned),
+        entry,
         semantic_token,
     }
 }
@@ -1050,11 +1064,7 @@ impl WindowShell {
             ViewAction::OpenNext => self.workbench_media_ready() && self.app.can_step_media(1),
             ViewAction::ToggleMute => self.workbench_media_ready(),
             ViewAction::ChooseVariant => {
-                self.workbench_media_ready()
-                    && self
-                        .plugins()
-                        .active_stream_meta()
-                        .is_some_and(|m| !m.variants.is_empty())
+                self.workbench_media_ready() && self.app.switchable_stream().is_some()
             }
             ViewAction::RetryStream => self.plugins().can_retry_stream(),
             ViewAction::CancelGroup => self.plugins().playback_group_progress().is_some(),
@@ -1977,24 +1987,19 @@ impl WindowShell {
                 if visit.error().is_some() {
                     return;
                 }
-                let key = match item {
-                    Some(it) if it.visit_id == Some(visit.visit_id) => it.entry_key.clone(),
-                    Some(_) => return,
-                    None => pages.selected_entry(self),
-                };
-                let Some(key) = key else {
+                let Some(row_target) = pages.entry_target(self, item) else {
                     return;
                 };
+                let key = &row_target.key;
                 if !visit
-                    .find_entry(&key)
+                    .find_entry(key)
                     .is_some_and(|row| row.entry.is_playable())
                 {
                     return;
                 }
-                let pid = visit.plugin_id.clone();
                 let visit_id = visit.visit_id;
                 if action == ViewAction::QueueNext {
-                    let out = self.app.queue_visit_entry(visit_id, &key, true);
+                    let out = self.app.queue_visit_entry(visit_id, key, true);
                     self.apply_plugin_outcome(out, None, cx);
                     self.notify_ui(cx);
                     return;
@@ -2003,14 +2008,14 @@ impl WindowShell {
                     self.cancel_media_loads();
                     let out = self
                         .app
-                        .begin_playback_group(visit_id, &key, None, Instant::now());
+                        .begin_playback_group(visit_id, key, None, Instant::now());
                     self.apply_plugin_outcome(out, None, cx);
                     if let Some(dest) = target {
                         self.navigate_workbench_to(
                             pages,
                             dest,
                             Some(visit_id),
-                            Some(key),
+                            Some(key.clone()),
                             window,
                             cx,
                         );
@@ -2018,35 +2023,30 @@ impl WindowShell {
                     self.notify_ui(cx);
                     return;
                 }
-                match self.app.catalog_visits_mut().begin_play_entry(
-                    &pid,
-                    key.clone(),
-                    Instant::now(),
-                ) {
-                    PlayEntryGate::SuppressedDuplicate => return,
-                    PlayEntryGate::Submit { .. } => {}
-                }
-                if let Some(dest) = target {
-                    self.navigate_workbench_to(
-                        pages,
-                        dest,
-                        Some(visit_id),
-                        Some(key.clone()),
-                        window,
-                        cx,
-                    );
-                }
-                self.cancel_media_loads();
-                self.end_photo_peek(None, cx);
                 use iris_api::v2::source::PlaybackStart;
                 let start = match action {
                     ViewAction::ResumeEntry => Some(PlaybackStart::Resume),
                     ViewAction::PlayFromBeginning => Some(PlaybackStart::Beginning),
                     _ => None,
                 };
-                let out =
-                    self.app
-                        .resolve_visit_entry_with_start(visit_id, &key, start, Instant::now());
+                let Some(out) = self
+                    .app
+                    .resolve_visit_entry(&row_target, start, Instant::now())
+                else {
+                    return;
+                };
+                self.clear_media_load_ui();
+                self.end_photo_peek(None, cx);
+                if let Some(dest) = target {
+                    self.navigate_workbench_to(
+                        pages,
+                        dest,
+                        Some(visit_id),
+                        Some(row_target.key),
+                        window,
+                        cx,
+                    );
+                }
                 self.apply_plugin_outcome(out, None, cx);
                 self.notify_ui(cx);
             }

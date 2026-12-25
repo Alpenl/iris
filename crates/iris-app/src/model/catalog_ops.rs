@@ -62,14 +62,12 @@ impl<S: SessionPort> AppModel<S> {
     pub fn cancel_in_flight_media_loads(&mut self) -> bool {
         let was_resolving = self.plugins.cancel_resolve_load();
         let was_remote = self.catalog.cancel_remote_load();
-        self.plugins.catalog_visits.cancel_in_flight_play();
         self.playback
             .cancel_in_flight_load(was_resolving || was_remote)
     }
 
     pub fn cancel_remote_media_load(&mut self) -> bool {
         let was_remote = self.catalog.cancel_remote_load();
-        self.plugins.catalog_visits.cancel_in_flight_play();
         self.playback.cancel_in_flight_load(was_remote)
     }
 
@@ -119,7 +117,6 @@ impl<S: SessionPort> AppModel<S> {
         if let Some(wb) = self.custom_workbench.as_mut() {
             wb.cancel_interactions(DialCancelReason::MediaChanged);
         }
-        self.plugins.catalog_visits.cancel_in_flight_play();
     }
 
     pub(super) fn record_opened_item(&mut self) {
@@ -176,6 +173,21 @@ impl<S: SessionPort> AppModel<S> {
         self.step_media_with_mode(delta, wrap, shuffle, now)
     }
 
+    fn source_step_mode(&self, wrap: bool, shuffle: bool) -> (bool, bool) {
+        // An interrupted source has its own mode. The explicit queue's order
+        // decides only which queued item goes next, never the source's round.
+        if self.catalog.queue_return_anchor().is_some() {
+            use iris_core::settings::OnEof;
+            let mode = self.workbench.settings.on_eof;
+            (
+                wrap || matches!(mode, OnEof::Shuffle | OnEof::RepeatAll),
+                mode == OnEof::Shuffle,
+            )
+        } else {
+            (wrap, shuffle)
+        }
+    }
+
     pub fn step_media_with_mode(
         &mut self,
         delta: isize,
@@ -190,18 +202,7 @@ impl<S: SessionPort> AppModel<S> {
             .map(MediaUri::Local)
             .or_else(|| self.playback.session().current_media_uri());
         let queue_len = self.catalog.queue().len();
-        // An interrupted source has its own mode. The explicit queue's order
-        // decides only which queued item goes next, never the source's round.
-        let (wrap, shuffle) = if self.catalog.queue_return_anchor().is_some() {
-            use iris_core::settings::OnEof;
-            let mode = self.workbench.settings.on_eof;
-            (
-                wrap || matches!(mode, OnEof::Shuffle | OnEof::RepeatAll),
-                mode == OnEof::Shuffle,
-            )
-        } else {
-            (wrap, shuffle)
-        };
+        let (wrap, shuffle) = self.source_step_mode(wrap, shuffle);
         let mut action = self.catalog.step(
             &mut self.plugins,
             self.playback.session_mut(),
@@ -289,8 +290,10 @@ impl<S: SessionPort> AppModel<S> {
             .map(Path::to_path_buf)
             .map(MediaUri::Local)
             .or_else(|| self.playback.session().current_media_uri());
+        let shuffle = self.effective_playback_mode() == iris_core::settings::OnEof::Shuffle;
+        let (_, shuffle) = self.source_step_mode(true, shuffle);
         self.catalog
-            .can_step_media(&self.plugins, cur.as_ref(), delta)
+            .can_step_media(&self.plugins, cur.as_ref(), delta, shuffle)
     }
 
     pub fn cycle_sort(&mut self) -> (Option<(SortBy, SortOrder)>, WorkbenchDomainChanges) {
@@ -975,7 +978,6 @@ impl AppModel<Session> {
         batch: bool,
         now: Instant,
     ) -> MediaOpenCommit {
-        self.plugins.catalog_visits.cancel_in_flight_play();
         let now_playing = self.playback.on_media_open_failed(now);
         let message = match error.downcast::<UnreadablePhoto>() {
             Ok(failed) => {
@@ -1113,7 +1115,6 @@ impl AppModel<Session> {
             }
             Err(error) => {
                 log::warn!("open_remote failed: {error:#}");
-                self.plugins.catalog_visits.cancel_in_flight_play();
                 let now_playing = self.playback.on_media_open_failed(now);
                 MediaOpenCommit::Failed {
                     message: self

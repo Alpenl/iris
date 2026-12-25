@@ -119,7 +119,9 @@ impl CatalogRig {
                 })
         });
         if !self.plugins.is_ready(id) {
-            let _ = self.plugins.activate_plugin(id);
+            let _ = self
+                .plugins
+                .activate_plugin(id, &self.player, self.catalog.store());
         }
         wait_until("plugin ready", || {
             let ready = self.plugins.is_ready(id);

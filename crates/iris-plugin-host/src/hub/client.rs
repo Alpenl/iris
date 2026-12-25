@@ -825,6 +825,7 @@ impl Client {
         folder: Option<String>,
         entry: &str,
         variant: Option<String>,
+        next_media: bool,
     ) -> Result<Id, ErrorCode> {
         self.issue(
             plugin,
@@ -832,6 +833,7 @@ impl Client {
                 source: source.into(),
                 entry: entry.into(),
                 variant: variant.clone(),
+                next_media,
             },
             |id| HostEvent::SourceResolve {
                 request_id: id,

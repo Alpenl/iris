@@ -378,6 +378,7 @@ fn resolve_movie(window: &mut WindowSession) -> Arc<iris_core::player::ScopedPla
             Some("/".into()),
             "/movie.mp4",
             None,
+            false,
         )
         .unwrap();
     let mut playback = None;

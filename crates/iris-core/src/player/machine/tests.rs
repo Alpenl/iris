@@ -74,6 +74,35 @@ fn scoped_playback(
 }
 
 #[test]
+fn audio_selection_changes_even_when_a_batch_returns_to_the_same_aid() {
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    let select = |aid: &str| SessionUpdate {
+        playlist_entry_id: Some(7),
+        event: SessionEvent::Audio(aid.into()),
+    };
+    machine.begin_load(
+        7,
+        identity("file:///clip.mp4", Kind::Video),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    let mut apply = |update: SessionUpdate| {
+        machine
+            .reduce_update(&update, EnhancementView::default())
+            .unwrap();
+        machine.state.audio_track_revision
+    };
+    let first = apply(select("1"));
+    assert_eq!(apply(select("1")), first);
+    for update in coalesce_updates(vec![select("2"), select("1")]) {
+        apply(update);
+    }
+    assert_eq!(machine.state.audio, "1");
+    assert_eq!(machine.state.audio_track_revision, first + 2);
+}
+
+#[test]
 fn photo_load_waits_for_its_own_restart_before_reading_backend_properties() {
     let mut machine = PlayerMachine::new(CommandReceipts::new());
     let deliver = |machine: &mut PlayerMachine, id, event| {

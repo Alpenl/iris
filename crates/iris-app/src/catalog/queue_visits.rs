@@ -68,12 +68,18 @@ impl CatalogController {
     ) {
         let item = metadata.item();
         let uri = item.uri.clone();
-        if play_next {
+        let added = if play_next {
+            // An existing URI only changes position. Keep its row, folder and
+            // scoped summary together even when the new alias has richer data.
+            let before = self.queue.len();
             self.insert_queue_next(current, item);
-        } else if !self.push_queue_item(item) {
-            return;
+            self.queue.len() > before
+        } else {
+            self.push_queue_item(item)
+        };
+        if added {
+            self.queue_metadata.insert(uri, metadata);
         }
-        self.queue_metadata.insert(uri, metadata);
     }
 
     pub(crate) fn replace_queue_from_visit(

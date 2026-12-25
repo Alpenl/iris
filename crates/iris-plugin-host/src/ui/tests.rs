@@ -457,6 +457,22 @@ fn window_session_registers_and_clears_active_stream_on_open_failure_switch_stop
     ));
     assert!(!ws.has_active_stream_for(None));
 
+    // A current notification cannot admit a relay prepared for another item.
+    let wrong_relay = make_playback(Generation {
+        media: Id(ws.generation().media.0 + 1),
+        ..ws.generation()
+    });
+    assert!(matches!(
+        ws.admit_playback(
+            "test.stream",
+            ws.generation(),
+            wrong_relay,
+            |_| Ok::<_, ()>(())
+        ),
+        Err(ErrorCode::StaleHandle)
+    ));
+    assert!(!ws.has_active_stream_for(None));
+
     // 2. Open failure clears active stream and cancels StreamSession immediately.
     let fail_pb = make_playback(ws.generation());
     let fail_res = ws

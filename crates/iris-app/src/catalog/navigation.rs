@@ -707,6 +707,7 @@ impl CatalogController {
         plugins: &PluginController,
         current: Option<&MediaUri>,
         delta: isize,
+        shuffle: bool,
     ) -> bool {
         if delta > 0 {
             if let Some(ret) = &self.queue_return
@@ -715,7 +716,12 @@ impl CatalogController {
                 return self.queue.len() > 1
                     || self.can_return(plugins, ret)
                         && !matches!(ret.source, ReturnSource::Standalone)
-                        && self.can_step_non_queue_source(plugins, Some(&ret.anchor), delta);
+                        && self.can_step_non_queue_source(
+                            plugins,
+                            Some(&ret.anchor),
+                            delta,
+                            shuffle,
+                        );
             }
             if current.is_some() && !self.queue.is_empty() && !self.is_queue_active(current) {
                 return true;
@@ -730,7 +736,7 @@ impl CatalogController {
         if self.is_queue_active(current) {
             return can_step_queue(&self.queue, current, delta);
         }
-        self.can_step_non_queue_source(plugins, current, delta)
+        self.can_step_non_queue_source(plugins, current, delta, shuffle)
     }
 
     fn can_step_non_queue_source(
@@ -738,9 +744,10 @@ impl CatalogController {
         plugins: &PluginController,
         current: Option<&MediaUri>,
         delta: isize,
+        shuffle: bool,
     ) -> bool {
         if plugins.playlist_position(current).is_some() {
-            return plugins.can_step_playlist(current, delta);
+            return plugins.can_step_playlist(current, delta, shuffle);
         }
         if let Some((_, items, Some(_))) = self.play_source_view(current) {
             return items.len() > 1;

@@ -146,10 +146,19 @@ impl PluginController {
     }
 
     /// Requests on-demand activation of a `Dormant` enabled plugin for this window.
-    pub fn activate_plugin(&self, plugin_id: &str) -> Result<(), ErrorCode> {
+    pub fn activate_plugin<P: SessionPort>(
+        &self,
+        plugin_id: &str,
+        player: &P,
+        store: &Store,
+    ) -> Result<(), ErrorCode> {
         if self.safe_mode {
             return Err(ErrorCode::Denied);
         }
+        // StateChanged deliberately ignores position-only changes. Seed WindowOpened
+        // from the confirmed player position even if the last seek happened while paused.
+        self.window
+            .update_snapshot(self.playback_snapshot(player, store))?;
         self.window.activate_plugin(plugin_id)
     }
 

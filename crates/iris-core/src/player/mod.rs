@@ -1201,8 +1201,17 @@ mod tests {
         let refresh = [MpvOp::RefreshTracks, MpvOp::RefreshChapters];
         assert_eq!(session.machine.take_deferred_refresh_ops(), refresh);
         assert!(session.machine.take_deferred_refresh_ops().is_empty());
-        // A later overflow while loaded must refresh tracks and chapters too.
+        // An overflow while loaded must refresh tracks and chapters and revoke
+        // the previous analysis grant even when the final aid is identical.
+        let aid = session.state().audio.clone();
+        let previous = session.state().audio_track_revision;
+        session.machine.state.audio_parameters.sample_rate = Some(48000);
+        session.set_audio_analysis_mode(super::AudioAnalysisMode::Levels);
         assert_eq!(session.apply_update(&overflow), Some(&overflow.event));
+        assert_eq!(session.state().audio, aid);
+        assert_ne!(session.state().audio_track_revision, previous);
+        assert_eq!(session.state().audio_parameters.sample_rate, None);
+        assert_eq!(session.analysis_mode, super::AudioAnalysisMode::Off);
         assert_eq!(session.machine.take_deferred_refresh_ops(), refresh);
         assert!(session.machine.take_deferred_refresh_ops().is_empty());
         session.shutdown();

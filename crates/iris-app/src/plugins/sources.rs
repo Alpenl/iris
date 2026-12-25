@@ -117,6 +117,8 @@ pub struct ActiveStreamMeta {
     pub folder_id: Option<String>,
     pub variants: Vec<StreamVariant>,
     pub active_variant: Option<String>,
+    /// Actual source and entry if a stable parent ticket resolved to a different child.
+    pub resolved_child: Option<(String, String)>,
 }
 
 impl ActiveStreamMeta {
@@ -158,6 +160,7 @@ pub(crate) enum PlaybackOrigin {
     #[default]
     Standalone,
     Selection {
+        visit: Option<Box<super::CatalogEntryTarget>>,
         row: Option<Box<MediaUri>>,
         details: Option<Box<MediaDetails>>,
     },
@@ -172,6 +175,7 @@ pub(crate) enum PlaybackOrigin {
         details: Option<Box<MediaDetails>>,
     },
     Switch {
+        resolved_child: Option<(String, String)>,
         previous: Option<Box<MediaDetails>>,
         captured: iris_core::player::ScopedStart,
     },
@@ -192,6 +196,10 @@ pub struct ResolveIntent {
 }
 
 impl ResolveIntent {
+    pub(super) fn switching(&self) -> bool {
+        matches!(self.origin, PlaybackOrigin::Switch { .. })
+    }
+
     pub fn new(start: Option<PlaybackStart>) -> Self {
         Self {
             start,
@@ -211,6 +219,21 @@ pub struct PendingResolveRequest {
     pub intent: ResolveIntent,
     pub variant: Option<String>,
     pub(super) binding: Option<Arc<Binding>>,
+}
+
+impl PendingResolveRequest {
+    /// Only a stable ticket can supply missing coordinates. A private URL has no
+    /// independently addressable entry, even if its resolver reports variants.
+    pub(super) fn resolved_child(
+        &self,
+        source: Option<&str>,
+        entry: Option<&str>,
+    ) -> Option<(String, String)> {
+        let source = source.unwrap_or(&self.source_id);
+        let entry = entry.unwrap_or(&self.entry_id);
+        (!self.source_id.is_empty() && (source != self.source_id || entry != self.entry_id))
+            .then(|| (source.to_owned(), entry.to_owned()))
+    }
 }
 
 pub(super) enum PendingSourceErrorTarget {
@@ -554,17 +577,6 @@ pub(super) struct StreamPlaybackState {
 }
 
 impl StreamPlaybackState {
-    pub fn current_origin(&self, captured: iris_core::player::ScopedStart) -> PlaybackOrigin {
-        PlaybackOrigin::Switch {
-            previous: self
-                .active_stream_meta
-                .as_ref()
-                .and_then(|m| m.details.clone())
-                .map(Box::new),
-            captured,
-        }
-    }
-
     pub fn current_binding(&self) -> Option<&Arc<Binding>> {
         self.active_binding.as_ref().filter(|b| b.is_live())
     }

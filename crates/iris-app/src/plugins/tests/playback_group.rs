@@ -199,6 +199,26 @@ fn loaded_group() -> (LoopbackMediaServer, AppRig) {
 }
 
 #[test]
+fn playlist_buttons_preview_the_committed_shuffle_round_without_advancing_it() {
+    let (_server, mut rig) = loaded_group();
+    let current = rig.player.uri.as_ref();
+    let plan = rig.ctrl.stream.playlist_shuffle.clone();
+    assert_eq!(plan.order(), &[0, 2, 1]);
+    let unavailable =
+        Some(serde_json::from_value(json!({"unavailable_reason":"missing"})).unwrap());
+    rig.ctrl.stream.playlist[1].details = unavailable;
+    rig.ctrl.stream.playlist_current = Some(0);
+    assert!(!rig.ctrl.can_step_playlist(current, 1, false));
+    assert!(rig.ctrl.can_step_playlist(current, 1, true));
+    rig.ctrl.stream.playlist_current = Some(2);
+    assert!(rig.ctrl.can_step_playlist(current, 1, false));
+    assert!(!rig.ctrl.can_step_playlist(current, 1, true));
+    assert!(!rig.ctrl.can_step_playlist(current, -1, false));
+    assert!(rig.ctrl.can_step_playlist(current, -1, true));
+    assert_eq!(rig.ctrl.stream.playlist_shuffle, plan);
+}
+
+#[test]
 fn playback_group_keeps_occurrences_and_transfers_summary_budget_only_on_loaded() {
     let (_server, mut rig) = loaded_group();
     assert_eq!(rig.ctrl.stream.playlist_current, Some(2));
@@ -361,7 +381,7 @@ fn check_live_cover(rig: &mut AppRig) {
         })
         .unwrap();
     let result = block_on(private_fetch.rx);
-    cache.retain_covers(&Default::default());
+    cache.select_visible_covers(Vec::new());
     let visible = cache.playback_cover(&rig.ctrl, None, 8).unwrap();
     assert!(!cache.finish_cover_fetch(
         Some(&visible),
@@ -471,7 +491,7 @@ fn native_directory_uses_row_identity_for_navigation_and_target_identity_for_que
     use iris_core::catalog::QueueItem;
     use iris_core::media_uri::MediaUri;
 
-    let (_server, mut rig, _, _) = group_visit();
+    let (_server, mut rig, visit, key) = group_visit();
     let mut catalog = catalog_for_visit(&rig);
     for (cursor, expected) in [(None, 4), (Some("cursor02".into()), 5)] {
         let (started, _) = rig.ctrl.browse_source(
@@ -538,6 +558,19 @@ fn native_directory_uses_row_identity_for_navigation_and_target_identity_for_que
         queued.details.as_ref().unwrap().creator.as_deref(),
         Some("Creator")
     );
+    // The same target and resource can share work across surfaces, but the
+    // native page alone cannot keep a closed visit's row authorized.
+    let cache = crate::ThumbnailCache::<Vec<u8>>::default();
+    let artwork = cache
+        .queue_cover(&rig.ctrl, &second.uri, queued, 0)
+        .unwrap();
+    assert_eq!(
+        cache.visit_cover(&rig.ctrl, visit, &key, 0).unwrap().key(),
+        artwork.key()
+    );
+    assert!(rig.ctrl.catalog_visits.close_visit(visit));
+    assert!(rig.ctrl.page_binding().is_some());
+    assert!(cache.visit_cover(&rig.ctrl, visit, &key, 0).is_none());
     assert!(!catalog.push_queue_item(QueueItem::from_catalog_item(&second).unwrap()));
     catalog.save_queue().unwrap();
     let persisted = std::fs::read_to_string(rig.dir.0.join("queue.json")).unwrap();
@@ -717,6 +750,18 @@ fn wasm_queue_add_preserves_scoped_metadata_order_and_revocation_without_persist
     assert_eq!(catalog.queue().len(), 2);
     let first = &catalog.queue().items()[0];
     assert_eq!(first.title, "B");
+    // The command's plain "A" alias only moves the visit's existing "A2".
+    let second = &catalog.queue().items()[1];
+    let (alias, folder) = catalog
+        .queue_visit_metadata(&rig.ctrl, &second.uri)
+        .unwrap();
+    assert_eq!(second.title, "A2");
+    assert_eq!(alias.title, second.title);
+    assert_eq!(folder, Some("disc"));
+    assert_eq!(
+        alias.details.as_ref().unwrap().creator.as_deref(),
+        Some("Creator")
+    );
     let uri = first.uri.clone();
     let (entry, folder) = catalog.queue_visit_metadata(&rig.ctrl, &uri).unwrap();
     assert_eq!(folder, None);
@@ -799,6 +844,16 @@ fn explicit_queue_from_completed_visit_deduplicates_and_keeps_authorized_metadat
         ["A1", "B"]
     );
     assert_eq!(catalog.queue().get(0).unwrap().kind, Kind::Audio);
+    assert!(catalog.move_queue_slot(0, 1));
+    catalog
+        .queue_visit_entry(&rig.ctrl, visit, &key, true, None)
+        .unwrap();
+    assert_eq!(catalog.queue().len(), 2);
+    let first = catalog.queue().get(0).unwrap();
+    let (alias, _) = catalog.queue_visit_metadata(&rig.ctrl, &first.uri).unwrap();
+    assert_eq!(first.title, "A1");
+    assert_eq!(alias.title, first.title);
+    assert!(alias.details.is_none());
     assert!(
         catalog
             .replace_queue_from_visit(&rig.ctrl, visit, revision)
@@ -886,7 +941,7 @@ fn delayed_cover_does_not_replace_another_item_or_a_new_revision_of_the_same_ite
     select_occurrence(&mut rig, 1);
     assert_eq!(rig.player.title.as_deref(), Some("Resolved B"));
     assert!(cache.playback_cover(&rig.ctrl, None, 1).is_none());
-    cache.retain_covers(&Default::default());
+    cache.select_visible_covers(Vec::new());
     select_occurrence(&mut rig, 2);
     assert_eq!(rig.player.title.as_deref(), Some("Resolved A"));
     let details = rig
@@ -946,7 +1001,7 @@ fn delayed_cover_does_not_replace_another_item_or_a_new_revision_of_the_same_ite
         assert!(!rig.ctrl.format_plugin_diagnostics(PLUGIN).contains(secret));
     }
     let bytes = rig.ctrl.host().host_bytes_used();
-    cache.retain_covers(&Default::default());
+    cache.select_visible_covers(Vec::new());
     assert!(weak.upgrade().is_none());
     assert!(
         rig.ctrl.host().host_bytes_used() + iris_plugin_host::REMOTE_THUMB_LEASE_BYTES <= bytes
@@ -972,7 +1027,9 @@ fn attached_sibling(rig: &AppRig) -> AppRig {
         settings: Default::default(),
         active_source: super::ActiveSource::Local,
     };
-    let _ = sibling.ctrl.activate_plugin(PLUGIN);
+    let _ = sibling
+        .ctrl
+        .activate_plugin(PLUGIN, &sibling.player, &sibling.store);
     wait_until("second window attached to the same installation", || {
         sibling.poll(Instant::now());
         sibling
@@ -1157,4 +1214,96 @@ fn playback_group_stops_on_last_page_failure_or_stagnation_without_committing() 
         assert!(!rig.ctrl.has_pending_resolve());
         assert!(rig.ctrl.stream.opening.is_none());
     }
+}
+
+#[test]
+fn visit_thumbnail_resolves_without_a_native_page_and_rechecks_the_live_row_on_completion() {
+    use futures::executor::block_on;
+
+    let server = LoopbackMediaServer::start(b"media-fixture".to_vec());
+    let first = page(
+        json!([
+            {"kind":"audio","id":"row-1","name":"A1","playback_id":"song-A",
+             "thumbnail":{"url":format!("{}/thumbnail",server.url),"origin_grant":"999999992"}},
+            {"kind":"audio","id":"row-2","name":"A2","playback_id":"song-A","details":{
+                "cover":{"url":format!("{}/cover",server.url),"origin_grant":"999999992"},
+                "cover_revision":"v1"
+            }}
+        ]),
+        Some("cursor02"),
+    );
+    let (mut rig, id) = first_page(&server, &first, &[]);
+    assert!(rig.ctrl.page_binding().is_none());
+    let visit = rig.ctrl.catalog_visits.visit(id).unwrap();
+    let key = visit.entries[0].key.clone();
+    let alias = visit.entries[1].key.clone();
+    let mut cache = crate::ThumbnailCache::<Vec<u8>>::default();
+    let now = Instant::now();
+    let thumb = cache.visit_cover(&rig.ctrl, id, &key, 1).unwrap();
+    let cover = cache.visit_cover(&rig.ctrl, id, &alias, 1).unwrap();
+    assert_ne!(thumb.key(), cover.key());
+    assert!(!thumb.key().1.contains("http"));
+    let decode = |bytes: &[u8], reserve: &mut dyn FnMut(u64) -> bool| {
+        reserve(160 * 160 * 4).then(|| bytes.to_vec())
+    };
+    let fetch = cache
+        .begin_cover_fetch(&rig.ctrl, thumb, now, decode)
+        .unwrap();
+    let current = cache.visit_cover(&rig.ctrl, id, &key, 1).unwrap();
+    assert!(cache.finish_cover_fetch(
+        Some(&current),
+        &fetch.binding,
+        fetch.key,
+        block_on(fetch.rx),
+        now
+    ));
+    assert_eq!(cache.cached_cover(&current).unwrap(), b"media-fixture");
+    assert!(cache.cached_cover(&cover).is_none());
+
+    let fetch = cache
+        .begin_cover_fetch(&rig.ctrl, cover, now, decode)
+        .unwrap();
+    let result = block_on(fetch.rx);
+    let row = &mut rig.ctrl.catalog_visits.visit_mut(id).unwrap().entries[1].entry;
+    row.details.as_mut().unwrap().cover_revision = Some("v2".into());
+    let changed = cache.visit_cover(&rig.ctrl, id, &alias, 1).unwrap();
+    assert_ne!(changed.key(), fetch.key.thumb_key());
+    assert!(!cache.finish_cover_fetch(Some(&changed), &fetch.binding, fetch.key, result, now));
+    assert!(cache.cached_cover(&changed).is_none());
+
+    rig.authorize_loopback_origin(PLUGIN, "auth_org");
+    assert!(cache.visit_cover(&rig.ctrl, id, &key, 1).is_none());
+    assert!(cache.visit_cover(&rig.ctrl, id, &alias, 1).is_none());
+}
+
+#[test]
+fn dense_grid_selects_distinct_covers_in_priority_order_within_the_shared_lru() {
+    use crate::plugins::thumbnails::MAX_CACHED_REMOTE_THUMBS;
+
+    let (_server, rig) = loaded_group();
+    let mut cache = crate::ThumbnailCache::<usize>::default();
+    let grid = iris_api::GridMetrics::compute(1200., 72., 4., 7, 0);
+    assert!(grid.materialized_slots as usize > MAX_CACHED_REMOTE_THUMBS);
+    let rows: Vec<_> = (0..grid.materialized_slots)
+        .map(|i| {
+            let mut row = rig.ctrl.playlist()[2].clone();
+            row.details.as_mut().unwrap().cover_revision = Some(format!("poster-{i}"));
+            row
+        })
+        .collect();
+    let current = cache.playback_cover(&rig.ctrl, None, 0).unwrap();
+    let playing = current.key().clone();
+    let mut requests = vec![
+        current,
+        cache.playback_cover(&rig.ctrl, Some(2), 0).unwrap(),
+    ];
+    let uri = rig.player.uri.as_ref().unwrap();
+    requests.extend(
+        rows.iter()
+            .map(|row| cache.queue_cover(&rig.ctrl, uri, row, 0).unwrap()),
+    );
+    let selected = cache.select_visible_covers(requests);
+    assert_eq!(selected.len(), MAX_CACHED_REMOTE_THUMBS);
+    assert_eq!(selected[0].key(), &playing);
+    assert_ne!(selected[1].key(), &playing);
 }

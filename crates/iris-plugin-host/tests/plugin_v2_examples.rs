@@ -894,6 +894,7 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
                     None,
                     repeated.playback_id(),
                     Some("quiet".into()),
+                    false,
                 )
                 .unwrap();
             let mut playback = None;

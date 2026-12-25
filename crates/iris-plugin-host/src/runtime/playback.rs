@@ -2,6 +2,7 @@ use super::{Control, StandbyGate};
 use crate::{
     actor::Status,
     instance::DetachedBlob,
+    scope::GenerationExt,
     stream::prepare::{GuestFactory, Playback, Preparation},
 };
 use iris_api::v2::{Capability, ErrorCode, Generation, Id, stream::StreamSpec};
@@ -10,7 +11,8 @@ use std::{collections::BTreeMap, sync::Arc};
 
 pub(crate) struct PlaybackPermit {
     preparation: Preparation,
-    media: HttpCancel,
+    preparing_media: HttpCancel,
+    relay_media: HttpCancel,
     standby_gate: Arc<StandbyGate>,
 }
 impl Control {
@@ -20,6 +22,7 @@ impl Control {
         &self,
         window: Id,
         generation: Generation,
+        next_media: bool,
     ) -> Result<PlaybackPermit, ErrorCode> {
         self.live()?;
         if let Some(actor) = &self.actor {
@@ -45,6 +48,14 @@ impl Control {
             io: self.setup.resources.io.clone(),
             wake: self.setup.wake.clone(),
         });
+        let (generation, relay_media) = if next_media {
+            (
+                generation.next_media()?,
+                state.next_media.get_or_init(HttpCancel::default),
+            )
+        } else {
+            (generation, &state.media)
+        };
         Ok(PlaybackPermit {
             preparation: Preparation {
                 network: self.network.clone(),
@@ -53,7 +64,8 @@ impl Control {
                 guest,
                 io: Some(self.setup.resources.io.clone()),
             },
-            media: state.media.clone(),
+            preparing_media: state.media.clone(),
+            relay_media: relay_media.clone(),
             standby_gate: self.standby_gate.clone(),
         })
     }
@@ -68,10 +80,13 @@ impl PlaybackPermit {
         cancel: &HttpCancel,
     ) -> Result<Playback, ErrorCode> {
         let _admission = self.standby_gate.try_begin_admission()?;
-        let preparing = self.media.child().map_err(|_| ErrorCode::Cancelled)?;
+        let preparing = self
+            .preparing_media
+            .child()
+            .map_err(|_| ErrorCode::Cancelled)?;
         cancel.link(&preparing).map_err(|_| ErrorCode::Cancelled)?;
         let playback = self.preparation.prepare(spec, blobs, &preparing)?;
-        self.media
+        self.relay_media
             .link(playback.relay.session().cancellation())
             .map_err(|_| ErrorCode::Cancelled)?;
         if preparing.is_cancelled() {

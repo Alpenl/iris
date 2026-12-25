@@ -605,7 +605,10 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
     // 插队: a non-empty queue cuts in on an unrelated source item, is consumed as it
     // plays, then playback returns to the source item after the one it cut in on.
     assert_eq!(rig.catalog.queue().len(), 1);
-    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&p1_uri), 1));
+    assert!(
+        rig.catalog
+            .can_step_media(&rig.plugins, Some(&p1_uri), 1, false)
+    );
     let next = |rig: &mut CatalogRig, cur: &MediaUri| {
         rig.catalog.step(
             &mut rig.plugins,
@@ -635,7 +638,10 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
     );
     assert_eq!(view.upcoming_range().len(), 1);
     assert!(!view.number_grid());
-    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&u2), 1));
+    assert!(
+        rig.catalog
+            .can_step_media(&rig.plugins, Some(&u2), 1, false)
+    );
     match next(&mut rig, &u2) {
         StepAction::OpenCatalogItem(CatalogItem { uri, .. }) => assert_eq!(uri, p2_uri),
         other => panic!("expected hand-back to the source after p1, got {other:?}"),
@@ -892,7 +898,10 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         source_id: "feed".into(),
         entry_id: "ep2".into(),
     };
-    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&ep2_uri), -1));
+    assert!(
+        rig.catalog
+            .can_step_media(&rig.plugins, Some(&ep2_uri), -1, false)
+    );
     assert!(matches!(
         rig.catalog.step(
             &mut rig.plugins,
@@ -942,9 +951,12 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         source_id: "feed".into(),
         entry_id: "ep9".into(),
     };
-    assert!(!rig.plugins.can_step_playlist(Some(&solo_uri), 1));
+    assert!(!rig.plugins.can_step_playlist(Some(&solo_uri), 1, false));
     // Unrelated browser rows do not enable Next on a one-item source.
-    assert!(!rig.catalog.can_step_media(&rig.plugins, Some(&solo_uri), 1));
+    assert!(
+        !rig.catalog
+            .can_step_media(&rig.plugins, Some(&solo_uri), 1, false)
+    );
     for shuffle in [false, true] {
         assert!(matches!(
             rig.catalog.step(
@@ -1579,7 +1591,10 @@ fn catalog_step_follows_play_source_after_browsing_elsewhere() {
 
     // Browsing folder B while a1 plays must not change what plays next.
     open_dir(&mut rig, &b, &a1);
-    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&a1), 1));
+    assert!(
+        rig.catalog
+            .can_step_media(&rig.plugins, Some(&a1), 1, false)
+    );
     assert!(matches!(step(&mut rig, &a1, false), StepAction::OpenCatalogItem(it) if it.uri == a2));
     assert!(matches!(step(&mut rig, &a3, false), StepAction::EndOfList));
     assert!(matches!(step(&mut rig, &a3, true), StepAction::OpenCatalogItem(it) if it.uri == a1));
@@ -1696,19 +1711,28 @@ fn inserted_queue_previous_steps_through_played_items_and_returns_to_anchor() {
         other => panic!("expected q1, got {other:?}"),
     }
     assert_eq!(rig.catalog.queue_return_anchor(), Some(&s1));
-    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&q1), -1));
+    assert!(
+        rig.catalog
+            .can_step_media(&rig.plugins, Some(&q1), -1, false)
+    );
 
     match step_dir(&mut rig, &q1, 1) {
         StepAction::OpenMediaUri { uri, .. } => assert_eq!(uri, q2),
         other => panic!("expected q2, got {other:?}"),
     }
-    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&q2), -1));
+    assert!(
+        rig.catalog
+            .can_step_media(&rig.plugins, Some(&q2), -1, false)
+    );
 
     match step_dir(&mut rig, &q2, 1) {
         StepAction::OpenMediaUri { uri, .. } => assert_eq!(uri, q3),
         other => panic!("expected q3, got {other:?}"),
     }
-    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&q3), -1));
+    assert!(
+        rig.catalog
+            .can_step_media(&rig.plugins, Some(&q3), -1, false)
+    );
     assert_eq!(rig.catalog.queue_played().len(), 2);
 
     // Step Previous cleanly back through played queue items: q3 -> q2 -> q1 -> s1 (anchor).
@@ -2060,16 +2084,23 @@ fn capture_sort_source_switch_bookmark_local_browse_close_and_queue_return_guard
     assert_eq!(rig.catalog.queue_return_anchor(), Some(&solo_uri));
     // Solo local folder + single-item cut-in queue: no next item after `q_item`!
     assert!(
-        !rig.catalog.can_step_media(&rig.plugins, Some(&q_item), 1),
+        !rig.catalog
+            .can_step_media(&rig.plugins, Some(&q_item), 1, false),
         "single-item cut-in queue from single-item source must report can_step_media(1) == false"
     );
     // Stepping back to the anchor is still possible.
-    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&q_item), -1));
+    assert!(
+        rig.catalog
+            .can_step_media(&rig.plugins, Some(&q_item), -1, false)
+    );
     // Emptying queue via `remove_queue_at` clears `queue_return` and `queue_played`.
     assert!(rig.catalog.remove_queue_at(0).is_some());
     assert!(rig.catalog.queue_return_anchor().is_none());
     assert!(rig.catalog.queue_played().is_empty());
-    assert!(!rig.catalog.can_step_media(&rig.plugins, Some(&solo_uri), 1));
+    assert!(
+        !rig.catalog
+            .can_step_media(&rig.plugins, Some(&solo_uri), 1, false)
+    );
 
     // Emptying queue via `remove_queue_uri` also clears `queue_return` and `queue_played`.
     let scan = library::scan_local_or_share(&media_dir);
@@ -2088,7 +2119,10 @@ fn capture_sort_source_switch_bookmark_local_browse_close_and_queue_return_guard
             .push_queue_item(QueueItem::new(q_item.clone(), "CutIn", Kind::Video,))
     );
     rig.catalog.begin_queue_cut_in(&rig.plugins, &u1);
-    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&q_item), 1));
+    assert!(
+        rig.catalog
+            .can_step_media(&rig.plugins, Some(&q_item), 1, false)
+    );
     assert!(rig.catalog.remove_queue_uri(&q_item));
     assert!(rig.catalog.queue_return_anchor().is_none());
     assert!(rig.catalog.queue_played().is_empty());

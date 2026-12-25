@@ -264,7 +264,7 @@ impl<S: SessionPort> AppModel<S> {
                 // Plugin was just enabled (or is still initializing / dormant); wake dormant plugins
                 // and defer navigation until ready so `reconcile_plugin_presets` opens it cleanly.
                 if self.is_plugin_dormant(&src_pid) {
-                    let _ = self.plugins.activate_plugin(&src_pid);
+                    let _ = self.activate_window_plugin(&src_pid);
                 }
                 self.workbench.pending_startup_open_source = Some((src_pid, src_id));
             } else {
@@ -624,7 +624,7 @@ impl<S: SessionPort> AppModel<S> {
                 });
             } else if still_loading {
                 if self.is_plugin_dormant(&src_pid) {
-                    let _ = self.plugins.activate_plugin(&src_pid);
+                    let _ = self.activate_window_plugin(&src_pid);
                 }
             } else {
                 self.workbench.pending_startup_open_source = None;
@@ -650,7 +650,7 @@ impl<S: SessionPort> AppModel<S> {
                 }
                 if self.plugins.is_plugin_attaching_or_loading(owner_pid) {
                     if self.is_plugin_dormant(owner_pid) {
-                        let _ = self.plugins.activate_plugin(owner_pid);
+                        let _ = self.activate_window_plugin(owner_pid);
                     }
                     return None;
                 }
@@ -669,7 +669,7 @@ impl<S: SessionPort> AppModel<S> {
                 return self.switch_preset("default", window_size, now);
             }
             if self.find_preset(&active_id).is_none() && self.is_plugin_dormant(owner_pid) {
-                let _ = self.plugins.activate_plugin(owner_pid);
+                let _ = self.activate_window_plugin(owner_pid);
             }
         }
         None

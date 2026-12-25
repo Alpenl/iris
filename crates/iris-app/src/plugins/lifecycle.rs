@@ -618,6 +618,28 @@ impl PluginController {
         });
     }
 
+    /// The same intent travels from lazy activation to the actual resolver. Its
+    /// cancellation, timeout or reply also ends duplicate suppression.
+    pub(crate) fn resolving_visit_entry(
+        &self,
+        target: &super::CatalogEntryTarget,
+        start: Option<iris_api::v2::source::PlaybackStart>,
+    ) -> bool {
+        let same = |intent: &super::ResolveIntent| {
+            intent.start == start
+                && matches!(&intent.origin,
+                super::PlaybackOrigin::Selection { visit: Some(v), .. } if v.as_ref() == target)
+        };
+        self.browse
+            .pending_resolve
+            .as_ref()
+            .is_some_and(|p| same(&p.intent))
+            || self.pending_intents.iter().any(|p| {
+                matches!(&p.kind,
+                PendingIntentKind::ResolveEntry { intent, .. } if same(intent))
+            })
+    }
+
     pub(super) fn has_pending_resolve_intent(&self) -> bool {
         self.pending_intents.iter().any(|intent| {
             matches!(
@@ -680,7 +702,7 @@ impl PluginController {
             let report = self.window.send_preset_activated(plugin_id);
             self.apply_poll_report_ref(&mut ctx, report, now)
         } else {
-            let _ = self.window.activate_plugin(plugin_id);
+            let _ = self.activate_plugin(plugin_id, ctx.player, ctx.store);
             self.deferred_preset_activation = Some(plugin_id.to_owned());
             PluginBatchOutcome::default()
         }

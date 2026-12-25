@@ -261,9 +261,9 @@ impl PlayerMachine {
             }
             SessionEvent::Audio(v) => {
                 if self.state.audio != *v {
-                    self.state.audio_parameters = Default::default();
+                    self.reset_audio_track();
+                    self.state.audio.clone_from(v);
                 }
-                self.state.audio.clone_from(v);
                 if self.state.tracks.is_empty() {
                     if let MediaSourceState::Loaded { dirty, .. } = &mut self.source {
                         dirty.tracks = true;

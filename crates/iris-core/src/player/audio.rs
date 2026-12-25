@@ -104,10 +104,16 @@ pub(super) struct AnalysisFilter {
     format: &'static str,
 }
 
-impl AnalysisFilter {
-    fn select(mode: AudioAnalysisMode, params: &AudioParameters, observer: u64) -> Option<Self> {
-        let channels = params.channel_count.filter(|n| (1..=8).contains(n))?;
-        let format = match params.format.as_deref()? {
+impl AudioParameters {
+    /// A spectrum view cannot consume levels alone. Check each visible view
+    /// before selecting the window's highest requested mode.
+    pub fn supports_analysis(&self, mode: AudioAnalysisMode) -> bool {
+        self.analysis_input(mode).is_some()
+    }
+
+    fn analysis_input(&self, mode: AudioAnalysisMode) -> Option<(u8, &'static str)> {
+        let channels = self.channel_count.filter(|n| (1..=8).contains(n))?;
+        let format = match self.format.as_deref()? {
             "floatp" => "fltp",
             "float" => "flt",
             "doublep" => "dblp",
@@ -118,16 +124,28 @@ impl AnalysisFilter {
             "s32" => "s32",
             _ => return None,
         };
-        let spectrum = mode == AudioAnalysisMode::Spectrum
-            && params.sample_rate.is_some_and(|rate| rate >= 12000)
-            && matches!(
-                (channels, params.channels.as_deref()),
-                (1, Some("mono")) | (2, Some("stereo"))
-            );
-        (mode != AudioAnalysisMode::Off).then_some(Self {
+        let supported = match mode {
+            AudioAnalysisMode::Off => false,
+            AudioAnalysisMode::Levels => true,
+            AudioAnalysisMode::Spectrum => {
+                self.sample_rate.is_some_and(|rate| rate >= 12000)
+                    && matches!(
+                        (channels, self.channels.as_deref()),
+                        (1, Some("mono")) | (2, Some("stereo"))
+                    )
+            }
+        };
+        supported.then_some((channels, format))
+    }
+}
+
+impl AnalysisFilter {
+    fn select(mode: AudioAnalysisMode, params: &AudioParameters, observer: u64) -> Option<Self> {
+        let (channels, format) = params.analysis_input(mode)?;
+        Some(Self {
             observer,
             channels,
-            spectrum,
+            spectrum: mode == AudioAnalysisMode::Spectrum,
             format,
         })
     }
@@ -402,15 +420,19 @@ mod tests {
             assert!(chain.contains("acrossover"));
             assert_eq!(filter_chain(preset, None), preset.mpv_af());
         }
-        params.channel_count = Some(6);
-        params.channels = Some("5.1".into());
-        assert!(
-            !AnalysisFilter::select(mode, &params, OBSERVER_BASE)
-                .unwrap()
-                .spectrum
-        );
+        for (channels, layout, rate) in [(2, "stereo", 8000), (6, "5.1", 48000)] {
+            params.channel_count = Some(channels);
+            params.channels = Some(layout.into());
+            params.sample_rate = Some(rate);
+            assert!(!params.supports_analysis(mode));
+            assert!(AnalysisFilter::select(mode, &params, OBSERVER_BASE).is_none());
+            assert!(params.supports_analysis(AudioAnalysisMode::Levels));
+            assert!(
+                AnalysisFilter::select(AudioAnalysisMode::Levels, &params, OBSERVER_BASE).is_some()
+            );
+        }
         params.format = Some("spdif-ac3".into());
-        assert!(AnalysisFilter::select(mode, &params, OBSERVER_BASE).is_none());
+        assert!(!params.supports_analysis(AudioAnalysisMode::Levels));
     }
 
     #[test]

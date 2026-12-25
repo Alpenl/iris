@@ -16,6 +16,57 @@ use super::{
 };
 
 #[test]
+fn activation_after_a_paused_seek_seeds_the_confirmed_position() {
+    let mut rig = AppRig::new("late-reader");
+    let pid = "demo.late-reader";
+    let opened = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetSources {
+            sources: vec![SourceDescriptor {
+                id: "confirmed".into(),
+                name: "Confirmed".into(),
+                ..SourceDescriptor::default()
+            }],
+        }],
+    })
+    .unwrap();
+    let wat = build_routed_wat(&[(b"5.291667", &opened)], r#"{"ok":[]}"#);
+    let zip = package_zip(
+        pid,
+        &[Capability::ReadState, Capability::MediaSource],
+        &[],
+        &[],
+        None,
+        &wat,
+    );
+    rig.install_zip_dormant(pid, &zip);
+    rig.player.state.paused = true;
+    rig.player.state.time_pos = 0.291667;
+    rig.ctrl.broadcast_state_changed(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        Instant::now(),
+    );
+    rig.player.state.time_pos = 5.291667;
+    rig.ctrl.notify_seek_advanced();
+    assert!(!rig.ctrl.is_ready(pid));
+    rig.ctrl
+        .activate_plugin(pid, &rig.player, &rig.store)
+        .unwrap();
+    wait_until("WindowOpened includes the new paused position", || {
+        rig.poll(Instant::now());
+        rig.ctrl
+            .media_sources()
+            .iter()
+            .any(|(id, _, s)| *id == pid && s.id == "confirmed")
+    });
+}
+
+#[test]
 fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_siblings() {
     let init_sources = serde_json::to_string(&Reply::Ok {
         ok: vec![HostCommand::SetSources {
@@ -1363,7 +1414,9 @@ fn thumbnail_cache_refetches_when_cached_binding_dies_and_fences_stale_fetch() {
         true,
         Instant::now(),
     );
-    let _ = rig.ctrl.activate_plugin("demo.thumb");
+    let _ = rig
+        .ctrl
+        .activate_plugin("demo.thumb", &rig.player, &rig.store);
     wait_until("thumb plugin re-activated with fresh binding", || {
         let _ = rig.poll(Instant::now());
         // The hub can become ready just after poll. Widget lookups also
@@ -1550,7 +1603,8 @@ fn dormant_source_summaries_surface_in_browsable_sources_browse_locations_and_wa
             );
             ctrl.list().iter().any(|p| p.id == "demo.dav_dormant")
         });
-        ctrl.activate_plugin("demo.dav_dormant").unwrap();
+        ctrl.activate_plugin("demo.dav_dormant", &player, &store)
+            .unwrap();
         wait_until("live sources and summaries persisted", || {
             let _ = ctrl.poll(
                 PluginContext {

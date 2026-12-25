@@ -24,15 +24,15 @@ use super::window_manager::WindowManager;
 impl WindowShell {
     /// Cancels in-flight remote/plugin media loads without interrupting directory browsing.
     pub(super) fn cancel_media_loads(&mut self) {
+        self.clear_media_load_ui();
+        let _ = self.app.cancel_in_flight_media_loads();
+    }
+
+    pub(super) fn clear_media_load_ui(&mut self) {
         self.photo_transfer.cancel_current();
         self.photos.cancel();
-        if self.plugins().has_pending_resolve() {
-            self.plugin_ui.resolve_timeout = None;
-        }
-        if self.catalog().has_remote_load() {
-            self.catalog_ui.remote_load = None;
-        }
-        let _ = self.app.cancel_in_flight_media_loads();
+        self.plugin_ui.resolve_timeout = None;
+        self.catalog_ui.remote_load = None;
     }
 
     pub(in crate::ui) fn clear_search_on_navigation(&mut self) {

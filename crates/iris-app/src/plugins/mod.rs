@@ -38,10 +38,10 @@ use iris_plugin_host::{
 
 pub use crate::i18n::error_code_label;
 pub use catalog_visits::{
-    CatalogEntryKey, CatalogGridWindow, CatalogHistorySnapshot, CatalogPaginationError,
-    CatalogVisit, CatalogVisitEntry, CatalogVisitManager, InFlightPlayEntry,
-    MAX_STALE_REQUERY_PAGES, NewCatalogVisit, PLAY_ENTRY_IN_FLIGHT_TTL, PageApplyOutcome,
-    PlayEntryGate, StaleCursorRecoveryAction, VisitPaginationState,
+    CatalogEntryKey, CatalogEntryTarget, CatalogGridWindow, CatalogHistorySnapshot,
+    CatalogPaginationError, CatalogVisit, CatalogVisitEntry, CatalogVisitManager,
+    MAX_STALE_REQUERY_PAGES, NewCatalogVisit, PageApplyOutcome, StaleCursorRecoveryAction,
+    VisitPaginationState,
 };
 pub use commands::{PluginPlaylistStep, ResolveEntryParams, SourceBrowseParams};
 pub use consent::REVIEW_EXPIRY;

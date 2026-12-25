@@ -730,14 +730,12 @@ impl WindowShell {
             }
             PluginSideEffect::MediaLoadCancelled => {
                 self.plugin_ui.resolve_timeout = None;
-                self.app.catalog_visits_mut().cancel_in_flight_play();
                 flags.dirty = true;
             }
             PluginSideEffect::MediaOpenSucceeded => {
                 self.plugin_ui.resolve_timeout = None;
                 self.plugin_ui.reset_marker_page();
                 self.catalog_ui.remote_load = None;
-                self.app.catalog_visits_mut().cancel_in_flight_play();
                 self.overlays.close_menus();
                 self.active_mut().image.reset();
                 self.on_media_opened_ui(cx);
@@ -746,7 +744,6 @@ impl WindowShell {
             PluginSideEffect::MediaOpenFailed { .. } => {
                 self.plugin_ui.resolve_timeout = None;
                 self.catalog_ui.remote_load = None;
-                self.app.catalog_visits_mut().cancel_in_flight_play();
                 self.overlays.close_menus();
                 self.video_preview.clear_hover();
                 self.on_media_open_failed_ui(cx);

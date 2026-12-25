@@ -20,6 +20,7 @@ use super::{
     hub::{Binding, Catalog, Client, Notice, PluginInfo, PluginStatus},
     package::ValidatedWorkbenchBundle,
     requests::BrowseTarget,
+    scope::GenerationExt,
     subtitle_transfer::{
         BeginSubtitleTranslationParams, SubtitlePluginIdentity, SubtitleTransferGrant,
     },
@@ -245,13 +246,7 @@ impl WindowSession {
             self.enhance.reset_for_media(self.generation());
             return Ok(());
         }
-        let old = self.generation();
-        let next_media = old.media.0.checked_add(1).ok_or(ErrorCode::QuotaExceeded)?;
-        let next = Generation {
-            media: Id(next_media),
-            seek: Id(0),
-            context: old.context,
-        };
+        let next = self.generation().next_media()?;
         if let Some(transfers) = self.client.subtitle_transfers() {
             transfers.on_media_changed(self.subtitle_session_id, next.media);
         }
@@ -578,8 +573,10 @@ impl WindowSession {
         folder: Option<String>,
         entry: &str,
         variant: Option<String>,
+        next_media: bool,
     ) -> Result<Id, ErrorCode> {
-        self.client.resolve(plugin, source, folder, entry, variant)
+        self.client
+            .resolve(plugin, source, folder, entry, variant, next_media)
     }
 
     pub fn resolve_url(&self, plugin: &str, url: &str) -> Result<Id, ErrorCode> {
@@ -969,6 +966,11 @@ impl WindowSession {
             .set_media_trigger(plugin, installation, digest, kind)
     }
 
+    /// Refresh the window's snapshot without sending an event to already active plugins.
+    pub fn update_snapshot(&self, snapshot: PlaybackSnapshot) -> Result<(), ErrorCode> {
+        self.client.update_snapshot(snapshot)
+    }
+
     pub fn broadcast(&self, event: &HostEvent<serde_json::Value>) -> PollReport {
         let mut report = PollReport::default();
         if let HostEvent::MediaOpened { snapshot, .. } | HostEvent::StateChanged { snapshot, .. } =
@@ -976,7 +978,7 @@ impl WindowSession {
         {
             report
                 .notices
-                .extend(Self::sent(None, self.client.update_snapshot(snapshot.clone())).notices);
+                .extend(Self::sent(None, self.update_snapshot(snapshot.clone())).notices);
         }
         for info in &self.catalog.plugins {
             if let HostEvent::MediaOpened { snapshot, .. } = event
@@ -1025,7 +1027,6 @@ impl WindowSession {
             self.clear_active_stream_for_plugin(id);
         }
         let result = self
-            .client
             .update_snapshot(snapshot)
             .and_then(|_| self.client.set_enabled(id, enabled));
         Self::sent(Some(id), result)
@@ -1055,8 +1056,7 @@ impl WindowSession {
         let disabled: BTreeSet<String> = disabled.iter().cloned().collect();
         Self::sent(
             None,
-            self.client
-                .update_snapshot(snapshot)
+            self.update_snapshot(snapshot)
                 .and_then(|_| self.client.reload_with_disabled(disabled)),
         )
     }

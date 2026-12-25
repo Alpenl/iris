@@ -563,16 +563,14 @@ impl PluginController {
             }
             ActionKind::SwitchVariant { variant_id } => {
                 if self
-                    .stream
-                    .active_stream_meta
-                    .as_ref()
+                    .switchable_stream(ctx.player)
                     .is_some_and(|meta| meta.plugin_id.as_deref() == Some(pid.as_str()))
                 {
                     out.effects
                         .push(PluginSideEffect::SwitchVariant { variant_id });
                 } else {
                     log::warn!(
-                        "rejecting SwitchVariant from `{pid}`: active stream belongs to another source"
+                        "rejecting SwitchVariant from `{pid}`: no switchable stream from this source"
                     );
                 }
             }
@@ -850,6 +848,22 @@ impl PluginController {
         let Some((uri, private)) = resolve_playback_ticket_target(&ticket.target, &request) else {
             return out;
         };
+        if let super::PlaybackOrigin::Switch { resolved_child, .. } = &request.intent.origin
+            && *resolved_child
+                != request
+                    .resolved_child(playback.source_id.as_deref(), playback.entry_id.as_deref())
+        {
+            // A variant is allowed to fall back to another quality, never another item.
+            out.effects.push(PluginSideEffect::MediaLoadCancelled);
+            out.push_toast(
+                self.locale.pick(
+                    "版本对应的媒体已变更，无法切换",
+                    "The selected version belongs to a different media item",
+                ),
+                true,
+            );
+            return out;
+        }
         let (start_position_secs, chapters, heat, skip) = match timeline {
             Some(meta) => (
                 meta.start_position_secs,
@@ -893,6 +907,21 @@ impl PluginController {
                 })
                 .collect();
         }
+        let switching = request.intent.switching();
+        let generation = if switching {
+            // mpv's loadfile replace retires the old transport in begin_load.
+            // An async stop immediately beforehand can instead stop the new file.
+            let (advanced, outcome) = self.advance_media_epoch(ctx.player);
+            out.merge(outcome);
+            if !advanced {
+                out.domain.playback_changed |= self.release_scoped_player(ctx.player);
+                out.effects.push(PluginSideEffect::MediaLoadCancelled);
+                return out;
+            }
+            self.window.generation()
+        } else {
+            generation
+        };
         let admitted_meta = AdmittedStreamMeta {
             binding: binding.clone(),
             generation,
@@ -918,6 +947,9 @@ impl PluginController {
                 player.open_scoped(scoped, uri, settings, approved)
             });
         out.domain.playback_changed = true;
+        if switching && !matches!(admitted, Ok(Ok(()))) {
+            self.release_scoped_player(ctx.player);
+        }
         match admitted {
             Ok(Ok(())) => {
                 ctx.player.set_private_identity(private);
@@ -1029,6 +1061,16 @@ impl PluginController {
             );
         }
         self.apply_admitted_playback(*opening);
+        if item.is_none()
+            && let Some(meta) = self.active_stream_meta()
+            && let Some(index) = meta.reported_variant_index()
+        {
+            report.osd_messages.push(format!(
+                "{} · {}",
+                self.locale.pick("清晰度", "Quality"),
+                meta.variants[index].label
+            ));
+        }
         item
     }
 
@@ -1053,6 +1095,9 @@ impl PluginController {
         use super::PlaybackOrigin;
         let pid = &binding.installed.plugin_id;
         let stream = &mut self.stream;
+        let resolved_child =
+            request.resolved_child(playback_source_id.as_deref(), playback_entry_id.as_deref());
+        let switching = request.intent.switching();
         let mut fallback = None;
         let start = request
             .intent
@@ -1138,13 +1183,7 @@ impl PluginController {
                 }
             }
         }
-        let details = if playback_entry_id
-            .as_deref()
-            .is_none_or(|id| id == request.entry_id)
-            && playback_source_id
-                .as_deref()
-                .is_none_or(|id| id == request.source_id)
-        {
+        let details = if resolved_child.is_none() || switching {
             merge_media_details(details, fallback)
         } else {
             details
@@ -1170,6 +1209,7 @@ impl PluginController {
                 entry_id: Some(entry_id),
                 folder_id,
                 active_variant: resolved_variant,
+                resolved_child,
             }),
             _ if !stream_variants.is_empty()
                 || playback_source_id.is_some()
@@ -1183,6 +1223,7 @@ impl PluginController {
                     entry_id: playback_entry_id,
                     folder_id: None,
                     active_variant: resolved_variant,
+                    resolved_child,
                 })
             }
             _ => None,
@@ -1433,7 +1474,9 @@ fn resolve_playback_ticket_target(
             source,
             entry,
             variant,
-        } if *source == pending.source_id
+            next_media,
+        } if *next_media == pending.intent.switching()
+            && *source == pending.source_id
             && *entry == pending.entry_id
             && *variant == pending.variant =>
         {
@@ -1888,6 +1931,7 @@ mod start_tests {
             paused: true,
         };
         let change = PlaybackOrigin::Switch {
+            resolved_child: None,
             previous: None,
             captured,
         };

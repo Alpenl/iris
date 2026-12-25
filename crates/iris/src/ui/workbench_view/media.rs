@@ -7,24 +7,27 @@ use gpui::{
     UniformListScrollHandle, div, prelude::FluentBuilder, px, relative, uniform_list,
 };
 use iris_api::{ViewNode, v2::Id};
-use iris_core::player::AudioAnalysisMode as Mode;
+use iris_core::player::{AudioAnalysisMode as Mode, AudioParameters, PlaybackState};
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
 };
 
 type Surface = Option<String>;
+type MediaIdentity = (Id, Id, Option<u64>, u64);
 
 #[derive(Default)]
 struct Reader {
     scroll: UniformListScrollHandle,
     key: Option<u64>,
     anchor: Option<usize>,
+    expanded: Option<usize>,
     manual: bool,
     hide_translation: bool,
     visible: bool,
     text: bool,
-    analysis: Mode,
+    levels: bool,
+    spectrum: bool,
 }
 
 impl Reader {
@@ -32,6 +35,7 @@ impl Reader {
         if self.key != Some(key) {
             self.key = Some(key);
             self.scroll = UniformListScrollHandle::new();
+            self.expanded = None;
             self.hide_translation = false;
             self.manual = false;
             self.anchor = None;
@@ -54,7 +58,7 @@ impl Reader {
 
 #[derive(Default)]
 pub(super) struct Surfaces {
-    identity: Option<(Id, Id, Option<i64>, u64)>,
+    identity: Option<MediaIdentity>,
     views: BTreeMap<Surface, Reader>,
     authorized: Mode,
     running: Mode,
@@ -62,20 +66,70 @@ pub(super) struct Surfaces {
 }
 
 impl Surfaces {
-    fn demand(&self, playing: bool) -> Mode {
-        if !playing {
-            return Mode::Off;
-        }
+    fn text_visible(&self) -> bool {
         self.views
             .values()
-            .filter(|v| v.visible && v.analysis <= self.authorized)
-            .map(|v| v.analysis)
-            .max()
-            .unwrap_or_default()
+            .any(|v| v.visible && v.text && v.expanded.is_none())
+    }
+
+    fn sync_identity(&mut self, identity: Option<MediaIdentity>) {
+        if self.identity != identity {
+            self.identity = identity;
+            self.views.clear();
+            self.authorized = Mode::Off;
+            self.wake = None;
+        }
+    }
+
+    fn demand(&self, playing: bool, params: &AudioParameters) -> Mode {
+        if !playing || self.authorized == Mode::Off {
+            return Mode::Off;
+        }
+        if self.authorized == Mode::Spectrum
+            && self.views.values().any(|v| v.visible && v.spectrum)
+            && params.supports_analysis(Mode::Spectrum)
+        {
+            Mode::Spectrum
+        } else if self.views.values().any(|v| v.visible && v.levels)
+            && params.supports_analysis(Mode::Levels)
+        {
+            Mode::Levels
+        } else {
+            Mode::Off
+        }
+    }
+}
+
+impl super::WorkbenchUiState {
+    pub(in crate::ui) fn position_changed(&self, previous: f64, st: &PlaybackState) -> bool {
+        // A paused seek can deliver its final position in a later batch. No
+        // boundary timer runs then, and the visible reader may be in an auxiliary.
+        previous.floor() != st.time_pos.floor()
+            || ((st.paused || st.buffering || st.ended)
+                && previous != st.time_pos
+                && self.media.borrow().text_visible())
     }
 }
 
 impl WindowShell {
+    fn media_identity(&self) -> Option<MediaIdentity> {
+        let wb = self.app.active_custom_workbench()?;
+        let playback = self.playback_view().state();
+        // A confirmed numeric aid enables the controls. Bind grants to the
+        // selection itself, because a single event batch may switch 1 → 2 → 1.
+        let track = playback
+            .audio
+            .parse::<i64>()
+            .ok()
+            .map(|_| playback.audio_track_revision);
+        Some((
+            wb.workbench_instance_id,
+            self.plugins().generation().media,
+            track,
+            self.app.privacy_epoch(),
+        ))
+    }
+
     pub(in crate::ui) fn begin_media_view(
         model: &Entity<Self>,
         surface: Surface,
@@ -88,24 +142,7 @@ impl WindowShell {
         if wb.is_none() && state.identity.is_none() && state.running == Mode::Off {
             return;
         }
-        let playback = shell.playback_view().state();
-        // Use the same confirmed aid as SessionEvent::Audio. The selected row in
-        // track-list can change before aid is committed, including on initial load.
-        let track = playback.audio.parse::<i64>().ok();
-        let identity = wb.map(|w| {
-            (
-                w.workbench_instance_id,
-                shell.plugins().generation().media,
-                track,
-                shell.app.privacy_epoch(),
-            )
-        });
-        if state.identity != identity {
-            state.identity = identity;
-            state.views.clear();
-            state.authorized = Mode::Off;
-            state.wake = None;
-        }
+        state.sync_identity(shell.media_identity());
         if let Some(wb) = wb {
             state
                 .views
@@ -113,7 +150,8 @@ impl WindowShell {
             let reader = state.views.entry(surface).or_default();
             reader.visible = visible;
             reader.text = false;
-            reader.analysis = Mode::Off;
+            reader.levels = false;
+            reader.spectrum = false;
         }
         drop(state);
         let weak = model.downgrade();
@@ -145,11 +183,12 @@ impl WindowShell {
             && !st.paused
             && !st.ended
             && !st.buffering;
-        let state = self.workbench_ui.media.get_mut();
-        let mode = state.demand(playing);
+        let mut state = self.workbench_ui.media.borrow_mut();
+        state.sync_identity(self.media_identity());
+        let mode = state.demand(playing, &st.audio_parameters);
         let mut wake = (mode != Mode::Off).then_some(Duration::from_millis(80));
         if playing
-            && state.views.values().any(|v| v.visible && v.text)
+            && state.text_visible()
             && let Some(next) = self
                 .app
                 .plugins()
@@ -208,7 +247,6 @@ pub(super) fn render(
     let Some(identity) = state.identity else {
         return div().into_any_element();
     };
-    let grant = state.authorized;
     let reader = state.views.entry(surface.clone()).or_default();
     if matches!(node, ViewNode::TimedText { .. }) {
         reader.text = true;
@@ -225,6 +263,7 @@ pub(super) fn render(
         let track_node = format!("{id}:{key}");
         reader.sync_text(key, frame.anchor());
         let manual = reader.manual;
+        let expanded = reader.expanded;
         let show_translation = frame.translated && !reader.hide_translation;
         let scroll = reader.scroll.clone();
         drop(state);
@@ -307,6 +346,58 @@ pub(super) fn render(
             };
             head = head.child(button);
         }
+        if let Some(index) = expanded
+            && let Some(row) = frame.rows.get(index)
+        {
+            let back = host_button(
+                model,
+                theme,
+                rctx.element_id("segments-back", &track_node),
+                loc.pick("返回列表", "Back to list"),
+                true,
+                move |shell, _, cx| {
+                    if let Some(reader) = shell.workbench_ui.media.get_mut().views.get_mut(&surface)
+                        && reader.key == Some(key)
+                    {
+                        reader.expanded = None;
+                        shell.notify_ui(cx);
+                    }
+                },
+            );
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            let back = back
+                .relative()
+                .child(probe(shell, "segments-back".into(), "back"));
+            let mut text = row.text.clone();
+            if show_translation && let Some(translation) = &row.translation {
+                text.push_str("\n\n");
+                text.push_str(translation);
+            }
+            let segment_id = format!("{track_node}:{index}");
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .overflow_hidden()
+                .child(head.child(back))
+                .child(
+                    div()
+                        .id(rctx.element_id("segment-scroll", &segment_id))
+                        .flex_1()
+                        .min_h(px(0.))
+                        .w_full()
+                        .overflow_y_scroll()
+                        .child(crate::ui::plugin_ui::rich_text::plain_text(
+                            rctx.element_id("segment-text", &segment_id),
+                            text,
+                            theme,
+                            loc,
+                        )),
+                )
+                .into_any_element();
+        }
         if manual {
             let surface = surface.clone();
             head = head.child(host_button(
@@ -325,6 +416,7 @@ pub(super) fn render(
                 },
             ));
         }
+        let read_surface = surface.clone();
         let rows = frame.rows.len();
         let weak = model.downgrade();
         let list = uniform_list(
@@ -350,7 +442,8 @@ pub(super) fn render(
                             .id(("segment", index))
                             .h(px(56.))
                             .px_2()
-                            .w_full()
+                            .min_w(px(0.))
+                            .flex_1()
                             .flex()
                             .flex_col()
                             .justify_center()
@@ -427,7 +520,41 @@ pub(super) fn render(
                                 .on_click(move |_, _, cx| click(cx))
                                 .on_a11y_action(AccessibleAction::Click, move |_, _, cx| seek(cx));
                         }
-                        Some(container)
+                        // Keep reading and seeking as sibling targets. Only the
+                        // expanded segment incurs the cost of a full text layout.
+                        let surface = read_surface.clone();
+                        let read = host_button(
+                            &model,
+                            theme,
+                            ("read-segment", index),
+                            loc.pick("全文", "Read"),
+                            true,
+                            move |shell, _, cx| {
+                                if let Some(reader) =
+                                    shell.workbench_ui.media.get_mut().views.get_mut(&surface)
+                                    && reader.key == Some(key)
+                                {
+                                    reader.expanded = Some(index);
+                                    shell.notify_ui(cx);
+                                }
+                            },
+                        );
+                        #[cfg(any(debug_assertions, feature = "devtools"))]
+                        let read = if index < 8 && !read_only {
+                            read.relative()
+                                .child(probe(shell, format!("read-{index}"), "read"))
+                        } else {
+                            read
+                        };
+                        Some(
+                            div()
+                                .h(px(56.))
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .child(container)
+                                .child(read.flex_none()),
+                        )
                     })
                     .collect()
             },
@@ -466,12 +593,25 @@ pub(super) fn render(
     };
     let spectrum = matches!(node, ViewNode::AudioSpectrum { .. });
     let mode = if spectrum {
+        reader.spectrum = true;
         Mode::Spectrum
     } else {
+        reader.levels = true;
         Mode::Levels
     };
-    if grant >= mode {
-        reader.analysis = reader.analysis.max(mode);
+    if !shell
+        .playback_view()
+        .state()
+        .audio_parameters
+        .supports_analysis(mode)
+    {
+        return div()
+            .text_color(theme.text_muted)
+            .child(loc.pick(
+                "此音轨暂不支持该分析",
+                "Analysis unavailable for this track",
+            ))
+            .into_any_element();
     }
     let authorized = state.authorized >= mode;
     let enabled = state.running >= mode;
@@ -505,6 +645,7 @@ pub(super) fn render(
             move |shell, _, cx| {
                 if shell.has_active_modal()
                     || shell.settings().privacy_mode
+                    || shell.media_identity() != Some(identity)
                     || !shell
                         .app
                         .active_custom_workbench()
@@ -670,11 +811,13 @@ mod tests {
         main.sync_text(9, Some(0));
         notes.sync_text(9, Some(0));
         notes.manual = true;
+        notes.expanded = Some(8);
         notes.hide_translation = true;
         main.sync_text(9, Some(27));
         notes.sync_text(9, Some(27));
         assert_eq!((main.anchor, notes.anchor), (Some(27), Some(0)));
         assert!(!main.hide_translation);
+        assert_eq!((main.expanded, notes.expanded), (None, Some(8)));
         notes.resume_follow();
         notes.sync_text(9, None);
         assert!(notes.anchor.is_none());
@@ -683,9 +826,82 @@ mod tests {
         assert!(notes.hide_translation);
         notes.manual = true;
         notes.sync_text(10, Some(1));
-        assert!(!notes.manual && !notes.hide_translation);
+        assert!(!notes.manual && !notes.hide_translation && notes.expanded.is_none());
         assert_eq!(notes.anchor, Some(1));
         assert_eq!(main.anchor, Some(27));
+    }
+
+    #[test]
+    fn paused_video_position_after_seek_repaints_visible_readers_in_the_same_second() {
+        let mut ui = super::super::WorkbenchUiState::default();
+        let mut st = PlaybackState {
+            time_pos: 4.8,
+            paused: true,
+            ..Default::default()
+        };
+        assert!(!ui.position_changed(4.2, &st));
+        for surface in [None, Some("aux".into())] {
+            ui.media
+                .get_mut()
+                .views
+                .entry(surface.clone())
+                .or_default()
+                .text = true;
+            assert!(!ui.position_changed(4.2, &st));
+            ui.media.get_mut().views.get_mut(&surface).unwrap().visible = true;
+            assert!(!ui.position_changed(4.8, &st));
+            assert!(ui.position_changed(4.2, &st));
+            st.paused = false;
+            assert!(!ui.position_changed(4.2, &st));
+            assert!(ui.position_changed(3.8, &st));
+            st.paused = true;
+            ui.media.get_mut().views.clear();
+        }
+    }
+
+    fn stereo() -> AudioParameters {
+        AudioParameters {
+            format: Some("s16".into()),
+            sample_rate: Some(48000),
+            channels: Some("stereo".into()),
+            channel_count: Some(2),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn new_selection_revokes_grants_even_when_the_final_aid_is_unchanged() {
+        let mut s = Surfaces::default();
+        let identity = |revision| Some((Id(12), Id(3), Some(revision), 0));
+        s.sync_identity(identity(1));
+        s.authorized = Mode::Spectrum;
+        let reader = s.views.entry(None).or_default();
+        reader.visible = true;
+        reader.spectrum = true;
+        s.sync_identity(identity(1));
+        assert_eq!(s.demand(true, &stereo()), Mode::Spectrum);
+        s.sync_identity(identity(3));
+        assert_eq!(s.authorized, Mode::Off);
+        assert!(s.views.is_empty());
+        assert_eq!(s.demand(true, &stereo()), Mode::Off);
+    }
+
+    #[test]
+    fn unsupported_spectrum_only_samples_when_levels_are_also_visible() {
+        let mut s = Surfaces {
+            authorized: Mode::Spectrum,
+            ..Default::default()
+        };
+        let mut params = stereo();
+        params.sample_rate = Some(8000);
+        let reader = s.views.entry(None).or_default();
+        reader.spectrum = true;
+        reader.visible = true;
+        assert_eq!(s.demand(true, &params), Mode::Off);
+        s.views.get_mut(&None).unwrap().levels = true;
+        assert_eq!(s.demand(true, &params), Mode::Levels);
+        params.format = None;
+        assert_eq!(s.demand(true, &params), Mode::Off);
     }
 
     #[test]
@@ -695,7 +911,7 @@ mod tests {
             None,
             Reader {
                 visible: true,
-                analysis: Mode::Levels,
+                levels: true,
                 ..Default::default()
             },
         );
@@ -703,17 +919,21 @@ mod tests {
             Some("aux".into()),
             Reader {
                 visible: true,
-                analysis: Mode::Spectrum,
+                spectrum: true,
                 ..Default::default()
             },
         );
-        assert_eq!(s.demand(true), Mode::Off);
+        let mut params = stereo();
+        assert_eq!(s.demand(true, &params), Mode::Off);
         s.authorized = Mode::Spectrum;
-        assert_eq!(s.demand(true), Mode::Spectrum);
+        assert_eq!(s.demand(true, &params), Mode::Spectrum);
+        params.sample_rate = Some(8000);
+        assert_eq!(s.demand(true, &params), Mode::Levels);
+        params.sample_rate = Some(48000);
         s.views.get_mut(&Some("aux".into())).unwrap().visible = false;
-        assert_eq!(s.demand(true), Mode::Levels);
-        assert_eq!(s.demand(false), Mode::Off);
+        assert_eq!(s.demand(true, &params), Mode::Levels);
+        assert_eq!(s.demand(false, &params), Mode::Off);
         s.authorized = Mode::Off;
-        assert_eq!(s.demand(true), Mode::Off);
+        assert_eq!(s.demand(true, &params), Mode::Off);
     }
 }

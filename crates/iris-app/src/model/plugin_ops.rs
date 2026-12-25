@@ -132,7 +132,12 @@ impl<S: SessionPort> AppModel<S> {
         if self.plugins.window().has_dynamic_components(plugin_id) {
             return self.set_component_native(plugin_id, true);
         }
-        self.plugins.activate_plugin(plugin_id)
+        self.activate_window_plugin(plugin_id)
+    }
+
+    pub(super) fn activate_window_plugin(&self, plugin_id: &str) -> Result<(), ErrorCode> {
+        self.plugins
+            .activate_plugin(plugin_id, self.playback.session(), self.catalog.store())
     }
 
     /// Releases this window's active UI dependency on `plugin_id`.
@@ -420,7 +425,6 @@ impl<S: SessionPort> AppModel<S> {
                 (Some(generation), np)
             }
             PluginSideEffect::MediaLoadCancelled => {
-                self.plugins.catalog_visits.cancel_in_flight_play();
                 let _ = self.playback.cancel_in_flight_load(true);
                 (None, None)
             }
@@ -432,7 +436,6 @@ impl<S: SessionPort> AppModel<S> {
             }
             PluginSideEffect::MediaOpenFailed { .. } => {
                 self.catalog.cancel_remote_load();
-                self.plugins.catalog_visits.cancel_in_flight_play();
                 self.playback.commit_media_open_generation();
                 let np = self.playback.on_media_open_failed(now);
                 (None, np)
@@ -446,7 +449,6 @@ impl<S: SessionPort> AppModel<S> {
                 if let Some(wb) = self.custom_workbench.as_mut() {
                     wb.cancel_interactions(DialCancelReason::MediaChanged);
                 }
-                self.plugins.catalog_visits.cancel_in_flight_play();
                 (None, None)
             }
             _ => (None, None),
@@ -464,35 +466,29 @@ impl<S: SessionPort> AppModel<S> {
         out
     }
 
+    /// Validate and deduplicate before preempting another media load.
     pub fn resolve_visit_entry(
         &mut self,
-        visit: u64,
-        key: &crate::plugins::CatalogEntryKey,
-        now: Instant,
-    ) -> PluginBatchOutcome {
-        self.resolve_visit_entry_with_start(visit, key, None, now)
-    }
-
-    pub fn resolve_visit_entry_with_start(
-        &mut self,
-        visit: u64,
-        key: &crate::plugins::CatalogEntryKey,
+        target: &crate::plugins::CatalogEntryTarget,
         start: Option<iris_api::v2::source::PlaybackStart>,
         now: Instant,
-    ) -> PluginBatchOutcome {
-        let Some(v) = self.plugins.catalog_visits.visit(visit) else {
-            return PluginBatchOutcome::default();
-        };
-        let Some(row) = v.find_entry(key).filter(|r| r.entry.is_playable()) else {
-            return PluginBatchOutcome::default();
-        };
+    ) -> Option<PluginBatchOutcome> {
+        let key = &target.key;
+        let v = self.plugins.catalog_visits.visit(target.visit_id)?;
+        if v.page_generation() != target.page_generation
+            || v.error().is_some()
+            || self.plugins.resolving_visit_entry(target, start)
+        {
+            return None;
+        }
+        let row = v.find_entry(key).filter(|r| r.entry.is_playable())?;
         let pid = v.plugin_id.clone();
         if !self
             .plugins
             .plugin_identity(&pid)
             .is_some_and(|(installation, _)| installation == key.provider_installation_id)
         {
-            return PluginBatchOutcome::default();
+            return None;
         }
         let folder = v.folder_id.clone();
         let item = row.entry.as_playlist_entry(&key.source_id);
@@ -502,11 +498,13 @@ impl<S: SessionPort> AppModel<S> {
             start,
             entry_variants: item.variants,
             origin: crate::plugins::PlaybackOrigin::Selection {
+                visit: Some(Box::new(target.clone())),
                 row: key.distinct_row(&pid, &entry_id),
                 details: item.details.map(Box::new),
             },
         };
-        self.run_plugin_outcome(|ctrl, mut ctx| {
+        self.cancel_in_flight_media_loads();
+        Some(self.run_plugin_outcome(|ctrl, mut ctx| {
             ctrl.resolve_in_folder_with_intent(
                 &mut ctx,
                 crate::plugins::ResolveEntryParams {
@@ -520,7 +518,7 @@ impl<S: SessionPort> AppModel<S> {
                 intent,
                 now,
             )
-        })
+        }))
     }
 
     pub fn open_plugin_item(
@@ -600,11 +598,21 @@ impl<S: SessionPort> AppModel<S> {
         })
     }
 
+    pub fn switchable_stream(&self) -> Option<&crate::plugins::ActiveStreamMeta> {
+        if self.has_media_load_pending() {
+            return None;
+        }
+        self.plugins.switchable_stream(self.playback.session())
+    }
+
     pub fn switch_stream_variant(
         &mut self,
         variant_id: &str,
         now: Instant,
     ) -> Option<PluginBatchOutcome> {
+        if self.has_media_load_pending() {
+            return None;
+        }
         let mut out =
             self.with_plugin_ctx(|ctrl, ctx| ctrl.switch_stream_variant(ctx, variant_id, now))?;
         self.reconcile_plugin_outcome(&mut out);

@@ -1091,6 +1091,7 @@ fn plugin_modal_async_submit_debounces_and_clears_on_error_or_cancel() {
 fn stream_meta_playlist_search_scoped_guards_and_consent_isolation_contracts() {
     // 1. ActiveStreamMeta source/plugin matching
     let meta = ActiveStreamMeta {
+        resolved_child: None,
         folder_id: None,
         details: None,
         plugin_id: Some("plugin.demo".into()),
@@ -1461,6 +1462,67 @@ fn install_plugin_with_grants(
                 .iter()
                 .any(|p| p.id == plugin_id && p.status == PluginStatus::Ready)
     });
+}
+
+#[test]
+fn pending_directory_play_suppresses_only_the_same_row_and_start() {
+    use crate::plugins::PluginSideEffect;
+    use iris_api::v2::source::PlaybackStart::{Beginning, Resume};
+    let dir = TempAppDir::new("slow-source");
+    let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+    let pid = "demo.slow-source";
+    // Acknowledge requests without completing them, as a remote resolver would.
+    let wat = build_simple_routed_wat(&[], r#"{"ok":[]}"#);
+    let zip = package_model_plugin_zip(pid, &[Capability::MediaSource], &[], None, &wat);
+    install_plugin_with_grants(
+        &mut app,
+        &dir,
+        pid,
+        &zip,
+        BTreeSet::from([Capability::MediaSource]),
+    );
+    let installation = app.plugins().plugin_identity(pid).unwrap().0.to_owned();
+    let visits = app.catalog_visits_mut();
+    let visit_id = visits.open_visit(crate::NewCatalogVisit {
+        plugin_id: pid.into(),
+        provider_installation_id: installation.clone(),
+        source_id: "course".into(),
+        ..Default::default()
+    });
+    let page = visits.visit(visit_id).unwrap().page_generation();
+    let row = serde_json::from_str(r#"{"id":"lesson","name":"Lesson","kind":"video"}"#).unwrap();
+    visits.apply_page(visit_id, page, None, vec![row], None);
+    let target = crate::CatalogEntryTarget {
+        visit_id,
+        page_generation: visits.visit(visit_id).unwrap().page_generation(),
+        key: crate::CatalogEntryKey::new(installation, "course", "lesson"),
+    };
+    let now = Instant::now();
+    let mut submit = |start| {
+        app.resolve_visit_entry(&target, Some(start), now)
+            .map(|out| {
+                out.effects
+                    .into_iter()
+                    .find_map(|effect| match effect {
+                        PluginSideEffect::ScheduleResolveTimeout { request_id, .. } => {
+                            Some(request_id)
+                        }
+                        _ => None,
+                    })
+                    .expect("one pending resolver")
+            })
+    };
+    let first = submit(Resume).unwrap();
+    assert_eq!(submit(Resume), None);
+    let replacement = submit(Beginning).unwrap();
+    assert_ne!(first, replacement);
+    assert_eq!(submit(Beginning), None);
+    app.cancel_in_flight_media_loads();
+    assert!(!app.plugins().has_pending_resolve());
+    assert!(
+        app.resolve_visit_entry(&target, Some(Beginning), now)
+            .is_some()
+    );
 }
 
 #[test]
@@ -4170,8 +4232,8 @@ fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
 }
 
 #[test]
-fn app_model_syncs_last_non_loop_on_eof_stashes_workbench_exits_and_cancels_in_flight_play() {
-    use crate::plugins::{CatalogEntryKey, PluginSideEffect, WorkbenchEnterOutcome};
+fn app_model_syncs_last_non_loop_on_eof_and_stashes_workbench_exits() {
+    use crate::plugins::WorkbenchEnterOutcome;
     use iris_core::backup::BackupSelection;
 
     let dir = TempAppDir::new("app-model-regressions");
@@ -4208,44 +4270,7 @@ fn app_model_syncs_last_non_loop_on_eof_stashes_workbench_exits_and_cancels_in_f
     assert_eq!(app.toggle_single_loop().0, OnEof::Loop);
     assert_eq!(app.toggle_single_loop().0, OnEof::Shuffle);
 
-    // 2. `catalog_visits.in_flight_play` is cancelled across local/remote cancels and plugin failures.
-    let key = CatalogEntryKey::new("inst-1", "src-1", "ep-1");
-    assert!(matches!(
-        app.catalog_visits_mut()
-            .begin_play_entry("demo.plug", key.clone(), now),
-        crate::plugins::PlayEntryGate::Submit { .. }
-    ));
-    app.cancel_in_flight_media_loads();
-    assert!(app.catalog_visits().in_flight_play().is_none());
-
-    assert!(matches!(
-        app.catalog_visits_mut()
-            .begin_play_entry("demo.plug", key.clone(), now),
-        crate::plugins::PlayEntryGate::Submit { .. }
-    ));
-    app.cancel_remote_media_load();
-    assert!(app.catalog_visits().in_flight_play().is_none());
-
-    assert!(matches!(
-        app.catalog_visits_mut()
-            .begin_play_entry("demo.plug", key.clone(), now),
-        crate::plugins::PlayEntryGate::Submit { .. }
-    ));
-    let _ = app.apply_plugin_media_side_effect(&PluginSideEffect::MediaLoadCancelled, now);
-    assert!(app.catalog_visits().in_flight_play().is_none());
-
-    assert!(matches!(
-        app.catalog_visits_mut()
-            .begin_play_entry("demo.plug", key, now),
-        crate::plugins::PlayEntryGate::Submit { .. }
-    ));
-    let _ = app.apply_plugin_media_side_effect(
-        &PluginSideEffect::MediaOpenFailed { show_toast: false },
-        now,
-    );
-    assert!(app.catalog_visits().in_flight_play().is_none());
-
-    // 3. Internal custom workbench exit (e.g. `reset_appearance`) stashes `WorkbenchExitOutcome`
+    // 2. Internal custom workbench exit (e.g. `reset_appearance`) stashes `WorkbenchExitOutcome`
     //    so `reconcile_custom_workbench()` delivers `closed_auxiliary` and `restore_normal_size`,
     //    and uninstalling prunes `approved_custom_workbenches`.
     let wb_zip = wave3::make_workbench_zip(

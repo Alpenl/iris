@@ -802,6 +802,7 @@ fn stream_meta_cleanup_clears_matching_plugin_or_source_and_variants_popover() {
     use iris_app::ActiveStreamMeta;
 
     let sample_meta = || ActiveStreamMeta {
+        resolved_child: None,
         folder_id: None,
         details: None,
         plugin_id: Some("plugin.demo".into()),

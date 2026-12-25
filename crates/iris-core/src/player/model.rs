@@ -429,6 +429,8 @@ pub struct PlaybackState {
     pub current_sub_text: Option<String>,
     pub ended: bool,
     pub audio: String,
+    /// Changes on every confirmed track switch, even when a batch ends on the same aid.
+    pub audio_track_revision: u64,
     pub audio_parameters: super::AudioParameters,
     pub audio_delay: f64,
     pub rotation: i64,
@@ -477,6 +479,7 @@ impl Default for PlaybackState {
             current_sub_text: None,
             ended: false,
             audio: String::new(),
+            audio_track_revision: 0,
             audio_parameters: Default::default(),
             audio_delay: 0.,
             rotation: 0,

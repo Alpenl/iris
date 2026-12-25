@@ -4,6 +4,10 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+- Keep playback on the original item if a quality switch resolves to another episode. Show the actual quality after loading and honor shuffle order when enabling previous and next.
+- Fix cross-row queue clicks, repeated play requests, mismatched queue details, and missing artwork in standalone workbench directories.
+- Save the confirmed position when opening notes after a paused seek. Read full timed text and translations, refresh same-second highlights, and stop stale or unsupported audio analysis.
+
 ## [v0.0.61] — 2026-12-25
 
 - Keep the window size and position restored by the system when leaving fullscreen with a double-click or Escape (#361).

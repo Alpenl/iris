@@ -24,16 +24,17 @@ mod playback_group;
 pub(crate) use playback_group::{PendingPlaybackGroup, PlaybackGroup};
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Instant;
 
 use super::sources::{SOURCE_TIMEOUT, build_browse_target};
 use super::{PendingIntentKind, PluginBatchOutcome, PluginController, PluginSideEffect};
 use iris_api::GridMetrics;
 use iris_api::v2::source::SourceEntry;
 use iris_api::v2::{ErrorCode, Id};
-use iris_plugin_host::{AcceptedPage, SourceError};
+use iris_plugin_host::{AcceptedPage, Binding, SourceError};
 
-use crate::state_util::{NavigationHistory, SingleFlightSlot};
+use crate::state_util::NavigationHistory;
 
 /// Strict upper bound on automatic pages fetched during stale-cursor recovery
 /// (1 initial page + 1 follow-up page) before prompting the user with "继续加载".
@@ -41,10 +42,6 @@ pub const MAX_STALE_REQUERY_PAGES: u8 = 2;
 
 /// Maximum number of concurrent catalog visits retained per window.
 pub const MAX_CATALOG_VISITS_PER_WINDOW: usize = 32;
-
-/// Upper bound before an uncompleted `play_entry` guard expires so a lost load callback
-/// never wedges clicks permanently.
-pub const PLAY_ENTRY_IN_FLIGHT_TTL: Duration = Duration::from_secs(30);
 
 /// Strict 3-part provenance key for every remote catalog entry.
 /// Identical `entry_id` values across distinct installations or sources NEVER collide.
@@ -154,22 +151,12 @@ pub enum StaleCursorRecoveryAction {
     Complete,
 }
 
-/// Single-flight gate outcome for `play_entry` clicks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlayEntryGate {
-    /// First in-flight submission for this entry; caller may initiate playback.
-    Submit { generation: u64 },
-    /// Rapid duplicate click on an already in-flight entry; suppress duplicate submit.
-    SuppressedDuplicate,
-}
-
-/// In-flight `play_entry` guard entry.
+/// A particular row of a particular directory page. Two rows may play the same media.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InFlightPlayEntry {
-    pub plugin_id: String,
+pub struct CatalogEntryTarget {
+    pub visit_id: u64,
+    pub page_generation: u64,
     pub key: CatalogEntryKey,
-    pub generation: u64,
-    pub submitted_at: Instant,
 }
 
 /// Read-only Back/Forward navigation snapshot.
@@ -225,7 +212,7 @@ pub struct CatalogVisit {
     pub entries: Vec<CatalogVisitEntry>,
     pub(crate) provider_digest: Option<[u8; 32]>,
     pub(crate) page_leases: Vec<iris_plugin_host::SourcePageLease>,
-    revision: Option<String>,
+    pub(super) revision: Option<String>,
     view: Option<Id>,
     pending: Option<VisitRequest>,
     pagination: VisitPaginationState,
@@ -234,6 +221,20 @@ pub struct CatalogVisit {
 }
 
 impl CatalogVisit {
+    pub(super) fn binding<'a>(&self, plugins: &'a PluginController) -> Option<&'a Arc<Binding>> {
+        self.page_leases.first()?;
+        plugins
+            .list()
+            .iter()
+            .find(|p| p.id == self.plugin_id && p.enabled)?
+            .binding
+            .as_ref()
+            .filter(|b| {
+                b.installed.installation_id == self.provider_installation_id
+                    && Some(b.installed.digest) == self.provider_digest
+            })
+    }
+
     // SourceBrowse carries ordering through the same filter map as browsing.
     fn browse_target(&self) -> Result<iris_plugin_host::BrowseTarget, ErrorCode> {
         let mut filters = self.filter.clone();
@@ -393,7 +394,7 @@ impl CatalogVisit {
 }
 
 /// Window-local manager for multi-tab catalog visits, bounded stale-cursor
-/// recovery, single-flight `play_entry` deduplication, and side-effect-free
+/// recovery and side-effect-free
 /// Back/Forward navigation history.
 #[derive(Clone, Debug, Default)]
 pub struct CatalogVisitManager {
@@ -403,7 +404,6 @@ pub struct CatalogVisitManager {
     tab_order: Vec<u64>,
     active_visit_id: Option<u64>,
     history: NavigationHistory<CatalogHistorySnapshot>,
-    in_flight_play: SingleFlightSlot<InFlightPlayEntry>,
 }
 
 impl CatalogVisitManager {
@@ -742,53 +742,6 @@ impl CatalogVisitManager {
         }
     }
 
-    /// Single-flight gate for `play_entry`: rapid double-clicks targeting the same
-    /// entry while a playback submit is still active (and unexpired) are suppressed so
-    /// playback is submitted AT MOST ONCE.
-    pub fn begin_play_entry(
-        &mut self,
-        plugin_id: impl Into<String>,
-        key: CatalogEntryKey,
-        now: Instant,
-    ) -> PlayEntryGate {
-        if self.in_flight_play.active().is_some_and(|active| {
-            now.saturating_duration_since(active.submitted_at) >= PLAY_ENTRY_IN_FLIGHT_TTL
-        }) {
-            self.in_flight_play.clear_active();
-        }
-        if self
-            .in_flight_play
-            .active()
-            .is_some_and(|active| active.key == key)
-        {
-            return PlayEntryGate::SuppressedDuplicate;
-        }
-        let plugin_id = plugin_id.into();
-        let generation = self
-            .in_flight_play
-            .start_with(|generation| InFlightPlayEntry {
-                plugin_id,
-                key,
-                generation,
-                submitted_at: now,
-            });
-        PlayEntryGate::Submit { generation }
-    }
-
-    /// Completes an in-flight `play_entry` submission (only if `generation` matches).
-    pub fn finish_play_entry(&mut self, generation: u64) {
-        let _ = self.in_flight_play.finish_if(generation, |_| true);
-    }
-
-    /// Cancels any in-flight `play_entry` guard (e.g. on media change, load failure, or cancel).
-    pub fn cancel_in_flight_play(&mut self) {
-        self.in_flight_play.clear_active();
-    }
-
-    pub fn in_flight_play(&self) -> Option<&InFlightPlayEntry> {
-        self.in_flight_play.active()
-    }
-
     /// Records a pure navigation transition onto the history stack, clearing any
     /// forward stack. Stores ONLY presentation/visit restoration state (zero side effects).
     pub fn navigate_to(&mut self, next: CatalogHistorySnapshot) {
@@ -832,8 +785,7 @@ impl CatalogVisitManager {
         self.history.can_go_forward()
     }
 
-    /// Clears all visits, history, and in-flight play guards owned by `plugin_id`
-    /// without disturbing unrelated plugins' in-flight play guards.
+    /// Clears visits and history owned by `plugin_id`.
     pub fn clear_for_plugin(&mut self, plugin_id: &str) {
         let doomed: Vec<u64> = self
             .visits
@@ -844,9 +796,6 @@ impl CatalogVisitManager {
         for id in doomed {
             self.close_visit(id);
         }
-        let _ = self
-            .in_flight_play
-            .clear_if(|active| active.plugin_id == plugin_id);
     }
 
     fn apply_snapshot_to_visit(&mut self, visit_id: u64, snap: &CatalogHistorySnapshot) {
@@ -1671,52 +1620,9 @@ mod tests {
     }
 
     #[test]
-    fn rapid_double_click_play_entry_is_single_flight_ttl_bounded_plugin_isolated_and_history_safe()
-    {
+    fn history_restores_directory_and_selection() {
         let mut mgr = CatalogVisitManager::new();
-        let now = Instant::now();
-        let vid = mgr.open_visit(NewCatalogVisit {
-            tab_label: "Movies".into(),
-            provider_installation_id: "inst-1".into(),
-            plugin_id: "vendor.src".into(),
-            source_id: "movies".into(),
-            ..Default::default()
-        });
         let key = CatalogEntryKey::new("inst-1", "movies", "ep-1");
-
-        // Rapid double-click submits playback AT MOST ONCE.
-        let first = mgr.begin_play_entry("vendor.src", key.clone(), now);
-        let play_gen = match first {
-            PlayEntryGate::Submit { generation } => generation,
-            PlayEntryGate::SuppressedDuplicate => panic!("first click must submit"),
-        };
-        assert_eq!(
-            mgr.begin_play_entry("vendor.src", key.clone(), now),
-            PlayEntryGate::SuppressedDuplicate
-        );
-        // Closing plugin A's visit and clearing unrelated plugin B must NOT clear plugin A's in-flight play!
-        assert!(mgr.close_visit(vid));
-        mgr.clear_for_plugin("unrelated.plugin");
-        assert!(mgr.in_flight_play().is_some());
-        // Clearing plugin A DOES clear plugin A's in-flight play.
-        mgr.clear_for_plugin("vendor.src");
-        assert!(mgr.in_flight_play().is_none());
-
-        // Re-submit and verify TTL expiration clears an abandoned guard.
-        let second = mgr.begin_play_entry("vendor.src", key.clone(), now);
-        let play_gen2 = match second {
-            PlayEntryGate::Submit { generation } => generation,
-            PlayEntryGate::SuppressedDuplicate => panic!("must submit after clear"),
-        };
-        assert_ne!(play_gen2, play_gen);
-        assert!(matches!(
-            mgr.begin_play_entry("vendor.src", key.clone(), now + PLAY_ENTRY_IN_FLIGHT_TTL),
-            PlayEntryGate::Submit { .. }
-        ));
-        mgr.finish_play_entry(play_gen2);
-        mgr.cancel_in_flight_play();
-
-        // Back / Forward history restores visit/page snapshots ONLY, with zero in-flight play triggered.
         let vid2 = mgr.open_visit(NewCatalogVisit {
             tab_label: "Movies".into(),
             provider_installation_id: "inst-1".into(),
@@ -1742,9 +1648,7 @@ mod tests {
         mgr.navigate_to(detail_snap.clone());
         assert!(mgr.can_go_back());
         assert_eq!(mgr.navigate_back(), Some(catalog_snap));
-        assert!(mgr.in_flight_play().is_none());
         assert!(mgr.can_go_forward());
         assert_eq!(mgr.navigate_forward(), Some(detail_snap));
-        assert!(mgr.in_flight_play().is_none());
     }
 }

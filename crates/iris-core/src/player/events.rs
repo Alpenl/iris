@@ -70,12 +70,6 @@ impl Session {
             );
         }
 
-        if let SessionEvent::Audio(track) = event
-            && *track != self.state().audio
-        {
-            // A new audio track needs a new authorization, even if its format is identical.
-            self.set_audio_analysis_mode(super::AudioAnalysisMode::Off);
-        }
         if let SessionEvent::SourceRotation(v) = event {
             self.visual.source_rotation = v.rem_euclid(360) as u16;
         }
@@ -100,7 +94,12 @@ impl Session {
             has_any_plugin_tracks: self.enhancements.tracks.has_any_tracks(),
             has_timeline_owner: self.enhancements.timeline_owner.is_some(),
         };
+        let previous_track = self.state().audio_track_revision;
         let (ops, reattach) = self.machine.reduce_event(event, enh_view);
+        if self.state().audio_track_revision != previous_track {
+            // Refresh below must never inherit authorization from a previous selection.
+            self.analysis_mode = super::AudioAnalysisMode::Off;
+        }
 
         if let SessionEvent::Hardware(v) = event
             && let Some(prev_hwdec) = prev_hwdec
@@ -443,6 +442,10 @@ impl Session {
     }
 
     fn resync_after_overflow(&mut self) {
+        // Lost events may include a round-trip to another track. The current
+        // aid alone cannot prove continuity of the user's grant.
+        self.machine.reset_audio_track();
+        self.set_audio_analysis_mode(super::AudioAnalysisMode::Off);
         self.reconcile_retired_luts_after_overflow();
         self.reconcile_pending_screenshots_after_overflow();
         let Some(expected_id) = self.machine.source.entry_id() else {
@@ -468,6 +471,8 @@ impl Session {
         self.enhancements
             .tracks
             .reconcile_after_overflow(&self.mpv, Some(expected_id));
+        self.machine.state.audio = self.mpv.get_property_string("aid").unwrap_or_default();
+        self.machine.state.audio_parameters = super::audio::read_parameters(&self.mpv);
         if let MediaSourceState::Loaded {
             transport: LoadedTransport::PluginScoped { in_flight_adds, .. },
             ..

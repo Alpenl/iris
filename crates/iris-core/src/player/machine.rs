@@ -636,6 +636,12 @@ impl PlayerMachine {
         self.state.video_size = (size.0.into(), size.1.into());
     }
 
+    pub(super) fn reset_audio_track(&mut self) {
+        self.state.audio_track_revision = self.state.audio_track_revision.wrapping_add(1);
+        self.state.audio.clear();
+        self.state.audio_parameters = Default::default();
+    }
+
     fn reset_media_state(&mut self, photo: Option<&Photo>, is_live: bool, loop_file: bool) {
         self.state.is_live = is_live;
         self.state.loop_file = loop_file;
@@ -652,8 +658,7 @@ impl PlayerMachine {
         self.state.sub_delay = 0.;
         self.state.secondary_sub.clear();
         self.state.current_sub_text = None;
-        self.state.audio.clear();
-        self.state.audio_parameters = Default::default();
+        self.reset_audio_track();
         self.state.audio_delay = 0.;
         self.state.ended = false;
         self.state.time_pos = 0.;

@@ -14,7 +14,18 @@ pub(crate) struct WindowState {
     pub generation: Generation,
     pub files: FileExecutor,
     pub media: HttpCancel,
+    /// Only allocated when a candidate relay is prepared before releasing this media.
+    pub next_media: std::sync::OnceLock<HttpCancel>,
     pub attachments: Arc<AttachmentRegistry>,
+}
+
+impl Drop for WindowState {
+    fn drop(&mut self) {
+        self.media.cancel();
+        if let Some(next) = self.next_media.take() {
+            next.cancel();
+        }
+    }
 }
 
 impl Control {
@@ -54,6 +65,7 @@ impl Control {
                 generation,
                 files,
                 media: HttpCancel::default(),
+                next_media: Default::default(),
                 attachments: Arc::new(AttachmentRegistry::default()),
             },
         );

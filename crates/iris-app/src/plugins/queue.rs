@@ -74,21 +74,10 @@ impl QueuedSourceEntry {
         if row.key.provider_installation_id != visit.provider_installation_id
             || row.key.source_id != visit.source_id
             || !row.entry.is_playable()
-            || visit.page_leases.is_empty()
         {
             return Err(ErrorCode::StaleHandle);
         }
-        let binding = plugins
-            .window
-            .list()
-            .iter()
-            .find(|p| p.id == visit.plugin_id && p.enabled)
-            .and_then(|p| p.binding.as_ref())
-            .filter(|b| {
-                b.installed.installation_id == visit.provider_installation_id
-                    && Some(b.installed.digest) == visit.provider_digest
-            })
-            .ok_or(ErrorCode::StaleHandle)?;
+        let binding = visit.binding(plugins).ok_or(ErrorCode::StaleHandle)?;
         Self::admit(
             plugins,
             binding,

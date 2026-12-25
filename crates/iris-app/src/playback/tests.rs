@@ -952,6 +952,26 @@ fn video_eq_extreme_steps_clamp_and_preserve_other_channels() {
 }
 
 #[test]
+fn paused_video_clock_follows_late_position_and_overflow_resync() {
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+    let seek = episode_tick(
+        &mut ctrl,
+        OnEof::Pause,
+        vec![
+            SessionEvent::Paused(true),
+            SessionEvent::Position(4.2),
+            SessionEvent::Seek,
+        ],
+    );
+    assert!(seek.paused && seek.changes.seeked && seek.clock_changed);
+    let landed = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::Position(4.8)]);
+    assert!(landed.paused && !landed.changes.seeked && landed.clock_changed);
+    assert_eq!(ctrl.view().state().time_pos, 4.8);
+    let recovered = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::QueueOverflow]);
+    assert!(recovered.clock_changed);
+}
+
+#[test]
 fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_targets() {
     let t0 = Instant::now();
     let mut session = FakeSession {

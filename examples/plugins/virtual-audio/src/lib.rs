@@ -486,8 +486,12 @@ impl VirtualAudio {
                         generation,
                         |state, old, new| {
                             state.current_media = None;
-                            if old.media != new.media || old.context != new.context {
+                            // A quality change resolves against the existing media.
+                            // Its receipt arrives in the newly admitted generation.
+                            if old.context != new.context {
                                 state.resolving = None;
+                            }
+                            if old.media != new.media || old.context != new.context {
                                 state.admitted = None;
                             }
                         },
@@ -518,9 +522,12 @@ fn handle_window(
         // window. Only its first loaded event supplies the lesson transcript.
         HostEvent::StreamStatus {
             request_id: Some(request),
+            generation,
             ..
         } => {
-            if state.resolving.is_some_and(|(id, _)| id == request) {
+            if generation.media == window_gen.media
+                && state.resolving.is_some_and(|(id, _)| id == request)
+            {
                 state.admitted = state.resolving.take().map(|(_, profile)| profile);
             }
             Ok(Vec::new())
@@ -1012,6 +1019,51 @@ mod tests {
         let rows: Vec<super::TimedTextSegment> =
             iris_plugin_sdk::serde_json::from_slice(&host.blobs[segments]).unwrap();
         assert_eq!(rows, super::lesson_text(ToneProfile::clamped(220, 35)));
+    }
+
+    #[test]
+    fn variant_receipt_attaches_text_to_the_new_media_only() {
+        let mut guest = VirtualAudio::default();
+        let mut host = MockHost::default();
+        guest.event(init_with_grants(), &mut host).unwrap();
+        let old = Generation {
+            media: Id(42),
+            ..Default::default()
+        };
+        let next = Generation {
+            media: Id(43),
+            ..Default::default()
+        };
+        let resolve = HostEvent::SourceResolve {
+            request_id: Id(7),
+            source_id: "audio".into(),
+            folder_id: None,
+            entry_id: "tone".into(),
+            variant: Some("quiet".into()),
+        };
+        guest.event(scoped(1, old, resolve), &mut host).unwrap();
+        let mut send = |body| guest.event(scoped(1, next, body), &mut host).unwrap();
+        let status = |generation| HostEvent::StreamStatus {
+            request_id: Some(Id(7)),
+            session: Id(100),
+            generation,
+            manifest_revision: Id(1),
+            context_version: Id(1),
+        };
+        let opened = || HostEvent::MediaOpened {
+            generation: next,
+            snapshot: PlaybackSnapshot {
+                media: Some(next.media),
+                ..Default::default()
+            },
+        };
+        send(status(old));
+        assert!(send(opened()).is_empty());
+        send(status(next));
+        assert!(
+            matches!(send(opened()).as_slice(), [HostCommand::SetTimedText { media, .. }] if *media == next.media)
+        );
+        assert!(send(opened()).is_empty());
     }
 
     #[test]

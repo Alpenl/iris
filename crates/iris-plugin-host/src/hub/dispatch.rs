@@ -1190,20 +1190,18 @@ impl Worker {
             .lock()
             .requests
             .take(&owner, request, update.generation.context)?;
-        if !matches!(
-            ticket.target,
-            super::super::requests::RequestTarget::Resolve { .. }
-                | super::super::requests::RequestTarget::Url { .. }
-        ) {
-            return Err(ErrorCode::Denied);
-        }
+        let next_media = match ticket.target {
+            super::super::requests::RequestTarget::Resolve { next_media, .. } => next_media,
+            super::super::requests::RequestTarget::Url { .. } => false,
+            _ => return Err(ErrorCode::Denied),
+        };
         crate::validation::playlist_selection(media, Some(&ticket.target))?;
         let control = self
             .plugins
             .get(&binding.installed.plugin_id)
             .and_then(Plugin::control)
             .ok_or(ErrorCode::StaleHandle)?;
-        let permit = control.playback_permit(window, update.generation)?;
+        let permit = control.playback_permit(window, update.generation, next_media)?;
         let memory = self.shared.ledger.reserve(
             &owner,
             &[(Resource::HostBytes, 2 << 20), (Resource::Task, 1)],

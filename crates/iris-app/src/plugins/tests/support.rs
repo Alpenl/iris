@@ -386,7 +386,7 @@ impl AppRig {
     pub fn install_zip(&mut self, name: &str, bytes: &[u8]) {
         self.install_zip_dormant(name, bytes);
         if !self.ctrl.is_ready(name) {
-            let _ = self.ctrl.activate_plugin(name);
+            let _ = self.ctrl.activate_plugin(name, &self.player, &self.store);
         }
         wait_until("plugin ready", || {
             let live_ready = self.ctrl.is_ready(name);

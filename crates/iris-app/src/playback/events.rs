@@ -74,6 +74,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                     | SessionEvent::Speed(_)
                     | SessionEvent::Buffering(_)
                     | SessionEvent::Ended(_)
+                    | SessionEvent::QueueOverflow
                     | SessionEvent::Error(_)
                     | SessionEvent::Loaded
             );

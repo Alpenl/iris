@@ -34,16 +34,29 @@ impl Control {
         } else {
             self.services.window_changed(window, Some(generation));
         }
+        // Advance commands can coalesce. A candidate only survives admission
+        // into its intended media and context, never a jump past that media.
+        let mut candidate = state.next_media.take();
         if generation.media != old.media {
-            std::mem::take(&mut state.media).cancel();
+            let next = if old
+                .next_media()
+                .is_ok_and(|next| crate::scope::EventScope::MediaScoped.matches(next, generation))
+            {
+                candidate.take()
+            } else {
+                None
+            };
+            std::mem::replace(&mut state.media, next.unwrap_or_default()).cancel();
             state.attachments = Arc::new(AttachmentRegistry::default());
+        }
+        if let Some(stale) = candidate {
+            stale.cancel();
         }
         state.generation = generation;
         Ok(())
     }
     pub(crate) fn close_window(&mut self, window: Id) -> Result<(), ErrorCode> {
-        let state = self.windows.remove(&window).ok_or(ErrorCode::StaleHandle)?;
-        state.media.cancel();
+        self.windows.remove(&window).ok_or(ErrorCode::StaleHandle)?;
         if let Some(actor) = &self.actor {
             actor.close_window(window)?;
         } else {
@@ -296,9 +309,7 @@ impl Control {
                 .dec_active_control_instances();
         }
         self.network.revoke();
-        for (_, state) in std::mem::take(&mut self.windows) {
-            state.media.cancel();
-        }
+        self.windows.clear();
         if let Some(actor) = &self.actor {
             actor.stop();
         }

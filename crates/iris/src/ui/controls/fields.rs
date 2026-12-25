@@ -135,16 +135,7 @@ pub(super) fn render_plugin_toolbar_slot(
 
 impl WindowShell {
     pub(in crate::ui) fn stream_variant_control_label(&self) -> Option<String> {
-        let meta = self.plugins().active_stream_meta()?;
-        if meta.variants.is_empty()
-            || meta
-                .plugin_id
-                .as_deref()
-                .is_some_and(|pid| !self.plugins().is_ready(pid))
-            || self.playback_view().current_media_uri().is_none()
-        {
-            return None;
-        }
+        let meta = self.app.switchable_stream()?;
         Some(meta.reported_variant_index().map_or_else(
             || self.ui_locale().pick("未报告", "Unreported").to_owned(),
             |i| meta.variants[i].label.clone(),

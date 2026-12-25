@@ -557,32 +557,30 @@ impl<S: SessionPort> AppModel<S> {
         self.workbench.settings.sub_ass_override = AssOverride::No;
         self.commit_sub_style(None)
     }
-    pub fn seek_absolute(&mut self, seconds: f64) -> PlaybackActionOutcome {
-        let out = self.playback.seek_absolute(seconds);
-        if out.error.is_none() {
-            self.plugins.notify_seek_advanced();
+    fn finish_seek(&mut self, out: PlaybackActionOutcome) -> PlaybackActionOutcome {
+        if out.error.is_none() && self.plugins.notify_seek_advanced() {
+            self.playback.cancel_in_flight_load(true);
         }
         out
+    }
+
+    pub fn seek_absolute(&mut self, seconds: f64) -> PlaybackActionOutcome {
+        let out = self.playback.seek_absolute(seconds);
+        self.finish_seek(out)
     }
 
     pub fn seek_relative_step(&mut self, forward: bool) -> PlaybackActionOutcome {
         let out = self
             .playback
             .seek_relative_step(self.workbench.settings.seek_step, forward);
-        if out.error.is_none() {
-            self.plugins.notify_seek_advanced();
-        }
-        out
+        self.finish_seek(out)
     }
 
     pub fn seek_relative_large(&mut self, forward: bool) -> PlaybackActionOutcome {
         let out = self
             .playback
             .seek_relative_large(self.workbench.settings.seek_step, forward);
-        if out.error.is_none() {
-            self.plugins.notify_seek_advanced();
-        }
-        out
+        self.finish_seek(out)
     }
 
     /// Returns this window's per-session playback automation ownership arbiter.
