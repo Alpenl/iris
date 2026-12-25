@@ -2837,6 +2837,58 @@ fn overflow_recovers_resume_after_frame_step_for_folder_skip_and_auto_advance() 
 }
 
 #[test]
+fn overflow_distinguishes_explicit_play_from_the_temporary_frame_unpause() {
+    for resume in [false, true] {
+        let mut ctrl = episode(0.);
+        ctrl.session_mut().async_pause = true;
+        ctrl.session_mut().state.paused = true;
+        ctrl.frame_step(true);
+        ctrl.session_mut()
+            .state
+            .track_submission(&Command::FrameStep, 1);
+        episode_tick(
+            &mut ctrl,
+            OnEof::Next,
+            vec![
+                SessionEvent::CommandReply { id: 1, error: 0 },
+                SessionEvent::Paused(false),
+                SessionEvent::StepObserved {
+                    id: 1,
+                    waiting_for_pause: true,
+                },
+            ],
+        );
+        if resume {
+            assert!(ctrl.toggle_pause().claimed_playback);
+            ctrl.session_mut()
+                .state
+                .track_submission(&Command::SetPaused(false), 2);
+        }
+
+        // Both snapshots say pause=no. Only explicit Play supersedes the step.
+        ctrl.session_mut().overflow_paused = Some(false);
+        episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::QueueOverflow]);
+        for pos in [164.9, 165.1] {
+            episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(pos)]);
+        }
+        let eof = episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Ended(true)]);
+        if resume {
+            assert_eq!(
+                ctrl.session().commands,
+                ["FrameStep", "SetPaused(false)", "SeekAbsolute(180)"]
+            );
+            assert!(matches!(
+                eof.eof_outcome,
+                EofOutcome::SaveAndStepNext { .. }
+            ));
+        } else {
+            assert_eq!(ctrl.session().commands, ["FrameStep"]);
+            assert_eq!(eof.eof_outcome, EofOutcome::SaveAndSettle);
+        }
+    }
+}
+
+#[test]
 fn folder_skip_uses_resynced_seekability_after_overflow() {
     for seekable in [true, false] {
         let mut ctrl = episode(0.);
