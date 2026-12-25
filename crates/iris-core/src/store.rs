@@ -866,7 +866,6 @@ impl Store {
                 "corrupt records.tsv",
             ));
         }
-        self.records.write_guard.clear();
         let mut changed = current_outcome.needs_rewrite;
         for (key, edit) in &self.records.edits {
             let old = records.get(key).copied();
@@ -909,12 +908,20 @@ impl Store {
             changed |= disk_cleared > 0;
         }
         changed |= prune_records(&mut records, &self.records.edits);
-        if changed {
-            Self::write_records(&path, &records, &extras)?;
+        let write = if changed {
+            Self::write_records(&path, &records, &extras)
+        } else {
+            Ok(())
+        };
+        // A read-only profile can still supply a valid snapshot even when its
+        // canonical rewrite fails. Never publish a failed prune or reset.
+        if write.is_ok() || (self.records.refresh && matches!(op, RecordSync::Save)) {
+            self.records.records = records;
+            self.records.rebuild_fast();
+            self.records.write_guard.clear();
         }
+        write?;
         self.records.clear_in_flight();
-        self.records.records = records;
-        self.records.rebuild_fast();
         self.records.edits.clear();
         self.records.refresh = false;
         Ok(cleared)

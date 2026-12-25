@@ -1044,6 +1044,47 @@ fn prune_rejects_an_empty_snapshot_after_a_failed_load_until_refresh() {
 }
 
 #[test]
+fn failed_canonical_rewrite_keeps_valid_history_and_never_replays_pruning() {
+    let dir = TestDir::new("store-prune-read-only");
+    let clip = MediaUri::from(dir.join("missing.mp4").as_path());
+    let key = hex_str(&clip.to_uri_string());
+    let title = hex_str("Missing");
+    // The store's write barrier simulates a read-only directory without
+    // depending on file permissions. Uppercase hex requires a rewrite.
+    let barrier = crate::profile_restore::portable_journal_path(&dir.join("settings.conf"));
+    for (file, fields) in [
+        ("records.tsv", "\t1\t15.000\t100.000".to_owned()),
+        ("recent.tsv", format!("\t{title}")),
+    ] {
+        let path = dir.join(file);
+        let original = format!("{}{fields}\tfuture\n", key.to_ascii_uppercase());
+        std::fs::write(&path, &original).unwrap();
+        std::fs::write(&barrier, b"pending").unwrap();
+
+        let mut store = Store::load_from_dir(dir.path());
+        assert!(store.prune_missing_local_records().is_err());
+        if file == "records.tsv" {
+            assert!(store.is_favorite(&clip));
+            assert_eq!(store.resume(&clip), 15.);
+        } else {
+            assert!(store.clear_recent().is_err());
+            assert_eq!(store.recent(), std::slice::from_ref(&clip));
+            assert_eq!(store.recent_title(&clip), Some("Missing"));
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        std::fs::remove_file(&barrier).unwrap();
+        store.save();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{key}{fields}\tfuture\n")
+        );
+        assert_eq!(store.prune_missing_local_records().unwrap(), 1);
+        assert!(std::fs::read(path).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn prune_rejects_unread_history_when_the_lock_cannot_open() {
     let dir = TestDir::new("store-prune-lock-open");
     let lock = dir.join("records.lock");
