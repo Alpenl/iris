@@ -571,8 +571,17 @@ impl PluginController {
             PendingIntentKind::ResolveUrl { .. } => {
                 !(sid.is_none() && pid.is_none_or(|p| p == intent.plugin_id))
             }
-            PendingIntentKind::ResolveEntry { source_id, .. } => {
-                !(pid.is_none_or(|p| p == intent.plugin_id) && sid.is_none_or(|s| s == source_id))
+            PendingIntentKind::ResolveEntry {
+                source_id,
+                intent: request,
+                ..
+            } => {
+                !(pid.is_none_or(|p| p == intent.plugin_id)
+                    && super::sources::uses_source(
+                        Some(source_id),
+                        request.expected_entry.as_ref(),
+                        sid,
+                    ))
             }
             _ => true,
         });

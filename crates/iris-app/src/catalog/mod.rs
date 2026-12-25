@@ -192,8 +192,12 @@ impl Default for CatalogJobs {
 
 /// Where playback returns once queued items that cut in (插队) have all played, or when
 /// stepping `Previous` back out of the cut-in queue.
-#[derive(Clone, Debug)]
 struct QueueReturn {
+    /// The exact row we stepped to, including while it is still opening.
+    cursor: CutInCursor,
+    /// A plugin target reserves its position immediately but must be
+    /// confirmed by Loaded before it can enter playback history.
+    awaiting_load: bool,
     /// Source item that was playing when the queue cut in.
     anchor: MediaUri,
     /// Optional display title of the anchor item for direct `OpenMediaUri` fallbacks.
@@ -212,8 +216,23 @@ enum ReturnSource {
     Standalone,
 }
 
+enum CutInCursor {
+    Queued(MediaUri),
+    Removed(PlayedQueueItem),
+}
+
+impl CutInCursor {
+    fn uri(&self) -> &MediaUri {
+        match self {
+            Self::Queued(uri) => uri,
+            Self::Removed(removed) => &removed.item.uri,
+        }
+    }
+}
+
 /// A consumed item owns the exact authorization and budget it had when queued.
 /// A later insertion can have the same URI but a different source row.
+#[derive(Clone)]
 pub(crate) struct PlayedQueueItem {
     pub(crate) item: QueueItem,
     metadata: Option<crate::plugins::QueuedSourceEntry>,

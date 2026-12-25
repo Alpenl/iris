@@ -500,7 +500,6 @@ struct PumpLoop {
     scoped_source: Arc<Mutex<Weak<dyn ScopedStream>>>,
     recovery: VideoRecoveryHandle,
     playing: Option<i64>,
-    pending_audio: Option<PendingAudio>,
     hls: bool,
     restricted: bool,
     pending_hooks: VecDeque<PendingLoadHook>,
@@ -509,71 +508,18 @@ struct PumpLoop {
     suppressed_decode_errors: u32,
 }
 
-// Reconfiguration must invalidate the previous track even if mpv does not
-// have a snapshot yet. A retry on this decoder must preserve live bitrate.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum AudioRefresh {
-    Replace,
-    Retry,
-}
-
-impl AudioRefresh {
-    fn for_event(event: &Event, missing: bool) -> Option<Self> {
-        match event {
-            Event::AudioReconfig
+// The selected track may change before the decoder is ready. Even when
+// audio-params stays identical, mpv notifies once the reused AO is attached.
+fn audio_parameters_changed(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::AudioReconfig
             | Event::FileLoaded
             | Event::PropertyChange {
                 id: prop::AUDIO | prop::AUDIO_PARAMS,
                 ..
-            } => Some(Self::Replace),
-            // mpv can suppress the identical final audio-params value.
-            Event::PlaybackRestart if missing => Some(Self::Retry),
-            Event::PropertyChange {
-                id: prop::AUDIO_BITRATE,
-                value: Value::Int(v),
-                ..
-            } if missing && *v > 0 => Some(Self::Retry),
-            _ => None,
-        }
-    }
-
-    fn should_publish(self, params: &audio::AudioParameters) -> bool {
-        self == Self::Replace || params.format.is_some()
-    }
-}
-
-// mpv may reuse the audio output for a same-format track without another
-// AudioReconfig. While paused there may be no bitrate or restart either.
-// Probe only a missing decoder snapshot, at most five times at pump cadence.
-struct PendingAudio {
-    entry: i64,
-    track: i64,
-    last_probe: Instant,
-    remaining: u8,
-}
-
-impl PendingAudio {
-    fn new(entry: i64, track: i64, now: Instant) -> Self {
-        Self {
-            entry,
-            track,
-            last_probe: now,
-            remaining: 5,
-        }
-    }
-
-    fn due(&mut self, now: Instant) -> bool {
-        if self.remaining == 0 || now.duration_since(self.last_probe) < EVENT_WAIT_TIMEOUT {
-            return false;
-        }
-        self.last_probe = now;
-        self.remaining -= 1;
-        true
-    }
-
-    fn matches(&self, entry: Option<i64>, track: Option<i64>) -> bool {
-        entry == Some(self.entry) && track == Some(self.track)
-    }
+            }
+    )
 }
 
 impl PumpLoop {
@@ -581,13 +527,6 @@ impl PumpLoop {
         let mut next_sample: Option<Instant> = None;
         while !self.shutdown.is_cancelled() {
             drain_ready_load_hooks(&self.mpv, &mut self.pending_hooks, &mut self.hls);
-            if self
-                .pending_audio
-                .as_mut()
-                .is_some_and(|p| p.due(Instant::now()))
-            {
-                self.refresh_audio(AudioRefresh::Retry);
-            }
             if next_sample.is_some_and(|due| due <= Instant::now()) {
                 next_sample = self.audio.flush(Instant::now());
             }
@@ -613,53 +552,38 @@ impl PumpLoop {
                 DispatchAction::Continue => continue,
                 DispatchAction::Break => break,
             };
-            let refresh_audio =
-                scope.and_then(|_| AudioRefresh::for_event(&raw, self.pending_audio.is_some()));
+            let refresh_audio = audio_parameters_changed(&raw);
             if let Some(event) = SessionEvent::from_backend(raw) {
                 let _ = self.tx.unbounded_send(SessionUpdate {
                     playlist_entry_id: scope,
                     event,
                 });
             }
-            if let Some(refresh) = refresh_audio {
-                self.refresh_audio(refresh);
+            if refresh_audio && let Some(entry) = scope {
+                // Property reads are synchronous but not atomic. Discard a
+                // snapshot spanning a second selection or a file change.
+                let Ok(track) = self.mpv.get_property_string("aid") else {
+                    continue;
+                };
+                let params = audio::read_parameters(&self.mpv);
+                if self
+                    .mpv
+                    .get_property_string("aid")
+                    .is_ok_and(|aid| aid == track)
+                    && active_playlist_entry_id(&self.mpv) == Some(entry)
+                {
+                    let _ = self.tx.unbounded_send(SessionUpdate {
+                        playlist_entry_id: Some(entry),
+                        event: SessionEvent::AudioParameters {
+                            track,
+                            parameters: Box::new(params),
+                        },
+                    });
+                }
             }
         }
         emit_mpv_log_emission(self.log_limiter.drain_suppressed(), None);
         cancel_pending_hooks(&self.mpv, &mut self.pending_hooks, &mut self.hls);
-    }
-
-    fn refresh_audio(&mut self, refresh: AudioRefresh) {
-        let Some(entry) = self.playing else { return };
-        let selected = || {
-            self.mpv
-                .get_property_string("aid")
-                .ok()?
-                .parse::<i64>()
-                .ok()
-        };
-        let params = audio::read_parameters(&self.mpv);
-        if refresh == AudioRefresh::Retry
-            && !self
-                .pending_audio
-                .as_ref()
-                .is_some_and(|p| p.matches(active_playlist_entry_id(&self.mpv), selected()))
-        {
-            self.pending_audio = None;
-            return;
-        }
-        if !refresh.should_publish(&params) {
-            return;
-        }
-        self.pending_audio = if params.format.is_none() {
-            selected().map(|track| PendingAudio::new(entry, track, Instant::now()))
-        } else {
-            None
-        };
-        let _ = self.tx.unbounded_send(SessionUpdate {
-            playlist_entry_id: Some(entry),
-            event: SessionEvent::AudioParameters(Box::new(params)),
-        });
     }
 
     fn dispatch_event(&mut self, raw: &Event) -> DispatchAction {
@@ -686,7 +610,6 @@ impl PumpLoop {
                 self.hls = false;
                 self.restricted = false;
                 self.playing = Some(*id);
-                self.pending_audio = None;
                 self.recovery.on_start_file(*id);
                 DispatchAction::Continue
             }
@@ -702,7 +625,6 @@ impl PumpLoop {
                 self.recovery.on_end_file(*playlist_entry_id);
                 if self.playing == Some(*playlist_entry_id) {
                     self.playing = None;
-                    self.pending_audio = None;
                     self.hls = false;
                     self.restricted = false;
                 }
@@ -853,7 +775,6 @@ impl PumpLoop {
         let prev_playing = self.playing;
         let playing = active_playlist_entry_id(&self.mpv);
         self.playing = playing;
-        self.pending_audio = None;
         cancel_pending_hooks_matching(&self.mpv, &mut self.pending_hooks, &mut self.hls, |h| {
             playing.is_none() || h.entry_id != playing
         });
@@ -941,7 +862,6 @@ pub(in crate::player) fn spawn_event_pump(
         scoped_source: scoped_ref.clone(),
         recovery: recovery.clone(),
         playing: None,
-        pending_audio: None,
         hls: false,
         restricted: false,
         pending_hooks: VecDeque::new(),
@@ -1045,49 +965,20 @@ mod timing_tests {
     use super::*;
 
     #[test]
-    fn same_format_switch_retries_a_missing_snapshot_on_decoder_activity() {
-        let bitrate = |value| Event::PropertyChange {
+    fn same_format_track_refreshes_at_selection_and_decoder_ready_even_while_paused() {
+        let selected = Event::PropertyChange {
+            id: prop::AUDIO,
+            name: "aid".into(),
+            value: Value::Str("2".into()),
+        };
+        assert!(audio_parameters_changed(&selected));
+        // No restart, progress or new audio-params value is required.
+        assert!(audio_parameters_changed(&Event::AudioReconfig));
+        assert!(!audio_parameters_changed(&Event::PropertyChange {
             id: prop::AUDIO_BITRATE,
             name: "audio-bitrate".into(),
-            value,
-        };
-        let refresh = AudioRefresh::for_event;
-        let mut params = audio::AudioParameters::default();
-        assert!(
-            refresh(&Event::AudioReconfig, false)
-                .unwrap()
-                .should_publish(&params)
-        );
-        assert!(refresh(&bitrate(Value::None), true).is_none());
-        assert!(refresh(&bitrate(Value::Int(0)), true).is_none());
-        for event in [bitrate(Value::Int(1500)), Event::PlaybackRestart] {
-            let retry = refresh(&event, true).unwrap();
-            assert!(
-                !retry.should_publish(&params),
-                "do not erase a live bitrate"
-            );
-            params.format = Some("floatp".into());
-            assert!(retry.should_publish(&params));
-            params.format = None;
-            assert!(refresh(&event, false).is_none());
-        }
-    }
-
-    #[test]
-    fn paused_same_format_retry_is_bounded_and_fenced_to_the_selected_track() {
-        let start = Instant::now();
-        let mut pending = PendingAudio::new(10, 2, start);
-        assert!(pending.matches(Some(10), Some(2)));
-        assert!(!pending.matches(Some(11), Some(2)));
-        assert!(!pending.matches(Some(10), Some(1)));
-        assert!(!pending.matches(Some(10), None));
-        for step in 1..=5 {
-            let now = start + EVENT_WAIT_TIMEOUT * step;
-            assert!(!pending.due(now - Duration::from_nanos(1)));
-            assert!(pending.due(now));
-            assert!(!pending.due(now));
-        }
-        assert!(!pending.due(start + Duration::from_secs(60)));
+            value: Value::Int(1500),
+        }));
     }
 
     #[test]

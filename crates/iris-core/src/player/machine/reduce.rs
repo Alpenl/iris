@@ -258,8 +258,11 @@ impl PlayerMachine {
                     self.set_eof_paused(true);
                 }
             }
-            SessionEvent::AudioParameters(parameters) => {
-                self.state.audio_parameters.clone_from(parameters);
+            SessionEvent::AudioParameters { track, parameters } => {
+                // Synchronous property reads can run ahead of queued aid events.
+                if *track == self.state.audio {
+                    self.state.audio_parameters.clone_from(parameters);
+                }
             }
             SessionEvent::AudioBitrate(bitrate) => {
                 self.state.audio_parameters.bitrate = *bitrate;
@@ -375,7 +378,7 @@ fn property_coalesce_slot(event: &SessionEvent) -> Option<u8> {
         SessionEvent::AbStart(_) => Some(13),
         SessionEvent::AbEnd(_) => Some(14),
         SessionEvent::Chapter(_) => Some(15),
-        SessionEvent::AudioParameters(_) => Some(16),
+        SessionEvent::AudioParameters { .. } => Some(16),
         SessionEvent::CacheDuration(_) => Some(17),
         SessionEvent::TracksChanged => Some(18),
         SessionEvent::ChaptersChanged => Some(19),

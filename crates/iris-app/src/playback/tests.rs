@@ -3064,12 +3064,10 @@ fn canonical_effectively_paused_matches_across_toggle_media_key_and_plugin_toggl
     );
     ctrl.session_mut().state.ended = true;
 
-    // Under `UnpausePending` with `ended = true`, canonical `is_effectively_paused(true, true)`
-    // is `true` across `reconcile_plugin_toggle`, `toggle_pause`, and `handle_media_key`.
-    assert!(ctrl.reconcile_plugin_toggle(true, true));
-    assert_eq!(
-        ctrl.playback_claim_state(),
-        PlaybackClaimState::UnpausePending
+    // The same predicate drives plugin toggles, handoff and the media keys.
+    assert!(
+        ctrl.playback_claim_state()
+            .is_effectively_paused(true, true)
     );
 
     ctrl.session_mut().commands.clear();
@@ -3152,23 +3150,18 @@ fn yield_on_in_flight_load_survives_old_video_paused_ack_pre_loaded_pause_and_ex
             awaiting_pause_ack: false,
         }
     );
-    // Case 3: `note_explicit_pause_sent` also preserves `load_generation`.
-    ctrl.note_explicit_pause_sent(true);
-    assert_eq!(
-        ctrl.playback_claim_state(),
-        PlaybackClaimState::Yielded {
-            load_generation: Some(committed_gen),
-            awaiting_pause_ack: true,
-        }
-    );
-    ctrl.note_explicit_pause_sent(false);
-    assert_eq!(
-        ctrl.playback_claim_state(),
-        PlaybackClaimState::Yielded {
-            load_generation: Some(committed_gen),
-            awaiting_pause_ack: true,
-        }
-    );
+    // A repeated pause while the new load is yielded preserves its generation.
+    ctrl.session_mut().state.paused = false;
+    for _ in 0..2 {
+        assert!(!ctrl.playback_claim.record_pause_intent(&ctrl.session, true));
+        assert_eq!(
+            ctrl.playback_claim_state(),
+            PlaybackClaimState::Yielded {
+                load_generation: Some(committed_gen),
+                awaiting_pause_ack: true,
+            }
+        );
+    }
     // Simulate a late unpaused Loaded event -> still suppressed by preserved `load_generation`!
     ctrl.session_mut().state.paused = false;
     let loaded = ctrl.process_session_updates(

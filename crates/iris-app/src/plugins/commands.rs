@@ -18,7 +18,7 @@ use super::ports::{
 use super::sources::{
     ActiveSource, PendingBrowseRequest, PendingResolveRequest, PendingSourceErrorTarget,
     PluginSourceView, SOURCE_TIMEOUT, build_browse_target, find_plugin_playlist_index_any,
-    remote_search_query, save_player_progress_sync, select_url_resolver, validate_resolve_args,
+    remote_search_query, select_url_resolver, validate_resolve_args,
 };
 use super::{PluginController, ResolveIntent};
 use crate::state_util::IndexedStep;
@@ -131,13 +131,7 @@ impl PluginController {
         if switching {
             return true;
         }
-        save_player_progress_sync(
-            ctx.player,
-            ctx.store,
-            ctx.settings.resume_playback,
-            self.stream.scoped_released,
-            ctx.settings.privacy_mode,
-        );
+        self.save_player_progress_sync(ctx);
         let (advanced, adv_out) = self.advance_media(ctx.player);
         out.merge(adv_out);
         advanced
@@ -1256,13 +1250,7 @@ impl PluginController {
         if self.cancel_resolve_load() {
             out.effects.push(PluginSideEffect::MediaLoadCancelled);
         }
-        save_player_progress_sync(
-            ctx.player,
-            ctx.store,
-            ctx.settings.resume_playback,
-            self.stream.scoped_released,
-            ctx.settings.privacy_mode,
-        );
+        self.save_player_progress_sync(ctx);
         if let Err(err) = ctx.player.stop() {
             log::warn!("stop playback command failed: {err:#}");
         }
@@ -1319,17 +1307,23 @@ impl PluginController {
                 ..
             }) if pid.is_none_or(|p| p == plugin_id) && sid.is_none_or(|s| s == source_id)
         );
-        let meta_matches = self
+        let meta_matches = self.stream.active_stream_meta.as_ref().is_some_and(|meta| {
+            meta.matches_source(pid, None)
+                && super::sources::uses_source(
+                    meta.source_id.as_deref(),
+                    meta.resolved_child.as_ref(),
+                    sid,
+                )
+        });
+        let opening_matches = self
             .stream
-            .active_stream_meta
+            .opening
             .as_ref()
-            .is_some_and(|m| m.matches_source(pid, sid));
+            .is_some_and(|opening| opening.request.uses_source(pid, sid));
         // A retained playlist can belong to a different provider than the current cut-in.
         let owner_matches = sid.is_none() && self.window.has_active_stream_for(pid);
-        if uri_matches || meta_matches || owner_matches {
+        if uri_matches || meta_matches || opening_matches || owner_matches {
             out.merge(self.stop_active_playback_ref(ctx, now));
-        } else if self.stream.clear_meta_for(pid, sid) {
-            out.domain.stream_meta_cleared = true;
         }
         if self
             .stream

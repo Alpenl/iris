@@ -886,7 +886,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
                     .plugins
                     .confirm_new_stream_item(&rig.player, &mut report)
                     .expect("source selection must be confirmed");
-                rig.catalog.confirm_stream_item(item);
+                rig.catalog.confirm_stream_item(&rig.plugins, item);
             }
         };
     wait_until("playlist committed after load", || {

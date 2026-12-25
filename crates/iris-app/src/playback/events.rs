@@ -176,10 +176,10 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         changes.media_kind = kind;
         if changes.loaded_or_reconfigured
             && !media_load_pending
-            && self.yielded_load_generation() == Some(self.load.generation)
+            && self.playback_claim.yielded_load_generation() == Some(self.load.generation)
             && self.is_timed_media()
             && !self.session.state().paused
-            && !self.is_awaiting_pause_ack()
+            && !self.playback_claim.is_awaiting_pause_ack()
             && self.session.execute(Command::SetPaused(true)).is_ok()
         {
             self.playback_claim = PlaybackClaimState::Yielded {
@@ -522,7 +522,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.load.pending_photo_actual =
             self.session.kind() == Some(Kind::Photo) && photo_default == PhotoDefault::Actual;
         self.cached_stats = None;
-        if self.yielded_load_generation() == Some(self.load.generation) && self.is_timed_media() {
+        if self.playback_claim.yielded_load_generation() == Some(self.load.generation)
+            && self.is_timed_media()
+        {
             if !self.session.state().paused {
                 let _ = self.session.execute(Command::SetPaused(true));
             }

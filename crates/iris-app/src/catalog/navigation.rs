@@ -14,7 +14,7 @@ use iris_core::media_uri::MediaUri;
 use iris_core::player::RemoteMediaRequest;
 use iris_core::settings::Settings;
 
-use super::{CatalogController, ReturnSource};
+use super::{CatalogController, CutInCursor, ReturnSource};
 use crate::plugins::{
     ActiveSource, PluginBatchOutcome, PluginContext, PluginController, PluginPlaylistStep,
     SessionPort, SourceBrowseParams, remote_search_query,
@@ -574,29 +574,30 @@ impl CatalogController {
     }
 
     pub fn remove_queue_uri(&mut self, uri: &MediaUri) -> bool {
-        let removed = self.queue.remove(uri);
-        if removed {
-            self.queue_metadata.remove(uri);
-        }
-        if removed && self.queue.is_empty() {
-            self.queue_return = None;
-            self.queue_played.clear();
-            self.queue_metadata.clear();
-        }
-        removed
+        self.queue
+            .position_of(uri)
+            .and_then(|index| self.remove_queue_at(index))
+            .is_some()
     }
 
     pub fn remove_queue_at(&mut self, index: usize) -> Option<QueueItem> {
-        let removed = self.queue.remove_at(index);
-        if let Some(item) = &removed {
-            self.queue_metadata.remove(&item.uri);
-        }
-        if removed.is_some() && self.queue.is_empty() {
+        let item = self.queue.remove_at(index)?;
+        let metadata = self.queue_metadata.remove(&item.uri);
+        if self.queue.is_empty() {
             self.queue_return = None;
             self.queue_played.clear();
             self.queue_metadata.clear();
+        } else if let Some(ret) = &mut self.queue_return
+            && matches!(&ret.cursor, CutInCursor::Queued(uri) if uri == &item.uri)
+        {
+            // Removing the row does not stop the active or loading stream.
+            // A later insertion of this URI belongs to a different occurrence.
+            ret.cursor = CutInCursor::Removed(super::PlayedQueueItem {
+                item: item.clone(),
+                metadata,
+            });
         }
-        removed
+        Some(item)
     }
 
     pub fn clear_queue(&mut self) {
@@ -660,7 +661,11 @@ impl CatalogController {
             .unwrap_or(uri)
     }
 
-    pub(crate) fn confirm_stream_item(&mut self, item: crate::plugins::ConfirmedStreamItem) {
+    pub(crate) fn confirm_stream_item(
+        &mut self,
+        plugins: &PluginController,
+        item: crate::plugins::ConfirmedStreamItem,
+    ) {
         use crate::plugins::ConfirmedStreamItem;
 
         match item {
@@ -668,15 +673,44 @@ impl CatalogController {
                 self.queue_return = None;
                 self.selected_source = Some(selected);
             }
-            ConfirmedStreamItem::Queue if self.queue_return.is_none() => {
-                self.selected_source = None
+            ConfirmedStreamItem::Queue { uri, replay } => {
+                if let Some(target) = replay {
+                    if self.queue.revision() != target.revision
+                        || self
+                            .queue_played
+                            .get(target.index)
+                            .is_none_or(|row| row.item.uri != uri)
+                        || (target.previous && self.queue_return.is_none())
+                    {
+                        // A late load may still play. It cannot claim a newly
+                        // edited row with the same URI, or rewrite the queue.
+                        self.select_playlist_source(uri);
+                        return;
+                    }
+                    self.restore_played_item(plugins, target.index, target.previous);
+                }
+                if self.queue_return.is_none() {
+                    self.selected_source = None;
+                }
             }
-            ConfirmedStreamItem::Queue => {}
         }
     }
 
     pub fn is_queue_interruption(&self, uri: &MediaUri) -> bool {
-        self.queue_return.is_some() && self.queue.owns_or_anchored(uri)
+        self.queue_return
+            .as_ref()
+            .is_some_and(|ret| ret.cursor.uri() == uri || self.queue.owns_or_anchored(uri))
+    }
+
+    pub(crate) fn current_queue_index(&self, current: &MediaUri) -> Option<usize> {
+        // At admission the backend can already expose a history URI, before
+        // confirmation has restored its occurrence. Do not highlight its alias.
+        if let Some(ret) = &self.queue_return
+            && !matches!(&ret.cursor, CutInCursor::Queued(uri) if uri == current)
+        {
+            return None;
+        }
+        self.queue.position_of(current)
     }
 
     pub fn queue_order(&self) -> QueueOrder {
@@ -696,9 +730,9 @@ impl CatalogController {
     pub fn is_queue_active(&self, current: Option<&MediaUri>) -> bool {
         !self.queue.is_empty()
             && current.is_none_or(|u| {
-                (self.queue_return.is_some()
-                    || self.selected_source.as_ref().is_none_or(|s| &s.uri != u))
-                    && self.queue.owns_or_anchored(u)
+                self.is_queue_interruption(u)
+                    || (self.selected_source.as_ref().is_none_or(|s| &s.uri != u)
+                        && self.queue.owns_or_anchored(u))
             })
     }
 
@@ -710,15 +744,15 @@ impl CatalogController {
         shuffle: bool,
     ) -> bool {
         if let Some(ret) = &self.queue_return
-            && let Some(cur) = current.filter(|u| self.queue.owns_or_anchored(u))
+            && current.is_some_and(|u| self.is_queue_interruption(u))
         {
             if delta < 0 {
                 return self.queue_played.len() > ret.played_base
-                    || self.previous_queued_item(cur).is_some()
+                    || self.previous_queued_item().is_some()
                     || self.can_return(plugins, ret);
             }
             if delta > 0 {
-                if can_step_queue(&self.queue, current, 1) {
+                if self.next_cut_in_item(ret).is_some() {
                     return true;
                 }
                 if !self.can_return(plugins, ret) {
@@ -891,7 +925,10 @@ impl CatalogController {
             ReturnSource::Standalone
         };
         let anchor_title = self.store.recent_title(anchor).map(str::to_owned);
+        let first = &self.queue.first_for_step(1)?.uri;
         Some(super::QueueReturn {
+            cursor: CutInCursor::Queued(first.clone()),
+            awaiting_load: matches!(first, MediaUri::Plugin { .. }),
             anchor: anchor.clone(),
             anchor_title,
             source,
@@ -986,17 +1023,63 @@ impl CatalogController {
         self.queue_played.remove(index)
     }
 
-    /// Direct history playback leaves the queue in place. Previous additionally
-    /// restores the consumed row before the current item or its removal gap.
-    pub(crate) fn restore_played_item(
+    /// History clicks and Previous resolve the selected occurrence using the
+    /// existing queue origin. Only a confirmed plugin load commits the edit.
+    pub(crate) fn replay_played_item<P: SessionPort>(
         &mut self,
-        plugins: &PluginController,
+        plugins: &mut PluginController,
+        player: &mut P,
+        settings: &Settings,
         index: usize,
-        before: Option<&MediaUri>,
-    ) -> Option<QueueItem> {
+        previous: bool,
+        now: Instant,
+    ) -> Option<StepAction> {
         let item = &self.queue_played.get(index)?.item;
-        if !self.queue.replace_occurrence(item) && before.is_none() {
-            return Some(item.clone());
+        let title = Some(item.title.clone());
+        let uri = item.uri.clone();
+        let MediaUri::Plugin {
+            plugin_id,
+            source_id,
+            entry_id,
+        } = &uri
+        else {
+            if previous {
+                self.restore_played_item(plugins, index, true);
+            }
+            return Some(StepAction::OpenMediaUri { uri, title });
+        };
+        let replay = crate::plugins::QueueReplay {
+            revision: self.queue.revision(),
+            index,
+            previous,
+        };
+        let (intent, folder) = self.queue_intent(plugins, &uri, Some(replay));
+        let out = self.with_plugin_parts(|store, active_source| {
+            let mut ctx = PluginContext {
+                player,
+                store,
+                settings,
+                active_source,
+                ownership: None,
+            };
+            let params = crate::plugins::ResolveEntryParams {
+                plugin_id,
+                source_id,
+                entry_id,
+                title,
+                variant: None,
+            };
+            plugins.resolve_in_folder_with_intent(&mut ctx, params, folder, intent, now)
+        });
+        Some(StepAction::PluginPlaylist(out))
+    }
+
+    /// A direct history click only replaces an existing alias in place.
+    /// Previous also inserts the row before the current item or its gap.
+    fn restore_played_item(&mut self, plugins: &PluginController, index: usize, previous: bool) {
+        let item = &self.queue_played[index].item;
+        if !self.queue.replace_occurrence(item) && !previous {
+            return;
         }
         let played = self.take_played_item(index);
         let item = played.item;
@@ -1004,18 +1087,52 @@ impl CatalogController {
         if let Some(grant) = played.metadata.filter(|entry| entry.live(plugins)) {
             self.queue_metadata.insert(item.uri.clone(), grant);
         }
-        if let Some(current) = before {
-            // insert_next also knows the removed row's base and shuffle gaps.
-            let restored = self.queue.insert_next(Some(current), item.clone());
-            if let Some(current) = self.queue.position_of(current) {
-                self.place_queue_before(restored, current);
+        if let Some(ret) = &mut self.queue_return {
+            // A plugin history selection reaches this point only after Loaded.
+            ret.awaiting_load = false;
+            let current = std::mem::replace(&mut ret.cursor, CutInCursor::Queued(item.uri.clone()));
+            if previous {
+                let restored = self.queue.insert_next(Some(current.uri()), item);
+                if matches!(current, CutInCursor::Queued(_))
+                    && let Some(current) = self.queue.position_of(current.uri())
+                {
+                    self.place_queue_before(restored, current);
+                }
             }
         }
-        Some(item)
+    }
+
+    fn select_cut_in_item(&mut self, item: QueueItem) -> StepAction {
+        if let Some(ret) = self.queue_return.as_mut() {
+            ret.awaiting_load = matches!(item.uri, MediaUri::Plugin { .. });
+            ret.cursor = CutInCursor::Queued(item.uri.clone());
+        }
+        StepAction::OpenMediaUri {
+            uri: item.uri,
+            title: Some(item.title),
+        }
+    }
+
+    fn next_cut_in_item(&self, ret: &super::QueueReturn) -> Option<&QueueItem> {
+        let uri = ret.cursor.uri();
+        let removed = matches!(ret.cursor, CutInCursor::Removed(_));
+        // A second Next before admission, or after failure, can retry this
+        // row. If it was removed, continue at its gap without consuming it.
+        if ret.awaiting_load && !removed {
+            return self.queue.get(self.queue.position_of(uri)?);
+        }
+        self.queue
+            .step_with_order(uri, 1, true)
+            .filter(|next| removed || &next.uri != uri)
     }
 
     /// Previous at the start of a cut-in goes back to its source even in repeat-all.
-    fn previous_queued_item(&self, current: &MediaUri) -> Option<&QueueItem> {
+    fn previous_queued_item(&self) -> Option<&QueueItem> {
+        // A removed cut-in with no played predecessor returns to its source.
+        // In particular a fresh shuffle has no slot for a deleted row.
+        let CutInCursor::Queued(current) = &self.queue_return.as_ref()?.cursor else {
+            return None;
+        };
         match self.queue.order() {
             QueueOrder::Shuffle => self.queue.step_with_order(current, -1, false),
             _ => self.queue.step(current, -1, false),
@@ -1038,8 +1155,7 @@ impl CatalogController {
     ) -> Option<StepAction> {
         let delta = opts.delta;
         let cur = current?;
-        let in_queue = self.queue.owns_or_anchored(cur);
-        if self.queue_return.is_some() && !in_queue {
+        if self.queue_return.is_some() && !self.is_queue_interruption(cur) {
             // The user opened something else since: the hand-back point is stale.
             self.queue_return = None;
         }
@@ -1049,18 +1165,17 @@ impl CatalogController {
         if delta < 0 {
             let ret = self.queue_return.as_ref()?;
             if self.queue_played.len() > ret.played_base {
-                let prev =
-                    self.restore_played_item(plugins, self.queue_played.len() - 1, Some(cur))?;
-                return Some(StepAction::OpenMediaUri {
-                    uri: prev.uri,
-                    title: Some(prev.title),
-                });
+                return self.replay_played_item(
+                    plugins,
+                    player,
+                    settings,
+                    self.queue_played.len() - 1,
+                    true,
+                    now,
+                );
             }
-            if let Some(prev) = self.previous_queued_item(cur).cloned() {
-                return Some(StepAction::OpenMediaUri {
-                    uri: prev.uri,
-                    title: Some(prev.title),
-                });
+            if let Some(prev) = self.previous_queued_item().cloned() {
+                return Some(self.select_cut_in_item(prev));
             }
             // At the start of the cut-in queue: return to the source anchor while leaving
             // `self.queue` intact so a subsequent `Next` re-enters the queue cleanly.
@@ -1078,35 +1193,41 @@ impl CatalogController {
                 title: Some(head.title),
             });
         }
-        // Playing a queued item that cut in: consume it, then the next queued one.
-        let next = self
-            .queue
-            .step_with_order(cur, 1, true)
-            .filter(|item| &item.uri != cur)
-            .cloned();
-        if let Some(ix) = self.queue.position_of(cur)
-            && let Some(done) = self.queue.remove_at(ix)
-        {
+        // Use the cut-in cursor for both preview and consumption. The player
+        // may already be loading a different occurrence of a queued URI.
+        let ret = self.queue_return.as_ref()?;
+        let next = self.next_cut_in_item(ret).cloned();
+        let done = match &ret.cursor {
+            _ if ret.awaiting_load => None,
+            CutInCursor::Removed(row) => {
+                // The history changes even when the playing row is already gone.
+                self.queue.invalidate_rows();
+                Some(row.clone())
+            }
+            CutInCursor::Queued(uri) => self
+                .queue
+                .position_of(uri)
+                .and_then(|ix| self.queue.remove_at(ix))
+                .map(|item| super::PlayedQueueItem {
+                    metadata: self.queue_metadata.remove(&item.uri),
+                    item,
+                }),
+        };
+        if let Some(done) = done {
             if let Some(pos) = self
                 .queue_played
                 .iter()
-                .position(|q| q.item.uri == done.uri)
+                .position(|q| q.item.uri == done.item.uri)
             {
                 self.take_played_item(pos);
             }
-            self.queue_played.push(super::PlayedQueueItem {
-                metadata: self.queue_metadata.remove(&done.uri),
-                item: done,
-            });
+            self.queue_played.push(done);
             if self.queue_played.len() > super::QUEUE_PLAYED_CAP {
                 self.take_played_item(0);
             }
         }
         if let Some(next) = next {
-            return Some(StepAction::OpenMediaUri {
-                uri: next.uri,
-                title: Some(next.title),
-            });
+            return Some(self.select_cut_in_item(next));
         }
         let back = self.queue_return.take()?;
         Some(self.resume_source(plugins, player, settings, back, opts, now))

@@ -73,7 +73,7 @@ impl<S: SessionPort> AppModel<S> {
 
     pub fn save_current_progress_sync(&mut self) {
         self.playback.clear_ready_seek_progress_flush();
-        let progress = self.playback.session().progress();
+        let progress = self.plugins.player_progress(self.playback.session());
         self.catalog.save_progress_sync(
             progress,
             self.workbench.settings.resume_playback,
@@ -84,7 +84,7 @@ impl<S: SessionPort> AppModel<S> {
 
     pub fn flush_current_progress(&mut self) -> Option<StoreFlushIntent> {
         self.playback.clear_ready_seek_progress_flush();
-        let progress = self.playback.session().progress();
+        let progress = self.plugins.player_progress(self.playback.session());
         self.catalog.flush_progress(
             progress,
             self.workbench.settings.resume_playback,
@@ -159,8 +159,9 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn prepare_direct_remote_entry(&mut self) -> PluginBatchOutcome {
+        // Keep the playing child's identity until the caller saves progress.
+        // Advancing the media epoch then releases the stream metadata.
         let mut out = self.catalog.close_plugin_browse(&mut self.plugins);
-        self.plugins.clear_active_stream_meta();
         self.reconcile_plugin_outcome(&mut out);
         if !out.domain.catalog_changed && !out.domain.favorites_changed {
             self.rebuild_directory_rows();
@@ -272,35 +273,19 @@ impl<S: SessionPort> AppModel<S> {
         if !self.playlist_view().matches_row(key) {
             return None;
         }
-        let revision = self.catalog.queue().revision();
-        let item = self
-            .catalog
-            .restore_played_item(&self.plugins, played_index, None)?;
-        if revision != self.catalog.queue().revision() {
-            self.save_queue_if_allowed();
+        self.sync_plugin_context_meta();
+        let mut action = self.catalog.replay_played_item(
+            &mut self.plugins,
+            self.playback.session_mut(),
+            &self.workbench.settings,
+            played_index,
+            false,
+            now,
+        )?;
+        if let StepAction::PluginPlaylist(out) = &mut action {
+            self.reconcile_plugin_outcome(out);
         }
-        // History outlives both the cut-in and the queue's limited removal
-        // anchors. An explicit history selection still owns its scoped summary.
-        let uri = item.uri;
-        let title = Some(item.title);
-        if let MediaUri::Plugin {
-            plugin_id,
-            source_id,
-            entry_id,
-        } = &uri
-        {
-            let params = crate::plugins::ResolveEntryParams {
-                plugin_id,
-                source_id,
-                entry_id,
-                title,
-                variant: None,
-            };
-            return Some(StepAction::PluginPlaylist(
-                self.resolve_queued_plugin(&uri, params, now),
-            ));
-        }
-        Some(StepAction::OpenMediaUri { uri, title })
+        Some(action)
     }
 
     pub fn move_queue_before(

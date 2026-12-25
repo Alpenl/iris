@@ -792,7 +792,7 @@ fn render_marker_row(
                     if this.playback().load_generation() != generation {
                         return;
                     }
-                    let out = this.app.playback_mut().seek_absolute(time);
+                    let out = this.app.seek_absolute(time);
                     this.apply_playback_action(out, cx);
                 })),
         )

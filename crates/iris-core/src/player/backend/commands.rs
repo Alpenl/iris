@@ -12,21 +12,9 @@ impl Session {
                 None => Ok(()),
             };
         }
-        if (matches!(
-            command,
-            Command::SeekRelative(_)
-                | Command::SeekAbsolute(_)
-                | Command::SeekPercent(_)
-                | Command::SeekPercentFast(_)
-                | Command::FrameStep
-                | Command::FrameBackStep
-                | Command::SubSeekPrev
-                | Command::SubSeekNext
-                | Command::NextChapter
-                | Command::PrevChapter
-                | Command::SelectChapter(_)
-        ) || (matches!(command, Command::TogglePlayback | Command::SetPaused(false))
-            && self.machine.state.ended))
+        if (command.repositions()
+            || (matches!(command, Command::TogglePlayback | Command::SetPaused(false))
+                && self.machine.state.ended))
             && let Some(playback) = self.machine.source.scoped_playback()
         {
             playback.stream.advance_seek()?;

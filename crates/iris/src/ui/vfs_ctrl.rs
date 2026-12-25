@@ -521,7 +521,7 @@ impl WindowShell {
                 self.apply_plugin_outcome(out, None, cx);
             }
             StepAction::ReplayCurrent => {
-                let out = self.app.playback_mut().replay_current();
+                let out = self.app.replay_current();
                 self.apply_playback_action(out, cx);
                 self.notify_ui(cx);
             }

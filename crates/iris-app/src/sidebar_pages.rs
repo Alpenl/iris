@@ -382,7 +382,7 @@ impl<'a> PlaylistView<'a> {
         let playing_queue_item = current.is_some() && catalog.is_queue_active(current);
         let current_queue_index = current
             .filter(|_| playing_queue_item)
-            .and_then(|u| catalog.queue().position_of(u));
+            .and_then(|u| catalog.current_queue_index(u));
         let anchor_uri = if playing_queue_item {
             catalog.queue_return_anchor().or(current)
         } else {

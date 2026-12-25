@@ -845,11 +845,11 @@ impl WindowShell {
             }
             PaletteTarget::PinLocation => self.pin_current_location(cx),
             PaletteTarget::Chapter(ix) => {
-                let out = self.app.playback_mut().select_chapter(ix);
+                let out = self.app.select_chapter(ix);
                 self.apply_playback_action(out, cx);
             }
             PaletteTarget::SeekSeconds(secs) => {
-                let out = self.app.playback_mut().seek_absolute(secs);
+                let out = self.app.seek_absolute(secs);
                 self.apply_playback_action(out, cx);
             }
             PaletteTarget::OpenPanel(pid, panel) => self.open_panel(&pid, &panel, cx),

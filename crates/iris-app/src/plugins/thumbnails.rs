@@ -494,12 +494,11 @@ impl<T> ThumbnailCache<T> {
             if meta.plugin_id.as_deref() != Some(binding.installed.plugin_id.as_str()) {
                 return None;
             }
-            (
-                binding,
-                meta.source_id.as_deref()?,
-                meta.entry_id.as_deref()?,
-                meta.details.as_ref()?,
-            )
+            let (source, entry) = match &meta.resolved_child {
+                Some((source, entry)) => (source.as_str(), entry.as_str()),
+                None => (meta.source_id.as_deref()?, meta.entry_id.as_deref()?),
+            };
+            (binding, source, entry, meta.details.as_ref()?)
         };
         let snapshot = stream.playlist_snapshot.as_deref().filter(|_| {
             stream

@@ -310,7 +310,7 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
         .record_media_opened(Some(untitled_plugin.clone()), true, None, false);
     assert!(!rig.catalog.record_progress(
         Some(PlayerProgress::Uri {
-            uri: secret_http.to_uri_string(),
+            uri: secret_http.clone(),
             pos: 50.0,
             dur: 200.0,
             eof: false,
@@ -322,7 +322,7 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
 
     rig.catalog.flush_on_shutdown(
         Some(PlayerProgress::Uri {
-            uri: public_http.to_uri_string(),
+            uri: public_http.clone(),
             pos: 88.0,
             dur: 200.0,
             eof: false,
@@ -357,7 +357,7 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
     let remote_audio = MediaUri::HttpUrl("https://cdn.example.com/podcast.mp3".into());
     assert!(rig.catalog.record_progress(
         Some(PlayerProgress::Uri {
-            uri: remote_audio.to_uri_string(),
+            uri: remote_audio.clone(),
             pos: 73.0,
             dur: 300.0,
             eof: false,

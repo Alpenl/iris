@@ -352,7 +352,7 @@ impl WindowShell {
                     return;
                 };
                 self.close_builtin_dialog(w, cx);
-                let out = self.app.playback_mut().seek_absolute(target);
+                let out = self.app.seek_absolute(target);
                 let ok = out.error.is_none();
                 self.apply_playback_action(out, cx);
                 if ok {

@@ -43,36 +43,16 @@ impl<S: SessionPort> AppModel<S> {
     /// `AppModel`: reloads bookmarks, repairs removed plugin themes, and rebuilds directory
     /// rows exactly once so UI shells never re-run domain reconciliation or duplicate rebuilds.
     pub(super) fn reconcile_plugin_outcome(&mut self, out: &mut PluginBatchOutcome) {
-        match out.playback_mutation.take() {
-            Some(PluginPlaybackMutation::Resumed) => {
-                out.claimed_playback = self.playback.reconcile_plugin_resume();
-            }
-            Some(PluginPlaybackMutation::Paused { superseded_unpause }) => {
-                self.playback.note_explicit_pause_sent(superseded_unpause);
-                self.playback.cancel_temporary_speed_boost(
-                    crate::playback::SpeedBoostCancelReason::SuppressUntilRelease,
-                );
-                out.claimed_playback = false;
-            }
-            Some(PluginPlaybackMutation::Toggled {
-                was_paused,
-                was_ended,
-            }) => {
-                out.claimed_playback = self.playback.reconcile_plugin_toggle(was_paused, was_ended);
-                if !was_paused && !was_ended {
-                    self.playback.cancel_temporary_speed_boost(
-                        crate::playback::SpeedBoostCancelReason::SuppressUntilRelease,
-                    );
-                }
-            }
-            Some(PluginPlaybackMutation::Stopped) => {
+        if matches!(
+            out.playback_mutation,
+            Some(PluginPlaybackMutation::Paused | PluginPlaybackMutation::Stopped)
+        ) {
+            if out.playback_mutation == Some(PluginPlaybackMutation::Stopped) {
                 self.playback.clear_playback_claim();
-                self.playback.cancel_temporary_speed_boost(
-                    crate::playback::SpeedBoostCancelReason::SuppressUntilRelease,
-                );
-                out.claimed_playback = false;
             }
-            None => {}
+            self.playback.cancel_temporary_speed_boost(
+                crate::playback::SpeedBoostCancelReason::SuppressUntilRelease,
+            );
         }
         if out.domain.locations_reloaded {
             self.catalog.reload_locations();
@@ -575,34 +555,7 @@ impl<S: SessionPort> AppModel<S> {
         if !self.catalog.is_queue_active(Some(&uri)) {
             return self.open_plugin_item(params, None, None, now);
         }
-        self.resolve_queued_plugin(&uri, params, now)
-    }
-
-    pub(super) fn resolve_queued_plugin(
-        &mut self,
-        uri: &iris_core::media_uri::MediaUri,
-        params: crate::plugins::ResolveEntryParams<'_>,
-        now: Instant,
-    ) -> PluginBatchOutcome {
-        let (entry_variants, details, folder) = self
-            .catalog
-            .queue_playback_metadata(&self.plugins, uri)
-            .map(|(item, folder)| {
-                (
-                    item.variants.clone(),
-                    item.details.clone().map(Box::new),
-                    folder.map(str::to_owned),
-                )
-            })
-            .unwrap_or_default();
-        let intent = crate::plugins::ResolveIntent {
-            origin: crate::plugins::PlaybackOrigin::Queue {
-                interrupted: self.catalog.is_queue_interruption(uri),
-                details,
-            },
-            entry_variants,
-            ..Default::default()
-        };
+        let (intent, folder) = self.catalog.queue_intent(&self.plugins, &uri, None);
         self.run_plugin_outcome(|ctrl, mut ctx| {
             ctrl.resolve_in_folder_with_intent(&mut ctx, params, folder, intent, now)
         })

@@ -23,8 +23,8 @@ use iris_core::store::FolderSkip;
 
 use super::AppModel;
 use crate::playback::{
-    EqChannel, PlaybackActionOutcome, PlaybackEventReport, PlaybackOrchestrator, SessionPort,
-    SubtitleFlushOutcome,
+    EqChannel, MediaKeyInput, MediaKeyOutcome, PlaybackActionOutcome, PlaybackEventReport,
+    PlaybackOrchestrator, SessionPort, SubtitleFlushOutcome,
 };
 use crate::workbench::{PersistMode, WorkbenchDomainChanges};
 
@@ -557,11 +557,60 @@ impl<S: SessionPort> AppModel<S> {
         self.workbench.settings.sub_ass_override = AssOverride::No;
         self.commit_sub_style(None)
     }
-    fn finish_seek(&mut self, out: PlaybackActionOutcome) -> PlaybackActionOutcome {
-        if out.error.is_none() && self.plugins.notify_seek_advanced() {
+
+    fn seek_dispatched(&mut self) {
+        if self.plugins.notify_seek_advanced() {
             self.playback.cancel_in_flight_load(true);
         }
+    }
+
+    fn finish_seek(&mut self, out: PlaybackActionOutcome) -> PlaybackActionOutcome {
+        if out.repositioned {
+            self.seek_dispatched();
+        }
         out
+    }
+
+    pub fn seek_percent(&mut self, pct: f64, exact: bool) -> anyhow::Result<()> {
+        if self.playback.seek_percent(pct, exact)? {
+            self.seek_dispatched();
+        }
+        Ok(())
+    }
+
+    pub fn handle_media_key(&mut self, key: MediaKeyInput) -> MediaKeyOutcome {
+        let outcome = self.playback.handle_media_key(key);
+        if matches!(key, MediaKeyInput::Seek(s) if s.is_finite())
+            && matches!(outcome, MediaKeyOutcome::Executed { .. })
+        {
+            self.seek_dispatched();
+        }
+        outcome
+    }
+
+    pub fn replay_current(&mut self) -> PlaybackActionOutcome {
+        let out = self.playback.replay_current();
+        self.finish_seek(out)
+    }
+
+    pub fn frame_step(&mut self, forward: bool) -> PlaybackActionOutcome {
+        let out = self.playback.frame_step(forward);
+        self.finish_seek(out)
+    }
+
+    pub fn seek_subtitle_cue(&mut self, next: bool) -> PlaybackActionOutcome {
+        let out = self.playback.seek_subtitle_cue(next);
+        self.finish_seek(out)
+    }
+
+    pub fn step_chapter(&mut self, next: bool) -> PlaybackActionOutcome {
+        let out = self.playback.step_chapter(next);
+        self.finish_seek(out)
+    }
+
+    pub fn select_chapter(&mut self, index: usize) -> PlaybackActionOutcome {
+        let out = self.playback.select_chapter(index);
+        self.finish_seek(out)
     }
 
     pub fn seek_absolute(&mut self, seconds: f64) -> PlaybackActionOutcome {
@@ -854,7 +903,11 @@ impl<S: SessionPort> AppModel<S> {
             .plugins
             .confirm_new_stream_item(self.playback.session(), &mut report)
         {
-            self.catalog.confirm_stream_item(item);
+            let revision = self.catalog.queue().revision();
+            self.catalog.confirm_stream_item(&self.plugins, item);
+            if self.catalog.queue().revision() != revision {
+                self.save_queue_if_allowed();
+            }
             self.record_opened_item();
         }
         if report.changes.loaded_or_reconfigured || report.changes.subtitle_track_changed {
@@ -875,7 +928,10 @@ impl<S: SessionPort> AppModel<S> {
     /// Silently yields active, opening, or pending timed (`Video` / `Audio`) playback in this
     /// window to a sibling window that claimed playback (no OSD).
     pub fn yield_playback_to_sibling(&mut self) -> bool {
-        self.playback.yield_playback(self.has_media_load_pending())
+        // Resolving a variant keeps current controls enabled, but the incoming
+        // stream still inherits a sibling's claim on this generation.
+        self.playback
+            .yield_playback(self.has_media_load_pending() || self.plugins.has_pending_resolve())
     }
 
     /// Returns `true` right after a media open commits iff this window opened timed (`Video` /

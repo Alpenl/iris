@@ -67,6 +67,9 @@ impl AutomationRequests {
 }
 
 pub struct AutomationContext<'a> {
+    // Actions and stream replies can arrive in the same plugin poll. Borrow the
+    // orchestrator's claim so each reply sees all accepted commands before it.
+    pub(crate) playback_claim: &'a mut PlaybackClaimState,
     ownership: &'a mut SessionOwnership,
     boost: &'a TemporarySpeedBoost,
     baseline: &'a mut Option<f64>,
@@ -278,7 +281,7 @@ pub enum PlaybackClaimState {
     /// ack must still send `SetPaused(true)`.
     UnpausePending,
     /// Timed playback or an in-flight timed media load was yielded to a sibling
-    /// window (or an in-flight unpause was superseded by an explicit pause).
+    /// window, or an explicit pause is awaiting acknowledgement.
     Yielded {
         /// Load generation of an in-flight timed prepare/open that must stay paused
         /// once opened/loaded.
@@ -291,6 +294,81 @@ pub enum PlaybackClaimState {
 }
 
 impl PlaybackClaimState {
+    pub(super) const fn yielded_load_generation(self) -> Option<u64> {
+        match self {
+            Self::Yielded {
+                load_generation, ..
+            } => load_generation,
+            Self::Active | Self::UnpausePending => None,
+        }
+    }
+
+    pub(super) const fn is_awaiting_pause_ack(self) -> bool {
+        matches!(
+            self,
+            Self::Yielded {
+                awaiting_pause_ack: true,
+                ..
+            }
+        )
+    }
+
+    pub(super) const fn is_unpause_pending(self) -> bool {
+        matches!(self, Self::UnpausePending)
+    }
+
+    /// Canonical effective pause predicate combining observed `(paused, ended)`
+    /// with in-flight [`PlaybackClaimState`].
+    pub(crate) const fn is_effectively_paused(self, paused: bool, ended: bool) -> bool {
+        match self {
+            Self::Active => paused || ended,
+            Self::UnpausePending => ended,
+            Self::Yielded {
+                awaiting_pause_ack, ..
+            } => paused || ended || awaiting_pause_ack,
+        }
+    }
+
+    pub(crate) fn pause_command_for_target(self, target: bool) -> Command {
+        if self.is_awaiting_pause_ack() || self.is_unpause_pending() {
+            Command::SetPaused(target)
+        } else {
+            Command::TogglePlayback
+        }
+    }
+
+    /// Apply a successful command immediately. An old session snapshot may still
+    /// precede both the command and the reply that replaces the playing stream.
+    pub(crate) fn record_pause_intent<S: SessionPort>(
+        &mut self,
+        session: &S,
+        paused: bool,
+    ) -> bool {
+        if !matches!(session.kind(), Some(Kind::Video | Kind::Audio)) || session.is_failed() {
+            *self = Self::Active;
+            return false;
+        }
+        let st = session.state();
+        *self = if paused {
+            let load_generation = self.yielded_load_generation();
+            let awaiting_pause_ack =
+                !st.paused || self.is_unpause_pending() || self.is_awaiting_pause_ack();
+            if awaiting_pause_ack || load_generation.is_some() {
+                Self::Yielded {
+                    load_generation,
+                    awaiting_pause_ack,
+                }
+            } else {
+                Self::Active
+            }
+        } else if st.paused || st.ended || self.is_awaiting_pause_ack() {
+            Self::UnpausePending
+        } else {
+            Self::Active
+        };
+        !paused
+    }
+
     /// Clears `awaiting_pause_ack` once mpv reports `Paused(true)` while preserving any
     /// `load_generation` yield mark for an in-flight or not-yet-loaded timed file.
     pub(super) fn acknowledge_pause(&mut self) {
@@ -629,6 +707,7 @@ impl<S> PlaybackOrchestrator<S> {
         (
             &mut self.session,
             AutomationContext {
+                playback_claim: &mut self.playback_claim,
                 ownership: &mut self.ownership,
                 boost: &self.temp_speed_boost,
                 baseline: &mut self.speed_before_automation,
@@ -722,29 +801,6 @@ impl<S> PlaybackOrchestrator<S> {
         }
     }
 
-    pub(super) const fn yielded_load_generation(&self) -> Option<u64> {
-        match self.playback_claim {
-            PlaybackClaimState::Yielded {
-                load_generation, ..
-            } => load_generation,
-            PlaybackClaimState::Active | PlaybackClaimState::UnpausePending => None,
-        }
-    }
-
-    pub(super) const fn is_awaiting_pause_ack(&self) -> bool {
-        matches!(
-            self.playback_claim,
-            PlaybackClaimState::Yielded {
-                awaiting_pause_ack: true,
-                ..
-            }
-        )
-    }
-
-    pub(super) const fn is_unpause_pending(&self) -> bool {
-        matches!(self.playback_claim, PlaybackClaimState::UnpausePending)
-    }
-
     pub(super) const fn is_yielded(&self) -> bool {
         match self.playback_claim {
             PlaybackClaimState::Yielded {
@@ -755,18 +811,6 @@ impl<S> PlaybackOrchestrator<S> {
                     || matches!(load_generation, Some(generation) if generation == self.load.generation)
             }
             PlaybackClaimState::Active | PlaybackClaimState::UnpausePending => false,
-        }
-    }
-
-    /// Canonical effective pause predicate combining observed `(paused, ended)`
-    /// with in-flight [`PlaybackClaimState`].
-    pub(super) const fn is_effectively_paused(&self, paused: bool, ended: bool) -> bool {
-        match self.playback_claim {
-            PlaybackClaimState::Active => paused || ended,
-            PlaybackClaimState::UnpausePending => ended,
-            PlaybackClaimState::Yielded {
-                awaiting_pause_ack, ..
-            } => paused || ended || awaiting_pause_ack,
         }
     }
 }
@@ -986,7 +1030,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Canonical effective pause state for the live session snapshot.
     pub(super) fn session_effectively_paused(&self) -> bool {
         let st = self.session.state();
-        self.is_effectively_paused(st.paused, st.ended)
+        self.playback_claim
+            .is_effectively_paused(st.paused, st.ended)
     }
 
     /// Returns `true` when this window currently holds a non-yielded active, opening-unpaused,
@@ -996,7 +1041,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             return false;
         }
         let st = self.session.state();
-        (!st.paused && !st.ended) || self.is_unpause_pending()
+        (!st.paused && !st.ended) || self.playback_claim.is_unpause_pending()
     }
 
     /// Concise media badge string (`LIVE · 1920×1080 · 硬解 videotoolbox`, colour profile, or `音频`).

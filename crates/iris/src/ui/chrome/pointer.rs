@@ -342,7 +342,7 @@ impl WindowShell {
         } else {
             self.timeline_activity.fast += 1;
         }
-        if let Err(e) = self.app.playback_mut().seek_percent(pct, exact) {
+        if let Err(e) = self.app.seek_percent(pct, exact) {
             log::error!("seek: {e}");
         }
     }

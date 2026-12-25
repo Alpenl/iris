@@ -15,7 +15,6 @@ use iris_api::v2::{
 };
 use iris_base::net::http_client::validate_stream_url;
 use iris_core::media_uri::MediaUri;
-use iris_core::store::Store;
 use iris_plugin_host::{
     AcceptedPage, Binding, BrowseTarget, PluginStatus, SourceError, WindowSession,
 };
@@ -167,10 +166,22 @@ pub(crate) struct SelectedSource {
     pub row: Option<Box<MediaUri>>,
 }
 
+/// An explicit selection or Previous may restore a consumed row only after
+/// its own stream loads, while that exact history and queue are still current.
+#[derive(Clone, Copy)]
+pub(crate) struct QueueReplay {
+    pub revision: u64,
+    pub index: usize,
+    pub previous: bool,
+}
+
 /// A confirmed new item either selects a source or continues the explicit queue.
 pub(crate) enum ConfirmedStreamItem {
     Source(SelectedSource),
-    Queue,
+    Queue {
+        uri: MediaUri,
+        replay: Option<QueueReplay>,
+    },
 }
 
 #[derive(Default)]
@@ -191,6 +202,7 @@ pub(crate) enum PlaybackOrigin {
     Queue {
         interrupted: bool,
         details: Option<Box<MediaDetails>>,
+        replay: Option<QueueReplay>,
     },
     Switch {
         previous: Option<Box<MediaDetails>>,
@@ -246,7 +258,26 @@ pub struct PendingResolveRequest {
     pub(super) binding: Option<Arc<Binding>>,
 }
 
+/// Removing either the source of the ticket or the actual playback source
+/// retires the stream. Identity checks elsewhere still use the original ticket.
+pub(super) fn uses_source(
+    ticket: Option<&str>,
+    actual: Option<&(String, String)>,
+    removed: Option<&str>,
+) -> bool {
+    removed.is_none_or(|id| ticket == Some(id) || actual.is_some_and(|(source, _)| source == id))
+}
+
 impl PendingResolveRequest {
+    pub(super) fn uses_source(&self, pid: Option<&str>, sid: Option<&str>) -> bool {
+        pid.is_none_or(|id| id == self.plugin_id)
+            && uses_source(
+                Some(&self.source_id),
+                self.intent.expected_entry.as_ref(),
+                sid,
+            )
+    }
+
     /// Only a stable ticket can supply missing coordinates. A private URL has no
     /// independently addressable entry, even if its resolver reports variants.
     pub(super) fn accept_entry(&mut self, source: Option<&str>, entry: Option<&str>) -> bool {
@@ -393,9 +424,9 @@ impl BrowseState {
     }
 
     pub fn has_media_load_for(&self, pid: Option<&str>, sid: Option<&str>) -> bool {
-        self.pending_resolve.as_ref().is_some_and(|r| {
-            pid.is_none_or(|p| p == r.plugin_id) && sid.is_none_or(|s| s == r.source_id)
-        })
+        self.pending_resolve
+            .as_ref()
+            .is_some_and(|request| request.uses_source(pid, sid))
     }
 
     pub fn clear_pages(&mut self) {
@@ -763,34 +794,52 @@ pub const fn should_record_progress(resume_playback: bool, scoped_released: bool
     resume_playback && !scoped_released
 }
 
-pub(super) fn save_player_progress_sync<P: SessionPort>(
-    player: &P,
-    store: &mut Store,
-    resume_playback: bool,
-    scoped_released: bool,
-    privacy_mode: bool,
-) {
-    if !privacy_mode
-        && should_record_progress(resume_playback, scoped_released)
-        && let Some(progress) = player.progress()
-    {
-        match progress {
-            PlayerProgress::Local {
-                path,
-                pos,
-                dur,
-                eof,
-            } => {
-                let _ = store.remember_path(&path, pos, dur, eof);
+/// A catalog ticket remains the target of favorites, queue actions and retries.
+/// Only progress follows the actual playable item returned by that ticket.
+pub(super) fn progress_uri(plugin_id: &str, (source, entry): &(String, String)) -> MediaUri {
+    MediaUri::Plugin {
+        plugin_id: plugin_id.to_owned(),
+        source_id: source.clone(),
+        entry_id: entry.clone(),
+    }
+}
+
+impl super::PluginController {
+    pub(crate) fn player_progress(&self, player: &impl SessionPort) -> Option<PlayerProgress> {
+        let mut progress = player.progress()?;
+        if let PlayerProgress::Uri { uri, .. } = &mut progress
+            && let MediaUri::Plugin {
+                plugin_id,
+                source_id,
+                entry_id,
+            } = uri
+        {
+            let meta = self.active_stream_meta()?;
+            if !meta.matches_source(Some(plugin_id), Some(source_id))
+                || meta.entry_id.as_deref() != Some(entry_id.as_str())
+            {
+                return None;
             }
-            PlayerProgress::Uri { uri, pos, dur, eof } => {
-                let parsed = MediaUri::parse(&uri);
-                store.remember(&parsed, pos, dur, eof);
+            if let Some(child) = &meta.resolved_child {
+                *uri = progress_uri(plugin_id, child);
             }
         }
+        Some(progress)
     }
-    if store.is_dirty() {
-        store.save();
+
+    pub(super) fn save_player_progress_sync<P: SessionPort>(
+        &self,
+        ctx: &mut super::PluginContext<'_, P>,
+    ) {
+        if !ctx.settings.privacy_mode
+            && should_record_progress(ctx.settings.resume_playback, self.stream.scoped_released)
+            && let Some(progress) = self.player_progress(ctx.player)
+        {
+            progress.remember(ctx.store);
+        }
+        if ctx.store.is_dirty() {
+            ctx.store.save();
+        }
     }
 }
 

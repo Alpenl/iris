@@ -377,7 +377,10 @@ pub enum SessionEvent {
     SubTextChanged(Option<String>),
     Ended(bool),
     Audio(String),
-    AudioParameters(Box<super::AudioParameters>),
+    AudioParameters {
+        track: String,
+        parameters: Box<super::AudioParameters>,
+    },
     AudioBitrate(Option<u64>),
     AudioDelay(f64),
     Rotation(i64),
@@ -578,6 +581,35 @@ pub enum Command {
         path: PathBuf,
         with_subs: bool,
     },
+}
+
+impl Command {
+    /// A finite timeline seek can be acknowledged by a later position event.
+    pub fn is_seek(&self) -> bool {
+        matches!(
+            self,
+            Self::SeekRelative(v)
+                | Self::SeekAbsolute(v)
+                | Self::SeekPercent(v)
+                | Self::SeekPercentFast(v) if v.is_finite()
+        )
+    }
+
+    /// Discrete navigation also supersedes a pending stream handoff, even if
+    /// the backend will not emit a numeric seek event (e.g. a frame step).
+    pub fn repositions(&self) -> bool {
+        self.is_seek()
+            || matches!(
+                self,
+                Self::FrameStep
+                    | Self::FrameBackStep
+                    | Self::SubSeekNext
+                    | Self::SubSeekPrev
+                    | Self::NextChapter
+                    | Self::PrevChapter
+                    | Self::SelectChapter(_)
+            )
+    }
 }
 
 #[cfg(test)]

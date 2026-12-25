@@ -110,18 +110,7 @@ impl CatalogController {
         let Some(progress) = progress else {
             return false;
         };
-        let changed = match progress {
-            PlayerProgress::Local {
-                path,
-                pos,
-                dur,
-                eof,
-            } => self.store.remember_path(&path, pos, dur, eof),
-            PlayerProgress::Uri { uri, pos, dur, eof } => {
-                let parsed = MediaUri::parse(&uri);
-                self.store.remember(&parsed, pos, dur, eof)
-            }
-        };
+        let changed = progress.remember(&mut self.store);
         if changed && self.jobs.flush.slot.is_active() && self.store.is_dirty() {
             self.jobs.flush.slot.mark_rerun();
         }
@@ -235,7 +224,7 @@ impl CatalogController {
         }
         // Visit grants must never outlive the privacy context that admitted them.
         self.queue_metadata.clear();
-        for played in &mut self.queue_played {
+        for played in self.retained_queue_rows() {
             played.metadata = None;
         }
         // The history store uses the same privacy gate as queue snapshots.
@@ -354,11 +343,16 @@ impl CatalogController {
         privacy_mode: bool,
     ) {
         self.current_media_private = privacy_mode;
-        if current_uri
-            .as_ref()
-            .is_none_or(|uri| !self.queue.contains(uri))
-        {
-            self.queue_return = None;
+        if let Some(ret) = &mut self.queue_return {
+            ret.awaiting_load = false;
+            match current_uri.as_ref() {
+                // The selected row may be removed between resolve and Loaded.
+                Some(uri) if ret.cursor.uri() == uri => {}
+                Some(uri) if self.queue.contains(uri) => {
+                    ret.cursor = super::CutInCursor::Queued(uri.clone());
+                }
+                _ => self.queue_return = None,
+            }
         }
         if self.queue_return.is_none()
             && self.selected_source.as_ref().map(|s| &s.uri) != current_uri.as_ref()

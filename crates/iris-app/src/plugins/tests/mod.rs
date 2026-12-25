@@ -4,6 +4,7 @@ mod modal;
 mod playback_group;
 mod resolver_consent;
 mod support;
+mod variant_handoff;
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -60,16 +61,8 @@ fn playback_model(
     )
 }
 
-#[test]
-fn pending_variant_keeps_controls_and_retires_before_the_single_eof_decision() {
-    use crate::playback::EofOutcome;
-    use iris_core::player::SessionEvent;
-    use iris_core::settings::OnEof;
-
-    let dir = support::TempDir::new("variant-eof");
-    let now = Instant::now();
-    let mut app = playback_model(&dir, now);
-    let request = || super::PendingResolveRequest {
+fn pending_variant(now: Instant) -> super::PendingResolveRequest {
+    super::PendingResolveRequest {
         req_id: Id(1),
         deadline: now + SOURCE_TIMEOUT,
         plugin_id: "demo.nas".into(),
@@ -86,7 +79,18 @@ fn pending_variant_keeps_controls_and_retires_before_the_single_eof_decision() {
         },
         variant: Some("720p".into()),
         binding: None,
-    };
+    }
+}
+
+#[test]
+fn pending_variant_keeps_controls_and_retires_before_the_single_eof_decision() {
+    use crate::playback::EofOutcome;
+    use iris_core::player::SessionEvent;
+    use iris_core::settings::OnEof;
+
+    let dir = support::TempDir::new("variant-eof");
+    let now = Instant::now();
+    let mut app = playback_model(&dir, now);
     for (mode, scrubbing, expected) in [
         (
             OnEof::Next,
@@ -103,7 +107,7 @@ fn pending_variant_keeps_controls_and_retires_before_the_single_eof_decision() {
         let state = &mut app.playback_mut().session_mut().state;
         state.ended = false;
         state.paused = false;
-        app.plugins.browse.pending_resolve = Some(request());
+        app.plugins.browse.pending_resolve = Some(pending_variant(now));
         assert!(app.plugins().has_pending_resolve());
         assert!(!app.has_media_load_pending());
         let end = || vec![SessionEvent::Paused(true), SessionEvent::Ended(true)];
@@ -117,7 +121,7 @@ fn pending_variant_keeps_controls_and_retires_before_the_single_eof_decision() {
         );
     }
     // A real replacement owns the next load. The previous EOF cannot advance it.
-    let mut replacement = request();
+    let mut replacement = pending_variant(now);
     replacement.intent = super::ResolveIntent::default();
     app.plugins.browse.pending_resolve = Some(replacement);
     app.playback_mut().session_mut().state.ended = false;
@@ -359,23 +363,23 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
     });
 }
 
-#[test]
-fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success() {
+fn nas_fixture() -> (LoopbackMediaServer, AppRig) {
     let server = LoopbackMediaServer::start(b"FAKEVIDEO".to_vec());
+    let source = |id: &str| SourceDescriptor {
+        id: id.into(),
+        name: id.to_uppercase(),
+        subtitle: None,
+        badge: Some("NASBadge".into()),
+        icon: Some("server".into()),
+        supports_search: true,
+        requires_auth: false,
+        auth_command_id: None,
+        configurable: false,
+        removable: true,
+    };
     let init_sources = serde_json::to_string(&Reply::Ok {
         ok: vec![HostCommand::SetSources {
-            sources: vec![SourceDescriptor {
-                id: "nas".into(),
-                name: "NAS".into(),
-                subtitle: None,
-                badge: Some("NASBadge".into()),
-                icon: Some("server".into()),
-                supports_search: true,
-                requires_auth: false,
-                auth_command_id: None,
-                configurable: false,
-                removable: true,
-            }],
+            sources: vec![source("nas"), source("courses")],
         }],
     })
     .unwrap();
@@ -470,7 +474,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     })
     .unwrap()
     .replace("\"request_id\":\"1\"", "\"request_id\":\"{{REQ}}\"");
-    let make_resolve = |entry_id: &str| {
+    let make_resolve = |source_id: &str, entry_id: &str| {
         serde_json::to_string(&Reply::Ok {
             ok: vec![HostCommand::ResolveStream {
                 request_id: Id(999_999_991),
@@ -479,7 +483,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
                     playlist_index: None,
                     default_start: None,
                     stream: StreamSpec {
-                        source_id: Some("nas".into()),
+                        source_id: Some(source_id.into()),
                         entry_id: Some(entry_id.into()),
                         title: Some(String::new()),
                         kind: Some(SourceEntryKind::Video),
@@ -553,8 +557,9 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         .replace("999999991", "{{REQ}}")
         .replace("999999992", "{{GRANT}}")
     };
-    let resolve_ep1 = make_resolve("ep1");
-    let resolve_ep2 = make_resolve("ep2");
+    let resolve_ep1 = make_resolve("nas", "ep1");
+    let resolve_ep2 = make_resolve("nas", "ep2");
+    let resolve_child = make_resolve("courses", "ep1");
     let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
 
     let wat = build_routed_wat(
@@ -562,6 +567,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             (b"w_opened", &init_sources),
             (b"auth_org", &req_origin),
             (b"ce_brows", &page_reply),
+            (b"id\":\"mix", &resolve_child),
             (b"t\":\"480p", &resolve_ep2),
             (b"id\":\"box", &resolve_ep1),
             (b"id\":\"box", &resolve_ep2),
@@ -673,6 +679,100 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         "foreign plugin must not match demo.nas cached entries"
     );
 
+    (server, rig)
+}
+
+#[test]
+fn parent_ticket_resumes_only_the_resolved_child_on_a_fresh_open() {
+    use iris_api::v2::source::PlaybackStart;
+    let (_server, mut rig) = nas_fixture();
+    rig.settings.resume_playback = true;
+    let uri = |id: &str| MediaUri::Plugin {
+        plugin_id: "demo.nas".into(),
+        source_id: "nas".into(),
+        entry_id: id.into(),
+    };
+    let parent = uri("box");
+    // A favorite or a previous position on the parent cannot identify an episode.
+    rig.store.remember(&parent, 75., 120., false);
+    for (episode, start, expected, played) in [
+        ("ep1", Some(PlaybackStart::Resume), 0., 33.),
+        ("ep2", None, 0., 55.),
+        ("ep1", Some(PlaybackStart::Resume), 33., 45.),
+    ] {
+        rig.ctrl.resolve_source_item(
+            PluginContext {
+                player: &mut rig.player,
+                store: &mut rig.store,
+                settings: &rig.settings,
+                active_source: &mut rig.active_source,
+                ownership: None,
+            },
+            ResolveEntryParams {
+                plugin_id: "demo.nas",
+                source_id: "nas",
+                entry_id: "box",
+                title: None,
+                variant: None,
+            },
+            None,
+            start,
+            Instant::now(),
+        );
+        rig.player.progress = None;
+        wait_until("parent admitted", || {
+            rig.poll(Instant::now());
+            rig.ctrl.stream.opening.is_some()
+        });
+        assert!(rig.confirm_loaded());
+        assert_eq!(rig.player.uri.as_ref(), Some(&parent));
+        assert!(
+            rig.player
+                .ops
+                .iter()
+                .rev()
+                .find_map(|op| match op {
+                    RecordedOp::OpenScoped { uri, resume } => Some((uri, *resume)),
+                    _ => None,
+                })
+                .is_some_and(|opened| opened == (&parent, expected)),
+            "{episode}: {:?}",
+            rig.player.ops
+        );
+        rig.player.progress = Some(super::PlayerProgress::Uri {
+            uri: parent.clone(),
+            pos: played,
+            dur: 120.,
+            eof: false,
+        });
+        assert!(matches!(rig.ctrl.player_progress(&rig.player),
+            Some(super::PlayerProgress::Uri { uri: saved, .. }) if saved == uri(episode)));
+    }
+    assert_eq!(rig.store.resume(&uri("ep1")), 33.);
+    assert_eq!(rig.store.resume(&uri("ep2")), 55.);
+    assert_eq!(rig.store.resume(&parent), 75.);
+
+    // The direct URL path closes the catalog before saving the outgoing media.
+    let dir = support::TempDir::new("child-handoff");
+    let mut app = playback_model(&dir, Instant::now());
+    std::mem::swap(&mut app.plugins, &mut rig.ctrl);
+    std::mem::swap(app.playback.session_mut(), &mut rig.player);
+    app.prepare_direct_remote_entry();
+    app.save_current_progress_sync();
+    assert_eq!(app.catalog.store().resume(&uri("ep1")), 45.);
+    assert_eq!(app.catalog.store().resume(&parent), 0.);
+    app.plugins.clear_active_stream_meta();
+    assert!(
+        app.plugins
+            .player_progress(app.playback.session())
+            .is_none()
+    );
+    app.shutdown_plugins();
+}
+
+#[test]
+fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success() {
+    let (_server, mut rig) = nas_fixture();
     // 1. Failure path: `open_scoped` fails -> `admit_playback` rolls back active stream & cancels session!
     let target_uri = MediaUri::Plugin {
         plugin_id: "demo.nas".into(),

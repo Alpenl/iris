@@ -146,25 +146,58 @@ impl CatalogController {
         self.queue_metadata.get(uri)?.metadata(plugins, uri)
     }
 
-    pub(crate) fn queue_playback_metadata(
+    pub(crate) fn queue_intent(
         &self,
         plugins: &PluginController,
         uri: &MediaUri,
-    ) -> Option<(&PlaylistEntry, Option<&str>)> {
-        if self.queue.contains(uri) {
-            return self.queue_visit_metadata(plugins, uri);
-        }
-        // Starting a history row with no live alias must not insert it into
-        // the user's queue, or make its cover eligible for queue thumbnails.
-        let played = self.queue_played.iter().find(|p| &p.item.uri == uri)?;
-        played.metadata.as_ref()?.metadata(plugins, uri)
+        replay: Option<crate::plugins::QueueReplay>,
+    ) -> (crate::plugins::ResolveIntent, Option<String>) {
+        // A history selection must not inherit the grant of a live alias.
+        let metadata = match replay {
+            Some(target) => self.queue_played[target.index].metadata.as_ref(),
+            None => self.queue_metadata.get(uri),
+        };
+        let (entry_variants, details, folder) = metadata
+            .and_then(|grant| grant.metadata(plugins, uri))
+            .map(|(item, folder)| {
+                (
+                    item.variants.clone(),
+                    item.details.clone().map(Box::new),
+                    folder.map(str::to_owned),
+                )
+            })
+            .unwrap_or_default();
+        let intent = crate::plugins::ResolveIntent {
+            origin: crate::plugins::PlaybackOrigin::Queue {
+                interrupted: replay.is_some_and(|target| target.previous)
+                    || self.is_queue_interruption(uri),
+                details,
+                replay,
+            },
+            entry_variants,
+            ..Default::default()
+        };
+        (intent, folder)
+    }
+
+    pub(super) fn retained_queue_rows(
+        &mut self,
+    ) -> impl Iterator<Item = &mut super::PlayedQueueItem> {
+        let removed = self
+            .queue_return
+            .as_mut()
+            .and_then(|ret| match &mut ret.cursor {
+                super::CutInCursor::Removed(row) => Some(row),
+                super::CutInCursor::Queued(_) => None,
+            });
+        self.queue_played.iter_mut().chain(removed)
     }
 
     pub(crate) fn reconcile_queue_metadata(&mut self, plugins: &PluginController) {
         let before = self.queue_metadata.len();
         self.queue_metadata.retain(|_, grant| grant.live(plugins));
         let mut changed = before != self.queue_metadata.len();
-        for played in &mut self.queue_played {
+        for played in self.retained_queue_rows() {
             if played
                 .metadata
                 .as_ref()

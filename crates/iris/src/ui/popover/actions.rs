@@ -264,7 +264,7 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             PopoverAction::SelectChapter(i) => {
-                let out = self.app.playback_mut().select_chapter(i);
+                let out = self.app.select_chapter(i);
                 self.dismiss_popover(cx);
                 self.apply_playback_action(out, cx);
                 self.notify_ui(cx);

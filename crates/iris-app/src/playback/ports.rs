@@ -30,11 +30,25 @@ pub enum PlayerProgress {
         eof: bool,
     },
     Uri {
-        uri: String,
+        uri: MediaUri,
         pos: f64,
         dur: f64,
         eof: bool,
     },
+}
+
+impl PlayerProgress {
+    pub(crate) fn remember(self, store: &mut iris_core::store::Store) -> bool {
+        match self {
+            Self::Local {
+                path,
+                pos,
+                dur,
+                eof,
+            } => store.remember_path(&path, pos, dur, eof),
+            Self::Uri { uri, pos, dur, eof } => store.remember(&uri, pos, dur, eof),
+        }
+    }
 }
 
 /// Unified headless session port over [`Session`], shared by [`super::PlaybackOrchestrator`],
@@ -363,7 +377,7 @@ impl SessionPort for Session {
             })
         } else {
             Session::uri_progress(self).map(|(uri, pos, dur, eof)| PlayerProgress::Uri {
-                uri: uri.to_owned(),
+                uri: MediaUri::parse(uri),
                 pos,
                 dur,
                 eof,
@@ -524,6 +538,8 @@ pub struct PlaybackEventReport {
 /// Result of a user-initiated playback or visual-transform command.
 #[derive(Debug, Default)]
 pub struct PlaybackActionOutcome {
+    /// Successful transport dispatch, distinct from a no-op or a rejected action.
+    pub(crate) repositioned: bool,
     pub osd: Option<String>,
     pub error: Option<anyhow::Error>,
     pub reset_image_view: bool,
@@ -532,7 +548,7 @@ pub struct PlaybackActionOutcome {
     pub claimed_playback: bool,
 }
 
-/// Normalized hardware/system media key input routed into [`super::PlaybackOrchestrator`].
+/// Normalized hardware/system media key input routed through `AppModel::handle_media_key`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MediaKeyInput {
     Play,
@@ -543,7 +559,7 @@ pub enum MediaKeyInput {
     Seek(f64),
 }
 
-/// Action taken by [`super::PlaybackOrchestrator::handle_media_key`].
+/// Action taken by `AppModel::handle_media_key`.
 #[derive(Debug)]
 pub enum MediaKeyOutcome {
     Ignored,

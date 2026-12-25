@@ -1219,7 +1219,7 @@ impl CatalogController {
     ) -> (String, String) {
         if self.is_queue_active(current_uri) {
             let pos = current_uri
-                .and_then(|u| self.queue.position_of(u))
+                .and_then(|u| self.current_queue_index(u))
                 .map_or_else(|| "—".to_string(), |i| (i + 1).to_string());
             return (pos, self.queue.len().to_string());
         }

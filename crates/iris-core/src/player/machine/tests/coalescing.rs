@@ -153,10 +153,13 @@ fn properties(tag: u32) -> [SessionEvent; 26] {
         SubTextChanged(flag.then(|| format!("sub-{tag}"))),
         AudioDelay(f),
         AudioBitrate(Some(u64::from(tag))),
-        AudioParameters(Box::new(crate::player::AudioParameters {
-            sample_rate: Some(tag),
-            ..Default::default()
-        })),
+        AudioParameters {
+            track: "1".into(),
+            parameters: Box::new(crate::player::AudioParameters {
+                sample_rate: Some(tag),
+                ..Default::default()
+            }),
+        },
         Rotation(n),
         SourceRotation(n),
         LoopFile(flag),

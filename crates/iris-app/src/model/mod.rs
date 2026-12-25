@@ -514,7 +514,7 @@ impl<S: SessionPort> AppModel<S> {
     /// global memory edits to `settings.conf`.
     pub fn persist_shutdown_state(&mut self, window_state_to_save: Option<WindowStateSnapshot>) {
         self.playback.clear_ready_seek_progress_flush();
-        let progress = self.playback.session().progress();
+        let progress = self.plugins.player_progress(self.playback.session());
         self.catalog.flush_on_shutdown(
             progress,
             self.workbench.settings.resume_playback,
@@ -649,7 +649,7 @@ impl<S: SessionPort> AppModel<S> {
                 plugins.shutdown();
             },
             || {
-                let progress = playback.session().progress();
+                let progress = plugins.player_progress(playback.session());
                 catalog.flush_on_shutdown(
                     progress,
                     workbench.settings.resume_playback,
@@ -711,7 +711,7 @@ impl<S: SessionPort> AppModel<S> {
                 .session()
                 .current_media_uri()
                 .filter(|u| self.catalog.is_queue_active(Some(u)))
-                .and_then(|u| self.catalog.queue().position_of(&u))
+                .and_then(|u| self.catalog.current_queue_index(&u))
                 .map(|ix| ix as u32)
         };
         let queue_order = self.catalog.queue_order();

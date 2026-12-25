@@ -974,7 +974,7 @@ impl WindowShell {
             MediaKey::Prev => MediaKeyInput::Prev,
             MediaKey::Seek(seconds) => MediaKeyInput::Seek(seconds),
         };
-        match self.app.playback_mut().handle_media_key(input) {
+        match self.app.handle_media_key(input) {
             MediaKeyOutcome::Ignored
             | MediaKeyOutcome::Executed {
                 claimed_playback: false,

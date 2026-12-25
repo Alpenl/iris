@@ -17,7 +17,7 @@ use iris_core::catalog::{QueueItem, QueueOrder, SidebarMode};
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::ownership::{AutomationOutcome, AutomationOwner, ControlledStateKey};
-use iris_core::player::{ScopedStart, TrackKind};
+use iris_core::player::{Command, ScopedStart, TrackKind};
 use iris_core::store::Store;
 use iris_plugin_host::{
     AcceptedPage, ActionKind, Binding, Event as PluginEvent, Installed, Notice, Playback,
@@ -30,7 +30,7 @@ use super::ports::{
 };
 use super::sources::{
     ActiveSource, ActiveStreamMeta, PendingResolveRequest, prefer_fresh_stream_variants,
-    save_player_progress_sync, should_fallback_error_toast,
+    should_fallback_error_toast,
 };
 use super::{
     PluginController, WorkspaceEventDigest, WorkspaceSnapshotMeta, aspect_wire_name,
@@ -413,47 +413,37 @@ impl PluginController {
                     return out;
                 }
                 out.domain.playback_changed = true;
-                let mutation = match &cmd {
-                    iris_core::player::Command::SetPaused(false) => {
-                        Some(PluginPlaybackMutation::Resumed)
-                    }
-                    iris_core::player::Command::SetPaused(true) => {
-                        Some(PluginPlaybackMutation::Paused {
-                            superseded_unpause: false,
-                        })
-                    }
-                    iris_core::player::Command::TogglePlayback => {
+                let mut claim = ctx.playback_claim();
+                let (command, pause) = match cmd {
+                    Command::SetPaused(target) => (cmd, Some(target)),
+                    Command::TogglePlayback => {
                         let st = ctx.player.state();
-                        Some(PluginPlaybackMutation::Toggled {
-                            was_paused: st.paused,
-                            was_ended: st.ended,
-                        })
+                        let target = !claim.is_effectively_paused(st.paused, st.ended);
+                        (claim.pause_command_for_target(target), Some(target))
                     }
-                    _ => None,
+                    _ => (cmd, None),
                 };
-                if let Err(err) = ctx.player.execute(cmd) {
+                let repositions = command.repositions();
+                if let Err(err) = ctx.player.execute(command) {
                     log::warn!("player command failed: {err:#}");
                     out.push_toast(
                         crate::i18n::player_action_error_label(self.locale, &err),
                         true,
                     );
-                } else if let Some(mutation) = mutation {
-                    let timed = matches!(ctx.player.kind(), Some(Kind::Video | Kind::Audio))
-                        && !ctx.player.is_failed();
-                    out.playback_mutation = Some(mutation);
-                    out.claimed_playback = timed
-                        && matches!(
-                            mutation,
-                            PluginPlaybackMutation::Resumed
-                                | PluginPlaybackMutation::Toggled {
-                                    was_paused: true,
-                                    ..
-                                }
-                                | PluginPlaybackMutation::Toggled {
-                                    was_ended: true,
-                                    ..
-                                }
-                        );
+                } else if let Some(paused) = pause {
+                    out.claimed_playback = claim.record_pause_intent(ctx.player, paused);
+                    if let Some(control) = ctx.ownership.as_mut() {
+                        *control.playback_claim = claim;
+                    }
+                    out.playback_mutation = Some(if paused {
+                        PluginPlaybackMutation::Paused
+                    } else {
+                        PluginPlaybackMutation::Resumed
+                    });
+                } else if repositions && self.cancel_pending_variant() {
+                    // Retire the candidate before this poll's notices. The backend
+                    // seek event will advance the plugin epoch after this command batch.
+                    out.effects.push(PluginSideEffect::MediaLoadCancelled);
                 }
             }
             ActionKind::StopPlayback => {
@@ -871,7 +861,9 @@ impl PluginController {
             let state = ctx.player.state();
             *handoff = Some(ScopedStart {
                 position: if state.is_live { 0. } else { state.time_pos },
-                paused: state.paused,
+                paused: ctx
+                    .playback_claim()
+                    .is_effectively_paused(state.paused, state.ended),
             });
         }
         let (start_position_secs, chapters, heat, skip) = match timeline {
@@ -883,13 +875,7 @@ impl PluginController {
             ),
             None => (None, Vec::new(), Vec::new(), Vec::new()),
         };
-        save_player_progress_sync(
-            ctx.player,
-            ctx.store,
-            ctx.settings.resume_playback,
-            self.stream.scoped_released,
-            ctx.settings.privacy_mode,
-        );
+        self.save_player_progress_sync(ctx);
         let start = request.intent.start.or(playback.default_start);
         let Some(approved) = approved_stream_start(
             &request.intent.origin,
@@ -901,7 +887,9 @@ impl PluginController {
                 if private || ctx.settings.privacy_mode {
                     0.
                 } else {
-                    ctx.store.resume(&uri)
+                    request.intent.expected_entry.as_ref().map_or(0., |actual| {
+                        ctx.store.resume(&super::sources::progress_uri(pid, actual))
+                    })
                 }
             },
         ) else {
@@ -1048,7 +1036,10 @@ impl PluginController {
         let opening = self.stream.opening.take().expect("checked opening");
         let item = match &opening.request.intent.origin {
             PlaybackOrigin::Switch { .. } => None,
-            PlaybackOrigin::Queue { .. } => Some(ConfirmedStreamItem::Queue),
+            PlaybackOrigin::Queue { replay, .. } => Some(ConfirmedStreamItem::Queue {
+                uri,
+                replay: *replay,
+            }),
             origin => {
                 let row = match origin {
                     PlaybackOrigin::Selection { row, .. } => row.clone(),
@@ -1099,7 +1090,7 @@ impl PluginController {
             playback_source_id,
             playback_entry_id,
             folder_id,
-            details,
+            mut details,
             default_start,
             playlist_index,
             request,
@@ -1126,6 +1117,7 @@ impl PluginController {
             PlaybackOrigin::Queue {
                 interrupted,
                 details,
+                ..
             } => {
                 if !interrupted {
                     stream.clear_playlist();
@@ -1185,8 +1177,13 @@ impl PluginController {
                 if let Some(index) = index
                     && let Some(item) = entries.get(index)
                 {
-                    if item.source_id == request.source_id && item.entry_id == request.entry_id {
-                        fallback = item.details.clone().or(fallback);
+                    if resolved_child.is_none()
+                        && item.source_id == request.source_id
+                        && item.entry_id == request.entry_id
+                    {
+                        // Resolve the final resource before borrowing a revision
+                        // from the selected directory row.
+                        details = merge_media_details(details, item.details.clone());
                     }
                     stream.playlist_current = Some(index);
                     stream.playlist_anchor = Some(uri.clone());

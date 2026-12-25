@@ -118,7 +118,7 @@ impl Session {
         }
         if matches!(
             event,
-            SessionEvent::AudioParameters(_)
+            SessionEvent::AudioParameters { .. }
                 | SessionEvent::Audio(_)
                 | SessionEvent::Paused(_)
                 | SessionEvent::Buffering(_)

@@ -214,10 +214,12 @@ impl PluginController {
         {
             out.merge(self.close_browse(active_source));
         }
-        if self.stream.retry.as_ref().is_some_and(|request| {
-            pid.is_none_or(|id| id == request.plugin_id)
-                && sid.is_none_or(|id| id == request.source_id)
-        }) {
+        if self
+            .stream
+            .retry
+            .as_ref()
+            .is_some_and(|request| request.uses_source(pid, sid))
+        {
             self.stream.retry = None;
             out.domain.playback_changed = true;
         }

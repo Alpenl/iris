@@ -413,7 +413,13 @@ impl SessionPort for MockAppSession {
     }
 
     fn stop(&mut self) -> Result<()> {
+        // Session::stop enters Idle. An unloaded session with a timed kind
+        // still represents an opening item and can legitimately hold a claim.
         self.loaded = false;
+        self.kind = None;
+        self.local_path = None;
+        self.title = None;
+        self.has_scoped = false;
         Ok(())
     }
 
@@ -4113,6 +4119,17 @@ fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
         ],
     })
     .unwrap();
+    let double_toggle = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::TogglePlayback, HostCommand::TogglePlayback],
+    })
+    .unwrap();
+    let pause_then_toggle = serde_json::to_string(&Reply::Ok {
+        ok: vec![
+            HostCommand::SetPaused { paused: true },
+            HostCommand::TogglePlayback,
+        ],
+    })
+    .unwrap();
     let stop_reply = serde_json::to_string(&Reply::Ok {
         ok: vec![HostCommand::StopPlayback],
     })
@@ -4124,6 +4141,8 @@ fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
             (b"cmd_paus", &pause_reply),
             (b"cmd_togl", &toggle_reply),
             (b"cmd_both", &resume_then_pause_reply),
+            (b"cmd_pair", &double_toggle),
+            (b"cmd_ptog", &pause_then_toggle),
             (b"cmd_stop", &stop_reply),
         ],
         &empty_reply,
@@ -4136,6 +4155,8 @@ fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
             cmd_spec("cmd_paus"),
             cmd_spec("cmd_togl"),
             cmd_spec("cmd_both"),
+            cmd_spec("cmd_pair"),
+            cmd_spec("cmd_ptog"),
             cmd_spec("cmd_stop"),
         ],
         None,
@@ -4214,6 +4235,22 @@ fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
     );
     let _ = app.process_session_updates(vec![SessionEvent::Paused(true)], false, Instant::now());
 
+    // Successive commands in one poll see the prior accepted intent before
+    // mpv has acknowledged it, including a target opposite the old snapshot.
+    assert!(!run_cmd(&mut app, "cmd_pair").claimed_playback);
+    assert_eq!(
+        app.playback.session().commands,
+        ["TogglePlayback", "SetPaused(true)"]
+    );
+    app.process_session_updates(vec![SessionEvent::Paused(true)], false, Instant::now());
+    app.process_session_updates(vec![SessionEvent::Paused(false)], false, Instant::now());
+    assert!(run_cmd(&mut app, "cmd_ptog").claimed_playback);
+    assert_eq!(
+        app.playback.session().commands,
+        ["SetPaused(true)", "SetPaused(false)"]
+    );
+    app.process_session_updates(vec![SessionEvent::Paused(false)], false, Instant::now());
+
     // 5. Plugin `SetPaused(false)` on a still Photo never claims playback.
     app.playback.session_mut().kind = Some(Kind::Photo);
     let photo_res = run_cmd(&mut app, "cmd_resm");
@@ -4222,10 +4259,19 @@ fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
 
     // 6. Plugin `StopPlayback` clears any pending yield/unpause claim.
     app.playback.session_mut().kind = Some(Kind::Video);
+    app.playback.session_mut().state.paused = true;
     let _ = run_cmd(&mut app, "cmd_resm");
+    assert_eq!(
+        app.playback.playback_claim_state(),
+        crate::PlaybackClaimState::UnpausePending
+    );
     assert!(app.holds_active_playback_claim());
     let stop = run_cmd(&mut app, "cmd_stop");
     assert!(!stop.claimed_playback);
+    assert_eq!(
+        app.playback.playback_claim_state(),
+        crate::PlaybackClaimState::Active
+    );
     assert!(!app.holds_active_playback_claim());
 
     app.shutdown_plugins();
