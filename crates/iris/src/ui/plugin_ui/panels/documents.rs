@@ -25,8 +25,6 @@ use iris_api::{
     TextSubmitOutcome, TextSurface, TextWriteResult as ResultCode,
 };
 use iris_plugin_host::{PanelUpdate, TextSession};
-pub(in crate::ui::plugin_ui) use notebook::minutes;
-pub(super) use notebook::minutes::excerpt::Excerpt;
 use std::{
     ops::Range,
     time::{Duration, Instant},
@@ -248,7 +246,6 @@ impl WindowShell {
             .map(|(id, d)| (*id, d.dirty(self)))
             .collect::<Vec<_>>();
         for (id, dirty) in gone {
-            self.flush_edit(id, cx);
             if dirty {
                 let d = self.panels.docs.get_mut(&id).unwrap();
                 d.orphan = true;
@@ -284,9 +281,6 @@ impl WindowShell {
         self.update_limits();
         for update in updates {
             match update {
-                PanelUpdate::Activate(id) if self.opens_for_excerpt(id) => {
-                    self.place_behind(id, cx);
-                }
                 PanelUpdate::Activate(id) => {
                     self.activate_panel(Plugin(id), cx);
                     // Nothing is playing, so the note has the window to itself.
@@ -343,7 +337,6 @@ impl WindowShell {
         }
         self.reconcile_page(cx);
         self.reconcile_note_jobs(cx);
-        self.deliver_excerpt(cx);
         self.notify_ui(cx);
     }
     fn update_limits(&mut self) {
@@ -399,11 +392,6 @@ impl WindowShell {
             || self.has_floating_plugin_modal()
         {
             return false;
-        }
-        let edited = |id: &Id| notebook::minutes::edit::keys(*id).iter().any(|k| k == key);
-        if let Some(id) = self.panels.docs.keys().find(|id| edited(id)) {
-            let mount = self.panels.docs[id].mount();
-            return mount.is_some_and(|mount| self.panel_visible(mount));
         }
         if let Some(d) = self.panels.docs.values().find(|d| {
             d.key == key
@@ -536,7 +524,6 @@ impl WindowShell {
             return;
         }
         let again = std::mem::take(&mut d.delivery.again);
-        self.excerpt_receipt(id, outcome, cx);
         let d = &self.panels.docs[&id];
         if !d.dirty(self) && self.panels.confirm == Some(id) {
             self.panels.confirm = None;

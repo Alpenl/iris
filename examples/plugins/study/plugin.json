@@ -27,15 +27,6 @@
         "endpoint": "http://127.0.0.1:8178/v1/audio/transcriptions",
         "model": "pocketsphinx-en-us"
       }
-    },
-    {
-      "id": "minutes",
-      "title": "影音纪要",
-      "default_edge": "right",
-      "speech": {
-        "endpoint": "http://127.0.0.1:8178/v1/audio/transcriptions",
-        "model": "pocketsphinx-en-us"
-      }
     }
   ]
 }
