@@ -89,11 +89,13 @@ impl LyricsSource {
 }
 
 /// The lyrics, and the second subtitle track shown below them as a translation.
-type LyricsSources = (u64, LyricsSource, Option<LyricsSource>);
+type LyricsSources = (u64, Option<LyricsSource>, Option<LyricsSource>);
 
 pub(in crate::ui) struct LyricsState {
     sources: Option<LyricsSources>,
     lyrics: Option<Arc<Lyrics>>,
+    /// The second subtitle track is part of `lyrics`. Otherwise mpv gives its current line.
+    second_read: bool,
     /// Still reading `sources`.
     loading: bool,
     /// The previous song had lyrics, so the next one keeps their place while it opens.
@@ -117,6 +119,7 @@ impl Default for LyricsState {
         Self {
             sources: None,
             lyrics: None,
+            second_read: false,
             loading: false,
             reserved: false,
             info: RefCell::default(),
@@ -184,31 +187,31 @@ impl WindowShell {
         !view.is_loaded() && !view.is_failed()
     }
 
+    /// The second subtitle track, while it is switched on.
+    fn second_track(&self) -> Option<&Track> {
+        let view = self.playback_view();
+        let state = view.state();
+        let id = state.secondary_sub.parse::<i64>().ok()?;
+        let mut tracks = view.tracks_of(TrackKind::Sub).into_iter();
+        tracks
+            .find(|track| track.id == id)
+            .filter(|_| state.secondary_subs_visible)
+    }
+
     fn lyrics_sources(&self) -> Option<LyricsSources> {
         let view = self.playback_view();
         if view.kind() != Some(Kind::Audio) || !view.is_loaded() || view.is_failed() {
             return None;
         }
         let state = view.state();
-        let tracks = view.tracks_of(TrackKind::Sub);
-        let track = |id: &str| {
-            let id = id.parse::<i64>().ok()?;
-            tracks.iter().copied().find(|track| track.id == id)
-        };
-        let second = state
-            .secondary_subs_visible
-            .then(|| LyricsSource::of_track(track(&state.secondary_sub)?))
-            .flatten();
+        let second = self.second_track().and_then(LyricsSource::of_track);
         let embedded = || state.tags.lyrics.clone().map(LyricsSource::Embedded);
         let first = match view.selected_track(TrackKind::Sub) {
             Some(track) => Some(LyricsSource::of_track(track)?),
             None => embedded(),
         };
         let generation = self.playback().committed_generation();
-        match first {
-            Some(first) => Some((generation, first, second)),
-            None => Some((generation, second?, None)),
-        }
+        (first.is_some() || second.is_some()).then_some((generation, first, second))
     }
 
     /// Keeps the lyrics bound to the current file and subtitle tracks.
@@ -231,16 +234,16 @@ impl WindowShell {
             return;
         };
         let read = cx.background_executor().spawn(async move {
-            let second = second.and_then(|second| second.read());
-            match (first.read(), second) {
-                (Some(lyrics), Some(second)) => Some(lyrics.with_translation(&second)),
-                (first, second) => first.or(second),
-            }
+            let read = |source: Option<LyricsSource>| source?.read();
+            join_lyrics(read(first), read(second))
         });
         // Replacing the state drops this task, so a late result cannot reach another song.
         self.lyrics.task = Some(cx.spawn(async move |this, cx| {
-            let lyrics = read.await;
-            let _ = this.update(cx, |shell, cx| shell.show_lyrics(lyrics, cx));
+            let (lyrics, second_read) = read.await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.lyrics.second_read = second_read;
+                shell.show_lyrics(lyrics, cx);
+            });
         }));
     }
 
@@ -276,6 +279,8 @@ impl WindowShell {
             .subs_visible
             .then_some(self.lyrics.lyrics.as_ref())
             .flatten()
+            // A track the user chose beats embedded lyrics without times.
+            .filter(|lyrics| matches!(***lyrics, Lyrics::Timed(_)) || self.second_track().is_none())
     }
 
     fn current_lyric_line(&self) -> Option<usize> {
@@ -307,6 +312,17 @@ impl WindowShell {
         let out = self.app.seek_absolute(start);
         self.apply_playback_action(out, cx);
         self.resume_lyrics(cx);
+    }
+}
+
+/// Returns the lyrics to show, and whether the second track is part of them.
+fn join_lyrics(first: Option<Lyrics>, second: Option<Lyrics>) -> (Option<Lyrics>, bool) {
+    match (first, second) {
+        (Some(first @ Lyrics::Timed(_)), Some(second)) => {
+            (Some(first.with_translation(&second)), true)
+        }
+        (_, Some(second)) => (Some(second), true),
+        (first, None) => (first, false),
     }
 }
 
@@ -560,12 +576,12 @@ pub(super) fn render_audio_card(
         m.lyrics.info.replace(Some(info.clone()));
         info
     };
-    // Without lyrics to scroll, a subtitle track shows one line under the card.
-    let cue_room = if !with_lyrics
-        && m.playback_view().state().subs_visible
-        && m.playback_view().selected_track(TrackKind::Sub).is_some()
-    {
-        f32::from(t.text_lg) * subtitle_scale(m) * 1.4 + CUE_PAD * 2. + CUE_GAP
+    // Without lyrics to scroll, a subtitle track shows its current line under the card.
+    let cue_lines = u8::from(m.playback_view().selected_track(TrackKind::Sub).is_some())
+        + u8::from(m.second_track().is_some());
+    let cue_room = if !with_lyrics && m.playback_view().state().subs_visible && cue_lines > 0 {
+        let line = f32::from(t.text_lg) * subtitle_scale(m) * 1.4;
+        line * f32::from(cue_lines) + CUE_PAD * 2. + CUE_GAP
     } else {
         0.
     };
@@ -682,8 +698,11 @@ fn render_lyrics(
     };
     let rows = {
         let (model, lyrics) = (model.clone(), lyrics.clone());
+        let second = second_cue(m).map(str::to_owned);
         list(state.list.clone(), move |item, _, _| {
-            render_lyric(&model, &lyrics, item.checked_sub(1), current, size, t)
+            let index = item.checked_sub(1);
+            let second = second.as_deref().filter(|_| index == current);
+            render_lyric(&model, &lyrics, index, current, second, size, t)
                 .unwrap_or_else(|| div().h(spacer).into_any_element())
         })
         .size_full()
@@ -770,6 +789,7 @@ fn render_lyric(
     lyrics: &Lyrics,
     index: Option<usize>,
     current: Option<usize>,
+    second: Option<&str>,
     size: f32,
     t: ThemeTokens,
 ) -> Option<AnyElement> {
@@ -798,11 +818,9 @@ fn render_lyric(
                 .on_click(model_listener(model, move |this, _, _, cx| {
                     this.seek_to_lyric(index, cx);
                 }))
-                .child(if text.is_empty() {
-                    "♪".into()
-                } else {
-                    SharedString::from(text.clone())
-                })
+                .child(SharedString::from(
+                    with_second(text, second).unwrap_or_else(|| "♪".into()),
+                ))
                 .into_any_element()
         }
         Lyrics::Plain(lines) => row
@@ -857,14 +875,34 @@ fn subtitle_scale(m: &WindowShell) -> f32 {
 fn current_cue(m: &WindowShell) -> Option<SharedString> {
     let view = m.playback_view();
     let state = view.state();
-    let text = match m.visible_lyrics().map(Arc::as_ref) {
-        Some(Lyrics::Timed(lines)) => lines.get(m.current_lyric_line()?)?.text.as_str(),
+    let first = match m.visible_lyrics().map(Arc::as_ref) {
+        Some(Lyrics::Timed(lines)) => m
+            .current_lyric_line()
+            .and_then(|line| Some(lines.get(line)?.text.as_str())),
         _ => state
             .subs_visible
-            .then_some(state.current_sub_text.as_deref())??,
+            .then_some(state.current_sub_text.as_deref())
+            .flatten(),
     };
-    let text = text.trim();
-    (!text.is_empty()).then(|| SharedString::from(text.to_owned()))
+    with_second(first.unwrap_or_default(), second_cue(m)).map(Into::into)
+}
+
+/// Current line of the second subtitle track when only mpv can read that track.
+fn second_cue(m: &WindowShell) -> Option<&str> {
+    let state = m.playback_view().state();
+    m.second_track()
+        .filter(|_| state.subs_visible && !m.lyrics.second_read)
+        .and(state.secondary_sub_text.as_deref())
+}
+
+/// Puts the second line below the first. `None` when both are empty.
+fn with_second(first: &str, second: Option<&str>) -> Option<String> {
+    let lines: Vec<&str> = [Some(first.trim()), second.map(str::trim)]
+        .into_iter()
+        .flatten()
+        .filter(|text| !text.is_empty())
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 // Divide only the space left after laying out the wrapped cue. Audio has no
@@ -954,6 +992,32 @@ mod tests {
         ));
         assert_eq!(source("webvtt", Some("https://example.com/a.vtt")), None);
         assert_eq!(source("subrip", None), None);
+    }
+
+    #[test]
+    fn second_track_joins_the_lyrics_or_follows_mpv() {
+        let timed = |text: &str| Lyrics::parse(&format!("[00:01.00]{text}")).unwrap();
+        let plain = Lyrics::parse("words").unwrap();
+        assert!(matches!(plain, Lyrics::Plain(_)));
+        assert_eq!(
+            join_lyrics(Some(timed("a")), Some(timed("b"))),
+            (Some(timed("a").with_translation(&timed("b"))), true)
+        );
+        assert_eq!(
+            join_lyrics(Some(plain.clone()), Some(timed("b"))),
+            (Some(timed("b")), true)
+        );
+        assert_eq!(join_lyrics(Some(plain.clone()), None), (Some(plain), false));
+        assert_eq!(
+            join_lyrics(None, Some(timed("b"))),
+            (Some(timed("b")), true)
+        );
+        assert_eq!(join_lyrics(None, None), (None, false));
+
+        assert_eq!(with_second("a", Some(" b ")).as_deref(), Some("a\nb"));
+        assert_eq!(with_second("", Some("b")).as_deref(), Some("b"));
+        assert_eq!(with_second("a", None).as_deref(), Some("a"));
+        assert_eq!(with_second(" ", Some("")), None);
     }
 
     #[test]

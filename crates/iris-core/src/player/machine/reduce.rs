@@ -468,6 +468,9 @@ impl PlayerMachine {
                 self.state.secondary_sub_pos = (*v).clamp(MIN_SUB_POS, MAX_SUB_POS);
             }
             SessionEvent::SubTextChanged(v) => self.state.current_sub_text.clone_from(v),
+            SessionEvent::SecondarySubTextChanged(v) => {
+                self.state.secondary_sub_text.clone_from(v);
+            }
             SessionEvent::Ended(v) => {
                 self.state.ended = *v;
                 if *v {
@@ -635,6 +638,7 @@ fn property_coalesce_slot(event: &SessionEvent) -> Option<u8> {
         SessionEvent::AudioDelay(_) => Some(23),
         SessionEvent::Seekable(_) => Some(24),
         SessionEvent::SubTextChanged(_) => Some(25),
+        SessionEvent::SecondarySubTextChanged(_) => Some(30),
         SessionEvent::VideoCodec(_) => Some(26),
         SessionEvent::AudioBitrate(_) => Some(27),
         // Lifecycle barriers (`Loaded`, `Ended`, `Paused`, `Buffering`, `Seek`, `CommandReply`,

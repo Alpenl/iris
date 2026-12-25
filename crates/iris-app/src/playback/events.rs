@@ -150,7 +150,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 SessionEvent::SubtitleTrack(_) | SessionEvent::TracksChanged => {
                     changes.subtitle_track_changed = true;
                 }
-                SessionEvent::SubTextChanged(_) => {
+                SessionEvent::SubTextChanged(_) | SessionEvent::SecondarySubTextChanged(_) => {
                     changes.sub_text_changed = true;
                 }
                 SessionEvent::Volume(v) => {
