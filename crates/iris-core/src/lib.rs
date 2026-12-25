@@ -20,6 +20,7 @@ pub mod photo;
 pub mod player;
 pub mod playlist;
 pub mod plugin_ids;
+pub mod portable_import;
 pub mod preset;
 pub mod profile_restore;
 pub mod safe_mode;

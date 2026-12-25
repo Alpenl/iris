@@ -36,12 +36,19 @@ pub(super) struct TsvReadOutcome {
 // Stream TSV files while bounding each row's allocation.
 pub(super) fn read_tsv(
     path: &Path,
-    mut row: impl FnMut(&str) -> RowStatus,
+    row: impl FnMut(&str) -> RowStatus,
 ) -> io::Result<TsvReadOutcome> {
     let Some(file) = fs_util::open_regular_file(path)? else {
         return Ok(TsvReadOutcome::default());
     };
-    let mut reader = io::BufReader::new(file);
+    read_tsv_reader(file, row)
+}
+
+pub(super) fn read_tsv_reader<R: Read>(
+    source: R,
+    mut row: impl FnMut(&str) -> RowStatus,
+) -> io::Result<TsvReadOutcome> {
+    let mut reader = io::BufReader::new(source);
     let mut line = Vec::new();
     let mut outcome = TsvReadOutcome::default();
     loop {

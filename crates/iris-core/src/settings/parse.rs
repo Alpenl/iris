@@ -12,7 +12,7 @@ pub(super) const WINDOW_HEIGHT: std::ops::RangeInclusive<f32> = 300. ..=4320.;
 pub(super) const WINDOW_POS: std::ops::RangeInclusive<f32> = -16384. ..=16384.;
 /// Bound settings reads before allocating so a replaced or damaged file cannot
 /// force an unbounded allocation during startup or a later save.
-pub(super) const MAX_SETTINGS_FILE_BYTES: usize = 2 << 20;
+pub(crate) const MAX_SETTINGS_FILE_BYTES: usize = 2 << 20;
 
 pub(super) fn validate_conf_text(text: &str) -> Result<(), String> {
     for (idx, raw) in text.lines().enumerate() {

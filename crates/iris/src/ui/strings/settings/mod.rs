@@ -146,7 +146,7 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         sub_view: Some(SettingsSubView::General(GeneralView::DataBackup)),
         title_zh: "配置目录、便携模式、日志与历史清理",
         title_en: "Config Folder, Portable Mode, Logs & History Cleanup",
-        keywords: "配置 便携 便携版 便携模式 u盘 日志 清除 清理 失效 最近 进度 portable usb data log recent progress history prune missing",
+        keywords: "配置 便携 便携版 便携模式 继承 导入 默认目录 portable_data u盘 日志 清除 清理 失效 最近 进度 portable usb import standard default data log recent progress history prune missing",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,

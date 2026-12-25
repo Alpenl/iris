@@ -13,7 +13,7 @@ use crate::fs_util;
 use crate::text::{has_control_or_bidi, is_control_or_bidi};
 use crate::write_guard::{WriteGuard, commit_shadow_write, save_fail_closed_json};
 
-const MAX_KEYMAP_JSON_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_KEYMAP_JSON_BYTES: usize = 256 * 1024;
 
 /// Maximum total bindings (primary + extras) allowed on a single action/preset/plugin target.
 pub const MAX_BINDINGS_PER_ACTION: usize = 4;
@@ -828,6 +828,13 @@ impl Keymap {
             }
         }
         km
+    }
+
+    /// Validates raw persisted `keymap.json` bytes using the canonical bounded JSON schema.
+    pub(crate) fn validate_persisted_bytes(bytes: &[u8]) -> Result<(), String> {
+        crate::bounded_json::decode::<PersistedKeymap>(bytes, MAX_KEYMAP_JSON_BYTES)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
     }
 
     pub fn is_write_blocked(&self) -> bool {

@@ -19,6 +19,7 @@ use parse::{
 };
 use types::{ConfEnum, DEFAULT_AUDIO_DEVICE, DEFAULT_THEME_ID};
 
+pub(crate) use parse::MAX_SETTINGS_FILE_BYTES;
 pub(crate) use parse::sanitize_bounded_text;
 pub use parse::sanitize_sub_font;
 pub use types::{
@@ -433,6 +434,16 @@ impl Settings {
             return Err("backup contains unsupported settings".into());
         }
         Ok(parsed)
+    }
+
+    /// Validates raw `settings.conf` bytes (size, UTF-8, syntax) without mutating disk.
+    pub(crate) fn validate_persisted_bytes(bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() > MAX_SETTINGS_FILE_BYTES {
+            return Err("settings.conf exceeds size limit".into());
+        }
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| "settings.conf is not valid UTF-8".to_owned())?;
+        validate_conf_text(text)
     }
 
     /// Validates and parses raw `settings.conf` text into a [`Settings`] value.

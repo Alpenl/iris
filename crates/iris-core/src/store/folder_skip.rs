@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::Store;
 use crate::{bounded_json, fs_util};
 
-const LIMIT: usize = 1024 * 1024;
+pub(super) const LIMIT: usize = 1024 * 1024;
 
 /// Independent fixed lengths in seconds. Zero disables that end of the video.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -31,6 +31,14 @@ fn key(folder: &Path) -> io::Result<&str> {
         .to_str()
         .filter(|s| folder.is_absolute() && !s.contains('\0'))
         .ok_or(io::ErrorKind::InvalidInput.into())
+}
+
+pub(super) fn validate_persisted_bytes(bytes: &[u8]) -> Result<(), String> {
+    let prefs: Preferences = bounded_json::decode(bytes, LIMIT).map_err(|e| e.to_string())?;
+    if prefs.version != 1 || prefs.folders.keys().any(|k| key(Path::new(k)).is_err()) {
+        return Err("invalid folder-skips.json schema".into());
+    }
+    Ok(())
 }
 
 impl Preferences {

@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::path::Path;
 use std::time::Instant;
 
 use iris_api::UiThemeSpec;
@@ -14,6 +15,9 @@ use iris_core::backup::{BackupError, BackupSelection};
 use iris_core::catalog::SidebarMode;
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::player::Command;
+use iris_core::portable_import::{
+    PortableImportError, PortableImportReport, PortableProfileFile, copy_portable_profile_in,
+};
 use iris_core::settings::{
     AutoUpdateMode, DockStyle, FitWindowToVideoPreference, Hwdec, OnEof, OsdAnchor, Settings,
     SubLang, TimelineVisibility, WindowFrame,
@@ -29,6 +33,20 @@ use crate::plugins::{
     WorkbenchRangeState, build_workbench_consent_prompt,
 };
 use crate::workbench::{BackupImportOutcome, WorkbenchDomainChanges};
+
+/// Outcome returned after copying standard profile files into `portable_data/`
+/// and reloading all affected in-memory controllers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortableImportOutcome {
+    pub report: PortableImportReport,
+    pub workbench: WorkbenchDomainChanges,
+    pub settings_changed: bool,
+    pub bookmarks_changed: bool,
+    pub presets_changed: bool,
+    pub store_changed: bool,
+    pub queue_changed: bool,
+    pub folder_skips_changed: bool,
+}
 
 /// Structured error returned when selecting a UI theme is rejected by plugin permissions or validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1052,18 +1070,139 @@ impl<S: SessionPort> AppModel<S> {
             selection,
             self.catalog.locations_mut(),
         )?;
+        let plugin_outcome = self.reconcile_reloaded_workbench(
+            prev_auto_update,
+            &prev_active_preset,
+            outcome.settings_changed,
+            outcome.presets_changed,
+            &mut outcome.workbench,
+            now,
+        );
+        Ok((outcome, plugin_outcome))
+    }
+
+    /// Copies eligible validated configuration and data files from `source_dir` into
+    /// `target_dir` (never mutating `source_dir`) and reloads all affected controllers in memory.
+    pub fn import_portable_profile_from(
+        &mut self,
+        source_dir: &Path,
+        target_dir: &Path,
+        now: Instant,
+    ) -> Result<(PortableImportOutcome, PluginBatchOutcome), PortableImportError> {
+        let mut blocked = self.workbench.write_blocked_configs();
+        if self.catalog.locations().is_write_blocked() {
+            blocked.push(PortableProfileFile::Bookmarks.file_name());
+        }
+        if self.catalog.store().is_records_write_blocked() {
+            blocked.push(PortableProfileFile::Records.file_name());
+        }
+        if self.catalog.store().is_recent_write_blocked() {
+            blocked.push(PortableProfileFile::Recent.file_name());
+        }
+        if self.catalog.is_queue_write_blocked() {
+            blocked.push(PortableProfileFile::Queue.file_name());
+        }
+        if self.catalog.store().is_annotations_write_blocked() {
+            blocked.push(PortableProfileFile::Annotations.file_name());
+        }
+
+        let report = copy_portable_profile_in(source_dir, target_dir, &blocked)?;
+
+        let prev_auto_update = self.workbench.settings.auto_update;
+        let prev_active_preset = self.workbench.settings.active_preset.clone();
+        let (mut workbench, settings_changed, presets_changed) = self
+            .workbench
+            .reload_imported_files(target_dir, &report.copied_files);
+        let (bookmarks_changed, store_changed, queue_changed) =
+            self.catalog.reload_imported_stores(
+                target_dir,
+                &report.copied_files,
+                self.workbench.settings.privacy_mode,
+            );
+        let folder_skips_changed = report
+            .copied_files
+            .contains(&PortableProfileFile::FolderSkips);
+        if store_changed {
+            self.photo_edits.observe(self.catalog.store());
+        }
+        if store_changed || bookmarks_changed || queue_changed {
+            self.rebuild_directory_rows();
+        }
+        if folder_skips_changed {
+            let _ = self.refresh_folder_skip();
+        }
+
+        let plugin_outcome = self.reconcile_reloaded_workbench(
+            prev_auto_update,
+            &prev_active_preset,
+            settings_changed,
+            presets_changed,
+            &mut workbench,
+            now,
+        );
+
+        // On an idle startup window, also apply remembered startup playback baselines
+        // (audio output device, volume, mute, speed, subtitle visibility, photo canvas).
+        if settings_changed
+            && !self.playback.session().is_loaded()
+            && !self.has_media_load_pending()
+        {
+            let active = self.workbench.settings.clone();
+            let session = self.playback.session_mut();
+            session.set_initial_photo_background(active.photo_background);
+            if active.audio_device != "auto" && !active.audio_device.is_empty() {
+                let _ = session.execute(Command::SetAudioDevice(active.audio_device.clone()));
+            }
+            if let Some(vol) = active.volume {
+                let _ = session.execute(Command::SetVolume(vol));
+            }
+            if active.muted {
+                let _ = session.execute(Command::SetMute(true));
+            }
+            if let Some(speed) = active.speed {
+                let _ = session.execute(Command::SetSpeed(speed));
+            }
+            if !active.sub_visible {
+                let _ = session.execute(Command::SetSubVisibility(false));
+            }
+        }
+
+        Ok((
+            PortableImportOutcome {
+                report,
+                workbench,
+                settings_changed,
+                bookmarks_changed,
+                presets_changed,
+                store_changed,
+                queue_changed,
+                folder_skips_changed,
+            },
+            plugin_outcome,
+        ))
+    }
+
+    fn reconcile_reloaded_workbench(
+        &mut self,
+        prev_auto_update: AutoUpdateMode,
+        prev_active_preset: &str,
+        settings_changed: bool,
+        presets_changed: bool,
+        workbench: &mut WorkbenchDomainChanges,
+        now: Instant,
+    ) -> PluginBatchOutcome {
         let mut plugin_outcome = PluginBatchOutcome::default();
-        if outcome.settings_changed {
+        if settings_changed {
             self.sync_privacy();
             self.sync_last_non_loop_on_eof();
-            if let Some(old_pid) = iris_core::preset::parse_plugin_preset_id(&prev_active_preset) {
+            if let Some(old_pid) = iris_core::preset::parse_plugin_preset_id(prev_active_preset) {
                 let old_pid = old_pid.to_owned();
                 let out = self
                     .with_plugin_ctx(|ctrl, ctx| ctrl.send_preset_deactivated(ctx, &old_pid, now));
                 plugin_outcome.merge(out);
             }
             self.plugins.clear_deferred_preset_activation();
-            if outcome.workbench.locale_changed {
+            if workbench.locale_changed {
                 let tag = self.system_locale_tag.clone();
                 let _ = self.set_system_locale_tag(tag);
             }
@@ -1091,18 +1230,18 @@ impl<S: SessionPort> AppModel<S> {
                 if !plugin_toggles.is_empty()
                     && (plugin_outcome.dirty_slots.theme || plugin_outcome.domain.theme_changed)
                 {
-                    outcome.workbench.theme_changed = true;
-                    outcome.workbench.layout_changed = true;
+                    workbench.theme_changed = true;
+                    workbench.layout_changed = true;
                 }
             }
             // Reconcile updater lifecycle against restored `settings.auto_update`.
             if self.reconcile_auto_update_mode(prev_auto_update, active_settings.auto_update, now) {
-                outcome.workbench.changed = true;
+                workbench.changed = true;
             }
             if !self.is_safe_mode()
                 && (self.reconcile_missing_plugin_theme() || self.reconcile_selected_theme(false).1)
             {
-                outcome.workbench.theme_changed = true;
+                workbench.theme_changed = true;
             }
             // Reconcile imported `active_preset` onto `PresetRuntime` and live settings.
             let wanted = self.workbench.settings.active_preset.trim().to_owned();
@@ -1117,7 +1256,7 @@ impl<S: SessionPort> AppModel<S> {
                     self.workbench.pending_startup_preset = Some(wanted);
                     if let Some(sw) = self.reconcile_plugin_presets(None, now) {
                         plugin_outcome.merge(sw.plugin_outcome);
-                        outcome.workbench.merge(sw.workbench);
+                        workbench.merge(sw.workbench);
                     }
                 }
             } else if let Some(preset) = self.workbench.presets().get(&wanted).cloned() {
@@ -1133,13 +1272,13 @@ impl<S: SessionPort> AppModel<S> {
                     now,
                 );
                 plugin_outcome.merge(sw.plugin_outcome);
-                outcome.workbench.merge(sw.workbench);
+                workbench.merge(sw.workbench);
             } else if !self.workbench.is_presets_write_blocked() {
                 self.workbench
                     .preset_rt
                     .reset_active_preset_to_default(&mut self.workbench.settings);
             }
-        } else if outcome.presets_changed {
+        } else if presets_changed {
             let cur_active = self.workbench.settings.active_preset.clone();
             if cur_active != "default"
                 && !iris_core::preset::is_plugin_preset_id(&cur_active)
@@ -1152,11 +1291,11 @@ impl<S: SessionPort> AppModel<S> {
                 };
                 if let Some(sw) = self.switch_preset(target_id, None, now) {
                     plugin_outcome.merge(sw.plugin_outcome);
-                    outcome.workbench.merge(sw.workbench);
+                    workbench.merge(sw.workbench);
                 }
             }
         }
-        Ok((outcome, plugin_outcome))
+        plugin_outcome
     }
 
     pub(super) fn reconcile_missing_plugin_theme(&mut self) -> bool {

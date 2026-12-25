@@ -54,7 +54,9 @@ pub use photo_edits::{HostAnnotationCompletion, PhotoHistoryAction};
 pub use presets_ops::{
     GuardedPresetSwitchOutcome, PresetDeleteOutcome, PresetSaveOutcome, PresetSwitchOutcome,
 };
-pub use workbench_ops::{EffectiveShellConfig, ResetAppearanceOutcome, ThemeSelectError};
+pub use workbench_ops::{
+    EffectiveShellConfig, PortableImportOutcome, ResetAppearanceOutcome, ThemeSelectError,
+};
 
 /// Unified headless application model for a single player window.
 ///

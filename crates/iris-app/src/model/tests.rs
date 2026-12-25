@@ -4991,3 +4991,277 @@ fn global_memory_multi_window_a3_syncs_baseline_without_mutating_open_sibling() 
     win_b.shutdown_plugins();
     win_a.shutdown_plugins();
 }
+
+#[test]
+fn portable_profile_import_copies_and_reloads_all_stores_in_memory_without_touching_source() {
+    use iris_core::bookmarks::PinnedBookmark;
+    use iris_core::keymap::{Keymap, KeymapScheme};
+    use iris_core::locale::{AppLocale, UiLocale};
+    use iris_core::portable_import::{
+        PORTABLE_IMPORT_STATE_FILE, PortableImportError, PortableProfileFile,
+        detect_startup_import_in,
+    };
+    use iris_core::preset::{PresetManager, PresetOrigin, WorkspacePreset};
+    use iris_core::store::{FolderSkip, QueueStore};
+
+    let dir = TempAppDir::new("portable-import-reload");
+    let standard_dir = dir.join("standard");
+    let portable_dir = dir.join("portable_data");
+    let media_dir = dir.join("media");
+    std::fs::create_dir_all(&standard_dir).unwrap();
+    std::fs::create_dir_all(&portable_dir).unwrap();
+    std::fs::create_dir_all(&media_dir).unwrap();
+
+    // Populate a rich standard profile.
+    let std_settings = Settings {
+        theme_id: "daylight".into(),
+        window_frame: WindowFrame::Frameless,
+        locale: AppLocale::En,
+        volume: Some(65.0),
+        speed: Some(1.25),
+        sub_visible: false,
+        ..Settings::default()
+    };
+    std_settings
+        .save_to(&standard_dir.join("settings.conf"))
+        .unwrap();
+
+    let mut std_km = Keymap::default();
+    std_km.scheme = KeymapScheme::Iina;
+    std_km.overrides.insert("play_pause".into(), "p".into());
+    std_km.save_to(&standard_dir.join("keymap.json")).unwrap();
+
+    let mut std_presets = PresetManager::load_from(&standard_dir.join("presets.json"));
+    std_presets
+        .save_custom(WorkspacePreset {
+            id: "desk".into(),
+            name: "Desk".into(),
+            description: "Imported desk".into(),
+            origin: PresetOrigin::Custom,
+            layout: None,
+            playback: None,
+            plugins: None,
+            open_source: None,
+        })
+        .unwrap();
+
+    let mut std_loc = LocationStore::load_from(&standard_dir.join("locations.json"));
+    std_loc
+        .add_bookmark(PinnedBookmark {
+            id: "bm-imported".into(),
+            name: "Media".into(),
+            uri: MediaUri::Local(media_dir.clone()),
+            folder_id: None,
+        })
+        .unwrap();
+
+    let clip = MediaUri::parse("https://example.com/episode1.mp4");
+    let mut std_store = Store::load_from_dir(&standard_dir);
+    std_store.toggle_favorite(&clip);
+    std_store.remember(&clip, 95.0, 300.0, false);
+    std_store.push_recent_with_title(&clip, Some("Episode 1"));
+    std_store.save();
+    std_store
+        .save_folder_skip(
+            &media_dir,
+            FolderSkip::default(),
+            FolderSkip {
+                intro_seconds: 88,
+                outro_seconds: 92,
+            },
+        )
+        .unwrap();
+
+    let mut std_queue = iris_core::catalog::PlayQueue::new();
+    std_queue.set_order(QueueOrder::RepeatAll);
+    std_queue.push(QueueItem::new(clip.clone(), "Episode 1", Kind::Video));
+    let mut std_qstore = QueueStore::load_from(&standard_dir.join("queue.json"));
+    std_qstore.sync_from_queue(&std_queue).unwrap();
+
+    let ann = serde_json::json!({
+        "https://example.com/episode1.mp4": {
+            "rating": 5,
+            "color": "green",
+            "rejected": false,
+            "markers": {}
+        }
+    });
+    std::fs::write(standard_dir.join("annotations.json"), ann.to_string()).unwrap();
+
+    // Also place noise files that must never be copied.
+    std::fs::create_dir_all(standard_dir.join("logs")).unwrap();
+    std::fs::write(standard_dir.join("logs/iris.log"), b"log").unwrap();
+    std::fs::write(standard_dir.join("credential_index.json"), b"{}").unwrap();
+
+    // Boot a fresh headless AppModel backed by `portable_dir` (idle window).
+    let now = Instant::now();
+    let startup = StartupWorkbench::from_paths(
+        portable_dir.join("settings.conf"),
+        portable_dir.join("keymap.json"),
+    );
+    let (wb, locations) = startup.into_parts();
+    let host = Arc::new(
+        PluginHost::open_in(&portable_dir, CredentialVault::in_memory(), &[], false).unwrap(),
+    );
+    let (plugins, _) = PluginController::open_shared_window(
+        host,
+        Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled()),
+        &wb.settings().disabled_plugins,
+        &wb.settings().theme_id,
+        now,
+    );
+    let mut sess = MockAppSession::new(media_dir.join("idle.mp4"), Rc::default());
+    sess.loaded = false;
+    sess.local_path = None;
+    sess.kind = None;
+    let mut app = AppModel::from_parts(
+        PlaybackOrchestrator::new(sess, now),
+        CatalogController::with_stores(
+            locations,
+            Store::load_from_dir(&portable_dir),
+            SidebarMode::Browse,
+            SortBy::Name,
+            SortOrder::Asc,
+        ),
+        plugins,
+        wb,
+    );
+    app.set_system_locale_tag(Some("zh-CN".into()));
+    assert_eq!(app.active_ui_locale(), UiLocale::ZhHans);
+    assert!(detect_startup_import_in(&standard_dir, &portable_dir).is_some());
+
+    // Run portable profile import and verify live in-memory reload!
+    let (outcome, _) = app
+        .import_portable_profile_from(&standard_dir, &portable_dir, now)
+        .expect("portable import succeeds");
+    assert_eq!(
+        outcome.report.copied_files,
+        PortableProfileFile::ALL.to_vec()
+    );
+    assert!(outcome.settings_changed);
+    assert!(outcome.bookmarks_changed);
+    assert!(outcome.presets_changed);
+    assert!(outcome.store_changed);
+    assert!(outcome.queue_changed);
+    assert!(outcome.folder_skips_changed);
+    assert!(outcome.workbench.theme_changed);
+    assert!(outcome.workbench.keymap_changed);
+    assert!(outcome.workbench.locale_changed);
+
+    assert_eq!(app.settings().theme_id, "daylight");
+    assert_eq!(app.settings().window_frame, WindowFrame::Frameless);
+    assert_eq!(app.active_ui_locale(), UiLocale::En);
+    assert_eq!(app.keymap().scheme, KeymapScheme::Iina);
+    assert_eq!(
+        app.keymap().overrides.get("play_pause").map(String::as_str),
+        Some("p")
+    );
+    assert!(app.workbench().presets().get("desk").is_some());
+    assert_eq!(app.catalog().bookmarks().len(), 1);
+    assert_eq!(app.catalog().bookmarks()[0].id, "bm-imported");
+    assert!(app.catalog().store().is_favorite(&clip));
+    assert_eq!(app.catalog().store().resume(&clip), 95.0);
+    assert_eq!(app.catalog().store().recent().len(), 1);
+    assert_eq!(
+        app.catalog()
+            .store()
+            .annotations(&clip)
+            .map(|a| (a.rating, a.color)),
+        Some((5, Some(ColorLabel::Green)))
+    );
+    assert_eq!(app.catalog().queue().len(), 1);
+    assert_eq!(app.catalog().queue().order(), QueueOrder::RepeatAll);
+    assert_eq!(
+        app.catalog().store().folder_skip(&media_dir).unwrap(),
+        FolderSkip {
+            intro_seconds: 88,
+            outro_seconds: 92,
+        }
+    );
+    // Idle session received startup baselines from imported settings.
+    assert_eq!(app.playback().session().state().volume, 65.0);
+    assert_eq!(app.playback().session().state().speed, 1.25);
+    assert!(!app.playback().session().state().subs_visible);
+    assert!(
+        app.playback()
+            .session()
+            .commands
+            .iter()
+            .any(|c| c == "SetVolume(65.0)")
+    );
+    assert!(
+        app.playback()
+            .session()
+            .commands
+            .iter()
+            .any(|c| c == "SetSpeed(1.25)")
+    );
+    assert!(
+        app.playback()
+            .session()
+            .commands
+            .iter()
+            .any(|c| c == "SetSubVisibility(false)")
+    );
+    // Marker recorded and transients skipped.
+    assert!(portable_dir.join(PORTABLE_IMPORT_STATE_FILE).is_file());
+    assert!(!portable_dir.join("logs").exists());
+    assert!(!portable_dir.join("credential_index.json").exists());
+    assert_eq!(detect_startup_import_in(&standard_dir, &portable_dir), None);
+    // Original source still intact.
+    assert_eq!(
+        Settings::load_from(&standard_dir.join("settings.conf")).theme_id,
+        "daylight"
+    );
+
+    // Fail-closed: if a target store is write-blocked, import refuses without mutating anything.
+    let blocked_portable = dir.join("portable_blocked");
+    std::fs::create_dir_all(&blocked_portable).unwrap();
+    std::fs::write(blocked_portable.join("keymap.json"), "{ corrupt").unwrap();
+    let blocked_startup = StartupWorkbench::from_paths(
+        blocked_portable.join("settings.conf"),
+        blocked_portable.join("keymap.json"),
+    );
+    let (blocked_wb, blocked_loc) = blocked_startup.into_parts();
+    let blocked_host = Arc::new(
+        PluginHost::open_in(&blocked_portable, CredentialVault::in_memory(), &[], false).unwrap(),
+    );
+    let (blocked_plugins, _) = PluginController::open_shared_window(
+        blocked_host,
+        Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled()),
+        &blocked_wb.settings().disabled_plugins,
+        &blocked_wb.settings().theme_id,
+        now,
+    );
+    let mut blocked_app = AppModel::from_parts(
+        PlaybackOrchestrator::new(
+            MockAppSession::new(media_dir.join("b.mp4"), Rc::default()),
+            now,
+        ),
+        CatalogController::with_stores(
+            blocked_loc,
+            Store::load_from_dir(&blocked_portable),
+            SidebarMode::Browse,
+            SortBy::Name,
+            SortOrder::Asc,
+        ),
+        blocked_plugins,
+        blocked_wb,
+    );
+    let err = blocked_app
+        .import_portable_profile_from(&standard_dir, &blocked_portable, now)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        PortableImportError::TargetWriteBlocked(vec!["keymap.json"])
+    );
+    assert_eq!(blocked_app.settings().theme_id, "graphite");
+    assert!(!blocked_portable.join("settings.conf").exists());
+    assert_eq!(
+        std::fs::read_to_string(blocked_portable.join("keymap.json")).unwrap(),
+        "{ corrupt"
+    );
+
+    blocked_app.shutdown_plugins();
+    app.shutdown_plugins();
+}

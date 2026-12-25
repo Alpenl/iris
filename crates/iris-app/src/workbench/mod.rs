@@ -10,11 +10,12 @@ mod shortcuts;
 mod window_fit;
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use iris_core::bookmarks::LocationStore;
 use iris_core::keymap::Keymap;
 use iris_core::locale::{AppLocale, UiLocale};
+use iris_core::portable_import::PortableProfileFile;
 use iris_core::preset::{
     PresetLayout, PresetManager, PresetRuntime, PresetTransition, is_plugin_preset_id,
 };
@@ -603,6 +604,68 @@ impl WorkbenchController {
                 locale: self.locale,
             },
         }
+    }
+
+    /// Reloads whichever workbench config files (`settings.conf`, `keymap.json`,
+    /// `presets.json`) were copied into `dir` during portable profile inheritance.
+    pub(crate) fn reload_imported_files(
+        &mut self,
+        dir: &Path,
+        copied_files: &[PortableProfileFile],
+    ) -> (WorkbenchDomainChanges, bool, bool) {
+        let mut changes = WorkbenchDomainChanges::empty();
+        let mut settings_changed = false;
+        let mut presets_changed = false;
+
+        if copied_files.contains(&PortableProfileFile::Settings) {
+            let prev_locale = self.settings.locale;
+            let prev_on_top = self.settings.always_on_top_mode;
+            let path = self
+                .preset_rt
+                .settings_path()
+                .map(Path::to_owned)
+                .unwrap_or_else(|| dir.join(PortableProfileFile::Settings.file_name()));
+            let loaded = Settings::load_from_checked(&path);
+            let write_block = loaded.write_block();
+            self.settings = loaded.settings;
+            self.preset_rt = PresetRuntime::new(self.settings.clone(), Some(path), write_block);
+            self.pending_startup_preset = None;
+            self.startup_preset_transition = None;
+            self.pending_startup_open_source = None;
+            settings_changed = true;
+            changes.changed = true;
+            changes.theme_changed = true;
+            changes.layout_changed = true;
+            if self.settings.locale != prev_locale {
+                changes.locale_changed = true;
+            }
+            if self.settings.always_on_top_mode != prev_on_top {
+                changes.always_on_top_changed =
+                    Some(self.settings.always_on_top_mode.should_pin(false));
+            }
+        }
+
+        if copied_files.contains(&PortableProfileFile::Keymap) {
+            let path = self
+                .keymap
+                .persistence_path()
+                .unwrap_or_else(|| dir.join(PortableProfileFile::Keymap.file_name()));
+            self.keymap = Keymap::load_from(&path);
+            changes.changed = true;
+            changes.keymap_changed = true;
+        }
+
+        if copied_files.contains(&PortableProfileFile::Presets) {
+            let path = self
+                .presets
+                .persistence_path()
+                .unwrap_or_else(|| dir.join(PortableProfileFile::Presets.file_name()));
+            self.presets = PresetManager::load_from(&path);
+            presets_changed = true;
+            changes.changed = true;
+        }
+
+        (changes, settings_changed, presets_changed)
     }
 
     /// Applies a sibling window's [`WorkbenchSyncSnapshot`] in memory without writing

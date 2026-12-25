@@ -18,8 +18,8 @@ use super::super::kit::{
     Button, ButtonSize, ButtonVariant, badge_pill, bordered_button, ellipsis_text, hbetween,
     hstack, section_label, vstack,
 };
-use super::super::state::GeneralView;
-use super::super::strings::settings as s_str;
+use super::super::state::{BuiltinDialog, GeneralView, PortableImportPromptMode};
+use super::super::strings::settings::{self as s_str, backup as s_bk};
 use super::super::views::model_listener;
 use super::backup::render_backup_section;
 use super::file_associations::render_file_associations_section;
@@ -29,6 +29,10 @@ use crate::theme::{ThemeFonts, ThemeTokens};
 const VIEWS: [GeneralView; 2] = [GeneralView::Basic, GeneralView::DataBackup];
 
 impl WindowShell {
+    pub(in crate::ui) fn refresh_portable_import_probe(&mut self) {
+        self.overlays.portable_import_probe = iris_core::portable_import::probe_manual_import();
+    }
+
     pub(super) fn show_general_view(
         &mut self,
         view: GeneralView,
@@ -42,6 +46,8 @@ impl WindowShell {
             self.overlays.file_association_status =
                 Some(crate::platform::file_association_status());
             self.refresh_thumbnails(cx);
+        } else {
+            self.refresh_portable_import_probe();
         }
         self.notify_ui(cx);
     }
@@ -221,13 +227,16 @@ fn confirm_button(
 
 fn data_section(
     model: &Entity<WindowShell>,
-    confirm_prune: bool,
-    confirm_recent: bool,
-    confirm_progress: bool,
     loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
+    let m = model.read(cx);
+    let confirm_prune = m.is_confirming("prune-missing");
+    let confirm_recent = m.is_confirming("clear-recent");
+    let confirm_progress = m.is_confirming("clear-progress");
+    let portable_import_probe = m.overlays.portable_import_probe.as_ref();
+    let has_deferred_save = m.app.has_deferred_memory_save();
     let log_files = [
         (
             "reveal-log",
@@ -346,6 +355,46 @@ fn data_section(
             ),
     );
 
+    let portable_import_row = is_portable
+        .then_some(portable_import_probe)
+        .flatten()
+        .map(|probe| {
+            let import_btn = Button::text(
+                "portable-import-system-btn",
+                s_bk::portable_import_manual_btn(loc),
+                ButtonVariant::Secondary,
+                ButtonSize::Md,
+                t,
+            )
+            .on_click(model_listener(model, |this, _, window, cx| {
+                this.refresh_portable_import_probe();
+                if let Some(mut candidate) = this.overlays.portable_import_probe.clone() {
+                    candidate.target_has_existing_data |= this.app.has_deferred_memory_save();
+                    this.open_builtin_dialog(
+                        BuiltinDialog::PortableConfigImport {
+                            mode: PortableImportPromptMode::SettingsManual,
+                            candidate,
+                        },
+                        window,
+                        cx,
+                    );
+                } else {
+                    let cur = this.ui_locale();
+                    this.show_toast(s_bk::portable_import_none_found_toast(cur), cx);
+                    this.notify_ui(cx);
+                }
+            }));
+            setting_row(
+                s_bk::portable_import_manual_title(loc),
+                s_bk::portable_import_settings_hint(
+                    loc,
+                    probe.target_has_existing_data || has_deferred_save,
+                ),
+                import_btn,
+                t,
+            )
+        });
+
     vstack(14.)
         .w_full()
         .child(
@@ -356,6 +405,7 @@ fn data_section(
                 .border_color(t.line)
                 .child(section_label(s_str::config_paths_section_label(loc), t))
                 .child(cfg_row)
+                .children(portable_import_row)
                 .children(log_rows),
         )
         .child(
@@ -419,15 +469,7 @@ pub(super) fn settings_general(
         GeneralView::DataBackup => vstack(14.)
             .w_full()
             .child(render_backup_section(model, loc, t))
-            .child(data_section(
-                model,
-                m.is_confirming("prune-missing"),
-                m.is_confirming("clear-recent"),
-                m.is_confirming("clear-progress"),
-                loc,
-                t,
-                cx,
-            ))
+            .child(data_section(model, loc, t, cx))
             .into_any_element(),
     };
 

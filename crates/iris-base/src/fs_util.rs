@@ -11,8 +11,24 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// `Iris.app` (macOS) to opt into self-contained portable mode (#340).
 pub const PORTABLE_DATA_DIR_NAME: &str = "portable_data";
 
-/// Resolves a portable data directory beside `exe_path` when a real (non-symlink)
-/// `portable_data` directory exists:
+/// Returns `true` when `meta` (obtained from `symlink_metadata` or an
+/// unfollowed file handle) describes a symbolic link or Windows reparse point
+/// (including NTFS directory junctions and mount points).
+pub fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Resolves a portable data directory beside `exe_path` when a real (non-symlink,
+/// non-reparse) `portable_data` directory exists:
 /// - Inside a macOS `.app` bundle (`.../Iris.app/Contents/MacOS/<bin>`), looks
 ///   beside `Iris.app` (`<parent-of-.app>/portable_data`) so the signed bundle
 ///   is never mutated.
@@ -22,7 +38,7 @@ fn resolve_portable_dir_from_exe(exe_path: &Path) -> Option<PathBuf> {
     let base_dir = macos_app_bundle_parent(exe_dir).unwrap_or(exe_dir);
     let candidate = base_dir.join(PORTABLE_DATA_DIR_NAME);
     let meta = std::fs::symlink_metadata(&candidate).ok()?;
-    meta.file_type().is_dir().then_some(candidate)
+    (meta.file_type().is_dir() && !is_symlink_or_reparse(&meta)).then_some(candidate)
 }
 
 fn macos_app_bundle_parent(exe_dir: &Path) -> Option<&Path> {
@@ -88,6 +104,16 @@ fn platform_default_data_dir() -> Option<PathBuf> {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .map(|d| d.join("iris"))
     }
+}
+
+/// Returns the standard (non-portable, non-overridden) platform user data directory:
+/// - macOS: `~/Library/Application Support/Iris`
+/// - Windows: `%APPDATA%\Iris`
+/// - Other Unix: `$XDG_CONFIG_HOME/iris` or `~/.config/iris`
+///
+/// Always ignores `IRIS_SETTINGS`, `IRIS_DATA_DIR`, and `portable_data/`.
+pub fn standard_data_dir() -> Option<PathBuf> {
+    platform_default_data_dir()
 }
 
 /// Returns the active portable data directory when portable mode is enabled via a
@@ -260,13 +286,13 @@ pub fn open_regular_file(path: &Path) -> io::Result<Option<std::fs::File>> {
         Err(e) => return Err(e),
     };
     let ft = meta.file_type();
-    if ft.is_dir() {
+    if ft.is_dir() && !is_symlink_or_reparse(&meta) {
         return Err(io::Error::new(
             io::ErrorKind::IsADirectory,
             "path is a directory",
         ));
     }
-    if !ft.is_file() {
+    if !ft.is_file() || is_symlink_or_reparse(&meta) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "path is not a regular file",
@@ -285,13 +311,13 @@ pub fn open_regular_file(path: &Path) -> io::Result<Option<std::fs::File>> {
     };
     let open_meta = file.metadata()?;
     let open_ft = open_meta.file_type();
-    if open_ft.is_dir() {
+    if open_ft.is_dir() && !is_symlink_or_reparse(&open_meta) {
         return Err(io::Error::new(
             io::ErrorKind::IsADirectory,
             "opened target is a directory",
         ));
     }
-    if !open_ft.is_file() {
+    if !open_ft.is_file() || is_symlink_or_reparse(&open_meta) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "opened target is not a regular file",
@@ -742,5 +768,11 @@ mod tests {
             std::os::unix::fs::symlink(&portable_path, &link_portable).unwrap();
             assert_eq!(super::resolve_portable_dir_from_exe(&link_exe), None);
         }
+
+        // 4. `standard_data_dir` returns the platform default directory independent of portable mode.
+        assert_eq!(
+            super::standard_data_dir(),
+            super::platform_default_data_dir()
+        );
     }
 }

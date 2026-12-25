@@ -3,6 +3,7 @@
 
 use iris_core::backup::{BackupError, BackupSelection, BackupSummary};
 use iris_core::locale::UiLocale;
+use iris_core::portable_import::{PortableImportError, PortableImportReport, PortableProfileFile};
 
 l10n! {
     pub(in crate::ui), {
@@ -139,6 +140,189 @@ pub(in crate::ui) fn backup_error_message(loc: UiLocale, err: &BackupError) -> S
         }
         BackupError::Io(_) => loc
             .pick("备份文件读写失败", "Backup file I/O failed")
+            .to_owned(),
+    }
+}
+
+// ── Portable Mode Config Inheritance (#366) ───────────────────────────────────
+
+l10n! {
+    pub(in crate::ui), {
+        portable_import_startup_title => ("发现本机已有 Iris 配置", "Existing Iris Configuration Found");
+        portable_import_startup_lead => ("发现本机已有 Iris 配置，是否继承到 portable_data 目录？", "Existing Iris configuration was found on this computer. Import it into portable_data?");
+        portable_import_startup_later_hint => ("若选择不继承，之后仍可随时在「设置 → 常规 → 数据与备份」中手动导入。", "If you start fresh now, you can still import later from Settings → General → Data & Backup.");
+        portable_import_copy_safety_note => ("此操作仅将配置与数据文件复制到 portable_data，绝不会修改或删除本机原目录中的文件。系统凭据与第三方插件包不会自动复制。", "This only copies configuration and data files into portable_data. Original files in the system folder are never modified or deleted. OS credentials and third-party plugin packages are not copied.");
+        portable_import_submit_copy => ("继承配置（复制）", "Import Config (Copy)");
+        portable_import_decline_fresh => ("保持全新配置（不继承）", "Start Fresh");
+        portable_import_manual_title => ("从本机默认目录导入配置", "Import Config from System Folder");
+        portable_import_manual_btn => ("从本机默认目录导入配置", "Import Config from System Folder");
+        portable_import_manual_lead => ("将本机默认目录中的 Iris 配置与数据复制到当前 portable_data 目录。", "Copy existing Iris configuration and data from the default system folder into portable_data.");
+        portable_import_manual_submit => ("确认导入（复制）", "Import Config (Copy)");
+        portable_import_manual_overwrite_submit => ("覆盖并导入（复制）", "Overwrite & Import (Copy)");
+        portable_import_manual_overwrite_warning => ("注意：portable_data 中已存在部分配置或数据，继续导入将覆盖其中的同名文件；本机原目录文件不会被修改或删除。", "Warning: portable_data already contains configuration or data. Continuing will overwrite matching files in portable_data; original system files will not be modified or deleted.");
+        portable_import_source_label => ("来源目录", "Source folder");
+        portable_import_items_label => ("将复制以下项目：", "Items to copy:");
+        portable_import_none_found_toast => ("本机默认目录中未找到可导入的 Iris 配置", "No eligible Iris configuration found in the default system folder");
+    }
+}
+
+pub(in crate::ui) const fn portable_import_settings_hint(
+    loc: UiLocale,
+    target_has_existing: bool,
+) -> &'static str {
+    if target_has_existing {
+        loc.pick(
+            "检测到本机默认目录存在已有配置，可将其复制到 portable_data（不修改原目录；导入前会确认是否覆盖已有配置）",
+            "Existing configuration was found in the default system folder. Copy it into portable_data (originals untouched; overwrite confirmation required).",
+        )
+    } else {
+        loc.pick(
+            "检测到本机默认目录存在已有配置，可将其复制到当前 portable_data 目录（仅复制，不修改原目录）",
+            "Existing configuration was found in the default system folder. Copy it into portable_data (originals are never modified).",
+        )
+    }
+}
+
+pub(in crate::ui) const fn portable_profile_file_label(
+    loc: UiLocale,
+    file: PortableProfileFile,
+) -> &'static str {
+    match file {
+        PortableProfileFile::Settings => loc.pick("设置", "Settings"),
+        PortableProfileFile::Keymap => loc.pick("快捷键", "Shortcuts"),
+        PortableProfileFile::Presets => loc.pick("自定义预设", "Custom presets"),
+        PortableProfileFile::Bookmarks => loc.pick("常驻书签", "Pinned bookmarks"),
+        PortableProfileFile::Records => loc.pick("收藏与播放进度", "Favorites & progress"),
+        PortableProfileFile::Recent => loc.pick("最近播放", "Recent history"),
+        PortableProfileFile::Queue => loc.pick("播放队列", "Playback queue"),
+        PortableProfileFile::Annotations => loc.pick("标注与标记", "Annotations & markers"),
+        PortableProfileFile::FolderSkips => loc.pick("片头片尾规则", "Folder skip rules"),
+    }
+}
+
+pub(in crate::ui) fn portable_profile_file_summary(
+    loc: UiLocale,
+    files: &[PortableProfileFile],
+) -> String {
+    files
+        .iter()
+        .map(|&f| portable_profile_file_label(loc, f))
+        .collect::<Vec<_>>()
+        .join(loc.pick("、", ", "))
+}
+
+pub(in crate::ui) fn portable_import_success_toast(
+    loc: UiLocale,
+    report: &PortableImportReport,
+) -> String {
+    let joined = portable_profile_file_summary(loc, &report.copied_files);
+    if report.skipped_symlinks.is_empty() {
+        match loc {
+            UiLocale::ZhHans => format!("已继承本机配置：{joined}"),
+            UiLocale::En => format!("Imported configuration: {joined}"),
+        }
+    } else {
+        let skipped = report.skipped_symlinks.len();
+        match loc {
+            UiLocale::ZhHans => {
+                format!("已继承本机配置：{joined}（已跳过 {skipped} 个符号链接）")
+            }
+            UiLocale::En => {
+                format!("Imported configuration: {joined} (skipped {skipped} symlink(s))")
+            }
+        }
+    }
+}
+
+pub(in crate::ui) fn portable_import_error_message(
+    loc: UiLocale,
+    err: &PortableImportError,
+) -> String {
+    match err {
+        PortableImportError::NotPortableMode => loc
+            .pick("当前未处于便携模式", "Iris is not running in portable mode")
+            .to_owned(),
+        PortableImportError::SameDirectory => loc
+            .pick(
+                "来源目录与便携目录相同，无法导入",
+                "Source and portable directories are identical",
+            )
+            .to_owned(),
+        PortableImportError::UnsafeDirectory(_) => loc
+            .pick(
+                "配置目录路径无效或为符号链接，已拒绝导入",
+                "Refused import: configuration directory is invalid or a symlink/reparse point",
+            )
+            .to_owned(),
+        PortableImportError::SourceNotFound | PortableImportError::NothingToImport => loc
+            .pick(
+                "本机默认目录中未找到可导入的常规配置文件",
+                "No eligible regular configuration files were found in the default folder",
+            )
+            .to_owned(),
+        PortableImportError::PendingProfileRestore(_) => loc
+            .pick(
+                "检测到未完成的配置恢复记录，已中止导入以保护原文件",
+                "Import blocked: an incomplete profile restore record is present",
+            )
+            .to_owned(),
+        PortableImportError::TargetWriteBlocked(files) => {
+            let names = files.join(loc.pick("、", ", "));
+            match loc {
+                UiLocale::ZhHans => {
+                    format!("便携目录中的 {names} 处于只读保护状态，已中止导入以保护磁盘原件")
+                }
+                UiLocale::En => {
+                    format!(
+                        "Import aborted: {names} in portable_data is write-protected to preserve disk files"
+                    )
+                }
+            }
+        }
+        PortableImportError::UnsafeTargetEntry(file) => match loc {
+            UiLocale::ZhHans => {
+                format!("便携目录中的 {file} 不是常规文件（可能为目录或符号链接），已拒绝覆写")
+            }
+            UiLocale::En => {
+                format!("Refused to overwrite non-regular entry {file} in portable_data")
+            }
+        },
+        PortableImportError::UnreadableSource { file, .. } => match loc {
+            UiLocale::ZhHans => {
+                format!("无法安全读取源目录中的 {file}，已中止导入（未改动任何文件）")
+            }
+            UiLocale::En => {
+                format!("Could not safely read source {file}; import aborted with no files written")
+            }
+        },
+        PortableImportError::InvalidSourceFile { file, .. } => match loc {
+            UiLocale::ZhHans => {
+                format!("源目录中的 {file} 内容无效或已损坏，已中止导入（未改动任何文件）")
+            }
+            UiLocale::En => {
+                format!(
+                    "Source {file} is invalid or corrupted; import aborted with no files written"
+                )
+            }
+        },
+        PortableImportError::RollbackIncomplete(files) => {
+            let names = files.join(loc.pick("、", ", "));
+            match loc {
+                UiLocale::ZhHans => {
+                    format!("导入失败且未能完全回滚 {names}，请检查 portable_data 中的磁盘文件")
+                }
+                UiLocale::En => {
+                    format!(
+                        "Import failed and could not revert {names}; check files in portable_data"
+                    )
+                }
+            }
+        }
+        PortableImportError::Io(_) => loc
+            .pick(
+                "复制配置文件时发生读写错误，请检查目录权限后重试",
+                "File I/O error while copying configuration; check folder permissions and retry",
+            )
             .to_owned(),
     }
 }

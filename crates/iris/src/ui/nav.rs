@@ -426,7 +426,10 @@ impl WindowShell {
                 "enter" => {
                     if matches!(
                         self.overlays.dialog,
-                        Some(BuiltinDialog::ConfirmUninstallPlugin { .. })
+                        Some(
+                            BuiltinDialog::ConfirmUninstallPlugin { .. }
+                                | BuiltinDialog::PortableConfigImport { .. }
+                        )
                     ) {
                         true
                     } else {

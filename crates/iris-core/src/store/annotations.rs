@@ -13,7 +13,7 @@ use crate::bounded_json::{self, BoundedJsonError};
 use crate::media_uri::MediaUri;
 use crate::player::Chapter;
 
-const BYTE_LIMIT: usize = 16 << 20;
+pub(super) const BYTE_LIMIT: usize = 16 << 20;
 const MEDIA_LIMIT: usize = 4096;
 const MARKER_LIMIT: usize = 10_000;
 
@@ -391,6 +391,11 @@ impl AnnotationStore {
     pub fn get(&self, uri: &MediaUri) -> Option<&Annotations> {
         uri.with_uri_str(|k| self.records.get(k))
     }
+}
+
+pub(super) fn validate_persisted_bytes(bytes: &[u8]) -> Result<(), String> {
+    let value: Records = bounded_json::decode(bytes, BYTE_LIMIT).map_err(|e| e.to_string())?;
+    validate(&value).map_err(|e| e.to_string())
 }
 
 pub(super) fn read(path: &Path) -> Result<Records, AnnotationError> {

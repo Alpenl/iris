@@ -1193,6 +1193,9 @@ impl WindowManager {
             }
             shell.update(cx, |m, cx| {
                 m.finish_startup(launch_action, window, cx);
+                if !is_secondary {
+                    m.maybe_prompt_portable_import(window, cx);
+                }
                 let _ = m.app.mirror_updater_state(current_updater_state);
                 if let Some(mirror) = gh_mirror {
                     let _ = m.app.apply_plugin_github_mirror(&mirror);
