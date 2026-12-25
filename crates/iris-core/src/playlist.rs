@@ -332,8 +332,7 @@ fn format_local_export_path(path: &Path, base_dir: Option<&Path>) -> Option<Stri
     if text.is_empty()
         || text.ends_with(char::is_whitespace)
         || text.chars().any(is_forbidden_export_char)
-        || text.starts_with(r"\\")
-        || text.starts_with("//")
+        || has_unc_prefix(&text)
         || text.contains("://")
     {
         return None;
@@ -341,9 +340,17 @@ fn format_local_export_path(path: &Path, base_dir: Option<&Path>) -> Option<Stri
     Some(text)
 }
 
+fn has_unc_prefix(line: &str) -> bool {
+    // Only absolute Unix paths treat backslashes literally. Windows and
+    // portable relative entries interpret both slash styles as separators.
+    if cfg!(unix) && line.starts_with('/') {
+        return line.starts_with("//");
+    }
+    matches!(line.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..])
+}
+
 fn resolve_local_entry_path(line: &str, base_dir: &Path) -> Option<PathBuf> {
-    if line.is_empty() || line.starts_with(r"\\") || line.starts_with("//") || line.contains("://")
-    {
+    if line.is_empty() || has_unc_prefix(line) || line.contains("://") {
         return None;
     }
     if is_windows_drive_abs(line) {
@@ -600,6 +607,30 @@ mod tests {
                 kind: Kind::Video,
             }
         );
+    }
+
+    #[test]
+    fn mixed_unc_prefixes_are_rejected_except_for_literal_unix_backslashes() {
+        let base = Path::new(".");
+        let paths = [r"\/nas/share/a.mp4", r"/\nas/share/b.mp4"];
+        let parsed = parse_local_playlist(paths.join("\n").as_bytes(), base).unwrap();
+        let items =
+            paths.map(|path| QueueItem::new(MediaUri::Local(path.into()), "Clip", Kind::Video));
+        let (text, exported) = serialize_m3u8(&items, None).unwrap();
+        let expected = usize::from(cfg!(unix));
+        assert_eq!(parsed.skipped_count, paths.len() - expected);
+        assert_eq!(exported, expected);
+        let reloaded = parse_local_playlist(text.as_bytes(), base).unwrap();
+        assert_eq!(reloaded.skipped_count, 0);
+        assert_eq!(reloaded.entries.len(), expected);
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                parsed.entries[0].clone().into_queue_item().uri,
+                items[1].uri
+            );
+            assert_eq!(reloaded.entries[0].clone().into_queue_item(), items[1]);
+        }
     }
 
     #[test]
