@@ -528,14 +528,16 @@ fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan()
 
     rig.catalog
         .set_filter(MediaFilter::Photo, Some(&current_pic_uri));
-    assert!(!matches!(
+    assert!(matches!(
         rig.catalog.rows().first(),
         Some(DirRow::Up { .. })
     ));
     assert_eq!(
         item_names(&rig.catalog),
-        vec!["m_pic.png", "y_pic.webp", "z_pic.jpg"]
+        vec!["SubA", "SubB", "m_pic.png", "y_pic.webp", "z_pic.jpg"]
     );
+    assert_eq!(rig.catalog.playable_count(), 3);
+    assert_eq!(rig.catalog.current_playable_number(), Some(1));
 
     rig.catalog
         .set_filter(MediaFilter::All, Some(&current_pic_uri));
@@ -1585,4 +1587,323 @@ fn name_sort_flip_in_place_matches_full_sort_with_case_ties_and_photos() {
         ]
     );
     assert_eq!(rig.catalog.filmstrip_index(), 1);
+}
+
+#[test]
+fn directory_media_filter_preserves_subfolders_aligns_navigation_and_keeps_queue_independent() {
+    use crate::catalog::{StepAction, StepOptions};
+    use iris_core::catalog::QueueItem;
+    use iris_core::library::Kind;
+
+    let mut rig = CatalogRig::new("catalog-dir-media-filter");
+    let root = rig.dir.0.join("MixedRoot");
+    let sub = root.join("SubAlbum");
+    let photo_only = root.join("PhotosOnly");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&photo_only).unwrap();
+
+    let v1 = root.join("01_clip.mp4");
+    let p1 = root.join("02_cover.jpg");
+    let a1 = root.join("03_ost.mp3");
+    let p2 = root.join("04_still.png");
+    let v2 = root.join("05_clip.mkv");
+    let sub_v = sub.join("sub_clip.mp4");
+    let sub_p = sub.join("sub_pic.jpg");
+    let only_p1 = photo_only.join("a.jpg");
+    let only_p2 = photo_only.join("b.jpg");
+    for f in [&v1, &p1, &a1, &p2, &v2, &sub_v, &sub_p, &only_p1, &only_p2] {
+        std::fs::write(f, b"x").unwrap();
+    }
+
+    let u_v1 = MediaUri::Local(v1.clone());
+    let u_p1 = MediaUri::Local(p1.clone());
+    let u_a1 = MediaUri::Local(a1.clone());
+    let u_p2 = MediaUri::Local(p2.clone());
+    let u_v2 = MediaUri::Local(v2.clone());
+    let u_sub_v = MediaUri::Local(sub_v.clone());
+    let u_only_p1 = MediaUri::Local(only_p1.clone());
+
+    let open_dir = |rig: &mut CatalogRig, dir: &std::path::Path, cur: Option<&MediaUri>| {
+        let scan = library::scan_local_or_share(dir);
+        rig.catalog.set_local_directory(
+            LocalDirectory {
+                folder: Some(dir.to_path_buf()),
+                entries: scan.entries,
+                subfolders: scan.subfolders,
+            },
+            &rig.plugins,
+            cur,
+            cur.and_then(MediaUri::as_local_path),
+        );
+    };
+    let step = |rig: &mut CatalogRig, cur: &MediaUri, delta: isize, wrap: bool| {
+        rig.catalog.step(
+            &mut rig.plugins,
+            &mut rig.player,
+            &rig.settings,
+            Some(cur),
+            StepOptions {
+                delta,
+                wrap,
+                shuffle: false,
+            },
+            Instant::now(),
+        )
+    };
+    let item_names = |c: &CatalogController| -> Vec<String> {
+        c.items().iter().map(|i| i.name.clone()).collect()
+    };
+
+    // 1. Default (`All`): shows `..`, subfolders, and all media kinds; Next from v1 goes to p1.
+    open_dir(&mut rig, &root, Some(&u_v1));
+    assert_eq!(rig.catalog.filter(), MediaFilter::All);
+    assert!(matches!(
+        rig.catalog.rows().first(),
+        Some(DirRow::Up { .. })
+    ));
+    assert_eq!(
+        item_names(&rig.catalog),
+        vec![
+            "PhotosOnly",
+            "SubAlbum",
+            "01_clip.mp4",
+            "02_cover.jpg",
+            "03_ost.mp3",
+            "04_still.png",
+            "05_clip.mkv",
+        ]
+    );
+    assert_eq!(rig.catalog.playable_count(), 5);
+    assert!(matches!(
+        step(&mut rig, &u_v1, 1, false),
+        StepAction::OpenCatalogItem(it) if it.uri == u_p1
+    ));
+
+    // 2. Switch to `Video`: keeps `..` and subfolders, hides photos & audio, and aligns Prev/Next
+    //    (and EOF auto-continue) to skip photos & audio completely.
+    rig.catalog.set_filter(MediaFilter::Video, Some(&u_v1));
+    assert!(matches!(
+        rig.catalog.rows().first(),
+        Some(DirRow::Up { .. })
+    ));
+    assert_eq!(
+        item_names(&rig.catalog),
+        vec!["PhotosOnly", "SubAlbum", "01_clip.mp4", "05_clip.mkv"]
+    );
+    assert_eq!(rig.catalog.playable_count(), 2);
+    assert_eq!(rig.catalog.current_playable_number(), Some(1));
+    assert!(matches!(
+        step(&mut rig, &u_v1, 1, false),
+        StepAction::OpenCatalogItem(it) if it.uri == u_v2
+    ));
+    assert!(matches!(
+        step(&mut rig, &u_v2, -1, false),
+        StepAction::OpenCatalogItem(it) if it.uri == u_v1
+    ));
+    assert!(matches!(
+        step(&mut rig, &u_v2, 1, false),
+        StepAction::EndOfList
+    ));
+    assert!(matches!(
+        step(&mut rig, &u_v2, 1, true),
+        StepAction::OpenCatalogItem(it) if it.uri == u_v1
+    ));
+
+    // 3. Switch to `Photo` while playing a video (`v1`, now excluded from the active directory):
+    //    stale video play_source is invalidated so Next/Prev step strictly to photos in sort order.
+    rig.catalog.set_filter(MediaFilter::Photo, Some(&u_v1));
+    assert!(matches!(
+        rig.catalog.rows().first(),
+        Some(DirRow::Up { .. })
+    ));
+    assert_eq!(
+        item_names(&rig.catalog),
+        vec!["PhotosOnly", "SubAlbum", "02_cover.jpg", "04_still.png"]
+    );
+    assert_eq!(rig.catalog.playable_count(), 2);
+    assert_eq!(rig.catalog.current_playable_number(), None);
+    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&u_v1), 1));
+    assert!(matches!(
+        step(&mut rig, &u_v1, 1, false),
+        StepAction::OpenCatalogItem(it) if it.uri == u_p1
+    ));
+    assert!(matches!(
+        step(&mut rig, &u_v1, -1, false),
+        StepAction::EndOfList
+    ));
+    assert!(matches!(
+        step(&mut rig, &u_v1, -1, true),
+        StepAction::OpenCatalogItem(it) if it.uri == u_p2
+    ));
+
+    // Now open `p1` under `Photo`: stepping stays strictly inside `[p1, p2]`.
+    rig.catalog
+        .rebuild_rows(&rig.plugins, Some(&u_p1), Some(&p1));
+    assert_eq!(rig.catalog.current_playable_number(), Some(1));
+    assert!(matches!(
+        step(&mut rig, &u_p1, 1, false),
+        StepAction::OpenCatalogItem(it) if it.uri == u_p2
+    ));
+    assert!(matches!(
+        step(&mut rig, &u_p2, 1, false),
+        StepAction::EndOfList
+    ));
+
+    // Switch back to `Video` while viewing `p1` (in the middle of the directory):
+    // Next jumps forward to `v2`, Prev jumps backward to `v1`, never landing on `a1` or `p2`.
+    rig.catalog.set_filter(MediaFilter::Video, Some(&u_p1));
+    assert!(matches!(
+        step(&mut rig, &u_p1, 1, false),
+        StepAction::OpenCatalogItem(it) if it.uri == u_v2
+    ));
+    assert!(matches!(
+        step(&mut rig, &u_p1, -1, false),
+        StepAction::OpenCatalogItem(it) if it.uri == u_v1
+    ));
+
+    // 4. Filter composes cleanly with search query (hides `..`, filters matching folders & videos).
+    rig.catalog.set_search_query("05", Some(&u_v1));
+    assert!(!matches!(
+        rig.catalog.rows().first(),
+        Some(DirRow::Up { .. })
+    ));
+    assert_eq!(item_names(&rig.catalog), vec!["05_clip.mkv"]);
+    assert_eq!(rig.catalog.playable_count(), 1);
+    rig.catalog.set_search_query("sub", Some(&u_v1));
+    assert_eq!(item_names(&rig.catalog), vec!["SubAlbum"]);
+    assert_eq!(rig.catalog.playable_count(), 0);
+    rig.catalog.clear_search_query(Some(&u_v1));
+    assert!(matches!(
+        rig.catalog.rows().first(),
+        Some(DirRow::Up { .. })
+    ));
+
+    // 5. Navigating into a subfolder preserves the active `Video` filter.
+    open_dir(&mut rig, &sub, Some(&u_sub_v));
+    assert_eq!(rig.catalog.filter(), MediaFilter::Video);
+    assert!(matches!(
+        rig.catalog.rows().first(),
+        Some(DirRow::Up { .. })
+    ));
+    assert_eq!(item_names(&rig.catalog), vec!["sub_clip.mp4"]);
+    assert_eq!(rig.catalog.playable_count(), 1);
+
+    // 6. Entering a photo-only folder while `Video` is active keeps `..` visible, reports 0 videos,
+    //    and prevents stepping into hidden photos.
+    open_dir(&mut rig, &photo_only, Some(&u_only_p1));
+    assert_eq!(rig.catalog.filter(), MediaFilter::Video);
+    assert_eq!(rig.catalog.rows().len(), 1);
+    assert!(matches!(
+        rig.catalog.rows().first(),
+        Some(DirRow::Up { .. })
+    ));
+    assert_eq!(rig.catalog.playable_count(), 0);
+    assert!(
+        !rig.catalog
+            .can_step_media(&rig.plugins, Some(&u_only_p1), 1)
+    );
+    assert!(matches!(
+        step(&mut rig, &u_only_p1, 1, false),
+        StepAction::Noop
+    ));
+
+    // 7. Manual PlayQueue remains completely unaffected by the Browse directory filter.
+    open_dir(&mut rig, &root, Some(&u_v1));
+    rig.catalog.set_filter(MediaFilter::Video, Some(&u_v1));
+    assert!(
+        rig.catalog
+            .push_queue_item(QueueItem::new(u_p1.clone(), "02_cover.jpg", Kind::Photo))
+    );
+    assert!(
+        rig.catalog
+            .push_queue_item(QueueItem::new(u_a1.clone(), "03_ost.mp3", Kind::Audio))
+    );
+    assert!(
+        rig.catalog
+            .push_queue_item(QueueItem::new(u_v2.clone(), "05_clip.mkv", Kind::Video))
+    );
+    assert!(rig.catalog.is_queue_active(Some(&u_p1)));
+    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&u_p1), 1));
+    assert!(matches!(
+        step(&mut rig, &u_p1, 1, false),
+        StepAction::OpenMediaUri { uri, .. } if uri == u_a1
+    ));
+    assert!(matches!(
+        step(&mut rig, &u_a1, 1, false),
+        StepAction::OpenMediaUri { uri, .. } if uri == u_v2
+    ));
+
+    // 8. Browsing a different folder (and changing filter there) does not clobber the active
+    //    playing folder's captured filtered `play_source`.
+    rig.catalog.clear_queue();
+    open_dir(&mut rig, &root, Some(&u_v1));
+    rig.catalog.set_filter(MediaFilter::Video, Some(&u_v1));
+    assert!(matches!(
+        step(&mut rig, &u_v1, 1, false),
+        StepAction::OpenCatalogItem(it) if it.uri == u_v2
+    ));
+    open_dir(&mut rig, &photo_only, Some(&u_v1));
+    rig.catalog.set_filter(MediaFilter::Photo, Some(&u_v1));
+    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&u_v1), 1));
+    assert!(matches!(
+        step(&mut rig, &u_v1, 1, false),
+        StepAction::OpenCatalogItem(it) if it.uri == u_v2
+    ));
+}
+
+#[test]
+fn plugin_directory_media_filter_keeps_subfolders_parent_row_and_load_more() {
+    let mut rig = open_cloud_root("catalog-plugin-dir-filter");
+
+    // Root page has Folder("Season 1"), Video("🚀 Launch Video.mp4"), and LoadMore.
+    // Under Photo filter, folder navigation and LoadMore remain accessible while non-matching
+    // videos are hidden.
+    rig.catalog.set_filter(MediaFilter::Photo, None);
+    assert!(matches!(
+        rig.catalog.rows(),
+        [DirRow::Item(folder), DirRow::LoadMore { next_page, .. }]
+            if folder.is_folder() && folder.name == "Season 1" && next_page == "token_p2"
+    ));
+    assert_eq!(rig.catalog.playable_count(), 0);
+
+    // Under Video filter, both the subfolder and the video remain visible alongside LoadMore.
+    rig.catalog.set_filter(MediaFilter::Video, None);
+    assert!(matches!(
+        rig.catalog.rows(),
+        [
+            DirRow::Item(folder),
+            DirRow::Item(video),
+            DirRow::LoadMore { next_page, .. }
+        ] if folder.is_folder()
+            && video.name == "🚀 Launch Video.mp4"
+            && next_page == "token_p2"
+    ));
+    assert_eq!(rig.catalog.playable_count(), 1);
+
+    // Entering a plugin subfolder keeps `DirRow::Up` visible while Video filter stays active.
+    let (started, _) = rig.catalog.browse_plugin_source(
+        &mut rig.plugins,
+        SourceBrowseParams {
+            plugin_id: "demo.cloud",
+            source_id: "drive",
+            folder_id: Some("sub1".into()),
+            page: None,
+            query: None,
+        },
+        Instant::now(),
+    );
+    assert!(started);
+    wait_until("plugin subfolder loaded under Video filter", || {
+        let _ = rig.poll(Instant::now());
+        matches!(
+            rig.catalog.active_source(),
+            ActiveSource::Plugin(ps) if !ps.loading && ps.folder_id.as_deref() == Some("sub1")
+        )
+    });
+    assert_eq!(rig.catalog.filter(), MediaFilter::Video);
+    assert!(matches!(
+        rig.catalog.rows(),
+        [DirRow::Up { parent_plugin: Some(_), .. }, DirRow::Item(item)]
+            if item.name == "S01E01.mkv"
+    ));
 }

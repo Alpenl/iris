@@ -658,6 +658,7 @@ impl WindowShell {
                 eprintln!("[iris/control] sidebar {arg}");
             }
             "filter" => {
+                self.catalog_ui.dir_focus_index = None;
                 let applied = self.app.debug_apply_filter(arg);
                 self.sync_favorite_scan_handle();
                 self.scan_visible_favorites(cx);

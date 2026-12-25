@@ -11,7 +11,7 @@ use gpui::{
     AnyElement, App, Div, Entity, InteractiveElement, IntoElement, ParentElement, Stateful,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, uniform_list,
 };
-use iris_app::{ActiveSource, BrowseRecentItem, DirRow, UiLocale};
+use iris_app::{ActiveSource, BrowseRecentItem, CatalogCounts, DirRow, UiLocale};
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::MediaFilter;
 use iris_core::library::{self, Kind};
@@ -32,6 +32,7 @@ use crate::ui::kit::{
 };
 use crate::ui::nav::ListCursor;
 use crate::ui::state::{AutoLoadMoreKey, PendingVideoThumbnails, ScrollbarTarget};
+use crate::ui::strings::chrome as s_chrome;
 use crate::ui::views::model_listener;
 
 const FILTER_STRIP_PT: f32 = 5.;
@@ -69,51 +70,109 @@ fn format_tab_count(count: usize) -> Option<String> {
     }
 }
 
-/// Option A smart filter visibility: hides the media filter strip when no folder is open or when
-/// the current listing only contains <= 1 media category and 0 favorites (unless a non-`All`
-/// filter is currently active so the user can always reset it).
-fn should_show_filter_chips(
-    counts: [usize; 5],
+fn media_filter_chip_id(filter: MediaFilter) -> (&'static str, usize) {
+    let slot = match filter {
+        MediaFilter::All => 0,
+        MediaFilter::Video => 1,
+        MediaFilter::Photo => 2,
+        MediaFilter::Audio => 3,
+        MediaFilter::FavoritesOnly => 4,
+    };
+    ("dir-ftab", slot)
+}
+
+/// Computes the ordered `(filter, count)` chips shown above the directory listing.
+///
+/// Whenever a directory/source is open (`has_source_context`), always offers the core
+/// `All` / `Videos` / `Photos` controls so users can separate mixed media or pre-select
+/// a media type before entering subfolders, while appending `Audio` and `Fav` only when
+/// items exist or that filter is active.
+pub(super) fn visible_filter_chips(
+    counts: CatalogCounts,
     filter: MediaFilter,
     has_source_context: bool,
-) -> bool {
-    if filter != MediaFilter::All {
-        return true;
-    }
-    let [_, video, audio, photo, favorite] = counts;
-    if favorite > 0 {
-        return true;
-    }
+) -> Vec<(MediaFilter, usize)> {
     if !has_source_context {
-        return false;
+        if filter == MediaFilter::All && counts.favorite == 0 {
+            return Vec::new();
+        }
+        let mut chips = vec![(MediaFilter::All, counts.total_media())];
+        match filter {
+            MediaFilter::Video => chips.push((MediaFilter::Video, counts.video)),
+            MediaFilter::Photo => chips.push((MediaFilter::Photo, counts.photo)),
+            MediaFilter::Audio => chips.push((MediaFilter::Audio, counts.audio)),
+            MediaFilter::All | MediaFilter::FavoritesOnly => {}
+        }
+        if counts.favorite > 0 || filter == MediaFilter::FavoritesOnly {
+            chips.push((MediaFilter::FavoritesOnly, counts.favorite));
+        }
+        return chips;
     }
-    let distinct_media_kinds =
-        usize::from(video > 0) + usize::from(audio > 0) + usize::from(photo > 0);
-    distinct_media_kinds >= 2
+
+    let mut chips = Vec::with_capacity(5);
+    chips.push((MediaFilter::All, counts.total_media()));
+    chips.push((MediaFilter::Video, counts.video));
+    chips.push((MediaFilter::Photo, counts.photo));
+    if counts.audio > 0 || filter == MediaFilter::Audio {
+        chips.push((MediaFilter::Audio, counts.audio));
+    }
+    if counts.favorite > 0 || filter == MediaFilter::FavoritesOnly {
+        chips.push((MediaFilter::FavoritesOnly, counts.favorite));
+    }
+    chips
+}
+
+/// Empty-state presentation mode for the directory list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DirectoryEmptyNotice {
+    /// No rows at all (`row_count == 0`): replace the list with the centered empty state.
+    FullEmpty,
+    /// Only navigation rows (`..` / subfolders / `LoadMore`) remain with zero matching media
+    /// under an active media-type filter: show a compact inline reset bar while keeping folder
+    /// navigation clickable below.
+    InlineFilterEmpty(MediaFilter),
+    /// Normal populated list or error card.
+    None,
+}
+
+pub(super) fn directory_empty_notice(
+    row_count: usize,
+    playable_count: usize,
+    filter: MediaFilter,
+    has_search: bool,
+    photo_filter_active: bool,
+    plugin_loading: bool,
+    has_error: bool,
+) -> DirectoryEmptyNotice {
+    if has_error {
+        return DirectoryEmptyNotice::None;
+    }
+    if row_count == 0 {
+        return DirectoryEmptyNotice::FullEmpty;
+    }
+    if playable_count == 0
+        && !plugin_loading
+        && !has_search
+        && !photo_filter_active
+        && matches!(
+            filter,
+            MediaFilter::Video | MediaFilter::Photo | MediaFilter::Audio
+        )
+    {
+        return DirectoryEmptyNotice::InlineFilterEmpty(filter);
+    }
+    DirectoryEmptyNotice::None
 }
 
 fn filter_chips(
     model: &Entity<WindowShell>,
     filter: MediaFilter,
-    counts: [usize; 5],
+    chips: Vec<(MediaFilter, usize)>,
     loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
 ) -> Div {
-    let [all, video, audio, photo, favorite] = counts;
     let mono_font = ThemeFonts::of(cx).mono;
-    let chip_h = (f32::from(t.control_h_sm) - 2.).max(20.);
-    let candidates = [
-        (loc.pick("全部", "All"), all, MediaFilter::All),
-        (loc.pick("视频", "Video"), video, MediaFilter::Video),
-        (loc.pick("音频", "Audio"), audio, MediaFilter::Audio),
-        (loc.pick("图片", "Photo"), photo, MediaFilter::Photo),
-        (
-            loc.pick("收藏", "Fav"),
-            favorite,
-            MediaFilter::FavoritesOnly,
-        ),
-    ];
     div()
         .w_full()
         .flex_none()
@@ -124,56 +183,81 @@ fn filter_chips(
         .flex_wrap()
         .items_center()
         .gap(px(SPACE_XS))
-        .children(
-            candidates
-                .into_iter()
-                .enumerate()
-                .filter(|(_, (_, cnt, f))| *f == MediaFilter::All || *cnt > 0 || *f == filter)
-                .map(|(i, (lbl, cnt, f))| {
-                    let active = f == filter;
-                    let count_str = format_tab_count(cnt);
+        .children(chips.into_iter().map(|(f, cnt)| {
+            let active = f == filter;
+            let lbl = s_chrome::media_filter_label(loc, f);
+            let count_str = format_tab_count(cnt);
+            Button::text(
+                media_filter_chip_id(f),
+                lbl,
+                ButtonVariant::Chip,
+                ButtonSize::Xs,
+                t,
+            )
+            .selected(active)
+            .px(px(SPACE_SM))
+            .gap(px(SPACE_XS))
+            .rounded(px(FILTER_CHIP_RADIUS))
+            .when(!active, |b| b.border_color(t.line).text_color(t.text_dim))
+            .tooltip(tip(format!("{lbl} ({cnt})"), None))
+            .when_some(count_str, |b, compact| {
+                b.child(
                     div()
-                        .id(("dir-ftab", i))
-                        .h(px(chip_h))
-                        .px(px(SPACE_SM))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_XS))
-                        .rounded(px(FILTER_CHIP_RADIUS))
-                        .border_1()
-                        .cursor_pointer()
+                        .font_family(mono_font.clone())
+                        .text_color(if active { t.accent } else { t.text_faint })
+                        .child(compact),
+                )
+            })
+            .on_click(model_listener(model, move |this, _, _, cx| {
+                this.select_directory_filter(f, cx);
+            }))
+        }))
+}
+
+fn inline_filter_empty_bar(
+    model: &Entity<WindowShell>,
+    filter: MediaFilter,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> Div {
+    div()
+        .w_full()
+        .flex_none()
+        .px(px(SPACE_SM))
+        .pb(px(SPACE_XS))
+        .child(
+            div()
+                .w_full()
+                .px(px(SPACE_SM))
+                .py(px(SPACE_XS))
+                .rounded(t.radius_sm)
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.line)
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_XS))
+                .child(
+                    div()
+                        .min_w_0()
                         .text_size(t.text_xs)
-                        .when(active, |d| {
-                            d.bg(t.selected).border_color(t.accent).text_color(t.text)
-                        })
-                        .when(!active, |d| {
-                            d.bg(t.panel)
-                                .border_color(t.line)
-                                .text_color(t.text_dim)
-                                .hover(|s| {
-                                    s.bg(t.hover).border_color(t.line_strong).text_color(t.text)
-                                })
-                        })
-                        .tooltip(tip(format!("{lbl} ({cnt})"), None))
-                        .on_click(model_listener(model, move |this, _, _, cx| {
-                            this.catalog_ui.dir_focus_index = None;
-                            this.app.set_filter(f);
-                            this.ensure_filmstrip_thumbnails(cx);
-                            this.reset_directory_scroll();
-                            this.scan_visible_favorites(cx);
-                            this.notify_ui(cx);
-                        }))
-                        .child(lbl)
-                        .when_some(count_str, |d, compact| {
-                            d.child(
-                                div()
-                                    .font_family(mono_font.clone())
-                                    .text_color(if active { t.accent } else { t.text_faint })
-                                    .child(compact),
-                            )
-                        })
-                }),
+                        .text_color(t.text_dim)
+                        .child(s_chrome::media_filter_empty_label(loc, filter)),
+                )
+                .child(
+                    Button::text(
+                        "dir-inline-filter-reset",
+                        s_chrome::media_filter_show_all_label(loc),
+                        ButtonVariant::Chip,
+                        ButtonSize::Xs,
+                        t,
+                    )
+                    .on_click(model_listener(model, |this, _, _, cx| {
+                        this.select_directory_filter(MediaFilter::All, cx);
+                    })),
+                ),
         )
 }
 
@@ -402,16 +486,16 @@ fn render_files_empty_state(
     if filter == MediaFilter::FavoritesOnly {
         return if has_search {
             empty_list_box(
-                loc.pick("暂无匹配的目录条目", "No matching items"),
+                s_chrome::media_filter_no_matches_label(loc),
                 false,
-                Some(make_reset_btn(loc.pick("重置筛选", "Reset Filter"))),
+                Some(make_reset_btn(s_chrome::media_filter_reset_label(loc))),
                 t,
             )
         } else {
             empty_list_box(
-                loc.pick("暂无收藏条目", "No favorite items"),
+                s_chrome::media_filter_empty_label(loc, MediaFilter::FavoritesOnly),
                 false,
-                Some(make_reset_btn(loc.pick("显示全部", "Show All"))),
+                Some(make_reset_btn(s_chrome::media_filter_show_all_label(loc))),
                 t,
             )
         };
@@ -437,16 +521,20 @@ fn render_files_empty_state(
                 t,
             )
         }
-        ActiveSource::Plugin(ps)
-            if filter != MediaFilter::All || has_search || ps.remote_search_query.is_some() =>
-        {
+        ActiveSource::Plugin(ps) if has_search || ps.remote_search_query.is_some() => {
             empty_list_box(
-                loc.pick("暂无匹配的目录条目", "No matching items"),
+                s_chrome::media_filter_no_matches_label(loc),
                 false,
-                Some(make_reset_btn(loc.pick("重置筛选", "Reset Filter"))),
+                Some(make_reset_btn(s_chrome::media_filter_reset_label(loc))),
                 t,
             )
         }
+        ActiveSource::Plugin(_) if filter != MediaFilter::All => empty_list_box(
+            s_chrome::media_filter_empty_label(loc, filter),
+            false,
+            Some(make_reset_btn(s_chrome::media_filter_show_all_label(loc))),
+            t,
+        ),
         ActiveSource::Plugin(_) => empty_list_box(
             loc.pick("此远程目录为空", "This remote folder is empty"),
             false,
@@ -459,16 +547,18 @@ fn render_files_empty_state(
             Some(render_empty_local_cta(model, m, loc, t, cx)),
             t,
         ),
-        ActiveSource::Local
-            if filter != MediaFilter::All || has_search || m.catalog().photo_filter().active() =>
-        {
-            empty_list_box(
-                loc.pick("暂无匹配的目录条目", "No matching items"),
-                false,
-                Some(make_reset_btn(loc.pick("重置筛选", "Reset Filter"))),
-                t,
-            )
-        }
+        ActiveSource::Local if has_search || m.catalog().photo_filter().active() => empty_list_box(
+            s_chrome::media_filter_no_matches_label(loc),
+            false,
+            Some(make_reset_btn(s_chrome::media_filter_reset_label(loc))),
+            t,
+        ),
+        ActiveSource::Local if filter != MediaFilter::All => empty_list_box(
+            s_chrome::media_filter_empty_label(loc, filter),
+            false,
+            Some(make_reset_btn(s_chrome::media_filter_show_all_label(loc))),
+            t,
+        ),
         ActiveSource::Local => empty_list_box(
             loc.pick(
                 "当前文件夹没有可播放的媒体",
@@ -531,25 +621,28 @@ pub(super) fn render_sidebar_files(
     let t = ThemeTokens::of(cx);
     let filter = m.catalog().filter();
     let row_count = m.catalog().rows().len();
+    let playable_count = m.catalog().playable_count();
     let counts = m.catalog().counts();
     let favorite_count = counts.favorite;
-    let tab_counts = [
-        counts.total_media(),
-        counts.video,
-        counts.audio,
-        counts.photo,
-        favorite_count,
-    ];
     let favorites_loading = filter == MediaFilter::FavoritesOnly
         && m.catalog().favorite_items().is_empty()
         && favorite_count > 0;
     let dir_scroll = &m.catalog_ui.dir_scroll;
     let has_source_filters = !m.plugins().source_filters().is_empty();
     let hide_dividers = m.hide_shell_dividers();
+    let plugin_loading = matches!(
+        m.catalog().active_source(),
+        ActiveSource::Plugin(ps) if ps.loading
+    );
+    let has_search = !m.catalog().search_query().trim().is_empty()
+        || matches!(
+            m.catalog().active_source(),
+            ActiveSource::Plugin(ps) if ps.remote_search_query.is_some()
+        );
 
     let has_source_context = match m.catalog().active_source() {
         ActiveSource::Local => m.catalog().local_dir().folder().is_some(),
-        ActiveSource::Plugin(_) => true,
+        ActiveSource::Plugin(ps) => !ps.loading || row_count > 0 || filter != MediaFilter::All,
     };
     let banner = match m.catalog().active_source() {
         ActiveSource::Local => None,
@@ -589,9 +682,27 @@ pub(super) fn render_sidebar_files(
         None
     };
     let dimmed_last_seen = error_card.is_some() && row_count > 0;
-    let filters = (error_card.is_none()
-        && should_show_filter_chips(tab_counts, filter, has_source_context))
-    .then(|| filter_chips(model, filter, tab_counts, loc, t, cx));
+    let chips = if error_card.is_none() {
+        visible_filter_chips(counts, filter, has_source_context)
+    } else {
+        Vec::new()
+    };
+    let filters = (!chips.is_empty()).then(|| filter_chips(model, filter, chips, loc, t, cx));
+    let empty_notice = directory_empty_notice(
+        row_count,
+        playable_count,
+        filter,
+        has_search,
+        m.catalog().photo_filter().active(),
+        plugin_loading,
+        error_card.is_some(),
+    );
+    let inline_empty = match empty_notice {
+        DirectoryEmptyNotice::InlineFilterEmpty(active_filter) => {
+            Some(inline_filter_empty_bar(model, active_filter, loc, t))
+        }
+        DirectoryEmptyNotice::FullEmpty | DirectoryEmptyNotice::None => None,
+    };
 
     let dragging_scroll = m
         .chrome
@@ -701,7 +812,7 @@ pub(super) fn render_sidebar_files(
     .track_scroll(dir_scroll)
     .size_full();
 
-    let empty_view = (row_count == 0 && error_card.is_none())
+    let empty_view = matches!(empty_notice, DirectoryEmptyNotice::FullEmpty)
         .then(|| render_files_empty_state(model, m, filter, favorites_loading, loc, t, cx));
 
     div()
@@ -733,6 +844,7 @@ pub(super) fn render_sidebar_files(
                     )
                 })
                 .children(filters)
+                .children(inline_empty)
                 .when(m.catalog().photo_filter().active(), |d| {
                     d.child(
                         hstack(SPACE_XS)
@@ -776,7 +888,7 @@ pub(super) fn render_sidebar_files(
 
 #[cfg(test)]
 mod tests {
-    use iris_app::DirRow;
+    use iris_app::{CatalogCounts, DirRow};
     use iris_core::catalog::{CatalogItem, CatalogItemKind, MediaFilter};
     use iris_core::library::Kind;
     use iris_core::media_uri::MediaUri;
@@ -784,55 +896,164 @@ mod tests {
     use super::rows::{
         directory_action_id, directory_row_present, item_meta, item_meta_with_description,
     };
-    use super::{format_tab_count, should_show_filter_chips};
+    use super::{
+        DirectoryEmptyNotice, directory_empty_notice, format_tab_count, media_filter_chip_id,
+        visible_filter_chips,
+    };
+    use crate::ui::nav::ListCursor;
 
     #[test]
-    fn filter_chips_auto_hide_for_empty_or_single_category_and_show_for_mixed_or_active_filter() {
-        // Empty folder / fresh launch: hidden unless an explicit filter is active.
-        assert!(!should_show_filter_chips(
-            [0, 0, 0, 0, 0],
-            MediaFilter::All,
-            false
-        ));
-        assert!(!should_show_filter_chips(
-            [0, 0, 0, 0, 0],
-            MediaFilter::All,
-            true
-        ));
-        assert!(should_show_filter_chips(
-            [0, 0, 0, 0, 0],
-            MediaFilter::FavoritesOnly,
-            false
-        ));
+    fn filter_chips_show_core_controls_when_source_open_and_hide_when_idle() {
+        let empty = CatalogCounts::default();
 
-        // Single media category with 0 favorites: hidden under All, shown if filtered.
-        assert!(!should_show_filter_chips(
-            [12, 12, 0, 0, 0],
+        // Fresh launch without an open folder or favorites: hidden unless a filter is active.
+        assert!(visible_filter_chips(empty, MediaFilter::All, false).is_empty());
+        assert_eq!(
+            visible_filter_chips(empty, MediaFilter::FavoritesOnly, false),
+            vec![(MediaFilter::All, 0), (MediaFilter::FavoritesOnly, 0)]
+        );
+        assert_eq!(
+            visible_filter_chips(
+                CatalogCounts {
+                    favorite: 3,
+                    ..empty
+                },
+                MediaFilter::All,
+                false,
+            ),
+            vec![(MediaFilter::All, 0), (MediaFilter::FavoritesOnly, 3)]
+        );
+
+        // Open directory (even empty or single-kind): always shows `All` / `Video` / `Photo`.
+        assert_eq!(
+            visible_filter_chips(empty, MediaFilter::All, true),
+            vec![
+                (MediaFilter::All, 0),
+                (MediaFilter::Video, 0),
+                (MediaFilter::Photo, 0),
+            ]
+        );
+        assert_eq!(
+            visible_filter_chips(CatalogCounts { video: 12, ..empty }, MediaFilter::All, true,),
+            vec![
+                (MediaFilter::All, 12),
+                (MediaFilter::Video, 12),
+                (MediaFilter::Photo, 0),
+            ]
+        );
+
+        // Mixed directory with audio and favorites appends `Audio` and `Fav` in stable order.
+        assert_eq!(
+            visible_filter_chips(
+                CatalogCounts {
+                    video: 3,
+                    audio: 1,
+                    photo: 4,
+                    favorite: 2,
+                },
+                MediaFilter::All,
+                true,
+            ),
+            vec![
+                (MediaFilter::All, 8),
+                (MediaFilter::Video, 3),
+                (MediaFilter::Photo, 4),
+                (MediaFilter::Audio, 1),
+                (MediaFilter::FavoritesOnly, 2),
+            ]
+        );
+
+        // Active `Audio` filter stays visible even if current folder has 0 audio files.
+        assert_eq!(
+            visible_filter_chips(
+                CatalogCounts {
+                    video: 2,
+                    photo: 1,
+                    ..empty
+                },
+                MediaFilter::Audio,
+                true,
+            ),
+            vec![
+                (MediaFilter::All, 3),
+                (MediaFilter::Video, 2),
+                (MediaFilter::Photo, 1),
+                (MediaFilter::Audio, 0),
+            ]
+        );
+
+        // Every filter variant maps to a unique, stable chip ElementId.
+        let ids: std::collections::HashSet<_> = [
             MediaFilter::All,
-            true
-        ));
-        assert!(!should_show_filter_chips(
-            [8, 0, 0, 8, 0],
-            MediaFilter::All,
-            true
-        ));
-        assert!(should_show_filter_chips(
-            [12, 12, 0, 0, 0],
             MediaFilter::Video,
-            true
-        ));
+            MediaFilter::Photo,
+            MediaFilter::Audio,
+            MediaFilter::FavoritesOnly,
+        ]
+        .into_iter()
+        .map(media_filter_chip_id)
+        .collect();
+        assert_eq!(ids.len(), 5);
+    }
 
-        // Single media category + favorites, or >= 2 media categories: shown.
-        assert!(should_show_filter_chips(
-            [12, 12, 0, 0, 2],
-            MediaFilter::All,
-            true
-        ));
-        assert!(should_show_filter_chips(
-            [7, 3, 1, 3, 0],
-            MediaFilter::All,
-            true
-        ));
+    #[test]
+    fn empty_notice_distinguishes_full_empty_from_navigation_only_filtered_folders() {
+        // Error card suppresses all empty notices.
+        assert_eq!(
+            directory_empty_notice(0, 0, MediaFilter::Video, false, false, false, true),
+            DirectoryEmptyNotice::None
+        );
+        // Zero rows (e.g. root folder or unmatched search): centered FullEmpty.
+        assert_eq!(
+            directory_empty_notice(0, 0, MediaFilter::Video, false, false, false, false),
+            DirectoryEmptyNotice::FullEmpty
+        );
+        assert_eq!(
+            directory_empty_notice(0, 0, MediaFilter::All, true, false, false, false),
+            DirectoryEmptyNotice::FullEmpty
+        );
+        // Only `..` and/or subfolders remain while filtering for Video/Photo/Audio:
+        // show compact inline notice so folder navigation remains clickable below.
+        assert_eq!(
+            directory_empty_notice(2, 0, MediaFilter::Video, false, false, false, false),
+            DirectoryEmptyNotice::InlineFilterEmpty(MediaFilter::Video)
+        );
+        assert_eq!(
+            directory_empty_notice(1, 0, MediaFilter::Photo, false, false, false, false),
+            DirectoryEmptyNotice::InlineFilterEmpty(MediaFilter::Photo)
+        );
+        // Matching rows exist, or unfiltered folder with subfolders only, or active search match:
+        // no inline empty notice.
+        assert_eq!(
+            directory_empty_notice(3, 2, MediaFilter::Video, false, false, false, false),
+            DirectoryEmptyNotice::None
+        );
+        assert_eq!(
+            directory_empty_notice(2, 0, MediaFilter::All, false, false, false, false),
+            DirectoryEmptyNotice::None
+        );
+        assert_eq!(
+            directory_empty_notice(1, 0, MediaFilter::Video, true, false, false, false),
+            DirectoryEmptyNotice::None
+        );
+        // Plugin folder still loading does not flash empty notice.
+        assert_eq!(
+            directory_empty_notice(1, 0, MediaFilter::Video, false, false, true, false),
+            DirectoryEmptyNotice::None
+        );
+    }
+
+    #[test]
+    fn directory_keyboard_focus_clamps_cleanly_when_filter_shrinks_or_empties_rows() {
+        // Focus at row 5 under `All` (8 rows) clamps cleanly when switching to `Video` (2 rows)
+        // and clears to `None` when switching to an empty filtered list (0 rows).
+        assert_eq!(ListCursor::clamp(Some(5), 8), Some(5));
+        assert_eq!(ListCursor::clamp(Some(5), 2), Some(1));
+        assert_eq!(ListCursor::clamp(Some(5), 0), None);
+        assert_eq!(ListCursor::move_by(None, 1, 2), Some(0));
+        assert_eq!(ListCursor::move_by(Some(0), 1, 2), Some(1));
+        assert_eq!(ListCursor::move_by(Some(1), 1, 2), Some(0));
+        assert_eq!(ListCursor::move_by(None, 1, 0), None);
     }
 
     #[test]

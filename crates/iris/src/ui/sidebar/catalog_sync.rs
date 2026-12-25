@@ -19,6 +19,26 @@ impl WindowShell {
         )
     }
 
+    pub(in crate::ui) fn select_directory_filter(
+        &mut self,
+        filter: MediaFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if self.catalog().filter() == filter && !self.catalog().photo_filter().active() {
+            return;
+        }
+        self.catalog_ui.dir_focus_index = None;
+        self.catalog_ui.auto_load_more_key = None;
+        self.app.set_filter(filter);
+        self.reset_directory_scroll();
+        if self.catalog_ui.sidebar_kb_active {
+            self.sync_sidebar_kb_cursor();
+        }
+        self.ensure_filmstrip_thumbnails(cx);
+        self.scan_visible_favorites(cx);
+        self.notify_ui(cx);
+    }
+
     pub(in crate::ui) fn submit_directory_search(&mut self, cx: &mut Context<Self>) {
         let query = if self.text_inputs.search_open {
             self.text_inputs.search_input.text().to_owned()

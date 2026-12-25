@@ -211,6 +211,26 @@ pub enum MediaFilter {
     FavoritesOnly,
 }
 
+impl MediaFilter {
+    /// Returns whether `item` passes this directory filter.
+    ///
+    /// Subfolders remain visible under media-type filters (`Video` / `Photo` / `Audio`)
+    /// so folder navigation keeps working while non-matching media entries are hidden.
+    pub fn matches_item(
+        self,
+        item: &CatalogItem,
+        is_favorite: impl FnOnce(&MediaUri) -> bool,
+    ) -> bool {
+        match self {
+            Self::All => true,
+            Self::Video => item.is_folder() || item.media_kind() == Some(Kind::Video),
+            Self::Photo => item.is_folder() || item.media_kind() == Some(Kind::Photo),
+            Self::Audio => item.is_folder() || item.media_kind() == Some(Kind::Audio),
+            Self::FavoritesOnly => is_favorite(&item.uri),
+        }
+    }
+}
+
 #[inline]
 fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
     let hb = haystack.as_bytes();
@@ -299,14 +319,7 @@ fn matches_compiled_filter(
     media_filter: MediaFilter,
     is_favorite: impl Fn(&MediaUri) -> bool,
 ) -> bool {
-    let type_ok = match media_filter {
-        MediaFilter::All => true,
-        MediaFilter::Video => item.media_kind() == Some(Kind::Video),
-        MediaFilter::Photo => item.media_kind() == Some(Kind::Photo),
-        MediaFilter::Audio => item.media_kind() == Some(Kind::Audio),
-        MediaFilter::FavoritesOnly => is_favorite(&item.uri),
-    };
-    if !type_ok {
+    if !media_filter.matches_item(item, is_favorite) {
         return false;
     }
     query.matches_text(&item.name)
@@ -1465,6 +1478,24 @@ mod tests {
         let only_audio = filter_catalog_items(&items, "lossless", MediaFilter::Audio, |_| false);
         assert_eq!(only_audio.len(), 1);
         assert_eq!(only_audio[0].name, "OST Track 1.flac");
+
+        // Media-type filters preserve subfolders for folder navigation while filtering media.
+        let video_and_folders = filter_catalog_items(&items, "", MediaFilter::Video, |_| false);
+        assert_eq!(
+            video_and_folders
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Extras", "ep10.mkv", "ep2.mkv"]
+        );
+        let photo_and_folders = filter_catalog_items(&items, "", MediaFilter::Photo, |_| false);
+        assert_eq!(
+            photo_and_folders
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Extras"]
+        );
 
         let only_fav =
             filter_catalog_items(&items, "", MediaFilter::FavoritesOnly, |u| u == &fav_uri);

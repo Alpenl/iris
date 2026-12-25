@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use iris_base::net::http_client::validate_stream_url;
 use iris_core::bookmarks::PinnedBookmark;
-use iris_core::catalog::{CatalogItem, QueueItem, QueueOrder, SidebarMode};
+use iris_core::catalog::{CatalogItem, MediaFilter, QueueItem, QueueOrder, SidebarMode};
 use iris_core::library::{self, Entry, Kind};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::RemoteMediaRequest;
@@ -745,7 +745,56 @@ impl CatalogController {
         if let Some((_, items, Some(_))) = self.play_source_view(current) {
             return items.len() > 1;
         }
+        if let Some(cur) = current
+            && self.filter != MediaFilter::FavoritesOnly
+            && self.uri_slots().get(self.catalog_row_uri(cur)).is_none()
+            && self
+                .cache
+                .sorted_source_items
+                .iter()
+                .any(|item| item.row_uri() == self.catalog_row_uri(cur))
+        {
+            return self.cache.playable_count > 0;
+        }
         self.cache.playable_count > 1
+    }
+
+    /// When the active directory filter/search excludes the currently playing item from
+    /// the same directory, step from its anchor position in the directory's sort order
+    /// to the next/previous matching playable item (never landing on hidden media kinds).
+    fn step_from_excluded_catalog_item(
+        &self,
+        current: &MediaUri,
+        delta: isize,
+        wrap: bool,
+    ) -> Option<StepAction> {
+        let dir = delta.signum();
+        if dir == 0 || self.filter == MediaFilter::FavoritesOnly {
+            return None;
+        }
+        let source = self.cache.sorted_source_items.as_slice();
+        let target = self.catalog_row_uri(current);
+        let anchor = source.iter().position(|item| item.row_uri() == target)?;
+        let slots = self.uri_slots();
+        let max_steps = if wrap {
+            source.len().saturating_sub(1)
+        } else if dir > 0 {
+            source.len().saturating_sub(1 + anchor)
+        } else {
+            anchor
+        };
+        for distance in 1..=max_steps {
+            let idx = (anchor as isize + dir * distance as isize).rem_euclid(source.len() as isize)
+                as usize;
+            if let Some(playable_pos) = slots
+                .get(source[idx].row_uri())
+                .and_then(|slot| slot.playable_pos)
+            {
+                let item = &self.items()[self.cache.playable_indices[playable_pos]];
+                return Some(StepAction::OpenCatalogItem(item.clone()));
+            }
+        }
+        Some(StepAction::EndOfList)
     }
 
     /// Unified `Prev` / `Next` navigation: steps `PlayQueue` first when active,
@@ -845,6 +894,13 @@ impl CatalogController {
             } else {
                 StepAction::Noop
             };
+        }
+        if !shuffle
+            && cur_ix.is_none()
+            && let Some(cur) = current
+            && let Some(action) = self.step_from_excluded_catalog_item(cur, delta, wrap)
+        {
+            return action;
         }
         match self.catalog_shuffle.step(len, cur_ix, delta, wrap, shuffle) {
             IndexedStep::Replay => StepAction::ReplayCurrent,
