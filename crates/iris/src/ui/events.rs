@@ -40,9 +40,6 @@ impl WindowShell {
         if report.clock_changed {
             self.sync_overlay_clock();
         }
-        if report.clock_changed || changes.seeked {
-            self.track_minutes(cx);
-        }
         if changes.seeked {
             let pos = self.playback_view().state().time_pos;
             let seek_out = self.app.broadcast_plugin_seeked(pos, now);
@@ -282,7 +279,7 @@ impl WindowShell {
         stopped: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.reset_note_media(cx);
+        self.reset_note_media();
         {
             let vp = self.active_mut();
             vp.clear_viewport_gestures();
