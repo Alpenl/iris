@@ -592,25 +592,24 @@ impl WindowShell {
         let stem = if stem.is_empty() { "iris" } else { &stem };
         let ext = self.settings().screenshot_format.extension();
         let filename = format!("Iris-{stem}-{}.{ext}", format_screenshot_stamp());
-        if session.native_photo_rotation().is_some() {
-            self.save_native_screenshot(PathBuf::from(filename), window, cx);
-            return;
-        }
-        let custom_dir = self.settings().screenshot_dir.trim();
-        let dir = if !custom_dir.is_empty() {
-            let candidate = PathBuf::from(custom_dir);
-            if candidate.is_absolute()
-                && (candidate.is_dir() || std::fs::create_dir_all(&candidate).is_ok())
-            {
-                candidate
-            } else {
-                log::warn!("custom screenshot dir unavailable; falling back to default");
-                platform::default_screenshot_dir()
-            }
-        } else {
+        let custom_dir = &self.settings().screenshot_dir;
+        let dir = if custom_dir.is_empty() {
             platform::default_screenshot_dir()
+        } else {
+            PathBuf::from(custom_dir)
         };
         let out = dir.join(filename);
+        if session.native_photo_rotation().is_some() {
+            self.save_native_screenshot(out, window, cx);
+            return;
+        }
+        if !dir.is_absolute() || (!dir.is_dir() && std::fs::create_dir_all(&dir).is_err()) {
+            self.show_error_toast(
+                loc.pick("截图保存目录不可用", "Screenshot folder unavailable"),
+                cx,
+            );
+            return;
+        }
         let with_subs = self.settings().screenshot_subs;
         let copy_to_clipboard =
             self.settings().screenshot_copy_clipboard && !self.settings().privacy_mode;
@@ -1231,7 +1230,13 @@ impl WindowShell {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                let wb = this.app.set_screenshot_dir(&utf8);
+                let wb = match this.app.set_screenshot_dir(&utf8) {
+                    Ok(wb) => wb,
+                    Err(message) => {
+                        this.show_error_toast(message, cx);
+                        return;
+                    }
+                };
                 this.apply_workbench_changes(wb, None, cx);
                 let loc = this.ui_locale();
                 this.show_toast(

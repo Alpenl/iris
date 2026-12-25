@@ -812,6 +812,42 @@ fn failed_restore_protects_a_new_keymap_symlink_from_edits_in_both_windows() {
 }
 
 #[test]
+fn screenshot_directory_is_saved_exactly_or_left_unchanged() {
+    let dir = TempAppDir::new("screenshot-directory");
+    let (mut app, settings, _, _) = build_test_app_model(&dir, Rc::default());
+    let shots = dir.join("中文 Shots");
+    std::fs::create_dir(&shots).unwrap();
+    let path = shots.to_str().unwrap();
+    app.set_screenshot_dir(path).unwrap();
+    assert_eq!(Settings::load_from(&settings).screenshot_dir, path);
+    let original = std::fs::read(&settings).unwrap();
+    for invalid in [
+        format!("{path} "),
+        format!("{path}\tMore"),
+        format!("{path}{}图", "a".repeat(1023 - path.len())),
+        "relative".to_owned(),
+    ] {
+        assert!(app.set_screenshot_dir(&invalid).is_err());
+        assert_eq!(app.settings().screenshot_dir, path);
+        assert_eq!(std::fs::read(&settings).unwrap(), original);
+    }
+    app.set_screenshot_dir("").unwrap();
+    assert!(Settings::load_from(&settings).screenshot_dir.is_empty());
+
+    // A late disk edit must not be silently trimmed or allow a later save
+    // to overwrite the original. Other understood preferences still apply.
+    let damaged = format!("privacy_mode = true\nscreenshot_dir = {path} \n");
+    std::fs::write(&settings, &damaged).unwrap();
+    let loaded = Settings::load_from_checked(&settings);
+    assert!(loaded.is_write_blocked());
+    assert!(loaded.settings.privacy_mode);
+    assert!(loaded.settings.screenshot_dir.is_empty());
+    assert!(app.set_screenshot_dir(path).is_err());
+    assert!(app.settings().screenshot_dir.is_empty());
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), damaged);
+}
+
+#[test]
 fn sibling_settings_retry_redraws_without_resetting_session_overrides() {
     let dir = TempAppDir::new("sync-save-status");
     let (mut peer, settings, _, _) = build_test_app_model(&dir, Rc::default());

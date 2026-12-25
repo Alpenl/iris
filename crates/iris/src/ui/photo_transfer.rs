@@ -982,7 +982,6 @@ impl WindowShell {
         };
         let view = plane.orientation;
         let full = (plane.pixels.size == plane.pixels.source).then_some(plane.pixels);
-        let custom = self.settings().screenshot_dir.trim().to_owned();
         let format = self.settings().screenshot_format;
         let copy_requested = self.settings().screenshot_copy_clipboard;
         let generation = self.playback().load_generation();
@@ -1011,17 +1010,7 @@ impl WindowShell {
             }
             let target = match Target::resolve()? {
                 Target::Desktop if path.is_absolute() => path,
-                Target::Desktop => {
-                    let dir = if custom.is_empty() {
-                        platform::default_screenshot_dir()
-                    } else {
-                        PathBuf::from(custom)
-                    };
-                    if !dir.is_absolute() {
-                        return None;
-                    }
-                    dir.join(path.file_name()?)
-                }
+                Target::Desktop => return None,
                 #[cfg(feature = "devtools")]
                 Target::Isolated { profile, .. } => {
                     profile.join("Screenshots").join(path.file_name()?)
