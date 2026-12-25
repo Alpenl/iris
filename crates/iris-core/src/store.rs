@@ -565,9 +565,10 @@ impl Store {
         }
     }
 
+    /// The importer still holds annotations.lock after committing the new file.
     pub(crate) fn reload_imported_annotations(&mut self, dir: &Path) {
         self.backing_dir = Some(dir.to_owned());
-        self.annotations.refresh(dir);
+        self.annotations.refresh_after_import(dir);
     }
 
     fn target_dir(&self) -> Option<PathBuf> {

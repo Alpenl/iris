@@ -353,6 +353,18 @@ impl AnnotationStore {
             }
             _ => return,
         };
+        self.read_snapshot(directory, revision);
+    }
+
+    pub(super) fn refresh_after_import(&mut self, directory: &Path) {
+        // Allocate inside the importer's write lock to fence every earlier
+        // transaction, including snapshots still queued for UI delivery.
+        if let Ok(revision) = next_revision() {
+            self.read_snapshot(directory, revision);
+        }
+    }
+
+    fn read_snapshot(&mut self, directory: &Path, revision: u64) {
         let records = match read(&directory.join("annotations.json")) {
             Ok(records) => records,
             Err(_) => {

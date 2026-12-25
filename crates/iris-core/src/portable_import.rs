@@ -623,10 +623,12 @@ pub fn copy_portable_profile_in(
         retire_peer_edits(&copied_files);
         target_store.reload_imported_history(target_dir, records, recent);
     }
-    drop(store_locks);
+    // A queued background read can take annotations.lock as soon as we
+    // release it, causing a nonblocking refresh to miss the import entirely.
     if copied_files.contains(&PortableProfileFile::Annotations) {
         target_store.reload_imported_annotations(target_dir);
     }
+    drop(store_locks);
     if let Err(err) =
         record_portable_import_decision_in(target_dir, PortableImportDecision::Imported)
     {
