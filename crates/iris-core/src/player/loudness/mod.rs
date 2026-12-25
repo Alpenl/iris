@@ -530,7 +530,9 @@ fn open_sparse_session(
     configure_headless_decoder(&mut player)?;
     for (key, value) in [
         ("ao", "null"),
-        ("ao-null-untimed", "yes"),
+        // A paused seek still primes the audio filter. Unbounded playback can
+        // run to EOF while the caller yields between batches.
+        ("pause", "yes"),
         ("hr-seek", "no"),
         ("demuxer-max-bytes", "256KiB"),
         ("demuxer-readahead-secs", "0.3"),
@@ -585,6 +587,7 @@ fn wait_sparse_probe(
     cancel: &CancelToken,
 ) -> Result<ProbeOutcome> {
     let started = Instant::now();
+    let mut saw_seek = false;
     let mut restart_at: Option<Instant> = None;
 
     while started.elapsed() < PROBE_TIMEOUT {
@@ -595,19 +598,14 @@ fn wait_sparse_probe(
             EVENT_POLL_SECS
         };
         match session.player.wait_event(poll) {
-            Some(Event::PlaybackRestart) => {
-                restart_at = Some(Instant::now());
-                if let Some(sample) = read_probe_sample(&session.player, target) {
-                    return Ok(sample);
-                }
+            // FileLoaded can leave the initial PlaybackRestart in the queue.
+            // Only the restart following our seek makes the filter sample usable.
+            Some(Event::Seek) => {
+                saw_seek = true;
+                restart_at = None;
             }
-            Some(Event::PropertyChange {
-                id: AF_META_PROP_ID,
-                ..
-            }) if restart_at.is_some() => {
-                if let Some(sample) = read_probe_sample(&session.player, target) {
-                    return Ok(sample);
-                }
+            Some(Event::PlaybackRestart) if saw_seek => {
+                restart_at = Some(Instant::now());
             }
             Some(Event::EndFile {
                 reason,
@@ -619,15 +617,14 @@ fn wait_sparse_probe(
             Some(Event::Shutdown | Event::QueueOverflow) => {
                 bail!("loudness decoder unavailable");
             }
-            _ => {
-                if let Some(at) = restart_at {
-                    if let Some(sample) = read_probe_sample(&session.player, target) {
-                        return Ok(sample);
-                    }
-                    if at.elapsed() >= PROBE_META_WAIT {
-                        return Ok(ProbeOutcome::Skipped);
-                    }
-                }
+            _ => {}
+        }
+        if let Some(at) = restart_at {
+            if let Some(sample) = read_probe_sample(&session.player, target) {
+                return Ok(sample);
+            }
+            if at.elapsed() >= PROBE_META_WAIT {
+                return Ok(ProbeOutcome::Skipped);
             }
         }
     }
@@ -837,7 +834,15 @@ mod tests {
         assert!(partial[10] > 0.95, "{}", partial[10]);
         assert_eq!(partial[230], 0.);
 
+        // Match the UI's pause between batches. The decoder must stay at
+        // the last probe until another seek, even if the caller is delayed.
+        let player = &scan.sparse_session.as_ref().unwrap().player;
+        let position = player.get_property_f64("time-pos").unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(player.get_property_f64("time-pos").unwrap(), position);
+
         while !scan.step(&cancel).unwrap() {}
+        assert!(scan.energy[220..].iter().any(|&(_, count)| count > 0));
         let full = scan.curve().unwrap();
         assert_eq!(full.len(), CURVE_POINTS);
         assert!((full[40] - 0.25).abs() < 0.05, "{}", full[40]);
