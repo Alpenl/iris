@@ -341,7 +341,26 @@ impl WindowShell {
         let dir = self.app.default_playlist_export_dir();
         let rx = cx.prompt_for_new_path(&dir, Some("Iris.txt"));
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(path))) = rx.await else { return };
+            let path = match super::await_save_dialog(&dir, rx, || {
+                Some(cx.update(|cx| {
+                    cx.prompt_for_new_path(std::path::Path::new(""), Some("Iris.txt"))
+                }))
+            })
+            .await
+            {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(_) => {
+                    let _ = this.update(cx, |this, cx| {
+                        let loc = this.ui_locale();
+                        this.show_error_toast(
+                            loc.pick("无法打开保存文件对话框", "Could not open save file dialog"),
+                            cx,
+                        );
+                    });
+                    return;
+                }
+            };
             if this
                 .update(cx, |this, _| {
                     !this.settings().privacy_mode && this.app.privacy_epoch() == epoch

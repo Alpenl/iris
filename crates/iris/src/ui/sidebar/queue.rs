@@ -521,8 +521,25 @@ impl WindowShell {
         let dir = self.app.default_playlist_export_dir();
         let rx = cx.prompt_for_new_path(&dir, Some("playlist.m3u8"));
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(raw_path))) = rx.await else {
-                return;
+            let raw_path = match super::super::await_save_dialog(&dir, rx, || {
+                Some(cx.update(|cx| {
+                    cx.prompt_for_new_path(std::path::Path::new(""), Some("playlist.m3u8"))
+                }))
+            })
+            .await
+            {
+                Ok(Some(raw_path)) => raw_path,
+                Ok(None) => return,
+                Err(_) => {
+                    let _ = this.update(cx, |this, cx| {
+                        let loc = this.ui_locale();
+                        this.show_error_toast(
+                            loc.pick("无法打开保存文件对话框", "Could not open save file dialog"),
+                            cx,
+                        );
+                    });
+                    return;
+                }
             };
             let dest = ensure_m3u8_extension(raw_path);
             let result = cx

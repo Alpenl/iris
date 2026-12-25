@@ -119,4 +119,6 @@ python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins
 1. **用模板开 issue**：用户反馈走 `.github/ISSUE_TEMPLATE/` 的问题反馈 / 功能建议表单；重构、设计调整和多步骤功能用“规划 / 跟踪”表单，必须写关闭条件。用 `gh` 等 API 开 issue 时同样按对应表单的小节写。
 2. **模块看标签，不看标题前缀**：用 `area:*` 标记模块（`player`、`ui`、`plugin`、`core`、`updater`）；只在部分平台复现的问题加 `platform:macos` / `platform:windows`。标题不再加 `[UI/侧栏]`、`[重构]` 这类前缀，类型交给 `bug` / `enhancement` / `refactor` / `tracking` 标签。
 3. **关闭时说明版本**：PR 用 `Fixes #N` 关联。用户报的 bug 或建议在修复发版后，回复一句“vX.Y.Z 已修复/已加入”，请对方验证；不修的用“Close as not planned”并写原因。
-4. **提交与 PR 标题**：Conventional Commits，`类型(范围): 说明`，范围用 crate 或模块名（`player`、`ui`、`plugin-host`、`sidebar` 等），中文或英文都行。PR 按 `.github/pull_request_template.md` 填写验证证据，未验证的平台写明。
+4. **插件需求转社区仓库**：确定由插件实现的需求，在 `iris-plugins` 组织新建社区插件仓库，写明 `README.md` 并关联主仓与原 Issue，在原 Issue `@` 提交者回复仓库链接后关闭。
+5. **争议或长期规划需求转 Discussions**：有争议或决定长期延后讨论的需求（如 Linux 版本支持），在 `https://github.com/Alpenl/iris/discussions` 开设关联讨论帖并写明原 Issue 链接，在原 Issue 评论讨论帖链接后关闭。
+6. **提交与 PR 标题**：Conventional Commits，`类型(范围): 说明`，范围用 crate 或模块名（`player`、`ui`、`plugin-host`、`sidebar` 等），中文或英文都行。PR 按 `.github/pull_request_template.md` 填写验证证据，未验证的平台写明。

@@ -1691,3 +1691,25 @@ fn music_fit_window_sync_snapshot_emits_layout_changed_on_sibling_window() {
     let synced_noop = win_b.apply_sync_snapshot(&win_a.export_sync_snapshot());
     assert!(!synced_noop.layout_changed);
 }
+
+#[test]
+fn cinema_preset_preserves_on_eof_next_across_cold_restart() {
+    use iris_core::preset::PresetLayout;
+    use iris_core::settings::OnEof;
+
+    let dir = TempWorkbenchDir::new("cinema-on-eof-restart");
+    let settings_file = dir.join("settings.conf");
+    let keymap_file = dir.join("keymap.json");
+
+    let mut wb = StartupWorkbench::from_paths(settings_file.clone(), keymap_file.clone()).workbench;
+    let cinema = wb.presets().get("cinema").cloned().unwrap();
+    let _ = wb.switch_to_resolved_preset("cinema", Some(&cinema), PresetLayout::default());
+    let _ = wb.set_on_eof(OnEof::Next);
+    assert_eq!(wb.settings().on_eof, OnEof::Next);
+    assert!(!wb.is_preset_modified());
+
+    let restarted = StartupWorkbench::from_paths(settings_file, keymap_file).workbench;
+    assert_eq!(restarted.settings().active_preset, "cinema");
+    assert_eq!(restarted.settings().on_eof, OnEof::Next);
+    assert!(!restarted.is_preset_modified());
+}

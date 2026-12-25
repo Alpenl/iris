@@ -583,10 +583,7 @@ impl PresetManager {
                     osd_anchor: Some(OsdAnchor::TopCenter),
                     ..Default::default()
                 }),
-                playback: Some(PlaybackPatch {
-                    on_eof: Some(OnEof::Pause),
-                    ..Default::default()
-                }),
+                playback: None,
                 plugins: None,
                 open_source: None,
             },
@@ -1764,5 +1761,51 @@ mod tests {
         assert!(!blocked_rt.has_deferred_save());
         assert!(!blocked_rt.flush_deferred_save());
         assert_eq!(std::fs::read_to_string(&corrupt_path).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn cinema_preset_preserves_user_on_eof_across_activation_and_cold_startup() {
+        let dir = TestDir::new("cinema-preserves-on-eof");
+        let settings_path = dir.join("settings.conf");
+        let mut settings = Settings {
+            on_eof: OnEof::Next,
+            ..Settings::default()
+        };
+        settings.save_to(&settings_path).unwrap();
+
+        let mgr = PresetManager::in_memory();
+        let cinema = mgr.get("cinema").expect("builtin cinema preset");
+        assert!(cinema.playback.is_none());
+
+        let mut rt = PresetRuntime::new(
+            settings.clone(),
+            Some(settings_path.clone()),
+            crate::write_guard::WriteBlock::None,
+        );
+        rt.switch_to_preset(
+            "cinema",
+            Some(cinema),
+            &mut settings,
+            PresetLayout::default(),
+        );
+        assert_eq!(settings.on_eof, OnEof::Next);
+        assert!(!rt.is_modified(&settings));
+
+        // Changing `on_eof` while `"cinema"` is active persists cleanly and survives cold restart.
+        settings.on_eof = OnEof::RepeatAll;
+        rt.record_user_edit(&settings);
+        assert!(!rt.is_modified(&settings));
+
+        let mut reloaded = Settings::load_from(&settings_path);
+        assert_eq!(reloaded.active_preset, "cinema");
+        assert_eq!(reloaded.on_eof, OnEof::RepeatAll);
+        let mut cold_rt = PresetRuntime::new(
+            reloaded.clone(),
+            Some(settings_path),
+            crate::write_guard::WriteBlock::None,
+        );
+        cold_rt.apply_startup_preset(cinema, &mut reloaded, PresetLayout::default());
+        assert_eq!(reloaded.on_eof, OnEof::RepeatAll);
+        assert!(!cold_rt.is_modified(&reloaded));
     }
 }

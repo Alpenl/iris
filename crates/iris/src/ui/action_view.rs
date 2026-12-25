@@ -673,18 +673,19 @@ impl WindowShell {
         }
 
         self.cancel_edge_hover_dwell();
-        let changes =
-            if self.is_fullscreen() || (self.sidebar_floats() && !self.settings().directory_open) {
-                self.overlays.dir_popup = if opening {
-                    DirectoryPopup::Manual
-                } else {
-                    DirectoryPopup::Hidden
-                };
-                None
+        let changes = if self.is_fullscreen()
+            || (self.opens_sidebar_as_overlay() && !self.settings().directory_open)
+        {
+            self.overlays.dir_popup = if opening {
+                DirectoryPopup::Manual
             } else {
-                self.overlays.dir_popup = DirectoryPopup::Hidden;
-                self.app.workbench_mut().set_docked_directory_open(opening)
+                DirectoryPopup::Hidden
             };
+            None
+        } else {
+            self.overlays.dir_popup = DirectoryPopup::Hidden;
+            self.app.workbench_mut().set_docked_directory_open(opening)
+        };
         if opening {
             self.sync_exclusive_sidebar_location(cx);
             self.scroll_directory_to_current();
@@ -726,7 +727,7 @@ impl WindowShell {
         }
         self.cancel_edge_hover_dwell();
         self.cancel_inline_plugin_form(Some(window), cx);
-        if self.sidebar_floats() {
+        if self.opens_sidebar_as_overlay() {
             self.overlays.dir_popup = DirectoryPopup::Manual;
             self.wake_cursor(cx);
         } else {

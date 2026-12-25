@@ -45,6 +45,8 @@ l10n! {
         exported_file_toast => ("已导出配置备份文件", "Configuration backup exported");
         read_backup_file_failed => ("读取备份文件失败", "Failed to read backup file");
         write_backup_file_failed => ("保存备份文件失败", "Failed to save backup file");
+        open_save_dialog_failed => ("无法打开保存文件对话框", "Could not open save file dialog");
+        open_import_dialog_failed => ("无法打开选择文件对话框", "Could not open file picker");
     }
 }
 

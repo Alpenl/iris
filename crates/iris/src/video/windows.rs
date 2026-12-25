@@ -19,8 +19,9 @@ use windows::Win32::{
     Graphics::{
         Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
         Direct3D11::{
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
-            ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+            ID3D11DeviceContext, ID3D11Multithread, ID3D11RenderTargetView, ID3D11Texture2D,
         },
         DirectComposition::{
             DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_BORDER_MODE_HARD,
@@ -768,25 +769,76 @@ struct Renderer {
     visual_attached: bool,
 }
 
-impl Renderer {
-    unsafe fn new(top_hwnd: HWND, mpv: RenderHandle, wake: mpsc::SyncSender<()>) -> Result<Self> {
+/// Creation flags tried in order for the shared D3D11 + DirectComposition + D3D11VA device.
+///
+/// Objective Windows D3D11VA requirement: sharing an `ID3D11Device` with mpv/FFmpeg's
+/// `ID3D11VideoDevice` (`d3d11va`) requires `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` alongside
+/// `D3D11_CREATE_DEVICE_BGRA_SUPPORT` (matching mpv `video/d3d.c` and FFmpeg
+/// `hwcontext_d3d11va.c`) so WDDM drivers synchronize video decode surfaces with 3D sampling.
+/// Falls back to `BGRA_SUPPORT` alone on legacy/virtual adapters that reject video support.
+const fn d3d11_device_flag_attempts() -> [D3D11_CREATE_DEVICE_FLAG; 2] {
+    [
+        D3D11_CREATE_DEVICE_FLAG(
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 | D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0,
+        ),
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    ]
+}
+
+unsafe fn create_d3d11_video_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    const LEVELS: [windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL; 2] =
+        [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+    let attempts = d3d11_device_flag_attempts();
+    let mut last_err = None;
+    for (idx, flags) in attempts.into_iter().enumerate() {
         let (mut device, mut context) = (None, None);
         // SAFETY: Runs on the render worker thread with COM initialized; out-pointers are stack storage.
-        unsafe {
+        let res = unsafe {
             D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+                flags,
+                Some(&LEVELS),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
                 None,
                 Some(&mut context),
-            )?;
+            )
+        };
+        match res {
+            Ok(()) => {
+                let device = device.context("D3D11 device missing")?;
+                let context = context.context("D3D11 context missing")?;
+                // Enable multithread protection immediately before DirectComposition / swapchain /
+                // mpv `d3d11va` decoder threads share the immediate context across threads (#391).
+                if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                    // SAFETY: `mt` is queried from the live `device` owned by this thread.
+                    unsafe {
+                        let _ = mt.SetMultithreadProtected(true);
+                    }
+                }
+                return Ok((device, context));
+            }
+            Err(err) => {
+                if idx == 0 {
+                    log::warn!(
+                        "D3D11CreateDevice with VIDEO_SUPPORT failed ({err}); retrying with BGRA_SUPPORT only"
+                    );
+                }
+                last_err = Some(err);
+            }
         }
-        let device = device.context("D3D11 device missing")?;
-        let context = context.context("D3D11 context missing")?;
+    }
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow::anyhow!("D3D11CreateDevice failed")))
+}
+
+impl Renderer {
+    unsafe fn new(top_hwnd: HWND, mpv: RenderHandle, wake: mpsc::SyncSender<()>) -> Result<Self> {
+        // SAFETY: Runs on the render worker thread with COM initialized.
+        let (device, context) = unsafe { create_d3d11_video_device()? };
         let dxgi: IDXGIDevice = device.cast()?;
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: 1,
@@ -1664,5 +1716,15 @@ mod tests {
         let snapshot = flow_docked;
         assert!(!flow_docked.resize_client((2560, 1440)));
         assert!(flow_docked.same_frame(&snapshot));
+    }
+
+    #[test]
+    fn d3d11_device_creation_prefers_video_support_with_bgra_fallback() {
+        let attempts = super::d3d11_device_flag_attempts();
+        assert_eq!(
+            attempts[0].0,
+            super::D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 | super::D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0
+        );
+        assert_eq!(attempts[1], super::D3D11_CREATE_DEVICE_BGRA_SUPPORT);
     }
 }

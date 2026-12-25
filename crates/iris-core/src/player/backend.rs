@@ -155,6 +155,16 @@ fn create_with_options(headless: bool, paused: bool) -> Result<Arc<Mpv>> {
     ] {
         mpv.set_option(k, v)?;
     }
+    // Objective Windows D3D11VA upstream adaptation (#391): mpv defaults `hwdec-threads` to 4
+    // for `d3d11va`, running FFmpeg H.264/HEVC frame-threading against a single hardware
+    // `ID3D11VideoContext`. Pinning to 1 thread avoids intermittent DPB reference-frame
+    // corruption on Windows 11 WDDM drivers without throttling GPU decode throughput.
+    #[cfg(target_os = "windows")]
+    match mpv.set_option("hwdec-threads", "1") {
+        Ok(()) => {}
+        Err(e) if e.code == -5 => {}
+        Err(e) => return Err(e.into()),
+    }
     if headless {
         mpv.set_option("ao", "null")?;
         if paused {
@@ -2644,5 +2654,15 @@ mod tests {
         assert_eq!(session.state().cache_end, None);
 
         session.shutdown();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_mpv_session_pins_hwdec_threads_to_one() {
+        let mpv = super::create_headless(true).expect("headless mpv");
+        assert_eq!(
+            mpv.get_property_string("hwdec-threads").ok().as_deref(),
+            Some("1")
+        );
     }
 }
