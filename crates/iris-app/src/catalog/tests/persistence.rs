@@ -3,6 +3,7 @@ use std::time::Duration;
 use iris_core::bookmarks::LocationStore;
 use iris_core::catalog::LocalDirectory;
 use iris_core::media_uri::MediaUri;
+use iris_core::portable_import::probe_portable_import_in;
 use iris_core::store::Store;
 
 use super::CatalogRig;
@@ -618,7 +619,8 @@ fn portable_import_retires_only_replaced_progress_and_fences_old_receipts() {
         })
     };
     let import = |catalog: &mut super::CatalogController| {
-        let report = catalog.copy_portable_profile(&source, &target, &[], |_| {})?;
+        let candidate = probe_portable_import_in(&source, &target).unwrap();
+        let report = catalog.copy_portable_profile(&candidate, &[], |_| {})?;
         catalog.reload_imported_stores(&target, &report.copied_files, false);
         Ok::<_, iris_core::portable_import::PortableImportError>(())
     };
@@ -690,10 +692,10 @@ fn portable_import_retires_peer_edits_before_workers_and_store_sync_can_replay_t
         peer.begin_store_flush().unwrap()
     };
     let mut import = |peer: &mut CatalogController| {
-        rig.catalog
-            .copy_portable_profile(&source, &target, &[], |files| {
-                peer.retire_imported_edits(files);
-            })
+        let candidate = probe_portable_import_in(&source, &target).unwrap();
+        rig.catalog.copy_portable_profile(&candidate, &[], |files| {
+            peer.retire_imported_edits(files);
+        })
     };
 
     let first = flush(&mut peer, &movie, 20.);

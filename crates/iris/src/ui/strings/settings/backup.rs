@@ -268,6 +268,12 @@ pub(in crate::ui) fn portable_import_error_message(
                 "No eligible regular configuration files were found in the default folder",
             )
             .to_owned(),
+        PortableImportError::ConfirmationChanged(_) => loc
+            .pick(
+                "导入文件或覆盖范围已变化。请核对更新后的列表，再确认导入。",
+                "The files to import or overwrite have changed. Review the updated list and confirm again.",
+            )
+            .to_owned(),
         PortableImportError::PendingProfileRestore(_) => loc
             .pick(
                 "检测到未完成的配置恢复记录，已中止导入以保护原文件",
