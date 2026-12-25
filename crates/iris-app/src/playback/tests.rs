@@ -4356,6 +4356,24 @@ fn reset_volume_restores_100_when_muted_quiet_or_boosted_and_emits_osd() {
 }
 
 #[test]
+fn screenshot_title_excludes_session_only_stream_metadata() {
+    for (url, expected) in [
+        ("https://example.org/video.mp4?token=secret", None),
+        ("https://example.org/video.mp4", Some("Episode")),
+    ] {
+        let session = FakeSession {
+            uri: Some(url.into()),
+            title: Some("Episode".into()),
+            share_identity: MediaUri::parse(url).may_share_identity(),
+            ..Default::default()
+        };
+        let ctrl = PlaybackOrchestrator::new(session, Instant::now());
+        assert_eq!(ctrl.view().current_title(), Some("Episode"));
+        assert_eq!(ctrl.view().screenshot_title(), expected);
+    }
+}
+
+#[test]
 fn screenshot_completion_propagates_clipboard_flag_and_errors_via_command_reply() {
     let t0 = Instant::now();
     let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
