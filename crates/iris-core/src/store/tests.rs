@@ -272,6 +272,26 @@ fn stale_instances_merge_fields_and_never_restore_unrelated_deletes() {
 }
 
 #[test]
+fn removing_a_favorite_without_progress_preserves_a_siblings_first_play() {
+    let dir = TestDir::new("store-first-play-unfavorite");
+    let clip = MediaUri::parse("episode.mkv");
+    let mut sibling = Store::load_from_dir(dir.path());
+    assert!(sibling.toggle_favorite(&clip));
+    let mut player = Store::load_from_dir(dir.path());
+    assert!(player.remember(&clip, 25., 100., false));
+    let queued = player.prepare_progress_flush().unwrap();
+    assert!(sibling.remove_favorite(&clip));
+
+    player.refresh_from_disk();
+    let receipt = queued.run();
+    assert_eq!(receipt.outcome, super::ProgressFlushOutcome::Cancelled);
+    player.finish_progress_flush(receipt);
+    let reopened = Store::load_from_dir(dir.path());
+    assert!(!reopened.is_favorite(&clip));
+    assert_eq!(reopened.resume(&clip), 25.);
+}
+
+#[test]
 fn progress_pending_before_another_instances_reset_does_not_undo_it() {
     let dir = TestDir::new("store-pending-reset");
     let x = MediaUri::parse("episode.mkv");
@@ -572,6 +592,31 @@ fn in_flight_progress_flush_never_resurrects_first_play_progress_after_reset_or_
     assert_eq!(store.resume(&first_play), 0.);
     assert!(!store.has_in_flight_flush());
     assert!(Store::load_from_dir(dir.path()).records().is_empty());
+}
+
+#[test]
+fn sibling_clear_before_first_play_receipt_survives_refresh_and_shutdown() {
+    let dir = TestDir::new("store-clear-before-receipt");
+    let clip = MediaUri::parse("first-play.mkv");
+    let other = MediaUri::parse("other.mkv");
+    let mut player = Store::load_from_dir(dir.path());
+    let mut sibling = Store::load_from_dir(dir.path());
+    assert!(player.remember(&clip, 25., 100., false));
+    let receipt = player.prepare_progress_flush().unwrap().run();
+    assert!(receipt.is_committed());
+    assert!(player.remember(&clip, 30., 100., false));
+    assert!(player.remember(&other, 40., 100., false));
+
+    // The worker has released records.lock but the UI has not handled its
+    // receipt yet. A sibling clears progress and broadcasts a store refresh.
+    assert_eq!(sibling.clear_progress().unwrap(), 1);
+    player.refresh_from_disk();
+    assert_eq!(player.resume(&clip), 0.);
+    player.finish_progress_flush(receipt);
+    player.save_on_shutdown();
+    let reopened = Store::load_from_dir(dir.path());
+    assert_eq!(reopened.resume(&clip), 0.);
+    assert_eq!(reopened.resume(&other), 40.);
 }
 
 #[test]
@@ -1167,7 +1212,7 @@ fn overlapping_aborted_flush_receipt_cannot_steal_new_flush_or_drop_edits() {
     assert!(!store.is_records_write_blocked());
     assert!(store.has_in_flight_flush());
 
-    // Flush #2 sees flush #1's disk write (30.0) in `prior_in_flight` and commits EOF completion cleanly.
+    // Flush #2 uses flush #1's committed position (30.0) and saves EOF completion cleanly.
     let receipt2 = flush2.run();
     assert!(receipt2.is_committed());
     store.finish_progress_flush(receipt2);
@@ -1232,7 +1277,7 @@ fn clear_progress_aborts_in_flight_before_locking_and_in_memory_clear_drops_in_f
     assert!(!store.has_in_flight_flush());
     assert!(Store::load_from_dir(dir.path()).records().is_empty());
 
-    // In-memory clear path (`target_dir() == None`) must also clear active/prior in-flight state.
+    // In-memory clear path (`target_dir() == None`) must also clear in-flight state.
     assert!(store.remember(&clip, 30., 100., false));
     let flush_mem = store.prepare_progress_flush().unwrap();
     assert_eq!(
