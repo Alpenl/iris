@@ -39,13 +39,19 @@ impl SpeechEndpoint {
         };
         let host = url.host_str().unwrap_or_default();
         let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
-        let local = match url.host() {
+        format!("{}{host}{port}", if self.is_local() { "本机 " } else { "" })
+    }
+    /// A service on this computer may still pass the audio on.
+    pub fn is_local(&self) -> bool {
+        let Ok(url) = Url::parse(&self.endpoint) else {
+            return false;
+        };
+        match url.host() {
             Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
             Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
             Some(url::Host::Domain(name)) => name == "localhost",
             None => false,
-        };
-        format!("{}{host}{port}", if local { "本机 " } else { "" })
+        }
     }
     fn validate(&self) -> Result<()> {
         SpeechService {

@@ -1265,8 +1265,12 @@ impl<'a> View<'a> {
     fn speech_field(&self) -> gpui::Div {
         let service = &self.m.services[self.m.service];
         let choice = Some((Field::Speech, "speech"));
+        let mut note = service.place();
+        if service.is_local() {
+            note += "。它可能会把声音转发到网上";
+        }
         vstack(0.)
-            .child(self.field("转写", service.model.clone(), service.place(), choice))
+            .child(self.field("转写", service.model.clone(), note, choice))
             .children(self.speech_options())
     }
     fn voices_field(&self) -> gpui::Div {
