@@ -74,6 +74,10 @@ impl WindowShell {
         {
             self.sync_viewport_effects(cx);
         }
+        self.sync_lyrics(cx);
+        if self.lyric_line_changed() {
+            tick_dirty = true;
+        }
         if report.should_flush_subtitles {
             self.flush_pending_subtitles(cx);
         }
@@ -293,6 +297,7 @@ impl WindowShell {
         let modal_dismissed = self.trusted_modals.clear_media_scoped();
         let _ = self.cancel_workbench_interactions(iris_app::DialCancelReason::MediaChanged, cx);
         self.video_preview.clear_hover();
+        self.sync_lyrics(cx);
         if stopped {
             self.overlays.close_stats_overlays();
             self.stop_slideshow();
@@ -316,7 +321,7 @@ impl WindowShell {
         );
         self.photos.discard_peek();
         self.audio_cover
-            .clear_if_stale(self.playback().load_generation());
+            .clear_if_stale(self.playback().committed_generation());
         if self.playback_view().native_photo_rotation().is_some()
             || self.active_audio_cover().is_some()
             || self.chrome.geometry.is_in_music_fit()
@@ -722,7 +727,8 @@ impl WindowShell {
                     MediaOpenCommit::Opened { .. } | MediaOpenCommit::PhotoRecovered
                 );
                 if opened {
-                    this.audio_cover.set(generation, audio_cover);
+                    let committed = this.playback().committed_generation();
+                    this.audio_cover.set(committed, audio_cover);
                     if let Some(frame) = decoded {
                         this.install_native_photo(
                             frame,
@@ -852,7 +858,8 @@ impl WindowShell {
                     MediaOpenCommit::Opened { .. } | MediaOpenCommit::PhotoRecovered
                 );
                 if matches!(commit, MediaOpenCommit::Opened { .. }) {
-                    this.audio_cover.set(generation, audio_cover);
+                    let committed = this.playback().committed_generation();
+                    this.audio_cover.set(committed, audio_cover);
                 }
                 if opened && let Some(frame) = decoded {
                     this.install_native_photo(
@@ -922,7 +929,8 @@ impl WindowShell {
                     this.app
                         .commit_prepared_batch_open(generation, prepared, Instant::now());
                 if matches!(commit, MediaOpenCommit::Opened { .. }) {
-                    this.audio_cover.set(generation, audio_cover);
+                    let committed = this.playback().committed_generation();
+                    this.audio_cover.set(committed, audio_cover);
                     if let Some(frame) = decoded {
                         this.install_native_photo(
                             frame,

@@ -25,6 +25,9 @@ serde_json.workspace = true
 url.workspace = true
 percent-encoding.workspace = true
 base64.workspace = true
+# Lyrics files are often GBK, Big5 or Shift_JIS.
+chardetng = "0.1"
+encoding_rs = "0.8"
 mio = { workspace = true, features = ["net", "os-poll"] }
 ring.workspace = true
 tempfile = "3.27"

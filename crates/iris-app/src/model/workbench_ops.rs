@@ -92,7 +92,7 @@ impl EffectiveShellConfig {
             directory_open: false,
             hide_dividers: frameless,
             fit_window_to_video: false,
-            music_fit_window: true,
+            music_fit_window: false,
             floating_dock_max_width: None,
             dock_margin: None,
         }

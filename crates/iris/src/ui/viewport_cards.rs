@@ -1,4 +1,4 @@
-//! Viewport child cards: pure-audio playback card, unified empty state with
+//! Viewport child cards: unified empty state with
 //! recent `MediaUri` history, and bottom photo thumbnail filmstrip.
 
 use super::kit::{IconSize, icon_px};
@@ -12,7 +12,6 @@ use iris_core::catalog::SidebarMode;
 use iris_core::library::{self, Kind};
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
-use iris_core::player::format_time;
 use iris_core::store::Annotations;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -28,11 +27,6 @@ use crate::assets::Icon;
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 use std::path::Path;
 
-const AUDIO_CARD_W: f32 = 400.;
-const AUDIO_SUB_BOTTOM_GAP: f32 = 24.;
-const AUDIO_COVER_SUB_BOTTOM_GAP: f32 = 72.;
-const AUDIO_COVER_META_BOTTOM_GAP: f32 = 14.;
-const AUDIO_SUB_EDGE_PAD: f32 = 16.;
 const MEDIA_ERROR_CARD_W: f32 = 420.;
 const CARD_PAD: f32 = 20.;
 const MEDIA_ERR_ACTIONS_PT: f32 = 2.;
@@ -55,227 +49,6 @@ const FILMSTRIP_BORDER_IDLE: f32 = 1.;
 // `start` moves. Keep identity tied to the media URI instead.
 fn filmstrip_thumb_id(uri: &MediaUri) -> gpui::ElementId {
     stable_element_id("photo-filmstrip-thumb", uri)
-}
-
-// Divide only the space left after laying out the wrapped cue. Audio has no
-// lower letterbox, so positions above 100% stay above the controls.
-fn audio_subtitle_spacing(position: i64) -> (f32, f32) {
-    let above = position.clamp(0, 100) as f32 / 100.;
-    (above, 1. - above)
-}
-
-#[test]
-fn audio_subtitle_tracks_the_available_height() {
-    assert_eq!(audio_subtitle_spacing(0), (0., 1.));
-    assert_eq!(audio_subtitle_spacing(50), (0.5, 0.5));
-    assert_eq!(audio_subtitle_spacing(100), (1., 0.));
-    assert_eq!(audio_subtitle_spacing(150), (1., 0.));
-}
-
-pub(super) fn render_audio_card(
-    m: &WindowShell,
-    bottom_clearance: f32,
-    t: ThemeTokens,
-    cx: &App,
-) -> impl IntoElement + use<> {
-    let loc = m.ui_locale();
-    let mono_font = ThemeFonts::of(cx).mono;
-    let session = m.playback_view();
-    let st = session.state();
-    let name = session
-        .current()
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .or_else(|| session.current_title().map(str::to_string))
-        .unwrap_or_else(|| loc.pick("音频", "Audio").into());
-    let status = if st.is_live {
-        format!(
-            "● LIVE · {}",
-            if st.paused {
-                loc.pick("已暂停", "Paused")
-            } else {
-                loc.pick("直播中", "Live")
-            }
-        )
-    } else {
-        let dur = if st.duration > 0. {
-            format_time(st.duration)
-        } else {
-            "--:--".into()
-        };
-        format!(
-            "{} / {} · {}",
-            format_time(st.time_pos),
-            dur,
-            if st.paused {
-                loc.pick("已暂停", "Paused")
-            } else {
-                loc.pick("播放中", "Playing")
-            }
-        )
-    };
-    let sub_text = st
-        .subs_visible
-        .then(|| {
-            st.current_sub_text
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
-        .flatten();
-    let sub_scale = (m.settings().sub_scale as f32).clamp(0.75, 1.8);
-    let sub_font_size = t.text_lg * sub_scale;
-    let cover = m.active_audio_cover().cloned();
-    let has_cover = cover.is_some();
-    let sub_bottom_gap = if has_cover {
-        AUDIO_COVER_SUB_BOTTOM_GAP
-    } else {
-        AUDIO_SUB_BOTTOM_GAP
-    };
-    div()
-        .id("audio-card")
-        .absolute()
-        .inset_0()
-        .when(!has_cover && bottom_clearance > 0., |d| {
-            d.pb(px(bottom_clearance))
-        })
-        .bg(t.window_bg)
-        .overflow_hidden()
-        .flex()
-        .items_center()
-        .justify_center()
-        .when_some(cover, |d, art| {
-            d.child(
-                img(art.image)
-                    .id("audio-cover-art")
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .object_fit(ObjectFit::Contain),
-            )
-            .child(
-                div()
-                    .id("audio-cover-meta")
-                    .absolute()
-                    .left(px(AUDIO_SUB_EDGE_PAD))
-                    .right(px(AUDIO_SUB_EDGE_PAD))
-                    .bottom(px(bottom_clearance + AUDIO_COVER_META_BOTTOM_GAP))
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .max_w(gpui::relative(0.94))
-                            .px(px(12.))
-                            .py(px(6.))
-                            .rounded(t.radius_md)
-                            .bg(t.overlay)
-                            .border_1()
-                            .border_color(t.line)
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(2.))
-                            .child(
-                                hstack(0.).max_w_full().child(
-                                    ellipsis_text(name.clone())
-                                        .flex_1()
-                                        .text_center()
-                                        .text_size(t.text_md)
-                                        .text_color(t.text),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .font_family(mono_font.clone())
-                                    .text_size(t.text_xs)
-                                    .text_color(if st.is_live { t.accent } else { t.text_dim })
-                                    .child(status.clone()),
-                            ),
-                    ),
-            )
-        })
-        .when(!has_cover, |d| {
-            d.child(
-                div()
-                    .w(px(AUDIO_CARD_W))
-                    .max_w(gpui::relative(0.88))
-                    .p(px(CARD_PAD))
-                    .rounded(t.radius_lg)
-                    .bg(t.panel)
-                    .border_1()
-                    .border_color(t.line)
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(SPACE_MD))
-                    .child(
-                        div()
-                            .size(px((48. * t.ui_scale).round()))
-                            .rounded(t.radius_md)
-                            .bg(t.window_bg)
-                            .border_1()
-                            .border_color(t.line_strong)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon_px(
-                                Icon::Music,
-                                px((22. * t.ui_scale).round()),
-                                t.accent,
-                            )),
-                    )
-                    .child(
-                        hstack(0.).w_full().child(
-                            ellipsis_text(name)
-                                .flex_1()
-                                .text_center()
-                                .text_size(t.text_lg)
-                                .text_color(t.text),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .font_family(mono_font)
-                            .text_size(t.text_md)
-                            .text_color(if st.is_live { t.accent } else { t.text_dim })
-                            .child(status),
-                    ),
-            )
-        })
-        .when_some(sub_text, |d, cue| {
-            let (above, below) = audio_subtitle_spacing(m.settings().sub_pos);
-            d.child(
-                div()
-                    .id("audio-subtitle-cue")
-                    .absolute()
-                    .left(px(AUDIO_SUB_EDGE_PAD))
-                    .right(px(AUDIO_SUB_EDGE_PAD))
-                    .top(px(AUDIO_SUB_BOTTOM_GAP))
-                    .bottom(px(bottom_clearance + sub_bottom_gap))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .overflow_hidden()
-                    .child(div().flex_grow(above))
-                    .child(
-                        div()
-                            .max_w(gpui::relative(1.))
-                            .px(px(14.))
-                            .py(px(8.))
-                            .rounded(t.radius_md)
-                            .bg(t.overlay)
-                            .border_1()
-                            .border_color(t.line)
-                            .text_center()
-                            .text_size(sub_font_size)
-                            .line_height(gpui::relative(1.4))
-                            .text_color(t.text)
-                            .child(cue),
-                    )
-                    .child(div().flex_grow(below)),
-            )
-        })
 }
 
 pub(super) fn render_media_error_card(

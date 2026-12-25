@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -219,6 +220,15 @@ impl Track {
     pub fn is_readable_text_subtitle(&self) -> bool {
         self.kind == TrackKind::Sub && self.is_text_codec
     }
+}
+
+/// Tags of the loaded file, as merged by mpv from the container and its streams.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MediaTags {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub lyrics: Option<Arc<str>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -494,6 +504,7 @@ pub struct PlaybackState {
     pub vflip: bool,
     pub tracks: Vec<Track>,
     pub chapters: Vec<Chapter>,
+    pub tags: MediaTags,
     pub current_chapter: i64,
     pub photo_colour: Option<&'static str>,
     pub photo_exif: Option<ExifSummary>,
@@ -554,6 +565,7 @@ impl Default for PlaybackState {
             vflip: false,
             tracks: Vec::new(),
             chapters: Vec::new(),
+            tags: MediaTags::default(),
             current_chapter: -1,
             photo_colour: None,
             photo_exif: None,

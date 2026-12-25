@@ -4,6 +4,8 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+- Show the cover, title, artist and album of audio beside its lyrics. The current line stays centered; click a line to jump to it, or scroll away and return with Back to Current Line. Lyrics come from the selected subtitle track, including an LRC file with the same name, or from the file itself. A secondary subtitle track appears below each line as a translation. `V` hides the lyrics. Shaping the window like the cover is now off by default.
+- Show embedded covers for audio again after opening a file.
 - Show a primary and a secondary subtitle track at once: pick tracks and load files for each slot from the subtitle popover or settings, and set the secondary subtitle position independently. Drop a subtitle file on the upper half of the video for the secondary slot or the lower half for the primary slot; both halves stay labeled while dragging and only the hovered half is highlighted. In fullscreen and frameless windows the secondary subtitle moves below an overlaid titlebar without changing its saved position. When Follow Primary is enabled, the secondary subtitle stacks directly above the primary subtitle and follows its position with an adjustable gap (#371).
 - Expand a notebook panel over the whole window. The video moves into a left column with its subtitle as text below, audio shows only its name and subtitle, and the sidebar button folds the column. Opening a notebook with nothing playing starts expanded.
 - Resume long plugin streams without ending early. Retry the same episode after a failed open and resume each episode at its own position. Keep the latest pause and seek position across quality changes. Stop playback when the source of the current episode is removed.

@@ -21,6 +21,7 @@
 mod action_playback;
 mod action_view;
 mod actions;
+mod audio_card;
 mod chrome;
 mod context_menu;
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -204,6 +205,7 @@ pub(in crate::ui) struct WindowShell {
     pub(in crate::ui) workbench_ui: workbench_view::WorkbenchUiState,
     video_preview: VideoPreviewUiState,
     audio_cover: state::AudioCoverState,
+    lyrics: audio_card::LyricsState,
     shutdown: WindowShutdownCoordinator,
     sleep_preventer: SleepPreventer,
     native_always_on_top: bool,
@@ -229,7 +231,7 @@ impl WindowShell {
             return None;
         }
         self.audio_cover
-            .current_for(self.playback().load_generation())
+            .current_for(self.playback().committed_generation())
     }
 
     /// Captures the single declarative snapshot of all active blocking overlay surfaces
@@ -934,6 +936,7 @@ impl WindowShell {
             workbench_ui: workbench_view::WorkbenchUiState::default(),
             video_preview: VideoPreviewUiState::default(),
             audio_cover: state::AudioCoverState::default(),
+            lyrics: Default::default(),
             shutdown: WindowShutdownCoordinator::default(),
             sleep_preventer: SleepPreventer::new(),
             native_always_on_top: initial_native_always_on_top,

@@ -71,6 +71,7 @@ pub(in crate::player) enum MpvOp {
     QueryDurationIfMissing,
     RefreshTracks,
     RefreshChapters,
+    RefreshTags,
     InstallTimelineOwner(String),
     LogLoaded,
     LogError(i32),
@@ -184,6 +185,7 @@ pub(in crate::player) struct FailedRecovery {
 pub(in crate::player) struct DirtyFlags {
     pub tracks: bool,
     pub chapters: bool,
+    pub tags: bool,
 }
 
 /// Explicit media session lifecycle state; eliminates loose boolean/Vec flags on `Session`.
@@ -742,6 +744,7 @@ impl PlayerMachine {
         self.state.tracks.clear();
         self.state.chapters.clear();
         self.state.current_chapter = -1;
+        self.state.tags = Default::default();
     }
 
     /// Transitions the state machine to [`MediaSourceState::Idle`] on explicit stop or discard.
@@ -1011,6 +1014,7 @@ impl PlayerMachine {
                     dirty: DirtyFlags {
                         tracks: true,
                         chapters: !installed_chapters,
+                        tags: true,
                     },
                 }
             }
@@ -1028,6 +1032,7 @@ impl PlayerMachine {
                 dirty: DirtyFlags {
                     tracks: true,
                     chapters: true,
+                    tags: true,
                 },
             },
             other => {
