@@ -5009,6 +5009,12 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             "IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ (matrix.runner == 'macos-15-intel' || needs.changes.outputs.official_plugins_changed != 'true') && '1' || '0' }}",
             mac_job,
         )
+        # A timed-out Intel build must still save its Cargo cache, but never under the complete key.
+        self.assertIn("if: always() && matrix.runner == 'macos-15-intel' && steps.prune_cargo_cache.outcome == 'success'", mac_job)
+        self.assertIn(
+            "key: ${{ steps.cargo-cache-intel.outputs.cache-primary-key }}${{ steps.workspace_tests.outcome != 'success' && format('-partial-{0}-{1}', github.run_id, github.run_attempt) || '' }}",
+            mac_job,
+        )
         # Ensure PR skip only matches pull_request so push/workflow_dispatch/schedule always run native macos-15-intel.
         self.assertIn("matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request'", mac_job)
         self.assertIn("matrix.runner == 'macos-15-intel' && github.event_name != 'pull_request'", mac_job)

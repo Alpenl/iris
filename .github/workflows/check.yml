@@ -332,10 +332,12 @@ jobs:
           key: iris-cargo-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.deps_hash }}
           restore-keys: |
             iris-cargo-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
-      - name: Cache slim Cargo debug artifacts (Intel runtime)
+      # The combined cache action saves only after a successful job, so a build that
+      # ran out of time started cold again. Restore here and save at the end instead.
+      - name: Restore slim Cargo debug artifacts (Intel runtime)
         id: cargo-cache-intel
         if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner == 'macos-15-intel' && github.event_name != 'pull_request'
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
             ~/.cargo/registry/index
@@ -346,6 +348,7 @@ jobs:
             target/debug/.fingerprint
           key: iris-cargo-intel-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.deps_hash }}
           restore-keys: |
+            iris-cargo-intel-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.deps_hash }}-partial-
             iris-cargo-intel-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       # Reuse the checksum-pinned prebuilt LGPL media SDK for macOS tests (exact parity
       # with release builds, ~3s cached vs ~70-90s Homebrew bottle pouring); fall back to
@@ -410,6 +413,7 @@ jobs:
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner != 'macos-15-intel'
         run: cargo fmt --all -- --check
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
+        id: workspace_tests
         # A cold Intel build took 15m08s before tests started (run 51849133266).
         # Let that runner seed its Cargo cache within the existing 30-minute job.
         timeout-minutes: ${{ matrix.runner == 'macos-15-intel' && 25 || 15 }}
@@ -459,7 +463,8 @@ jobs:
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
         run: python3 -B scripts/check-project.py --future-incompat-report target/.future-incompat-report.json
       - name: Prune workspace artifacts before cache save
-        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request') && ((matrix.runner != 'macos-15-intel' && steps.cargo-cache.outputs.cache-hit != 'true') || (matrix.runner == 'macos-15-intel' && steps.cargo-cache-intel.outputs.cache-hit != 'true'))
+        id: prune_cargo_cache
+        if: always() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && ((matrix.runner != 'macos-15-intel' && job.status == 'success' && steps.cargo-cache.outputs.cache-hit != 'true') || (matrix.runner == 'macos-15-intel' && github.event_name != 'pull_request' && steps.workspace_tests.outcome != 'skipped' && steps.cargo-cache-intel.outputs.cache-hit != 'true'))
         shell: bash
         run: |
           python3 -B - <<'PY'
@@ -499,6 +504,20 @@ jobs:
                           else:
                               entry.unlink()
           PY
+      # Cache keys are immutable: an unfinished build gets its own key, so it can
+      # speed up the next run without blocking the complete cache from being saved.
+      - name: Save slim Cargo debug artifacts (Intel runtime)
+        if: always() && matrix.runner == 'macos-15-intel' && steps.prune_cargo_cache.outcome == 'success'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+          key: ${{ steps.cargo-cache-intel.outputs.cache-primary-key }}${{ steps.workspace_tests.outcome != 'success' && format('-partial-{0}-{1}', github.run_id, github.run_attempt) || '' }}
   windows-media:
     uses: ./.github/workflows/media-sdk.yml
     needs: changes
