@@ -199,7 +199,8 @@ impl WindowShell {
             && (key.starts_with("doc:") || key.starts_with("dock:"))
             && !self.panel_key_visible(key)
         {
-            self.text_inputs.active_form_key = None;
+            self.text_inputs.clear_active_form();
+            self.chrome.pending_focus_reconcile = true;
         }
     }
     /// Keep saved siblings in step after their shared frame changed size.
@@ -398,6 +399,13 @@ impl WindowShell {
     }
     fn reattach_panel(&mut self, id: PanelKey, cx: &mut Context<Self>) {
         self.dismiss_detached_menu();
+        if self
+            .detached_window(id, cx)
+            .is_some_and(|handle| self.text_inputs.form_window == Some(handle.window_id()))
+        {
+            self.text_inputs.form_window = None;
+            self.chrome.pending_focus_reconcile = true;
+        }
         if let Some(mut p) = self.panels.deck.get(id)
             && p.mode == Placement::Detached
         {

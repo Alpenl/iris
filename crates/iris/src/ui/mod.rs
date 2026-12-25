@@ -1900,6 +1900,12 @@ impl Render for IrisWindow {
             let reconcile = m.chrome.pending_focus_reconcile
                 || (!has_trusted_modal && m.plugins().modal().focus_pending())
                 || (has_trusted_modal && m.text_inputs.is_any_focused(window))
+                || (m.text_inputs.form_focus.is_focused(window)
+                    && (!m.text_inputs.form_belongs_here(window)
+                        || m.text_inputs
+                            .active_form_key
+                            .as_deref()
+                            .is_none_or(|key| !m.is_form_key_visible(key))))
                 || m.overlays.focus.active() != m.has_blocking_overlay();
             let exclusive_pull = m.needs_exclusive_sidebar_pull();
             (

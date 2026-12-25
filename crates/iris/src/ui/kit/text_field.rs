@@ -75,7 +75,7 @@ pub(in crate::ui) struct TextInputHub {
     pub(in crate::ui) search_focus: FocusHandle,
     pub(in crate::ui) palette_focus: FocusHandle,
     pub(in crate::ui) form_focus: FocusHandle,
-    form_window: Option<gpui::WindowId>,
+    pub(in crate::ui) form_window: Option<gpui::WindowId>,
     pub(in crate::ui) recorder_focus: FocusHandle,
     pub(in crate::ui) buffers: TextInputBuffers,
     pub(in crate::ui) draft_prompt_pending: bool,
@@ -153,6 +153,12 @@ impl TextInputHub {
     pub(in crate::ui) fn reset_text_interaction(&mut self) {
         self.active_drag = None;
         self.active_layout.borrow_mut().take();
+    }
+
+    pub(in crate::ui) fn clear_active_form(&mut self) {
+        self.active_form_key = None;
+        self.form_window = None;
+        self.reset_text_interaction();
     }
 
     #[cfg(any(debug_assertions, feature = "devtools"))]

@@ -2172,3 +2172,39 @@ fn mute_and_subtitle_visibility_commands_update_state_optimistically() {
         ]
     );
 }
+
+#[test]
+fn effective_hwdec_uses_auto_copy_for_mpv_photos_under_auto_safe() {
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    machine.user_hwdec = Hwdec::AutoSafe;
+    assert_eq!(machine.effective_hwdec_str(false), "auto-safe");
+
+    machine.begin_load(
+        1,
+        identity("file:///o1.avif", Kind::Photo),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    assert_eq!(machine.effective_hwdec_str(false), "auto-copy");
+    assert_eq!(machine.effective_hwdec_str(true), "auto-copy");
+
+    machine.user_hwdec = Hwdec::Off;
+    assert_eq!(machine.effective_hwdec_str(false), "no");
+    assert_eq!(machine.effective_hwdec_str(true), "no");
+
+    machine.user_hwdec = Hwdec::AutoSafe;
+    machine.begin_load(
+        2,
+        identity("file:///clip.mp4", Kind::Video),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    assert_eq!(machine.effective_hwdec_str(false), "auto-safe");
+    machine.state.hflip = true;
+    assert_eq!(machine.effective_hwdec_str(false), "auto-copy");
+    machine.state.hflip = false;
+    assert_eq!(machine.effective_hwdec_str(false), "auto-safe");
+    assert_eq!(machine.effective_hwdec_str(true), "auto-copy");
+}

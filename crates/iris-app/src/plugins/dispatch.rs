@@ -201,12 +201,19 @@ impl PluginController {
         position: f64,
         now: Instant,
     ) -> PluginBatchOutcome {
+        let mut out = PluginBatchOutcome::default();
+        if ctx.player.is_loaded() {
+            let mut snap = self.playback_snapshot(ctx.player, ctx.store);
+            snap.position = position;
+            let _ = self.window.update_snapshot(snap);
+        }
         let ev = HostEvent::Seeked {
             generation: self.window.generation(),
             position,
         };
         let report = self.window.broadcast(&ev);
-        self.apply_poll_report_ref(&mut ctx, report, now)
+        out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
+        out
     }
 
     pub fn broadcast_workspace_changed<P: SessionPort>(

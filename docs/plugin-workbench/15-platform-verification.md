@@ -255,3 +255,40 @@ Windows x64（`3840×2160 @ 175% DPI / 168 DPI`，Python `3.12.10`，Rust `1.100
   4. 播放中**物理拔除外接显示器再重连**，以及实窗运行中图标包热更换 + 共享偏好/本窗覆盖组合；
   5. 真实外部远程只读 **WebDAV** 服务延迟/峰值内存/游标失效重查及外部服务商凭据自然过期；
   6. Windows 正式包手动粘贴剪贴板到第三方应用/资源管理器、正式包交互式 `Shift+P` 随机幻灯片，以及本地照片桌面套件中 `test-photo-detail.py`（175% DPI 奇数物理高度半像素偏移）与 `test-photo-mode.py`（Windows WIC 原生解码 `400×40000` 与脚本 mpv 预期不一致）的两项实窗失败详见 [TESTING.md](../TESTING.md#259-windows-v0056-与本地桌面复测2026-12-22)。
+
+## 11. 2026-12-25 Windows 11（175% DPI）v0.0.61 发布包核验与 #350/#353/#259/#269 综合实窗验收
+
+Windows 11 专业版 `10.0.26300` x64（主屏 `3840×2160 @ 175% DPI / 168 DPI`，副屏 `2987×1867`，Python `3.12.10`，Pillow `13.0.0`，Rust `1.100.0`，`libmpv v0.42.0-UNKNOWN` / `ffmpeg=8.0.1`，FFmpeg `n8.1.3` 含 `libx264`）。全部测试使用隔离临时目录与临时配置，未触碰个人 Iris 配置、个人运行实例与系统剪贴板。
+
+### 11.1 已安装 Windows 正式包 v0.0.61 核验
+
+- 主程序：`iris.exe`（`71,242,240` 字节，SHA-256 `9ed76bac0c35d5cbcdcff115c7eac560203dff88a6859ca9f3a6b29da3773b8a`），`--version` 返回 `Iris 0.0.61`。
+- `--check-plugin-runtime` 通过：`protocol=2`, `abi=2`, `api_version=0.1.4`, `engine=pulley64`, `os=windows`, `arch=x86_64`, `debug=false`；`iris.guides` 编译 `1925.7 ms` / 缓存命中 `0.67 ms`，`iris.webdav` 编译 `5099.3 ms` / 缓存命中 `0.94 ms`，内容摘要与 `Resources/Plugins/index.json` 一致。
+- 线上社区目录门禁：`python -B scripts/release/community_plugins.py "<installed iris.exe>" 0.0.61` **6 / 6 全部通过**（`community.bilibili 0.2.5`、`hongguo.drama 0.3.4`、`community.youtube 0.0.8`、`community.baidupan 0.0.7`、`community.slate 0.1.4`、`community.aurora-glass 0.1.0`，均 `API 0.0.3 → 0.1.4 OK`）。
+
+### 11.2 候选基线（`aafeb4e3` + 4 项实机根因修复）与全量自动化结果
+
+在 Windows 11 175% 分数 DPI 实窗执行期间共定位并根因修复 4 项真实缺陷（无历史兼容垫片，不涉及公开 SDK/API 版本变更，内置官方包 `iris.guides 0.1.3` 与 `iris.webdav 0.1.5` 源码及产物摘要不变）：
+
+1. **#350 175% 分数 DPI 图片题注 `clamp` 崩溃与过期探针**（`crates/iris/src/ui/kit/text_field/document.rs`、`crates/iris/src/ui/plugin_ui/panels/documents/selection.rs`）：修复 `origin.x + full - span < origin.x` 浮点舍入引发的 Win32 `WndProc` panic（`0xc0000409`）及 `d.toolbar` 跨帧旧坐标暴露。
+2. **#350/#351 独立面板回停靠/关闭后键盘焦点死锁**（`crates/iris/src/ui/{focus.rs, mod.rs, kit/text_field.rs, plugin_ui/panels.rs, plugin_ui/panels/documents.rs}`）：清理 `TextInputHub::form_window` 并在主窗检测到异窗表单焦点残留时归还焦点。
+3. **#350 + #353 暂停定位后保存笔记时间戳过期**（`crates/iris-plugin-host/src/{ui.rs, hub/dispatch.rs}`、`crates/iris-app/src/{plugins/dispatch.rs, model/plugin_ops.rs}`、`examples/plugins/{shared/playback.rs, notebook/, video-discussion/}`）：关闭 [playback-integration.md](../plugin-design-review/playback-integration.md) 原待复核项，同步窗口快照并在示例包订阅 `"seeked"`。
+4. **#259 Windows D3D11VA 零拷贝导致 AVIF/mpv 照片滤镜失效**（`crates/iris-core/src/player/{machine.rs, mod.rs}`）：在 `Hwdec::AutoSafe` 下对 mpv 呈现的 `Kind::Photo` 统一采用 `hwdec=auto-copy`（保留 `Hwdec::Off => "no"`），消除 `src: d3d11` 导致 `hflip`/`vflip`/`scale`/`sidedata` 被 mpv 静默禁用的根因。
+
+验证覆盖最终源码树（最终调试构建 `iris.exe` `120,465,408` 字节，SHA-256 `08dd348bf962d6d3ccce2b26824b44b4d7c808dbb9fb3ddf75281a5a486f13de`；注：`run-plugin-v2-ci.py`、`community_plugins.py`、`--workbench-suite`、`test-study-window`、`test-panel-windows`、`test-controls`、`--inline-focus`、`test-photo-animation` 与 `#350+#353` 联合实窗运行于完成前 3 项修复的构建 `d5c2cc67...`，仅针对未受第 4 项 `Kind::Photo` 硬件解码修复影响的子系统保留结果，`bench_content`/`plugin-ui-harness`/`test-plugin-v2-playback`/`player::audio::` 与 `pipeline`/`culling`/`gallery`/`previews`/`reading` 运行于基线 `aafeb4e3` 构建 `2cb55ef8...`）：
+
+- **离线门禁与工作区测试**：`cargo fmt --all -- --check`、`python -B scripts/check-project.py`（28 个 Python 套件 + 全部静态门禁）、`python -B scripts/build-official-plugins.py --check --output Resources/Plugins`（`source_sha256=2b37e228471aee60eb5811fbcd71c89d3c4d713ec5cb30b6bd8400e826449355`）、双模式严格 Clippy（`--features iris/devtools` 与默认特性均 0 警告）、`cargo test --locked --workspace`（**2,040 通过 / 0 失败 / 22 忽略**，28 个非空目标）、`dev.py test photo --workspace`（**177 通过 / 0 失败**）全部通过。
+- **插件 V2 套件与社区目录**：Windows 原生离线运行 `IRIS_V2_REUSE_WORKSPACE_TESTS=1 IRIS_PHOTO_DESKTOP=1 IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD=1 IRIS_VERIFIED_OFFICIAL_PLUGINS=<Resources/Plugins 临时副本> python -B scripts/run-plugin-v2-ci.py` 通过（Zig `0.14.1` C/Rust 契约与 20 示例包构建、5 组 `iris-plugin-host` Wasm 套件、`#[ignore]` 审计 16 项通过 / 6 项手动、宿主/SDK/CLI 对 **41 / 41** 正反归档判断一致、JIT 冒烟通过）；候选构建执行 `community_plugins.py` **6 / 6 通过**。
+- **工作台与内容实窗套件**：
+  - `test-window-interactions.py --workbench-suite target/plugin-v2/examples`（启用 48 kHz `IRIS_AUDIO_PROBE_FIXTURE`）：**9 / 9 通过**（`recovery`、`lifecycle`、`components`、`amber-dial` + Win32 UIA、`amber-dial-marks` + Win32 UIA、`deep-cinema`、`subtitle` 契约三 E2E、`windows`、`playback-desk` 48 kHz 6 频带实窗对照）。
+  - `test-study-window.py`（`10 keys 47.7 ms`, `wheel 26.1 ms`, `extra layouts 0`）、`test-panel-windows.py`（`native_panels` + `exercise`）、`test-controls.py`（32 组布局）、`--inline-focus`、`plugin-ui-harness.py`（132 组矩阵、`reset_appearance` MAD `16.236 → 0.051`、2 秒零重绘）、`bench_content.py`（5 阶段 0 掉帧，滚动 p50 `6.141 ms` / p95 `7.736 ms`）、`test-plugin-v2-playback.py`（原生 HLS `|avsync| p95=0.000013s`）、Windows 48 kHz `player::audio::`（4 / 4）以及 `#350 + #353` 联合暂停定位保存笔记实窗验证（`5.0s` / `12.0s` / 无权拒跳）全部通过。
+- **#259 照片实窗套件（9 / 9 非剪贴板项全部通过）**：`test-photo-matrix.py`（portable 55/55 行、3/3 拒绝与恢复、135/135 帧、`max_error=2`）、`test-photo-detail.py`（175% DPI `290.06 ms`，修复 §10.4 原失败）、`test-photo-mode.py`（`400×40000` WIC 原生 `preview=82×8192`、`anchor_error_px=5.68e-14`，修复 §10.4 原失败）、`test-photo-animation.py`、`test-photo-pipeline.py`、`test-photo-culling.py`、`test-photo-gallery.py`（2048 卡 `65.4 ms` / `536.4 ms`）、`test-photo-previews.py`、`test-photo-reading.py` 均通过。
+
+### 11.3 仍未验证边界（按跟踪单区分，不提前关闭）
+
+| 跟踪单 | 本轮 Windows x64 已闭合证据 | 仍待其他平台 / 人工 / 物理设备验证 |
+| --- | --- | --- |
+| [#350](https://github.com/Alpenl/iris/issues/350) | 175% DPI 实窗学习笔记、拆窗/停靠多行面板、控件 32 组、132 组界面、`bench_content`、41 归档与 2,040 工作区测试 | macOS 复跑本轮修复与受信任 CI；双端真实读屏（VoiceOver / 讲述人）与 OS 输入法候选窗；系统文件选择/另存/退出交互；真实远程图片与平台账号联调 |
+| [#353](https://github.com/Alpenl/iris/issues/353) | Windows 9/9 `--workbench-suite`、48 kHz 无头+实窗音频分析、原生 HLS 与 `#350+#353` 暂停定位保存笔记修复 | macOS 复跑本轮修复与受信任 CI；物理媒体键、实际声卡输出延迟、长时间可视化绘制与双端读屏；发版矩阵原地升级 |
+| [#259](https://github.com/Alpenl/iris/issues/259) | Windows 175% DPI 全部 9 项非剪贴板实窗脚本（含 55 行 portable 图册与 AVIF `auto-copy` 修复，原 `detail`/`mode` 失败均已清零） | `test-photo-transfer.py` 托管桌面剪贴板回执；portable 省略的 `heic`/`icc`/`case_pair`；Windows 正式版手动粘贴剪贴板与交互式 `Shift+P`；macOS 端本轮修复复跑 |
+| [#269](https://github.com/Alpenl/iris/issues/269) | 已安装 `v0.0.61` 正式版 + 候选构建运行时与社区目录 6/6、Win32 UIA、9/9 工作台实窗与 41/41 归档一致性 | macOS 正式包完整恢复/外接屏/空间/Intel Mac；双端物理 `Shift` 冷启动；人工 VoiceOver / 讲述人听测；物理拔插外接显示器重连；真实外部远程 WebDAV 与凭据自然过期 |

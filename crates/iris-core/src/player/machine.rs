@@ -570,8 +570,9 @@ impl PlayerMachine {
             Hwdec::Off => "no",
             Hwdec::AutoSafe => {
                 let kind = self.kind();
-                if (kind == Some(Kind::Video) && (self.state.hflip || self.state.vflip))
-                    || (matches!(kind, Some(Kind::Video | Kind::Photo)) && has_monitor_lut)
+                if kind == Some(Kind::Photo)
+                    || (kind == Some(Kind::Video)
+                        && (self.state.hflip || self.state.vflip || has_monitor_lut))
                 {
                     "auto-copy"
                 } else {

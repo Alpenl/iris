@@ -379,8 +379,8 @@ impl WindowShell {
             for key in d.search_keys().into_iter().chain([d.caption_key(), d.key]) {
                 self.text_inputs.form_fields.remove(&key);
                 if self.text_inputs.active_form_key.as_ref() == Some(&key) {
-                    self.text_inputs.active_form_key = None;
-                    self.text_inputs.reset_text_interaction();
+                    self.text_inputs.clear_active_form();
+                    self.chrome.pending_focus_reconcile = true;
                 }
             }
         }
