@@ -508,9 +508,11 @@ pub(super) fn tiff<R: Read + Seek>(r: &mut R, h: &mut Header, mode: Mode) -> Opt
 
 fn format_exposure(s: f64) -> String {
     debug_assert!(s.is_finite() && s > 0.0);
-    let recip = 1.0 / s;
-    let nearest = recip.round();
-    if s < 0.01 || (nearest >= 2.0 && (recip - nearest).abs() < 0.05) {
+    // Compare both display forms in seconds. A small error in the reciprocal
+    // can hide several milliseconds near half a second.
+    let nearest = (1.0 / s).round();
+    let decimal_seconds = (s * 1000.0).round() / 1000.0;
+    if nearest >= 2.0 && (s - 1.0 / nearest).abs() <= (s - decimal_seconds).abs() {
         format!("1/{nearest:.0}s")
     } else {
         format!("{}s", decimal(s, 3))
@@ -532,7 +534,9 @@ mod tests {
         assert_eq!(format_exposure(0.375), "0.375s");
         assert_eq!(format_exposure(1.25), "1.25s");
         assert_eq!(format_exposure(0.4), "0.4s");
+        assert_eq!(format_exposure(0.49), "0.49s");
         assert_eq!(format_exposure(0.5), "1/2s");
+        assert_eq!(format_exposure(0.51), "0.51s");
         assert_eq!(format_exposure(0.6), "0.6s");
         assert_eq!(format_exposure(0.8), "0.8s");
         assert_eq!(format_exposure(1.0), "1.0s");

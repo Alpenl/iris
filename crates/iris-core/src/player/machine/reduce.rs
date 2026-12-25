@@ -323,6 +323,11 @@ impl PlayerMachine {
         }
         let opening_photo = self.opening_local_photo();
         match &update.event {
+            // An overflow resync may already have promoted this entry. A late
+            // FILE_LOADED must not restore filters or publish a second load.
+            SessionEvent::Loaded if !matches!(self.source, MediaSourceState::Opening { .. }) => {
+                None
+            }
             SessionEvent::Loaded | SessionEvent::Reconfigured if opening_photo => None,
             SessionEvent::CommandReply { id, .. }
                 if matches!(&self.source, MediaSourceState::Opening {

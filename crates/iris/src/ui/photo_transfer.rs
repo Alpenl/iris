@@ -1008,16 +1008,8 @@ impl WindowShell {
             if cancelled.load(Ordering::Acquire) {
                 return None;
             }
-            let target = match Target::resolve()? {
-                Target::Desktop if path.is_absolute() => path,
-                Target::Desktop => return None,
-                #[cfg(feature = "devtools")]
-                Target::Isolated { profile, .. } => {
-                    profile.join("Screenshots").join(path.file_name()?)
-                }
-            };
-            std::fs::create_dir_all(target.parent()?).ok()?;
-            source.save_screenshot(&target, &bytes, &cancelled).ok()?;
+            std::fs::create_dir_all(path.parent()?).ok()?;
+            source.save_screenshot(&path, &bytes, &cancelled).ok()?;
             // Disk save is already durable; clipboard preparation must never fail the save.
             let clip_data = clip_cancelled
                 .as_ref()

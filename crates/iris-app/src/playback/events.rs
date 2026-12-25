@@ -68,9 +68,22 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
         for update in &batch {
             let seek_before = self.session.state().seek_status;
-            let Some(ev) = self.session.apply_update(update) else {
+            let loaded_before = self.session.is_loaded();
+            let failed_before = self.session.is_failed();
+            let Some(mut ev) = self.session.apply_update(update) else {
                 continue;
             };
+            if matches!(ev, SessionEvent::QueueOverflow) {
+                // A resync invalidates pending pause acknowledgements and can
+                // also recover a lost FILE_LOADED or END_FILE for this entry.
+                pause_failed = true;
+                changes.other_session_changed = true;
+                if !loaded_before && self.session.is_loaded() {
+                    ev = &SessionEvent::Loaded;
+                } else if !failed_before && self.session.is_failed() {
+                    ev = &SessionEvent::Error(-1);
+                }
+            }
             clock_changed |= matches!(
                 ev,
                 SessionEvent::Position(_)
@@ -111,11 +124,6 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 SessionEvent::CommandReply { id, error } if Some(*id) == pause_receipt => {
                     pause_completed = true;
                     pause_failed = *error < 0;
-                }
-                SessionEvent::QueueOverflow => {
-                    // The session has resynchronized the actual backend properties.
-                    pause_failed = true;
-                    changes.other_session_changed = true;
                 }
                 SessionEvent::Duration(_) => changes.duration_changed = true,
                 SessionEvent::Seekable(value) => {

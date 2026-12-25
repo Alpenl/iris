@@ -692,8 +692,11 @@ impl<S: SessionPort> AppModel<S> {
         self.catalog.pin_bookmark(name, uri, folder_id)
     }
 
-    pub fn remove_bookmark(&mut self, id: &str) -> std::result::Result<bool, &'static str> {
-        self.catalog.remove_bookmark(id)
+    pub fn remove_bookmark(
+        &mut self,
+        expected: &PinnedBookmark,
+    ) -> std::result::Result<(), &'static str> {
+        self.catalog.remove_bookmark(expected)
     }
 
     pub fn prepare_open_bookmark(

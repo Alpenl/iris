@@ -129,27 +129,29 @@ impl WindowShell {
         }
     }
 
-    pub(super) fn toggle_current_location_bookmark(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self
-            .catalog()
-            .current_location_bookmark_id()
-            .map(str::to_owned)
-        {
-            self.remove_bookmark(&id, cx);
+    pub(super) fn toggle_current_location_bookmark(
+        &mut self,
+        displayed: Option<&PinnedBookmark>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.catalog().current_location_bookmark() != displayed {
+            return;
+        }
+        if let Some(bookmark) = displayed {
+            self.remove_bookmark(bookmark, cx);
         } else {
             self.pin_current_location(cx);
         }
     }
 
-    pub(super) fn remove_bookmark(&mut self, id: &str, cx: &mut Context<Self>) {
-        match self.app.remove_bookmark(id) {
-            Ok(true) => {
+    pub(super) fn remove_bookmark(&mut self, bookmark: &PinnedBookmark, cx: &mut Context<Self>) {
+        match self.app.remove_bookmark(bookmark) {
+            Ok(()) => {
                 let wid = self.window_id;
                 cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
                 self.notify_ui(cx);
                 self.show_toast(self.ui_locale().pick("已移除书签", "Bookmark removed"), cx);
             }
-            Ok(false) => {}
             Err(msg) => self.show_toast(msg, cx),
         }
     }

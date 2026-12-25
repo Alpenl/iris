@@ -1,6 +1,6 @@
 //! Window, sidebar, overlay, screenshot, and photo-view action handlers.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{Context, PathPromptOptions, Window};
@@ -23,6 +23,7 @@ use super::state::{
 };
 use super::window_manager::WindowManager;
 use crate::platform;
+use crate::platform::photo_transfer::{Target, screenshot_directory};
 
 fn format_screenshot_stamp() -> String {
     let dur = SystemTime::now()
@@ -592,22 +593,20 @@ impl WindowShell {
         let stem = if stem.is_empty() { "iris" } else { &stem };
         let ext = self.settings().screenshot_format.extension();
         let filename = format!("Iris-{stem}-{}.{ext}", format_screenshot_stamp());
-        let custom_dir = &self.settings().screenshot_dir;
-        let dir = if custom_dir.is_empty() {
-            platform::default_screenshot_dir()
-        } else {
-            PathBuf::from(custom_dir)
+        // Resolve test isolation before either backend can touch a user's folder.
+        let unavailable = loc.pick("截图保存目录不可用", "Screenshot folder unavailable");
+        let Some(dir) = screenshot_directory(Target::resolve(), &self.settings().screenshot_dir)
+        else {
+            self.show_error_toast(unavailable, cx);
+            return;
         };
         let out = dir.join(filename);
         if session.native_photo_rotation().is_some() {
             self.save_native_screenshot(out, window, cx);
             return;
         }
-        if !dir.is_absolute() || (!dir.is_dir() && std::fs::create_dir_all(&dir).is_err()) {
-            self.show_error_toast(
-                loc.pick("截图保存目录不可用", "Screenshot folder unavailable"),
-                cx,
-            );
+        if !dir.is_dir() && std::fs::create_dir_all(&dir).is_err() {
+            self.show_error_toast(unavailable, cx);
             return;
         }
         let with_subs = self.settings().screenshot_subs;

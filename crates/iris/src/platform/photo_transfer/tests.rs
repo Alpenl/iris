@@ -190,3 +190,33 @@ fn decode_saved_screenshot_reads_supported_formats_and_rejects_cancelled_or_inva
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn screenshot_directory_honors_isolation_before_using_a_desktop_destination() {
+    let custom = std::env::temp_dir().join("用户截图");
+    let path = custom.to_str().unwrap();
+    assert_eq!(screenshot_directory(None, ""), None);
+    assert_eq!(screenshot_directory(None, path), None);
+    assert_eq!(
+        screenshot_directory(Some(Target::Desktop), "relative"),
+        None
+    );
+    assert_eq!(
+        screenshot_directory(Some(Target::Desktop), path).as_ref(),
+        Some(&custom)
+    );
+
+    #[cfg(feature = "devtools")]
+    for setting in ["", path] {
+        let profile = std::env::temp_dir().join("isolated-profile");
+        let target = Target::Isolated {
+            profile: profile.clone(),
+            #[cfg(target_os = "macos")]
+            name: String::new(),
+        };
+        assert_eq!(
+            screenshot_directory(Some(target), setting),
+            Some(profile.join("Screenshots"))
+        );
+    }
+}

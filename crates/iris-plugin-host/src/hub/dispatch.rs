@@ -354,12 +354,7 @@ impl Worker {
                 self.shared
                     .subtitle_transfers
                     .revoke_installation(&record.installation_id);
-                for win in self.windows.values() {
-                    win.inbox
-                        .lock()
-                        .requests
-                        .cancel_owner(&record.installation_id);
-                }
+                self.fail_plugin_requests(&plugin, &record.installation_id, ErrorCode::Cancelled);
                 self.dirty = true;
             }
             Command::Reload { disabled } => {

@@ -60,7 +60,7 @@ fn bookmarks_persistence_and_background_webdav_migration_sync() {
         .unwrap();
     assert_eq!(bm3.id, "bm-3");
 
-    assert!(rig.catalog.remove_bookmark("bm-2").unwrap());
+    rig.catalog.remove_bookmark(&bm2).unwrap();
     let bm2_reused = rig
         .catalog
         .pin_bookmark(
@@ -109,9 +109,9 @@ fn bookmarks_persistence_and_background_webdav_migration_sync() {
         }))
     };
     rig.catalog.active_source = make_plugin_view("/Anime");
-    assert_eq!(rig.catalog.current_location_bookmark_id(), Some("bm-3"));
+    assert_eq!(rig.catalog.current_location_bookmark(), Some(&bm3));
     rig.catalog.active_source = make_plugin_view("/Movies");
-    assert_eq!(rig.catalog.current_location_bookmark_id(), None);
+    assert_eq!(rig.catalog.current_location_bookmark(), None);
     assert_eq!(
         rig.catalog
             .prepare_open_bookmark(&mut rig.plugins, &bm2_reused)
@@ -567,13 +567,18 @@ fn bookmark_edits_merge_across_windows_and_reject_reused_ids() {
         a.reload_locations();
         b.reload_locations();
         let mut stale = window();
-        assert!(a.remove_bookmark(&one.id).unwrap());
-        assert!(b.remove_bookmark(&two.id).unwrap());
+        let displayed = stale.bookmarks()[0].clone();
+        a.remove_bookmark(&one).unwrap();
+        b.remove_bookmark(&two).unwrap();
         assert!(LocationStore::load_from(&path).bookmarks.is_empty());
 
         let replacement = pin(&mut b, "C");
-        assert_eq!(replacement.id, "bm-1");
-        assert!(stale.remove_bookmark(&replacement.id).is_err());
+        assert_eq!(replacement.id, displayed.id);
+        assert!(stale.remove_bookmark(&displayed).is_err());
+        assert_eq!(stale.bookmarks(), std::slice::from_ref(&replacement));
+        // The conflict refreshed this window. A pending click from before
+        // that refresh must still be rejected, even with an up-to-date cache.
+        assert!(stale.remove_bookmark(&displayed).is_err());
         assert_eq!(stale.locations.bookmarks, [replacement]);
         assert_eq!(LocationStore::load_from(&path), stale.locations);
     }
@@ -589,7 +594,7 @@ fn pin_and_remove_report_write_failure_and_keep_the_last_committed_bookmarks() {
         .unwrap();
     std::fs::write(rig.locations_file(), "broken").unwrap();
     assert!(rig.catalog.pin_bookmark("New".into(), uri, None).is_err());
-    assert!(rig.catalog.remove_bookmark(&bm.id).is_err());
+    assert!(rig.catalog.remove_bookmark(&bm).is_err());
     assert_eq!(rig.catalog.locations.bookmarks, [bm]);
     assert_eq!(
         std::fs::read_to_string(rig.locations_file()).unwrap(),

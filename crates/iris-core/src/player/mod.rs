@@ -885,12 +885,7 @@ impl Session {
     /// only when the UI should act on it.
     pub fn apply_update<'a>(&mut self, update: &'a SessionUpdate) -> Option<&'a SessionEvent> {
         let event = self.machine.current_event(update)?;
-        let photo_overflow =
-            matches!(event, SessionEvent::QueueOverflow) && self.machine.opening_local_photo();
         self.apply(event);
-        if photo_overflow && self.is_failed() {
-            return Some(&SessionEvent::Error(-1));
-        }
         Some(event)
     }
 
@@ -1435,6 +1430,11 @@ mod tests {
         assert_eq!(session.state().duration, duration);
         let refresh = [MpvOp::RefreshTracks, MpvOp::RefreshChapters];
         assert_eq!(session.machine.take_deferred_refresh_ops(), refresh);
+        let late_load = SessionUpdate {
+            playlist_entry_id: Some(active_id),
+            event: SessionEvent::Loaded,
+        };
+        assert!(session.apply_update(&late_load).is_none());
         assert!(session.machine.take_deferred_refresh_ops().is_empty());
         // An overflow while loaded must refresh tracks and chapters and revoke
         // the previous analysis grant even when the final aid is identical.

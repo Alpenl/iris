@@ -944,7 +944,7 @@ impl PlayerMachine {
     /// the attachment commands (`sub-add` / `audio-add`) and tracks to reattach.
     pub fn promote_opening_to_loaded(&mut self) -> (Vec<MpvOp>, Vec<Arc<dyn ExternalTrack>>) {
         let mut ops = vec![MpvOp::SyncVideoParams, MpvOp::QueryDurationIfMissing];
-        let mut reattach = Vec::new();
+        let reattach;
         let mut installed_chapters = false;
 
         let prev = std::mem::take(&mut self.source);
@@ -1038,22 +1038,6 @@ impl PlayerMachine {
                     },
                 }
             }
-            MediaSourceState::Loaded {
-                entry_id,
-                identity,
-                transport,
-                deferred_local_subs,
-                ..
-            } => MediaSourceState::Loaded {
-                entry_id,
-                identity,
-                transport,
-                deferred_local_subs,
-                dirty: DirtyFlags {
-                    tracks: true,
-                    chapters: true,
-                },
-            },
             other => {
                 self.source = other;
                 return (Vec::new(), Vec::new());

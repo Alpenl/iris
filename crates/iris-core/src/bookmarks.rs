@@ -16,7 +16,7 @@ pub(crate) const MAX_LOCATIONS_JSON_BYTES: usize = 512 * 1024;
 pub(crate) const MAX_LOCATIONS_BOOKMARKS: usize = 256;
 
 /// User-pinned local folder, network share, or `MediaSource` plugin folder.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PinnedBookmark {
     pub id: String,
@@ -348,16 +348,15 @@ impl LocationStore {
         })
     }
 
-    pub fn remove_bookmark(&mut self, id: &str) -> io::Result<bool> {
-        let Some(expected) = self.bookmarks.iter().find(|b| b.id == id).cloned() else {
-            return Ok(false);
-        };
+    /// The caller supplies the displayed record. A reload between clicks can
+    /// already have replaced that ID in this window as well as on disk.
+    pub fn remove_bookmark(&mut self, expected: &PinnedBookmark) -> io::Result<()> {
         self.edit_bookmarks(|items| {
-            let Some(index) = items.iter().position(|b| b == &expected) else {
+            let Some(index) = items.iter().position(|b| b == expected) else {
                 return Err(io::ErrorKind::ResourceBusy.into());
             };
             items.remove(index);
-            Ok(true)
+            Ok(())
         })
     }
 }
@@ -410,7 +409,8 @@ mod tests {
         assert_eq!(sibling.bookmarks.len(), 2);
         assert_eq!(sibling.bookmarks[1].folder_id.as_deref(), Some("folder-42"));
 
-        assert!(sibling.remove_bookmark("bm-1").unwrap());
+        let first = sibling.bookmarks[0].clone();
+        sibling.remove_bookmark(&first).unwrap();
         assert_eq!(LocationStore::load_from(&file).bookmarks.len(), 1);
     }
 
@@ -505,7 +505,7 @@ mod tests {
                 ..original.clone()
             })
             .unwrap_err();
-        other.remove_bookmark("bm-1").unwrap_err();
+        other.remove_bookmark(&original).unwrap_err();
         assert_eq!(store.bookmarks, std::slice::from_ref(&original));
         assert_eq!(other.bookmarks, [original]);
         assert!(store.is_write_blocked() && other.is_write_blocked());

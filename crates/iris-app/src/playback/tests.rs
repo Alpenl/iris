@@ -47,6 +47,7 @@ struct FakeSession {
     fail_next: Option<PlayerActionError>,
     fail_subtitle_name: Option<String>,
     failed: bool,
+    overflow_load_result: Option<bool>,
     async_pause: bool,
     shutdowns: Cell<usize>,
     next_screenshot_id: u64,
@@ -87,6 +88,7 @@ impl Default for FakeSession {
             fail_next: None,
             fail_subtitle_name: None,
             failed: false,
+            overflow_load_result: None,
             async_pause: false,
             shutdowns: Cell::new(0),
             next_screenshot_id: 0,
@@ -178,6 +180,12 @@ impl SessionPort for FakeSession {
             SessionEvent::Loaded => {
                 self.loaded = true;
                 self.state.ended = false;
+            }
+            SessionEvent::QueueOverflow => {
+                if let Some(loaded) = self.overflow_load_result.take() {
+                    self.loaded = loaded;
+                    self.failed = !loaded;
+                }
             }
             SessionEvent::Paused(p) => self.state.paused = *p,
             SessionEvent::Speed(s) => self.state.speed = *s,
@@ -1026,6 +1034,37 @@ fn paused_video_clock_follows_late_position_and_overflow_resync() {
     assert_eq!(ctrl.view().state().time_pos, 4.8);
     let recovered = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::QueueOverflow]);
     assert!(recovered.clock_changed);
+}
+
+#[test]
+fn overflow_reports_recovered_load_and_failure_once_and_clears_pending_pause() {
+    let mut ctrl = PlaybackOrchestrator::new(
+        FakeSession {
+            loaded: false,
+            overflow_load_result: Some(true),
+            ..Default::default()
+        },
+        Instant::now(),
+    );
+    ctrl.playback_claim = PlaybackClaimState::UnpausePending;
+    let overflow = |ctrl: &mut PlaybackOrchestrator<FakeSession>| {
+        episode_tick(ctrl, OnEof::Pause, vec![SessionEvent::QueueOverflow])
+    };
+
+    let loaded = overflow(&mut ctrl);
+    assert!(loaded.changes.loaded && loaded.changes.loaded_or_reconfigured);
+    assert!(loaded.changes.other_session_changed && loaded.clock_changed);
+    assert!(loaded.should_flush_subtitles);
+    assert_eq!(ctrl.playback_claim_state(), PlaybackClaimState::Active);
+    let unchanged = overflow(&mut ctrl);
+    assert!(!unchanged.changes.loaded && !unchanged.should_flush_subtitles);
+    assert!(unchanged.changes.other_session_changed && unchanged.clock_changed);
+
+    ctrl.session_mut().overflow_load_result = Some(false);
+    let failed = overflow(&mut ctrl);
+    assert!(failed.changes.error_surfaced && failed.changes.other_session_changed);
+    assert_eq!(failed.error_code, Some(-1));
+    assert_eq!(overflow(&mut ctrl).error_code, None);
 }
 
 #[test]
