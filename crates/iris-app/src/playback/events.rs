@@ -61,6 +61,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let mut changes = PlaybackDomainChanges::default();
         let mut saw_position: Option<f64> = None;
         let mut position_settled = false;
+        let mut advanced_while_playing = false;
         let mut timeline_interrupted = false;
         let mut clock_changed = false;
         let mut saw_ended_now = false;
@@ -71,6 +72,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
         for update in &batch {
             let seek_before = self.session.state().seek_status;
+            let position_before = self.session.state().time_pos;
             let loaded_before = self.session.is_loaded();
             let failed_before = self.session.is_failed();
             let Some(mut ev) = self.session.apply_update(update) else {
@@ -84,6 +86,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 // A seek or lost events break continuity with earlier position samples.
                 timeline_interrupted = true;
                 saw_position = None;
+                advanced_while_playing = false;
             }
             if matches!(ev, SessionEvent::QueueOverflow) {
                 // A resync invalidates pending pause acknowledgements and can
@@ -124,6 +127,13 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                     // A tick queued before scrub release can precede the seek reply.
                     // Check here, before a later overflow can clear the receipt.
                     position_settled = self.session.state().seek_status == SeekStatus::Settled;
+                    // A resume, tick and pause can arrive together. A transient
+                    // unpause during a forward frame step is not continuous play.
+                    advanced_while_playing |= position_settled
+                        && t.is_finite()
+                        && *t != position_before
+                        && (was_actively_playing
+                            || (!stepping_frame && self.is_actively_playing()));
                     if seek_before == SeekStatus::AwaitingPosition {
                         self.seek_progress_ready = true;
                         changes.seek_settled = true;
@@ -270,7 +280,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
         // Overflow can recover a pause transition without either the property
         // event or its command reply. Keep explicit observations for same-value acks.
-        let became_paused = !was_paused && paused;
+        let became_paused = paused && (!was_paused || advanced_while_playing);
         saw_paused_true |= became_paused;
         saw_unpaused_now |= was_paused && !paused;
         changes.pause_or_speed_changed |= saw_paused_true || saw_unpaused_now;
@@ -435,6 +445,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         PlaybackEventReport {
             changes,
             position: saw_position,
+            advanced_while_playing,
             cache_duration_changed: saw_cache_end,
             duration,
             paused,

@@ -507,6 +507,8 @@ pub struct CompletedScreenshot {
 pub struct PlaybackEventReport {
     pub changes: PlaybackDomainChanges,
     pub position: Option<f64>,
+    /// The playback clock moved during normal play, even if the batch ended paused.
+    pub advanced_while_playing: bool,
     pub cache_duration_changed: bool,
     pub duration: f64,
     pub paused: bool,

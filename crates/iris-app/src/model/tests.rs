@@ -4801,6 +4801,40 @@ fn cleared_progress_accepts_a_settled_seek_resume_playback_tick_or_new_media() {
 }
 
 #[test]
+fn a_resume_and_pause_in_one_batch_restore_cleared_progress_only_after_movement() {
+    let dir = TempAppDir::new("progress-brief-resume");
+    let (mut app, _, store_dir, media) = build_test_app_model(&dir, Rc::default());
+    let uri = MediaUri::from(media);
+    let now = Instant::now();
+    app.playback.session_mut().async_pause = true;
+    app.process_session_updates(vec![SessionEvent::Paused(true)], false, now);
+    app.save_current_progress_sync();
+    assert!(app.reset_progress(&uri).unwrap());
+
+    let mut brief_play = |position| {
+        assert!(app.playback.toggle_pause().claimed_playback);
+        assert!(!app.playback.toggle_pause().claimed_playback);
+        let report = app.process_session_updates(
+            vec![
+                SessionEvent::Paused(false),
+                SessionEvent::Position(position),
+                SessionEvent::Paused(true),
+            ],
+            false,
+            now,
+        );
+        assert!(!report.became_actively_playing);
+        let flush = app.flush_current_progress();
+        assert_eq!(report.should_flush_progress, flush.is_some());
+        flush
+    };
+    assert!(brief_play(64.5).is_none());
+    let receipt = brief_play(65.).unwrap().run();
+    assert!(app.complete_store_flush(receipt).is_none());
+    assert_eq!(Store::load_from_dir(&store_dir).resume(&uri), 65.);
+}
+
+#[test]
 fn event_driven_progress_persistence_zero_steady_writes_and_flushes_on_all_boundaries() {
     use std::time::Duration;
 
