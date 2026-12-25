@@ -67,7 +67,9 @@ impl WindowShell {
         if report.clock_changed || changes.seeked || changes.loaded_or_reconfigured {
             self.step_timed_overlay_frame(cx);
         }
-        if changes.seeked || changes.loaded_or_reconfigured || changes.other_session_changed {
+        if changes.seeked {
+            self.cancel_note_jobs_on_seek(cx);
+        } else if changes.loaded_or_reconfigured || changes.other_session_changed {
             self.reconcile_note_jobs(cx);
         }
         if changes.loaded_or_reconfigured || changes.other_session_changed {

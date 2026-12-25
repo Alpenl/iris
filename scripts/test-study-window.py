@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the packaged notebook with generated media and a loopback speech server."""
+"""Exercise the built-in notebook with generated media and a loopback speech server."""
 import argparse
 import json
 import runpy
@@ -32,13 +32,11 @@ def exercise(s, movie, received, output):
             assert s.snap(output / (name + ".png"))
 
     def open_note():
-        s.send("panel-open example.study study")
+        s.send("notes-open")
         s.wait_for("[iris/control] panel-state ")
         return wait(doc, lambda d: d.get("revision", 0) and d["bounds"][2], "notebook editor")
 
     driver["focus_test_window"](s)
-    s.install_dev_plugin(Path("target/plugin-v2/examples/example.study.irisplugin").resolve(),
-                         expected_plugin_id="example.study")
     s.open_and_wait(movie)
     assert s.pause_playback()
     s.resize(1160, 740)
@@ -69,9 +67,9 @@ def exercise(s, movie, received, output):
     keys(mod + "-a", "backspace")
     keys("a", "b", "a", mod + "-f", "a", "enter")
     wait(doc, lambda d: d["bounds"][1] > first["bounds"][1], "find text")
-    click(881, 124)
+    click(881, first["bounds"][1]+43)
     keys("q", "w")
-    click(1117, 124)
+    click(1117, first["bounds"][1]+43)
     wait(doc, lambda d: d["bytes"] == 5, "replace all")
     keys("escape", mod + "-z")
     wait(doc, lambda d: d["bytes"] == 3, "undo replace all")
@@ -120,17 +118,21 @@ def exercise(s, movie, received, output):
     click(989, 54)
     wait(doc, lambda d: not d["preview"] and d["bounds"][1] == first["bounds"][1], "return to editor")
     before = float(s.get_prop("time-pos"))
-    click(1030, 722)
+    click(1046, 722)
+    wait(doc, lambda d: d["more"], "show frame navigation")
+    click(966, 694)
     wait(lambda: float(s.get_prop("time-pos")), lambda x: x > before, "step forward")
-    click(988, 722)
+    click(924, 694)
     wait(lambda: float(s.get_prop("time-pos")), lambda x: abs(x - before) < .025, "step back")
-    click(880, 722)
+    click(1046, 722)
+    wait(doc, lambda d: not d["more"], "hide frame navigation")
+    click(996, 722)
     frame = wait(doc, lambda d: d["bytes"] > 150, "frame and anchor")
     photos = list(s.private_dir.rglob("*.jpg"))
     assert any(p.read_bytes().startswith(b"\xff\xd8") and len(p.stem) == 64 for p in photos)
-    click(905, 722)
+    click(1021, 722)
     cue = wait(doc, lambda d: d["bytes"] > frame["bytes"] + 100, "subtitle quotation")
-    assert cue["bounds"][1] < 90 and cue["bounds"][3] >= 600 and not cue["toolbar"][2]
+    assert 105 < cue["bounds"][1] < 125 and cue["bounds"][1]+cue["bounds"][3] >= 690 and not cue["toolbar"][2], cue
     snap("editor")
     s.send("mpv seek 5 absolute+exact")
     wait(lambda: float(s.get_prop("time-pos")), lambda x: x >= 4.9, "prepare frame click")
@@ -208,7 +210,7 @@ def exercise(s, movie, received, output):
          "inline timestamp jump")
     wait(doc,lambda d: not d["toolbar"][2],"timestamp clears image selection")
     for phase, x in [("start",854),("move",944),("end",944)]:
-        assert reply(s, f"drag-{phase} {x} 322") == "ok"
+        assert reply(s, f"drag-{phase} {x} {cue['bounds'][1]+241}") == "ok"
         if phase=="move":
             wait(doc, lambda d: not d["toolbar"][2], "hide tools during drag")
     selected = wait(doc, lambda d: d["toolbar"][2] and not d["scale"], "floating text tools")
@@ -221,11 +223,11 @@ def exercise(s, movie, received, output):
     wait(doc, lambda d: d["bytes"] == cue["bytes"] and not d["toolbar"][2], "undo and dismiss")
     click(959, 54)
     wait(doc, lambda d: d["bounds"][1] > cue["bounds"][1], "view options")
-    click(848, 87)
+    click(848, cue["bounds"][1]+6)
     raw = wait(doc, lambda d: d["source"], "show raw Markdown")
     assert raw["bytes"] == cue["bytes"] and not raw["toolbar"][2]
     snap("source")
-    click(848, 87)
+    click(848, cue["bounds"][1]+6)
     wait(doc, lambda d: not d["source"], "compact notebook references")
     click(959, 54)
     wait(doc, lambda d: d["bounds"][1] == cue["bounds"][1], "collapse options")
@@ -236,25 +238,28 @@ def exercise(s, movie, received, output):
     wait(lambda: float(s.get_prop("time-pos")), lambda x: x >= 5.9, "prepare jump")
     # GPUI InteractiveText installs its release handler on the next paint.
     for phase in ("start", "end"):
-        assert reply(s, f"drag-{phase} 866 92") == "ok"
+        assert reply(s, f"drag-{phase} 866 {cue['bounds'][1]+11}") == "ok"
         time.sleep(0.2)
     wait(lambda: float(s.get_prop("time-pos")), lambda x: abs(x - before) < .05, "time link")
     click(989, 54)
-    click(930, 722)
+    click(990, 88)
+    wait(doc, lambda d: d["tab"] == "Transcript", "transcript tab")
+    click(954, 722)
     consent = wait(doc, lambda d: d["consent"], "audio consent")
     snap("consent")
     click(956, 722)
     assert not doc()["consent"] and not received
-    click(930, 722)
+    click(954, 722)
     consent = wait(doc, lambda d: d["consent"], "second consent")
     assert not received
     click(1008, 722)
     result = wait(doc, lambda d: d["lines"] == 1, "transcription", timeout=20)
     assert len(received) == 1 and result["bytes"] == cue["bytes"]
     snap("transcript")
-    click(962, result["bounds"][1] + result["bounds"][3] + 53)
+    click(1103, 160)
+    wait(doc, lambda d: d["tab"] == "Body", "return to editor after inserting transcript")
     edited = wait(doc, lambda d: d["bytes"] > cue["bytes"] + 95, "insert transcript")
-    click(968, 185)
+    click(968, cue["bounds"][1]+104)
     wait(doc,lambda d: d["scale"] == 100 and d["image"][2], "reselect frame")
     image_button(2)
     wait(doc,lambda d: d["scale"] == 50 and d["image"][2] < 160 and d["toolbar"][1] < 250, "half width")
@@ -282,7 +287,7 @@ def exercise(s, movie, received, output):
     wait(state, lambda a: not a["panels"], "close notebook")
     restored = open_note()
     assert restored["session"] != first["session"] and restored["bytes"] == edited["bytes"]
-    click(900, 180)
+    click(900, restored["bounds"][1]+99)
     restored_frame = wait(doc,lambda d: d["scale"] == 50 and d["image"][3] > h+12, "restored crop")
     assert restored_frame["image"] == edited["image"] and restored_frame["image"][0] < 850
     assert all(p.read_bytes() == contents for p, contents in original.items())
@@ -292,7 +297,13 @@ def exercise(s, movie, received, output):
     wait(doc, lambda d: d["preview"], "reopen preview")
     snap("saved")
     click(989, 54)
-    click(955, 722)
+    click(1095, 88)
+    wait(doc, lambda d: d["tab"] == "History" and d["history"] == 1, "saved notes")
+    click(939, 162)
+    wait(doc, lambda d: d["tab"] == "Body", "reopen from history")
+    click(990, 88)
+    wait(doc, lambda d: d["tab"] == "Transcript", "saved excerpts")
+    click(1022, 722)
     consent = wait(doc, lambda d: d["consent"], "follow consent")
     click(1008, 722)
     assert doc()["working"] and len(received) == 1
@@ -305,6 +316,85 @@ def exercise(s, movie, received, output):
     assert doc()["bytes"] == restored["bytes"]
     print("PASS resize drag, alignment, crop/cancel/reset, caption, reopened crop, unchanged JPEG, floating selection, image scaling, dismissed caption focus, find/replace, slash, tasks, indent, bold, undo, lists, inline frame and time links, shortcut save, frame stepping, JPEG, subtitle, Markdown jump, consent, audio, "
           "manual insertion, save/reopen, follow and seek cancellation")
+
+
+def exercise_reader(s, movie):
+    """Filtering and browsing timed notes must never seek without a row click."""
+    root = s.private_dir / "notes"
+    root.mkdir(exist_ok=True)
+    source = "".join(f"[{i}](#t={i*1000}) {'Match' if i in (3, 12) else 'Other'} {i}\n\n" for i in range(30))
+    (root / "notes.md").write_text(source, encoding="utf-8")
+
+    def doc():
+        return json.loads(reply(s, "panel-state"))["docs"][0]
+
+    def click(x, y):
+        assert "failed" not in reply(s, f"click {x} {y}")
+        time.sleep(0.2)
+
+    driver["focus_test_window"](s)
+    s.open_and_wait(movie)
+    assert s.pause_playback()
+    s.resize(1160, 740)
+    s.send("notes-open")
+    s.wait_for("[iris/control] panel-state ")
+    wait(doc, lambda d: d["bounds"][2], "reader ready")
+    click(990, 88)
+    wait(doc, lambda d: d["hits"] == 30, "time-linked notes")
+    assert reply(s, "wheel 970 320 -4") == "ok"
+    wait(doc, lambda d: d["manual"], "manual scroll suspends follow")
+    click(1118, 126)
+    wait(doc, lambda d: not d["manual"], "resume tracking")
+    before = float(s.get_prop("time-pos"))
+    click(875, 126)
+    for letter in "match":
+        driver["key"](s, letter)
+    wait(doc, lambda d: d["hits"] == 2, "case insensitive search")
+    click(1125, 126)
+    assert abs(float(s.get_prop("time-pos")) - before) < 0.05
+    click(933, 171)
+    wait(lambda: float(s.get_prop("time-pos")), lambda pos: abs(pos - 3) < 0.1, "click result to seek")
+    click(882, 88)
+    wait(doc, lambda d: d["tab"] == "Body" and d["bytes"] == len(source), "unchanged note")
+    print("PASS transcript search, manual scroll, follow and click-to-seek")
+
+
+def exercise_media_notes(s, movie):
+    """Keep each media document separate, including unsaved text after switching."""
+    def docs():
+        return json.loads(reply(s, "panel-state"))["docs"]
+
+    def open_media(path, count):
+        if path.suffix == ".m4a":
+            s.send(f"open {path}")
+            wait(lambda: s.get_prop("path") or "", lambda value: value.endswith(path.name), "audio")
+        else:
+            s.open_and_wait(path)
+        assert s.pause_playback()
+        s.send("notes-open media")
+        s.wait_for("[iris/control] panel-state ")
+        return wait(docs, lambda items: len(items) == count and items[-1]["bounds"][2], "media note")
+
+    driver["focus_test_window"](s)
+    s.resize(1160, 740)
+    first = open_media(movie, 1)[0]
+    x, y = first["bounds"][:2]
+    assert "failed" not in reply(s, f"click {x+15} {y+12}")
+    driver["key"](s, "a")
+    wait(docs, lambda items: items[0]["bytes"] == 1, "movie draft")
+    previous, current = open_media(movie.with_suffix(".m4a"), 2)
+    assert previous["bytes"] == 1 and current["bytes"] == 0
+    assert previous["session"] != current["session"]
+    open_media(movie, 2)
+    again = wait(docs, lambda items: items[0]["paints"] > previous["paints"], "movie note painted")[0]
+    assert again["session"] == first["session"] and again["bytes"] == 1
+    x, y = again["bounds"][:2]
+    assert "failed" not in reply(s, f"click {x+15} {y+12}")
+    wait(docs, lambda items: items[0]["focused"], "movie note focus")
+    driver["key"](s, driver["MOD"] + "-s")
+    wait(docs, lambda items: items[0]["accepted"] == items[0]["revision"], "save media note")
+    assert [p.read_text() for p in s.private_dir.rglob("notes/*.md")] == ["a"]
+    print("PASS media note isolation, draft retention and native Markdown save")
 
 
 def exercise_page(s, movie, output):
@@ -339,10 +429,8 @@ def exercise_page(s, movie, output):
         wait(lambda: s.get_prop("sub-visibility"), lambda v: v == want, "subtitle in picture " + want)
 
     driver["focus_test_window"](s)
-    s.install_dev_plugin(Path("target/plugin-v2/examples/example.study.irisplugin").resolve(),
-                         expected_plugin_id="example.study")
     s.resize(1280, 800)
-    s.send("panel-open example.study study")
+    s.send("notes-open")
     s.wait_for("[iris/control] panel-state ")
     note_width(600, 700, "page without media")
     opened = page({"column": False, "picture": False}, "no column without media")
@@ -452,6 +540,10 @@ def main():
                 return
             with driver["IrisHarnessSession"](args.bin.resolve()) as session:
                 exercise(session, movie, received, args.output)
+            with driver["IrisHarnessSession"](args.bin.resolve()) as session:
+                exercise_media_notes(session, movie)
+            with driver["IrisHarnessSession"](args.bin.resolve()) as session:
+                exercise_reader(session, movie)
         finally:
             server.shutdown()
             worker.join()

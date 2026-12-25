@@ -63,7 +63,7 @@ pub use workbench_view::{
 /// Canonical package/control protocol. ABI has its own versioned constant.
 pub const PROTOCOL_VERSION: u32 = 2;
 /// Canonical plugin interface version decoupled from host application version.
-pub const PLUGIN_API_VERSION: &str = "0.1.5";
+pub const PLUGIN_API_VERSION: &str = "0.1.6";
 
 /// First manifest version supporting source playback extensions.
 pub const PLAYBACK_API: ApiVersion = ApiVersion {

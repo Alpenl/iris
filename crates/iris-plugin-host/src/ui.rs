@@ -1272,6 +1272,19 @@ impl WindowSession {
             .collect()
     }
 
+    pub fn viewport_gestures(
+        &self,
+        owner: &str,
+    ) -> Option<&std::collections::BTreeMap<iris_api::v2::ViewportGesture, String>> {
+        let info = self
+            .catalog
+            .plugins
+            .iter()
+            .find(|p| p.id == owner && self.is_info_enabled(p))?;
+        let bindings = &info.manifest.as_ref()?.viewport_gestures;
+        (!bindings.is_empty()).then_some(bindings)
+    }
+
     pub fn commands(&self) -> Vec<(&str, &str, &CommandSpec)> {
         self.catalog
             .plugins

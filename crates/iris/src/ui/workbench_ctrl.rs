@@ -2,9 +2,10 @@
 //! `ThemeTokens`, `ThemeFonts`, `rebind_keys`, `always_on_top`, and UI repaint
 //! notifications, delegating all settings/theme/chrome-style logic to [`iris_app::AppModel`].
 
+use std::sync::Arc;
 use std::time::Instant;
 
-use gpui::{Context, Window};
+use gpui::{Context, RenderImage, Window};
 use iris_app::{
     GuardedPresetSwitchOutcome, MIN_WINDOW_SIZE, PresetSwitchOutcome, WorkbenchDomainChanges,
     WorkbenchEnterOutcome, WorkbenchExitReason, WorkbenchSyncSnapshot,
@@ -83,11 +84,43 @@ fn reconcile_sidebar_visibility_state(
     }
 }
 
+/// A theme can supply one static illustration. Decode only at theme sync, with
+/// strict PNG limits before allocation. Never pass package bytes to a URL loader.
+fn decode_theme_illustration(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    if bytes.len() > 1 << 20 {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(768);
+    limits.max_image_height = Some(768);
+    limits.max_alloc = Some(8 << 20);
+    let decoder =
+        image::codecs::png::PngDecoder::with_limits(std::io::Cursor::new(bytes), limits).ok()?;
+    if decoder.is_apng().ok()? {
+        return None;
+    }
+    let mut bgra = image::DynamicImage::from_decoder(decoder)
+        .ok()?
+        .into_rgba8();
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new([image::Frame::new(bgra)])))
+}
+
 impl WindowShell {
     pub(super) fn sync_theme_tokens(&mut self, cx: &mut Context<Self>) {
         let (theme_id, active_plugin_theme, scale) = self.app.select_active_theme_with_identity();
         let plugin_theme = active_plugin_theme.as_ref().map(|active| &active.spec);
         self.refresh_cached_shell_config();
+        self.theme_illustration = active_plugin_theme.as_ref().and_then(|active| {
+            let bytes = self.app.load_plugin_asset(
+                &active.installation_id,
+                active.content_digest,
+                "assets/theme/illustration.png",
+            )?;
+            decode_theme_illustration(&bytes)
+        });
         // Never let a newly opening secondary window (before plugin replay) or a disconnected
         // 5th+ native-only window clobber sibling windows' active global plugin theme/icons
         // with a Graphite fallback.
@@ -1345,6 +1378,27 @@ mod tests {
         AlwaysOnTopSyncAction, plan_companion_always_on_top_order, plan_native_always_on_top_sync,
         reconcile_sidebar_visibility_state, should_reassert_player_topmost_last,
     };
+
+    #[test]
+    fn theme_illustration_requires_a_bounded_static_png() {
+        use super::decode_theme_illustration;
+        let png = |width, height| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(width, height)
+                .write_to(&mut out, image::ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        };
+        let valid = png(400, 400);
+        assert!(decode_theme_illustration(&valid).is_some());
+        assert!(decode_theme_illustration(&valid[..40]).is_none());
+        assert!(decode_theme_illustration(&png(769, 1)).is_none());
+        assert!(decode_theme_illustration(&png(1, 769)).is_none());
+        assert!(decode_theme_illustration(b"<svg></svg>").is_none());
+        let mut oversized = valid;
+        oversized.resize((1 << 20) + 1, 0);
+        assert!(decode_theme_illustration(&oversized).is_none());
+    }
 
     #[test]
     fn hidden_sidebar_releases_keyboard_and_dropdown_state() {

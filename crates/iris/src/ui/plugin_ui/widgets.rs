@@ -1197,7 +1197,7 @@ pub(super) fn render_widget_node(
             };
             super::panels::documents::text_area(
                 rctx.model,
-                rctx.pid,
+                Some(rctx.pid),
                 surface,
                 &area,
                 window,

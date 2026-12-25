@@ -17,7 +17,7 @@ pub use wire::{
 pub use crate::integer::{Id, WireU64};
 pub use manifest::{
     AutoRuleSpec, AutoRuleStateKey, Capability, ComponentSlotSpec, HostRule, Manifest,
-    NetworkDeclaration, SubtitleTransferMode, SubtitleTransferSpec,
+    NetworkDeclaration, SubtitleTransferMode, SubtitleTransferSpec, ViewportGesture,
 };
 use serde::{Deserialize, Serialize};
 pub use source::SourceEntrySummary;

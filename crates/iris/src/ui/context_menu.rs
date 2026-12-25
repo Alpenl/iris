@@ -65,6 +65,7 @@ enum ContextAction {
     QueueLocalFolder(PathBuf),
     OpenBookmark(PinnedBookmark),
     OpenCommandPalette,
+    OpenNotes(bool),
     ToggleDirectory,
     ToggleSidebarRowDensity,
     TogglePrivacyMode,
@@ -866,6 +867,24 @@ fn viewport_context_entries(
         false,
         ContextAction::OpenCommandPalette,
     ));
+    out.push(ContextEntry::item(
+        "cm-vp-notes",
+        Some(Icon::Bookmark),
+        loc.pick("打开笔记", "Open Notes"),
+        None,
+        false,
+        ContextAction::OpenNotes(false),
+    ));
+    if m.playback_view().is_loaded() && !m.settings().privacy_mode && !m.media_load_pending() {
+        out.push(ContextEntry::item(
+            "cm-vp-media-notes",
+            Some(Icon::Bookmark),
+            loc.pick("打开当前媒体笔记", "Open Current Media Notes"),
+            None,
+            false,
+            ContextAction::OpenNotes(true),
+        ));
+    }
     let sidebar_icon = if m.page_open() || m.settings().directory_side == Side::Left {
         Icon::PanelLeft
     } else {
@@ -1615,6 +1634,7 @@ impl WindowShell {
                 self.notify_ui(cx);
                 self.open_bookmark(&bm, cx);
             }
+            ContextAction::OpenNotes(media) => self.open_notes(media, cx),
             ContextAction::OpenCommandPalette => {
                 self.open_command_palette(&OpenCommandPalette, w, cx);
             }

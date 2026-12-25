@@ -34,8 +34,8 @@ ROOT = SCRIPT_DIR.parent
 
 PROTOCOL_VERSION = 2
 ABI_VERSION = 2
-PLUGIN_API_VERSION = "0.1.5"
-SDK_CRATE_VERSION = "0.5.0"
+PLUGIN_API_VERSION = "0.1.6"
+SDK_CRATE_VERSION = "0.6.0"
 MESSAGE_LIMIT = 64 * 1024
 WASM_LIMIT = 16 * 1024 * 1024
 EXPANDED_LIMIT = 64 * 1024 * 1024
@@ -129,7 +129,7 @@ def validate_archive_path(name: str) -> None:
 # sets are checked against the API structs by test_iris_plugin_cli.py.
 MANIFEST_FIELDS = {
     "plugin": """id name version protocol abi api_version author description entry permissions network local_files
-                 commands sources source_provider theme url_patterns sensitive_keys subscribe_events
+                 commands viewport_gestures sources source_provider theme url_patterns sensitive_keys subscribe_events
                  settings_command_id preset workbench locales subtitle_transfer component_slots dock_panels
                  auto_rules""",
     "network": "net_public net_hosts public_ports tcp_targets",
@@ -371,6 +371,16 @@ def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
     if unknown:
         raise ValueError(f"manifest declares unknown permissions: {unknown}")
 
+    gestures = manifest.get("viewport_gestures", {})
+    if not isinstance(gestures, dict):
+        raise ValueError("invalid viewport_gestures")
+    if gestures:
+        commands = [c.get("id") for c in manifest.get("commands", []) if isinstance(c, dict)]
+        if (not compatible_api("0.1.6", manifest["api_version"]) or not manifest.get("entry")
+                or not {"media_source", "control_playback"}.issubset(permissions)
+                or gestures.keys() - {"swipe_up", "swipe_down", "swipe_left", "swipe_right", "double_click"}
+                or any(not isinstance(v, str) or v not in commands for v in gestures.values())):
+            raise ValueError("invalid viewport_gestures bindings")
     panels = manifest.get("dock_panels", [])
     events = manifest.get("subscribe_events", [])
     if not isinstance(events, list) or not all(isinstance(e, str) for e in events):

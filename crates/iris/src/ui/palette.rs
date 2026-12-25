@@ -66,6 +66,7 @@ enum PaletteTarget {
     PinLocation,
     Chapter(usize),
     SeekSeconds(f64),
+    OpenNotes(bool),
     OpenPanel(String, String),
     Plugin {
         plugin_id: String,
@@ -241,6 +242,18 @@ impl WindowShell {
                 PaletteTarget::SidebarMode(SidebarMode::Playlist),
             )
             .kw("playlist queue 播放列表 队列"),
+            PaletteEntry::new(
+                loc.pick("打开笔记", "Open Notes"),
+                loc.pick("工作区", "Workspace"),
+                PaletteTarget::OpenNotes(false),
+            )
+            .kw("notes markdown 随手记 视频学习"),
+            PaletteEntry::new(
+                loc.pick("打开当前媒体笔记", "Open Current Media Notes"),
+                loc.pick("工作区", "Workspace"),
+                PaletteTarget::OpenNotes(true),
+            )
+            .kw("notes markdown 时间笔记 视频学习"),
             sidebar_mode_entry(loc, self.app.sidebar_mode()),
             PaletteEntry::new(
                 loc.pick(
@@ -876,6 +889,7 @@ impl WindowShell {
                 let out = self.app.seek_absolute(secs);
                 self.apply_playback_action(out, cx);
             }
+            PaletteTarget::OpenNotes(media) => self.open_notes(media, cx),
             PaletteTarget::OpenPanel(pid, panel) => self.open_panel(&pid, &panel, cx),
             PaletteTarget::Plugin {
                 plugin_id,

@@ -377,7 +377,9 @@ fn cover(m: &WindowShell) -> Cover {
             size: (w as f32, h as f32),
         };
     }
-    let image = m.plugin_playback_cover(None);
+    let image = m
+        .plugin_playback_cover(None)
+        .or_else(|| m.theme_illustration.clone());
     let size = image.as_ref().map_or((1., 1.), |image| {
         let size = image.size(0);
         (size.width.0 as f32, size.height.0 as f32)

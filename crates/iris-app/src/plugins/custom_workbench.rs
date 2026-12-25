@@ -1446,6 +1446,7 @@ mod tests {
             theme: None,
             url_patterns: Vec::new(),
             sensitive_keys: Vec::new(),
+            viewport_gestures: Default::default(),
             subscribe_events: Vec::new(),
             settings_command_id: None,
             preset: None,

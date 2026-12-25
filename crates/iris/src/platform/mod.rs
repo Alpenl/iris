@@ -15,6 +15,17 @@ pub(crate) use preview::{PreviewInfo, decode_preview};
 pub(crate) use trash::{TrashError, capture_and_trash_local_photo};
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::trackpad_phase;
+#[cfg(target_os = "macos")]
+pub(crate) const WEB_WINDOW: Option<fn(&url::Url)> = Some(macos::open_web_window);
+#[cfg(not(target_os = "macos"))]
+pub(crate) const WEB_WINDOW: Option<fn(&url::Url)> = None;
+pub(crate) const UNPHASED_SCROLL_TAIL: bool = cfg!(target_os = "macos");
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn trackpad_phase(phase: gpui::TouchPhase) -> (gpui::TouchPhase, f64) {
+    (phase, 1.)
+}
 #[cfg(target_os = "windows")]
 mod windows;
 

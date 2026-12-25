@@ -32,9 +32,9 @@ use widgets::{WidgetRenderCtx, WidgetSurface, render_plugin_widget};
 pub(in crate::ui) use svg_cache::InlineSvgCache;
 use svg_cache::{InlineSvgLookup, InlineSvgRequest, MAX_INLINE_SVG_RASTER_DIM};
 pub(in crate::ui) use widgets::ActiveSliderDrag;
-pub(in crate::ui) fn render_panel_contents(
+fn render_panel_contents(
     model: &Entity<WindowShell>,
-    m: &iris_plugin_host::PanelMount,
+    m: &panels::PanelMount,
     width: f32,
     window: &Window,
     cx: &App,
@@ -51,21 +51,31 @@ pub(in crate::ui) fn render_panel_contents(
         width: (width - 24.).max(1.),
         window,
     };
-    let mut ctx = WidgetRenderCtx {
-        model,
-        pid: m.plugin(),
-        surface: &surface,
-        missing_thumbs: &mut missing,
-        t,
-        cx,
+    let mut children = if let Some(pid) = m.plugin.as_deref() {
+        let mut ctx = WidgetRenderCtx {
+            model,
+            pid,
+            surface: &surface,
+            missing_thumbs: &mut missing,
+            t,
+            cx,
+        };
+        m.widgets
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, w)| render_plugin_widget(&mut ctx, i, w))
+            .collect::<Vec<_>>()
+    } else {
+        panels::documents::native_contents(
+            model,
+            primary.expect("native notes always have a document"),
+            &m.widgets[0],
+            window,
+            (width - 24.).max(1.),
+            cx,
+        )
     };
-    let mut children = m
-        .widgets
-        .iter()
-        .cloned()
-        .enumerate()
-        .map(|(i, w)| render_plugin_widget(&mut ctx, i, w))
-        .collect::<Vec<_>>();
     if !missing.is_empty() {
         let weak = model.downgrade();
         window.on_next_frame(move |_, cx| {
@@ -77,10 +87,10 @@ pub(in crate::ui) fn render_panel_contents(
         children.extend(panels::documents::footer(model, doc, extra, cx));
     }
     // A list scrolls itself and leaves the widgets around it in place.
-    let lists = m
-        .widgets
-        .iter()
-        .any(|w| matches!(w, iris_api::Widget::Collection { .. }));
+    let lists = m.plugin.is_none()
+        || m.widgets
+            .iter()
+            .any(|w| matches!(w, iris_api::Widget::Collection { .. }));
     vstack(if primary.is_some() { 2. } else { 8. })
         .id(("panel-content", m.mount_id.0))
         .w_full()

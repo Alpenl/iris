@@ -189,6 +189,7 @@ pub(in crate::ui) struct WindowShell {
     pub(in crate::ui) mock_scenario: devtools_mock::MockScenarioState,
     pub(in crate::ui) app: AppModel,
     pub(in crate::ui) window_theme_fonts: ThemeFonts,
+    theme_illustration: Option<Arc<RenderImage>>,
     pub(in crate::ui) window_workbench_fonts: Option<ThemeFonts>,
     window_handle: AnyWindowHandle,
     settings_window: Option<AnyWindowHandle>,
@@ -911,6 +912,7 @@ impl WindowShell {
             mock_scenario: devtools_mock::MockScenarioState::default(),
             app,
             window_theme_fonts: ThemeFonts::builtin(),
+            theme_illustration: None,
             window_workbench_fonts: None,
             window_handle,
             settings_window: None,
@@ -2252,6 +2254,7 @@ impl Render for IrisWindow {
             &shell.plugin_ui.inline_svgs,
             &shell.audio_cover,
             &shell.timeline_curve,
+            shell.theme_illustration.as_ref(),
         );
         #[cfg(any(debug_assertions, feature = "devtools"))]
         if let Some(probe) = &shell.render_probe
