@@ -1311,20 +1311,41 @@ impl Worker {
         for (&window_id, window) in &self.windows {
             let ids = {
                 let mut state = window.inbox.lock();
-                let ready_playback_ids: BTreeSet<Id> = state
-                    .notices
-                    .iter()
-                    .filter_map(|n| match n {
-                        Notice::Playback { ticket, .. } => Some(ticket.id),
-                        _ => None,
-                    })
-                    .collect();
-                state
+                let mut pending: BTreeSet<_> = state
                     .requests
                     .cancel_owner(installation_id)
                     .into_iter()
-                    .filter(|req_id| !ready_playback_ids.contains(req_id))
-                    .collect::<Vec<_>>()
+                    .collect();
+                // Polling discards revoked views and cancelled playback tickets.
+                // Replace their unread replies in place, including pages whose
+                // tickets were already released when the host accepted them.
+                for notice in &mut state.notices {
+                    let request = match notice {
+                        Notice::Page {
+                            binding, request, ..
+                        } if binding.installed.installation_id == installation_id => *request,
+                        Notice::Playback { ticket, .. } if ticket.owner == installation_id => {
+                            ticket.id
+                        }
+                        Notice::SourceError { request, .. }
+                        | Notice::Error {
+                            request: Some(request),
+                            ..
+                        } => {
+                            pending.remove(request);
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    pending.remove(&request);
+                    *notice = Notice::Error {
+                        plugin: Some(id.to_owned()),
+                        request: Some(request),
+                        code: error,
+                        message: None,
+                    };
+                }
+                pending
             };
             for req_id in ids {
                 self.error(window_id, Some(id.to_owned()), Some(req_id), error, None);
@@ -1982,6 +2003,87 @@ mod state_machine_tests {
             "cancelled Work::Loaded must never install stopped Control into Running"
         );
         assert!(rig.worker.dirty);
+    }
+
+    #[test]
+    fn uninstall_finishes_pending_and_unread_source_requests_in_a_sibling_window() {
+        let mut rig = HubRig::new("uninstall-requests");
+        let generation = Generation::default();
+        rig.open_window(Id(1), generation);
+        let sibling = rig.open_window(Id(2), generation);
+        let id = "vendor.source";
+        let record = rig.install_plugin(id, Some(&minimal_wasm()), &[Capability::MediaSource]);
+        let control = rig.load_control_sync(&record);
+        let binding = rig.make_binding(&control);
+        rig.worker.plugins.get_mut(id).unwrap().runtime =
+            RuntimeSlot::Running(Box::new(RunningRuntime {
+                control,
+                binding: Some(binding.clone()),
+                sources: None,
+                init_confirmed: true,
+                standby: StandbyState::Active,
+            }));
+        let owner = &record.installation_id;
+        let (browse_id, resolve) = {
+            let mut state = sibling.lock();
+            let (_, browse) = state
+                .requests
+                .open_view(
+                    owner,
+                    generation.context,
+                    BrowseTarget {
+                        source: "feed".into(),
+                        folder: None,
+                        query: None,
+                        filters: Default::default(),
+                    },
+                )
+                .unwrap();
+            let page = state
+                .requests
+                .accept_page(
+                    owner,
+                    browse.id,
+                    generation.context,
+                    serde_json::from_str(r#"{"source_id":"feed","title":"Feed"}"#).unwrap(),
+                )
+                .unwrap();
+            state.notices.push_back(Notice::Page {
+                binding,
+                generation,
+                request: browse.id,
+                page: Arc::new(page),
+            });
+            let resolve = state
+                .requests
+                .issue(
+                    owner,
+                    generation.context,
+                    crate::requests::RequestTarget::Resolve {
+                        source: "feed".into(),
+                        entry: "episode".into(),
+                        variant: None,
+                        next_media: false,
+                    },
+                )
+                .unwrap();
+            (browse.id, resolve)
+        };
+        rig.worker.command(Command::Uninstall {
+            window: Id(1),
+            plugin: id.into(),
+            installation_id: record.installation_id,
+            keep_data: false,
+        });
+        assert!(resolve.cancel.is_cancelled());
+        let state = sibling.lock();
+        assert_eq!(state.notices.len(), 2);
+        for expected in [browse_id, resolve.id] {
+            assert!(state.notices.iter().any(|notice| matches!(notice,
+                Notice::Error { plugin: Some(plugin), request: Some(request), code: ErrorCode::Cancelled, .. }
+                    if plugin == id && *request == expected
+            )));
+        }
     }
 
     #[test]
