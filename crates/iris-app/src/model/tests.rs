@@ -4662,6 +4662,39 @@ fn sibling_clear_before_pause_receipt_survives_blur_and_window_shutdown() {
 }
 
 #[test]
+fn a_deferred_sibling_clear_retires_the_paused_sample_when_the_store_retries() {
+    for retry in ["blur", "save", "favorite", "plugin"] {
+        let dir = TempAppDir::new("sibling-clear-lock");
+        let (mut app, _, store_dir, media) = build_test_app_model(&dir, Rc::default());
+        let uri = MediaUri::from(media);
+        app.process_session_updates(vec![SessionEvent::Paused(true)], false, Instant::now());
+        app.save_current_progress_sync();
+        let mut peer = Store::load_from_dir(&store_dir);
+        assert!(peer.reset_progress(&uri).unwrap());
+
+        // The broadcast loses a race for the lock. The next store write
+        // finishes the refresh without another broadcast.
+        let lock = iris_base::fs_util::lock_file(&store_dir.join("records.lock")).unwrap();
+        app.refresh_shared_stores();
+        assert!(app.catalog().store().is_dirty());
+        drop(lock);
+        match retry {
+            "blur" => assert!(app.flush_current_progress().is_none()),
+            "save" => app.save_current_progress_sync(),
+            "favorite" => assert!(app.toggle_favorite(&uri)),
+            _ => assert!(app.with_plugin_ctx(|_, ctx| ctx.store.toggle_favorite(&uri))),
+        }
+        assert_eq!(app.catalog().store().watched_ratio(&uri), None);
+        app.persist_shutdown_state(None);
+        assert_eq!(
+            Store::load_from_dir(&store_dir).watched_ratio(&uri),
+            None,
+            "{retry}"
+        );
+    }
+}
+
+#[test]
 fn cleared_progress_accepts_a_settled_seek_resume_playback_tick_or_new_media() {
     let dir = TempAppDir::new("cleared-progress");
     let (mut app, _, store_dir, media) = build_test_app_model(&dir, Rc::default());

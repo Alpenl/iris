@@ -80,45 +80,46 @@ impl<S: SessionPort> AppModel<S> {
 
     pub fn save_current_progress_sync(&mut self) {
         self.playback.clear_ready_seek_progress_flush();
-        let progress = self.plugins.player_progress(self.playback.session());
-        self.catalog.save_progress_sync(
-            progress,
-            self.workbench.settings.resume_playback,
-            self.plugins.scoped_released(),
-            self.workbench.settings.privacy_mode,
-        );
+        self.with_progress_sync(|app, progress| {
+            app.catalog.save_progress_sync(
+                progress,
+                app.workbench.settings.resume_playback,
+                app.plugins.scoped_released(),
+                app.workbench.settings.privacy_mode,
+            );
+        });
     }
 
     pub fn flush_current_progress(&mut self) -> Option<StoreFlushIntent> {
         self.playback.clear_ready_seek_progress_flush();
-        let progress = self.plugins.player_progress(self.playback.session());
-        self.catalog.flush_progress(
-            progress,
-            self.workbench.settings.resume_playback,
-            self.plugins.scoped_released(),
-            self.workbench.settings.privacy_mode,
-        )
+        self.with_progress_sync(|app, progress| {
+            app.catalog.flush_progress(
+                progress,
+                app.workbench.settings.resume_playback,
+                app.plugins.scoped_released(),
+                app.workbench.settings.privacy_mode,
+            )
+        })
     }
 
     pub fn complete_store_flush(&mut self, receipt: StoreFlushReceipt) -> Option<StoreFlushIntent> {
-        self.with_progress_sync(|catalog| catalog.complete_store_flush(receipt))
+        self.with_progress_sync(|app, _| app.catalog.complete_store_flush(receipt))
     }
 
-    /// A reset can arrive via a sibling refresh or a conflicting flush receipt.
-    /// Retire the session's cached sample only when its actual watch record
-    /// disappears. A first play and a favorite-only edit have no such transition.
+    /// When a sibling refresh cannot lock the store, any later synchronous
+    /// save can finish that refresh. Retire the cached sample only when its
+    /// watch record disappears, never for a first play or a favorite-only edit.
     pub(super) fn with_progress_sync<T>(
         &mut self,
-        sync: impl FnOnce(&mut CatalogController) -> T,
+        sync: impl FnOnce(&mut Self, Option<PlayerProgress>) -> T,
     ) -> T {
         let Some(progress) = self.plugins.player_progress(self.playback.session()) else {
-            return sync(&mut self.catalog);
+            return sync(self, None);
         };
-        let key = match progress {
-            PlayerProgress::Local { path, .. } => MediaUri::from(path),
-            PlayerProgress::Uri { uri, .. } => uri,
-        }
-        .to_uri_string();
+        let key = match &progress {
+            PlayerProgress::Local { path, .. } => MediaUri::from(path.as_path()).to_uri_string(),
+            PlayerProgress::Uri { uri, .. } => uri.to_uri_string(),
+        };
         let has_progress = |catalog: &CatalogController| {
             catalog
                 .store()
@@ -127,7 +128,7 @@ impl<S: SessionPort> AppModel<S> {
                 .is_some_and(|r| r.position > 0. || r.duration > 0.)
         };
         let recorded = has_progress(&self.catalog);
-        let result = sync(&mut self.catalog);
+        let result = sync(self, Some(progress));
         if recorded
             && !self.catalog.store().is_records_write_blocked()
             && !has_progress(&self.catalog)
@@ -669,23 +670,25 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn toggle_favorite(&mut self, uri: &MediaUri) -> bool {
-        let cur_uri = self.playback.session().current_media_uri();
-        let cur_local = self.playback.session().current();
-        self.catalog
-            .toggle_favorite(uri, &self.plugins, cur_uri.as_ref(), cur_local)
+        self.with_progress_sync(|app, _| {
+            let session = app.playback.session();
+            app.catalog.toggle_favorite(
+                uri,
+                &app.plugins,
+                session.current_media_uri().as_ref(),
+                session.current(),
+            )
+        })
     }
 
     pub fn toggle_current_favorite(&mut self) -> Option<(MediaUri, bool)> {
         let uri = self.playback.session().current_media_uri()?;
-        let cur_local = self.playback.session().current();
-        let now_fav = self
-            .catalog
-            .toggle_favorite(&uri, &self.plugins, Some(&uri), cur_local);
+        let now_fav = self.toggle_favorite(&uri);
         Some((uri, now_fav))
     }
 
     pub fn reset_progress(&mut self, uri: &MediaUri) -> std::io::Result<bool> {
-        self.with_progress_sync(|catalog| catalog.reset_progress(uri))
+        self.with_progress_sync(|app, _| app.catalog.reset_progress(uri))
     }
 
     pub fn clear_recent(&mut self) -> std::io::Result<()> {
@@ -698,11 +701,11 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn remove_recent(&mut self, uri: &MediaUri) -> bool {
-        self.catalog.remove_recent(uri)
+        self.with_progress_sync(|app, _| app.catalog.remove_recent(uri))
     }
 
     pub fn prune_missing_local_records(&mut self) -> std::io::Result<usize> {
-        let pruned = self.with_progress_sync(CatalogController::prune_missing_local_records);
+        let pruned = self.with_progress_sync(|app, _| app.catalog.prune_missing_local_records());
         // A recent-list failure can follow a committed records change.
         if !matches!(pruned, Ok(0)) {
             self.rebuild_directory_rows();
@@ -711,7 +714,7 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn clear_progress(&mut self) -> std::io::Result<usize> {
-        self.with_progress_sync(CatalogController::clear_progress)
+        self.with_progress_sync(|app, _| app.catalog.clear_progress())
     }
 
     pub fn pin_current_location(&mut self) -> std::result::Result<PinnedBookmark, &'static str> {
