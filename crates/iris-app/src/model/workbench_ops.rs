@@ -1114,24 +1114,16 @@ impl<S: SessionPort> AppModel<S> {
         target_dir: &Path,
         now: Instant,
     ) -> Result<(PortableImportOutcome, PluginBatchOutcome), PortableImportError> {
-        let mut blocked = self.workbench.write_blocked_configs();
-        if self.catalog.locations().is_write_blocked() {
-            blocked.push(PortableProfileFile::Bookmarks.file_name());
-        }
-        if self.catalog.store().is_records_write_blocked() {
-            blocked.push(PortableProfileFile::Records.file_name());
-        }
-        if self.catalog.store().is_recent_write_blocked() {
-            blocked.push(PortableProfileFile::Recent.file_name());
-        }
-        if self.catalog.is_queue_write_blocked() {
-            blocked.push(PortableProfileFile::Queue.file_name());
-        }
+        let mut blocked = self.write_blocked_configs();
         if self.catalog.store().is_annotations_write_blocked() {
             blocked.push(PortableProfileFile::Annotations.file_name());
         }
 
-        let report = copy_portable_profile_in(source_dir, target_dir, &blocked)?;
+        let report =
+            copy_portable_profile_in(source_dir, target_dir, &blocked).inspect_err(|err| {
+                self.workbench
+                    .block_profile_writes(self.catalog.locations_mut(), err.blocked_targets());
+            })?;
 
         let prev_auto_update = self.workbench.settings.auto_update;
         let prev_active_preset = self.workbench.settings.active_preset.clone();

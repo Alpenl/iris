@@ -90,30 +90,6 @@ fn prepare_section(
     Ok(())
 }
 
-fn protect_failure(
-    cause: BackupError,
-    workbench: &mut WorkbenchController,
-    locations: &mut LocationStore,
-) -> BackupError {
-    let blocked = match &cause {
-        BackupError::WriteBlocked(files) => files.as_slice(),
-        // An unresolved journal is retried on startup. No window may replace
-        // even an already reverted file while it remains part of that record.
-        BackupError::RollbackIncomplete(_) => &recovery::NAMES,
-        _ => &[],
-    };
-    for &name in blocked {
-        match name {
-            "settings.conf" => workbench.preset_rt.block_settings_writes(),
-            "keymap.json" => workbench.keymap.block_writes(),
-            "locations.json" => locations.block_writes(),
-            "presets.json" => workbench.presets.block_writes(),
-            _ => {}
-        }
-    }
-    cause
-}
-
 /// Result of restoring a validated portable configuration backup bundle.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BackupImportOutcome {
@@ -125,6 +101,18 @@ pub struct BackupImportOutcome {
 }
 
 impl WorkbenchController {
+    pub(crate) fn block_profile_writes(&mut self, locations: &mut LocationStore, files: &[&str]) {
+        for &name in files {
+            match name {
+                "settings.conf" => self.preset_rt.block_settings_writes(),
+                "keymap.json" => self.keymap.block_writes(),
+                "locations.json" => locations.block_writes(),
+                "presets.json" => self.presets.block_writes(),
+                _ => {}
+            }
+        }
+    }
+
     /// Exports selected user configuration sections into a portable UTF-8 JSON backup bundle.
     pub fn export_profile_bundle_json(
         &self,
@@ -237,7 +225,16 @@ impl WorkbenchController {
             }
             recovery::install(self.preset_rt.settings_path(), &staged)
         })();
-        result.map_err(|cause| protect_failure(cause, self, locations))?;
+        result.inspect_err(|cause| {
+            let blocked = match cause {
+                BackupError::WriteBlocked(files) => files.as_slice(),
+                // No window may replace even an already reverted file while
+                // it remains part of an unresolved journal.
+                BackupError::RollbackIncomplete(_) => &recovery::NAMES,
+                _ => &[],
+            };
+            self.block_profile_writes(locations, blocked);
+        })?;
 
         let prev_locale = self.settings.locale;
         let prev_on_top = self.settings.always_on_top_mode;

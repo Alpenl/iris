@@ -172,6 +172,18 @@ pub enum PortableImportError {
     Io(String),
 }
 
+impl PortableImportError {
+    /// Live windows must not save stale configuration over a failed target,
+    /// even if the user repairs it before the next save.
+    pub fn blocked_targets(&self) -> &[&'static str] {
+        match self {
+            Self::UnsafeTargetEntry(name) => std::slice::from_ref(name),
+            Self::TargetWriteBlocked(files) | Self::RollbackIncomplete(files) => files,
+            _ => &[],
+        }
+    }
+}
+
 impl fmt::Display for PortableImportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -545,24 +557,19 @@ pub fn copy_portable_profile_in(
     for (file, payload) in staged {
         let name = file.file_name();
         let dst_path = safe_child_path(target_dir, name)?;
-        let original =
-            match fs_util::retry_sharing_violation(|| std::fs::symlink_metadata(&dst_path)) {
-                Ok(meta) => {
-                    if fs_util::is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
-                        return Err(PortableImportError::UnsafeTargetEntry(name));
-                    }
-                    let existing = fs_util::read_regular_file_bounded(&dst_path, file.max_bytes())
-                        .map_err(|_| PortableImportError::TargetWriteBlocked(vec![name]))?;
-                    if let Some(bytes) = existing.as_deref()
-                        && file.validate_bytes(bytes).is_err()
-                    {
-                        return Err(PortableImportError::TargetWriteBlocked(vec![name]));
-                    }
-                    existing
+        let original = fs_util::read_regular_file_bounded(&dst_path, file.max_bytes()).map_err(
+            |err| match err.kind() {
+                io::ErrorKind::InvalidInput | io::ErrorKind::IsADirectory => {
+                    PortableImportError::UnsafeTargetEntry(name)
                 }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-                Err(err) => return Err(PortableImportError::Io(err.kind().to_string())),
-            };
+                _ => PortableImportError::TargetWriteBlocked(vec![name]),
+            },
+        )?;
+        if let Some(bytes) = original.as_deref()
+            && file.validate_bytes(bytes).is_err()
+        {
+            return Err(PortableImportError::TargetWriteBlocked(vec![name]));
+        }
         plan.push(TargetBackup {
             file,
             path: dst_path,

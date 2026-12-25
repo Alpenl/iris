@@ -547,6 +547,9 @@ impl WindowShell {
                         self.notify_ui(cx);
                     }
                     Err(err) => {
+                        if !err.blocked_targets().is_empty() {
+                            WindowManager::defer_workbench_sync(self, cx);
+                        }
                         log::warn!("portable config import failed: {err}");
                         self.overlays.dialog_error =
                             Some(s_bk::portable_import_error_message(loc, &err).into());
