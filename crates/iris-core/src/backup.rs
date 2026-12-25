@@ -16,6 +16,7 @@ use crate::bookmarks::PinnedBookmark;
 use crate::bounded_json::{self, BoundedJsonError};
 use crate::export::{self, ExportError};
 use crate::keymap::{Keymap, ValidatedKeymap};
+use crate::media_uri::MediaUri;
 use crate::preset::{WorkspacePreset, validate_custom_presets_list};
 use crate::settings::Settings;
 
@@ -218,7 +219,9 @@ pub fn export_profile_bundle(
     let exported_bookmarks = if selection.bookmarks {
         let list: Vec<PinnedBookmark> = bookmarks
             .iter()
-            .filter(|bm| bm.may_share_identity())
+            // Omit private URLs only. Invalid locations must fail export instead
+            // of producing an incomplete list that replaces the originals on import.
+            .filter(|bm| !matches!(bm.uri, MediaUri::HttpUrl(_)) || bm.uri.may_share_identity())
             .cloned()
             .collect();
         Some(validate_bookmarks(&list)?)
@@ -525,6 +528,12 @@ mod tests {
             folder_id: None,
         };
         assert!(!root.uri.may_share_identity());
+        let explicit_root = PinnedBookmark {
+            id: "bm-2".into(),
+            folder_id: Some(String::new()),
+            ..root.clone()
+        };
+        let bookmarks = vec![root, explicit_root];
         let bundle = export_profile_bundle(
             "1",
             BackupSelection {
@@ -535,13 +544,16 @@ mod tests {
             },
             &Settings::default(),
             &Keymap::default(),
-            std::slice::from_ref(&root),
+            &bookmarks,
             &[],
         )
         .unwrap();
         let json = serialize_profile_bundle(&bundle).unwrap();
         let parsed = inspect_backup_bundle(json.as_bytes()).unwrap();
-        assert_eq!(parsed.bookmarks, Some(vec![root]));
+        assert_eq!(parsed.bookmarks, Some(bookmarks));
+        let mut missing_entry = serde_json::to_value(&bundle).unwrap();
+        missing_entry["sections"]["bookmarks"][1]["folder_id"] = "Movies".into();
+        assert!(inspect_backup_bundle(missing_entry.to_string().as_bytes()).is_err());
         for invalid in [
             "iris-plugin://iris.webdav/home",
             "iris-plugin://iris.webdav/home/%ff",
@@ -692,10 +704,17 @@ mod tests {
             Err(BackupError::InvalidBookmarks(_))
         ));
 
-        let invalid_name = [bookmark("bm-1".into(), "Movies\n".into())];
-        assert!(matches!(
-            export_profile_bundle("0.0.11", selection, &settings, &keymap, &invalid_name, &[],),
-            Err(BackupError::InvalidBookmarks(_))
-        ));
+        for invalid in [
+            PinnedBookmark {
+                uri: MediaUri::parse("iris-plugin://iris.webdav//"),
+                ..bookmark("bm-1".into(), "NAS".into())
+            },
+            bookmark("bm-1".into(), "Movies\n".into()),
+        ] {
+            assert!(matches!(
+                export_profile_bundle("0.0.11", selection, &settings, &keymap, &[invalid], &[]),
+                Err(BackupError::InvalidBookmarks(_))
+            ));
+        }
     }
 }

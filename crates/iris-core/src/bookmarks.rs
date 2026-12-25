@@ -43,20 +43,21 @@ fn deserialize_bookmark_uri<'de, D: serde::Deserializer<'de>>(
 }
 
 impl PinnedBookmark {
-    pub(crate) fn may_share_identity(&self) -> bool {
-        // A source root has no media entry. Both IDs still identify the
-        // location, and a subfolder must continue to supply a real entry.
+    fn valid_identity(&self, require_shareable_identity: bool) -> bool {
         match &self.uri {
             MediaUri::Plugin {
                 plugin_id,
                 source_id,
                 entry_id,
             } if entry_id.is_empty() => {
-                self.folder_id.is_none()
-                    && !plugin_id.is_empty()
+                // SourcePage can identify a root with None or an explicit
+                // empty folder ID. Preserve the exact value for browsing.
+                !plugin_id.is_empty()
                     && !source_id.is_empty()
-                    && !self.uri.has_control_or_bidi()
+                    && self.folder_id.as_deref().is_none_or(str::is_empty)
             }
+            // Only private URLs are exempt from identity checks on disk.
+            MediaUri::HttpUrl(_) if !require_shareable_identity => true,
             uri => uri.may_share_identity(),
         }
     }
@@ -111,7 +112,7 @@ pub(crate) fn validate_and_normalize_bookmarks(
             || uri.len() > 8192
             || has_control_or_bidi(&uri)
             || bookmark.uri.has_control_or_bidi()
-            || (require_shareable_identity && !bookmark.may_share_identity())
+            || !bookmark.valid_identity(require_shareable_identity)
         {
             return Err(format!(
                 "bookmark {id:?} URI is invalid, private, or contains disallowed characters"
@@ -689,6 +690,31 @@ mod tests {
         let updated = store.pin_bookmark("Renamed".into(), uri, None).unwrap();
         assert_eq!(first.id, updated.id);
         assert_eq!(LocationStore::load_from(&path).bookmarks, [updated]);
+    }
+
+    #[test]
+    fn damaged_plugin_locations_block_edits_and_restore_without_rewriting_ids() {
+        let dir = crate::test_util::TestDir::new("loc-invalid-plugin");
+        let file = dir.join("locations.json");
+        let clean = LocationStore::load_from(&file);
+        for uri in [
+            "iris-plugin://iris.webdav//",
+            "iris-plugin:///home/",
+            "iris-plugin://iris.webdav/%ff/entry",
+        ] {
+            let raw =
+                serde_json::json!({"bookmarks":[{"id":"bm-1","name":"NAS","uri":uri}]}).to_string();
+            std::fs::write(&file, &raw).unwrap();
+            assert!(LocationStore::load_from(&file).is_write_blocked(), "{uri}");
+            assert!(clean.to_persisted_json(Some(&raw)).is_err(), "{uri}");
+            let mut live = clean.clone();
+            let err = live
+                .pin_bookmark("New".into(), MediaUri::from(dir.join("new")), None)
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(live.is_write_blocked());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), raw);
+        }
     }
 
     #[test]
