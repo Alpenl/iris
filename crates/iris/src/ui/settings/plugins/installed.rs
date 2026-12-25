@@ -632,6 +632,7 @@ fn render_plugin_row(
                                 .when(attention, |d| d.text_color(t.danger)),
                         ),
                 )
+                .children(super::dependency_warnings(m, f.info, t))
                 .when_some(summary_preview, |d, chips| d.child(chips)),
         )
         .when_some(badge, |d, el| d.child(el))

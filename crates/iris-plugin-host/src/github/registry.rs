@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use iris_api::is_valid_id;
-use iris_api::v2::Capability;
+use iris_api::v2::{Capability, PluginDependency};
 use iris_base::net::http_client::{NetworkScope, Request, open_stream, read_bounded};
 use iris_base::rt::CancelToken;
 use iris_core::bounded_json::{self, BoundedJsonError};
@@ -30,7 +30,7 @@ pub const MAX_REGISTRY_BYTES: usize = 512 * 1024;
 /// Maximum directory entries accepted in a single `registry.json` document.
 pub const MAX_REGISTRY_ENTRIES: usize = 256;
 
-const REGISTRY_SCHEMA_VERSION: u32 = 1;
+const REGISTRY_SCHEMA_VERSION: u32 = 2;
 const REGISTRY_TIMEOUT: Duration = Duration::from_secs(20);
 
 const ALLOWED_REGISTRY_HOSTS: &[&str] = &[
@@ -54,7 +54,7 @@ impl RegistryKind {
     pub const ALL: [Self; 3] = [Self::Theme, Self::Source, Self::Tool];
 }
 
-/// Top-level read-only community plugin & theme directory document (`schema_version = 1`).
+/// Top-level read-only community plugin & theme directory document (`schema_version = 2`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginRegistry {
@@ -118,6 +118,9 @@ pub struct RegistryEntry {
     pub api_version: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions_hint: Vec<Capability>,
+    /// Display only. Never used as the source of an installation or approval.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<PluginDependency>,
 }
 
 impl RegistryEntry {
@@ -360,6 +363,12 @@ fn parse_registry_json_for(bytes: &[u8], locale: UiLocale) -> Result<PluginRegis
             });
         }
 
+        PluginDependency::validate_all(&id, &entry.dependencies, Some(&api_version)).map_err(
+            |reason| match locale {
+                UiLocale::ZhHans => format!("目录条目 `{id}` 的可选依赖无效"),
+                UiLocale::En => format!("invalid dependencies for `{id}`: {reason}"),
+            },
+        )?;
         let mut permissions_hint = Vec::with_capacity(entry.permissions_hint.len());
         for cap in entry.permissions_hint {
             if !permissions_hint.contains(&cap) {
@@ -381,6 +390,7 @@ fn parse_registry_json_for(bytes: &[u8], locale: UiLocale) -> Result<PluginRegis
             min_iris_version,
             api_version: Some(api_version),
             permissions_hint,
+            dependencies: entry.dependencies,
         });
     }
 
@@ -498,11 +508,33 @@ mod tests {
     use iris_api::{ApiCompatibility, ApiVersion, PLUGIN_API_VERSION};
 
     #[test]
+    fn directory_requires_schema_two_and_validates_display_only_dependencies() {
+        let mut doc = serde_json::json!({"schema_version":2,"entries":[{
+            "id":"vendor.demo","name":"Demo","summary":"An example","kind":"tool",
+            "github_spec":"author/demo","api_version":"0.1.7",
+            "dependencies":[{"id":"other.notes","github_spec":"author/notes",
+                "feature":"笔记","feature_en":"Notes","min_version":"0.1.0"}]
+        }]});
+        let parse =
+            |doc: &serde_json::Value| parse_registry_json(&serde_json::to_vec(doc).unwrap());
+        let reg = parse(&doc).unwrap();
+        assert_eq!(
+            reg.entries[0].dependencies[0].display_feature(true),
+            "Notes"
+        );
+        doc["schema_version"] = 1.into();
+        assert!(parse(&doc).is_err());
+        doc["schema_version"] = 2.into();
+        doc["entries"][0]["dependencies"][0]["id"] = "VENDOR.demo".into();
+        assert!(parse(&doc).is_err());
+    }
+
+    #[test]
     fn canonical_examples_registry_json_parses_and_validates_cleanly() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/registry.json");
         let bytes = std::fs::read(&path).expect("read examples/registry.json");
         let reg = parse_registry_json(&bytes).expect("valid canonical registry");
-        assert_eq!(reg.schema_version, 1);
+        assert_eq!(reg.schema_version, 2);
         assert_eq!(reg.entries.len(), 5);
         assert_eq!(
             reg.entries
@@ -539,7 +571,7 @@ mod tests {
     fn parse_registry_keeps_any_github_owner_and_checks_api_version() {
         let mixed = format!(
             r#"{{
-                "schema_version": 1,
+                "schema_version": 2,
                 "entries": [
                     {{"id":"third.party","name":"Third","summary":"Third-party repo","kind":"tool","github_spec":"Alpenl/iris-plugin-third","api_version":"{PLUGIN_API_VERSION}"}},
                     {{"id":"community.ok","name":"OK","summary":"Org plugin","kind":"tool","github_spec":"IRIS-PLUGINS/iris-plugin-ok","api_version":"{PLUGIN_API_VERSION}","min_iris_version":"2.10.0"}},
@@ -584,20 +616,20 @@ mod tests {
             }
         );
 
-        let invalid_api = br#"{"schema_version":1,"entries":[{"id":"community.badapi","name":"BadApi","summary":"Desc","kind":"tool","github_spec":"iris-plugins/demo","api_version":"not-semver"}]}"#;
+        let invalid_api = br#"{"schema_version":2,"entries":[{"id":"community.badapi","name":"BadApi","summary":"Desc","kind":"tool","github_spec":"iris-plugins/demo","api_version":"not-semver"}]}"#;
         assert!(parse_registry_json(invalid_api).is_err());
-        let missing_api = br#"{"schema_version":1,"entries":[{"id":"community.missing","name":"Missing","summary":"Desc","kind":"tool","github_spec":"iris-plugins/demo"}]}"#;
+        let missing_api = br#"{"schema_version":2,"entries":[{"id":"community.missing","name":"Missing","summary":"Desc","kind":"tool","github_spec":"iris-plugins/demo"}]}"#;
         assert!(parse_registry_json(missing_api).is_err());
     }
 
     #[test]
     fn parse_registry_rejects_reserved_ids_bad_specs_oversize_duplicates_and_bidi() {
         // Reserved iris.* ID
-        let reserved = br#"{"schema_version":1,"entries":[{"id":"iris.fake","name":"Fake","summary":"Nope","kind":"tool","github_spec":"iris-plugins/fake"}]}"#;
+        let reserved = br#"{"schema_version":2,"entries":[{"id":"iris.fake","name":"Fake","summary":"Nope","kind":"tool","github_spec":"iris-plugins/fake"}]}"#;
         assert!(parse_registry_json(reserved).is_err());
 
         // Invalid github_spec
-        let bad_spec = br#"{"schema_version":1,"entries":[{"id":"acme.bad","name":"Bad","summary":"Nope","kind":"tool","github_spec":"https://evil.example/a.irisplugin"}]}"#;
+        let bad_spec = br#"{"schema_version":2,"entries":[{"id":"acme.bad","name":"Bad","summary":"Nope","kind":"tool","github_spec":"https://evil.example/a.irisplugin"}]}"#;
         assert!(parse_registry_json(bad_spec).is_err());
 
         // Oversize > 512 KiB
@@ -605,23 +637,23 @@ mod tests {
         assert!(parse_registry_json(&big).is_err());
 
         // Duplicate JSON keys
-        let dup_key = br#"{"schema_version":1,"schema_version":1,"entries":[]}"#;
+        let dup_key = br#"{"schema_version":2,"schema_version":2,"entries":[]}"#;
         assert!(parse_registry_json(dup_key).is_err());
 
         // Unknown field
-        let unknown = br#"{"schema_version":1,"extra":true,"entries":[]}"#;
+        let unknown = br#"{"schema_version":2,"extra":true,"entries":[]}"#;
         assert!(parse_registry_json(unknown).is_err());
 
         // IDs map to case-insensitive installation record filenames on macOS/Windows.
-        let case_collision = br#"{"schema_version":1,"entries":[{"id":"acme.demo","name":"One","summary":"Desc","kind":"tool","github_spec":"acme/one"},{"id":"ACME.DEMO","name":"Two","summary":"Desc","kind":"tool","github_spec":"acme/two"}]}"#;
+        let case_collision = br#"{"schema_version":2,"entries":[{"id":"acme.demo","name":"One","summary":"Desc","kind":"tool","github_spec":"acme/one"},{"id":"ACME.DEMO","name":"Two","summary":"Desc","kind":"tool","github_spec":"acme/two"}]}"#;
         assert!(parse_registry_json(case_collision).is_err());
 
         // Unicode bidi override
-        let bidi = "{\"schema_version\":1,\"entries\":[{\"id\":\"acme.bidi\",\"name\":\"Hi\\u202e\",\"summary\":\"Desc\",\"kind\":\"tool\",\"github_spec\":\"iris-plugins/demo\"}]}";
+        let bidi = "{\"schema_version\":2,\"entries\":[{\"id\":\"acme.bidi\",\"name\":\"Hi\\u202e\",\"summary\":\"Desc\",\"kind\":\"tool\",\"github_spec\":\"iris-plugins/demo\"}]}";
         assert!(parse_registry_json(bidi.as_bytes()).is_err());
 
         // Non-HTTPS homepage
-        let http_home = br#"{"schema_version":1,"entries":[{"id":"acme.h","name":"H","summary":"Desc","kind":"tool","github_spec":"iris-plugins/demo","homepage":"http://example.com"}]}"#;
+        let http_home = br#"{"schema_version":2,"entries":[{"id":"acme.h","name":"H","summary":"Desc","kind":"tool","github_spec":"iris-plugins/demo","homepage":"http://example.com"}]}"#;
         assert!(parse_registry_json(http_home).is_err());
 
         // Untrusted / non-HTTPS registry URLs

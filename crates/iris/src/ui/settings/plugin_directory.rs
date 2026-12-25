@@ -393,6 +393,12 @@ fn render_directory_entry_card(
                 .text_color(t.text_dim)
                 .child(summary),
         )
+        .children(entry.dependencies.iter().map(|dep| {
+            div()
+                .text_size(t.text_sm)
+                .text_color(t.text_dim)
+                .child(s_ws::plugin_dependency_label(loc, dep))
+        }))
         .child(
             hstack(0.).w_full().child(
                 ellipsis_text(entry.github_spec)

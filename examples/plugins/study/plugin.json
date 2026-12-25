@@ -2,7 +2,7 @@
   "id": "example.study",
   "name": "学习笔记",
   "version": "0.1.0",
-  "api_version": "0.1.6",
+  "api_version": "0.1.7",
   "protocol": 2,
   "abi": 2,
   "entry": "plugin.wasm",

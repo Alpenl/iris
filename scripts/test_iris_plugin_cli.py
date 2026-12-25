@@ -204,6 +204,30 @@ class IrisPluginCliTests(unittest.TestCase):
             self.assertTrue((dev_stage / "assets/info.txt").is_file())
             self.assertEqual((dev_stage / "plugin.wasm").is_file(), template != "theme")
 
+    def test_dependencies_are_checked_by_both_packers(self):
+        pkg = _copy_package(EXAMPLES / "deep-cinema", self.root / "deep-cinema")
+        src = pkg / "plugin.json"
+        manifest = json.loads(src.read_text(encoding="utf-8"))
+        dep = dict(id="vendor.notes", github_spec="vendor/notes", feature="Save notes",
+                   min_version="0.2.0", contract=dict(id="notes.append", version=1))
+        manifest.update(dependencies=[dep], delivery_contracts=[dict(id="media.link", version=1)])
+        src.write_text(json.dumps(manifest), encoding="utf-8")
+        iris_plugin.validate_manifest(manifest)
+        self.assertEqual(_canonical(pkg).status, iris_plugin.VERIFIED)
+        for change in [dict(api_version="0.1.5"), dict(dependencies=[dict(dep, id=manifest["id"].upper())]),
+                       dict(dependencies=[dict(dep, github_spec="owner/repo#v1")]),
+                       dict(dependencies=[dict(dep, feature="a\ufeff")]),
+                       dict(dependencies=[dict(dep, min_version="10.02.3")]),
+                       dict(dependencies=[dict(dep, required=True)]),
+                       dict(dependencies=[dep, dict(dep, id=dep["id"].upper())]),
+                       dict(delivery_contracts=[dict(id="x", version=True)])]:
+            with self.subTest(change=change):
+                bad = dict(manifest, **change)
+                src.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    iris_plugin.validate_manifest(bad)
+                self.assertEqual(_canonical(pkg).status, iris_plugin.REJECTED)
+
     def test_manifest_fields_match_the_serialized_api_and_every_example(self):
         # Each of these deny_unknown_fields structs currently uses unrenamed public fields.
         api = SCRIPT_DIR.parent / "crates/iris-api/src"
@@ -227,6 +251,8 @@ class IrisPluginCliTests(unittest.TestCase):
             "dock_panels": ("panel.rs", "DockPanelSpec"),
             "component_slots": ("v2/manifest.rs", "ComponentSlotSpec"),
             "auto_rules": ("v2/manifest.rs", "AutoRuleSpec"),
+            "dependencies": ("v2/dependency.rs", "PluginDependency"),
+            "delivery_contracts": ("v2/dependency.rs", "DeliveryContract"),
         }
         self.assertEqual(iris_plugin.MANIFEST_FIELDS.keys(), types.keys())
         for section, (path, name) in types.items():

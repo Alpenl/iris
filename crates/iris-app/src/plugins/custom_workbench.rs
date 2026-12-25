@@ -1467,6 +1467,8 @@ mod tests {
             dock_panels: vec![],
             component_slots: Vec::new(),
             auto_rules: Vec::new(),
+            dependencies: vec![],
+            delivery_contracts: vec![],
         };
         let installed: Installed = serde_json::from_value(serde_json::json!({
             "plugin_id": "example.amber-dial",

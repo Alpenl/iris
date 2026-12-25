@@ -16,22 +16,22 @@ Iris 在 **设置 → 插件 → 发现** 内提供只读的社区插件与主�
    - 响应体硬上限 **`512 KiB`**（`MAX_REGISTRY_BYTES`），单次请求超时 `20s`。
 3. **严格有界 JSON 与文本净化校验**：
    - 通过 `iris_base::bounded_json::decode` 解析：拒绝超过 `512 KiB`、嵌套超深、重复 JSON 键或未知字段（`#[serde(deny_unknown_fields)]`）。
-   - `schema_version` 必须为 `1`，`entries` 最多 `256` 条（`MAX_REGISTRY_ENTRIES`）。
+   - `schema_version` 必须为 `2`，`entries` 最多 `256` 条（`MAX_REGISTRY_ENTRIES`）。
    - 每条记录的 `id` 必须通过 `iris_api::is_valid_id`，全目录唯一，且**严禁以 `iris.` 开头**（保留给官方内嵌插件）。
    - 每条记录的 `github_spec` 必须通过 `GithubPluginSpec::parse_for` 校验。
-   - 若提供 `api_version`，须为不超过 32 字节的合法 `major.minor.patch` 接口版本（`ApiVersion::parse`）。
+   - `api_version` 为必填项，须为不超过 32 字节的合法 `major.minor.patch` 接口版本（`ApiVersion::parse`）。
    - 所有可读文本字段（`id`、`name`、`name_en`、`summary`、`summary_en`、`author`、`tags`、`updated_at`、`min_iris_version`、`api_version`）拒绝 ASCII 控制字符及 Unicode 双向控制符（`\u{061C}`、`\u{200E}..=\u{200F}`、`\u{202A}..=\u{202E}`、`\u{2066}..=\u{2069}`）。
    - `homepage` 若提供，必须为无凭据的 `https://` URL。
 
 ---
 
-## 2. Schema 定义（`schema_version = 1`）
+## 2. Schema 定义（`schema_version = 2`）
 
 默认拉取地址：`https://raw.githubusercontent.com/iris-plugins/.github/main/registry.json`（完整可提交清单及接口契约见 [PLUGIN_API_0_0_1_MIGRATION.md](PLUGIN_API_0_0_1_MIGRATION.md)；仓库内 [examples/registry.json](../examples/registry.json) 保留已验收的目录快照，每个条目的 `api_version` 与实际发布包一致）。
 
 | 字段 | 类型 | 必填 | 约束 |
 |---|---|---|---|
-| `schema_version` | `u32` | 是 | 必须为 `1` |
+| `schema_version` | `u32` | 是 | 必须为 `2` |
 | `updated_at` | `string` | 否 | 建议 `YYYY-MM-DD`，最长 64 字节 |
 | `entries` | `RegistryEntry[]` | 是 | 最多 256 项 |
 
@@ -50,6 +50,7 @@ Iris 在 **设置 → 插件 → 发现** 内提供只读的社区插件与主�
 | `tags` | `string[]` | 否 | 最多 8 个，每个非空 ≤ 32B，自动去重 |
 | `homepage` | `string` | 否 | 仅允许无凭据 `https://` 链接，≤ 512B |
 | `min_iris_version` | `string` | 否 | 合法 SemVer（如 `"0.0.26"`）；宿主版本低于此值时禁止安装并提示升级 |
+| `dependencies` | `array` | 否 | 与安装包声明一致，最多 8 项，仅用于展示。详见[可选依赖](PLUGIN_DEPENDENCIES.md) |
 | `api_version` | `string` | 是（兼容性必填） | 合法 `major.minor.patch` 插件接口版本（例如 `"0.0.3"`，≤ 32B）；缺失或不兼容时禁止安装并提示升级插件或宿主 |
 | `permissions_hint` | `Capability[]` | 否 | 仅作浏览期预览提示；实际授权仍以 `.irisplugin` 内 `plugin.json` 与宿主审核弹窗为准 |
 
@@ -57,7 +58,7 @@ Iris 在 **设置 → 插件 → 发现** 内提供只读的社区插件与主�
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "updated_at": "2026-12-13",
   "entries": [
     {

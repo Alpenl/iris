@@ -68,6 +68,8 @@ def check_entry(entry, binary, host_version, directory):
         manifest = json.loads(package.read("plugin.json"))
     if manifest.get("api_version") != api_version:
         raise ValueError(f"{pid}: registry and archive API differ")
+    if manifest.get("dependencies", []) != entry.get("dependencies", []):
+        raise ValueError(f"{pid}: registry and archive dependencies differ")
     print(f"{pid} {release} API {api_version} -> {report['api_version']} OK", flush=True)
 
 
@@ -77,7 +79,7 @@ def main():
     parser.add_argument("version")
     args = parser.parse_args()
     registry = json.loads(fetch(REGISTRY, 512 << 10))
-    if registry.get("schema_version") != 1 or not isinstance(registry.get("entries"), list):
+    if type(registry.get("schema_version")) is not int or registry["schema_version"] != 2 or not isinstance(registry.get("entries"), list):
         raise ValueError("Invalid registry schema or entries")
     entries = registry["entries"]
     ids = set()
@@ -86,7 +88,7 @@ def main():
             raise ValueError("Invalid registry entry or missing id")
         ids.add(entry["id"])
     required = {e["id"] for e in json.loads(BASELINE.read_text(encoding="utf-8"))["entries"]}
-    if registry["schema_version"] != 1 or len(ids) != len(entries) or not required <= ids or not ids:
+    if len(ids) != len(entries) or not required <= ids or not ids:
         raise ValueError(f"Invalid registry or missing community plugins: {required - ids}")
     with tempfile.TemporaryDirectory() as tmp:
         for entry in entries:

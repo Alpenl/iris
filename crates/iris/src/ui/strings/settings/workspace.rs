@@ -38,6 +38,8 @@ pub(in crate::ui) fn plugins_summary(
 
 l10n! {
     pub(in crate::ui), {
+        dependency_title => ("可选功能", "Optional features");
+        dependency_view => ("查看插件", "View plugin");
         plugins_empty_title => ("还没有安装插件", "No plugins installed yet");
         plugins_empty_hint => ("在「发现」中浏览社区主题与数据源插件，或从 GitHub 仓库安装。", "Browse community themes and source plugins in Discover, or install from a GitHub repository.");
         browse_directory_btn => ("浏览社区目录 →", "Browse Directory →");
@@ -888,4 +890,58 @@ pub(in crate::ui) const fn media_trigger_choices(
         (Some(MediaKind::Audio), loc.pick("音频", "Audio")),
         (Some(MediaKind::Photo), loc.pick("照片", "Photo")),
     ]
+}
+
+pub(in crate::ui) fn plugin_dependency_label(
+    loc: UiLocale,
+    dep: &iris_api::v2::PluginDependency,
+) -> String {
+    let feature = dep.display_feature(loc == UiLocale::En);
+    let source = dep
+        .github_spec
+        .as_deref()
+        .unwrap_or(loc.pick("内置", "Built in"));
+    let optional = loc.pick("可选", "Optional");
+    format!(
+        "{optional} · {feature} · {} ≥ {} · {source}",
+        dep.id, dep.min_version
+    )
+}
+
+pub(in crate::ui) fn plugin_dependency_status(
+    loc: UiLocale,
+    state: iris_app::DependencyStatus,
+) -> &'static str {
+    use iris_app::DependencyStatus::*;
+    match state {
+        Missing => loc.pick("未安装", "Not installed"),
+        DifferentSource => loc.pick(
+            "来源不符，请核对仓库",
+            "Source mismatch. Check the repository",
+        ),
+        InvalidPackage => loc.pick(
+            "包损坏或接口不兼容，请更新插件或 Iris",
+            "Damaged or incompatible. Update the plugin or Iris",
+        ),
+        Outdated { pinned: true } => {
+            loc.pick("版本过低，请先解锁再更新", "Too old. Unpin before updating")
+        }
+        Outdated { pinned: false } => loc.pick("版本过低，请更新", "Too old. Update the plugin"),
+        Disabled => loc.pick("已停用，可在详情页启用", "Disabled. Enable in details"),
+        Suspended => loc.pick("已暂停，可在详情页重试", "Paused. Retry in details"),
+        UnsupportedContract => loc.pick(
+            "不支持所需约定，请等待作者更新",
+            "Unsupported contract. Await an author update",
+        ),
+        Available => loc.pick("可用", "Available"),
+    }
+}
+
+pub(in crate::ui) fn plugin_feature_impact(loc: UiLocale, name: &str, feature: &str) -> String {
+    match loc {
+        UiLocale::ZhHans => format!("停用或卸载后，{name} 的「{feature}」将不可用。"),
+        UiLocale::En => {
+            format!("Disabling or removing this plugin will turn off “{feature}” in {name}.")
+        }
+    }
 }

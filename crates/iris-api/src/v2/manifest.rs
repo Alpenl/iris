@@ -178,6 +178,11 @@ pub struct Manifest {
     /// Optional playback automation rules subject to host per-session ownership & manual takeover arbitration.
     #[serde(default)]
     pub auto_rules: Vec<AutoRuleSpec>,
+    /// Optional functionality only. A declaration grants no permissions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<super::PluginDependency>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivery_contracts: Vec<super::DeliveryContract>,
 }
 
 impl Manifest {
@@ -263,6 +268,15 @@ impl Manifest {
         {
             return Err("invalid plugin identity");
         }
+        super::PluginDependency::validate_all(
+            &self.id,
+            &self.dependencies,
+            self.api_version.as_deref(),
+        )?;
+        super::DeliveryContract::validate_receivers(
+            &self.delivery_contracts,
+            self.api_version.as_deref(),
+        )?;
         if self
             .entry
             .as_deref()
@@ -809,6 +823,30 @@ pub fn validate_url_pattern(pattern: &str) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::Manifest;
+
+    #[test]
+    fn optional_dependencies_and_receivers_require_their_api() {
+        let mut m = sample_manifest();
+        m.dependencies = serde_json::from_str(
+            r#"[{"id":"iris.guides","min_version":"0.1.0","feature":"Help"}]"#,
+        )
+        .unwrap();
+        m.api_version = Some("0.1.5".into());
+        assert!(m.validate().is_err());
+        m.api_version = Some("0.1.7".into());
+        assert!(m.validate().is_ok());
+        m.dependencies.clear();
+        m.delivery_contracts.push(super::super::DeliveryContract {
+            id: "notes.append".into(),
+            version: 1,
+        });
+        assert!(m.validate().is_ok());
+        m.api_version = None;
+        assert!(m.validate().is_err());
+        m.api_version = Some("0.1.7".into());
+        m.delivery_contracts.push(m.delivery_contracts[0].clone());
+        assert!(m.validate().is_err());
+    }
 
     fn sample_manifest() -> Manifest {
         serde_json::from_str(

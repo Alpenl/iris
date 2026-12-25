@@ -3,7 +3,7 @@
   "name": "并排阅读",
   "description": "播放媒体时，由用户在右侧选择已激活的内容插件。",
   "version": "0.1.0",
-  "api_version": "0.1.6",
+  "api_version": "0.1.7",
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",

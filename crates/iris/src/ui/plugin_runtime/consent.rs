@@ -427,6 +427,23 @@ fn render_package_review_body(
         .child(identity_card)
         .child(caps_box);
 
+    if !review.manifest.dependencies.is_empty() {
+        let mut optional = surface_card(6., t).child(consent_line(
+            loc.pick(
+                "可选功能需另装配套插件并单独审核",
+                "Optional features require separate installation and review",
+            )
+            .to_owned(),
+            t,
+        ));
+        for dep in &review.manifest.dependencies {
+            optional = optional.child(consent_muted_line(
+                crate::ui::strings::settings::workspace::plugin_dependency_label(loc, dep),
+                t,
+            ));
+        }
+        body = body.child(optional);
+    }
     let net_rules = network_lines(loc, &review.manifest.network);
     if !net_rules.is_empty() {
         let mut net_box = vstack(4.)

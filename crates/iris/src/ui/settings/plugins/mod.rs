@@ -721,3 +721,33 @@ pub(super) fn dev_reload_chip(
         })),
     )
 }
+
+/// Visible alongside both the list toggle and the disable / remove controls.
+fn dependency_warnings(m: &WindowShell, target: &PluginInfo, t: ThemeTokens) -> Vec<Div> {
+    let loc = m.ui_locale();
+    let mut lines = Vec::new();
+    for parent in m.plugins().list().iter().filter(|p| p.enabled) {
+        let Some(manifest) = parent
+            .binding
+            .as_ref()
+            .map(|b| b.manifest.as_ref())
+            .or(parent.manifest.as_deref())
+        else {
+            continue;
+        };
+        for dep in &manifest.dependencies {
+            if iris_app::dependency_status(dep, Some(target))
+                == iris_app::DependencyStatus::Available
+            {
+                lines.push(div().text_size(t.text_sm).text_color(t.text_dim).child(
+                    s_ws::plugin_feature_impact(
+                        loc,
+                        &manifest.name,
+                        dep.display_feature(loc == UiLocale::En),
+                    ),
+                ));
+            }
+        }
+    }
+    lines
+}

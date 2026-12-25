@@ -115,6 +115,8 @@ pub(super) fn render_plugin_detail(
         .w_full()
         .child(div().flex().child(back))
         .child(render_detail_header(model, m, &f, t, cx))
+        .children(super::dependency_warnings(m, info, t))
+        .when_some(optional_features(model, m, &f, t), |d, el| d.child(el))
         .when(f.fault_suspended, |d| {
             d.child(render_fault_suspended_banner(model, &f, diag_open, loc, t))
         })
@@ -1038,4 +1040,72 @@ fn render_removal(
             )
         })
         .into_any_element()
+}
+
+fn optional_features(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    f: &PluginFacts<'_>,
+    t: ThemeTokens,
+) -> Option<AnyElement> {
+    let deps = &f.manifest?.dependencies;
+    if deps.is_empty() {
+        return None;
+    }
+    let loc = m.ui_locale();
+    let mut rows = vstack(8.).w_full();
+    for (idx, dep) in deps.iter().enumerate() {
+        let target = m
+            .plugins()
+            .list()
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(&dep.id));
+        let status = iris_app::dependency_status(dep, target);
+        let mut description = s_ws::plugin_dependency_status(loc, status).to_owned();
+        if let Some(info) = target {
+            let facts = PluginFacts::new(m, info);
+            description.push_str(" · ");
+            description.push_str(facts.origin_label(loc));
+        }
+        let id = target.map(|p| p.id.clone());
+        let action = if id.is_some() {
+            s_ws::dependency_view(loc)
+        } else {
+            s_ws::plugins_view_label(loc, PluginsView::Discover)
+        };
+        rows = rows.child(
+            hbetween(6.)
+                .w_full()
+                .flex_wrap()
+                .child(
+                    vstack(3.)
+                        .flex_1()
+                        .min_w(px(MIN_COL_MD))
+                        .child(
+                            div()
+                                .text_size(t.text_sm)
+                                .text_color(t.text)
+                                .child(s_ws::plugin_dependency_label(loc, dep)),
+                        )
+                        .child(
+                            div()
+                                .text_size(t.text_sm)
+                                .text_color(t.text_dim)
+                                .child(description),
+                        ),
+                )
+                .child(
+                    chip_button(("plugin-feature", idx), action, false, t).on_click(
+                        model_listener(model, move |this, _, w, cx| {
+                            if let Some(id) = &id {
+                                this.open_plugin_detail(id, w, cx);
+                            } else {
+                                this.show_plugins_view(PluginsView::Discover, w, cx);
+                            }
+                        }),
+                    ),
+                ),
+        );
+    }
+    Some(detail_section(s_ws::dependency_title(loc), rows, t))
 }

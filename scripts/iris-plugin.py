@@ -34,8 +34,8 @@ ROOT = SCRIPT_DIR.parent
 
 PROTOCOL_VERSION = 2
 ABI_VERSION = 2
-PLUGIN_API_VERSION = "0.1.6"
-SDK_CRATE_VERSION = "0.6.0"
+PLUGIN_API_VERSION = "0.1.7"
+SDK_CRATE_VERSION = "0.7.0"
 MESSAGE_LIMIT = 64 * 1024
 WASM_LIMIT = 16 * 1024 * 1024
 EXPANDED_LIMIT = 64 * 1024 * 1024
@@ -131,7 +131,7 @@ MANIFEST_FIELDS = {
     "plugin": """id name version protocol abi api_version author description entry permissions network local_files
                  commands viewport_gestures sources source_provider theme url_patterns sensitive_keys subscribe_events
                  settings_command_id preset workbench locales subtitle_transfer component_slots dock_panels
-                 auto_rules""",
+                 auto_rules dependencies delivery_contracts""",
     "network": "net_public net_hosts public_ports tcp_targets",
     "host_rule": "host schemes ports",
     "commands": "id title subtitle shortcut_hint context_menu",
@@ -145,6 +145,8 @@ MANIFEST_FIELDS = {
     "dock_panels": "id title default_edge speech",
     "component_slots": "id slot_kind view title",
     "auto_rules": "id title description controls default_enabled",
+    "dependencies": "id github_spec min_version feature feature_en contract",
+    "delivery_contracts": "id version",
 }
 
 
@@ -268,12 +270,18 @@ def _validate_manifest_fields(manifest):
                                  (workbench, "auxiliary", "workbench.auxiliary"),
                                  (manifest, "dock_panels", "dock_panels"),
                                  (manifest, "component_slots", "component_slots"),
+                                 (manifest, "dependencies", "dependencies"),
+                                 (manifest, "delivery_contracts", "delivery_contracts"),
                                  (manifest, "auto_rules", "auto_rules")):
         values = parent.get(key, [])
         if not isinstance(values, list):
             raise ValueError(f"{key} must be a list")
         for value in values:
             _check_fields(value, section)
+            if key == "dependencies" and "contract" in value:
+                _check_fields(value["contract"], "delivery_contracts")
+    if (manifest.get("dependencies") or manifest.get("delivery_contracts")) and not compatible_api("0.1.7", manifest["api_version"]):
+        raise ValueError("dependencies and delivery_contracts require API 0.1.7")
 
 
 def _unique_object(pairs):
@@ -290,20 +298,20 @@ def _reject_json_constant(token: str):
 def _has_disallowed_single_line_char(text: str) -> bool:
     for ch in text:
         code = ord(ch)
-        if code < 0x20 or code == 0x7F or (0x80 <= code <= 0x9F) or (0x202A <= code <= 0x202E) or (0x2066 <= code <= 0x2069):
+        if code < 0x20 or code in (0x7F, 0x061C, 0x200E, 0x200F, 0xFEFF) or (0x80 <= code <= 0x9F) or (0x202A <= code <= 0x202E) or (0x2066 <= code <= 0x2069):
             return True
     return False
 
 
+def _strict_version(raw):
+    if not isinstance(raw, str) or len(raw) > 32 or not re.fullmatch(
+            r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", raw):
+        return None
+    parts = tuple(map(int, raw.split(".")))
+    return parts if max(parts) < 2**64 else None
+
 def compatible_api(required, host=PLUGIN_API_VERSION):
     """Mirror iris_api::check_api_compatibility for standalone, Rust-free packaging."""
-    def parse(raw):
-        if not isinstance(raw, str) or len(raw) > 32 or not re.fullmatch(
-                r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", raw):
-            return None
-        parts = tuple(map(int, raw.split(".")))
-        return parts if max(parts) < 2**64 else None
-
     def floor(api):
         major, minor, _ = api
         if major:
@@ -312,8 +320,48 @@ def compatible_api(required, host=PLUGIN_API_VERSION):
             return (0, 0, 3)
         return (0, minor, 0) if minor else api
 
-    plugin, current = parse(required), parse(host)
+    plugin, current = _strict_version(required), _strict_version(host)
     return bool(plugin and current and plugin <= current and floor(plugin) == floor(current))
+
+
+def _validate_dependencies(manifest):
+    deps, contracts = manifest.get("dependencies", []), manifest.get("delivery_contracts", [])
+    if len(deps) > 8 or len(contracts) > 8:
+        raise ValueError("at most eight dependencies and eight receiving contracts")
+
+    def contract_key(contract):
+        validate_plugin_id(contract.get("id"), allow_official=True)
+        if type(contract.get("version")) is not int or not 1 <= contract["version"] <= 65535:
+            raise ValueError("invalid contract version")
+        return contract["id"].lower(), contract["version"]
+
+    if len({contract_key(c) for c in contracts}) != len(contracts):
+        raise ValueError("duplicate delivery contract")
+    seen = {manifest["id"].lower()}
+    for dep in deps:
+        validate_plugin_id(dep.get("id"), allow_official=True)
+        pid = dep["id"].lower()
+        if pid in seen:
+            raise ValueError("duplicate or self dependency")
+        seen.add(pid)
+        if "contract" in dep:
+            contract_key(dep["contract"])
+        if _strict_version(dep.get("min_version")) is None:
+            raise ValueError("invalid dependency min_version")
+        for label in [dep.get("feature")] + ([dep["feature_en"]] if "feature_en" in dep else []):
+            if (not isinstance(label, str) or not label.strip() or len(label.encode()) > 120
+                    or _has_disallowed_single_line_char(label)):
+                raise ValueError("invalid dependency feature")
+        if pid.startswith("iris."):
+            if "github_spec" in dep:
+                raise ValueError("built-in dependencies must omit github_spec")
+        else:
+            source = dep.get("github_spec")
+            match = isinstance(source, str) and re.fullmatch(
+                r"([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100})", source)
+            if (not match or match[1].endswith("-") or "--" in match[1] or match[2] in (".", "..")
+                    or match[2].lower().endswith(".git")):
+                raise ValueError("dependency github_spec must be unpinned owner/repo")
 
 
 def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
@@ -343,6 +391,7 @@ def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
             "content" not in subscribed or "net_http" not in permissions):
         raise ValueError("upload_selection requires content and net_http")
     validate_plugin_id(manifest.get("id", ""), allow_official=allow_official)
+    _validate_dependencies(manifest)
     name = manifest.get("name")
     if not isinstance(name, str) or not name.strip() or len(name.encode("utf-8")) > 256:
         raise ValueError("manifest 'name' must be a non-empty string (<= 256 UTF-8 bytes)")

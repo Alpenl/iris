@@ -2,7 +2,7 @@
   "id": "example.skyline",
   "name": "Skyline",
   "version": "0.1.0",
-  "api_version": "0.1.6",
+  "api_version": "0.1.7",
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",
