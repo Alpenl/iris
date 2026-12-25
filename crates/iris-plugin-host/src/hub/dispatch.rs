@@ -1258,61 +1258,49 @@ impl Worker {
             Box::new(move || {
                 let result =
                     guarded(|| permit.prepare(&media.stream, &update.blobs, &ticket.cancel));
-                if !binding.is_live()
-                    || ticket.cancel.is_cancelled()
-                    || inbox.generation() != update.generation
-                {
-                    return;
-                }
-                let notice = match result {
-                    Ok(mut playback) => {
-                        playback.notice_lease = Some(memory);
-                        playback.details = media.details.map(Box::new);
-                        playback.default_start = media.default_start;
-                        playback.playlist_index = media.playlist_index;
-                        playback.chapters = media
-                            .chapters
-                            .iter()
-                            .map(|c| iris_core::player::Chapter {
-                                time: c.start_ms.0 as f64 / 1000.,
-                                title: c.title.clone(),
-                            })
-                            .collect();
-                        let timeline = if media.start_position_secs.is_some()
-                            || !media.chapters.is_empty()
-                            || !media.heat.is_empty()
-                            || !media.skip.is_empty()
-                        {
-                            Some(Box::new(super::ResolvedTimelineMeta {
-                                start_position_secs: media.start_position_secs,
-                                chapters: media.chapters,
-                                heat: media.heat,
-                                skip: media.skip,
-                            }))
-                        } else {
-                            None
-                        };
-                        Notice::Playback {
-                            binding,
-                            generation: update.generation,
-                            ticket,
-                            playback,
-                            playlist: media.playlist,
-                            timeline,
-                        }
+                let notice = result.map(|mut playback| {
+                    playback.notice_lease = Some(memory);
+                    playback.details = media.details.map(Box::new);
+                    playback.default_start = media.default_start;
+                    playback.playlist_index = media.playlist_index;
+                    playback.chapters = media
+                        .chapters
+                        .iter()
+                        .map(|c| iris_core::player::Chapter {
+                            time: c.start_ms.0 as f64 / 1000.,
+                            title: c.title.clone(),
+                        })
+                        .collect();
+                    let timeline = if media.start_position_secs.is_some()
+                        || !media.chapters.is_empty()
+                        || !media.heat.is_empty()
+                        || !media.skip.is_empty()
+                    {
+                        Some(Box::new(super::ResolvedTimelineMeta {
+                            start_position_secs: media.start_position_secs,
+                            chapters: media.chapters,
+                            heat: media.heat,
+                            skip: media.skip,
+                        }))
+                    } else {
+                        None
+                    };
+                    Notice::Playback {
+                        binding: binding.clone(),
+                        generation: update.generation,
+                        ticket: ticket.clone(),
+                        playback,
+                        playlist: media.playlist,
+                        timeline,
                     }
-                    Err(code) => Notice::Error {
-                        plugin: Some(binding.installed.plugin_id.clone()),
-                        request: Some(request),
-                        code,
-                        message: None,
-                    },
-                };
-                let id = binding_id(&notice);
-                if inbox.push(notice) == Err(ErrorCode::Backpressure)
-                    && let Some(id) = id
+                });
+                if inbox.finish_playback(&binding, update.generation, &ticket, notice)
+                    == Err(ErrorCode::Backpressure)
                 {
-                    inbox.lock().faults.insert(id, ErrorCode::Backpressure);
+                    inbox
+                        .lock()
+                        .faults
+                        .insert(binding.installed.plugin_id.clone(), ErrorCode::Backpressure);
                     if let Some(shared) = shared.upgrade() {
                         shared.signal();
                     }
@@ -1496,14 +1484,6 @@ impl Worker {
                 },
             );
         }
-    }
-}
-
-fn binding_id(notice: &Notice) -> Option<String> {
-    match notice {
-        Notice::Playback { binding, .. } => Some(binding.installed.plugin_id.clone()),
-        Notice::Error { plugin, .. } => plugin.clone(),
-        _ => None,
     }
 }
 

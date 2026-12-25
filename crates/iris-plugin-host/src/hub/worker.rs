@@ -2148,6 +2148,69 @@ mod state_machine_tests {
     }
 
     #[test]
+    fn playback_failure_and_plugin_cleanup_finish_each_preparing_ticket_only_once() {
+        let mut rig = HubRig::new("playback-completion");
+        let generation = Generation::default();
+        let inbox = rig.open_window(Id(1), generation);
+        let plugin = "vendor.source";
+        let record = rig.install_plugin(plugin, Some(&minimal_wasm()), &[Capability::MediaSource]);
+        let control = rig.load_control_sync(&record);
+        let binding = rig.make_binding(&control);
+        let owner = &record.installation_id;
+        let handles = rig.resources.ledger.used(Some(owner), Resource::Handle);
+        let prepare = || {
+            let media = serde_json::from_value(serde_json::json!({
+                "stream":{"source":{"mode":"direct_http","primary":{"url":"https://example.org/audio"}}}
+            })).unwrap();
+            let mut state = inbox.lock();
+            let request = state
+                .requests
+                .issue(
+                    owner,
+                    generation.context,
+                    crate::requests::RequestTarget::Url {
+                        url: "https://example.org/audio".into(),
+                    },
+                )
+                .unwrap()
+                .id;
+            state
+                .requests
+                .take_playback(owner, request, generation.context, &media)
+                .unwrap()
+        };
+        let failed = prepare();
+        let cancelled = prepare();
+        let disabled = prepare();
+        let finish =
+            |ticket| inbox.finish_playback(&binding, generation, ticket, Err(ErrorCode::IoError));
+
+        // The UI can drain an error before the worker drops its last Arc.
+        finish(&failed).unwrap();
+        assert!(matches!(inbox.lock().notices.pop_front(),
+            Some(Notice::Error { request: Some(id), code: ErrorCode::IoError, .. }) if id == failed.id));
+        assert!(
+            inbox
+                .lock()
+                .requests
+                .cancel_request(owner, cancelled.id)
+                .unwrap()
+        );
+        finish(&cancelled).unwrap();
+        rig.worker
+            .fail_plugin_requests(plugin, owner, ErrorCode::Cancelled);
+        finish(&disabled).unwrap();
+        assert!(matches!(inbox.lock().notices.pop_front(),
+            Some(Notice::Error { request: Some(id), code: ErrorCode::Cancelled, .. }) if id == disabled.id));
+        assert!(inbox.lock().notices.is_empty());
+        drop((failed, cancelled, disabled));
+        assert_eq!(
+            rig.resources.ledger.used(Some(owner), Resource::Handle),
+            handles
+        );
+    }
+
+    #[test]
     fn uninstall_finishes_pending_and_unread_source_requests_in_a_sibling_window() {
         let mut rig = HubRig::new("uninstall-requests");
         let generation = Generation::default();
