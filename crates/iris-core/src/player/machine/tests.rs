@@ -178,7 +178,11 @@ fn photo_load_waits_for_its_own_restart_before_reading_backend_properties() {
     assert!(ops.contains(&MpvOp::LogLoaded));
     assert_eq!(
         machine.take_deferred_refresh_ops(),
-        [MpvOp::RefreshTracks, MpvOp::RefreshChapters]
+        [
+            MpvOp::RefreshTracks,
+            MpvOp::RefreshChapters,
+            MpvOp::RefreshTags
+        ]
     );
     assert!(deliver(&mut machine, Some(5), SessionEvent::PlaybackRestart).is_none());
     assert!(machine.take_deferred_refresh_ops().is_empty());
@@ -225,7 +229,11 @@ fn reduce_update_fences_scoped_properties_and_effects_but_keeps_session_events()
     assert!(deliver(&mut machine, Some(5), SessionEvent::Loaded).is_some());
     assert_eq!(
         machine.take_deferred_refresh_ops(),
-        [MpvOp::RefreshTracks, MpvOp::RefreshChapters]
+        [
+            MpvOp::RefreshTracks,
+            MpvOp::RefreshChapters,
+            MpvOp::RefreshTags
+        ]
     );
     assert!(deliver(&mut machine, Some(5), SessionEvent::Position(8.)).is_some());
     for stale in [
@@ -623,7 +631,14 @@ fn ab_loop_failure_snapshot_and_event_batch_coalescing_preserve_invariants() {
 
     // Refresh ops clear dirty flags atomically.
     let refresh = machine.take_deferred_refresh_ops();
-    assert_eq!(refresh, vec![MpvOp::RefreshTracks, MpvOp::RefreshChapters]);
+    assert_eq!(
+        refresh,
+        vec![
+            MpvOp::RefreshTracks,
+            MpvOp::RefreshChapters,
+            MpvOp::RefreshTags
+        ]
+    );
     assert!(machine.take_deferred_refresh_ops().is_empty());
 
     // Error event directly transitions PlayerMachine into Failed and emits LogError.
@@ -1405,7 +1420,7 @@ fn scoped_pending_chapters_promote_on_loaded_enforce_cap_and_survive_opening_err
     assert!(ops.contains(&MpvOp::InstallTimelineOwner("inst-a".into())));
     // Initial deferred refresh skips RefreshChapters so native chapter-list cannot clobber them.
     let refresh = machine.take_deferred_refresh_ops();
-    assert_eq!(refresh, vec![MpvOp::RefreshTracks]);
+    assert_eq!(refresh, vec![MpvOp::RefreshTracks, MpvOp::RefreshTags]);
 
     // Opening-state Error preserves pending_chapters inside FailedEnhancements.timeline.
     machine.begin_load(
