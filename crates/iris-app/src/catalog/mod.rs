@@ -51,7 +51,7 @@ pub use playlist::{
 };
 pub use sync::{
     CompletedFavoriteScan, FavoriteScanJob, LocalRefreshOutcome, LocalRefreshTicket,
-    fav_uri_to_catalog_item,
+    TrashedPhotoOutcome, fav_uri_to_catalog_item,
 };
 pub use taken::{CaptureSortJob, CompletedCaptureSort};
 

@@ -115,6 +115,53 @@ impl WindowShell {
             self.chrome.presenter_origin_display,
         );
         self.overlays.close_menus();
+        self.chrome.display_move_task = None;
+        let wid = self.window_id;
+        let target_num = display_index + 1;
+
+        if !window.is_fullscreen() {
+            // Enter fullscreen directly onto `display_id` without moving the windowed HWND
+            // off its origin monitor first. That preserves the exact pre-fullscreen restore
+            // display, bounds, DPI, and maximized flag across `F12 -> Esc`, `F12 -> F11 -> Esc`,
+            // `F11 -> F12 -> Esc`, and maximized throws (#324).
+            if !platform::enter_fullscreen_on_display(
+                window,
+                display_id,
+                self.always_on_top_target(),
+            ) {
+                let loc = self.ui_locale();
+                self.show_toast(
+                    loc.pick(
+                        "无法移动到目标显示器",
+                        "Could not move to the requested display",
+                    ),
+                    cx,
+                );
+                return;
+            }
+            self.chrome.geometry.prepare_manual_fullscreen_toggle(false);
+            self.record_windowed_display(window, cx);
+            platform::sync_window_aspect_lock(window, None);
+            match presenter_plan {
+                super::presenter_control::PresenterThrowPlan::OpenControl {
+                    return_display,
+                    ..
+                } => {
+                    self.chrome.presenter_origin_display = return_display;
+                    self.chrome.presenter_target_display_num = Some(target_num);
+                    // `on_presenter_fullscreen_changed` opens the Presenter Control Window
+                    // once fullscreen finishes settling on the audience screen.
+                }
+                super::presenter_control::PresenterThrowPlan::CloseControl => {
+                    self.chrome.presenter_origin_display = None;
+                    self.chrome.presenter_target_display_num = None;
+                    cx.defer(move |cx| WindowManager::close_presenter_control(wid, cx));
+                }
+            }
+            self.notify_ui(cx);
+            return;
+        }
+
         let Some(apply_move) = platform::prepare_move_window_to_display(
             window,
             display_id,
@@ -149,8 +196,6 @@ impl WindowShell {
                         );
                         return;
                     }
-                    let wid = this.window_id;
-                    let target_num = display_index + 1;
                     match presenter_plan {
                         super::presenter_control::PresenterThrowPlan::OpenControl {
                             control_display,
@@ -158,44 +203,28 @@ impl WindowShell {
                         } => {
                             this.chrome.presenter_origin_display = return_display;
                             this.chrome.presenter_target_display_num = Some(target_num);
-                            if !window.is_fullscreen() {
-                                this.chrome.geometry.prepare_manual_fullscreen_toggle(false);
-                                this.record_windowed_display(window, cx);
-                                platform::sync_window_aspect_lock(window, None);
-                                platform::toggle_fullscreen(window, this.always_on_top_target());
-                                // `on_presenter_fullscreen_changed` opens the Presenter Control
-                                // Window once fullscreen finishes settling on the audience screen.
-                            } else {
-                                // Moving a fullscreen window across displays leaves the pointer on
-                                // the previous monitor; reconcile hover chrome and open/refocus
-                                // the Presenter Control Window on the operator monitor.
-                                this.reconcile_pointer_inside_window(window, cx);
-                                this.sync_window_and_viewport(window, cx);
-                                cx.defer(move |cx| {
-                                    WindowManager::open_presenter_control(
-                                        wid,
-                                        control_display,
-                                        target_num,
-                                        cx,
-                                    );
-                                });
-                            }
+                            // Moving a fullscreen window across displays leaves the pointer on
+                            // the previous monitor; reconcile hover chrome and open/refocus
+                            // the Presenter Control Window on the operator monitor.
+                            this.reconcile_pointer_inside_window(window, cx);
+                            this.sync_window_and_viewport(window, cx);
+                            cx.defer(move |cx| {
+                                WindowManager::open_presenter_control(
+                                    wid,
+                                    control_display,
+                                    target_num,
+                                    cx,
+                                );
+                            });
                         }
                         super::presenter_control::PresenterThrowPlan::CloseControl => {
                             this.chrome.presenter_origin_display = None;
                             this.chrome.presenter_target_display_num = None;
                             cx.defer(move |cx| WindowManager::close_presenter_control(wid, cx));
-                            if !window.is_fullscreen() {
-                                this.chrome.geometry.prepare_manual_fullscreen_toggle(false);
-                                this.record_windowed_display(window, cx);
-                                platform::sync_window_aspect_lock(window, None);
-                                platform::toggle_fullscreen(window, this.always_on_top_target());
-                            } else {
-                                // The console that sent this may be closing; keep the keyboard here.
-                                window.activate_window();
-                                this.reconcile_pointer_inside_window(window, cx);
-                                this.sync_window_and_viewport(window, cx);
-                            }
+                            // The console that sent this may be closing; keep the keyboard here.
+                            window.activate_window();
+                            this.reconcile_pointer_inside_window(window, cx);
+                            this.sync_window_and_viewport(window, cx);
                         }
                     }
                     this.notify_ui(cx);
@@ -226,11 +255,19 @@ impl WindowShell {
         }
         let return_display = self.chrome.presenter_origin_display.take();
         self.chrome.presenter_target_display_num = None;
-        cx.defer(move |cx| WindowManager::close_presenter_control(wid, cx));
+        let window_handle = self.window_handle;
         let Some(return_display) = return_display else {
+            cx.defer(move |cx| WindowManager::close_presenter_control(wid, cx));
             return false;
         };
         if window.display(cx).map(|d| d.id()) == Some(return_display) {
+            cx.defer(move |cx| {
+                WindowManager::close_presenter_control(wid, cx);
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    cx.activate(true);
+                });
+            });
             return false;
         }
         let Some(apply_move) = platform::prepare_move_window_to_display(
@@ -238,9 +275,16 @@ impl WindowShell {
             return_display,
             self.always_on_top_target(),
         ) else {
+            cx.defer(move |cx| {
+                WindowManager::close_presenter_control(wid, cx);
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    cx.activate(true);
+                });
+            });
             return false;
         };
-        let window_handle = self.window_handle;
+        cx.defer(move |cx| WindowManager::close_presenter_control(wid, cx));
         let task = cx.spawn(async move |this, cx| {
             let moved = apply_move();
             let _ = window_handle.update(cx, |_, window, app| {

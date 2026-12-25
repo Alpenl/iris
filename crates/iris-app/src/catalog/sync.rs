@@ -101,6 +101,18 @@ pub struct LocalRefreshTicket {
     pub is_archive: bool,
 }
 
+/// Result of removing a trashed local photo from the active catalog, queue, and play source.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrashedPhotoOutcome {
+    /// Adjacent photo URI to display next (the next item, or the previous item when the
+    /// trashed photo was last), or `None` if no photos remain or the viewer already moved on.
+    pub next_photo: Option<MediaUri>,
+    /// True when the active `PlayQueue` was modified and must be persisted & broadcast.
+    pub queue_changed: bool,
+    /// True when local directory, favorites cache, or play source entries changed.
+    pub catalog_changed: bool,
+}
+
 impl LocalRefreshTicket {
     pub fn run_scan(&self) -> LocalRefreshOutcome {
         if self.is_archive {
@@ -1298,6 +1310,200 @@ impl CatalogController {
             return Some(current);
         }
         self.uri_slots().get(uri)?.photo_index
+    }
+
+    /// Computes the adjacent photo URI to display after `uri` is moved to Trash:
+    /// prefers the next photo in viewing order, falls back to the previous photo if `uri`
+    /// was the last item (never wrapping), and returns `None` when no remaining photos exist.
+    fn next_photo_after_trash(&self, uri: &MediaUri) -> Option<MediaUri> {
+        if self.is_queue_active(Some(uri)) {
+            let mut ordered: Vec<MediaUri> = Vec::new();
+            let items = self.queue.items();
+            let push_if_matching =
+                |item: &iris_core::catalog::QueueItem, out: &mut Vec<MediaUri>| {
+                    if item.kind == Kind::Photo && self.photo_filter.matches(&item.uri, &self.store)
+                    {
+                        out.push(item.uri.clone());
+                    }
+                };
+            if let Some(order) = self.queue.shuffle_order() {
+                for &ix in order.iter() {
+                    if let Some(item) = items.get(ix) {
+                        push_if_matching(item, &mut ordered);
+                    }
+                }
+            } else {
+                for item in items {
+                    push_if_matching(item, &mut ordered);
+                }
+            }
+            let pos = ordered.iter().position(|u| u == uri)?;
+            return if pos + 1 < ordered.len() {
+                Some(ordered[pos + 1].clone())
+            } else if pos > 0 {
+                Some(ordered[pos - 1].clone())
+            } else {
+                None
+            };
+        }
+
+        let photos = &self.cache.photo_uris;
+        if let Some(pos) = self.photo_index(uri) {
+            return if pos + 1 < photos.len() {
+                Some(photos[pos + 1].clone())
+            } else if pos > 0 {
+                Some(photos[pos - 1].clone())
+            } else {
+                None
+            };
+        }
+
+        // Photo was excluded by an active photo filter (e.g. hide_rejected): pick the first
+        // surviving photo after its original sorted slot, else the last surviving photo before it.
+        if self.photo_filter.active() && !photos.is_empty() {
+            let source = if self.filter == MediaFilter::FavoritesOnly {
+                self.favorite_items.as_slice()
+            } else {
+                self.cache.sorted_source_items.as_slice()
+            };
+            if let Some(anchor) = source.iter().position(|item| &item.uri == uri) {
+                let slots = self.uri_slots();
+                let next_ix = ((anchor + 1)..source.len())
+                    .find_map(|i| slots.get(&source[i].uri)?.photo_index)
+                    .or_else(|| {
+                        (0..anchor)
+                            .rev()
+                            .find_map(|i| slots.get(&source[i].uri)?.photo_index)
+                    });
+                return next_ix.and_then(|ix| photos.get(ix).cloned());
+            }
+        }
+
+        if let Some((_, items, Some(pos))) = self.play_source_view(Some(uri)) {
+            let photo_uri = |item: &CatalogItem| {
+                (item.media_kind() == Some(Kind::Photo)).then(|| item.uri.clone())
+            };
+            return ((pos + 1)..items.len())
+                .find_map(|i| photo_uri(&items[i]))
+                .or_else(|| (0..pos).rev().find_map(|i| photo_uri(&items[i])));
+        }
+        None
+    }
+
+    /// Removes a local photo that was already moved to the OS Recycle Bin / Trash from the
+    /// active directory listing, queue, favorites view cache, and captured play source, then
+    /// rebuilds rows and returns the next photo to display (if `still_viewing`).
+    pub fn remove_trashed_local_photo(
+        &mut self,
+        path: &Path,
+        plugins: &PluginController,
+        current_uri: Option<&MediaUri>,
+        current_local: Option<&Path>,
+        still_viewing: bool,
+    ) -> TrashedPhotoOutcome {
+        let uri = MediaUri::from(path);
+        let canonical_path = uri.as_local_path().unwrap_or(path);
+        let next_photo = if still_viewing {
+            self.next_photo_after_trash(&uri)
+        } else {
+            None
+        };
+
+        let queue_changed = self.remove_queue_uri(&uri);
+        if let Some(pos) = self.queue_played.iter().position(|q| q.item.uri == uri) {
+            self.queue_played.remove(pos);
+            if let Some(ret) = self.queue_return.as_mut()
+                && pos < ret.played_base
+            {
+                ret.played_base = ret.played_base.saturating_sub(1);
+            }
+        }
+        if let Some(ret) = self.queue_return.as_mut()
+            && ret.removed.as_ref().is_some_and(|r| r.item.uri == uri)
+        {
+            ret.removed = None;
+        }
+        if self
+            .queue_return
+            .as_ref()
+            .is_some_and(|ret| ret.anchor == uri)
+        {
+            self.queue_return = None;
+        }
+        if self
+            .selected_source
+            .as_ref()
+            .is_some_and(|sel| sel.uri == uri)
+        {
+            self.selected_source = None;
+        }
+
+        let mut catalog_changed = false;
+        if self
+            .local_dir
+            .entries
+            .iter()
+            .any(|e| e.path == canonical_path || e.path == path)
+        {
+            let dir = Arc::make_mut(&mut self.local_dir);
+            dir.entries
+                .retain(|e| e.path != canonical_path && e.path != path);
+            self.cache.local_source_rev = self.cache.local_source_rev.wrapping_add(1);
+            self.jobs.capture_sort.reset();
+            self.cache.built_rows_key = None;
+            catalog_changed = true;
+        }
+
+        if self.favorite_items.iter().any(|item| item.uri == uri) {
+            self.favorite_items.retain(|item| item.uri != uri);
+            if self.filter == MediaFilter::FavoritesOnly {
+                self.cache.built_rows_key = None;
+            }
+            catalog_changed = true;
+        }
+
+        if let Some(src) = self.play_source.as_mut()
+            && src.slice().iter().any(|item| item.uri == uri)
+        {
+            let filtered: Vec<CatalogItem> = src
+                .slice()
+                .iter()
+                .filter(|item| item.uri != uri)
+                .cloned()
+                .collect();
+            self.play_source_revision = self.play_source_revision.wrapping_add(1);
+            if filtered.is_empty() {
+                self.play_source = None;
+            } else {
+                let mut positions = HashMap::with_capacity(filtered.len());
+                for (pos, item) in filtered.iter().enumerate() {
+                    positions.entry(item.row_uri().clone()).or_insert(pos);
+                }
+                src.items = Arc::new(filtered);
+                src.offset = 0;
+                src.positions = positions;
+                src.shuffle.clear();
+            }
+            catalog_changed = true;
+        }
+
+        let (anchor_uri_owned, anchor_local): (Option<MediaUri>, Option<PathBuf>) = if still_viewing
+        {
+            let local = next_photo
+                .as_ref()
+                .and_then(MediaUri::as_local_path)
+                .map(Path::to_path_buf);
+            (next_photo.clone(), local)
+        } else {
+            (current_uri.cloned(), current_local.map(Path::to_path_buf))
+        };
+        self.rebuild_rows(plugins, anchor_uri_owned.as_ref(), anchor_local.as_deref());
+
+        TrashedPhotoOutcome {
+            next_photo,
+            queue_changed,
+            catalog_changed,
+        }
     }
 
     /// A photo-only step never consumes a pending queue insertion or changes the user's filter.

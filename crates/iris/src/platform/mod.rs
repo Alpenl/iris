@@ -6,11 +6,13 @@ mod photo;
 pub(crate) mod photo_transfer;
 mod preview;
 pub(crate) mod thumbnails;
+mod trash;
 pub(crate) use photo::{
     Charge as PhotoCharge, PhotoAllocError, PhotoPixels, decode_photo, decode_photo_bytes,
     forecast_bytes as photo_forecast_bytes, photo_from_rgba, try_photo_from_rgba,
 };
 pub(crate) use preview::{PreviewInfo, decode_preview};
+pub(crate) use trash::{TrashError, capture_and_trash_local_photo};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
@@ -54,6 +56,25 @@ pub(crate) fn prepare_move_window_to_display(
     {
         let _ = (window, display_id, always_on_top);
         None
+    }
+}
+
+/// Enters fullscreen directly on `display_id` while keeping the pre-fullscreen restore bounds,
+/// display, and maximized flag anchored on the window's original monitor. Windows uses this for
+/// display-targeted fullscreen controls (`F11`/`F12`); other platforms return `false`.
+pub(crate) fn enter_fullscreen_on_display(
+    window: &gpui::Window,
+    display_id: gpui::DisplayId,
+    always_on_top: bool,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::enter_fullscreen_on_display(window, display_id, always_on_top)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, display_id, always_on_top);
+        false
     }
 }
 

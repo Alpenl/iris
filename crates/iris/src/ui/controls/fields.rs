@@ -175,6 +175,30 @@ pub(super) fn render_variant_selector(
     Some(anchor_wrap(slot, btn))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StepButtonMode {
+    Photo,
+    Media,
+}
+
+/// Selects whether the bottom dock prev/next buttons step photo-only (`photo_prev`/`photo_next`)
+/// or step across all items in the active playback list/queue (`open_prev`/`open_next`).
+///
+/// An unfiltered active manual queue (`is_queue_active`) drives mixed-media playback (`5 / 6`),
+/// so dock prev/next align with `PageUp`/`PageDown` instead of greying out on a lone photo (#347).
+/// Directory photo browsing and active photo culling filters stay photo-only.
+pub(super) const fn step_button_mode(
+    kind: Option<Kind>,
+    queue_active: bool,
+    photo_filter_active: bool,
+) -> StepButtonMode {
+    if matches!(kind, Some(Kind::Photo)) && (!queue_active || photo_filter_active) {
+        StepButtonMode::Photo
+    } else {
+        StepButtonMode::Media
+    }
+}
+
 pub(super) fn step_button(
     model: &Entity<WindowShell>,
     id: &'static str,
@@ -184,7 +208,12 @@ pub(super) fn step_button(
 ) -> impl IntoElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let photo = m.playback_view().kind() == Some(Kind::Photo);
+    let mode = step_button_mode(
+        m.playback_view().kind(),
+        m.app.photo_queue_active(),
+        m.catalog().photo_filter().active(),
+    );
+    let photo = mode == StepButtonMode::Photo;
     let (glyph, label, action) = match (photo, delta < 0) {
         (true, true) => (
             Icon::Prev,
@@ -197,10 +226,17 @@ pub(super) fn step_button(
     };
     let can_step = move |this: &WindowShell| {
         let kind = this.playback_view().kind();
-        if photo {
-            kind == Some(Kind::Photo) && this.can_step_photo(delta)
-        } else {
-            matches!(kind, Some(Kind::Audio | Kind::Video)) && this.app.can_step_media(delta)
+        let current_mode = step_button_mode(
+            kind,
+            this.app.photo_queue_active(),
+            this.catalog().photo_filter().active(),
+        );
+        if current_mode != mode {
+            return false;
+        }
+        match current_mode {
+            StepButtonMode::Photo => kind == Some(Kind::Photo) && this.can_step_photo(delta),
+            StepButtonMode::Media => kind.is_some() && this.app.can_step_media(delta),
         }
     };
     let available = can_step(m);

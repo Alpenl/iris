@@ -683,19 +683,34 @@ impl WindowShell {
                 this.plugin_ui.window_hidden = !visibility.is_visible();
                 this.sync_view_timer(cx);
                 if visibility.is_visible() {
+                    this.chrome.last_cursor_activity = Instant::now();
+                    if this.cursor_auto_hide_eligible() {
+                        this.arm_chrome_hide(cx);
+                    }
                     this.notify_ui(cx);
+                } else {
+                    this.sync_cursor_hidden(false);
+                    this.chrome.cursor_visible = true;
+                    this.chrome.cancel_chrome_hide();
                 }
             }),
             cx.observe_window_bounds(window, |this, window, cx| {
-                if !window.is_fullscreen() || !window.is_window_active() {
-                    this.sync_cursor_hidden(false);
-                }
+                let was_hidden = !std::mem::replace(&mut this.chrome.cursor_visible, true);
+                this.sync_cursor_hidden(false);
+                this.chrome.last_cursor_activity = Instant::now();
                 this.sync_window_and_viewport(window, cx);
+                if was_hidden {
+                    this.notify_ui(cx);
+                }
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     let wid = this.window_id;
                     cx.defer(move |cx| WindowManager::on_window_activated(wid, cx));
+                    this.chrome.last_cursor_activity = Instant::now();
+                    if this.cursor_auto_hide_eligible() {
+                        this.arm_chrome_hide(cx);
+                    }
                 } else {
                     // A deactivated/minimized window may not receive a final mouse-exit or
                     // MouseUp event, and may skip `Render`. Release global cursor hiding and
@@ -777,6 +792,7 @@ impl WindowShell {
                 }
                 if this
                     .update(cx, |this, cx| {
+                        let was_cursor_eligible = this.cursor_auto_hide_eligible();
                         let wb_before = this.app.active_custom_workbench().is_some().then(|| {
                             let view = this.playback_view();
                             (
@@ -785,6 +801,7 @@ impl WindowShell {
                             )
                         });
                         this.on_events(batch, cx);
+                        this.reconcile_cursor_auto_hide(was_cursor_eligible, cx);
                         if let Some((position, prev_sub)) = wb_before
                             && this.app.active_custom_workbench().is_some()
                         {
@@ -957,6 +974,11 @@ impl WindowShell {
         let hovering = matches!(event, platform::UrlDropEvent::Hover(true));
         if self.url_drop_hover != hovering {
             self.url_drop_hover = hovering;
+            if hovering {
+                self.restore_cursor_immediately(cx);
+            } else {
+                self.wake_cursor(cx);
+            }
             self.notify_ui(cx);
         }
         if let platform::UrlDropEvent::Drop(url) = event
@@ -1422,6 +1444,12 @@ impl WindowShell {
             rect_h
         };
         self.app.playback_mut().set_subtitle_inset(inset, height);
+        if !self.cursor_auto_hide_eligible() {
+            self.restore_cursor_immediately(cx);
+        } else if self.chrome.cursor_visible && !self.chrome.is_hide_armed() {
+            self.chrome.last_cursor_activity = Instant::now();
+            self.arm_chrome_hide(cx);
+        }
     }
 
     #[inline]
@@ -1571,6 +1599,9 @@ impl WindowShell {
         }
         self.reconcile_input_focus(window, cx);
         self.sync_viewport_effects(cx);
+        if !self.chrome.cursor_visible && !self.should_hide_os_cursor(window, cx) {
+            self.restore_cursor_immediately(cx);
+        }
     }
 
     /// Captures final window geometry/mode, runs graceful
@@ -2184,12 +2215,6 @@ impl Render for IrisWindow {
 
         let resizing = m.panels.resize_cursor();
         let top_overlay = m.top_overlay_layer();
-        let hide_cursor = fullscreen
-            && window.is_window_active()
-            && !m.cursor_shown()
-            && top_overlay.is_none()
-            && platform::is_cursor_inside_window(window);
-        let cursor_needs_sync = hide_cursor != m.cursor_hidden;
         let flow_docked_kind = m.flow_docked_dock_kind();
         let flow_docked_h = m.effective_dock_height(t);
         let popover = m.overlays.popover;
@@ -2209,15 +2234,37 @@ impl Render for IrisWindow {
 
         let palette_open = m.overlays.palette_open;
         let custom_workbench_active = m.app.active_custom_workbench().is_some();
+        let page_open = m.page_open();
+        let panel_frames = (!custom_workbench_active && !page_open)
+            .then(|| panels::frames(&self.model, window, cx));
+        let panel_confirmation = panels::documents::confirmation(&self.model, cx);
+        m.chrome.floating_panel_overlay_mounted.set(
+            panel_frames
+                .as_ref()
+                .is_some_and(|frames| !frames.floating.is_empty()),
+        );
+        m.chrome
+            .panel_confirmation_mounted
+            .set(panel_confirmation.is_some());
 
-        if cursor_needs_sync {
-            self.model
-                .update(cx, |shell, _| shell.sync_cursor_hidden(hide_cursor));
+        let hide_cursor = m.should_hide_os_cursor(window, cx);
+        let cursor_needs_sync = hide_cursor != m.cursor_hidden;
+        let cursor_needs_restore = !hide_cursor && !m.chrome.cursor_visible;
+
+        if cursor_needs_sync || cursor_needs_restore {
+            self.model.update(cx, |shell, _| {
+                shell.sync_cursor_hidden(hide_cursor);
+                if cursor_needs_restore {
+                    shell.chrome.cursor_visible = true;
+                    shell.chrome.last_cursor_activity = Instant::now();
+                }
+            });
         }
         // Hover chrome and capture drags belong to the window. A workbench
         // can have no viewport at all, or hide it while browsing a catalog.
-        let on_down = model_listener(&self.model, |this, _: &gpui::MouseDownEvent, _, _| {
+        let on_down = model_listener(&self.model, |this, _: &gpui::MouseDownEvent, _, cx| {
             this.cancel_edge_hover_dwell();
+            this.wake_cursor(cx);
         });
         let on_move = model_listener(&self.model, WindowShell::on_root_mouse_move);
         let on_up = model_listener(&self.model, WindowShell::on_root_mouse_up);
@@ -2228,7 +2275,8 @@ impl Render for IrisWindow {
 
         actions::bind_window_actions(root, &self.model)
             .on_drop(model_listener(&self.model, WindowShell::open_dropped_paths))
-            .on_file_drop_exit(cx.listener(|_, _, window, cx| {
+            .on_file_drop_exit(cx.listener(|this, _, window, cx| {
+                this.model.update(cx, |m, cx| m.wake_cursor(cx));
                 window.refresh();
                 cx.notify();
             }))
@@ -2315,7 +2363,7 @@ impl Render for IrisWindow {
                             .children(docked_dock)
                             .into_any_element()
                     } else {
-                        let frames = panels::frames(&self.model, window, cx);
+                        let frames = panel_frames.expect("panel frames built for player layout");
                         let player = div()
                             .flex_1()
                             .min_w(px(0.))
@@ -2391,7 +2439,7 @@ impl Render for IrisWindow {
             })
             .children(dialogs::render_builtin_dialog(&self.model, window, cx))
             .children(plugin_ui::render_plugin_modal(&self.model, window, cx))
-            .children(panels::documents::confirmation(&self.model, cx))
+            .children(panel_confirmation)
             .children({
                 #[cfg(feature = "devtools")]
                 {

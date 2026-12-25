@@ -1114,6 +1114,29 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         (!out.is_empty()).then_some(out)
     }
 
+    /// Transitions playback cleanly back to idle/welcome state (cancelling in-flight loads,
+    /// clearing failed-photo anchors, subtitles, speed boosts, and ownership before calling
+    /// [`SessionPort::stop`]).
+    pub fn stop_to_idle(&mut self) -> Result<()> {
+        self.load.generation = self.load.generation.wrapping_add(1);
+        self.load.committed_generation = self.load.generation;
+        self.load.pending_uri = None;
+        self.load.failed_photo = None;
+        self.load.loading_visible = false;
+        self.load.pending_photo_actual = false;
+        self.pending_subtitles.clear();
+        self.cached_stats = None;
+        self.deferred_osd.clear();
+        self.speed_ramp = None;
+        self.temp_speed_boost.reset_idle();
+        self.eof_advance_guard.reset();
+        self.folder_playback = None;
+        self.seek_progress_ready = false;
+        self.playback_claim = PlaybackClaimState::Active;
+        self.reset_media_ownership();
+        self.session.stop()
+    }
+
     /// Shuts down the owned playback session (MUST be called only after `VideoSurface` is dropped).
     pub fn shutdown(&self) {
         self.session.shutdown();

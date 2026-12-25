@@ -1457,7 +1457,7 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
     rig.player.loaded = true;
     rig.player.state.duration = 600.0;
     rig.player.state.time_pos = 10.0;
-    rig.player.state.cache_duration = 5.0;
+    rig.player.state.cache_end = Some(15.0);
     rig.player.state.volume = 80.0;
     rig.player.state.tracks = vec![Track {
         id: 1,
@@ -1491,7 +1491,7 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
 
     // Position and cache_duration jitter must hit the zero-alloc fast path (snapshot unchanged).
     rig.player.state.time_pos = 123.45;
-    rig.player.state.cache_duration = 99.0;
+    rig.player.state.cache_end = Some(222.45);
     let _ = rig.ctrl.broadcast_state_changed(
         PluginContext {
             player: &mut rig.player,

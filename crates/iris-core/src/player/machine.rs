@@ -700,7 +700,7 @@ impl PlayerMachine {
         self.state.ab_start = None;
         self.state.ab_end = None;
         self.state.buffering = false;
-        self.state.cache_duration = 0.;
+        self.state.cache_end = None;
         self.state.photo_colour = photo.and_then(|p| p.colour).map(|c| c.display_name());
         self.state.photo_exif = photo.and_then(|p| p.exif.clone());
         self.state.aspect = AspectMode::Original;

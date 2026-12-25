@@ -291,7 +291,7 @@ pub(super) mod prop {
     pub const CHAPTER: u64 = 18;
     pub const CHAPTER_COUNT: u64 = 19;
     pub const PAUSED_FOR_CACHE: u64 = 20;
-    pub const CACHE_DURATION: u64 = 21;
+    pub const CACHE_TIME: u64 = 21;
     pub const SOURCE_ROTATION: u64 = 22;
     pub const AB_START: u64 = 23;
     pub const AB_END: u64 = 24;
@@ -994,8 +994,8 @@ impl SessionEvent {
                 (prop::CHAPTER_COUNT, Value::Int(_)) => Self::ChaptersChanged,
                 (prop::PAUSED_FOR_CACHE, Value::Flag(v)) => Self::Buffering(v),
                 (prop::PAUSED_FOR_CACHE, Value::None) => Self::Buffering(false),
-                (prop::CACHE_DURATION, Value::Double(v)) => Self::CacheDuration(v),
-                (prop::CACHE_DURATION, Value::None) => Self::CacheDuration(0.),
+                (prop::CACHE_TIME, Value::Double(v)) => Self::CacheEnd(Some(v)),
+                (prop::CACHE_TIME, Value::None) => Self::CacheEnd(None),
                 (prop::AUDIO_DEVICES, Value::Str(v)) => {
                     Self::AudioDevices(audio_devices_or_auto(parse_audio_device_list_json(&v)))
                 }

@@ -599,3 +599,36 @@ fn archive_photos_decode_and_thumbnail_in_memory_with_zero_temp_files() {
         "archive photo decode & thumbnailing must write zero temp files"
     );
 }
+
+#[test]
+fn evicting_trashed_photo_clears_active_compare_and_cache_without_recaching() {
+    let album = Album::new("trash-evict");
+    let a = album.add("a.png", 10);
+    let b = album.add("b.png", 10);
+    let c = album.add("c.png", 10);
+    let a_uri = media_uri_identity(&a);
+    let b_uri = media_uri_identity(&b);
+
+    let mut photos = NativePhotos::default();
+    photos.set_reusable(true);
+    photos.install(load(&photos, &a), true);
+    photos.install(load(&photos, &b), true);
+    let pin = photos.pin(Some(OrientationTransform::IDENTITY)).unwrap();
+    photos.compare = CompareState::Active(pin);
+    assert!(photos.has_active());
+    assert!(photos.comparing());
+    assert_eq!(photos.cache.frames.len(), 1);
+
+    // Evicting the active photo (`b`) drops active plane and matching compare pin, and installing
+    // the next photo (`c`) must not push `b` back into the neighbor cache.
+    assert!(photos.evict_trashed_path(&b));
+    assert!(!photos.has_active());
+    assert!(!photos.comparing());
+    photos.install(load(&photos, &c), true);
+    assert!(photos.cache.frames.iter().all(|f| f.uri != b_uri));
+
+    // Evicting a cached neighbor (`a`) removes it from `cache.frames` without clearing `c`.
+    assert!(!photos.evict_trashed_path(&a));
+    assert!(photos.has_active());
+    assert!(photos.cache.frames.iter().all(|f| f.uri != a_uri));
+}

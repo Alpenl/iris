@@ -6,7 +6,7 @@ use super::{
     identity_encoding, unique,
 };
 use crate::{
-    network::raw::RawState,
+    network::raw::{self, RawState},
     stream::{
         prepare::Probe,
         reader::{OpenedStream, StreamSlice},
@@ -112,10 +112,7 @@ impl RemoteStream {
         }
         if start != self.offset
             || count != left
-            || unique(&raw.headers, "content-length")?
-                .map(super::super::range::decimal)
-                .transpose()?
-                .is_some_and(|n| n != count)
+            || raw::content_length(&raw.headers)?.is_some_and(|n| n != count)
         {
             return Err(ErrorCode::RangeInvalid);
         }
@@ -390,10 +387,7 @@ impl RemoteReader {
             )?;
             if start != offset
                 || target_len.is_some_and(|l| count > l)
-                || unique(&raw.headers, "content-length")?
-                    .map(super::super::range::decimal)
-                    .transpose()?
-                    .is_some_and(|n| n != count)
+                || raw::content_length(&raw.headers)?.is_some_and(|n| n != count)
             {
                 return Err(ErrorCode::RangeInvalid);
             }
@@ -402,9 +396,7 @@ impl RemoteReader {
             if unique(&raw.headers, "content-range")?.is_some() {
                 return Err(ErrorCode::RangeInvalid);
             }
-            let size = unique(&raw.headers, "content-length")?
-                .map(super::super::range::decimal)
-                .transpose()?;
+            let size = raw::content_length(&raw.headers)?;
             let expected = match (size, target_len) {
                 (Some(s), Some(l)) => Some(s.min(l)),
                 (Some(s), None) => Some(s),
@@ -548,9 +540,7 @@ impl RemoteTarget {
                     continue;
                 }
                 if raw.status == 200 && retry_on_200 {
-                    let size = unique(&raw.headers, "content-length")?
-                        .map(super::super::range::decimal)
-                        .transpose()?;
+                    let size = raw::content_length(&raw.headers)?;
                     if known_total.is_some() && size == known_total {
                         send_if_range = false;
                         retried = true;

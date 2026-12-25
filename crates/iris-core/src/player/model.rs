@@ -398,7 +398,7 @@ pub enum SessionEvent {
     ChaptersChanged,
     TracksChanged,
     Buffering(bool),
-    CacheDuration(f64),
+    CacheEnd(Option<f64>),
     /// The output device list changed (hotplug), or its initial value on startup.
     AudioDevices(Vec<AudioDevice>),
     Loaded,
@@ -496,7 +496,8 @@ pub struct PlaybackState {
     pub photo_colour: Option<&'static str>,
     pub photo_exif: Option<ExifSummary>,
     pub buffering: bool,
-    pub cache_duration: f64,
+    /// Absolute timestamp (seconds) of the end of mpv's demuxer cache (`demuxer-cache-time`).
+    pub cache_end: Option<f64>,
     pub is_live: bool,
     pub eq_brightness: i64,
     pub eq_contrast: i64,
@@ -554,7 +555,7 @@ impl Default for PlaybackState {
             photo_colour: None,
             photo_exif: None,
             buffering: false,
-            cache_duration: 0.,
+            cache_end: None,
             is_live: false,
             eq_brightness: 0,
             eq_contrast: 0,
@@ -708,6 +709,17 @@ impl PlaybackState {
             }
             SessionEvent::QueueOverflow | SessionEvent::Error(_) => self.reset_transport(),
             _ => {}
+        }
+    }
+
+    /// Approximate buffered duration ahead of `time_pos` in seconds, derived
+    /// from mpv's absolute `demuxer-cache-time` endpoint.
+    pub fn cache_duration(&self) -> f64 {
+        match self.cache_end {
+            Some(end) if end.is_finite() && self.time_pos.is_finite() => {
+                (end - self.time_pos.max(0.)).max(0.)
+            }
+            _ => 0.,
         }
     }
 }

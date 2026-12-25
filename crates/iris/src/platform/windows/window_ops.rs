@@ -216,6 +216,56 @@ pub(crate) fn toggle_fullscreen(window: &gpui::Window, _always_on_top: bool) {
     window.toggle_fullscreen();
 }
 
+/// Enters borderless fullscreen directly on `display_id` while keeping GPUI's saved
+/// `StyleAndBounds`, Win32's pre-fullscreen restore rect/DPI, and pre-fullscreen maximized state
+/// anchored on the window's original display (#324).
+pub(crate) fn enter_fullscreen_on_display(
+    window: &gpui::Window,
+    display_id: DisplayId,
+    _always_on_top: bool,
+) -> bool {
+    let Some(hwnd) = hwnd(window) else {
+        return false;
+    };
+    let monitor = HMONITOR(u64::from(display_id) as *mut _);
+    if monitor.is_invalid() {
+        return false;
+    }
+    let mut probe = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `hwnd` is a live main-thread window borrowed from `window`; `probe` is stack storage.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || !GetMonitorInfoW(monitor, &mut probe).as_bool()
+        {
+            return false;
+        }
+    }
+    // If an enter-fullscreen transition is already in flight (before GPUI's async
+    // `toggle_fullscreen` task runs), retarget its destination monitor without toggling a
+    // second time (which would immediately bounce back out of fullscreen).
+    if subclass::is_fullscreen(hwnd) == Some(true) {
+        subclass::set_pending_fullscreen_monitor(hwnd, Some(monitor));
+        return true;
+    }
+    // Restore maximized state on the original display first so GPUI captures the original
+    // monitor's normal restore rect while `restore_maximized` re-maximizes on exit.
+    // SAFETY: `hwnd` is a live main-thread window borrowed from `window`.
+    if unsafe { IsZoomed(hwnd).as_bool() } {
+        subclass::set_restore_maximized(hwnd, true);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+    }
+    subclass::begin_fullscreen_enter_on_monitor(hwnd, Some(monitor));
+    window.toggle_fullscreen();
+    true
+}
+
 /// Computes the centered physical outer rect for moving a windowed frame onto `work`,
 /// clamping width and height so a larger-monitor window stays unambiguously on the target display.
 fn centered_window_rect_on_work_area(current: RECT, work: RECT) -> (i32, i32, i32, i32) {

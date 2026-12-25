@@ -1751,6 +1751,16 @@ impl ThumbCache {
         self.enqueue_window(Vec::new());
     }
 
+    /// Evicts a single media URI (e.g. a trashed photo) from the thumbnail cache, pending
+    /// queue, and any in-flight decode job so stale thumbnails are retired immediately.
+    pub(super) fn evict(&mut self, uri: &MediaUri) {
+        self.cache.remove(uri, true);
+        self.needed.retain(|u| u != uri);
+        if let Some(job) = self.inflight.get_mut(uri) {
+            job.invalidated = true;
+        }
+    }
+
     pub(super) fn pop_next_batch(&mut self) -> Vec<(u64, MediaUri)> {
         let mut out = Vec::new();
         for uri in &self.needed {

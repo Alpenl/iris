@@ -400,6 +400,47 @@ impl NativePhotos {
         self.active.is_some()
     }
 
+    /// Shared per-window codec serialization mutex so background trash operations can wait
+    /// for any in-flight native/animation decode to release its OS file handle first.
+    pub(super) fn decode_lock(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.scope.lock)
+    }
+
+    /// Evicts a trashed photo from the active slot, comparison reference, and neighbor cache
+    /// so it can never be re-cached when advancing to the next photo. Returns `true` when an
+    /// active foreground or comparison plane was dropped and the GPU surface should be synced.
+    pub(super) fn evict_trashed_path(&mut self, path: &Path) -> bool {
+        let uri = MediaUri::from(path);
+        let matches = |frame_uri: &MediaUri| {
+            *frame_uri == uri || frame_uri.as_local_path() == Some(path)
+        };
+        self.cache.frames.retain(|f| !matches(&f.uri));
+        let mut cleared_plane = false;
+        if self
+            .compare
+            .reference()
+            .is_some_and(|pin| matches(&pin.frame.uri))
+        {
+            self.compare = CompareState::Inactive;
+            cleared_plane = true;
+        }
+        if let CompareState::Pending { reference, .. } = &self.compare
+            && matches(&reference.frame.uri)
+        {
+            self.compare = CompareState::Inactive;
+        }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| matches(&active.frame.uri))
+        {
+            self.active = None;
+            self.upgrade.invalidate();
+            cleared_plane = true;
+        }
+        cleared_plane
+    }
+
     fn current_frame(&self) -> Option<&Frame> {
         self.active.as_ref().map(|a| &a.frame)
     }

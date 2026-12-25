@@ -1437,3 +1437,122 @@ pub(crate) fn set_desktop_background(source: &LocalPhoto, cancelled: &AtomicBool
         ok
     })
 }
+
+/// Moves a verified local photo file to the macOS Trash via
+/// `-[NSFileManager trashItemAtURL:resultingItemURL:error:]`.
+///
+/// Uses a dedicated `NSFileManager` instance per call inside a local autorelease pool
+/// so it is safe to invoke off the main thread. Never permanently unlinks files when
+/// a volume does not support Trash.
+pub(super) fn trash_local_photo(path: &std::path::Path) -> Result<(), super::TrashError> {
+    trash_local_photo_returning_resulting(path).map(|_| ())
+}
+
+fn trash_local_photo_returning_resulting(
+    path: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>, super::TrashError> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err(super::TrashError::Changed);
+    }
+    // SAFETY: Runs inside a dedicated autorelease pool with a fresh thread-local
+    // `NSFileManager` instance (`new` paired with `release`) and a `CFURL` paired
+    // with `CFRelease`. Out-pointers `resulting` and `err` are initialized to `nil`.
+    objc::rc::autoreleasepool(|| unsafe {
+        let url = CFURLCreateFromFileSystemRepresentation(
+            ptr::null(),
+            bytes.as_ptr(),
+            bytes.len() as isize,
+            false,
+        );
+        if url.is_null() {
+            return Err(super::TrashError::Failed);
+        }
+        let fm: id = msg_send![class!(NSFileManager), new];
+        if fm == nil {
+            CFRelease(url);
+            return Err(super::TrashError::Failed);
+        }
+        #[cfg(test)]
+        let mut resulting: id = nil;
+        #[cfg(test)]
+        let resulting_ptr: *mut id = &mut resulting;
+        #[cfg(not(test))]
+        let resulting_ptr: *mut id = ptr::null_mut();
+        let mut err: id = nil;
+        let ok: BOOL = msg_send![
+            fm,
+            trashItemAtURL: url as id
+            resultingItemURL: resulting_ptr
+            error: &mut err as *mut id
+        ];
+        let result = if ok == YES {
+            #[cfg(test)]
+            let trashed_path = if resulting != nil {
+                let ns_path: id = msg_send![resulting, path];
+                nsstring_to_string(ns_path).map(std::path::PathBuf::from)
+            } else {
+                None
+            };
+            #[cfg(not(test))]
+            let trashed_path = None;
+            Ok(trashed_path)
+        } else {
+            let (domain, code) = if err != nil {
+                let domain_ns: id = msg_send![err, domain];
+                let code: isize = msg_send![err, code];
+                (nsstring_to_string(domain_ns), code)
+            } else {
+                (None, 0)
+            };
+            log::warn!(
+                "moving photo to macOS Trash failed: domain={} code={code}",
+                domain.as_deref().unwrap_or("unknown")
+            );
+            Err(super::trash::classify_macos_trash_error_code(
+                domain.as_deref(),
+                code,
+            ))
+        };
+        let _: () = msg_send![fm, release];
+        CFRelease(url);
+        result
+    })
+}
+
+#[cfg(test)]
+mod trash_tests {
+    use super::*;
+
+    #[test]
+    fn macos_trash_moves_temp_photo_to_trash_and_cleans_up() {
+        let dir =
+            std::env::temp_dir().join(format!("iris-macos-trash-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let photo = dir.join("sample.jpg");
+        std::fs::write(&photo, b"\xFF\xD8\xFF\xD9").unwrap();
+        let captured = LocalPhoto::capture(photo.clone(), None).unwrap();
+
+        match trash_local_photo_returning_resulting(captured.path()) {
+            Ok(trashed_path) => {
+                assert!(
+                    !photo.exists(),
+                    "trashed photo must no longer exist at original path"
+                );
+                if let Some(in_trash) = trashed_path {
+                    assert!(in_trash.is_file());
+                    let _ = std::fs::remove_file(in_trash);
+                }
+            }
+            // Sandboxed/CI temp volumes without a Trash folder must fail cleanly and keep original.
+            Err(super::super::TrashError::UnsupportedVolume) => {
+                assert!(photo.is_file());
+            }
+            Err(other) => panic!("unexpected macOS trash error: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

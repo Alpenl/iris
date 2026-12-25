@@ -74,7 +74,11 @@ impl RemoteFactory {
         {
             return Err(ErrorCode::QuotaExceeded);
         }
-        raw::validate_headers(&resource.headers)?;
+        raw::validate_headers(&resource.headers).inspect_err(|err| {
+            if *err == ErrorCode::InvalidArgument {
+                log::warn!("remote stream invalid argument: reason=invalid_request_headers");
+            }
+        })?;
         if resource.headers.iter().any(|(k, _)| {
             ["range", "if-range", "accept-encoding"]
                 .iter()
@@ -82,12 +86,19 @@ impl RemoteFactory {
         }) {
             return Err(ErrorCode::Denied);
         }
-        let (grant, url) = self.grant.request_normalized(
-            &resource.url,
-            TransportKind::Http,
-            resource.origin_grant,
-            self.activity.clone(),
-        )?;
+        let (grant, url) = self
+            .grant
+            .request_normalized(
+                &resource.url,
+                TransportKind::Http,
+                resource.origin_grant,
+                self.activity.clone(),
+            )
+            .inspect_err(|err| {
+                if *err == ErrorCode::InvalidArgument {
+                    log::warn!("remote stream invalid argument: reason=invalid_resource_url");
+                }
+            })?;
         grant.check_credentials(&url, &resource.headers)?;
         let retained = 4096
             + resource.url.len()
@@ -120,6 +131,7 @@ impl RemoteFactory {
         identity: Option<(&ByteIdentity, Arc<Blob>)>,
     ) -> Result<Arc<dyn Reader>, ErrorCode> {
         if fallback.len() > 8 || !fallback.is_empty() && identity.is_none() {
+            log::warn!("remote stream invalid argument: reason=invalid_fallback_config");
             return Err(ErrorCode::InvalidArgument);
         }
         let Some((identity, hashes)) = identity else {
@@ -136,6 +148,7 @@ impl RemoteFactory {
                 .checked_mul(32)
                 != Some(hashes.bytes.len() as u64)
         {
+            log::warn!("remote stream invalid argument: reason=invalid_byte_identity");
             return Err(ErrorCode::InvalidArgument);
         }
         let sources = std::iter::once(primary)
@@ -369,10 +382,7 @@ impl RemoteReader {
             )?;
             if start != offset
                 || count > len
-                || unique(&raw.headers, "content-length")?
-                    .map(super::range::decimal)
-                    .transpose()?
-                    .is_some_and(|n| n != count)
+                || raw::content_length(&raw.headers)?.is_some_and(|n| n != count)
             {
                 return Err(ErrorCode::RangeInvalid);
             }
@@ -381,9 +391,7 @@ impl RemoteReader {
             if unique(&raw.headers, "content-range")?.is_some() {
                 return Err(ErrorCode::RangeInvalid);
             }
-            let size = unique(&raw.headers, "content-length")?
-                .map(super::range::decimal)
-                .transpose()?;
+            let size = raw::content_length(&raw.headers)?;
             (size.map_or(len, |n| n.min(len)), size)
         } else {
             return Err(if matches!(raw.status, 401 | 403) {
@@ -465,16 +473,29 @@ impl Reader for RemoteReader {
         let RawState::Response(raw) = &response.state else {
             return Err(ErrorCode::Internal);
         };
-        if raw.status == 405 || raw.status == 501 {
+        if matches!(raw.status, 400 | 405 | 501) {
             return Ok(None);
         }
         if raw.status != 200 {
-            return Err(ErrorCode::IoError);
+            return Err(if matches!(raw.status, 401 | 403) {
+                ErrorCode::AuthFailed
+            } else {
+                ErrorCode::IoError
+            });
         }
         identity_encoding(&raw.headers)?;
-        let size = unique(&raw.headers, "content-length")?
-            .map(super::range::decimal)
-            .transpose()?;
+        // Per RFC 9112 §6.3, Transfer-Encoding overrides Content-Length; if a
+        // quirky server sends both on HEAD, leave size unknown so GET supplies
+        // the authoritative length instead of trusting a synthetic value (e.g. 0).
+        let has_transfer_encoding = raw
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"));
+        let size = if has_transfer_encoding {
+            None
+        } else {
+            raw::content_length(&raw.headers)?
+        };
         self.target.remember(&raw.headers, size, true)?;
         Ok(size)
     }
@@ -607,12 +628,7 @@ pub(crate) fn unique<'a>(
     headers: &'a [(String, String)],
     name: &str,
 ) -> Result<Option<&'a str>, ErrorCode> {
-    let mut values = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name));
-    let value = values.next().map(|(_, v)| v.as_str());
-    if values.next().is_some() {
-        return Err(ErrorCode::InvalidArgument);
-    }
-    Ok(value)
+    raw::unique_header(headers, name)
 }
 fn identity_encoding(headers: &[(String, String)]) -> Result<(), ErrorCode> {
     if unique(headers, "content-encoding")?.is_some_and(|v| !v.eq_ignore_ascii_case("identity")) {
@@ -621,6 +637,7 @@ fn identity_encoding(headers: &[(String, String)]) -> Result<(), ErrorCode> {
     Ok(())
 }
 fn content_range(value: &str) -> Result<(u64, u64, Option<u64>), ErrorCode> {
+    let value = raw::trim_http_ows(value);
     let (range, total) = value
         .strip_prefix("bytes ")
         .and_then(|v| v.split_once('/'))
