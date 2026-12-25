@@ -20,6 +20,9 @@
 //!   byte bounds and validated against its canonical parser BEFORE a single byte is written
 //!   to `portable_data/`. Unreadable or corrupt sources abort with zero writes.
 
+mod recovery;
+pub use recovery::recover_before_load;
+
 use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -35,7 +38,7 @@ use crate::profile_restore;
 use crate::settings::{MAX_SETTINGS_FILE_BYTES, Settings};
 use crate::store::{
     MAX_ANNOTATIONS_FILE_BYTES, MAX_FOLDER_SKIPS_FILE_BYTES, MAX_QUEUE_BYTES,
-    MAX_RECENT_FILE_BYTES, MAX_RECORDS_FILE_BYTES, validate_annotations_json_bytes,
+    MAX_RECENT_FILE_BYTES, MAX_RECORDS_FILE_BYTES, Store, validate_annotations_json_bytes,
     validate_folder_skips_json_bytes, validate_queue_json_bytes, validate_recent_tsv_bytes,
     validate_records_tsv_bytes,
 };
@@ -160,6 +163,7 @@ pub enum PortableImportError {
     UnsafeDirectory(&'static str),
     SourceNotFound,
     NothingToImport,
+    ConfirmationChanged(PortableImportCandidate),
     PendingProfileRestore(&'static str),
     TargetWriteBlocked(Vec<&'static str>),
     UnsafeTargetEntry(&'static str),
@@ -167,6 +171,18 @@ pub enum PortableImportError {
     InvalidSourceFile { file: &'static str, reason: String },
     RollbackIncomplete(Vec<&'static str>),
     Io(String),
+}
+
+impl PortableImportError {
+    /// Live windows must not save stale configuration over a failed target,
+    /// even if the user repairs it before the next save.
+    pub fn blocked_targets(&self) -> &[&'static str] {
+        match self {
+            Self::UnsafeTargetEntry(name) => std::slice::from_ref(name),
+            Self::TargetWriteBlocked(files) | Self::RollbackIncomplete(files) => files,
+            _ => &[],
+        }
+    }
 }
 
 impl fmt::Display for PortableImportError {
@@ -182,6 +198,9 @@ impl fmt::Display for PortableImportError {
             Self::SourceNotFound => f.write_str("standard configuration directory was not found"),
             Self::NothingToImport => {
                 f.write_str("no eligible configuration or data files were found to import")
+            }
+            Self::ConfirmationChanged(_) => {
+                write!(f, "portable import files or overwrite requirements changed")
             }
             Self::PendingProfileRestore(role) => {
                 write!(f, "{role} directory has an incomplete profile restore")
@@ -272,7 +291,7 @@ fn path_exists_any(path: &Path) -> io::Result<bool> {
 /// - `target_dir` is a real non-symlink directory;
 /// - no `portable-import.json` decision marker exists (fail-closed if unreadable);
 /// - none of the eligible user config/data files exist (fail-closed if unreadable);
-/// - no `.iris-profile-restore` journal is pending.
+/// - neither a backup restore nor a portable import journal is pending.
 ///
 /// Runtime startup artifacts (`.iris-instance.lock`, `logs/`, `startup-health.json`,
 /// `records.lock`, `.iris-profile-restore.lock`, bundled `plugins-v2/`) do not mark a
@@ -317,6 +336,11 @@ pub fn probe_portable_import_in(
     ) {
         return None;
     }
+    let candidate = inspect_candidate(source_dir, target_dir);
+    (!candidate.available_files.is_empty()).then_some(candidate)
+}
+
+fn inspect_candidate(source_dir: &Path, target_dir: &Path) -> PortableImportCandidate {
     let mut available_files = Vec::new();
     for file in PortableProfileFile::ALL {
         let path = source_dir.join(file.file_name());
@@ -327,21 +351,18 @@ pub fn probe_portable_import_in(
             available_files.push(file);
         }
     }
-    if available_files.is_empty() {
-        return None;
-    }
     let target_has_existing_data = PortableProfileFile::ALL.iter().any(|file| {
         !matches!(
             path_exists_any(&target_dir.join(file.file_name())),
             Ok(false)
         )
     });
-    Some(PortableImportCandidate {
+    PortableImportCandidate {
         source_dir: source_dir.to_path_buf(),
         target_dir: target_dir.to_path_buf(),
         available_files,
         target_has_existing_data,
-    })
+    }
 }
 
 /// Startup prompt check for explicit directories: returns `Some` only when `target_dir`
@@ -354,6 +375,7 @@ pub fn detect_startup_import_in(
         return None;
     }
     probe_portable_import_in(source_dir, target_dir)
+        .filter(|candidate| !candidate.target_has_existing_data)
 }
 
 /// Production startup prompt detection using active `portable_data_dir()` and
@@ -414,52 +436,8 @@ struct TargetBackup {
     payload: Vec<u8>,
 }
 
-fn ensure_target_entry_safe_for_replace(path: &Path, file_name: &'static str) -> io::Result<()> {
-    match fs_util::retry_sharing_violation(|| std::fs::symlink_metadata(path)) {
-        Ok(meta) => {
-            if fs_util::is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("target {file_name} is not a regular file"),
-                ));
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
-fn rollback_targets(written: &[TargetBackup]) -> Vec<&'static str> {
-    let mut failed = Vec::new();
-    for item in written.iter().rev() {
-        let name = item.file.file_name();
-        let res = match &item.original {
-            Some(orig) => fs_util::atomic_write_private_checked(&item.path, orig, || {
-                ensure_target_entry_safe_for_replace(&item.path, name)
-            }),
-            None => fs_util::retry_sharing_violation(|| {
-                ensure_target_entry_safe_for_replace(&item.path, name)?;
-                match std::fs::remove_file(&item.path) {
-                    Ok(()) => Ok(()),
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-                    Err(err) => Err(err),
-                }
-            }),
-        };
-        if let Err(err) = res {
-            log::error!(
-                "rolling back {name} during portable import failed: {:?}",
-                err.kind()
-            );
-            failed.push(name);
-        }
-    }
-    failed
-}
-
-/// Safely copies eligible, validated Iris configuration and data files from `source_dir`
-/// into `target_dir` without ever modifying or deleting `source_dir`.
+/// Copies only the files shown in the confirmed candidate, leaving the source untouched.
+/// A new file or an unconfirmed overwrite requires a new confirmation before installation.
 ///
 /// - Rejects symlinked/reparse root directories, path traversal, identical directories,
 ///   and pending profile restore journals.
@@ -470,12 +448,15 @@ fn rollback_targets(written: &[TargetBackup]) -> Vec<&'static str> {
 /// - Refuses to overwrite any target file listed in `blocked_target_files` or any
 ///   non-regular/symlinked target entry.
 /// - Uses atomic writes under target store locks and rolls back prior writes if a
-///   subsequent write fails.
+///   subsequent write fails. Updates the live target store only after commit.
 pub fn copy_portable_profile_in(
-    source_dir: &Path,
-    target_dir: &Path,
+    candidate: &PortableImportCandidate,
     blocked_target_files: &[&'static str],
+    target_store: &mut Store,
+    retire_peer_edits: impl FnOnce(&[PortableProfileFile]),
 ) -> Result<PortableImportReport, PortableImportError> {
+    let source_dir = &candidate.source_dir;
+    let target_dir = &candidate.target_dir;
     validate_real_dir(source_dir, "source")?;
     validate_real_dir(target_dir, "target")?;
     if dirs_are_same(source_dir, target_dir) {
@@ -568,22 +549,6 @@ pub fn copy_portable_profile_in(
     }
 
     // Phase 3: Acquire target-only locks in fixed deterministic order (source is never locked).
-    let needs_records_lock = staged.iter().any(|(f, _)| {
-        matches!(
-            f,
-            PortableProfileFile::Records | PortableProfileFile::Recent
-        )
-    });
-    let needs_queue_lock = staged
-        .iter()
-        .any(|(f, _)| matches!(f, PortableProfileFile::Queue));
-    let needs_annotations_lock = staged
-        .iter()
-        .any(|(f, _)| matches!(f, PortableProfileFile::Annotations));
-    let needs_folder_skips_lock = staged
-        .iter()
-        .any(|(f, _)| matches!(f, PortableProfileFile::FolderSkips));
-
     let _profile_lock = profile_restore::lock(&target_dir.join("settings.conf"))
         .map_err(|err| PortableImportError::Io(err.kind().to_string()))?;
     if !matches!(
@@ -592,22 +557,9 @@ pub fn copy_portable_profile_in(
     ) {
         return Err(PortableImportError::PendingProfileRestore("target"));
     }
-    let _records_lock = needs_records_lock
-        .then(|| fs_util::lock_file(&target_dir.join("records.lock")))
-        .transpose()
-        .map_err(|err| PortableImportError::Io(err.kind().to_string()))?;
-    let _queue_lock = needs_queue_lock
-        .then(|| fs_util::lock_file(&target_dir.join("queue.lock")))
-        .transpose()
-        .map_err(|err| PortableImportError::Io(err.kind().to_string()))?;
-    let _annotations_lock = needs_annotations_lock
-        .then(|| fs_util::lock_file(&target_dir.join("annotations.lock")))
-        .transpose()
-        .map_err(|err| PortableImportError::Io(err.kind().to_string()))?;
-    let _folder_skips_lock = needs_folder_skips_lock
-        .then(|| fs_util::lock_file(&target_dir.join("folder-skips.lock")))
-        .transpose()
-        .map_err(|err| PortableImportError::Io(err.kind().to_string()))?;
+    let store_locks =
+        recovery::lock_stores(target_dir, |file| staged.iter().any(|(f, _)| *f == file))
+            .map_err(|err| PortableImportError::Io(err.kind().to_string()))?;
 
     // Phase 4: Verify destination paths are safe and snapshot any existing originals for rollback.
     // Fail closed if an existing destination file is unreadable, non-regular, or corrupt on disk.
@@ -615,24 +567,19 @@ pub fn copy_portable_profile_in(
     for (file, payload) in staged {
         let name = file.file_name();
         let dst_path = safe_child_path(target_dir, name)?;
-        let original =
-            match fs_util::retry_sharing_violation(|| std::fs::symlink_metadata(&dst_path)) {
-                Ok(meta) => {
-                    if fs_util::is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
-                        return Err(PortableImportError::UnsafeTargetEntry(name));
-                    }
-                    let existing = fs_util::read_regular_file_bounded(&dst_path, file.max_bytes())
-                        .map_err(|_| PortableImportError::TargetWriteBlocked(vec![name]))?;
-                    if let Some(bytes) = existing.as_deref()
-                        && file.validate_bytes(bytes).is_err()
-                    {
-                        return Err(PortableImportError::TargetWriteBlocked(vec![name]));
-                    }
-                    existing
+        let original = fs_util::read_regular_file_bounded(&dst_path, file.max_bytes()).map_err(
+            |err| match err.kind() {
+                io::ErrorKind::InvalidInput | io::ErrorKind::IsADirectory => {
+                    PortableImportError::UnsafeTargetEntry(name)
                 }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-                Err(err) => return Err(PortableImportError::Io(err.kind().to_string())),
-            };
+                _ => PortableImportError::TargetWriteBlocked(vec![name]),
+            },
+        )?;
+        if let Some(bytes) = original.as_deref()
+            && file.validate_bytes(bytes).is_err()
+        {
+            return Err(PortableImportError::TargetWriteBlocked(vec![name]));
+        }
         plan.push(TargetBackup {
             file,
             path: dst_path,
@@ -641,25 +588,45 @@ pub fn copy_portable_profile_in(
         });
     }
 
-    // Phase 5: Atomically install each staged file (rechecking destination safety before rename);
-    // roll back all prior writes on any failure.
-    for (written, item) in plan.iter().enumerate() {
-        let name = item.file.file_name();
-        if let Err(err) = fs_util::atomic_write_private_checked(&item.path, &item.payload, || {
-            ensure_target_entry_safe_for_replace(&item.path, name)
-        }) {
-            let failed_rollback = rollback_targets(&plan[..written]);
-            if !failed_rollback.is_empty() {
-                return Err(PortableImportError::RollbackIncomplete(failed_rollback));
-            }
-            if err.kind() == io::ErrorKind::InvalidInput {
-                return Err(PortableImportError::UnsafeTargetEntry(name));
-            }
-            return Err(PortableImportError::Io(err.kind().to_string()));
-        }
+    // A sibling may have saved progress while the confirmation was open. Compare
+    // the locked originals that install will verify, including files created since
+    // the probe. Identical files do not require an overwrite.
+    let copied_files: Vec<_> = plan.iter().map(|item| item.file).collect();
+    let overwrite = plan.iter().any(|item| {
+        item.original
+            .as_ref()
+            .is_some_and(|bytes| bytes != &item.payload)
+    });
+    if copied_files != candidate.available_files
+        || (overwrite && !candidate.target_has_existing_data)
+    {
+        return Err(PortableImportError::ConfirmationChanged(
+            PortableImportCandidate {
+                available_files: copied_files,
+                target_has_existing_data: candidate.target_has_existing_data || overwrite,
+                ..candidate.clone()
+            },
+        ));
     }
 
-    let copied_files: Vec<PortableProfileFile> = plan.into_iter().map(|item| item.file).collect();
+    // Phase 5: Commit only after all installed bytes have been verified.
+    recovery::install(target_dir, &plan)?;
+    drop(plan);
+
+    // Retire queued progress before releasing records.lock. A worker waiting
+    // for that lock must never replay pre-import edits into the new records.
+    let records = copied_files.contains(&PortableProfileFile::Records);
+    let recent = copied_files.contains(&PortableProfileFile::Recent);
+    if records || recent {
+        // Peer workers can also be waiting on records.lock. Invalidate only
+        // their replaced edits here. All peer I/O happens after unlock.
+        retire_peer_edits(&copied_files);
+        target_store.reload_imported_history(target_dir, records, recent);
+    }
+    drop(store_locks);
+    if copied_files.contains(&PortableProfileFile::Annotations) {
+        target_store.reload_imported_annotations(target_dir);
+    }
     if let Err(err) =
         record_portable_import_decision_in(target_dir, PortableImportDecision::Imported)
     {
@@ -693,6 +660,15 @@ mod tests {
         PortableProfileFile, copy_portable_profile_in, detect_startup_import_in,
         is_portable_dir_fresh, probe_portable_import_in, record_portable_import_decision_in,
     };
+
+    fn copy_without_peers(
+        source: &Path,
+        target: &Path,
+        blocked: &[&'static str],
+    ) -> Result<super::PortableImportReport, PortableImportError> {
+        let candidate = super::inspect_candidate(source, target);
+        copy_portable_profile_in(&candidate, blocked, &mut Store::default(), |_| {})
+    }
 
     fn populate_standard_profile(dir: &Path) {
         let settings = Settings {
@@ -794,6 +770,209 @@ mod tests {
         map
     }
 
+    fn interrupted_copy(root: &Path, step: &str, expected: i32) {
+        let (_, test) = concat!(module_path!(), "::portable_copy_worker")
+            .split_once("::")
+            .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("IRIS_TEST_PORTABLE_ROOT", root)
+            .env("IRIS_TEST_PORTABLE_STOP", step)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(expected),
+            "{step}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn portable_copy_worker() {
+        let Some(root) = std::env::var_os("IRIS_TEST_PORTABLE_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
+        assert!(
+            root.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("iris-portable-crash-")
+        );
+        let target = root.join("portable_data");
+        let step = std::env::var("IRIS_TEST_PORTABLE_STOP").unwrap();
+        if step.starts_with("install:") {
+            copy_without_peers(&root.join("standard"), &target, &[]).unwrap();
+            panic!("missing install checkpoint");
+        }
+        let settings = target.join("settings.conf");
+        let lock = crate::profile_restore::lock(&settings).unwrap();
+        let result = super::recover_before_load(&settings, &lock);
+        if step == "blocked" {
+            assert!(result.is_err());
+        } else {
+            result.unwrap();
+            assert_eq!(step, "restart");
+        }
+    }
+
+    #[test]
+    fn interrupted_portable_import_restores_each_slot_before_reprompt() {
+        for existing in [false, true] {
+            let root = TestDir::new("portable-crash");
+            let source = root.join("standard");
+            fs::create_dir(&source).unwrap();
+            populate_standard_profile(&source);
+            let before = snapshot_dir_files(&source);
+            let target = root.join("portable_data");
+            fs::create_dir(&target).unwrap();
+            // Preserve both the exact original bytes and the difference between
+            // a missing file and an empty one.
+            if existing {
+                fs::write(
+                    target.join("settings.conf"),
+                    b"# preserved\r\nprivacy_mode = true\r\n",
+                )
+                .unwrap();
+                fs::write(target.join("records.tsv"), b"").unwrap();
+                fs::write(
+                    target.join("folder-skips.json"),
+                    br#"{ "version":1, "folders":{} }"#,
+                )
+                .unwrap();
+            }
+            let snapshot = || {
+                PortableProfileFile::ALL.map(|file| fs::read(target.join(file.file_name())).ok())
+            };
+            let originals = snapshot();
+            let settings = target.join("settings.conf");
+            for (index, stop) in PortableProfileFile::ALL.iter().enumerate() {
+                interrupted_copy(&root, &format!("install:{}", stop.file_name()), 91);
+                assert!(crate::profile_restore::pending(&settings).unwrap());
+                assert!(Settings::default().save_to(&settings).is_err());
+                assert!(detect_startup_import_in(&source, &target).is_none());
+                for (i, file) in PortableProfileFile::ALL.iter().enumerate() {
+                    if i <= index {
+                        assert_eq!(
+                            fs::read(target.join(file.file_name())).unwrap(),
+                            before[file.file_name()]
+                        );
+                    }
+                }
+                if *stop == PortableProfileFile::FolderSkips {
+                    interrupted_copy(&root, "undo:annotations.json", 91);
+                    assert!(crate::profile_restore::pending(&settings).unwrap());
+                }
+                interrupted_copy(&root, "restart", 0);
+                assert!(!crate::profile_restore::pending(&settings).unwrap());
+                assert_eq!(snapshot(), originals);
+                assert_eq!(
+                    detect_startup_import_in(&source, &target).is_some(),
+                    !existing
+                );
+            }
+            assert_eq!(snapshot_dir_files(&source), before);
+        }
+    }
+
+    #[test]
+    fn unresolved_portable_import_blocks_all_media_writers_until_undo() {
+        use crate::store::AnnotationEdit;
+        let root = TestDir::new("portable-crash");
+        let source = root.join("standard");
+        let target = root.join("portable_data");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        populate_standard_profile(&source);
+        let queue_path = target.join("queue.json");
+        let mut queue = QueueStore::load_from(&queue_path);
+        let mut store = Store::load_from_dir(&target);
+        let annotations = store.annotation_target().unwrap();
+        interrupted_copy(&root, "install:folder-skips.json", 91);
+        let pending = snapshot_dir_files(&target);
+        assert!(store.clear_progress().is_err());
+        assert!(store.clear_recent().is_err());
+        assert!(queue.sync_from_queue(&PlayQueue::new()).is_ok()); // unchanged
+        assert!(queue.save_to(&queue_path, &PlayQueue::new()).is_err());
+        let uri = MediaUri::parse("https://example.com/clip.mp4");
+        assert!(
+            annotations
+                .transact(
+                    Some((&[uri], &AnnotationEdit::Rating { rating: 1 })),
+                    "test",
+                    |_, _| Ok(std::sync::Arc::new(())),
+                    || Ok(())
+                )
+                .is_err()
+        );
+        let folder = target.canonicalize().unwrap();
+        assert!(
+            store
+                .save_folder_skip(
+                    &folder,
+                    FolderSkip::default(),
+                    FolderSkip {
+                        intro_seconds: 1,
+                        outro_seconds: 0
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(snapshot_dir_files(&target), pending);
+        interrupted_copy(&root, "restart", 0);
+        assert!(is_portable_dir_fresh(&target));
+        store
+            .save_folder_skip(
+                &folder,
+                FolderSkip::default(),
+                FolderSkip {
+                    intro_seconds: 1,
+                    outro_seconds: 0,
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn recovery_preserves_external_edits_and_rejects_corrupt_or_misbound_records() {
+        let root = TestDir::new("portable-crash");
+        let source = root.join("standard");
+        let target = root.join("portable_data");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        populate_standard_profile(&source);
+        interrupted_copy(&root, "install:queue.json", 91);
+        let settings = target.join("settings.conf");
+        let journal = crate::profile_restore::portable_journal_path(&settings);
+        let original = fs::read(&journal).unwrap();
+        let mut corrupt = original.clone();
+        corrupt[0] ^= 1;
+        fs::write(&journal, &corrupt).unwrap();
+        let pending = snapshot_dir_files(&target);
+        interrupted_copy(&root, "blocked", 0);
+        assert_eq!(snapshot_dir_files(&target), pending);
+        let other = root.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join(journal.file_name().unwrap()), &original).unwrap();
+        let other_settings = other.join("settings.conf");
+        fs::copy(&settings, &other_settings).unwrap();
+        let lock = crate::profile_restore::lock(&other_settings).unwrap();
+        assert!(super::recover_before_load(&other_settings, &lock).is_err());
+        assert!(other_settings.exists());
+        fs::write(&journal, &original).unwrap();
+        let queue = target.join("queue.json");
+        fs::write(&queue, b"external edit").unwrap();
+        interrupted_copy(&root, "blocked", 0);
+        assert_eq!(fs::read(&queue).unwrap(), b"external edit");
+        assert_eq!(fs::read(&journal).unwrap(), original);
+        fs::copy(source.join("queue.json"), queue).unwrap();
+        interrupted_copy(&root, "restart", 0);
+        assert!(is_portable_dir_fresh(&target));
+    }
+
     #[test]
     fn fresh_portable_detection_ignores_runtime_logs_locks_and_bundled_plugins() {
         let root = TestDir::new("portable-detect-fresh");
@@ -822,6 +1001,65 @@ mod tests {
         let cand = detect_startup_import_in(&standard, &portable).expect("startup candidate");
         assert_eq!(cand.available_files, vec![PortableProfileFile::Settings]);
         assert!(!cand.target_has_existing_data);
+    }
+
+    #[test]
+    fn portable_import_reconfirms_peer_writes_and_changed_file_list_before_commit() {
+        let root = TestDir::new("portable-confirm");
+        let source = root.join("standard");
+        let target = root.join("portable_data");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(source.join("records.tsv"), b"").unwrap();
+        let initial = detect_startup_import_in(&source, &target).unwrap();
+        let mut store = Store::load_from_dir(&target);
+        let mut peer = Store::load_from_dir(&target);
+        let movie = root.join("episode.mp4");
+        assert!(peer.remember_path(&movie, 40., 120., false));
+        let receipt = peer.prepare_progress_flush().unwrap().run();
+        assert!(receipt.is_committed());
+
+        let mut submit = |candidate: &super::PortableImportCandidate| {
+            copy_portable_profile_in(candidate, &[], &mut store, |_| {
+                panic!("premature retirement")
+            })
+        };
+        let Err(PortableImportError::ConfirmationChanged(overwrite)) = submit(&initial) else {
+            panic!("a peer wrote progress after the startup prompt opened");
+        };
+        assert!(overwrite.target_has_existing_data);
+        fs::write(source.join("recent.tsv"), b"").unwrap();
+        let Err(PortableImportError::ConfirmationChanged(updated)) = submit(&overwrite) else {
+            panic!("new source files were not shown in the prompt");
+        };
+        assert_eq!(
+            updated.available_files,
+            [PortableProfileFile::Records, PortableProfileFile::Recent]
+        );
+        assert!(updated.target_has_existing_data);
+        assert!(!target.join(PORTABLE_IMPORT_STATE_FILE).exists());
+        assert!(!target.join("recent.tsv").exists());
+        assert_eq!(Store::load_from_dir(&target).resume_path(&movie), 40.);
+
+        copy_portable_profile_in(&updated, &[], &mut store, |_| {
+            peer.retire_replaced_records()
+        })
+        .unwrap();
+        peer.finish_progress_flush(receipt);
+        assert!(Store::load_from_dir(&target).records().is_empty());
+    }
+
+    #[test]
+    fn unchanged_empty_target_created_after_probe_does_not_require_overwrite() {
+        let root = TestDir::new("portable-identical");
+        let source = root.join("standard");
+        let target = root.join("portable_data");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(source.join("recent.tsv"), b"").unwrap();
+        let candidate = detect_startup_import_in(&source, &target).unwrap();
+        fs::write(target.join("recent.tsv"), b"").unwrap();
+        copy_portable_profile_in(&candidate, &[], &mut Store::default(), |_| {}).unwrap();
     }
 
     #[test]
@@ -901,7 +1139,7 @@ mod tests {
         fs::write(standard.join("plugin-v2-state/abc.json"), b"{}").unwrap();
 
         let source_before = snapshot_dir_files(&standard);
-        let report = copy_portable_profile_in(&standard, &portable, &[]).expect("import ok");
+        let report = copy_without_peers(&standard, &portable, &[]).expect("import ok");
         assert_eq!(report.copied_files, PortableProfileFile::ALL.to_vec());
         assert!(report.skipped_symlinks.is_empty());
 
@@ -984,7 +1222,7 @@ mod tests {
         let _ = fs::remove_file(standard.join(".iris-profile-restore.lock"));
         fs::write(standard.join("keymap.json"), b"{ broken json").unwrap();
 
-        let err = copy_portable_profile_in(&standard, &portable, &[]).unwrap_err();
+        let err = copy_without_peers(&standard, &portable, &[]).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -1000,7 +1238,7 @@ mod tests {
         // Corrupt records.tsv fails closed too.
         fs::remove_file(standard.join("keymap.json")).unwrap();
         fs::write(standard.join("records.tsv"), b"not-valid-hex\t1\t0\t0\n").unwrap();
-        let err = copy_portable_profile_in(&standard, &portable, &[]).unwrap_err();
+        let err = copy_without_peers(&standard, &portable, &[]).unwrap_err();
         assert!(matches!(
             err,
             PortableImportError::InvalidSourceFile {
@@ -1014,7 +1252,7 @@ mod tests {
         fs::remove_file(standard.join("records.tsv")).unwrap();
         fs::remove_file(standard.join("settings.conf")).unwrap();
         fs::create_dir(standard.join("settings.conf")).unwrap();
-        let err = copy_portable_profile_in(&standard, &portable, &[]).unwrap_err();
+        let err = copy_without_peers(&standard, &portable, &[]).unwrap_err();
         assert!(matches!(
             err,
             PortableImportError::UnreadableSource {
@@ -1039,7 +1277,7 @@ mod tests {
 
         // Same directory rejected.
         assert_eq!(
-            copy_portable_profile_in(&standard, &standard, &[]),
+            copy_without_peers(&standard, &standard, &[]),
             Err(PortableImportError::SameDirectory)
         );
         assert_eq!(detect_startup_import_in(&standard, &standard), None);
@@ -1047,7 +1285,7 @@ mod tests {
         // Path traversal rejected.
         let traversed = standard.join("..").join("standard");
         assert_eq!(
-            copy_portable_profile_in(&traversed, &portable, &[]),
+            copy_without_peers(&traversed, &portable, &[]),
             Err(PortableImportError::UnsafeDirectory("source"))
         );
         assert_eq!(detect_startup_import_in(&traversed, &portable), None);
@@ -1055,7 +1293,7 @@ mod tests {
         // Pending restore journal in source rejected fail-closed.
         fs::write(standard.join(".iris-profile-restore"), b"pending").unwrap();
         assert_eq!(
-            copy_portable_profile_in(&standard, &portable, &[]),
+            copy_without_peers(&standard, &portable, &[]),
             Err(PortableImportError::PendingProfileRestore("source"))
         );
         assert_eq!(detect_startup_import_in(&standard, &portable), None);
@@ -1063,7 +1301,7 @@ mod tests {
 
         // Write-blocked target refuses before writing anything.
         assert_eq!(
-            copy_portable_profile_in(&standard, &portable, &["settings.conf"]),
+            copy_without_peers(&standard, &portable, &["settings.conf"]),
             Err(PortableImportError::TargetWriteBlocked(vec![
                 "settings.conf"
             ]))
@@ -1073,7 +1311,7 @@ mod tests {
         // Corrupt existing target file fails closed even when caller didn't pre-flag it.
         fs::write(portable.join("settings.conf"), "corrupt line no equals").unwrap();
         assert_eq!(
-            copy_portable_profile_in(&standard, &portable, &[]),
+            copy_without_peers(&standard, &portable, &[]),
             Err(PortableImportError::TargetWriteBlocked(vec![
                 "settings.conf"
             ]))
@@ -1087,7 +1325,7 @@ mod tests {
         // Directory at target settings.conf refuses as UnsafeTargetEntry.
         fs::create_dir(portable.join("settings.conf")).unwrap();
         assert_eq!(
-            copy_portable_profile_in(&standard, &portable, &[]),
+            copy_without_peers(&standard, &portable, &[]),
             Err(PortableImportError::UnsafeTargetEntry("settings.conf"))
         );
     }
@@ -1115,7 +1353,7 @@ mod tests {
         let cand = detect_startup_import_in(&standard, &portable).expect("valid settings detected");
         assert_eq!(cand.available_files, vec![PortableProfileFile::Settings]);
 
-        let report = copy_portable_profile_in(&standard, &portable, &[]).unwrap();
+        let report = copy_without_peers(&standard, &portable, &[]).unwrap();
         assert_eq!(report.copied_files, vec![PortableProfileFile::Settings]);
         assert_eq!(report.skipped_symlinks, vec![PortableProfileFile::Keymap]);
         assert!(!portable.join("keymap.json").exists());
@@ -1125,7 +1363,7 @@ mod tests {
         let link_source = root.join("link_source");
         std::os::unix::fs::symlink(&standard, &link_source).unwrap();
         assert_eq!(
-            copy_portable_profile_in(&link_source, &portable, &[]),
+            copy_without_peers(&link_source, &portable, &[]),
             Err(PortableImportError::UnsafeDirectory("source"))
         );
     }
@@ -1168,11 +1406,11 @@ mod tests {
         mk_junction(&junction, &standard);
         assert_eq!(detect_startup_import_in(&junction, &portable), None);
         assert_eq!(
-            copy_portable_profile_in(&junction, &portable, &[]),
+            copy_without_peers(&junction, &portable, &[]),
             Err(PortableImportError::UnsafeDirectory("source"))
         );
         assert_eq!(
-            copy_portable_profile_in(&standard, &junction, &[]),
+            copy_without_peers(&standard, &junction, &[]),
             Err(PortableImportError::UnsafeDirectory("target"))
         );
         let _ = fs::remove_dir(&junction);
@@ -1183,7 +1421,7 @@ mod tests {
         mk_junction(&src_entry_junction, &outside);
         let cand = detect_startup_import_in(&standard, &portable).expect("candidate");
         assert_eq!(cand.available_files, vec![PortableProfileFile::Settings]);
-        let report = copy_portable_profile_in(&standard, &portable, &[]).unwrap();
+        let report = copy_without_peers(&standard, &portable, &[]).unwrap();
         assert_eq!(report.copied_files, vec![PortableProfileFile::Settings]);
         assert_eq!(report.skipped_symlinks, vec![PortableProfileFile::Keymap]);
         assert!(!portable.join("keymap.json").exists());
@@ -1195,7 +1433,7 @@ mod tests {
         let dst_entry_junction = portable2.join("settings.conf");
         mk_junction(&dst_entry_junction, &outside);
         assert_eq!(
-            copy_portable_profile_in(&standard, &portable2, &[]),
+            copy_without_peers(&standard, &portable2, &[]),
             Err(PortableImportError::UnsafeTargetEntry("settings.conf"))
         );
         let _ = fs::remove_dir(&dst_entry_junction);

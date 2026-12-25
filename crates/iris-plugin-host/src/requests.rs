@@ -5,7 +5,7 @@ use super::{
 };
 use iris_api::v2::{
     ErrorCode, Id,
-    source::{PlaylistEntry, SourcePage},
+    source::{PlaylistEntry, ResolvedMedia, SourcePage},
 };
 use iris_base::net::http_client::HttpCancel;
 use std::collections::{BTreeMap, BTreeSet};
@@ -389,16 +389,20 @@ impl SourceRequests {
     }
     /// The prepared playback job keeps the returned ticket through its
     /// actual terminal state; removing an index does not release a worker's quota.
-    pub(crate) fn take(
+    pub(crate) fn take_playback(
         &mut self,
         owner: &str,
         id: Id,
         generation: Id,
+        media: &ResolvedMedia,
     ) -> Result<Arc<RequestTicket>, ErrorCode> {
-        self.checked(owner, id, generation)?;
-        if matches!(self.pending[&id].target, RequestTarget::Browse { .. }) {
+        let request = self.checked(owner, id, generation)?;
+        if matches!(request.target, RequestTarget::Browse { .. }) {
             return Err(ErrorCode::BadState);
         }
+        // Keep the ticket pending until the selected row matches the requested
+        // media. On a contract violation plugin cleanup must notify this request.
+        super::validation::playlist_selection(media, Some(&request.target))?;
         self.pending.remove(&id).ok_or(ErrorCode::StaleHandle)
     }
     pub(crate) fn fail(&mut self, owner: &str, id: Id, generation: Id) -> Result<(), ErrorCode> {
@@ -406,33 +410,34 @@ impl SourceRequests {
         self.cancel(id);
         Ok(())
     }
-    pub(crate) fn cancel_request(&mut self, owner: &str, id: Id) -> Result<(), ErrorCode> {
+    pub(crate) fn cancel_request(&mut self, owner: &str, id: Id) -> Result<bool, ErrorCode> {
         let request = self
             .active
             .get(&id)
             .and_then(Weak::upgrade)
             .filter(|r| r.owner == owner)
             .ok_or(ErrorCode::StaleHandle)?;
-        request.cancel.cancel();
-        self.cancel(id);
-        Ok(())
+        Ok(self.cancel(request.id))
     }
-    fn cancel(&mut self, id: Id) {
-        if let Some(request) = self.active.get(&id).and_then(Weak::upgrade) {
-            request.cancel.cancel();
+    // A queued send or playback job can outlive cancellation. Keep accounting
+    // for it, but only the first cancellation can produce a terminal notice.
+    fn cancel(&mut self, id: Id) -> bool {
+        let first = self
+            .active
+            .get(&id)
+            .and_then(Weak::upgrade)
+            .is_some_and(|request| request.cancel.cancel());
+        if let Some(request) = self.pending.remove(&id)
+            && let RequestTarget::Browse { view, .. } = &request.target
+            && let Some(view) = self.views.get_mut(view)
+        {
+            view.pending = None;
         }
-        if let Some(request) = self.pending.remove(&id) {
-            request.cancel.cancel();
-            if let RequestTarget::Browse { view, .. } = &request.target
-                && let Some(view) = self.views.get_mut(view)
-            {
-                view.pending = None;
-            }
-        }
+        first
     }
     pub(crate) fn close_view(&mut self, owner: &str, view: Id) -> Result<Vec<Id>, ErrorCode> {
         self.target(owner, view)?;
-        let ids: Vec<_> = self
+        let mut ids: Vec<_> = self
             .active
             .iter()
             .filter_map(|(id, r)| r.upgrade().map(|r| (*id, r)))
@@ -441,14 +446,12 @@ impl SourceRequests {
                 _ => None,
             })
             .collect();
-        for id in &ids {
-            self.cancel(*id);
-        }
+        ids.retain(|id| self.cancel(*id));
         self.views.remove(&view);
         Ok(ids)
     }
     pub(crate) fn cancel_resolves(&mut self, owner: &str) -> Vec<Id> {
-        let ids: Vec<_> = self
+        let mut ids: Vec<_> = self
             .active
             .iter()
             .filter_map(|(id, r)| {
@@ -463,20 +466,16 @@ impl SourceRequests {
                     .map(|_| *id)
             })
             .collect();
-        for id in &ids {
-            self.cancel(*id);
-        }
+        ids.retain(|id| self.cancel(*id));
         ids
     }
     pub(crate) fn cancel_owner(&mut self, owner: &str) -> Vec<Id> {
-        let ids: Vec<_> = self
+        let mut ids: Vec<_> = self
             .active
             .iter()
             .filter_map(|(id, r)| r.upgrade().filter(|r| r.owner == owner).map(|_| *id))
             .collect();
-        for id in &ids {
-            self.cancel(*id);
-        }
+        ids.retain(|id| self.cancel(*id));
         self.views.retain(|_, view| view.owner != owner);
         ids
     }

@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use gpui::{App, ClipboardItem, Context, PromptButton, PromptLevel, Window};
 
 use super::{ManagedWindow, WindowManager, WindowShell};
+use crate::platform::prompt_for_save_path;
 use crate::ui::kit::text_buffer::TextInputBuffers;
 
 enum Exit {
@@ -178,12 +179,12 @@ impl WindowShell {
     ) {
         self.text_inputs.draft_prompt_pending = true;
         let dir = self.app.default_playlist_export_dir();
-        let rx = cx.prompt_for_new_path(&dir, Some("Iris-Drafts.txt"));
+        let rx = prompt_for_save_path(cx, &dir, "Iris-Drafts.txt");
         let epoch = self.app.privacy_epoch();
         cx.spawn_in(window, async move |this, cx| {
             let path = match super::super::await_save_dialog(&dir, rx, || {
                 cx.update(|_, cx| {
-                    cx.prompt_for_new_path(std::path::Path::new(""), Some("Iris-Drafts.txt"))
+                    prompt_for_save_path(cx, std::path::Path::new(""), "Iris-Drafts.txt")
                 })
                 .ok()
             })

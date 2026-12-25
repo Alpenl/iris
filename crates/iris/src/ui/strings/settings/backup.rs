@@ -140,6 +140,12 @@ pub(in crate::ui) fn backup_error_message(loc: UiLocale, err: &BackupError) -> S
                 ),
             }
         }
+        BackupError::DestinationExists => loc
+            .pick(
+                "同名 JSON 文件已存在。如需替换，请在保存时选中该文件。",
+                "A JSON file with that name already exists. To replace it, select that file in the save dialog.",
+            )
+            .to_owned(),
         BackupError::Io(_) => loc
             .pick("备份文件读写失败", "Backup file I/O failed")
             .to_owned(),
@@ -260,6 +266,12 @@ pub(in crate::ui) fn portable_import_error_message(
             .pick(
                 "本机默认目录中未找到可导入的常规配置文件",
                 "No eligible regular configuration files were found in the default folder",
+            )
+            .to_owned(),
+        PortableImportError::ConfirmationChanged(_) => loc
+            .pick(
+                "导入文件或覆盖范围已变化。请核对更新后的列表，再确认导入。",
+                "The files to import or overwrite have changed. Review the updated list and confirm again.",
             )
             .to_owned(),
         PortableImportError::PendingProfileRestore(_) => loc

@@ -6,7 +6,6 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::path::Path;
 use std::time::Instant;
 
 use iris_api::UiThemeSpec;
@@ -16,7 +15,7 @@ use iris_core::catalog::SidebarMode;
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::player::Command;
 use iris_core::portable_import::{
-    PortableImportError, PortableImportReport, PortableProfileFile, copy_portable_profile_in,
+    PortableImportCandidate, PortableImportError, PortableImportReport, PortableProfileFile,
 };
 use iris_core::settings::{
     AutoUpdateMode, DockStyle, FitWindowToVideoPreference, Hwdec, OnEof, OpenWindowSize, OsdAnchor,
@@ -1106,32 +1105,31 @@ impl<S: SessionPort> AppModel<S> {
         Ok((outcome, plugin_outcome))
     }
 
-    /// Copies eligible validated configuration and data files from `source_dir` into
-    /// `target_dir` (never mutating `source_dir`) and reloads all affected controllers in memory.
+    /// Retire a sibling's replaced edits without reacquiring the importer’s lock.
+    pub fn retire_imported_edits(&mut self, files: &[PortableProfileFile]) {
+        self.catalog.retire_imported_edits(files);
+    }
+
+    /// Copies the confirmed files and reloads all affected controllers in memory.
     pub fn import_portable_profile_from(
         &mut self,
-        source_dir: &Path,
-        target_dir: &Path,
+        candidate: &PortableImportCandidate,
         now: Instant,
+        retire_peer_edits: impl FnOnce(&[PortableProfileFile]),
     ) -> Result<(PortableImportOutcome, PluginBatchOutcome), PortableImportError> {
-        let mut blocked = self.workbench.write_blocked_configs();
-        if self.catalog.locations().is_write_blocked() {
-            blocked.push(PortableProfileFile::Bookmarks.file_name());
-        }
-        if self.catalog.store().is_records_write_blocked() {
-            blocked.push(PortableProfileFile::Records.file_name());
-        }
-        if self.catalog.store().is_recent_write_blocked() {
-            blocked.push(PortableProfileFile::Recent.file_name());
-        }
-        if self.catalog.is_queue_write_blocked() {
-            blocked.push(PortableProfileFile::Queue.file_name());
-        }
+        let target_dir = &candidate.target_dir;
+        let mut blocked = self.write_blocked_configs();
         if self.catalog.store().is_annotations_write_blocked() {
             blocked.push(PortableProfileFile::Annotations.file_name());
         }
 
-        let report = copy_portable_profile_in(source_dir, target_dir, &blocked)?;
+        let report = self
+            .catalog
+            .copy_portable_profile(candidate, &blocked, retire_peer_edits)
+            .inspect_err(|err| {
+                self.workbench
+                    .block_profile_writes(self.catalog.locations_mut(), err.blocked_targets());
+            })?;
 
         let prev_auto_update = self.workbench.settings.auto_update;
         let prev_active_preset = self.workbench.settings.active_preset.clone();

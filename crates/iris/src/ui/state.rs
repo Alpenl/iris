@@ -666,6 +666,8 @@ pub(in crate::ui) enum BrowsePage {
     InlineForm,
 }
 
+pub(super) const RESET_ALL_SHORTCUTS: &str = "reset-all-shortcuts";
+
 /// Active shortcut recording session in Settings -> Shortcuts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RecordingShortcut {
@@ -839,6 +841,38 @@ impl OverlayState {
             || self.context_menu.is_some()
             || self.app_menu.is_some()
             || (self.dialog.is_some() && !self.dialog_in_settings)
+    }
+
+    /// Deleting an unbound preset or removing a plugin can invalidate the
+    /// recording target without changing the keymap. A conflict may outlive
+    /// its recorder after "Locate". Return whether focus needs repair.
+    pub(super) fn reconcile_shortcut_edits(
+        &mut self,
+        keymap_changed: bool,
+        target_exists: impl FnOnce(&str) -> bool,
+    ) -> bool {
+        if !keymap_changed {
+            let target = self
+                .recording_shortcut
+                .as_ref()
+                .map(|rec| rec.target_id.as_str())
+                .or_else(|| {
+                    self.shortcut_conflict
+                        .as_ref()
+                        .map(|c| c.target_id.as_str())
+                });
+            if target.is_none_or(target_exists) {
+                return false;
+            }
+        } else if self
+            .pending_confirm
+            .as_ref()
+            .is_some_and(|(key, _)| key == RESET_ALL_SHORTCUTS)
+        {
+            self.clear_pending_confirm();
+        }
+        self.shortcut_conflict = None;
+        self.recording_shortcut.take().is_some()
     }
 
     pub(super) fn is_recording(&self, focused: bool) -> bool {
@@ -3012,6 +3046,74 @@ mod tests {
             }
         );
         assert_eq!(classify_form_key("unknown"), FormKeyScope::Other("unknown"));
+    }
+
+    #[test]
+    fn keymap_changes_cancel_pending_shortcut_edits_only() {
+        use super::{RESET_ALL_SHORTCUTS, RecordingShortcut, ShortcutConflictInfo};
+        use iris_app::ShortcutRecordMode;
+        use iris_core::keymap::ConflictTarget;
+
+        let mut ov = OverlayState::default();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(3);
+        assert!(!ov.confirm_or_arm(RESET_ALL_SHORTCUTS, now, ttl));
+        let rec = RecordingShortcut {
+            target_id: "seek_back".into(),
+            context_pred: "Viewport && media == video".into(),
+            mode: ShortcutRecordMode::Replace(Some("alt-9".into())),
+        };
+        ov.shortcut_conflict = Some(ShortcutConflictInfo {
+            message: "conflict".into(),
+            target_id: rec.target_id.clone(),
+            context_pred: rec.context_pred.clone(),
+            mode: rec.mode.clone(),
+            canonical: "a".into(),
+            display: "A".into(),
+            conflict_target: ConflictTarget::Action("cycle_audio"),
+        });
+        ov.recording_shortcut = Some(rec);
+        assert!(ov.reconcile_shortcut_edits(true, |_| true));
+        assert!(ov.recording_shortcut.is_none());
+        assert!(ov.shortcut_conflict.is_none());
+        assert!(!ov.confirm_or_arm(RESET_ALL_SHORTCUTS, now, ttl));
+        assert!(!ov.confirm_or_arm("clear-recent", now, ttl));
+        assert!(!ov.reconcile_shortcut_edits(true, |_| true));
+        assert!(ov.is_confirming("clear-recent", now));
+    }
+
+    #[test]
+    fn removing_an_unbound_preset_cancels_recording_and_detached_conflict() {
+        use super::{RecordingShortcut, ShortcutConflictInfo};
+        use iris_app::ShortcutRecordMode;
+        use iris_core::keymap::ConflictTarget;
+
+        let rec = RecordingShortcut {
+            target_id: "preset:cinema".into(),
+            context_pred: "Workspace".into(),
+            mode: ShortcutRecordMode::Add,
+        };
+        let mut ov = OverlayState {
+            recording_shortcut: Some(rec.clone()),
+            ..OverlayState::default()
+        };
+        assert!(!ov.reconcile_shortcut_edits(false, |target| target == "preset:cinema"));
+        assert_eq!(ov.recording_shortcut.as_ref(), Some(&rec));
+        assert!(ov.reconcile_shortcut_edits(false, |_| false));
+        assert!(ov.recording_shortcut.is_none());
+
+        // Locate stopped recording, but the conflict still offers an override.
+        ov.shortcut_conflict = Some(ShortcutConflictInfo {
+            message: "conflict".into(),
+            target_id: rec.target_id,
+            context_pred: rec.context_pred,
+            mode: rec.mode,
+            canonical: "a".into(),
+            display: "A".into(),
+            conflict_target: ConflictTarget::Action("cycle_audio"),
+        });
+        assert!(!ov.reconcile_shortcut_edits(false, |_| false));
+        assert!(ov.shortcut_conflict.is_none());
     }
 
     #[test]

@@ -562,6 +562,42 @@ impl Store {
         store
     }
 
+    /// A sibling replaced records.tsv. Drop pre-import edits before its normal
+    /// disk refresh can merge them back, without reusing any pending receipt id.
+    pub fn retire_replaced_records(&mut self) {
+        self.records.clear_in_flight();
+        self.records.edits.clear();
+        self.records.refresh = true;
+    }
+
+    /// The importer holds records.lock. Only replace the committed sets, so a
+    /// recent-only import keeps pending progress and its active receipt.
+    pub(crate) fn reload_imported_history(&mut self, dir: &Path, records: bool, recent: bool) {
+        self.backing_dir = Some(dir.to_owned());
+        let mut imported = Self::default();
+        imported.records.refresh = records;
+        imported.recent.refresh = recent;
+        imported.sync(dir);
+        if records {
+            self.records.clear_in_flight();
+            // An already completed worker may deliver its receipt after the
+            // next save starts. Never reuse that worker's id.
+            std::mem::swap(
+                &mut self.records.next_flush_id,
+                &mut imported.records.next_flush_id,
+            );
+            self.records = imported.records;
+        }
+        if recent {
+            self.recent = imported.recent;
+        }
+    }
+
+    pub(crate) fn reload_imported_annotations(&mut self, dir: &Path) {
+        self.backing_dir = Some(dir.to_owned());
+        self.annotations.refresh(dir);
+    }
+
     fn target_dir(&self) -> Option<PathBuf> {
         self.backing_dir.clone().or_else(fs_util::data_dir)
     }
@@ -908,6 +944,7 @@ impl Store {
             }
             text.push('\n');
         }
+        crate::profile_restore::guard_store_write(path)?;
         fs_util::atomic_write(path, text)
     }
 

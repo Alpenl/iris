@@ -45,6 +45,7 @@ const ID_BLOCK: u32 = 0xA1;
 
 const MAX_TOP_ELEMENTS: usize = 64;
 const MAX_SECTION_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CUE_POINTS: usize = 16_384;
 const MAX_CLUSTER_CHILDREN: usize = 512;
 const MAX_AUDIO_BLOCK_BYTES: usize = 64 * 1024;
 const MAX_AUDIO_BLOCKS_PER_CLUSTER: usize = 4;
@@ -142,10 +143,7 @@ pub(super) fn scan_mkv_file(
 
     // Parse Cues -> (cue_time_secs, cluster_abs_offset).
     let cues_buf = read_element_body(file, cues_el_pos, seg_end, ID_CUES)?;
-    let mut cues = parse_cues(&cues_buf, seg_data_start, tick_secs);
-    if cues.is_empty() {
-        return None;
-    }
+    let mut cues = parse_cues(&cues_buf, seg_data_start, tick_secs)?;
     cues.sort_unstable_by_key(|c| c.1);
     cues.dedup_by_key(|c| c.1);
 
@@ -516,7 +514,7 @@ fn parse_selected_audio_track(buf: &[u8], audio_track_1based: usize) -> Option<M
     None
 }
 
-fn parse_cues(buf: &[u8], seg_data_start: u64, tick_secs: f64) -> Vec<(f64, u64)> {
+fn parse_cues(buf: &[u8], seg_data_start: u64, tick_secs: f64) -> Option<Vec<(f64, u64)>> {
     let mut cues = Vec::new();
     for (id, body) in EbmlIter::new(buf) {
         if id != ID_CUE_POINT {
@@ -538,13 +536,15 @@ fn parse_cues(buf: &[u8], seg_data_start: u64, tick_secs: f64) -> Vec<(f64, u64)
         if let (Some(ct), Some(cr)) = (cue_time, cluster_rel)
             && let Some(abs) = seg_data_start.checked_add(cr)
         {
-            cues.push((ct as f64 * tick_secs, abs));
-            if cues.len() >= 16_384 {
-                break;
+            // A prefix would probe only the start of the file and extend its
+            // last level to the end. Let libmpv seek across the whole track.
+            if cues.len() == MAX_CUE_POINTS {
+                return None;
             }
+            cues.push((ct as f64 * tick_secs, abs));
         }
     }
-    cues
+    (!cues.is_empty()).then_some(cues)
 }
 
 struct EbmlIter<'a> {
@@ -641,4 +641,25 @@ fn read_be_uint(b: &[u8]) -> u64 {
         v = (v << 8) | u64::from(byte);
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_cue_index_falls_back_instead_of_sampling_only_the_prefix() {
+        let mut buf = Vec::new();
+        for index in 0..=MAX_CUE_POINTS {
+            if index == MAX_CUE_POINTS {
+                assert_eq!(parse_cues(&buf, 0, 0.001).unwrap().len(), MAX_CUE_POINTS);
+            }
+            // CuePoint with a timestamp, track 1 and a distinct cluster offset.
+            buf.extend([0xBB, 0x8F, 0xB3, 0x82]);
+            buf.extend((index as u16).to_be_bytes());
+            buf.extend([0xB7, 0x89, 0xF7, 0x81, 1, 0xF1, 0x84]);
+            buf.extend(((index as u32 + 1) * 1024).to_be_bytes());
+        }
+        assert!(parse_cues(&buf, 0, 0.001).is_none());
+    }
 }

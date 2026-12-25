@@ -7,12 +7,14 @@
 //! and control/bidi character validation.
 
 use std::fmt;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::bookmarks::PinnedBookmark;
 use crate::bounded_json::{self, BoundedJsonError};
+use crate::export::{self, ExportError};
 use crate::keymap::{Keymap, ValidatedKeymap};
 use crate::preset::{WorkspacePreset, validate_custom_presets_list};
 use crate::settings::Settings;
@@ -138,6 +140,7 @@ pub enum BackupError {
     WriteBlocked(Vec<&'static str>),
     /// Only fixed logical names. Never include paths or imported values in the UI.
     RollbackIncomplete(Vec<&'static str>),
+    DestinationExists,
     Io(String),
 }
 
@@ -164,6 +167,7 @@ impl fmt::Display for BackupError {
                     files.join(", ")
                 )
             }
+            Self::DestinationExists => f.write_str("auto-suffixed backup already exists"),
             Self::Io(msg) => write!(f, "backup I/O error: {msg}"),
         }
     }
@@ -263,6 +267,19 @@ pub fn serialize_profile_bundle(bundle: &ProfileBundle) -> Result<String, Backup
         return Err(BackupError::TooLarge);
     }
     Ok(json)
+}
+
+/// Save serialized backup JSON using the exact path returned by the save dialog.
+pub fn write_backup_file(path: &Path, json: &str) -> Result<(), BackupError> {
+    let has_json = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+    let extension = (!has_json).then_some("json");
+    export::write_file(path, json.as_bytes(), extension).map_err(|err| match err {
+        ExportError::DestinationExists => BackupError::DestinationExists,
+        ExportError::Io(err) => BackupError::Io(err.to_string()),
+    })
 }
 
 fn validate_bookmarks(raw: &[PinnedBookmark]) -> Result<Vec<PinnedBookmark>, BackupError> {
@@ -389,8 +406,30 @@ mod tests {
 
     use super::{
         BACKUP_SCHEMA_VERSION, BackupError, BackupSelection, MAX_BACKUP_BYTES,
-        export_profile_bundle, inspect_backup_bundle, serialize_profile_bundle,
+        export_profile_bundle, inspect_backup_bundle, serialize_profile_bundle, write_backup_file,
     };
+
+    #[test]
+    fn backup_export_only_replaces_the_confirmed_path() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["backup", "iris-backup-v0.0.13", "my.profile.2026"] {
+            let chosen = dir.path().join(name);
+            let dest = dir.path().join(format!("{name}.json"));
+            write_backup_file(&chosen, "original").unwrap();
+            assert!(!chosen.exists());
+            assert_eq!(
+                write_backup_file(&chosen, "replacement"),
+                Err(BackupError::DestinationExists)
+            );
+            assert_eq!(std::fs::read(&dest).unwrap(), b"original");
+            write_backup_file(&dest, "replacement").unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), b"replacement");
+        }
+        let uppercase = dir.path().join("explicit.JSON");
+        std::fs::write(&uppercase, b"original").unwrap();
+        write_backup_file(&uppercase, "replacement").unwrap();
+        assert_eq!(std::fs::read(uppercase).unwrap(), b"replacement");
+    }
 
     #[test]
     fn export_and_inspect_roundtrip_scrubs_screenshot_dir_and_honors_selection() {

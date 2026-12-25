@@ -432,21 +432,47 @@ fn filename_stem(filename: &str) -> &str {
     }
 }
 
-fn subtitle_matches_media(media_name: &str, sub_name: &str) -> bool {
-    let media_stem = filename_stem(media_name);
-    let sub_stem = filename_stem(sub_name);
-    if media_stem.is_empty() || sub_stem.is_empty() {
-        return false;
+fn assign_subtitles(entries: &mut [ArchiveEntry], mut subtitles: Vec<String>) {
+    if subtitles.is_empty() {
+        return;
     }
-    if sub_stem.eq_ignore_ascii_case(media_stem) {
-        return true;
+    let mut by_dir: HashMap<&str, HashMap<String, Vec<_>>> = HashMap::new();
+    for entry in entries {
+        if matches!(entry.kind, Kind::Video | Kind::Audio) {
+            let (parent, base) = split_parent_and_name(&entry.entry_path);
+            by_dir
+                .entry(parent)
+                .or_default()
+                .entry(filename_stem(base).to_lowercase())
+                .or_default()
+                .push(&mut entry.subtitles);
+        }
     }
-    let m_lower = media_stem.to_lowercase();
-    let s_lower = sub_stem.to_lowercase();
-    let Some(rest) = s_lower.strip_prefix(&m_lower) else {
-        return false;
-    };
-    rest.starts_with(['.', '_', '-', ' '])
+
+    subtitles.sort_unstable_by(|a, b| compare_archive_paths(a, b));
+    for path in subtitles {
+        let (parent, base) = split_parent_and_name(&path);
+        let Some(media) = by_dir.get_mut(parent) else {
+            continue;
+        };
+        // Strip suffixes from the right so "Film 2.en.srt" belongs to "Film 2",
+        // even when "Film" is also present. Same-stem containers share the track.
+        let mut stem = filename_stem(base);
+        loop {
+            if let Some(groups) = media.get_mut(&stem.to_lowercase()) {
+                for tracks in groups {
+                    if tracks.len() < MAX_SIDECAR_SUBTITLES {
+                        tracks.push(path.clone());
+                    }
+                }
+                break;
+            }
+            let Some((prefix, _)) = stem.rsplit_once(['.', '_', '-', ' ']) else {
+                break;
+            };
+            stem = prefix;
+        }
+    }
 }
 
 fn sanitize_subtitle_title(entry_path: &str) -> String {
@@ -477,7 +503,7 @@ pub fn index_archive(archive_path: &Path) -> Result<ArchiveDirectory, ArchiveErr
     let (mut archive, version, archive_file_len) = open_zip_file(archive_path)?;
     let mut seen_files: HashSet<String> = HashSet::with_capacity(archive.len().min(256));
     let mut media_entries: Vec<ArchiveEntry> = Vec::new();
-    let mut subtitles_by_dir: HashMap<String, Vec<String>> = HashMap::new();
+    let mut subtitles = Vec::new();
 
     for index in 0..archive.len() {
         let file = archive.by_index_raw(index).map_err(map_zip_error)?;
@@ -547,35 +573,11 @@ pub fn index_archive(archive_path: &Path) -> Result<ArchiveDirectory, ArchiveErr
                 file.compressed_size(),
                 archive_file_len,
             )?;
-            let (parent, _) = split_parent_and_name(raw_name);
-            subtitles_by_dir
-                .entry(parent.to_owned())
-                .or_default()
-                .push(raw_name.to_owned());
+            subtitles.push(raw_name.to_owned());
         }
     }
 
-    for subs in subtitles_by_dir.values_mut() {
-        subs.sort_unstable_by(|a, b| compare_archive_paths(a, b));
-    }
-
-    for entry in &mut media_entries {
-        if matches!(entry.kind, Kind::Video | Kind::Audio) {
-            let (parent, base) = split_parent_and_name(&entry.entry_path);
-            if let Some(candidates) = subtitles_by_dir.get(parent) {
-                for sub_path in candidates {
-                    let (_, sub_base) = split_parent_and_name(sub_path);
-                    if subtitle_matches_media(base, sub_base) {
-                        entry.subtitles.push(sub_path.clone());
-                        if entry.subtitles.len() >= MAX_SIDECAR_SUBTITLES {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+    assign_subtitles(&mut media_entries, subtitles);
     media_entries.sort_unstable_by(|a, b| compare_archive_paths(&a.entry_path, &b.entry_path));
 
     Ok(ArchiveDirectory {
@@ -970,6 +972,64 @@ mod tests {
             compare_archive_paths("ch2/page2.jpg", "ch2/page10.jpg"),
             std::cmp::Ordering::Less
         ));
+    }
+
+    #[test]
+    fn matches_unicode_subtitle_stems_with_and_without_language_suffixes() {
+        let dir = TestDir::new("archive-unicode-subtitles");
+        let archive = dir.join("subtitles.zip");
+        write_zip(
+            &archive,
+            &[
+                ("Été.mp4", b"video", CompressionMethod::Stored, None),
+                ("été.srt", b"sub", CompressionMethod::Stored, None),
+                ("été.fr.srt", b"fr", CompressionMethod::Stored, None),
+                ("été2.srt", b"other", CompressionMethod::Stored, None),
+                ("other/été.srt", b"other", CompressionMethod::Stored, None),
+            ],
+        );
+
+        let indexed = index_archive(&archive).unwrap();
+        let video = indexed.entry("Été.mp4").unwrap();
+        assert_eq!(video.subtitles, ["été.fr.srt", "été.srt"]);
+    }
+
+    #[test]
+    fn assigns_subtitles_only_to_the_longest_matching_media_stem_in_each_folder() {
+        let dir = TestDir::new("archive-subtitle-ownership");
+        let archive = dir.join("films.zip");
+        write_zip(
+            &archive,
+            &[
+                ("Été.mp4", b"first", CompressionMethod::Stored, None),
+                ("Été 2.mp4", b"second", CompressionMethod::Stored, None),
+                ("Été 2.mkv", b"second", CompressionMethod::Stored, None),
+                ("été.srt", b"first", CompressionMethod::Stored, None),
+                ("été 2.srt", b"second", CompressionMethod::Stored, None),
+                ("été 2.fr.srt", b"fr", CompressionMethod::Stored, None),
+                (
+                    "other/Été 2.fr.mp4",
+                    b"other",
+                    CompressionMethod::Stored,
+                    None,
+                ),
+            ],
+        );
+        let indexed = index_archive(&archive).unwrap();
+        assert_eq!(indexed.entry("Été.mp4").unwrap().subtitles, ["été.srt"]);
+        for name in ["Été 2.mp4", "Été 2.mkv"] {
+            assert_eq!(
+                indexed.entry(name).unwrap().subtitles,
+                ["été 2.fr.srt", "été 2.srt"]
+            );
+        }
+        assert!(
+            indexed
+                .entry("other/Été 2.fr.mp4")
+                .unwrap()
+                .subtitles
+                .is_empty()
+        );
     }
 
     #[test]

@@ -109,7 +109,6 @@ impl Session {
         }
         if matches!(event, SessionEvent::QueueOverflow) {
             self.resync_after_overflow();
-            self.finish_photo_refit(None);
             return;
         }
         if let SessionEvent::Error(code) = event {
@@ -162,12 +161,6 @@ impl Session {
         }
 
         let _ = self.run_ops(ops);
-        if matches!(
-            event,
-            SessionEvent::Reconfigured | SessionEvent::Width(_) | SessionEvent::Height(_)
-        ) {
-            self.finish_photo_refit(Some(event));
-        }
         if matches!(event, SessionEvent::Loaded) && self.is_loaded() {
             // mpv applies per-file defaults after `loadfile` returns. Restore
             // the global processing settings only after the corresponding
@@ -254,6 +247,10 @@ impl Session {
                 }
                 MpvOp::DisableHlsPolicy => {
                     let _ = backend::disable_hls_policy(&self.mpv);
+                    Ok(())
+                }
+                MpvOp::SyncVideoSize => {
+                    self.apply_video_size(self.mpv.video_output_size());
                     Ok(())
                 }
                 MpvOp::SyncVideoParams => {
@@ -393,22 +390,13 @@ impl Session {
     }
 
     fn sync_video_params(&mut self) {
+        self.apply_video_size(self.mpv.video_output_size());
         let i64_prop = |name: &str| {
             self.mpv
                 .get_property_string(name)
                 .ok()
                 .and_then(|s| s.parse::<i64>().ok())
         };
-        if let Some(w) = i64_prop("video-out-params/dw")
-            && w > 0
-        {
-            self.machine.state.video_size.0 = w;
-        }
-        if let Some(h) = i64_prop("video-out-params/dh")
-            && h > 0
-        {
-            self.machine.state.video_size.1 = h;
-        }
         if let Some(r) = i64_prop("video-out-params/rotate") {
             self.machine.state.rotation = r;
         }
@@ -485,6 +473,20 @@ impl Session {
         self.set_audio_analysis_mode(super::AudioAnalysisMode::Off);
         self.reconcile_retired_luts_after_overflow();
         self.reconcile_pending_screenshots_after_overflow();
+        if self.machine.opening_local_photo() {
+            // Neither dimensions nor seeking=false confirm a first frame. Give
+            // any queued restart a chance to win, without blocking on the
+            // decoder. An accepted asynchronous command guarantees a reply.
+            if let Err(err) = self
+                .machine
+                .fence_photo_restart()
+                .and_then(|ops| self.run_ops(ops))
+            {
+                log::warn!("could not fence photo restart after overflow: {err}");
+                self.fail_current_playback(Some(-1));
+            }
+            return;
+        }
         let Some(expected_id) = self.machine.source.entry_id() else {
             self.enhancements
                 .tracks

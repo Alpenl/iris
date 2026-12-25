@@ -735,24 +735,24 @@ impl Worker {
         error: ErrorCode,
         suppress_stale_or_cancelled: bool,
     ) {
-        let req_id = request.as_ref().map(|r| r.id);
-        let was_cancelled = request.as_ref().is_some_and(|r| r.cancel.is_cancelled());
-        if let Some(req) = request {
-            req.cancel.cancel();
-            if let Some(win) = self.active_window(window) {
-                let _ = win
-                    .inbox
-                    .lock()
-                    .requests
-                    .fail(&req.owner, req.id, req.generation);
+        let req_id = if let Some(req) = request {
+            let Some(win) = self.active_window(window) else {
+                req.cancel.cancel();
+                return;
+            };
+            if win.inbox.lock().requests.cancel_request(&req.owner, req.id) != Ok(true) {
+                return;
             }
-        }
-        if !suppress_stale_or_cancelled
-            || !(matches!(error, ErrorCode::StaleHandle | ErrorCode::Cancelled)
-                && (req_id.is_none() || was_cancelled))
-        {
-            self.error(window, Some(plugin.to_owned()), req_id, error, None);
-        }
+            Some(req.id)
+        } else {
+            if suppress_stale_or_cancelled
+                && matches!(error, ErrorCode::StaleHandle | ErrorCode::Cancelled)
+            {
+                return;
+            }
+            None
+        };
+        self.error(window, Some(plugin.to_owned()), req_id, error, None);
     }
 
     pub(super) fn is_waiting_for_source(
@@ -1311,20 +1311,50 @@ impl Worker {
         for (&window_id, window) in &self.windows {
             let ids = {
                 let mut state = window.inbox.lock();
-                let ready_playback_ids: BTreeSet<Id> = state
-                    .notices
-                    .iter()
-                    .filter_map(|n| match n {
-                        Notice::Playback { ticket, .. } => Some(ticket.id),
-                        _ => None,
-                    })
-                    .collect();
-                state
-                    .requests
-                    .cancel_owner(installation_id)
-                    .into_iter()
-                    .filter(|req_id| !ready_playback_ids.contains(req_id))
-                    .collect::<Vec<_>>()
+                let super::InboxState {
+                    requests, notices, ..
+                } = &mut *state;
+                let mut reported = BTreeSet::new();
+                // Only replace unread replies that were still live before this
+                // cleanup. Polling discards closed views and cancelled playback.
+                for notice in notices {
+                    let request = match notice {
+                        Notice::Page {
+                            binding,
+                            request,
+                            page,
+                            ..
+                        } if binding.installed.installation_id == installation_id
+                            && requests.target(installation_id, page.view).is_ok() =>
+                        {
+                            *request
+                        }
+                        Notice::Playback { ticket, .. }
+                            if ticket.owner == installation_id && !ticket.cancel.is_cancelled() =>
+                        {
+                            ticket.id
+                        }
+                        Notice::SourceError { request, .. }
+                        | Notice::Error {
+                            request: Some(request),
+                            ..
+                        } => {
+                            reported.insert(*request);
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    reported.insert(request);
+                    *notice = Notice::Error {
+                        plugin: Some(id.to_owned()),
+                        request: Some(request),
+                        code: error,
+                        message: None,
+                    };
+                }
+                let mut pending = requests.cancel_owner(installation_id);
+                pending.retain(|id| !reported.contains(id));
+                pending
             };
             for req_id in ids {
                 self.error(window_id, Some(id.to_owned()), Some(req_id), error, None);
@@ -1982,6 +2012,283 @@ mod state_machine_tests {
             "cancelled Work::Loaded must never install stopped Control into Running"
         );
         assert!(rig.worker.dirty);
+    }
+
+    #[test]
+    fn rejected_source_send_releases_its_ticket_before_plugin_cleanup() {
+        let mut rig = HubRig::new("rejected-source-send");
+        let generation = Generation::default();
+        let inbox = rig.open_window(Id(1), generation);
+        let owner = "source-installation";
+        let url = "https://example.org/video";
+        let ticket = inbox
+            .lock()
+            .requests
+            .issue(
+                owner,
+                generation.context,
+                crate::requests::RequestTarget::Url { url: url.into() },
+            )
+            .unwrap();
+        let request_id = ticket.id;
+        // The provider disappeared between ticket allocation and dispatch.
+        rig.worker.command(Command::Send {
+            queue_revision: 0,
+            window: Id(1),
+            plugin: "vendor.source".into(),
+            event: Box::new(HostEvent::ResolveUrl {
+                request_id,
+                url: url.into(),
+            }),
+            generation,
+            request: Some(ticket),
+            origin: crate::hub::EventOrigin::Ordinary {
+                user_initiated: false,
+            },
+            wake_if_dormant: true,
+            attachment: None,
+        });
+        assert!(matches!(inbox.lock().notices.pop_front(),
+            Some(Notice::Error { request: Some(id), code: ErrorCode::StaleHandle, .. }) if id == request_id));
+        assert_eq!(rig.resources.ledger.used(Some(owner), Resource::Handle), 0);
+        rig.worker
+            .fail_plugin_requests("vendor.source", owner, ErrorCode::Cancelled);
+        assert!(inbox.lock().notices.is_empty());
+    }
+
+    #[test]
+    fn disabling_a_plugin_before_dispatch_reports_only_one_cancellation() {
+        let mut rig = HubRig::new("disabled-before-send");
+        let generation = Generation::default();
+        let inbox = rig.open_window(Id(1), generation);
+        let plugin = "vendor.source";
+        let record = rig.install_plugin(plugin, Some(&minimal_wasm()), &[Capability::MediaSource]);
+        let owner = &record.installation_id;
+        let handles = rig.resources.ledger.used(Some(owner), Resource::Handle);
+        let ticket = inbox
+            .lock()
+            .requests
+            .issue(
+                owner,
+                generation.context,
+                crate::requests::RequestTarget::Url {
+                    url: "https://example.org/video".into(),
+                },
+            )
+            .unwrap();
+        let request_id = ticket.id;
+        rig.worker.command(Command::Enabled {
+            plugin: plugin.into(),
+            enabled: false,
+        });
+        assert!(matches!(inbox.lock().notices.pop_front(),
+            Some(Notice::Error { request: Some(id), code: ErrorCode::Cancelled, .. }) if id == request_id));
+        rig.worker
+            .fail_pending_request(Id(1), plugin, Some(ticket), ErrorCode::Backpressure, true);
+        assert!(inbox.lock().notices.is_empty());
+        assert_eq!(
+            rig.resources.ledger.used(Some(owner), Resource::Handle),
+            handles
+        );
+    }
+
+    #[test]
+    fn plugin_failure_reports_the_rejected_playlist_selection_but_not_a_cancelled_send() {
+        let mut rig = HubRig::new("invalid-playlist-selection");
+        let generation = Generation::default();
+        let inbox = rig.open_window(Id(1), generation);
+        let owner = "source-installation";
+        let target = crate::requests::RequestTarget::Resolve {
+            source: "feed".into(),
+            entry: "a".into(),
+            variant: None,
+            next_media: false,
+        };
+        let mut state = inbox.lock();
+        // A queued send still holds its ticket after the user cancelled it.
+        let cancelled = state
+            .requests
+            .issue(owner, generation.context, target.clone())
+            .unwrap();
+        assert!(state.requests.cancel_request(owner, cancelled.id).unwrap());
+        let request = state
+            .requests
+            .issue(owner, generation.context, target)
+            .unwrap()
+            .id;
+        let media = serde_json::from_value(serde_json::json!({
+            "stream":{"source":{"mode":"direct_http","primary":{"url":"https://example.org/audio"}}},
+            "playlist":[{"source_id":"feed","entry_id":"b","title":"B"}],
+            "playlist_index":0
+        })).unwrap();
+        assert_eq!(crate::validation::playlist_selection(&media, None), Ok(()));
+        let error = ErrorCode::InvalidArgument;
+        assert_eq!(
+            state
+                .requests
+                .take_playback(owner, request, generation.context, &media)
+                .err(),
+            Some(error)
+        );
+        drop(state);
+
+        rig.worker
+            .fail_plugin_requests("vendor.source", owner, error);
+        assert!(matches!(inbox.lock().notices.pop_front(),
+            Some(Notice::Error { request: Some(id), code: ErrorCode::InvalidArgument, .. }) if id == request));
+        rig.worker.fail_pending_request(
+            Id(1),
+            "vendor.source",
+            Some(cancelled),
+            ErrorCode::Backpressure,
+            true,
+        );
+        assert!(inbox.lock().notices.is_empty());
+        assert_eq!(rig.resources.ledger.used(Some(owner), Resource::Handle), 0);
+    }
+
+    #[test]
+    fn playback_failure_and_plugin_cleanup_finish_each_preparing_ticket_only_once() {
+        let mut rig = HubRig::new("playback-completion");
+        let generation = Generation::default();
+        let inbox = rig.open_window(Id(1), generation);
+        let plugin = "vendor.source";
+        let record = rig.install_plugin(plugin, Some(&minimal_wasm()), &[Capability::MediaSource]);
+        let control = rig.load_control_sync(&record);
+        let binding = rig.make_binding(&control);
+        let owner = &record.installation_id;
+        let handles = rig.resources.ledger.used(Some(owner), Resource::Handle);
+        let prepare = || {
+            let media = serde_json::from_value(serde_json::json!({
+                "stream":{"source":{"mode":"direct_http","primary":{"url":"https://example.org/audio"}}}
+            })).unwrap();
+            let mut state = inbox.lock();
+            let request = state
+                .requests
+                .issue(
+                    owner,
+                    generation.context,
+                    crate::requests::RequestTarget::Url {
+                        url: "https://example.org/audio".into(),
+                    },
+                )
+                .unwrap()
+                .id;
+            state
+                .requests
+                .take_playback(owner, request, generation.context, &media)
+                .unwrap()
+        };
+        let failed = prepare();
+        let cancelled = prepare();
+        let disabled = prepare();
+        let finish =
+            |ticket| inbox.finish_playback(&binding, generation, ticket, Err(ErrorCode::IoError));
+
+        // The UI can drain an error before the worker drops its last Arc.
+        finish(&failed).unwrap();
+        assert!(matches!(inbox.lock().notices.pop_front(),
+            Some(Notice::Error { request: Some(id), code: ErrorCode::IoError, .. }) if id == failed.id));
+        assert!(
+            inbox
+                .lock()
+                .requests
+                .cancel_request(owner, cancelled.id)
+                .unwrap()
+        );
+        finish(&cancelled).unwrap();
+        rig.worker
+            .fail_plugin_requests(plugin, owner, ErrorCode::Cancelled);
+        finish(&disabled).unwrap();
+        assert!(matches!(inbox.lock().notices.pop_front(),
+            Some(Notice::Error { request: Some(id), code: ErrorCode::Cancelled, .. }) if id == disabled.id));
+        assert!(inbox.lock().notices.is_empty());
+        drop((failed, cancelled, disabled));
+        assert_eq!(
+            rig.resources.ledger.used(Some(owner), Resource::Handle),
+            handles
+        );
+    }
+
+    #[test]
+    fn uninstall_finishes_pending_and_unread_source_requests_in_a_sibling_window() {
+        let mut rig = HubRig::new("uninstall-requests");
+        let generation = Generation::default();
+        rig.open_window(Id(1), generation);
+        let sibling = rig.open_window(Id(2), generation);
+        let id = "vendor.source";
+        let record = rig.install_plugin(id, Some(&minimal_wasm()), &[Capability::MediaSource]);
+        let control = rig.load_control_sync(&record);
+        let binding = rig.make_binding(&control);
+        rig.worker.plugins.get_mut(id).unwrap().runtime =
+            RuntimeSlot::Running(Box::new(RunningRuntime {
+                control,
+                binding: Some(binding.clone()),
+                sources: None,
+                init_confirmed: true,
+                standby: StandbyState::Active,
+            }));
+        let owner = &record.installation_id;
+        let (browse_id, resolve) = {
+            let mut state = sibling.lock();
+            let (_, browse) = state
+                .requests
+                .open_view(
+                    owner,
+                    generation.context,
+                    BrowseTarget {
+                        source: "feed".into(),
+                        folder: None,
+                        query: None,
+                        filters: Default::default(),
+                    },
+                )
+                .unwrap();
+            let page = state
+                .requests
+                .accept_page(
+                    owner,
+                    browse.id,
+                    generation.context,
+                    serde_json::from_str(r#"{"source_id":"feed","title":"Feed"}"#).unwrap(),
+                )
+                .unwrap();
+            state.notices.push_back(Notice::Page {
+                binding,
+                generation,
+                request: browse.id,
+                page: Arc::new(page),
+            });
+            let resolve = state
+                .requests
+                .issue(
+                    owner,
+                    generation.context,
+                    crate::requests::RequestTarget::Resolve {
+                        source: "feed".into(),
+                        entry: "episode".into(),
+                        variant: None,
+                        next_media: false,
+                    },
+                )
+                .unwrap();
+            (browse.id, resolve)
+        };
+        rig.worker.command(Command::Uninstall {
+            window: Id(1),
+            plugin: id.into(),
+            installation_id: record.installation_id,
+            keep_data: false,
+        });
+        assert!(resolve.cancel.is_cancelled());
+        let state = sibling.lock();
+        assert_eq!(state.notices.len(), 2);
+        for expected in [browse_id, resolve.id] {
+            assert!(state.notices.iter().any(|notice| matches!(notice,
+                Notice::Error { plugin: Some(plugin), request: Some(request), code: ErrorCode::Cancelled, .. }
+                    if plugin == id && *request == expected
+            )));
+        }
     }
 
     #[test]

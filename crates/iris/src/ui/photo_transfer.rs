@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use futures::lock::Mutex;
 use gpui::{Context, PathPromptOptions, Window};
-use iris_app::CompletedScreenshot;
+use iris_app::{CompletedScreenshot, PluginDomainChanges};
 use iris_core::geometry::OrientationTransform;
 use iris_core::library::{self, Kind};
 use iris_core::locale::UiLocale;
@@ -284,7 +284,20 @@ impl PhotoTransfer {
         self.clipboard.cancel();
     }
 
-    /// Cancels media-scoped transfers when navigating away from the current photo.
+    /// A plugin playlist can release the old stream before the next resolve
+    /// finishes, even if the new item never opens. A pending quality switch
+    /// still owns its current stream.
+    pub(super) fn sync_plugin_playback(
+        &mut self,
+        changes: &PluginDomainChanges,
+        scoped_released: bool,
+    ) {
+        if changes.playback_changed && scoped_released {
+            self.cancel_current();
+        }
+    }
+
+    /// Cancels media-scoped transfers when navigating away from the current item.
     pub(super) fn cancel_current(&mut self) {
         self.clipboard.cancel();
         self.screenshot.cancel();
@@ -963,6 +976,7 @@ impl WindowShell {
     pub(super) fn save_native_screenshot(
         &mut self,
         path: PathBuf,
+        copy_requested: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -982,9 +996,7 @@ impl WindowShell {
         };
         let view = plane.orientation;
         let full = (plane.pixels.size == plane.pixels.source).then_some(plane.pixels);
-        let custom = self.settings().screenshot_dir.trim().to_owned();
         let format = self.settings().screenshot_format;
-        let copy_requested = self.settings().screenshot_copy_clipboard;
         let generation = self.playback().load_generation();
         let epoch = self.app.privacy_epoch();
         let flag = self.photo_transfer.screenshot.arm();
@@ -1009,26 +1021,8 @@ impl WindowShell {
             if cancelled.load(Ordering::Acquire) {
                 return None;
             }
-            let target = match Target::resolve()? {
-                Target::Desktop if path.is_absolute() => path,
-                Target::Desktop => {
-                    let dir = if custom.is_empty() {
-                        platform::default_screenshot_dir()
-                    } else {
-                        PathBuf::from(custom)
-                    };
-                    if !dir.is_absolute() {
-                        return None;
-                    }
-                    dir.join(path.file_name()?)
-                }
-                #[cfg(feature = "devtools")]
-                Target::Isolated { profile, .. } => {
-                    profile.join("Screenshots").join(path.file_name()?)
-                }
-            };
-            std::fs::create_dir_all(target.parent()?).ok()?;
-            source.save_screenshot(&target, &bytes, &cancelled).ok()?;
+            std::fs::create_dir_all(path.parent()?).ok()?;
+            source.save_screenshot(&path, &bytes, &cancelled).ok()?;
             // Disk save is already durable; clipboard preparation must never fail the save.
             let clip_data = clip_cancelled
                 .as_ref()
@@ -1343,6 +1337,13 @@ mod tests {
         let single2 = current.clipboard.arm();
         current.cancel_current();
         assert!(single2.load(Ordering::Acquire) && shot.load(Ordering::Acquire));
+        // A video screenshot may already be decoded when playback stops or changes.
+        assert_eq!(
+            finish_screenshot_clipboard(&mut current, &single2, true, Some(()), |()| {
+                panic!("a late screenshot must not reach the clipboard")
+            }),
+            ScreenshotClipboardOutcome::Skipped
+        );
         assert!(current.exporting() && !batch.load(Ordering::Acquire));
 
         // User cancel transitions Running -> Cancelling until completion reports partial counts.
@@ -1362,6 +1363,27 @@ mod tests {
         let (_, late) = current.begin_export();
         drop(current);
         assert!(late.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn plugin_stream_release_cancels_screenshot_before_the_next_item_opens() {
+        let mut transfer = PhotoTransfer::default();
+        let shot = transfer.clipboard.arm();
+        let changes = PluginDomainChanges {
+            playback_changed: true,
+            ..Default::default()
+        };
+        transfer.sync_plugin_playback(&changes, false);
+        assert!(transfer.clipboard.is_active(&shot));
+
+        transfer.sync_plugin_playback(&changes, true);
+        assert!(shot.load(Ordering::Acquire));
+        assert_eq!(
+            finish_screenshot_clipboard(&mut transfer, &shot, true, Some(()), |()| {
+                panic!("a released stream must not publish its screenshot")
+            }),
+            ScreenshotClipboardOutcome::Skipped
+        );
     }
 
     #[test]

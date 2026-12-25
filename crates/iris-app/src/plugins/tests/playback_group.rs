@@ -1247,8 +1247,10 @@ fn playback_group_stops_on_last_page_failure_or_stagnation_without_committing() 
     let empty = page(json!([]), Some("cursor03"));
     let overlap = page(entries, Some("cursor04"));
     let still_empty = page(json!([]), Some("cursor05"));
+    let changed_revision = page(json!([]), None).replace("snapshot-1", "snapshot-2");
     let cases: &[&[(&[u8; 8], &str)]] = &[
         &[(b"cursor02", &failed)],
+        &[(b"cursor02", &changed_revision)],
         &[
             (b"cursor02", &empty),
             (b"cursor03", &overlap),

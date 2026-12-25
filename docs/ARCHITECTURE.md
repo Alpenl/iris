@@ -105,7 +105,7 @@ crates/
 - 曲线固定为 256 个等间隔采样点。插件提供的 heat 优先，其次是本地文件所选音轨的响度，都没有时只画进度条。打开开关后，音视频与直播始终预留同样的高度，不随数据到达改变布局。
 - 响度由 `iris-core` 的 `LoudnessScan` 采用两级单实例隔离引擎计算（零全局 `av_log` 依赖）：
   - **纯 Rust 直读快路径**（零 `libmpv` 启动、零临时文件、零重采样、跳过 100% 视频负载）：支持 `WAV/RF64`、`AIFF/AIFC`、原生 `FLAC`（RFC 9639 完整帧解码 + `SEEKTABLE`/CRC-8 同步）、`MP3`（`nanomp3-core` + ID3/Xing TOC 稀疏探测），以及 `MKV/WebM`（`SeekHead -> Tracks + Cues`）和 `MP4/M4A/MOV`（`moov -> stbl`）内的 PCM/FLAC/MP3 音轨。2 小时 MP3/FLAC 与 2 GiB 视频均可在数毫秒内完成，磁盘读取仅 ~0.2–3 MiB。
-  - **`libmpv` 兜底路径**（覆盖 AAC、Opus、Vorbis、AC-3、DTS、ALAC 或无索引容器等）：短小音频（`<= 32 MiB` 且 `<= 15 min`，或 `< 60 s`）单次 4–8 kHz 单声道低码率 PCM 解码；长音频与大视频在单个持久 headless `libmpv` 实例上以 `ao=null` + `ao-null-untimed=yes` + `hr-seek=no` 沿时间轴单调前向关键帧稀疏探测（32–96 探针，按 `af-metadata/loud` 读取 `astats` RMS，零临时文件写入）；不可 seek 的中小型容器（`<= 256 MiB`）回退线性解码。
+  - **`libmpv` 兜底路径**（覆盖 AAC、Opus、Vorbis、AC-3、DTS、ALAC 或无索引容器等）：短小音频（`<= 32 MiB` 且 `<= 15 min`，或 `< 60 s`）单次 4–8 kHz 单声道低码率 PCM 解码；长音频与大视频在单个持久 headless `libmpv` 实例上以 `ao=null` + `pause=yes` + `hr-seek=no` 沿时间轴单调前向关键帧稀疏探测（32–96 探针，每次收到 `Seek` 和随后的 `PlaybackRestart` 后从 `af-metadata/loud` 读取 `astats` RMS，批次间保持暂停，零临时文件写入）；不可 seek 的中小型容器（`<= 256 MiB`）回退线性解码。
 - `ui/timeline_curve.rs` 在换片稳定 150 ms 后于 GPUI 后台执行器启动计算（多批 `libmpv` 稀疏探测间插入短暂节拍让出磁盘与 CPU），每个窗口同时最多一个，换片、换音轨、停止、关闭开关、隐藏进度条和关窗都会取消。不计算网络卷、直播、外挂音轨、超过 4 GiB 的文件和超过 4 小时的媒体。
 - 渲染侧对插件 heat 曲线按内容与时长记忆化缓存，并将生效曲线预光栅化为固定宽度 `512 × phys_h` 的两张直通 BGRA `RenderImage`（已播/未播），仅在曲线、主题色或 DPI 变化时重建；每帧由 GPUI GPU 纹理着色器（Windows D3D11 / macOS Metal）直接合成，窗口缩放、播放、悬停和拖动时零重建且通过 `LiveImageSet` 接入 `PresentedImages` 随帧回收 GPU 图集纹理。
 - 结果只存内存，每个窗口最多 64 条，按路径、大小、修改时间和音轨区分。隐私切换和清除历史会同时清空。

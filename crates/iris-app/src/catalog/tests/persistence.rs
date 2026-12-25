@@ -3,6 +3,7 @@ use std::time::Duration;
 use iris_core::bookmarks::LocationStore;
 use iris_core::catalog::LocalDirectory;
 use iris_core::media_uri::MediaUri;
+use iris_core::portable_import::probe_portable_import_in;
 use iris_core::store::Store;
 
 use super::CatalogRig;
@@ -60,7 +61,7 @@ fn bookmarks_persistence_and_background_webdav_migration_sync() {
         .unwrap();
     assert_eq!(bm3.id, "bm-3");
 
-    assert!(rig.catalog.remove_bookmark("bm-2").unwrap());
+    rig.catalog.remove_bookmark(&bm2).unwrap();
     let bm2_reused = rig
         .catalog
         .pin_bookmark(
@@ -109,9 +110,9 @@ fn bookmarks_persistence_and_background_webdav_migration_sync() {
         }))
     };
     rig.catalog.active_source = make_plugin_view("/Anime");
-    assert_eq!(rig.catalog.current_location_bookmark_id(), Some("bm-3"));
+    assert_eq!(rig.catalog.current_location_bookmark(), Some(&bm3));
     rig.catalog.active_source = make_plugin_view("/Movies");
-    assert_eq!(rig.catalog.current_location_bookmark_id(), None);
+    assert_eq!(rig.catalog.current_location_bookmark(), None);
     assert_eq!(
         rig.catalog
             .prepare_open_bookmark(&mut rig.plugins, &bm2_reused)
@@ -530,6 +531,61 @@ fn leaving_privacy_mode_reopens_history_writes_before_the_next_media_open() {
 }
 
 #[test]
+fn bookmark_edits_merge_across_windows_and_reject_reused_ids() {
+    use super::{CatalogController, SidebarMode, SortBy, SortOrder};
+
+    for reverse in [false, true] {
+        let rig = CatalogRig::new("catalog-bookmark-peers");
+        let path = rig.locations_file();
+        let window = || {
+            CatalogController::with_stores(
+                LocationStore::load_from(&path),
+                Store::load_from_dir(&rig.data_dir()),
+                SidebarMode::Browse,
+                SortBy::Name,
+                SortOrder::Asc,
+            )
+        };
+        let mut a = window();
+        let mut b = window();
+        let pin = |catalog: &mut CatalogController, name: &str| {
+            catalog
+                .pin_bookmark(name.into(), MediaUri::from(rig.dir.0.join(name)), None)
+                .unwrap()
+        };
+
+        let (one, two) = if reverse {
+            let second = pin(&mut b, "B");
+            (pin(&mut a, "A"), second)
+        } else {
+            (pin(&mut a, "A"), pin(&mut b, "B"))
+        };
+        assert_ne!(one.id, two.id);
+        let disk = LocationStore::load_from(&path);
+        assert_eq!(disk.bookmarks.len(), 2);
+        assert!(disk.bookmarks.contains(&one) && disk.bookmarks.contains(&two));
+
+        a.reload_locations();
+        b.reload_locations();
+        let mut stale = window();
+        let displayed = stale.bookmarks()[0].clone();
+        a.remove_bookmark(&one).unwrap();
+        b.remove_bookmark(&two).unwrap();
+        assert!(LocationStore::load_from(&path).bookmarks.is_empty());
+
+        let replacement = pin(&mut b, "C");
+        assert_eq!(replacement.id, displayed.id);
+        assert!(stale.remove_bookmark(&displayed).is_err());
+        assert_eq!(stale.bookmarks(), std::slice::from_ref(&replacement));
+        // The conflict refreshed this window. A pending click from before
+        // that refresh must still be rejected, even with an up-to-date cache.
+        assert!(stale.remove_bookmark(&displayed).is_err());
+        assert_eq!(stale.locations.bookmarks, [replacement]);
+        assert_eq!(LocationStore::load_from(&path), stale.locations);
+    }
+}
+
+#[test]
 fn pin_and_remove_report_write_failure_and_keep_the_last_committed_bookmarks() {
     let mut rig = CatalogRig::new("catalog-bookmarks-save-failure");
     let uri = MediaUri::Local(rig.dir.0.join("Movies"));
@@ -539,12 +595,152 @@ fn pin_and_remove_report_write_failure_and_keep_the_last_committed_bookmarks() {
         .unwrap();
     std::fs::write(rig.locations_file(), "broken").unwrap();
     assert!(rig.catalog.pin_bookmark("New".into(), uri, None).is_err());
-    assert!(rig.catalog.remove_bookmark(&bm.id).is_err());
+    assert!(rig.catalog.remove_bookmark(&bm).is_err());
     assert_eq!(rig.catalog.locations.bookmarks, [bm]);
     assert_eq!(
         std::fs::read_to_string(rig.locations_file()).unwrap(),
         "broken"
     );
+}
+
+#[test]
+fn portable_import_retires_only_replaced_progress_and_fences_old_receipts() {
+    let mut rig = CatalogRig::new("portable-import-progress");
+    let target = rig.data_dir();
+    let source = rig.dir.0.join("standard");
+    std::fs::create_dir(&source).unwrap();
+    let movie = rig.dir.0.join("movie.mp4");
+    let progress = |pos| {
+        Some(PlayerProgress::Local {
+            path: movie.clone(),
+            pos,
+            dur: 120.,
+            eof: false,
+        })
+    };
+    let import = |catalog: &mut super::CatalogController| {
+        let candidate = probe_portable_import_in(&source, &target).unwrap();
+        let report = catalog.copy_portable_profile(&candidate, &[], |_| {})?;
+        catalog.reload_imported_stores(&target, &report.copied_files, false);
+        Ok::<_, iris_core::portable_import::PortableImportError>(())
+    };
+
+    let first = rig
+        .catalog
+        .flush_progress(progress(20.), true, false, false)
+        .unwrap();
+    let records = source.join("records.tsv");
+    std::fs::write(&records, b"broken").unwrap();
+    assert!(import(&mut rig.catalog).is_err());
+    std::fs::remove_file(&records).unwrap();
+    std::fs::write(source.join("recent.tsv"), b"").unwrap();
+    import(&mut rig.catalog).unwrap();
+    assert!(rig.catalog.is_store_flush_in_flight());
+    assert_eq!(rig.catalog.store().resume_path(&movie), 20.);
+    let delayed = first.run();
+    assert!(delayed.succeeded());
+
+    // Replacing records invalidates the first receipt, even if it arrives
+    // after a new progress save has already started.
+    std::fs::write(&records, b"").unwrap();
+    import(&mut rig.catalog).unwrap();
+    let second = rig
+        .catalog
+        .flush_progress(progress(40.), true, false, false)
+        .unwrap();
+    assert!(rig.catalog.complete_store_flush(delayed).is_none());
+    assert!(rig.catalog.is_store_flush_in_flight());
+    assert!(rig.catalog.store().is_dirty());
+
+    // This time the old worker has not started yet. A missing record would
+    // otherwise still match its original first-play baseline.
+    import(&mut rig.catalog).unwrap();
+    let cancelled = second.run();
+    assert!(!cancelled.succeeded());
+    assert!(rig.catalog.complete_store_flush(cancelled).is_none());
+    assert!(
+        std::fs::read(target.join("records.tsv"))
+            .unwrap()
+            .is_empty()
+    );
+    let third = rig
+        .catalog
+        .flush_progress(progress(60.), true, false, false)
+        .unwrap();
+    assert!(rig.catalog.complete_store_flush(third.run()).is_none());
+    assert_eq!(Store::load_from_dir(&target).resume_path(&movie), 60.);
+}
+
+#[test]
+fn portable_import_retires_peer_edits_before_workers_and_store_sync_can_replay_them() {
+    use super::{CatalogController, SidebarMode, SortBy, SortOrder};
+
+    let mut rig = CatalogRig::new("portable-import-peers");
+    let target = rig.data_dir();
+    let source = rig.dir.0.join("standard");
+    std::fs::create_dir(&source).unwrap();
+    let mut peer = CatalogController::with_stores(
+        LocationStore::load_from(&rig.locations_file()),
+        Store::load_from_dir(&target),
+        SidebarMode::Browse,
+        SortBy::Name,
+        SortOrder::Asc,
+    );
+    let movie = rig.dir.0.join("movie.mp4");
+    let flush = |peer: &mut CatalogController, path: &std::path::Path, pos| {
+        assert!(peer.store.remember_path(path, pos, 120., false));
+        peer.begin_store_flush().unwrap()
+    };
+    let mut import = |peer: &mut CatalogController| {
+        let candidate = probe_portable_import_in(&source, &target).unwrap();
+        rig.catalog.copy_portable_profile(&candidate, &[], |files| {
+            peer.retire_imported_edits(files);
+        })
+    };
+
+    let first = flush(&mut peer, &movie, 20.);
+    std::fs::write(source.join("records.tsv"), b"broken").unwrap();
+    assert!(import(&mut peer).is_err());
+    assert!(peer.is_store_flush_in_flight());
+
+    // A recent-only import must discard the pending push but preserve progress.
+    std::fs::remove_file(source.join("records.tsv")).unwrap();
+    std::fs::write(source.join("recent.tsv"), b"").unwrap();
+    import(&mut peer).unwrap();
+    assert!(peer.is_store_flush_in_flight());
+    let delayed = first.run();
+    assert!(delayed.succeeded());
+    assert!(peer.complete_store_flush(delayed).is_none());
+    let lock = iris_base::fs_util::lock_file(&target.join("records.lock")).unwrap();
+    peer.store.push_recent_path(&movie);
+    drop(lock);
+    assert!(!peer.store().recent().is_empty());
+    import(&mut peer).unwrap();
+    peer.refresh_shared_stores();
+    assert!(peer.store().recent().is_empty());
+    assert_eq!(peer.store().resume_path(&movie), 20.);
+
+    // A first play with no disk baseline would otherwise match the imported
+    // empty file, both in the waiting worker and in the later peer refresh.
+    let other = rig.dir.0.join("other.mp4");
+    let pending = flush(&mut peer, &other, 40.);
+    std::fs::write(source.join("records.tsv"), b"").unwrap();
+    import(&mut peer).unwrap();
+    assert!(!peer.is_store_flush_in_flight());
+    let cancelled = pending.run();
+    assert!(!cancelled.succeeded());
+    peer.refresh_shared_stores();
+    assert!(peer.store().records().is_empty());
+    assert!(
+        std::fs::read(target.join("records.tsv"))
+            .unwrap()
+            .is_empty()
+    );
+    let next = flush(&mut peer, &movie, 60.);
+    assert!(peer.complete_store_flush(cancelled).is_none());
+    assert!(peer.is_store_flush_in_flight());
+    assert!(peer.complete_store_flush(next.run()).is_none());
+    assert_eq!(Store::load_from_dir(&target).resume_path(&movie), 60.);
 }
 
 #[test]

@@ -222,7 +222,9 @@ impl Cache {
             .title(&found.name)
             .kind(kind(found.kind));
         if found.kind == Kind::Video {
-            for (i, sub) in protocol::matching_subtitles(&self.listing.subtitles, &found.name)
+            for (i, sub) in self
+                .listing
+                .matching_subtitles(&found.name)
                 .into_iter()
                 .take(16)
                 .enumerate()
@@ -252,7 +254,12 @@ impl Cache {
             .position(|e| e.path == entry)
             .ok_or(ErrorCode::Internal)?;
         let start = index.saturating_sub(16);
-        for item in siblings.into_iter().skip(start).take(64) {
+        // Deep paths can fill the reply before 16 preceding rows fit. Budget
+        // the selected row first, then its nearest neighbors in this window.
+        let mut positions: Vec<_> = (start..siblings.len()).take(64).collect();
+        positions.sort_unstable_by_key(|&i| (i.abs_diff(index), i < index));
+        for &i in &positions {
+            let item = siblings[i];
             let entry = PlaylistEntry {
                 details: None,
                 variants: Vec::new(),
@@ -267,7 +274,15 @@ impl Cache {
                 break;
             }
         }
-        Ok(vec![stream.into_command(request)])
+        // Restore directory order without changing the encoded reply size.
+        let mut media = stream.build();
+        let mut rows: Vec<_> = positions.into_iter().zip(media.playlist).collect();
+        rows.sort_unstable_by_key(|(i, _)| *i);
+        media.playlist = rows.into_iter().map(|(_, row)| row).collect();
+        Ok(vec![HostCommand::ResolveStream {
+            request_id: request,
+            media: Box::new(media),
+        }])
     }
 }
 fn kind(value: Kind) -> SourceEntryKind {

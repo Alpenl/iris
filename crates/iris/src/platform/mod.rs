@@ -38,6 +38,15 @@ pub(crate) use file_associations::{
     unregister_file_associations,
 };
 
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn prompt_for_save_path(
+    cx: &gpui::App,
+    directory: &std::path::Path,
+    suggested_name: &'static str,
+) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<std::path::PathBuf>>> {
+    cx.prompt_for_new_path(directory, Some(suggested_name))
+}
+
 /// Prepares a main-thread closure that moves a native window to the requested display while
 /// preserving its current presentation. Run outside GPUI's `App`/`Window` borrow on
 /// `foreground_executor` so synchronous Win32 `WM_MOVE`/`WM_SIZE`/`WM_DPICHANGED` callbacks never
@@ -84,10 +93,10 @@ use macos::sync_window_appearance_with_border;
 pub(crate) use macos::{
     MediaKeyBridge, SleepPreventer, begin_window_drag, exit_fullscreen_unmaximized,
     hide_window_for_close, is_cursor_inside_window, is_window_resizing, mark_app_menus_dirty,
-    next_traffic_light_slot, prepare_set_window_bounds, set_always_on_top, set_cursor_hidden,
-    set_desktop_background, sync_app_menus, sync_fullscreen_shell, sync_pin_hover,
-    sync_traffic_lights, sync_window_appearance, sync_window_aspect_lock, sync_window_icon,
-    titlebar_double_click, toggle_fullscreen, toggle_maximize,
+    next_traffic_light_slot, prepare_set_window_bounds, prompt_for_save_path, set_always_on_top,
+    set_cursor_hidden, set_desktop_background, sync_app_menus, sync_fullscreen_shell,
+    sync_pin_hover, sync_traffic_lights, sync_window_appearance, sync_window_aspect_lock,
+    sync_window_icon, titlebar_double_click, toggle_fullscreen, toggle_maximize,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "macos")]
