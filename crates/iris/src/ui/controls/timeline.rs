@@ -82,7 +82,7 @@ fn pill_thumb_geometry(t: ThemeTokens, active: bool) -> (f32, f32, Pixels) {
 fn timeline_ratios(
     preview_ratio: Option<f32>,
     time_pos: f64,
-    cache_duration: f64,
+    cache_end: Option<f64>,
     duration: f64,
 ) -> (f32, f32) {
     let valid_dur = duration.is_finite() && duration > 0.;
@@ -93,12 +93,11 @@ fn timeline_ratios(
     } else {
         0.
     };
-    let buf_pct =
-        if valid_dur && time_pos.is_finite() && cache_duration.is_finite() && cache_duration > 0. {
-            ((time_pos + cache_duration) / duration).clamp(0., 1.) as f32
-        } else {
-            0.
-        };
+    let buf_pct = if valid_dur && let Some(end) = cache_end.filter(|v| v.is_finite() && *v > 0.) {
+        (end / duration).clamp(0., 1.) as f32
+    } else {
+        0.
+    };
     (pct, buf_pct)
 }
 
@@ -734,7 +733,7 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
     let (pct, buf_pct) = timeline_ratios(
         m.chrome.scrub.seek_preview_ratio,
         state.time_pos,
-        state.cache_duration,
+        state.cache_end,
         duration,
     );
     let active = valid_dur && (m.chrome.scrub.timeline_hover || m.chrome.scrub.seeking);
@@ -938,13 +937,31 @@ mod tests {
     }
 
     #[test]
-    fn timeline_ratios_guard_non_finite_inputs_before_clamping() {
-        assert_eq!(timeline_ratios(Some(f32::NAN), 10., 5., 100.), (0.1, 0.15));
-        assert_eq!(timeline_ratios(None, f64::NAN, 5., 100.), (0., 0.));
-        assert_eq!(timeline_ratios(None, 10., f64::INFINITY, 100.), (0.1, 0.));
-        assert_eq!(timeline_ratios(None, 10., 5., f64::INFINITY), (0., 0.));
-        assert_eq!(timeline_ratios(None, 10., 5., f64::NAN), (0., 0.));
-        assert_eq!(timeline_ratios(Some(1.5), 10., 5., 100.), (1., 0.15));
+    fn timeline_ratios_guard_non_finite_inputs_and_decouple_cache_end_from_time_pos() {
+        assert_eq!(
+            timeline_ratios(Some(f32::NAN), 10., Some(15.), 100.),
+            (0.1, 0.15)
+        );
+        // Absolute `cache_end` stays rock-steady as `time_pos` ticks independently (no jitter).
+        assert_eq!(timeline_ratios(None, 10., Some(30.), 100.), (0.1, 0.3));
+        assert_eq!(timeline_ratios(None, 10.4, Some(30.), 100.), (0.104, 0.3));
+        assert_eq!(timeline_ratios(None, 29.9, Some(30.), 100.), (0.299, 0.3));
+        // Non-finite `time_pos` does not wipe a valid buffered bar; invalid `cache_end` yields 0.
+        assert_eq!(timeline_ratios(None, f64::NAN, Some(15.), 100.), (0., 0.15));
+        assert_eq!(timeline_ratios(None, 10., None, 100.), (0.1, 0.));
+        assert_eq!(timeline_ratios(None, 10., Some(0.), 100.), (0.1, 0.));
+        assert_eq!(timeline_ratios(None, 10., Some(-5.), 100.), (0.1, 0.));
+        assert_eq!(
+            timeline_ratios(None, 10., Some(f64::INFINITY), 100.),
+            (0.1, 0.)
+        );
+        assert_eq!(timeline_ratios(None, 10., Some(f64::NAN), 100.), (0.1, 0.));
+        assert_eq!(
+            timeline_ratios(None, 10., Some(15.), f64::INFINITY),
+            (0., 0.)
+        );
+        assert_eq!(timeline_ratios(None, 10., Some(15.), f64::NAN), (0., 0.));
+        assert_eq!(timeline_ratios(Some(1.5), 10., Some(150.), 100.), (1., 1.));
     }
 
     #[test]

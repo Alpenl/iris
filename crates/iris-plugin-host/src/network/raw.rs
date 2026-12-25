@@ -112,6 +112,7 @@ pub(crate) fn open(
         || !request.method.bytes().all(is_tchar)
         || (streaming && body.is_some())
     {
+        log::warn!("raw http invalid argument: reason=invalid_request_method_or_body");
         return Err(ErrorCode::InvalidArgument);
     }
     let deadline = Instant::now() + request.timeout.min(Duration::from_secs(60));
@@ -304,6 +305,7 @@ fn follow(
     let mut seen = std::collections::BTreeSet::new();
     for hop in 0..=10 {
         if !seen.insert((request.method.clone(), request.url.as_str().to_owned())) {
+            log::warn!("raw http invalid argument: reason=redirect_loop hop={hop}");
             return Err(ErrorCode::InvalidArgument);
         }
         // Only idempotent methods (`GET` / `HEAD`) may check out a pooled keep-alive socket:
@@ -340,16 +342,19 @@ fn follow(
         if !request.follow_redirects || !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             return Ok(response);
         }
-        let Some(location) = unique_header(&response.headers, "location")? else {
+        let Some(location) = unique_strict_header(&response.headers, "location")? else {
             return Ok(response);
         };
         if hop == 10 {
             return Err(ErrorCode::QuotaExceeded);
         }
-        let next = request
-            .url
-            .join(location)
-            .map_err(|_| ErrorCode::InvalidArgument)?;
+        let next = request.url.join(location).map_err(|_| {
+            log::warn!(
+                "raw http invalid argument: reason=invalid_redirect_location status={}",
+                response.status
+            );
+            ErrorCode::InvalidArgument
+        })?;
         let next = normalize_url(next.as_str(), TransportKind::Http)?;
         let change = Origin::of(&request.url)? != Origin::of(&next)?;
         let rewrite_to_get = response.status == 303 && request.method != "HEAD"
@@ -388,6 +393,7 @@ fn follow(
         }
         request.url = next;
     }
+    log::warn!("raw http invalid argument: reason=redirect_exhausted");
     Err(ErrorCode::InvalidArgument)
 }
 
@@ -441,6 +447,7 @@ impl RawState {
                 .and_then(|()| conn.transport.write_all(b"\r\n"))
                 .map_err(|e| io_error(e, &conn.grant, &conn.cancel))?;
         } else if !finish {
+            log::warn!("raw http invalid argument: reason=empty_non_final_write");
             return Err(ErrorCode::InvalidArgument);
         }
         if finish {
@@ -526,15 +533,123 @@ fn cross_origin_referer(value: &str, next: &Url) -> Option<String> {
     })
 }
 
-fn unique_header<'a>(headers: &'a Headers, name: &str) -> Result<Option<&'a str>, ErrorCode> {
+/// Trims leading and trailing HTTP optional whitespace (`SP` / `HTAB`, RFC 9110 §5.6.3).
+pub(crate) fn trim_http_ows(value: &str) -> &str {
+    value.trim_matches([' ', '\t'])
+}
+
+fn static_header_tag(name: &str) -> &'static str {
+    if name.eq_ignore_ascii_case("content-length") {
+        "content-length"
+    } else if name.eq_ignore_ascii_case("transfer-encoding") {
+        "transfer-encoding"
+    } else if name.eq_ignore_ascii_case("location") {
+        "location"
+    } else if name.eq_ignore_ascii_case("etag") {
+        "etag"
+    } else if name.eq_ignore_ascii_case("content-range") {
+        "content-range"
+    } else if name.eq_ignore_ascii_case("content-encoding") {
+        "content-encoding"
+    } else {
+        "other"
+    }
+}
+
+/// Returns the single HTTP OWS-trimmed value for a header that MUST NOT appear
+/// more than once (such as `Transfer-Encoding` or `Location`).
+pub(super) fn unique_strict_header<'a>(
+    headers: &'a [(String, String)],
+    name: &str,
+) -> Result<Option<&'a str>, ErrorCode> {
     let mut values = headers
         .iter()
-        .filter(|(key, _)| key.eq_ignore_ascii_case(name));
-    let first = values.next().map(|(_, value)| value.as_str());
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| trim_http_ows(value));
+    let first = values.next();
     if values.next().is_some() {
+        log::warn!(
+            "raw http invalid argument: reason=duplicate_strict_header header={}",
+            static_header_tag(name)
+        );
         return Err(ErrorCode::InvalidArgument);
     }
     Ok(first)
+}
+
+/// Returns the single HTTP OWS-trimmed value for `name`.
+///
+/// Per RFC 9110 §5.3 / RFC 9112 §6.3, multiple occurrences with byte-identical
+/// values after HTTP OWS (`SP` / `HTAB`) trimming are unambiguous and collapse
+/// to that value. Conflicting duplicate values remain strictly rejected with
+/// `ErrorCode::InvalidArgument`.
+pub(crate) fn unique_header<'a>(
+    headers: &'a [(String, String)],
+    name: &str,
+) -> Result<Option<&'a str>, ErrorCode> {
+    let mut values = headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| trim_http_ows(value));
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.any(|other| other != first) {
+        log::warn!(
+            "raw http invalid argument: reason=duplicate_header_mismatch header={}",
+            static_header_tag(name)
+        );
+        return Err(ErrorCode::InvalidArgument);
+    }
+    Ok(Some(first))
+}
+
+/// Parses `Content-Length` header(s) per RFC 9112 §6.3, returning
+/// `(length, had_duplicate)` where `had_duplicate` is `true` whenever more than
+/// one header line or comma-separated token was present.
+///
+/// Multiple values (separate headers or a comma-separated list) are accepted
+/// ONLY when every OWS-trimmed token is a valid ASCII decimal `u64` and all
+/// tokens are byte-identical (e.g. `1024` + `1024`, or `1024, 1024`).
+/// Conflicting values, leading-zero mismatches (`042` vs `42`), empty elements,
+/// signs, or non-digits remain strictly rejected.
+pub(super) fn parse_content_length_headers(
+    headers: &[(String, String)],
+) -> Result<(Option<u64>, bool), ErrorCode> {
+    let mut first_token: Option<&str> = None;
+    let mut parsed: Option<u64> = None;
+    let mut count: usize = 0;
+    for (key, value) in headers {
+        if !key.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        for raw_tok in value.split(',') {
+            let tok = trim_http_ows(raw_tok);
+            let Some(n) = iris_base::net::http_client::parse_decimal_u64(tok) else {
+                log::warn!("raw http invalid argument: reason=invalid_content_length");
+                return Err(ErrorCode::InvalidArgument);
+            };
+            match first_token {
+                None => {
+                    first_token = Some(tok);
+                    parsed = Some(n);
+                }
+                Some(prev) if prev != tok => {
+                    log::warn!(
+                        "raw http invalid argument: reason=duplicate_header_mismatch header=content-length"
+                    );
+                    return Err(ErrorCode::InvalidArgument);
+                }
+                Some(_) => {}
+            }
+            count = count.saturating_add(1);
+        }
+    }
+    Ok((parsed, count > 1))
+}
+
+pub(crate) fn content_length(headers: &[(String, String)]) -> Result<Option<u64>, ErrorCode> {
+    parse_content_length_headers(headers).map(|(len, _)| len)
 }
 fn io_error(error: io::Error, grant: &RequestGrant, cancel: &HttpCancel) -> ErrorCode {
     if let Err(error) = grant.check_live() {
@@ -679,5 +794,120 @@ mod tests {
             "transport deadline must reflect full 60s request budget rather than 30s connect cap"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn unique_header_and_content_length_follow_rfc9112_without_weakening_conflict_checks() {
+        let hdrs = |pairs: &[(&str, &str)]| -> Headers {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+
+        // OWS trimming and byte-identical duplicates succeed for ETag, Content-Range, Content-Encoding.
+        assert_eq!(
+            unique_header(
+                &hdrs(&[("etag", " \"abc\"\t"), ("ETag", "\"abc\"")]),
+                "etag"
+            ),
+            Ok(Some("\"abc\""))
+        );
+        assert_eq!(
+            unique_header(
+                &hdrs(&[
+                    ("content-range", " bytes 0-9/10 "),
+                    ("Content-Range", "\tbytes 0-9/10")
+                ]),
+                "content-range"
+            ),
+            Ok(Some("bytes 0-9/10"))
+        );
+        assert_eq!(
+            unique_header(
+                &hdrs(&[
+                    ("content-encoding", "identity "),
+                    ("content-encoding", " identity")
+                ]),
+                "content-encoding"
+            ),
+            Ok(Some("identity"))
+        );
+        // Conflicting duplicates remain strictly rejected.
+        assert_eq!(
+            unique_header(&hdrs(&[("etag", "\"a\""), ("etag", "\"b\"")]), "etag"),
+            Err(ErrorCode::InvalidArgument)
+        );
+        assert_eq!(
+            unique_header(
+                &hdrs(&[
+                    ("content-range", "bytes 0-9/10"),
+                    ("content-range", "bytes 0-8/10")
+                ]),
+                "content-range"
+            ),
+            Err(ErrorCode::InvalidArgument)
+        );
+
+        // Strict headers reject EVEN byte-identical duplicates.
+        assert_eq!(
+            unique_strict_header(
+                &hdrs(&[("transfer-encoding", " chunked\t")]),
+                "transfer-encoding"
+            ),
+            Ok(Some("chunked"))
+        );
+        assert_eq!(
+            unique_strict_header(
+                &hdrs(&[
+                    ("transfer-encoding", "chunked"),
+                    ("transfer-encoding", "chunked")
+                ]),
+                "transfer-encoding"
+            ),
+            Err(ErrorCode::InvalidArgument)
+        );
+        assert_eq!(
+            unique_strict_header(&hdrs(&[("location", "/a"), ("location", "/a")]), "location"),
+            Err(ErrorCode::InvalidArgument)
+        );
+
+        // Content-Length: single with OWS, identical duplicates, and identical comma list succeed.
+        assert_eq!(
+            parse_content_length_headers(&hdrs(&[("content-length", " 1024\t")])),
+            Ok((Some(1024), false))
+        );
+        assert_eq!(
+            parse_content_length_headers(&hdrs(&[
+                ("content-length", "1024"),
+                ("content-length", " 1024 ")
+            ])),
+            Ok((Some(1024), true))
+        );
+        assert_eq!(
+            parse_content_length_headers(&hdrs(&[("content-length", "1024, 1024")])),
+            Ok((Some(1024), true))
+        );
+        assert_eq!(parse_content_length_headers(&hdrs(&[])), Ok((None, false)));
+
+        // Content-Length: conflicts, leading-zero mismatches, empty items, signs, non-OWS reject.
+        for bad in [
+            hdrs(&[("content-length", "10"), ("content-length", "20")]),
+            hdrs(&[("content-length", "10, 20")]),
+            hdrs(&[("content-length", "010"), ("content-length", "10")]),
+            hdrs(&[("content-length", "010, 10")]),
+            hdrs(&[("content-length", "10, ")]),
+            hdrs(&[("content-length", "")]),
+            hdrs(&[("content-length", "+10")]),
+            hdrs(&[("content-length", "-1")]),
+            hdrs(&[("content-length", "18446744073709551616")]),
+            hdrs(&[("content-length", "\x0b10")]),
+        ] {
+            assert_eq!(
+                parse_content_length_headers(&bad),
+                Err(ErrorCode::InvalidArgument),
+                "expected InvalidArgument for {bad:?}"
+            );
+        }
     }
 }

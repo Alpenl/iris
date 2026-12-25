@@ -160,7 +160,7 @@ fn properties(tag: u32) -> [SessionEvent; 25] {
         ChaptersChanged,
         TracksChanged,
         Buffering(flag),
-        CacheDuration(f),
+        CacheEnd(Some(f)),
         AudioDevices(vec![AudioDevice {
             name: format!("device-{tag}"),
             description: format!("Device {tag}"),

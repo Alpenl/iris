@@ -1691,7 +1691,7 @@ fn exit_transitions_reset_all_per_media_fields_symmetrically_and_capture_failed_
         machine.state.duration = 120.0;
         machine.state.loop_file = true;
         machine.state.buffering = true;
-        machine.state.cache_duration = 7.5;
+        machine.state.cache_end = Some(50.0);
         machine.state.ended = true;
         machine.state.ab_start = Some(10.0);
         machine.state.ab_end = Some(50.0);
@@ -1735,7 +1735,7 @@ fn exit_transitions_reset_all_per_media_fields_symmetrically_and_capture_failed_
         assert!(!machine.state.is_live);
         assert!(!machine.state.loop_file);
         assert!(!machine.state.buffering);
-        assert_eq!(machine.state.cache_duration, 0.0);
+        assert_eq!(machine.state.cache_end, None);
         assert!(!machine.state.ended);
         assert_eq!(machine.seekable(), None);
         assert_eq!(machine.state.ab_start, None);
@@ -2069,4 +2069,39 @@ fn mute_and_subtitle_visibility_commands_update_state_optimistically() {
             MpvOp::cmd_async(&["cycle", "sub"]),
         ]
     );
+}
+
+#[test]
+fn cache_end_sanitizes_invalid_values_derives_ahead_duration_and_clears_on_none() {
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    machine.reduce_event(&SessionEvent::Position(10.0), EnhancementView::default());
+    machine.reduce_event(
+        &SessionEvent::CacheEnd(Some(32.5)),
+        EnhancementView::default(),
+    );
+    assert_eq!(machine.state.cache_end, Some(32.5));
+    assert!((machine.state.cache_duration() - 22.5).abs() < 1e-9);
+
+    // When `time_pos` catches up to or passes `cache_end`, derived ahead duration clamps to 0.
+    machine.reduce_event(&SessionEvent::Position(35.0), EnhancementView::default());
+    assert_eq!(machine.state.cache_end, Some(32.5));
+    assert_eq!(machine.state.cache_duration(), 0.0);
+
+    // Zero / negative / non-finite values clear `cache_end` instead of leaking garbage.
+    for invalid in [
+        Some(0.0),
+        Some(-1.0),
+        Some(f64::NAN),
+        Some(f64::INFINITY),
+        None,
+    ] {
+        machine.reduce_event(
+            &SessionEvent::CacheEnd(Some(40.0)),
+            EnhancementView::default(),
+        );
+        assert_eq!(machine.state.cache_end, Some(40.0));
+        machine.reduce_event(&SessionEvent::CacheEnd(invalid), EnhancementView::default());
+        assert_eq!(machine.state.cache_end, None, "invalid={invalid:?}");
+        assert_eq!(machine.state.cache_duration(), 0.0);
+    }
 }

@@ -520,9 +520,7 @@ impl Session {
         if let Some(v) = flag_prop("paused-for-cache") {
             self.machine.state.buffering = v;
         }
-        if let Some(v) = f64_prop("demuxer-cache-duration") {
-            self.machine.state.cache_duration = v.max(0.);
-        }
+        self.machine.state.cache_end = f64_prop("demuxer-cache-time").filter(|v| *v > 0.);
         self.machine.state.ab_start = f64_prop("ab-loop-a").filter(|v| *v >= 0.);
         self.machine.state.ab_end = f64_prop("ab-loop-b").filter(|v| *v >= 0.);
         self.machine.state.current_sub_text = self

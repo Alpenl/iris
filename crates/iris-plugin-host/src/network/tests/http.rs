@@ -1165,6 +1165,147 @@ fn cross_origin_redirect_strips_credentials_respects_method_and_cancels_on_origi
     assert_eq!(ledger.used(None, Resource::Http), 0);
 }
 
+#[test]
+fn header_only_te_and_cl_and_identical_duplicate_cl_succeed_without_pooling_while_body_conflicts_reject()
+ {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Safe RFC quirks: HEAD/204/304 with TE+CL, GET with byte-identical duplicate CL,
+    //    GET with identical comma-separated CL, and OWS-padded CL/TE all succeed, and
+    //    ambiguous TE+CL / duplicate-CL responses NEVER recycle the socket into keep-alive.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/quirks", listener.local_addr().unwrap());
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = accepts.clone();
+    let thread = std::thread::spawn(move || {
+        let replies: &[&[u8]] = &[
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 99\r\n\r\n",
+            b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\nContent-Length: 99\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\nworld",
+            b"HTTP/1.1 200 OK\r\nContent-Length:  4\t \r\nConnection: close\r\n\r\nokay",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding:  chunked\t\r\nConnection: close\r\n\r\n2\r\nhi\r\n0\r\n\r\n",
+        ];
+        for reply in replies {
+            let (mut sock, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            headers(&mut sock);
+            sock.write_all(reply).unwrap();
+        }
+    });
+
+    let (grant, executor, origin, ledger) = setup(&url);
+
+    // HEAD 200 with TE+CL
+    let head_task = Task::HttpStart {
+        method: "HEAD".into(),
+        url: url.clone(),
+        headers: Vec::new(),
+        body_handle: None,
+        stream_body: false,
+        follow_redirects: false,
+        timeout_ms: Some(2000),
+        origin_grant: Some(origin),
+    };
+    let r_head = execute(&executor, head_task, &ledger).unwrap();
+    assert_eq!(r_head.value["status"], 200);
+    let _ = executor.close(handle(&r_head).0);
+
+    // GET 204 with TE+CL (must dial a fresh socket because HEAD was not pooled)
+    let r_204 = execute(&executor, start(&url, origin, false, false), &ledger).unwrap();
+    assert_eq!(r_204.value["status"], 204);
+    let _ = executor.close(handle(&r_204).0);
+
+    // GET 304 with TE+CL (must dial a fresh socket)
+    let r_304 = execute(&executor, start(&url, origin, false, false), &ledger).unwrap();
+    assert_eq!(r_304.value["status"], 304);
+    let _ = executor.close(handle(&r_304).0);
+
+    // GET 200 with identical duplicate Content-Length (must not pool)
+    let r_dup = execute(&executor, start(&url, origin, false, false), &ledger).unwrap();
+    assert_eq!(read_all(&executor, handle(&r_dup), &ledger), b"hello");
+
+    // GET 200 with identical comma-separated Content-Length (must dial fresh socket and not pool)
+    let r_comma = execute(&executor, start(&url, origin, false, false), &ledger).unwrap();
+    assert_eq!(read_all(&executor, handle(&r_comma), &ledger), b"world");
+
+    // GET 200 with OWS-padded Content-Length
+    let r_ows_cl = execute(&executor, start(&url, origin, false, false), &ledger).unwrap();
+    assert_eq!(read_all(&executor, handle(&r_ows_cl), &ledger), b"okay");
+
+    // GET 200 with OWS-padded Transfer-Encoding: chunked
+    let r_ows_te = execute(&executor, start(&url, origin, false, false), &ledger).unwrap();
+    assert_eq!(read_all(&executor, handle(&r_ows_te), &ledger), b"hi");
+
+    // Every single response above either disabled pooling or sent Connection: close -> 7 accepts.
+    assert_eq!(accepts.load(Ordering::SeqCst), 7);
+    executor.stop();
+    drop(grant);
+    thread.join().unwrap();
+    assert_eq!(ledger.used(None, Resource::Http), 0);
+
+    // 2. Request/response-smuggling vectors MUST remain strictly rejected with InvalidArgument.
+    let smuggling_cases: &[(&str, &[u8])] = &[
+        (
+            "GET",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        ),
+        (
+            "GET",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n",
+        ),
+        (
+            "GET",
+            b"HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nContent-Range: bytes 0-4/5\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        ),
+        (
+            "GET",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello",
+        ),
+        (
+            "GET",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5, 6\r\n\r\nhello",
+        ),
+        (
+            "GET",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 05\r\nContent-Length: 5\r\n\r\nhello",
+        ),
+        (
+            "HEAD",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
+        ),
+        (
+            "GET",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        ),
+    ];
+    let (bad_url, bad_rx, bad_th) = server(smuggling_cases.iter().map(|(_, resp)| *resp).collect());
+    let (bad_grant, bad_exec, bad_origin, bad_ledger) = setup(&bad_url);
+    for (method, _) in smuggling_cases {
+        let task = Task::HttpStart {
+            method: (*method).into(),
+            url: bad_url.clone(),
+            headers: Vec::new(),
+            body_handle: None,
+            stream_body: false,
+            follow_redirects: false,
+            timeout_ms: Some(2000),
+            origin_grant: Some(bad_origin),
+        };
+        assert_eq!(
+            execute(&bad_exec, task, &bad_ledger).err(),
+            Some(ErrorCode::InvalidArgument),
+            "smuggling case ({method}) must be rejected"
+        );
+        bad_rx.recv().unwrap();
+    }
+    bad_exec.stop();
+    drop(bad_grant);
+    bad_th.join().unwrap();
+    assert_eq!(bad_ledger.used(None, Resource::Http), 0);
+}
+
 mod selection {
     use super::*;
     use iris_api::v2::CHUNK_LIMIT;

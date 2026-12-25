@@ -611,7 +611,7 @@ impl PluginController {
         snap.secondary_subs_visible = st.secondary_subs_visible;
         snap.secondary_sub_track = st.secondary_sub.parse::<i64>().ok();
         snap.ended = st.ended;
-        snap.cache_duration = st.cache_duration;
+        snap.cache_duration = st.cache_duration();
         snap.max_volume = st.max_volume;
         snap.video_fps = self.workspace_meta.video_fps;
         snap.video_codec = self.workspace_meta.video_codec.clone();

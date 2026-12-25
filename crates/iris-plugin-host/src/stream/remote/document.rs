@@ -1,7 +1,10 @@
-use super::{RemoteFactory, identity_encoding, unique};
+use super::{RemoteFactory, identity_encoding};
 use crate::{
     ledger::{Reservation, Resource},
-    network::{Origin, TransportKind, normalize_url, raw::RawState},
+    network::{
+        Origin, TransportKind, normalize_url,
+        raw::{self, RawState},
+    },
 };
 use iris_api::v2::{ErrorCode, stream::RemoteResource};
 use iris_base::net::http_client::HttpCancel;
@@ -45,11 +48,13 @@ impl RemoteFactory {
             || reference.len() > 4096
             || reference.chars().any(|c| c.is_control() || c == '\\')
         {
+            log::warn!("remote document invalid argument: reason=invalid_reference_string");
             return Err(ErrorCode::InvalidArgument);
         }
-        let target = base
-            .join(reference)
-            .map_err(|_| ErrorCode::InvalidArgument)?;
+        let target = base.join(reference).map_err(|_| {
+            log::warn!("remote document invalid argument: reason=invalid_reference_join");
+            ErrorCode::InvalidArgument
+        })?;
         let target = normalize_url(target.as_str(), TransportKind::Http)?;
         let same =
             Origin::of(&normalize_url(&parent.url, TransportKind::Http)?)? == Origin::of(&target)?;
@@ -103,11 +108,7 @@ impl RemoteFactory {
             });
         }
         identity_encoding(&raw.headers)?;
-        if unique(&raw.headers, "content-length")?
-            .map(super::super::range::decimal)
-            .transpose()?
-            .is_some_and(|n| n > limit as u64)
-        {
+        if raw::content_length(&raw.headers)?.is_some_and(|n| n > limit as u64) {
             return Err(ErrorCode::QuotaExceeded);
         }
         let final_url = raw.url.clone();

@@ -182,7 +182,7 @@ impl SessionPort for FakeSession {
             SessionEvent::Speed(s) => self.state.speed = *s,
             SessionEvent::Position(t) => self.state.time_pos = *t,
             SessionEvent::Duration(d) => self.state.duration = *d,
-            SessionEvent::CacheDuration(c) => self.state.cache_duration = *c,
+            SessionEvent::CacheEnd(c) => self.state.cache_end = *c,
             SessionEvent::Volume(v) => self.state.volume = *v,
             SessionEvent::Buffering(b) => self.state.buffering = *b,
             SessionEvent::Ended(e) => self.state.ended = *e,
@@ -3317,7 +3317,7 @@ fn event_driven_progress_flush_triggers_on_pause_and_settled_seek_only() {
         let report = ctrl.process_session_updates(
             vec![
                 SessionEvent::Position(step as f64),
-                SessionEvent::CacheDuration(18.0),
+                SessionEvent::CacheEnd(Some(step as f64 + 18.0)),
             ],
             false,
             false,
@@ -4365,4 +4365,80 @@ fn concurrent_conflicts_are_isolated_and_superseded_callbacks_are_inert() {
         assert_eq!(ctrl.ownership().preferred_owner(key), Some(&b));
         assert_eq!(ctrl.pending_automation_id(key), None);
     }
+}
+
+#[test]
+fn cache_end_report_uses_absolute_demuxer_endpoint_without_position_jitter() {
+    let t0 = Instant::now();
+    let mut sess = FakeSession {
+        local_path: Some(PathBuf::from("/tmp/movie.mkv")),
+        ..Default::default()
+    };
+    sess.state.duration = 120.0;
+    let mut ctrl = PlaybackOrchestrator::new(sess, t0);
+
+    let r0 = ctrl.process_session_updates(
+        vec![
+            SessionEvent::Position(10.0),
+            SessionEvent::CacheEnd(Some(30.0)),
+        ],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0,
+    );
+    assert!(r0.cache_duration_changed);
+    assert_eq!(r0.cache_end, Some(30.0));
+
+    // Subsequent `Position` ticks without a new `CacheEnd` must keep `cache_end`
+    // pinned at 30.0 rather than oscillating via `time_pos + cache_duration`.
+    for pos in [10.1, 10.5, 11.2, 15.0] {
+        let r = ctrl.process_session_updates(
+            vec![SessionEvent::Position(pos)],
+            false,
+            false,
+            false,
+            OnEof::Pause,
+            t0 + Duration::from_millis((pos * 100.0) as u64),
+        );
+        assert!(!r.cache_duration_changed);
+        assert_eq!(r.cache_end, Some(30.0));
+    }
+
+    // `CacheEnd(None)` and `CacheEnd(Some(0.0))` clear the buffered bar cleanly.
+    let cleared = ctrl.process_session_updates(
+        vec![SessionEvent::CacheEnd(None)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(2),
+    );
+    assert!(cleared.cache_duration_changed);
+    assert_eq!(cleared.cache_end, None);
+
+    let zeroed = ctrl.process_session_updates(
+        vec![SessionEvent::CacheEnd(Some(0.0))],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(3),
+    );
+    assert!(zeroed.cache_duration_changed);
+    assert_eq!(zeroed.cache_end, None);
+
+    // Live streams suppress `cache_end` even when mpv reports `demuxer-cache-time`.
+    ctrl.session_mut().state.is_live = true;
+    let live = ctrl.process_session_updates(
+        vec![SessionEvent::CacheEnd(Some(45.0))],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(4),
+    );
+    assert!(live.cache_duration_changed);
+    assert_eq!(live.cache_end, None);
 }

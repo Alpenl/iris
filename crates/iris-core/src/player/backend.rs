@@ -186,11 +186,7 @@ fn create_with_options(headless: bool, paused: bool) -> Result<Arc<Mpv>> {
         (prop::CHAPTER, "chapter", Format::Int),
         (prop::CHAPTER_COUNT, "chapter-list/count", Format::Int),
         (prop::PAUSED_FOR_CACHE, "paused-for-cache", Format::Flag),
-        (
-            prop::CACHE_DURATION,
-            "demuxer-cache-duration",
-            Format::Double,
-        ),
+        (prop::CACHE_TIME, "demuxer-cache-time", Format::Double),
         (
             prop::SOURCE_ROTATION,
             "video-dec-params/rotate",
@@ -2060,6 +2056,104 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
+
+        session.shutdown();
+    }
+
+    #[test]
+    fn demuxer_cache_time_observes_absolute_endpoint_and_resets_cleanly_on_reload_and_overflow() {
+        use crate::player::SessionEvent;
+
+        let dir = crate::test_util::TestDir::new("demuxer-cache-time");
+        let audio_path = dir.join("song.wav");
+        let photo_path = dir.join("still.y4m");
+        std::fs::write(&audio_path, silent_wav(1)).unwrap();
+        std::fs::write(
+            &photo_path,
+            format!(
+                "YUV4MPEG2 W16 H16 F10:1 Ip A1:1 C420jpeg\nFRAME\n{}",
+                "x".repeat(384)
+            ),
+        )
+        .unwrap();
+
+        let mut session = Session::new_headless(false).unwrap();
+        let mut events = session.events().unwrap();
+        session
+            .load(&audio_path, Some(Kind::Audio), None, 0.0, true)
+            .unwrap();
+        assert_eq!(session.state().cache_end, None);
+
+        let mut observed_cache_ends = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            while let Ok(update) = events.try_recv() {
+                if let Some(SessionEvent::CacheEnd(Some(end))) = session.apply_update(&update) {
+                    observed_cache_ends.push(*end);
+                }
+            }
+            session.flush_deferred();
+            if session.is_loaded()
+                && session.state().duration > 0.
+                && session.state().cache_end.is_some_and(|v| v > 0.)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(session.is_loaded(), "audio load timed out");
+        let dur = session.state().duration;
+        assert!(dur > 2.0, "expected ~3s wav duration, got {dur}");
+        let end = session
+            .state()
+            .cache_end
+            .expect("expected demuxer-cache-time to populate cache_end on cached local audio");
+        assert!(
+            end.is_finite() && end > 0. && end <= dur + 0.5,
+            "unexpected demuxer-cache-time={end} for duration={dur}"
+        );
+        // Observe playback briefly to verify absolute `demuxer-cache-time` never jitters backward.
+        let sample_until = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < sample_until {
+            while let Ok(update) = events.try_recv() {
+                if let Some(SessionEvent::CacheEnd(Some(v))) = session.apply_update(&update) {
+                    observed_cache_ends.push(*v);
+                }
+            }
+            session.flush_deferred();
+            thread::sleep(Duration::from_millis(10));
+        }
+        for pair in observed_cache_ends.windows(2) {
+            assert!(
+                pair[1] + 1e-6 >= pair[0],
+                "demuxer-cache-time moved backwards during steady playback: {observed_cache_ends:?}"
+            );
+        }
+
+        // QueueOverflow resync must refresh `cache_end` directly from `demuxer-cache-time`.
+        session.machine.state.cache_end = None;
+        session.apply(&SessionEvent::QueueOverflow);
+        assert!(
+            session.state().cache_end.is_some_and(|v| v > 0.),
+            "QueueOverflow resync must repopulate cache_end from demuxer-cache-time"
+        );
+
+        // Switching to a local photo (cache=auto -> no cache) resets `cache_end` cleanly to None.
+        session
+            .load(&photo_path, Some(Kind::Photo), None, 0.0, true)
+            .unwrap();
+        assert_eq!(session.state().cache_end, None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !session.is_loaded() {
+            while let Ok(update) = events.try_recv() {
+                session.apply_update(&update);
+            }
+            session.flush_deferred();
+            assert!(Instant::now() < deadline, "photo load timed out");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(session.state().cache_end, None);
 
         session.shutdown();
     }

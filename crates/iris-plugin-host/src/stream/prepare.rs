@@ -684,10 +684,14 @@ pub(crate) fn subtitle_format(bytes: &[u8]) -> Result<&'static str, ErrorCode> {
         return Err(ErrorCode::QuotaExceeded);
     }
     let text = std::str::from_utf8(bytes)
-        .map_err(|_| ErrorCode::InvalidArgument)?
+        .map_err(|_| {
+            log::warn!("stream prepare invalid argument: reason=subtitle_non_utf8");
+            ErrorCode::InvalidArgument
+        })?
         .trim_start_matches('\u{feff}')
         .trim_ascii();
     if text.is_empty() || text.contains('\0') || text.lines().any(|l| l.len() > 8192) {
+        log::warn!("stream prepare invalid argument: reason=subtitle_invalid_text");
         return Err(ErrorCode::InvalidArgument);
     }
     if text
@@ -732,24 +736,34 @@ fn timestamp(value: &str) -> bool {
             .all(|(i, c)| matches!(i, 2 | 5 | 8) || c.is_ascii_digit())
 }
 fn validate(spec: &StreamSpec) -> Result<(), ErrorCode> {
-    if spec.kind == Some(SourceEntryKind::Folder)
-        || spec
-            .title
-            .as_ref()
-            .is_some_and(|v| v.len() > 512 || v.chars().any(char::is_control))
-        || spec.variants.len() > 64
-        || spec.audio_tracks.len() > 16
-        || spec.subtitles.len() > 32
+    if spec.kind == Some(SourceEntryKind::Folder) {
+        log::warn!("stream prepare invalid argument: reason=invalid_spec_kind");
+        return Err(ErrorCode::InvalidArgument);
+    }
+    if spec
+        .title
+        .as_ref()
+        .is_some_and(|v| v.len() > 512 || v.chars().any(char::is_control))
     {
+        log::warn!("stream prepare invalid argument: reason=invalid_spec_title");
+        return Err(ErrorCode::InvalidArgument);
+    }
+    if spec.variants.len() > 64 || spec.audio_tracks.len() > 16 || spec.subtitles.len() > 32 {
+        log::warn!("stream prepare invalid argument: reason=invalid_spec_attachment_counts");
         return Err(ErrorCode::InvalidArgument);
     }
     for list in [&spec.audio_tracks, &spec.subtitles] {
         let mut ids = BTreeSet::new();
         if list.iter().filter(|t| t.default).count() > 1 {
+            log::warn!("stream prepare invalid argument: reason=multiple_default_attachments");
             return Err(ErrorCode::InvalidArgument);
         }
         for attachment in list {
-            super::manifest::logical(&attachment.id)?;
+            super::manifest::logical(&attachment.id).inspect_err(|err| {
+                if *err == ErrorCode::InvalidArgument {
+                    log::warn!("stream prepare invalid argument: reason=invalid_attachment_id");
+                }
+            })?;
             if attachment.id.len() > 110
                 || !ids.insert(&attachment.id)
                 || attachment.label.len() > 256
@@ -758,6 +772,7 @@ fn validate(spec: &StreamSpec) -> Result<(), ErrorCode> {
                     v.len() > 48 || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
                 })
             {
+                log::warn!("stream prepare invalid argument: reason=invalid_attachment_metadata");
                 return Err(ErrorCode::InvalidArgument);
             }
         }

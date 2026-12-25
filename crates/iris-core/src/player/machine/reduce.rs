@@ -306,8 +306,8 @@ impl PlayerMachine {
                 }
             }
             SessionEvent::Buffering(v) => self.state.buffering = *v,
-            SessionEvent::CacheDuration(v) => {
-                self.state.cache_duration = if v.is_finite() { v.max(0.) } else { 0. };
+            SessionEvent::CacheEnd(v) => {
+                self.state.cache_end = v.filter(|t| t.is_finite() && *t > 0.);
             }
             SessionEvent::Loaded => {
                 let (loaded_ops, tracks) = self.promote_opening_to_loaded();
@@ -372,7 +372,7 @@ fn property_coalesce_slot(event: &SessionEvent) -> Option<u8> {
         SessionEvent::AbEnd(_) => Some(14),
         SessionEvent::Chapter(_) => Some(15),
         SessionEvent::Buffering(_) => Some(16),
-        SessionEvent::CacheDuration(_) => Some(17),
+        SessionEvent::CacheEnd(_) => Some(17),
         SessionEvent::TracksChanged => Some(18),
         SessionEvent::ChaptersChanged => Some(19),
         SessionEvent::AudioDevices(_) => Some(20),

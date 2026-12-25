@@ -58,7 +58,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let mut saw_ended_now = false;
         let mut saw_paused_true = false;
         let mut saw_unpaused_now = false;
-        let mut saw_cache_duration = false;
+        let mut saw_cache_end = false;
         let mut last_error: Option<i32> = None;
 
         for update in &batch {
@@ -133,7 +133,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 SessionEvent::Reconfigured => {
                     changes.loaded_or_reconfigured = true;
                 }
-                SessionEvent::CacheDuration(_) => saw_cache_duration = true,
+                SessionEvent::CacheEnd(_) => saw_cache_end = true,
                 SessionEvent::AudioDevices(list) => {
                     self.audio_devices.clone_from(list);
                     changes.audio_devices_changed = true;
@@ -207,8 +207,10 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
         let (duration, paused, ended, loop_file, cache_end) = {
             let state = self.session.state();
-            let buffer = (!state.is_live && state.cache_duration > 0.)
-                .then_some(state.time_pos + state.cache_duration);
+            let buffer = (!state.is_live)
+                .then_some(state.cache_end)
+                .flatten()
+                .filter(|v| v.is_finite() && *v > 0.);
             (
                 state.duration,
                 state.paused,
@@ -365,7 +367,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         PlaybackEventReport {
             changes,
             position: saw_position,
-            cache_duration_changed: saw_cache_duration,
+            cache_duration_changed: saw_cache_end,
             duration,
             paused,
             ended,
