@@ -1026,6 +1026,24 @@ fn pruning_a_missing_recent_item_removes_progress_saved_by_a_sibling() {
 }
 
 #[test]
+fn prune_rejects_an_empty_snapshot_after_a_failed_load_until_refresh() {
+    for file in ["records.tsv", "recent.tsv"] {
+        let dir = TestDir::new("store-prune-failed-load");
+        let path = dir.join(file);
+        std::fs::write(&path, b"not-hex\n").unwrap();
+        let mut store = Store::load_from_dir(dir.path());
+        assert!(store.records().is_empty());
+        assert!(store.recent().is_empty());
+        assert!(store.prune_missing_local_records().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"not-hex\n");
+
+        std::fs::write(&path, b"").unwrap();
+        store.refresh_from_disk();
+        assert_eq!(store.prune_missing_local_records().unwrap(), 0);
+    }
+}
+
+#[test]
 fn prune_rejects_corrupt_recent_without_queuing_a_later_removal() {
     let dir = TestDir::new("store-prune-recent-corrupt");
     let path = dir.join("movie.mp4");

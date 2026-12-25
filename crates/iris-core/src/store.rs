@@ -1162,6 +1162,11 @@ impl Store {
     /// Explicitly skips network/remote paths detected by [`crate::library::is_slow_network_path`]
     /// so offline SMB/UNC/NFS shares are never stat-blocked or erroneously pruned.
     pub fn prune_missing_local_records(&mut self) -> io::Result<usize> {
+        // A failed load can leave an empty or partial snapshot. It cannot
+        // establish that there are no missing files.
+        if self.is_records_write_blocked() || self.is_recent_write_blocked() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let mut candidates: Vec<MediaUri> = Vec::new();
         let mut seen: HashSet<MediaUri> = HashSet::new();
         for key in self.records.records.keys() {
@@ -1202,9 +1207,6 @@ impl Store {
         // deletion for the next save after the user reopens the file.
         if let Some(dir) = self.target_dir() {
             let _lock = fs_util::lock_file(&dir.join("records.lock"))?;
-            if self.recent.write_guard.is_blocked() {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
             self.abort_in_flight_flush();
             self.sync_records(&dir, RecordSync::Prune(&missing))?;
             self.sync_recent(&dir, &missing)?;
