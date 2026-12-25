@@ -7,7 +7,7 @@ use crate::logging;
 use crate::settings::{DEFAULT_MAX_VOLUME, MAX_SPEED, MIN_SPEED};
 
 use super::machine::{EnhancementView, LoadedTransport, MediaSourceState, MpvOp};
-use super::model::{ScreenshotCompletion, SessionEvent};
+use super::model::{ScreenshotCompletion, SeekStatus, SessionEvent};
 use super::{Session, backend, scoped};
 
 // Property-change notifications can still describe the previous file at FILE_LOADED.
@@ -42,6 +42,7 @@ impl Session {
         {
             log::warn!("advancing scoped playback after a step failed: {err:#}");
         }
+        let advancing_frame = self.machine.state.seek_status.advancing_frame();
         self.machine.state.observe_transport(event);
         let prev_hwdec =
             matches!(event, SessionEvent::Hardware(_)).then(|| self.machine.state.hwdec.clone());
@@ -108,7 +109,7 @@ impl Session {
             self.enhancements.loading_luts.clear();
         }
         if matches!(event, SessionEvent::QueueOverflow) {
-            self.resync_after_overflow();
+            self.resync_after_overflow(advancing_frame);
             return;
         }
         if let SessionEvent::Error(code) = event {
@@ -462,7 +463,7 @@ impl Session {
         }
     }
 
-    fn resync_after_overflow(&mut self) {
+    fn resync_after_overflow(&mut self, advancing_frame: bool) {
         // Lost events may include a round-trip to another track. The current
         // aid alone cannot prove continuity of the user's grant.
         self.machine.reset_audio_track();
@@ -522,11 +523,10 @@ impl Session {
                 .ok()
                 .filter(|v| v.is_finite())
         };
-        let flag_prop = |name: &str| {
-            self.mpv
-                .get_property_string(name)
-                .ok()
-                .map(|s| s == "yes" || s == "true")
+        let flag_prop = |name: &str| match self.mpv.get_property_string(name).ok()?.as_str() {
+            "yes" | "true" => Some(true),
+            "no" | "false" => Some(false),
+            _ => None,
         };
         if let Some(v) = f64_prop("time-pos") {
             self.machine.state.time_pos = v.max(0.);
@@ -535,13 +535,21 @@ impl Session {
             self.machine.state.duration = v.max(0.);
         }
         let queried_seekable = flag_prop("seekable");
-        if let Some(v) = flag_prop("pause") {
+        let paused = flag_prop("pause");
+        let ended = flag_prop("eof-reached");
+        // A forward step temporarily plays this entry. Drop every old receipt,
+        // but keep waiting for its automatic pause until Play or a seek takes
+        // over. Otherwise the transient pause=no would claim sibling playback.
+        if advancing_frame && paused == Some(false) && ended == Some(false) {
+            self.machine.state.seek_status = SeekStatus::AwaitingFramePause;
+        }
+        if let Some(v) = paused {
             self.machine.state.paused = v;
             if !v {
                 self.machine.set_eof_paused(false);
             }
         }
-        if let Some(v) = flag_prop("eof-reached") {
+        if let Some(v) = ended {
             self.machine.state.ended = v;
             if v {
                 self.machine.set_eof_paused(true);
@@ -775,6 +783,68 @@ fn loaded_event_restores_subtitle_scale_and_position_after_media_promotion() {
     assert!(scale.is_some_and(|value| (value - 1.4).abs() < 0.001));
     assert!(position.is_some_and(|value| (value - 135.).abs() < 0.5));
     assert!(secondary_position.is_some_and(|value| (value - 35.).abs() < 0.5));
+}
+
+#[test]
+fn overflow_preserves_only_the_automatic_frame_pause_until_explicit_play() {
+    use std::time::{Duration, Instant};
+
+    use crate::library::Kind;
+    use crate::player::Command;
+
+    let dir = crate::test_util::TestDir::new("frame-overflow");
+    let path = dir.join("steps.y4m");
+    std::fs::write(
+        &path,
+        format!(
+            "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
+            "FRAME\nxxxxxx".repeat(300)
+        ),
+    )
+    .unwrap();
+    let mut session = Session::new_headless(false).unwrap();
+    let mut events = session.events().unwrap();
+    session
+        .load(&path, Some(Kind::Video), None, 0., true)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !session.is_loaded() || session.state().time_pos <= 0. {
+        if let Ok(update) = events.try_recv() {
+            session.apply_update(&update);
+        } else {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(Instant::now() < deadline, "clip load timed out");
+    }
+
+    // Model the interval before mpv automatically pauses, without racing the
+    // frame clock. The live backend supplies the same pause=no snapshot throughout.
+    let id = session.receipts.next().unwrap();
+    session
+        .machine
+        .state
+        .track_submission(&Command::FrameStep, id);
+    session.apply(&SessionEvent::QueueOverflow);
+    assert!(!session.state().paused && !session.state().ended);
+    assert_eq!(session.state().seek_status, SeekStatus::AwaitingFramePause);
+    session.apply(&SessionEvent::StepObserved {
+        id,
+        waiting_for_pause: false,
+    });
+    assert_eq!(session.state().seek_status, SeekStatus::AwaitingFramePause);
+
+    session.apply(&SessionEvent::QueueOverflow);
+    assert_eq!(session.state().seek_status, SeekStatus::AwaitingFramePause);
+    let play = session.receipts.next().unwrap();
+    session
+        .machine
+        .state
+        .track_submission(&Command::SetPaused(false), play);
+    session.apply(&SessionEvent::QueueOverflow);
+    assert!(!session.state().paused && !session.state().ended);
+    assert_eq!(session.state().seek_status, SeekStatus::Settled);
+    assert!(session.state().pause_receipt.is_none());
+    session.shutdown();
 }
 
 #[test]
