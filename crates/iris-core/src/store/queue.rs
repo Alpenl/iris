@@ -410,14 +410,14 @@ fn merge_window_edits(
 ) -> Vec<QueueItem> {
     use std::collections::HashMap;
 
-    let original: HashSet<_> = base.iter().map(|item| &item.uri).collect();
+    let original: HashMap<_, _> = base.iter().map(|item| (&item.uri, item)).collect();
     let present: HashSet<_> = disk.iter().map(|item| &item.uri).collect();
-    let selected: HashSet<_> = local.iter().map(|item| &item.uri).collect();
+    let selected: HashMap<_, _> = local.iter().map(|item| (&item.uri, item)).collect();
     // Only items surviving in both windows can anchor insertions. A deletion
     // on either side wins, even if the other window moved that item.
     let ranks: HashMap<_, _> = base
         .iter()
-        .filter(|item| present.contains(&item.uri) && selected.contains(&item.uri))
+        .filter(|item| present.contains(&item.uri) && selected.contains_key(&item.uri))
         .enumerate()
         .map(|(rank, item)| (&item.uri, rank))
         .collect();
@@ -458,12 +458,19 @@ fn merge_window_edits(
                 remaining -= 1;
                 group = rank + 1;
                 if !is_local {
-                    groups[group].push(item.clone());
+                    // A replacement can change title and kind without changing URI.
+                    // Preserve the saved occurrence if both windows replaced it.
+                    let row = if original[&item.uri] == item {
+                        selected[&item.uri]
+                    } else {
+                        item
+                    };
+                    groups[group].push(row.clone());
                 }
                 continue;
             }
             // Keep the first saved copy if both windows added the same URI.
-            if original.contains(&item.uri) || (is_local && present.contains(&item.uri)) {
+            if original.contains_key(&item.uri) || (is_local && present.contains(&item.uri)) {
                 continue;
             }
             if remaining == 0 {
@@ -690,6 +697,43 @@ mod tests {
         assert!(first.sync_from_queue(&a).is_err());
         assert!(first.is_write_blocked());
         assert_eq!(std::fs::read(&path).unwrap(), b"invalid");
+    }
+
+    #[test]
+    fn sibling_append_and_same_uri_replacement_survive_both_save_orders() {
+        let dir = TestDir::new("queue-merge-replacement");
+        for append_first in [false, true] {
+            let path = dir.join(format!("queue-{append_first}.json"));
+            let uri = MediaUri::Plugin {
+                plugin_id: "provider".into(),
+                source_id: "album".into(),
+                entry_id: "song".into(),
+            };
+            let mut first = QueueStore::load_from(&path);
+            let mut queue = PlayQueue::new();
+            queue.push(QueueItem::new(uri.clone(), "Old", Kind::Video));
+            first.sync_from_queue(&queue).unwrap();
+            let mut second = QueueStore::load_from(&path);
+            let mut sibling = second.to_play_queue();
+            let added = QueueItem::new(
+                MediaUri::HttpUrl("https://example.com/other.mp4".into()),
+                "Other",
+                Kind::Video,
+            );
+            sibling.push(added.clone());
+            let updated = QueueItem::new(uri, "Song", Kind::Audio);
+            queue.clear();
+            queue.push(updated.clone());
+
+            if append_first {
+                second.sync_from_queue(&sibling).unwrap();
+                first.sync_replacement(&queue, false).unwrap();
+            } else {
+                first.sync_replacement(&queue, false).unwrap();
+                second.sync_from_queue(&sibling).unwrap();
+            }
+            assert_eq!(QueueStore::load_from(&path).items(), &[updated, added]);
+        }
     }
 
     #[test]
