@@ -14,7 +14,7 @@ driver = runpy.run_path(str(Path(__file__).with_name("test-window-interactions.p
 wait, reply = driver["wait"], driver["reply"]
 
 
-def exercise(s, movie, received, output):
+def exercise(s, movie, received, output, alternate_port):
     def state():
         return json.loads(reply(s, "panel-state"))
 
@@ -209,12 +209,21 @@ def exercise(s, movie, received, output):
     snap("consent")
     click(956, 722)
     assert not doc()["consent"] and not received
+    endpoints = s.private_dir / "speech-endpoints.json"
+    endpoints.write_text(json.dumps([{
+        "endpoint": f"http://127.0.0.1:{alternate_port}/v1/audio/transcriptions",
+        "model": "pocketsphinx-en-us",
+        "language": "en",
+    }]), encoding="utf-8")
     click(930, 722)
-    consent = wait(doc, lambda d: d["consent"], "second consent")
-    assert not received
-    click(1008, 722)
+    wait(doc, lambda d: d["consent"], "second consent")
+    click(935, 722)
+    assert doc()["consent"] and not received
+    snap("alternate")
+    click(1040, 722)
     result = wait(doc, lambda d: d["lines"] == 1, "transcription", timeout=20)
-    assert len(received) == 1 and result["bytes"] == cue["bytes"]
+    assert received == [alternate_port] and result["bytes"] == cue["bytes"]
+    endpoints.unlink()
     snap("transcript")
     click(962, result["bounds"][1] + result["bounds"][3] + 53)
     edited = wait(doc, lambda d: d["bytes"] > cue["bytes"] + 95, "insert transcript")
@@ -263,6 +272,7 @@ def exercise(s, movie, received, output):
     s.send("mpv set speed 3")
     s.send("mpv set pause no")
     wait(doc, lambda d: d["lines"] >= 1, "follow transcript", timeout=15)
+    assert received[1:] and set(received[1:]) == {8178}
     s.send("mpv set pause yes")
     s.send("mpv seek 1 absolute+exact")
     wait(doc, lambda d: not d["working"], "seek cancels transcription")
@@ -382,9 +392,9 @@ def main():
     service = runpy.run_path(str(Path(__file__).with_name("study-local-asr.py")))
     decoder = service["local_recognizer"]() if args.recognize else None
 
-    def recognize(pcm):
+    def recognize(port, pcm):
         assert any(pcm)
-        received.append(len(pcm))
+        received.append(port)
         if decoder:
             result = decoder(pcm)
             print("Local recognition", result["text"])
@@ -392,7 +402,11 @@ def main():
             return result
         return {"text": "语音转写样例", "summary": "课堂小结"}
 
-    with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 8178), service["handler"](recognize)) as server:
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        HTTPServer(("127.0.0.1", 8178), service["handler"](lambda pcm: recognize(8178, pcm))) as server,
+        HTTPServer(("127.0.0.1", 0), service["handler"](lambda pcm: recognize(alternate.server_port, pcm), language=b"en")) as alternate,
+    ):
         movie = Path(tmp) / "demo.mp4"
         audio = ["-f", "lavfi", "-i", "sine=frequency=440:duration=32"]
         if args.recognize:
@@ -407,18 +421,21 @@ def main():
                         "sine=frequency=440:duration=32", "-c:a", "aac",
                         str(movie.with_suffix(".m4a"))], check=True)
         movie.with_suffix(".srt").write_text("1\n00:00:00,000 --> 00:00:32,000\nDemo cue 字幕\n\n", encoding="utf-8")
-        worker = threading.Thread(target=server.serve_forever)
-        worker.start()
+        workers = [threading.Thread(target=s.serve_forever) for s in (server, alternate)]
+        for worker in workers:
+            worker.start()
         try:
             with driver["IrisHarnessSession"](args.bin.resolve()) as session:
                 exercise_page(session, movie, args.output)
             if args.page_only:
                 return
             with driver["IrisHarnessSession"](args.bin.resolve()) as session:
-                exercise(session, movie, received, args.output)
+                exercise(session, movie, received, args.output, alternate.server_port)
         finally:
             server.shutdown()
-            worker.join()
+            alternate.shutdown()
+            for worker in workers:
+                worker.join()
 
 
 if __name__ == "__main__":

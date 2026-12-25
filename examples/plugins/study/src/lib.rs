@@ -1,5 +1,8 @@
-//! One local notebook shared by the windows of this plugin instance. Serialize
-//! writes and reject outdated editors instead of overwriting a different window.
+//! Two panels in one package: a notebook and the minutes of the open media.
+//!
+//! The notebook is one local document shared by the windows of this plugin instance.
+//! Serialize writes and reject outdated editors instead of overwriting a different window.
+//! The host transcribes, stores and draws the minutes; this plugin only mounts them.
 use iris_plugin_sdk::{
     api::{
         Widget,
@@ -28,6 +31,23 @@ struct Notebook {
     save: Option<(Id, Id, WireU64)>,
 }
 const KEY: &str = "notebook";
+const MINUTES: &str = "minutes";
+
+fn minutes_panel(mount: Id) -> Cmd {
+    DockPanel::new(mount, WireU64(1))
+        .widget(
+            Document::read_only("transcript", MINUTES)
+                .label("原文")
+                .markdown_with(MarkdownOptions {
+                    time_links: true,
+                    transcription: true,
+                    ..MarkdownOptions::default()
+                })
+                .fill()
+                .build(),
+        )
+        .build_command()
+}
 impl Study {
     pub fn event(
         &mut self,
@@ -55,6 +75,9 @@ impl Study {
         };
         let mut commands = Vec::new();
         match *body {
+            Event::DockPanelOpened { mount_id, panel_id } if panel_id == MINUTES => {
+                commands.push(minutes_panel(mount_id));
+            }
             Event::DockPanelOpened { mount_id, .. } => {
                 commands.push(
                     DockPanel::new(mount_id, WireU64(1))
@@ -81,6 +104,13 @@ impl Study {
                         })
                         .build_command(),
                 );
+            }
+            Event::TextAreaReady {
+                session_id,
+                document_id,
+                ..
+            } if document_id == MINUTES => {
+                commands.push(ui::initialize_text(host, session_id, Id(1), "")?);
             }
             Event::TextAreaReady { session_id, .. } => {
                 note.session = Some(session_id);

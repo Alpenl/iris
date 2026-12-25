@@ -16,6 +16,7 @@ pub(crate) mod sys;
 
 pub use event::{EndReason, Event, Format, RawFrame, Value};
 pub use render::RenderHandle;
+pub const ERROR_NOTHING_TO_PLAY: i32 = sys::MPV_ERROR_NOTHING_TO_PLAY;
 
 #[derive(Debug, Clone)]
 pub struct Error {

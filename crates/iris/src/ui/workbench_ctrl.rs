@@ -416,6 +416,7 @@ impl WindowShell {
         if was_private != self.settings().privacy_mode {
             self.stop_slideshow();
             self.clear_history_previews(cx);
+            self.reconcile_note_jobs(cx);
         }
     }
 
