@@ -19,7 +19,7 @@ fn contains_forbidden_url_char(raw: &str) -> bool {
             .is_ok_and(|decoded| crate::text::has_control_or_bidi(&decoded))
 }
 
-fn has_malformed_percent_escape(raw: &str) -> bool {
+pub(crate) fn has_malformed_percent_escape(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     bytes.iter().enumerate().any(|(index, &byte)| {
         byte == b'%'

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bounded_json;
 use crate::fs_util;
-use crate::media_uri::MediaUri;
+use crate::media_uri::{MediaUri, has_malformed_percent_escape};
 use crate::text::has_control_or_bidi;
 use crate::write_guard::{WriteGuard, save_fail_closed_json};
 
@@ -32,10 +32,12 @@ fn deserialize_bookmark_uri<'de, D: serde::Deserializer<'de>>(
 ) -> Result<MediaUri, D::Error> {
     let raw = String::deserialize(deserializer)?;
     let uri = MediaUri::parse(&raw);
-    // MediaUri::parse also returns an empty entry for a missing or undecodable
-    // component. Only an explicitly encoded source root denotes that location.
-    if matches!(&uri, MediaUri::Plugin { entry_id, .. } if entry_id.is_empty())
-        && uri.to_uri_string() != raw
+    // The general parser treats broken escapes as literal '%' and missing or
+    // undecodable entries as empty. Only an explicitly encoded source root
+    // denotes that location.
+    if let MediaUri::Plugin { entry_id, .. } = &uri
+        && (has_malformed_percent_escape(&raw)
+            || (entry_id.is_empty() && uri.to_uri_string() != raw))
     {
         return Err(serde::de::Error::custom("invalid plugin bookmark URI"));
     }
@@ -411,7 +413,7 @@ mod tests {
             &file,
             r#"{
                 "bookmarks": [
-                    { "id": "bm-1", "name": "NAS Movies", "uri": "iris-plugin://iris.webdav/home-nas/%2FMovies" }
+                    { "id": "bm-1", "name": "NAS Movies", "uri": "iris-plugin://iris.webdav/home-nas/%2fMovies%25" }
                 ]
             }"#,
         )
@@ -424,7 +426,7 @@ mod tests {
             MediaUri::Plugin {
                 plugin_id: "iris.webdav".into(),
                 source_id: "home-nas".into(),
-                entry_id: "/Movies".into(),
+                entry_id: "/Movies%".into(),
             }
         );
 
@@ -701,6 +703,8 @@ mod tests {
             "iris-plugin://iris.webdav//",
             "iris-plugin:///home/",
             "iris-plugin://iris.webdav/%ff/entry",
+            "iris-plugin://iris.webdav/home/Movies%",
+            "iris-plugin://iris.webdav/home%ZZ/Movies",
         ] {
             let raw =
                 serde_json::json!({"bookmarks":[{"id":"bm-1","name":"NAS","uri":uri}]}).to_string();
