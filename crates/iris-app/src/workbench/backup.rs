@@ -101,6 +101,17 @@ pub struct BackupImportOutcome {
 }
 
 impl WorkbenchController {
+    fn block_failed_restore(&mut self, locations: &mut LocationStore, cause: &BackupError) {
+        let blocked = match cause {
+            BackupError::WriteBlocked(files) => files.as_slice(),
+            // No window may replace even an already reverted file while
+            // it remains part of an unresolved journal.
+            BackupError::RollbackIncomplete(_) => &recovery::NAMES,
+            _ => &[],
+        };
+        self.block_profile_writes(locations, blocked);
+    }
+
     pub(crate) fn block_profile_writes(&mut self, locations: &mut LocationStore, files: &[&str]) {
         for &name in files {
             match name {
@@ -225,16 +236,7 @@ impl WorkbenchController {
             }
             recovery::install(self.preset_rt.settings_path(), &staged)
         })();
-        result.inspect_err(|cause| {
-            let blocked = match cause {
-                BackupError::WriteBlocked(files) => files.as_slice(),
-                // No window may replace even an already reverted file while
-                // it remains part of an unresolved journal.
-                BackupError::RollbackIncomplete(_) => &recovery::NAMES,
-                _ => &[],
-            };
-            self.block_profile_writes(locations, blocked);
-        })?;
+        result.inspect_err(|cause| self.block_failed_restore(locations, cause))?;
 
         let prev_locale = self.settings.locale;
         let prev_on_top = self.settings.always_on_top_mode;
@@ -884,8 +886,8 @@ mod tests {
         std::fs::create_dir(&locations).unwrap();
         std::fs::write(dir.join("keymap.json"), "independent edit").unwrap();
         let failed = super::recovery::rollback(&written);
-        let err =
-            super::protect_failure(BackupError::RollbackIncomplete(failed), &mut wb, &mut store);
+        let err = BackupError::RollbackIncomplete(failed);
+        wb.block_failed_restore(&mut store, &err);
         assert_eq!(
             err,
             BackupError::RollbackIncomplete(vec!["locations.json", "keymap.json"])
