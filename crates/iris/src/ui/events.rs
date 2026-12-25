@@ -32,7 +32,7 @@ impl WindowShell {
         let scrub_seeking = self.chrome.scrub.seeking
             || presenter.is_some_and(|handle| {
                 handle.read(cx).is_ok_and(|view| {
-                    view.seek_preview(self.playback().load_generation())
+                    view.seek_preview(self.playback().committed_generation())
                         .is_some()
                 })
             });

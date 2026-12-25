@@ -303,6 +303,8 @@ fn presenter_list_len(view: &PlaylistView<'_>) -> usize {
 
 #[derive(Clone, Copy)]
 struct PresenterSeek {
+    // Seeking can cancel a pending variant without replacing the playing item.
+    // Bind the drag to that item, not the pending load.
     generation: u64,
     ratio: f32,
     last_dispatch: Instant,
@@ -416,7 +418,7 @@ impl PresenterControlWindow {
 
     fn dispatch_seek(&self, seek: PresenterSeek, exact: bool, cx: &mut Context<Self>) {
         self.with_parent_shell(cx, |shell, _cx| {
-            if let Some(ratio) = seek.preview(shell.playback().load_generation()) {
+            if let Some(ratio) = seek.preview(shell.playback().committed_generation()) {
                 shell.seek_to_ratio(ratio, exact);
             }
         });
@@ -429,7 +431,7 @@ impl PresenterControlWindow {
             && let Some(shell) = self.parent_shell(cx)
         {
             shell.update(cx, |shell, cx| {
-                if seek.generation == shell.playback().load_generation()
+                if seek.generation == shell.playback().committed_generation()
                     && shell.playback_view().state().seek_status == SeekStatus::Settled
                 {
                     shell.flush_progress_async(cx);
@@ -708,7 +710,7 @@ impl Render for PresenterControlWindow {
             let next_hint = shell.key_hint("open_next");
             (
                 presenting,
-                shell.playback().load_generation(),
+                shell.playback().committed_generation(),
                 loc,
                 title,
                 media_meta,
