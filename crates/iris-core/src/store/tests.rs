@@ -1150,6 +1150,40 @@ fn lock_open_failure_keeps_history_readable_and_blocks_pruning_until_a_locked_sa
 }
 
 #[test]
+fn read_only_resume_distinguishes_a_sibling_clear_from_corrupt_history() {
+    let dir = TestDir::new("store-read-only-resume");
+    let clip = MediaUri::parse("episode.mp4");
+    let records = dir.join("records.tsv");
+    let key = hex_str(&clip.to_uri_string());
+    std::fs::write(&records, format!("{key}\t0\t15.000\t100.000\n")).unwrap();
+    let lock = dir.join("records.lock");
+    std::fs::create_dir(&lock).unwrap();
+    let mut player = Store::load_from_dir(dir.path());
+    assert!(player.is_records_write_blocked());
+    assert_eq!(player.resume(&clip), 15.);
+    player.bind_playback_record(Some(&clip));
+
+    std::fs::remove_dir(lock).unwrap();
+    let mut sibling = Store::load_from_dir(dir.path());
+    assert!(sibling.reset_progress(&clip).unwrap());
+    player.refresh_from_disk();
+    assert!(!player.is_records_write_blocked());
+    assert!(!player.remember(&clip, 15., 100., false));
+    player.save();
+    assert!(std::fs::read(&records).unwrap().is_empty());
+
+    player.playback_advanced();
+    assert!(player.remember(&clip, 25., 100., false));
+    player.save();
+    std::fs::write(&records, b"broken\n").unwrap();
+    player.refresh_from_disk();
+    assert!(player.is_records_write_blocked());
+    assert!(player.remember(&clip, 30., 100., false));
+    player.save_on_shutdown();
+    assert_eq!(std::fs::read(records).unwrap(), b"broken\n");
+}
+
+#[test]
 fn prune_rejects_corrupt_recent_without_queuing_a_later_removal() {
     let dir = TestDir::new("store-prune-recent-corrupt");
     let path = dir.join("movie.mp4");

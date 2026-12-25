@@ -64,6 +64,7 @@ pub(in crate::ui::plugin_ui) struct Document {
     delivery: Delivery,
     orphan: bool,
     selection: Option<Range<usize>>,
+    caption_target: Option<selection::SelectionTarget>,
     view_options: bool,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     toolbar: std::rc::Rc<std::cell::Cell<[f32; 4]>>,
@@ -81,6 +82,7 @@ impl Document {
             delivery: Default::default(),
             orphan: false,
             selection: None,
+            caption_target: None,
             view_options: false,
             #[cfg(any(debug_assertions, feature = "devtools"))]
             toolbar: Default::default(),
@@ -94,7 +96,16 @@ impl Document {
         !self.preview.show || width >= 640.
     }
     fn owns_editor_field(&self, key: &str) -> bool {
-        self.key == key || self.caption_key() == key
+        self.key == key || (self.caption_target.is_some() && self.caption_key() == key)
+    }
+    fn visible_field(&self, key: &str, shell: &WindowShell) -> bool {
+        if self.editor_mounted.get() && self.owns_editor_field(key) {
+            // A caption bar disappears when focus moves to another field.
+            // An overlay can temporarily clear the form slot and restore it.
+            let active = shell.text_inputs.active_form_key.as_deref();
+            return self.key == key || active.is_none_or(|active| active == key);
+        }
+        self.searching(shell) && self.search_keys().iter().any(|k| k == key)
     }
     fn automatic(&self) -> bool {
         matches!(
@@ -421,10 +432,11 @@ impl WindowShell {
 
     pub(super) fn visible_field_panel(&self, key: &str) -> Option<PanelKey> {
         if key.starts_with("doc:") {
-            let d = self.panels.docs.values().find(|d| {
-                (d.editor_mounted.get() && d.owns_editor_field(key))
-                    || (d.searching(self) && d.search_keys().iter().any(|k| k == key))
-            })?;
+            let d = self
+                .panels
+                .docs
+                .values()
+                .find(|d| d.visible_field(key, self))?;
             return self.visible_document_panel(d);
         }
         if !key.starts_with("dock:") || self.panel_input_blocked() {

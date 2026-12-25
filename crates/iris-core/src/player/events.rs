@@ -222,9 +222,12 @@ impl Session {
                         Err(err.into())
                     }
                 },
-                MpvOp::CommandSync(args) => {
-                    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                    self.mpv.command(&refs).map_err(Into::into)
+                MpvOp::AddLocalSubtitle { path, mode } => {
+                    let result = self.mpv.command(&["sub-add", &path, mode]);
+                    if result.is_err() {
+                        self.machine.rollback_pending_external_subtitle(&path);
+                    }
+                    result.map_err(Into::into)
                 }
                 MpvOp::SetPropertyString { name, value } => self
                     .mpv

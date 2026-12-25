@@ -31,7 +31,9 @@ pub(super) struct OriginReviewMeta {
     pub binding: Arc<Binding>,
     pub generation: Generation,
     pub request: Id,
-    pub from_source: bool,
+    // The review may outlive the source ticket. Keep its token so cancellation
+    // before a decision has the same effect as cancellation after enqueue.
+    pub source_cancel: Option<HttpCancel>,
     pub origin: String,
     pub network: NetworkGrant,
     pub store: OriginStore,
@@ -45,26 +47,59 @@ impl OriginReviewMeta {
 }
 
 impl Worker {
-    /// A guest can reuse a live browse ID in a separate command. Only its
-    /// actual request turn (or a task started by it) carries the ticket's token.
-    pub(super) fn origin_from_source(
+    /// An independent guest command can reuse a browse ID. Bind only the
+    /// request turn (or a task started by it) that owns the live ticket.
+    pub(super) fn origin_source_cancel(
         &self,
         window: Id,
         binding: &Binding,
         update: &Update,
         request: Id,
-    ) -> bool {
-        self.active_window(window).is_some_and(|win| {
-            win.inbox
-                .lock()
-                .requests
-                .checked(
-                    &binding.installed.installation_id,
-                    request,
-                    update.generation.context,
-                )
-                .is_ok_and(|ticket| update.is_scoped_to(&ticket.cancel))
-        })
+    ) -> Option<HttpCancel> {
+        let win = self.active_window(window)?;
+        let state = win.inbox.lock();
+        let ticket = state
+            .requests
+            .checked(
+                &binding.installed.installation_id,
+                request,
+                update.generation.context,
+            )
+            .ok()?;
+        update
+            .is_scoped_to(&ticket.cancel)
+            .then(|| ticket.cancel.clone())
+    }
+
+    pub(super) fn reply_origin(
+        &self,
+        window: Id,
+        binding: &Binding,
+        request: Id,
+        origin: String,
+        source_cancel: Option<HttpCancel>,
+        result: Option<OriginResult>,
+    ) -> Result<(), ErrorCode> {
+        let Some(control) = self
+            .plugins
+            .get(&binding.installed.plugin_id)
+            .and_then(Plugin::control)
+        else {
+            return Ok(());
+        };
+        control.send_with_blob(
+            window,
+            HostEvent::OriginGranted {
+                request_id: request,
+                origin,
+                grant: result.as_ref().map(|r| r.origin_grant),
+                insecure_auth: result.is_some_and(|r| r.insecure_auth),
+            },
+            source_cancel,
+            false,
+            None,
+            None,
+        )
     }
 
     pub(crate) fn request_origin(
@@ -76,6 +111,7 @@ impl Worker {
         raw: &str,
     ) -> Result<(), ErrorCode> {
         let generation = update.generation;
+        let source_cancel = self.origin_source_cancel(window, &binding, update, request);
         if self.origins.is_full()
             || self
                 .origins
@@ -118,7 +154,7 @@ impl Worker {
             window,
             ORIGIN_REVIEW_TTL,
             OriginReviewMeta {
-                from_source: self.origin_from_source(window, &binding, update, request),
+                source_cancel,
                 binding,
                 generation,
                 request,
@@ -240,31 +276,27 @@ impl Worker {
             return;
         }
         let plugin = &meta.binding.installed.plugin_id;
-        let (grant, insecure_auth) = match result {
-            Ok(result) => (Some(result.origin_grant), result.insecure_auth),
-            Err(error) => {
-                if error != ErrorCode::Denied {
-                    // An independent review has its own host ID. Its guest ID
-                    // belongs only to OriginGranted, not to a source or modal.
-                    let request = if meta.from_source { meta.request } else { id };
-                    self.error(window, Some(plugin.clone()), Some(request), error, None);
-                }
-                (None, false)
-            }
-        };
-        if let Some(control) = self.plugins.get(plugin).and_then(Plugin::control) {
-            let result = control.send(
-                window,
-                HostEvent::OriginGranted {
-                    request_id: meta.request,
-                    origin: meta.origin,
-                    grant,
-                    insecure_auth,
-                },
-            );
-            if let Err(error) = result {
-                self.fail_plugin(plugin, error);
-            }
+        if let Err(error) = &result
+            && *error != ErrorCode::Denied
+        {
+            // An independent review has its own host ID. Its guest ID
+            // belongs only to OriginGranted, not to a source or modal.
+            let request = if meta.source_cancel.is_some() {
+                meta.request
+            } else {
+                id
+            };
+            self.error(window, Some(plugin.clone()), Some(request), *error, None);
+        }
+        if let Err(error) = self.reply_origin(
+            window,
+            &meta.binding,
+            meta.request,
+            meta.origin,
+            meta.source_cancel,
+            result.ok(),
+        ) {
+            self.fail_plugin(plugin, error);
         }
     }
 

@@ -114,7 +114,7 @@ impl<S: SessionPort> AppModel<S> {
             .session()
             .current_media_uri()
             .filter(|uri| replay.is_some() || self.catalog.reserve_native_queue_item(uri));
-        self.prepare_opened_media();
+        self.prepare_opened_media(replay);
         if let Some(uri) = queued {
             if !self.playback.session().is_loaded() {
                 self.opening_native_queue =
@@ -142,14 +142,14 @@ impl<S: SessionPort> AppModel<S> {
 
     /// Stream admission starts a load. Keep the current history and stop-after-item policy
     /// intact until the backend confirms the target, including across failed variant changes.
-    pub(super) fn prepare_opened_media(&mut self) {
+    pub(super) fn prepare_opened_media(&mut self, replay: Option<crate::QueueReplay>) {
         self.opening_native_queue = None;
         self.catalog.prepare_native_queue_item(None);
         let session = self.playback.session();
         let preserve_source = session
             .current_media_uri()
             .as_ref()
-            .is_some_and(|uri| self.catalog.is_queue_interruption(uri));
+            .is_some_and(|uri| self.catalog.retains_interrupted_source(uri, replay));
         self.plugins.sync_media_open_state(session, preserve_source);
         if !self.plugins.opening_variant() {
             self.catalog
@@ -285,19 +285,25 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     fn navigation_uri(&self) -> Option<MediaUri> {
-        // Releasing a scoped stream leaves the player idle until admission.
-        // The cut-in cursor still owns navigation, even if the resolve is cancelled.
-        self.playback
-            .pending_uri()
-            .cloned()
-            .or_else(|| self.playback.session().current_media_uri())
-            .or_else(|| {
-                if self.plugins.scoped_released() && self.catalog.queue_return_anchor().is_some() {
-                    self.catalog.queue().cursor().cloned()
-                } else {
-                    None
-                }
-            })
+        if let Some(pending) = self.playback.pending_uri() {
+            return Some(pending.clone());
+        }
+        let current = self.playback.session().current_media_uri();
+        // A scoped release leaves no session URI, and an admitted Previous
+        // may already show the destination URI before its history row loads.
+        // In both cases navigation still belongs to the cut-in cursor.
+        if self.catalog.queue_return_anchor().is_some() {
+            let returning = matches!(&self.opening_native_queue,
+                Some((generation, uri, Some(target)))
+                if *generation == self.playback.committed_generation()
+                    && current.as_ref() == Some(uri)
+                    && target.previous
+                    && self.catalog.retains_interrupted_source(uri, Some(*target)));
+            if returning || (current.is_none() && self.plugins.scoped_released()) {
+                return self.catalog.queue().cursor().cloned();
+            }
+        }
+        current
     }
 
     fn source_step_mode(&self, wrap: bool, shuffle: bool) -> (bool, bool) {

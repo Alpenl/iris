@@ -1487,6 +1487,62 @@ fn native_cut_in_can_only_consume_an_item_after_it_loaded() {
 }
 
 #[test]
+fn native_previous_returns_to_the_plugin_group_after_the_removal_gap_expires() {
+    use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri, player::SessionEvent};
+
+    let (_server, mut rig) = loaded_group();
+    let source = rig.player.uri.clone().unwrap();
+    let mut app = queue_model(&mut rig);
+    let local = |i: usize| MediaUri::Local(format!("cut-{i}.mp3").into());
+    let items = (0..18)
+        .map(|i| QueueItem::new(local(i), "Cut", Kind::Audio))
+        .collect();
+    assert_eq!(app.insert_queue_items(items, None, false).0, 18);
+    for i in 0..2 {
+        assert_eq!(native_queue_open(&mut app, 1), (local(i), None));
+        assert!(app.advance_plugin_media().0);
+        app.playback.session_mut().uri = Some(local(i));
+        app.finish_media_open();
+    }
+
+    // Keep the current row and evict the previous row's removal gap.
+    for _ in 0..16 {
+        app.remove_queue_at(1).unwrap();
+    }
+    let (first, stale) = native_queue_open(&mut app, -1);
+    assert_eq!(first, local(0));
+    assert!(!app.catalog.queue().owns_or_anchored(&first));
+    assert!(!app.catalog.retains_interrupted_source(&first, None));
+    assert!(app.push_queue_item(QueueItem::new(local(18), "Later", Kind::Audio)));
+    assert!(!app.catalog.retains_interrupted_source(&first, stale));
+
+    let (uri, replay) = native_queue_open(&mut app, -1);
+    assert_eq!(uri, first);
+    app.playback.session_mut().uri = Some(uri);
+    app.playback.session_mut().loaded = false;
+    app.finish_native_open(replay);
+    assert_eq!(app.catalog.queue_played().len(), 1);
+    assert!(app.can_step_media(-1));
+    assert_eq!(native_queue_open(&mut app, -1), (first.clone(), replay));
+    app.playback.session_mut().simulate_loaded();
+    app.process_session_updates(vec![SessionEvent::Loaded], false, Instant::now());
+    assert!(app.catalog.queue_played().is_empty());
+    assert!(app.can_step_media(-1));
+    assert!(matches!(
+        app.step_media(-1, true, Instant::now()),
+        crate::StepAction::PluginPlaylist(_)
+    ));
+    wait_for_queued_open(&mut app);
+    confirm_queued_open(&mut app);
+    assert_eq!(
+        app.plugins.playlist_position(Some(&source)),
+        Some((PLUGIN, 2))
+    );
+    assert_eq!(native_queue_open(&mut app, 1), (first, None));
+    app.shutdown_plugins();
+}
+
+#[test]
 fn native_previous_restores_only_the_confirmed_current_history_occurrence() {
     use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri, player::SessionEvent};
 

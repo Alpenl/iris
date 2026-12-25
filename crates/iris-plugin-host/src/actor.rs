@@ -22,8 +22,8 @@ use iris_api::v2::{
 };
 use iris_base::net::http_client::HttpCancel;
 use iris_base::rt::{Deadline, ThreadRole, spawn_thread_named};
+pub(crate) use mailbox::{EventRequest, WindowSendOpts, command_name, is_global_command};
 use mailbox::{Mailbox, Message};
-pub(crate) use mailbox::{WindowSendOpts, command_name, is_global_command};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
@@ -503,11 +503,7 @@ fn run(
             };
             current
         };
-        if read.is_some_and(|id| !shared.has_read(id))
-            || request_cancel
-                .as_ref()
-                .is_some_and(HttpCancel::is_cancelled)
-        {
+        if read.is_some_and(|id| !shared.has_read(id)) || message.delivery_cancelled() {
             continue;
         }
         instance.select_context(window, generation);

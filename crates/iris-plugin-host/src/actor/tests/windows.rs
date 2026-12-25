@@ -1038,6 +1038,24 @@ fn context_and_media_scoped_events_survive_advances_per_unified_event_scope() {
         assert_eq!(scope, crate::scope::EventScope::ContextScoped);
     }
 
+    // A user can dismiss the browse before deciding on the origin or
+    // while its receipt is queued. Neither order revives the source.
+    for before_enqueue in [true, false] {
+        let token = HttpCancel::default();
+        if before_enqueue {
+            token.cancel();
+        }
+        shared
+            .send_cancellable(Id(1), gen_media, origin.clone(), Some(token.clone()), false)
+            .unwrap();
+        if !before_enqueue {
+            token.cancel();
+        }
+        let receipt = shared.next().unwrap();
+        assert!(!receipt.delivery_cancelled());
+        assert!(receipt.request_cancel().unwrap().is_cancelled());
+    }
+
     // Context advance drops ContextScoped events too.
     shared.send_window(Id(1), gen_media, browse).unwrap();
     shared.advance_window(Id(1), gen_ctx).unwrap();

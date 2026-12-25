@@ -81,6 +81,16 @@ fn origin_review_failure_and_guest_source_error_show_one_browse_error() {
                 b"source_b",
                 r#"{{SAVE_REQ}}{"ok":[{"command":"request_origin","request_id":"{{REQ}}","origin":"http://127.0.0.1:8080"}]}"#,
             ),
+            // After the first denial try a different server for the same
+            // request. Following browses go directly to the second server.
+            (
+                b"0.1:8080",
+                r#"{"ok":[{"command":"request_origin","request_id":"{{REQ}}","origin":"http://127.0.0.1:8082"}]}"#,
+            ),
+            (
+                b"source_b",
+                r#"{{SAVE_REQ}}{"ok":[{"command":"request_origin","request_id":"{{REQ}}","origin":"http://127.0.0.1:8082"}]}"#,
+            ),
             (
                 b"auth_org",
                 r#"{"ok":[{"command":"request_origin","request_id":"{{SAVED_REQ}}","origin":"http://127.0.0.1:8081"}]}"#,
@@ -158,6 +168,14 @@ fn origin_review_failure_and_guest_source_error_show_one_browse_error() {
                 });
                 assert!(rig.ctrl.has_pending_browse());
                 assert_eq!(rig.ctrl.origin_summary().unwrap().id, prompt);
+                rig.ctrl.cancel_host_consent();
+                wait_until("guest requested another origin for the same browse", || {
+                    rig.poll(Instant::now());
+                    rig.ctrl
+                        .origin_summary()
+                        .is_some_and(|origin| origin.origin == "http://127.0.0.1:8082")
+                });
+                assert!(rig.ctrl.has_pending_browse());
                 // Force approval to fail before it can persist the grant.
                 let (owner, _) = rig.ctrl.plugin_identity(pid).unwrap();
                 std::fs::create_dir_all(

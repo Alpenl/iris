@@ -517,6 +517,7 @@ impl PlayerMachine {
     }
 
     pub(in crate::player) fn reduce_select_subtitle(&mut self, id: Option<i64>) -> Vec<MpvOp> {
+        self.supersede_subtitle_selection(SubtitleSlot::Primary);
         match id {
             Some(id) => self.assign_subtitle_to_slot(SubtitleSlot::Primary, id),
             None => {
@@ -527,6 +528,7 @@ impl PlayerMachine {
     }
 
     fn reduce_next_subtitle(&mut self) -> Vec<MpvOp> {
+        self.supersede_subtitle_selection(SubtitleSlot::Primary);
         let mut ops = Vec::new();
         if !self.state.subs_visible {
             ops.extend(self.reduce_set_sub_visibility(true));
@@ -539,6 +541,7 @@ impl PlayerMachine {
         &mut self,
         id: Option<i64>,
     ) -> Vec<MpvOp> {
+        self.supersede_subtitle_selection(SubtitleSlot::Secondary);
         match id {
             Some(id) => self.assign_subtitle_to_slot(SubtitleSlot::Secondary, id),
             None => {

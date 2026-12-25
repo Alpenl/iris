@@ -135,7 +135,7 @@ def exercise(s, movie, received, output):
     s.send("mpv seek 5 absolute+exact")
     wait(lambda: float(s.get_prop("time-pos")), lambda x: x >= 4.9, "prepare frame click")
     click(941, cue["bounds"][1] + 130)
-    image = wait(doc, lambda d: d["scale"] == 100 and d["toolbar"][2], "selected image toolbar")
+    image = wait(doc, lambda d: d["scale"] == 100 and d["toolbar"][2] and d["image"][2], "selected image toolbar")
     assert image["bounds"] == cue["bounds"] and float(s.get_prop("time-pos")) >= 4.9
     snap("image-selection")
     def image_button(index):
@@ -146,6 +146,22 @@ def exercise(s, movie, received, output):
     def pull(start, end):
         for phase, point in [("start", start), ("move", end), ("end", end)]:
             assert reply(s, f"drag-{phase} {point[0]} {point[1]}") == "ok"
+
+    # A caption field exists only while its bar is open. Leaving it via
+    # preview must not add its old draft to the editor's Tab order.
+    image_button(10)
+    wait(focused_form, lambda r: r and r["h"] < 60, "caption field")
+    keys("x")
+    click(989, 54)
+    wait(doc, lambda d: d["preview"], "preview while editing caption")
+    click(989, 54)
+    wait(doc, lambda d: not d["preview"], "leave caption preview")
+    x, y, w, h = image["image"]
+    click(x + w / 2, y + h / 2)
+    wait(doc, lambda d: d["scale"] == 100 and d["toolbar"][2], "reselect after preview")
+    keys("tab")
+    wait(focused_form, lambda r: r and r["h"] > 60, "Tab skips dismissed caption")
+    assert doc()["revision"] == image["revision"]
 
     original = {p: p.read_bytes() for p in photos}
     image_button(2)
@@ -287,7 +303,7 @@ def exercise(s, movie, received, output):
     s.send("mpv seek 1 absolute+exact")
     wait(doc, lambda d: not d["working"], "seek cancels transcription")
     assert doc()["bytes"] == restored["bytes"]
-    print("PASS resize drag, alignment, crop/cancel/reset, caption, reopened crop, unchanged JPEG, floating selection, image scaling, find/replace, slash, tasks, indent, bold, undo, lists, inline frame and time links, shortcut save, frame stepping, JPEG, subtitle, Markdown jump, consent, audio, "
+    print("PASS resize drag, alignment, crop/cancel/reset, caption, reopened crop, unchanged JPEG, floating selection, image scaling, dismissed caption focus, find/replace, slash, tasks, indent, bold, undo, lists, inline frame and time links, shortcut save, frame stepping, JPEG, subtitle, Markdown jump, consent, audio, "
           "manual insertion, save/reopen, follow and seek cancellation")
 
 

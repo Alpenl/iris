@@ -518,24 +518,16 @@ class IrisHarnessSession:
         _, line = self.wait_for("[iris/control] snap")
         return line.endswith("ok") and path.is_file()
 
-    def media_is_ready(self, media_path: Path, *, after: int | None = None) -> bool:
+    def media_is_ready(self, media_path: Path) -> bool:
         """Match the committed image or video, never a previous decoder's cached path."""
-        state = _frames["interaction"](self)
-        if after is not None and state["committed_generation"] == after:
-            return False
-        return _frames["media_matches"](self, media_path, state)
+        return _frames["media_matches"](self, media_path, _frames["interaction"](self))
 
     def open_and_wait(self, media_path: Path, timeout: float | None = None) -> float:
-        t0 = time.perf_counter()
-        deadline = t0 + (self.timeout if timeout is None else timeout)
-        self.send(f"open {media_path}")
-        prefix = "[iris/control] open "
-        previous = int(self.wait_for(prefix, timeout=timeout)[1][len(prefix):])
-        while time.perf_counter() < deadline:
-            if self.media_is_ready(media_path, after=previous):
-                return time.perf_counter() - t0
-            time.sleep(0.05)
-        raise TimeoutError(f"media failed to load within timeout: {media_path}")
+        limit = self.timeout if timeout is None else timeout
+        elapsed = _frames["open_media"](self, media_path, limit, interval=0.05)
+        if elapsed is None:
+            raise TimeoutError(f"media failed to load within timeout: {media_path}")
+        return elapsed
 
     def _safe_ui_summary(self) -> str:
         try:

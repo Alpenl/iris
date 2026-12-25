@@ -517,7 +517,7 @@ impl WindowShell {
                 .kw(format!("chapter zhangjie ch {}", ix + 1)),
             );
         }
-        if let Some(cur_uri) = pb.current_media_uri()
+        if let Some(cur_uri) = self.app.visible_annotation_uri()
             && let Some(ann) = self.catalog().store().annotations(&cur_uri)
         {
             let mut markers: Vec<_> = ann.markers.values().collect();

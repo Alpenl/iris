@@ -27,9 +27,16 @@ impl WindowShell {
     pub(super) fn on_events(&mut self, batch: Vec<SessionUpdate>, cx: &mut Context<Self>) {
         let now = Instant::now();
         let was_decoding_photo = self.playback_view().photo_decode_pending();
-        let report = self
-            .app
-            .process_session_updates(batch, self.chrome.scrub.seeking, now);
+        // The presenter owns its pointer capture but seeks the same session.
+        let presenter = WindowManager::presenter_control(self.window_id, cx);
+        let scrub_seeking = self.chrome.scrub.seeking
+            || presenter.is_some_and(|handle| {
+                handle.read(cx).is_ok_and(|view| {
+                    view.seek_preview(self.playback().committed_generation())
+                        .is_some()
+                })
+            });
+        let report = self.app.process_session_updates(batch, scrub_seeking, now);
         let changes = report.changes;
         let mut tick_dirty = false;
         let mut stats_refreshed = false;
@@ -112,7 +119,7 @@ impl WindowShell {
             }
             if self.dock_is_visible()
                 || changes.media_kind == Some(Kind::Audio)
-                || WindowManager::has_open_presenter_control(self.window_id, cx)
+                || presenter.is_some()
             {
                 let sec = t.max(0.).floor() as i64;
                 let bar_px = if report.duration > 0. {

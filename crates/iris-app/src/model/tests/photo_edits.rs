@@ -484,6 +484,39 @@ fn photo_history_cancels_a_queued_undo_even_if_the_peer_temporarily_set_its_targ
 }
 
 #[test]
+fn private_photo_hides_imported_markers_until_the_identity_can_be_shared() {
+    use iris_core::portable_import::probe_portable_import_in;
+
+    let dir = TempAppDir::new("private-photo-peer");
+    let source = TempAppDir::new("private-photo-source");
+    let mut importer = album(&dir);
+    let mut peer = album(&dir);
+    peer.set_privacy_mode(true);
+    let photo = MediaUri::Local(dir.join("a.jpg"));
+    let marks = serde_json::json!({
+        (photo.to_uri_string()): {
+            "markers": {"seed": {"id": "seed", "position_ms": "0", "label": "keep"}}
+        }
+    });
+    std::fs::write(source.join("annotations.json"), marks.to_string()).unwrap();
+    let candidate = probe_portable_import_in(&source.path, &dir.join("store")).unwrap();
+    importer
+        .import_portable_profile_from(&candidate, Instant::now(), |_| {})
+        .unwrap();
+    peer.adopt_imported_annotations(&importer);
+    drop(importer);
+
+    assert!(peer.visible_annotation_uri().is_none());
+    peer.playback.session_mut().private_identity = true;
+    peer.set_privacy_mode(false);
+    assert!(peer.visible_annotation_uri().is_none());
+    peer.playback.session_mut().private_identity = false;
+    let uri = peer.visible_annotation_uri().unwrap();
+    let saved = peer.catalog.store().annotations(&uri).unwrap();
+    assert_eq!(saved.markers["seed"].label, "keep");
+}
+
+#[test]
 fn portable_import_fences_late_peer_ratings_when_disk_refresh_is_busy() {
     use iris_core::portable_import::probe_portable_import_in;
 

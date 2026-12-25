@@ -1079,26 +1079,24 @@ impl Worker {
                     if failed_pending
                         || !matches!(error, ErrorCode::StaleHandle | ErrorCode::Cancelled)
                     {
-                        let request =
-                            if let HostCommand::RequestOrigin { request_id, origin } = command {
-                                if let Some(control) =
-                                    self.plugins.get(plugin).and_then(Plugin::control)
-                                {
-                                    let _ = control.send(
-                                        window,
-                                        HostEvent::OriginGranted {
-                                            request_id: *request_id,
-                                            origin: origin.clone(),
-                                            grant: None,
-                                            insecure_auth: false,
-                                        },
-                                    );
-                                }
-                                self.origin_from_source(window, &binding, &update, *request_id)
-                                    .then_some(*request_id)
-                            } else {
-                                request
-                            };
+                        let request = if let HostCommand::RequestOrigin { request_id, origin } =
+                            command
+                        {
+                            let source_cancel =
+                                self.origin_source_cancel(window, &binding, &update, *request_id);
+                            let request = source_cancel.as_ref().map(|_| *request_id);
+                            let _ = self.reply_origin(
+                                window,
+                                &binding,
+                                *request_id,
+                                origin.clone(),
+                                source_cancel,
+                                None,
+                            );
+                            request
+                        } else {
+                            request
+                        };
                         self.error(window, Some(plugin.into()), request, error, None);
                     }
                 }
