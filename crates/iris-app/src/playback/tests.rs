@@ -1105,6 +1105,41 @@ fn overflow_recovers_eof_once_and_preserves_scrub_suppression() {
 }
 
 #[test]
+fn scrub_to_end_survives_queued_ticks_and_video_reconfiguration_until_eof() {
+    for (updates, end) in [
+        (vec![SessionEvent::Position(20.)], SessionEvent::Ended(true)),
+        (
+            vec![SessionEvent::Position(20.), SessionEvent::QueueOverflow],
+            SessionEvent::Ended(true),
+        ),
+        (
+            vec![SessionEvent::Reconfigured],
+            SessionEvent::QueueOverflow,
+        ),
+    ] {
+        let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+        ctrl.seek_percent(100., true).unwrap();
+        // Mirror the receipt recorded by the asynchronous mpv session.
+        ctrl.session_mut()
+            .state
+            .track_submission(&Command::SeekPercent(100.), 7);
+        episode_tick(&mut ctrl, OnEof::Next, updates);
+        episode_tick(
+            &mut ctrl,
+            OnEof::Next,
+            vec![
+                SessionEvent::CommandReply { id: 7, error: 0 },
+                SessionEvent::Seek,
+                SessionEvent::Position(180.),
+            ],
+        );
+        ctrl.session_mut().overflow_at_eof = true;
+        let ended = episode_tick(&mut ctrl, OnEof::Next, vec![end]);
+        assert_eq!(ended.eof_outcome, EofOutcome::SaveAndSettle);
+    }
+}
+
+#[test]
 fn only_the_last_seek_settles_once_even_in_the_same_second_while_playing() {
     let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
     let pending = episode_tick(
@@ -2354,8 +2389,16 @@ fn eof_outcome_covers_all_five_modes_scrub_seek_live_duration_guards_and_replay_
 
     scrub_ctrl.session_mut().state.ended = false;
     scrub_ctrl.seek_percent(50.0, true).unwrap();
+    scrub_ctrl
+        .session_mut()
+        .state
+        .track_submission(&Command::SeekPercent(50.), 8);
     let _ = scrub_ctrl.process_session_updates(
-        vec![SessionEvent::Position(60.0)],
+        vec![
+            SessionEvent::CommandReply { id: 8, error: 0 },
+            SessionEvent::Seek,
+            SessionEvent::Position(90.0),
+        ],
         false,
         false,
         false,

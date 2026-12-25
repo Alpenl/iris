@@ -59,6 +59,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let mut pause_failed = false;
         let mut changes = PlaybackDomainChanges::default();
         let mut saw_position: Option<f64> = None;
+        let mut position_settled = false;
         let mut clock_changed = false;
         let mut saw_ended_now = false;
         let mut saw_paused_true = false;
@@ -112,6 +113,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 }
                 SessionEvent::Position(t) => {
                     saw_position = Some(*t);
+                    // A tick queued before scrub release can precede the seek reply.
+                    // Check here, before a later overflow can clear the receipt.
+                    position_settled = self.session.state().seek_status == SeekStatus::Settled;
                     if seek_before == SeekStatus::AwaitingPosition {
                         self.seek_progress_ready = true;
                         changes.seek_settled = true;
@@ -235,11 +239,10 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let sleep_prevent_active =
             should_prevent_display_sleep(kind, is_loaded, self.session.state());
 
+        // Media replacement resets the guard at open commit. A later backend
+        // load confirmation or video reconfiguration belongs to that same entry.
         if scrub_seeking {
             self.eof_advance_guard.arm_scrub_seek();
-        }
-        if changes.loaded_or_reconfigured {
-            self.eof_advance_guard.reset();
         }
 
         let (duration, paused, ended, loop_file, cache_end) = {
@@ -297,7 +300,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             ended,
             saw_ended_now,
             duration,
-            saw_position,
+            saw_position.filter(|_| position_settled),
         );
 
         let mut eof_outcome = EofOutcome::None;
