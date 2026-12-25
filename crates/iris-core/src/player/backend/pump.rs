@@ -306,6 +306,7 @@ pub(super) mod prop {
     pub const AUDIO_PARAMS: u64 = 33;
     pub const AUDIO_BITRATE: u64 = 34;
     pub const SECONDARY_SUB_POS: u64 = 35;
+    pub const SECONDARY_SUB_TEXT: u64 = 36;
 }
 
 pub(in crate::player) struct EventPump {
@@ -1013,6 +1014,10 @@ impl SessionEvent {
                 (prop::SEEKABLE, Value::Flag(v)) => Self::Seekable(v),
                 (prop::SUB_TEXT, Value::Str(v)) => Self::SubTextChanged(bound_sub_text(&v)),
                 (prop::SUB_TEXT, Value::None) => Self::SubTextChanged(None),
+                (prop::SECONDARY_SUB_TEXT, Value::Str(v)) => {
+                    Self::SecondarySubTextChanged(bound_sub_text(&v))
+                }
+                (prop::SECONDARY_SUB_TEXT, Value::None) => Self::SecondarySubTextChanged(None),
                 _ => return None,
             },
             Event::FileLoaded => Self::Loaded,

@@ -565,11 +565,12 @@ impl Session {
         self.machine.state.cache_end = f64_prop("demuxer-cache-time").filter(|v| *v > 0.);
         self.machine.state.ab_start = f64_prop("ab-loop-a").filter(|v| *v >= 0.);
         self.machine.state.ab_end = f64_prop("ab-loop-b").filter(|v| *v >= 0.);
-        self.machine.state.current_sub_text = self
-            .mpv
-            .get_property_string("sub-text")
-            .ok()
-            .and_then(|s| super::model::bound_sub_text(&s));
+        let text_prop = |name| {
+            let text = self.mpv.get_property_string(name).ok()?;
+            super::model::bound_sub_text(&text)
+        };
+        self.machine.state.current_sub_text = text_prop("sub-text");
+        self.machine.state.secondary_sub_text = text_prop("secondary-sub-text");
         if !self.is_loaded()
             && active_id.is_some()
             && (self.machine.state.duration > 0.

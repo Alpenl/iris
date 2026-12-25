@@ -218,6 +218,7 @@ fn create_with_options(headless: bool, paused: bool) -> Result<Arc<Mpv>> {
         (prop::SECONDARY_SUB_POS, "secondary-sub-pos", Format::Int),
         (prop::SEEKABLE, "seekable", Format::Flag),
         (prop::SUB_TEXT, "sub-text", Format::Str),
+        (prop::SECONDARY_SUB_TEXT, "secondary-sub-text", Format::Str),
     ] {
         mpv.observe_property(id, name, format)?;
     }
@@ -2497,6 +2498,7 @@ mod tests {
             if secondary_id.is_some()
                 && secondary_id == secondary_track.map(|track| track.id)
                 && primary_still_manual
+                && session.state().secondary_sub_text.as_deref() == Some(secondary_cue)
             {
                 break;
             }

@@ -1773,8 +1773,17 @@ fn current_sub_text_updates_on_active_entry_and_clears_on_load_stop_and_error() 
         .is_none()
     );
     assert_eq!(machine.state.current_sub_text.as_deref(), Some("First cue"));
+    let _ = deliver(
+        &mut machine,
+        Some(10),
+        SessionEvent::SecondarySubTextChanged(Some("Translation".into())),
+    );
+    assert_eq!(
+        machine.state.secondary_sub_text.as_deref(),
+        Some("Translation")
+    );
 
-    // Loading new media clears current_sub_text immediately.
+    // Loading new media clears both texts immediately.
     machine.begin_load(
         11,
         identity("file:///ep02.mkv", Kind::Video),
@@ -1783,6 +1792,7 @@ fn current_sub_text_updates_on_active_entry_and_clears_on_load_stop_and_error() 
         false,
     );
     assert_eq!(machine.state.current_sub_text, None);
+    assert_eq!(machine.state.secondary_sub_text, None);
 
     // Transition to idle (stop) clears current_sub_text.
     let _ = deliver(

@@ -733,6 +733,7 @@ impl PlayerMachine {
         self.state.secondary_sub.clear();
         self.pending_external_subtitles.clear();
         self.state.current_sub_text = None;
+        self.state.secondary_sub_text = None;
         self.reset_audio_track();
         self.state.audio_delay = 0.;
         self.state.ended = false;

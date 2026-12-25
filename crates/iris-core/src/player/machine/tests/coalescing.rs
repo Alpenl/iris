@@ -133,7 +133,7 @@ fn exhaustive_short_batches_match_forward_model_and_are_idempotent() {
     }
 }
 
-fn properties(tag: u32) -> [SessionEvent; 27] {
+fn properties(tag: u32) -> [SessionEvent; 28] {
     let f = f64::from(tag);
     let n = i64::from(tag);
     let flag = tag % 2 == 1;
@@ -152,6 +152,7 @@ fn properties(tag: u32) -> [SessionEvent; 27] {
         SubPos(n),
         SecondarySubPos(n),
         SubTextChanged(flag.then(|| format!("sub-{tag}"))),
+        SecondarySubTextChanged(flag.then(|| format!("second-{tag}"))),
         AudioDelay(f),
         AudioBitrate(Some(u64::from(tag))),
         AudioParameters {

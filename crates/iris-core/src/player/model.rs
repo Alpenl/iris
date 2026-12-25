@@ -392,6 +392,7 @@ pub enum SessionEvent {
     SubPos(i64),
     SecondarySubPos(i64),
     SubTextChanged(Option<String>),
+    SecondarySubTextChanged(Option<String>),
     Ended(bool),
     Audio(String),
     AudioParameters {
@@ -489,6 +490,7 @@ pub struct PlaybackState {
     pub sub_pos: i64,
     pub secondary_sub_pos: i64,
     pub current_sub_text: Option<String>,
+    pub secondary_sub_text: Option<String>,
     pub ended: bool,
     pub audio: String,
     /// Changes on requested and observed track switches, even if mpv coalesces aid changes.
@@ -551,6 +553,7 @@ impl Default for PlaybackState {
             sub_pos: DEFAULT_SUB_POS,
             secondary_sub_pos: DEFAULT_SECONDARY_SUB_POS,
             current_sub_text: None,
+            secondary_sub_text: None,
             ended: false,
             audio: String::new(),
             audio_track_revision: 0,

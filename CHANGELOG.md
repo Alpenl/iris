@@ -4,7 +4,7 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
-- Show the cover, title, artist and album of audio beside its lyrics. The current line stays centered; click a line to jump to it, or scroll away and return with Back to Current Line. Lyrics come from the selected subtitle track, including an LRC file with the same name, or from the file itself. A secondary subtitle track appears below each line as a translation. `V` hides the lyrics. Shaping the window like the cover is now off by default.
+- Show the cover, title, artist and album of audio beside its lyrics. The current line stays centered; click a line to jump to it, or scroll away and return with Back to Current Line. Lyrics come from the selected subtitle track, including an LRC file with the same name, or from the file itself. A secondary subtitle track appears below each line as a translation. Formats that cannot be read in full, such as ASS, show it below the current line only. `V` hides the lyrics. Shaping the window like the cover is now off by default.
 - Show embedded covers for audio again after opening a file.
 - Keep permission and subtitle transfer dialogs visible and clickable when a workbench uses a custom font. Trusted dialogs continue to use the built-in font.
 - Preserve independent list and grid scroll positions in workbenches. Use the displayed poster and caption sizes when scrolling through virtualized poster grids.
