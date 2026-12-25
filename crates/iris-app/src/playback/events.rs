@@ -54,6 +54,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let was_paused = self.session.state().paused;
         let stepping_frame = self.session.state().seek_status.advancing_frame();
         let was_live = self.session.state().is_live;
+        let previous_duration = self.session.state().duration;
+        let mut refresh_tracks = false;
         let pause_receipt = self.session.state().pause_receipt;
         let mut pause_completed = false;
         let mut pause_failed = false;
@@ -74,6 +76,10 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             let Some(mut ev) = self.session.apply_update(update) else {
                 continue;
             };
+            refresh_tracks |= matches!(
+                ev,
+                SessionEvent::QueueOverflow | SessionEvent::TracksChanged
+            );
             if matches!(ev, SessionEvent::QueueOverflow) {
                 // A resync invalidates pending pause acknowledgements and can
                 // also recover a lost FILE_LOADED or END_FILE for this entry.
@@ -183,7 +189,18 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 _ => changes.other_session_changed = true,
             }
         }
+        // A track-list refresh can recover a lost aid event. Compare the actual
+        // selection so an unrelated refresh doesn't announce a track switch.
+        let selected_audio = |session: &S| {
+            session
+                .selected_track(TrackKind::Audio)
+                .map(|track| (track.id, track.external))
+        };
+        let before_refresh = refresh_tracks.then(|| selected_audio(&self.session));
         self.session.flush_deferred();
+        if let Some(previous) = before_refresh {
+            changes.audio_track_changed |= previous != selected_audio(&self.session);
+        }
         let completed_screenshots: Vec<CompletedScreenshot> = self
             .session
             .take_completed_screenshots()
@@ -206,7 +223,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         } else if changes.subtitle_track_changed {
             self.bump_all_subtitle_track_revisions(false);
         }
-        if self.session.state().is_live != was_live {
+        if self.session.state().is_live != was_live
+            || self.session.state().duration != previous_duration
+        {
             clock_changed = true;
             changes.duration_changed = true;
         }
