@@ -605,7 +605,7 @@ impl<S: SessionPort> AppModel<S> {
     /// Reloads shared bookmarks and `Store` records/recent/annotations from disk (merging
     /// any pending local edits safely under lock) and rebuilds catalog rows.
     pub fn refresh_shared_stores(&mut self) -> bool {
-        let favs_changed = self.catalog.refresh_shared_stores();
+        let favs_changed = self.with_progress_sync(CatalogController::refresh_shared_stores);
         self.photo_edits.observe(self.catalog.store());
         self.rebuild_directory_rows();
         favs_changed
