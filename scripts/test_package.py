@@ -976,6 +976,23 @@ class Avs3SourceTests(unittest.TestCase):
 
 
 class MpvTrackSwitchTests(unittest.TestCase):
+    def test_resume_checks_each_clock_against_cut_and_previous_sample(self):
+        cut = 3.404
+        fixture = Path("audio-switch.mka")
+        for clock in ("audio-pts", "time-pos"):
+            for offsets in ((-54,), (-15, -30), (200, 100)):
+                with self.subTest(clock=clock, offsets=offsets), self.assertRaisesRegex(RuntimeError, clock):
+                    values = iter(cut + us / 1e6 for us in offsets)
+                    verify_media.check_resume_clocks(
+                        lambda name: next(values) if name == clock else cut, cut, fixture)
+
+    def test_resume_records_minima_without_comparing_asynchronous_clocks(self):
+        cut = 3.465
+        samples = {"audio-pts": iter((cut + 0.02, cut + 0.11)),
+                   "time-pos": iter((cut - 0.00001, cut + 0.1))}
+        result = verify_media.check_resume_clocks(lambda name: next(samples[name]), cut, Path("audio-switch.mka"))
+        self.assertEqual(result, {"cut": cut, "minimum": {"audio-pts": cut + 0.02, "time-pos": cut - 0.00001}})
+
     def test_track_state_reset_is_unambiguous_and_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:
             mpv = Path(tmp)
@@ -1058,6 +1075,8 @@ double playing_audio_pts(struct MPContext *mpctx);""")
                 self.assertIn("int new = lrint((end - f->pts) * rate);", clip.read_text())
                 self.assertEqual(player.read_text().count("MPV_EVENT_AUDIO_RECONFIG"), 1)
                 self.assertEqual(player.read_text().count("prev + samples / real_samplerate"), 1)
+                self.assertLess(player.read_text().index("speed = (ao_c->last_out_pts - prev) / seconds;"),
+                                player.read_text().index("ao_c->speeds[0].seconds += seconds;"))
                 self.assertEqual(header.read_text().count("struct ao_speed_span"), 1)
                 self.assertEqual(player.read_text().count("ao_c->num_speeds = 0;"), 1)
                 self.assertNotIn("mpctx->audio_speed", player.read_text())

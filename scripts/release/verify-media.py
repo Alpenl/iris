@@ -78,6 +78,29 @@ MPV_EVENT_COMMAND_REPLY = 5
 MPV_EVENT_AUDIO_RECONFIG = 18
 
 
+def check_resume_clocks(read, cut, fixture):
+    # The two properties are sampled separately. Compare each against its
+    # own history, including the last confirmed pause, not the other clock.
+    previous = {"audio-pts": cut, "time-pos": cut}
+    minimum = dict.fromkeys(previous, float("inf"))
+    start = time.monotonic()
+    while min(previous.values()) < cut + 0.1:
+        elapsed = time.monotonic() - start
+        if elapsed > 10:
+            raise RuntimeError(f"{fixture.name} stalled after changing speed at {previous}")
+        for name, last in previous.items():
+            actual = float(read(name))
+            if actual < max(cut, last) - 1 / 48000:
+                raise RuntimeError(f"{fixture.name} {name} went backwards at cut {cut}: {last} to {actual}")
+            previous[name] = actual
+            minimum[name] = min(minimum[name], actual)
+        # A null AO can regress for less than 0.5 ms. Physical devices
+        # may start much later, so keep sampling until audio advances.
+        if elapsed > 0.001:
+            time.sleep(0.0001 if previous["audio-pts"] < cut + 0.001 else 0.005)
+    return {"cut": cut, "minimum": minimum}
+
+
 def check_audio_switch(command, read, switch_track, extension):
     # A small local file lets the demuxer finish prefetching before the
     # decoder asks for the first packet of each newly selected track.
@@ -125,12 +148,12 @@ def check_audio_switch(command, read, switch_track, extension):
         if max_delta > 1 / 48000:
             raise RuntimeError(f"{fixture.name} at {read('speed')}x moved from {expected} to {actual} on track {track}")
 
-    def alternate(count):
+    def alternate(count, expected=paused):
         nonlocal switches
         for index in range(count):
             track = "1" if index % 2 else "2"
             switch_track(track)
-            check_cut(track)
+            check_cut(track, expected)
             switches += 1
 
     alternate(100 if extension == "mka" else 4)
@@ -149,23 +172,13 @@ def check_audio_switch(command, read, switch_track, extension):
         check_cut("1")
         alternate(24)
 
-    # Resume without resetting the AO. Draining the resampler with the
-    # new speed can move audio-pts back only in the first few milliseconds.
+    resume_clocks = []
+
     def resume_with_speed_change(cut):
         command("set", "speed", "4")
         check_cut("1", cut)
         command("set", "pause", "no")
-        previous = cut
-        start = time.monotonic()
-        while previous < cut + 0.1:
-            elapsed = time.monotonic() - start
-            if elapsed > 10:
-                raise RuntimeError(f"{fixture.name} stalled after changing speed at {previous}")
-            actual = float(read("audio-pts"))
-            if actual < previous - 1 / 48000:
-                raise RuntimeError(f"{fixture.name} mixed-rate output went backwards from {previous} to {actual}")
-            previous = actual
-            time.sleep(0.0005 if elapsed < 0.01 else 0.005)
+        resume_clocks.append(check_resume_clocks(read, cut, fixture))
         command("set", "speed", "1")
 
     resume_with_speed_change(paused)
@@ -174,17 +187,32 @@ def check_audio_switch(command, read, switch_track, extension):
     for track in ("2", "1", "2", "1"):
         command("set", "aid", track)
         position = wait_for_audio(track, position + 0.1)
+    # At these MKA cuts the decoder corrects rounded timestamps in the
+    # opposite direction from 5.88 s. Rebuild at 0.25x before accelerating.
+    if extension == "mka":
+        for cut in (3.404, 3.465):
+            command("loadfile", str(fixture), "replace", "-1",
+                    f"start={cut},pause=yes,speed=0.25,audio-pitch-correction=no")
+            check_cut("1", cut)
+            if read("audio-pitch-correction") != "no" or float(read("speed")) != 0.25:
+                raise RuntimeError("Expected 0.25x with pitch correction disabled")
+            alternate(24, cut)
+            resume_with_speed_change(cut)
+
     # With pitch correction the tempo filter can change frame speed
     # without changing sample rate. Force the downstream resampler to run.
     if extension == "mka" and read("current-ao") == "null":
-        command("loadfile", str(fixture), "replace", "-1", "start=3.3,audio-samplerate=44100,speed=0.25")
+        command("loadfile", str(fixture), "replace", "-1",
+                "start=3.3,audio-samplerate=44100,speed=0.25,audio-pitch-correction=yes")
         wait_for_audio("1", 3.4)
-        if read("audio-out-params/samplerate") != "44100" or float(read("speed")) != 0.25:
-            raise RuntimeError("Expected 44.1 kHz output at 0.25x")
+        if (read("audio-out-params/samplerate") != "44100" or float(read("speed")) != 0.25
+                or read("audio-pitch-correction") != "yes"):
+            raise RuntimeError("Expected 44.1 kHz output at 0.25x with pitch correction enabled")
         command("set", "pause", "yes")
         resume_with_speed_change(wait_for_audio("1", 0, paused=True))
 
-    return {"paused": paused, "switches": switches, "max_delta": max_delta, "resumed": position}
+    return {"paused": paused, "switches": switches, "max_delta": max_delta,
+            "resumed": position, "resume_clocks": resume_clocks}
 
 
 def verify_directory(directory, manifest, windows, ao="null"):
