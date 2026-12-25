@@ -141,11 +141,19 @@ fn archive_photo_browsing_natural_order_filmstrip_bookmarks_queue_and_read_only_
     let page10_uri = MediaUri::archive(&archive_path, "page_10.png");
     assert!(matches!(
         app.photo_step_target(1),
-        Some(StepAction::OpenMediaUri { uri, title: None }) if uri == page1_uri
+        Some(StepAction::OpenMediaUri {
+            replay: None,
+            uri,
+            title: None,
+        }) if uri == page1_uri
     ));
     assert!(matches!(
         app.photo_step_target(-1),
-        Some(StepAction::OpenMediaUri { uri, title: None }) if uri == page10_uri
+        Some(StepAction::OpenMediaUri {
+            replay: None,
+            uri,
+            title: None,
+        }) if uri == page10_uri
     ));
     assert!(app.photo_filmstrip_available());
     let filmstrip = app.prioritized_filmstrip_window();

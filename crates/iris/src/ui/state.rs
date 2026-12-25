@@ -3126,6 +3126,7 @@ mod tests {
         let svgs = super::BoundedImageCache::<u32>::default();
         let mut presented = super::PresentedImages::default();
         let photos = ThumbCache::default();
+        let audio = super::AudioCoverState::default();
         let mut video = VideoPreviewUiState::default();
 
         let clip = PathBuf::from("queue_clip.mp4");
@@ -3133,14 +3134,18 @@ mod tests {
         let img_id = img.id;
         video.insert_first_frame_image(clip.clone(), img);
         assert!(video.cached_first_frame(&clip).is_some());
-        assert!(presented.take_retired(&video, &photos, &svgs).is_empty());
+        assert!(
+            presented
+                .take_retired(&video, &photos, &svgs, &audio)
+                .is_empty()
+        );
 
         // Photo decode is epoch-fenced across privacy/history cache clears.
         let pic = PathBuf::from("queue_pic.png");
         let epoch = video.begin_photo_first_frame(&pic).expect("start decode");
         assert!(video.begin_photo_first_frame(&pic).is_none());
         video.clear_caches();
-        let retired = presented.take_retired(&video, &photos, &svgs);
+        let retired = presented.take_retired(&video, &photos, &svgs, &audio);
         assert_eq!(retired.len(), 1);
         assert_eq!(retired[0].id, img_id);
         assert!(!video.finish_photo_first_frame(epoch, pic.clone(), Some(make())));
