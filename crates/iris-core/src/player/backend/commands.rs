@@ -90,7 +90,7 @@ impl Session {
         }
 
         match command {
-            Command::LoadSubtitle(path) => {
+            Command::LoadSubtitle { path, slot } => {
                 let raw_in = super::super::mpv_path(&path)?;
                 if raw_in.split_once("://").is_some_and(|(scheme, _)| {
                     !scheme.is_empty()
@@ -108,10 +108,14 @@ impl Session {
                 }
                 let ops = self.machine.queue_or_emit_local_subtitle(
                     &resolved,
+                    slot,
                     self.enhancements.tracks.has_pending_adds(),
                     self.enhancements.tracks.has_any_tracks(),
                 )?;
-                self.run_ops(ops)?;
+                if let Err(err) = self.run_ops(ops) {
+                    self.machine.rollback_pending_external_subtitle(&resolved);
+                    return Err(err);
+                }
             }
             // Plugin commands can reach Session directly without the UI action checks.
             Command::RotateMedia(_) | Command::ToggleHFlip | Command::ToggleVFlip

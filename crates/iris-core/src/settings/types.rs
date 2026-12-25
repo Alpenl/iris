@@ -25,6 +25,16 @@ pub const MIN_SUB_POS: i64 = 0;
 /// mpv accepts positions through 150%. Values above 100% place subtitles in
 /// the lower letterbox area when one is available.
 pub const MAX_SUB_POS: i64 = 150;
+/// Default vertical position of the secondary subtitle slot in percent
+/// (`0` places it at the top edge in independent mode; overlaid fullscreen
+/// or frameless titlebars add transient clearance automatically).
+pub const DEFAULT_SECONDARY_SUB_POS: i64 = 0;
+/// Default gap in percent points between the primary subtitle anchor and a
+/// secondary subtitle stacked directly above it. One rendered line of text is
+/// roughly 8-10% of the video height at the default mpv font size and scale.
+pub const DEFAULT_SECONDARY_SUB_GAP: i64 = 10;
+pub const MIN_SECONDARY_SUB_GAP: i64 = 0;
+pub const MAX_SECONDARY_SUB_GAP: i64 = 50;
 
 pub const MAX_SUB_FONT_LEN: usize = 128;
 
@@ -643,6 +653,18 @@ impl AssOverride {
         match self {
             AssOverride::No => "no",
             AssOverride::Scale => "scale",
+            AssOverride::Force => "force",
+            AssOverride::Strip => "strip",
+        }
+    }
+
+    /// Secondary subtitles are always positioned by `secondary-sub-pos` (either near
+    /// the top edge or stacked above Primary). Upgrading `No` to `"scale"` enables
+    /// `ass_set_line_position` in mpv/libass while preserving ASS font/color styling
+    /// instead of mpv's stripped plain-text default (`"strip"`).
+    pub const fn secondary_mpv_value(self) -> &'static str {
+        match self {
+            AssOverride::No | AssOverride::Scale => "scale",
             AssOverride::Force => "force",
             AssOverride::Strip => "strip",
         }

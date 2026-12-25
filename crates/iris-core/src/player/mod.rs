@@ -51,7 +51,7 @@ pub use machine::coalesce_updates;
 pub use model::{
     AspectMode, AudioDevice, BackendDiagnostics, Chapter, Command, MAX_SUB_TEXT_BYTES, MediaStats,
     PlaybackState, PlayerActionError, RemoteMediaRequest, RemoteSubtitle, SPEED_STEPS,
-    ScreenshotCompletion, SeekStatus, SessionEvent, SessionUpdate, Track, TrackKind,
+    ScreenshotCompletion, SeekStatus, SessionEvent, SessionUpdate, SubtitleSlot, Track, TrackKind,
     TransportEffect, format_time, mpv_volume_to_ui, step_speed, step_speed_by_cents,
     ui_volume_to_mpv,
 };

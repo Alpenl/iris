@@ -176,9 +176,11 @@ impl<S: SessionPort> AppModel<S> {
         transition: &PresetTransition,
     ) -> Vec<anyhow::Error> {
         let mut command_errors = Vec::new();
-        let active_settings = self.workbench.settings.clone();
+        let session_settings = self.session_settings();
         self.sync_last_non_loop_on_eof();
-        self.playback.session_mut().apply_settings(&active_settings);
+        self.playback
+            .session_mut()
+            .apply_settings(&session_settings);
         if let Some(speed) = transition.speed {
             if let Err(err) = self
                 .playback

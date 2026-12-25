@@ -26,17 +26,19 @@ pub use types::{
     AlwaysOnTopMode, AssOverride, AudioChannelsMode, AudioEqPreset, AudioPassthroughMode,
     AutoUpdateMode, BOOST_MAX_VOLUME, DEFAULT_AUDIO_GAIN_DB, DEFAULT_AUDIO_MIX_DB,
     DEFAULT_DIRECTORY_WIDTH, DEFAULT_FULLSCREEN_HIDE_MS, DEFAULT_MAX_VOLUME,
-    DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE,
-    DEFAULT_SUB_SHADOW_OFFSET, DEFAULT_WINDOW_SIZE, DeinterlaceMode, DockStyle,
-    FitWindowToVideoPreference, HoldSpeedBoostRate, Hwdec, MAX_AUDIO_DELAY, MAX_AUDIO_GAIN_DB,
-    MAX_AUDIO_MIX_DB, MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SPEED, MAX_SUB_BACK_OPACITY,
-    MAX_SUB_BORDER_SIZE, MAX_SUB_DELAY, MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SCALE,
-    MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ, MIN_AUDIO_GAIN_DB, MIN_AUDIO_MIX_DB, MIN_DIRECTORY_WIDTH,
-    MIN_FULLSCREEN_HIDE_MS, MIN_SPEED, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS,
-    MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof, OpenWindowSize, OsdAnchor,
-    PhotoDefault, ScreenshotFormat, Side, SideButtonsMode, SidebarRowDensity, SlideshowInterval,
-    SpeedStep, SubLang, TimelineVisibility, UiSize, VideoEqProfile, VideoWheel, WheelAction,
-    WindowFrame, audio_swresample_opts, sub_back_color_hex,
+    DEFAULT_SECONDARY_SUB_GAP, DEFAULT_SECONDARY_SUB_POS, DEFAULT_SUB_BACK_OPACITY,
+    DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE, DEFAULT_SUB_SHADOW_OFFSET,
+    DEFAULT_WINDOW_SIZE, DeinterlaceMode, DockStyle, FitWindowToVideoPreference,
+    HoldSpeedBoostRate, Hwdec, MAX_AUDIO_DELAY, MAX_AUDIO_GAIN_DB, MAX_AUDIO_MIX_DB,
+    MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SECONDARY_SUB_GAP, MAX_SPEED,
+    MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_DELAY, MAX_SUB_FONT_LEN, MAX_SUB_POS,
+    MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ, MIN_AUDIO_GAIN_DB, MIN_AUDIO_MIX_DB,
+    MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SECONDARY_SUB_GAP, MIN_SPEED,
+    MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET,
+    MouseAction, OnEof, OpenWindowSize, OsdAnchor, PhotoDefault, ScreenshotFormat, Side,
+    SideButtonsMode, SidebarRowDensity, SlideshowInterval, SpeedStep, SubLang, TimelineVisibility,
+    UiSize, VideoEqProfile, VideoWheel, WheelAction, WindowFrame, audio_swresample_opts,
+    sub_back_color_hex,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -87,6 +89,15 @@ pub struct Settings {
     /// Vertical subtitle position in percent (`0` top ..= `150`, mpv `sub-pos`).
     /// Values above 100% place subtitles below the video when a letterbox area exists.
     pub sub_pos: i64,
+    /// Vertical position of the secondary subtitle slot in percent
+    /// (`0` top ..= `150`, mpv `secondary-sub-pos`). Independent of `sub_pos`.
+    pub secondary_sub_pos: i64,
+    /// Place the secondary subtitle directly above the primary subtitle,
+    /// following `sub_pos` instead of the independent `secondary_sub_pos`.
+    pub secondary_sub_follow_primary: bool,
+    /// Gap in percent points kept above the primary subtitle while
+    /// `secondary_sub_follow_primary` is enabled.
+    pub secondary_sub_gap: i64,
     /// Optional custom subtitle font family name (empty uses mpv default `sans-serif`).
     pub sub_font: String,
     /// Subtitle outline/border thickness (`0.0..=6.0`, mpv `sub-border-size`).
@@ -244,6 +255,9 @@ impl Default for Settings {
             sub_lang: SubLang::ZhHans,
             sub_scale: DEFAULT_SUB_SCALE,
             sub_pos: DEFAULT_SUB_POS,
+            secondary_sub_pos: DEFAULT_SECONDARY_SUB_POS,
+            secondary_sub_follow_primary: false,
+            secondary_sub_gap: DEFAULT_SECONDARY_SUB_GAP,
             sub_font: String::new(),
             sub_border_size: DEFAULT_SUB_BORDER_SIZE,
             sub_shadow_offset: DEFAULT_SUB_SHADOW_OFFSET,
@@ -360,6 +374,9 @@ impl Settings {
             && self.sub_scale == other.sub_scale
             && self.on_eof == other.on_eof
             && self.sub_pos == other.sub_pos
+            && self.secondary_sub_pos == other.secondary_sub_pos
+            && self.secondary_sub_follow_primary == other.secondary_sub_follow_primary
+            && self.secondary_sub_gap == other.secondary_sub_gap
             && self.sub_font == other.sub_font
             && self.sub_border_size == other.sub_border_size
             && self.sub_shadow_offset == other.sub_shadow_offset
@@ -726,6 +743,9 @@ const FIELDS: &[Field] = &[
     field!(sub_lang: enum),
     field!(sub_scale: clamped_float f64, MIN_SUB_SCALE, MAX_SUB_SCALE, fmt = "{:.2}"),
     field!(sub_pos: clamped_int i64, MIN_SUB_POS, MAX_SUB_POS),
+    field!(secondary_sub_pos: clamped_int i64, MIN_SUB_POS, MAX_SUB_POS),
+    field!(secondary_sub_follow_primary: bool),
+    field!(secondary_sub_gap: clamped_int i64, MIN_SECONDARY_SUB_GAP, MAX_SECONDARY_SUB_GAP),
     field!(sub_font:
     load = |s, v| {
         s.sub_font = sanitize_sub_font(v);
@@ -832,12 +852,13 @@ mod tests {
     use super::{
         AlwaysOnTopMode, AppLocale, AssOverride, AudioChannelsMode, AudioEqPreset,
         AudioPassthroughMode, AutoUpdateMode, BOOST_MAX_VOLUME, ConfEnum, DEFAULT_AUDIO_GAIN_DB,
-        DEFAULT_AUDIO_MIX_DB, DEFAULT_MAX_VOLUME, DEFAULT_SUB_BACK_OPACITY,
-        DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode,
-        DockStyle, FIELDS, FitWindowToVideoPreference, HoldSpeedBoostRate, Hwdec,
-        MAX_AUDIO_GAIN_DB, MAX_AUDIO_MIX_DB, MAX_DIRECTORY_WIDTH, MAX_SUB_BACK_OPACITY,
-        MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ,
-        MIN_AUDIO_GAIN_DB, MIN_AUDIO_MIX_DB, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE,
+        DEFAULT_AUDIO_MIX_DB, DEFAULT_MAX_VOLUME, DEFAULT_SECONDARY_SUB_GAP,
+        DEFAULT_SECONDARY_SUB_POS, DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE,
+        DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode, DockStyle, FIELDS,
+        FitWindowToVideoPreference, HoldSpeedBoostRate, Hwdec, MAX_AUDIO_GAIN_DB, MAX_AUDIO_MIX_DB,
+        MAX_DIRECTORY_WIDTH, MAX_SECONDARY_SUB_GAP, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE,
+        MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ, MIN_AUDIO_GAIN_DB,
+        MIN_AUDIO_MIX_DB, MIN_SECONDARY_SUB_GAP, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE,
         MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof, OpenWindowSize, OsdAnchor,
         PhotoBackground, PhotoDefault, ScreenshotFormat, Settings, Side, SideButtonsMode,
         SidebarRowDensity, SlideshowInterval, SpeedStep, SubLang, TimelineVisibility, UiSize,
@@ -946,6 +967,9 @@ mod tests {
             sub_lang: SubLang::En,
             sub_scale: 1.25,
             sub_pos: 85,
+            secondary_sub_pos: 25,
+            secondary_sub_follow_primary: true,
+            secondary_sub_gap: 17,
             sub_font: "Noto Sans CJK SC".into(),
             sub_border_size: 2.5,
             sub_shadow_offset: 1.5,
@@ -1082,6 +1106,44 @@ mod tests {
         assert_eq!(neg.sub_shadow_offset, DEFAULT_SUB_SHADOW_OFFSET);
         assert_eq!(neg.sub_back_opacity, MIN_SUB_BACK_OPACITY);
         assert_eq!(Settings::default().sub_pos, DEFAULT_SUB_POS);
+        assert_eq!(
+            Settings::default().secondary_sub_pos,
+            DEFAULT_SECONDARY_SUB_POS
+        );
+        assert_eq!(DEFAULT_SECONDARY_SUB_POS, 0);
+        let positions =
+            Settings::parse_conf_text("sub_pos = 85\nsecondary_sub_pos = 25\n").unwrap();
+        assert_eq!((positions.sub_pos, positions.secondary_sub_pos), (85, 25));
+        assert_eq!(
+            Settings::parse_conf_text("secondary_sub_pos = 250\n")
+                .unwrap()
+                .secondary_sub_pos,
+            MAX_SUB_POS
+        );
+        assert_eq!(
+            Settings::parse_conf_text("secondary_sub_pos = -5\n")
+                .unwrap()
+                .secondary_sub_pos,
+            MIN_SUB_POS
+        );
+        assert_eq!(DEFAULT_SECONDARY_SUB_GAP, 10);
+        assert!(!Settings::default().secondary_sub_follow_primary);
+        assert_eq!(
+            Settings::default().secondary_sub_gap,
+            DEFAULT_SECONDARY_SUB_GAP
+        );
+        let stacked = Settings::parse_conf_text(
+            "secondary_sub_follow_primary = true\nsecondary_sub_gap = 999\n",
+        )
+        .unwrap();
+        assert!(stacked.secondary_sub_follow_primary);
+        assert_eq!(stacked.secondary_sub_gap, MAX_SECONDARY_SUB_GAP);
+        assert_eq!(
+            Settings::parse_conf_text("secondary_sub_gap = -5\n")
+                .unwrap()
+                .secondary_sub_gap,
+            MIN_SECONDARY_SUB_GAP
+        );
         assert_eq!(Settings::default().sub_border_size, DEFAULT_SUB_BORDER_SIZE);
         assert_eq!(
             Settings::default().sub_back_opacity,
@@ -1163,7 +1225,7 @@ mod tests {
              window_maximized = false\nwindow_fullscreen = false\nvolume = 55\nmuted = false\n\
              speed = 1.25\nspeed_step = 0.01\non_eof = pause\nseek_step = 2.5\n\
              hwdec = auto-safe\nresume_playback = true\nsingle_window = false\nsimultaneous_playback = false\nsub_visible = true\nsub_lang = zh-hans\nsub_scale = 1.00\n\
-             sub_pos = 100\nsub_border_size = 3.00\nsub_shadow_offset = 0.00\nsub_back_opacity = 0\n\
+             sub_pos = 100\nsecondary_sub_pos = 0\nsecondary_sub_follow_primary = false\nsecondary_sub_gap = 10\nsub_border_size = 3.00\nsub_shadow_offset = 0.00\nsub_back_opacity = 0\n\
              sub_ass_override = no\ndeinterlace = auto\naudio_channels = stereo\n\
              audio_passthrough = off\naudio_normalize_downmix = false\naudio_lfe_downmix = false\n\
              audio_center_mix_db = 0.0\naudio_surround_mix_db = 0.0\naudio_gain_db = 0.0\n\

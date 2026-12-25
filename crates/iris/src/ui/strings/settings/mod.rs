@@ -303,7 +303,14 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         sub_view: Some(SettingsSubView::Tracks(TracksView::Subtitles)),
         title_zh: "字幕语言、字号、位置与样式",
         title_en: "Subtitle Language, Scale, Position & Styling",
-        keywords: "字幕 语言 简中 繁中 英文 字号 字体 描边 阴影 背景 ass subtitle slang style font",
+        keywords: "字幕 主字幕 语言 简中 繁中 英文 字号 位置 字体 描边 阴影 背景 ass subtitle primary slang style font position",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Tracks,
+        sub_view: Some(SettingsSubView::Tracks(TracksView::Subtitles)),
+        title_zh: "双字幕：副字幕垂直位置、副字幕紧跟主字幕与副字幕间距",
+        title_en: "Dual Subtitles: Secondary Position, Follow Primary & Secondary Gap",
+        keywords: "双字幕 副字幕 第二字幕 垂直位置 紧跟主字幕 紧贴 上下排列 间距 顶栏避让 ass dual secondary subtitle position follow primary stack gap",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Tracks,

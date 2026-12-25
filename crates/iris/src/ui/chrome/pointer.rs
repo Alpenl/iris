@@ -450,6 +450,7 @@ impl WindowShell {
                 self.arm_chrome_hide(cx);
             }
         }
+        self.sync_secondary_subtitle_titlebar_clearance(cx);
         self.notify_ui(cx);
     }
 
@@ -564,6 +565,8 @@ impl WindowShell {
         }
         if dock_changed {
             self.sync_viewport_effects(cx);
+        } else if tb_changed {
+            self.sync_secondary_subtitle_titlebar_clearance(cx);
         }
         if dirty {
             self.notify_ui(cx);
@@ -640,6 +643,7 @@ impl WindowShell {
         if in_hot != self.chrome.titlebar_hover {
             self.chrome.titlebar_hover = in_hot;
             if pres.titlebar != super::TitlebarState::Docked {
+                self.sync_secondary_subtitle_titlebar_clearance(cx);
                 self.notify_ui(cx);
             }
         }

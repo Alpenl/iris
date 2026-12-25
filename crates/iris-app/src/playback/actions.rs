@@ -780,13 +780,30 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     pub fn toggle_subtitles(&mut self) -> PlaybackActionOutcome {
         self.record_user_ownership(ControlledStateKey::SubtitleSelection);
-        let next = !self.session.state().subs_visible;
+        let has_primary = self.session.selected_track(TrackKind::Sub).is_some();
+        let st = self.session.state();
+        let has_secondary = !st.secondary_sub.is_empty();
+        let next = if has_primary || has_secondary {
+            let primary_on = has_primary && st.subs_visible;
+            let secondary_on = has_secondary && st.secondary_subs_visible;
+            !(primary_on || secondary_on)
+        } else {
+            !st.subs_visible
+        };
         let label = if next {
             self.locale.pick("字幕已显示", "Subtitles Shown")
         } else {
             self.locale.pick("字幕已隐藏", "Subtitles Hidden")
         };
         self.execute_with_osd(Command::ToggleSubtitles, Some(label.into()))
+    }
+
+    /// Clears the current media's primary subtitle track (`mpv sid=no`) without
+    /// touching the secondary slot or persisting a global `sub_visible = false` lock.
+    pub fn clear_primary_subtitle(&mut self) -> PlaybackActionOutcome {
+        self.record_user_ownership(ControlledStateKey::SubtitleSelection);
+        let label = self.locale.pick("主字幕已关闭", "Primary Sub Off");
+        self.execute_with_osd(Command::SelectSubtitle(None), Some(label.into()))
     }
 
     pub fn cycle_subtitle_track(&mut self) -> PlaybackActionOutcome {
@@ -903,6 +920,33 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             Command::SetSubPos(clamped),
             Some(format!("{prefix} · {clamped}%")),
         )
+    }
+
+    pub fn set_secondary_sub_pos(&mut self, pos: i64, clearance: i64) -> PlaybackActionOutcome {
+        let announced = pos.clamp(MIN_SUB_POS, MAX_SUB_POS);
+        let effective = announced + clearance.max(0);
+        let prefix = self.locale.pick("副字幕位置", "Secondary Sub Position");
+        self.push_secondary_sub_pos(effective, Some(format!("{prefix} · {announced}%")))
+    }
+
+    /// Pushes an explicit effective secondary subtitle position to mpv and
+    /// optionally announces it (a failed command never carries its OSD).
+    pub fn push_secondary_sub_pos(
+        &mut self,
+        effective: i64,
+        osd: Option<String>,
+    ) -> PlaybackActionOutcome {
+        let command = Command::SetSecondarySubPos(effective.clamp(MIN_SUB_POS, MAX_SUB_POS));
+        match osd {
+            Some(osd) => self.execute_with_osd(command, Some(osd)),
+            None => self.execute_command(command),
+        }
+    }
+
+    /// Pushes the effective secondary subtitle position without user feedback
+    /// (used for the transient overlay-titlebar clearance and stacked layout).
+    pub fn apply_secondary_sub_pos(&mut self, effective: i64) -> PlaybackActionOutcome {
+        self.push_secondary_sub_pos(effective, None)
     }
 
     pub fn adjust_audio_delay(&mut self, delta_sec: f64) -> PlaybackActionOutcome {

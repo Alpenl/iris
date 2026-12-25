@@ -169,6 +169,9 @@ impl WindowShell {
             self.focus_surface(window, cx);
             dirty = true;
         }
+        if !settings {
+            self.sync_secondary_subtitle_titlebar_clearance(cx);
+        }
         if dirty {
             self.notify_ui(cx);
         }

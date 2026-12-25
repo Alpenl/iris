@@ -786,7 +786,7 @@ mod tests {
     use iris_app::WorkbenchController;
     use iris_core::keymap::Keymap;
     use iris_core::locale::UiLocale;
-    use iris_core::player::{SPEED_STEPS, step_speed};
+    use iris_core::player::{SPEED_STEPS, SubtitleSlot, step_speed};
     use iris_core::settings::{HoldSpeedBoostRate, Settings, UiSize};
 
     use super::{
@@ -994,7 +994,7 @@ mod tests {
         let model = PopoverModel {
             leading_fixed: vec![FixedAction {
                 label: "Lead".into(),
-                action: PopoverAction::ToggleSubtitles,
+                action: PopoverAction::SelectSubtitle(9),
                 row: (),
             }],
             scroll_nodes: vec![
@@ -1013,7 +1013,7 @@ mod tests {
             ],
             trailing_fixed: vec![FixedAction {
                 label: "Trail".into(),
-                action: PopoverAction::LoadExternalSubtitle,
+                action: PopoverAction::LoadExternalSubtitle(SubtitleSlot::Primary),
                 row: (),
             }],
         };

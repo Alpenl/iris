@@ -16,9 +16,14 @@ use crate::settings::{
 };
 
 use super::super::enhance::ExternalTrack;
-use super::super::model::{ScreenshotCompletion, SessionEvent, SessionUpdate, TrackKind};
+use super::super::model::{
+    ScreenshotCompletion, SessionEvent, SessionUpdate, SubtitleSlot, TrackKind,
+};
 use super::super::mpv_path;
-use super::{EnhancementView, LoadedTransport, MediaSourceState, MpvOp, PlayerMachine};
+use super::{
+    EnhancementView, LoadedTransport, MediaSourceState, MpvOp, PendingExternalSubtitle,
+    PendingLocalSubtitle, PlayerMachine,
+};
 
 pub(in crate::player) type ReduceOutcome = (Vec<MpvOp>, Vec<Arc<dyn ExternalTrack>>);
 
@@ -29,39 +34,47 @@ impl PlayerMachine {
     pub fn queue_or_emit_local_subtitle(
         &mut self,
         resolved: &Path,
+        slot: SubtitleSlot,
         has_pending_plugin_adds: bool,
         has_any_plugin_tracks: bool,
     ) -> Result<Vec<MpvOp>> {
         let utf8 = mpv_path(resolved)?.to_owned();
-        let MediaSourceState::Loaded {
-            identity,
-            transport,
-            deferred_local_subs,
-            dirty,
-            ..
-        } = &mut self.source
-        else {
-            anyhow::bail!("subtitle attachment requires loaded video or audio media");
+        let restore_policy = {
+            let MediaSourceState::Loaded {
+                identity,
+                transport,
+                deferred_local_subs,
+                dirty,
+                ..
+            } = &mut self.source
+            else {
+                anyhow::bail!("subtitle attachment requires loaded video or audio media");
+            };
+            ensure!(
+                matches!(identity.kind, Kind::Video | Kind::Audio),
+                "subtitle attachment requires loaded video or audio media"
+            );
+            let in_flight_scoped = matches!(
+                transport,
+                LoadedTransport::PluginScoped { in_flight_adds, .. }
+                    if !in_flight_adds.is_empty()
+            );
+            if in_flight_scoped || has_pending_plugin_adds {
+                if let Some(pending) = deferred_local_subs.iter_mut().find(|p| p.utf8_path == utf8)
+                {
+                    pending.slot = slot;
+                } else {
+                    deferred_local_subs.push(PendingLocalSubtitle {
+                        utf8_path: utf8,
+                        slot,
+                    });
+                }
+                return Ok(Vec::new());
+            }
+            dirty.tracks = true;
+            matches!(transport, LoadedTransport::PluginScoped { .. }) || has_any_plugin_tracks
         };
-        ensure!(
-            matches!(identity.kind, Kind::Video | Kind::Audio),
-            "subtitle attachment requires loaded video or audio media"
-        );
-        let in_flight_scoped = matches!(
-            transport,
-            LoadedTransport::PluginScoped { in_flight_adds, .. } if !in_flight_adds.is_empty()
-        );
-        if in_flight_scoped || has_pending_plugin_adds {
-            deferred_local_subs.push(utf8);
-            return Ok(Vec::new());
-        }
-        let restore_policy =
-            matches!(transport, LoadedTransport::PluginScoped { .. }) || has_any_plugin_tracks;
-        dirty.tracks = true;
-        self.state.subs_visible = true;
-        let mut ops = local_subtitle_ops(&utf8, restore_policy);
-        ops.push(self.sub_visibility_op());
-        Ok(ops)
+        Ok(self.attach_local_subtitle_ops(&utf8, slot, restore_policy))
     }
 
     /// Drains `deferred_local_subs` once all scoped and plugin track adds have settled.
@@ -91,14 +104,189 @@ impl PlayerMachine {
         }
         let restore_policy =
             matches!(transport, LoadedTransport::PluginScoped { .. }) || has_any_plugin_tracks;
-        let mut ops = Vec::new();
-        for sub in std::mem::take(deferred_local_subs) {
-            ops.extend(local_subtitle_ops(&sub, restore_policy));
-        }
+        let deferred = std::mem::take(deferred_local_subs);
         dirty.tracks = true;
-        self.state.subs_visible = true;
-        ops.push(self.sub_visibility_op());
+        deferred
+            .into_iter()
+            .flat_map(|pending| {
+                self.attach_local_subtitle_ops(&pending.utf8_path, pending.slot, restore_policy)
+            })
+            .collect()
+    }
+
+    /// Attaches a validated local subtitle file into `slot`. Reuses an existing
+    /// external track for the same file instead of attaching a duplicate, and
+    /// queues the file until the refreshed track list exposes its mpv id.
+    fn attach_local_subtitle_ops(
+        &mut self,
+        utf8_path: &str,
+        slot: SubtitleSlot,
+        restore_policy: bool,
+    ) -> Vec<MpvOp> {
+        if let Some(pending) = self
+            .pending_external_subtitles
+            .iter_mut()
+            .find(|pending| same_external_subtitle_path(&pending.utf8_path, utf8_path))
+        {
+            pending.slot = slot;
+            return match slot {
+                SubtitleSlot::Primary => {
+                    self.state.subs_visible = true;
+                    vec![self.sub_visibility_op()]
+                }
+                SubtitleSlot::Secondary => Vec::new(),
+            };
+        }
+        if let Some(id) = self.existing_external_subtitle_id(utf8_path) {
+            return self.assign_subtitle_to_slot(slot, id);
+        }
+        self.pending_external_subtitles
+            .retain(|pending| pending.slot != slot);
+        self.pending_external_subtitles
+            .push(PendingExternalSubtitle {
+                utf8_path: utf8_path.to_owned(),
+                slot,
+            });
+        match slot {
+            SubtitleSlot::Primary => {
+                self.state.subs_visible = true;
+                let mut ops = local_subtitle_ops(utf8_path, restore_policy);
+                ops.push(self.sub_visibility_op());
+                ops
+            }
+            SubtitleSlot::Secondary => secondary_local_subtitle_ops(utf8_path, restore_policy),
+        }
+    }
+
+    pub(in crate::player) fn rollback_pending_external_subtitle(&mut self, resolved: &Path) {
+        if let Ok(utf8) = mpv_path(resolved) {
+            self.pending_external_subtitles
+                .retain(|p| !same_external_subtitle_path(&p.utf8_path, utf8));
+        }
+    }
+
+    fn existing_external_subtitle_id(&self, utf8_path: &str) -> Option<i64> {
+        self.state
+            .tracks
+            .iter()
+            .find(|track| {
+                track.kind == TrackKind::Sub
+                    && track.external
+                    && track
+                        .external_path
+                        .as_deref()
+                        .is_some_and(|path| same_external_subtitle_path(path, utf8_path))
+            })
+            .map(|track| track.id)
+    }
+
+    /// Matches pending external subtitle paths in the refreshed track list and
+    /// assigns every resolved track to its requested slot. Entries whose track
+    /// has not appeared yet stay pending for the next refresh.
+    pub(in crate::player) fn resolve_pending_external_subtitles(&mut self) -> Vec<MpvOp> {
+        if self.pending_external_subtitles.is_empty() {
+            return Vec::new();
+        }
+        let pending = std::mem::take(&mut self.pending_external_subtitles);
+        let mut unresolved = Vec::new();
+        let mut ops = Vec::new();
+        for entry in pending {
+            match self.existing_external_subtitle_id(&entry.utf8_path) {
+                Some(id) => ops.extend(self.assign_subtitle_to_slot(entry.slot, id)),
+                None => unresolved.push(entry),
+            }
+        }
+        self.pending_external_subtitles = unresolved;
         ops
+    }
+
+    /// Places track `id` into `slot`, swapping with the other slot when the track
+    /// already occupies it. Clearing the vacated slot keeps both slots exclusive.
+    pub(in crate::player) fn assign_subtitle_to_slot(
+        &mut self,
+        slot: SubtitleSlot,
+        id: i64,
+    ) -> Vec<MpvOp> {
+        let id_str = id.to_string();
+        let other_id = match slot {
+            SubtitleSlot::Primary => self.state.secondary_sub.parse::<i64>().ok(),
+            SubtitleSlot::Secondary => self.selected_primary_subtitle_id(),
+        };
+        let old_slot_id = match slot {
+            SubtitleSlot::Primary => self.selected_primary_subtitle_id(),
+            SubtitleSlot::Secondary => self.state.secondary_sub.parse::<i64>().ok(),
+        };
+        let swap = other_id == Some(id);
+        let mut ops = Vec::new();
+        match slot {
+            SubtitleSlot::Primary => {
+                self.state.subs_visible = true;
+                self.set_primary_subtitle_selected(id);
+                ops.push(MpvOp::cmd_async(&["set", "sid", &id_str]));
+                ops.push(self.sub_visibility_op());
+                if swap {
+                    match old_slot_id.filter(|old| *old != id) {
+                        Some(old) => {
+                            let old_str = old.to_string();
+                            self.state.secondary_sub.clone_from(&old_str);
+                            self.state.secondary_subs_visible = true;
+                            ops.push(MpvOp::cmd_async(&["set", "secondary-sid", &old_str]));
+                            ops.push(self.secondary_sub_visibility_op());
+                        }
+                        None => {
+                            self.state.secondary_sub.clear();
+                            ops.push(MpvOp::cmd_async(&["set", "secondary-sid", "no"]));
+                        }
+                    }
+                }
+            }
+            SubtitleSlot::Secondary => {
+                self.state.secondary_sub.clone_from(&id_str);
+                self.state.secondary_subs_visible = true;
+                ops.push(MpvOp::cmd_async(&["set", "secondary-sid", &id_str]));
+                ops.push(self.secondary_sub_visibility_op());
+                if swap {
+                    match old_slot_id.filter(|old| *old != id) {
+                        Some(old) => {
+                            self.state.subs_visible = true;
+                            self.set_primary_subtitle_selected(old);
+                            let old_str = old.to_string();
+                            ops.push(MpvOp::cmd_async(&["set", "sid", &old_str]));
+                            ops.push(self.sub_visibility_op());
+                        }
+                        None => {
+                            self.clear_primary_subtitle_selected();
+                            ops.push(MpvOp::cmd_async(&["set", "sid", "no"]));
+                        }
+                    }
+                }
+            }
+        }
+        ops
+    }
+
+    pub(super) fn selected_primary_subtitle_id(&self) -> Option<i64> {
+        self.state
+            .tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Sub && track.selected)
+            .map(|track| track.id)
+    }
+
+    fn set_primary_subtitle_selected(&mut self, id: i64) {
+        for track in &mut self.state.tracks {
+            if track.kind == TrackKind::Sub {
+                track.selected = track.id == id;
+            }
+        }
+    }
+
+    pub(super) fn clear_primary_subtitle_selected(&mut self) {
+        for track in &mut self.state.tracks {
+            if track.kind == TrackKind::Sub {
+                track.selected = false;
+            }
+        }
     }
 
     /// Check the entry before interpreting any lifecycle event. FILE_LOADED
@@ -126,6 +314,7 @@ impl PlayerMachine {
                     | SessionEvent::Speed(_)
                     | SessionEvent::Paused(_)
                     | SessionEvent::SubPos(_)
+                    | SessionEvent::SecondarySubPos(_)
                     | SessionEvent::Subtitles(_)
                     | SessionEvent::SecondarySubtitles(_)
             )
@@ -241,7 +430,10 @@ impl PlayerMachine {
                     }
                 }
             }
-            SessionEvent::SecondarySubtitles(v) => self.state.secondary_subs_visible = *v,
+            SessionEvent::SecondarySubtitles(v) if !self.subs_withheld => {
+                self.state.secondary_subs_visible = *v;
+            }
+            SessionEvent::SecondarySubtitles(_) => {}
             SessionEvent::SecondarySubtitleTrack(v) => {
                 if v == "no" {
                     self.state.secondary_sub.clear();
@@ -255,6 +447,9 @@ impl PlayerMachine {
                 }
             }
             SessionEvent::SubPos(v) => self.state.sub_pos = (*v).clamp(MIN_SUB_POS, MAX_SUB_POS),
+            SessionEvent::SecondarySubPos(v) => {
+                self.state.secondary_sub_pos = (*v).clamp(MIN_SUB_POS, MAX_SUB_POS);
+            }
             SessionEvent::SubTextChanged(v) => self.state.current_sub_text.clone_from(v),
             SessionEvent::Ended(v) => {
                 self.state.ended = *v;
@@ -365,6 +560,32 @@ fn local_subtitle_ops(utf8_path: &str, restore_attachment_policy: bool) -> Vec<M
     ops
 }
 
+fn secondary_local_subtitle_ops(utf8_path: &str, restore_attachment_policy: bool) -> Vec<MpvOp> {
+    let mut ops = vec![
+        MpvOp::DisableHlsPolicy,
+        // After `FILE_LOADED`, mpv's `auto` registers the external subtitle
+        // without changing `sid` (whereas `select` and `cached` steal `sid`).
+        MpvOp::cmd_sync(&["sub-add", utf8_path, "auto"]),
+    ];
+    if restore_attachment_policy {
+        ops.push(MpvOp::RestoreAttachmentPolicy);
+    }
+    ops
+}
+
+fn same_external_subtitle_path(track_path: &str, requested: &str) -> bool {
+    if track_path == requested {
+        return true;
+    }
+    let normalize = |path: &str| path.replace('\\', "/");
+    let (track_path, requested) = (normalize(track_path), normalize(requested));
+    if cfg!(windows) {
+        track_path.eq_ignore_ascii_case(&requested)
+    } else {
+        track_path == requested
+    }
+}
+
 fn property_coalesce_slot(event: &SessionEvent) -> Option<u8> {
     match event {
         SessionEvent::Position(_) => Some(1),
@@ -389,6 +610,7 @@ fn property_coalesce_slot(event: &SessionEvent) -> Option<u8> {
         SessionEvent::AudioDevices(_) => Some(20),
         SessionEvent::SecondarySubtitles(_) => Some(21),
         SessionEvent::SubPos(_) => Some(22),
+        SessionEvent::SecondarySubPos(_) => Some(29),
         SessionEvent::AudioDelay(_) => Some(23),
         SessionEvent::Seekable(_) => Some(24),
         SessionEvent::SubTextChanged(_) => Some(25),

@@ -13,7 +13,7 @@ use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{
     AspectMode, AudioDevice, Chapter, Command, MediaStats, PlaybackState, PlayerActionError,
-    ScreenshotCompletion, SessionEvent, Track, TrackKind,
+    ScreenshotCompletion, SessionEvent, SubtitleSlot, Track, TrackKind,
 };
 use iris_core::settings::{
     AssOverride, AudioChannelsMode, AudioEqPreset, BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME,
@@ -22,10 +22,10 @@ use iris_core::settings::{
 
 use super::{
     CompletedScreenshot, EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot,
-    PendingSubtitles, PlaybackClaimState, PlaybackDomainChanges, PlaybackOrchestrator,
-    STATS_REFRESH_INTERVAL, SessionPort, SubtitleFlushOutcome, VOLUME_ANNOUNCE_WINDOW,
-    WindowShutdownCoordinator, is_actively_playing, should_prevent_display_sleep,
-    should_recover_after_gpu_reset, split_open_paths,
+    PendingSubtitle, PendingSubtitles, PlaybackClaimState, PlaybackDomainChanges,
+    PlaybackOrchestrator, STATS_REFRESH_INTERVAL, SessionPort, SubtitleFlushOutcome,
+    VOLUME_ANNOUNCE_WINDOW, WindowShutdownCoordinator, is_actively_playing,
+    should_prevent_display_sleep, should_recover_after_gpu_reset, split_open_paths,
 };
 
 struct FakeSession {
@@ -213,6 +213,7 @@ impl SessionPort for FakeSession {
             SessionEvent::SecondarySubtitles(vis) => self.state.secondary_subs_visible = *vis,
             SessionEvent::AudioDelay(d) => self.state.audio_delay = *d,
             SessionEvent::SubPos(pos) => self.state.sub_pos = *pos,
+            SessionEvent::SecondarySubPos(pos) => self.state.secondary_sub_pos = *pos,
             SessionEvent::CommandReply { id, error } => {
                 if let Some(pos) = self
                     .pending_screenshots
@@ -295,7 +296,21 @@ impl SessionPort for FakeSession {
                 self.commands.push(format!("SetSubVisibility({visible})"));
             }
             Command::ToggleSubtitles => {
-                self.state.subs_visible = !self.state.subs_visible;
+                let has_primary = self
+                    .state
+                    .tracks
+                    .iter()
+                    .any(|tr| tr.kind == TrackKind::Sub && tr.selected);
+                let has_secondary = !self.state.secondary_sub.is_empty();
+                let next = if has_primary || has_secondary {
+                    let primary_on = has_primary && self.state.subs_visible;
+                    let secondary_on = has_secondary && self.state.secondary_subs_visible;
+                    !(primary_on || secondary_on)
+                } else {
+                    !self.state.subs_visible
+                };
+                self.state.subs_visible = next;
+                self.state.secondary_subs_visible = next;
                 self.commands.push("ToggleSubtitles".into());
             }
             Command::NextSubtitle => {
@@ -336,15 +351,15 @@ impl SessionPort for FakeSession {
                 }
                 self.commands.push("ToggleVFlip".into());
             }
-            Command::LoadSubtitle(path) => {
+            Command::LoadSubtitle { path, slot } => {
                 if let Some(bad) = &self.fail_subtitle_name
                     && path.to_string_lossy().contains(bad)
                 {
                     return Err(anyhow::Error::new(PlayerActionError::SubtitleFileNotFound));
                 }
                 self.commands.push(format!(
-                    "LoadSubtitle({})",
-                    path.file_name().unwrap().to_string_lossy()
+                    "LoadSubtitle({}, {slot:?})",
+                    path.file_name().unwrap().to_string_lossy(),
                 ));
             }
             Command::SetVolume(v) => {
@@ -380,7 +395,14 @@ impl SessionPort for FakeSession {
             Command::ResetVideoEq => self.commands.push("ResetVideoEq".into()),
             Command::SelectChapter(i) => self.commands.push(format!("SelectChapter({i})")),
             Command::SelectSubtitle(id) => {
-                self.state.subs_visible = id.is_some();
+                if id.is_some() {
+                    self.state.subs_visible = true;
+                }
+                for tr in &mut self.state.tracks {
+                    if tr.kind == TrackKind::Sub {
+                        tr.selected = Some(tr.id) == *id;
+                    }
+                }
                 self.commands.push(format!("SelectSubtitle({id:?})"));
             }
             Command::SelectSecondarySubtitle(id) => {
@@ -395,6 +417,10 @@ impl SessionPort for FakeSession {
             Command::SetSubPos(pos) => {
                 self.state.sub_pos = *pos;
                 self.commands.push(format!("SetSubPos({pos})"));
+            }
+            Command::SetSecondarySubPos(pos) => {
+                self.state.secondary_sub_pos = *pos;
+                self.commands.push(format!("SetSecondarySubPos({pos})"));
             }
             Command::SelectAudio(id) => self.commands.push(format!("SelectAudio({id:?})")),
             Command::SetAudioDelay(d) => {
@@ -1257,20 +1283,40 @@ fn load_generation_fencing_pending_subtitles_and_gpu_reset_predicates_reject_sta
     assert_eq!(subs, vec![sub_a.clone(), sub_b.clone()]);
 
     let mut pending = PendingSubtitles::default();
-    pending.add(1, vec![sub_a.clone()]);
-    pending.add(2, vec![sub_a.clone()]);
-    pending.add(2, vec![sub_b.clone()]);
+    let sub_a_primary = PendingSubtitle {
+        path: sub_a.clone(),
+        slot: SubtitleSlot::Primary,
+    };
+    let sub_b_primary = PendingSubtitle {
+        path: sub_b.clone(),
+        slot: SubtitleSlot::Primary,
+    };
+    let sub_a_secondary = PendingSubtitle {
+        path: sub_a.clone(),
+        slot: SubtitleSlot::Secondary,
+    };
+    pending.add(1, vec![sub_a_primary.clone()]);
+    pending.add(2, vec![sub_a_primary.clone()]);
+    pending.add(2, vec![sub_b_primary.clone()]);
+    pending.add(2, vec![sub_a_secondary.clone()]);
     pending.advance(2, 3);
-    assert_eq!(pending.take(3), vec![sub_a.clone(), sub_b.clone()]);
-    pending.add(4, vec![sub_a.clone()]);
-    assert_eq!(pending.take(5), Vec::<PathBuf>::new());
+    assert_eq!(
+        pending.take(3),
+        vec![
+            sub_a_primary.clone(),
+            sub_b_primary.clone(),
+            sub_a_secondary
+        ]
+    );
+    pending.add(4, vec![sub_a_primary.clone()]);
+    assert_eq!(pending.take(5), Vec::<PendingSubtitle>::new());
 
     let t0 = Instant::now();
     let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
 
     // Start Load #1 (`first.mkv`), attach subtitles, then supersede with Load #2 (`second.mp4`)!
     let gen1 = ctrl.begin_local_load(Some(first_mkv));
-    assert!(!ctrl.enqueue_subtitles(vec![sub_a.clone()], true));
+    assert!(!ctrl.enqueue_subtitles(vec![sub_a_primary.clone()], true));
     let gen2 = ctrl.begin_local_load(Some(second_mp4));
     assert_ne!(gen1, gen2);
     // Stale 150ms loading timer and stale preparation completion for `gen1` are discarded!
@@ -1280,7 +1326,7 @@ fn load_generation_fencing_pending_subtitles_and_gpu_reset_predicates_reject_sta
     assert!(ctrl.loading_visible());
 
     // Attach `[sub_a, sub_b]` to `gen2`; `accept_prepared_load(gen2)` advances them onto committed `gen3`!
-    let _ = ctrl.enqueue_subtitles(vec![sub_a, sub_b], true);
+    let _ = ctrl.enqueue_subtitles(vec![sub_a_primary, sub_b_primary], true);
     assert!(ctrl.accept_prepared_load(gen2));
     assert!(!ctrl.loading_visible());
     assert_eq!(ctrl.pending_path(), None);
@@ -1564,6 +1610,17 @@ fn dual_subtitles_audio_delay_sub_pos_and_audio_fidelity_actions_work_end_to_end
     );
     assert_eq!(ctrl.set_sub_pos(85).osd.as_deref(), Some("字幕位置 · 85%"));
 
+    assert_eq!(
+        ctrl.set_secondary_sub_pos(35, 0).osd.as_deref(),
+        Some("副字幕位置 · 35%")
+    );
+    assert_eq!(ctrl.session().state().secondary_sub_pos, 35);
+    assert_eq!(
+        ctrl.set_secondary_sub_pos(-10, 0).osd.as_deref(),
+        Some("副字幕位置 · 0%")
+    );
+    assert_eq!(ctrl.session().state().sub_pos, 85);
+
     let boost_on = ctrl.set_volume_boost(true);
     assert!(boost_on.error.is_none());
     assert_eq!(boost_on.osd.as_deref(), Some("音量增益 · 200%"));
@@ -1583,10 +1640,92 @@ fn dual_subtitles_audio_delay_sub_pos_and_audio_fidelity_actions_work_end_to_end
             "SetAudioDelay(0.00)",
             "SetSubPos(120)",
             "SetSubPos(85)",
+            "SetSecondarySubPos(35)",
+            "SetSecondarySubPos(0)",
             "SetVolumeBoost(true)",
             "SetAudioPitchCorrection(false)",
         ]
     );
+}
+
+#[test]
+fn secondary_sub_pos_clearance_pushes_effective_position_without_changing_the_announced_value() {
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+
+    // User step: OSD announces the persisted value, mpv receives value + clearance.
+    let stepped = ctrl.set_secondary_sub_pos(20, 4);
+    assert!(stepped.error.is_none());
+    assert_eq!(stepped.osd.as_deref(), Some("副字幕位置 · 20%"));
+    assert_eq!(ctrl.session().state().secondary_sub_pos, 24);
+    assert_eq!(ctrl.session().commands, ["SetSecondarySubPos(24)"]);
+
+    // Clearance change: silent command, no OSD.
+    let applied = ctrl.apply_secondary_sub_pos(20);
+    assert!(applied.error.is_none());
+    assert!(applied.osd.is_none());
+    assert_eq!(ctrl.session().state().secondary_sub_pos, 20);
+    assert_eq!(
+        ctrl.session().commands,
+        ["SetSecondarySubPos(24)", "SetSecondarySubPos(20)"]
+    );
+
+    // The effective position is clamped to MAX_SUB_POS; OSD still shows the setting.
+    let clamped = ctrl.set_secondary_sub_pos(148, 10);
+    assert_eq!(clamped.osd.as_deref(), Some("副字幕位置 · 148%"));
+    assert_eq!(ctrl.session().state().secondary_sub_pos, 150);
+
+    // Negative clearance never pulls the subtitle upward.
+    let negative = ctrl.set_secondary_sub_pos(30, -10);
+    assert_eq!(negative.osd.as_deref(), Some("副字幕位置 · 30%"));
+    assert_eq!(ctrl.session().state().secondary_sub_pos, 30);
+
+    // Callers that compute the effective position themselves (stacked layout,
+    // gap steps) push it with their own announcement.
+    let announced = ctrl.push_secondary_sub_pos(42, Some("副字幕间距 · 10%".into()));
+    assert!(announced.error.is_none());
+    assert_eq!(announced.osd.as_deref(), Some("副字幕间距 · 10%"));
+    assert_eq!(ctrl.session().state().secondary_sub_pos, 42);
+}
+
+#[test]
+fn toggle_subtitles_hides_and_shows_both_slots_as_one_group() {
+    let session = FakeSession {
+        state: PlaybackState {
+            subs_visible: true,
+            secondary_sub: "2".into(),
+            secondary_subs_visible: true,
+            tracks: vec![Track {
+                id: 1,
+                kind: TrackKind::Sub,
+                title: "Primary".into(),
+                lang: "zh".into(),
+                codec: "subrip".into(),
+                selected: true,
+                external: false,
+                external_path: None,
+                is_text_codec: true,
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut ctrl = PlaybackOrchestrator::new(session, Instant::now());
+
+    let hide = ctrl.toggle_subtitles();
+    assert_eq!(hide.osd.as_deref(), Some("字幕已隐藏"));
+    assert!(!ctrl.session().state().subs_visible);
+    assert!(!ctrl.session().state().secondary_subs_visible);
+
+    let show = ctrl.toggle_subtitles();
+    assert_eq!(show.osd.as_deref(), Some("字幕已显示"));
+    assert!(ctrl.session().state().subs_visible);
+    assert!(ctrl.session().state().secondary_subs_visible);
+
+    let clear = ctrl.clear_primary_subtitle();
+    assert_eq!(clear.osd.as_deref(), Some("主字幕已关闭"));
+    assert!(ctrl.session().selected_track(TrackKind::Sub).is_none());
+    assert!(ctrl.session().state().subs_visible);
+    assert_eq!(ctrl.session().state().secondary_sub, "2");
 }
 
 #[test]

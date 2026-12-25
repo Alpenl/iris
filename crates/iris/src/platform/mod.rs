@@ -225,32 +225,49 @@ pub(crate) fn application() -> gpui::Application {
     gpui::Application::with_platform(platform)
 }
 
-/// GPUI 0.3.0 only carries local paths. URL drags use the same validated
-/// network-open route as the Open URL dialog, never the file/queue handlers.
-pub(crate) enum UrlDropEvent {
-    Hover(bool),
-    Drop(String),
+/// Events from the native window drop target that GPUI's file-only pipeline
+/// cannot express: browser URL drags and the pointer position while dragging
+/// local subtitle files. Local file drops themselves still travel through
+/// GPUI's `FileDropEvent` → `.on_drop`.
+pub(crate) enum NativeDropEvent {
+    /// A browser image/link URL drag entered (`true`) or left (`false`) the window.
+    UrlHover(bool),
+    /// A validated `http(s)` media URL was dropped on the window.
+    UrlDrop(String),
+    /// Window-logical pointer position (top-left origin) while dragging local
+    /// subtitle files; `None` once the drag leaves or carries anything else.
+    /// Which slot that position targets is decided by the UI from the video
+    /// area geometry, never by the platform.
+    SubtitleHover(Option<gpui::Point<gpui::Pixels>>),
+}
+
+/// True when a drag payload is a non-empty set of supported subtitle files.
+pub(crate) fn is_subtitle_drop<P: AsRef<Path>>(paths: &[P]) -> bool {
+    !paths.is_empty()
+        && paths
+            .iter()
+            .all(|path| iris_core::library::is_subtitle(path.as_ref()))
 }
 
 pub(crate) fn install_external_drop_target(
     window: &gpui::Window,
     cx: &gpui::App,
-    on_url: impl Fn(UrlDropEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_event: impl Fn(NativeDropEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) {
     let context = window.to_async(cx);
-    let on_event = move |event| {
+    let forward = move |event| {
         let _ = context
             .clone()
-            .update(|window, cx| on_url(event, window, cx));
+            .update(|window, cx| on_event(event, window, cx));
     };
     #[cfg(target_os = "macos")]
-    macos::install_external_drop_target(window, on_event);
+    macos::install_external_drop_target(window, forward);
     #[cfg(target_os = "windows")]
     {
         // The OLE target replaces GPUI's native registration. Dispatch file
         // events before borrowing WindowShell so GPUI can hit-test child targets.
         let files = window.to_async(cx);
-        windows::install_external_drop_target(window, on_event, move |event| {
+        windows::install_external_drop_target(window, forward, move |event| {
             let _ = files.clone().update(|window, cx| {
                 window.dispatch_event(gpui::PlatformInput::FileDrop(event), cx);
             });
@@ -1749,6 +1766,16 @@ mod tests {
             f32::INFINITY,
             480.
         ));
+    }
+
+    #[test]
+    fn subtitle_drop_detection_accepts_only_subtitle_files() {
+        assert!(super::is_subtitle_drop(&[
+            "a.srt".to_string(),
+            "b.ass".to_string()
+        ]));
+        assert!(!super::is_subtitle_drop(&["a.mp4".to_string()]));
+        assert!(!super::is_subtitle_drop(&Vec::<String>::new()));
     }
 
     #[test]

@@ -15,13 +15,15 @@ use crate::ui::actions::{
 };
 use crate::ui::nav::{ListCursor, MenuKeyAction};
 use crate::ui::state::PopoverKind;
+use iris_core::player::SubtitleSlot;
 use iris_core::settings::OnEof;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::ui) enum PopoverAction {
-    ToggleSubtitles,
     SelectSubtitle(i64),
-    LoadExternalSubtitle,
+    SelectSecondarySubtitle(i64),
+    ClearSubtitleSlot(SubtitleSlot),
+    LoadExternalSubtitle(SubtitleSlot),
     ToggleVolumeBoost,
     SelectAudioTrack(i64),
     SelectAudioDevice {
@@ -106,22 +108,34 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         match action {
-            PopoverAction::ToggleSubtitles => {
-                let (out, wb) = self.app.toggle_subtitles();
-                self.dismiss_popover(cx);
-                self.apply_remembered_playback_action(out, wb, cx);
-                self.notify_ui(cx);
-            }
             PopoverAction::SelectSubtitle(id) => {
                 let (out, wb) = self.app.select_subtitle(id);
                 self.dismiss_popover(cx);
                 self.apply_remembered_playback_action(out, wb, cx);
                 self.notify_ui(cx);
             }
-            PopoverAction::LoadExternalSubtitle => {
+            PopoverAction::SelectSecondarySubtitle(id) => {
+                let out = self.app.playback_mut().select_secondary_subtitle(Some(id));
+                self.dismiss_popover(cx);
+                self.apply_playback_action(out, cx);
+                self.notify_ui(cx);
+            }
+            PopoverAction::ClearSubtitleSlot(SubtitleSlot::Primary) => {
+                let out = self.app.clear_primary_subtitle();
+                self.dismiss_popover(cx);
+                self.apply_playback_action(out, cx);
+                self.notify_ui(cx);
+            }
+            PopoverAction::ClearSubtitleSlot(SubtitleSlot::Secondary) => {
+                let out = self.app.playback_mut().select_secondary_subtitle(None);
+                self.dismiss_popover(cx);
+                self.apply_playback_action(out, cx);
+                self.notify_ui(cx);
+            }
+            PopoverAction::LoadExternalSubtitle(slot) => {
                 self.dismiss_popover(cx);
                 self.notify_ui(cx);
-                self.prompt_load_subtitles(cx);
+                self.prompt_load_subtitles(slot, cx);
             }
             PopoverAction::ToggleVolumeBoost => {
                 let (out, wb) = self.app.toggle_volume_boost();

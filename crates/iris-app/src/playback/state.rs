@@ -14,7 +14,8 @@ use iris_core::ownership::{
     AutomationOutcome, AutomationOwner, ControlledStateKey, SessionOwnership,
 };
 use iris_core::player::{
-    AudioDevice, Command, MediaStats, PlaybackState, Session, SessionUpdate, TrackKind,
+    AudioDevice, Command, MediaStats, PlaybackState, Session, SessionUpdate, SubtitleSlot,
+    TrackKind,
 };
 use iris_core::settings::{HoldSpeedBoostRate, MAX_SPEED, MIN_SPEED};
 
@@ -165,44 +166,51 @@ pub(super) struct SpeedShortcutRamp {
     pub(super) target_speed: f64,
 }
 
+/// One external subtitle waiting for the current media load to settle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingSubtitle {
+    pub path: PathBuf,
+    pub slot: SubtitleSlot,
+}
+
 /// Subtitle selections follow the load generation that owns them, including across folder scans.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PendingSubtitles {
     generation: u64,
-    paths: Vec<PathBuf>,
+    entries: Vec<PendingSubtitle>,
 }
 
 impl PendingSubtitles {
-    pub fn add(&mut self, generation: u64, paths: Vec<PathBuf>) {
-        if self.generation == generation && !self.paths.is_empty() {
-            self.paths.extend(paths);
+    pub fn add(&mut self, generation: u64, entries: Vec<PendingSubtitle>) {
+        if self.generation == generation && !self.entries.is_empty() {
+            self.entries.extend(entries);
         } else {
             self.generation = generation;
-            self.paths = paths;
+            self.entries = entries;
         }
     }
 
-    pub fn take(&mut self, generation: u64) -> Vec<PathBuf> {
-        let paths = std::mem::take(&mut self.paths);
+    pub fn take(&mut self, generation: u64) -> Vec<PendingSubtitle> {
+        let entries = std::mem::take(&mut self.entries);
         if self.generation == generation {
-            paths
+            entries
         } else {
             Vec::new()
         }
     }
 
     pub fn advance(&mut self, from: u64, to: u64) {
-        if self.generation == from && !self.paths.is_empty() {
+        if self.generation == from && !self.entries.is_empty() {
             self.generation = to;
         }
     }
 
     pub fn clear(&mut self) {
-        self.paths.clear();
+        self.entries.clear();
     }
 
     pub fn is_empty(&self) -> bool {
-        self.paths.is_empty()
+        self.entries.is_empty()
     }
 }
 

@@ -14,12 +14,13 @@ use iris_core::photo::PhotoBackground;
 use iris_core::player::{Command, PlaybackState, TrackKind};
 use iris_core::settings::{
     AssOverride, AudioChannelsMode, AudioEqPreset, AudioPassthroughMode, DEFAULT_AUDIO_GAIN_DB,
-    DEFAULT_AUDIO_MIX_DB, DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS,
-    DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode, MAX_AUDIO_GAIN_DB, MAX_AUDIO_MIX_DB,
+    DEFAULT_AUDIO_MIX_DB, DEFAULT_SECONDARY_SUB_GAP, DEFAULT_SECONDARY_SUB_POS,
+    DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET,
+    DeinterlaceMode, MAX_AUDIO_GAIN_DB, MAX_AUDIO_MIX_DB, MAX_SECONDARY_SUB_GAP,
     MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET,
-    MIN_AUDIO_GAIN_DB, MIN_AUDIO_MIX_DB, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS,
-    MIN_SUB_SHADOW_OFFSET, OnEof, ScreenshotFormat, Settings, SlideshowInterval, SubLang,
-    sanitize_sub_font,
+    MIN_AUDIO_GAIN_DB, MIN_AUDIO_MIX_DB, MIN_SECONDARY_SUB_GAP, MIN_SUB_BACK_OPACITY,
+    MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, OnEof, ScreenshotFormat, Settings,
+    SlideshowInterval, SubLang, sanitize_sub_font,
 };
 use iris_core::store::FolderSkip;
 
@@ -240,6 +241,12 @@ impl<S: SessionPort> AppModel<S> {
         )
     }
 
+    /// Clears the current media's primary subtitle slot without altering persisted
+    /// global `settings.sub_visible` (symmetric with clearing the secondary slot).
+    pub fn clear_primary_subtitle(&mut self) -> PlaybackActionOutcome {
+        self.playback.clear_primary_subtitle()
+    }
+
     fn sync_remembered_sub_lang_from_track(
         &mut self,
         lang: &str,
@@ -363,15 +370,191 @@ impl<S: SessionPort> AppModel<S> {
             .clamp(MIN_SUB_POS, MAX_SUB_POS);
         self.workbench.settings.sub_pos = pos;
         self.workbench.save_settings();
-        let out = self.playback.set_sub_pos(pos);
+        let mut out = self.playback.set_sub_pos(pos);
+        if out.error.is_none() {
+            out.error = self.sync_stacked_secondary_sub_pos().error;
+        }
         (out, WorkbenchDomainChanges::changed())
     }
 
     pub fn reset_sub_pos(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         self.workbench.settings.sub_pos = DEFAULT_SUB_POS;
         self.workbench.save_settings();
-        let out = self.playback.set_sub_pos(DEFAULT_SUB_POS);
+        let mut out = self.playback.set_sub_pos(DEFAULT_SUB_POS);
+        if out.error.is_none() {
+            out.error = self.sync_stacked_secondary_sub_pos().error;
+        }
         (out, WorkbenchDomainChanges::changed())
+    }
+
+    pub fn step_secondary_sub_pos(
+        &mut self,
+        delta: i64,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let pos = self
+            .workbench
+            .settings
+            .secondary_sub_pos
+            .saturating_add(delta)
+            .clamp(MIN_SUB_POS, MAX_SUB_POS);
+        self.workbench.settings.secondary_sub_pos = pos;
+        self.workbench.save_settings();
+        let out = self.push_independent_secondary_sub_pos(pos);
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    pub fn reset_secondary_sub_pos(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.workbench.settings.secondary_sub_pos = DEFAULT_SECONDARY_SUB_POS;
+        self.workbench.save_settings();
+        let out = self.push_independent_secondary_sub_pos(DEFAULT_SECONDARY_SUB_POS);
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    /// Announces an independent secondary position step. While the secondary
+    /// subtitle is stacked above the primary one the announcement is kept, but
+    /// the stacked position stays in effect.
+    fn push_independent_secondary_sub_pos(&mut self, pos: i64) -> PlaybackActionOutcome {
+        if !self.workbench.settings.secondary_sub_follow_primary {
+            return self
+                .playback
+                .set_secondary_sub_pos(pos, self.secondary_sub_titlebar_clearance);
+        }
+        let announced = pos.clamp(MIN_SUB_POS, MAX_SUB_POS);
+        let prefix = self
+            .playback
+            .locale()
+            .pick("副字幕位置", "Secondary Sub Position");
+        self.playback.push_secondary_sub_pos(
+            self.effective_secondary_sub_pos(),
+            Some(format!("{prefix} · {announced}%")),
+        )
+    }
+
+    /// Enables or disables stacking the secondary subtitle directly above the
+    /// primary subtitle. Re-pushes the effective position and ASS vertical-position
+    /// override so embedded ASS soft subtitles also stack and move together.
+    pub fn set_secondary_sub_follow_primary(
+        &mut self,
+        follow: bool,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        if follow == self.workbench.settings.secondary_sub_follow_primary {
+            return (
+                PlaybackActionOutcome::default(),
+                WorkbenchDomainChanges::empty(),
+            );
+        }
+        let before_pos = self.effective_secondary_sub_pos();
+        let before_ass = self.session_settings().sub_ass_override;
+        self.workbench.settings.secondary_sub_follow_primary = follow;
+        self.workbench.save_settings();
+        let live = self.session_settings();
+        let mut out = if live.secondary_sub_pos == before_pos {
+            PlaybackActionOutcome::default()
+        } else {
+            self.playback
+                .apply_secondary_sub_pos(live.secondary_sub_pos)
+        };
+        if live.sub_ass_override != before_ass {
+            let style_out = self.playback.apply_sub_style(&live, None);
+            if out.error.is_none() {
+                out.error = style_out.error;
+            }
+        }
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    pub fn step_secondary_sub_gap(
+        &mut self,
+        delta: i64,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let gap = self
+            .workbench
+            .settings
+            .secondary_sub_gap
+            .saturating_add(delta)
+            .clamp(MIN_SECONDARY_SUB_GAP, MAX_SECONDARY_SUB_GAP);
+        self.workbench.settings.secondary_sub_gap = gap;
+        self.workbench.save_settings();
+        let out = self.push_stacked_secondary_sub_gap(gap);
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    pub fn reset_secondary_sub_gap(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.workbench.settings.secondary_sub_gap = DEFAULT_SECONDARY_SUB_GAP;
+        self.workbench.save_settings();
+        let out = self.push_stacked_secondary_sub_gap(DEFAULT_SECONDARY_SUB_GAP);
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    /// Pushes the stacked secondary position after its gap changed; the gap has
+    /// no effect (and no OSD) while the secondary subtitle uses its own position.
+    fn push_stacked_secondary_sub_gap(&mut self, gap: i64) -> PlaybackActionOutcome {
+        if !self.workbench.settings.secondary_sub_follow_primary {
+            return PlaybackActionOutcome::default();
+        }
+        let prefix = self.playback.locale().pick("副字幕间距", "Secondary Gap");
+        self.playback.push_secondary_sub_pos(
+            self.effective_secondary_sub_pos(),
+            Some(format!("{prefix} · {gap}%")),
+        )
+    }
+
+    /// Re-pushes the stacked secondary position after the primary subtitle moved.
+    fn sync_stacked_secondary_sub_pos(&mut self) -> PlaybackActionOutcome {
+        if !self.workbench.settings.secondary_sub_follow_primary {
+            return PlaybackActionOutcome::default();
+        }
+        self.playback
+            .apply_secondary_sub_pos(self.effective_secondary_sub_pos())
+    }
+
+    pub fn secondary_subtitle_clearance(&self) -> i64 {
+        self.secondary_sub_titlebar_clearance
+    }
+
+    /// Effective mpv `secondary-sub-pos` percent. When the secondary subtitle is
+    /// stacked above the primary one it follows `sub_pos` minus the configured
+    /// gap; otherwise it is the persisted position plus the transient
+    /// overlay-titlebar clearance. Always clamped to the supported range.
+    pub fn effective_secondary_sub_pos(&self) -> i64 {
+        let settings = &self.workbench.settings;
+        if settings.secondary_sub_follow_primary {
+            (settings.sub_pos - settings.secondary_sub_gap).clamp(MIN_SUB_POS, MAX_SUB_POS)
+        } else {
+            (settings.secondary_sub_pos + self.secondary_sub_titlebar_clearance)
+                .clamp(MIN_SUB_POS, MAX_SUB_POS)
+        }
+    }
+
+    /// Records the transient overlay-titlebar clearance in percent points and pushes
+    /// the effective secondary subtitle position to mpv without an OSD. A stacked
+    /// secondary subtitle follows its primary anchor, so clearance does not move it.
+    pub fn set_secondary_subtitle_clearance(&mut self, clearance: i64) -> PlaybackActionOutcome {
+        let clearance = clearance.clamp(0, MAX_SUB_POS);
+        if clearance == self.secondary_sub_titlebar_clearance {
+            return PlaybackActionOutcome::default();
+        }
+        let before = self.effective_secondary_sub_pos();
+        self.secondary_sub_titlebar_clearance = clearance;
+        let after = self.effective_secondary_sub_pos();
+        if after == before {
+            return PlaybackActionOutcome::default();
+        }
+        self.playback.apply_secondary_sub_pos(after)
+    }
+
+    /// Settings snapshot for live mpv config: identical to the persisted workbench
+    /// settings except `secondary_sub_pos` carries the effective position
+    /// (stacked layout or transient titlebar clearance) and `sub_ass_override`
+    /// upgrades `No -> Scale` while Follow Primary is enabled so embedded ASS
+    /// soft subtitles honor `sub-pos` together with `secondary-sub-pos`.
+    pub(super) fn session_settings(&self) -> Settings {
+        let mut settings = self.workbench.settings.clone();
+        settings.secondary_sub_pos = self.effective_secondary_sub_pos();
+        if settings.secondary_sub_follow_primary && settings.sub_ass_override == AssOverride::No {
+            settings.sub_ass_override = AssOverride::Scale;
+        }
+        settings
     }
 
     pub fn toggle_volume_boost(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
@@ -651,7 +834,8 @@ impl<S: SessionPort> AppModel<S> {
         osd: Option<String>,
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         self.workbench.save_settings();
-        let out = self.playback.apply_sub_style(&self.workbench.settings, osd);
+        let live = self.session_settings();
+        let out = self.playback.apply_sub_style(&live, osd);
         (out, WorkbenchDomainChanges::changed())
     }
 
@@ -861,17 +1045,11 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     /// Flushes deferred external subtitles onto playback, propagates bumped track revisions
-    /// to `WindowSession`, and remembers `sub_visible = true` when at least one track loaded.
+    /// to `WindowSession`, and remembers `sub_visible = true` when a Primary track loaded.
     pub fn flush_pending_subtitles(&mut self) -> (SubtitleFlushOutcome, WorkbenchDomainChanges) {
-        let out = self.playback.flush_pending_subtitles();
+        let (out, loaded_primary) = self.playback.flush_pending_subtitles_detailed();
         self.sync_subtitle_track_revisions_to_plugins();
-        let loaded_any = matches!(
-            &out,
-            SubtitleFlushOutcome::Loaded { count }
-                | SubtitleFlushOutcome::PartialFailure { count, .. }
-                if *count > 0
-        );
-        let wb = if loaded_any {
+        let wb = if loaded_primary {
             self.workbench
                 .commit_settings_edit(PersistMode::Immediate, |s| s.sub_visible = true)
         } else {
@@ -896,7 +1074,7 @@ impl<S: SessionPort> AppModel<S> {
         zoom: f64,
         pan: [f64; 2],
     ) -> bool {
-        let settings = self.workbench.settings.clone();
+        let settings = self.session_settings();
         self.playback
             .recover_after_gpu_reset(reset_gen, restored_vid, &settings, zoom, pan)
     }

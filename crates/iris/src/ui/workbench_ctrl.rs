@@ -429,6 +429,7 @@ impl WindowShell {
             self.memory_flush_task = None;
         }
         if changes.changed {
+            self.sync_secondary_subtitle_titlebar_clearance(cx);
             WindowManager::defer_workbench_sync(self, cx);
             self.notify_ui(cx);
         }
@@ -482,6 +483,7 @@ impl WindowShell {
             self.broadcast_workspace_changed_now(window, cx);
         }
         if changes.changed {
+            self.sync_secondary_subtitle_titlebar_clearance(cx);
             self.notify_ui(cx);
         }
     }

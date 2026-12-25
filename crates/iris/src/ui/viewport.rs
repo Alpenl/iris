@@ -13,6 +13,7 @@ use gpui::{
 use iris_core::geometry::ImageView;
 use iris_core::input::{self, InputContext, PointerCommand, PointerInput};
 use iris_core::library::Kind;
+use iris_core::player::SubtitleSlot;
 use iris_core::settings::Side;
 
 use super::chrome::FloatingDockGeometry;
@@ -28,6 +29,17 @@ use crate::video::VideoSurface;
 pub(super) struct VideoRect(pub(super) [f64; 4]);
 
 impl VideoRect {
+    /// Same rect with the part hidden by a top-anchored overlay removed.
+    pub(super) fn below_overlay_top(self, top: f32) -> Option<Self> {
+        let hidden = (f64::from(top.max(0.0)) - self.0[1]).clamp(0.0, self.0[3]);
+        let height = self.0[3] - hidden;
+        (height > 0.0).then(|| Self([self.0[0], self.0[1] + hidden, self.0[2], height]))
+    }
+
+    fn bottom(self) -> f64 {
+        self.0[1] + self.0[3]
+    }
+
     pub(super) fn contains_point(self, point: Point<Pixels>) -> bool {
         let [x, y] = self.local_position(point);
         (0.0..self.0[2]).contains(&x) && (0.0..self.0[3]).contains(&y)
@@ -59,6 +71,112 @@ impl VideoRect {
             .into_iter()
             .flatten()
             .any(|bounds| bounds.contains(&point))
+    }
+}
+
+/// Geometry shared by subtitle drop hit-testing and rendering: the video content
+/// below any overlaid titlebar, split at its vertical midpoint into two equal
+/// halves. The upper half targets the secondary slot, the lower the primary.
+/// Subtitle positions and gaps never participate in drop geometry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct DropSurface {
+    video: VideoRect,
+    content: VideoRect,
+}
+
+impl DropSurface {
+    pub(super) fn new(video: VideoRect, overlay_titlebar_height: f32) -> Option<Self> {
+        let content = video.below_overlay_top(overlay_titlebar_height)?;
+        Some(Self { video, content })
+    }
+
+    fn half_height(self) -> f64 {
+        self.content.0[3] * 0.5
+    }
+
+    pub(super) fn contains_content_point(self, point: Point<Pixels>) -> bool {
+        self.content.contains_point(point)
+    }
+
+    pub(super) fn target_at(self, point: Point<Pixels>) -> Option<SubtitleSlot> {
+        if !self.content.contains_point(point) {
+            return None;
+        }
+        let y = f64::from(f32::from(point.y));
+        if y < self.content.0[1] + self.half_height() {
+            Some(SubtitleSlot::Secondary)
+        } else {
+            Some(SubtitleSlot::Primary)
+        }
+    }
+
+    pub(super) fn target(self, slot: SubtitleSlot) -> VideoRect {
+        let height = self.half_height();
+        let top = match slot {
+            SubtitleSlot::Primary => self.content.0[1] + height,
+            SubtitleSlot::Secondary => self.content.0[1],
+        };
+        VideoRect([self.content.0[0], top, self.content.0[2], height])
+    }
+
+    fn local(self, rect: VideoRect) -> [f32; 4] {
+        [
+            (rect.0[0] - self.video.0[0]) as f32,
+            (rect.0[1] - self.video.0[1]) as f32,
+            rect.0[2] as f32,
+            rect.0[3] as f32,
+        ]
+    }
+
+    pub(super) fn content_local(self) -> [f32; 4] {
+        self.local(self.content)
+    }
+
+    pub(super) fn target_local(self, slot: SubtitleSlot) -> [f32; 4] {
+        self.local(self.target(slot))
+    }
+}
+
+fn subtitle_anchor_y(video: VideoRect, pos: i64) -> f64 {
+    video.0[1] + video.0[3] * pos as f64 / 100.0
+}
+
+/// Percent points the independent secondary slot needs to move down so its
+/// rendered top edge clears an active overlay titlebar. Both `sid` and
+/// `secondary-sid` are bottom-anchored in libass (`top_y = anchor_y - line_h`),
+/// so when an overlay titlebar actually covers the top of `#video`, clearance
+/// reserves one rendered subtitle line (`~8.5%` of viewport height at `1.0×`
+/// `sub_scale`) plus `4px` breathing room below `bar_bottom`. `nominal_pos`
+/// must not include transient clearance.
+pub(super) fn secondary_subtitle_titlebar_clearance(
+    video: VideoRect,
+    overlay_titlebar_height: f32,
+    nominal_pos: i64,
+    sub_scale: f64,
+    follows_primary: bool,
+    max_pos: i64,
+) -> i64 {
+    let top = f64::from(overlay_titlebar_height);
+    if follows_primary || video.0[3] <= 0.0 || !top.is_finite() || top <= video.0[1] {
+        return 0;
+    }
+    let bar_bottom = top.min(video.bottom());
+    let scale = if sub_scale.is_finite() {
+        sub_scale.clamp(0.5, 3.0)
+    } else {
+        1.0
+    };
+    let line_h = video.0[3] * 0.085 * scale;
+    let required_anchor = (bar_bottom + 4.0 + line_h).min(video.bottom());
+    let anchor = subtitle_anchor_y(video, nominal_pos);
+    if required_anchor <= anchor {
+        return 0;
+    }
+    let clearance = ((required_anchor - anchor) / video.0[3] * 100.0).ceil();
+    if !clearance.is_finite() || clearance <= 0.0 {
+        0
+    } else {
+        (clearance as i64).min(max_pos)
     }
 }
 
@@ -948,6 +1066,33 @@ pub(in crate::ui) fn render_viewport(
         None
     };
     let probe = bounds_probe(model, vp, video_size);
+    // Snapshot the read-guard values the drop overlay needs before element
+    // closures borrow `cx` mutably.
+    let drop_surface = m.drop_surface(cx);
+    let subtitle_drag_active = m.subtitle_drag_pointer.is_some();
+    let subtitle_drop_visible = subtitle_drag_active && m.video_dual_subtitle_drop_active(cx);
+    let subtitle_drop_target = if subtitle_drop_visible {
+        m.subtitle_drag_pointer
+            .and_then(|pointer| m.video_subtitle_drop_target_at(pointer, window, cx))
+    } else {
+        None
+    };
+    let has_active_drag = cx.has_active_drag();
+    let generic_active_drag = has_active_drag && !subtitle_drop_visible;
+    let url_drop_hover = m.url_drop_hover;
+    let show_generic_drop = (generic_active_drag || url_drop_hover) && !m.has_active_modal();
+    let drop_label = super::drop_overlay_label(
+        m.ui_locale(),
+        generic_active_drag && m.playlist_drop_visible(),
+        m.app.window_occupancy(),
+        m.settings().single_window,
+    );
+    let subtitle_drop_secondary_label = m
+        .ui_locale()
+        .pick("松开以打开副字幕", "Drop to open secondary subtitle");
+    let subtitle_drop_primary_label = m
+        .ui_locale()
+        .pick("松开以打开主字幕", "Drop to open primary subtitle");
     let kind = session.kind();
     let fullscreen = m.is_fullscreen();
     let overlay_dock_kind = m.overlay_dock_kind();
@@ -1211,6 +1356,61 @@ pub(in crate::ui) fn render_viewport(
                 model, window, t, cx,
             ))
         })
+        // Drag feedback belongs to the playback content plane, below floating
+        // chrome and outside the overlay titlebar's measured band.
+        .when_some(drop_surface, |d, surface| {
+            d.when(subtitle_drop_visible, |d| {
+                d.child(subtitle_drop_half(
+                    surface,
+                    SubtitleSlot::Secondary,
+                    subtitle_drop_target == Some(SubtitleSlot::Secondary),
+                    subtitle_drop_secondary_label,
+                    t,
+                ))
+                .child(subtitle_drop_half(
+                    surface,
+                    SubtitleSlot::Primary,
+                    subtitle_drop_target == Some(SubtitleSlot::Primary),
+                    subtitle_drop_primary_label,
+                    t,
+                ))
+            })
+            .when(show_generic_drop, |d| {
+                let [left, top, width, height] = surface.content_local();
+                let mut tint = t.accent;
+                tint.a = 0.12;
+                d.child(
+                    div()
+                        .id("drop-target-overlay")
+                        .group("drop-target-overlay")
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(width))
+                        .h(px(height))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_2()
+                        .border_color(t.accent)
+                        .bg(tint)
+                        .opacity(if url_drop_hover { 1. } else { 0. })
+                        .drag_over::<gpui::ExternalPaths>(|style, _, _, _| style.opacity(1.))
+                        .child(
+                            div()
+                                .px(px(14.))
+                                .py(px(8.))
+                                .rounded(t.radius_lg)
+                                .bg(t.overlay)
+                                .border_1()
+                                .border_color(t.accent)
+                                .text_size(t.text_md)
+                                .text_color(t.text)
+                                .child(drop_label),
+                        ),
+                )
+            })
+        })
         .when(
             floating_sidebar_open
                 && (bottom_drawer_open
@@ -1246,9 +1446,185 @@ pub(in crate::ui) fn render_viewport(
         })
 }
 
+/// One half of the subtitle drop overlay. Both halves stay visible for the whole
+/// drag session; only the half under the pointer takes the accent style.
+fn subtitle_drop_half(
+    surface: DropSurface,
+    slot: SubtitleSlot,
+    active: bool,
+    label: &'static str,
+    t: ThemeTokens,
+) -> gpui::Stateful<Div> {
+    let [left, top, width, height] = surface.target_local(slot);
+    let mut tint = t.accent;
+    tint.a = 0.12;
+    div()
+        .id(match slot {
+            SubtitleSlot::Primary => "subtitle-drop-primary",
+            SubtitleSlot::Secondary => "subtitle-drop-secondary",
+        })
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .w(px(width))
+        .h(px(height))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(active, |d| d.border_2().border_color(t.accent).bg(tint))
+        .child(
+            div()
+                .px(px(14.))
+                .py(px(8.))
+                .rounded(t.radius_lg)
+                .bg(t.overlay)
+                .when(active, |d| {
+                    d.border_1().border_color(t.accent).text_color(t.accent)
+                })
+                .when(!active, |d| d.text_color(t.text_dim))
+                .text_size(t.text_md)
+                .child(label),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{SurfaceProbeState, VideoRect};
+
+    #[test]
+    fn subtitle_drop_halves_split_content_at_vertical_midpoint() {
+        use super::DropSurface;
+        use gpui::{point, px};
+        use iris_core::player::SubtitleSlot;
+
+        let rect = VideoRect([0., 0., 1600., 900.]);
+
+        let surface = DropSurface::new(rect, 36.).unwrap();
+        assert_eq!(surface.content_local(), [0., 36., 1600., 864.]);
+        assert_eq!(
+            surface.target_local(SubtitleSlot::Secondary),
+            [0., 36., 1600., 432.]
+        );
+        assert_eq!(
+            surface.target_local(SubtitleSlot::Primary),
+            [0., 468., 1600., 432.]
+        );
+
+        assert_eq!(surface.target_at(point(px(800.), px(35.))), None);
+        assert_eq!(
+            surface.target_at(point(px(800.), px(36.))),
+            Some(SubtitleSlot::Secondary)
+        );
+        assert_eq!(
+            surface.target_at(point(px(800.), px(467.))),
+            Some(SubtitleSlot::Secondary)
+        );
+        assert_eq!(
+            surface.target_at(point(px(800.), px(468.))),
+            Some(SubtitleSlot::Primary)
+        );
+        assert_eq!(
+            surface.target_at(point(px(800.), px(899.))),
+            Some(SubtitleSlot::Primary)
+        );
+        assert_eq!(surface.target_at(point(px(800.), px(900.))), None);
+        assert_eq!(surface.target_at(point(px(-1.), px(200.))), None);
+        assert_eq!(surface.target_at(point(px(1600.), px(200.))), None);
+        assert_eq!(surface.target_at(point(px(800.), px(1936.))), None);
+
+        // Without an overlaid titlebar the content starts at the video top and
+        // the split moves to its midpoint.
+        let full = DropSurface::new(rect, 0.).unwrap();
+        assert_eq!(full.content_local(), [0., 0., 1600., 900.]);
+        assert_eq!(
+            full.target_local(SubtitleSlot::Secondary),
+            [0., 0., 1600., 450.]
+        );
+        assert_eq!(
+            full.target_local(SubtitleSlot::Primary),
+            [0., 450., 1600., 450.]
+        );
+        assert_eq!(
+            full.target_at(point(px(800.), px(449.))),
+            Some(SubtitleSlot::Secondary)
+        );
+        assert_eq!(
+            full.target_at(point(px(800.), px(450.))),
+            Some(SubtitleSlot::Primary)
+        );
+    }
+
+    #[test]
+    fn overlay_geometry_only_removes_the_part_that_actually_covers_video() {
+        use super::{VideoRect, secondary_subtitle_titlebar_clearance};
+
+        let video = VideoRect([0., 0., 1600., 900.]);
+        assert_eq!(
+            video.below_overlay_top(36.).unwrap().0,
+            [0., 36., 1600., 864.]
+        );
+        assert_eq!(video.below_overlay_top(900.), None);
+        assert_eq!(video.below_overlay_top(1200.), None);
+        assert_eq!(video.below_overlay_top(0.).unwrap().0, video.0);
+        assert_eq!(
+            VideoRect([0., 100., 1600., 800.])
+                .below_overlay_top(36.)
+                .unwrap()
+                .0,
+            [0., 100., 1600., 800.]
+        );
+        assert_eq!(
+            VideoRect([0., 20., 1600., 800.])
+                .below_overlay_top(36.)
+                .unwrap()
+                .0,
+            [0., 36., 1600., 784.]
+        );
+
+        // Hidden or non-overlapping overlay titlebar always yields zero clearance
+        // so the 0% top-edge default sits flush at the top edge.
+        assert_eq!(
+            secondary_subtitle_titlebar_clearance(video, 0., 0, 1.0, false, 150),
+            0
+        );
+        assert_eq!(
+            secondary_subtitle_titlebar_clearance(
+                VideoRect([0., 100., 1600., 800.]),
+                36.,
+                0,
+                1.0,
+                false,
+                150
+            ),
+            0
+        );
+        // Active 36px overlay titlebar on 900px video at 1.0× reserves bar (36px) +
+        // 4px gap + 1 bottom-anchored line (76.5px) = 116.5px -> 13% anchor.
+        assert_eq!(
+            secondary_subtitle_titlebar_clearance(video, 36., 0, 1.0, false, 150),
+            13
+        );
+        assert_eq!(
+            secondary_subtitle_titlebar_clearance(video, 36., 8, 1.0, false, 150),
+            5
+        );
+        assert_eq!(
+            secondary_subtitle_titlebar_clearance(video, 36., 20, 1.0, false, 150),
+            0
+        );
+        assert_eq!(
+            secondary_subtitle_titlebar_clearance(video, 36., 0, 2.0, false, 150),
+            22
+        );
+        assert_eq!(
+            secondary_subtitle_titlebar_clearance(video, 36., 0, 1.0, false, 3),
+            3
+        );
+        assert_eq!(
+            secondary_subtitle_titlebar_clearance(video, 36., 0, 1.0, true, 150),
+            0
+        );
+    }
 
     #[test]
     fn floating_dock_bar_anchors_via_bottom_inset_for_standard_and_floating_styles() {

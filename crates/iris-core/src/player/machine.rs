@@ -20,7 +20,9 @@ use crate::settings::{Hwdec, OnEof};
 use super::CommandReceipts;
 use super::MonitorLutFilter;
 use super::enhance::ExternalTrack;
-use super::model::{AspectMode, Chapter, PlaybackState, RemoteMediaRequest, ScreenshotCompletion};
+use super::model::{
+    AspectMode, Chapter, PlaybackState, RemoteMediaRequest, ScreenshotCompletion, SubtitleSlot,
+};
 use super::relay::PlaybackRelay;
 use super::scoped::{ScopedAttachment, ScopedPlayback, ScopedStream};
 
@@ -201,8 +203,8 @@ pub(in crate::player) enum MediaSourceState {
         entry_id: i64,
         identity: MediaIdentity,
         transport: LoadedTransport,
-        /// Validated UTF-8 local subtitle paths waiting for in-flight async track adds.
-        deferred_local_subs: Vec<String>,
+        /// Validated UTF-8 local subtitle attachments waiting for in-flight async track adds.
+        deferred_local_subs: Vec<PendingLocalSubtitle>,
         dirty: DirtyFlags,
     },
     Failed {
@@ -386,6 +388,24 @@ pub(in crate::player) struct PlayerMachine {
     pub(in crate::player) pending_screenshots: Vec<PendingScreenshot>,
     pub(in crate::player) last_screenshot_receipt: Option<u64>,
     pub(in crate::player) completed_screenshots: Vec<ScreenshotCompletion>,
+    /// External subtitles awaiting the next refreshed track list so their mpv ids
+    /// can be resolved and assigned. At most one entry exists per slot; a newer
+    /// request for a slot supersedes an older unresolved one.
+    pub(in crate::player) pending_external_subtitles: Vec<PendingExternalSubtitle>,
+}
+
+/// A validated local subtitle file plus the slot it must occupy once mpv can accept it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::player) struct PendingLocalSubtitle {
+    pub utf8_path: String,
+    pub slot: SubtitleSlot,
+}
+
+/// External subtitle whose mpv track id is resolved from the next track-list refresh.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::player) struct PendingExternalSubtitle {
+    pub utf8_path: String,
+    pub slot: SubtitleSlot,
 }
 
 impl PlayerMachine {
@@ -403,6 +423,7 @@ impl PlayerMachine {
             pending_screenshots: Vec::new(),
             last_screenshot_receipt: None,
             completed_screenshots: Vec::new(),
+            pending_external_subtitles: Vec::new(),
         }
     }
 
@@ -708,6 +729,7 @@ impl PlayerMachine {
         self.state.vflip = false;
         self.state.sub_delay = 0.;
         self.state.secondary_sub.clear();
+        self.pending_external_subtitles.clear();
         self.state.current_sub_text = None;
         self.reset_audio_track();
         self.state.audio_delay = 0.;

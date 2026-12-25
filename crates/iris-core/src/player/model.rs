@@ -11,8 +11,8 @@ use crate::media_uri::MediaUri;
 use crate::photo::{ExifSummary, Photo};
 use crate::settings::{
     AssOverride, AudioChannelsMode, AudioEqPreset, AudioPassthroughMode, DEFAULT_AUDIO_GAIN_DB,
-    DEFAULT_AUDIO_MIX_DB, DEFAULT_MAX_VOLUME, DEFAULT_SUB_POS, DeinterlaceMode, MAX_SPEED,
-    MIN_SPEED, VideoEqProfile,
+    DEFAULT_AUDIO_MIX_DB, DEFAULT_MAX_VOLUME, DEFAULT_SECONDARY_SUB_POS, DEFAULT_SUB_POS,
+    DeinterlaceMode, MAX_SPEED, MIN_SPEED, VideoEqProfile,
 };
 
 pub const SPEED_STEPS: &[f64] = &[
@@ -380,6 +380,7 @@ pub enum SessionEvent {
     SecondarySubtitleTrack(String),
     SubDelay(f64),
     SubPos(i64),
+    SecondarySubPos(i64),
     SubTextChanged(Option<String>),
     Ended(bool),
     Audio(String),
@@ -476,6 +477,7 @@ pub struct PlaybackState {
     pub secondary_sub: String,
     pub sub_delay: f64,
     pub sub_pos: i64,
+    pub secondary_sub_pos: i64,
     pub current_sub_text: Option<String>,
     pub ended: bool,
     pub audio: String,
@@ -536,6 +538,7 @@ impl Default for PlaybackState {
             secondary_sub: String::new(),
             sub_delay: 0.,
             sub_pos: DEFAULT_SUB_POS,
+            secondary_sub_pos: DEFAULT_SECONDARY_SUB_POS,
             current_sub_text: None,
             ended: false,
             audio: String::new(),
@@ -573,6 +576,16 @@ impl Default for PlaybackState {
             audio_device: "auto".into(),
         }
     }
+}
+
+/// Subtitle display slot shared by track selection and external-file attachment.
+///
+/// Primary maps to mpv `sid` (bottom), secondary maps to mpv `secondary-sid` (top).
+/// The two slots are exclusive: a track can occupy at most one slot at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubtitleSlot {
+    Primary,
+    Secondary,
 }
 
 impl PlaybackState {
@@ -767,6 +780,7 @@ pub enum Command {
     SubDelayBy(f64),
     SetSubDelay(f64),
     SetSubPos(i64),
+    SetSecondarySubPos(i64),
     SetSubStyle {
         font: String,
         border_size: f64,
@@ -774,7 +788,10 @@ pub enum Command {
         back_opacity: u8,
         ass_override: AssOverride,
     },
-    LoadSubtitle(PathBuf),
+    LoadSubtitle {
+        path: PathBuf,
+        slot: SubtitleSlot,
+    },
     NextAudio,
     SelectAudio(Option<i64>),
     AudioDelayBy(f64),
