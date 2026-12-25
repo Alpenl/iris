@@ -5,15 +5,13 @@
 //! plugin secrets/cookies, watch history, and queue data.
 
 use std::io::Read as _;
-use std::path::PathBuf;
 use std::time::Instant;
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, IntoElement, ParentElement, PathPromptOptions,
     RenderOnce, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use iris_core::backup::{BackupError, BackupSelection, MAX_BACKUP_BYTES};
-use iris_core::fs_util;
+use iris_core::backup::{BackupError, BackupSelection, MAX_BACKUP_BYTES, write_backup_file};
 use iris_core::locale::UiLocale;
 
 use super::super::WindowShell;
@@ -27,19 +25,6 @@ use crate::theme::ThemeTokens;
 
 const CONFIRM_IMPORT_FILE_KEY: &str = "backup-import-file";
 const CONFIRM_IMPORT_CLIPBOARD_KEY: &str = "backup-import-clipboard";
-
-fn ensure_json_extension(path: PathBuf) -> PathBuf {
-    let has_json = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-    if has_json {
-        return path;
-    }
-    let mut os = path.into_os_string();
-    os.push(".json");
-    PathBuf::from(os)
-}
 
 fn read_bounded_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     let file = std::fs::File::open(path)?;
@@ -132,19 +117,19 @@ impl WindowShell {
                     return;
                 }
             };
-            let dest = ensure_json_extension(raw_path);
             let res = cx
                 .background_executor()
-                .spawn(async move { fs_util::atomic_write(&dest, json.as_bytes()) })
+                .spawn(async move { write_backup_file(&raw_path, &json) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let loc = this.ui_locale();
                 match res {
                     Ok(()) => this.show_toast(s_bk::exported_file_toast(loc), cx),
-                    Err(err) => {
-                        log::warn!("saving config backup failed: {err}");
+                    Err(BackupError::Io(msg)) => {
+                        log::warn!("saving config backup failed: {msg}");
                         this.show_error_toast(s_bk::write_backup_file_failed(loc), cx);
                     }
+                    Err(err) => this.show_error_toast(s_bk::backup_error_message(loc, &err), cx),
                 }
             });
         })
@@ -411,33 +396,7 @@ pub(super) fn render_backup_section(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
-    use super::{BackupSelection, UiLocale, ensure_json_extension, s_bk};
-
-    #[test]
-    fn ensure_json_extension_appends_without_corrupting_dotted_filenames() {
-        assert_eq!(
-            ensure_json_extension(PathBuf::from("iris-backup-v0.0.13")),
-            PathBuf::from("iris-backup-v0.0.13.json")
-        );
-        assert_eq!(
-            ensure_json_extension(PathBuf::from("/tmp/my.profile.2026")),
-            PathBuf::from("/tmp/my.profile.2026.json")
-        );
-        assert_eq!(
-            ensure_json_extension(PathBuf::from("backup")),
-            PathBuf::from("backup.json")
-        );
-        assert_eq!(
-            ensure_json_extension(PathBuf::from("backup.json")),
-            PathBuf::from("backup.json")
-        );
-        assert_eq!(
-            ensure_json_extension(PathBuf::from("backup.JSON")),
-            PathBuf::from("backup.JSON")
-        );
-    }
+    use super::{BackupSelection, UiLocale, s_bk};
 
     #[test]
     fn restore_confirmation_names_only_selected_sections() {

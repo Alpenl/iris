@@ -4,12 +4,13 @@
 //! Raw `.m3u`/`.m3u8` paths are NEVER passed to `libmpv` (`access-references=no` remains intact).
 
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use iris_base::net::http_client::validate_stream_url;
 
 use crate::catalog::QueueItem;
+use crate::export::{self, ExportError};
 use crate::fs_util;
 use crate::library::{self, Kind};
 use crate::media_uri::MediaUri;
@@ -234,27 +235,11 @@ pub fn write_m3u8_file(items: &[QueueItem], path: &Path) -> Result<usize, Playli
     if exported == 0 {
         return Ok(0);
     }
-    if is_playlist_path(path) {
-        fs_util::atomic_write(path, content.as_bytes())?;
-    } else {
-        let mut name = path
-            .file_name()
-            .ok_or(io::Error::from(io::ErrorKind::InvalidInput))?
-            .to_os_string();
-        name.push(".m3u8");
-        let dest = path.with_file_name(name);
-        fs_util::create_parent(&dest)?;
-        let mut stage = tempfile::NamedTempFile::new_in(dest.parent().unwrap_or(Path::new(".")))?;
-        stage.write_all(content.as_bytes())?;
-        stage.as_file().sync_data()?;
-        stage.persist_noclobber(dest).map_err(|err| {
-            if err.error.kind() == io::ErrorKind::AlreadyExists {
-                PlaylistError::DestinationExists
-            } else {
-                err.error.into()
-            }
-        })?;
-    }
+    let extension = (!is_playlist_path(path)).then_some("m3u8");
+    export::write_file(path, content.as_bytes(), extension).map_err(|err| match err {
+        ExportError::DestinationExists => PlaylistError::DestinationExists,
+        ExportError::Io(err) => err.into(),
+    })?;
     Ok(exported)
 }
 
