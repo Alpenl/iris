@@ -229,26 +229,21 @@ impl HostConsentState {
     /// whenever dismissing a review restores focus to an underlying plugin modal.
     pub fn on_request_error(
         &mut self,
-        request: Option<Id>,
+        id: Id,
         code: ErrorCode,
         has_active_modal: bool,
         modal: &mut PluginModalState,
     ) -> (bool, bool) {
-        let mut consent_changed = false;
+        let mut consent_changed = self.consent_busy.remove(&id);
         let mut modal_changed = false;
-        if let Some(id) = request {
-            if self.consent_busy.remove(&id) {
-                consent_changed = true;
-            }
-            if code != ErrorCode::Backpressure
-                && self.review.as_ref().is_some_and(|r| r.summary.id == id)
-            {
-                self.review = None;
-                consent_changed = true;
-                if !self.has_active() && has_active_modal {
-                    modal.mark_focus_pending();
-                    modal_changed = true;
-                }
+        if code != ErrorCode::Backpressure
+            && self.review.as_ref().is_some_and(|r| r.summary.id == id)
+        {
+            self.review = None;
+            consent_changed = true;
+            if !self.has_active() && has_active_modal {
+                modal.mark_focus_pending();
+                modal_changed = true;
             }
         }
         (consent_changed, modal_changed)

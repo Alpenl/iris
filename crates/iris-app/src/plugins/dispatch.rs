@@ -1352,38 +1352,41 @@ impl PluginController {
             );
         }
         let mut out = PluginBatchOutcome::default();
-        let has_modal = self.window.active_modal().is_some();
-        let (consent_changed, modal_changed) =
-            self.consent
-                .on_request_error(request, code, has_modal, &mut self.modal);
-        if consent_changed {
-            out.domain.consent_changed = true;
-            if modal_changed {
-                out.domain.modal_changed = true;
-            }
-        } else if request.is_none()
-            && let Some(pid) = plugin.as_deref()
-            && self.modal.fail_submission_for(pid, None)
-        {
-            out.domain.modal_changed = true;
-        }
         let detail =
             message.unwrap_or_else(|| crate::i18n::error_code_label(self.locale, code).to_owned());
-        let matched_source = if let (Some(pid), Some(id)) = (plugin.as_deref(), request) {
-            let (matched, err_out) = self.handle_source_error(
-                active_source,
-                pid,
-                id,
-                SourceError {
-                    message: detail.clone(),
-                    kind: iris_api::SourceErrorKind::Network,
-                    focus_field: None,
-                },
-            );
-            out.merge(err_out);
-            matched
-        } else {
-            false
+        // Review and confirmation errors carry a host ID and no plugin.
+        // RequestOrigin failures carry a plugin and its guest-chosen ID,
+        // which can coincide with an unrelated review in this window.
+        let matched_source = match (plugin.as_deref(), request) {
+            (None, Some(id)) => {
+                (out.domain.consent_changed, out.domain.modal_changed) =
+                    self.consent.on_request_error(
+                        id,
+                        code,
+                        self.window.active_modal().is_some(),
+                        &mut self.modal,
+                    );
+                false
+            }
+            (Some(pid), Some(id)) => {
+                let (matched, err_out) = self.handle_source_error(
+                    active_source,
+                    pid,
+                    id,
+                    SourceError {
+                        message: detail.clone(),
+                        kind: iris_api::SourceErrorKind::Network,
+                        focus_field: None,
+                    },
+                );
+                out.merge(err_out);
+                matched
+            }
+            (Some(pid), None) => {
+                out.domain.modal_changed = self.modal.fail_submission_for(pid, None);
+                false
+            }
+            (None, None) => false,
         };
         if should_fallback_error_toast(matched_source, code) {
             let fallback = self.locale.pick("插件", "Plugin");
