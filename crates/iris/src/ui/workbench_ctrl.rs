@@ -415,6 +415,8 @@ impl WindowShell {
         if was_private != self.settings().privacy_mode {
             self.stop_slideshow();
             self.clear_history_previews(cx);
+            self.sync_audio_presentation(cx);
+            self.sync_audio_cover(cx);
         }
     }
 
@@ -430,6 +432,7 @@ impl WindowShell {
         self.video_preview.clear_caches();
         self.catalog_ui.gallery.reset();
         self.catalog_ui.thumbs.clear();
+        self.audio_page.clear_privacy();
         self.ensure_filmstrip_thumbnails(cx);
     }
 
@@ -487,6 +490,7 @@ impl WindowShell {
         if result.is_ok() {
             WindowManager::broadcast_history_cleared(self.window_id, cx);
             self.clear_history_previews(cx);
+            self.sync_audio_cover(cx);
         }
         // System recent documents are a separate best-effort request.
         platform::clear_os_recent_documents();

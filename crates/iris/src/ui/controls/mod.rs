@@ -22,8 +22,8 @@ pub(in crate::ui) use dock::{DockToken, collapse_dock_tokens};
 pub(in crate::ui) use fields::playback_mode_icon;
 
 use super::WindowShell;
-use super::actions::ToggleMute;
-use super::kit::{Button, separator, tip};
+use super::actions::{ToggleInfo, ToggleMute};
+use super::kit::{Button, ellipsis_text, separator, tip};
 use super::views::model_listener;
 use super::volume::{VOLUME_BAR_COUNT, is_boost_zone_bar, volume_filled_bars};
 use crate::assets::Icon;
@@ -51,6 +51,10 @@ pub(super) const fn dock_row_pad_x(compact: bool) -> f32 {
 // The container and its non-shrinking ruler must reserve the same height.
 fn floating_timeline_height(scale: f32) -> f32 {
     (20. * scale).round().max(20.)
+}
+
+fn audio_source_row_height(scale: f32) -> f32 {
+    (22. * scale).round().max(22.)
 }
 
 pub(super) fn dock_sep(compact: bool, hide_dividers: bool, t: ThemeTokens) -> Div {
@@ -88,13 +92,24 @@ impl WindowShell {
 
     pub(in crate::ui) fn effective_dock_height(&self, t: ThemeTokens) -> f32 {
         let base = f32::from(t.dock_h);
+        let view = self.playback_view();
         let timeline_visible =
             self.settings().timeline_visibility != iris_core::settings::TimelineVisibility::Never;
-        match self.playback_view().kind() {
+        let source_visible = !self.settings().privacy_mode
+            && view.kind() == Some(Kind::Audio)
+            && view.current().is_some()
+            && !view.is_failed();
+        let source_height = if source_visible {
+            audio_source_row_height(t.ui_scale)
+        } else {
+            0.
+        };
+        match view.kind() {
             Some(Kind::Video | Kind::Audio) if timeline_visible => {
-                base + floating_timeline_height(t.ui_scale)
+                base + floating_timeline_height(t.ui_scale) + source_height
             }
             Some(Kind::Photo) => base,
+            Some(Kind::Audio) => base + source_height,
             None => 0.,
             _ => base,
         }
@@ -177,6 +192,11 @@ pub(in crate::ui) fn render_dock(
 
     let top_timeline_row =
         has_timeline.then(|| dock::render_floating_timeline_row(model, vis.compact, t, cx));
+    let source_visible = !m.settings().privacy_mode
+        && kind == Kind::Audio
+        && m.playback_view().current().is_some()
+        && !m.playback_view().is_failed();
+    let source_row = source_visible.then(|| render_audio_source_row(model, vis.compact, t, cx));
     let flow_docked = pres.dock == super::chrome::DockState::Docked;
     let dock_bg = if flow_docked || t.dock_bg.a < 0.99 {
         t.dock_bg
@@ -210,7 +230,54 @@ pub(in crate::ui) fn render_dock(
                 .size_full(),
         )
         .children(top_timeline_row)
+        .children(source_row)
         .child(controls_row)
+}
+
+fn render_audio_source_row(
+    model: &Entity<WindowShell>,
+    compact: bool,
+    t: ThemeTokens,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let view = m.playback_view();
+    let summary = view
+        .audio_source_facts()
+        .map(|facts| super::audio_info::audio_source_summary(loc, facts))
+        .filter(|summary| !summary.is_empty())
+        .unwrap_or_else(|| {
+            if view.audio_source_loading() {
+                loc.pick("正在读取源文件信息…", "Reading source file details…")
+                    .into()
+            } else {
+                loc.pick("查看源文件信息", "View source file details")
+                    .into()
+            }
+        });
+    let row_h = audio_source_row_height(t.ui_scale);
+    let pad_x = dock_row_pad_x(compact);
+    Button::ghost("dock-audio-source", t)
+        .w_full()
+        .h(px(row_h))
+        .min_w(px(0.))
+        .px(px(pad_x))
+        .justify_start()
+        .child(
+            ellipsis_text(summary)
+                .flex_1()
+                .font_family(ThemeFonts::of(cx).mono)
+                .text_size(t.text_sm)
+                .text_color(t.text_dim),
+        )
+        .tooltip(tip(
+            loc.pick("查看源文件信息", "View source file details"),
+            m.key_hint("toggle_info"),
+        ))
+        .on_click(model_listener(model, |this, _, w, cx| {
+            this.toggle_info(&ToggleInfo, w, cx);
+        }))
 }
 
 pub(super) fn render_volume(

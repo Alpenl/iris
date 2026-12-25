@@ -26,7 +26,9 @@ use self::geometry::{
 };
 pub(super) use self::pointer::render_top_pill;
 use self::shell::should_poll_titlebar_hover;
-pub(in crate::ui) use self::shell::{DockState, FloatingDockGeometry, TitlebarState};
+pub(in crate::ui) use self::shell::{
+    DockState, FloatingDockGeometry, ShellPresentation, TitlebarState,
+};
 use super::WindowShell;
 use super::actions::VideoScale;
 use super::state::{PopoverKind, ScrubState};

@@ -921,6 +921,33 @@ pub(crate) fn decode_remote_thumbnail(
     Some(Arc::new(RenderImage::new([image::Frame::new(rgba)])))
 }
 
+/// Decodes bounded album art from memory through the existing image decoder.
+pub(crate) fn decode_cover_art(bytes: &[u8], max_dim: u32) -> Option<Arc<RenderImage>> {
+    if bytes.is_empty() || bytes.len() > 16 << 20 {
+        return None;
+    }
+    let format = image::guess_format(bytes).ok()?;
+    if !matches!(
+        format,
+        image::ImageFormat::Png
+            | image::ImageFormat::Jpeg
+            | image::ImageFormat::WebP
+            | image::ImageFormat::Gif
+            | image::ImageFormat::Tiff
+            | image::ImageFormat::Bmp
+    ) {
+        return None;
+    }
+    let (decoded, orientation) = decode_image_bytes(bytes, format, 8_192, 64 << 20, |_| true)?;
+    let mut cover = decoded.thumbnail(max_dim.clamp(1, 2_048), max_dim.clamp(1, 2_048));
+    cover.apply_orientation(orientation);
+    let mut bgra = cover.into_rgba8();
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new([image::Frame::new(bgra)])))
+}
+
 #[derive(Default)]
 pub(crate) struct WebpMetadata {
     pub(crate) exif: std::ops::Range<usize>,

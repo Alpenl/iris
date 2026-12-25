@@ -100,6 +100,13 @@ crates/
 - 视频工作线程负责解码和有界队列。取任务和交付结果在同一把锁内核对请求代次，解码在锁外。换片只使悬停请求失效，保留目录封面工作。隐私切换或清空历史使两类请求都失效，并允许同一地址立即重新请求。过期的成功、失败和延迟批次都不能改变新请求的结果。
 - `VideoPreviewUiState`、`ThumbCache` 和 `InlineSvgCache` 均构建在共享的泛型 LRU 图像缓存 `BoundedImageCache<K, V>`（`ui/state.rs`）之上，分别持有视频预览、照片缩略图和插件 SVG（GPUI 0.3.0 `SvgRenderer::render_parsed` 已原生输出 BGRA，宿主不再手工交换 RGBA→BGRA 通道）。`IrisWindow` 经 `LiveImageSet` 按图像 ID 对上次和本次使用的缓存取差集，在渲染时直接调用 `Window::drop_image`（GPUI 0.3.0 `WindowImageAtlasCache` 已原生延迟驱逐至前后端帧均不再引用为止）。同一图像还用于最近预览、封面或相片列表时继续保留。插件重载后，迟到的旧回调不能移除同键的新请求。缓存项数、图集纹理和进程物理内存是三种不同的测量。
 
+### 本地音频展示资料与歌词
+
+- **解析在无头核心。** `iris-core/src/audio_source.rs` 用只读的 `lofty` 读取标签、源文件技术属性和内嵌资源，按「同目录同主名图片 → 内嵌 front cover → 目录 `cover`/`folder`/`front`」确定封面，按「同目录同名 `.lrc` → 内嵌同步歌词 → 内嵌非同步歌词」确定自动歌词；用户明确选择的本地 LRC 由独立的 `read_selected_lyrics` 返回并标记为 `UserSelected`。封面字节、图片尺寸、解码分配量、歌词字节数、行数和行长都有上限，损坏候选不会阻止检查下一来源。`iris-core/src/lyrics.rs` 是纯逻辑的 LRC 解码与时间轴选择（BOM/UTF-8/UTF-16 与严格 GB18030、Big5 回退，`[mm:ss]`、百分秒、毫秒、多时间标签、`[offset:]`、同时间戳译文分组、倒序行忽略），不依赖 GPUI。位深只来自无损源文件，有损格式不显示解码位深；Vorbis/Speex 只暴露标称码率所以不显示码率；MP3 仅在检测到 Xing/Info 头时给出平均码率，绝不使用「文件大小 ÷ 时长」代替音频流平均码率。
+- **应用层拥有当前曲目的资料身份。** `iris-app/src/playback/audio_presentation.rs` 以 `(本地音频路径, load_generation)` 为身份，单调票据使切歌、停止、加载失败、重新加载和隐私切换后到达的旧结果、旧错误都失效；同一曲目在一次加载内只发起一次读取，界面刷新不会重读文件。`PlaybackView` 只向界面开放与当前身份匹配的已校验字段、读取中/失败状态和修订号，`audio_source_facts()` 在隐私模式下返回 `None`。它们不是播放状态机的一部分，也不进入播放历史。
+- **界面拥有绘制状态。** `iris/src/ui/audio_page.rs` 保存封面纹理并绘制所有窗口尺寸共用的居中单栏页面（封面 + 歌名/歌手/专辑 + 单行当前歌词，无封面时显示默认音乐占位图），宽度与可用高度只决定封面大小，不切换布局；当前歌词由 `iris-core::lyrics::current_lyric_line` 从播放位置直接算出，界面不保存高亮、滚动位置或计时器，纯文本歌词显示“无同步歌词”而不伪造时间轴。`audio_info.rs` 让底栏紧凑参数和既有媒体信息面板使用同一份格式化函数。封面在每个资料修订号只解码一次（`platform::decode_cover_art` 复用现有图片解码并缩到有界尺寸），纹理纳入 `PresentedImages` 的共享图集生命周期并在换曲、隐私切换和关窗时释放；隐私模式不显示也不保留封面与歌词，退出后从仍在的源重新生成。界面不在渲染路径读文件或查询 mpv，进度刷新复用播放器事件已有的重绘通知。
+- **悬浮底栏的占位不随悬停变化。** `iris/src/ui/viewport.rs` 的 `media_card_bottom_clearance` 只由 `ShellPresentation.dock == DockState::Overlay` 决定是否预留底栏高度（加外边距与间隙），悬停揭示状态不是输入：底栏在鼠标移入底部热区时才显示，若占位跟着揭示状态切换，卡片会在指针下重排并把按钮（如“选择本地歌词”）顶走。停靠底栏由 flex 占高，不预留。
+
 ### 播放器加载、切换与挂载状态机
 
 `PlayerMachine` 在入口丢弃带有过期 `playlist_entry_id` 的事件。打开本地照片时，`FILE_LOADED` 可以早于首帧解码。此时同步查询轨道、尺寸和信息面板统计会让界面等候 mpv。状态机等到当前条目的第一次 `PLAYBACK_RESTART` 才交付 `SessionEvent::Loaded`，并忽略此前的输出重配通知。同尺寸切换也会各自就绪，后续重配照常生效。视频、音频和远程媒体沿用 `FILE_LOADED`。
@@ -357,6 +364,8 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 | `iris-base`（本仓库） | 并发与网络底座 | `rt` 并发原语 + `net` 网络协议，仅依赖网络/TLS/同步基础库，零领域依赖。|
 | `iris-plugin-host`（本仓库） | Wasm 插件宿主 | 依赖 `wasmtime`（仅开 `pulley` 字节码解释器）、`iris-core` 与 `iris-api`，不依赖 GPUI、`iris-app` 或 `iris-mpv`，零 `Session` 引用。|
 | `iris-app`（本仓库） | 无头应用编排层 | 依赖 `iris-base`、`iris-core`、`iris-plugin-host` 门面与 `iris-api`，直接依赖禁止 `iris-mpv` 且全目标传递依赖零 `gpui` / `gpui-macros` / `gpui_*`。|
+| `lofty = "0.26"`（`default-features = false`） | 本地音频标签与源属性只读解析 | MIT / Apache-2.0；不启用写入能力，FLAC、WAV、AIFF、MP3、MP4/M4A、OGG Vorbis、Opus、AAC、APE、WavPack、DSF/DFF 等由库自身识别；Iris 只在 `iris-core::audio_source` 暴露读取结果，不把库的标签模型带到应用层。|
+| `encoding_rs = "0.8"` | LRC 旧编码严格回退解码 | Apache-2.0 / MIT；仅在无 BOM 且非 UTF-8 时按 GB18030、Big5 顺序严格解码，出现替换字符即视为读取失败。|
 | `windows = "0.61"` / `windows-sys = "0.61"` | Windows 原生绑定 | Iris 自身 Win32/COM 绑定统一使用 `0.61`（与 `gpui_platform_windows 0.3.0` 内部的 `windows 0.62` 共存，`deny.toml` 已允许 `multiple-versions`）。|
 | `objc 0.2`、`cocoa =0.26.0`、`block 0.1.6` | macOS 原生调用 | GPUI 0.3.0 已迁至 `objc2`/`block2`；Iris 仅余非 GPUI 的媒体/系统桥接暂留旧绑定，待 GPUI 0.3.0 双端验收后再独立迁至 `objc2`/`block2`。|
 | `futures` | 通道 | 用 GPUI 自带执行器（`gpui_scheduler`）；升级至 GPUI 0.3.0 后 `Cargo.lock` 已彻底零 `tokio`、零 `bindgen`（`deny.toml` 全图禁用 `bindgen`）、零 `gpui_media` 与零 `proc-macro-error2`。|

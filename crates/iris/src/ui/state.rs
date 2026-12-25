@@ -2027,6 +2027,7 @@ impl LiveImageSet for VideoPreviewUiState {
 #[derive(Default)]
 pub(super) struct PresentedImages {
     ticks: (u64, u64, u64),
+    extra_tick: Option<u64>,
     images: HashMap<gpui::ImageId, Arc<RenderImage>>,
 }
 
@@ -2036,21 +2037,46 @@ impl PresentedImages {
         self.images.len()
     }
 
+    #[cfg(test)]
     pub(super) fn take_retired<S: LiveImageSet>(
         &mut self,
         video: &VideoPreviewUiState,
         photos: &ThumbCache,
         svgs: &S,
     ) -> Vec<Arc<RenderImage>> {
+        self.take_retired_inner(video, photos, svgs, None)
+    }
+
+    /// Same as [`Self::take_retired`], plus an additional window-local image set
+    /// (for example the audio page cover) that shares the atlas cache.
+    pub(super) fn take_retired_with_extra<S: LiveImageSet>(
+        &mut self,
+        video: &VideoPreviewUiState,
+        photos: &ThumbCache,
+        svgs: &S,
+        extra: &dyn LiveImageSet,
+    ) -> Vec<Arc<RenderImage>> {
+        self.take_retired_inner(video, photos, svgs, Some(extra))
+    }
+
+    fn take_retired_inner<S: LiveImageSet>(
+        &mut self,
+        video: &VideoPreviewUiState,
+        photos: &ThumbCache,
+        svgs: &S,
+        extra: Option<&dyn LiveImageSet>,
+    ) -> Vec<Arc<RenderImage>> {
         let ticks = (
             video.live_image_revision(),
             photos.live_image_revision(),
             svgs.live_image_revision(),
         );
-        if self.ticks == ticks {
+        let extra_tick = extra.map(LiveImageSet::live_image_revision);
+        if self.ticks == ticks && self.extra_tick == extra_tick {
             return Vec::new();
         }
         self.ticks = ticks;
+        self.extra_tick = extra_tick;
         let mut next = HashMap::with_capacity(self.images.len());
         let mut record = |image: &Arc<RenderImage>| {
             next.entry(image.id).or_insert_with(|| {
@@ -2062,6 +2088,9 @@ impl PresentedImages {
         video.for_each_live_image(&mut record);
         photos.for_each_live_image(&mut record);
         svgs.for_each_live_image(&mut record);
+        if let Some(extra) = extra {
+            extra.for_each_live_image(&mut record);
+        }
         std::mem::replace(&mut self.images, next)
             .into_values()
             .collect()

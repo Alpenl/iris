@@ -664,7 +664,8 @@ fn photo_slideshow_holds_through_decode_but_can_pass_a_failed_photo() {
     assert!(slides.toggle());
     let empty_revs = std::collections::BTreeMap::new();
     let mut tick = |session: &FakeSession| {
-        let view = super::PlaybackView::new(session, UiLocale::En, false, &empty_revs);
+        let audio = super::audio_presentation::AudioPresentationState::default();
+        let view = super::PlaybackView::new(session, UiLocale::En, false, &empty_revs, 0, &audio);
         slides.on_tick(
             slides.generation(),
             SlideshowContext {
@@ -4365,4 +4366,55 @@ fn concurrent_conflicts_are_isolated_and_superseded_callbacks_are_inert() {
         assert_eq!(ctrl.ownership().preferred_owner(key), Some(&b));
         assert_eq!(ctrl.pending_automation_id(key), None);
     }
+}
+
+#[test]
+fn audio_presentation_is_privacy_and_track_fenced() {
+    use iris_core::audio_source::AudioSourceFacts;
+    use iris_core::lyrics::{AudioLyrics, LyricsContent, LyricsSource};
+
+    let mut session = FakeSession {
+        kind: Some(Kind::Audio),
+        local_path: Some(PathBuf::from("first.flac")),
+        ..Default::default()
+    };
+    session.loaded = true;
+    let mut ctrl = PlaybackOrchestrator::new(session, Instant::now());
+    let first = ctrl.request_audio_presentation().unwrap();
+    assert!(ctrl.request_audio_presentation().is_none());
+    let mut facts = AudioSourceFacts::default();
+    facts.presentation.title = Some("First".into());
+    assert!(ctrl.complete_audio_presentation(first.ticket, Ok(facts)));
+    assert_eq!(
+        ctrl.view()
+            .audio_source_facts()
+            .and_then(|facts| facts.presentation.title.as_deref()),
+        Some("First")
+    );
+
+    let selected = ctrl
+        .request_selected_audio_lyrics(PathBuf::from("chosen.lrc"))
+        .unwrap();
+    let lyrics = AudioLyrics {
+        source: LyricsSource::UserSelected(PathBuf::from("chosen.lrc")),
+        content: LyricsContent::Plain(vec!["chosen".into()]),
+    };
+    assert!(ctrl.complete_selected_audio_lyrics(selected.ticket, Ok(lyrics)));
+    assert!(matches!(
+        ctrl.view().audio_source_facts().map(|facts| &facts.lyrics),
+        Some(iris_core::audio_source::AudioLyricsState::Ready(_))
+    ));
+
+    ctrl.session_mut().local_path = Some(PathBuf::from("second.flac"));
+    let second = ctrl.request_audio_presentation().unwrap();
+    assert!(!ctrl.complete_audio_presentation(first.ticket, Ok(AudioSourceFacts::default())));
+    assert!(ctrl.view().audio_source_facts().is_none());
+
+    ctrl.set_privacy_mode(true);
+    assert!(ctrl.view().audio_source_facts().is_none());
+    assert!(ctrl.request_audio_presentation().is_none());
+    assert!(!ctrl.complete_audio_presentation(second.ticket, Ok(AudioSourceFacts::default())));
+    ctrl.set_privacy_mode(false);
+    let fresh = ctrl.request_audio_presentation().unwrap();
+    assert_ne!(fresh.ticket, second.ticket);
 }

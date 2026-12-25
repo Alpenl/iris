@@ -438,7 +438,8 @@ fn build_media_info_rows(
 fn collect_info_panel_data(m: &WindowShell, loc: UiLocale) -> InfoPanelData {
     let cached = m.playback().cached_stats();
     let stats = cached.cloned().unwrap_or_default();
-    let kind = m.playback_view().kind();
+    let view = m.playback_view();
+    let kind = view.kind();
     let is_photo = kind == Some(Kind::Photo);
     let mut exif_rows = Vec::new();
     let video_hdr = kind == Some(Kind::Video) && stats.is_video_hdr();
@@ -449,8 +450,37 @@ fn collect_info_panel_data(m: &WindowShell, loc: UiLocale) -> InfoPanelData {
         .or(stats.resolution.filter(|&(w, h)| w > 0 && h > 0))
         .unwrap_or_else(|| m.playback_view().display_size());
     let chapters = m.playback_view().state().chapters.len();
-    let is_local = m.playback_view().current().is_some();
-    let mut rows = build_media_info_rows(&stats, kind, (w, h), chapters, is_local, loc);
+    let is_local = view.current().is_some();
+    let audio_facts = view.audio_source_facts();
+    let local_audio = kind == Some(Kind::Audio) && is_local;
+    let audio_loading = view.audio_source_loading();
+    let audio_failed = view.audio_source_failed();
+    let audio_file_name = (!stats.file_name.is_empty())
+        .then_some(stats.file_name.as_str())
+        .or_else(|| {
+            view.current()
+                .and_then(|path| path.file_name())
+                .and_then(|name| name.to_str())
+        });
+    let mut rows = if let Some(facts) = audio_facts {
+        super::audio_info::audio_source_info_rows(loc, facts, audio_file_name)
+    } else if local_audio {
+        let status = if audio_failed {
+            loc.pick("无法读取源文件信息", "Could not read source file details")
+        } else if audio_loading {
+            loc.pick("正在读取源文件信息…", "Reading source file details…")
+        } else {
+            loc.pick("正在准备源文件信息…", "Preparing source file details…")
+        };
+        let mut rows = Vec::new();
+        if let Some(name) = audio_file_name {
+            rows.push((loc.pick("文件", "File"), name.to_owned()));
+        }
+        rows.push((loc.pick("源文件信息", "Source File"), status.into()));
+        rows
+    } else {
+        build_media_info_rows(&stats, kind, (w, h), chapters, is_local, loc)
+    };
 
     if is_photo {
         if reduced_photo_preview(
@@ -487,7 +517,7 @@ fn collect_info_panel_data(m: &WindowShell, loc: UiLocale) -> InfoPanelData {
         exif_rows,
         is_photo,
         video_hdr,
-        has_cached: cached.is_some(),
+        has_cached: cached.is_some() || audio_facts.is_some(),
     }
 }
 

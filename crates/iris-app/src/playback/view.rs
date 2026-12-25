@@ -15,6 +15,7 @@ use iris_core::media_uri::MediaUri;
 use iris_core::player::{Chapter, PlaybackState, Session, Track, TrackKind};
 
 use super::SessionPort;
+use super::audio_presentation::{AudioPresentationKey, AudioPresentationState};
 
 /// Readable text-based subtitle track snapshot paired with its monotonic per-track
 /// `content_revision` bumped on media load or subtitle track update.
@@ -30,6 +31,8 @@ pub struct PlaybackView<'a, S = Session> {
     locale: UiLocale,
     privacy_mode: bool,
     subtitle_revisions: &'a BTreeMap<i64, u64>,
+    load_generation: u64,
+    audio_presentation: &'a AudioPresentationState,
 }
 
 impl PlaybackView<'_> {
@@ -65,12 +68,16 @@ impl<'a, S: SessionPort> PlaybackView<'a, S> {
         locale: UiLocale,
         privacy_mode: bool,
         subtitle_revisions: &'a BTreeMap<i64, u64>,
+        load_generation: u64,
+        audio_presentation: &'a AudioPresentationState,
     ) -> Self {
         Self {
             session,
             locale,
             privacy_mode,
             subtitle_revisions,
+            load_generation,
+            audio_presentation,
         }
     }
 
@@ -137,6 +144,44 @@ impl<'a, S: SessionPort> PlaybackView<'a, S> {
                 .has_scoped_stream()
                 .then(|| crate::i18n::default_plugin_media_title(self.locale))
         })
+    }
+
+    pub fn audio_source_facts(&self) -> Option<&'a iris_core::audio_source::AudioSourceFacts> {
+        if self.privacy_mode {
+            return None;
+        }
+        let key = self.audio_presentation_key()?;
+        self.audio_presentation.facts_for(&key)
+    }
+
+    pub fn audio_source_loading(&self) -> bool {
+        self.audio_presentation_key()
+            .is_some_and(|key| self.audio_presentation.is_loading_for(&key))
+    }
+
+    pub fn audio_source_failed(&self) -> bool {
+        self.audio_presentation_key()
+            .is_some_and(|key| self.audio_presentation.has_failed_for(&key))
+    }
+
+    pub fn audio_source_revision(&self) -> Option<u64> {
+        let key = self.audio_presentation_key()?;
+        self.audio_presentation.revision_for(&key)
+    }
+
+    /// Load generation of the local audio track that owns the display facts.
+    pub fn audio_source_generation(&self) -> Option<u64> {
+        self.audio_presentation_key().map(|key| key.generation)
+    }
+
+    fn audio_presentation_key(&self) -> Option<AudioPresentationKey> {
+        (self.kind() == Some(Kind::Audio) && self.is_loaded() && !self.is_failed())
+            .then(|| self.current())
+            .flatten()
+            .map(|path| AudioPresentationKey {
+                path: path.to_owned(),
+                generation: self.load_generation,
+            })
     }
 
     pub fn may_share_current_identity(&self) -> bool {

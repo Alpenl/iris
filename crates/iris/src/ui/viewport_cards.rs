@@ -12,7 +12,6 @@ use iris_core::catalog::SidebarMode;
 use iris_core::library::{self, Kind};
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
-use iris_core::player::format_time;
 use iris_core::store::Annotations;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -28,7 +27,6 @@ use crate::assets::Icon;
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 use std::path::{Path, PathBuf};
 
-const AUDIO_CARD_W: f32 = 400.;
 const AUDIO_SUB_BOTTOM_GAP: f32 = 24.;
 const AUDIO_SUB_EDGE_PAD: f32 = 16.;
 const MEDIA_ERROR_CARD_W: f32 = 420.;
@@ -71,47 +69,15 @@ fn audio_subtitle_tracks_the_available_height() {
 }
 
 pub(super) fn render_audio_card(
+    model: &Entity<WindowShell>,
+    window: &Window,
     m: &WindowShell,
     bottom_clearance: f32,
     t: ThemeTokens,
     cx: &App,
 ) -> impl IntoElement + use<> {
-    let loc = m.ui_locale();
-    let mono_font = ThemeFonts::of(cx).mono;
     let session = m.playback_view();
     let st = session.state();
-    let name = session
-        .current()
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .or_else(|| session.current_title().map(str::to_string))
-        .unwrap_or_else(|| loc.pick("音频", "Audio").into());
-    let status = if st.is_live {
-        format!(
-            "● LIVE · {}",
-            if st.paused {
-                loc.pick("已暂停", "Paused")
-            } else {
-                loc.pick("直播中", "Live")
-            }
-        )
-    } else {
-        let dur = if st.duration > 0. {
-            format_time(st.duration)
-        } else {
-            "--:--".into()
-        };
-        format!(
-            "{} / {} · {}",
-            format_time(st.time_pos),
-            dur,
-            if st.paused {
-                loc.pick("已暂停", "Paused")
-            } else {
-                loc.pick("播放中", "Playing")
-            }
-        )
-    };
     let sub_text = st
         .subs_visible
         .then(|| {
@@ -130,55 +96,13 @@ pub(super) fn render_audio_card(
         .inset_0()
         .when(bottom_clearance > 0., |d| d.pb(px(bottom_clearance)))
         .bg(t.window_bg)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .w(px(AUDIO_CARD_W))
-                .max_w(gpui::relative(0.88))
-                .p(px(CARD_PAD))
-                .rounded(t.radius_lg)
-                .bg(t.panel)
-                .border_1()
-                .border_color(t.line)
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(SPACE_MD))
-                .child(
-                    div()
-                        .size(px((48. * t.ui_scale).round()))
-                        .rounded(t.radius_md)
-                        .bg(t.window_bg)
-                        .border_1()
-                        .border_color(t.line_strong)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon_px(
-                            Icon::Music,
-                            px((22. * t.ui_scale).round()),
-                            t.accent,
-                        )),
-                )
-                .child(
-                    hstack(0.).w_full().child(
-                        ellipsis_text(name)
-                            .flex_1()
-                            .text_center()
-                            .text_size(t.text_lg)
-                            .text_color(t.text),
-                    ),
-                )
-                .child(
-                    div()
-                        .font_family(mono_font)
-                        .text_size(t.text_md)
-                        .text_color(if st.is_live { t.accent } else { t.text_dim })
-                        .child(status),
-                ),
-        )
+        .child(super::audio_page::render_audio_page(
+            model,
+            window,
+            bottom_clearance,
+            t,
+            cx,
+        ))
         .when_some(sub_text, |d, cue| {
             let (above, below) = audio_subtitle_spacing(m.settings().sub_pos);
             d.child(

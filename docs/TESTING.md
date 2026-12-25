@@ -154,6 +154,39 @@ python3 -B scripts/release/verify_upgrade.py replay --repo Alpenl/iris \
 | `scripts/make-photo-test-media.sh` | `test-media/photo/` 下的照片边界素材：EXIF 方向 1/3/6/8 的 JPEG 和方向 6 的 HEIC；48 MP 分块 HEIC；无标签 / sRGB / P3 / Adobe RGB 的纯色块；20000×3000、4000×40000、12000×12000 的巨图；JPEG 和 HEIC 各 20 张约 48 MP 的翻页图（每张宽度不同，用来识别是哪一张）| ffmpeg、exiftool、sips、swift（Command Line Tools）|
 | `scripts/make-webp-test-media.py` | `test-media/photo/icc/` 下 sRGB / P3 / Adobe RGB 的无损 WebP 色块（加 `--all-formats` 同时生成 PNG/JPEG 对照色块；自动查找同目录 `p3.icc`/`adobergb.icc` 或 macOS ColorSync 配置文件）| Pillow（带 WebP）|
 
+## 本地音频展示资料、封面与歌词（一期）
+
+`crates/iris-core/tests/fixtures/audio/` 是随仓库提交的小型合成样本，全部由 `scripts/make-audio-fixtures.py` 用 FFmpeg 生成 0.25 秒 440 Hz 正弦波或 64×64 纯色方块，不含第三方媒体：
+
+- `tone16.flac`、`tone24.flac`（16/24 bit）、`tone.wav`、`id3v23-utf16.mp3`、`id3v24.mp3`（UTF-16 中文标签）、`tone.m4a`、`tone.ogg`、`tone.opus`。
+- `embedded-cover.flac`、`embedded-cover.m4a`、`cover.png`、`cover.jpg`（同目录优先、内嵌 front cover、目录级封面与损坏候选回退在临时目录中组合测试）。
+- `embedded-synced-lyrics.flac`、`embedded-unsync-lyrics.m4a`、`embedded-unsync-lyrics.mp3`（内嵌同步/非同步歌词）；纯文本 LRC、BOM/UTF-16/GB18030/Big5、多时间标签、`[offset:]`、同时间戳译文分组、乱序行、超限输入在 `lyrics.rs` 的内存单测中覆盖；当前单行选择（暂停位置、向前/向后跳转、同时间戳只取第一行、纯文本与空组返回 `None`）也由 `lyrics::tests` 的纯函数用例覆盖。
+
+本机 Windows（2026-12-24 建立，2026-12-25 单行歌词收口后复跑，v0.0.61 基线）实际运行并通过：
+
+```powershell
+$env:PATH = (Join-Path (Get-Location) 'target\deps\mpv') + ';' + $env:PATH
+cargo test -p iris-core audio_source::tests
+cargo test -p iris-core lyrics::tests
+cargo test -p iris-app audio_presentation
+cargo test -p iris audio_page::tests
+cargo test -p iris audio_info::tests
+cargo check -p iris
+```
+
+覆盖的来源优先级、源位深/码率含义、损坏候选、内嵌歌词优先级、当前曲目身份栅栏（迟到结果、切歌、隐私切换、失败重试）、当前单行选择与封面每个修订号只解码一次都在上述自动化中。页面只有一套居中单栏（封面、曲目资料、单行当前歌词、无封面默认占位图），不再有宽窄切换或整页歌词列表。同一整合树（2026-12-25）还通过了 `cargo test --locked --workspace`（全部通过，无失败；原有 `#[ignore]` 用例保持默认跳过）、`cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings` 与 `cargo fmt --all -- --check`。本机没有 Python 解释器，`scripts/check-project.py` 与 Python 单测套件由 CI 复核；模块环检查已人工核对无新增 UI 子模块环。真实窗口中的封面等比缩放与默认占位图、宽/窄窗口布局一致、单行截断、隐私模式、选择本地歌词、界面缩放与中英文长文本排版，以及 macOS 平台尚未在本机实机点验。
+
+## 音频播放页二期（自动隐藏底栏点击）
+
+自动隐藏底栏的占位由 `crates/iris/src/ui/viewport.rs` 的 `media_card_bottom_clearance` 只按 `ShellPresentation.dock == DockState::Overlay` 决定，悬停揭示不再是输入；鼠标移到底部热区、底栏弹出时卡片不再重排，「选择本地歌词」可点。停靠底栏由 flex 占高、不预留；`render_media_error_card` 共用同一 clearance。
+
+`crates/iris/src/ui/chrome/shell.rs` 的 `media_card_reserves_an_overlay_dock_from_presentation_not_hover_reveal` 覆盖：Auto 悬浮与 Floating 胶囊预留底栏占位（含 margin），Always→Docked、无媒体、workbench 压制为 0。
+
+本机 Windows（2026-12-25，v0.0.61 基线，工作树未提交）实际运行并通过：`cargo fmt --all -- --check`、`cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings`、`cargo test --locked --workspace`（全部通过，原有 `#[ignore]` 保持跳过）、`cargo test -p iris --bin iris media_card_reserves_an_overlay_dock`（1 passed）。本机无 Python，`scripts/check-project.py` 与 Python 单测由 CI 复核。
+
+- **未验证（需实窗手测）**：自动隐藏底栏（默认悬浮底栏）下打开 `bare.wav`，鼠标慢慢移向「选择本地歌词」并点击——底栏弹出时按钮不被顶走，能打开对话框并选 `notes.lrc`；以及 macOS 实机。
+- 底栏实时波形曾按路线 A 实现并通过自动化，随后用户决定取消；相关代码（`waveform.rs`、`workbench_view/media.rs` 的宿主需求、`rows.rs` 的 Spacer 替换、`playback_ops.rs` 的门禁放宽）与测试已全部移除（2026-12-25）。
+
 ## 照片实测脚本
 
 ### 分开验证状态与画面

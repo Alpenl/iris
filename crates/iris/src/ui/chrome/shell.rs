@@ -845,4 +845,45 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn media_card_reserves_an_overlay_dock_from_presentation_not_hover_reveal() {
+        let dock_h = 58.0;
+        let reserve = crate::ui::viewport::media_card_bottom_clearance;
+
+        // Auto-hiding standard dock: the overlay appears only when the pointer
+        // enters the bottom hot zone, yet the card reserves its footprint the
+        // whole time so revealing it cannot move page controls under the cursor.
+        let mut auto_cfg = EffectiveShellConfig::preset(WindowFrame::Standard, DockStyle::Standard);
+        auto_cfg.timeline_visibility = TimelineVisibility::Auto;
+        let overlay = resolve_shell_presentation(auto_cfg, false, true, false, false);
+        assert_eq!(overlay.dock, DockState::Overlay);
+        assert_eq!(
+            reserve(overlay, dock_h),
+            dock_h + overlay.floating_dock.margin_bottom + 8.
+        );
+
+        // Floating capsules keep their bottom margin in the reserve as well.
+        let floating = EffectiveShellConfig::preset(WindowFrame::Frameless, DockStyle::Floating);
+        let capsule = resolve_shell_presentation(floating, false, true, false, false);
+        assert_eq!(capsule.dock, DockState::Overlay);
+        assert_eq!(
+            reserve(capsule, dock_h),
+            dock_h + capsule.floating_dock.margin_bottom + 8.
+        );
+
+        // Flow-docked bars own real layout height below `#video`; hidden docks
+        // own none. Neither may take space away from the media card.
+        let mut always_cfg = auto_cfg;
+        always_cfg.timeline_visibility = TimelineVisibility::Always;
+        let docked = resolve_shell_presentation(always_cfg, false, true, false, false);
+        assert_eq!(docked.dock, DockState::Docked);
+        assert_eq!(reserve(docked, dock_h), 0.);
+        let hidden = resolve_shell_presentation(always_cfg, false, false, false, false);
+        assert_eq!(hidden.dock, DockState::Hidden);
+        assert_eq!(reserve(hidden, dock_h), 0.);
+        let suppressed = resolve_shell_presentation(auto_cfg, false, true, false, true);
+        assert_eq!(suppressed.dock, DockState::Hidden);
+        assert_eq!(reserve(suppressed, dock_h), 0.);
+    }
 }

@@ -17,6 +17,9 @@ use iris_core::player::{
 };
 use iris_core::settings::{HoldSpeedBoostRate, MAX_SPEED, MIN_SPEED};
 
+use super::audio_presentation::{
+    AudioPresentationKey, AudioPresentationRequest, AudioPresentationState, SelectedLyricsRequest,
+};
 use super::ports::{NowPlayingSnapshot, SessionPort};
 use super::shutdown::VideoAttachSlot;
 use super::speed_boost::{SpeedBoostTrigger, TemporarySpeedBoost};
@@ -450,6 +453,7 @@ pub struct PlaybackOrchestrator<S = Session> {
     pub(super) eof_advance_guard: EofAdvanceGuard,
     pub(super) folder_playback: Option<super::folder_skip::FolderPlayback>,
     pub(super) privacy_mode: bool,
+    pub(super) audio_presentation: AudioPresentationState,
     pub(super) subtitle_track_revisions: BTreeMap<i64, u64>,
     pub(super) subtitle_revision_seq: u64,
     pub(super) ownership: SessionOwnership,
@@ -511,6 +515,7 @@ impl<S> PlaybackOrchestrator<S> {
             eof_advance_guard: EofAdvanceGuard::default(),
             folder_playback: None,
             privacy_mode: false,
+            audio_presentation: AudioPresentationState::default(),
             subtitle_track_revisions: BTreeMap::new(),
             subtitle_revision_seq: 1,
             ownership: SessionOwnership::new(),
@@ -532,7 +537,10 @@ impl<S> PlaybackOrchestrator<S> {
     }
 
     pub fn set_privacy_mode(&mut self, enabled: bool) {
-        self.privacy_mode = enabled;
+        if self.privacy_mode != enabled {
+            self.privacy_mode = enabled;
+            self.audio_presentation.invalidate();
+        }
     }
 
     pub const fn privacy_mode(&self) -> bool {
@@ -695,6 +703,74 @@ impl<S> PlaybackOrchestrator<S> {
 
     pub fn cached_stats(&self) -> Option<&MediaStats> {
         self.cached_stats.as_ref()
+    }
+
+    pub fn request_audio_presentation(&mut self) -> Option<AudioPresentationRequest>
+    where
+        S: SessionPort,
+    {
+        if self.privacy_mode {
+            self.audio_presentation.invalidate();
+            return None;
+        }
+        let key = self.current_audio_presentation_key();
+        self.audio_presentation.request(key)
+    }
+
+    pub fn retry_audio_presentation(&mut self) -> Option<AudioPresentationRequest>
+    where
+        S: SessionPort,
+    {
+        if self.privacy_mode {
+            self.audio_presentation.invalidate();
+            return None;
+        }
+        let key = self.current_audio_presentation_key();
+        self.audio_presentation.retry(key)
+    }
+
+    pub fn complete_audio_presentation(
+        &mut self,
+        ticket: u64,
+        result: Result<iris_core::audio_source::AudioSourceFacts, String>,
+    ) -> bool {
+        self.audio_presentation.complete(ticket, result)
+    }
+
+    pub fn request_selected_audio_lyrics(
+        &mut self,
+        path: std::path::PathBuf,
+    ) -> Option<SelectedLyricsRequest>
+    where
+        S: SessionPort,
+    {
+        let key = self.current_audio_presentation_key()?;
+        self.audio_presentation
+            .begin_selected_lyrics(Some(key), path)
+    }
+
+    pub fn complete_selected_audio_lyrics(
+        &mut self,
+        ticket: u64,
+        result: Result<iris_core::lyrics::AudioLyrics, String>,
+    ) -> bool {
+        self.audio_presentation
+            .complete_selected_lyrics(ticket, result)
+    }
+
+    fn current_audio_presentation_key(&self) -> Option<AudioPresentationKey>
+    where
+        S: SessionPort,
+    {
+        (self.session.kind() == Some(Kind::Audio)
+            && self.session.is_loaded()
+            && !self.session.is_failed())
+        .then(|| self.session.current())
+        .flatten()
+        .map(|path| AudioPresentationKey {
+            path: path.to_owned(),
+            generation: self.load.generation,
+        })
     }
 
     pub const fn playback_claim_state(&self) -> PlaybackClaimState {
@@ -884,6 +960,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             self.locale,
             privacy_mode,
             &self.subtitle_track_revisions,
+            self.load.generation,
+            &self.audio_presentation,
         )
     }
 

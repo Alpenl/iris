@@ -15,7 +15,7 @@ use iris_core::input::{self, InputContext, PointerCommand, PointerInput};
 use iris_core::library::Kind;
 use iris_core::settings::Side;
 
-use super::chrome::FloatingDockGeometry;
+use super::chrome::{DockState, FloatingDockGeometry, ShellPresentation};
 use super::context_menu::ContextTarget;
 use super::kit::ellipsis_text;
 use super::views::model_listener;
@@ -929,6 +929,20 @@ fn floating_dock_bar(geom: FloatingDockGeometry, dock_h: f32, dock: impl IntoEle
         .child(inner)
 }
 
+/// Space the media card keeps clear of the bottom dock.
+///
+/// An overlay dock paints on top of the media surface, so the card reserves its
+/// footprint whenever the shell presents one. The transient revealed state is
+/// deliberately not an input: letting the footprint follow hover reflows the
+/// page while the dock appears and moves its controls out from under the cursor.
+pub(in crate::ui) fn media_card_bottom_clearance(pres: ShellPresentation, dock_h: f32) -> f32 {
+    if pres.dock == DockState::Overlay {
+        dock_h + pres.floating_dock.margin_bottom + 8.
+    } else {
+        0.
+    }
+}
+
 pub(in crate::ui) fn render_viewport(
     model: &Entity<WindowShell>,
     window: &Window,
@@ -1047,16 +1061,13 @@ pub(in crate::ui) fn render_viewport(
             Some((name, m.playback().media_info()))
         })
         .flatten();
-    let mut card_bottom_clearance = if overlay_dock_kind.is_some() {
-        dock_h + floating_geom.margin_bottom + 8.
-    } else {
-        0.
-    };
+    let mut card_bottom_clearance = media_card_bottom_clearance(pres, dock_h);
     if show_filmstrip {
         card_bottom_clearance += 56.;
     }
-    let audio_card = (kind == Some(Kind::Audio) && !media_failed)
-        .then(|| super::viewport_cards::render_audio_card(m, card_bottom_clearance, t, cx));
+    let audio_card = (kind == Some(Kind::Audio) && !media_failed).then(|| {
+        super::viewport_cards::render_audio_card(model, window, m, card_bottom_clearance, t, cx)
+    });
 
     div()
         .id("video")

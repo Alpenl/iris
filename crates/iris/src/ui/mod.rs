@@ -21,6 +21,8 @@
 mod action_playback;
 mod action_view;
 mod actions;
+mod audio_info;
+mod audio_page;
 mod chrome;
 mod context_menu;
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -176,6 +178,7 @@ pub(in crate::ui) struct WindowShell {
     #[cfg(any(debug_assertions, feature = "devtools"))]
     control_preview: Option<Box<control_preview::Preview>>,
     pub(in crate::ui) app: AppModel,
+    pub(in crate::ui) audio_page: audio_page::AudioPageUiState,
     window_handle: AnyWindowHandle,
     settings_window: Option<AnyWindowHandle>,
     focus: FocusHandle,
@@ -869,6 +872,7 @@ impl WindowShell {
             #[cfg(any(debug_assertions, feature = "devtools"))]
             control_preview: None,
             app,
+            audio_page: audio_page::AudioPageUiState::default(),
             window_handle,
             settings_window: None,
             focus,
@@ -1769,10 +1773,11 @@ impl Render for IrisWindow {
         self.model
             .update(cx, |shell, _| shell.sync_always_on_top_for_playback(window));
         let shell = self.model.read(cx);
-        let retired = self.presented_images.take_retired(
+        let retired = self.presented_images.take_retired_with_extra(
             &shell.video_preview,
             &shell.catalog_ui.thumbs,
             &shell.plugin_ui.inline_svgs,
+            &shell.audio_page,
         );
         #[cfg(any(debug_assertions, feature = "devtools"))]
         if let Some(probe) = &shell.render_probe

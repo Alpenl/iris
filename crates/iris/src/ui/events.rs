@@ -219,6 +219,9 @@ impl WindowShell {
             self.show_media_toast(text, true, cx);
         }
 
+        self.sync_audio_presentation(cx);
+        self.sync_audio_cover(cx);
+
         if should_repaint_playback(
             &changes,
             tick_dirty,
@@ -331,6 +334,8 @@ impl WindowShell {
             WindowManager::defer_claim_active_playback(wid, cx);
         }
         self.sync_now_playing(true, cx);
+        self.sync_audio_presentation(cx);
+        self.sync_audio_cover(cx);
         self.announce_plugin_media_if_loaded(cx);
         cx.defer(move |cx| {
             WindowManager::broadcast_store_sync(wid, cx);
@@ -346,6 +351,81 @@ impl WindowShell {
         }
         self.sync_viewport_effects(cx);
         self.photos.set_reusable(!self.settings().privacy_mode);
+    }
+
+    pub(super) fn sync_audio_presentation(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.app.playback_mut().request_audio_presentation() else {
+            return;
+        };
+        self.start_audio_presentation(request, cx);
+    }
+
+    pub(super) fn retry_audio_presentation(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.app.playback_mut().retry_audio_presentation() else {
+            return;
+        };
+        self.start_audio_presentation(request, cx);
+    }
+
+    fn start_audio_presentation(
+        &mut self,
+        request: iris_app::AudioPresentationRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let work = cx.background_executor().spawn(async move {
+            let result = iris_core::audio_source::read_audio_source(&request.path);
+            (request.ticket, result)
+        });
+        cx.spawn(async move |this, cx| {
+            let (ticket, result) = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .app
+                    .playback_mut()
+                    .complete_audio_presentation(ticket, result)
+                {
+                    this.sync_audio_cover(cx);
+                    this.notify_ui(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn sync_audio_cover(&mut self, cx: &mut Context<Self>) {
+        if self.settings().privacy_mode {
+            self.audio_page.clear_privacy();
+            return;
+        }
+        let current_path = self.playback_view().current().map(ToOwned::to_owned);
+        self.audio_page.note_audio_path(current_path.as_deref());
+        let view = self.playback_view();
+        let revision = view.audio_source_revision();
+        let cover = view
+            .audio_source_facts()
+            .and_then(|facts| facts.cover.as_ref())
+            .map(|cover| std::sync::Arc::clone(&cover.bytes));
+        let Some(request) = self.audio_page.prepare_cover(revision, cover) else {
+            return;
+        };
+        let work = cx.background_executor().spawn(async move {
+            let image = crate::platform::decode_cover_art(&request.bytes, 1_024);
+            (request.revision, request.epoch, image)
+        });
+        cx.spawn(async move |this, cx| {
+            let (revision, epoch, image) = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.settings().privacy_mode
+                    || this.app.playback_view().audio_source_revision() != Some(revision)
+                {
+                    return;
+                }
+                if this.audio_page.finish_cover(revision, epoch, image) {
+                    this.notify_ui(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn sync_photo_load_ui(&mut self, cx: &mut Context<Self>) {

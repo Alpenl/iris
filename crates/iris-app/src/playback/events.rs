@@ -411,6 +411,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Starts a local path or multi-file queue preparation, advancing `load_generation`.
     pub fn begin_local_load(&mut self, pending_path: Option<PathBuf>) -> u64 {
         self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
+        self.audio_presentation.invalidate();
         self.load.generation += 1;
         self.load.pending_path = pending_path;
         self.load.loading_visible = false;
@@ -421,6 +422,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Starts a direct remote HTTP/HTTPS load, immediately marking `loading_visible` true.
     pub fn begin_remote_load(&mut self) -> u64 {
         self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
+        self.audio_presentation.invalidate();
         self.load.generation += 1;
         self.load.failed_photo = None;
         self.load.pending_path = None;
@@ -432,6 +434,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Starts an asynchronous plugin stream resolve, clearing `pending_path` and deferred subtitles.
     pub fn begin_plugin_resolve(&mut self) -> u64 {
         self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
+        self.audio_presentation.invalidate();
         self.load.generation += 1;
         self.load.failed_photo = None;
         self.load.pending_path = None;
@@ -445,6 +448,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     pub fn cancel_in_flight_load(&mut self, had_external_load: bool) -> bool {
         let was_local = self.load.pending_path.take().is_some();
         if was_local || had_external_load {
+            self.audio_presentation.invalidate();
             self.load.generation += 1;
             self.load.loading_visible = false;
             self.pending_subtitles.clear();
@@ -511,6 +515,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// A yielded timed load stays paused so it cannot reclaim playback from a sibling.
     pub fn on_media_open_succeeded(&mut self, photo_default: PhotoDefault) {
         self.reset_transient_media_state();
+        self.audio_presentation.invalidate();
         self.reset_media_ownership();
         self.bump_all_subtitle_track_revisions(true);
         self.load.failed_photo = None;
@@ -534,6 +539,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// subtitle track revisions, and forces a NowPlaying refresh after a failed media open.
     pub fn on_media_open_failed(&mut self, now: Instant) -> Option<Option<NowPlayingSnapshot>> {
         self.clear_playback_claim();
+        self.audio_presentation.invalidate();
         self.reset_transient_media_state();
         self.load.loading_visible = false;
         self.load.pending_photo_actual = false;
@@ -547,6 +553,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// and transient OSD/ramp flags after playback stops.
     pub fn on_media_stopped(&mut self) {
         self.clear_playback_claim();
+        self.audio_presentation.invalidate();
         self.reset_transient_media_state();
         self.reset_media_ownership();
         self.subtitle_track_revisions.clear();

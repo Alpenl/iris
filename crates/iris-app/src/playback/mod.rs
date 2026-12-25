@@ -6,6 +6,7 @@
 //! the explicit two-phase `WindowShutdownCoordinator`.
 
 mod actions;
+mod audio_presentation;
 mod events;
 mod folder_skip;
 mod ports;
@@ -19,6 +20,7 @@ pub use crate::i18n::{
     aspect_label, audio_channels_label, audio_eq_preset_label, deinterlace_label,
     player_action_error_label, track_label, video_eq_profile_label,
 };
+pub use audio_presentation::{AudioPresentationRequest, SelectedLyricsRequest};
 pub use ports::{
     CompletedScreenshot, EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot,
     PlaybackActionOutcome, PlaybackDomainChanges, PlaybackEventReport, PlayerProgress, SessionPort,
