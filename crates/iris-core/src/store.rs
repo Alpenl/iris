@@ -907,8 +907,13 @@ impl Store {
             );
             self.records.write_guard.mark_load_error();
             if self.records.refresh && matches!(op, RecordSync::Save) {
-                self.records.records = records;
-                self.records.rebuild_fast();
+                // Salvage readable rows when there is no history yet. Replacing
+                // an existing snapshot with a partial one would make a paused
+                // sample look like a first play and undo a reset after repair.
+                if self.records.records.is_empty() {
+                    self.records.records = records;
+                    self.records.rebuild_fast();
+                }
                 self.records.refresh = false;
             }
             return Err(io::Error::new(
