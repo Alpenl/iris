@@ -41,6 +41,7 @@ pub fn collection(
         id: id.into(),
         data_key: data_key.into(),
         scope,
+        follow: None,
     }
 }
 

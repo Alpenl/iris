@@ -1094,12 +1094,12 @@ pub(super) fn render_widget_node(
                 move |shell, action, window, cx| origin.activate(shell, action, window, cx),
             )
         }
-        Widget::Collection { id, .. } => {
+        Widget::Collection { id, follow, .. } => {
             let panel = match rctx.surface {
                 WidgetSurface::Panel { mount, width, .. } => Some((*mount, *width)),
                 _ => None,
             };
-            super::collection::render(rctx.model, rctx.pid, panel, &id)
+            super::collection::render(rctx.model, rctx.pid, panel, &id, follow)
         }
         area @ Widget::TextArea { .. } => {
             let window = match rctx.surface {

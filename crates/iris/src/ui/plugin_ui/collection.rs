@@ -23,12 +23,14 @@ pub(super) fn render(
     pid: &str,
     panel: Option<(Id, f32)>,
     id: &str,
+    follow: Option<String>,
 ) -> AnyElement {
     Collection {
         model: model.clone(),
         pid: pid.to_owned(),
         panel,
         id: id.to_owned(),
+        follow,
     }
     .into_any_element()
 }
@@ -40,7 +42,11 @@ struct Collection {
     /// The dock panel and its width. `None` is the sidebar.
     panel: Option<(Id, f32)>,
     id: String,
+    follow: Option<String>,
 }
+
+/// Rows left above the followed one after turning the page.
+const FOLLOW_CONTEXT: usize = 2;
 
 type Identity = (String, WireU64);
 
@@ -49,6 +55,7 @@ struct Scroll {
     keys: Vec<Identity>,
     revision: Option<WireU64>,
     font_size: Option<Pixels>,
+    followed: Option<String>,
     timeout: Option<(Id, Task<()>)>,
 }
 
@@ -60,6 +67,7 @@ impl Default for Scroll {
             keys: Vec::new(),
             revision: None,
             font_size: None,
+            followed: None,
             timeout: None,
         }
     }
@@ -86,6 +94,39 @@ fn restored_offset(old: &[Identity], new: &[Identity], top: ListOffset) -> ListO
 }
 
 impl Scroll {
+    /// Whether a row is on screen, all of it or any of it. The answer comes
+    /// from the last layout, so ask before changing the rows.
+    fn on_screen(&self, key: &str, whole: bool) -> bool {
+        let view = self.list.viewport_bounds();
+        self.keys
+            .iter()
+            .position(|(k, _)| k == key)
+            .and_then(|index| self.list.bounds_for_item(index))
+            .is_some_and(|row| {
+                if whole {
+                    row.top() >= view.top() && row.bottom() <= view.bottom()
+                } else {
+                    row.bottom() > view.top() && row.top() < view.bottom()
+                }
+            })
+    }
+
+    /// Opens a list at the followed row and turns the page when that row leaves
+    /// the view. A reader who scrolled elsewhere is left alone.
+    fn follow(&mut self, key: &str, turn: bool) {
+        // The row may still be on its way.
+        let Some(index) = self.keys.iter().position(|(k, _)| k == key) else {
+            return;
+        };
+        self.followed = Some(key.to_owned());
+        if turn {
+            self.list.scroll_to(ListOffset {
+                item_ix: index.saturating_sub(FOLLOW_CONTEXT),
+                offset_in_item: px(0.),
+            });
+        }
+    }
+
     fn reconcile(&mut self, next: Vec<Identity>) {
         let old = &self.keys;
         let top = self.list.logical_scroll_top();
@@ -120,7 +161,21 @@ impl Scroll {
         self.keys = next;
     }
 
-    fn update(&mut self, view: &CollectionView, font_size: Pixels, cx: &mut gpui::Context<Self>) {
+    fn update(
+        &mut self,
+        view: &CollectionView,
+        follow: Option<&str>,
+        font_size: Pixels,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let follow = follow.filter(|key| self.followed.as_deref() != Some(*key));
+        let turn = follow.is_some_and(|key| {
+            let with_it = self
+                .followed
+                .as_deref()
+                .is_none_or(|last| self.on_screen(last, false));
+            with_it && !self.on_screen(key, true)
+        });
         if self.revision != Some(view.revision) {
             self.reconcile(
                 view.rows()
@@ -128,6 +183,9 @@ impl Scroll {
                     .collect(),
             );
             self.revision = Some(view.revision);
+        }
+        if let Some(key) = follow {
+            self.follow(key, turn);
         }
         // GPUI's list invalidates widths in prepaint. A font-size change can
         // affect cached offscreen heights even at the same width.
@@ -224,6 +282,7 @@ fn read(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_row(
     model: &Entity<WindowShell>,
     pid: &str,
@@ -304,6 +363,7 @@ impl RenderOnce for Collection {
             pid,
             panel,
             id,
+            follow,
         } = self;
         let shell = model.read(cx);
         let t = ThemeTokens::of(cx);
@@ -330,7 +390,7 @@ impl RenderOnce for Collection {
             |_, _| Scroll::default(),
         );
         let list_state = scroll.update(cx, |s, cx| {
-            s.update(&view, t.text_sm, cx);
+            s.update(&view, follow.as_deref(), t.text_sm, cx);
             s.list.clone()
         });
         // The true viewport and row heights exist only after list prepaint.
@@ -531,6 +591,21 @@ mod tests {
             }
         );
         assert_eq!(scroll.list.item_count(), 3);
+    }
+
+    #[test]
+    fn follow_turns_to_a_resident_row_and_waits_for_a_missing_one() {
+        let mut scroll = Scroll::default();
+        scroll.reconcile(keys(&["a", "b", "c", "d", "e"]));
+        scroll.follow("z", true);
+        assert_eq!(scroll.followed, None);
+        scroll.follow("d", true);
+        assert_eq!(scroll.list.logical_scroll_top().item_ix, 1);
+        scroll.follow("e", false);
+        assert_eq!(scroll.list.logical_scroll_top().item_ix, 1);
+        assert_eq!(scroll.followed.as_deref(), Some("e"));
+        scroll.follow("b", true);
+        assert_eq!(scroll.list.logical_scroll_top().item_ix, 0);
     }
 
     #[test]

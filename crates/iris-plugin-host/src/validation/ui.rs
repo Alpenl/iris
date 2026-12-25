@@ -150,13 +150,19 @@ impl<'a> WidgetValidator<'a> {
                         return Err(ErrorCode::InvalidArgument);
                     }
                 }
-                Widget::Collection { id, data_key, .. } => {
+                Widget::Collection {
+                    id,
+                    data_key,
+                    follow,
+                    ..
+                } => {
                     if !self.collection_allowed || self.has_collection || self.fill || depth != 0 {
                         return Err(ErrorCode::InvalidArgument);
                     }
                     self.has_collection = true;
                     self.claim_id(id)?;
                     identifier(data_key)?;
+                    follow.as_deref().map_or(Ok(()), identifier)?;
                 }
                 Widget::TextArea {
                     id,
@@ -847,6 +853,7 @@ mod tests {
             id: id.into(),
             data_key: "a".into(),
             scope: iris_api::content::ContentScope::Window,
+            follow: None,
         };
         let fill: Widget = serde_json::from_value(serde_json::json!({
             "kind": "document", "id": "body", "label": "Body",

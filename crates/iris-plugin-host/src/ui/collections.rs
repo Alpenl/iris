@@ -301,6 +301,7 @@ fn declared(si: usize, widgets: &[Widget]) -> Option<Declaration<'_>> {
             id,
             data_key,
             scope,
+            ..
         } = widget
         {
             Some(Declaration {
@@ -967,6 +968,7 @@ mod tests {
                 id: "inner".into(),
                 data_key: "inner".into(),
                 scope: ContentScope::Window,
+                follow: None,
             },
             Widget::Input {
                 id: "editor".into(),
@@ -1024,6 +1026,7 @@ mod tests {
                         id: "list".into(),
                         data_key: key.into(),
                         scope: ContentScope::Media,
+                        follow: None,
                     }],
                     collapsible: false,
                     collapsed: false,
@@ -1201,6 +1204,7 @@ mod tests {
                 id: "list".into(),
                 data_key: key.into(),
                 scope: ContentScope::Window,
+                follow: None,
             }];
             let generation = window.generation();
             let slot = window.slots.get_mut(PID).unwrap();

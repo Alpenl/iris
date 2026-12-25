@@ -315,7 +315,7 @@ impl Reader {
             face.style = FontStyle::Italic;
         }
         // An action can be muted, such as a timestamp on every line of a transcript.
-        let color = if style.accent || (actionable && !style.muted) {
+        let color = if style.accent || (actionable && !style.muted && !style.quiet) {
             t.accent
         } else if style.muted || kind == BlockKind::Quote {
             t.text_muted
@@ -325,7 +325,7 @@ impl Reader {
         TextRun {
             font: face,
             color: color.into(),
-            underline: (actionable || style.underline).then_some(UnderlineStyle {
+            underline: (actionable && !style.quiet || style.underline).then_some(UnderlineStyle {
                 thickness: px(1.),
                 ..Default::default()
             }),
@@ -672,7 +672,8 @@ impl Layout {
             for piece in &row.pieces {
                 let mut rect = row.rect(piece);
                 rect.origin += origin;
-                let selection = (selected.start < piece.source.end
+                let selection = (!selected.is_empty()
+                    && selected.start < piece.source.end
                     && selected.end > piece.source.start)
                     .then(|| {
                         let x = piece.x(selected.start);
