@@ -26,6 +26,7 @@ url.workspace = true
 percent-encoding.workspace = true
 base64.workspace = true
 mio = { workspace = true, features = ["net", "os-poll"] }
+nanomp3-core.workspace = true
 ring.workspace = true
 tempfile = "3.27"
 zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }

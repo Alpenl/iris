@@ -22,7 +22,7 @@ pub(in crate::ui) const CURVE_MAX_H: f32 = 20.;
 /// and `<= 512` so GPUI keeps it in the fast default sprite atlas tier).
 const CURVE_TEX_W: u32 = 512;
 /// Skipping through a playlist should not start a decode for every item.
-const SETTLE_DELAY: Duration = Duration::from_secs(1);
+const SETTLE_DELAY: Duration = Duration::from_millis(150);
 /// Short cooperative breather between multi-step sparse probe batches so
 /// background scans never compete with active 4K video decoding.
 const STEP_PACING: Duration = Duration::from_millis(25);

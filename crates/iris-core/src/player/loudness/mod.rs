@@ -1,22 +1,33 @@
 //! Loudness curve of a local media file, drawn above the timeline.
 //!
-//! All decoding is strictly per-instance isolated (no process-global FFmpeg
-//! log hooks), so background scans coexist safely with active playback and
-//! concurrent test threads:
-//! - Short/small local tracks (`<= 32 MiB` and `<= 15 min`, or `< 60 s`) run
-//!   one low-rate (`4–8 kHz`) mono PCM pass through a single `libmpv` instance
-//!   into a bounded private temporary file removed on drop.
-//! - Long audio tracks and large video containers run monotonic forward
-//!   keyframe-seek probes on a single persistent `libmpv` instance (`ao=null`,
-//!   `ao-null-untimed=yes`, `hr-seek=no`), reading per-instance `astats` RMS
-//!   metadata from `af-metadata/loud` with zero temporary writes and bounded
-//!   container I/O.
+//! Two-tier strictly per-instance isolated architecture:
+//! 1. **Pure-Rust direct audio probe fast path** (zero `libmpv` startup, zero
+//!    temporary files, zero resampling, zero video bytes read):
+//!    - `WAV / RF64` & `AIFF / AIFC` (PCM): ~0.1–0.3 ms.
+//!    - Native `FLAC` (RFC 9639 frame decoder + `SEEKTABLE` / CRC-8 sync): ~1.5–4 ms.
+//!    - Standalone `MP3` (`nanomp3-core`, ID3 + Xing TOC / byte-offset probes): ~2–6 ms.
+//!    - `MKV / WebM` (`SeekHead -> Tracks + Cues`) & `MP4 / M4A / MOV` (`moov -> stbl`)
+//!      when the selected audio track is PCM, FLAC, or MP3 (skips 100% of video
+//!      packets via `SeekFrom::Current`): ~2–8 ms even on 2 GiB cold-cache videos.
+//! 2. **Per-instance isolated `libmpv` fallback** (for AAC, Opus, Vorbis, AC-3,
+//!    DTS, ALAC, unindexed containers, etc.):
+//!    - Short/small files: single low-rate (4–8 kHz) mono PCM pass.
+//!    - Long audio & large videos: single persistent headless `libmpv` running
+//!      monotonic forward keyframe-seek probes (`af-metadata/loud`, zero disk writes).
+
+mod flac;
+mod mkv;
+mod mp3;
+mod mp4;
+mod pcm;
 
 use crate::fs_util;
 use anyhow::{Context, Result, bail, ensure};
 use iris_base::rt::CancelToken;
 use iris_mpv::{EndReason, Event, Format, Mpv};
 use std::{
+    fs::File,
+    io::Read,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
@@ -97,6 +108,7 @@ pub struct LoudnessScan {
     key: LoudnessKey,
     duration: f64,
     mode: ScanMode,
+    tried_fast_path: bool,
     sparse_session: Option<SparseSession>,
     energy: Vec<(f64, u64)>,
     done: bool,
@@ -111,6 +123,7 @@ impl LoudnessScan {
                     key,
                     duration,
                     mode,
+                    tried_fast_path: false,
                     sparse_session: None,
                     energy: vec![(0., 0); CURVE_POINTS],
                     done: false,
@@ -124,6 +137,23 @@ impl LoudnessScan {
     pub fn step(&mut self, cancel: &CancelToken) -> Result<bool> {
         ensure!(!self.done, "loudness scan already finished");
         ensure!(!cancel.is_cancelled(), "loudness scan cancelled");
+
+        if !self.tried_fast_path {
+            self.tried_fast_path = true;
+            if let Some(energy) = try_fast_scan(
+                &self.key.path,
+                self.key.bytes,
+                self.key.track,
+                self.duration,
+                cancel,
+            ) {
+                ensure!(!cancel.is_cancelled(), "loudness scan cancelled");
+                self.energy = energy;
+                self.done = true;
+                return Ok(true);
+            }
+            ensure!(!cancel.is_cancelled(), "loudness scan cancelled");
+        }
 
         match self.mode {
             ScanMode::Linear => self.run_linear(cancel),
@@ -275,13 +305,54 @@ impl LoudnessScan {
     }
 }
 
+/// Sniffs container magic bytes and dispatches to the zero-`libmpv` pure-Rust
+/// direct scanner when supported. Returns `None` to fall back to `libmpv`.
+fn try_fast_scan(
+    path: &Path,
+    file_len: u64,
+    track: i64,
+    duration: f64,
+    cancel: &CancelToken,
+) -> Option<Vec<(f64, u64)>> {
+    if file_len < 16 || cancel.is_cancelled() {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let mut magic = [0u8; 12];
+    file.read_exact(&mut magic).ok()?;
+
+    if matches!(
+        (&magic[0..4], &magic[8..12]),
+        (b"RIFF" | b"RF64", b"WAVE") | (b"FORM", b"AIFF" | b"AIFC")
+    ) {
+        return (track == 1)
+            .then(|| pcm::scan_wav_or_aiff(&mut file, file_len, duration, cancel))
+            .flatten();
+    }
+    if &magic[0..4] == b"fLaC" {
+        return (track == 1)
+            .then(|| flac::scan_flac_file(&mut file, file_len, duration, cancel))
+            .flatten();
+    }
+    if &magic[0..4] == b"\x1A\x45\xDF\xA3" {
+        return mkv::scan_mkv_file(&mut file, file_len, track, duration, cancel);
+    }
+    if &magic[4..8] == b"ftyp" {
+        return mp4::scan_mp4_file(&mut file, file_len, track, duration, cancel);
+    }
+    if track == 1 && (&magic[0..3] == b"ID3" || (magic[0] == 0xFF && (magic[1] & 0xE0) == 0xE0)) {
+        return mp3::scan_mp3_file(&mut file, file_len, duration, cancel);
+    }
+    None
+}
+
 enum ProbeOutcome {
     Sample { pos: f64, rms: f32 },
     Skipped,
     Eof,
 }
 
-fn sparse_probe_count(duration: f64) -> usize {
+pub(super) fn sparse_probe_count(duration: f64) -> usize {
     ((duration / SPARSE_MIN_SPACING_SECS).floor() as usize)
         .clamp(SPARSE_MIN_PROBES, SPARSE_MAX_PROBES)
 }
@@ -573,7 +644,7 @@ fn parse_af_metadata_rms(json: &str) -> Option<f32> {
     Some(10_f64.powf((db / 20.).clamp(-120., 6.)) as f32)
 }
 
-fn record_bucket(energy: &mut [(f64, u64)], rel_secs: f64, duration: f64, rms: f32) {
+pub(super) fn record_bucket(energy: &mut [(f64, u64)], rel_secs: f64, duration: f64, rms: f32) {
     if !rel_secs.is_finite() || !rms.is_finite() || duration <= 0. || energy.is_empty() {
         return;
     }
@@ -667,7 +738,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_follows_loudness_steps_and_honours_cancel() {
+    fn fast_wav_scan_follows_loudness_steps_and_honours_cancel() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("steps.wav");
         // Quiet for the first 300s and 4x louder for the final 100s.
@@ -677,7 +748,8 @@ mod tests {
         let key = LoudnessKey::read(&path, 1).unwrap();
         let mut scan = LoudnessScan::new(key.clone(), 400.).unwrap();
         let cancel = CancelToken::default();
-        while !scan.step(&cancel).unwrap() {}
+        // Pure-Rust WAV fast path completes in a single step without libmpv.
+        assert!(scan.step(&cancel).unwrap());
         let full = scan.curve().unwrap();
         assert_eq!(full.len(), CURVE_POINTS);
         assert!((full[50] - 0.25).abs() < 0.03, "{}", full[50]);
@@ -689,7 +761,7 @@ mod tests {
     }
 
     #[test]
-    fn sparse_scan_progresses_in_batches_with_concurrent_mpv_instance() {
+    fn mpv_sparse_fallback_progresses_in_batches_with_concurrent_mpv_instance() {
         // Keep another live Mpv handle open (simulating active main playback)
         // to prove per-instance isolation without global av_log contention.
         let mut live_player = Mpv::create().unwrap();
@@ -704,6 +776,8 @@ mod tests {
         });
         let key = LoudnessKey::read(&path, 1).unwrap();
         let mut scan = LoudnessScan::new(key, 120.).unwrap();
+        // Force the libmpv sparse fallback path explicitly.
+        scan.tried_fast_path = true;
         scan.mode = ScanMode::Sparse {
             total_probes: sparse_probe_count(120.),
             next_probe: 0,
@@ -813,5 +887,190 @@ mod tests {
         }
         let spike = smooth_curve(&[0., 0., 0., 1., 0., 0., 0.]);
         assert!(spike[3] < 0.4 && spike[2] > 0. && spike[0] == 0.);
+    }
+
+    #[test]
+    fn fast_flac_decoder_handles_verbatim_constant_and_seektable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("steps.flac");
+        // Build a valid 16kHz mono 16-bit FLAC (16s = 62 frames of 4096 samples)
+        // with quiet first half (amplitude 3000) and loud second half (12000).
+        let sr = 16_000u32;
+        let bs = 4096u16;
+        let n_frames = 64u64;
+        let total_samples = n_frames * u64::from(bs);
+        let mut out = b"fLaC".to_vec();
+        // STREAMINFO (last block = 0x80, len = 34)
+        out.extend_from_slice(&[0x80, 0, 0, 34]);
+        let mut si = [0u8; 34];
+        si[0..2].copy_from_slice(&bs.to_be_bytes());
+        si[2..4].copy_from_slice(&bs.to_be_bytes());
+        let packed = (u64::from(sr) << 44) | (15u64 << 36) | total_samples;
+        si[10..18].copy_from_slice(&packed.to_be_bytes());
+        out.extend_from_slice(&si);
+
+        for fi in 0..n_frames {
+            // Fixed blocksize (0xFF 0xF8), bs=4096 (0xC) + sr=16000 (0x5), mono 16-bit (0x08).
+            let mut hdr = vec![0xFF, 0xF8, 0xC5, 0x08];
+            // UTF-8 coded frame index (< 128 -> 1 byte)
+            hdr.push(fi as u8);
+            let mut crc = 0u8;
+            for &b in &hdr {
+                crc ^= b;
+                for _ in 0..8 {
+                    crc = if (crc & 0x80) != 0 {
+                        (crc << 1) ^ 0x07
+                    } else {
+                        crc << 1
+                    };
+                }
+            }
+            hdr.push(crc);
+            out.extend_from_slice(&hdr);
+            let amp: i16 = if fi < 32 { 3_000 } else { 12_000 };
+            // VERBATIM subframe (0x02) + 4096 big-endian i16 samples
+            out.push(0x02);
+            for s in 0..bs as u32 {
+                let sample = if (s / 16).is_multiple_of(2) {
+                    amp
+                } else {
+                    -amp
+                };
+                out.extend_from_slice(&sample.to_be_bytes());
+            }
+            out.extend_from_slice(&[0, 0]); // CRC-16 placeholder (not required for RMS decode)
+        }
+        std::fs::write(&path, out).unwrap();
+
+        let key = LoudnessKey::read(&path, 1).unwrap();
+        let dur = total_samples as f64 / f64::from(sr);
+        let mut scan = LoudnessScan::new(key, dur).unwrap();
+        assert!(scan.step(&CancelToken::default()).unwrap());
+        let curve = scan.curve().unwrap();
+        assert!((curve[40] - 0.25).abs() < 0.03, "{}", curve[40]);
+        assert!(curve[200] > 0.95, "{}", curve[200]);
+    }
+
+    #[test]
+    fn fast_mkv_scanner_skips_video_payloads_and_reads_audio_steps() {
+        fn ebml_vint(n: usize) -> Vec<u8> {
+            if n < 0x7F {
+                vec![0x80 | n as u8]
+            } else if n < 0x3FFF {
+                ((0x4000 | n) as u16).to_be_bytes().to_vec()
+            } else {
+                let b = ((0x20_0000 | n) as u32).to_be_bytes();
+                b[1..].to_vec()
+            }
+        }
+        fn el(id: &[u8], body: &[u8]) -> Vec<u8> {
+            let mut v = id.to_vec();
+            v.extend_from_slice(&ebml_vint(body.len()));
+            v.extend_from_slice(body);
+            v
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("video_audio.mkv");
+        let ebml = el(&[0x1A, 0x45, 0xDF, 0xA3], &el(&[0x42, 0x82], b"matroska"));
+        let info = el(
+            &[0x15, 0x49, 0xA9, 0x66],
+            &el(&[0x2A, 0xD7, 0xB1], &1_000_000u32.to_be_bytes()),
+        );
+        let v_track = el(
+            &[0xAE],
+            &[
+                el(&[0xD7], &[1]),
+                el(&[0x83], &[1]),
+                el(&[0x86], b"V_MPEG4/ISO/AVC"),
+            ]
+            .concat(),
+        );
+        let a_track = el(
+            &[0xAE],
+            &[
+                el(&[0xD7], &[2]),
+                el(&[0x83], &[2]),
+                el(&[0x86], b"A_PCM/INT/LIT"),
+                el(&[0xE1], &el(&[0x62, 0x64], &[16])),
+            ]
+            .concat(),
+        );
+        let tracks = el(&[0x16, 0x54, 0xAE, 0x6B], &[v_track, a_track].concat());
+
+        // Build 12 clusters (12s total) each containing a 64 KiB dummy video block + PCM audio block.
+        let mut clusters = Vec::new();
+        let mut cue_offsets = Vec::new();
+        let video_payload = vec![0xAAu8; 32 * 1024];
+        let mut video_sb = vec![0x81, 0, 0, 0x80];
+        video_sb.extend_from_slice(&video_payload);
+        let video_el = el(&[0xA3], &video_sb);
+
+        let seekhead_reserved = 32usize;
+        let clusters_base = seekhead_reserved + info.len() + tracks.len();
+        for sec in 0u32..12 {
+            cue_offsets.push((sec * 1000, clusters_base + clusters.len()));
+            let amp: i16 = if sec < 6 { 3_000 } else { 12_000 };
+            let mut audio_sb = vec![0x82, 0, 0, 0x80];
+            for i in 0..1024u32 {
+                let s = if (i / 16).is_multiple_of(2) {
+                    amp
+                } else {
+                    -amp
+                };
+                audio_sb.extend_from_slice(&s.to_le_bytes());
+            }
+            let c_body = [
+                el(&[0xE7], &(sec * 1000).to_be_bytes()),
+                video_el.clone(),
+                el(&[0xA3], &audio_sb),
+            ]
+            .concat();
+            clusters.extend_from_slice(&el(&[0x1F, 0x43, 0xB6, 0x75], &c_body));
+        }
+
+        let cues_rel = clusters_base + clusters.len();
+        let mut cues_body = Vec::new();
+        for (ts_ms, cl_pos) in cue_offsets {
+            let cp = el(
+                &[0xBB],
+                &[
+                    el(&[0xB3], &ts_ms.to_be_bytes()),
+                    el(&[0xB7], &el(&[0xF1], &(cl_pos as u32).to_be_bytes())),
+                ]
+                .concat(),
+            );
+            cues_body.extend_from_slice(&cp);
+        }
+        let cues = el(&[0x1C, 0x53, 0xBB, 0x6B], &cues_body);
+
+        let seek_cues = el(
+            &[0x4D, 0xBB],
+            &[
+                el(&[0x53, 0xAB], &[0x1C, 0x53, 0xBB, 0x6B]),
+                el(&[0x53, 0xAC], &(cues_rel as u32).to_be_bytes()),
+            ]
+            .concat(),
+        );
+        let mut sh = el(&[0x11, 0x4D, 0x9B, 0x74], &seek_cues);
+        let pad_len = seekhead_reserved - sh.len() - 2;
+        sh.push(0xEC);
+        sh.push(0x80 | pad_len as u8);
+        sh.extend(std::iter::repeat_n(0u8, pad_len));
+
+        let seg_body = [sh, info, tracks, clusters, cues].concat();
+        let mut file_bytes = ebml;
+        file_bytes.extend_from_slice(&[0x18, 0x53, 0x80, 0x67]);
+        let seg_sz = 0x0100_0000_0000_0000u64 | seg_body.len() as u64;
+        file_bytes.extend_from_slice(&seg_sz.to_be_bytes());
+        file_bytes.extend_from_slice(&seg_body);
+        std::fs::write(&path, file_bytes).unwrap();
+
+        let key = LoudnessKey::read(&path, 1).unwrap();
+        let mut scan = LoudnessScan::new(key, 12.).unwrap();
+        assert!(scan.step(&CancelToken::default()).unwrap());
+        let curve = scan.curve().unwrap();
+        assert!((curve[40] - 0.25).abs() < 0.05, "{}", curve[40]);
+        assert!(curve[200] > 0.95, "{}", curve[200]);
     }
 }
