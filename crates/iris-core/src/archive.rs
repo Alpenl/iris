@@ -438,15 +438,10 @@ fn subtitle_matches_media(media_name: &str, sub_name: &str) -> bool {
     if media_stem.is_empty() || sub_stem.is_empty() {
         return false;
     }
-    if sub_stem.eq_ignore_ascii_case(media_stem) {
-        return true;
-    }
-    let m_lower = media_stem.to_lowercase();
-    let s_lower = sub_stem.to_lowercase();
-    let Some(rest) = s_lower.strip_prefix(&m_lower) else {
-        return false;
-    };
-    rest.starts_with(['.', '_', '-', ' '])
+    sub_stem
+        .to_lowercase()
+        .strip_prefix(&media_stem.to_lowercase())
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '_', '-', ' ']))
 }
 
 fn sanitize_subtitle_title(entry_path: &str) -> String {
@@ -970,6 +965,26 @@ mod tests {
             compare_archive_paths("ch2/page2.jpg", "ch2/page10.jpg"),
             std::cmp::Ordering::Less
         ));
+    }
+
+    #[test]
+    fn matches_unicode_subtitle_stems_with_and_without_language_suffixes() {
+        let dir = TestDir::new("archive-unicode-subtitles");
+        let archive = dir.join("subtitles.zip");
+        write_zip(
+            &archive,
+            &[
+                ("Été.mp4", b"video", CompressionMethod::Stored, None),
+                ("été.srt", b"sub", CompressionMethod::Stored, None),
+                ("été.fr.srt", b"fr", CompressionMethod::Stored, None),
+                ("été2.srt", b"other", CompressionMethod::Stored, None),
+                ("other/été.srt", b"other", CompressionMethod::Stored, None),
+            ],
+        );
+
+        let indexed = index_archive(&archive).unwrap();
+        let video = indexed.entry("Été.mp4").unwrap();
+        assert_eq!(video.subtitles, ["été.fr.srt", "été.srt"]);
     }
 
     #[test]
