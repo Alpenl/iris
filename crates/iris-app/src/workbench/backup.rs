@@ -4,7 +4,7 @@
 //! full pre-validation and Fail-Closed `write_blocked` checks across ALL targeted stores
 //! BEFORE mutating any in-memory or on-disk configuration.
 
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use iris_core::backup::{
@@ -41,28 +41,7 @@ fn backup_io(err: io::Error) -> BackupError {
 }
 
 fn read_section(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    fs_util::retry_sharing_violation(|| {
-        // Following a symlink would capture its target, then replace the link
-        // itself on rollback. Only regular files can be restored byte-for-byte.
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) if !meta.is_file() || meta.len() > MAX_RESTORE_BYTES as u64 => {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-            Ok(_) => {}
-        }
-        // Bound both the undo record and any section encountered on restart,
-        // including a replacement that grew after the metadata check.
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)?
-            .take(MAX_RESTORE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_RESTORE_BYTES {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(Some(bytes))
-    })
+    fs_util::read_regular_file_bounded(path, MAX_RESTORE_BYTES)
 }
 
 fn prepare_section(

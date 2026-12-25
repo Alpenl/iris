@@ -140,11 +140,14 @@ pub(super) fn install(profile: Option<&Path>, files: &[SectionWrite]) -> Result<
             super::interruptions::checkpoint("install", &file.path).map_err(backup_io)?;
             fs_util::atomic_write_private_checked(&file.path, &file.installed, || {
                 before_replace(&file.path)?;
+                // Losing read access to the original is a restore conflict too.
+                // A later save must not replace it once the path becomes readable.
                 profile_restore::require_current(
                     &file.path,
                     MAX_RESTORE_BYTES,
                     file.original.as_deref(),
                 )
+                .map_err(|_| invalid())
             })
             .map_err(|err| {
                 if err.kind() == io::ErrorKind::InvalidData {
@@ -203,8 +206,7 @@ pub(in crate::workbench) fn recover_before_load(
     if !pending(settings)? {
         return Ok(Some(guard));
     }
-    let bytes =
-        fs_util::read_regular_file_bounded(&path, MAX_RESTORE_BYTES)?.ok_or_else(invalid)?;
+    let bytes = read_section(&path)?.ok_or_else(invalid)?;
     let sections: [Option<Entry>; 4] = profile_restore::decode_journal(&bytes, MAX_RESTORE_BYTES)?;
     if sections.iter().all(Option::is_none) {
         return Err(invalid());

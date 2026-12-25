@@ -395,6 +395,34 @@ fn foreign_edit_during_install_aborts_before_replacing_the_next_file() {
 }
 
 #[test]
+fn unreadable_original_at_replace_blocks_stale_saves_after_path_repair() {
+    let dir = unique_dir("unreadable-at-replace");
+    seed(&dir);
+    let before = snapshot(&dir);
+    let (mut wb, mut loc) = profile(&dir);
+    hook(|phase, path| {
+        if phase == "replace" && path.ends_with("keymap.json") {
+            fs::create_dir(path)?;
+        }
+        Ok(())
+    });
+    let result = wb.import_profile_bundle_bytes(BUNDLE, BackupSelection::all(), &mut loc);
+    HOOK.set(None);
+    assert_eq!(result, Err(BackupError::WriteBlocked(vec!["keymap.json"])));
+    assert_eq!(wb.write_blocked_configs(), vec!["keymap.json"]);
+    assert!(!journal(&dir).exists());
+
+    let keymap = dir.join("keymap.json");
+    fs::remove_dir(&keymap).unwrap();
+    assert_eq!(snapshot(&dir), before);
+    let edit = br#"{"scheme":"iina","overrides":{}}"#;
+    fs::write(&keymap, edit).unwrap();
+    assert!(wb.keymap().save_to(&keymap).is_err());
+    assert_eq!(fs::read(&keymap).unwrap(), edit);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn restart_reverts_only_owned_files_and_protects_foreign_edits_across_retries() {
     let dir = unique_dir("raced-restart");
     seed(&dir);
