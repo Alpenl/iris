@@ -187,6 +187,9 @@ fn find_selected_audio_stbl<'a>(moov: &'a [u8], target_1based: usize) -> Option<
         if audio_seen != target_1based {
             continue;
         }
+        if let Some(edts) = find_child(trak, b"edts") {
+            require_full_track_edit(moov, mdia, edts)?;
+        }
         let minf = find_child(mdia, b"minf")?;
         let stbl = find_child(minf, b"stbl")?;
         return Some(AudioStbl {
@@ -198,6 +201,43 @@ fn find_selected_audio_stbl<'a>(moov: &'a [u8], target_1based: usize) -> Option<
         });
     }
     None
+}
+
+// Sampling by stbl index assumes all stored samples are presented, once, in order.
+// Leave cuts, delays and splices to libmpv. A single whole-track edit is common.
+fn require_full_track_edit(moov: &[u8], mdia: &[u8], edts: &[u8]) -> Option<()> {
+    fn field(data: &[u8], range: std::ops::Range<usize>) -> Option<u128> {
+        let data = data.get(range)?;
+        match data.len() {
+            4 => Some(u128::from(u32::from_be_bytes(data.try_into().ok()?))),
+            8 => Some(u128::from(u64::from_be_bytes(data.try_into().ok()?))),
+            _ => None,
+        }
+    }
+
+    fn timing(header: &[u8]) -> Option<(u128, u128)> {
+        let (scale, duration) = match header.first()? {
+            0 => (field(header, 12..16)?, field(header, 16..20)?),
+            1 => (field(header, 20..24)?, field(header, 24..32)?),
+            _ => return None,
+        };
+        (scale != 0).then_some((scale, duration))
+    }
+
+    let elst = find_child(edts, b"elst")?;
+    let edit = |range| field(elst, range);
+    let (duration, start, rate) = match elst.first()? {
+        0 => (edit(8..12)?, edit(12..16)?, edit(16..20)?),
+        1 => (edit(8..16)?, edit(16..24)?, edit(24..28)?),
+        _ => return None,
+    };
+    if edit(4..8)? != 1 || start != 0 || rate != (1 << 16) {
+        return None;
+    }
+    let (movie_scale, _) = timing(find_child(moov, b"mvhd")?)?;
+    let (media_scale, media_duration) = timing(find_child(mdia, b"mdhd")?)?;
+    // Converting between timescales may round up or down by less than one movie tick.
+    ((duration * media_scale).abs_diff(media_duration * movie_scale) < media_scale).then_some(())
 }
 
 fn parse_audio_stsd(stsd: &[u8]) -> Option<Mp4AudioCodec> {
@@ -434,6 +474,7 @@ mod tests {
         let mut entry = vec![0; 28];
         entry[17] = 1; // mono
         entry[19] = 16;
+        entry[24..26].copy_from_slice(&8_000_u16.to_be_bytes());
         let stsd = atom(b"stsd", &[words(&[0, 1]), atom(b"sowt", &entry)].concat());
         let mut stsc = words(&[0, chunks.len() as u32]);
         let mut stco = stsc.clone();
@@ -449,7 +490,8 @@ mod tests {
             &[stsd, atom(b"stsc", &stsc), atom(b"stco", &stco), stsz].concat(),
         );
         let hdlr = atom(b"hdlr", b"\0\0\0\0\0\0\0\0soun");
-        let mdia = atom(b"mdia", &[hdlr, atom(b"minf", &stbl)].concat());
+        let mdhd = atom(b"mdhd", &words(&[0, 0, 0, 8_000, samples, 0]));
+        let mdia = atom(b"mdia", &[mdhd, hdlr, atom(b"minf", &stbl)].concat());
         atom(b"trak", &mdia)
     }
 
@@ -460,6 +502,40 @@ mod tests {
         let trex = atom(b"trex", &words(&[0, 1, 1, 0, 0, 0]));
         let moov = [track, atom(b"mvex", &trex)].concat();
         assert!(find_selected_audio_stbl(&moov, 1).is_none());
+    }
+
+    #[test]
+    fn mov_sample_probes_skip_edited_audio_but_keep_whole_track_edits() {
+        // 16 s of mono PCM, loud for the first 8 s and silent for the last 8 s.
+        let mut bytes = atom(b"ftyp", b"qt  ");
+        let track = pcm_track(&[(bytes.len() as u32 + 8, 128_000)]);
+        let mut pcm = 12_000_i16.to_le_bytes().repeat(64_000);
+        pcm.resize(256_000, 0);
+        bytes.extend(atom(b"mdat", &pcm));
+        let scan = |edit: &[u32], seconds: u32| {
+            let mvhd = atom(b"mvhd", &words(&[0, 0, 0, 1000, seconds * 1000]));
+            let edts = atom(b"edts", &atom(b"elst", &words(edit)));
+            let trak = atom(b"trak", &[edts.as_slice(), &track[8..]].concat());
+            let moov = atom(b"moov", &[mvhd, trak].concat());
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(&bytes).unwrap();
+            file.write_all(&moov).unwrap();
+            scan_mp4_file(
+                &mut file,
+                (bytes.len() + moov.len()) as u64,
+                1,
+                f64::from(seconds),
+                &CancelToken::default(),
+            )
+        };
+        let whole = scan(&[0, 1, 16_000, 0, 1 << 16], 16).unwrap();
+        assert!(whole.iter().any(|&(sum, _)| sum > 0.));
+        // Only the silent half is presented. Direct probes would include discarded audio.
+        assert!(scan(&[0, 1, 8_000, 64_000, 1 << 16], 8).is_none());
+        assert!(scan(&[0, 1, 8_000, 0, 1 << 16], 8).is_none());
+        let repeated = [0, 2, 16_000, 0, 1 << 16, 16_000, 0, 1 << 16];
+        assert!(scan(&repeated, 32).is_none());
+        assert!(scan(&[1 << 24, 1, 0, 16_000, 0, 0, 1 << 16], 16).is_some());
     }
 
     #[test]
