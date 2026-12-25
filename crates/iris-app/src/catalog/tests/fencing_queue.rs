@@ -661,7 +661,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         Some((1, 2)),
         "header counts the source item cut in on"
     );
-    assert_eq!(view.upcoming_range().len(), 1);
+    assert_eq!(view.visible_source_len(), 2);
     assert!(!view.number_grid());
     assert!(
         rig.catalog
@@ -2372,10 +2372,10 @@ fn displayed_shuffle_slots_are_read_only_and_survive_cut_in_and_previous() {
         let view =
             PlaylistView::with_mode(&rig.catalog, &rig.plugins, Some(&anchor), OnEof::Shuffle);
         assert!(view.current_queue_index().is_none());
-        assert!(view.played_source_range().is_empty());
+        assert!(view.played_slots().is_empty());
         assert_eq!(
             view.row_key(PlaylistVirtualRow::Source {
-                source_index: view.upcoming_range().start
+                source_index: view.anchor().unwrap() + 1
             })
             .unwrap()
             .uri(),
@@ -2420,6 +2420,8 @@ fn displayed_shuffle_slots_are_read_only_and_survive_cut_in_and_previous() {
         Some(&next_source),
         OnEof::Shuffle,
     );
-    assert_eq!(view.played_source_range(), 1..2);
+    assert_eq!(view.played_slots(), 1..2);
+    assert!(view.source_row(1).unwrap().watched);
+    assert_eq!(view.source_row(1).unwrap().watched_ratio, Some(1.0));
     assert!(!view.source_row(0).unwrap().watched);
 }
