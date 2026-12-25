@@ -1556,7 +1556,7 @@ mod tests {
 
     #[test]
     fn consecutive_chapter_selections_keep_the_last_real_target_on_audio() {
-        use crate::player::{SeekStatus, TransportEffect};
+        use crate::player::{SeekStatus, SessionEvent, TransportEffect};
         let dir = crate::test_util::TestDir::new("chapter-target");
         for count in [2, 3] {
             let path = dir.join(format!("chapters-{count}.mka"));
@@ -1608,7 +1608,25 @@ mod tests {
                     TransportEffect::Seek
                 }
             );
-            settle(&mut session, count as i64 - 1);
+            let last = count as i64 - 1;
+            settle(&mut session, last);
+            assert_eq!(
+                session.execute(Command::NextChapter).unwrap(),
+                TransportEffect::None
+            );
+
+            // mpv is paused on the last chapter and won't repeat its index.
+            session.set_plugin_timeline("test".into(), &[]).unwrap();
+            assert_eq!(session.state().current_chapter, -1);
+            session.revoke_plugin_tracks("test");
+            session.flush_deferred();
+            assert_eq!(session.state().current_chapter, last);
+
+            // Simulate an old index surviving a lost chapter notification.
+            session.apply(&SessionEvent::Chapter(0));
+            session.apply(&SessionEvent::QueueOverflow);
+            session.flush_deferred();
+            assert_eq!(session.state().current_chapter, last);
             assert_eq!(
                 session.execute(Command::NextChapter).unwrap(),
                 TransportEffect::None
