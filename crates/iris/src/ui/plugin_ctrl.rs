@@ -504,7 +504,7 @@ impl WindowShell {
                 plugin_id,
                 source_id,
             } => {
-                self.refresh_plugin_source(&plugin_id, &source_id, cx);
+                self.reload_plugin_source(&plugin_id, &source_id, cx);
                 flags.dirty = true;
             }
             PluginSideEffect::TakeScreenshot { allow_clipboard } => {

@@ -71,12 +71,28 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
+    /// Reloads the open plugin directory at the user's request, starting again from the top.
     pub(super) fn refresh_plugin_source(
         &mut self,
         plugin_id: &str,
         source_id: &str,
         cx: &mut Context<Self>,
     ) {
+        if self.reload_plugin_source(plugin_id, source_id, cx) {
+            self.catalog_ui.dir_focus_index = None;
+            self.reset_directory_scroll();
+        }
+    }
+
+    /// Reloads the open plugin directory without moving the list. A plugin asks for this when
+    /// its rows changed, often because the user just clicked one of them. Returns `false` when
+    /// that source is not open.
+    pub(super) fn reload_plugin_source(
+        &mut self,
+        plugin_id: &str,
+        source_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let query = if self.text_inputs.search_open {
             self.text_inputs.search_input.text().to_owned()
         } else {
@@ -89,12 +105,11 @@ impl WindowShell {
             self.text_inputs.search_open,
             Instant::now(),
         ) else {
-            return;
+            return false;
         };
-        self.catalog_ui.dir_focus_index = None;
         self.catalog_ui.auto_load_more_key = None;
-        self.reset_directory_scroll();
         self.apply_plugin_outcome(out, None, cx);
+        true
     }
 
     pub(super) fn refresh_shared_stores(&mut self, cx: &mut Context<Self>) {
