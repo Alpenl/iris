@@ -69,11 +69,12 @@ public:
         if (!result || !alpha) return E_POINTER;
         *result = nullptr;
         *alpha = WTSAT_UNKNOWN;
-        if (!source || !cx || cx > 1024) return E_INVALIDARG;
+        if (!source || !cx) return E_INVALIDARG;
         try {
             iris::Input input{{source.Get()}};
             iris::Image image;
-            if (!iris::Decode{}.extract(input, static_cast<int>(cx), image)) return E_FAIL;
+            int limit = static_cast<int>(std::min<UINT>(cx, static_cast<UINT>(iris::kMaxThumbnailSize)));
+            if (!iris::Decode{}.extract(input, limit, image)) return E_FAIL;
             BITMAPINFO info{};
             info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
             info.bmiHeader.biWidth = image.width;
