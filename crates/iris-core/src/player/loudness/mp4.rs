@@ -164,6 +164,11 @@ struct AudioStbl<'a> {
 }
 
 fn find_selected_audio_stbl<'a>(moov: &'a [u8], target_1based: usize) -> Option<AudioStbl<'a>> {
+    // Fragmented MOV can have a valid, nonempty stbl for the initial mdat.
+    // Later samples live in moof/trun and need the full libmpv demuxer.
+    if find_child(moov, b"mvex").is_some() {
+        return None;
+    }
     let mut audio_seen = 0usize;
     for (kind, trak) in BoxIter::new(moov) {
         if kind != b"trak" {
@@ -205,60 +210,54 @@ fn parse_audio_stsd(stsd: &[u8]) -> Option<Mp4AudioCodec> {
     let channels = usize::from(u16::from_be_bytes([entry[16], entry[17]])).max(1);
     let sample_size_bits = u16::from_be_bytes([entry[18], entry[19]]);
 
-    match fourcc {
-        b"sowt" => {
-            let format = match sample_size_bits {
-                16 => PcmFormat::S16Le,
-                24 => PcmFormat::S24Le,
-                32 => PcmFormat::S32Le,
-                _ => return None,
-            };
-            Some(Mp4AudioCodec::Pcm {
-                format,
-                frame_bytes: channels * format.bytes_per_sample(),
-            })
-        }
-        b"twos" => {
-            let format = match sample_size_bits {
-                8 => PcmFormat::S8,
-                16 => PcmFormat::S16Be,
-                24 => PcmFormat::S24Be,
-                32 => PcmFormat::S32Be,
-                _ => return None,
-            };
-            Some(Mp4AudioCodec::Pcm {
-                format,
-                frame_bytes: channels * format.bytes_per_sample(),
-            })
-        }
-        b"raw " => Some(Mp4AudioCodec::Pcm {
-            format: PcmFormat::U8,
-            frame_bytes: channels,
-        }),
-        b"in24" => Some(Mp4AudioCodec::Pcm {
-            format: PcmFormat::S24Be,
-            frame_bytes: channels * 3,
-        }),
-        b"in32" => Some(Mp4AudioCodec::Pcm {
-            format: PcmFormat::S32Be,
-            frame_bytes: channels * 4,
-        }),
-        b"fl32" => Some(Mp4AudioCodec::Pcm {
-            format: PcmFormat::F32Be,
-            frame_bytes: channels * 4,
-        }),
-        b"fl64" => Some(Mp4AudioCodec::Pcm {
-            format: PcmFormat::F64Be,
-            frame_bytes: channels * 8,
-        }),
+    let format = match fourcc {
+        b"sowt" => match sample_size_bits {
+            16 => PcmFormat::S16Le,
+            24 => PcmFormat::S24Le,
+            32 => PcmFormat::S32Le,
+            _ => return None,
+        },
+        b"twos" => match sample_size_bits {
+            8 => PcmFormat::S8,
+            16 => PcmFormat::S16Be,
+            24 => PcmFormat::S24Be,
+            32 => PcmFormat::S32Be,
+            _ => return None,
+        },
+        b"raw " => PcmFormat::U8,
+        b"in24" => mov_pcm_format(entry, PcmFormat::S24Be, PcmFormat::S24Le)?,
+        b"in32" => mov_pcm_format(entry, PcmFormat::S32Be, PcmFormat::S32Le)?,
+        b"fl32" => mov_pcm_format(entry, PcmFormat::F32Be, PcmFormat::F32Le)?,
+        b"fl64" => mov_pcm_format(entry, PcmFormat::F64Be, PcmFormat::F64Le)?,
         b"fLaC" => {
             // Child `dfLa` box carries 4-byte FullBox header + 4-byte FLAC metadata block header + 34-byte STREAMINFO.
             let sub = entry.get(28..)?;
             let dfla = find_child(sub, b"dfLa")?;
             let si = dfla.get(8..42)?;
-            Some(Mp4AudioCodec::Flac(parse_streaminfo(si)?))
+            return Some(Mp4AudioCodec::Flac(parse_streaminfo(si)?));
         }
-        b".mp3" => Some(Mp4AudioCodec::Mp3),
+        b".mp3" => return Some(Mp4AudioCodec::Mp3),
+        _ => return None,
+    };
+    Some(Mp4AudioCodec::Pcm {
+        format,
+        frame_bytes: channels * format.bytes_per_sample(),
+    })
+}
+
+fn mov_pcm_format(entry: &[u8], big: PcmFormat, little: PcmFormat) -> Option<PcmFormat> {
+    // QuickTime v1 adds four packet-size fields before the extension atoms.
+    let extensions = match u16::from_be_bytes(entry.get(8..10)?.try_into().ok()?) {
+        0 => entry.get(28..)?,
+        1 => entry.get(44..)?,
+        _ => return None,
+    };
+    let enda = find_child(extensions, b"wave")
+        .and_then(|wave| find_child(wave, b"enda"))
+        .or_else(|| find_child(extensions, b"enda"));
+    match enda {
+        None | Some([0, 0]) => Some(big),
+        Some([0, 1]) => Some(little),
         _ => None,
     }
 }
@@ -452,6 +451,33 @@ mod tests {
         let hdlr = atom(b"hdlr", b"\0\0\0\0\0\0\0\0soun");
         let mdia = atom(b"mdia", &[hdlr, atom(b"minf", &stbl)].concat());
         atom(b"trak", &mdia)
+    }
+
+    #[test]
+    fn fragmented_mov_falls_back_even_with_a_nonempty_initial_sample_table() {
+        let track = pcm_track(&[(1024, 960_512)]);
+        assert!(find_selected_audio_stbl(&track, 1).is_some());
+        let trex = atom(b"trex", &words(&[0, 1, 1, 0, 0, 0]));
+        let moov = [track, atom(b"mvex", &trex)].concat();
+        assert!(find_selected_audio_stbl(&moov, 1).is_none());
+    }
+
+    #[test]
+    fn mov_pcm_reads_byte_order_from_the_version_one_wave_extension() {
+        for (flag, expected) in [(0, PcmFormat::S24Be), (1, PcmFormat::S24Le)] {
+            let mut entry = vec![0; 28];
+            entry[9] = 1; // QuickTime version 1
+            entry[17] = 1; // mono
+            entry[19] = 16;
+            entry.extend(words(&[1, 3, 3, 2]));
+            let wave = [atom(b"frma", b"in24"), atom(b"enda", &[0, flag])].concat();
+            entry.extend(atom(b"wave", &wave));
+            let stsd = [words(&[0, 1]), atom(b"in24", &entry)].concat();
+            assert!(matches!(
+                parse_audio_stsd(&stsd),
+                Some(Mp4AudioCodec::Pcm { format, frame_bytes: 3 }) if format == expected
+            ));
+        }
     }
 
     #[test]
