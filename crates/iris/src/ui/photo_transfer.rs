@@ -976,6 +976,7 @@ impl WindowShell {
     pub(super) fn save_native_screenshot(
         &mut self,
         path: PathBuf,
+        copy_requested: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -996,7 +997,6 @@ impl WindowShell {
         let view = plane.orientation;
         let full = (plane.pixels.size == plane.pixels.source).then_some(plane.pixels);
         let format = self.settings().screenshot_format;
-        let copy_requested = self.settings().screenshot_copy_clipboard;
         let generation = self.playback().load_generation();
         let epoch = self.app.privacy_epoch();
         let flag = self.photo_transfer.screenshot.arm();
