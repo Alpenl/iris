@@ -733,9 +733,10 @@ fn dual_subtitles_audio_delay_sub_pos_volume_boost_and_pitch_correction_reduce_c
         .reduce_pure_command(&Command::ToggleSecondarySubtitles)
         .unwrap()
         .unwrap();
+    assert!(!machine.state.secondary_subs_visible);
     assert_eq!(
         toggle_ops,
-        vec![MpvOp::cmd_async(&["cycle", "secondary-sub-visibility"])]
+        vec![MpvOp::cmd_async(&["set", "secondary-sub-visibility", "no"])]
     );
     machine.reduce_event(
         &SessionEvent::SecondarySubtitles(false),
@@ -1046,6 +1047,7 @@ fn pro_sub_style_deinterlace_audio_processing_and_video_eq_profiles_reduce_safel
             },
             MpvOp::cmd_async(&["set", "sub-back-color", "#80000000"]),
             MpvOp::cmd_async(&["set", "sub-ass-override", "force"]),
+            MpvOp::cmd_async(&["set", "secondary-sub-ass-override", "force"]),
         ]
     );
 
@@ -1074,7 +1076,26 @@ fn pro_sub_style_deinterlace_audio_processing_and_video_eq_profiles_reduce_safel
             },
             MpvOp::cmd_async(&["set", "sub-back-color", "#FF000000"]),
             MpvOp::cmd_async(&["set", "sub-ass-override", "strip"]),
+            MpvOp::cmd_async(&["set", "secondary-sub-ass-override", "strip"]),
         ]
+    );
+    let original_ass_ops = machine
+        .reduce_pure_command(&Command::SetSubStyle {
+            font: "sans-serif".into(),
+            border_size: DEFAULT_SUB_BORDER_SIZE,
+            shadow_offset: DEFAULT_SUB_SHADOW_OFFSET,
+            back_opacity: 0,
+            ass_override: AssOverride::No,
+        })
+        .unwrap()
+        .unwrap();
+    assert!(
+        original_ass_ops.contains(&MpvOp::cmd_async(&["set", "sub-ass-override", "no"]))
+            && original_ass_ops.contains(&MpvOp::cmd_async(&[
+                "set",
+                "secondary-sub-ass-override",
+                "scale",
+            ]))
     );
     assert_eq!(MIN_SUB_BORDER_SIZE, 0.0);
     assert_eq!(MAX_SUB_SHADOW_OFFSET, 4.0);
@@ -1257,17 +1278,29 @@ fn direct_remote_live_derivation_and_optimistic_volume_sub_delay_seek_reduce_cle
     assert_eq!(machine.state.sub_delay, 0.2);
     assert_eq!(
         sub_ops_1,
-        vec![MpvOp::SetPropertyF64Async {
-            name: "sub-delay".into(),
-            value: 0.1,
-        }]
+        vec![
+            MpvOp::SetPropertyF64Async {
+                name: "sub-delay".into(),
+                value: 0.1,
+            },
+            MpvOp::SetPropertyF64Async {
+                name: "secondary-sub-delay".into(),
+                value: 0.1,
+            },
+        ]
     );
     assert_eq!(
         sub_ops_2,
-        vec![MpvOp::SetPropertyF64Async {
-            name: "sub-delay".into(),
-            value: 0.2,
-        }]
+        vec![
+            MpvOp::SetPropertyF64Async {
+                name: "sub-delay".into(),
+                value: 0.2,
+            },
+            MpvOp::SetPropertyF64Async {
+                name: "secondary-sub-delay".into(),
+                value: 0.2,
+            },
+        ]
     );
     let _ = machine
         .reduce_pure_command(&Command::SetSubDelay(99.0))
@@ -2076,13 +2109,18 @@ fn withheld_subtitles_stay_out_of_the_picture_without_losing_the_users_choice() 
     let mut machine = PlayerMachine::new(CommandReceipts::new());
     let yes = MpvOp::cmd_async(&["set", "sub-visibility", "yes"]);
     let no = MpvOp::cmd_async(&["set", "sub-visibility", "no"]);
+    let sec_yes = MpvOp::cmd_async(&["set", "secondary-sub-visibility", "yes"]);
+    let sec_no = MpvOp::cmd_async(&["set", "secondary-sub-visibility", "no"]);
     let run = |machine: &mut PlayerMachine, command: Command| {
         machine.reduce_pure_command(&command).unwrap().unwrap()
     };
 
-    assert_eq!(machine.withhold_subtitles(false), None);
-    assert_eq!(machine.withhold_subtitles(true), Some(no.clone()));
-    assert_eq!(machine.withhold_subtitles(true), None);
+    assert_eq!(machine.withhold_subtitles(false), Vec::<MpvOp>::new());
+    assert_eq!(
+        machine.withhold_subtitles(true),
+        vec![no.clone(), sec_no.clone()]
+    );
+    assert_eq!(machine.withhold_subtitles(true), Vec::<MpvOp>::new());
     assert!(machine.state.subs_visible);
 
     // mpv echoes the withheld value; it is not a choice the user made.
@@ -2100,10 +2138,13 @@ fn withheld_subtitles_stay_out_of_the_picture_without_losing_the_users_choice() 
     assert!(next.contains(&no) && !next.contains(&yes));
     assert!(machine.state.subs_visible);
 
-    assert_eq!(machine.withhold_subtitles(false), Some(yes));
+    assert_eq!(
+        machine.withhold_subtitles(false),
+        vec![yes, sec_yes.clone()]
+    );
     run(&mut machine, Command::SetSubVisibility(false));
     machine.withhold_subtitles(true);
-    assert_eq!(machine.withhold_subtitles(false), Some(no));
+    assert_eq!(machine.withhold_subtitles(false), vec![no, sec_yes]);
 }
 
 #[test]
@@ -2164,11 +2205,8 @@ fn mute_and_subtitle_visibility_commands_update_state_optimistically() {
         .reduce_pure_command(&Command::SelectSubtitle(None))
         .unwrap()
         .unwrap();
-    assert!(!machine.state.subs_visible);
-    assert_eq!(
-        ops,
-        vec![MpvOp::cmd_async(&["set", "sub-visibility", "no"])]
-    );
+    assert!(machine.state.subs_visible);
+    assert_eq!(ops, vec![MpvOp::cmd_async(&["set", "sid", "no"])]);
 
     let ops = machine
         .reduce_pure_command(&Command::SelectSubtitle(Some(3)))
@@ -2339,11 +2377,10 @@ fn moving_the_only_track_between_slots_clears_the_vacated_slot() {
             MpvOp::cmd_async(&["set", "secondary-sid", "1"]),
             MpvOp::cmd_async(&["set", "secondary-sub-visibility", "yes"]),
             MpvOp::cmd_async(&["set", "sid", "no"]),
-            MpvOp::cmd_async(&["set", "sub-visibility", "no"]),
         ]
     );
     assert!(machine.state.secondary_sub == "1");
-    assert!(!machine.state.subs_visible);
+    assert!(machine.state.subs_visible);
     assert!(!machine.state.tracks[0].selected);
 
     let ops = machine
@@ -2669,12 +2706,80 @@ fn retargeting_the_same_pending_file_moves_it_between_slots_once() {
             MpvOp::cmd_async(&["set", "secondary-sid", "4"]),
             MpvOp::cmd_async(&["set", "secondary-sub-visibility", "yes"]),
             MpvOp::cmd_async(&["set", "sid", "no"]),
-            MpvOp::cmd_async(&["set", "sub-visibility", "no"]),
         ]
     );
     assert_eq!(machine.state.secondary_sub, "4");
-    assert!(!machine.state.subs_visible);
+    assert!(machine.state.subs_visible);
     assert!(!machine.state.tracks[0].selected);
+}
+
+#[test]
+fn withhold_subtitles_suppresses_and_restores_both_slots_and_rollback_clears_failed_pending() {
+    let mut machine = loaded_local_machine();
+    push_sub_track(&mut machine, 1, true);
+    push_sub_track(&mut machine, 2, false);
+    machine.state.subs_visible = true;
+    machine.state.secondary_sub = "2".into();
+    machine.state.secondary_subs_visible = true;
+
+    assert_eq!(
+        machine.withhold_subtitles(true),
+        vec![
+            MpvOp::cmd_async(&["set", "sub-visibility", "no"]),
+            MpvOp::cmd_async(&["set", "secondary-sub-visibility", "no"]),
+        ]
+    );
+    // mpv's property echoes while withheld must not erase the user's slot visibility.
+    let _ = machine.reduce_event(&SessionEvent::Subtitles(false), EnhancementView::default());
+    let _ = machine.reduce_event(
+        &SessionEvent::SecondarySubtitles(false),
+        EnhancementView::default(),
+    );
+    assert!(machine.state.subs_visible);
+    assert!(machine.state.secondary_subs_visible);
+
+    // Slot selections while withheld keep both visibilities suppressed in mpv.
+    assert_eq!(
+        machine
+            .reduce_pure_command(&Command::SelectSubtitle(Some(1)))
+            .unwrap()
+            .unwrap(),
+        vec![
+            MpvOp::cmd_async(&["set", "sid", "1"]),
+            MpvOp::cmd_async(&["set", "sub-visibility", "no"]),
+        ]
+    );
+    assert_eq!(
+        machine
+            .reduce_pure_command(&Command::SelectSecondarySubtitle(Some(2)))
+            .unwrap()
+            .unwrap(),
+        vec![
+            MpvOp::cmd_async(&["set", "secondary-sid", "2"]),
+            MpvOp::cmd_async(&["set", "secondary-sub-visibility", "no"]),
+        ]
+    );
+
+    assert_eq!(
+        machine.withhold_subtitles(false),
+        vec![
+            MpvOp::cmd_async(&["set", "sub-visibility", "yes"]),
+            MpvOp::cmd_async(&["set", "secondary-sub-visibility", "yes"]),
+        ]
+    );
+
+    // Failed sub-add rolls back its pending slot entry cleanly.
+    let _ = machine
+        .queue_or_emit_local_subtitle(
+            Path::new("/subs/broken.srt"),
+            SubtitleSlot::Secondary,
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(machine.pending_external_subtitles.len(), 1);
+    machine.rollback_pending_external_subtitle(Path::new("/subs/broken.srt"));
+    assert!(machine.pending_external_subtitles.is_empty());
 }
 
 #[test]

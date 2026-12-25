@@ -94,10 +94,10 @@ pub(super) fn build_sub_model(m: &WindowShell) -> PopoverModel<SubStatic, SubAct
     let loc = m.ui_locale();
     let session = m.playback_view();
     let state = session.state();
-    let primary_visible = state.subs_visible;
+    let tracks = session.tracks_of(TrackKind::Sub);
+    let primary_visible = tracks.iter().any(|tr| tr.selected) && state.subs_visible;
     let secondary_id = state.secondary_sub.parse::<i64>().ok();
     let secondary_visible = secondary_id.is_some() && state.secondary_subs_visible;
-    let tracks = session.tracks_of(TrackKind::Sub);
 
     let mut scroll_nodes = Vec::new();
     for slot in [SubtitleSlot::Primary, SubtitleSlot::Secondary] {

@@ -94,6 +94,10 @@ impl DropSurface {
         self.content.0[3] * 0.5
     }
 
+    pub(super) fn contains_content_point(self, point: Point<Pixels>) -> bool {
+        self.content.contains_point(point)
+    }
+
     pub(super) fn target_at(self, point: Point<Pixels>) -> Option<SubtitleSlot> {
         if !self.content.contains_point(point) {
             return None;
@@ -138,24 +142,37 @@ fn subtitle_anchor_y(video: VideoRect, pos: i64) -> f64 {
 }
 
 /// Percent points the independent secondary slot needs to move down so its
-/// top edge clears an active overlay titlebar. `nominal_pos` must not include
-/// transient clearance.
+/// rendered top edge clears an active overlay titlebar. Both `sid` and
+/// `secondary-sid` are bottom-anchored in libass (`top_y = anchor_y - line_h`),
+/// so when an overlay titlebar actually covers the top of `#video`, clearance
+/// reserves one rendered subtitle line (`~8.5%` of viewport height at `1.0×`
+/// `sub_scale`) plus `4px` breathing room below `bar_bottom`. `nominal_pos`
+/// must not include transient clearance.
 pub(super) fn secondary_subtitle_titlebar_clearance(
     video: VideoRect,
     overlay_titlebar_height: f32,
     nominal_pos: i64,
+    sub_scale: f64,
     follows_primary: bool,
     max_pos: i64,
 ) -> i64 {
-    if follows_primary {
+    let top = f64::from(overlay_titlebar_height);
+    if follows_primary || video.0[3] <= 0.0 || !top.is_finite() || top <= video.0[1] {
         return 0;
     }
-    let bar_bottom = f64::from(overlay_titlebar_height.max(0.0)).min(video.bottom());
+    let bar_bottom = top.min(video.bottom());
+    let scale = if sub_scale.is_finite() {
+        sub_scale.clamp(0.5, 3.0)
+    } else {
+        1.0
+    };
+    let line_h = video.0[3] * 0.085 * scale;
+    let required_anchor = (bar_bottom + 4.0 + line_h).min(video.bottom());
     let anchor = subtitle_anchor_y(video, nominal_pos);
-    if bar_bottom <= anchor || video.0[3] <= 0.0 {
+    if required_anchor <= anchor {
         return 0;
     }
-    let clearance = ((bar_bottom - anchor) / video.0[3] * 100.0).ceil();
+    let clearance = ((required_anchor - anchor) / video.0[3] * 100.0).ceil();
     if !clearance.is_finite() || clearance <= 0.0 {
         0
     } else {
@@ -1053,34 +1070,23 @@ pub(in crate::ui) fn render_viewport(
     // closures borrow `cx` mutably.
     let drop_surface = m.drop_surface(cx);
     let subtitle_drag_active = m.subtitle_drag_pointer.is_some();
-    let subtitle_drop_visible =
-        subtitle_drag_active && m.subtitle_drop_target_kind().is_some() && !m.has_active_modal();
+    let subtitle_drop_visible = subtitle_drag_active && m.video_dual_subtitle_drop_active(cx);
     let subtitle_drop_target = if subtitle_drop_visible {
         m.subtitle_drag_pointer
-            .zip(drop_surface)
-            .and_then(|(pointer, surface)| surface.target_at(pointer))
+            .and_then(|pointer| m.video_subtitle_drop_target_at(pointer, window, cx))
     } else {
         None
     };
     let has_active_drag = cx.has_active_drag();
-    let generic_active_drag = has_active_drag && !subtitle_drag_active;
+    let generic_active_drag = has_active_drag && !subtitle_drop_visible;
     let url_drop_hover = m.url_drop_hover;
     let show_generic_drop = (generic_active_drag || url_drop_hover) && !m.has_active_modal();
-    let new_window = m.app.window_occupancy().is_protected();
-    let drop_label = match (generic_active_drag && m.playlist_drop_visible(), new_window) {
-        (true, true) => m.ui_locale().pick(
-            "拖到播放列表加入队列，其他位置在新窗口打开",
-            "Drop on Playlist to queue, elsewhere to open in a new window",
-        ),
-        (true, false) => m.ui_locale().pick(
-            "拖到播放列表加入队列，其他位置直接打开",
-            "Drop on Playlist to queue, elsewhere to open",
-        ),
-        (false, true) => m
-            .ui_locale()
-            .pick("松开以在新窗口打开媒体", "Drop to Open Media in New Window"),
-        (false, false) => m.ui_locale().pick("松开以打开媒体", "Drop to Open Media"),
-    };
+    let drop_label = super::drop_overlay_label(
+        m.ui_locale(),
+        generic_active_drag && m.playlist_drop_visible(),
+        m.app.window_occupancy(),
+        m.settings().single_window,
+    );
     let subtitle_drop_secondary_label = m
         .ui_locale()
         .pick("松开以打开副字幕", "Drop to open secondary subtitle");
@@ -1575,28 +1581,10 @@ mod tests {
             [0., 36., 1600., 784.]
         );
 
+        // Hidden or non-overlapping overlay titlebar always yields zero clearance
+        // so the 0% top-edge default sits flush at the top edge.
         assert_eq!(
-            secondary_subtitle_titlebar_clearance(video, 36., 20, false, 150),
-            0
-        );
-        assert_eq!(
-            secondary_subtitle_titlebar_clearance(video, 36., 4, false, 150),
-            0
-        );
-        assert_eq!(
-            secondary_subtitle_titlebar_clearance(video, 36., 2, false, 150),
-            2
-        );
-        assert_eq!(
-            secondary_subtitle_titlebar_clearance(video, 36., 1, false, 150),
-            3
-        );
-        assert_eq!(
-            secondary_subtitle_titlebar_clearance(video, 36., 0, false, 3),
-            3
-        );
-        assert_eq!(
-            secondary_subtitle_titlebar_clearance(video, 36., 0, true, 150),
+            secondary_subtitle_titlebar_clearance(video, 0., 0, 1.0, false, 150),
             0
         );
         assert_eq!(
@@ -1604,9 +1592,36 @@ mod tests {
                 VideoRect([0., 100., 1600., 800.]),
                 36.,
                 0,
+                1.0,
                 false,
                 150
             ),
+            0
+        );
+        // Active 36px overlay titlebar on 900px video at 1.0× reserves bar (36px) +
+        // 4px gap + 1 bottom-anchored line (76.5px) = 116.5px -> 13% anchor.
+        assert_eq!(
+            secondary_subtitle_titlebar_clearance(video, 36., 0, 1.0, false, 150),
+            13
+        );
+        assert_eq!(
+            secondary_subtitle_titlebar_clearance(video, 36., 8, 1.0, false, 150),
+            5
+        );
+        assert_eq!(
+            secondary_subtitle_titlebar_clearance(video, 36., 20, 1.0, false, 150),
+            0
+        );
+        assert_eq!(
+            secondary_subtitle_titlebar_clearance(video, 36., 0, 2.0, false, 150),
+            22
+        );
+        assert_eq!(
+            secondary_subtitle_titlebar_clearance(video, 36., 0, 1.0, false, 3),
+            3
+        );
+        assert_eq!(
+            secondary_subtitle_titlebar_clearance(video, 36., 0, 1.0, true, 150),
             0
         );
     }

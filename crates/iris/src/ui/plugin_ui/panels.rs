@@ -255,6 +255,33 @@ impl WindowShell {
         }
         PanelInsets::from_rects(&self.panel_rectangles(&self.visible_deck(), w, h))
     }
+    pub(in crate::ui) fn pointer_in_floating_panel(
+        &self,
+        pointer: Point<Pixels>,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        if self.app.active_custom_workbench().is_some() || self.page_open() {
+            return false;
+        }
+        let w = f32::from(window.viewport_size().width);
+        let h = f32::from(window.viewport_size().height);
+        let t = ThemeTokens::of(cx);
+        let docked_tb =
+            self.shell_presentation().titlebar == crate::ui::chrome::TitlebarState::Docked;
+        let tb_h = f32::from(t.titlebar_h);
+        let top_offset = if docked_tb { tb_h } else { 0.0 };
+        let available = panel_area_height(h, docked_tb, tb_h);
+        let px_x = f32::from(pointer.x);
+        let px_y = f32::from(pointer.y);
+        self.panel_rectangles(&self.visible_deck(), w, available)
+            .into_iter()
+            .filter_map(|r| {
+                r.overlay
+                    .map(|(x, y)| (x, top_offset + y, r.width, r.height))
+            })
+            .any(|(x, y, rw, rh)| (x..x + rw).contains(&px_x) && (y..y + rh).contains(&px_y))
+    }
     pub(in crate::ui) fn panel_tab_targets(&self, key: &str) -> Vec<(String, Option<usize>)> {
         let mut keys = self
             .text_inputs

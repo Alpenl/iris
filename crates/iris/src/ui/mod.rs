@@ -282,6 +282,7 @@ impl WindowShell {
         if was_dir_open {
             self.on_sidebar_hidden(window, cx);
         }
+        self.sync_secondary_subtitle_titlebar_clearance(cx);
     }
 
     /// Reconciles sidebar-hosted state (`inline_form`, `sidebar_kb_active`,
@@ -958,21 +959,55 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.subtitle_drag_pointer = None;
         if self.has_active_modal() {
+            self.notify_ui(cx);
             return;
         }
         let dropped = paths.paths().to_vec();
         if !dropped.is_empty() && dropped.iter().all(|path| library::is_subtitle(path)) {
             let cursor = window.mouse_position();
-            let slot = self.subtitle_drop_target_at(cursor, cx);
-            self.subtitle_drag_pointer = None;
-            if let Some(slot) = slot {
-                self.load_subtitles_in_slot(dropped, slot, cx);
+            match self.subtitle_drop_target_kind() {
+                Some(Kind::Video) => {
+                    let slot = if self.drop_surface(cx).is_some() {
+                        self.video_subtitle_drop_target_at(cursor, window, cx)
+                    } else if !self.pointer_occluded_by_floating_chrome(cursor, window, cx)
+                        && f32::from(cursor.y) >= self.overlay_titlebar_height(cx)
+                    {
+                        Some(iris_core::player::SubtitleSlot::Primary)
+                    } else {
+                        None
+                    };
+                    if let Some(slot) = slot {
+                        window.activate_window();
+                        cx.activate(true);
+                        self.load_subtitles_in_slot(dropped, slot, cx);
+                    }
+                    self.notify_ui(cx);
+                    return;
+                }
+                Some(Kind::Audio) => {
+                    let in_audio_content = !self
+                        .pointer_occluded_by_floating_chrome(cursor, window, cx)
+                        && f32::from(cursor.y) >= self.overlay_titlebar_height(cx)
+                        && self
+                            .drop_surface(cx)
+                            .is_none_or(|surface| surface.contains_content_point(cursor));
+                    if in_audio_content {
+                        window.activate_window();
+                        cx.activate(true);
+                        self.load_subtitles_in_slot(
+                            dropped,
+                            iris_core::player::SubtitleSlot::Primary,
+                            cx,
+                        );
+                    }
+                    self.notify_ui(cx);
+                    return;
+                }
+                _ => {}
             }
-            self.notify_ui(cx);
-            return;
         }
-        self.subtitle_drag_pointer = None;
         let wid = self.window_id;
         cx.defer(move |cx| {
             WindowManager::route_open_paths_from_window(wid, OpenOrigin::DropOnWindow, dropped, cx);
@@ -1002,21 +1037,83 @@ impl WindowShell {
         }
     }
 
-    /// Shared geometry for drop feedback and hit-testing. It is available only
-    /// after the video layout probe has reported real bounds; there is no
-    /// whole-window fallback that could paint over chrome.
+    /// Shared geometry for drop feedback and hit-testing inside `#video` when
+    /// the video layout probe has reported real bounds.
     fn drop_surface(&self, cx: &App) -> Option<viewport::DropSurface> {
         let video = self.active().probe.get().rect?;
         viewport::DropSurface::new(video, self.overlay_titlebar_height(cx))
     }
 
-    /// Subtitle slot under a hover pointer; `None` outside both real targets.
-    fn subtitle_drop_target_at(
+    /// True only when active video playback (not audio-only cover mode) owns a
+    /// live `#video` surface without an active modal, enabling the 2-half
+    /// Primary / Secondary split drop overlay.
+    pub(super) fn video_dual_subtitle_drop_active(&self, cx: &App) -> bool {
+        self.subtitle_drop_target_kind() == Some(Kind::Video)
+            && !self.has_active_modal()
+            && self.drop_surface(cx).is_some()
+    }
+
+    /// True when `pointer` sits over floating chrome above the media content plane
+    /// (menus/modals, manual drawer scrim, floating panels/drawers, dock, info card,
+    /// or photo filmstrip).
+    pub(super) fn pointer_occluded_by_floating_chrome(
         &self,
         pointer: Point<Pixels>,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        if self.has_blocking_overlay() {
+            return true;
+        }
+        if self.floating_sidebar_open()
+            && (self.bottom_drawer_open()
+                || (!self.is_fullscreen()
+                    && self.overlays.dir_popup == chrome::DirectoryPopup::Manual))
+        {
+            return true;
+        }
+        if self.pointer_in_floating_panel(pointer, window, cx) {
+            return true;
+        }
+        if self
+            .chrome
+            .probes
+            .dock_bounds
+            .get()
+            .is_some_and(|b| b.contains(&pointer))
+        {
+            return true;
+        }
+        if self.overlays.info_open
+            && !self.page_open()
+            && self
+                .chrome
+                .probes
+                .info_bounds
+                .get()
+                .is_some_and(|b| b.contains(&pointer))
+        {
+            return true;
+        }
+        self.photo_filmstrip_visible()
+            && self
+                .chrome
+                .probes
+                .filmstrip_bounds
+                .get()
+                .is_some_and(|b| b.contains(&pointer))
+    }
+
+    /// Video subtitle slot under `pointer`, excluding overlaid titlebar and floating chrome.
+    pub(super) fn video_subtitle_drop_target_at(
+        &self,
+        pointer: Point<Pixels>,
+        window: &Window,
         cx: &App,
     ) -> Option<iris_core::player::SubtitleSlot> {
-        if self.subtitle_drop_target_kind().is_none() || self.has_active_modal() {
+        if !self.video_dual_subtitle_drop_active(cx)
+            || self.pointer_occluded_by_floating_chrome(pointer, window, cx)
+        {
             return None;
         }
         self.drop_surface(cx)?.target_at(pointer)
@@ -1548,6 +1645,7 @@ impl WindowShell {
             rect,
             self.overlay_titlebar_height(cx),
             self.app.settings().secondary_sub_pos,
+            self.app.settings().sub_scale,
             self.app.settings().secondary_sub_follow_primary,
             MAX_SUB_POS,
         )
@@ -2184,8 +2282,6 @@ impl Render for IrisWindow {
         }
 
         self.model.update(cx, |m, _| m.sync_native_panels());
-        self.model
-            .update(cx, |m, cx| m.sync_secondary_subtitle_titlebar_clearance(cx));
         if !platform::IS_MACOS
             && !window.is_window_hovered()
             && self.model.read(cx).has_pointer_hover_state()
@@ -2280,6 +2376,22 @@ impl Render for IrisWindow {
         }
         let show_overlay_tb = m.show_overlay_titlebar();
         let show_app_menu = m.app_menu_visible();
+        let root_has_active_drag = cx.has_active_drag();
+        let root_url_drop_hover = m.url_drop_hover;
+        let show_root_fallback_drop = m.drop_surface(cx).is_none()
+            && (root_has_active_drag || root_url_drop_hover)
+            && !m.has_active_modal();
+        let root_drop_top = if pres.titlebar == TitlebarState::Docked {
+            t.titlebar_h
+        } else {
+            px(m.overlay_titlebar_height(cx))
+        };
+        let root_drop_label = drop_overlay_label(
+            m.ui_locale(),
+            root_has_active_drag && m.playlist_drop_visible(),
+            m.app.window_occupancy(),
+            m.settings().single_window,
+        );
 
         let root = div()
             .id("root")
@@ -2529,6 +2641,42 @@ impl Render for IrisWindow {
                             window,
                             cx,
                         )),
+                )
+            })
+            // Fallback drop overlay for custom workbench pages or folded notebook
+            // pages where no `#video` viewport surface is mounted.
+            .when(show_root_fallback_drop, |d| {
+                let mut tint = t.accent;
+                tint.a = 0.12;
+                d.child(
+                    div()
+                        .id("drop-target-overlay")
+                        .group("drop-target-overlay")
+                        .absolute()
+                        .top(root_drop_top)
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_2()
+                        .border_color(t.accent)
+                        .bg(tint)
+                        .opacity(if root_url_drop_hover { 1. } else { 0. })
+                        .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(1.))
+                        .child(
+                            div()
+                                .px(px(14.))
+                                .py(px(8.))
+                                .rounded(t.radius_lg)
+                                .bg(t.overlay)
+                                .border_1()
+                                .border_color(t.accent)
+                                .text_size(t.text_md)
+                                .text_color(t.text)
+                                .child(root_drop_label),
+                        ),
                 )
             })
             // Layer 2: anchored overlays mounted in strict `ActiveOverlayLayer` order

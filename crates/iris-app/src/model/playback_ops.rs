@@ -241,12 +241,10 @@ impl<S: SessionPort> AppModel<S> {
         )
     }
 
-    pub fn clear_primary_subtitle(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        self.run_remembered_playback(
-            PersistMode::Immediate,
-            PlaybackOrchestrator::clear_primary_subtitle,
-            |st, s| s.sub_visible = st.subs_visible,
-        )
+    /// Clears the current media's primary subtitle slot without altering persisted
+    /// global `settings.sub_visible` (symmetric with clearing the secondary slot).
+    pub fn clear_primary_subtitle(&mut self) -> PlaybackActionOutcome {
+        self.playback.clear_primary_subtitle()
     }
 
     fn sync_remembered_sub_lang_from_track(
@@ -433,7 +431,8 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     /// Enables or disables stacking the secondary subtitle directly above the
-    /// primary subtitle. Re-pushes the effective position only when it changes.
+    /// primary subtitle. Re-pushes the effective position and ASS vertical-position
+    /// override so embedded ASS soft subtitles also stack and move together.
     pub fn set_secondary_sub_follow_primary(
         &mut self,
         follow: bool,
@@ -444,15 +443,23 @@ impl<S: SessionPort> AppModel<S> {
                 WorkbenchDomainChanges::empty(),
             );
         }
-        let before = self.effective_secondary_sub_pos();
+        let before_pos = self.effective_secondary_sub_pos();
+        let before_ass = self.session_settings().sub_ass_override;
         self.workbench.settings.secondary_sub_follow_primary = follow;
         self.workbench.save_settings();
-        let out = if self.effective_secondary_sub_pos() == before {
+        let live = self.session_settings();
+        let mut out = if live.secondary_sub_pos == before_pos {
             PlaybackActionOutcome::default()
         } else {
             self.playback
-                .apply_secondary_sub_pos(self.effective_secondary_sub_pos())
+                .apply_secondary_sub_pos(live.secondary_sub_pos)
         };
+        if live.sub_ass_override != before_ass {
+            let style_out = self.playback.apply_sub_style(&live, None);
+            if out.error.is_none() {
+                out.error = style_out.error;
+            }
+        }
         (out, WorkbenchDomainChanges::changed())
     }
 
@@ -538,10 +545,15 @@ impl<S: SessionPort> AppModel<S> {
 
     /// Settings snapshot for live mpv config: identical to the persisted workbench
     /// settings except `secondary_sub_pos` carries the effective position
-    /// (stacked layout or transient titlebar clearance).
+    /// (stacked layout or transient titlebar clearance) and `sub_ass_override`
+    /// upgrades `No -> Scale` while Follow Primary is enabled so embedded ASS
+    /// soft subtitles honor `sub-pos` together with `secondary-sub-pos`.
     pub(super) fn session_settings(&self) -> Settings {
         let mut settings = self.workbench.settings.clone();
         settings.secondary_sub_pos = self.effective_secondary_sub_pos();
+        if settings.secondary_sub_follow_primary && settings.sub_ass_override == AssOverride::No {
+            settings.sub_ass_override = AssOverride::Scale;
+        }
         settings
     }
 
@@ -822,7 +834,8 @@ impl<S: SessionPort> AppModel<S> {
         osd: Option<String>,
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         self.workbench.save_settings();
-        let out = self.playback.apply_sub_style(&self.workbench.settings, osd);
+        let live = self.session_settings();
+        let out = self.playback.apply_sub_style(&live, osd);
         (out, WorkbenchDomainChanges::changed())
     }
 
@@ -1032,17 +1045,11 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     /// Flushes deferred external subtitles onto playback, propagates bumped track revisions
-    /// to `WindowSession`, and remembers `sub_visible = true` when at least one track loaded.
+    /// to `WindowSession`, and remembers `sub_visible = true` when a Primary track loaded.
     pub fn flush_pending_subtitles(&mut self) -> (SubtitleFlushOutcome, WorkbenchDomainChanges) {
-        let out = self.playback.flush_pending_subtitles();
+        let (out, loaded_primary) = self.playback.flush_pending_subtitles_detailed();
         self.sync_subtitle_track_revisions_to_plugins();
-        let loaded_any = matches!(
-            &out,
-            SubtitleFlushOutcome::Loaded { count }
-                | SubtitleFlushOutcome::PartialFailure { count, .. }
-                if *count > 0
-        );
-        let wb = if loaded_any {
+        let wb = if loaded_primary {
             self.workbench
                 .commit_settings_edit(PersistMode::Immediate, |s| s.sub_visible = true)
         } else {
@@ -1067,7 +1074,7 @@ impl<S: SessionPort> AppModel<S> {
         zoom: f64,
         pan: [f64; 2],
     ) -> bool {
-        let settings = self.workbench.settings.clone();
+        let settings = self.session_settings();
         self.playback
             .recover_after_gpu_reset(reset_gen, restored_vid, &settings, zoom, pan)
     }

@@ -550,6 +550,14 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn flush_pending_subtitles(&mut self, cx: &mut Context<Self>) {
+        self.flush_pending_subtitles_with_ignored(0, cx);
+    }
+
+    pub(in crate::ui) fn flush_pending_subtitles_with_ignored(
+        &mut self,
+        ignored: usize,
+        cx: &mut Context<Self>,
+    ) {
         let loc = self.ui_locale();
         let (outcome, wb) = self.app.flush_pending_subtitles();
         self.apply_workbench_changes(wb, None, cx);
@@ -565,9 +573,17 @@ impl WindowShell {
                 );
             }
             SubtitleFlushOutcome::Loaded { count } => {
-                let msg = match loc {
-                    iris_core::locale::UiLocale::ZhHans => format!("已请求加载 {count} 个字幕文件"),
-                    iris_core::locale::UiLocale::En => {
+                let msg = match (loc, ignored > 0) {
+                    (iris_core::locale::UiLocale::ZhHans, true) => {
+                        format!("已请求加载 {count} 个字幕文件（忽略其余 {ignored} 个）")
+                    }
+                    (iris_core::locale::UiLocale::ZhHans, false) => {
+                        format!("已请求加载 {count} 个字幕文件")
+                    }
+                    (iris_core::locale::UiLocale::En, true) => {
+                        format!("Loading {count} subtitle file(s) (ignored {ignored} extra)")
+                    }
+                    (iris_core::locale::UiLocale::En, false) => {
                         format!("Loading {count} subtitle file(s)")
                     }
                 };

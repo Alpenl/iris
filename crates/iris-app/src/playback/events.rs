@@ -621,17 +621,25 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     /// Flushes any `PendingSubtitles` matching the current `load_generation` into `Session`.
     pub fn flush_pending_subtitles(&mut self) -> SubtitleFlushOutcome {
+        self.flush_pending_subtitles_detailed().0
+    }
+
+    /// Flushes `PendingSubtitles` and also reports whether at least one `Primary`
+    /// subtitle track was attached successfully.
+    pub(crate) fn flush_pending_subtitles_detailed(&mut self) -> (SubtitleFlushOutcome, bool) {
         let entries = self.pending_subtitles.take(self.load.generation);
         if entries.is_empty() {
-            return SubtitleFlushOutcome::Empty;
+            return (SubtitleFlushOutcome::Empty, false);
         }
         if !matches!(self.session.kind(), Some(Kind::Video | Kind::Audio)) {
-            return SubtitleFlushOutcome::MediaNotReady;
+            return (SubtitleFlushOutcome::MediaNotReady, false);
         }
         let count = entries.len();
         let mut failed = 0;
+        let mut loaded_primary = false;
         let mut last_error = None;
         for entry in entries {
+            let is_primary = entry.slot == iris_core::player::SubtitleSlot::Primary;
             let result = std::path::absolute(&entry.path)
                 .map_err(anyhow::Error::from)
                 .and_then(|local| {
@@ -640,15 +648,22 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                         slot: entry.slot,
                     })
                 });
-            if let Err(error) = result {
-                failed += 1;
-                last_error = Some(error);
+            match result {
+                Ok(_) => {
+                    if is_primary {
+                        loaded_primary = true;
+                    }
+                }
+                Err(error) => {
+                    failed += 1;
+                    last_error = Some(error);
+                }
             }
         }
         if count > failed {
             self.bump_all_subtitle_track_revisions(false);
         }
-        if let Some(last_error) = last_error {
+        let out = if let Some(last_error) = last_error {
             SubtitleFlushOutcome::PartialFailure {
                 count,
                 failed,
@@ -656,7 +671,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             }
         } else {
             SubtitleFlushOutcome::Loaded { count }
-        }
+        };
+        (out, loaded_primary)
     }
 
     /// Refreshes full or dynamic `MediaStats` and updates `last_stats_refresh`.

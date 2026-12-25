@@ -296,8 +296,19 @@ impl SessionPort for FakeSession {
                 self.commands.push(format!("SetSubVisibility({visible})"));
             }
             Command::ToggleSubtitles => {
-                let next = !(self.state.subs_visible
-                    || (!self.state.secondary_sub.is_empty() && self.state.secondary_subs_visible));
+                let has_primary = self
+                    .state
+                    .tracks
+                    .iter()
+                    .any(|tr| tr.kind == TrackKind::Sub && tr.selected);
+                let has_secondary = !self.state.secondary_sub.is_empty();
+                let next = if has_primary || has_secondary {
+                    let primary_on = has_primary && self.state.subs_visible;
+                    let secondary_on = has_secondary && self.state.secondary_subs_visible;
+                    !(primary_on || secondary_on)
+                } else {
+                    !self.state.subs_visible
+                };
                 self.state.subs_visible = next;
                 self.state.secondary_subs_visible = next;
                 self.commands.push("ToggleSubtitles".into());
@@ -384,7 +395,14 @@ impl SessionPort for FakeSession {
             Command::ResetVideoEq => self.commands.push("ResetVideoEq".into()),
             Command::SelectChapter(i) => self.commands.push(format!("SelectChapter({i})")),
             Command::SelectSubtitle(id) => {
-                self.state.subs_visible = id.is_some();
+                if id.is_some() {
+                    self.state.subs_visible = true;
+                }
+                for tr in &mut self.state.tracks {
+                    if tr.kind == TrackKind::Sub {
+                        tr.selected = Some(tr.id) == *id;
+                    }
+                }
                 self.commands.push(format!("SelectSubtitle({id:?})"));
             }
             Command::SelectSecondarySubtitle(id) => {
@@ -1676,6 +1694,17 @@ fn toggle_subtitles_hides_and_shows_both_slots_as_one_group() {
             subs_visible: true,
             secondary_sub: "2".into(),
             secondary_subs_visible: true,
+            tracks: vec![Track {
+                id: 1,
+                kind: TrackKind::Sub,
+                title: "Primary".into(),
+                lang: "zh".into(),
+                codec: "subrip".into(),
+                selected: true,
+                external: false,
+                external_path: None,
+                is_text_codec: true,
+            }],
             ..Default::default()
         },
         ..Default::default()
@@ -1694,7 +1723,8 @@ fn toggle_subtitles_hides_and_shows_both_slots_as_one_group() {
 
     let clear = ctrl.clear_primary_subtitle();
     assert_eq!(clear.osd.as_deref(), Some("主字幕已关闭"));
-    assert!(!ctrl.session().state().subs_visible);
+    assert!(ctrl.session().selected_track(TrackKind::Sub).is_none());
+    assert!(ctrl.session().state().subs_visible);
     assert_eq!(ctrl.session().state().secondary_sub, "2");
 }
 

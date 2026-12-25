@@ -56,10 +56,9 @@ pub use playback::{
     SpeedBoostCancelReason, SpeedBoostInputOutcome, SpeedBoostTrigger, SubtitleFlushOutcome,
     VideoAttachSlot, WindowShutdownCoordinator, aspect_label, audio_channels_label,
     audio_eq_preset_label, audio_passthrough_label, compute_now_playing,
-    controlled_state_key_for_command,
-    deinterlace_label, is_actively_playing, player_action_error_label,
-    should_prevent_display_sleep, should_recover_after_gpu_reset, split_open_paths, track_label,
-    video_eq_profile_label,
+    controlled_state_key_for_command, deinterlace_label, is_actively_playing,
+    player_action_error_label, should_prevent_display_sleep, should_recover_after_gpu_reset,
+    split_open_paths, track_label, video_eq_profile_label,
 };
 pub use plugins::{
     ActiveCustomWorkbench, ActivePluginTheme, ActiveSource, ActiveStreamMeta, AuditCapabilityGroup,

@@ -129,10 +129,13 @@ impl PlayerMachine {
             .find(|pending| same_external_subtitle_path(&pending.utf8_path, utf8_path))
         {
             pending.slot = slot;
-            if slot == SubtitleSlot::Primary {
-                self.state.subs_visible = true;
-            }
-            return Vec::new();
+            return match slot {
+                SubtitleSlot::Primary => {
+                    self.state.subs_visible = true;
+                    vec![self.sub_visibility_op()]
+                }
+                SubtitleSlot::Secondary => Vec::new(),
+            };
         }
         if let Some(id) = self.existing_external_subtitle_id(utf8_path) {
             return self.assign_subtitle_to_slot(slot, id);
@@ -147,9 +150,18 @@ impl PlayerMachine {
         match slot {
             SubtitleSlot::Primary => {
                 self.state.subs_visible = true;
-                local_subtitle_ops(utf8_path, restore_policy)
+                let mut ops = local_subtitle_ops(utf8_path, restore_policy);
+                ops.push(self.sub_visibility_op());
+                ops
             }
             SubtitleSlot::Secondary => secondary_local_subtitle_ops(utf8_path, restore_policy),
+        }
+    }
+
+    pub(in crate::player) fn rollback_pending_external_subtitle(&mut self, resolved: &Path) {
+        if let Ok(utf8) = mpv_path(resolved) {
+            self.pending_external_subtitles
+                .retain(|p| !same_external_subtitle_path(&p.utf8_path, utf8));
         }
     }
 
@@ -211,7 +223,7 @@ impl PlayerMachine {
                 self.state.subs_visible = true;
                 self.set_primary_subtitle_selected(id);
                 ops.push(MpvOp::cmd_async(&["set", "sid", &id_str]));
-                ops.push(MpvOp::cmd_async(&["set", "sub-visibility", "yes"]));
+                ops.push(self.sub_visibility_op());
                 if swap {
                     match old_slot_id.filter(|old| *old != id) {
                         Some(old) => {
@@ -219,11 +231,7 @@ impl PlayerMachine {
                             self.state.secondary_sub.clone_from(&old_str);
                             self.state.secondary_subs_visible = true;
                             ops.push(MpvOp::cmd_async(&["set", "secondary-sid", &old_str]));
-                            ops.push(MpvOp::cmd_async(&[
-                                "set",
-                                "secondary-sub-visibility",
-                                "yes",
-                            ]));
+                            ops.push(self.secondary_sub_visibility_op());
                         }
                         None => {
                             self.state.secondary_sub.clear();
@@ -236,11 +244,7 @@ impl PlayerMachine {
                 self.state.secondary_sub.clone_from(&id_str);
                 self.state.secondary_subs_visible = true;
                 ops.push(MpvOp::cmd_async(&["set", "secondary-sid", &id_str]));
-                ops.push(MpvOp::cmd_async(&[
-                    "set",
-                    "secondary-sub-visibility",
-                    "yes",
-                ]));
+                ops.push(self.secondary_sub_visibility_op());
                 if swap {
                     match old_slot_id.filter(|old| *old != id) {
                         Some(old) => {
@@ -248,13 +252,11 @@ impl PlayerMachine {
                             self.set_primary_subtitle_selected(old);
                             let old_str = old.to_string();
                             ops.push(MpvOp::cmd_async(&["set", "sid", &old_str]));
-                            ops.push(MpvOp::cmd_async(&["set", "sub-visibility", "yes"]));
+                            ops.push(self.sub_visibility_op());
                         }
                         None => {
-                            self.state.subs_visible = false;
                             self.clear_primary_subtitle_selected();
                             ops.push(MpvOp::cmd_async(&["set", "sid", "no"]));
-                            ops.push(MpvOp::cmd_async(&["set", "sub-visibility", "no"]));
                         }
                     }
                 }
@@ -263,7 +265,7 @@ impl PlayerMachine {
         ops
     }
 
-    fn selected_primary_subtitle_id(&self) -> Option<i64> {
+    pub(super) fn selected_primary_subtitle_id(&self) -> Option<i64> {
         self.state
             .tracks
             .iter()
@@ -279,7 +281,7 @@ impl PlayerMachine {
         }
     }
 
-    fn clear_primary_subtitle_selected(&mut self) {
+    pub(super) fn clear_primary_subtitle_selected(&mut self) {
         for track in &mut self.state.tracks {
             if track.kind == TrackKind::Sub {
                 track.selected = false;
@@ -428,7 +430,10 @@ impl PlayerMachine {
                     }
                 }
             }
-            SessionEvent::SecondarySubtitles(v) => self.state.secondary_subs_visible = *v,
+            SessionEvent::SecondarySubtitles(v) if !self.subs_withheld => {
+                self.state.secondary_subs_visible = *v;
+            }
+            SessionEvent::SecondarySubtitles(_) => {}
             SessionEvent::SecondarySubtitleTrack(v) => {
                 if v == "no" {
                     self.state.secondary_sub.clear();
@@ -558,8 +563,8 @@ fn local_subtitle_ops(utf8_path: &str, restore_attachment_policy: bool) -> Vec<M
 fn secondary_local_subtitle_ops(utf8_path: &str, restore_attachment_policy: bool) -> Vec<MpvOp> {
     let mut ops = vec![
         MpvOp::DisableHlsPolicy,
-        // `auto` only selects the new track when no primary subtitle is active.
-        // A bare `sub-add` selects unconditionally and steals the primary slot.
+        // After `FILE_LOADED`, mpv's `auto` registers the external subtitle
+        // without changing `sid` (whereas `select` and `cached` steal `sid`).
         MpvOp::cmd_sync(&["sub-add", utf8_path, "auto"]),
     ];
     if restore_attachment_policy {

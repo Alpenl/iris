@@ -259,12 +259,18 @@ impl Session {
             self.mpv
                 .set_property_f64_async("sub-scale", self.subtitle_scale),
         );
+        Self::log_mpv_err(
+            "set secondary-sub-scale",
+            self.mpv
+                .set_property_f64_async("secondary-sub-scale", self.subtitle_scale),
+        );
     }
 
     /// Keeps the subtitle out of the picture while the host shows its text itself.
     pub fn withhold_subtitles(&mut self, withheld: bool) {
-        if let Some(op) = self.machine.withhold_subtitles(withheld)
-            && let Err(err) = self.run_ops(vec![op])
+        let ops = self.machine.withhold_subtitles(withheld);
+        if !ops.is_empty()
+            && let Err(err) = self.run_ops(ops)
         {
             log::warn!("switching subtitle drawing failed: {err:#}");
         }
@@ -279,6 +285,10 @@ impl Session {
         let _ = self.execute(Command::SetSecondarySubPos(
             self.machine.state.secondary_sub_pos,
         ));
+        let _ = self.run_ops(vec![
+            self.machine.sub_visibility_op(),
+            self.machine.secondary_sub_visibility_op(),
+        ]);
     }
 
     /// Re-applies the user's audio processing after a file transition. mpv may
@@ -417,9 +427,17 @@ impl Session {
             self.mpv.set_property_f64_async("sub-delay", 0.),
         );
         Self::log_mpv_err(
+            "reset secondary-sub-delay",
+            self.mpv.set_property_f64_async("secondary-sub-delay", 0.),
+        );
+        Self::log_mpv_err(
             "reset secondary-sid",
             self.mpv.command_async(&["set", "secondary-sid", "no"]),
         );
+        let _ = self.run_ops(vec![
+            self.machine.sub_visibility_op(),
+            self.machine.secondary_sub_visibility_op(),
+        ]);
         Self::log_mpv_err(
             "reset audio-delay",
             self.mpv.set_property_f64_async("audio-delay", 0.),

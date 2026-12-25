@@ -1110,7 +1110,7 @@ mod tests {
             Settings::default().secondary_sub_pos,
             DEFAULT_SECONDARY_SUB_POS
         );
-        assert_eq!(DEFAULT_SECONDARY_SUB_POS, 20);
+        assert_eq!(DEFAULT_SECONDARY_SUB_POS, 0);
         let positions =
             Settings::parse_conf_text("sub_pos = 85\nsecondary_sub_pos = 25\n").unwrap();
         assert_eq!((positions.sub_pos, positions.secondary_sub_pos), (85, 25));
@@ -1225,7 +1225,7 @@ mod tests {
              window_maximized = false\nwindow_fullscreen = false\nvolume = 55\nmuted = false\n\
              speed = 1.25\nspeed_step = 0.01\non_eof = pause\nseek_step = 2.5\n\
              hwdec = auto-safe\nresume_playback = true\nsingle_window = false\nsimultaneous_playback = false\nsub_visible = true\nsub_lang = zh-hans\nsub_scale = 1.00\n\
-             sub_pos = 100\nsecondary_sub_pos = 20\nsecondary_sub_follow_primary = false\nsecondary_sub_gap = 10\nsub_border_size = 3.00\nsub_shadow_offset = 0.00\nsub_back_opacity = 0\n\
+             sub_pos = 100\nsecondary_sub_pos = 0\nsecondary_sub_follow_primary = false\nsecondary_sub_gap = 10\nsub_border_size = 3.00\nsub_shadow_offset = 0.00\nsub_back_opacity = 0\n\
              sub_ass_override = no\ndeinterlace = auto\naudio_channels = stereo\n\
              audio_passthrough = off\naudio_normalize_downmix = false\naudio_lfe_downmix = false\n\
              audio_center_mix_db = 0.0\naudio_surround_mix_db = 0.0\naudio_gain_db = 0.0\n\

@@ -617,8 +617,8 @@ impl WindowShell {
         self.prompt_load_subtitles(SubtitleSlot::Primary, cx);
     }
 
-    /// Loads at most the first subtitle file into `slot` and reports how many
-    /// extra files were ignored by this single-slot operation.
+    /// Loads at most the first subtitle file into `slot`, scrubbing OS recent-documents
+    /// lists in Privacy Mode, and reports how many extra files were ignored.
     pub(in crate::ui) fn load_subtitles_in_slot(
         &mut self,
         paths: Vec<PathBuf>,
@@ -629,6 +629,9 @@ impl WindowShell {
         let Some(first) = subs.next() else {
             return;
         };
+        if self.settings().privacy_mode {
+            crate::platform::clear_os_recent_documents();
+        }
         let ignored = subs.count();
         let pending = self.media_load_pending();
         if self
@@ -636,19 +639,18 @@ impl WindowShell {
             .playback_mut()
             .enqueue_subtitles(vec![PendingSubtitle { path: first, slot }], pending)
         {
-            self.flush_pending_subtitles(cx);
-        }
-        if ignored > 0 {
+            self.flush_pending_subtitles_with_ignored(ignored, cx);
+        } else if ignored > 0 {
             let loc = self.ui_locale();
             let msg = match loc {
                 iris_core::locale::UiLocale::ZhHans => {
-                    format!("一次只能加载一个字幕文件，已忽略其余 {ignored} 个")
+                    format!("已排队 1 个字幕文件（忽略其余 {ignored} 个）")
                 }
                 iris_core::locale::UiLocale::En => {
-                    format!("Only one subtitle file is loaded at a time; ignored {ignored} extra")
+                    format!("Queued 1 subtitle file (ignored {ignored} extra)")
                 }
             };
-            self.show_osd(msg, cx);
+            self.show_toast(msg, cx);
         }
     }
 

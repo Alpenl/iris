@@ -2254,6 +2254,7 @@ impl WindowShell {
             self.chrome.cancel_chrome_hide();
             self.chrome.cancel_edge_hover_dwell();
             if changed {
+                self.sync_secondary_subtitle_titlebar_clearance(cx);
                 self.notify_ui(cx);
             }
             return None;

@@ -780,9 +780,16 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     pub fn toggle_subtitles(&mut self) -> PlaybackActionOutcome {
         self.record_user_ownership(ControlledStateKey::SubtitleSelection);
+        let has_primary = self.session.selected_track(TrackKind::Sub).is_some();
         let st = self.session.state();
-        let next =
-            !(st.subs_visible || (!st.secondary_sub.is_empty() && st.secondary_subs_visible));
+        let has_secondary = !st.secondary_sub.is_empty();
+        let next = if has_primary || has_secondary {
+            let primary_on = has_primary && st.subs_visible;
+            let secondary_on = has_secondary && st.secondary_subs_visible;
+            !(primary_on || secondary_on)
+        } else {
+            !st.subs_visible
+        };
         let label = if next {
             self.locale.pick("字幕已显示", "Subtitles Shown")
         } else {
@@ -791,10 +798,10 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.execute_with_osd(Command::ToggleSubtitles, Some(label.into()))
     }
 
-    /// Hides the primary subtitle slot without touching the secondary slot.
+    /// Clears the current media's primary subtitle track (`mpv sid=no`) without
+    /// touching the secondary slot or persisting a global `sub_visible = false` lock.
     pub fn clear_primary_subtitle(&mut self) -> PlaybackActionOutcome {
-        self.ownership
-            .record_user_change(ControlledStateKey::SubtitleSelection);
+        self.record_user_ownership(ControlledStateKey::SubtitleSelection);
         let label = self.locale.pick("主字幕已关闭", "Primary Sub Off");
         self.execute_with_osd(Command::SelectSubtitle(None), Some(label.into()))
     }

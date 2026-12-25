@@ -926,13 +926,21 @@ pub(super) fn parse_track_list_json(raw: &str) -> Vec<Track> {
             .map(str::to_owned);
         let is_text_codec = kind == TrackKind::Sub
             && is_text_subtitle_codec(&codec, external, external_path.as_deref());
+        // mpv reports `"selected": true` for both `sid` (`"main-selection": 0`)
+        // and `secondary-sid` (`"main-selection": 1`). `Track.selected` tracks
+        // only the primary slot; secondary selection lives in `state.secondary_sub`.
+        let is_primary_selection = obj
+            .get("main-selection")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            == 0;
         tracks.push(Track {
             id,
             kind,
             title: str_field("title"),
             lang: str_field("lang"),
             codec,
-            selected: bool_field("selected"),
+            selected: bool_field("selected") && (kind != TrackKind::Sub || is_primary_selection),
             external,
             external_path,
             is_text_codec,
@@ -1638,5 +1646,20 @@ mod tests {
         assert!(stats.dropped_frames.is_some());
         assert!(stats.decoder_dropped_frames.is_some());
         session.shutdown();
+    }
+
+    #[test]
+    fn parse_track_list_json_distinguishes_primary_and_secondary_subtitle_selections() {
+        let tracks = super::parse_track_list_json(
+            r#"[
+                {"id": 1, "type": "sub", "title": "Primary", "codec": "subrip", "selected": true, "main-selection": 0},
+                {"id": 2, "type": "sub", "title": "Secondary", "codec": "ass", "selected": true, "main-selection": 1},
+                {"id": 3, "type": "sub", "title": "Unselected", "codec": "subrip", "selected": false}
+            ]"#,
+        );
+        assert_eq!(tracks.len(), 3);
+        assert!(tracks[0].selected);
+        assert!(!tracks[1].selected);
+        assert!(!tracks[2].selected);
     }
 }
