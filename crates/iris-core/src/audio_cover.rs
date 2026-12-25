@@ -167,8 +167,9 @@ pub fn is_supported_cover_image_magic(bytes: &[u8]) -> bool {
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         return true;
     }
-    // BMP
-    if bytes.starts_with(b"BM") {
+    // TIFF (little-endian II*\0 or big-endian MM\0*)
+    if bytes.starts_with(&[0x49, 0x49, 0x2A, 0x00]) || bytes.starts_with(&[0x4D, 0x4D, 0x00, 0x2A])
+    {
         return true;
     }
     false
@@ -728,10 +729,11 @@ fn parse_ogg<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<EmbeddedCover> 
             continue;
         }
 
-        let continued = (header_type & 0x01) != 0;
+        let mut continued = (header_type & 0x01) != 0;
         let mut body_offset = seg_table_end;
 
         // Reassemble packets split across Ogg segments & pages.
+        // Per RFC 3533 §6, the page `continued` flag applies ONLY to the first packet on the page.
         let mut seg_idx = 0;
         while seg_idx < segs.len() {
             let mut pkt_chunk_len = 0usize;
@@ -750,6 +752,7 @@ fn parse_ogg<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<EmbeddedCover> 
                 packet.clear();
                 collecting = true;
             }
+            continued = false;
             if collecting {
                 if packet.len().saturating_add(pkt_chunk_len) > MAX_OGG_PACKET_BYTES {
                     return None;
@@ -1399,5 +1402,81 @@ mod tests {
         ] {
             assert!(extract_embedded_cover_from_reader(&mut Cursor::new(bad)).is_none());
         }
+    }
+
+    #[test]
+    fn magic_check_accepts_tiff_and_rejects_unsupported_bmp_allowing_jpeg_fallback() {
+        let bmp = b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00";
+        assert!(!is_supported_cover_image_magic(bmp));
+        let tiff_le = b"II\x2A\x00\x08\x00\x00\x00\x00\x00\x00\x00";
+        let tiff_be = b"MM\x00\x2A\x00\x00\x00\x08\x00\x00\x00\x00";
+        assert!(is_supported_cover_image_magic(tiff_le));
+        assert!(is_supported_cover_image_magic(tiff_be));
+
+        // A Front Cover BMP must NOT shadow a valid fallback JPEG in the same ID3 tag.
+        let jpeg = sample_jpeg();
+        let mut frames = Vec::new();
+        frames.extend_from_slice(&build_id3v23_apic(3, b"image/bmp", bmp));
+        frames.extend_from_slice(&build_id3v23_apic(0, b"image/jpeg", &jpeg));
+        let id3 = wrap_id3(3, 0, &frames);
+        let cover = extract_embedded_cover_from_reader(&mut Cursor::new(&id3)).unwrap();
+        assert_eq!(cover.bytes, jpeg);
+    }
+
+    #[test]
+    fn ogg_continued_flag_applies_only_to_first_packet_on_multi_packet_page() {
+        let png = sample_png();
+        let pic = build_flac_picture_bytes(3, b"image/png", &png);
+        let b64 = BASE64_STD.encode(&pic);
+        let entry = format!("METADATA_BLOCK_PICTURE={b64}");
+
+        let mut opus_tags = Vec::from(*b"OpusTags");
+        opus_tags.extend_from_slice(&4u32.to_le_bytes());
+        opus_tags.extend_from_slice(b"iris");
+        opus_tags.extend_from_slice(&1u32.to_le_bytes());
+        opus_tags.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+        opus_tags.extend_from_slice(entry.as_bytes());
+
+        // Page 0 (BOS): OpusHead split across pages (last lacing value = 255 -> unfinished).
+        let mut page0 = Vec::from(*b"OggS");
+        page0.push(0); // version
+        page0.push(0x02); // BOS
+        page0.extend_from_slice(&0u64.to_le_bytes());
+        page0.extend_from_slice(&77u32.to_le_bytes());
+        page0.extend_from_slice(&0u32.to_le_bytes());
+        page0.extend_from_slice(&0u32.to_le_bytes());
+        page0.push(1); // 1 segment of 255 bytes (continued onto next page)
+        page0.push(255);
+        let mut head_part1 = Vec::from(*b"OpusHead");
+        head_part1.resize(255, 0);
+        page0.extend_from_slice(&head_part1);
+
+        // Page 1 (`header_type = 0x01`, continued): finishes Packet 1 (4 bytes) AND carries
+        // Packet 2 (`OpusTags`) on the SAME page. Per RFC 3533 §6, `continued` only applies
+        // to Packet 1, so Packet 2 MUST start fresh and yield the embedded cover.
+        let mut page1 = Vec::from(*b"OggS");
+        page1.push(0);
+        page1.push(0x01); // continued
+        page1.extend_from_slice(&0u64.to_le_bytes());
+        page1.extend_from_slice(&77u32.to_le_bytes());
+        page1.extend_from_slice(&1u32.to_le_bytes());
+        page1.extend_from_slice(&0u32.to_le_bytes());
+        let mut segs = vec![4u8]; // tail of OpusHead (terminates Packet 1)
+        let mut rem = opus_tags.len();
+        while rem >= 255 {
+            segs.push(255);
+            rem -= 255;
+        }
+        segs.push(rem as u8); // terminates Packet 2
+        page1.push(segs.len() as u8);
+        page1.extend_from_slice(&segs);
+        page1.extend_from_slice(&[0u8; 4]);
+        page1.extend_from_slice(&opus_tags);
+
+        let mut ogg = page0;
+        ogg.extend_from_slice(&page1);
+        let cover = extract_embedded_cover_from_reader(&mut Cursor::new(&ogg))
+            .expect("multi-packet continued Ogg page must extract OpusTags cover");
+        assert_eq!(cover.bytes, png);
     }
 }

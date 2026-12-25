@@ -1304,6 +1304,17 @@ impl WindowShell {
         self.chrome.geometry.set_resize_settle_task(task);
     }
 
+    fn active_aspect_settle_size(&self) -> Option<(f32, f32)> {
+        self.fit_window_to_video_active()
+            .then(|| self.active_video_display_size())
+            .flatten()
+            .or_else(|| {
+                self.music_fit_window_active()
+                    .then(|| self.active_music_cover_display_size())
+                    .flatten()
+            })
+    }
+
     /// On macOS, when non-zero chrome insets (docked sidebar or docked titlebar/dock) prevent
     /// locking `NSWindow.contentAspectRatio` directly, gently snaps the window height to eliminate
     /// black bars shortly after an interactive drag resize finishes.
@@ -1315,11 +1326,11 @@ impl WindowShell {
         if !platform::IS_MACOS {
             return;
         }
-        let has_aspect_target = (self.fit_window_to_video_active()
-            && self.active_video_display_size().is_some())
-            || (self.music_fit_window_active() && self.active_music_cover_display_size().is_some());
         let (chrome_w, chrome_h) = self.fit_chrome_insets(window, cx);
-        if !has_aspect_target || !is_normal_window(window) || (chrome_w <= 0.5 && chrome_h <= 0.5) {
+        if self.active_aspect_settle_size().is_none()
+            || !is_normal_window(window)
+            || (chrome_w <= 0.5 && chrome_h <= 0.5)
+        {
             self.chrome.geometry.clear_settle_task();
             return;
         }
@@ -1334,14 +1345,7 @@ impl WindowShell {
                     if !is_normal_window(window) || this.panels.drag.is_some() {
                         return;
                     }
-                    let target_media = if this.fit_window_to_video_active() {
-                        this.active_video_display_size()
-                    } else if this.music_fit_window_active() {
-                        this.active_music_cover_display_size()
-                    } else {
-                        None
-                    };
-                    let Some(video) = target_media else {
+                    let Some(video) = this.active_aspect_settle_size() else {
                         return;
                     };
                     let (cw, ch) = this.fit_chrome_insets(window, cx);

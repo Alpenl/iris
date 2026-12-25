@@ -1579,10 +1579,10 @@ mod tests {
     }
 
     #[test]
-    fn decode_audio_cover_bytes_decodes_valid_png_and_rejects_corrupt_data() {
+    fn decode_audio_cover_bytes_decodes_valid_png_tiff_and_rejects_corrupt_or_unsupported() {
         let mut png = Vec::new();
         let img = image::RgbaImage::from_pixel(32, 20, image::Rgba([220, 40, 20, 255]));
-        image::DynamicImage::ImageRgba8(img)
+        image::DynamicImage::ImageRgba8(img.clone())
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
         let cover = decode_audio_cover_bytes(&png).expect("valid PNG cover");
@@ -1591,7 +1591,25 @@ mod tests {
             cover.image.size(0),
             gpui::size(gpui::DevicePixels(32), gpui::DevicePixels(20))
         );
+
+        let mut tiff = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut tiff),
+                image::ImageFormat::Tiff,
+            )
+            .unwrap();
+        assert!(iris_core::audio_cover::is_supported_cover_image_magic(
+            &tiff
+        ));
+        let tiff_cover = decode_audio_cover_bytes(&tiff).expect("valid TIFF cover");
+        assert_eq!(tiff_cover.display_size, (32, 20));
+
         assert!(decode_audio_cover_bytes(&[]).is_none());
         assert!(decode_audio_cover_bytes(b"not an image").is_none());
+        assert!(
+            decode_audio_cover_bytes(b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00")
+                .is_none()
+        );
     }
 }

@@ -324,6 +324,9 @@ struct FitTracker {
     pre_music_bounds: Option<WindowRect>,
     /// True while music cover-fit mode currently owns the window geometry.
     in_music_fit: bool,
+    /// True while an async bounds restore from exiting music cover-fit mode is in flight,
+    /// so intervening non-fit frames do not cancel it before `claim_bounds_apply`.
+    pending_music_exit_restore: bool,
     fitted_music: Option<(u64, u32, u32)>,
     music_desired_viewport_size: Option<(f32, f32)>,
     music_last_rect: Option<WindowRect>,
@@ -792,6 +795,7 @@ impl WindowGeometryState {
             };
             self.fit.fitted_music = Some(cover.key);
             self.fit.fitted_video = None;
+            self.fit.pending_music_exit_restore = false;
             self.fit.last_enabled = input.enabled;
             self.fit.applied_chrome_h = chrome_h;
             self.fit.music_last_rect = target.or(Some(effective_current));
@@ -847,10 +851,15 @@ impl WindowGeometryState {
                 } else {
                     centered_rect_in_display((clamped.w, clamped.h), display)
                 };
-                return self.finish_bounds_plan(input.actual_bounds, Some(restored), desired_lock);
+                let plan =
+                    self.finish_bounds_plan(input.actual_bounds, Some(restored), desired_lock);
+                self.fit.pending_music_exit_restore = plan.schedule_bounds.is_some();
+                return plan;
             }
             let aspect_lock = self.take_aspect_lock_update(desired_lock);
-            if !input.enabled || input.active_video.is_none() {
+            let keep_music_exit_restore =
+                self.fit.pending_music_exit_restore && self.fit.pending_bounds_target.is_some();
+            if (!input.enabled || input.active_video.is_none()) && !keep_music_exit_restore {
                 self.fit.settle_task = None;
                 // A previously planned native resize belongs to the old fit state.  If fit is
                 // disabled, the window enters a managed mode, or the media disappears, let the
@@ -967,7 +976,11 @@ impl WindowGeometryState {
             // The current frame already has the requested aspect.
             self.fit.snap_generation = None;
         }
-        self.finish_bounds_plan(input.actual_bounds, target, desired_lock)
+        let plan = self.finish_bounds_plan(input.actual_bounds, target, desired_lock);
+        if plan.schedule_bounds.is_some() {
+            self.fit.pending_music_exit_restore = false;
+        }
+        plan
     }
 
     fn finish_bounds_plan(
@@ -1024,6 +1037,7 @@ impl WindowGeometryState {
         if self.fit.pending_bounds_target.take().is_some() {
             self.fit.snap_generation = None;
         }
+        self.fit.pending_music_exit_restore = false;
         self.fit.bounds_apply_task = None;
     }
 
@@ -1055,6 +1069,7 @@ impl WindowGeometryState {
             return false;
         }
         self.fit.pending_bounds_target = None;
+        self.fit.pending_music_exit_restore = false;
         self.fit.snap_generation = None;
         true
     }
@@ -1081,6 +1096,7 @@ impl WindowGeometryState {
             return WindowFitPlan::noop();
         }
         self.fit.snap_generation = None;
+        self.fit.pending_music_exit_restore = false;
         let display = self.effective_windowed_display(input.raw_display, input.fullscreen, now);
         let work = display.usable_work_rect();
         let (cw, ch) = input.chrome_insets;
@@ -1187,6 +1203,7 @@ impl WindowGeometryState {
         now: Instant,
     ) -> WindowCyclePlan {
         self.fit.snap_generation = None;
+        self.fit.pending_music_exit_restore = false;
         if input.fullscreen && self.has_pending_exit_bounds() {
             return WindowCyclePlan::Noop;
         }
@@ -1438,16 +1455,14 @@ impl WindowGeometryState {
     /// Builds the final persistence snapshot for `AppModel::shutdown_with_coordinator`.
     pub(in crate::ui) fn shutdown_snapshot(&self) -> WindowStateSnapshot {
         let fullscreen = self.effective_fullscreen();
-        let fallback_origin = self
+        let pending_restore = self
             .fit
-            .pre_music_bounds
-            .map(|r| (r.x, r.y))
-            .or(self.last_window_origin);
-        let fallback_size = self
-            .fit
-            .pre_music_bounds
-            .map(|r| (r.w, r.h))
-            .or(self.last_window_size);
+            .pending_music_exit_restore
+            .then_some(self.fit.pending_bounds_target)
+            .flatten();
+        let music_saved = self.fit.pre_music_bounds.or(pending_restore);
+        let fallback_origin = music_saved.map(|r| (r.x, r.y)).or(self.last_window_origin);
+        let fallback_size = music_saved.map(|r| (r.w, r.h)).or(self.last_window_size);
         let (normal_origin, normal_size) = if fullscreen || self.last_window_maximized {
             match self.custom_window_bounds {
                 Some(custom) => (custom.origin.or(fallback_origin), Some(custom.size)),
@@ -3439,5 +3454,110 @@ mod tests {
         );
         assert!(!geom.is_in_music_fit());
         assert_eq!(toggled_off.schedule_bounds, Some(video_rect));
+
+        // Intervening non-fit frames before the async bounds task runs MUST NOT cancel
+        // the pending music-exit restore resize.
+        let restore_target = toggled_off.schedule_bounds.unwrap();
+        let seq = geom.register_bounds_apply_target(restore_target);
+        let intervening = geom.plan_window_fit(
+            WindowFitInput {
+                enabled: false,
+                fullscreen: false,
+                maximized: false,
+                resizing_sidebar: false,
+                chrome_insets: (0., 0.),
+                active_video: None,
+                music: MusicCoverFitInput {
+                    setting_enabled: false,
+                    paused_for_layout: false,
+                    cover: Some(ActiveVideoFit {
+                        size: (800., 800.),
+                        key: (3, 800, 800),
+                    }),
+                },
+                actual_bounds: reenter,
+            },
+            || desktop,
+            None,
+            t0 + Duration::from_millis(90),
+        );
+        assert_eq!(intervening.schedule_bounds, None);
+        // Shutdown while the restore is still in flight still persists `restore_target`.
+        assert_eq!(
+            geom.shutdown_snapshot().normal_size,
+            Some((restore_target.w, restore_target.h))
+        );
+        assert!(
+            geom.claim_bounds_apply(seq),
+            "intervening non-fit frame must not cancel pending music-exit restore"
+        );
+        // Entering fullscreen while a music-exit restore is pending DOES cancel it.
+        let reenter2 = geom
+            .plan_window_fit(
+                WindowFitInput {
+                    enabled: false,
+                    fullscreen: false,
+                    maximized: false,
+                    resizing_sidebar: false,
+                    chrome_insets: (0., 0.),
+                    active_video: None,
+                    music: MusicCoverFitInput {
+                        setting_enabled: true,
+                        paused_for_layout: false,
+                        cover: Some(ActiveVideoFit {
+                            size: (800., 800.),
+                            key: (4, 800, 800),
+                        }),
+                    },
+                    actual_bounds: video_rect,
+                },
+                || desktop,
+                None,
+                t0 + Duration::from_millis(100),
+            )
+            .schedule_bounds
+            .expect("reenter music fit");
+        let exit2 = geom
+            .plan_window_fit(
+                WindowFitInput {
+                    enabled: false,
+                    fullscreen: false,
+                    maximized: false,
+                    resizing_sidebar: false,
+                    chrome_insets: (0., 0.),
+                    active_video: None,
+                    music: MusicCoverFitInput {
+                        setting_enabled: true,
+                        paused_for_layout: false,
+                        cover: None,
+                    },
+                    actual_bounds: reenter2,
+                },
+                || desktop,
+                None,
+                t0 + Duration::from_millis(110),
+            )
+            .schedule_bounds
+            .expect("music exit restore");
+        let seq2 = geom.register_bounds_apply_target(exit2);
+        let _ = geom.plan_window_fit(
+            WindowFitInput {
+                enabled: false,
+                fullscreen: true,
+                maximized: false,
+                resizing_sidebar: false,
+                chrome_insets: (0., 0.),
+                active_video: None,
+                music: MusicCoverFitInput::default(),
+                actual_bounds: reenter2,
+            },
+            || desktop,
+            None,
+            t0 + Duration::from_millis(120),
+        );
+        assert!(
+            !geom.claim_bounds_apply(seq2),
+            "entering fullscreen must cancel pending music-exit restore"
+        );
     }
 }
