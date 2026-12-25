@@ -173,7 +173,7 @@ impl LoudnessScan {
         };
         let rms = interpolate_energy(&self.energy[..end], self.done);
         let mut curve = smooth_curve(&rms);
-        curve.resize(self.energy.len(), 0.);
+        curve.resize(CURVE_POINTS, 0.);
         let peak = curve.iter().copied().fold(0., f32::max);
         if peak < SILENCE_RMS {
             return None;
@@ -202,6 +202,10 @@ impl LoudnessScan {
             self.energy[bucket].0 += value * value;
             self.energy[bucket].1 += 1;
         }
+        // Linear PCM covers consecutive buckets from zero. A selected track
+        // can end before the video, leaving no audio to interpolate beyond it.
+        self.energy
+            .truncate(self.energy.partition_point(|&(_, count)| count != 0));
         self.done = true;
         Ok(true)
     }
@@ -772,6 +776,22 @@ mod tests {
         cancel.cancel();
         let mut stopped = LoudnessScan::new(key, 400.).unwrap();
         assert!(stopped.step(&cancel).is_err());
+    }
+
+    #[test]
+    fn linear_decode_keeps_the_timeline_silent_after_the_audio_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short-track.wav");
+        wav(&path, 8, |i| tone(i, 12_000));
+        let key = LoudnessKey::read(&path, 1).unwrap();
+        // Model the linear fallback for an 8 s track on a 16 s movie timeline.
+        let mut scan = LoudnessScan::new(key, 16.).unwrap();
+        scan.tried_fast_path = true;
+        assert!(scan.step(&CancelToken::default()).unwrap());
+        let curve = scan.curve().unwrap();
+        assert_eq!(curve.len(), CURVE_POINTS);
+        assert!(curve[120] > 0.9);
+        assert!(curve[136..].iter().all(|&value| value == 0.));
     }
 
     #[test]

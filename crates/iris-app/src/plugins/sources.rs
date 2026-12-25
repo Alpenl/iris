@@ -630,8 +630,6 @@ pub(super) struct StreamPlaybackState {
     pub retry: Option<Box<PendingResolveRequest>>,
     pub stream_plugin: Option<String>,
     pub scoped_released: bool,
-    // Shared by ordinary persistence and the plugin handoff that saves directly to Store.
-    progress_cleared: bool,
     pub playlist: Vec<PlaylistEntry>,
     pub playlist_binding: Option<Arc<Binding>>,
     pub playlist_current: Option<usize>,
@@ -819,21 +817,13 @@ pub(super) fn progress_uri(plugin_id: &str, (source, entry): &(String, String)) 
 }
 
 impl super::PluginController {
-    pub(crate) fn set_player_progress_cleared(&mut self, cleared: bool) {
-        self.stream.progress_cleared = cleared;
-    }
-
-    pub(crate) fn player_progress(&self, player: &impl SessionPort) -> Option<PlayerProgress> {
-        if self.stream.progress_cleared {
-            return None;
-        }
-        let mut progress = player.progress()?;
-        if let PlayerProgress::Uri { uri, .. } = &mut progress
-            && let MediaUri::Plugin {
-                plugin_id,
-                source_id,
-                entry_id,
-            } = uri
+    /// Map the active ticket to its actual episode for both saving and reset detection.
+    pub(crate) fn playback_record_uri(&self, mut uri: MediaUri) -> Option<MediaUri> {
+        if let MediaUri::Plugin {
+            plugin_id,
+            source_id,
+            entry_id,
+        } = &uri
         {
             let meta = self.active_stream_meta()?;
             if !meta.matches_source(Some(plugin_id), Some(source_id))
@@ -842,10 +832,22 @@ impl super::PluginController {
                 return None;
             }
             if let Some(child) = &meta.resolved_child {
-                *uri = progress_uri(plugin_id, child);
+                uri = progress_uri(plugin_id, child);
             }
         }
-        Some(progress)
+        Some(uri)
+    }
+
+    pub(crate) fn player_progress(&self, player: &impl SessionPort) -> Option<PlayerProgress> {
+        match player.progress()? {
+            PlayerProgress::Uri { uri, pos, dur, eof } => Some(PlayerProgress::Uri {
+                uri: self.playback_record_uri(uri)?,
+                pos,
+                dur,
+                eof,
+            }),
+            local => Some(local),
+        }
     }
 
     pub(super) fn save_player_progress_sync<P: SessionPort>(

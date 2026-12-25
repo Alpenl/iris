@@ -1706,23 +1706,28 @@ fn install_plugin_with_grants(
     });
 }
 
+fn install_slow_source(app: &mut AppModel<MockAppSession>, dir: &TempAppDir) -> &'static str {
+    let pid = "demo.slow-source";
+    // Acknowledge requests without completing them, as a remote resolver would.
+    let wat = build_simple_routed_wat(&[], r#"{"ok":[]}"#);
+    let zip = package_model_plugin_zip(pid, &[Capability::MediaSource], &[], None, &wat);
+    install_plugin_with_grants(
+        app,
+        dir,
+        pid,
+        &zip,
+        BTreeSet::from([Capability::MediaSource]),
+    );
+    pid
+}
+
 #[test]
 fn pending_directory_play_suppresses_only_the_same_row_and_start() {
     use crate::plugins::PluginSideEffect;
     use iris_api::v2::source::PlaybackStart::{Beginning, Resume};
     let dir = TempAppDir::new("slow-source");
     let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
-    let pid = "demo.slow-source";
-    // Acknowledge requests without completing them, as a remote resolver would.
-    let wat = build_simple_routed_wat(&[], r#"{"ok":[]}"#);
-    let zip = package_model_plugin_zip(pid, &[Capability::MediaSource], &[], None, &wat);
-    install_plugin_with_grants(
-        &mut app,
-        &dir,
-        pid,
-        &zip,
-        BTreeSet::from([Capability::MediaSource]),
-    );
+    let pid = install_slow_source(&mut app, &dir);
     let installation = app.plugins().plugin_identity(pid).unwrap().0.to_owned();
     let visits = app.catalog_visits_mut();
     let visit_id = visits.open_visit(crate::NewCatalogVisit {
@@ -4692,6 +4697,75 @@ fn a_deferred_sibling_clear_retires_the_paused_sample_when_the_store_retries() {
             "{retry}"
         );
     }
+}
+
+#[test]
+fn replaying_a_plugin_queue_item_observes_a_deferred_clear_before_resolve_finishes() {
+    use crate::sidebar_pages::PlaylistVirtualRow;
+
+    let dir = TempAppDir::new("sibling-clear-queue");
+    let (mut app, _, store_dir, media) = build_test_app_model(&dir, Rc::default());
+    let pid = install_slow_source(&mut app, &dir);
+
+    // A plugin item played first in a cut-in queue. A local video follows it.
+    let first = MediaUri::Plugin {
+        plugin_id: pid.into(),
+        source_id: "course".into(),
+        entry_id: "lesson".into(),
+    };
+    let uri = MediaUri::from(media);
+    let now = Instant::now();
+    assert!(app.push_queue_item(QueueItem::new(first.clone(), "Lesson", Kind::Video)));
+    assert!(app.push_queue_item(QueueItem::new(uri.clone(), "Local", Kind::Video)));
+    app.catalog
+        .begin_queue_cut_in(&app.plugins, &MediaUri::from(dir.join("anchor.mp4")));
+    app.catalog
+        .record_media_opened(Some(first.clone()), true, None);
+    let next = app.catalog.step(
+        &mut app.plugins,
+        app.playback.session_mut(),
+        &app.workbench.settings,
+        Some(&first),
+        crate::catalog::StepOptions {
+            delta: 1,
+            wrap: false,
+            shuffle: false,
+        },
+        now,
+    );
+    assert!(matches!(next, StepAction::OpenMediaUri { uri: next, .. } if next == uri));
+
+    for previous in [true, false] {
+        app.finish_media_open();
+        app.process_session_updates(vec![SessionEvent::Paused(true)], false, now);
+        app.save_current_progress_sync();
+        assert!(
+            Store::load_from_dir(&store_dir)
+                .reset_progress(&uri)
+                .unwrap()
+        );
+        let lock = iris_base::fs_util::lock_file(&store_dir.join("records.lock")).unwrap();
+        app.refresh_shared_stores();
+        assert!(app.catalog().store().is_dirty());
+        drop(lock);
+
+        let action = if previous {
+            app.step_media(-1, false, now)
+        } else {
+            let key = app
+                .playlist_view()
+                .row_key(PlaylistVirtualRow::PlayedQueue { played_index: 0 })
+                .unwrap();
+            app.replay_queue_item(&key, now).unwrap()
+        };
+        assert!(matches!(action, StepAction::PluginPlaylist(_)));
+        assert!(app.plugins().has_pending_resolve());
+        assert_eq!(app.catalog().store().watched_ratio(&uri), None);
+        assert!(app.flush_current_progress().is_none());
+        app.cancel_in_flight_media_loads();
+    }
+    app.persist_shutdown_state(None);
+    assert_eq!(Store::load_from_dir(&store_dir).watched_ratio(&uri), None);
 }
 
 #[test]

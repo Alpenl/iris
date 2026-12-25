@@ -280,9 +280,13 @@ pub(super) fn backfill_plugin_titles<'a>(
     changed
 }
 
-pub(super) enum RecentSyncOutcome {
-    Synced(Vec<MediaUri>, BTreeMap<String, String>),
-    WriteBlocked(Vec<MediaUri>, BTreeMap<String, String>),
+enum RecentSyncOutcome {
+    Valid {
+        items: Vec<MediaUri>,
+        titles: BTreeMap<String, String>,
+        write: io::Result<()>,
+    },
+    Corrupt(Vec<MediaUri>, BTreeMap<String, String>),
 }
 
 fn sync_recent_files(
@@ -301,7 +305,7 @@ fn sync_recent_files(
             "parsing recent list from {} failed; keeping file intact and blocking writes",
             path.display()
         );
-        return Ok(RecentSyncOutcome::WriteBlocked(recent, titles));
+        return Ok(RecentSyncOutcome::Corrupt(recent, titles));
     }
     let mut changed = current_outcome.needs_rewrite;
     if clear_all_recent && (!recent.is_empty() || !titles.is_empty()) {
@@ -332,10 +336,16 @@ fn sync_recent_files(
         changed |= set_existing_recent_title(&recent, &mut titles, key, title);
     }
     prune_recent_titles(&recent, &mut titles);
-    if changed {
-        write_recent(&path, &recent, &titles, &extras)?;
-    }
-    Ok(RecentSyncOutcome::Synced(recent, titles))
+    let write = if changed {
+        write_recent(&path, &recent, &titles, &extras)
+    } else {
+        Ok(())
+    };
+    Ok(RecentSyncOutcome::Valid {
+        items: recent,
+        titles,
+        write,
+    })
 }
 
 impl Store {
@@ -371,7 +381,7 @@ impl Store {
             }
         };
         match outcome {
-            RecentSyncOutcome::WriteBlocked(recent, titles) => {
+            RecentSyncOutcome::Corrupt(recent, titles) => {
                 self.recent.write_guard.mark_load_error();
                 if self.recent.refresh {
                     self.recent.items = recent;
@@ -380,10 +390,19 @@ impl Store {
                 }
                 Err(io::ErrorKind::InvalidData.into())
             }
-            RecentSyncOutcome::Synced(recent, titles) => {
-                self.recent.write_guard.clear();
-                self.recent.items = recent;
-                self.recent.titles = titles;
+            RecentSyncOutcome::Valid {
+                items,
+                titles,
+                write,
+            } => {
+                // Keep a successful read visible and retry its rewrite on save.
+                // Pruned items must remain visible until the deletion commits.
+                if write.is_ok() || (self.recent.refresh && prune.is_empty()) {
+                    self.recent.write_guard.clear();
+                    self.recent.items = items;
+                    self.recent.titles = titles;
+                }
+                write?;
                 self.recent.pushes.clear();
                 self.recent.removals.clear();
                 self.recent.title_updates.clear();
@@ -475,11 +494,12 @@ impl Store {
         let dir = self.target_dir().ok_or(io::ErrorKind::NotFound)?;
         let _lock = fs_util::lock_file(&dir.join("records.lock"))?;
         match sync_recent_files(&dir, true, &RecentStore::default(), &[])? {
-            RecentSyncOutcome::WriteBlocked(..) => {
+            RecentSyncOutcome::Corrupt(..) => {
                 self.recent.write_guard.mark_load_error();
                 Err(io::ErrorKind::InvalidData.into())
             }
-            RecentSyncOutcome::Synced(..) => {
+            RecentSyncOutcome::Valid { write, .. } => {
+                write?;
                 self.observe_recent_clear();
                 Ok(())
             }

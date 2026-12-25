@@ -191,7 +191,7 @@ impl AppModel<Session> {
     }
 }
 
-impl<S> AppModel<S> {
+impl<S: SessionPort> AppModel<S> {
     /// Deterministic constructor assembling pre-built sub-controllers (used by `open_shared_window`
     /// and headless unit/contract tests).
     pub fn from_parts(
@@ -225,6 +225,7 @@ impl<S> AppModel<S> {
         }
         playback.set_privacy_mode(workbench.settings.privacy_mode);
         catalog.sync_queue_privacy(workbench.settings.privacy_mode);
+        catalog.bind_playback_record(&plugins, playback.session().current_media_uri());
         let last_non_loop_on_eof = if workbench.settings.on_eof.is_loop_file() {
             OnEof::Pause
         } else {
@@ -251,7 +252,9 @@ impl<S> AppModel<S> {
             photo_edits: Default::default(),
         }
     }
+}
 
+impl<S> AppModel<S> {
     /// Returns this window's active [`LaunchMode`] (`Normal` or `SafeMode(reason)`).
     pub const fn launch_mode(&self) -> LaunchMode {
         self.launch_mode
@@ -605,7 +608,7 @@ impl<S: SessionPort> AppModel<S> {
     /// Reloads shared bookmarks and `Store` records/recent/annotations from disk (merging
     /// any pending local edits safely under lock) and rebuilds catalog rows.
     pub fn refresh_shared_stores(&mut self) -> bool {
-        let favs_changed = self.with_progress_sync(|app, _| app.catalog.refresh_shared_stores());
+        let favs_changed = self.catalog.refresh_shared_stores();
         self.photo_edits.observe(self.catalog.store());
         self.rebuild_directory_rows();
         favs_changed
@@ -769,19 +772,6 @@ impl<S: SessionPort> AppModel<S> {
         f: impl FnOnce(&mut PluginController, PluginContext<'_, S>) -> R,
     ) -> R {
         self.sync_plugin_context_meta();
-        // A plugin edit may finish a deferred refresh. Ordinary polls have
-        // no pending edits and need no progress snapshot.
-        if self.catalog.store().is_dirty() {
-            self.with_progress_sync(|app, _| app.run_plugin_ctx(f))
-        } else {
-            self.run_plugin_ctx(f)
-        }
-    }
-
-    fn run_plugin_ctx<R>(
-        &mut self,
-        f: impl FnOnce(&mut PluginController, PluginContext<'_, S>) -> R,
-    ) -> R {
         let plugins = &mut self.plugins;
         let (player, ownership) = self.playback.session_and_ownership_mut();
         let settings = &self.workbench.settings;

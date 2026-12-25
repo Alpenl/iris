@@ -282,20 +282,48 @@ impl WindowShell {
             })
             .any(|(x, y, rw, rh)| (x..x + rw).contains(&px_x) && (y..y + rh).contains(&px_y))
     }
+    // All docked and floating panels share the player. Each detached
+    // panel has its own GPUI dispatch tree, even when both are visible.
+    fn detached_owner(&self, panel: PanelKey) -> Option<PanelKey> {
+        self.panels
+            .deck
+            .get(panel)
+            .filter(|p| p.mode == Placement::Detached)
+            .map(|_| panel)
+    }
+
+    pub(in crate::ui) fn inline_form_tabs_here(&self, window: &Window) -> bool {
+        use crate::ui::state::{FormKeyScope, classify_form_key};
+        if window.window_handle() == self.window_handle {
+            return self.detached_owner(Native(SidebarMode::Browse)).is_none();
+        }
+        // In a child, Tab comes from the focused field. Only a detached
+        // Browse panel can host the inline modal.
+        self.text_inputs.form_focused_here(window)
+            && self
+                .text_inputs
+                .active_form_key
+                .as_deref()
+                .is_some_and(|key| matches!(classify_form_key(key), FormKeyScope::PluginModal(_)))
+    }
+
     pub(in crate::ui) fn panel_tab_targets(&self, key: &str) -> Vec<(String, Option<usize>)> {
+        let Some(origin) = self.visible_field_panel(key) else {
+            return Vec::new();
+        };
+        let window = self.detached_owner(origin);
         let mut keys = self
             .text_inputs
             .form_fields
             .keys()
-            .filter(|k| self.panel_key_visible(k))
+            .filter(|k| {
+                self.visible_field_panel(k)
+                    .is_some_and(|panel| self.detached_owner(panel) == window)
+            })
             .cloned()
             .collect::<Vec<_>>();
         keys.sort();
-        if keys.iter().any(|k| k == key) {
-            keys.into_iter().map(|k| (k, None)).collect()
-        } else {
-            vec![]
-        }
+        keys.into_iter().map(|k| (k, None)).collect()
     }
     fn begin_panel_drag(
         &mut self,

@@ -205,11 +205,41 @@ fn portable_store_unlock_exposes_imported_rating_to_immediate_refresh() {
     )
     .unwrap();
     let uri = MediaUri::parse("https://example.org/video");
-    store.reload_imported_annotations(dir.path());
+    store.refresh_from_disk();
     assert!(store.annotations(&uri).is_none());
 
     drop(locks);
-    store.reload_imported_annotations(dir.path());
+    store.refresh_from_disk();
     assert_eq!(store.annotations(&uri).map(|item| item.rating), Some(4));
     drop(inherited);
+}
+
+#[cfg(test)]
+#[test]
+fn portable_rating_is_adopted_under_the_writer_lock_and_fences_late_snapshots() {
+    use crate::media_uri::MediaUri;
+    use crate::store::Store;
+    use crate::test_util::TestDir;
+
+    let dir = TestDir::new("portable-annotation-snapshot");
+    let mut store = Store::load_from_dir(dir.path());
+    let late = store
+        .annotation_target()
+        .unwrap()
+        .transact(None, "host", |_, _| Ok(std::sync::Arc::new(())), || Ok(()))
+        .unwrap();
+    let locks = lock_stores(dir.path(), |slot| slot == Slot::Annotations).unwrap();
+    let path = dir.join("annotations.json");
+    let uri = MediaUri::parse("https://example.org/video");
+    std::fs::write(&path, br#"{"https://example.org/video":{"rating":4}}"#).unwrap();
+    store.reload_imported_annotations(dir.path());
+    assert_eq!(store.annotations(&uri).map(|item| item.rating), Some(4));
+    assert!(!store.apply_annotation_snapshot(late).unwrap());
+
+    // A failed reread retains the last view and prevents subsequent writes.
+    std::fs::write(&path, b"broken").unwrap();
+    store.reload_imported_annotations(dir.path());
+    assert!(store.is_annotations_write_blocked());
+    assert_eq!(store.annotations(&uri).map(|item| item.rating), Some(4));
+    drop(locks);
 }

@@ -249,10 +249,13 @@ impl WindowShell {
                 (settings_keys::UI_FONT.into(), None),
                 (settings_keys::MONO_FONT.into(), None),
             ]
-        } else if self.is_active_plugin_modal_inline() && !self.overlays.has_menu_or_modal() {
+        } else if self.is_active_plugin_modal_inline()
+            && !self.overlays.has_menu_or_modal()
+            && self.inline_form_tabs_here(window)
+        {
             modal_targets(self)
-        } else if let Some(key) = self.text_inputs.active_form_key.as_ref()
-            && self.panel_key_visible(key)
+        } else if self.text_inputs.form_focused_here(window)
+            && let Some(key) = self.text_inputs.active_form_key.as_ref()
         {
             self.panel_tab_targets(key)
         } else {

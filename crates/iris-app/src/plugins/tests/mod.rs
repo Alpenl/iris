@@ -1816,6 +1816,35 @@ fn consent_error_propagates_modal_changed_busy_review_never_expires_and_reset_ca
         rig.ctrl.review_summary().is_some()
     });
     let summary: Arc<ReviewSummary> = Arc::clone(rig.ctrl.review_summary().unwrap());
+
+    // A failed RequestOrigin can report a guest ID equal to the host review ID.
+    // Only the host's own failure can dismiss this review or clear its busy flag.
+    rig.ctrl.consent.consent_busy.insert(summary.id);
+    for plugin in [Some("demo.other"), None] {
+        let out = rig.ctrl.apply_poll_report(
+            PluginContext {
+                player: &mut rig.player,
+                store: &mut rig.store,
+                settings: &rig.settings,
+                active_source: &mut rig.active_source,
+                ownership: None,
+            },
+            iris_plugin_host::PollReport {
+                notices: vec![iris_plugin_host::Notice::Error {
+                    plugin: plugin.map(str::to_owned),
+                    request: Some(summary.id),
+                    code: iris_api::v2::ErrorCode::IoError,
+                    message: None,
+                }],
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        assert_eq!(out.domain.consent_changed, plugin.is_none());
+        assert_eq!(rig.ctrl.is_consent_busy(summary.id), plugin.is_some());
+        assert_eq!(rig.ctrl.review_summary().is_some(), plugin.is_some());
+    }
+
     let created = Instant::now();
     let mut consent = HostConsentState {
         review: Some(ActiveReview {
@@ -1841,7 +1870,7 @@ fn consent_error_propagates_modal_changed_busy_review_never_expires_and_reset_ca
 
     // RequestError for that review clears it and signals BOTH `consent_changed` and `modal_changed`.
     let (err_consent, err_modal) = consent.on_request_error(
-        Some(summary.id),
+        summary.id,
         iris_api::v2::ErrorCode::Internal,
         true,
         &mut modal,

@@ -307,6 +307,26 @@ fn progress_pending_before_another_instances_reset_does_not_undo_it() {
 }
 
 #[test]
+fn a_paused_sample_stays_retired_across_import_and_later_sibling_progress() {
+    let dir = TestDir::new("store-playback-import");
+    let episode = MediaUri::parse("iris-plugin://iris.webdav/home/episode");
+    let mut store = Store::load_from_dir(dir.path());
+    store.bind_playback_record(Some(&episode));
+    assert!(store.remember(&episode, 30., 100., false));
+    store.save();
+    let mut sibling = Store::load_from_dir(dir.path());
+    assert!(sibling.reset_progress(&episode).unwrap());
+    store.reload_imported_history(dir.path(), true, false);
+    assert!(sibling.remember(&episode, 55., 100., false));
+    sibling.save();
+    store.refresh_from_disk();
+    assert!(!store.remember(&episode, 30., 100., false));
+    assert_eq!(store.resume(&episode), 55.);
+    store.playback_advanced();
+    assert!(store.remember(&episode, 30., 100., false));
+}
+
+#[test]
 fn unified_store_roundtrips_local_and_plugin_tsvs() {
     let dir = TestDir::new("store-unified");
 
@@ -1040,6 +1060,47 @@ fn prune_rejects_an_empty_snapshot_after_a_failed_load_until_refresh() {
         std::fs::write(&path, b"").unwrap();
         store.refresh_from_disk();
         assert_eq!(store.prune_missing_local_records().unwrap(), 0);
+    }
+}
+
+#[test]
+fn failed_canonical_rewrite_keeps_valid_history_and_never_replays_pruning() {
+    let dir = TestDir::new("store-prune-read-only");
+    let clip = MediaUri::from(dir.join("missing.mp4").as_path());
+    let key = hex_str(&clip.to_uri_string());
+    let title = hex_str("Missing");
+    // The store's write barrier simulates a read-only directory without
+    // depending on file permissions. Uppercase hex requires a rewrite.
+    let barrier = crate::profile_restore::portable_journal_path(&dir.join("settings.conf"));
+    for (file, fields) in [
+        ("records.tsv", "\t1\t15.000\t100.000".to_owned()),
+        ("recent.tsv", format!("\t{title}")),
+    ] {
+        let path = dir.join(file);
+        let original = format!("{}{fields}\tfuture\n", key.to_ascii_uppercase());
+        std::fs::write(&path, &original).unwrap();
+        std::fs::write(&barrier, b"pending").unwrap();
+
+        let mut store = Store::load_from_dir(dir.path());
+        assert!(store.prune_missing_local_records().is_err());
+        if file == "records.tsv" {
+            assert!(store.is_favorite(&clip));
+            assert_eq!(store.resume(&clip), 15.);
+        } else {
+            assert!(store.clear_recent().is_err());
+            assert_eq!(store.recent(), std::slice::from_ref(&clip));
+            assert_eq!(store.recent_title(&clip), Some("Missing"));
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        std::fs::remove_file(&barrier).unwrap();
+        store.save();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{key}{fields}\tfuture\n")
+        );
+        assert_eq!(store.prune_missing_local_records().unwrap(), 1);
+        assert!(std::fs::read(path).unwrap().is_empty());
     }
 }
 

@@ -54,6 +54,10 @@ All notable changes to Iris are documented in this file.
 - Keep the initial error visible when a plugin replies after an origin approval has failed.
 - Use the playback timeline for loudness when a MOV audio track ends before the video.
 - Refresh imported ratings even when another process starts during the import. Keep the active field in the right window when submitting sidebar forms or dismissing menus.
+- Keep a paused position cleared across queue replay, profile imports and late background writes. Preserve readable history when the profile directory does not allow rewriting the file.
+- Include plugin source root bookmarks in settings backups and show imported ratings before releasing the import lock.
+- Stop the loudness curve at the end of a shorter audio track during linear decoding.
+- Keep keyboard navigation in the active panel window. Prevent plugin request failures from dismissing unrelated installation reviews.
 - Keep the directory scroll position steady across background plugin task state updates during pagination, and retain played items in place in the source playlist with progressive grayed titles and progress underlines reflecting watched progress across sessions.
 - Keep playlist episode ranges aligned with episode numbers when an episode is missing. Scrolling and keyboard navigation now follow the same rows.
 - Preserve user `On End` playback settings (such as Play Next) when using the built-in Cinema preset across restarts (#393). Open a collapsed sidebar as an auto-dismissing overlay drawer when Windowed Edge-Hover Sidebar or Fit Window to Video is active so browsing WebDAV/plugin sources hides on playback and keeps window fitting enabled (#392, #394). Render toast notifications inside the Settings window and fall back to the default directory with error feedback when the native save dialog rejects an initial directory (#376). Create the shared Windows D3D11 video device with `VIDEO_SUPPORT` and multithread protection and pin Windows `hwdec-threads` to `1` to prevent intermittent `d3d11va` frame corruption (#391).
