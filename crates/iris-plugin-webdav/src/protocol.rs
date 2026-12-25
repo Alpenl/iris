@@ -301,12 +301,22 @@ fn parse_month(m: &str) -> Option<u32> {
     const MONTHS: [&str; 12] = [
         "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
     ];
-    let p = m.get(..3)?.to_ascii_lowercase();
-    MONTHS.iter().position(|&k| k == p).map(|i| i as u32 + 1)
+    MONTHS
+        .iter()
+        .position(|k| k.eq_ignore_ascii_case(m))
+        .map(|i| i as u32 + 1)
 }
 
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || !(1970..=9999).contains(&year) {
+    // Civil-day conversion alone would roll an impossible date into the next month.
+    let last_day = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return None,
+    };
+    if !(1..=last_day).contains(&day) || !(1970..=9999).contains(&year) {
         return None;
     }
     let y = year - i64::from(month <= 2);
@@ -324,15 +334,14 @@ pub(super) fn parse_http_date(raw: &str) -> Option<u64> {
             (y.parse().ok()?, parse_month(mon)?, d.parse().ok()?, *t)
         }
         [_, dmy, t, tz] if matches!(*tz, "GMT" | "UTC") => {
-            let mut sp = dmy.split('-');
-            let (d, mon) = (sp.next()?.parse().ok()?, parse_month(sp.next()?)?);
-            let yy: i64 = sp.next()?.parse().ok()?;
-            let y = match yy {
-                0..=69 => 2000 + yy,
-                70..=99 => 1900 + yy,
-                _ => yy,
-            };
-            (y, mon, d, *t)
+            let (d, rest) = dmy.split_once('-')?;
+            let (mon, yy) = rest.split_once('-')?;
+            if yy.len() != 2 || !yy.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let yy: i64 = yy.parse().ok()?;
+            let y = if yy < 70 { 2000 + yy } else { 1900 + yy };
+            (y, parse_month(mon)?, d.parse().ok()?, *t)
         }
         [_, mon, d, t, y] => (y.parse().ok()?, parse_month(mon)?, d.parse().ok()?, *t),
         _ => return None,

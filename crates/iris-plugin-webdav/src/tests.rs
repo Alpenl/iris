@@ -543,6 +543,62 @@ fn directory_children_use_one_authority_and_one_decoded_path_level() {
 }
 
 #[test]
+fn http_dates_validate_the_calendar_before_converting_to_unix_seconds() {
+    use protocol::parse_http_date;
+
+    for raw in [
+        "Thu, 29 Feb 2024 00:00:00 GMT",
+        "Thursday, 29-Feb-24 00:00:00 GMT",
+        "Thu Feb 29 00:00:00 2024",
+    ] {
+        assert_eq!(parse_http_date(raw), Some(1_709_164_800), "{raw}");
+    }
+    assert_eq!(
+        parse_http_date("Tue, 29 Feb 2000 00:00:00 GMT"),
+        Some(951_782_400)
+    );
+    for raw in [
+        "Wed, 29 Feb 2023 00:00:00 GMT",
+        "Fri, 31 Feb 2023 00:00:00 GMT",
+        "Mon, 29 Feb 2100 00:00:00 GMT",
+        "Mon Apr 31 00:00:00 2023",
+        "Fri, 03 Marble 2023 00:00:00 GMT",
+        "Friday, 03-Mar-23-extra 00:00:00 GMT",
+        "Friday, 03-Mar-3 00:00:00 GMT",
+    ] {
+        assert_eq!(parse_http_date(raw), None, "{raw}");
+    }
+}
+
+#[test]
+fn invalid_modification_date_does_not_hide_entries_or_affect_other_timestamps() {
+    let (plugin, _) = fixture("https://nas.example/dav/");
+    let conn = &plugin.servers[0];
+    let (url, _) = conn.root_segments().unwrap();
+    let xml = concat!(
+        "<multistatus xmlns='DAV:'>",
+        "<response><href>/dav/a.mp4</href><prop>",
+        "<getlastmodified>Fri, 31 Feb 2023 00:00:00 GMT</getlastmodified>",
+        "</prop></response>",
+        "<response><href>/dav/b.mp4</href><prop>",
+        "<getlastmodified>Fri, 03 Mar 2023 00:00:00 GMT</getlastmodified>",
+        "</prop></response></multistatus>"
+    );
+    let listing = parse_listing(xml, &url, "/").unwrap();
+    let cache =
+        browse::Cache::new(conn.clone(), std::rc::Rc::new(listing), Id(1), None, None).unwrap();
+    let commands = cache.first_page(Id(1), None).unwrap();
+    let [HostCommand::ProvideSourcePage { page, .. }] = commands.as_slice() else {
+        panic!("expected ProvideSourcePage");
+    };
+    assert_eq!(page.entries.len(), 2);
+    assert_eq!(page.entries[0].name, "a.mp4");
+    assert_eq!(page.entries[0].modified_secs, None);
+    assert_eq!(page.entries[1].name, "b.mp4");
+    assert_eq!(page.entries[1].modified_secs, Some(1_677_801_600u64.into()));
+}
+
+#[test]
 fn xml_and_modal_reject_scope_escape_and_dtd() {
     let (plugin, _) = fixture("https://nas.example/dav/");
     let conn = &plugin.servers[0];
