@@ -783,11 +783,18 @@ impl WindowSession {
                     .get_mut()
                     .apply(&self.client, &batch.binding, &batch.update, command)
                 {
+                    if let HostCommand::SetDockPanel {
+                        mount_id, widgets, ..
+                    } = command
+                    {
+                        state.adopt_panel(*mount_id, widgets, batch.update.generation);
+                    }
                     report.dirty.panels = true;
                     continue;
                 }
                 if self.content.receive(&batch.binding, command) {
                     report.dirty.sidebar = true;
+                    report.dirty.panels = true;
                     report.dirty.component = true;
                     continue;
                 }

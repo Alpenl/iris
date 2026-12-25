@@ -314,7 +314,8 @@ impl Reader {
         if style.italic {
             face.style = FontStyle::Italic;
         }
-        let color = if actionable || style.accent {
+        // An action can be muted, such as a timestamp on every line of a transcript.
+        let color = if style.accent || (actionable && !style.muted) {
             t.accent
         } else if style.muted || kind == BlockKind::Quote {
             t.text_muted

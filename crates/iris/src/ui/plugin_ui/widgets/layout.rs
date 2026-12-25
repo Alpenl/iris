@@ -199,11 +199,15 @@ pub(super) fn render_row(
 ) -> AnyElement {
     let gap_px = gap.map_or(6., |g| finite_clamp(g, 0., 64.));
     let sidebar_w = match rctx.surface {
+        WidgetSurface::Panel { width, .. }
+        | WidgetSurface::Row {
+            panel: Some((_, width)),
+            ..
+        } => Some(*width),
         WidgetSurface::Sidebar { window, .. } | WidgetSurface::Row { window, .. } => {
             let m = rctx.model.read(rctx.cx);
             Some(m.effective_sidebar_content_width(f32::from(window.viewport_size().width)))
         }
-        WidgetSurface::Panel { width, .. } => Some(*width),
         WidgetSurface::Modal { .. } => None,
     };
     if let WidgetSurface::Panel { width, .. } = rctx.surface
@@ -329,11 +333,15 @@ pub(super) fn render_card(
         .unwrap_or(if accent { t.accent } else { t.line });
     let rendered = render_children(parent_scope, rctx, depth, children, RowMode::Stacked);
     let narrow_sidebar = match rctx.surface {
+        WidgetSurface::Panel { width, .. }
+        | WidgetSurface::Row {
+            panel: Some((_, width)),
+            ..
+        } => *width < 320.,
         WidgetSurface::Sidebar { window, .. } | WidgetSurface::Row { window, .. } => {
             let m = rctx.model.read(rctx.cx);
             m.sidebar_is_narrow_for(f32::from(window.viewport_size().width))
         }
-        WidgetSurface::Panel { width, .. } => *width < 320.,
         WidgetSurface::Modal { .. } => false,
     };
     let card_gap = if narrow_sidebar { 4. } else { 6. };
@@ -520,7 +528,11 @@ pub(super) fn render_image(
 ) -> AnyElement {
     let t = rctx.t;
     let (default_w, narrow_sidebar) = match rctx.surface {
-        WidgetSurface::Panel { width, .. } => (*width, *width < 320.),
+        WidgetSurface::Panel { width, .. }
+        | WidgetSurface::Row {
+            panel: Some((_, width)),
+            ..
+        } => (*width, *width < 320.),
         WidgetSurface::Modal { modal_w, .. } => ((*modal_w - 28.).max(120.), false),
         WidgetSurface::Sidebar { window, .. } | WidgetSurface::Row { window, .. } => {
             let m = rctx.model.read(rctx.cx);

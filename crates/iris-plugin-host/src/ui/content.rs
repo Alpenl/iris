@@ -215,7 +215,7 @@ impl WindowSession {
                 revision,
                 ..
             } => {
-                grants.contains(&Capability::UiSidebar)
+                grants.contains(&self.collection_capability(pid, *mount_id))
                     && self
                         .collection_row(pid, *mount_id, key, *revision)
                         .is_some_and(|row| contains(&row.widgets, target, action))

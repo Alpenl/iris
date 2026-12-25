@@ -1,5 +1,6 @@
-//! One bounded, window-local collection per mounted sidebar. The panel slot
-//! carries the declaration only. Incremental replies never replace that slot.
+//! One bounded, window-local collection per mounted sidebar or dock panel. The
+//! widget tree carries the declaration only. Incremental replies never replace
+//! that tree.
 
 use super::{Binding, DirtySlots, WindowSession, slots::Slots};
 use crate::{
@@ -13,7 +14,7 @@ use iris_api::{
         CollectionBatch, CollectionChange, CollectionRead, CollectionReason, CollectionRow,
         ContentScope,
     },
-    v2::{ErrorCode, Generation, HostCommand, HostEvent, Id, MESSAGE_LIMIT, WireU64},
+    v2::{Capability, ErrorCode, Generation, HostCommand, HostEvent, Id, MESSAGE_LIMIT, WireU64},
 };
 use iris_base::net::http_client::HttpCancel;
 use std::{
@@ -233,6 +234,8 @@ pub(super) struct Mount {
     cancel: HttpCancel,
     binding: Arc<Binding>,
     ledger: Ledger,
+    /// The dock panel showing the list, or `None` for the sidebar.
+    panel: Option<Id>,
     context: Id,
     media: Option<Id>,
     position: (usize, usize),
@@ -268,6 +271,9 @@ pub struct CollectionView {
     pub after: bool,
     pub needed: Option<CollectionReason>,
     pub pending: Option<(Id, Instant)>,
+    /// Rows the reader is waiting for. A refresh of rows already on screen is
+    /// not one of them, so it never adds a status line that shifts the list.
+    pub loading: bool,
     pub failed: Option<(CollectionReason, bool)>,
     rows: Arc<[Arc<Resident>]>,
 }
@@ -289,26 +295,41 @@ struct Declaration<'a> {
     scope: ContentScope,
 }
 
-fn declaration(panel: &SidebarPanel) -> Option<Declaration<'_>> {
-    panel.sections.iter().enumerate().find_map(|(si, section)| {
-        section.widgets.iter().enumerate().find_map(|(wi, widget)| {
-            if let Widget::Collection {
+fn declared(si: usize, widgets: &[Widget]) -> Option<Declaration<'_>> {
+    widgets.iter().enumerate().find_map(|(wi, widget)| {
+        if let Widget::Collection {
+            id,
+            data_key,
+            scope,
+        } = widget
+        {
+            Some(Declaration {
+                position: (si, wi),
                 id,
                 data_key,
-                scope,
-            } = widget
-            {
-                Some(Declaration {
-                    position: (si, wi),
-                    id,
-                    data_key,
-                    scope: *scope,
-                })
-            } else {
-                None
-            }
-        })
+                scope: *scope,
+            })
+        } else {
+            None
+        }
     })
+}
+
+fn declaration(panel: &SidebarPanel) -> Option<Declaration<'_>> {
+    panel
+        .sections
+        .iter()
+        .enumerate()
+        .find_map(|(si, section)| declared(si, &section.widgets))
+}
+
+impl DirtySlots {
+    fn mark(&mut self, panel: Option<Id>, changed: bool) {
+        match panel {
+            Some(_) => self.panels |= changed,
+            None => self.sidebar |= changed,
+        }
+    }
 }
 
 impl Slots {
@@ -342,25 +363,38 @@ impl Slots {
                 return false;
             }
         }
-        if self.collection.as_ref().is_some_and(|m| {
+        self.keep_collection(None, next.as_ref(), generation);
+        true
+    }
+
+    pub(super) fn adopt_panel(&mut self, panel: Id, widgets: &[Widget], generation: Generation) {
+        self.keep_collection(Some(panel), declared(0, widgets).as_ref(), generation);
+    }
+
+    fn keep_collection(
+        &mut self,
+        panel: Option<Id>,
+        next: Option<&Declaration<'_>>,
+        generation: Generation,
+    ) {
+        if self.collections.get(&panel).is_some_and(|m| {
             !m.live(&self.binding, generation)
                 || next.is_none_or(|d| {
                     d.position != m.position
                         || d.id != m.id
                         || d.data_key != m.data_key
-                        || media_scoped != m.media.is_some()
+                        || (d.scope == ContentScope::Media) != m.media.is_some()
                 })
         }) {
-            self.collection = None;
+            self.collections.remove(&panel);
         }
-        true
     }
 
     pub(super) fn cancel_collection(&self, next: Option<Generation>) {
-        if let Some(mount) = &self.collection
-            && next.is_none_or(|g| !mount.live(&self.binding, g))
-        {
-            mount.cancel.cancel();
+        for mount in self.collections.values() {
+            if next.is_none_or(|g| !mount.live(&self.binding, g)) {
+                mount.cancel.cancel();
+            }
         }
     }
 
@@ -378,15 +412,15 @@ impl Slots {
         };
         let owner = &self.binding.installed;
         let Some(mount) = self
-            .collection
-            .as_mut()
-            .filter(|m| m.mount_id == mount_id && m.live(&self.binding, generation))
+            .collections
+            .values_mut()
+            .find(|m| m.mount_id == mount_id && m.live(&self.binding, generation))
         else {
             return true;
         };
         let reads = mount.reads.get_mut();
-        dirty.sidebar |= reads.expire(Instant::now());
-        dirty.sidebar |= match command {
+        let expired = reads.expire(Instant::now());
+        let changed = match command {
             HostCommand::CollectionBatch { batch } => reads.complete(
                 &mut mount.current,
                 batch,
@@ -412,6 +446,7 @@ impl Slots {
             }
             _ => unreachable!(),
         };
+        dirty.mark(mount.panel, expired || changed);
         true
     }
 }
@@ -421,67 +456,103 @@ impl WindowSession {
     /// Visibility-driven reads start later, never from an overwritten panel.
     pub(super) fn reconcile_collections(&mut self, dirty: &mut DirtySlots) {
         let generation = self.generation();
+        let panels = &self.panels.get_mut().mounts;
         for slot in self.slots.values_mut() {
-            if let Some(mount) = &mut slot.collection {
-                if mount.live(&slot.binding, generation) {
-                    dirty.sidebar |= mount.reads.get_mut().expire(Instant::now());
+            slot.collections.retain(|panel, mount| {
+                let live = mount.live(&slot.binding, generation)
+                    && panel.is_none_or(|id| panels.contains_key(&id));
+                let expired = mount.reads.get_mut().expire(Instant::now());
+                dirty.mark(*panel, !live || expired);
+                live
+            });
+            if !slot.binding.is_live() {
+                continue;
+            }
+            let mut wanted = Vec::new();
+            if dirty.sidebar
+                && let Some(d) = slot.sidebar().and_then(declaration)
+                && let Some(declared_in) = slot.sidebar_generation()
+            {
+                wanted.push((None, d, declared_in));
+            }
+            if dirty.panels {
+                wanted.extend(panels.values().filter_map(|p| {
+                    let declared_in = p.declared_in(&slot.binding)?;
+                    Some((Some(p.mount_id), declared(0, &p.widgets)?, declared_in))
+                }));
+            }
+            let mut mounts = Vec::new();
+            for (panel, d, declared_in) in wanted {
+                let media = (d.scope == ContentScope::Media).then_some(generation.media);
+                if slot.collections.contains_key(&panel)
+                    || declared_in.context != generation.context
+                    || media.is_some_and(|m| m != declared_in.media)
+                {
                     continue;
                 }
-                slot.collection = None;
-                dirty.sidebar = true;
+                let (Some(ledger), Ok(mount_id)) = (self.client.ledger(), next_id()) else {
+                    continue;
+                };
+                let cancel = HttpCancel::default();
+                if slot.binding.link_request(&cancel).is_err() {
+                    continue;
+                }
+                mounts.push((
+                    panel,
+                    Box::new(Mount {
+                        cancel,
+                        binding: slot.binding.clone(),
+                        ledger,
+                        panel,
+                        context: generation.context,
+                        media,
+                        position: d.position,
+                        id: d.id.to_owned(),
+                        data_key: d.data_key.to_owned(),
+                        mount_id: Id(mount_id),
+                        current: Range::default(),
+                        reads: RefCell::default(),
+                    }),
+                ));
             }
-            if !dirty.sidebar || !slot.binding.is_live() {
-                continue;
-            }
-            let Some(d) = slot.sidebar().and_then(declaration) else {
-                continue;
-            };
-            let media = (d.scope == ContentScope::Media).then_some(generation.media);
-            if slot.sidebar_generation().is_none_or(|g| {
-                g.context != generation.context || media.is_some_and(|m| m != g.media)
-            }) {
-                continue;
-            }
-            let (Some(ledger), Ok(mount_id)) = (self.client.ledger(), next_id()) else {
-                continue;
-            };
-            let cancel = HttpCancel::default();
-            if slot.binding.link_request(&cancel).is_err() {
-                continue;
-            }
-            slot.collection = Some(Box::new(Mount {
-                cancel,
-                binding: slot.binding.clone(),
-                ledger,
-                context: generation.context,
-                media,
-                position: d.position,
-                id: d.id.to_owned(),
-                data_key: d.data_key.to_owned(),
-                mount_id: Id(mount_id),
-                current: Range::default(),
-                reads: RefCell::default(),
-            }));
+            slot.collections.extend(mounts);
         }
     }
 
-    fn live_collection(&self, plugin_id: &str) -> Option<&Mount> {
-        let mount = self.slots.get(plugin_id)?.collection.as_deref()?;
+    fn live_collection(&self, plugin_id: &str, test: impl Fn(&Mount) -> bool) -> Option<&Mount> {
         let binding = self.binding(plugin_id)?;
-        (self.enabled(plugin_id) && mount.live(binding, self.generation())).then_some(mount)
+        let generation = self.generation();
+        self.slots
+            .get(plugin_id)?
+            .collections
+            .values()
+            .map(Box::as_ref)
+            .find(|m| test(m) && m.live(binding, generation))
+            .filter(|_| self.enabled(plugin_id))
     }
 
-    pub fn collection(&self, plugin_id: &str, id: &str) -> Option<CollectionView> {
-        let mount = self.live_collection(plugin_id).filter(|m| m.id == id)?;
+    /// `panel` is the dock panel mount, or `None` for the sidebar.
+    pub fn collection(
+        &self,
+        plugin_id: &str,
+        panel: Option<Id>,
+        id: &str,
+    ) -> Option<CollectionView> {
+        let mount = self.live_collection(plugin_id, |m| m.panel == panel && m.id == id)?;
         let mut reads = mount.reads.borrow_mut();
         reads.expire(Instant::now());
+        let needed = reads.needed();
+        let reason = reads.pending.as_ref().map(|p| p.reason).or(needed);
         Some(CollectionView {
             mount_id: mount.mount_id,
             revision: mount.current.revision,
             before: mount.current.before,
             after: mount.current.after,
             rows: mount.current.rows.clone(),
-            needed: reads.needed(),
+            needed,
+            loading: reason.is_some_and(|reason| {
+                reason != CollectionReason::Refresh || mount.current.rows.is_empty()
+            }),
             pending: reads.pending.as_ref().map(|p| (p.id, p.deadline)),
             failed: reads.failed,
         })
@@ -495,13 +566,20 @@ impl WindowSession {
         key: &str,
         revision: WireU64,
     ) -> Option<&CollectionRow> {
-        self.live_collection(plugin_id)
-            .filter(|m| m.mount_id == mount_id)?
+        self.live_collection(plugin_id, |m| m.mount_id == mount_id)?
             .current
             .rows
             .iter()
             .find(|r| r.row.key == key && r.row.revision == revision)
             .map(|r| &r.row)
+    }
+
+    /// The permission of the surface that shows this mount.
+    pub(super) fn collection_capability(&self, plugin_id: &str, mount_id: Id) -> Capability {
+        match self.live_collection(plugin_id, |m| m.mount_id == mount_id) {
+            Some(Mount { panel: Some(_), .. }) => Capability::UiDockPanel,
+            _ => Capability::UiSidebar,
+        }
     }
 
     /// Called only by a visible native view after layout, or an explicit retry.
@@ -513,10 +591,9 @@ impl WindowSession {
         reason: CollectionReason,
         anchor: Option<&str>,
     ) -> bool {
-        let Some(mount) = self
-            .live_collection(plugin_id)
-            .filter(|m| m.mount_id == view.mount_id && m.current.revision == view.revision)
-        else {
+        let Some(mount) = self.live_collection(plugin_id, |m| {
+            m.mount_id == view.mount_id && m.current.revision == view.revision
+        }) else {
             return false;
         };
         let mut reads = mount.reads.borrow_mut();
@@ -935,7 +1012,7 @@ mod tests {
         use crate::ui::tests::{
             TestDir, activate_ws, build_plugin_zip_with_events, single_reply_wat, wait,
         };
-        use iris_api::{SidebarPanel, SidebarSection, v2::Capability};
+        use iris_api::{SidebarPanel, SidebarSection};
         const PID: &str = "test.collection";
         let dir = TestDir::new("collection-window");
         let panel = |key: &str| HostCommand::SetSidebar {
@@ -971,15 +1048,12 @@ mod tests {
         wait(|| left.client().queued_commands() == 40);
         assert!(left.poll().dirty.sidebar);
         assert_eq!(left.client().queued_commands(), 8);
-        let first = left.collection(PID, "list").unwrap();
+        let first = left.collection(PID, None, "list").unwrap();
         assert_eq!(first.needed, Some(CollectionReason::Initial));
-        assert_eq!(
-            left.slots[PID].collection.as_ref().unwrap().data_key,
-            "current"
-        );
+        assert_eq!(left.slots[PID].collections[&None].data_key, "current");
         left.poll();
         assert_eq!(
-            left.collection(PID, "list").unwrap().mount_id,
+            left.collection(PID, None, "list").unwrap().mount_id,
             first.mount_id
         );
 
@@ -987,18 +1061,15 @@ mod tests {
         activate_ws(&mut right, PID);
         wait(|| {
             right.poll();
-            right.collection(PID, "list").is_some()
+            right.collection(PID, None, "list").is_some()
         });
-        let second = right.collection(PID, "list").unwrap();
+        let second = right.collection(PID, None, "list").unwrap();
         assert_ne!(first.mount_id, second.mount_id);
         assert!(!right.request_collection(PID, &first, CollectionReason::Initial, None));
         assert!(left.request_collection(PID, &first, CollectionReason::Initial, None));
         assert!(!left.request_collection(PID, &first, CollectionReason::Initial, None));
         let request_token = |window: &WindowSession| {
-            window.slots[PID]
-                .collection
-                .as_ref()
-                .unwrap()
+            window.slots[PID].collections[&None]
                 .reads
                 .borrow()
                 .pending
@@ -1008,7 +1079,7 @@ mod tests {
                 .clone()
         };
         let left_read = request_token(&left);
-        let (request, _) = left.collection(PID, "list").unwrap().pending.unwrap();
+        let (request, _) = left.collection(PID, None, "list").unwrap().pending.unwrap();
         let mut b = batch(0, vec![CollectionChange::Reset { rows: vec![row(0)] }]);
         b.mount_id = first.mount_id;
         b.request_id = request;
@@ -1042,7 +1113,7 @@ mod tests {
             left_read.is_cancelled(),
             "media scope invalidates before the next poll"
         );
-        assert!(left.collection(PID, "list").is_none());
+        assert!(left.collection(PID, None, "list").is_none());
         left.poll();
         assert!(
             left.collection_row(PID, first.mount_id, "row-0", WireU64(1))
@@ -1054,16 +1125,21 @@ mod tests {
         right.poll();
         assert!(right.request_collection(PID, &second, CollectionReason::Initial, None));
         let old_read = request_token(&right);
-        let old_request = right.collection(PID, "list").unwrap().pending.unwrap().0;
+        let old_request = right
+            .collection(PID, None, "list")
+            .unwrap()
+            .pending
+            .unwrap()
+            .0;
         wait(|| right.client().queued_commands() == 40);
         right.poll();
-        let remounted = right.collection(PID, "list").unwrap();
+        let remounted = right.collection(PID, None, "list").unwrap();
         assert_ne!(second.mount_id, remounted.mount_id);
         assert!(old_read.is_cancelled());
         assert!(!right.request_collection(PID, &second, CollectionReason::Initial, None));
         right.poll();
         assert_eq!(
-            right.collection(PID, "list").unwrap().mount_id,
+            right.collection(PID, None, "list").unwrap().mount_id,
             remounted.mount_id
         );
         assert!(right.request_collection(PID, &remounted, CollectionReason::Initial, None));
@@ -1080,11 +1156,153 @@ mod tests {
             .unwrap()
             .receive_collection(right_generation, &stale, &mut dirty);
         assert!(!dirty.sidebar);
-        assert!(right.collection(PID, "list").unwrap().pending.is_some());
+        assert!(
+            right
+                .collection(PID, None, "list")
+                .unwrap()
+                .pending
+                .is_some()
+        );
         assert!(!current_read.is_cancelled());
         right.slots.get_mut(PID).unwrap().clear_component();
         assert!(current_read.is_cancelled());
-        assert!(right.collection(PID, "list").is_none());
+        assert!(right.collection(PID, None, "list").is_none());
         assert!(!right.request_collection(PID, &remounted, CollectionReason::Initial, None));
+    }
+
+    #[test]
+    fn a_dock_panel_list_lives_and_dies_with_its_panel() {
+        use crate::ui::tests::{
+            TestDir, activate_ws, build_plugin_zip_with, single_reply_wat, wait,
+        };
+        use iris_api::content::{ContentTarget, TextAction};
+        const PID: &str = "test.panel-list";
+        let dir = TestDir::new("collection-panel");
+        let archive = build_plugin_zip_with(
+            PID,
+            &[Capability::UiDockPanel],
+            &single_reply_wat(r#"{"ok":[]}"#),
+            serde_json::json!({
+                "subscribe_events": ["dock_panel", "content"],
+                "dock_panels": [{"id": "one", "title": "One"}, {"id": "two", "title": "Two"}]
+            }),
+        );
+        let host = crate::open_host_with_bundled_package(&dir.0, PID, &archive).unwrap();
+        let (mut window, _wake) = host.open_window(&[], "");
+        activate_ws(&mut window, PID);
+        wait(|| {
+            window.poll();
+            window.binding(PID).is_some()
+        });
+        let one = window.open_panel(PID, "one").unwrap();
+        let two = window.open_panel(PID, "two").unwrap();
+        let show = |window: &mut WindowSession, panel: Id, revision: u64, key: &str| {
+            let widgets = [Widget::Collection {
+                id: "list".into(),
+                data_key: key.into(),
+                scope: ContentScope::Window,
+            }];
+            let generation = window.generation();
+            let slot = window.slots.get_mut(PID).unwrap();
+            window
+                .panels
+                .get_mut()
+                .mounts
+                .get_mut(&panel)
+                .unwrap()
+                .declare(&slot.binding, WireU64(revision), &widgets, generation);
+            slot.adopt_panel(panel, &widgets, generation);
+            let mut dirty = DirtySlots {
+                panels: true,
+                ..DirtySlots::default()
+            };
+            window.reconcile_collections(&mut dirty);
+        };
+        let mount = |window: &WindowSession, panel: Id| {
+            window
+                .collection(PID, Some(panel), "list")
+                .map(|view| view.mount_id)
+        };
+        let binding = window.binding(PID).unwrap().clone();
+        window
+            .slots
+            .entry(PID.into())
+            .or_insert_with(|| Slots::new(binding));
+        show(&mut window, one, 1, "a");
+        show(&mut window, two, 1, "a");
+        let view = window.collection(PID, Some(one), "list").unwrap();
+        assert_ne!(Some(view.mount_id), mount(&window, two));
+        assert!(window.collection(PID, None, "list").is_none());
+        assert!(window.request_collection(PID, &view, CollectionReason::Initial, None));
+        let (request, _) = window
+            .collection(PID, Some(one), "list")
+            .unwrap()
+            .pending
+            .unwrap();
+        let mut first = row(0);
+        first.widgets.push(
+            serde_json::from_value(
+                serde_json::json!({"kind": "button", "label": "Pick", "action_id": "pick"}),
+            )
+            .unwrap(),
+        );
+        let mut b = batch(0, vec![CollectionChange::Reset { rows: vec![first] }]);
+        b.mount_id = view.mount_id;
+        b.request_id = request;
+        let mut dirty = DirtySlots::default();
+        let generation = window.generation();
+        window.slots.get_mut(PID).unwrap().receive_collection(
+            generation,
+            &HostCommand::CollectionBatch { batch: b },
+            &mut dirty,
+        );
+        assert!(dirty.panels && !dirty.sidebar);
+        // Refreshing rows already on screen is silent; paging is not.
+        for (reason, loading) in [
+            (CollectionReason::Refresh, false),
+            (CollectionReason::After, true),
+        ] {
+            let slot = window.slots.get_mut(PID).unwrap();
+            let live = slot.collections.get_mut(&Some(one)).unwrap();
+            live.reads.borrow_mut().pending = Some(pending(Id(90), reason));
+            let shown = window.collection(PID, Some(one), "list").unwrap();
+            assert_eq!(shown.loading, loading);
+            let slot = window.slots.get_mut(PID).unwrap();
+            let live = slot.collections.get_mut(&Some(one)).unwrap();
+            live.reads.borrow_mut().pending = None;
+        }
+        // The permission of the surface showing the row decides, not UiSidebar.
+        let owner = window.content_owner(PID).unwrap();
+        let target = ContentTarget::Row {
+            mount_id: view.mount_id,
+            key: "row-0".into(),
+            revision: WireU64(1),
+            widget_id: None,
+        };
+        let seek = TextAction::Seek { seconds: 1. };
+        assert!(!window.content_action_allowed(PID, &owner, &target, &seek));
+        let pick = TextAction::Plugin {
+            action_id: "pick".into(),
+        };
+        assert!(window.content_action_allowed(PID, &owner, &target, &pick));
+
+        // Other widgets may change around the list without reloading it.
+        show(&mut window, one, 2, "a");
+        assert_eq!(mount(&window, one), Some(view.mount_id));
+        // Another data key is another list.
+        show(&mut window, one, 3, "b");
+        assert_ne!(mount(&window, one), Some(view.mount_id));
+        assert!(
+            window
+                .collection_row(PID, view.mount_id, "row-0", WireU64(1))
+                .is_none()
+        );
+        // Clearing the sidebar leaves the panels alone.
+        window.slots.get_mut(PID).unwrap().clear_component();
+        assert!(mount(&window, one).is_some());
+        window.close_panel(one);
+        window.reconcile_collections(&mut DirtySlots::default());
+        assert!(mount(&window, one).is_none());
+        assert!(mount(&window, two).is_some());
     }
 }

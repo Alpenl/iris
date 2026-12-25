@@ -328,9 +328,12 @@ impl Manifest {
             && (!self.supports_content()
                 || self.entry.is_none()
                 || !(self.permissions.contains(&Capability::UiSidebar)
-                    || self.permissions.contains(&Capability::UiModal)))
+                    || self.permissions.contains(&Capability::UiModal)
+                    || (dock && self.requires_api_at_least(5))))
         {
-            return Err("content requires API 0.1.3, Wasm and a panel or modal permission");
+            return Err(
+                "content requires Wasm, a sidebar or modal and API 0.1.3, or a dock panel and API 0.1.5",
+            );
         }
         if subscribed.contains("component_use")
             && (!self.supports_components()
@@ -761,6 +764,15 @@ mod tests {
         assert!(m.validate().is_err());
         m.permissions.push(super::Capability::NetHttp);
         assert!(m.validate().is_ok());
+        // A dock panel alone carries content from 0.1.5 on.
+        let mut dock = m.clone();
+        dock.permissions = vec![super::Capability::UiDockPanel];
+        dock.subscribe_events.push("dock_panel".into());
+        dock.dock_panels = serde_json::from_str(r#"[{"id": "list", "title": "List"}]"#).unwrap();
+        for (version, ok) in [("0.1.4", false), ("0.1.5", true)] {
+            dock.api_version = Some(version.into());
+            assert_eq!(dock.validate().is_ok(), ok, "{version}");
+        }
         m.subscribe_events.clear();
         assert!(m.validate().is_err());
     }

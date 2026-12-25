@@ -681,6 +681,7 @@ fn run(
                     matches!(
                         c,
                         HostCommand::SetSidebar { .. }
+                            | HostCommand::SetDockPanel { .. }
                             | HostCommand::OpenModal { .. }
                             | HostCommand::CollectionBatch { .. }
                     )

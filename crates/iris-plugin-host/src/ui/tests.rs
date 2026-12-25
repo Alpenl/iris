@@ -89,8 +89,22 @@ pub(super) fn build_plugin_zip_with_events(
     wat_src: &str,
     events: &[&str],
 ) -> Vec<u8> {
+    build_plugin_zip_with(
+        id,
+        perms,
+        wat_src,
+        serde_json::json!({"subscribe_events": events}),
+    )
+}
+
+pub(super) fn build_plugin_zip_with(
+    id: &str,
+    perms: &[Capability],
+    wat_src: &str,
+    extra: serde_json::Value,
+) -> Vec<u8> {
     let wasm = wat::parse_str(wat_src).expect("valid WAT");
-    let manifest = serde_json::json!({
+    let mut manifest = serde_json::json!({
         "id": id,
         "name": id,
         "version": "0.1.0",
@@ -99,9 +113,11 @@ pub(super) fn build_plugin_zip_with_events(
         "abi": 2,
         "entry": "plugin.wasm",
         "permissions": perms,
-        "subscribe_events": events,
         "commands": [{"id": "go", "title": "Go"}]
     });
+    for (key, value) in extra.as_object().unwrap() {
+        manifest[key] = value.clone();
+    }
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let opts = zip::write::SimpleFileOptions::default();
     zip.start_file("plugin.json", opts).unwrap();

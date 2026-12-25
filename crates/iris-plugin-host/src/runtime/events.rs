@@ -111,6 +111,15 @@ pub(super) fn filter(
                 {
                     Some(Capability::UiModal)
                 }
+                // The window already checked which of the two shows the list.
+                HostEvent::CollectionRead { .. }
+                | HostEvent::ContentAction {
+                    action:
+                        iris_api::content::ContentAction {
+                            target: iris_api::content::ContentTarget::Row { .. },
+                            ..
+                        },
+                } if grants.contains(&Capability::UiDockPanel) => None,
                 _ => Some(Capability::UiSidebar),
             }
         }

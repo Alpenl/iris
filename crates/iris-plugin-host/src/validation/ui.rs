@@ -127,8 +127,9 @@ impl<'a> WidgetValidator<'a> {
             // Validate every widget field directly without allocating intermediate JSON values.
             match widget {
                 // Content actions are addressed to a sidebar, modal or row.
-                // Dock panels edit through host-owned documents instead.
-                Widget::RichText { .. } | Widget::TextArea { .. } | Widget::Collection { .. }
+                // Dock panels edit through host-owned documents and put rich
+                // text in the rows of a collection.
+                Widget::RichText { .. } | Widget::TextArea { .. }
                     if self.surface == Surface::Panel =>
                 {
                     return Err(ErrorCode::InvalidArgument);
@@ -150,7 +151,7 @@ impl<'a> WidgetValidator<'a> {
                     }
                 }
                 Widget::Collection { id, data_key, .. } => {
-                    if !self.collection_allowed || self.has_collection || depth != 0 {
+                    if !self.collection_allowed || self.has_collection || self.fill || depth != 0 {
                         return Err(ErrorCode::InvalidArgument);
                     }
                     self.has_collection = true;
@@ -226,7 +227,10 @@ impl<'a> WidgetValidator<'a> {
                     match height {
                         Height::Rows { count: 2..=30 } => {}
                         Height::Fill
-                            if self.surface == Surface::Panel && depth == 0 && !self.fill =>
+                            if self.surface == Surface::Panel
+                                && depth == 0
+                                && !self.fill
+                                && !self.has_collection =>
                         {
                             self.fill = true
                         }
@@ -623,7 +627,9 @@ fn validate_rich_widget(widget: &Widget) -> Result<(), ErrorCode> {
 }
 
 pub(super) fn panel(values: &[Widget]) -> Result<(), ErrorCode> {
-    WidgetValidator::new(Surface::Panel).validate_slice(values, 0)
+    let mut validator = WidgetValidator::new(Surface::Panel);
+    validator.collection_allowed = true;
+    validator.validate_slice(values, 0)
 }
 pub(crate) fn widgets(values: &[Widget]) -> Result<(), ErrorCode> {
     WidgetValidator::new(Surface::Modal).validate_slice(values, 0)
@@ -834,6 +840,41 @@ pub(crate) fn overlay_with_limit(
 mod tests {
     use super::{validate_safe_svg, widgets};
     use iris_api::{RemoteResource, Widget};
+
+    #[test]
+    fn a_panel_takes_one_top_level_list_and_no_filling_editor_beside_it() {
+        let list = |id: &str| Widget::Collection {
+            id: id.into(),
+            data_key: "a".into(),
+            scope: iris_api::content::ContentScope::Window,
+        };
+        let fill: Widget = serde_json::from_value(serde_json::json!({
+            "kind": "document", "id": "body", "label": "Body",
+            "content": {"kind": "editor", "document_id": "a"}, "height": {"kind": "fill"}
+        }))
+        .unwrap();
+        let rich = Widget::RichText {
+            id: "text".into(),
+            content: iris_api::content::TextContent::plain("text"),
+            max_lines: None,
+            expandable: false,
+        };
+        assert_eq!(super::panel(&[list("a"), Widget::Divider]), Ok(()));
+        assert_eq!(super::panel(std::slice::from_ref(&fill)), Ok(()));
+        for bad in [
+            vec![list("a"), list("b")],
+            vec![list("a"), fill.clone()],
+            vec![fill, list("a")],
+            vec![Widget::Column {
+                children: vec![list("a")],
+                gap: None,
+                visible_when: None,
+            }],
+            vec![rich],
+        ] {
+            assert!(super::panel(&bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn list_item_thumbnail_validates_http_url_and_headers() {
