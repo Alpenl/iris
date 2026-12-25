@@ -321,16 +321,7 @@ void audio_update_pause(struct MPContext *mpctx)
     }
     return pts;"""),
             ("        double real_samplerate = mp_aframe_get_rate(af) / mpctx->audio_speed;",
-             """        double real_samplerate = mp_aframe_get_effective_rate(af);
-        // AO latency is in output seconds. Keep only the speed changes
-        // within that latency, newest first, including any device buffer.
-        double speed = mp_aframe_get_speed(af);
-        if (!ao_c->num_speeds || ao_c->speeds[0].speed != speed) {
-            trim_audio_spans(ao_c);
-            MP_TARRAY_INSERT_AT(ao_c, ao_c->speeds, ao_c->num_speeds, 0,
-                                (struct ao_speed_span){.speed = speed});
-        }
-        ao_c->speeds[0].seconds += samples / (double)mp_aframe_get_rate(af);"""),
+             "        double real_samplerate = mp_aframe_get_effective_rate(af);"),
             # Reusing the AO skips the normal open path. Notify clients when
             # the new input parameters are ready, just as for a new AO.
             ("        ao_chain_set_ao(ao_c, mpctx->ao);\n        talloc_free(out_fmt);",
@@ -340,18 +331,30 @@ void audio_update_pause(struct MPContext *mpctx)
             # samples, but the decoded tail includes container PTS smoothing.
             # Advancing from that tail moves the next cut on every switch.
             ("        ao_c->last_out_pts = mp_aframe_end_pts(af);\n        update_throttle(mpctx);",
-             """        // Match the AO delay clock only for contiguous paused PCM.
-        // Honor off-target starts, real gaps and live decoder correction.
+             """        // AO latency is in output seconds. Map each continuous PCM
+        // frame to the media time it covers, including any PTS correction
+        // in that frame, never in samples still playing ahead of it.
+        double seconds = samples / (double)mp_aframe_get_rate(af);
+        double speed = mp_aframe_get_speed(af);
         bool first = ao_c->last_out_pts == MP_NOPTS_VALUE;
         double prev = first ? startpts : ao_c->last_out_pts;
-        if (startpts != MP_NOPTS_VALUE && get_internal_paused(mpctx) &&
+        double pts = mp_aframe_get_pts(af);
+        bool continuous = prev != MP_NOPTS_VALUE && pts != MP_NOPTS_VALUE &&
             af_fmt_is_pcm(mp_aframe_get_format(af)) &&
-            fabs(mp_aframe_get_pts(af) - prev) <=
-                (first ? 0.5 / real_samplerate : MP_PTS_ROUNDING_TOLERANCE)) {
+            fabs(pts - prev) <= (first ? 0.5 / real_samplerate : MP_PTS_ROUNDING_TOLERANCE);
+        if (continuous && startpts != MP_NOPTS_VALUE && get_internal_paused(mpctx)) {
             ao_c->last_out_pts = prev + samples / real_samplerate;
         } else {
             ao_c->last_out_pts = mp_aframe_end_pts(af);
+            if (continuous && !first && pts != prev && ao_c->last_out_pts > prev)
+                speed = (ao_c->last_out_pts - prev) / seconds;
         }
+        if (!ao_c->num_speeds || ao_c->speeds[0].speed != speed) {
+            trim_audio_spans(ao_c);
+            MP_TARRAY_INSERT_AT(ao_c, ao_c->speeds, ao_c->num_speeds, 0,
+                                (struct ao_speed_span){.speed = speed});
+        }
+        ao_c->speeds[0].seconds += seconds;
         update_throttle(mpctx);"""),
         ]),
     ):
