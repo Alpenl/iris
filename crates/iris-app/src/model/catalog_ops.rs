@@ -284,6 +284,22 @@ impl<S: SessionPort> AppModel<S> {
         self.step_media_with_mode(delta, wrap, shuffle, now)
     }
 
+    fn navigation_uri(&self) -> Option<MediaUri> {
+        // Releasing a scoped stream leaves the player idle until admission.
+        // The cut-in cursor still owns navigation, even if the resolve is cancelled.
+        self.playback
+            .pending_uri()
+            .cloned()
+            .or_else(|| self.playback.session().current_media_uri())
+            .or_else(|| {
+                if self.plugins.scoped_released() && self.catalog.queue_return_anchor().is_some() {
+                    self.catalog.queue().cursor().cloned()
+                } else {
+                    None
+                }
+            })
+    }
+
     fn source_step_mode(&self, wrap: bool, shuffle: bool) -> (bool, bool) {
         // An interrupted source has its own mode. The explicit queue's order
         // decides only which queued item goes next, never the source's round.
@@ -306,11 +322,7 @@ impl<S: SessionPort> AppModel<S> {
         shuffle: bool,
         now: Instant,
     ) -> StepAction {
-        let cur = self
-            .playback
-            .pending_uri()
-            .cloned()
-            .or_else(|| self.playback.session().current_media_uri());
+        let cur = self.navigation_uri();
         let queue_revision = self.catalog.queue().revision();
         let (wrap, shuffle) = self.source_step_mode(wrap, shuffle);
         let mut action = self.catalog.step(
@@ -425,11 +437,7 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn can_step_media(&self, delta: isize) -> bool {
-        let cur = self
-            .playback
-            .pending_uri()
-            .cloned()
-            .or_else(|| self.playback.session().current_media_uri());
+        let cur = self.navigation_uri();
         let shuffle = self.effective_playback_mode() == iris_core::settings::OnEof::Shuffle;
         let (_, shuffle) = self.source_step_mode(true, shuffle);
         self.catalog

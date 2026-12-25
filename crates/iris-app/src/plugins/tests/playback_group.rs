@@ -2076,6 +2076,53 @@ fn queue_replay_commits_only_a_current_successful_load_and_preserves_the_file_on
 }
 
 #[test]
+fn previous_keeps_cut_in_history_while_the_scoped_player_is_idle() {
+    use crate::catalog::StepAction;
+    use crate::sidebar_pages::PlaylistVirtualRow;
+    use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri};
+
+    let (_server, mut rig, visit, first) = group_visit();
+    let (mut app, _) = start_cut_in(&mut rig, visit, &first);
+    let source = app.catalog.queue_return_anchor().unwrap().clone();
+    assert!(app.push_queue_item(QueueItem::new(
+        MediaUri::Local("C.mp3".into()),
+        "C",
+        Kind::Audio,
+    )));
+    assert!(matches!(app.step_media(1, true, Instant::now()),
+        StepAction::OpenMediaUri { title: Some(title), .. } if title == "B"));
+    start_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 0 });
+    assert!(app.plugins.scoped_released());
+    // Session::release_scoped stops A before B resolves.
+    app.playback.session_mut().uri = None;
+    app.playback.session_mut().loaded = false;
+
+    for cancel in [true, false] {
+        assert!(app.can_step_media(-1));
+        let now = Instant::now();
+        let StepAction::PluginPlaylist(out) = app.step_media(-1, true, now) else {
+            panic!("expected A2 from the cut-in history");
+        };
+        for effect in &out.effects {
+            app.apply_plugin_media_side_effect(effect, now);
+        }
+        assert!(app.plugins.has_pending_resolve());
+        assert_eq!(app.catalog.queue_played()[0].item.title, "A2");
+        assert_eq!(app.catalog.queue().get(0).unwrap().title, "B");
+        if cancel {
+            assert!(app.cancel_in_flight_media_loads());
+        }
+    }
+    wait_for_queued_open(&mut app);
+    confirm_queued_open(&mut app);
+    assert!(app.catalog.queue_played().is_empty());
+    assert_eq!(app.catalog.queue().get(0).unwrap().title, "A2");
+    assert_eq!(app.catalog.queue().get(1).unwrap().title, "B");
+    assert_eq!(native_queue_open(&mut app, -1), (source, None));
+    app.shutdown_plugins();
+}
+
+#[test]
 fn cut_in_next_does_not_consume_a_resolving_or_failed_successor() {
     use crate::catalog::StepAction;
     use crate::sidebar_pages::PlaylistVirtualRow;
