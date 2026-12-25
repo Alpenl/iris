@@ -74,8 +74,31 @@ class MpvEvent(ctypes.Structure):
                 ("reply_userdata", ctypes.c_uint64), ("data", ctypes.c_void_p)]
 
 
+MPV_EVENT_NONE = 0
 MPV_EVENT_COMMAND_REPLY = 5
+MPV_EVENT_START_FILE = 6
+MPV_EVENT_END_FILE = 7
+MPV_EVENT_FILE_LOADED = 8
 MPV_EVENT_AUDIO_RECONFIG = 18
+
+
+def wait_for_file_loaded(next_event):
+    # loadfile returns before replacement. Even the filename, aid and clocks can
+    # still match the previous run of audio-switch.mka. This probe owns one
+    # handle and serializes every load, including the initial AVS3 fixture.
+    started = False
+    deadline = time.monotonic() + 10
+    while (remaining := deadline - time.monotonic()) > 0:
+        event = next_event(remaining)
+        if event == MPV_EVENT_NONE:
+            break
+        if event == MPV_EVENT_START_FILE:
+            started = True
+        elif started and event == MPV_EVENT_FILE_LOADED:
+            return
+        elif started and event == MPV_EVENT_END_FILE:
+            raise RuntimeError("Media fixture ended before loading")
+    raise RuntimeError("Timed out waiting for the media fixture to load")
 
 
 def check_resume_clocks(read, cut, fixture):
@@ -271,6 +294,8 @@ def verify_directory(directory, manifest, windows, ao="null"):
             argv = (ctypes.c_char_p * (len(args) + 1))(*(s.encode() for s in args), None)
             if mpv.mpv_command(handle, argv) < 0:
                 raise RuntimeError(f"mpv command failed: {args[0]}")
+            if args[0] == "loadfile":
+                wait_for_file_loaded(lambda timeout: mpv.mpv_wait_event(handle, timeout).contents.event_id)
 
         def read(name):
             value = mpv.mpv_get_property_string(handle, name.encode())
