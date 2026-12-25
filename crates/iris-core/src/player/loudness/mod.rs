@@ -164,8 +164,16 @@ impl LoudnessScan {
     /// The curve so far, scaled to its own peak. Unscanned parts stay at zero;
     /// `None` when everything heard so far is silent.
     pub fn curve(&self) -> Option<Vec<f32>> {
-        let rms = interpolate_energy(&self.energy, self.done);
+        // Unscanned buckets are unknown, not silence. Exclude them from the
+        // smoothing window, then pad the display to the full timeline width.
+        let end = if self.done {
+            self.energy.len()
+        } else {
+            self.energy.iter().rposition(|&(_, count)| count != 0)? + 1
+        };
+        let rms = interpolate_energy(&self.energy[..end], self.done);
         let mut curve = smooth_curve(&rms);
+        curve.resize(self.energy.len(), 0.);
         let peak = curve.iter().copied().fold(0., f32::max);
         if peak < SILENCE_RMS {
             return None;
@@ -789,7 +797,8 @@ mod tests {
             assert!(scan.finish_or_fallback_sparse(1, failure, &cancel).is_err());
             let partial = scan.curve().unwrap();
             assert!(partial[20] > 0.9);
-            assert_eq!(partial[230], 0.);
+            assert_eq!(partial[21], 1.);
+            assert!(partial[22..].iter().all(|&value| value == 0.));
         }
         assert!(
             scan.finish_or_fallback_sparse(1, check_audio_eof(EndReason::Eof, 0), &cancel)
