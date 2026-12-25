@@ -166,18 +166,29 @@ def adapt_mpv(text, upstream, embedded, feature):
 
 def prepare_mpv_track_switch(mpv):
     # mpv d11ffba on both targets. Keep the exact changes in the archived sources.
-    for path, before, field, after in (
-        # A new reader can request packets before execute_seek(). Drop the old
-        # prefetch EOF while registering the refresh seek under the same lock.
-        (mpv / "demux/demux.c", "    in->seeking = true;",
-         "    in->eof = false;", "    in->seek_flags = SEEK_HR;\n    in->seek_pts = start_ts;"),
-        # ao_reset discards the hardware samples. A paused clock must not
-        # subtract the previous output's saved latency again after a reset.
-        (mpv / "audio/out/buffer.c", "    p->hw_paused = false;",
-         "    p->prepause_state = (struct mp_pcm_state){0};", "    p->end_time_ns = 0;"),
+    seek = "    in->seek_flags = SEEK_HR;\n    in->seek_pts = start_ts;"
+    for path, changes in (
+        # Requesting the first packet can precede execute_seek(). Retire the
+        # old prefetch EOF under the same lock as the new refresh seek.
+        (mpv / "demux/demux.c", [
+            (f"    in->seeking = true;\n{seek}",
+             f"    in->seeking = true;\n    in->eof = false;\n{seek}"),
+        ]),
+        # A paused clock must not subtract the discarded output's saved latency.
+        (mpv / "audio/out/buffer.c", [
+            ("    p->hw_paused = false;\n    p->end_time_ns = 0;",
+             "    p->hw_paused = false;\n    p->prepause_state = (struct mp_pcm_state){0};\n    p->end_time_ns = 0;"),
+        ]),
+        # Truncating a floating-point sample index can replay one sample per
+        # track switch. Use the nearest sample for both sides of a shared cut.
+        (mpv / "audio/aframe.c", [
+            ("int skip = (start - f->pts) * rate;", "int skip = lrint((start - f->pts) * rate);"),
+            ("int new = (end - f->pts) * rate;", "int new = lrint((end - f->pts) * rate);"),
+        ]),
     ):
-        original = path.read_text(encoding="utf-8")
-        updated = adapt_mpv(original, f"{before}\n{after}", f"{before}\n{field}\n{after}", path.name)
+        original = updated = path.read_text(encoding="utf-8")
+        for upstream, embedded in changes:
+            updated = adapt_mpv(updated, upstream, embedded, path.name)
         if original != updated:
             path.write_text(updated, encoding="utf-8", newline="\n")
 
