@@ -985,7 +985,15 @@ class MpvTrackSwitchTests(unittest.TestCase):
             player = mpv / "player/audio.c"
             player.parent.mkdir()
             header = mpv / "player/core.h"
-            header.write_text("    bool underrun;      // for cache pause logic\n};")
+            header.write_text("""    bool underrun;      // for cache pause logic
+};
+int reinit_audio_filters(struct MPContext *mpctx);
+double playing_audio_pts(struct MPContext *mpctx);""")
+            playloop = mpv / "player/playloop.c"
+            playloop.write_text("""        if (mpctx->ao) {
+            bool eof = mpctx->audio_status == STATUS_EOF;
+            ao_set_paused(mpctx->ao, internal_paused, eof);
+        }""")
             resample = mpv / "filters/f_swresample.c"
             resample.parent.mkdir()
             resample.write_text("""    double current_pts;
@@ -1001,7 +1009,12 @@ class MpvTrackSwitchTests(unittest.TestCase):
             mp_aframe_set_pts(out, p->current_pts - delay);
             mp_aframe_mul_speed(out, p->speed);
             !p->avrctx)""")
-            player.write_text("    ao_c->last_out_pts = MP_NOPTS_VALUE;\n    ao_c->out_eof = false;\n"
+            player.write_text("""    bool eof = mpctx->audio_status == STATUS_EOF;
+    ao_set_paused(mpctx->ao, get_internal_paused(mpctx), eof);
+// Return pts value corresponding to the start point of audio written to the
+// ao queue so far.
+"""
+                              "    ao_c->last_out_pts = MP_NOPTS_VALUE;\n    ao_c->out_eof = false;\n"
                               "    return pts - mpctx->audio_speed * ao_get_delay(mpctx->ao);\n"
                               "        double real_samplerate = mp_aframe_get_rate(af) / mpctx->audio_speed;\n"
                               "        ao_chain_set_ao(ao_c, mpctx->ao);\n        talloc_free(out_fmt);\n"
@@ -1048,6 +1061,9 @@ class MpvTrackSwitchTests(unittest.TestCase):
                 self.assertEqual(header.read_text().count("struct ao_speed_span"), 1)
                 self.assertEqual(player.read_text().count("ao_c->num_speeds = 0;"), 1)
                 self.assertNotIn("mpctx->audio_speed", player.read_text())
+                self.assertIn("audio_update_pause(mpctx);", playloop.read_text())
+                self.assertIn("trim_audio_spans(mpctx->ao_chain);", player.read_text())
+                self.assertIn("double part = MPMIN(delay, c->speeds[i].seconds);", player.read_text())
                 swr = resample.read_text()
                 self.assertEqual(swr.count("mp_aframe_mul_speed"), 1)
                 self.assertLess(swr.index("mp_aframe_mul_speed"), swr.index("mp_aframe_set_pts"))

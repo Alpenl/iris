@@ -118,12 +118,12 @@ def check_audio_switch(command, read, switch_track, extension):
     max_delta = 0.0
     switches = 0
 
-    def check_cut(track):
+    def check_cut(track, expected=paused):
         nonlocal max_delta
         actual = wait_for_audio(track, 0, paused=True)
-        max_delta = max(max_delta, abs(actual - paused))
+        max_delta = max(max_delta, abs(actual - expected))
         if max_delta > 1 / 48000:
-            raise RuntimeError(f"{fixture.name} at {read('speed')}x moved from {paused} to {actual} on track {track}")
+            raise RuntimeError(f"{fixture.name} at {read('speed')}x moved from {expected} to {actual} on track {track}")
 
     def alternate(count):
         nonlocal switches
@@ -149,30 +149,45 @@ def check_audio_switch(command, read, switch_track, extension):
         check_cut("1")
         alternate(24)
 
-    # Resume without resetting the AO. Old and new rates share one buffer
-    # until the slow audio drains. Check the audio clock during that interval.
-    command("set", "speed", "1")
-    check_cut("1")
-    command("set", "pause", "no")
-    previous = paused
-    deadline = time.monotonic() + 10
-    while previous < paused + 0.1:
-        if time.monotonic() > deadline:
-            raise RuntimeError(f"{fixture.name} stalled after changing speed at {previous}")
-        time.sleep(0.01)
-        actual = float(read("audio-pts"))
-        if actual < previous - 1 / 48000:
-            raise RuntimeError(f"{fixture.name} mixed-rate output went backwards from {previous} to {actual}")
-        previous = actual
+    # Resume without resetting the AO. Draining the resampler with the
+    # new speed can move audio-pts back only in the first few milliseconds.
+    def resume_with_speed_change(cut):
+        command("set", "speed", "4")
+        check_cut("1", cut)
+        command("set", "pause", "no")
+        previous = cut
+        start = time.monotonic()
+        while previous < cut + 0.1:
+            elapsed = time.monotonic() - start
+            if elapsed > 10:
+                raise RuntimeError(f"{fixture.name} stalled after changing speed at {previous}")
+            actual = float(read("audio-pts"))
+            if actual < previous - 1 / 48000:
+                raise RuntimeError(f"{fixture.name} mixed-rate output went backwards from {previous} to {actual}")
+            previous = actual
+            time.sleep(0.0005 if elapsed < 0.01 else 0.005)
+        command("set", "speed", "1")
+
+    resume_with_speed_change(paused)
     command("set", "audio-pitch-correction", "yes")
     position = wait_for_audio("1", paused + 0.1)
     for track in ("2", "1", "2", "1"):
         command("set", "aid", track)
         position = wait_for_audio(track, position + 0.1)
+    # With pitch correction the tempo filter can change frame speed
+    # without changing sample rate. Force the downstream resampler to run.
+    if extension == "mka" and read("current-ao") == "null":
+        command("loadfile", str(fixture), "replace", "-1", "start=3.3,audio-samplerate=44100,speed=0.25")
+        wait_for_audio("1", 3.4)
+        if read("audio-out-params/samplerate") != "44100" or float(read("speed")) != 0.25:
+            raise RuntimeError("Expected 44.1 kHz output at 0.25x")
+        command("set", "pause", "yes")
+        resume_with_speed_change(wait_for_audio("1", 0, paused=True))
+
     return {"paused": paused, "switches": switches, "max_delta": max_delta, "resumed": position}
 
 
-def verify_directory(directory, manifest, windows):
+def verify_directory(directory, manifest, windows, ao="null"):
     result = {"target": manifest["target"], "ffmpeg": {}}
     libraries = []
     for name in ("avcodec", "avfilter", "avformat", "avutil", "swresample", "swscale"):
@@ -215,7 +230,7 @@ def verify_directory(directory, manifest, windows):
     if not handle:
         raise RuntimeError("mpv_create failed")
     try:
-        for name, value in ((b"config", b"no"), (b"vo", b"null"), (b"ao", b"null"),
+        for name, value in ((b"config", b"no"), (b"vo", b"null"), (b"ao", ao.encode()),
                             (b"pause", b"yes"), (b"hwdec", b"no"), (b"cache", b"yes"),
                             (b"demuxer-readahead-secs", b"20"),
                             (b"vf", b"@probe:lavfi=[signalstats]")):
@@ -271,6 +286,9 @@ def verify_directory(directory, manifest, windows):
         result["audio_switch"] = {
             ext: check_audio_switch(command, read, switch_track, ext) for ext in ("m4a", "mka")
         }
+        result["audio_output"] = read("current-ao")
+        if result["audio_output"] != ao:
+            raise RuntimeError(f"Expected audio output {ao}, got {result['audio_output']}")
     finally:
         mpv.mpv_terminate_destroy(handle)
     return result
@@ -279,6 +297,8 @@ def verify_directory(directory, manifest, windows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sdk", type=Path, required=True)
+    parser.add_argument("--ao", choices=("null", "coreaudio", "wasapi"), default="null",
+                        help="Audio output for the silent track-switch fixtures")
     parser.add_argument("--report", type=Path, help="Write JSON separately from native library diagnostics")
     parser.add_argument(
         "--stage-test-dir",
@@ -295,7 +315,7 @@ def main():
     prefix = sdk / "prefix"
     if windows and args.stage_test_dir is not None:
         parser.error("--stage-test-dir is only supported on macOS")
-    result = verify_sdk(manifest, windows, prefix, args.stage_test_dir)
+    result = verify_sdk(manifest, windows, prefix, args.stage_test_dir, args.ao)
     report = json.dumps(result, indent=2)
     if args.report:
         args.report.write_text(report + "\n", encoding="utf-8", newline="\n")
@@ -303,24 +323,24 @@ def main():
         print(report)
 
 
-def verify_sdk(manifest, windows, prefix, stage_test_dir):
+def verify_sdk(manifest, windows, prefix, stage_test_dir, ao):
     if stage_test_dir is not None:
         target_dir = stage_test_dir.resolve()
         if target_dir.exists():
             shutil.rmtree(target_dir)
         staged = stage_relocated_mac_sdk(prefix, manifest, target_dir, bind_mpv_abs_id=True)
-        return verify_directory(staged, manifest, False)
+        return verify_directory(staged, manifest, False, ao)
     directory = prefix / ("bin" if windows else "lib")
     cookie = os.add_dll_directory(str(directory)) if windows else None
     try:
         try:
-            return verify_directory(directory, manifest, windows)
+            return verify_directory(directory, manifest, windows, ao)
         except OSError:
             if windows:
                 raise
             with tempfile.TemporaryDirectory(prefix="iris-verify-sdk-") as tmp:
                 staged = stage_relocated_mac_sdk(prefix, manifest, Path(tmp).resolve())
-                return verify_directory(staged, manifest, False)
+                return verify_directory(staged, manifest, False, ao)
     finally:
         if cookie:
             cookie.close()

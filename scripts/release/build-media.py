@@ -264,15 +264,58 @@ def prepare_mpv_track_switch(mpv):
     } *speeds;
     int num_speeds;
 };"""),
+            ("""int reinit_audio_filters(struct MPContext *mpctx);
+double playing_audio_pts(struct MPContext *mpctx);""",
+             """int reinit_audio_filters(struct MPContext *mpctx);
+void audio_update_pause(struct MPContext *mpctx);
+double playing_audio_pts(struct MPContext *mpctx);"""),
+        ]),
+        (mpv / "player/playloop.c", [
+            ("""        if (mpctx->ao) {
+            bool eof = mpctx->audio_status == STATUS_EOF;
+            ao_set_paused(mpctx->ao, internal_paused, eof);
+        }""",
+             """        if (mpctx->ao)
+            audio_update_pause(mpctx);"""),
         ]),
         (mpv / "player/audio.c", [
+            ("""    bool eof = mpctx->audio_status == STATUS_EOF;
+    ao_set_paused(mpctx->ao, get_internal_paused(mpctx), eof);""",
+             """    audio_update_pause(mpctx);"""),
+            ("""// Return pts value corresponding to the start point of audio written to the
+// ao queue so far.""",
+             """// Only actual samples have media time. A restarted device may report
+// additional latency before the first submitted sample reaches the DAC.
+static void trim_audio_spans(struct ao_chain *c)
+{
+    if (!c->num_speeds)
+        return;
+    double left = ao_get_delay(c->ao);
+    int n = 0;
+    while (n < c->num_speeds && left > 0) {
+        struct ao_speed_span *span = &c->speeds[n++];
+        span->seconds = MPMIN(left, span->seconds);
+        left -= span->seconds;
+    }
+    c->num_speeds = n;
+}
+
+void audio_update_pause(struct MPContext *mpctx)
+{
+    bool paused = get_internal_paused(mpctx);
+    ao_set_paused(mpctx->ao, paused, mpctx->audio_status == STATUS_EOF);
+    if (paused && mpctx->ao_chain && mpctx->ao_chain->ao == mpctx->ao)
+        trim_audio_spans(mpctx->ao_chain);
+}
+
+// End timestamp of the audio submitted to the output queue."""),
             ("    ao_c->last_out_pts = MP_NOPTS_VALUE;\n    ao_c->out_eof = false;",
              "    ao_c->last_out_pts = MP_NOPTS_VALUE;\n    ao_c->num_speeds = 0;\n    ao_c->out_eof = false;"),
             ("    return pts - mpctx->audio_speed * ao_get_delay(mpctx->ao);",
              """    struct ao_chain *c = mpctx->ao_chain;
     double delay = ao_get_delay(mpctx->ao);
     for (int i = 0; i < c->num_speeds && delay > 0; i++) {
-        double part = i + 1 == c->num_speeds ? delay : MPMIN(delay, c->speeds[i].seconds);
+        double part = MPMIN(delay, c->speeds[i].seconds);
         pts -= part * c->speeds[i].speed;
         delay -= part;
     }
@@ -283,11 +326,7 @@ def prepare_mpv_track_switch(mpv):
         // within that latency, newest first, including any device buffer.
         double speed = mp_aframe_get_speed(af);
         if (!ao_c->num_speeds || ao_c->speeds[0].speed != speed) {
-            double left = ao_c->num_speeds ? ao_get_delay(ao_c->ao) : 0;
-            int n = 0;
-            while (n < ao_c->num_speeds && left > 0)
-                left -= ao_c->speeds[n++].seconds;
-            ao_c->num_speeds = n;
+            trim_audio_spans(ao_c);
             MP_TARRAY_INSERT_AT(ao_c, ao_c->speeds, ao_c->num_speeds, 0,
                                 (struct ao_speed_span){.speed = speed});
         }
