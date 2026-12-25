@@ -1193,7 +1193,8 @@ pub(in crate::ui) fn render_viewport(
             Some((name, m.playback().media_info()))
         })
         .flatten();
-    let mut card_bottom_clearance = if overlay_dock_kind.is_some() {
+    // Reserve the controls while they are hidden too, so the card keeps still.
+    let mut card_bottom_clearance = if pres.dock == super::chrome::DockState::Overlay {
         dock_h + floating_geom.margin_bottom + 8.
     } else {
         0.
@@ -1201,8 +1202,9 @@ pub(in crate::ui) fn render_viewport(
     if show_filmstrip {
         card_bottom_clearance += 56.;
     }
-    let audio_card = (kind == Some(Kind::Audio) && !media_failed)
-        .then(|| super::viewport_cards::render_audio_card(m, card_bottom_clearance, t, cx));
+    let audio_card = (kind == Some(Kind::Audio) && !media_failed).then(|| {
+        super::audio_card::render_audio_card(model, m, card_bottom_clearance, window, t, cx)
+    });
 
     div()
         .id("video")

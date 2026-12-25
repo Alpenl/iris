@@ -293,6 +293,10 @@ impl Session {
                     self.refresh_chapters();
                     Ok(())
                 }
+                MpvOp::RefreshTags => {
+                    self.refresh_tags();
+                    Ok(())
+                }
                 MpvOp::InstallTimelineOwner(owner) => {
                     self.enhancements.timeline_owner = Some(owner);
                     self.update_plugin_chapter();
@@ -601,6 +605,7 @@ impl Session {
         if let MediaSourceState::Loaded { dirty, .. } = &mut self.machine.source {
             dirty.tracks = true;
             dirty.chapters = true;
+            dirty.tags = true;
         }
     }
 }
