@@ -65,6 +65,13 @@ All notable changes to Iris are documented in this file.
 - Keep keyboard focus on visible fields in narrow note previews and detached panels.
 - Distinguish source requests from independent plugin permission requests that reuse the same number.
 - Keep the last selected subtitle for each slot when loading several files, and distinguish literal backslashes in Unix paths.
+- Avoid duplicate subtitle loads and respect manual track selection while external tracks are still loading.
+- Save the final seek from the presenter console without writing each intermediate preview.
+- Keep consecutive plugin authorization prompts associated with the original browse request.
+- Respect progress cleared by another window after regaining write access. Reject invalid percent escapes in plugin bookmarks before saving.
+- Hide private photo markers in the command palette and clipboard exports.
+- Skip hidden image captions during keyboard navigation and prevent an old caption from being applied to a different picture.
+- Preserve the original playlist when stepping back through a long cut-in queue.
 - Keep the directory scroll position steady across background plugin task state updates during pagination, and retain played items in place in the source playlist with progressive grayed titles and progress underlines reflecting watched progress across sessions.
 - Keep playlist episode ranges aligned with episode numbers when an episode is missing. Scrolling and keyboard navigation now follow the same rows.
 - Preserve user `On End` playback settings (such as Play Next) when using the built-in Cinema preset across restarts (#393). Open a collapsed sidebar as an auto-dismissing overlay drawer when Windowed Edge-Hover Sidebar or Fit Window to Video is active so browsing WebDAV/plugin sources hides on playback and keeps window fitting enabled (#392, #394). Render toast notifications inside the Settings window and fall back to the default directory with error feedback when the native save dialog rejects an initial directory (#376). Create the shared Windows D3D11 video device with `VIDEO_SUPPORT` and multithread protection and pin Windows `hwdec-threads` to `1` to prevent intermittent `d3d11va` frame corruption (#391).
