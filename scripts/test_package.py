@@ -1001,11 +1001,19 @@ class MpvTrackSwitchTests(unittest.TestCase):
             clip.write_text("int skip = (start - f->pts) * rate;\nint new = (end - f->pts) * rate;")
             original = "    in->seeking = true;\n    in->seek_flags = SEEK_HR;\n    in->seek_pts = start_ts;"
             seek.write_text(original)
-            reset.write_text("    p->hw_paused = false;\n    p->end_time_ns = 0;")
+            reset.write_text("""    p->hw_paused = false;
+    p->end_time_ns = 0;
+        int64_t end = p->end_time_ns;
+        int64_t now = mp_time_ns();
+        driver_delay = MPMAX(0, MP_TIME_NS_TO_S(end - now));
+                is_hw_paused = p->hw_paused = !!ao->driver->set_pause;
+            }""")
             for _ in range(2):
                 build_media.prepare_mpv_track_switch(mpv)
                 self.assertEqual(seek.read_text().count("in->eof = false;"), 1)
                 self.assertEqual(reset.read_text().count("p->prepause_state = (struct mp_pcm_state){0};"), 1)
+                self.assertEqual(reset.read_text().count("p->hw_paused ? p->queued_time_ns"), 1)
+                self.assertIn("if (!is_hw_paused)\n                    p->end_time_ns = 0;", reset.read_text())
                 self.assertIn("int skip = lrint((start - f->pts) * rate);", clip.read_text())
                 self.assertIn("int new = lrint((end - f->pts) * rate);", clip.read_text())
                 self.assertEqual(player.read_text().count("MPV_EVENT_AUDIO_RECONFIG"), 1)

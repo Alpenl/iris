@@ -178,6 +178,19 @@ def prepare_mpv_track_switch(mpv):
         (mpv / "audio/out/buffer.c", [
             ("    p->hw_paused = false;\n    p->end_time_ns = 0;",
              "    p->hw_paused = false;\n    p->prepause_state = (struct mp_pcm_state){0};\n    p->end_time_ns = 0;"),
+            # Pull outputs either keep their samples (WASAPI) or reset
+            # the device (CoreAudio). Neither delay ticks while paused.
+            ("""        int64_t end = p->end_time_ns;
+        int64_t now = mp_time_ns();
+        driver_delay = MPMAX(0, MP_TIME_NS_TO_S(end - now));""",
+             """        int64_t delay = p->hw_paused ? p->queued_time_ns
+                                     : p->end_time_ns - mp_time_ns();
+        driver_delay = MPMAX(0, MP_TIME_NS_TO_S(delay));"""),
+            ("                is_hw_paused = p->hw_paused = !!ao->driver->set_pause;\n            }",
+             """                is_hw_paused = p->hw_paused = !!ao->driver->set_pause;
+                if (!is_hw_paused)
+                    p->end_time_ns = 0;
+            }"""),
         ]),
         # Truncating a floating-point sample index can replay one sample per
         # track switch. Use the nearest sample for both sides of a shared cut.
