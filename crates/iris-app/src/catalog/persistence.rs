@@ -9,7 +9,9 @@ use iris_core::bookmarks::LocationStore;
 use iris_core::catalog::{PlayQueue, QueueItem};
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
-use iris_core::portable_import::PortableProfileFile;
+use iris_core::portable_import::{
+    PortableImportError, PortableImportReport, PortableProfileFile, copy_portable_profile_in,
+};
 use iris_core::store::{
     AnnotationEdit, AnnotationSnapshot, ProgressFlush, ProgressFlushReceipt, QueueStore,
     QueueStoreError, Store,
@@ -514,8 +516,21 @@ impl CatalogController {
             .unwrap_or(false)
     }
 
-    /// Reloads imported bookmarks, media store (`records.tsv`, `recent.tsv`,
-    /// `annotations.json`), and queue store (`queue.json`) directly from `dir`.
+    pub(crate) fn copy_portable_profile(
+        &mut self,
+        source_dir: &Path,
+        target_dir: &Path,
+        blocked: &[&'static str],
+    ) -> Result<PortableImportReport, PortableImportError> {
+        let report = copy_portable_profile_in(source_dir, target_dir, blocked, &mut self.store)?;
+        if report.copied_files.contains(&PortableProfileFile::Records) {
+            self.jobs.flush.slot.clear();
+        }
+        Ok(report)
+    }
+
+    /// Reloads imported bookmarks and queue, and updates views of the media
+    /// data already adopted during the copy.
     pub(crate) fn reload_imported_stores(
         &mut self,
         dir: &Path,
@@ -543,10 +558,8 @@ impl CatalogController {
                     | PortableProfileFile::Annotations
             )
         }) {
-            self.jobs.flush.slot.clear();
-            let mut reloaded = Store::load_from_dir(dir);
-            reloaded.suppress_playback_progress(privacy_mode || self.current_media_private);
-            self.store = reloaded;
+            self.store
+                .suppress_playback_progress(privacy_mode || self.current_media_private);
             self.invalidate_photo_filter();
             if self.sync_favorites_from_store() {
                 self.cache.built_rows_key = None;
