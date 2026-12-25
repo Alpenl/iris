@@ -115,17 +115,56 @@ def check_audio_switch(command, read, switch_track, extension):
         paused = wait_for_audio("1", 5.87, paused=True)
         if abs(paused - 5.88) > 1 / 48000:
             raise RuntimeError(f"Incorrect paused cut at {paused}")
-    switches = 100 if extension == "mka" else 4
     max_delta = 0.0
-    for index in range(switches):
-        track = "1" if index % 2 else "2"
-        switch_track(track)
+    switches = 0
+
+    def check_cut(track):
+        nonlocal max_delta
         actual = wait_for_audio(track, 0, paused=True)
         max_delta = max(max_delta, abs(actual - paused))
         if max_delta > 1 / 48000:
-            raise RuntimeError(f"{fixture.name} paused audio moved from {paused} to {actual} on track {track}")
+            raise RuntimeError(f"{fixture.name} at {read('speed')}x moved from {paused} to {actual} on track {track}")
 
+    def alternate(count):
+        nonlocal switches
+        for index in range(count):
+            track = "1" if index % 2 else "2"
+            switch_track(track)
+            check_cut(track)
+            switches += 1
+
+    alternate(100 if extension == "mka" else 4)
+
+    # A speed change must not reinterpret samples queued at the old speed.
+    # Refill at the new speed and check both directions against the same cut.
+    for speed in ("1.5", "0.85"):
+        command("set", "speed", speed)
+        check_cut("1")
+        alternate(2)
+
+    # With pitch correction off the resampler itself changes the time base.
+    command("set", "audio-pitch-correction", "no")
+    for speed in ("0.5", "0.25"):
+        command("set", "speed", speed)
+        check_cut("1")
+        alternate(24)
+
+    # Resume without resetting the AO. Old and new rates share one buffer
+    # until the slow audio drains. Check the audio clock during that interval.
+    command("set", "speed", "1")
+    check_cut("1")
     command("set", "pause", "no")
+    previous = paused
+    deadline = time.monotonic() + 10
+    while previous < paused + 0.1:
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"{fixture.name} stalled after changing speed at {previous}")
+        time.sleep(0.01)
+        actual = float(read("audio-pts"))
+        if actual < previous - 1 / 48000:
+            raise RuntimeError(f"{fixture.name} mixed-rate output went backwards from {previous} to {actual}")
+        previous = actual
+    command("set", "audio-pitch-correction", "yes")
     position = wait_for_audio("1", paused + 0.1)
     for track in ("2", "1", "2", "1"):
         command("set", "aid", track)
