@@ -988,9 +988,19 @@ class MpvTrackSwitchTests(unittest.TestCase):
             header.write_text("    bool underrun;      // for cache pause logic\n};")
             resample = mpv / "filters/f_swresample.c"
             resample.parent.mkdir()
-            resample.write_text("    if (out_samples) {\n        if (p->current_pts != MP_NOPTS_VALUE) {\n"
-                                "            mp_aframe_set_pts(out, p->current_pts - delay);\n"
-                                "            mp_aframe_mul_speed(out, p->speed);\n        }")
+            resample.write_text("""    double current_pts;
+        p->current_pts = mp_aframe_end_pts(in);
+        mp_aframe_skip_samples(in, consume_in);
+    }
+
+    if (out_samples) {
+        if (p->current_pts != MP_NOPTS_VALUE) {
+            double delay = get_delay(p) * mp_aframe_get_speed(out) +
+                           mp_aframe_duration(out) +
+                           (p->input ? mp_aframe_duration(p->input) : 0);
+            mp_aframe_set_pts(out, p->current_pts - delay);
+            mp_aframe_mul_speed(out, p->speed);
+            !p->avrctx)""")
             player.write_text("    ao_c->last_out_pts = MP_NOPTS_VALUE;\n    ao_c->out_eof = false;\n"
                               "    return pts - mpctx->audio_speed * ao_get_delay(mpctx->ao);\n"
                               "        double real_samplerate = mp_aframe_get_rate(af) / mpctx->audio_speed;\n"
@@ -1003,17 +1013,34 @@ class MpvTrackSwitchTests(unittest.TestCase):
             seek.write_text(original)
             reset.write_text("""    p->hw_paused = false;
     p->end_time_ns = 0;
-        int64_t end = p->end_time_ns;
+    int64_t end_time_ns;        // absolute output time of last played sample
+    int64_t queued_time_ns;     // duration of samples that have been queued to
+                                // the device but have not been played.
+                                // This field is only set in ao_set_paused(),
+                                // and is considered as a temporary solution;
+                                // DO NOT USE IT IN OTHER PLACES.
         int64_t now = mp_time_ns();
-        driver_delay = MPMAX(0, MP_TIME_NS_TO_S(end - now));
                 is_hw_paused = p->hw_paused = !!ao->driver->set_pause;
-            }""")
+            }
+            is_hw_paused = p->hw_paused;
+            p->hw_paused = false;
+        if (is_hw_paused) {
+            if (paused) {
+                ao->driver->set_pause(ao, true);
+                p->queued_time_ns = p->end_time_ns - mp_time_ns();
+            } else {
+                p->end_time_ns = p->queued_time_ns + mp_time_ns();
+                ao->driver->set_pause(ao, false);
+            }
+        } else {""")
             for _ in range(2):
                 build_media.prepare_mpv_track_switch(mpv)
                 self.assertEqual(seek.read_text().count("in->eof = false;"), 1)
                 self.assertEqual(reset.read_text().count("p->prepause_state = (struct mp_pcm_state){0};"), 1)
-                self.assertEqual(reset.read_text().count("p->hw_paused ? p->queued_time_ns"), 1)
-                self.assertIn("if (!is_hw_paused)\n                    p->end_time_ns = 0;", reset.read_text())
+                self.assertNotIn("queued_time_ns", reset.read_text())
+                self.assertIn("p->hw_paused ? 0 : mp_time_ns()", reset.read_text())
+                self.assertIn("is_hw_paused ? p->end_time_ns - mp_time_ns() : 0", reset.read_text())
+                self.assertIn("p->end_time_ns += mp_time_ns();", reset.read_text())
                 self.assertIn("int skip = lrint((start - f->pts) * rate);", clip.read_text())
                 self.assertIn("int new = lrint((end - f->pts) * rate);", clip.read_text())
                 self.assertEqual(player.read_text().count("MPV_EVENT_AUDIO_RECONFIG"), 1)
@@ -1024,6 +1051,14 @@ class MpvTrackSwitchTests(unittest.TestCase):
                 swr = resample.read_text()
                 self.assertEqual(swr.count("mp_aframe_mul_speed"), 1)
                 self.assertLess(swr.index("mp_aframe_mul_speed"), swr.index("mp_aframe_set_pts"))
+                self.assertIn("mp_aframe_set_speed(p->out_fmt, mp_aframe_get_speed(out))", swr)
+                self.assertIn("p->in_speed != mp_aframe_get_speed(input) && get_delay(p) > 0", swr)
+                self.assertLess(swr.index("mp_aframe_skip_samples"), swr.index("p->current_pts ="))
+                self.assertNotIn("mp_aframe_duration(p->input)", swr)
+            resample.write_text("changed")
+            with self.assertRaisesRegex(RuntimeError, "f_swresample.c"):
+                build_media.prepare_mpv_track_switch(mpv)
+            resample.write_text(swr)
             player.write_text("changed")
             with self.assertRaisesRegex(RuntimeError, "audio.c"):
                 build_media.prepare_mpv_track_switch(mpv)

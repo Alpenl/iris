@@ -180,17 +180,38 @@ def prepare_mpv_track_switch(mpv):
              "    p->hw_paused = false;\n    p->prepause_state = (struct mp_pcm_state){0};\n    p->end_time_ns = 0;"),
             # Pull outputs either keep their samples (WASAPI) or reset
             # the device (CoreAudio). Neither delay ticks while paused.
-            ("""        int64_t end = p->end_time_ns;
-        int64_t now = mp_time_ns();
-        driver_delay = MPMAX(0, MP_TIME_NS_TO_S(end - now));""",
-             """        int64_t delay = p->hw_paused ? p->queued_time_ns
-                                     : p->end_time_ns - mp_time_ns();
-        driver_delay = MPMAX(0, MP_TIME_NS_TO_S(delay));"""),
-            ("                is_hw_paused = p->hw_paused = !!ao->driver->set_pause;\n            }",
+            ("""    int64_t end_time_ns;        // absolute output time of last played sample
+    int64_t queued_time_ns;     // duration of samples that have been queued to
+                                // the device but have not been played.
+                                // This field is only set in ao_set_paused(),
+                                // and is considered as a temporary solution;
+                                // DO NOT USE IT IN OTHER PLACES.""",
+             "    int64_t end_time_ns; // absolute output time, or remaining duration while hw_paused"),
+            ("        int64_t now = mp_time_ns();",
+             "        int64_t now = p->hw_paused ? 0 : mp_time_ns();"),
+            ("""                is_hw_paused = p->hw_paused = !!ao->driver->set_pause;
+            }""",
              """                is_hw_paused = p->hw_paused = !!ao->driver->set_pause;
-                if (!is_hw_paused)
-                    p->end_time_ns = 0;
+                p->end_time_ns = is_hw_paused ? p->end_time_ns - mp_time_ns() : 0;
             }"""),
+            ("""            is_hw_paused = p->hw_paused;
+            p->hw_paused = false;""",
+             """            is_hw_paused = p->hw_paused;
+            if (is_hw_paused)
+                p->end_time_ns += mp_time_ns();
+            p->hw_paused = false;"""),
+            ("""        if (is_hw_paused) {
+            if (paused) {
+                ao->driver->set_pause(ao, true);
+                p->queued_time_ns = p->end_time_ns - mp_time_ns();
+            } else {
+                p->end_time_ns = p->queued_time_ns + mp_time_ns();
+                ao->driver->set_pause(ao, false);
+            }
+        } else {""",
+             """        if (is_hw_paused) {
+            ao->driver->set_pause(ao, paused);
+        } else {"""),
         ]),
         # Truncating a floating-point sample index can replay one sample per
         # track switch. Use the nearest sample for both sides of a shared cut.
@@ -201,12 +222,37 @@ def prepare_mpv_track_switch(mpv):
         # The resampler emits output seconds. Both its delay and the
         # duration of the new frame must be converted to media seconds.
         (mpv / "filters/f_swresample.c", [
-            ("    if (out_samples) {\n        if (p->current_pts != MP_NOPTS_VALUE) {",
-             "    if (out_samples) {\n        mp_aframe_mul_speed(out, p->speed);\n"
-             "        if (p->current_pts != MP_NOPTS_VALUE) {"),
-            ("            mp_aframe_set_pts(out, p->current_pts - delay);\n"
-             "            mp_aframe_mul_speed(out, p->speed);\n        }",
-             "            mp_aframe_set_pts(out, p->current_pts - delay);\n        }"),
+            ("    double current_pts;",
+             "    double current_pts, in_speed;"),
+            ("""        p->current_pts = mp_aframe_end_pts(in);
+        mp_aframe_skip_samples(in, consume_in);
+    }
+
+    if (out_samples) {
+        if (p->current_pts != MP_NOPTS_VALUE) {
+            double delay = get_delay(p) * mp_aframe_get_speed(out) +
+                           mp_aframe_duration(out) +
+                           (p->input ? mp_aframe_duration(p->input) : 0);
+            mp_aframe_set_pts(out, p->current_pts - delay);
+            mp_aframe_mul_speed(out, p->speed);""",
+             """        mp_aframe_mul_speed(out, p->speed);
+        // Draining copies out_fmt without an input. Use the time base and
+        // end of the consumed samples, even if a new frame is pending.
+        mp_aframe_set_speed(p->out_fmt, mp_aframe_get_speed(out));
+        p->in_speed = mp_aframe_get_speed(in);
+        mp_aframe_skip_samples(in, consume_in);
+        p->current_pts = mp_aframe_get_pts(in);
+    }
+
+    if (out_samples) {
+        if (p->current_pts != MP_NOPTS_VALUE) {
+            double delay = mp_aframe_duration(out);
+            if (in)
+                delay += get_delay(p) * mp_aframe_get_speed(out);
+            mp_aframe_set_pts(out, p->current_pts - delay);"""),
+            ("            !p->avrctx)",
+             """            !p->avrctx ||
+            (p->in_speed != mp_aframe_get_speed(input) && get_delay(p) > 0))"""),
         ]),
         # Changing the requested speed does not retime samples already
         # queued. Keep their time base with the written PTS on the AO chain.
