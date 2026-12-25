@@ -410,7 +410,9 @@ jobs:
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner != 'macos-15-intel'
         run: cargo fmt --all -- --check
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
-        timeout-minutes: 15
+        # A cold Intel build took 15m08s before tests started (run 51849133266).
+        # Let that runner seed its Cargo cache within the existing 30-minute job.
+        timeout-minutes: ${{ matrix.runner == 'macos-15-intel' && 25 || 15 }}
         run: cargo test --locked --workspace --future-incompat-report
       - name: Check non-empty headless photo groups using the workspace binaries
         if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
