@@ -399,13 +399,13 @@ impl RecordsStore {
         self.refresh || (!self.write_guard.is_blocked() && !self.edits.is_empty())
     }
 
-    // Only committed snapshots can invalidate a paused sample. An unreadable
-    // file gives us no information about whether the user cleared progress.
+    // Even a read-only snapshot can supply the resume position. Only trust
+    // missing progress as evidence of a clear after a successful read.
     fn observe_playback(&mut self) {
         let Some(sample) = &mut self.playback else {
             return;
         };
-        if self.write_guard.is_blocked() || sample.state == SampleState::Cleared {
+        if sample.state == SampleState::Cleared {
             return;
         }
         if self
@@ -414,7 +414,7 @@ impl RecordsStore {
             .is_some_and(|r| r.position > 0. || r.duration > 0.)
         {
             sample.state = SampleState::Recorded;
-        } else if sample.state == SampleState::Recorded {
+        } else if sample.state == SampleState::Recorded && !self.write_guard.is_blocked() {
             sample.state = SampleState::Cleared;
         }
     }
