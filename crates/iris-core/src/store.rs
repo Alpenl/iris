@@ -811,7 +811,7 @@ impl Store {
             log::error!("synchronizing records failed: {e}");
         }
         if self.recent.is_dirty()
-            && let Err(e) = self.sync_recent(dir)
+            && let Err(e) = self.sync_recent(dir, &[])
         {
             log::error!("synchronizing recent list failed: {e}");
         }
@@ -1161,7 +1161,7 @@ impl Store {
     ///
     /// Explicitly skips network/remote paths detected by [`crate::library::is_slow_network_path`]
     /// so offline SMB/UNC/NFS shares are never stat-blocked or erroneously pruned.
-    pub fn prune_missing_local_records(&mut self) -> usize {
+    pub fn prune_missing_local_records(&mut self) -> io::Result<usize> {
         let mut candidates: Vec<MediaUri> = Vec::new();
         let mut seen: HashSet<MediaUri> = HashSet::new();
         for key in self.records.records.keys() {
@@ -1195,48 +1195,32 @@ impl Store {
             }
         }
         if missing.is_empty() {
-            return 0;
+            return Ok(0);
         }
 
-        // Never queue a deletion as a playback edit. A late receipt must
-        // not rebase it, and a failed lock must not erase a later reopen.
-        let dir = self.target_dir();
-        let _lock = match dir
-            .as_ref()
-            .map(|dir| fs_util::lock_file(&dir.join("records.lock")))
-            .transpose()
-        {
-            Ok(lock) => lock,
-            Err(err) => {
-                log::warn!("locking media store for pruning failed: {err}");
-                return 0;
+        // Prune only in this transaction. A failure must not schedule a
+        // deletion for the next save after the user reopens the file.
+        if let Some(dir) = self.target_dir() {
+            let _lock = fs_util::lock_file(&dir.join("records.lock"))?;
+            if self.recent.write_guard.is_blocked() {
+                return Err(io::ErrorKind::InvalidData.into());
             }
-        };
-        self.abort_in_flight_flush();
-        if let Some(dir) = &dir
-            && let Err(err) = self.sync_records(dir, RecordSync::Prune(&missing))
-        {
-            log::warn!("pruning missing records failed: {err}");
-            return 0;
-        }
-        for uri in &missing {
-            let key = uri.to_uri_string();
-            if dir.is_none() {
+            self.abort_in_flight_flush();
+            self.sync_records(&dir, RecordSync::Prune(&missing))?;
+            self.sync_recent(&dir, &missing)?;
+        } else {
+            self.abort_in_flight_flush();
+            for uri in &missing {
+                let key = uri.to_uri_string();
                 self.records.remove(&key);
                 self.records.edits.remove(&key);
+                self.recent.items.retain(|u| u != uri);
+                self.recent.titles.remove(&key);
+                self.recent.pushes.retain(|(u, _)| u != uri);
+                self.recent.title_updates.remove(&key);
             }
-            self.recent.items.retain(|u| u != uri);
-            self.recent.titles.remove(&key);
-            self.recent.pushes.retain(|(u, _)| u != uri);
-            self.recent.title_updates.remove(&key);
-            self.recent.removals.insert(uri.clone());
         }
-        if let Some(dir) = &dir
-            && let Err(err) = self.sync_recent(dir)
-        {
-            log::warn!("pruning missing recent entries failed: {err}");
-        }
-        missing.len()
+        Ok(missing.len())
     }
 }
 

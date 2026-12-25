@@ -12,8 +12,8 @@ use crate::fs_util;
 use crate::media_uri::MediaUri;
 
 use super::{
-    ExtraColumns, MAX_RECORD_KEY, RowStatus, Store, TsvReadOutcome, canonical_hex_matches,
-    decode_any_media_uri, push_hex, read_tsv,
+    ExtraColumns, MAX_RECORD_KEY, RecentStore, RowStatus, Store, TsvReadOutcome,
+    canonical_hex_matches, decode_any_media_uri, push_hex, read_tsv,
     tsv::{decode_hex_bytes, read_tsv_reader},
     valid_extra_tail,
 };
@@ -285,12 +285,11 @@ pub(super) enum RecentSyncOutcome {
     WriteBlocked(Vec<MediaUri>, BTreeMap<String, String>),
 }
 
-pub(super) fn sync_recent_files(
+fn sync_recent_files(
     dir: &Path,
     clear_all_recent: bool,
-    removals: &HashSet<MediaUri>,
-    pushes: &[(MediaUri, Option<String>)],
-    title_updates: &BTreeMap<String, String>,
+    edits: &RecentStore,
+    prune: &[MediaUri],
 ) -> io::Result<RecentSyncOutcome> {
     let path = dir.join("recent.tsv");
     let mut recent = Vec::new();
@@ -311,22 +310,25 @@ pub(super) fn sync_recent_files(
         extras.clear();
         changed = true;
     }
-    if !removals.is_empty() {
+    if !edits.removals.is_empty() || !prune.is_empty() {
         let before = recent.len();
-        recent.retain(|uri| !removals.contains(uri));
+        recent.retain(|uri| !edits.removals.contains(uri) && !prune.contains(uri));
         if recent.len() != before {
             changed = true;
         }
-        for uri in removals {
+        for uri in edits.removals.iter().chain(prune) {
             let key = uri.to_uri_string();
             changed |= titles.remove(&key).is_some();
             changed |= extras.remove(&key).is_some();
         }
     }
-    for (uri, title) in pushes.iter().rev() {
+    for (uri, title) in edits.pushes.iter().rev() {
+        if prune.contains(uri) {
+            continue;
+        }
         changed |= promote_recent(&mut recent, &mut titles, uri, title.as_deref());
     }
-    for (key, title) in title_updates {
+    for (key, title) in &edits.title_updates {
         changed |= set_existing_recent_title(&recent, &mut titles, key, title);
     }
     prune_recent_titles(&recent, &mut titles);
@@ -354,17 +356,11 @@ impl Store {
             .unwrap_or_else(|| uri.display_name())
     }
 
-    pub(super) fn sync_recent(&mut self, dir: &Path) -> io::Result<()> {
+    pub(super) fn sync_recent(&mut self, dir: &Path, prune: &[MediaUri]) -> io::Result<()> {
         if self.recent.write_guard.is_blocked() && !self.recent.refresh {
             return Ok(());
         }
-        let outcome = match sync_recent_files(
-            dir,
-            false,
-            &self.recent.removals,
-            &self.recent.pushes,
-            &self.recent.title_updates,
-        ) {
+        let outcome = match sync_recent_files(dir, false, &self.recent, prune) {
             Ok(outcome) => outcome,
             Err(e) => {
                 if self.recent.refresh {
@@ -382,7 +378,7 @@ impl Store {
                     self.recent.titles = titles;
                     self.recent.refresh = false;
                 }
-                Ok(())
+                Err(io::ErrorKind::InvalidData.into())
             }
             RecentSyncOutcome::Synced(recent, titles) => {
                 self.recent.write_guard.clear();
@@ -478,7 +474,7 @@ impl Store {
         }
         let dir = self.target_dir().ok_or(io::ErrorKind::NotFound)?;
         let _lock = fs_util::lock_file(&dir.join("records.lock"))?;
-        match sync_recent_files(&dir, true, &HashSet::new(), &[], &BTreeMap::new())? {
+        match sync_recent_files(&dir, true, &RecentStore::default(), &[])? {
             RecentSyncOutcome::WriteBlocked(..) => {
                 self.recent.write_guard.mark_load_error();
                 Err(io::ErrorKind::InvalidData.into())

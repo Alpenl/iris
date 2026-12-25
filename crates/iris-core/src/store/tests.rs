@@ -986,7 +986,7 @@ fn prune_missing_local_records_prunes_missing_and_preserves_existing_and_network
     assert!(store.remember(&unc_share, 40.0, 120.0, false));
     store.save();
 
-    let pruned = store.prune_missing_local_records();
+    let pruned = store.prune_missing_local_records().unwrap();
     assert_eq!(pruned, 1);
     assert!(!store.records().contains_key(&gone_uri.to_uri_string()));
     assert!(!store.recent().contains(&gone_uri));
@@ -1019,10 +1019,30 @@ fn pruning_a_missing_recent_item_removes_progress_saved_by_a_sibling() {
     player.finish_progress_flush(receipt);
 
     std::fs::remove_file(path).unwrap();
-    assert_eq!(sibling.prune_missing_local_records(), 1);
+    assert_eq!(sibling.prune_missing_local_records().unwrap(), 1);
     let disk = Store::load_from_dir(dir.path());
     assert!(disk.records().is_empty());
     assert!(disk.recent().is_empty());
+}
+
+#[test]
+fn prune_rejects_corrupt_recent_without_queuing_a_later_removal() {
+    let dir = TestDir::new("store-prune-recent-corrupt");
+    let path = dir.join("movie.mp4");
+    let clip = MediaUri::from(path.as_path());
+    let mut stale = Store::load_from_dir(dir.path());
+    stale.push_recent(&clip);
+    let recent = dir.join("recent.tsv");
+    let saved = std::fs::read(&recent).unwrap();
+    std::fs::write(&recent, b"not-hex\n").unwrap();
+    assert!(stale.prune_missing_local_records().is_err());
+    assert_eq!(std::fs::read(&recent).unwrap(), b"not-hex\n");
+
+    std::fs::write(path, b"restored").unwrap();
+    std::fs::write(&recent, saved).unwrap();
+    stale.refresh_from_disk();
+    stale.save_on_shutdown();
+    assert!(Store::load_from_dir(dir.path()).recent().contains(&clip));
 }
 
 #[test]
@@ -1034,7 +1054,10 @@ fn failed_prune_never_erases_a_reopened_file_on_shutdown() {
     assert!(stale.toggle_favorite(&clip));
     stale.push_recent(&clip);
     let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
-    assert_eq!(stale.prune_missing_local_records(), 0);
+    assert_eq!(
+        stale.prune_missing_local_records().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     assert!(stale.is_favorite(&clip));
     drop(lock);
 
@@ -1065,7 +1088,7 @@ fn pruning_a_missing_file_supersedes_a_committed_progress_receipt() {
     assert!(sibling.remember(&clip, 30., 100., false));
     sibling.save();
     std::fs::remove_file(path).unwrap();
-    assert_eq!(player.prune_missing_local_records(), 1);
+    assert_eq!(player.prune_missing_local_records().unwrap(), 1);
     player.finish_progress_flush(receipt);
     assert!(player.records().is_empty());
     let disk = Store::load_from_dir(dir.path());
