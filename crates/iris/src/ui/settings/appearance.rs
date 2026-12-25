@@ -214,7 +214,7 @@ fn theme_section(
                 t,
             )
             .on_click(model_listener(model, |this, _, w, cx| {
-                this.reset_appearance(w, cx);
+                this.reset_appearance_from_settings(w, cx);
             })),
         );
     let active_plugin_id = theme_id.strip_prefix("plugin:");

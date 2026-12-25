@@ -143,6 +143,22 @@ impl WindowShell {
         .detach();
     }
 
+    pub(super) fn reset_appearance_from_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The reset clears settings fields but restores focus and geometry on the player.
+        self.blur_modal_form_focus(window, cx);
+        let player = self.window_handle;
+        let shell = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = player.update(cx, |_, window, cx| {
+                let _ = shell.update(cx, |this, cx| this.reset_appearance(window, cx));
+            });
+        });
+    }
+
     pub(super) fn settings_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlays.dismiss_settings_escape(&mut self.text_inputs)
             == super::state::EscapeStep::CloseSettings
@@ -202,6 +218,10 @@ impl Render for SettingsWindow {
             .on_action(model_listener(
                 &model,
                 |_, _: &actions::CloseWindow, w, _| w.remove_window(),
+            ))
+            .on_action(model_listener(
+                &model,
+                |m, _: &actions::ResetAppearance, w, cx| m.reset_appearance_from_settings(w, cx),
             ))
             .on_key_down(model_listener(&model, WindowShell::handle_root_key_down))
             .on_mouse_down(
