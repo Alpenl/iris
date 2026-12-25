@@ -10,7 +10,7 @@ use crate::network::{
     consent::{OriginReview, OriginStore, SavedOrigin},
     parse_consent_origin_url,
 };
-use iris_api::v2::{ErrorCode, Generation, HostEvent, Id, task_result::OriginResult};
+use iris_api::v2::{ErrorCode, Generation, HostCommand, HostEvent, Id, task_result::OriginResult};
 use iris_base::net::http_client::HttpCancel;
 use std::{net::IpAddr, sync::Arc, time::Duration};
 
@@ -47,28 +47,31 @@ impl OriginReviewMeta {
 }
 
 impl Worker {
-    /// An independent guest command can reuse a browse ID. Bind only the
-    /// request turn (or a task started by it) that owns the live ticket.
-    pub(super) fn origin_source_cancel(
+    /// A turn has at most one source token. Capture its identity before any
+    /// command can retire the ticket. Independent turns can reuse the same ID.
+    pub(super) fn origin_source(
         &self,
-        window: Id,
         binding: &Binding,
         update: &Update,
-        request: Id,
-    ) -> Option<HttpCancel> {
-        let win = self.active_window(window)?;
-        let state = win.inbox.lock();
-        let ticket = state
-            .requests
-            .checked(
-                &binding.installed.installation_id,
-                request,
-                update.generation.context,
-            )
-            .ok()?;
-        update
-            .is_scoped_to(&ticket.cancel)
-            .then(|| ticket.cancel.clone())
+    ) -> Option<(Id, HttpCancel)> {
+        let win = self.active_window(update.window?)?;
+        update.commands.iter().find_map(|command| {
+            let HostCommand::RequestOrigin { request_id, .. } = command else {
+                return None;
+            };
+            let state = win.inbox.lock();
+            let ticket = state
+                .requests
+                .checked(
+                    &binding.installed.installation_id,
+                    *request_id,
+                    update.generation.context,
+                )
+                .ok()?;
+            update
+                .is_scoped_to(&ticket.cancel)
+                .then(|| (ticket.id, ticket.cancel.clone()))
+        })
     }
 
     pub(super) fn reply_origin(
@@ -106,12 +109,11 @@ impl Worker {
         &mut self,
         window: Id,
         binding: Arc<Binding>,
-        update: &Update,
+        generation: Generation,
         request: Id,
         raw: &str,
+        source_cancel: Option<&HttpCancel>,
     ) -> Result<(), ErrorCode> {
-        let generation = update.generation;
-        let source_cancel = self.origin_source_cancel(window, &binding, update, request);
         if self.origins.is_full()
             || self
                 .origins
@@ -154,7 +156,7 @@ impl Worker {
             window,
             ORIGIN_REVIEW_TTL,
             OriginReviewMeta {
-                source_cancel,
+                source_cancel: source_cancel.cloned(),
                 binding,
                 generation,
                 request,
