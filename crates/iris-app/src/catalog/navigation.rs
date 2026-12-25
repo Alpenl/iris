@@ -713,15 +713,20 @@ impl CatalogController {
             if let Some(ret) = &self.queue_return
                 && current.is_some_and(|u| self.queue.contains(u))
             {
-                return self.queue.len() > 1
-                    || self.can_return(plugins, ret)
-                        && !matches!(ret.source, ReturnSource::Standalone)
-                        && self.can_step_non_queue_source(
-                            plugins,
-                            Some(&ret.anchor),
-                            delta,
-                            shuffle,
-                        );
+                if self.queue.len() > 1 {
+                    return true;
+                }
+                if !self.can_return(plugins, ret) {
+                    return false;
+                }
+                return match ret.source {
+                    ReturnSource::Plugin { index, .. } => plugins
+                        .playlist_step_target(Some(&ret.anchor), delta, shuffle, Some(index))
+                        .is_some(),
+                    // A manual Next can always wrap to a valid local anchor.
+                    ReturnSource::Catalog { .. } => true,
+                    ReturnSource::Standalone => false,
+                };
             }
             if current.is_some() && !self.queue.is_empty() && !self.is_queue_active(current) {
                 return true;
@@ -736,16 +741,6 @@ impl CatalogController {
         if self.is_queue_active(current) {
             return can_step_queue(&self.queue, current, delta);
         }
-        self.can_step_non_queue_source(plugins, current, delta, shuffle)
-    }
-
-    fn can_step_non_queue_source(
-        &self,
-        plugins: &PluginController,
-        current: Option<&MediaUri>,
-        delta: isize,
-        shuffle: bool,
-    ) -> bool {
         if plugins.playlist_position(current).is_some() {
             return plugins.can_step_playlist(current, delta, shuffle);
         }

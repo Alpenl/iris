@@ -138,11 +138,13 @@ fn controls_share_global_budget_and_multi_window_media_lifetime_tracks_concurren
     let browser: crate::auth::BrowserOpen = Arc::new(|_, _, _| Err(ErrorCode::Denied));
     for win in [a, b, c, d] {
         control
-            .attach_window(win, gen_a, None, browser.clone())
+            .attach_window(win, gen_a, None, Default::default(), browser.clone())
             .unwrap();
     }
     assert_eq!(
-        control.attach_window(e, gen_a, None, browser.clone()).err(),
+        control
+            .attach_window(e, gen_a, None, Default::default(), browser.clone())
+            .err(),
         Some(ErrorCode::QuotaExceeded)
     );
     let media_a = control.windows[&a].media.clone();
@@ -198,7 +200,9 @@ fn controls_share_global_budget_and_multi_window_media_lifetime_tracks_concurren
     assert!(admitted.is_cancelled());
     assert!(!media_b.is_cancelled());
 
-    control.attach_window(e, gen_a, None, browser).unwrap();
+    control
+        .attach_window(e, gen_a, None, Default::default(), browser)
+        .unwrap();
     let media_e = control.windows[&e].media.clone();
     assert!(control.playback_permit(b, gen_a, false).is_ok());
     let pending = candidate(&control, e);
@@ -475,13 +479,15 @@ fn attach_window_rollback_on_saturated_actor_allows_clean_retry_with_same_window
     let second = Control::new_window_id().unwrap();
     for _ in 0..9 {
         assert_eq!(
-            control.attach_window(second, gen0, None, browser.clone()),
+            control.attach_window(second, gen0, None, Default::default(), browser.clone()),
             Err(ErrorCode::QuotaExceeded)
         );
     }
     drop(hold);
 
-    control.attach_window(second, gen0, None, browser).unwrap();
+    control
+        .attach_window(second, gen0, None, Default::default(), browser)
+        .unwrap();
 
     control.stop();
     wait(|| control.is_quiescent());

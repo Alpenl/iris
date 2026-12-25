@@ -508,8 +508,42 @@ struct PumpLoop {
     suppressed_decode_errors: u32,
 }
 
+// Reconfiguration must invalidate the previous track even if mpv does not
+// have a snapshot yet. A retry on this decoder must preserve live bitrate.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AudioRefresh {
+    Replace,
+    Retry,
+}
+
+impl AudioRefresh {
+    fn for_event(event: &Event, missing: bool) -> Option<Self> {
+        match event {
+            Event::AudioReconfig
+            | Event::FileLoaded
+            | Event::PropertyChange {
+                id: prop::AUDIO | prop::AUDIO_PARAMS,
+                ..
+            } => Some(Self::Replace),
+            // mpv can suppress the identical final audio-params value.
+            Event::PlaybackRestart if missing => Some(Self::Retry),
+            Event::PropertyChange {
+                id: prop::AUDIO_BITRATE,
+                value: Value::Int(v),
+                ..
+            } if missing && *v > 0 => Some(Self::Retry),
+            _ => None,
+        }
+    }
+
+    fn should_publish(self, params: &audio::AudioParameters) -> bool {
+        self == Self::Replace || params.format.is_some()
+    }
+}
+
 impl PumpLoop {
     fn run(mut self) {
+        let mut missing_audio_params = None;
         while !self.shutdown.is_cancelled() {
             drain_ready_load_hooks(&self.mpv, &mut self.pending_hooks, &mut self.hls);
             let Some(raw) = self.mpv.wait_event(EVENT_WAIT_TIMEOUT_SECS) else {
@@ -521,25 +555,20 @@ impl PumpLoop {
                 DispatchAction::Continue => continue,
                 DispatchAction::Break => break,
             };
-            let audio_changed = matches!(
-                raw,
-                Event::AudioReconfig
-                    | Event::FileLoaded
-                    | Event::PropertyChange {
-                        id: prop::AUDIO | prop::AUDIO_PARAMS,
-                        ..
-                    }
-            );
+            let refresh_audio =
+                scope.and_then(|_| AudioRefresh::for_event(&raw, scope == missing_audio_params));
             if let Some(event) = SessionEvent::from_backend(raw) {
                 let _ = self.tx.unbounded_send(SessionUpdate {
                     playlist_entry_id: scope,
                     event,
                 });
             }
-            if audio_changed && scope.is_some() {
-                // Re-read as one snapshot on track/configuration edges. Individual unchanged
-                // properties (e.g. AAC -> AAC) need not emit a new observation on a new track.
+            if let Some(refresh) = refresh_audio {
                 let params = audio::read_parameters(&self.mpv);
+                missing_audio_params = scope.filter(|_| params.format.is_none());
+                if !refresh.should_publish(&params) {
+                    continue;
+                }
                 let _ = self.tx.unbounded_send(SessionUpdate {
                     playlist_entry_id: scope,
                     event: SessionEvent::AudioParameters(Box::new(params)),
@@ -931,6 +960,35 @@ impl SessionEvent {
 #[cfg(test)]
 mod timing_tests {
     use super::*;
+
+    #[test]
+    fn same_format_switch_retries_a_missing_snapshot_on_decoder_activity() {
+        let bitrate = |value| Event::PropertyChange {
+            id: prop::AUDIO_BITRATE,
+            name: "audio-bitrate".into(),
+            value,
+        };
+        let refresh = AudioRefresh::for_event;
+        let mut params = audio::AudioParameters::default();
+        assert!(
+            refresh(&Event::AudioReconfig, false)
+                .unwrap()
+                .should_publish(&params)
+        );
+        assert!(refresh(&bitrate(Value::None), true).is_none());
+        assert!(refresh(&bitrate(Value::Int(0)), true).is_none());
+        for event in [bitrate(Value::Int(1500)), Event::PlaybackRestart] {
+            let retry = refresh(&event, true).unwrap();
+            assert!(
+                !retry.should_publish(&params),
+                "do not erase a live bitrate"
+            );
+            params.format = Some("floatp".into());
+            assert!(retry.should_publish(&params));
+            params.format = None;
+            assert!(refresh(&event, false).is_none());
+        }
+    }
 
     #[test]
     fn dispatch_warns_strictly_above_fifty_ms() {

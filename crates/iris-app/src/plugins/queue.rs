@@ -82,7 +82,7 @@ impl QueuedSourceEntry {
             plugins,
             binding,
             visit.folder_id.clone(),
-            row.entry.as_playlist_entry(&visit.source_id),
+            visit.playlist_entry(row),
         )
     }
 
@@ -121,7 +121,7 @@ impl QueuedSourceEntry {
             plugins,
             binding,
             page.page.folder_id.clone(),
-            entry.as_playlist_entry(source_id),
+            super::sources::page_playlist_entry(entry, source_id, page.page.revision.as_deref()),
         )
     }
 

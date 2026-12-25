@@ -1114,20 +1114,34 @@ fn assert_seek_and_variant_change(rig: &mut AppRig, uri: &MediaUri) {
     assert_wrong_variant_keeps_stream(rig, false);
     assert_eq!(initial_gen, rig.ctrl.generation().media);
 
-    // Re-resolving the same item preserves even a very short position and pause. A late
-    // decoder failure keeps the original target, and the next attempt uses that capture.
+    // Once the user has sought in the still-live stream, the timeout retry is stale.
+    assert!(switch(rig, "720p"));
+    let id = rig.ctrl.browse.pending_resolve.as_ref().unwrap().req_id;
+    rig.ctrl
+        .on_source_request_timeout(&mut rig.active_source, "demo.nas", id);
+    assert!(rig.ctrl.can_retry_stream());
+    rig.player.state.time_pos = 15.;
+    assert!(!rig.ctrl.notify_seek_advanced());
+    assert!(!rig.ctrl.can_retry_stream());
+    assert!(rig.retry().is_none());
+
+    // The old stream can progress and be paused while the slow variant resolves.
+    // Capture at handoff, then keep that exact position even after decoder failure.
     let original_playlist = rig.ctrl.stream.playlist_revision;
-    rig.player.state.time_pos = 0.25;
-    rig.player.state.paused = true;
+    rig.player.state.time_pos = 0.1;
+    rig.player.state.paused = false;
     let old = rig.player.scoped.clone().unwrap();
     let before = rig.player.ops.len();
     assert!(switch(rig, "720p"));
     assert!(!old.stream.is_cancelled());
+    rig.player.state.time_pos = 0.25;
+    rig.player.state.paused = true;
     wait_until("variant admitted", || {
         let _ = rig.poll(Instant::now());
         rig.ctrl.stream.opening.is_some()
     });
     assert!(old.stream.is_cancelled());
+    assert!(rig.player.state.paused);
     assert!(
         !rig.player.ops[before..]
             .iter()
@@ -1147,6 +1161,8 @@ fn assert_seek_and_variant_change(rig: &mut AppRig, uri: &MediaUri) {
     assert!(failure.osd_messages.is_empty());
     assert!(rig.ctrl.active_stream_meta().is_none());
     assert!(!rig.ctrl.window().has_active_stream_for(None));
+    assert!(rig.ctrl.can_retry_stream());
+    assert!(!rig.ctrl.notify_seek_advanced());
     assert!(rig.ctrl.can_retry_stream());
     rig.player.state.time_pos = 0.;
     rig.player.state.paused = false;
@@ -1709,4 +1725,122 @@ fn annotation_media_changed_detaches_cancelled_read_so_next_media_edit_succeeds(
             .begin_host_annotation(&rig.player, &rig.store, None)
             .is_ok()
     );
+}
+
+#[test]
+fn wasm_queue_indices_cannot_follow_a_reordered_row() {
+    use crate::catalog::CatalogController;
+    use crate::model::AppModel;
+    use crate::playback::PlaybackOrchestrator;
+    use crate::workbench::WorkbenchController;
+    use iris_core::catalog::{QueueItem, SidebarMode};
+    use iris_core::library::{Kind, SortBy, SortOrder};
+    let now = Instant::now();
+    let mut rig = AppRig::new("wasm-queue");
+    let response = serde_json::to_string(&Reply::Ok {
+        ok: vec![
+            HostCommand::QueuePlayIndex { index: 1 },
+            HostCommand::QueueRemove { index: 1 },
+        ],
+    })
+    .unwrap();
+    let fallback = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: vec![] }).unwrap();
+    let wat = build_routed_wat(&[(b"queuecmd", &response)], &fallback);
+    let pid = "demo.queue";
+    let zip = package_zip(
+        pid,
+        &[Capability::ControlPlayback],
+        &[CommandSpec {
+            id: "queuecmd".into(),
+            title: "Queue".into(),
+            subtitle: None,
+            shortcut_hint: None,
+            context_menu: false,
+        }],
+        &[],
+        None,
+        &wat,
+    );
+    rig.install_zip(pid, &zip);
+    let dir = support::TempDir::new("model-queue");
+    let host = iris_plugin_host::PluginHost::open_in(
+        &dir.0,
+        iris_core::vault::CredentialVault::in_memory(),
+        &[],
+        false,
+    )
+    .unwrap();
+    let (empty, _rx) = super::PluginController::open_window(host, &[], "graphite", now);
+    let plugins = std::mem::replace(&mut rig.ctrl, empty);
+    let catalog = CatalogController::with_stores(
+        Default::default(),
+        iris_core::store::Store::load_from_dir(&dir.0),
+        SidebarMode::Browse,
+        SortBy::Name,
+        SortOrder::Asc,
+    );
+    let mut app = AppModel::from_parts(
+        PlaybackOrchestrator::new(support::FakePlayer::default(), now),
+        catalog,
+        plugins,
+        WorkbenchController::new(Default::default(), Default::default()),
+    );
+    let [a, b, c] = ["A", "B", "C"].map(|title| {
+        let path = dir.0.join(format!("{title}.mp4"));
+        std::fs::write(&path, b"stub").unwrap();
+        QueueItem::new(MediaUri::Local(path), title, Kind::Video)
+    });
+    app.playback_mut().session_mut().uri = Some(a.uri.clone());
+    app.insert_queue_items(vec![a.clone(), b.clone(), c.clone()], None, false);
+    app.select_manual_queue();
+    let _ = app.broadcast_plugin_queue_changed(Instant::now());
+    let before = app.plugins().last_queue_event.unwrap();
+
+    assert_eq!(before.current_index, Some(0));
+    let original = app
+        .playlist_view()
+        .queue_target(before.revision, 1)
+        .unwrap();
+    assert_eq!(original.uri(), &b.uri);
+    let mut effects = app.invoke_plugin_command(pid, "queuecmd", now).effects;
+    // Swap B and C before polling the actual Wasm reply. No snapshot
+    // field visible to the plugin has changed.
+    assert!(app.move_queue_item(1, 2));
+    app.broadcast_plugin_queue_changed(Instant::now());
+    let after = app.plugins().last_queue_event.unwrap();
+    assert_eq!(
+        before,
+        super::QueueEventDigest {
+            revision: before.revision,
+            ..after
+        }
+    );
+    assert_ne!(before.revision, after.revision);
+    assert!(!app.playlist_view().matches_row(&original));
+    for (expected, current) in [(before, false), (after, true)] {
+        wait_until("Wasm queue commands", || {
+            effects.extend(app.poll_plugins(Instant::now()).0.effects);
+            effects
+                .iter()
+                .any(|e| matches!(e, PluginSideEffect::QueueRemove { .. }))
+        });
+        let mut seen = 0;
+        for effect in effects.drain(..) {
+            if let PluginSideEffect::QueuePlayIndex { revision, index }
+            | PluginSideEffect::QueueRemove { revision, index } = effect
+            {
+                assert_eq!((revision, index), (expected.revision, 1));
+                let key = app.playlist_view().queue_target(revision, index);
+                assert_eq!(key.as_ref().map(|k| k.uri()), current.then_some(&c.uri));
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 2);
+        if !current {
+            effects = app
+                .invoke_plugin_command(pid, "queuecmd", Instant::now())
+                .effects;
+        }
+    }
+    app.shutdown_plugins();
 }

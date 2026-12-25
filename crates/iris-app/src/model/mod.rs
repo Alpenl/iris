@@ -715,10 +715,15 @@ impl<S: SessionPort> AppModel<S> {
                 .map(|ix| ix as u32)
         };
         let queue_order = self.catalog.queue_order();
+        let revision = self.catalog.queue().revision();
         let meta = self.plugins.workspace_meta_mut();
         meta.queue_len = queue_len;
         meta.queue_index = queue_index;
         meta.queue_order = queue_order;
+        if meta.queue_revision != revision {
+            meta.queue_revision = revision;
+            self.plugins.window().set_queue_revision(revision);
+        }
     }
 
     pub(super) fn sync_plugin_context_meta(&mut self) {

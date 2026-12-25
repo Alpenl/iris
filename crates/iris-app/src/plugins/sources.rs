@@ -27,6 +27,24 @@ use crate::state_util::ShufflePlan;
 
 pub const SOURCE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// An independent selection or queue row outlives its source page. Preserve the
+/// same effective revision used by visit_cover before charging its summary.
+/// Complete groups already carry their shared snapshot on the playlist.
+pub(super) fn page_playlist_entry(
+    row: &SourceEntry,
+    source_id: &str,
+    snapshot: Option<&str>,
+) -> PlaylistEntry {
+    let mut entry = row.as_playlist_entry(source_id);
+    if let Some(details) = &mut entry.details
+        && details.cover.is_some()
+        && details.cover_revision.is_none()
+    {
+        details.cover_revision = snapshot.map(str::to_owned);
+    }
+    entry
+}
+
 /// Active plugin `MediaSource` browsing state inside [`ActiveSource::Plugin`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginSourceView {
@@ -177,7 +195,9 @@ pub(crate) enum PlaybackOrigin {
     Switch {
         resolved_child: Option<(String, String)>,
         previous: Option<Box<MediaDetails>>,
-        captured: iris_core::player::ScopedStart,
+        // Set only when the old stream is handed off. A decoder retry
+        // after that point no longer has the old session to consult.
+        handoff: Option<iris_core::player::ScopedStart>,
     },
 }
 

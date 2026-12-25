@@ -371,7 +371,7 @@ fn property_coalesce_slot(event: &SessionEvent) -> Option<u8> {
         SessionEvent::AbStart(_) => Some(13),
         SessionEvent::AbEnd(_) => Some(14),
         SessionEvent::Chapter(_) => Some(15),
-        SessionEvent::Buffering(_) => Some(16),
+        SessionEvent::AudioParameters(_) => Some(16),
         SessionEvent::CacheDuration(_) => Some(17),
         SessionEvent::TracksChanged => Some(18),
         SessionEvent::ChaptersChanged => Some(19),
@@ -383,8 +383,7 @@ fn property_coalesce_slot(event: &SessionEvent) -> Option<u8> {
         SessionEvent::SubTextChanged(_) => Some(25),
         SessionEvent::VideoCodec(_) => Some(26),
         SessionEvent::AudioBitrate(_) => Some(27),
-        SessionEvent::AudioParameters(_) => Some(28),
-        // Lifecycle barriers (`Loaded`, `Ended`, `Paused`, `Seek`, `CommandReply`,
+        // Lifecycle barriers (`Loaded`, `Ended`, `Paused`, `Buffering`, `Seek`, `CommandReply`,
         // `Hardware`, `Audio`, `SubtitleTrack`, `Reconfigured`, `QueueOverflow`, `Error`)
         // preserve exact ordering and are never coalesced across.
         _ => None,

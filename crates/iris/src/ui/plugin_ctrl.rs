@@ -674,19 +674,16 @@ impl WindowShell {
         flags: &mut PluginEffectFlags,
         cx: &mut Context<Self>,
     ) {
-        use iris_app::sidebar_pages::{PlaylistEdit, PlaylistVirtualRow};
+        use iris_app::sidebar_pages::PlaylistEdit;
         match effect {
-            PluginSideEffect::QueueRemove { index }
-            | PluginSideEffect::QueuePlayIndex { index } => {
-                // The published command identifies a base queue index at execution time.
+            PluginSideEffect::QueueRemove { revision, index }
+            | PluginSideEffect::QueuePlayIndex { revision, index } => {
                 let edit = if matches!(effect, PluginSideEffect::QueueRemove { .. }) {
                     PlaylistEdit::Remove
                 } else {
                     PlaylistEdit::Play
                 };
-                let key = self.app.playlist_view().row_key(PlaylistVirtualRow::Queue {
-                    queue_index: index as usize,
-                });
+                let key = self.app.playlist_view().queue_target(revision, index);
                 if key.is_some_and(|key| self.activate_playlist_row(&key, edit, cx)) {
                     flags.queue_dirty = true;
                     flags.dirty = true;

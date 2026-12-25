@@ -1949,6 +1949,54 @@ mod tests {
     }
 
     #[test]
+    fn buffering_suspends_analysis_and_track_commands_revoke_before_aid_arrives() {
+        use crate::player::{AudioAnalysisMode, SessionEvent};
+
+        let dir = crate::test_util::TestDir::new("audio-commands");
+        let path = dir.join("song.wav");
+        std::fs::write(&path, silent_wav(1)).unwrap();
+        let mut session = Session::new_headless(false).unwrap();
+        let mut events = session.events().unwrap();
+        session
+            .load(&path, Some(Kind::Audio), None, 0., true)
+            .unwrap();
+        let mode = AudioAnalysisMode::Levels;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !session.is_loaded()
+            || session.state().audio != "1"
+            || !session.state().audio_parameters.supports_analysis(mode)
+        {
+            while let Ok(update) = events.try_recv() {
+                session.apply_update(&update);
+            }
+            assert!(Instant::now() < deadline, "decoder not ready");
+            thread::sleep(Duration::from_millis(5));
+        }
+        session.set_audio_analysis_mode(mode);
+        assert!(session.machine.audio_filter.is_some());
+        session.apply(&SessionEvent::Buffering(true));
+        assert!(session.machine.audio_filter.is_none());
+        assert!(session.audio_analysis_frame().is_none());
+        session.apply(&SessionEvent::Buffering(false));
+        assert!(session.machine.audio_filter.is_some());
+
+        // Do not deliver any aid changes after dispatch; mpv may coalesce
+        // the entire round trip. Selecting the already-active track is inert.
+        for command in [Command::SelectAudio(None), Command::NextAudio] {
+            session.set_audio_analysis_mode(mode);
+            let revision = session.state().audio_track_revision;
+            session.execute(Command::SelectAudio(Some(1))).unwrap();
+            assert_eq!(session.analysis_mode, mode);
+            session.execute(command).unwrap();
+            session.execute(Command::SelectAudio(Some(1))).unwrap();
+            assert_ne!(session.state().audio_track_revision, revision);
+            assert_eq!(session.analysis_mode, AudioAnalysisMode::Off);
+            assert!(session.machine.audio_filter.is_none());
+        }
+        session.shutdown();
+    }
+
+    #[test]
     fn default_settings_downmix_six_channels_to_stereo() {
         let dir = crate::test_util::TestDir::new("audio-downmix");
         let path = dir.join("surround.wav");

@@ -40,7 +40,7 @@ impl WindowShell {
         if report.clock_changed {
             self.sync_overlay_clock();
         }
-        if changes.seeked {
+        if changes.seek_settled {
             let pos = self.playback_view().state().time_pos;
             let seek_out = self.app.broadcast_plugin_seeked(pos, now);
             self.apply_plugin_outcome(seek_out, None, cx);

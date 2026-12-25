@@ -581,11 +581,7 @@ impl PluginController {
     }
 
     pub(crate) fn is_queue_event_dirty(&self) -> bool {
-        self.last_queue_event.as_ref().is_none_or(|prev| {
-            prev.len != self.workspace_meta.queue_len
-                || prev.current_index != self.workspace_meta.queue_index
-                || prev.order != self.workspace_meta.queue_order
-        })
+        self.last_queue_event != Some(self.workspace_meta.queue_digest())
     }
 
     pub(super) fn clear_last_state_snapshot(&mut self) {

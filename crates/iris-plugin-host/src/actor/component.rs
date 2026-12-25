@@ -397,6 +397,7 @@ pub(super) fn receive(
                 &[(Resource::HostBytes, (MESSAGE_LIMIT * 32) as u64)],
             )?;
             let update = Arc::new(Update {
+                queue_revision: None,
                 commands: surfaces,
                 blobs: BTreeMap::new(),
                 generation,

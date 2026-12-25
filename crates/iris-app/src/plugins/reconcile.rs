@@ -146,8 +146,16 @@ impl PluginController {
     }
 
     fn cancel_pending_variant(&mut self) -> bool {
-        // A seek supersedes the position captured by the replacement. The host
-        // discards its stale reply, so finish the pending load here as well.
+        // Supersede a timeout on the live stream, but keep the frozen start
+        // if a decoder failed after that stream was already released.
+        if self.stream.retry.as_ref().is_some_and(|r| {
+            matches!(
+                r.intent.origin,
+                super::PlaybackOrigin::Switch { handoff: None, .. }
+            )
+        }) {
+            self.stream.retry = None;
+        }
         self.browse
             .pending_resolve
             .as_ref()

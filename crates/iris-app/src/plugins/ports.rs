@@ -103,10 +103,12 @@ pub enum PluginSideEffect {
         enabled: bool,
     },
     QueueRemove {
+        revision: u64,
         index: u32,
     },
     QueueClear,
     QueuePlayIndex {
+        revision: u64,
         index: u32,
     },
     SetQueueOrder {

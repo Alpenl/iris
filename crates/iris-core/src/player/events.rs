@@ -121,6 +121,7 @@ impl Session {
             SessionEvent::AudioParameters(_)
                 | SessionEvent::Audio(_)
                 | SessionEvent::Paused(_)
+                | SessionEvent::Buffering(_)
                 | SessionEvent::Ended(_)
                 | SessionEvent::Loaded
         ) {

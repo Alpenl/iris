@@ -304,8 +304,13 @@ impl Session {
         self.refresh_audio_analysis();
     }
 
+    fn analysis_playing(&self) -> bool {
+        let state = self.state();
+        self.is_loaded() && !state.paused && !state.buffering && !state.ended
+    }
+
     pub fn audio_analysis_frame(&self) -> Option<AudioAnalysisFrame> {
-        if !self.is_loaded() || self.state().paused || self.state().ended {
+        if !self.analysis_playing() {
             return None;
         }
         self.event_pump.audio.0.try_lock().ok()?.frame.clone()
@@ -313,7 +318,7 @@ impl Session {
 
     pub(super) fn refresh_audio_analysis(&mut self) {
         let old = self.machine.audio_filter;
-        let next = if self.is_loaded() && !self.state().paused && !self.state().ended {
+        let next = if self.analysis_playing() {
             AnalysisFilter::select(
                 self.analysis_mode,
                 &self.state().audio_parameters,

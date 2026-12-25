@@ -995,6 +995,7 @@ impl Worker {
             let result = self.send_attached(
                 id,
                 super::dispatch::AttachedSend {
+                    queue_revision: send.queue_revision,
                     window: send.window,
                     event: send.event,
                     generation: send.generation,
@@ -1483,6 +1484,7 @@ mod state_machine_tests {
                 .unwrap();
             let inbox = Arc::new(Inbox {
                 id,
+                queue_revision: Default::default(),
                 state: std::sync::Mutex::new(InboxState {
                     media_triggers: BTreeMap::new(),
                     generation,
@@ -1860,6 +1862,7 @@ mod state_machine_tests {
 
         // A.5: Command::Send with wake_if_dormant while init_confirmed == false MUST queue in pending_sends.
         rig.worker.command(Command::Send {
+            queue_revision: 0,
             window: Id(1),
             plugin: "vendor.gate".into(),
             event: Box::new(HostEvent::Command {

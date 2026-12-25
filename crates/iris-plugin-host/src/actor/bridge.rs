@@ -16,6 +16,7 @@ use std::{
 };
 
 pub(crate) struct Bridge {
+    pub(super) queue_revision: Option<u64>,
     pub(super) shared: Arc<Mailbox>,
     pub(super) io: IoPool,
     pub(super) generation: Generation,
@@ -33,7 +34,13 @@ impl Bridge {
         self.window = window;
     }
 
-    pub(crate) fn on_event(&mut self, generation: Generation, read: Option<Id>) {
+    pub(crate) fn on_event(
+        &mut self,
+        generation: Generation,
+        read: Option<Id>,
+        queue_revision: Option<u64>,
+    ) {
+        self.queue_revision = queue_revision;
         self.generation = generation;
         self.read = read;
     }
@@ -107,6 +114,7 @@ impl Bridge {
             );
         let weak = Arc::downgrade(shared);
         let generation = task_generation;
+        let queue_revision = self.queue_revision;
         let read = self.read;
         let window = self.window;
         let request_cancel = self.request_cancel.clone();
@@ -130,6 +138,7 @@ impl Bridge {
                 };
                 if let Some(shared) = weak.upgrade() {
                     shared.complete(Message::Completed {
+                        queue_revision,
                         operation: id,
                         result,
                         generation,
@@ -188,8 +197,8 @@ impl HostCallbacks for Bridge {
         Self::on_window(self, window);
     }
 
-    fn on_event(&mut self, generation: Generation, read: Option<Id>) {
-        Self::on_event(self, generation, read);
+    fn on_event(&mut self, generation: Generation, read: Option<Id>, queue_revision: Option<u64>) {
+        Self::on_event(self, generation, read, queue_revision);
     }
 
     fn submit(&mut self, task: Task, blobs: &BTreeMap<u64, Arc<Blob>>) -> Result<u64, ErrorCode> {

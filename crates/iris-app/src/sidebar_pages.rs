@@ -613,6 +613,16 @@ impl<'a> PlaylistView<'a> {
         })
     }
 
+    /// Resolve a plugin's base index only against its originating queue.
+    pub fn queue_target(&self, revision: u64, index: u32) -> Option<PlaylistRowKey> {
+        if self.revision.queue != revision {
+            return None;
+        }
+        self.row_key(PlaylistVirtualRow::Queue {
+            queue_index: index as usize,
+        })
+    }
+
     pub fn matches_row(&self, key: &PlaylistRowKey) -> bool {
         key.revision == self.revision && self.row_key(key.row).as_ref() == Some(key)
     }

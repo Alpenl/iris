@@ -636,8 +636,12 @@ impl PlayerMachine {
         self.state.video_size = (size.0.into(), size.1.into());
     }
 
-    pub(super) fn reset_audio_track(&mut self) {
+    pub(super) fn advance_audio_revision(&mut self) {
         self.state.audio_track_revision = self.state.audio_track_revision.wrapping_add(1);
+    }
+
+    pub(super) fn reset_audio_track(&mut self) {
+        self.advance_audio_revision();
         self.state.audio.clear();
         self.state.audio_parameters = Default::default();
     }

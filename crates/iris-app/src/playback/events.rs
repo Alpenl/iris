@@ -52,6 +52,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let was_ended = self.session.state().ended;
         let was_paused = self.session.state().paused;
         let was_live = self.session.state().is_live;
+        let awaiting_position = self.seek_progress_flush == SeekProgressFlush::AwaitingPosition;
         let mut changes = PlaybackDomainChanges::default();
         let mut saw_position: Option<f64> = None;
         let mut clock_changed = false;
@@ -350,8 +351,11 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         if saw_paused_true && paused {
             self.playback_claim.acknowledge_pause();
         }
-        let flush_ready_seek =
-            !scrub_seeking && self.seek_progress_flush == SeekProgressFlush::Ready;
+        // A position before the last Seek is stale. Publish the first confirmed
+        // position once, even if persisting it is deferred until scrub release.
+        let ready = self.seek_progress_flush == SeekProgressFlush::Ready;
+        changes.seek_settled = ready && (awaiting_position || changes.seeked);
+        let flush_ready_seek = !scrub_seeking && ready;
         if flush_ready_seek {
             self.seek_progress_flush = SeekProgressFlush::Idle;
         }

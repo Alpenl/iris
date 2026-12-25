@@ -2082,18 +2082,33 @@ fn capture_sort_source_switch_bookmark_local_browse_close_and_queue_return_guard
     );
     rig.catalog.begin_queue_cut_in(&rig.plugins, &solo_uri);
     assert_eq!(rig.catalog.queue_return_anchor(), Some(&solo_uri));
-    // Solo local folder + single-item cut-in queue: no next item after `q_item`!
+    // Manual Next wraps back to the solo folder's anchor after the cut-in.
     assert!(
-        !rig.catalog
-            .can_step_media(&rig.plugins, Some(&q_item), 1, false),
-        "single-item cut-in queue from single-item source must report can_step_media(1) == false"
+        rig.catalog
+            .can_step_media(&rig.plugins, Some(&q_item), 1, false)
     );
     // Stepping back to the anchor is still possible.
     assert!(
         rig.catalog
             .can_step_media(&rig.plugins, Some(&q_item), -1, false)
     );
+    assert!(matches!(
+        rig.catalog.step(
+            &mut rig.plugins,
+            &mut rig.player,
+            &rig.settings,
+            Some(&q_item),
+            StepOptions { delta: 1, wrap: true, shuffle: false },
+            Instant::now(),
+        ),
+        StepAction::OpenCatalogItem(item) if item.uri == solo_uri
+    ));
     // Emptying queue via `remove_queue_at` clears `queue_return` and `queue_played`.
+    assert!(
+        rig.catalog
+            .push_queue_item(QueueItem::new(q_item.clone(), "CutIn", Kind::Video))
+    );
+    rig.catalog.begin_queue_cut_in(&rig.plugins, &solo_uri);
     assert!(rig.catalog.remove_queue_at(0).is_some());
     assert!(rig.catalog.queue_return_anchor().is_none());
     assert!(rig.catalog.queue_played().is_empty());

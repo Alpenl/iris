@@ -429,7 +429,7 @@ pub struct PlaybackState {
     pub current_sub_text: Option<String>,
     pub ended: bool,
     pub audio: String,
-    /// Changes on every confirmed track switch, even when a batch ends on the same aid.
+    /// Changes on requested and observed track switches, even if mpv coalesces aid changes.
     pub audio_track_revision: u64,
     pub audio_parameters: super::AudioParameters,
     pub audio_delay: f64,

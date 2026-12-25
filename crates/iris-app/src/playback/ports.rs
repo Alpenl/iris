@@ -415,7 +415,10 @@ pub struct PlaybackDomainChanges {
     pub buffering_changed: bool,
     pub duration_changed: bool,
     pub pause_or_speed_changed: bool,
+    /// Backend seek barrier. Advance the seek generation immediately.
     pub seeked: bool,
+    /// First confirmed position after the latest seek, possibly in a later batch.
+    pub seek_settled: bool,
     pub audio_track_changed: bool,
     pub subtitle_track_changed: bool,
     pub sub_text_changed: bool,

@@ -253,6 +253,13 @@ impl CatalogVisit {
         ))
     }
 
+    pub(crate) fn playlist_entry(
+        &self,
+        row: &CatalogVisitEntry,
+    ) -> iris_api::v2::source::PlaylistEntry {
+        super::sources::page_playlist_entry(&row.entry, &self.source_id, self.revision.as_deref())
+    }
+
     pub(crate) fn queue_replace_ready(&self) -> bool {
         self.pending.is_none() && self.is_exhausted()
     }
@@ -574,6 +581,12 @@ impl CatalogVisitManager {
                     }
                     _ => None,
                 };
+                // A retry or stale-cursor refresh leaves the old rows visible while
+                // loading. Row ids may be reused for different media by the next
+                // snapshot, so retire those targets at the actual replacement.
+                if !visit.entries.is_empty() {
+                    visit.bump_page_generation();
+                }
                 visit.entries.clear();
                 visit.page_leases.clear();
                 visit.seen_cursors.clear();
@@ -1461,9 +1474,11 @@ mod tests {
             vec![sample_entry("e1", "E1")],
             Some("p2".into()),
         );
+        let delivered = mgr.visit(vid).unwrap().page_generation();
+        assert_ne!(delivered, gen2);
         let _ = mgr.apply_page(
             vid,
-            gen2,
+            delivered,
             Some("p2"),
             vec![sample_entry("e2", "E2")],
             Some("p3".into()),
@@ -1471,7 +1486,7 @@ mod tests {
         assert_eq!(
             mgr.apply_page(
                 vid,
-                gen2,
+                delivered,
                 Some("p3"),
                 vec![sample_entry("e3", "E3")],
                 Some("p2".into()),
@@ -1542,10 +1557,12 @@ mod tests {
             }
         );
         // Recovery Page 2 (hits MAX_STALE_REQUERY_PAGES = 2): MUST stop auto-fetching and prompt "继续加载"!
+        let delivered = mgr.visit(vid).unwrap().page_generation();
+        assert_ne!(delivered, gen2);
         assert_eq!(
             mgr.apply_page(
                 vid,
-                gen2,
+                delivered,
                 Some("fresh-p2"),
                 vec![sample_entry("e3", "E3"), sample_entry("e4", "E4")],
                 Some("fresh-p3".into()),
@@ -1598,7 +1615,7 @@ mod tests {
         );
         let _ = mgr.apply_page(
             vid,
-            gen2,
+            mgr.visit(vid).unwrap().page_generation(),
             Some("fresh"),
             vec![sample_entry("e2", "E2")],
             Some("fresh-2".into()),

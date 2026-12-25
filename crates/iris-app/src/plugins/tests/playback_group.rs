@@ -219,6 +219,67 @@ fn playlist_buttons_preview_the_committed_shuffle_round_without_advancing_it() {
 }
 
 #[test]
+fn manual_next_returns_from_a_cut_in_to_a_single_occurrence() {
+    use crate::catalog::{StepAction, StepOptions};
+    use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri};
+
+    let server = LoopbackMediaServer::start(b"media-fixture".to_vec());
+    let first = page(
+        json!([{"kind":"audio","id":"row-1","name":"A1","playback_id":"song-A"}]),
+        Some("cursor02"),
+    );
+    let last = page(json!([]), None);
+    let (mut rig, id) = first_page(&server, &first, &[(b"cursor02", &last)]);
+    let key = rig.ctrl.catalog_visits.visit(id).unwrap().entries[0]
+        .key
+        .clone();
+    rig.ctrl
+        .begin_playback_group(id, &key, None, Instant::now());
+    wait_until("solo album", || {
+        rig.poll(Instant::now());
+        rig.ctrl.stream.opening.is_some()
+    });
+    assert!(rig.confirm_loaded());
+    assert_eq!(rig.ctrl.playlist().len(), 1);
+    let mut catalog = catalog_for_visit(&rig);
+    let anchor = rig.player.uri.clone().unwrap();
+    let cut = MediaUri::Local("interlude.mp3".into());
+    let next =
+        |catalog: &mut crate::catalog::CatalogController, rig: &mut AppRig, current: &MediaUri| {
+            catalog.step(
+                &mut rig.ctrl,
+                &mut rig.player,
+                &rig.settings,
+                Some(current),
+                StepOptions {
+                    delta: 1,
+                    wrap: true,
+                    shuffle: true,
+                },
+                Instant::now(),
+            )
+        };
+    assert!(!catalog.can_step_media(&rig.ctrl, Some(&anchor), 1, true));
+    assert!(catalog.push_queue_item(QueueItem::new(cut.clone(), "Cut", Kind::Audio)));
+    assert!(
+        matches!(next(&mut catalog, &mut rig, &anchor), StepAction::OpenMediaUri {uri, ..} if uri == cut)
+    );
+    rig.player.uri = Some(cut.clone());
+    assert!(catalog.can_step_media(&rig.ctrl, Some(&cut), 1, true));
+    assert!(matches!(
+        next(&mut catalog, &mut rig, &cut),
+        StepAction::PluginPlaylist(_)
+    ));
+    wait_until("return to solo album", || {
+        rig.poll(Instant::now());
+        rig.ctrl.stream.opening.is_some()
+    });
+    assert!(rig.confirm_loaded());
+    assert_eq!(rig.player.uri.as_ref(), Some(&anchor));
+    assert!(!catalog.can_step_media(&rig.ctrl, Some(&anchor), 1, true));
+}
+
+#[test]
 fn playback_group_keeps_occurrences_and_transfers_summary_budget_only_on_loaded() {
     let (_server, mut rig) = loaded_group();
     assert_eq!(rig.ctrl.stream.playlist_current, Some(2));
@@ -1214,6 +1275,117 @@ fn playback_group_stops_on_last_page_failure_or_stagnation_without_committing() 
         assert!(!rig.ctrl.has_pending_resolve());
         assert!(rig.ctrl.stream.opening.is_none());
     }
+}
+
+#[test]
+fn refresh_retires_a_pressed_target_even_when_the_new_page_reuses_its_row_id() {
+    let (_server, mut rig, id, _) = group_visit();
+    let original = rig.ctrl.catalog_visits.visit_mut(id).unwrap();
+    original.revision = Some("snapshot-0".into());
+    original.entries[1].entry.playback_id = Some("song-B".into());
+    rig.ctrl.catalog_visits.record_visit_error(id, "retry");
+    assert!(rig.ctrl.catalog_visits.retry_visit(id));
+    rig.ctrl.browse_visit(id, None, Instant::now());
+    let button = |rig: &AppRig| {
+        let visit = rig.ctrl.catalog_visits.visit(id).unwrap();
+        crate::ButtonMeaning {
+            node_id: "add".into(),
+            action: iris_api::ViewAction::QueueNext,
+            target: None,
+            entry: Some(crate::CatalogEntryTarget {
+                visit_id: id,
+                page_generation: visit.page_generation(),
+                key: visit.entries[1].key.clone(),
+            }),
+            semantic_token: "same-queue".into(),
+        }
+    };
+    let old = button(&rig);
+    let mut state = crate::WorkbenchButtonState::default();
+    state.press(old.clone());
+    wait_until("new album snapshot", || {
+        rig.poll(Instant::now());
+        rig.ctrl
+            .catalog_visits
+            .visit(id)
+            .unwrap()
+            .revision
+            .as_deref()
+            == Some("snapshot-1")
+    });
+    let fresh = button(&rig);
+    assert_eq!(old.entry.unwrap().key, fresh.entry.as_ref().unwrap().key);
+    assert_eq!(
+        rig.ctrl.catalog_visits.visit(id).unwrap().entries[1]
+            .entry
+            .playback_id(),
+        "song-A"
+    );
+    assert_eq!(
+        state.release(&fresh, true),
+        crate::ButtonReleaseOutcome::CancelledMeaningChanged
+    );
+    state.press(fresh.clone());
+    rig.ctrl
+        .browse_visit(id, Some("cursor02".into()), Instant::now());
+    wait_until("continued album snapshot", || {
+        rig.poll(Instant::now());
+        rig.ctrl.catalog_visits.visit(id).unwrap().is_exhausted()
+    });
+    assert_eq!(
+        state.release(&button(&rig), true),
+        crate::ButtonReleaseOutcome::Execute(fresh)
+    );
+}
+
+#[test]
+fn queue_cover_shares_the_visit_snapshot_and_drops_late_replies_after_replacement() {
+    use futures::executor::block_on;
+
+    let (_server, mut rig, id, _) = group_visit();
+    let mut catalog = catalog_for_visit(&rig);
+    let mut cache = crate::ThumbnailCache::<Vec<u8>>::default();
+    let rows = &mut rig.ctrl.catalog_visits.visit_mut(id).unwrap().entries;
+    let key = rows[1].key.clone();
+    let mut details = rows.last().unwrap().entry.details.clone().unwrap();
+    details.cover_revision = None;
+    rows[1].entry.details = Some(details);
+    catalog
+        .queue_visit_entry(&rig.ctrl, id, &key, false, None)
+        .unwrap();
+    let uri = catalog.queue().get(0).unwrap().uri.clone();
+    let (row, _) = catalog.queue_visit_metadata(&rig.ctrl, &uri).unwrap();
+    let visit = cache.visit_cover(&rig.ctrl, id, &key, 1).unwrap();
+    let queued = cache.queue_cover(&rig.ctrl, &uri, row, 1).unwrap();
+    assert_eq!(visit.key(), queued.key());
+    let decode = |bytes: &[u8], reserve: &mut dyn FnMut(u64) -> bool| {
+        reserve(160 * 160 * 4).then(|| bytes.to_vec())
+    };
+    let now = Instant::now();
+    let fetch = cache
+        .begin_cover_fetch(&rig.ctrl, queued, now, decode)
+        .unwrap();
+    assert!(
+        cache
+            .begin_cover_fetch(&rig.ctrl, visit, now, decode)
+            .is_none()
+    );
+    let delayed = block_on(fetch.rx);
+
+    let visit = rig.ctrl.catalog_visits.visit_mut(id).unwrap();
+    visit.revision = Some("snapshot-2".into());
+    catalog
+        .replace_queue_from_visit(&rig.ctrl, id, catalog.queue().revision())
+        .unwrap();
+    let (row, _) = catalog.queue_visit_metadata(&rig.ctrl, &uri).unwrap();
+    let replaced = cache.queue_cover(&rig.ctrl, &uri, row, 1).unwrap();
+    assert_eq!(
+        replaced.key(),
+        cache.visit_cover(&rig.ctrl, id, &key, 1).unwrap().key()
+    );
+    assert_ne!(replaced.key(), fetch.key.thumb_key());
+    assert!(!cache.finish_cover_fetch(Some(&replaced), &fetch.binding, fetch.key, delayed, now));
+    assert!(cache.cached_cover(&replaced).is_none());
 }
 
 #[test]

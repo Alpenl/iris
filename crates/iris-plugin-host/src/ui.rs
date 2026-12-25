@@ -164,6 +164,12 @@ impl WindowSession {
         self.client.window_id()
     }
 
+    /// Pin positional queue actions to the revision when their originating
+    /// event was sent. The stamp stays on the host side of the Wasm boundary.
+    pub fn set_queue_revision(&self, revision: u64) {
+        self.client.set_queue_revision(revision);
+    }
+
     pub fn generation(&self) -> Generation {
         self.client.generation()
     }

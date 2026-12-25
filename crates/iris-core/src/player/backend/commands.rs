@@ -32,6 +32,15 @@ impl Session {
             playback.stream.advance_seek()?;
         }
 
+        // mpv can coalesce 1 → 2 → 1 before emitting any aid notification.
+        // Revoke before dispatch without clearing a still-valid decoder snapshot.
+        if matches!(command, Command::NextAudio)
+            || matches!(command, Command::SelectAudio(id) if id != self.state().audio.parse().ok())
+        {
+            self.machine.advance_audio_revision();
+            self.set_audio_analysis_mode(crate::player::AudioAnalysisMode::Off);
+        }
+
         if let Some(pure_res) = self.machine.reduce_pure_command(&command) {
             let ops = pure_res?;
             return self.run_ops(ops);

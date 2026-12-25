@@ -25,7 +25,7 @@ pub(in crate::ui) use layout::{
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
-use std::rc::Weak;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -932,8 +932,8 @@ pub(super) fn resolve_decor_svg_uri(
         .and_then(|lease| lease.path(&rctx.digest_hex, asset_path))
 }
 
-/// Computes the semantic meaning token for [`iris_app::WorkbenchButtonState`] press/release verification.
-pub(super) fn compute_button_meaning(
+/// Stable target of the painted control, shared by all input paths.
+fn button_target(
     shell: &WindowShell,
     pages: &PageTarget,
     node_id: &str,
@@ -941,21 +941,17 @@ pub(super) fn compute_button_meaning(
     target: Option<&str>,
     item: Option<&ItemBindContext>,
 ) -> ButtonMeaning {
-    let view = shell.playback_view();
-    let st = view.state();
     let mut entry = None;
     let semantic_token = match action {
         ViewAction::InvokeComponentCommand => format!(
             "{:?}",
             target.and_then(|name| pages.component_input(shell, name))
         ),
-        ViewAction::TogglePlayback => {
-            if view.is_loaded() && !st.paused {
-                "pause".to_owned()
-            } else {
-                "play".to_owned()
-            }
-        }
+        ViewAction::TogglePlayback
+        | ViewAction::ToggleMute
+        | ViewAction::CyclePlaybackMode
+        | ViewAction::ToggleFullscreen
+        | ViewAction::ChooseSubtitle => String::new(),
         ViewAction::OpenPrevious
         | ViewAction::OpenNext
         | ViewAction::QueueNext
@@ -963,29 +959,26 @@ pub(super) fn compute_button_meaning(
             if action == ViewAction::QueueNext {
                 entry = pages.entry_target(shell, item);
             }
-            format!(
-                "{}:{}:{}:{:?}",
-                action.as_str(),
-                shell.catalog().queue().revision(),
-                shell.plugins().playlist_revision(),
-                pages
-                    .visit(shell)
-                    .map(|v| (v.visit_id, v.page_generation()))
-            )
+            let queue = shell.catalog().queue().revision();
+            let playlist = shell.plugins().playlist_revision();
+            // Replace acts on the whole visit. A single-row operation already
+            // carries its visit and generation in the typed entry target.
+            if action == ViewAction::ReplaceQueue
+                && let Some(visit) = pages.visit(shell)
+            {
+                format!(
+                    "{queue}:{playlist}:{}:{}",
+                    visit.visit_id,
+                    visit.page_generation()
+                )
+            } else {
+                format!("{queue}:{playlist}")
+            }
         }
         ViewAction::ChoosePlaybackMode
         | ViewAction::ChooseVariant
         | ViewAction::RetryStream
         | ViewAction::CancelGroup => action.as_str().to_owned(),
-        ViewAction::ToggleMute => format!("mute:{}", !st.muted),
-        ViewAction::CyclePlaybackMode => format!("mode:{:?}", shell.app.effective_playback_mode()),
-        ViewAction::ToggleFullscreen => {
-            if shell.is_fullscreen() {
-                "exit_fullscreen".to_owned()
-            } else {
-                "enter_fullscreen".to_owned()
-            }
-        }
         ViewAction::BrowseSource => item
             .and_then(|it| {
                 Some(format!(
@@ -1014,7 +1007,6 @@ pub(super) fn compute_button_meaning(
                 .unwrap_or_else(|| "none".to_owned());
             format!("translate:{track_sig}:{}", translators.len())
         }
-        ViewAction::ChooseSubtitle => format!("sub:{}", st.subs_visible),
         ViewAction::OpenAuxiliary => format!("aux:{}", target.unwrap_or("")),
         ViewAction::NavigateBack => {
             let cur = pages
@@ -1039,6 +1031,38 @@ pub(super) fn compute_button_meaning(
         entry,
         semantic_token,
     }
+}
+
+// A second click can arrive after the player changed but before the next
+// paint. Only a polarity change *during* the gesture cancels that click.
+fn pointer_meaning(shell: &WindowShell, target: &ButtonMeaning) -> ButtonMeaning {
+    let mut meaning = target.clone();
+    let view = shell.playback_view();
+    let state = view.state();
+    let token = &mut meaning.semantic_token;
+    match target.action {
+        ViewAction::TogglePlayback => token.push_str(if view.is_loaded() && !state.paused {
+            "pause"
+        } else {
+            "play"
+        }),
+        ViewAction::ToggleMute => token.push_str(if state.muted { "unmute" } else { "mute" }),
+        ViewAction::CyclePlaybackMode => {
+            token.push_str(&format!("{:?}", shell.app.effective_playback_mode()))
+        }
+        ViewAction::ToggleFullscreen => token.push_str(if shell.is_fullscreen() {
+            "exit"
+        } else {
+            "enter"
+        }),
+        ViewAction::ChooseSubtitle => token.push_str(if state.subs_visible {
+            "visible"
+        } else {
+            "hidden"
+        }),
+        _ => {}
+    }
+    meaning
 }
 
 fn button_scope(shell: &WindowShell, action: ViewAction) -> Option<Id> {
@@ -1105,56 +1129,35 @@ where
     }
     let t = rctx.tokens;
     let wb_id = rctx.workbench_instance_id;
-    let media = button_scope(shell, action);
     let pages = rctx.page_target();
-    let down_pages = pages.clone();
-    let up_pages = pages.clone();
-    let scoped_id = rctx.scoped_node_id(spec.node_id);
-    let id_down = scoped_id.clone();
-    let id_up = scoped_id;
-    let target = spec.target.map(str::to_owned);
-    let target_down = target.clone();
-    let target_up = target.clone();
-    let item = spec.item.cloned();
-    let item_down = item.clone();
-    let item_up = item.clone();
-    let source_action = matches!(
+    // A directory replacement can reuse both the template and the row id.
+    // Compare the painted target on every activation path, including handlers
+    // still installed between delivery of a new page and the next paint.
+    let painted = Rc::new(button_target(
+        shell,
+        &pages,
+        &rctx.scoped_node_id(spec.node_id),
         action,
-        ViewAction::PlayGroup
-            | ViewAction::PlayFromBeginning
-            | ViewAction::ResumeEntry
-            | ViewAction::PlayEntry
-            | ViewAction::QueueNext
-            | ViewAction::ReplaceQueue
-    );
-    let visit = pages
-        .visit(shell)
-        .map(|v| (v.visit_id, v.page_generation()));
-    let queue_revision = shell.catalog().queue().revision();
+        spec.target,
+        spec.item,
+    ));
+    let down = painted.clone();
+    let up = painted.clone();
+    let item = spec.item.cloned();
     let activate =
         move |shell: &mut WindowShell, window: &mut Window, cx: &mut Context<WindowShell>| {
-            if media == button_scope(shell, action)
-                && (!source_action
-                    || visit
-                        == pages
-                            .visit(shell)
-                            .map(|v| (v.visit_id, v.page_generation())))
-                && (!matches!(
-                    action,
-                    ViewAction::OpenPrevious
-                        | ViewAction::OpenNext
-                        | ViewAction::QueueNext
-                        | ViewAction::ReplaceQueue
-                ) || shell.catalog().queue().revision() == queue_revision)
-            {
-                shell.execute_workbench_action(
+            let target = painted.target.as_deref();
+            if *painted
+                == button_target(
+                    shell,
                     &pages,
+                    &painted.node_id,
                     action,
-                    target.as_deref(),
+                    target,
                     item.as_ref(),
-                    window,
-                    cx,
-                );
+                )
+            {
+                shell.execute_workbench_action(&pages, action, target, item.as_ref(), window, cx);
             }
         };
     let a11y_activate = activate.clone();
@@ -1176,19 +1179,11 @@ where
             model_listener(model, move |shell, ev: &MouseDownEvent, _, cx| {
                 if shell.has_active_modal()
                     || !hit_down(ev.position)
-                    || media != button_scope(shell, action)
                     || !shell.workbench_button_enabled(action)
                 {
                     return;
                 }
-                let meaning = compute_button_meaning(
-                    shell,
-                    &down_pages,
-                    &id_down,
-                    action,
-                    target_down.as_deref(),
-                    item_down.as_ref(),
-                );
+                let meaning = pointer_meaning(shell, &down);
                 if let Some(wb) = shell.app.active_custom_workbench_mut()
                     && wb.workbench_instance_id == wb_id
                 {
@@ -1201,19 +1196,12 @@ where
             MouseButton::Left,
             model_listener(model, move |shell, ev: &MouseUpEvent, window, cx| {
                 let inside = hit_up(ev.position);
-                let current_meaning = compute_button_meaning(
-                    shell,
-                    &up_pages,
-                    &id_up,
-                    action,
-                    target_up.as_deref(),
-                    item_up.as_ref(),
-                );
+                let meaning = pointer_meaning(shell, &up);
                 let outcome = shell
                     .app
                     .active_custom_workbench_mut()
                     .filter(|wb| wb.workbench_instance_id == wb_id)
-                    .map(|wb| wb.button.release(&current_meaning, inside))
+                    .map(|wb| wb.button.release(&meaning, inside))
                     .unwrap_or(ButtonReleaseOutcome::Idle);
                 if let ButtonReleaseOutcome::Execute(_) = outcome {
                     cx.stop_propagation();

@@ -74,8 +74,12 @@ impl Surfaces {
 
     fn sync_identity(&mut self, identity: Option<MediaIdentity>) {
         if self.identity != identity {
+            // Timed text belongs to the media and survives audio selection changes.
+            let text_scope = |(workbench, media, _, privacy)| (workbench, media, privacy);
+            if self.identity.map(text_scope) != identity.map(text_scope) {
+                self.views.clear();
+            }
             self.identity = identity;
-            self.views.clear();
             self.authorized = Mode::Off;
             self.wake = None;
         }
@@ -875,15 +879,28 @@ mod tests {
         let identity = |revision| Some((Id(12), Id(3), Some(revision), 0));
         s.sync_identity(identity(1));
         s.authorized = Mode::Spectrum;
-        let reader = s.views.entry(None).or_default();
-        reader.visible = true;
-        reader.spectrum = true;
+        for surface in [None, Some("lyrics".into())] {
+            let reader = s.views.entry(surface).or_default();
+            reader.visible = true;
+            reader.spectrum = true;
+            reader.sync_text(37, Some(10));
+            reader.manual = true;
+            reader.hide_translation = true;
+            reader.expanded = Some(19);
+        }
         s.sync_identity(identity(1));
         assert_eq!(s.demand(true, &stereo()), Mode::Spectrum);
         s.sync_identity(identity(3));
         assert_eq!(s.authorized, Mode::Off);
-        assert!(s.views.is_empty());
         assert_eq!(s.demand(true, &stereo()), Mode::Off);
+        assert_eq!(s.views.len(), 2);
+        for reader in s.views.values_mut() {
+            reader.sync_text(37, Some(12));
+            assert!(reader.manual && reader.hide_translation);
+            assert_eq!((reader.anchor, reader.expanded), (Some(10), Some(19)));
+        }
+        s.sync_identity(Some((Id(12), Id(4), Some(3), 0)));
+        assert!(s.views.is_empty());
     }
 
     #[test]

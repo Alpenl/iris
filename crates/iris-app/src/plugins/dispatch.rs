@@ -33,8 +33,8 @@ use super::sources::{
     save_player_progress_sync, should_fallback_error_toast,
 };
 use super::{
-    PluginController, QueueEventDigest, WorkspaceEventDigest, WorkspaceSnapshotMeta,
-    aspect_wire_name, queue_order_wire_name, sidebar_wire_name,
+    PluginController, WorkspaceEventDigest, WorkspaceSnapshotMeta, aspect_wire_name,
+    queue_order_wire_name, sidebar_wire_name,
 };
 
 impl PluginController {
@@ -224,11 +224,7 @@ impl PluginController {
         mut ctx: PluginContext<'_, P>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        let digest = QueueEventDigest {
-            len: self.workspace_meta.queue_len,
-            current_index: self.workspace_meta.queue_index,
-            order: self.workspace_meta.queue_order,
-        };
+        let digest = self.workspace_meta.queue_digest();
         if self.last_queue_event == Some(digest) {
             return PluginBatchOutcome::default();
         }
@@ -488,14 +484,16 @@ impl PluginController {
                 out.effects
                     .push(PluginSideEffect::SetAlwaysOnTop { enabled });
             }
-            ActionKind::QueueRemove { index } => {
-                out.effects.push(PluginSideEffect::QueueRemove { index });
+            ActionKind::QueueRemove { revision, index } => {
+                out.effects
+                    .push(PluginSideEffect::QueueRemove { revision, index });
             }
             ActionKind::QueueClear => {
                 out.effects.push(PluginSideEffect::QueueClear);
             }
-            ActionKind::QueuePlayIndex { index } => {
-                out.effects.push(PluginSideEffect::QueuePlayIndex { index });
+            ActionKind::QueuePlayIndex { revision, index } => {
+                out.effects
+                    .push(PluginSideEffect::QueuePlayIndex { revision, index });
             }
             ActionKind::SetQueueOrder { order } => {
                 out.effects.push(PluginSideEffect::SetQueueOrder { order });
@@ -839,7 +837,7 @@ impl PluginController {
             return out;
         }
         let pid = &binding.installed.plugin_id;
-        let Some(request) = self.browse.accept_stream(pid, Some(ticket.id), now) else {
+        let Some(mut request) = self.browse.accept_stream(pid, Some(ticket.id), now) else {
             return out;
         };
         if playback.title.trim().is_empty() {
@@ -863,6 +861,22 @@ impl PluginController {
                 true,
             );
             return out;
+        }
+        if let super::PlaybackOrigin::Switch { handoff, .. } = &mut request.intent.origin
+            && handoff.is_none()
+        {
+            // The existing session remains interactive while the provider resolves.
+            if self.switchable_stream(ctx.player).is_none()
+                || ctx.player.current_media_uri().as_ref() != Some(&uri)
+            {
+                out.effects.push(PluginSideEffect::MediaLoadCancelled);
+                return out;
+            }
+            let state = ctx.player.state();
+            *handoff = Some(ScopedStart {
+                position: if state.is_live { 0. } else { state.time_pos },
+                paused: state.paused,
+            });
         }
         let (start_position_secs, chapters, heat, skip) = match timeline {
             Some(meta) => (
@@ -1509,7 +1523,8 @@ fn approved_stream_start(
     resume_enabled: bool,
     read_position: impl FnOnce() -> f64,
 ) -> Option<ScopedStart> {
-    if let super::PlaybackOrigin::Switch { captured, .. } = origin {
+    if let super::PlaybackOrigin::Switch { handoff, .. } = origin {
+        let captured = (*handoff)?;
         return Some(ScopedStart {
             position: if live { 0. } else { captured.position },
             paused: captured.paused,
@@ -1933,7 +1948,7 @@ mod start_tests {
         let change = PlaybackOrigin::Switch {
             resolved_child: None,
             previous: None,
-            captured,
+            handoff: Some(captured),
         };
         for live in [false, true] {
             let result = approved_stream_start(

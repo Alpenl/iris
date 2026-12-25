@@ -110,6 +110,7 @@ pub(crate) struct WorkspaceSnapshotMeta {
     pub always_on_top: bool,
     pub sidebar_open: bool,
     pub sidebar_mode: SidebarMode,
+    pub queue_revision: u64,
     pub queue_len: u32,
     pub queue_index: Option<u32>,
     pub queue_order: QueueOrder,
@@ -130,8 +131,20 @@ pub(super) struct WorkspaceEventDigest {
     pub sidebar_mode: SidebarMode,
 }
 
+impl WorkspaceSnapshotMeta {
+    fn queue_digest(&self) -> QueueEventDigest {
+        QueueEventDigest {
+            revision: self.queue_revision,
+            len: self.queue_len,
+            current_index: self.queue_index,
+            order: self.queue_order,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct QueueEventDigest {
+    pub revision: u64,
     pub len: u32,
     pub current_index: Option<u32>,
     pub order: QueueOrder,

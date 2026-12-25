@@ -491,7 +491,7 @@ impl<S: SessionPort> AppModel<S> {
             return None;
         }
         let folder = v.folder_id.clone();
-        let item = row.entry.as_playlist_entry(&key.source_id);
+        let item = v.playlist_entry(row);
         let entry_id = item.entry_id.clone();
         let title = Some(item.title.clone());
         let intent = crate::plugins::ResolveIntent {

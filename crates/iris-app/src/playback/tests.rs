@@ -964,11 +964,34 @@ fn paused_video_clock_follows_late_position_and_overflow_resync() {
         ],
     );
     assert!(seek.paused && seek.changes.seeked && seek.clock_changed);
+    assert!(!seek.changes.seek_settled);
     let landed = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::Position(4.8)]);
     assert!(landed.paused && !landed.changes.seeked && landed.clock_changed);
+    assert!(landed.changes.seek_settled);
     assert_eq!(ctrl.view().state().time_pos, 4.8);
     let recovered = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::QueueOverflow]);
     assert!(recovered.clock_changed);
+}
+
+#[test]
+fn only_the_last_seek_settles_once_even_in_the_same_second_while_playing() {
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+    let pending = episode_tick(
+        &mut ctrl,
+        OnEof::Pause,
+        vec![
+            SessionEvent::Paused(false),
+            SessionEvent::Seek,
+            SessionEvent::Position(4.8),
+            SessionEvent::Seek,
+        ],
+    );
+    assert!(pending.changes.seeked && !pending.changes.seek_settled);
+    let landed = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::Position(4.2)]);
+    assert!(!landed.paused && !landed.changes.seeked && landed.changes.seek_settled);
+    assert_eq!(ctrl.view().state().time_pos, 4.2);
+    let next = episode_tick(&mut ctrl, OnEof::Pause, vec![SessionEvent::Position(4.3)]);
+    assert!(!next.changes.seek_settled);
 }
 
 #[test]
@@ -1078,6 +1101,7 @@ fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_tar
         PlaybackDomainChanges {
             media_kind: Some(Kind::Video),
             seeked: true,
+            seek_settled: true,
             ..Default::default()
         }
     );

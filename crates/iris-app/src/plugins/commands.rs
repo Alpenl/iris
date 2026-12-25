@@ -532,7 +532,11 @@ impl PluginController {
                     );
                     return out;
                 }
-                let item = entry.as_playlist_entry(sid);
+                let snapshot = self
+                    .pages()
+                    .first()
+                    .and_then(|page| page.page.revision.as_deref());
+                let item = super::sources::page_playlist_entry(entry, sid, snapshot);
                 intent.entry_variants = item.variants;
                 details = item.details.map(Box::new);
             }
@@ -816,15 +820,11 @@ impl PluginController {
         let plugin_id = meta.plugin_id.clone()?;
         let source_id = meta.source_id.clone()?;
         let entry_id = meta.entry_id.clone()?;
-        let state = ctx.player.state();
         let intent = ResolveIntent {
             origin: super::PlaybackOrigin::Switch {
                 resolved_child: meta.resolved_child.clone(),
                 previous: meta.details.clone().map(Box::new),
-                captured: ScopedStart {
-                    position: if state.is_live { 0. } else { state.time_pos },
-                    paused: state.paused,
-                },
+                handoff: None,
             },
             entry_variants: meta.variants.clone(),
             start: None,
@@ -964,8 +964,26 @@ impl PluginController {
         delta: isize,
         shuffle: bool,
     ) -> bool {
-        matches!(self.playlist_step(current, delta, true, shuffle), Some((IndexedStep::Open(target), _))
-            if self.playable_occurrence(target).is_some())
+        self.playlist_step_target(current, delta, shuffle, None)
+            .is_some()
+    }
+
+    // Manual navigation wraps. A replay opens a row only when returning
+    // from a cut-in, where the playing item is no longer the anchor.
+    pub(crate) fn playlist_step_target(
+        &self,
+        current: Option<&MediaUri>,
+        delta: isize,
+        shuffle: bool,
+        return_index: Option<usize>,
+    ) -> Option<usize> {
+        let (step, _) = self.playlist_step(current, delta, true, shuffle)?;
+        let target = match step {
+            IndexedStep::Open(target) => target,
+            IndexedStep::Replay => return_index?,
+            IndexedStep::End => return None,
+        };
+        self.playable_occurrence(target).map(|_| target)
     }
 
     pub(crate) fn resolve_playlist_occurrence<P: SessionPort>(

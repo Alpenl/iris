@@ -19,6 +19,7 @@ use iris_api::v2::{Capability, ErrorCode, Generation, HostCommand, HostEvent, Id
 use std::{collections::BTreeSet, sync::Arc};
 
 struct WindowSend {
+    queue_revision: u64,
     window: Id,
     event: HostEvent<serde_json::Value>,
     generation: Generation,
@@ -29,6 +30,7 @@ struct WindowSend {
 }
 
 pub(super) struct AttachedSend<'a> {
+    pub queue_revision: u64,
     pub window: Id,
     pub event: HostEvent<serde_json::Value>,
     pub generation: Generation,
@@ -157,6 +159,7 @@ impl Worker {
                 }
             }
             Command::Send {
+                queue_revision,
                 window,
                 plugin,
                 event,
@@ -169,6 +172,7 @@ impl Worker {
                 let result = self.send(
                     &plugin,
                     WindowSend {
+                        queue_revision,
                         window,
                         event: *event,
                         generation,
@@ -522,6 +526,7 @@ impl Worker {
         send: WindowSend,
     ) -> Result<(), (ErrorCode, Option<Arc<RequestTicket>>)> {
         let WindowSend {
+            queue_revision,
             window,
             event,
             generation,
@@ -645,6 +650,7 @@ impl Worker {
                 .send_attached(
                     plugin,
                     AttachedSend {
+                        queue_revision,
                         window,
                         event,
                         generation,
@@ -664,6 +670,7 @@ impl Worker {
         }
         entry.windows.want.insert(window);
         entry.windows.pending_sends.push_back(PendingSend {
+            queue_revision,
             media_trigger,
             window,
             event,
@@ -683,6 +690,7 @@ impl Worker {
         send: AttachedSend<'_>,
     ) -> Result<(), ErrorCode> {
         let AttachedSend {
+            queue_revision,
             window,
             event,
             generation,
@@ -708,7 +716,7 @@ impl Worker {
                 {
                     return Err(ErrorCode::StaleHandle);
                 }
-                return control.send_component(window, event, turn);
+                return control.send_component(window, event, turn, queue_revision);
             }
             crate::hub::EventOrigin::Panel {
                 installation,
@@ -775,10 +783,18 @@ impl Worker {
                 event,
                 Some(request.cancel.clone()),
                 user_initiated,
+                Some(queue_revision),
                 attachment,
             )
         } else {
-            control.send_with_blob(window, event, cancel, user_initiated, attachment)?;
+            control.send_with_blob(
+                window,
+                event,
+                cancel,
+                user_initiated,
+                Some(queue_revision),
+                attachment,
+            )?;
             if let Some(delivery) = &mut preset {
                 delivery.admitted = true;
             }
