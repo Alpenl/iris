@@ -31,6 +31,7 @@ pub enum Capability {
     TranscribeAudio,
     /// Read bounded PCM segments of the current local file's selected audio track.
     ReadMediaAudio,
+    ReadLocalFiles,
     UiStatus,
     UiOverlay,
     UiToolbar,
@@ -120,6 +121,10 @@ pub struct Manifest {
     pub permissions: Vec<Capability>,
     #[serde(default)]
     pub network: NetworkDeclaration,
+    /// Exact home-relative files (`~/.tool/auth.json`) readable with
+    /// [`Capability::ReadLocalFiles`]; the host lists them before installation.
+    #[serde(default)]
+    pub local_files: Vec<String>,
     #[serde(default)]
     pub commands: Vec<CommandSpec>,
     #[serde(default)]
@@ -310,6 +315,13 @@ impl Manifest {
         {
             return Err("read_media_audio requires API 0.1.5, a Wasm entry and read_state");
         }
+        let reads_files = self.permissions.contains(&Capability::ReadLocalFiles);
+        if reads_files == self.local_files.is_empty()
+            || (reads_files && (!self.requires_api_at_least(5) || self.entry.is_none()))
+        {
+            return Err("read_local_files requires API 0.1.5, a Wasm entry and local_files");
+        }
+        validate_local_files(&self.local_files)?;
         let mut panel_ids = std::collections::BTreeSet::new();
         for panel in &self.dock_panels {
             if let Some(service) = &panel.speech {
@@ -599,6 +611,27 @@ fn validate_host_rule(rule: &HostRule, tcp: bool) -> Result<(), &'static str> {
         })
     {
         return Err("invalid network rule schemes");
+    }
+    Ok(())
+}
+
+/// Each entry names one file below the user's home directory; no directories, patterns
+/// or parent segments, and nothing that Windows would read as another path.
+fn validate_local_files(files: &[String]) -> Result<(), &'static str> {
+    let unique: std::collections::BTreeSet<_> = files.iter().collect();
+    let valid = |path: &String| {
+        path.len() <= 256
+            && path.strip_prefix("~/").is_some_and(|rest| {
+                rest.split('/').all(|part| {
+                    !part.is_empty()
+                        && !part.ends_with(['.', ' '])
+                        && !part.contains(['\\', ':', '*', '?', '"', '<', '>', '|', '~'])
+                        && !has_disallowed_single_line_char(part)
+                })
+            })
+    };
+    if files.len() > 8 || unique.len() != files.len() || !files.iter().all(valid) {
+        return Err("invalid local_files");
     }
     Ok(())
 }

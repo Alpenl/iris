@@ -282,6 +282,7 @@ StreamStore 的上下文刷新在同一原始传输能力和 Origin 授权集合
 - AES-256 GCM、ChaCha20-Poly1305：12 字节 nonce、16 字节 tag，encrypt 输出 ciphertext||tag，decrypt 输入包含 tag。容量不足先拒绝；认证失败不交付明文，缓冲内容保持未暴露或被清除。加密调用方必须遵守同 key 不复用 nonce 的要求，SDK 提供正确构造。
 - `host_random` 与时钟可用于签名/认证协议；纯计算不授予文件、网络或凭据库访问。
 - `ReadMediaAudio` 需单独的 `read_media_audio`（同时声明 `read_state`、Wasm 入口，清单接口 0.1.5 起）。宿主从当前本地文件所选的内置音轨独立解码，一次最多 15 秒，返回 16 kHz 单声道 s16le PCM，不返回路径。跳转不打断读取；换片、换音轨或进入隐私模式时，进行中的读取以 `StaleHandle` 结束。每个插件同时一次，全局两次。
+- `ReadLocalFile` 需单独的 `read_local_files`（Wasm 入口，清单接口 0.1.5 起）和清单 `local_files`。路径与安装记录里已确认的条目逐字比对，不接受插件拼出的其他路径；一次返回整个文件，上限 256 KiB，不跟随文件本身的符号链接，也没有写入接口。`local_files` 变化时，升级须重新确认。
 - `HashCurrentMedia` 需 read_state 和有效媒体绑定，作为异步文件作业执行，支持取消、进度合并、文件变化检测；只读当前获准媒体，返回摘要，不返回路径以外文件内容。FullMd5/FullSha256 与版本化稀疏模式各有测试向量；不得声称通用稀疏哈希自动兼容任意字幕服务算法。
 
 ### 7.2 私有临时产物（`FileExecutor`）

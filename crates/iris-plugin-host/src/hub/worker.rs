@@ -1557,6 +1557,7 @@ mod state_machine_tests {
                         digest: pkg.digest,
                         grants: perms.iter().copied().collect(),
                         network: NetworkDeclaration::default(),
+                        local_files: vec![],
                         subtitle_transfer: None,
                         previous: None,
                     },

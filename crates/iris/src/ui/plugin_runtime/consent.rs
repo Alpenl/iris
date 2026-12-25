@@ -442,6 +442,26 @@ fn render_package_review_body(
         body = body.child(net_box);
     }
 
+    if !review.manifest.local_files.is_empty() {
+        let mut files_box = vstack(4.)
+            .w_full()
+            .min_w(px(0.))
+            .pt(px(6.))
+            .border_t_1()
+            .border_color(t.line)
+            .child(section_label(
+                loc.pick(
+                    "会读取的本机文件（只读）",
+                    "Local Files It Reads (Read-Only)",
+                ),
+                t,
+            ));
+        for path in &review.manifest.local_files {
+            files_box = files_box.child(consent_line(format!("• {path}"), t));
+        }
+        body = body.child(files_box);
+    }
+
     if let Some(preset) = &review.manifest.preset {
         let summary = match preset
             .description

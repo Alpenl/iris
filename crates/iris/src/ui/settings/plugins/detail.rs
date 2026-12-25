@@ -919,6 +919,7 @@ fn render_permissions(f: &PluginFacts<'_>, loc: UiLocale, t: ThemeTokens, cx: &A
                         | Capability::MediaSource
                         | Capability::Secrets
                         | Capability::ReadMediaAudio
+                        | Capability::ReadLocalFiles
                         | Capability::SubtitleTranslate
                 );
                 badge_pill(capability_label(loc, cap), sensitive, t, cx)

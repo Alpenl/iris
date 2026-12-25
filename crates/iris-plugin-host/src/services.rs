@@ -5,7 +5,7 @@ use super::{
     auth::{AuthExecutor, BrowserOpen},
     diagnostics::{DiagnosticsStore, PluginLifecycleTelemetry},
     engine::RuntimeEngine,
-    files::{ArtifactCleaner, CleanerQueue, FileExecutor, FileSetup},
+    files::{ArtifactCleaner, CleanerQueue, FileExecutor, FileSetup, LocalFiles},
     instance::Blob,
     ledger::{Ledger, Reservation, Resource},
     network::{NetworkExecutor, NetworkGrant},
@@ -86,16 +86,19 @@ pub(crate) struct ControlServices {
     global_files: FileExecutor,
     auth: AuthExecutor,
     storage: StorageExecutor,
+    local_files: LocalFiles,
     state: Mutex<State>,
 }
 
 impl ControlServices {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         owner: String,
         ledger: Ledger,
         network_grant: NetworkGrant,
         storage: Arc<Storage>,
         capabilities: BTreeSet<Capability>,
+        local_files: LocalFiles,
         temporary_directory: PathBuf,
         cleaner: CleanerQueue,
     ) -> Result<Self, ErrorCode> {
@@ -125,6 +128,7 @@ impl ControlServices {
             global_files,
             auth,
             storage,
+            local_files,
             state: Mutex::new(State {
                 scopes: WindowScopeTracker::new(),
                 retired: Vec::new(),
@@ -243,6 +247,10 @@ impl Executor for ControlServices {
             | Task::SecretWrite { .. } => {
                 self.check_window_context(context.window, context.generation)?;
                 self.storage.prepare(task, blobs, context)
+            }
+            Task::ReadLocalFile { path } => {
+                self.check_window_context(context.window, context.generation)?;
+                self.local_files.read(path, context)
             }
             Task::BeginAuth { .. } | Task::OpenAuth { .. } => {
                 self.check_window_context(context.window, context.generation)?;
@@ -391,6 +399,7 @@ impl Executor for ControlServices {
             && self.global_files.root_is_quiescent()
             && self.auth.is_quiescent()
             && self.storage.is_quiescent()
+            && self.local_files.is_quiescent()
             && state
                 .scopes
                 .values()

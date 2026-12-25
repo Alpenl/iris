@@ -72,6 +72,14 @@ fn resolve_data_dir_with(
     platform_default
 }
 
+/// The current user's home directory.
+pub fn home_dir() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+}
+
 fn platform_default_data_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {

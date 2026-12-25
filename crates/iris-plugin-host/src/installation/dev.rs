@@ -28,6 +28,7 @@ pub(crate) enum DevReloadDecision {
         version: String,
         new_permissions: Vec<Capability>,
         network_changed: bool,
+        local_files_changed: bool,
         subtitle_transfer_changed: bool,
         prior_manifest_unavailable: bool,
         review: Box<Review>,
@@ -174,6 +175,7 @@ impl Installer {
                 version,
                 new_permissions: escalation.new_permissions,
                 network_changed: escalation.network_changed,
+                local_files_changed: escalation.local_files_changed,
                 subtitle_transfer_changed: escalation.subtitle_transfer_changed,
                 prior_manifest_unavailable: escalation.prior_manifest_unavailable,
                 review: Box::new(review),
@@ -525,6 +527,60 @@ mod tests {
             assert!(new_permissions.contains(&Capability::NetHttp));
             assert_eq!(rig.installer.record(PID).unwrap(), Some(confirmed));
         }
+    }
+
+    #[test]
+    fn dev_reload_escalates_when_the_local_file_list_changes() {
+        let mut rig = DevRig::new();
+        let dev = rig.dir("dev-files");
+        let write = |files: &[&str], marker| {
+            let manifest = serde_json::json!({
+                "id": "vendor.files",
+                "name": "Dev Files",
+                "version": "0.1.0",
+                "api_version": iris_api::PLUGIN_API_VERSION,
+                "protocol": 2,
+                "abi": 2,
+                "entry": "plugin.wasm",
+                "permissions": ["read_local_files"],
+                "local_files": files,
+            });
+            std::fs::write(
+                dev.join("plugin.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(dev.join("plugin.wasm"), minimal_wasm(marker)).unwrap();
+        };
+        write(&["~/.a/auth.json"], 1);
+        let prior = rig
+            .installer
+            .review_dev_path(&dev, &rig.resources, &CancelToken::new())
+            .unwrap()
+            .approve_with_cleanup(
+                &mut rig.installer,
+                BTreeSet::from([Capability::ReadLocalFiles]),
+                false,
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(prior.local_files, ["~/.a/auth.json"]);
+
+        write(&["~/.a/auth.json", "~/.b/auth.json"], 2);
+        let DevReloadDecision::Escalated {
+            local_files_changed,
+            network_changed,
+            new_permissions,
+            ..
+        } = rig
+            .installer
+            .apply_or_review_dev_reload("vendor.files", &dev, &rig.resources, &CancelToken::new())
+            .unwrap()
+        else {
+            panic!("a longer file list must be reviewed");
+        };
+        assert!(local_files_changed && !network_changed && new_permissions.is_empty());
+        assert_eq!(rig.installer.record("vendor.files").unwrap(), Some(prior));
     }
 
     #[test]

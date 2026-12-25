@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 
 /// Longest segment accepted by [`Task::ReadMediaAudio`].
 pub const MEDIA_AUDIO_MAX_MS: u32 = 15_000;
+/// Largest file [`Task::ReadLocalFile`] returns.
+pub const LOCAL_FILE_MAX_BYTES: usize = 256 * 1024;
 /// Sample rate of the PCM returned by [`Task::ReadMediaAudio`].
 pub const MEDIA_AUDIO_SAMPLE_RATE: u32 = 16_000;
 
@@ -114,6 +116,13 @@ pub enum Task {
         /// 1 to [`MEDIA_AUDIO_MAX_MS`].
         duration_ms: u32,
     },
+    /// Reads one file listed in the manifest's `local_files`, spelled exactly as there,
+    /// and completes with a [`super::task_result::ReadResult`]. A missing or unreadable
+    /// file fails with `IoError`, a link or directory with `Unsupported`, and one over
+    /// [`LOCAL_FILE_MAX_BYTES`] with `QuotaExceeded`.
+    ReadLocalFile {
+        path: String,
+    },
     ArtifactRead {
         handle: Id,
         offset: WireU64,
@@ -150,6 +159,7 @@ impl Task {
             Self::BeginAuth { .. } | Self::OpenAuth { .. } => Capability::UiModal,
             Self::HashCurrentMedia { .. } => Capability::ReadState,
             Self::ReadMediaAudio { .. } => Capability::ReadMediaAudio,
+            Self::ReadLocalFile { .. } => Capability::ReadLocalFiles,
             Self::ArtifactRead { .. } | Self::ArtifactBegin { .. } | Self::ArtifactWrite { .. } => {
                 Capability::MediaEnhance
             }
@@ -256,6 +266,16 @@ mod tests {
         .unwrap();
         assert!(!task.authorized(&BTreeSet::from([Capability::ReadState])));
         assert!(task.authorized(&BTreeSet::from([Capability::ReadMediaAudio])));
+        assert!(!task.allowed_in_stream());
+    }
+
+    #[test]
+    fn local_files_need_their_own_grant_and_stay_out_of_streams() {
+        let task: Task =
+            serde_json::from_str(r#"{"operation":"read_local_file","path":"~/.demo/auth.json"}"#)
+                .unwrap();
+        assert!(!task.authorized(&BTreeSet::from([Capability::ReadState])));
+        assert!(task.authorized(&BTreeSet::from([Capability::ReadLocalFiles])));
         assert!(!task.allowed_in_stream());
     }
 

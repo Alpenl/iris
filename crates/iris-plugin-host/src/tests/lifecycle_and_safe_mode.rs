@@ -259,6 +259,7 @@ fn try_install_user_archive(
         bytes,
         Approval {
             digest: pkg.digest,
+            local_files: vec![],
             grants: granted,
             network: pkg.manifest.network,
             subtitle_transfer,

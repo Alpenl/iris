@@ -418,6 +418,12 @@ pub fn read_media_audio(
     })
 }
 
+/// Reads one file listed in the manifest's `local_files`, for example another tool's
+/// sign-in. Completes with [`iris_api::v2::task_result::ReadResult`].
+pub fn read_local_file(host: &mut impl Host, path: impl Into<String>) -> Result<Id, ErrorCode> {
+    host.submit(&Task::ReadLocalFile { path: path.into() })
+}
+
 /// Like [`crate::client::completed`], but preserves any host-supplied diagnostic
 /// message from [`TaskError`].
 pub fn completed_with_message<T: DeserializeOwned>(
@@ -515,7 +521,8 @@ mod tests {
             super::hash_current_media(&mut host, Id(8), iris_api::v2::task::FileHash::FullSha256)
                 .unwrap();
         let _ = super::read_media_audio(&mut host, Id(8), 1, 0, 15_000).unwrap();
-        assert_eq!(host.tasks.len(), 20);
+        let _ = super::read_local_file(&mut host, "~/.demo/auth.json").unwrap();
+        assert_eq!(host.tasks.len(), 21);
         assert!(
             host.blobs.is_empty(),
             "http_post_json must close its temporary body blob"

@@ -29,6 +29,7 @@ pub(super) fn is_context_scoped_task(role: Role, task: &Task) -> bool {
             | Task::StateList { .. }
             | Task::SecretRead { .. }
             | Task::SecretWrite { .. }
+            | Task::ReadLocalFile { .. }
             | Task::BeginAuth { .. }
             | Task::OpenAuth { .. }
     ) || (role == Role::Control

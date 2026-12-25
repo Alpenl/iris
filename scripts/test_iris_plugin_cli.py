@@ -547,6 +547,17 @@ class IrisPluginCliTests(unittest.TestCase):
             with self.subTest(patch=patch), self.assertRaises(ValueError):
                 iris_plugin.validate_manifest(manifest | patch)
 
+    def test_local_files_are_exact_home_paths(self):
+        notes = json.loads((SCRIPT_DIR.parent / "examples/plugins/notes/plugin.json").read_bytes())
+        manifest = notes | {"permissions": ["ui_dock_panel", "read_local_files"],
+                            "local_files": ["~/.demo/auth.json"]}
+        iris_plugin.validate_manifest(manifest)
+        for patch in ({"api_version": "0.1.4"}, {"permissions": ["ui_dock_panel"]}, {"local_files": []},
+                      {"local_files": ["~/a", "~/a"]}, {"local_files": "~/a"}, {"local_files": ["/etc/passwd"]},
+                      {"local_files": ["~/../x"]}, {"local_files": ["~/a/*"]}, {"local_files": ["~/a\\b"]}):
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                iris_plugin.validate_manifest(manifest | patch)
+
     def test_notebook_service_is_bound_to_permission_and_version(self):
         manifest = json.loads((SCRIPT_DIR.parent / "examples/plugins/study/plugin.json").read_bytes())
         panel = manifest["dock_panels"][0]

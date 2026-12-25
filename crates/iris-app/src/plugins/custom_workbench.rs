@@ -1458,6 +1458,7 @@ mod tests {
                 auxiliary: Vec::new(),
             }),
             locales: None,
+            local_files: vec![],
             subtitle_transfer: None,
             dock_panels: vec![],
             component_slots: Vec::new(),

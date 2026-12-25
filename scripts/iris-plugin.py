@@ -61,7 +61,7 @@ KNOWN_CAPABILITIES = frozenset({
     "ui_dock_panel",
     "ui_text_changes",
     "insert_video_frame", "read_subtitle_cue", "transcribe_audio",
-    "read_media_audio",
+    "read_media_audio", "read_local_files",
     "ui_status",
     "ui_overlay",
     "ui_toolbar",
@@ -127,7 +127,7 @@ def validate_archive_path(name: str) -> None:
 # The standalone packager has no Rust toolchain requirement for themes. Its field
 # sets are checked against the API structs by test_iris_plugin_cli.py.
 MANIFEST_FIELDS = {
-    "plugin": """id name version protocol abi api_version author description entry permissions network
+    "plugin": """id name version protocol abi api_version author description entry permissions network local_files
                  commands sources source_provider theme url_patterns sensitive_keys subscribe_events
                  settings_command_id preset workbench locales subtitle_transfer component_slots dock_panels
                  auto_rules""",
@@ -389,6 +389,18 @@ def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
             not entry or "read_state" not in permissions
             or not compatible_api("0.1.5", manifest["api_version"])):
         raise ValueError("read_media_audio requires API 0.1.5, a Wasm entry and read_state")
+    files = manifest.get("local_files", [])
+    if not isinstance(files, list) or not all(isinstance(path, str) for path in files):
+        raise ValueError("local_files must be a list of strings")
+    if (("read_local_files" in permissions) != bool(files)
+            or (files and (not entry or not compatible_api("0.1.5", manifest["api_version"])))):
+        raise ValueError("read_local_files requires API 0.1.5, a Wasm entry and local_files")
+    if len(files) > 8 or len(set(files)) != len(files) or not all(
+            len(path.encode()) <= 256 and path.startswith("~/")
+            and all(part and part[-1] not in ". " and not set(part) & set('\\:*?"<>|~')
+                    and not _has_disallowed_single_line_char(part) for part in path[2:].split("/"))
+            for path in files):
+        raise ValueError("invalid local_files")
     seen = set()
     for panel in panels:
         key, title = panel.get("id"), panel.get("title")

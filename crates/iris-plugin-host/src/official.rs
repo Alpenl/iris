@@ -293,6 +293,7 @@ impl Bootstrap {
                 .read_prior_permissions(p)
                 .unwrap_or_else(|| p.grants.clone());
             if p.network != manifest.network
+                || p.local_files != manifest.local_files
                 || p.subtitle_transfer != manifest_subtitle_transfer
                 || manifest
                     .permissions
@@ -320,6 +321,7 @@ impl Bootstrap {
                 },
             ),
             network: manifest.network.clone(),
+            local_files: manifest.local_files.clone(),
             subtitle_transfer: manifest_subtitle_transfer.clone(),
             previous: previous
                 .as_ref()
