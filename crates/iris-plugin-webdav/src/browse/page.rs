@@ -222,7 +222,9 @@ impl Cache {
             .title(&found.name)
             .kind(kind(found.kind));
         if found.kind == Kind::Video {
-            for (i, sub) in protocol::matching_subtitles(&self.listing.subtitles, &found.name)
+            for (i, sub) in self
+                .listing
+                .matching_subtitles(&found.name)
                 .into_iter()
                 .take(16)
                 .enumerate()

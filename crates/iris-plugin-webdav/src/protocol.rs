@@ -83,33 +83,48 @@ pub(super) struct WebDavListResult {
     pub subtitles: Vec<WebDavSubtitle>,
 }
 
-pub(super) fn matching_subtitles<'a>(
-    subtitles: &'a [WebDavSubtitle],
-    video_name: &str,
-) -> Vec<&'a WebDavSubtitle> {
-    let Some(stem) = Path::new(video_name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-    else {
-        return Vec::new();
-    };
-    let stem_low = stem.to_lowercase();
-    subtitles
-        .iter()
-        .filter(|sub| {
-            let Some(s) = Path::new(&sub.name).file_stem().and_then(|s| s.to_str()) else {
-                return false;
-            };
-            let low = s.to_lowercase();
-            low == stem_low
-                || (low.starts_with(&stem_low)
-                    && matches!(
-                        low.as_bytes().get(stem_low.len()),
-                        Some(b'.' | b'_' | b'-' | b' ')
-                    ))
-        })
-        .collect()
+impl WebDavListResult {
+    pub(super) fn matching_subtitles(&self, video_name: &str) -> Vec<&WebDavSubtitle> {
+        fn stem(name: &str) -> Option<String> {
+            Some(Path::new(name).file_stem()?.to_str()?.to_lowercase())
+        }
+
+        if self.subtitles.is_empty() {
+            return Vec::new();
+        }
+        let Some(selected) = stem(video_name) else {
+            return Vec::new();
+        };
+        // Match against the whole directory, before search or paging. Containers
+        // with the same stem share subtitles, but "Film 2" takes precedence over "Film".
+        let videos: HashSet<_> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == Kind::Video)
+            .filter_map(|entry| stem(&entry.name))
+            .collect();
+        self.subtitles
+            .iter()
+            .filter(|sub| {
+                let Some(name) = stem(&sub.name) else {
+                    return false;
+                };
+                if !name.starts_with(&selected) {
+                    return false;
+                }
+                let mut candidate = name.as_str();
+                loop {
+                    if videos.contains(candidate) {
+                        return candidate == selected;
+                    }
+                    let Some((prefix, _)) = candidate.rsplit_once(['.', '_', '-', ' ']) else {
+                        return false;
+                    };
+                    candidate = prefix;
+                }
+            })
+            .collect()
+    }
 }
 
 pub(super) fn normalize_dav_path(raw: &str) -> String {
@@ -840,6 +855,6 @@ mod batches {
         assert_eq!(listing.entries[0].name, long_video);
         assert_eq!(listing.subtitles.len(), 1);
         assert_eq!(listing.subtitles[0].name, long_sub);
-        assert_eq!(matching_subtitles(&listing.subtitles, &long_video).len(), 1);
+        assert_eq!(listing.matching_subtitles(&long_video).len(), 1);
     }
 }
