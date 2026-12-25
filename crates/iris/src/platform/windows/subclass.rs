@@ -49,6 +49,7 @@ struct WinWindowState {
     minimized: bool,
     restore_maximized: bool,
     live_resize: bool,
+    pending_fullscreen_monitor: Option<isize>,
     fullscreen_restore_rect: Option<FullscreenRestoreRect>,
     exiting_fullscreen_restore: Option<FullscreenRestoreRect>,
     aspect_lock: Option<WindowAspectLock>,
@@ -93,6 +94,13 @@ pub(super) fn is_fullscreen(hwnd: HWND) -> Option<bool> {
 /// does not double-scale GPUI's saved `StyleAndBounds` rect, and so `WM_GETMINMAXINFO` /
 /// `WM_DPICHANGED` keep target monitor bounds without clamping to `rcWork`.
 pub(super) fn begin_fullscreen_enter(hwnd: HWND) {
+    begin_fullscreen_enter_on_monitor(hwnd, None);
+}
+
+/// Variant of [`begin_fullscreen_enter`] that also redirects GPUI's borderless fullscreen
+/// placement onto `target_monitor` in place during `WM_WINDOWPOSCHANGING`, leaving the window's
+/// pre-fullscreen origin/bounds/maximized state untouched on its original monitor.
+pub(super) fn begin_fullscreen_enter_on_monitor(hwnd: HWND, target_monitor: Option<HMONITOR>) {
     let mut rect = RECT::default();
     // SAFETY: `hwnd` is a live main-thread window; `rect` is writable stack storage.
     let saved = unsafe {
@@ -115,8 +123,23 @@ pub(super) fn begin_fullscreen_enter(hwnd: HWND) {
         .get_mut(&key)
     {
         st.is_fullscreen = true;
+        st.pending_fullscreen_monitor = target_monitor.map(|m| m.0 as isize);
         st.fullscreen_restore_rect = saved;
         st.exiting_fullscreen_restore = None;
+    }
+}
+
+/// Retargets an already-armed fullscreen entry transition onto `target_monitor` without
+/// disturbing the captured pre-fullscreen restore geometry.
+pub(super) fn set_pending_fullscreen_monitor(hwnd: HWND, target_monitor: Option<HMONITOR>) {
+    let key = hwnd.0 as isize;
+    if let Some(st) = WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(&key)
+        && st.is_fullscreen
+    {
+        st.pending_fullscreen_monitor = target_monitor.map(|m| m.0 as isize);
     }
 }
 
@@ -131,6 +154,7 @@ pub(super) fn begin_fullscreen_exit(hwnd: HWND) {
         .get_mut(&key)
     {
         st.is_fullscreen = false;
+        st.pending_fullscreen_monitor = None;
         st.exiting_fullscreen_restore = st.fullscreen_restore_rect.take();
     }
 }
@@ -142,6 +166,7 @@ pub(super) fn update_fullscreen_state(hwnd: HWND, fullscreen: bool) -> bool {
         .unwrap_or_else(PoisonError::into_inner);
     if let Some(st) = guard.get_mut(&key) {
         st.is_fullscreen = fullscreen;
+        st.pending_fullscreen_monitor = None;
         if fullscreen {
             st.exiting_fullscreen_restore = None;
             false
@@ -179,6 +204,72 @@ fn monitor_rect(monitor: HMONITOR) -> Option<RECT> {
     };
     // SAFETY: `mi` is stack-allocated and initialized with `cbSize`.
     unsafe { GetMonitorInfoW(monitor, &mut mi).as_bool() }.then_some(mi.rcMonitor)
+}
+
+fn monitor_work_rect(monitor: HMONITOR) -> Option<RECT> {
+    if monitor.is_invalid() {
+        return None;
+    }
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `mi` is stack-allocated and initialized with `cbSize`.
+    unsafe { GetMonitorInfoW(monitor, &mut mi).as_bool() }.then_some(mi.rcWork)
+}
+
+/// Determines whether a `WM_WINDOWPOSCHANGING` event is GPUI's borderless fullscreen entry
+/// `SetWindowPos` that should land directly on `target_monitor_rect` in one atomic placement.
+fn fullscreen_enter_windowpos_override(
+    is_fullscreen: bool,
+    flags: SET_WINDOW_POS_FLAGS,
+    has_sysmenu_style: bool,
+    target_monitor_rect: Option<RECT>,
+) -> Option<RECT> {
+    if !is_fullscreen
+        || has_sysmenu_style
+        || (flags & SWP_FRAMECHANGED).0 == 0
+        || (flags & (SWP_NOMOVE | SWP_NOSIZE | SWP_HIDEWINDOW)).0 != 0
+    {
+        return None;
+    }
+    target_monitor_rect.filter(|rc| rc.right > rc.left && rc.bottom > rc.top)
+}
+
+/// If exiting fullscreen would restore onto a disconnected monitor (no overlapping live
+/// display), centers and clamps the restored rect inside `nearest_work` so the window is
+/// never stranded off-screen.
+fn fullscreen_exit_offscreen_fallback(
+    is_fullscreen: bool,
+    has_exiting_restore: bool,
+    flags: SET_WINDOW_POS_FLAGS,
+    proposed: RECT,
+    has_overlapping_monitor: bool,
+    nearest_work: Option<RECT>,
+) -> Option<RECT> {
+    if is_fullscreen
+        || !has_exiting_restore
+        || has_overlapping_monitor
+        || (flags & SWP_FRAMECHANGED).0 == 0
+        || (flags & (SWP_NOMOVE | SWP_NOSIZE | SWP_HIDEWINDOW)).0 != 0
+        || proposed.right <= proposed.left
+        || proposed.bottom <= proposed.top
+    {
+        return None;
+    }
+    let work = nearest_work.filter(|rc| rc.right > rc.left && rc.bottom > rc.top)?;
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let w = (proposed.right - proposed.left).max(1).min(work_w);
+    let h = (proposed.bottom - proposed.top).max(1).min(work_h);
+    let left = work.left + ((work_w - w) / 2).max(0);
+    let top = work.top + ((work_h - h) / 2).max(0);
+    Some(RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    })
 }
 
 fn monitor_candidate(monitor: HMONITOR) -> Option<MonitorCandidate> {
@@ -297,11 +388,12 @@ unsafe fn sync_monitor_change(hwnd: HWND, key: isize, prev: WNDPROC) -> Option<(
     Some((monitor, changed))
 }
 
-unsafe fn handle_wm_windowposchanged_post(hwnd: HWND, key: isize, prev: WNDPROC) {
-    // SAFETY: `hwnd` is a live window on its UI thread and no `WIN_WINDOW_STATES` lock is held.
-    let Some((monitor, monitor_changed)) = (unsafe { sync_monitor_change(hwnd, key, prev) }) else {
-        return;
-    };
+unsafe fn handle_wm_windowposchanged_snap(
+    hwnd: HWND,
+    key: isize,
+    monitor: HMONITOR,
+    monitor_changed: bool,
+) {
     if !monitor_changed {
         return;
     }
@@ -1065,6 +1157,85 @@ fn begin_window_resize(hwnd: HWND, pos: &WINDOWPOS) {
     }
 }
 
+unsafe fn handle_wm_windowposchanging(hwnd: HWND, key: isize, lparam: LPARAM) {
+    if lparam.0 == 0 {
+        return;
+    }
+    // SAFETY: Caller invokes this from `WM_WINDOWPOSCHANGING` on `hwnd`'s UI thread with a
+    // non-null writable `WINDOWPOS*` in `lparam`.
+    let pos = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
+    let (is_fullscreen, pending_mon, has_exiting_restore) = {
+        let guard = WIN_WINDOW_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match guard.get(&key) {
+            Some(st) => (
+                st.is_fullscreen,
+                st.pending_fullscreen_monitor,
+                st.exiting_fullscreen_restore.is_some(),
+            ),
+            None => (false, None, false),
+        }
+    };
+    if let Some(raw_mon) = pending_mon {
+        // SAFETY: `hwnd` is a live main-thread window; queries style flags without mutation.
+        let has_sysmenu = (unsafe { GetWindowLongW(hwnd, GWL_STYLE) } & WS_SYSMENU.0 as i32) != 0;
+        let target_rect = monitor_rect(HMONITOR(raw_mon as *mut _));
+        if let Some(mon) =
+            fullscreen_enter_windowpos_override(is_fullscreen, pos.flags, has_sysmenu, target_rect)
+        {
+            if let Some(st) = WIN_WINDOW_STATES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(&key)
+            {
+                st.pending_fullscreen_monitor = None;
+            }
+            pos.x = mon.left;
+            pos.y = mon.top;
+            pos.cx = (mon.right - mon.left).max(1);
+            pos.cy = (mon.bottom - mon.top).max(1);
+        }
+    } else if !is_fullscreen && has_exiting_restore && pos.cx > 0 && pos.cy > 0 {
+        let proposed = RECT {
+            left: pos.x,
+            top: pos.y,
+            right: pos.x.saturating_add(pos.cx),
+            bottom: pos.y.saturating_add(pos.cy),
+        };
+        // SAFETY: `proposed` is stack-allocated; checks whether the restore monitor is still live.
+        let overlaps = !unsafe { MonitorFromRect(&proposed, MONITOR_DEFAULTTONULL) }.is_invalid();
+        let nearest_work = (!overlaps)
+            .then(|| {
+                let nearest = unsafe { MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST) };
+                monitor_work_rect(nearest)
+            })
+            .flatten();
+        if let Some(fallback) = fullscreen_exit_offscreen_fallback(
+            is_fullscreen,
+            has_exiting_restore,
+            pos.flags,
+            proposed,
+            overlaps,
+            nearest_work,
+        ) {
+            if let Some(st) = WIN_WINDOW_STATES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(&key)
+            {
+                st.exiting_fullscreen_restore = None;
+            }
+            pos.x = fallback.left;
+            pos.y = fallback.top;
+            pos.cx = (fallback.right - fallback.left).max(1);
+            pos.cy = (fallback.bottom - fallback.top).max(1);
+        }
+    }
+    let pos_copy = *pos;
+    begin_window_resize(hwnd, &pos_copy);
+}
+
 unsafe extern "system" fn window_subclass_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -1095,21 +1266,29 @@ unsafe extern "system" fn window_subclass_wndproc(
             res
         }
         WM_WINDOWPOSCHANGING if lparam.0 != 0 => {
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                // SAFETY: Copy the message's `WINDOWPOS` before any re-entry.
-                let pos = unsafe { *(lparam.0 as *const WINDOWPOS) };
-                begin_window_resize(hwnd, &pos);
+            let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+                handle_wm_windowposchanging(hwnd, key, lparam);
             }));
             // SAFETY: Forwards the Win32 message to the previous `WNDPROC` recorded during subclassing.
             unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
         }
         WM_WINDOWPOSCHANGED => {
+            // Sync GPUI's `state.display` before `DefWindowProcW` dispatches `WM_MOVE`/`WM_SIZE`
+            // so `observe_window_bounds` callbacks (including fullscreen exit return checks)
+            // immediately observe the live destination display rather than the previous monitor.
+            let monitor_info = catch_unwind(AssertUnwindSafe(|| unsafe {
+                sync_monitor_change(hwnd, key, prev)
+            }))
+            .ok()
+            .flatten();
             // SAFETY: Forwards `WM_WINDOWPOSCHANGED` to the previous `WNDPROC` so Win32 dispatches
-            // `WM_MOVE` and `WM_SIZE` before checking for cross-monitor transitions.
+            // `WM_MOVE` and `WM_SIZE` before checking for cross-monitor fullscreen snapping.
             let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
-            let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
-                handle_wm_windowposchanged_post(hwnd, key, prev);
-            }));
+            if let Some((monitor, monitor_changed)) = monitor_info {
+                let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+                    handle_wm_windowposchanged_snap(hwnd, key, monitor, monitor_changed);
+                }));
+            }
             res
         }
         WM_MOVE => {
@@ -1297,6 +1476,7 @@ fn install_window_subclass(
                 minimized,
                 restore_maximized: false,
                 live_resize: false,
+                pending_fullscreen_monitor: None,
                 fullscreen_restore_rect: None,
                 exiting_fullscreen_restore: None,
                 aspect_lock: None,
@@ -2132,5 +2312,268 @@ mod tests {
             unsnapped_move_rect(&mut grab, cursor, after_dpi_change),
             after_dpi_change
         );
+    }
+
+    #[test]
+    fn fullscreen_enter_windowpos_override_redirects_only_borderless_enter_swp() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        };
+
+        use super::fullscreen_enter_windowpos_override;
+
+        let mon2 = RECT {
+            left: -2560,
+            top: 0,
+            right: 0,
+            bottom: 1600,
+        };
+        let gpui_enter_flags = SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER;
+
+        assert_eq!(
+            fullscreen_enter_windowpos_override(true, gpui_enter_flags, false, Some(mon2)),
+            Some(mon2)
+        );
+        // Must ignore non-fullscreen, windowed WS_SYSMENU frames, no-move/no-size/hide calls,
+        // non-frame-changed moves, and degenerate rects.
+        assert_eq!(
+            fullscreen_enter_windowpos_override(false, gpui_enter_flags, false, Some(mon2)),
+            None
+        );
+        assert_eq!(
+            fullscreen_enter_windowpos_override(true, gpui_enter_flags, true, Some(mon2)),
+            None
+        );
+        assert_eq!(
+            fullscreen_enter_windowpos_override(
+                true,
+                gpui_enter_flags | SWP_NOMOVE,
+                false,
+                Some(mon2)
+            ),
+            None
+        );
+        assert_eq!(
+            fullscreen_enter_windowpos_override(
+                true,
+                gpui_enter_flags | SWP_NOSIZE,
+                false,
+                Some(mon2)
+            ),
+            None
+        );
+        assert_eq!(
+            fullscreen_enter_windowpos_override(
+                true,
+                gpui_enter_flags | SWP_HIDEWINDOW,
+                false,
+                Some(mon2)
+            ),
+            None
+        );
+        assert_eq!(
+            fullscreen_enter_windowpos_override(
+                true,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+                false,
+                Some(mon2)
+            ),
+            None
+        );
+        assert_eq!(
+            fullscreen_enter_windowpos_override(true, gpui_enter_flags, false, None),
+            None
+        );
+    }
+
+    #[test]
+    fn fullscreen_exit_offscreen_fallback_preserves_live_monitor_and_clamps_disconnected() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER,
+        };
+
+        use super::fullscreen_exit_offscreen_fallback;
+
+        let flags = SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER;
+        let orig = RECT {
+            left: -2200,
+            top: 200,
+            right: -920,
+            bottom: 920,
+        };
+        let live_work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+
+        // Live original monitor: keep exact pre-fullscreen rect untouched.
+        assert_eq!(
+            fullscreen_exit_offscreen_fallback(false, true, flags, orig, true, Some(live_work)),
+            None
+        );
+
+        // Disconnected original monitor: center and clamp onto the nearest live work area.
+        assert_eq!(
+            fullscreen_exit_offscreen_fallback(false, true, flags, orig, false, Some(live_work)),
+            Some(RECT {
+                left: 320,
+                top: 160,
+                right: 1600,
+                bottom: 880,
+            })
+        );
+
+        // Oversized 4K rect from disconnected monitor clamps cleanly inside 1080p work area.
+        let oversized = RECT {
+            left: -3800,
+            top: 0,
+            right: -600,
+            bottom: 1800,
+        };
+        assert_eq!(
+            fullscreen_exit_offscreen_fallback(
+                false,
+                true,
+                flags,
+                oversized,
+                false,
+                Some(live_work)
+            ),
+            Some(live_work)
+        );
+
+        // Non-exit transitions do not interfere.
+        assert_eq!(
+            fullscreen_exit_offscreen_fallback(true, true, flags, orig, false, Some(live_work)),
+            None
+        );
+        assert_eq!(
+            fullscreen_exit_offscreen_fallback(false, false, flags, orig, false, Some(live_work)),
+            None
+        );
+    }
+
+    #[test]
+    fn subclass_preserves_origin_restore_rect_and_maximized_across_cross_display_throws() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongW, WS_SYSMENU,
+        };
+
+        use super::{
+            begin_fullscreen_enter_on_monitor, set_pending_fullscreen_monitor,
+            set_restore_maximized,
+        };
+
+        let win = create_mock_gpui_window(0, 0, 640, 400, 1.5);
+        install_window_subclass(Arc::new(|_, _| {}), win.0, 1.5, false).unwrap();
+
+        let mon = unsafe { MonitorFromWindow(win.0, MONITOR_DEFAULTTONEAREST) };
+        let mon_rc = monitor_rect(mon).expect("active monitor rect");
+        let origin_rect = RECT {
+            left: mon_rc.left + 90,
+            top: mon_rc.top + 70,
+            right: mon_rc.left + 890,
+            bottom: mon_rc.top + 570,
+        };
+
+        // Start windowed on Screen 1 at `origin_rect`, simulating a maximized->throw->return->exit flow.
+        // SAFETY: `win.0` is a live test window created on this thread.
+        unsafe {
+            SetWindowPos(
+                win.0,
+                None,
+                origin_rect.left,
+                origin_rect.top,
+                origin_rect.right - origin_rect.left,
+                origin_rect.bottom - origin_rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .unwrap();
+        }
+        set_restore_maximized(win.0, true);
+        begin_fullscreen_enter_on_monitor(win.0, Some(mon));
+
+        // Rapid retarget before GPUI's async toggle_fullscreen runs preserves captured `origin_rect`.
+        set_pending_fullscreen_monitor(win.0, Some(mon));
+        {
+            let guard = super::WIN_WINDOW_STATES.lock().unwrap();
+            let st = guard.get(&(win.0.0 as isize)).unwrap();
+            assert_eq!(
+                st.fullscreen_restore_rect.map(|saved| saved.rect),
+                Some(origin_rect)
+            );
+            assert_eq!(st.pending_fullscreen_monitor, Some(mon.0 as isize));
+            assert!(st.restore_maximized);
+        }
+
+        // A z-order-only SetWindowPos before GPUI's borderless transition must not consume the target.
+        // SAFETY: `win.0` is a live test window created on this thread.
+        unsafe {
+            SetWindowPos(
+                win.0,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .unwrap();
+        }
+        {
+            let guard = super::WIN_WINDOW_STATES.lock().unwrap();
+            let st = guard.get(&(win.0.0 as isize)).unwrap();
+            assert_eq!(st.pending_fullscreen_monitor, Some(mon.0 as isize));
+        }
+
+        // Simulate GPUI's async `toggle_fullscreen`: strips WS_SYSMENU and calls SetWindowPos with
+        // a different rect -> subclass redirects directly to `mon_rc` in place and consumes target.
+        // SAFETY: `win.0` is a live test window created on this thread.
+        unsafe {
+            let style = windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(win.0, GWL_STYLE);
+            let _ = SetWindowLongW(win.0, GWL_STYLE, style & !(WS_SYSMENU.0 as i32));
+            SetWindowPos(
+                win.0,
+                None,
+                origin_rect.left + 12,
+                origin_rect.top + 12,
+                400,
+                300,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+            .unwrap();
+        }
+        let mut fs_rc = RECT::default();
+        // SAFETY: `win.0` is live; `fs_rc` is stack storage.
+        unsafe {
+            GetWindowRect(win.0, &mut fs_rc).unwrap();
+        }
+        assert!(rects_equal(fs_rc, mon_rc));
+        assert!(!update_fullscreen_state(win.0, true));
+        {
+            let guard = super::WIN_WINDOW_STATES.lock().unwrap();
+            let st = guard.get(&(win.0.0 as isize)).unwrap();
+            assert_eq!(st.pending_fullscreen_monitor, None);
+            assert_eq!(
+                st.fullscreen_restore_rect.map(|saved| saved.rect),
+                Some(origin_rect)
+            );
+            assert!(st.restore_maximized);
+        }
+
+        // Exit fullscreen (`Esc` after `F12 -> F11` or `F12`): restores `restore_maximized`
+        // and preserves `origin_rect` as the exiting DPI restore target.
+        begin_fullscreen_exit(win.0);
+        assert!(update_fullscreen_state(win.0, false));
+        {
+            let guard = super::WIN_WINDOW_STATES.lock().unwrap();
+            let st = guard.get(&(win.0.0 as isize)).unwrap();
+            assert_eq!(
+                st.exiting_fullscreen_restore.map(|saved| saved.rect),
+                Some(origin_rect)
+            );
+        }
     }
 }

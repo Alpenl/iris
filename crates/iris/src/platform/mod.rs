@@ -57,6 +57,25 @@ pub(crate) fn prepare_move_window_to_display(
     }
 }
 
+/// Enters fullscreen directly on `display_id` while keeping the pre-fullscreen restore bounds,
+/// display, and maximized flag anchored on the window's original monitor. Windows uses this for
+/// display-targeted fullscreen controls (`F11`/`F12`); other platforms return `false`.
+pub(crate) fn enter_fullscreen_on_display(
+    window: &gpui::Window,
+    display_id: gpui::DisplayId,
+    always_on_top: bool,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::enter_fullscreen_on_display(window, display_id, always_on_top)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, display_id, always_on_top);
+        false
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
     MediaKeyBridge, SleepPreventer, begin_window_drag, exit_fullscreen_unmaximized,
