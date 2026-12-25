@@ -2,6 +2,7 @@
 //! export `.m3u8` playlists.
 
 use super::super::views::model_listener;
+use crate::platform::prompt_for_save_path;
 use crate::theme::ThemeTokens;
 use gpui::{
     AppContext, Context, InteractiveElement, ParentElement, PathPromptOptions,
@@ -530,11 +531,11 @@ impl WindowShell {
         }
         let epoch = self.app.privacy_epoch();
         let dir = self.app.default_playlist_export_dir();
-        let rx = cx.prompt_for_new_path(&dir, Some("playlist.m3u8"));
+        let rx = prompt_for_save_path(cx, &dir, "playlist.m3u8");
         cx.spawn(async move |this, cx| {
             let raw_path = match super::super::await_save_dialog(&dir, rx, || {
                 Some(cx.update(|cx| {
-                    cx.prompt_for_new_path(std::path::Path::new(""), Some("playlist.m3u8"))
+                    prompt_for_save_path(cx, std::path::Path::new(""), "playlist.m3u8")
                 }))
             })
             .await
