@@ -1,4 +1,4 @@
-//! Correct a line of the transcript or an action where it stands.
+//! Correct a line of the transcript, its speaker or an action where it stands.
 use super::*;
 use crate::ui::kit::{
     text_buffer::TextInputState,
@@ -6,7 +6,8 @@ use crate::ui::kit::{
 };
 use iris_api::content::SubmitKeys;
 
-/// The fields of an edit in tab order: the text, then who takes an action and by when.
+/// The fields of an edit in tab order: the text, then who says a line, or who takes an
+/// action and by when. A speaker has only the name.
 /// They belong to the document, so they outlast a hidden panel and go with a closed one.
 pub(in crate::ui::plugin_ui::panels) fn keys(id: Id) -> [String; 3] {
     [0, 1, 2].map(|part| format!("doc:{}:edit:{part}", id.0))
@@ -19,7 +20,15 @@ fn tidy(text: &str) -> String {
 impl Notebook {
     fn wording(&self, pick: Pick) -> Option<[String; 3]> {
         match pick {
-            Pick::Line(i) => Some([tidy(&self.lines.get(i)?.text), String::new(), String::new()]),
+            Pick::Line(i) => {
+                let line = self.lines.get(i)?;
+                let who = self.speaker(line).unwrap_or_default();
+                Some([tidy(&line.text), who.into(), String::new()])
+            }
+            Pick::Speaker(i) => {
+                let who = self.speaker(self.lines.get(i)?)?;
+                Some([who.into(), String::new(), String::new()])
+            }
             Pick::Decision(_) => None,
             Pick::Action(i) => {
                 let item = self.minutes.highlights.as_ref()?.actions.get(i)?;
@@ -44,11 +53,13 @@ impl Notebook {
         let mut record = self.record().ok_or("这一条已经不在了")?;
         let [text, owner, due] = wording;
         match (pick, &mut record.highlights) {
-            (Pick::Line(i), notes) => {
+            (Pick::Line(i), _) => {
                 record.lines[i].text = text;
-                if let Some(notes) = notes {
-                    notes.doubt(i);
-                }
+                record.assign(i, &owner);
+            }
+            (Pick::Speaker(i), _) => {
+                let person = record.lines[i].speaker.ok_or("这一条已经不在了")?;
+                record.rename(person, &text);
             }
             (Pick::Action(i), Some(h)) => {
                 h.actions[i] = Action {
@@ -64,6 +75,7 @@ impl Notebook {
         }
         record.validate().map_err(|_| "文字太长了，请改短一些")?;
         self.lines = record.lines;
+        self.people = record.people;
         self.minutes.highlights = record.highlights;
         Ok(true)
     }
@@ -87,9 +99,11 @@ impl WindowShell {
         let [first, who, when] = keys(id);
         let mut focus = first.clone();
         let fields = &mut self.text_inputs.form_fields;
-        fields.insert(first, TextInputState::multiline(&text));
-        if matches!(pick, Pick::Action(_)) {
-            if owner.is_empty() {
+        if matches!(pick, Pick::Speaker(_)) {
+            fields.insert(first, TextInputState::with_text(text));
+        } else {
+            fields.insert(first, TextInputState::multiline(&text));
+            if owner.is_empty() && matches!(pick, Pick::Action(_)) {
                 focus.clone_from(&who);
             }
             fields.insert(who, TextInputState::with_text(owner));
@@ -228,20 +242,38 @@ impl View<'_> {
             max_rows: 10,
             submit_keys: SubmitKeys::Enter,
         };
-        let label = if matches!(pick, Pick::Line(_)) {
-            "改这句原文"
-        } else {
-            "改这条待办"
+        let text = match pick {
+            Pick::Speaker(_) => {
+                render_text_field(self.model, spec(text, "人物的名字"), Some(w), cx)
+            }
+            Pick::Line(_) => render_text_area(self.model, spec(text, "改这句原文"), area, w, cx),
+            _ => render_text_area(self.model, spec(text, "改这条待办"), area, w, cx),
         };
-        let text = render_text_area(self.model, spec(text, label), area, w, cx);
         let short = |name, key, label| {
             let field = render_text_field(self.model, spec(key, label), Some(w), cx);
             self.named(name, div().flex_1().min_w_0(), field)
         };
+        let who_says = matches!(pick, Pick::Line(_)) && !self.n.people.is_empty();
+        let own = match pick {
+            Pick::Line(i) | Pick::Speaker(i) => self.n.lines[i].speaker,
+            _ => None,
+        };
+        let others = (self.n.people.iter().enumerate())
+            .filter(|(i, _)| own != Some(*i))
+            .map(|(i, name)| self.suggestion(i, name, pick));
         vstack(6.)
             .flex_1()
             .min_w_0()
             .child(self.named("edit-text", div().w_full(), text))
+            .when(who_says, |v| {
+                v.child(short("edit-speaker", who.clone(), "谁说的"))
+            })
+            .when(who_says || matches!(pick, Pick::Speaker(_)), |v| {
+                v.child(hstack(4.).flex_wrap().children(others))
+            })
+            .when(matches!(pick, Pick::Speaker(_)), |v| {
+                v.child(self.fine("这个人说的每一句都会改。填成别人的名字，就算同一个人。"))
+            })
             .when(matches!(pick, Pick::Action(_)), |v| {
                 v.child(
                     hstack(6.)
@@ -250,6 +282,82 @@ impl View<'_> {
                         .child(short("edit-due", when, "时间")),
                 )
             })
+    }
+    /// Fills in the name of someone else in the recording.
+    fn suggestion(&self, person: usize, name: &str, pick: Pick) -> gpui::Div {
+        let at = if matches!(pick, Pick::Line(_)) { 1 } else { 0 };
+        let label = SharedString::from(name.to_owned());
+        let fill = label.clone();
+        let key = format!("person-{person}");
+        let button = Button::text(
+            self.key(&key),
+            label,
+            ButtonVariant::Secondary,
+            ButtonSize::Sm,
+            self.t,
+        )
+        .on_click(self.on(move |s, id, cx| {
+            let field = TextInputState::with_text(fill.to_string());
+            let fields = &mut s.text_inputs.form_fields;
+            fields.insert(keys(id)[at].clone(), field);
+            s.notify_ui(cx);
+        }));
+        self.named(&key, div().flex_none().max_w_full(), button)
+    }
+    /// The name above a line where someone else starts to speak.
+    pub(super) fn speaker(&self, i: usize, w: &Window, cx: &App) -> Option<gpui::Div> {
+        let (n, t) = (self.n, self.t);
+        let line = &n.lines[i];
+        let row = div()
+            .pl(px(16. + GAP) + self.time_width())
+            .pr(px(20.))
+            .pt(px(8.));
+        if self.m.edit == Some(Pick::Speaker(i)) {
+            let editor = self.editor(Pick::Speaker(i), w, cx);
+            return Some(row.pb(px(8.)).bg(t.hover).child(editor));
+        }
+        if (i > 0 && n.lines[i - 1].speaker == line.speaker) || !several(&n.lines) {
+            return None;
+        }
+        let name = n.speaker(line).unwrap_or("没听出是谁").to_owned();
+        let label = div()
+            .text_size(t.text_sm)
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(t.text_dim)
+            .child(name);
+        if n.job.is_some() || self.m.archive().is_none() {
+            return Some(row.child(label));
+        }
+        // Nobody to rename yet, so this line gets its speaker first.
+        let pick = match line.speaker {
+            Some(_) => Pick::Speaker(i),
+            None => Pick::Line(i),
+        };
+        let id = self.id;
+        let key = format!("speaker-{i}");
+        let button = self
+            .plain(&key)
+            .child(label)
+            .tooltip(tip(
+                if line.speaker.is_some() {
+                    "改名"
+                } else {
+                    "写上是谁"
+                },
+                None,
+            ))
+            .on_click(model_listener(
+                self.model,
+                move |s, _: &gpui::ClickEvent, w, cx| {
+                    if s.leave_edit(id, cx) {
+                        s.begin_edit(id, pick, w, cx);
+                    }
+                },
+            ));
+        Some(
+            row.flex()
+                .child(self.named(&key, div().flex_none().max_w_full(), button)),
+        )
     }
     pub(super) fn tool(&self, name: &str, glyph: Option<Icon>, label: &'static str) -> Button {
         let t = self.t;

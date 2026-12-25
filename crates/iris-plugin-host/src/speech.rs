@@ -1,5 +1,6 @@
 //! Upload only host-decoded PCM to the user's selected endpoint after local consent.
 pub mod minutes;
+pub mod voices;
 use anyhow::{Context, Result, ensure};
 use iris_api::SpeechService;
 use iris_base::net::http_client::{

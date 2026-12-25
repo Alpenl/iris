@@ -12,8 +12,9 @@ use std::{
 const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 const MAX_DURATION_MS: u64 = 8 * 60 * 60 * 1000;
-/// Segments are at least five seconds long.
-const MAX_LINES: usize = 8 * 60 * 60 / 5;
+/// A segment is at least five seconds long, or ends early where another person starts.
+const MAX_LINES: usize = 8 * 60 * 60;
+pub(super) const MAX_PEOPLE: usize = 32;
 const MAX_ACTIONS: usize = 8;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -23,6 +24,29 @@ pub struct Line {
     pub end_ms: u64,
     pub text: String,
     pub summary: Option<String>,
+    /// Index into the people of the record, absent when nobody could tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<usize>,
+}
+
+/// Whether names would tell anything, which takes two people.
+pub fn several(lines: &[Line]) -> bool {
+    let mut speakers = lines.iter().filter_map(|line| line.speaker);
+    let first = speakers.next();
+    speakers.any(|speaker| Some(speaker) != first)
+}
+/// The number in a name nobody has changed yet.
+fn number(name: &str) -> Option<usize> {
+    name.strip_prefix("人物 ")?.parse().ok()
+}
+/// Whether the user gave this person a name.
+pub fn is_named(name: &str) -> bool {
+    number(name).is_none()
+}
+/// What to call the next person.
+pub fn next_name(people: &[String]) -> String {
+    let last = people.iter().filter_map(|name| number(name)).max();
+    format!("人物 {}", last.unwrap_or(0).saturating_add(1))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -32,6 +56,9 @@ pub struct Record {
     /// Processed from the start of the media. Below `duration_ms` the transcript is partial.
     pub covered_ms: u64,
     pub lines: Vec<Line>,
+    /// What the speakers are called, each name once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub people: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highlights: Option<Highlights>,
     /// Indexes of the finished actions.
@@ -61,6 +88,18 @@ impl Record {
                     .all(|w| w[0].ms < w[1].ms && w[0].end_ms <= w[1].ms),
             "invalid minutes record"
         );
+        ensure!(
+            self.people.len() <= MAX_PEOPLE
+                && self.people.iter().enumerate().all(|(i, name)| {
+                    !name.trim().is_empty()
+                        && name.len() <= 200
+                        && !name.chars().any(char::is_control)
+                        && !self.people[..i].contains(name)
+                })
+                && (self.lines.iter())
+                    .all(|line| line.speaker.is_none_or(|i| i < self.people.len())),
+            "invalid people"
+        );
         if let Some(highlights) = &self.highlights {
             highlights.validate(|source| source < self.lines.len())?;
         }
@@ -70,6 +109,52 @@ impl Record {
             "invalid finished actions"
         );
         Ok(())
+    }
+    /// Call a person something else everywhere. A name someone already has makes them one.
+    pub fn rename(&mut self, person: usize, name: &str) {
+        let old = std::mem::replace(&mut self.people[person], name.into());
+        for action in self.highlights.iter_mut().flat_map(|h| &mut h.actions) {
+            if action.owner == old {
+                action.owner = name.into();
+            }
+        }
+        let twin =
+            (0..self.people.len()).find(|&other| other != person && self.people[other] == name);
+        if let Some(twin) = twin {
+            for line in &mut self.lines {
+                if line.speaker == Some(person) {
+                    line.speaker = Some(twin);
+                }
+            }
+            self.dismiss(person);
+        }
+    }
+    /// One line was said by someone else, or by nobody known without a name.
+    pub fn assign(&mut self, line: usize, name: &str) {
+        let person = (!name.is_empty()).then(|| {
+            let known = self.people.iter().position(|other| other == name);
+            known.unwrap_or_else(|| {
+                self.people.push(name.into());
+                self.people.len() - 1
+            })
+        });
+        let before = std::mem::replace(&mut self.lines[line].speaker, person);
+        let gone = before.filter(|_| self.lines.iter().all(|line| line.speaker != before));
+        if let Some(gone) = gone {
+            self.dismiss(gone);
+        }
+        if let Some(notes) = &mut self.highlights {
+            notes.doubt(line);
+        }
+    }
+    /// Take out a person without lines.
+    fn dismiss(&mut self, person: usize) {
+        self.people.remove(person);
+        for speaker in self.lines.iter_mut().filter_map(|l| l.speaker.as_mut()) {
+            if *speaker > person {
+                *speaker -= 1;
+            }
+        }
     }
 }
 
@@ -348,18 +433,21 @@ mod tests {
             covered_ms: 16_000,
             highlights: None,
             done: vec![],
+            people: vec![],
             lines: vec![
                 Line {
                     ms: 0,
                     end_ms: 8000,
                     text: "我们决定周四发布测试版本。公开日期建议待定。".into(),
                     summary: None,
+                    speaker: None,
                 },
                 Line {
                     ms: 8000,
                     end_ms: 16000,
                     text: "由小林整理反馈。由于天气原因，现场不便。是否周五提交？".into(),
                     summary: None,
+                    speaker: None,
                 },
             ],
         }
@@ -384,6 +472,45 @@ mod tests {
         record.highlights.as_mut().unwrap().decisions[0].agreed = 0;
         record.highlights.as_mut().unwrap().overview[0].sources = vec![0, 2];
         assert!(record.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_shared_name_makes_one_person_and_a_line_can_change_hands() -> Result<()> {
+        let mut record = record();
+        let mut third = record.lines[1].clone();
+        (record.lines[1].end_ms, third.ms) = (12_000, 12_000);
+        record.lines.push(third);
+        for (i, line) in record.lines.iter_mut().enumerate() {
+            line.speaker = Some(i);
+            record.people.push(next_name(&record.people));
+        }
+        assert_eq!(record.people, ["人物 1", "人物 2", "人物 3"]);
+        record.highlights = Some(serde_json::from_str(
+            r#"{"overview":[],"decisions":[],"actions":[{"text":"整理反馈","owner":"人物 2","due":"","sources":[1]}],"chapters":[]}"#,
+        )?);
+        let speakers = |r: &Record| r.lines.iter().map(|l| l.speaker).collect::<Vec<_>>();
+        record.rename(1, "小林");
+        assert_eq!(record.people, ["人物 1", "小林", "人物 3"]);
+        assert_eq!(record.highlights.as_ref().unwrap().actions[0].owner, "小林");
+        assert_eq!(next_name(&record.people), "人物 4");
+
+        record.rename(0, "小林");
+        assert_eq!(record.people, ["小林", "人物 3"]);
+        assert_eq!(speakers(&record), [Some(0), Some(0), Some(1)]);
+        record.validate()?;
+
+        record.assign(2, "老王");
+        assert_eq!(record.people, ["小林", "老王"]);
+        assert!(!record.highlights.as_ref().unwrap().actions[0].stale);
+        record.assign(1, "");
+        assert_eq!(speakers(&record), [Some(0), None, Some(1)]);
+        assert!(record.highlights.as_ref().unwrap().actions[0].stale);
+        record.validate()?;
+        record.assign(2, "小林");
+        assert!(!several(&record.lines) && record.people == ["小林"]);
+        record.people.push("小林".into());
+        assert!(record.validate().is_err(), "one name for two people");
         Ok(())
     }
 

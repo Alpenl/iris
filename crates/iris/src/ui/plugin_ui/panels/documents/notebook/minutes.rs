@@ -11,8 +11,9 @@ use crate::{
 use gpui::{ListAlignment, ListOffset, ListState, SharedString, StyleRefinement, list};
 use iris_core::player::Track;
 use iris_plugin_host::speech::minutes::{
-    Action, Archive, Claim, Highlights, Record, revise, summarize,
+    Action, Archive, Claim, Highlights, Record, is_named, next_name, revise, several, summarize,
 };
+use iris_plugin_host::speech::voices;
 use std::{cell::Cell, fmt::Write as _, rc::Rc};
 
 pub(in crate::ui::plugin_ui::panels) mod edit;
@@ -41,13 +42,15 @@ enum Page {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pick {
     Line(usize),
+    /// Whoever says a line. Only ever edited, never picked.
+    Speaker(usize),
     Decision(usize),
     Action(usize),
 }
 impl Pick {
     fn claim(self) -> Option<Claim> {
         match self {
-            Self::Line(_) => None,
+            Self::Line(_) | Self::Speaker(_) => None,
             Self::Decision(i) => Some(Claim::Decision(i)),
             Self::Action(i) => Some(Claim::Action(i)),
         }
@@ -57,7 +60,24 @@ impl Pick {
 enum Field {
     Track,
     Speech,
+    Voices,
     Summary,
+}
+
+/// The network that tells voices apart. The user fetches it once.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum VoiceModel {
+    #[default]
+    Absent,
+    Fetching,
+    Ready,
+}
+
+/// Who is in the record, and where in the recording to hear them.
+pub(super) struct KnownVoices {
+    pub people: usize,
+    /// The longest lines of each person, as person, start and length in seconds.
+    pub samples: Vec<(usize, f64, f64)>,
 }
 
 pub(super) struct Minutes {
@@ -86,6 +106,8 @@ pub(super) struct Minutes {
     services: Vec<SpeechEndpoint>,
     service: usize,
     skip_summary: bool,
+    voice_model: VoiceModel,
+    skip_voices: bool,
     /// The user agreed to a summary when they started the running transcript.
     then_summarize: bool,
     /// The failure on screen is the transcript's, not the summary's.
@@ -125,6 +147,8 @@ impl Default for Minutes {
             services: vec![],
             service: 0,
             skip_summary: false,
+            voice_model: VoiceModel::Absent,
+            skip_voices: false,
             then_summarize: false,
             transcript_failed: false,
             list,
@@ -202,7 +226,7 @@ impl Minutes {
             },
             match self.pick {
                 None => String::new(),
-                Some(Pick::Line(i)) => format!("line-{i}"),
+                Some(Pick::Line(i) | Pick::Speaker(i)) => format!("line-{i}"),
                 Some(Pick::Decision(i)) => format!("decision-{i}"),
                 Some(Pick::Action(i)) => format!("action-{i}"),
             },
@@ -228,6 +252,8 @@ impl Notebook {
         self.minutes.services = old.services;
         self.minutes.service = old.service;
         self.minutes.skip_summary = old.skip_summary;
+        self.minutes.voice_model = old.voice_model;
+        self.minutes.skip_voices = old.skip_voices;
     }
     fn record(&self) -> Option<Record> {
         let (covered_ms, duration_ms) = self.minutes.saved();
@@ -235,6 +261,7 @@ impl Notebook {
             duration_ms,
             covered_ms,
             lines: self.lines.clone(),
+            people: self.people.clone(),
             highlights: self.minutes.highlights.clone(),
             done: self.minutes.done.clone(),
         })
@@ -244,15 +271,71 @@ impl Notebook {
         m.saved_ms = record.as_ref().map_or(0, |r| r.covered_ms);
         m.progress = record.as_ref().map(|r| (r.covered_ms, r.duration_ms));
         self.line_media = record.is_some().then_some(media);
-        (self.lines, m.highlights, m.done) = record
-            .map(|r| (r.lines, r.highlights, r.done))
+        (self.lines, self.people, m.highlights, m.done) = record
+            .map(|r| (r.lines, r.people, r.highlights, r.done))
             .unwrap_or_default();
         m.pick = None;
         m.line = None;
         m.sync_list(self.lines.len());
     }
-    /// Clear the screen for a new transcript. The record on disk stays for now.
-    pub(super) fn start_over(&mut self, duration_ms: u64) {
+    /// Nothing when voices are not to be told apart, or were not for the lines there are.
+    pub(super) fn known_voices(&self) -> Option<KnownVoices> {
+        const EACH: usize = 3;
+        let m = &self.minutes;
+        if m.skip_voices
+            || m.voice_model != VoiceModel::Ready
+            || (self.people.is_empty() && !self.lines.is_empty())
+        {
+            return None;
+        }
+        let mut known = vec![];
+        for person in 0..self.people.len() {
+            let own = self.lines.iter().filter(|l| l.speaker == Some(person));
+            let mut own: Vec<_> = own.map(|l| (l.end_ms - l.ms, l.ms)).collect();
+            own.sort_unstable_by(|a, b| b.cmp(a));
+            known.extend((own.iter().take(EACH)).map(|&(length, start)| {
+                let seconds = |ms| ms as f64 / 1000.;
+                (person, seconds(start), seconds(length).min(10.))
+            }));
+        }
+        Some(KnownVoices {
+            people: self.people.len(),
+            samples: known,
+        })
+    }
+    /// The people once `line` is in, which may bring the next one.
+    pub(super) fn people_with(&self, line: Option<&Line>) -> Vec<String> {
+        let mut people = self.people.clone();
+        if line.and_then(|line| line.speaker) == Some(people.len()) {
+            people.push(next_name(&people));
+        }
+        people
+    }
+    /// How a line reads on its own: with the speaker once there are several.
+    fn said(&self, line: &Line) -> String {
+        match self.speaker(line).filter(|_| several(&self.lines)) {
+            Some(name) => format!("{name}：{}", line.text),
+            None => line.text.clone(),
+        }
+    }
+    fn speaker(&self, line: &Line) -> Option<&str> {
+        self.people.get(line.speaker?).map(|name| &**name)
+    }
+    /// Clear the screen for a new transcript. The record on disk stays for now. People with
+    /// a name of their own are looked for again.
+    pub(super) fn start_over(&mut self, duration_ms: u64) -> Option<KnownVoices> {
+        let named: Vec<usize> = (0..self.people.len())
+            .filter(|&i| is_named(&self.people[i]))
+            .collect();
+        self.people.retain(|name| is_named(name));
+        self.lines.retain_mut(|line| {
+            line.speaker = named.iter().position(|&i| line.speaker == Some(i));
+            line.speaker.is_some()
+        });
+        let known = self.known_voices();
+        if known.is_none() {
+            self.people.clear();
+        }
         self.lines.clear();
         let m = &mut self.minutes;
         m.highlights = None;
@@ -261,6 +344,7 @@ impl Notebook {
         m.line = None;
         m.progress = Some((0, duration_ms));
         m.sync_list(0);
+        known
     }
     /// One more segment is on screen, and on disk once it passes the record there.
     pub(super) fn extend_record(&mut self, archive: Option<Archive>, covered: u64, duration: u64) {
@@ -283,7 +367,7 @@ impl Notebook {
     }
     fn sources(&self, pick: Pick) -> &[usize] {
         let found = self.minutes.highlights.as_ref().and_then(|h| match pick {
-            Pick::Line(_) => None,
+            Pick::Line(_) | Pick::Speaker(_) => None,
             Pick::Decision(i) => h.decisions.get(i).map(|item| &item.sources),
             Pick::Action(i) => h.actions.get(i).map(|item| &item.sources),
         });
@@ -302,7 +386,9 @@ impl Notebook {
         let mut out = String::new();
         let at = |line: usize| clock(self.lines[line].ms);
         match (m.pick, &m.highlights) {
-            (Some(Pick::Line(i)), _) => out += self.lines.get(i).map_or("", |l| &l.text),
+            (Some(Pick::Line(i) | Pick::Speaker(i)), _) => {
+                out += self.lines.get(i).map_or("", |l| &l.text)
+            }
             (Some(Pick::Decision(i)), Some(h)) => {
                 out += h.decisions.get(i).map_or("", |item| &item.text);
             }
@@ -346,7 +432,7 @@ impl Notebook {
             }
             _ => {
                 for line in &self.lines {
-                    let _ = writeln!(out, "{}  {}", clock(line.ms), line.text);
+                    let _ = writeln!(out, "{}  {}", clock(line.ms), self.said(line));
                 }
             }
         }
@@ -476,12 +562,13 @@ impl WindowShell {
         n.minutes.source = Some(source.clone());
         cx.spawn(async move |this, cx| {
             let track = source.track.unwrap_or_default();
-            let (opened, services) = cx
+            let (opened, services, heard) = cx
                 .background_executor()
                 .spawn(async move {
                     let services = declared
                         .and_then(|declared| iris_plugin_host::speech::services(declared).ok());
-                    (Archive::open(&directory, &media, track), services)
+                    let opened = Archive::open(&directory, &media, track);
+                    (opened, services, voices::installed())
                 })
                 .await;
             let _ = this.update(cx, |shell, cx| {
@@ -498,6 +585,9 @@ impl WindowShell {
                     return;
                 }
                 n.minutes.set_services(services.unwrap_or_default());
+                if heard {
+                    n.minutes.voice_model = VoiceModel::Ready;
+                }
                 match opened {
                     Ok((archive, record)) => {
                         n.minutes.store = Store::Ready(archive);
@@ -548,6 +638,10 @@ impl WindowShell {
             return;
         };
         if m.services.get(m.service) != Some(displayed) {
+            return;
+        }
+        if m.voice_model == VoiceModel::Fetching && !m.skip_voices {
+            self.show_error_toast("声纹模型还在下载，等它下完，或者改成不区分人物", cx);
             return;
         }
         let summarize = match mode {
@@ -621,9 +715,9 @@ impl WindowShell {
                 .background_executor()
                 .spawn(async move {
                     if let (Some(claim), Some(notes)) = (claim, &mut record.highlights) {
-                        revise(&record.lines, notes, claim, &token)?;
+                        revise(&record.lines, &record.people, notes, claim, &token)?;
                     } else {
-                        let mut made = summarize(&record.lines, &token)?;
+                        let mut made = summarize(&record.lines, &record.people, &token)?;
                         if let Some(old) = &record.highlights {
                             record.done = made.carry(old, &record.done);
                         }
@@ -809,6 +903,35 @@ impl WindowShell {
             m.renew = None;
             m.fresh &= page == Page::Transcript;
         });
+    }
+    /// Tell voices apart from now on. The first time fetches what that takes.
+    fn tell_voices(&mut self, id: Id, cx: &mut Context<Self>) {
+        let Some(m) = self.minutes_mut(id).map(|n| &mut n.minutes) else {
+            return;
+        };
+        m.skip_voices = false;
+        m.open_field = None;
+        if m.voice_model == VoiceModel::Absent {
+            m.voice_model = VoiceModel::Fetching;
+            cx.spawn(async move |this, cx| {
+                let fetched = cx
+                    .background_executor()
+                    .spawn(async move { voices::install() })
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    let state = if let Err(error) = fetched {
+                        log::warn!("voice model download failed: {error:#}");
+                        shell.show_error_toast("声纹模型没有下载成，请检查网络后再选一次", cx);
+                        VoiceModel::Absent
+                    } else {
+                        VoiceModel::Ready
+                    };
+                    shell.update_minutes(id, cx, |m| m.voice_model = state);
+                });
+            })
+            .detach();
+        }
+        self.notify_ui(cx);
     }
     /// Unfold a choice. The services are read again, so an edited file shows up here.
     fn open_minutes_field(&mut self, id: Id, field: Field, cx: &mut Context<Self>) {
@@ -1146,6 +1269,49 @@ impl<'a> View<'a> {
             .child(self.field("转写", service.model.clone(), service.place(), choice))
             .children(self.speech_options())
     }
+    fn voices_field(&self) -> gpui::Div {
+        let m = self.m;
+        const HERE: &str = "叫人物 1、人物 2，可以改名。只在这台电脑上分辨";
+        let fetch = "先下载 28 MB 的声纹模型，只下一次。之后只在这台电脑上分辨";
+        let on = m.voice_model == VoiceModel::Ready && !m.skip_voices;
+        let (value, note) = match m.voice_model {
+            _ if m.skip_voices => ("不区分", ""),
+            VoiceModel::Absent => ("不区分", "想区分的话，要先下载声纹模型"),
+            VoiceModel::Fetching => ("区分", "正在下载声纹模型…"),
+            VoiceModel::Ready => ("区分", HERE),
+        };
+        let choice = Some((Field::Voices, "voices"));
+        let open = m.open_field == Some(Field::Voices);
+        vstack(0.)
+            .child(self.field("人物", value.into(), note.into(), choice))
+            .when(open, |v| {
+                let note = if m.voice_model == VoiceModel::Absent {
+                    fetch
+                } else {
+                    HERE
+                };
+                let fetching = m.voice_model == VoiceModel::Fetching && !m.skip_voices;
+                v.child(self.option(
+                    "voices-tell",
+                    "区分".into(),
+                    note.into(),
+                    on || fetching,
+                    |s, id, cx| s.tell_voices(id, cx),
+                ))
+                .child(self.option(
+                    "voices-none",
+                    "不区分".into(),
+                    "原文不写是谁说的".into(),
+                    !on && !fetching,
+                    |s, id, cx| {
+                        s.update_minutes(id, cx, |m| {
+                            m.skip_voices = true;
+                            m.open_field = None;
+                        });
+                    },
+                ))
+            })
+    }
     fn speech_options(&self) -> Vec<gpui::Div> {
         if self.m.open_field != Some(Field::Speech) {
             return vec![];
@@ -1177,6 +1343,15 @@ impl<'a> View<'a> {
             .px(px(20.))
             .pt(px(28.))
             .pb(px(20.))
+    }
+    /// A form whose buttons stay in sight while a long one scrolls.
+    fn with_buttons(&self, form: gpui::Stateful<gpui::Div>, buttons: gpui::Div) -> AnyElement {
+        vstack(0.)
+            .flex_1()
+            .min_h_0()
+            .child(form.flex_initial().pb_0())
+            .child(buttons.flex_none().px(px(20.)).py(px(20.)))
+            .into_any_element()
     }
     fn start(&self) -> AnyElement {
         let (shell, m) = (self.shell, self.m);
@@ -1210,7 +1385,8 @@ impl<'a> View<'a> {
         } else {
             "把这段录像转成纪要"
         };
-        self.form()
+        let form = self
+            .form()
             .child(self.title(recording).pb(px(6.)))
             .child(
                 self.lead("先转出原文，再整理结论、待办和章节。")
@@ -1229,6 +1405,7 @@ impl<'a> View<'a> {
                         v.children(self.track_options())
                     })
                     .child(self.speech_field())
+                    .child(self.voices_field())
                     .child(self.summary_field(true)),
             )
             .child(
@@ -1237,14 +1414,8 @@ impl<'a> View<'a> {
                 ))
                 .pt(px(16.)),
             )
-            .children(self.failure())
-            .child(
-                div()
-                    .pt(px(20.))
-                    .flex()
-                    .child(self.named("start", div(), go)),
-            )
-            .into_any_element()
+            .children(self.failure());
+        self.with_buttons(form, div().flex().child(self.named("start", div(), go)))
     }
     fn failure(&self) -> Option<gpui::Div> {
         let text = self.n.message?;
@@ -1356,7 +1527,8 @@ impl<'a> View<'a> {
             .text_color(t.text_muted)
             .child("取消")
             .on_click(self.on(|s, id, cx| s.update_minutes(id, cx, |m| m.renew = None)));
-        self.form()
+        let form = self
+            .form()
             .child(self.title("重新生成").pb(px(14.)))
             .child(
                 self.rows()
@@ -1370,20 +1542,19 @@ impl<'a> View<'a> {
                         "renew-scratch",
                         "从头转写",
                         format!(
-                            "声音重新发给 {}，转完再总结。转完之前停下，现在这份还在。转完以后，改过的字不会留下。",
+                            "声音重新发给 {}，转完再总结。转完之前停下，现在这份还在。转完以后，改过的字不会留下，起过的人名会尽量认回来。",
                             self.place()
                         ),
                         true,
                     ))
-                    .when(scratch, |v| v.child(self.speech_field())),
-            )
-            .child(
-                hstack(8.)
-                    .pt(px(20.))
-                    .child(self.named("renew", div(), go))
-                    .child(cancel),
-            )
-            .into_any_element()
+                    .when(scratch, |v| {
+                        v.child(self.speech_field()).child(self.voices_field())
+                    }),
+            );
+        let buttons = hstack(8.)
+            .child(self.named("renew", div(), go))
+            .child(cancel);
+        self.with_buttons(form, buttons)
     }
 
     // The two pages.
@@ -1547,7 +1718,7 @@ impl<'a> View<'a> {
                         ),
                     )
                     .child(
-                        self.body(&self.n.lines[line].text)
+                        self.body(&self.n.said(&self.n.lines[line]))
                             .text_size(t.text_md)
                             .text_color(t.text_muted),
                     )
@@ -1813,6 +1984,7 @@ impl<'a> View<'a> {
                         .child(title.to_owned()),
                 )
             })
+            .children(self.speaker(i, w, cx))
             .child(open.unwrap_or_else(|| self.named(&name, div().w_full(), row)))
             .into_any_element()
     }
@@ -1885,7 +2057,7 @@ impl<'a> View<'a> {
             None => time.into_any_element(),
         };
         let (name, label) = match (m.pick, m.page) {
-            (Some(Pick::Line(i)), _) => (format!("copy-line-{i}"), "复制"),
+            (Some(Pick::Line(i) | Pick::Speaker(i)), _) => (format!("copy-line-{i}"), "复制"),
             (Some(Pick::Decision(i)), _) => (format!("copy-decision-{i}"), "复制"),
             (Some(Pick::Action(i)), _) => (format!("copy-action-{i}"), "复制"),
             (None, Page::Summary) => ("copy-summary".into(), "复制全部"),
@@ -2094,6 +2266,7 @@ mod tests {
             end_ms: ms + 1000,
             text: text.into(),
             summary: None,
+            speaker: None,
         };
         let item = |text: &str| Highlight {
             text: text.into(),
@@ -2133,5 +2306,50 @@ mod tests {
         assert_eq!(n.copied_text(), "小林整理。");
         n.minutes.pick = None;
         assert_eq!(n.copied_text(), "0:00  周四发布。\n0:08  小林整理。");
+        // Names only show once there are two people.
+        n.people = vec!["人物 1".into(), "小林".into()];
+        (n.lines[0].speaker, n.lines[1].speaker) = (Some(1), Some(1));
+        assert_eq!(n.copied_text(), "0:00  周四发布。\n0:08  小林整理。");
+        n.lines[0].speaker = Some(0);
+        assert_eq!(
+            n.copied_text(),
+            "0:00  人物 1：周四发布。\n0:08  小林：小林整理。"
+        );
+    }
+
+    #[test]
+    fn starting_over_only_looks_for_people_with_a_name() {
+        let line = |ms, speaker| Line {
+            ms,
+            end_ms: ms + 6000,
+            text: "好。".into(),
+            summary: None,
+            speaker,
+        };
+        let mut n = Notebook {
+            lines: vec![
+                line(0, Some(0)),
+                line(6000, Some(1)),
+                line(12_000, None),
+                line(18_000, Some(1)),
+            ],
+            people: vec!["人物 1".into(), "小林".into()],
+            ..Default::default()
+        };
+        assert!(n.known_voices().is_none(), "no model yet");
+        n.minutes.voice_model = VoiceModel::Ready;
+        assert_eq!(n.known_voices().unwrap().people, 2);
+        let known = n.start_over(30_000).unwrap();
+        assert_eq!(known.people, 1);
+        assert_eq!(known.samples, [(0, 18., 6.), (0, 6., 6.)]);
+        assert!(n.lines.is_empty() && n.people == ["小林"]);
+        assert_eq!(n.people_with(Some(&line(0, Some(1)))), ["小林", "人物 1"]);
+        assert_eq!(n.people_with(Some(&line(0, None))), ["小林"]);
+        n.people.clear();
+        n.lines = vec![line(0, None)];
+        assert!(
+            n.known_voices().is_none(),
+            "begun without telling voices apart"
+        );
     }
 }

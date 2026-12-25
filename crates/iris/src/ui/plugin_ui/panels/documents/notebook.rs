@@ -14,6 +14,7 @@ use iris_core::{
 use iris_plugin_host::speech::{
     SpeechEndpoint,
     minutes::{Line, Record},
+    voices::Voices,
 };
 use std::path::Path;
 
@@ -102,6 +103,8 @@ pub(super) struct Notebook {
     job: Option<Job>,
     consent: Option<Clip>,
     lines: Vec<Line>,
+    /// What the speakers of the lines are called.
+    people: Vec<String>,
     line_media: Option<String>,
     message: Option<&'static str>,
     minutes: minutes::Minutes,
@@ -529,17 +532,45 @@ impl WindowShell {
             self.show_error_toast("无法保存此音轨的原文", cx);
             return false;
         }
-        if clip.mode == TranscriptionMode::Whole
-            && let Some(d) = self.panels.docs.get_mut(&id)
-        {
-            d.notebook.start_over(duration_ms);
-        }
+        let known = self.panels.docs.get_mut(&id).and_then(|d| match clip.mode {
+            TranscriptionMode::Whole => d.notebook.start_over(duration_ms),
+            TranscriptionMode::Resume => d.notebook.known_voices(),
+            _ => None,
+        });
         let source = clip.source.clone();
         let cancel = CancelToken::default();
         let signal = cancel.clone();
         let task = cx.spawn(async move |this, cx| {
             let mut pos = clip.start;
             let mut message = "转写完成";
+            let mut voices = None;
+            if let Some(known) = known {
+                let path = clip.path.clone();
+                let token = signal.clone();
+                let opened = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut voices = Voices::open(known.people)?;
+                        for (person, start, length) in known.samples {
+                            let pcm = iris_core::player::audio_segment(
+                                &path, track, start, length, &token,
+                            )?;
+                            voices.learn(person, &pcm)?;
+                        }
+                        Ok::<_, anyhow::Error>(voices)
+                    })
+                    .await;
+                match opened {
+                    Ok(opened) => voices = Some(opened),
+                    Err(error) if !signal.is_cancelled() => {
+                        log::warn!("cannot tell voices apart: {error:#}");
+                        let _ = this.update(cx, |shell, cx| {
+                            shell.show_error_toast("声纹模型用不了，这次不区分人物", cx);
+                        });
+                    }
+                    Err(_) => {}
+                }
+            }
             let deadline = Instant::now() + Duration::from_secs(15 * 60);
             while pos < clip.end && !signal.is_cancelled() {
                 if !whole && Instant::now() > deadline {
@@ -583,8 +614,20 @@ impl WindowShell {
                     message = "音轨解码失败";
                     break;
                 };
+                let mut turn = None;
                 if whole {
-                    let cut = iris_plugin_host::speech::split(&pcm);
+                    let cut;
+                    (pcm, voices, turn, cut) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let turn = voices.as_ref().and_then(|v| v.turn(&pcm).ok());
+                            let cut = (turn.as_ref()).map_or_else(
+                                || iris_plugin_host::speech::split(&pcm),
+                                |turn| turn.bytes,
+                            );
+                            (pcm, voices, turn, cut)
+                        })
+                        .await;
                     if cut < pcm.len() {
                         pcm.truncate(cut);
                         next = pos + cut as f64 / 32_000.;
@@ -619,6 +662,8 @@ impl WindowShell {
                 let line = result.filter(|r| !r.text.is_empty()).map(|r| Line {
                     ms: (pos * 1000.).round() as u64,
                     end_ms: (audio_end * 1000.).round() as u64,
+                    speaker: (voices.as_mut().zip(turn.as_ref()))
+                        .and_then(|(voices, turn)| voices.who(turn)),
                     text: r.text,
                     summary: r.summary,
                 });
@@ -634,6 +679,7 @@ impl WindowShell {
                                 duration_ms,
                                 covered_ms,
                                 lines: n.lines.iter().chain(&line).cloned().collect(),
+                                people: n.people_with(line.as_ref()),
                                 highlights,
                                 done,
                             }
@@ -662,6 +708,7 @@ impl WindowShell {
                             return false;
                         };
                         if let Some(line) = line {
+                            d.notebook.people = d.notebook.people_with(Some(&line));
                             d.notebook.line_media = Some(clip.source.media.clone());
                             let lines = &mut d.notebook.lines;
                             if !whole && lines.len() >= 64 {

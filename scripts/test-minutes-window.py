@@ -69,8 +69,12 @@ def keys(session, *strokes):
         driver["key"](session, stroke)
 
 
+def record_file(session):
+    return next(session.private_dir.rglob("*.minutes/*.json"))
+
+
 def record_on_disk(session):
-    return json.loads(next(session.private_dir.rglob("*.minutes/*.json")).read_text(encoding="utf-8"))
+    return json.loads(record_file(session).read_text(encoding="utf-8"))
 
 
 def note_on_disk(session):
@@ -139,6 +143,9 @@ def exercise(session, movie, endpoint, service, output):
     snap("start-services")
     click(session, "speech-1")
     assert not received and not doc()["working"]
+    click(session, "voices")
+    snap("start-voices")
+    click(session, "voices-none")
     click(session, "start")
     assert wait(doc, lambda d: d["working"], "task started")["page"] == "transcript"
     session.send("mpv seek 17 absolute+exact")
@@ -366,6 +373,42 @@ def exercise(session, movie, endpoint, service, output):
     session.send("mpv set aid 1")
     wait(doc, lambda d: d["archive_ready"] and d["lines"] == SEGMENTS, "back on the first track")
     print("PASS an abandoned restart keeps the old record, and a new summary keeps the tick")
+
+    # The tone has no voices, so two people are written into the closed record.
+    session.send("mpv set aid 2")
+    wait(doc, lambda d: d["archive_ready"] and d["lines"] == 0, "the record is closed")
+    file = record_file(session)
+    record = record_on_disk(session)
+    record["people"] = ["人物 1", "人物 2"]
+    for line, speaker in zip(record["lines"], (0, 0, 1, None, 1, 0, 1)):
+        if speaker is not None:
+            line["speaker"] = speaker
+    file.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    session.send("mpv set aid 1")
+    wait(doc, lambda d: d["archive_ready"] and d["lines"] == SEGMENTS, "a record with people")
+    click(session, "page-transcript")
+    who = lambda: (record_on_disk(session)["people"], [line.get("speaker") for line in record_on_disk(session)["lines"]])
+    time.sleep(0.4)
+    snap("people")
+    assert "speaker-1" not in doc()["controls"], "the name only shows where someone else starts"
+    click(session, "speaker-2")
+    keys(session, driver["MOD"] + "-a", "a", "c")
+    snap("rename")
+    keys(session, "enter")
+    wait(who, lambda w: w == (["人物 1", "ac"], [0, 0, 1, None, 1, 0, 1]), "a new name everywhere")
+    click(session, "speaker-3")
+    snap("unknown-speaker")
+    click(session, "person-1")
+    click(session, "edit-done")
+    wait(who, lambda w: w[1] == [0, 0, 1, 1, 1, 0, 1], "one line gets its speaker")
+    click(session, "speaker-0")
+    click(session, "person-1")
+    snap("merge")
+    click(session, "edit-done")
+    wait(who, lambda w: w == (["ac"], [0] * SEGMENTS), "one name makes one person")
+    time.sleep(0.4)
+    assert "speaker-0" not in doc()["controls"], "a single speaker needs no name"
+    print("PASS a renamed person, a speaker for one line, and two people made one")
 
 
 def exercise_reopen(session, movie, service, output):

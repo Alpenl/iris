@@ -78,7 +78,7 @@ impl Notebook {
             let line = self.lines.get(i)?;
             return Some(vec![Row::Quote {
                 ms: line.ms,
-                text: line.text.clone(),
+                text: self.said(line),
             }]);
         }
         let h = m.highlights.as_ref()?;

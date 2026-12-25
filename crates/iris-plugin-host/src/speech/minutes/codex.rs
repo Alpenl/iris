@@ -1,4 +1,4 @@
-use super::{Claim, Highlights, Line};
+use super::{Claim, Highlights, Line, several};
 use anyhow::{Context, Result, ensure};
 use iris_base::{fs_util, rt::CancelToken};
 use serde::Serialize;
@@ -48,7 +48,9 @@ actions empty. In a decision, agreed is the ID of the segment where it was settl
 or a proposal first came up, and not a later recap. For a key point, it is where the point is stated. \
 In an action, state the task in text, the person or group who takes it in owner, and when it is due in \
 due. Leave owner empty when the transcript does not name who that is, for example when someone only \
-says \"I will do it\". Leave due empty when no time is stated. A chapter is a topic title \
+says \"I will do it\" and the segment does not name its speaker. A segment may have a speaker. When that \
+person takes a task on, or is asked to and agrees, copy the speaker exactly into owner. Use speakers \
+only there and leave them out of every text. Leave due empty when no time is stated. A chapter is a topic title \
 of a few words that cites the segment where the topic starts. \
 Keep each item concise (at most 150 characters) and include 1 to 8 exact source segment IDs. \
 Every factual statement must be supported by its cited segments. Do not invent IDs, people, deadlines, \
@@ -58,21 +60,40 @@ or outcomes. Deduplicate repeated items. Return empty arrays for categories with
 struct Segment<'a> {
     id: usize,
     start_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speaker: Option<&'a str>,
     text: &'a str,
 }
+impl<'a> Segment<'a> {
+    fn new(id: usize, line: &'a Line, people: &'a [String]) -> Self {
+        Self {
+            id,
+            start_ms: line.ms,
+            speaker: line.speaker.and_then(|i| people.get(i)).map(|name| &**name),
+            text: &line.text,
+        }
+    }
+}
+/// The names worth sending: none when everything was said by one person.
+fn names<'a>(lines: &[Line], people: &'a [String]) -> &'a [String] {
+    if several(lines) { people } else { &[] }
+}
 
-pub fn summarize(lines: &[Line], cancel: &CancelToken) -> Result<Highlights> {
-    with_codex(cancel, |request| summarize_with(lines, request))
+pub fn summarize(lines: &[Line], people: &[String], cancel: &CancelToken) -> Result<Highlights> {
+    with_codex(cancel, |request| summarize_with(lines, people, request))
 }
 
 /// Restate one claim from its corrected segments. Everything else stays as it is.
 pub fn revise(
     lines: &[Line],
+    people: &[String],
     notes: &mut Highlights,
     claim: Claim,
     cancel: &CancelToken,
 ) -> Result<()> {
-    with_codex(cancel, |request| revise_with(lines, notes, claim, request))
+    with_codex(cancel, |request| {
+        revise_with(lines, people, notes, claim, request)
+    })
 }
 
 type Request<'a> = dyn FnMut(&str, &[u8]) -> Result<Highlights> + 'a;
@@ -206,6 +227,7 @@ fn invoke(
 
 fn revise_with(
     lines: &[Line],
+    people: &[String],
     notes: &mut Highlights,
     claim: Claim,
     request: &mut Request<'_>,
@@ -224,15 +246,12 @@ fn revise_with(
             *stale = false;
         }
     }
+    let people = names(lines, people);
     let segments = sources
         .iter()
         .map(|&id| {
             let line = lines.get(id).context("no such segment")?;
-            Ok(Segment {
-                id,
-                start_ms: line.ms,
-                text: &line.text,
-            })
+            Ok(Segment::new(id, line, people))
         })
         .collect::<Result<Vec<_>>>()?;
     let mut made = invoke(
@@ -260,17 +279,18 @@ fn revise_with(
     Ok(())
 }
 
-fn summarize_with(lines: &[Line], request: &mut Request<'_>) -> Result<Highlights> {
+fn summarize_with(
+    lines: &[Line],
+    people: &[String],
+    request: &mut Request<'_>,
+) -> Result<Highlights> {
     ensure!(!lines.is_empty(), "no transcript");
+    let people = names(lines, people);
     let mut batches = Vec::new();
     let mut start = 0;
     let mut input = vec![b'['];
     for (id, line) in lines.iter().enumerate() {
-        let data = serde_json::to_vec(&Segment {
-            id,
-            start_ms: line.ms,
-            text: &line.text,
-        })?;
+        let data = serde_json::to_vec(&Segment::new(id, line, people))?;
         if input.len() > 1 && input.len() + data.len() + 2 > TRANSCRIPT_BATCH {
             input.push(b']');
             batches.push(invoke(
@@ -322,11 +342,17 @@ mod tests {
                 end_ms: (id + 1) * 8000,
                 text: "a".repeat(8192),
                 summary: None,
+                speaker: Some((id % 2) as usize),
             })
             .collect::<Vec<_>>();
         let mut covered = BTreeSet::new();
-        let result = summarize_with(&lines, &mut |kind, input| {
+        let people = ["Lin", "Wang"].map(String::from);
+        let result = summarize_with(&lines, &people, &mut |kind, input| {
             let rows: Vec<serde_json::Value> = serde_json::from_slice(input)?;
+            if kind.starts_with("Summarize") {
+                let id = rows[0]["id"].as_u64().unwrap() as usize;
+                assert_eq!(rows[0]["speaker"], people[id % 2]);
+            }
             let source = if kind.starts_with("Summarize") {
                 covered.extend(rows.iter().map(|row| row["id"].as_u64().unwrap()));
                 rows[0]["id"].as_u64().unwrap()
@@ -339,7 +365,7 @@ mod tests {
         })?;
         assert_eq!(covered, (0..20).collect());
         assert_eq!(result.overview[0].sources, [0]);
-        assert!(summarize_with(&lines, &mut |_, _| Ok(serde_json::from_str(
+        assert!(summarize_with(&lines, &people, &mut |_, _| Ok(serde_json::from_str(
             r#"{"overview":[{"text":"Unsupported","sources":[999]}],"decisions":[],"actions":[],"chapters":[]}"#,
         )?)).is_err());
         Ok(())
@@ -367,26 +393,41 @@ mod tests {
             end_ms: ms + 8000,
             text: format!("segment {ms}"),
             summary: None,
+            speaker: Some(0),
         });
         let mut notes: Highlights = serde_json::from_str(
             r#"{"overview":[{"text":"Overview","sources":[0]}],
             "decisions":[{"text":"Ship","agreed":0,"stale":true,"sources":[0,1]}],
             "actions":[{"text":"Old","owner":"Lin","due":"","edited":true,"stale":true,"sources":[1]}],"chapters":[]}"#,
         )?;
+        let people = ["Lin".to_owned()];
         let empty = |_: &str, _: &[u8]| Ok(Highlights::default());
-        assert!(revise_with(&lines, &mut notes, Claim::Action(0), &mut { empty }).is_err());
+        assert!(
+            revise_with(&lines, &people, &mut notes, Claim::Action(0), &mut {
+                empty
+            })
+            .is_err()
+        );
         assert!(notes.actions[0].stale && notes.actions[0].text == "Old");
-        revise_with(&lines, &mut notes, Claim::Action(0), &mut |_, input| {
-            let sent: serde_json::Value = serde_json::from_slice(input)?;
-            assert_eq!(sent["segments"].as_array().unwrap().len(), 1);
-            assert_eq!(sent["segments"][0]["text"], "segment 8000");
-            assert_eq!(sent["item"]["actions"][0]["text"], "Old");
-            assert!(sent["item"]["actions"][0].get("stale").is_none());
-            assert_eq!(sent["item"]["decisions"], serde_json::json!([]));
-            Ok(serde_json::from_str(
-                r#"{"overview":[],"decisions":[],"actions":[{"text":"New","owner":"","due":"","sources":[1]}],"chapters":[]}"#,
-            )?)
-        })?;
+        revise_with(
+            &lines,
+            &people,
+            &mut notes,
+            Claim::Action(0),
+            &mut |_, input| {
+                let sent: serde_json::Value = serde_json::from_slice(input)?;
+                assert_eq!(sent["segments"].as_array().unwrap().len(), 1);
+                assert_eq!(sent["segments"][0]["text"], "segment 8000");
+                // One speaker throughout tells nothing apart.
+                assert!(sent["segments"][0].get("speaker").is_none());
+                assert_eq!(sent["item"]["actions"][0]["text"], "Old");
+                assert!(sent["item"]["actions"][0].get("stale").is_none());
+                assert_eq!(sent["item"]["decisions"], serde_json::json!([]));
+                Ok(serde_json::from_str(
+                    r#"{"overview":[],"decisions":[],"actions":[{"text":"New","owner":"","due":"","sources":[1]}],"chapters":[]}"#,
+                )?)
+            },
+        )?;
         let item = &notes.actions[0];
         assert_eq!((&*item.text, &*item.owner), ("New", "Lin"));
         assert!(item.edited && !item.stale);
