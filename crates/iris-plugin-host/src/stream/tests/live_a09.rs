@@ -32,7 +32,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const ALL_RESOURCES: [Resource; 21] = [
+const ALL_RESOURCES: [Resource; 22] = [
     Resource::WasmBytes,
     Resource::HostBytes,
     Resource::ControlStore,
@@ -54,6 +54,7 @@ const ALL_RESOURCES: [Resource; 21] = [
     Resource::OverlayCues,
     Resource::OverlayBytes,
     Resource::EnhancementTrack,
+    Resource::AudioDecode,
 ];
 
 fn assert_ledger_zero(ledger: &Ledger) {

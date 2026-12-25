@@ -543,6 +543,7 @@ fn current_official_archive_must_match_on_scan_install_and_every_load() {
             digest: rec.digest,
             grants: rec.grants.clone(),
             network: rec.network.clone(),
+            local_files: rec.local_files.clone(),
             subtitle_transfer: rec.subtitle_transfer.clone(),
             previous: Some((rec.installation_id.clone(), rec.digest)),
         };

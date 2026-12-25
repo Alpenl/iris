@@ -722,7 +722,7 @@ fn file_executor_preserves_current_local_file_across_seek_and_clears_on_media_ch
         context: Id(1),
     };
     executor
-        .set_current_path(Id(1), gen0, Some(media_file))
+        .set_current_path(Id(1), gen0, Some(media_file), None)
         .unwrap();
 
     // Seek-only advance must keep `current` local media path intact.
@@ -768,4 +768,198 @@ fn file_executor_preserves_current_local_file_across_seek_and_clears_on_media_ch
     executor.stop();
     drop(executor);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two seconds of mono 16 kHz audio: one second of silence, then a square wave.
+fn write_wav(path: &std::path::Path) {
+    let samples = (0..32_000_u32).map(|i| match i {
+        0..16_000 => 0_i16,
+        _ if (i / 20) % 2 == 0 => 8_000,
+        _ => -8_000,
+    });
+    let data: Vec<u8> = samples.flat_map(i16::to_le_bytes).collect();
+    let mut wav = Vec::from(*b"RIFF");
+    wav.extend((36 + data.len() as u32).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16_u32.to_le_bytes());
+    for half in [1_u16, 1] {
+        wav.extend(half.to_le_bytes());
+    }
+    for word in [16_000_u32, 32_000] {
+        wav.extend(word.to_le_bytes());
+    }
+    for half in [2_u16, 16] {
+        wav.extend(half.to_le_bytes());
+    }
+    wav.extend(b"data");
+    wav.extend((data.len() as u32).to_le_bytes());
+    wav.extend(data);
+    std::fs::write(path, wav).unwrap();
+}
+
+struct AudioFixture {
+    executor: FileExecutor,
+    ledger: Ledger,
+    dir: PathBuf,
+    file: PathBuf,
+}
+
+impl AudioFixture {
+    fn new(capabilities: &[Capability]) -> Self {
+        let ledger = Ledger::default();
+        let dir = directory();
+        let file = dir.join("speech.wav");
+        write_wav(&file);
+        let capabilities: BTreeSet<_> = capabilities.iter().copied().collect();
+        let executor = FileExecutor::new(FileSetup {
+            network: NetworkGrant::new(
+                "audio-test".into(),
+                capabilities.clone(),
+                NetworkDeclaration::default(),
+                &ledger,
+            )
+            .unwrap(),
+            ledger: ledger.clone(),
+            capabilities,
+            temporary_directory: dir.join("temp"),
+        })
+        .unwrap();
+        Self {
+            executor,
+            ledger,
+            dir,
+            file,
+        }
+    }
+
+    fn set(&self, generation: Generation, track: Option<i64>) {
+        self.executor
+            .set_current_path(generation.media, generation, Some(self.file.clone()), track)
+            .unwrap();
+    }
+
+    fn read(
+        &self,
+        generation: Generation,
+        track: i64,
+        start: u64,
+        duration_ms: u32,
+    ) -> Result<Operation, ErrorCode> {
+        self.executor.prepare(
+            Task::ReadMediaAudio {
+                media: Id(1),
+                track,
+                start_ms: iris_api::v2::WireU64(start),
+                duration_ms,
+            },
+            &BTreeMap::new(),
+            TaskContext {
+                instance_id: Id(1),
+                window: None,
+                owner: "audio-test".into(),
+                role: Role::Control,
+                generation,
+                cancel: HttpCancel::default(),
+                ledger: self.ledger.clone(),
+            },
+        )
+    }
+}
+
+impl Drop for AudioFixture {
+    fn drop(&mut self) {
+        self.executor.stop();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+const fn at(media: u64, seek: u64) -> Generation {
+    Generation {
+        media: Id(media),
+        seek: Id(seek),
+        context: Id(1),
+    }
+}
+
+#[test]
+fn media_audio_returns_the_requested_pcm_and_reports_the_end() {
+    let f = AudioFixture::new(&[Capability::ReadState, Capability::ReadMediaAudio]);
+    f.set(at(1, 0), Some(1));
+    let idle = f.ledger.used(None, Resource::HostBytes);
+    let peak = |outcome: &IoOutcome| {
+        let blob = outcome.blob.as_ref().unwrap();
+        let pcm = &blob.bytes;
+        let peak = pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|s| i16::from_le_bytes(*s).unsigned_abs())
+            .max();
+        (pcm.len(), peak.unwrap_or(0))
+    };
+    let silent = execute(f.read(at(1, 0), 1, 0, 500).unwrap()).unwrap();
+    assert_eq!(silent.value["eof"], false);
+    let (len, level) = peak(&silent);
+    assert!((15_900..=16_000).contains(&len), "{len}");
+    assert!(level < 100, "{level}");
+    let tone = execute(f.read(at(1, 0), 1, 1_500, 15_000).unwrap()).unwrap();
+    assert_eq!(tone.value["eof"], true);
+    let (len, level) = peak(&tone);
+    assert!((15_000..=16_100).contains(&len), "{len}");
+    assert!(level > 6_000, "{level}");
+    // Nothing is decodable after the end.
+    let past = execute(f.read(at(1, 0), 1, 5_000, 500).unwrap());
+    assert_eq!(past.err(), Some(ErrorCode::IoError));
+    drop((silent, tone));
+    assert_eq!(f.ledger.used(None, Resource::AudioDecode), 0);
+    assert_eq!(f.ledger.used(None, Resource::HostBytes), idle);
+}
+
+#[test]
+fn media_audio_survives_seeks_and_stops_with_the_media_track_or_sharing() {
+    let grants = [Capability::ReadState, Capability::ReadMediaAudio];
+    let f = AudioFixture::new(&grants);
+    f.set(at(1, 0), Some(1));
+    let running = f.read(at(1, 0), 1, 0, 200).unwrap();
+    f.executor.generation_changed(at(1, 1));
+    f.set(at(1, 1), Some(1));
+    assert!(execute(running).is_ok());
+
+    // Another track, privacy mode (no readable track), and another file.
+    for next in [Some(2), None] {
+        f.set(at(1, 1), Some(1));
+        let running = f.read(at(1, 1), 1, 0, 200).unwrap();
+        f.set(at(1, 1), next);
+        assert_eq!(execute(running).err(), Some(ErrorCode::StaleHandle));
+        let expected = if next.is_some() {
+            ErrorCode::StaleHandle
+        } else {
+            ErrorCode::BadState
+        };
+        assert_eq!(f.read(at(1, 1), 1, 0, 200).err(), Some(expected));
+    }
+    f.set(at(1, 1), Some(1));
+    let running = f.read(at(1, 1), 1, 0, 200).unwrap();
+    f.executor.generation_changed(at(2, 0));
+    assert_eq!(execute(running).err(), Some(ErrorCode::StaleHandle));
+    f.set(at(2, 0), Some(1));
+    assert_eq!(
+        f.read(at(2, 0), 1, 0, 200).err(),
+        Some(ErrorCode::StaleHandle)
+    );
+}
+
+#[test]
+fn media_audio_requires_its_grant_and_a_bounded_length() {
+    let f = AudioFixture::new(&[Capability::ReadState]);
+    f.set(at(1, 0), Some(1));
+    assert_eq!(f.read(at(1, 0), 1, 0, 200).err(), Some(ErrorCode::Denied));
+    let f = AudioFixture::new(&[Capability::ReadState, Capability::ReadMediaAudio]);
+    f.set(at(1, 0), Some(1));
+    for duration in [0, 15_001] {
+        assert_eq!(
+            f.read(at(1, 0), 1, 0, duration).err(),
+            Some(ErrorCode::RangeInvalid)
+        );
+    }
 }

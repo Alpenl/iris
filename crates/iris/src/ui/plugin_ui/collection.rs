@@ -9,7 +9,7 @@ use crate::{
 use gpui::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, ListAlignment, ListOffset, ListState,
     ParentElement, Pixels, RenderOnce, Role, SharedString, Size, StatefulInteractiveElement,
-    Styled, Task, Window, canvas, div, list, px,
+    Styled, Task, Window, canvas, div, list, prelude::FluentBuilder, px,
 };
 use iris_api::{
     content::CollectionReason,
@@ -18,11 +18,19 @@ use iris_api::{
 use iris_plugin_host::CollectionView;
 use std::time::Instant;
 
-pub(super) fn render(model: &Entity<WindowShell>, pid: &str, id: &str) -> AnyElement {
+pub(super) fn render(
+    model: &Entity<WindowShell>,
+    pid: &str,
+    panel: Option<(Id, f32)>,
+    id: &str,
+    follow: Option<String>,
+) -> AnyElement {
     Collection {
         model: model.clone(),
         pid: pid.to_owned(),
+        panel,
         id: id.to_owned(),
+        follow,
     }
     .into_any_element()
 }
@@ -31,8 +39,14 @@ pub(super) fn render(model: &Entity<WindowShell>, pid: &str, id: &str) -> AnyEle
 struct Collection {
     model: Entity<WindowShell>,
     pid: String,
+    /// The dock panel and its width. `None` is the sidebar.
+    panel: Option<(Id, f32)>,
     id: String,
+    follow: Option<String>,
 }
+
+/// Rows left above the followed one after turning the page.
+const FOLLOW_CONTEXT: usize = 2;
 
 type Identity = (String, WireU64);
 
@@ -41,6 +55,7 @@ struct Scroll {
     keys: Vec<Identity>,
     revision: Option<WireU64>,
     font_size: Option<Pixels>,
+    followed: Option<String>,
     timeout: Option<(Id, Task<()>)>,
 }
 
@@ -52,6 +67,7 @@ impl Default for Scroll {
             keys: Vec::new(),
             revision: None,
             font_size: None,
+            followed: None,
             timeout: None,
         }
     }
@@ -78,6 +94,39 @@ fn restored_offset(old: &[Identity], new: &[Identity], top: ListOffset) -> ListO
 }
 
 impl Scroll {
+    /// Whether a row is on screen, all of it or any of it. The answer comes
+    /// from the last layout, so ask before changing the rows.
+    fn on_screen(&self, key: &str, whole: bool) -> bool {
+        let view = self.list.viewport_bounds();
+        self.keys
+            .iter()
+            .position(|(k, _)| k == key)
+            .and_then(|index| self.list.bounds_for_item(index))
+            .is_some_and(|row| {
+                if whole {
+                    row.top() >= view.top() && row.bottom() <= view.bottom()
+                } else {
+                    row.bottom() > view.top() && row.top() < view.bottom()
+                }
+            })
+    }
+
+    /// Opens a list at the followed row and turns the page when that row leaves
+    /// the view. A reader who scrolled elsewhere is left alone.
+    fn follow(&mut self, key: &str, turn: bool) {
+        // The row may still be on its way.
+        let Some(index) = self.keys.iter().position(|(k, _)| k == key) else {
+            return;
+        };
+        self.followed = Some(key.to_owned());
+        if turn {
+            self.list.scroll_to(ListOffset {
+                item_ix: index.saturating_sub(FOLLOW_CONTEXT),
+                offset_in_item: px(0.),
+            });
+        }
+    }
+
     fn reconcile(&mut self, next: Vec<Identity>) {
         let old = &self.keys;
         let top = self.list.logical_scroll_top();
@@ -112,7 +161,21 @@ impl Scroll {
         self.keys = next;
     }
 
-    fn update(&mut self, view: &CollectionView, font_size: Pixels, cx: &mut gpui::Context<Self>) {
+    fn update(
+        &mut self,
+        view: &CollectionView,
+        follow: Option<&str>,
+        font_size: Pixels,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let follow = follow.filter(|key| self.followed.as_deref() != Some(*key));
+        let turn = follow.is_some_and(|key| {
+            let with_it = self
+                .followed
+                .as_deref()
+                .is_none_or(|last| self.on_screen(last, false));
+            with_it && !self.on_screen(key, true)
+        });
         if self.revision != Some(view.revision) {
             self.reconcile(
                 view.rows()
@@ -120,6 +183,9 @@ impl Scroll {
                     .collect(),
             );
             self.revision = Some(view.revision);
+        }
+        if let Some(key) = follow {
+            self.follow(key, turn);
         }
         // GPUI's list invalidates widths in prepaint. A font-size change can
         // affect cached offscreen heights even at the same width.
@@ -184,18 +250,24 @@ fn edge(list: &ListState, view: &CollectionView) -> Option<CollectionReason> {
     })
 }
 
+fn shown(shell: &WindowShell, pid: &str, panel: Option<(Id, f32)>) -> bool {
+    match panel {
+        Some((id, _)) => shell.plugins().window().has_panel(id),
+        None => shell.displayed_panel_provider().as_deref() == Some(pid),
+    }
+}
+
 fn read(
     shell: &WindowShell,
     pid: &str,
+    panel: Option<(Id, f32)>,
     view: &CollectionView,
     reason: CollectionReason,
     list: &ListState,
     cx: &mut App,
 ) {
     // Initial reads, refreshes and explicit retries all need a drawable list.
-    if !visible_size(list.viewport_bounds().size)
-        || shell.displayed_panel_provider().as_deref() != Some(pid)
-    {
+    if !visible_size(list.viewport_bounds().size) || !shown(shell, pid, panel) {
         return;
     }
     let anchor = view
@@ -210,9 +282,11 @@ fn read(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_row(
     model: &Entity<WindowShell>,
     pid: &str,
+    panel: Option<(Id, f32)>,
     view: &CollectionView,
     list: &ListState,
     index: usize,
@@ -224,6 +298,7 @@ fn render_row(
     };
     let surface = WidgetSurface::Row {
         window,
+        panel,
         mount_id: view.mount_id,
         row_key: &row.key,
         revision: row.revision,
@@ -249,8 +324,8 @@ fn render_row(
         .flex_col()
         .gap(px(SPACE_XS))
         .py(px(SPACE_SM))
-        .border_b_1()
-        .border_color(t.line)
+        // A panel can hold running text, so its rows bring their own dividers.
+        .when(panel.is_none(), |row| row.border_b_1().border_color(t.line))
         .role(Role::ListItem)
         .aria_position_in_set(index + 1)
         .aria_size_of_set(view.rows().len());
@@ -266,7 +341,7 @@ fn render_row(
                 return;
             }
             let _ = weak.update(cx, |shell, cx| {
-                if shell.displayed_panel_provider().as_deref() == Some(pid.as_str())
+                if shown(shell, &pid, panel)
                     && shell
                         .plugins()
                         .window()
@@ -283,7 +358,13 @@ fn render_row(
 
 impl RenderOnce for Collection {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self { model, pid, id } = self;
+        let Self {
+            model,
+            pid,
+            panel,
+            id,
+            follow,
+        } = self;
         let shell = model.read(cx);
         let t = ThemeTokens::of(cx);
         let loc = shell.ui_locale();
@@ -295,7 +376,11 @@ impl RenderOnce for Collection {
             .flex()
             .flex_col()
             .overflow_hidden();
-        let Some(view) = shell.plugins().window().collection(&pid, &id) else {
+        let Some(view) = shell
+            .plugins()
+            .window()
+            .collection(&pid, panel.map(|p| p.0), &id)
+        else {
             return container;
         };
         let mount = view.mount_id.0;
@@ -305,7 +390,7 @@ impl RenderOnce for Collection {
             |_, _| Scroll::default(),
         );
         let list_state = scroll.update(cx, |s, cx| {
-            s.update(&view, t.text_sm, cx);
+            s.update(&view, follow.as_deref(), t.text_sm, cx);
             s.list.clone()
         });
         // The true viewport and row heights exist only after list prepaint.
@@ -338,7 +423,7 @@ impl RenderOnce for Collection {
                                 && edge(&list, &expected) == Some(reason)
                             {
                                 let _ = weak.update(cx, |shell, cx| {
-                                    read(shell, &owner, &expected, reason, &list, cx);
+                                    read(shell, &owner, panel, &expected, reason, &list, cx);
                                 });
                             }
                         });
@@ -361,7 +446,7 @@ impl RenderOnce for Collection {
                         p.first_index = list.logical_scroll_top().item_ix;
                     }));
         }
-        let pending = view.pending.is_some() || view.needed.is_some();
+        let loading = view.loading;
         let empty = view.rows().len() == 0;
         let failed = view.failed;
         let visible = view.clone();
@@ -381,7 +466,9 @@ impl RenderOnce for Collection {
                 .overflow_hidden()
                 .child(
                     list(list_state.clone(), move |index, window, cx| {
-                        render_row(&row_model, &owner, &visible, &row_list, index, window, cx)
+                        render_row(
+                            &row_model, &owner, panel, &visible, &row_list, index, window, cx,
+                        )
                     })
                     .size_full(),
                 )
@@ -410,13 +497,13 @@ impl RenderOnce for Collection {
                     )
                     .on_click(move |_, _, cx| {
                         let _ = weak.update(cx, |shell, cx| {
-                            read(shell, &pid, &view, reason, &list_state, cx);
+                            read(shell, &pid, panel, &view, reason, &list_state, cx);
                         });
                     }),
                 );
             }
             container = container.child(status);
-        } else if pending {
+        } else if loading {
             container = container.child(status.child(loc.pick("加载中…", "Loading…")));
         } else if empty {
             container = container.child(status.child(loc.pick("暂无内容", "No items")));
@@ -504,6 +591,21 @@ mod tests {
             }
         );
         assert_eq!(scroll.list.item_count(), 3);
+    }
+
+    #[test]
+    fn follow_turns_to_a_resident_row_and_waits_for_a_missing_one() {
+        let mut scroll = Scroll::default();
+        scroll.reconcile(keys(&["a", "b", "c", "d", "e"]));
+        scroll.follow("z", true);
+        assert_eq!(scroll.followed, None);
+        scroll.follow("d", true);
+        assert_eq!(scroll.list.logical_scroll_top().item_ix, 1);
+        scroll.follow("e", false);
+        assert_eq!(scroll.list.logical_scroll_top().item_ix, 1);
+        assert_eq!(scroll.followed.as_deref(), Some("e"));
+        scroll.follow("b", true);
+        assert_eq!(scroll.list.logical_scroll_top().item_ix, 0);
     }
 
     #[test]

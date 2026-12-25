@@ -54,6 +54,8 @@ pub(super) enum WidgetSurface<'a> {
     },
     Row {
         window: &'a Window,
+        /// The dock panel showing the list and its width. `None` is the sidebar.
+        panel: Option<(iris_api::v2::Id, f32)>,
         mount_id: iris_api::v2::Id,
         row_key: &'a str,
         revision: iris_api::v2::WireU64,
@@ -807,9 +809,12 @@ fn resolve_pixel_grid_bounds(
         WidgetSurface::Modal {
             window, modal_w, ..
         } => ((*modal_w - 64.0).clamp(160.0, 320.0), window.scale_factor()),
-        WidgetSurface::Panel { width, window, .. } => {
-            ((width - 24.).clamp(120., 320.), window.scale_factor())
-        }
+        WidgetSurface::Panel { width, window, .. }
+        | WidgetSurface::Row {
+            panel: Some((_, width)),
+            window,
+            ..
+        } => ((width - 24.).clamp(120., 320.), window.scale_factor()),
         WidgetSurface::Sidebar { window, .. } | WidgetSurface::Row { window, .. } => {
             let m = model.read(cx);
             let sb_w = m.effective_sidebar_content_width(f32::from(window.viewport_size().width));
@@ -1089,7 +1094,13 @@ pub(super) fn render_widget_node(
                 move |shell, action, window, cx| origin.activate(shell, action, window, cx),
             )
         }
-        Widget::Collection { id, .. } => super::collection::render(rctx.model, rctx.pid, &id),
+        Widget::Collection { id, follow, .. } => {
+            let panel = match rctx.surface {
+                WidgetSurface::Panel { mount, width, .. } => Some((*mount, *width)),
+                _ => None,
+            };
+            super::collection::render(rctx.model, rctx.pid, panel, &id, follow)
+        }
         area @ Widget::TextArea { .. } => {
             let window = match rctx.surface {
                 WidgetSurface::Sidebar { window, .. }

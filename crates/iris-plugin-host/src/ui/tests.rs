@@ -89,8 +89,22 @@ pub(super) fn build_plugin_zip_with_events(
     wat_src: &str,
     events: &[&str],
 ) -> Vec<u8> {
+    build_plugin_zip_with(
+        id,
+        perms,
+        wat_src,
+        serde_json::json!({"subscribe_events": events}),
+    )
+}
+
+pub(super) fn build_plugin_zip_with(
+    id: &str,
+    perms: &[Capability],
+    wat_src: &str,
+    extra: serde_json::Value,
+) -> Vec<u8> {
     let wasm = wat::parse_str(wat_src).expect("valid WAT");
-    let manifest = serde_json::json!({
+    let mut manifest = serde_json::json!({
         "id": id,
         "name": id,
         "version": "0.1.0",
@@ -99,9 +113,11 @@ pub(super) fn build_plugin_zip_with_events(
         "abi": 2,
         "entry": "plugin.wasm",
         "permissions": perms,
-        "subscribe_events": events,
         "commands": [{"id": "go", "title": "Go"}]
     });
+    for (key, value) in extra.as_object().unwrap() {
+        manifest[key] = value.clone();
+    }
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let opts = zip::write::SimpleFileOptions::default();
     zip.start_file("plugin.json", opts).unwrap();
@@ -238,6 +254,7 @@ fn bounded_poll_enforces_action_limits_rearms_wake_and_drops_stale_generations()
                 digest: pkg.digest,
                 grants: pkg.manifest.permissions.into_iter().collect(),
                 network: pkg.manifest.network,
+                local_files: vec![],
                 subtitle_transfer: None,
                 previous: None,
             },
@@ -335,6 +352,7 @@ fn window_session_registers_and_clears_active_stream_on_open_failure_switch_stop
                 digest: pkg.digest,
                 grants: pkg.manifest.permissions.into_iter().collect(),
                 network: pkg.manifest.network,
+                local_files: vec![],
                 subtitle_transfer: None,
                 previous: None,
             },
@@ -1166,6 +1184,7 @@ fn install_approved(installer: &mut Installer, zip_bytes: &[u8]) {
                 digest: pkg.digest,
                 grants: pkg.manifest.permissions.into_iter().collect(),
                 network: pkg.manifest.network,
+                local_files: vec![],
                 subtitle_transfer: None,
                 previous: None,
             },
@@ -1595,6 +1614,7 @@ fn set_statuses_and_clear_all_overlays_detect_opaque_cover_without_flagging_beni
                     digest: pkg.digest,
                     grants: pkg.manifest.permissions.into_iter().collect(),
                     network: pkg.manifest.network,
+                    local_files: vec![],
                     subtitle_transfer: None,
                     previous: None,
                 },
@@ -2977,6 +2997,7 @@ fn active_theme_with_identity_tracks_generations_and_drops_on_disable_or_uninsta
         .install(
             &zip_bytes,
             Approval {
+                local_files: Vec::new(),
                 digest: pkg.digest,
                 grants: pkg.manifest.permissions.into_iter().collect(),
                 network: pkg.manifest.network,

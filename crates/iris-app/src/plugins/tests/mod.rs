@@ -1969,6 +1969,34 @@ fn annotation_media_changed_detaches_cancelled_read_so_next_media_edit_succeeds(
 }
 
 #[test]
+fn plugins_cannot_read_private_or_external_audio() {
+    use super::queries::readable_audio_track;
+    use iris_core::player::{Track, TrackKind};
+    let mut player = support::FakePlayer::default();
+    player.state.tracks = vec![Track {
+        id: 2,
+        kind: TrackKind::Audio,
+        title: String::new(),
+        lang: String::new(),
+        codec: String::new(),
+        selected: true,
+        external: false,
+        external_path: None,
+        is_text_codec: false,
+    }];
+    let mut settings = iris_core::settings::Settings::default();
+    assert_eq!(readable_audio_track(&player, &settings), Some(2));
+    player.state.tracks[0].external = true;
+    assert_eq!(readable_audio_track(&player, &settings), None);
+    player.state.tracks[0].external = false;
+    player.share_identity = false;
+    assert_eq!(readable_audio_track(&player, &settings), None);
+    player.share_identity = true;
+    settings.privacy_mode = true;
+    assert_eq!(readable_audio_track(&player, &settings), None);
+}
+
+#[test]
 fn wasm_queue_indices_cannot_follow_a_reordered_row() {
     use crate::catalog::CatalogController;
     use crate::model::AppModel;

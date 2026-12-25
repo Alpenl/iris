@@ -339,7 +339,8 @@ impl Reader {
         if style.italic {
             face.style = FontStyle::Italic;
         }
-        let color = if actionable || style.accent {
+        // An action can be muted, such as a timestamp on every line of a transcript.
+        let color = if style.accent || (actionable && !style.muted && !style.quiet) {
             t.accent
         } else if style.muted || kind == BlockKind::Quote {
             t.text_muted
@@ -349,7 +350,7 @@ impl Reader {
         TextRun {
             font: face,
             color: color.into(),
-            underline: (actionable || style.underline).then_some(UnderlineStyle {
+            underline: (actionable && !style.quiet || style.underline).then_some(UnderlineStyle {
                 thickness: px(1.),
                 ..Default::default()
             }),
@@ -451,6 +452,43 @@ impl Row {
         };
         rows.push(std::mem::replace(self, next));
     }
+
+    /// Lays out one line of the source, starting on this empty row.
+    fn flow(&mut self, rows: &mut Vec<Self>, line: Vec<Piece>, full: Pixels, height: Pixels) {
+        let mut breaks = breaks(&atoms(&line), full).into_iter().peekable();
+        for (index, piece) in line.into_iter().enumerate() {
+            let mut start = piece.source.start;
+            if breaks.next_if_eq(&(index, start)).is_some() {
+                self.wrap(rows, start, height);
+            }
+            if piece.image {
+                self.height = self.height.max(piece.height);
+                let x = self.x();
+                self.pieces.push(Piece { x, ..piece });
+                continue;
+            }
+            let mut cursor = piece.line.cursor();
+            loop {
+                let next = breaks.next_if(|(i, _)| *i == index).map(|(_, at)| at);
+                let end = next.unwrap_or(piece.source.end);
+                let line = cursor.take_until(end - piece.source.start);
+                self.pieces.push(Piece {
+                    span: piece.span,
+                    source: start..end,
+                    width: line.width().max(px(0.)),
+                    line,
+                    image: false,
+                    x: self.x(),
+                    height,
+                });
+                if next.is_none() {
+                    break;
+                }
+                self.wrap(rows, end, height);
+                start = end;
+            }
+        }
+    }
 }
 
 struct Layout {
@@ -509,6 +547,7 @@ impl Layout {
                 prefix,
                 kind,
             };
+            let mut line = Vec::new();
             for span in &block.spans {
                 let index = actions.len();
                 actions.push(span.action.clone().map(|a| (span.text.clone(), a)));
@@ -516,17 +555,12 @@ impl Layout {
                 if let Some(img) = &span.image {
                     let w = px(f32::from(img.width) * t.ui_scale).min(width - left);
                     let h = w * (f32::from(img.height) / f32::from(img.width.max(1)));
-                    if row.x() + w > width && !row.pieces.is_empty() {
-                        row.wrap(&mut rows, offset, height);
-                    }
-                    row.height = row.height.max(h);
-                    let fallback = shape(window, &span.text, t.text_sm, run);
-                    row.pieces.push(Piece {
+                    line.push(Piece {
                         span: index,
                         source: offset..offset + span.text.len(),
-                        line: fallback,
+                        line: shape(window, &span.text, t.text_sm, run),
                         image: true,
-                        x: row.x(),
+                        x: px(0.),
                         width: w,
                         height: h,
                     });
@@ -535,6 +569,7 @@ impl Layout {
                 }
                 for (part, text) in span.text.split('\n').enumerate() {
                     if part > 0 {
+                        row.flow(&mut rows, std::mem::take(&mut line), width - left, height);
                         offset += 1;
                         row.wrap(&mut rows, offset, height);
                     }
@@ -542,31 +577,19 @@ impl Layout {
                         continue;
                     }
                     let shaped = shape(window, text, font_size, run.clone());
-                    let mut cursor = shaped.cursor();
-                    let mut start = 0;
-                    for end in wraps(&shaped, width - left, width - row.x()) {
-                        if end != start {
-                            let line = cursor.take_until(end);
-                            let w = line.width().max(px(0.));
-                            let x = row.x();
-                            row.pieces.push(Piece {
-                                span: index,
-                                source: offset + start..offset + end,
-                                line,
-                                image: false,
-                                x,
-                                width: w,
-                                height,
-                            });
-                        }
-                        if end < text.len() {
-                            row.wrap(&mut rows, offset + end, height);
-                        }
-                        start = end;
-                    }
+                    line.push(Piece {
+                        span: index,
+                        source: offset..offset + text.len(),
+                        width: shaped.width(),
+                        line: shaped,
+                        image: false,
+                        x: px(0.),
+                        height,
+                    });
                     offset += text.len();
                 }
             }
+            row.flow(&mut rows, line, width - left, height);
             y = row.y + row.height;
             rows.push(row);
         }
@@ -613,40 +636,92 @@ impl Layout {
     }
 }
 
-// Walk glyph advances and grapheme boundaries together. A boundary of zero
-// moves the first glyph to the next visual line after a preceding span.
-fn wraps(line: &ShapedLine, full: Pixels, first: Pixels) -> Vec<usize> {
+/// One grapheme, or an inline image, and the room it takes.
+struct Atom {
+    /// The piece it belongs to and its byte in the document.
+    at: (usize, usize),
+    /// `None` for an image.
+    ch: Option<char>,
+    width: Pixels,
+}
+
+fn atoms(pieces: &[Piece]) -> Vec<Atom> {
+    let mut atoms = Vec::new();
+    for (index, piece) in pieces.iter().enumerate() {
+        let start = piece.source.start;
+        if piece.image {
+            atoms.push(Atom {
+                at: (index, start),
+                ch: None,
+                width: piece.width,
+            });
+            continue;
+        }
+        let line = &piece.line;
+        let mut glyphs = line.runs.iter().flat_map(|r| &r.glyphs).peekable();
+        let mut left = px(0.);
+        for (i, grapheme) in line.text.grapheme_indices(true) {
+            while glyphs.peek().is_some_and(|g| g.index < i + grapheme.len()) {
+                glyphs.next();
+            }
+            let right = glyphs.peek().map_or(line.width(), |g| g.position.x);
+            atoms.push(Atom {
+                at: (index, start + i),
+                ch: grapheme.chars().next(),
+                width: right - left,
+            });
+            left = right;
+        }
+    }
+    atoms
+}
+
+/// Closing marks, which stay with the text before them.
+const NEVER_FIRST: &str = "、。，．：；！？）］｝〉》」』】〕〗〙〛｡､｣・ー々％…‥—·”’,.:;!?)]}";
+/// Opening marks, which stay with the text after them.
+const NEVER_LAST: &str = "（［｛〈《「『【〔〖〘〚｢“‘([{";
+
+/// Whether a row may end between two neighbours. Latin words break at spaces
+/// and hyphens, Chinese and Japanese text and images at any side that does not
+/// strand a mark.
+fn breakable(before: Option<char>, after: Option<char>) -> bool {
+    if after.is_some_and(char::is_whitespace) {
+        return false;
+    }
+    if before.is_some_and(|c| c.is_whitespace() || c == '-') {
+        return true;
+    }
+    let loose = |c: Option<char>| c.is_none_or(|c| c >= '\u{2e80}');
+    (loose(before) || loose(after))
+        && !after.is_some_and(|c| NEVER_FIRST.contains(c))
+        && !before.is_some_and(|c| NEVER_LAST.contains(c))
+}
+
+/// Where each row after the first starts. A stretch wider than a whole row is
+/// cut wherever the row fills up.
+fn breaks(atoms: &[Atom], full: Pixels) -> Vec<(usize, usize)> {
     let mut result = Vec::new();
     let mut start = 0;
-    let mut x = px(0.);
-    let mut space = first;
+    let mut used = px(0.);
+    // The last place this row may end, and the width used up to there.
     let mut preferred = None;
-    let mut glyphs = line.runs.iter().flat_map(|r| &r.glyphs).peekable();
-    let mut last_x = px(0.);
-    for (i, grapheme) in line.text.grapheme_indices(true) {
-        let end = i + grapheme.len();
-        while glyphs.peek().is_some_and(|g| g.index < end) {
-            glyphs.next();
+    for (i, atom) in atoms.iter().enumerate() {
+        if i > start && breakable(atoms[i - 1].ch, atom.ch) {
+            preferred = Some((i, used));
         }
-        let right = glyphs.peek().map_or(line.width(), |g| g.position.x);
-        if right - x > space && (i > start || space < full) {
-            let (at, advance) = preferred.take().unwrap_or((i, last_x));
-            result.push(at);
-            x = advance;
+        if i > start && used + atom.width > full {
+            let (at, before) = preferred.take().unwrap_or((i, used));
+            result.push(atoms[at].at);
             start = at;
-            space = full;
-            if right - x > full && i > start {
-                result.push(i);
-                x = last_x;
+            used -= before;
+            if i > start && used + atom.width > full {
+                result.push(atom.at);
                 start = i;
+                used = px(0.);
             }
         }
-        if grapheme.trim().is_empty() || grapheme == "-" {
-            preferred = Some((end, right));
-        }
-        last_x = right;
+        used += atom.width;
     }
-    result.push(line.text.len());
     result
 }
 
@@ -696,7 +771,8 @@ impl Layout {
             for piece in &row.pieces {
                 let mut rect = row.rect(piece);
                 rect.origin += origin;
-                let selection = (selected.start < piece.source.end
+                let selection = (!selected.is_empty()
+                    && selected.start < piece.source.end
                     && selected.end > piece.source.start)
                     .then(|| {
                         let x = piece.x(selected.start);
@@ -1296,6 +1372,53 @@ mod tests {
         for offset in 0..=doc.source.len() {
             assert!(doc.boundaries.contains(&doc.nearest(offset)));
         }
+    }
+
+    /// Rows of `|`-separated pieces, ten units a character; `图` is an image.
+    fn rows(source: &str, full: f32) -> Vec<String> {
+        let mut atoms = Vec::new();
+        let mut text = String::new();
+        for (index, piece) in source.split('|').enumerate() {
+            for ch in piece.chars() {
+                atoms.push(Atom {
+                    at: (index, text.len()),
+                    ch: (ch != '图').then_some(ch),
+                    width: px(10.),
+                });
+                text.push(ch);
+            }
+        }
+        let mut start = 0;
+        let mut rows = Vec::new();
+        for (_, at) in breaks(&atoms, px(full)) {
+            rows.push(text[start..at].to_owned());
+            start = at;
+        }
+        rows.push(text[start..].to_owned());
+        rows
+    }
+
+    #[test]
+    fn rows_do_not_strand_punctuation() {
+        assert_eq!(rows("一二三四，五六", 40.), ["一二三", "四，五六"]);
+        assert_eq!(rows("一二三四。”五", 50.), ["一二三", "四。”五"]);
+        assert_eq!(rows("一二三（四五）", 40.), ["一二三", "（四五）"]);
+        // The mark may sit in the next span, or follow an image.
+        assert_eq!(rows("一二|三四|。五", 40.), ["一二三", "四。五"]);
+        assert_eq!(rows("一二三图，四", 40.), ["一二三", "图，四"]);
+        // A mark that fits stays where it is.
+        assert_eq!(rows("一二三，四", 40.), ["一二三，", "四"]);
+    }
+
+    #[test]
+    fn rows_keep_words_whole_and_fill_up_next_to_chinese() {
+        assert_eq!(rows("ab cd ef", 50.), ["ab ", "cd ef"]);
+        assert_eq!(rows("ab cd|ef", 60.), ["ab ", "cdef"]);
+        assert_eq!(rows("ab 一二三四", 50.), ["ab 一二", "三四"]);
+        assert_eq!(rows("一二abc", 40.), ["一二", "abc"]);
+        assert_eq!(rows("abcdefg", 30.), ["abc", "def", "g"]);
+        assert_eq!(rows("一。。。。", 30.), ["一。。", "。。"]);
+        assert_eq!(rows("", 30.), [""]);
     }
 
     #[test]

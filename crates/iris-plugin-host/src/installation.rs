@@ -118,6 +118,8 @@ pub struct PreviousGoodRecord {
     pub(crate) object: String,
     pub grants: BTreeSet<Capability>,
     pub network: NetworkDeclaration,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle_transfer: Option<SubtitleTransferSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,6 +135,8 @@ pub struct Installed {
     pub(crate) object: String,
     pub grants: BTreeSet<Capability>,
     pub network: NetworkDeclaration,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle_transfer: Option<SubtitleTransferSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,6 +162,7 @@ impl Installed {
             && self.object == other.object
             && self.grants == other.grants
             && self.network == other.network
+            && self.local_files == other.local_files
             && self.subtitle_transfer == other.subtitle_transfer
     }
 
@@ -173,6 +178,7 @@ impl Installed {
 pub(super) struct UpgradeEscalation {
     pub new_permissions: Vec<Capability>,
     pub network_changed: bool,
+    pub local_files_changed: bool,
     pub subtitle_transfer_changed: bool,
     pub prior_manifest_unavailable: bool,
 }
@@ -182,6 +188,7 @@ impl UpgradeEscalation {
         self.prior_manifest_unavailable
             || !self.new_permissions.is_empty()
             || self.network_changed
+            || self.local_files_changed
             || self.subtitle_transfer_changed
     }
 }
@@ -228,6 +235,7 @@ pub(crate) struct Approval {
     pub digest: [u8; 32],
     pub grants: BTreeSet<Capability>,
     pub network: NetworkDeclaration,
+    pub local_files: Vec<String>,
     pub subtitle_transfer: Option<SubtitleTransferSpec>,
     pub previous: Option<(String, [u8; 32])>,
 }
@@ -581,6 +589,7 @@ impl Installer {
                         object: prior.object.clone(),
                         grants: prior.grants.clone(),
                         network: prior.network.clone(),
+                        local_files: prior.local_files.clone(),
                         subtitle_transfer: prior.subtitle_transfer.clone(),
                         github: prior.github.clone(),
                     }))
@@ -606,6 +615,7 @@ impl Installer {
             object,
             grants: approval.grants,
             network: approval.network,
+            local_files: approval.local_files,
             subtitle_transfer: approval.subtitle_transfer,
             github: github.map(Box::new),
             commit_state,
@@ -851,6 +861,13 @@ impl Installer {
         {
             return Ok(None);
         }
+        if prev
+            .local_files
+            .iter()
+            .any(|path| !current.local_files.contains(path))
+        {
+            return Ok(None);
+        }
         if (safe_grants.contains(&Capability::SubtitleTranslate)
             || prev.subtitle_transfer.is_some())
             && !crate::url_resolver::subtitle_transfer_is_subset(
@@ -864,6 +881,7 @@ impl Installer {
             &prev_pkg.manifest,
             &safe_grants,
             &prev.network,
+            &prev.local_files,
             &prev.subtitle_transfer,
         )
         .is_err()
@@ -887,6 +905,7 @@ impl Installer {
             object: prev.object.clone(),
             grants: safe_grants,
             network: prev.network.clone(),
+            local_files: prev.local_files.clone(),
             subtitle_transfer: prev.subtitle_transfer.clone(),
             github,
             commit_state: UpdateCommitState::Confirmed,
@@ -1061,6 +1080,7 @@ impl Installer {
                 digest: current.digest,
                 grants: current.grants,
                 network: current.network,
+                local_files: current.local_files,
                 subtitle_transfer: current.subtitle_transfer,
                 previous: None,
             },
@@ -1081,6 +1101,7 @@ impl Installer {
             manifest,
             &record.grants,
             &record.network,
+            &record.local_files,
             &record.subtitle_transfer,
         )?;
         let path = self.root.join("objects").join(&record.object);
@@ -1247,7 +1268,7 @@ impl Installer {
 
     /// Evaluates whether upgrading `prior` to `next` requires interactive user
     /// review (permission expansion beyond already-declared/granted capabilities,
-    /// static network/subtitle-transfer rule changes, or unreadable prior manifest).
+    /// static network/local-file/subtitle-transfer rule changes, or unreadable prior manifest).
     pub(super) fn evaluate_upgrade_escalation(
         prior: &Installed,
         prior_manifest: Option<&Manifest>,
@@ -1271,13 +1292,14 @@ impl Installer {
         Ok(UpgradeEscalation {
             new_permissions,
             network_changed,
+            local_files_changed: prior.local_files != next.local_files,
             subtitle_transfer_changed,
             prior_manifest_unavailable: prior_manifest.is_none(),
         })
     }
 
     /// Compiles and commits an in-place upgrade that did not escalate capabilities
-    /// or static network/subtitle-transfer declarations, intersecting `prior.grants`
+    /// or static network/local-file/subtitle-transfer declarations, intersecting `prior.grants`
     /// with the new manifest's permissions and pinning `expected` to `prior`.
     pub(super) fn commit_in_place_upgrade(
         &self,
@@ -1303,6 +1325,7 @@ impl Installer {
             .collect();
         let digest = package.digest;
         let network = prior.network.clone();
+        let local_files = prior.local_files.clone();
         let subtitle_transfer = prior.subtitle_transfer.clone();
         let prev_pin = Some((prior.installation_id.clone(), prior.digest));
         self.install_package(
@@ -1314,6 +1337,7 @@ impl Installer {
                     digest,
                     grants,
                     network,
+                    local_files,
                     subtitle_transfer,
                     previous: prev_pin,
                 },
@@ -1331,6 +1355,7 @@ fn validate_approval(manifest: &Manifest, approval: &Approval) -> Result<(), Err
         manifest,
         &approval.grants,
         &approval.network,
+        &approval.local_files,
         &approval.subtitle_transfer,
     )
 }
@@ -1339,6 +1364,7 @@ fn validate_approval_parts(
     manifest: &Manifest,
     grants: &BTreeSet<Capability>,
     network: &NetworkDeclaration,
+    local_files: &[String],
     subtitle_transfer: &Option<SubtitleTransferSpec>,
 ) -> Result<(), ErrorCode> {
     let expected_transfer = crate::url_resolver::canonicalize_optional_subtitle_transfer(
@@ -1346,6 +1372,7 @@ fn validate_approval_parts(
     )?;
     if grants.iter().any(|cap| !manifest.permissions.contains(cap))
         || *network != manifest.network
+        || local_files != manifest.local_files
         || *subtitle_transfer != expected_transfer
         || (grants.contains(&Capability::SubtitleTranslate) && subtitle_transfer.is_none())
     {
