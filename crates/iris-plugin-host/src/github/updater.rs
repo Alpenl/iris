@@ -9,7 +9,7 @@ use iris_api::v2::ErrorCode;
 use iris_base::rt::{CancelToken, ThreadRole, spawn_thread};
 
 use super::registry::{DEFAULT_PLUGIN_REGISTRY_URL, PluginRegistry, fetch_plugin_registry};
-use super::remote::{download_verified_plugin_bytes, resolve_github_plugin_release};
+use super::remote::{download_verified_bytes, resolve_github_plugin_release};
 use super::spec::{
     GithubPluginSpec, GithubPluginTarget, GithubSourceRecord, is_strictly_newer_version,
 };
@@ -615,7 +615,7 @@ fn execute_review_fetch(
         .archive_sha256
         .as_deref()
         .ok_or_else(|| "Plugin package is missing a SHA-256 digest".to_owned())?;
-    let bytes = download_verified_plugin_bytes(
+    let bytes = download_verified_bytes(
         download_url,
         expected_sha256,
         config.allow_loopback_http,
@@ -637,7 +637,7 @@ fn execute_install_fetch(
         config.allow_loopback_http,
         cancel,
     )?;
-    let bytes = download_verified_plugin_bytes(
+    let bytes = download_verified_bytes(
         &resolved.download_url,
         &resolved.sha256,
         config.allow_loopback_http,
@@ -714,7 +714,7 @@ fn execute_single_update_check(
         return Ok(None);
     }
 
-    let bytes = download_verified_plugin_bytes(
+    let bytes = download_verified_bytes(
         &resolved.download_url,
         &resolved.sha256,
         config.allow_loopback_http,

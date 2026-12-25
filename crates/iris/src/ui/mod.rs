@@ -35,6 +35,7 @@ mod info;
 mod kit;
 mod native_photo;
 mod nav;
+mod page;
 mod palette;
 mod photo_controls;
 mod photo_gallery;
@@ -1823,28 +1824,21 @@ impl Render for IrisWindow {
         }
 
         let t = ThemeTokens::of(cx);
-        let (updated_title, needs_focus_reconcile, needs_viewport_unhide, needs_exclusive_pull) = {
+        self.model.update(cx, |m, _| m.sync_page_surface());
+        let (updated_title, needs_focus_reconcile, needs_exclusive_pull) = {
             let m = self.model.read(cx);
             let has_trusted_modal = m.has_trusted_modal();
             let reconcile = m.chrome.pending_focus_reconcile
                 || (!has_trusted_modal && m.plugins().modal().focus_pending())
                 || (has_trusted_modal && m.text_inputs.is_any_focused(window))
                 || m.overlays.focus.active() != m.has_blocking_overlay();
-            let unhide =
-                m.app.active_custom_workbench().is_none() && m.active().is_hidden_for_workbench();
             let exclusive_pull = m.needs_exclusive_sidebar_pull();
             (
                 m.window_title_if_changed(&self.last_window_title),
                 reconcile,
-                unhide,
                 exclusive_pull,
             )
         };
-        if needs_viewport_unhide {
-            self.model.update(cx, |this, _| {
-                this.active_mut().set_hidden_for_workbench(false);
-            });
-        }
         if needs_exclusive_pull {
             self.model.update(cx, |this, cx| {
                 this.sync_exclusive_sidebar_location(cx);
@@ -2106,29 +2100,41 @@ impl Render for IrisWindow {
                         )
                         .into_any_element()
                     });
-                    let frames = panels::frames(&self.model, window, cx);
-                    let player = div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .h_full()
-                        .flex()
-                        .flex_col()
-                        .children(frames.top)
-                        .child(viewport::render_viewport(&self.model, window, cx))
-                        .children(frames.bottom)
-                        .children(docked_dock)
-                        .into_any_element();
-                    let player = div()
-                        .relative()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .overflow_hidden()
-                        .children(frames.left)
-                        .child(player)
-                        .children(frames.right)
-                        .children(frames.floating);
-                    player.min_h(px(0.)).into_any_element()
+                    if let Some(page) = page::render(&self.model, window, cx) {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .child(page)
+                            .children(docked_dock)
+                            .into_any_element()
+                    } else {
+                        let frames = panels::frames(&self.model, window, cx);
+                        let player = div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .children(frames.top)
+                            .child(viewport::render_viewport(&self.model, window, cx))
+                            .children(frames.bottom)
+                            .children(docked_dock)
+                            .into_any_element();
+                        let player = div()
+                            .relative()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .overflow_hidden()
+                            .children(frames.left)
+                            .child(player)
+                            .children(frames.right)
+                            .children(frames.floating);
+                        player.min_h(px(0.)).into_any_element()
+                    }
                 }
             })
             // The same titlebar overlays media without resizing its surface.

@@ -848,8 +848,7 @@ fn viewport_context_entries(
         false,
         ContextAction::OpenCommandPalette,
     ));
-    let sidebar_open = m.sidebar_is_visible();
-    let sidebar_icon = if m.settings().directory_side == Side::Left {
+    let sidebar_icon = if m.page_open() || m.settings().directory_side == Side::Left {
         Icon::PanelLeft
     } else {
         Icon::PanelRight
@@ -857,11 +856,7 @@ fn viewport_context_entries(
     out.push(ContextEntry::item(
         "cm-vp-sidebar",
         Some(sidebar_icon),
-        if sidebar_open {
-            loc.pick("收起侧栏", "Hide Sidebar")
-        } else {
-            loc.pick("展开侧栏", "Show Sidebar")
-        },
+        m.sidebar_toggle().1,
         m.key_hint("toggle_directory"),
         false,
         ContextAction::ToggleDirectory,

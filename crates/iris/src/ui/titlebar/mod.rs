@@ -61,7 +61,7 @@ pub(super) fn render_titlebar(
 
     let normal_width = win_w / t.ui_scale.max(1.);
     let breadcrumb = render_title_breadcrumb(m, normal_width, t, cx);
-    let show_version = breadcrumb.is_none() && normal_width >= 640.;
+    let show_version = breadcrumb.is_none() && !m.page_names_media() && normal_width >= 640.;
     let hide_dividers = m.hide_shell_dividers();
     let compact = normal_width < 680.;
     let mac = platform::IS_MACOS;
@@ -240,6 +240,9 @@ fn render_title_breadcrumb(
     t: ThemeTokens,
     cx: &App,
 ) -> Option<AnyElement> {
+    if m.page_names_media() {
+        return None;
+    }
     let session = m.playback_view();
     let file = session
         .current()

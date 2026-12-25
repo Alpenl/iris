@@ -24,7 +24,7 @@ def local_recognizer():
     return recognize
 
 
-def handler(recognize):
+def handler(recognize, *, language=None):
     class Speech(BaseHTTPRequestHandler):
         timeout = 10
 
@@ -33,7 +33,7 @@ def handler(recognize):
 
         def do_POST(self):
             if (self.path != "/v1/audio/transcriptions"
-                    or self.headers.get("Host") != "127.0.0.1:8178"
+                    or self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}"
                     or "Origin" in self.headers or "Transfer-Encoding" in self.headers):
                 return self.send_error(403)
             try:
@@ -44,11 +44,13 @@ def handler(recognize):
                 parts = BytesParser(policy=policy.default).parsebytes(mime + self.rfile.read(size))
                 fields = {part.get_param("name", header="Content-Disposition"): part.get_payload(decode=True)
                           for part in parts.iter_parts()}
+                if fields.pop("language", None) != language:
+                    return self.send_error(400)
                 if set(fields) != {"model", "file"} or fields["model"] != b"pocketsphinx-en-us":
                     return self.send_error(400)
                 with wave.open(io.BytesIO(fields["file"])) as wav:
                     if ((wav.getnchannels(), wav.getframerate(), wav.getsampwidth()) != (1, 16000, 2)
-                            or not 0 < wav.getnframes() <= 128000):
+                            or not 0 < wav.getnframes() <= 240000):
                         return self.send_error(400)
                     pcm = wav.readframes(wav.getnframes())
                     if len(pcm) != wav.getnframes() * 2:

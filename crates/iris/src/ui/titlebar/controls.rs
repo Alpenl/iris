@@ -121,8 +121,22 @@ fn title_button(
     t: ThemeTokens,
     tooltip: impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static,
 ) -> Button {
-    // Invalidate the visible tooltip when a modal replaces the action hint.
-    let disabled = m.has_active_modal();
+    title_button_unless(None, id, glyph, active, m, t, tooltip)
+}
+
+/// A title button that stays in place but does nothing while `unavailable` says why.
+fn title_button_unless(
+    unavailable: Option<&'static str>,
+    id: &'static str,
+    glyph: Icon,
+    active: bool,
+    m: &WindowShell,
+    t: ThemeTokens,
+    tooltip: impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static,
+) -> Button {
+    let modal = m.has_active_modal();
+    // Invalidate the visible tooltip when a reason replaces the action hint.
+    let disabled = modal || unavailable.is_some();
     let id = (id, usize::from(disabled));
     let button = if platform::IS_MACOS {
         Button::icon(id, glyph, t)
@@ -135,8 +149,10 @@ fn title_button(
         .stop_mouse_down(MouseButton::Right)
         .disabled_with_tip(
             disabled,
-            m.ui_locale()
-                .pick("请先关闭当前对话框", "Close the current dialog first"),
+            unavailable.filter(|_| !modal).unwrap_or_else(|| {
+                m.ui_locale()
+                    .pick("请先关闭当前对话框", "Close the current dialog first")
+            }),
             tooltip,
         )
 }
@@ -167,19 +183,23 @@ pub(super) fn render_sidebar_button(
     m: &WindowShell,
     t: ThemeTokens,
 ) -> impl IntoElement {
-    let loc = m.ui_locale();
-    let open = m.sidebar_is_visible();
-    let glyph = if m.settings().directory_side == Side::Left {
+    // An expanded panel puts the media in a left column, and this button folds it.
+    let page = m.page_open();
+    let (open, label) = m.sidebar_toggle();
+    let glyph = if page || m.settings().directory_side == Side::Left {
         Icon::PanelLeft
     } else {
         Icon::PanelRight
     };
-    let (id, label) = if open {
-        ("tb-dir-hide", loc.pick("收起侧栏", "Hide Sidebar"))
-    } else {
-        ("tb-dir-show", loc.pick("展开侧栏", "Show Sidebar"))
-    };
-    let btn = title_button(id, glyph, open, m, t, m.act_tip(label, "toggle_directory")).on_click(
+    let id = if open { "tb-dir-hide" } else { "tb-dir-show" };
+    let unavailable = (page && m.page_column_open().is_none()).then(|| {
+        m.ui_locale().pick(
+            "打开视频或音频后才有左栏",
+            "The left column appears once media is open",
+        )
+    });
+    let tooltip = m.act_tip(label, "toggle_directory");
+    let btn = title_button_unless(unavailable, id, glyph, open, m, t, tooltip).on_click(
         model_listener(model, |this, _, w, cx| {
             this.toggle_directory_with_kb(false, w, cx);
         }),

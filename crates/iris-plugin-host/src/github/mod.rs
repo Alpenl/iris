@@ -2,7 +2,7 @@
 //! resolution (`SHA256SUMS` CDN + REST API fallback), and background update checks.
 
 mod registry;
-mod remote;
+pub(crate) mod remote;
 mod spec;
 mod updater;
 

@@ -104,6 +104,8 @@ crates/
 
 `PlayerMachine` 在入口丢弃带有过期 `playlist_entry_id` 的事件。打开本地照片时，`FILE_LOADED` 可以早于首帧解码。此时同步查询轨道、尺寸和信息面板统计会让界面等候 mpv。状态机等到当前条目的第一次 `PLAYBACK_RESTART` 才交付 `SessionEvent::Loaded`，并忽略此前的输出重配通知。同尺寸切换也会各自就绪，后续重配照常生效。视频、音频和远程媒体沿用 `FILE_LOADED`。
 
+主字幕是否画进画面只由 `sub_visibility_op` 决定。`subs_visible` 保存用户的选择，`withhold_subtitles` 表示宿主正在画面外显示字幕文字。后者期间忽略 mpv 回报的可见性，避免把宿主的隐藏当成用户关闭字幕。
+
 ```mermaid
 stateDiagram-v2
     [*] --> Idle
