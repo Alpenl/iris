@@ -115,6 +115,7 @@ pub struct DerivedWorkbenchScope {
     pub slot_accepts: BTreeSet<String>,
     pub has_viewport: bool,
     pub has_content_panel: bool,
+    pub uses_workbench_ext: bool,
     pub node_count: usize,
 }
 
@@ -571,9 +572,13 @@ impl<'a> Validator<'a> {
             ViewNode::Flow {
                 id,
                 direction: _,
+                layout_direction,
+                align,
                 compact_below,
                 gap,
                 padding,
+                padding_start,
+                padding_end,
                 background,
                 children,
             } => {
@@ -585,6 +590,13 @@ impl<'a> Validator<'a> {
                     );
                 }
                 self.check_opt_id(path, id.as_deref());
+                if layout_direction.is_some()
+                    || align.is_some()
+                    || padding_start.is_some()
+                    || padding_end.is_some()
+                {
+                    self.scope.uses_workbench_ext = true;
+                }
                 if let Some(cb) = compact_below
                     && !valid_pos_finite(*cb, MAX_CANVAS_EXTENT)
                 {
@@ -606,6 +618,24 @@ impl<'a> Validator<'a> {
                         path,
                         "invalid_geometry",
                         "flow padding must be finite and >= 0",
+                    );
+                }
+                if let Some(ps) = padding_start
+                    && !valid_non_neg_finite(*ps, 512.0)
+                {
+                    self.err(
+                        path,
+                        "invalid_geometry",
+                        "flow padding_start must be finite and >= 0",
+                    );
+                }
+                if let Some(pe) = padding_end
+                    && !valid_non_neg_finite(*pe, 512.0)
+                {
+                    self.err(
+                        path,
+                        "invalid_geometry",
+                        "flow padding_end must be finite and >= 0",
                     );
                 }
                 self.check_opt_color(path, "background", background.as_ref());

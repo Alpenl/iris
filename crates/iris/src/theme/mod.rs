@@ -5,6 +5,7 @@
 //! separators, and text in four calibrated grey tiers.
 
 mod contrast;
+mod fonts;
 
 use gpui::{App, Global, Pixels, Rgba, SharedString, px, rgba};
 use iris_api::{ThemeMode, UiThemeSpec};
@@ -12,6 +13,7 @@ use iris_core::locale::UiLocale;
 use iris_core::settings::UiSize;
 
 use self::contrast::guard_plugin_palette;
+pub(crate) use self::fonts::{register_scoped_font, resolve_window_fonts, resolve_workbench_fonts};
 
 /// GPUI `Global` carrying the active resolved [`UiLocale`] for instant bilingual rendering.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -295,6 +297,13 @@ impl Default for ThemeFonts {
 }
 
 impl ThemeFonts {
+    /// Unconditional built-in Iris fonts (`Space Grotesk` / `IBM Plex Mono`).
+    /// Used by host-trusted security & consent modals so plugin fonts can never
+    /// disguise or spoof security boundaries.
+    pub(crate) fn builtin() -> Self {
+        Self::default()
+    }
+
     pub(crate) fn of(cx: &App) -> Self {
         cx.try_global::<Self>().cloned().unwrap_or_default()
     }
@@ -304,32 +313,17 @@ impl ThemeFonts {
         user_mono: &str,
         plugin_override: Option<&UiThemeSpec>,
     ) -> Self {
-        let ui = [
-            Some(user_ui.trim()).filter(|s| !s.is_empty()),
-            plugin_override
-                .and_then(|s| s.ui_font.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-        ]
-        .into_iter()
-        .flatten()
-        .next()
-        .unwrap_or(FONT_UI);
-        let mono = [
-            Some(user_mono.trim()).filter(|s| !s.is_empty()),
-            plugin_override
-                .and_then(|s| s.mono_font.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-        ]
-        .into_iter()
-        .flatten()
-        .next()
-        .unwrap_or(FONT_MONO);
-        Self {
-            ui: SharedString::from(ui.to_string()),
-            mono: SharedString::from(mono.to_string()),
-        }
+        resolve_window_fonts(user_ui, user_mono, plugin_override, None, None)
+    }
+
+    pub(crate) fn resolve_with_scoped(
+        user_ui: &str,
+        user_mono: &str,
+        plugin_override: Option<&UiThemeSpec>,
+        scoped_ui: Option<SharedString>,
+        scoped_mono: Option<SharedString>,
+    ) -> Self {
+        resolve_window_fonts(user_ui, user_mono, plugin_override, scoped_ui, scoped_mono)
     }
 }
 

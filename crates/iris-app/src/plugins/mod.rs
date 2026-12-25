@@ -64,9 +64,10 @@ pub use enhance::{PendingHostAnnotation, can_seek_skip_range};
 pub use github::{PLUGIN_AUTO_CHECK_INTERVAL, PluginGithubCardState, PluginGithubMirror};
 pub use iris_api::SourceErrorKind;
 pub use iris_plugin_host::{
-    DEFAULT_PLUGIN_REGISTRY_URL, DiagnosticSource, MAX_DIAGNOSTIC_LOGS_PER_PLUGIN,
-    MAX_DIAGNOSTIC_PLUGINS, PluginDiagnosticsSnapshot, PluginLogEntry, PluginRegistry, QuotaItem,
-    RegistryEntry, RegistryKind, RuntimeReason, RuntimeState, SafeModePluginRecord, SourceError,
+    ActivePluginTheme, DEFAULT_PLUGIN_REGISTRY_URL, DiagnosticSource,
+    MAX_DIAGNOSTIC_LOGS_PER_PLUGIN, MAX_DIAGNOSTIC_PLUGINS, PluginDiagnosticsSnapshot,
+    PluginLogEntry, PluginRegistry, QuotaItem, RegistryEntry, RegistryKind, RuntimeReason,
+    RuntimeState, SafeModePluginRecord, SourceError,
 };
 pub use lifecycle::{
     MAX_PENDING_INTENTS, PENDING_INTENT_TTL, PendingIntentKind, ScopedPendingIntent,
@@ -144,6 +145,7 @@ pub(super) struct QueueEventDigest {
 pub(crate) struct ActiveThemeSummary {
     pub mode: Option<iris_api::ThemeMode>,
     pub shell: Option<iris_api::UiShellSpec>,
+    pub direction: Option<iris_api::LayoutDirection>,
 }
 
 struct OpenWindowConfig<'a> {
@@ -511,6 +513,7 @@ impl PluginController {
                 ActiveThemeSummary {
                     mode: t.mode,
                     shell: t.shell.clone(),
+                    direction: t.direction,
                 },
             ))
         });

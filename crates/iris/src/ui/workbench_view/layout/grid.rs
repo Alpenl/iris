@@ -383,12 +383,15 @@ pub(super) fn render_grid(
                     .into_any_element(),
             );
         }
+        let dir = ctx.rctx.layout_direction;
+        let cells = super::super::bidi::mirror_horizontal_items(dir, cells);
         row_elements.push(
             div()
                 .w_full()
                 .flex_none()
                 .flex()
                 .flex_row()
+                .when(dir.is_rtl(), |r| r.justify_end())
                 .gap(px(safe_gap))
                 .children(cells)
                 .into_any_element(),

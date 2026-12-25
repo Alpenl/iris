@@ -9,11 +9,23 @@
 | Iris v0.0.54–v0.0.59（宿主 API `0.1.1`） | `0.0.3`、`0.1.0` 和 `0.1.1` |
 | Iris v0.0.60（宿主 API `0.1.2`） | `0.0.3`、`0.1.0`、`0.1.1` 和 `0.1.2` |
 | Iris v0.0.61（宿主 API `0.1.4`） | `0.0.3` 和 `0.1.0` 至 `0.1.4` |
+| 当前主干（宿主 API `0.1.5`） | `0.0.3` 和 `0.1.0` 至 `0.1.5` |
 | 宿主 API `0.1.p` | `0.0.3` 和 `0.1.0` 至 `0.1.p` |
 | 后续 `0.y.p`（y ≥ 2） | 同一 y 下不高于 p 的补丁版本 |
 | 正式版 `x.y.p`（x ≥ 1） | 同一主版本下不高于宿主的版本 |
 
 `0.0.3` 是冻结的首份契约。它与 `0.1.0` 使用同一份严格解码器、协议 2、ABI 2 和权限模型。没有将 `0.0.1`、`0.0.2` 或未发布的 `0.0.4` 映射为当前协议。新插件若声明 `0.1.0`，Iris v0.0.43 会拒绝。仍支持 v0.0.43 的项目使用已发布的 `iris-plugin-sdk = "=0.0.3"` 和清单 `"api_version": "0.0.3"`。
+
+## Rust 包 `0.5.0` 与清单接口 `0.1.5`
+
+协议与 ABI 保持 2。已安装的 `0.0.3` 至 `0.1.4` 旧包无需重编即可继续在宿主 `0.1.5` 上运行。需要隔离自定义字体或显式 RTL 布局能力的插件将清单最低接口设为 `0.1.5`，Rust 侧同步升级 `iris-api` 与 `iris-plugin-sdk` 至 `0.5.0`：
+
+| 能力 | 最低清单接口 |
+| --- | --- |
+| 隔离自定义字体（`theme.fonts` / `workbench.fonts`，包内 `assets/*.ttf` / `.otf`，经 SFNT 校验与确定性 `name` 表重写为 `irf-{u|m}-{22hex}` 并严格按窗口隔离） | `0.1.5` |
+| 显式结构化 RTL 双向布局镜像（`theme.direction`、`workbench.direction`、`ViewNode::Flow.{layout_direction, align, padding_start, padding_end}`，保留 `is_bidi_control` 严格拒收红线） | `0.1.5` |
+
+升级到 Rust 包 `0.5.0` 时，检查直接构造 `UiThemeSpec`（新增 `fonts`、`direction`）、`WorkbenchSpec`（新增 `fonts`、`direction`）和 `ViewNode::Flow`（新增 `layout_direction`、`align`、`padding_start`、`padding_end`）的代码与单测。
 
 ## Rust 包 `0.4.0` 与清单接口 `0.1.4`
 

@@ -28,6 +28,8 @@ mod control_preview;
 mod controls;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 mod debug_cmd;
+#[cfg(feature = "devtools")]
+mod devtools_mock;
 mod dialogs;
 mod events;
 mod focus;
@@ -175,7 +177,11 @@ pub(in crate::ui) struct WindowShell {
     render_probe: Option<std::rc::Rc<std::cell::RefCell<debug_cmd::RenderProbe>>>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     control_preview: Option<Box<control_preview::Preview>>,
+    #[cfg(feature = "devtools")]
+    pub(in crate::ui) mock_scenario: devtools_mock::MockScenarioState,
     pub(in crate::ui) app: AppModel,
+    pub(in crate::ui) window_theme_fonts: ThemeFonts,
+    pub(in crate::ui) window_workbench_fonts: Option<ThemeFonts>,
     window_handle: AnyWindowHandle,
     settings_window: Option<AnyWindowHandle>,
     focus: FocusHandle,
@@ -868,7 +874,11 @@ impl WindowShell {
             render_probe: None,
             #[cfg(any(debug_assertions, feature = "devtools"))]
             control_preview: None,
+            #[cfg(feature = "devtools")]
+            mock_scenario: devtools_mock::MockScenarioState::default(),
             app,
+            window_theme_fonts: ThemeFonts::builtin(),
+            window_workbench_fonts: None,
             window_handle,
             settings_window: None,
             focus,
@@ -1032,12 +1042,77 @@ impl WindowShell {
         }
     }
 
+    /// Returns this window's resolved UI and monospace font families (including any
+    /// per-window isolated scoped plugin theme font, never leaking to sibling windows).
+    pub(in crate::ui) fn window_theme_fonts(&self) -> ThemeFonts {
+        self.window_theme_fonts.clone()
+    }
+
+    /// Returns the effective fonts for this window's active custom workbench (layering
+    /// workbench-scoped bundled fonts over the window's theme fonts).
+    pub(in crate::ui) fn effective_workbench_fonts(&self) -> ThemeFonts {
+        self.window_workbench_fonts
+            .clone()
+            .unwrap_or_else(|| self.window_theme_fonts.clone())
+    }
+
+    /// Registers any bundled SFNT fonts declared by this window's active custom workbench
+    /// under unique `(plugin_id, content_digest, workbench_instance_id, slot)` family names.
+    pub(in crate::ui) fn sync_custom_workbench_fonts(&mut self, cx: &mut Context<Self>) {
+        self.window_workbench_fonts = None;
+        let Some((plugin_id, content_digest, instance_id, font_assets)) = self
+            .app
+            .active_custom_workbench()
+            .filter(|wb| !wb.bundle.font_assets.is_empty())
+            .map(|wb| {
+                (
+                    wb.plugin_id.clone(),
+                    wb.content_digest,
+                    wb.workbench_instance_id.0,
+                    wb.bundle.font_assets.clone(),
+                )
+            })
+        else {
+            return;
+        };
+        let mut scoped_ui = None;
+        let mut scoped_mono = None;
+        for (slot, bytes) in &font_assets {
+            if let Some(family) = crate::theme::register_scoped_font(
+                cx,
+                &plugin_id,
+                content_digest,
+                instance_id,
+                slot,
+                bytes,
+            ) {
+                match slot.as_str() {
+                    "ui" => scoped_ui = Some(family),
+                    "mono" => scoped_mono = Some(family),
+                    _ => {}
+                }
+            }
+        }
+        if scoped_ui.is_some() || scoped_mono.is_some() {
+            let user_ui = self.settings().ui_font.clone();
+            let user_mono = self.settings().mono_font.clone();
+            self.window_workbench_fonts = Some(crate::theme::resolve_workbench_fonts(
+                &self.window_theme_fonts,
+                &user_ui,
+                &user_mono,
+                scoped_ui,
+                scoped_mono,
+            ));
+        }
+    }
+
     /// Rebuilds this window's versioned content-addressed [`crate::assets::ScopedAssetLease`]
     /// for the active custom workbench (`plugin-assets/{scope}/{digest}/{path}`).
     /// Dropping any previous lease immediately invalidates old URIs so stale/uninstalled assets
     /// can never be served.
-    pub(in crate::ui) fn sync_custom_workbench_assets(&mut self) {
+    pub(in crate::ui) fn sync_custom_workbench_assets(&mut self, cx: &mut Context<Self>) {
         self.workbench_assets = None;
+        self.window_workbench_fonts = None;
         let Some(wb) = self.app.active_custom_workbench() else {
             self.workbench_ui.reset_on_exit();
             return;
@@ -1090,6 +1165,7 @@ impl WindowShell {
             }
         }
         self.workbench_assets = Some(lease);
+        self.sync_custom_workbench_fonts(cx);
     }
 
     fn execute_launch_action(
@@ -1981,7 +2057,7 @@ impl Render for IrisWindow {
             .size_full()
             .flex()
             .flex_col()
-            .font_family(ThemeFonts::of(cx).ui)
+            .font_family(m.window_theme_fonts().ui)
             .text_color(t.text);
 
         let resizing = m.panels.resize_cursor();
@@ -2182,6 +2258,16 @@ impl Render for IrisWindow {
             .children(dialogs::render_builtin_dialog(&self.model, window, cx))
             .children(plugin_ui::render_plugin_modal(&self.model, window, cx))
             .children(panels::documents::confirmation(&self.model, cx))
+            .children({
+                #[cfg(feature = "devtools")]
+                {
+                    devtools_mock::render_devtools_mock_panel(&self.model, window, cx)
+                }
+                #[cfg(not(feature = "devtools"))]
+                {
+                    None::<gpui::AnyElement>
+                }
+            })
             // Mount ONLY the single highest active trusted security prompt so a lower
             // trusted modal never paints over or competes with a higher-priority consent.
             .children(match top_overlay {

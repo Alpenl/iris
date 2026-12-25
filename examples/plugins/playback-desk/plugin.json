@@ -2,7 +2,7 @@
   "id": "example.playback-desk",
   "name": "声页",
   "version": "0.1.0",
-  "api_version": "0.1.4",
+  "api_version": "0.1.5",
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",

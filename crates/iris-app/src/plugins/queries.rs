@@ -321,6 +321,13 @@ impl PluginController {
         self.window.active_theme()
     }
 
+    pub fn active_theme_with_identity(&self) -> Option<iris_plugin_host::ActivePluginTheme> {
+        if self.safe_mode {
+            return None;
+        }
+        self.window.active_theme_with_identity()
+    }
+
     pub fn select_theme(&mut self, theme_id: &str) -> Result<Option<UiThemeSpec>, ErrorCode> {
         let desired = theme_id.strip_prefix("plugin:").map(str::to_owned);
         if self.safe_mode {

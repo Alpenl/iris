@@ -334,6 +334,23 @@ impl Slots {
                 }
             }
             HostCommand::SetTheme { theme } => {
+                if let Some(spec) = theme.as_deref() {
+                    let ext_used = !spec.fonts.is_empty() || spec.direction.is_some();
+                    if ext_used && !self.binding.manifest.supports_workbench_ext() {
+                        return false;
+                    }
+                    if !spec.fonts.is_empty() {
+                        let declared = self.binding.manifest.theme.as_ref().map(|t| &t.fonts);
+                        let all_verified = declared.is_some_and(|manifest_fonts| {
+                            spec.fonts
+                                .values()
+                                .all(|path| manifest_fonts.values().any(|mp| mp == path))
+                        });
+                        if !all_verified {
+                            return false;
+                        }
+                    }
+                }
                 let changed = self.theme() != theme.as_deref();
                 let plugin_id = &self.binding.manifest.id;
                 self.theme.apply_update(

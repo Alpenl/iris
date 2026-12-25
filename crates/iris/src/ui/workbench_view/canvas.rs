@@ -14,8 +14,8 @@ use gpui::{
     prelude::FluentBuilder, px, radians, relative, rgba, svg,
 };
 use iris_api::{
-    ArcSpec, ButtonShape, Color, DecorClock, DecorNode, RangeShape, TextFormat, TextSpec,
-    ViewAction, ViewNode,
+    ArcSpec, ButtonShape, Color, DecorClock, DecorNode, LayoutDirection, RangeShape, TextFormat,
+    TextSpec, ViewAction, ViewNode,
 };
 use iris_app::{RangeScale, format_workbench_numeric_binding};
 
@@ -27,7 +27,7 @@ use super::super::views::model_listener;
 use super::super::volume::volume_to_bar_ratio;
 use super::{
     DEFAULT_RANGE_FILL, DEFAULT_RANGE_TRACK, RangeTarget, WorkbenchButtonSpec, WorkbenchRenderCtx,
-    bind_workbench_button_interactions, resolve_button_icon_uri, resolve_decor_color,
+    bidi, bind_workbench_button_interactions, resolve_button_icon_uri, resolve_decor_color,
     resolve_decor_svg_uri, resolve_localized_text, resolve_view_color,
 };
 use crate::theme::ThemeTokens;
@@ -138,6 +138,7 @@ enum CanvasPaintOp {
         height: f32,
         radius: f32,
         ratio: f64,
+        direction: LayoutDirection,
         track: Rgba,
         fill: Rgba,
     },
@@ -192,11 +193,18 @@ pub(super) fn render_canvas(
     let now = Instant::now();
 
     let loaded = view.is_loaded();
-    let is_actively_playing = loaded && !st.paused && !st.ended && !st.buffering;
+    #[cfg(feature = "devtools")]
+    let (is_actively_playing, playback_speed) = match shell.mock_scenario.playback.as_ref() {
+        Some(mock) => (mock.loaded && !mock.paused && !mock.buffering, mock.speed),
+        None => (loaded && !st.paused && !st.ended && !st.buffering, st.speed),
+    };
+    #[cfg(not(feature = "devtools"))]
+    let (is_actively_playing, playback_speed) =
+        (loaded && !st.paused && !st.ended && !st.buffering, st.speed);
     let effective_playback_secs =
         shell
             .workbench_ui
-            .sample_effective_playback_secs(is_actively_playing, st.speed, now);
+            .sample_effective_playback_secs(is_actively_playing, playback_speed, now);
     let (display_secs, display_ratio) = super::resolve_displayed_playback(shell, now);
 
     let lw = spec.logical_size[0].max(1.0);
@@ -387,6 +395,7 @@ pub(super) fn render_canvas(
                         height,
                         radius,
                         ratio,
+                        direction,
                         track,
                         fill,
                     } => {
@@ -401,9 +410,16 @@ pub(super) fn render_canvas(
                         };
                         paint_segment_path(window, p0, p1, stroke_h, *track, cap);
                         if *ratio > 0.001 {
-                            let fill_end =
-                                tx.to_screen([origin[0] + *width * (*ratio as f32), mid_y]);
-                            paint_segment_path(window, p0, fill_end, stroke_h, *fill, cap);
+                            let (fx0, fx1) =
+                                bidi::bar_fill_segment(origin[0], *width, *ratio, *direction);
+                            paint_segment_path(
+                                window,
+                                tx.to_screen([fx0, mid_y]),
+                                tx.to_screen([fx1, mid_y]),
+                                stroke_h,
+                                *fill,
+                                cap,
+                            );
                         }
                     }
                 }
@@ -610,6 +626,7 @@ fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
                 aria_label,
                 focus_color: t.accent,
                 canvas_size: ctx.canvas_size,
+                direction: ctx.rctx.layout_direction,
             };
 
             match shape {
@@ -620,34 +637,35 @@ fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
                     sweep_deg,
                     width,
                 } => {
-                    let arc = ArcSpec {
+                    let raw_arc = ArcSpec {
                         center: *center,
                         radius: *radius,
                         start_deg: *start_deg,
                         sweep_deg: *sweep_deg,
                         width: *width,
                     };
+                    let arc = bidi::mirror_arc_spec(raw_arc, lw, ctx.rctx.layout_direction);
                     let eff_hit = hit_width.unwrap_or(*width * 3.0).max(*width);
                     ctx.arc_ranges.push((range_ctx.target.clone(), arc));
 
                     // Track arc + active/preview progress sweep + thumb dot
                     ctx.paint_ops.push(CanvasPaintOp::Arc {
-                        center: *center,
-                        radius: *radius,
-                        start_deg: *start_deg,
-                        sweep_deg: *sweep_deg,
-                        width: *width,
+                        center: arc.center,
+                        radius: arc.radius,
+                        start_deg: arc.start_deg,
+                        sweep_deg: arc.sweep_deg,
+                        width: arc.width,
                         color: track_color,
                         round_cap: true,
                     });
                     if ctx.playback.display_ratio > 0.001 {
-                        let active_sweep = *sweep_deg * (ctx.playback.display_ratio as f32);
+                        let active_sweep = arc.sweep_deg * (ctx.playback.display_ratio as f32);
                         ctx.paint_ops.push(CanvasPaintOp::Arc {
-                            center: *center,
-                            radius: *radius,
-                            start_deg: *start_deg,
+                            center: arc.center,
+                            radius: arc.radius,
+                            start_deg: arc.start_deg,
                             sweep_deg: active_sweep,
-                            width: *width,
+                            width: arc.width,
                             color: fill_color,
                             round_cap: true,
                         });
@@ -655,12 +673,12 @@ fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
                     if scale.is_some() {
                         let tip_deg = arc.ratio_to_deg(ctx.playback.display_ratio).to_radians();
                         let tip = [
-                            center[0] + radius * tip_deg.cos(),
-                            center[1] + radius * tip_deg.sin(),
+                            arc.center[0] + arc.radius * tip_deg.cos(),
+                            arc.center[1] + arc.radius * tip_deg.sin(),
                         ];
                         ctx.paint_ops.push(CanvasPaintOp::Circle {
                             center: tip,
-                            radius: (*width * 0.9).max(4.0),
+                            radius: (arc.width * 0.9).max(4.0),
                             fill: Some(fill_color),
                             stroke: None,
                         });
@@ -686,6 +704,7 @@ fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
                         height: *height,
                         radius: radius.unwrap_or(*height * 0.5),
                         ratio,
+                        direction: ctx.rctx.layout_direction,
                         track: track_color,
                         fill: fill_color,
                     });
@@ -744,23 +763,27 @@ fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
             let [cx_l, cy_l] = center.unwrap_or([lw * 0.5, lh * 0.5]);
             let left_rel = ((cx_l - lw * 0.4) / lw).clamp(0.0, 0.9);
             let top_rel = ((cy_l - sz * 0.7) / lh).clamp(0.0, 0.95);
-            ctx.overlay_elements.push(
-                div()
-                    .id(ctx.rctx.element_id(
-                        "canvas-text",
-                        &format!("{}-{idx}", id.as_deref().unwrap_or("t")),
-                    ))
-                    .absolute()
-                    .left(relative(left_rel))
-                    .top(relative(top_rel))
-                    .w(relative(0.8))
-                    .flex()
-                    .justify_center()
-                    .text_size(px(sz))
-                    .text_color(fg)
-                    .child(text)
-                    .into_any_element(),
-            );
+            let mut txt = div()
+                .id(ctx.rctx.element_id(
+                    "canvas-text",
+                    &format!("{}-{idx}", id.as_deref().unwrap_or("t")),
+                ))
+                .absolute()
+                .left(relative(left_rel))
+                .top(relative(top_rel))
+                .w(relative(0.8))
+                .flex()
+                .justify_center()
+                .text_size(px(sz))
+                .text_color(fg);
+            if matches!(
+                format,
+                Some(TextFormat::Time | TextFormat::Speed | TextFormat::Percent)
+            ) {
+                txt = txt.font_family(ctx.rctx.fonts.mono.clone());
+            }
+            ctx.overlay_elements
+                .push(txt.child(text).into_any_element());
         }
         _ => {}
     }
@@ -890,6 +913,7 @@ fn range_input(
         });
     }
     let id = target.clone();
+    let dir = range.direction;
     element.on_key_down(model_listener(
         model,
         move |shell, ev: &KeyDownEvent, _, cx| {
@@ -897,10 +921,8 @@ fn range_input(
             if mods.alt || mods.control || mods.platform || shell.has_active_modal() {
                 return;
             }
-            let delta = match ev.keystroke.key.as_str() {
-                "left" | "down" => -step,
-                "right" | "up" => step,
-                _ => return,
+            let Some(delta) = bidi::range_arrow_step(ev.keystroke.key.as_str(), step, dir) else {
+                return;
             };
             shell.adjust_workbench_range(&id, By(delta), cx);
             cx.stop_propagation();
@@ -916,6 +938,7 @@ struct RangeOverlayCtx {
     aria_label: String,
     focus_color: Rgba,
     canvas_size: [f32; 2],
+    direction: LayoutDirection,
 }
 
 /// Interactive + GPUI 0.3.0 AccessKit overlay for `ViewNode::Range` (`RangeShape::Arc`).
@@ -1000,6 +1023,7 @@ fn render_canvas_bar_range_overlay(
     let id_down = range.target.clone();
     let id_move = range.target.clone();
     let id_up = range.target.clone();
+    let bar_dir = range.direction;
 
     let bar_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
     let b_probe = bar_bounds.clone();
@@ -1059,8 +1083,12 @@ fn render_canvas_bar_range_overlay(
                                 return;
                             }
                             if ev.pressed_button == Some(MouseButton::Left) {
-                                let ratio = f64::from(f32::from(ev.position.x - bounds.origin.x))
-                                    / f64::from(bw);
+                                let ratio = bidi::bar_ratio_from_pointer(
+                                    f32::from(ev.position.x),
+                                    f32::from(bounds.origin.x),
+                                    bw,
+                                    bar_dir,
+                                );
                                 if let Some(wb) = shell.app.active_custom_workbench_mut()
                                     && wb.range.update_bar_ratio(&id_cap_move.key, ratio).is_some()
                                 {
@@ -1093,6 +1121,7 @@ fn render_canvas_bar_range_overlay(
                                     &id_cap_up,
                                     bounds,
                                     ev.position.x,
+                                    bar_dir,
                                     cx,
                                 );
                             }
@@ -1117,8 +1146,12 @@ fn render_canvas_bar_range_overlay(
                     return;
                 }
                 let scale = shell.workbench_range_scale(id_down.action);
-                let ratio = (f64::from(f32::from(ev.position.x - bounds.origin.x)) / f64::from(bw))
-                    .clamp(0.0, 1.0);
+                let ratio = bidi::bar_ratio_from_pointer(
+                    f32::from(ev.position.x),
+                    f32::from(bounds.origin.x),
+                    bw,
+                    bar_dir,
+                );
                 if let Some(wb) = shell.app.active_custom_workbench_mut()
                     && wb
                         .range
@@ -1161,11 +1194,18 @@ fn commit_bar_drag_release(
     target: &RangeTarget,
     bounds: Bounds<Pixels>,
     release_x: Pixels,
+    direction: LayoutDirection,
     cx: &mut gpui::Context<WindowShell>,
 ) {
     let media_gen = shell.plugins().generation().media;
-    let release_ratio = (bounds.size.width > px(0.)).then(|| {
-        f64::from(f32::from(release_x - bounds.origin.x)) / f64::from(f32::from(bounds.size.width))
+    let bw = f32::from(bounds.size.width);
+    let release_ratio = (bw > 0.0).then(|| {
+        bidi::bar_ratio_from_pointer(
+            f32::from(release_x),
+            f32::from(bounds.origin.x),
+            bw,
+            direction,
+        )
     });
     let scale = if release_ratio.is_some() && shell.accepts_range_input(target) {
         shell.workbench_range_scale(target.action)

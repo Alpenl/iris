@@ -2,7 +2,7 @@
 
 > 写插件请从 [`iris-plugins`](https://github.com/iris-plugins) 组织开始：[插件文档](https://iris-plugins.github.io/iris-website/plugins/overview/)、[插件模板](https://github.com/iris-plugins/iris-plugin-template)、[主题模板](https://github.com/iris-plugins/iris-theme-template)。本文记录宿主侧契约与实现细节。
 
-Rust 包 `iris-api` 和 `iris-plugin-sdk` 使用 Cargo 版本 `0.4.0`。清单的 `api_version` 指插件所需的最低线协议版本。当前源码使用 Wasm 插件协议 2（接口版本 `PLUGIN_API_VERSION = "0.1.4"`）。旧 Python/stdio 插件和 `BuiltinPlugin` 已退役；零调用方的外部工具（BYOB `external_tool` / `export_files`）、DASH 与受限 HLS 文本通道已精简移除。完整契约、配额与验收项见 [架构规范](PLUGIN_V2_ARCHITECTURE.md)，API 演进与版本策略见 [DECISIONS.md](DECISIONS.md)（4.13 / 4.17 / 4.20）与 [迁移指南](PLUGIN_API_0_0_1_MIGRATION.md)，实际测试和未验证范围见 [TESTING.md](TESTING.md) 与 [实施证据](PLUGIN_V2_IMPLEMENTATION.md)。
+Rust 包 `iris-api` 和 `iris-plugin-sdk` 使用 Cargo 版本 `0.5.0`。清单的 `api_version` 指插件所需的最低线协议版本。当前源码使用 Wasm 插件协议 2（接口版本 `PLUGIN_API_VERSION = "0.1.5"`）。旧 Python/stdio 插件和 `BuiltinPlugin` 已退役；零调用方的外部工具（BYOB `external_tool` / `export_files`）、DASH 与受限 HLS 文本通道已精简移除。完整契约、配额与验收项见 [架构规范](PLUGIN_V2_ARCHITECTURE.md)，API 演进与版本策略见 [DECISIONS.md](DECISIONS.md)（4.13 / 4.17 / 4.20）与 [迁移指南](PLUGIN_API_0_0_1_MIGRATION.md)，实际测试和未验证范围见 [TESTING.md](TESTING.md) 与 [实施证据](PLUGIN_V2_IMPLEMENTATION.md)。
 
 [可组合面板与多行文本开发指南](PLUGIN_PANELS.md)介绍四边停靠、浮动、独立窗口、编辑器提交和只读输出，并附两个可运行的 Wasm 示例。文件目录及播放列表也使用这个容器。
 
@@ -46,13 +46,13 @@ Rust 包 `iris-api` 和 `iris-plugin-sdk` 使用 Cargo 版本 `0.4.0`。清单�
 | `example.nordic-glass` | 纯声明式冰蓝暗色 Theme v2（保留半透明 `dock_bg`、显式 `danger` 与圆润静态 SVG 图标包），无 Wasm 实例 |
 | `example.pot-studio` | 纯声明式高对比工作台 Theme v2（显式 `danger` 与几何静态 SVG 图标包），无 Wasm 实例 |
 
-官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，采用与宿主版本解耦的独立版本（Guides `0.1.3`、WebDAV `0.1.5`，目标接口 `api_version: "0.1.4"`），在构建前生成到 `Resources/Plugins/` 并嵌入宿主（宿主版本号递增不会改动 `Resources/Plugins/` 的源码哈希）。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件放在作者自己的仓库里（Bilibili、红果短剧、YouTube、百度网盘、Slate 等目前在 [`iris-plugins`](https://github.com/iris-plugins) 组织下），通过公开 `iris-plugin-sdk`（面向 v0.0.43 的发布包使用 `0.0.3`）构建并发布 `.irisplugin` 归档包。
+官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，采用与宿主版本解耦的独立版本（Guides `0.1.3`、WebDAV `0.1.5`，目标接口 `api_version: "0.1.5"`），在构建前生成到 `Resources/Plugins/` 并嵌入宿主（宿主版本号递增不会改动 `Resources/Plugins/` 的源码哈希）。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件放在作者自己的仓库里（Bilibili、红果短剧、YouTube、百度网盘、Slate 等目前在 [`iris-plugins`](https://github.com/iris-plugins) 组织下），通过公开 `iris-plugin-sdk`（面向 v0.0.43 的发布包使用 `0.0.3`）构建并发布 `.irisplugin` 归档包。
 
 用户包存放于应用数据目录 `plugins-v2/`（开发时可用 `IRIS_PLUGINS_V2` 指定受管安装目录；初始化故障隔离记录存于 `plugins-v2/faults/<installation_id>.json`）；不要手工修改其中的安装授权记录。状态位于 `plugin-v2-state/`（含不透明源条目摘要 `<installation_id>.summaries.json`），临时产物位于 `plugin-v2-temp/`。敏感凭据按安装身份保存在系统凭据库，不降级写明文。
 
 ## 2. 选择与宿主接口对应的 SDK
 
-Iris v0.0.43 使用已发布的 [iris-api](https://crates.io/crates/iris-api/0.0.3) 与 [iris-plugin-sdk](https://crates.io/crates/iris-plugin-sdk/0.0.3)。[社区模板](https://github.com/iris-plugins/iris-plugin-template)以这版为最低目标。v0.0.44–v0.0.53 的宿主 API 是 `0.1.0`，v0.0.54–v0.0.59 是 `0.1.1`，v0.0.60 是 `0.1.2`。v0.0.61 的宿主 API `0.1.4` 延续 `0.1.x` 冻结契约，可加载声明 `0.0.3` 或 `0.1.0` 至 `0.1.4` 的插件。Rust 包版本为 `0.4.0`，详见[接口升级指南](PLUGIN_API_0_0_1_MIGRATION.md)。脚手架默认将检出版本的源码与许可证放入 `vendor/`，请和工作流一起提交。
+Iris v0.0.43 使用已发布的 [iris-api](https://crates.io/crates/iris-api/0.0.3) 与 [iris-plugin-sdk](https://crates.io/crates/iris-plugin-sdk/0.0.3)。[社区模板](https://github.com/iris-plugins/iris-plugin-template)以这版为最低目标。v0.0.44–v0.0.53 的宿主 API 是 `0.1.0`，v0.0.54–v0.0.59 是 `0.1.1`，v0.0.60 是 `0.1.2`，v0.0.61 是 `0.1.4`。当前主干宿主 API `0.1.5` 延续 `0.1.x` 冻结契约，可加载声明 `0.0.3` 或 `0.1.0` 至 `0.1.5` 的插件。Rust 包版本为 `0.5.0`，详见[接口升级指南](PLUGIN_API_0_0_1_MIGRATION.md)。脚手架默认将检出版本的源码与许可证放入 `vendor/`，请和工作流一起提交。
 
 API 与 SDK 通过 `.github/workflows/plugin-sdk-publish.yml` 同步发布。变更发布包内容必须升版本。兼容变更递增补丁位，破坏既有插件的变更才切换系列。完整规则、协商示例与发布步骤见[升级指南](PLUGIN_API_0_0_1_MIGRATION.md)。
 
@@ -61,7 +61,8 @@ rustup target add wasm32-unknown-unknown
 python3 -B scripts/iris-plugin.py init ./my-plugin --id vendor.demo --name "示例插件" --template basic   # 支持 basic | source | theme | workbench
 python3 -B scripts/iris-plugin.py check ./my-plugin                # 调用规范 Rust 校验器（validate-manifest；支持 --iris-bin 与 --allow-official）
 python3 -B scripts/iris-plugin.py pack ./my-plugin --dev-dir ./my-plugin/dist/dev  # 支持 --iris-bin / --validator / --require-verified
-python3 -B scripts/iris-plugin.py preview ./my-plugin              # 在一次性隔离配置目录中启动预览（默认离线）
+python3 -B scripts/iris-plugin.py preview ./my-plugin --watch      # 一次性隔离预览并监听源码/资源变更自动防抖校验与热重载
+python3 -B scripts/iris-plugin.py watch ./my-plugin --dev-dir ./my-plugin/dist/dev  # 监听文件变更，自动 check + pack + plugin_reload
 python3 -B scripts/iris-plugin.py open ./my-plugin/dist/dev        # 需 debug / devtools 构建与 IRIS_CONTROL；正式版用「开发者模式」里的按钮
 python3 -B scripts/iris-plugin.py reload vendor.demo ./my-plugin/dist/dev
 python3 -B scripts/build-example-plugins.py
@@ -74,8 +75,9 @@ python3 -B scripts/test-plugin-v2-examples.py --release            # 默认即�
 - **项目脚手架（`init`）**：支持 `--template basic | source | theme | workbench`，内置 `MockHost` 单测、`rust-toolchain.toml` 与 GitHub Release 打包工作流；
 - **统一规范校验（`check` 与 `pack`）**：直接调用与宿主加载器共享同一套 `iris-api` 契约的 Rust 规范校验器（默认 `crates/iris-plugin-sdk/examples/validate-manifest.rs`，传入 `--iris-bin` 时直接调用已构建宿主的 `iris --check-plugin-archive [--allow-official] <archive>`；校验官方内置包时传入 `--allow-official`）。校验覆盖 `Manifest`、`WorkbenchViewDoc`、`LocaleCatalog`、安全 SVG、Wasm 魔数与资源路径，结果为 `VERIFIED` / `REJECTED` / `UNVERIFIED`——若通过 `--no-verify` 关闭或本地缺少校验器/Cargo 环境，CLI 必须显式输出 `UNVERIFIED` 告警而绝不静默伪装通过，传入 `--require-verified` 时任何 `UNVERIFIED` 直接失败；
 - **确定性打包（`pack`）**：校验符号链接、路径、Wasm 魔数与体积限制，生成 Stored ZIP `<id>-v<version>.irisplugin`（包含全部 `assets/**`）、`SHA256SUMS` 及可选 `--dev-dir`；
-- **隔离预览（`preview`）**：自动创建并标记 `.iris-preview-profile` 一次性隔离配置目录（拒绝符号链接或非空非预览目录，绝不触碰用户真实配置），默认离线（需 `--online` 才允许自动更新检查）并分配独立 `IRIS_CONTROL` 端点自动加载开发插件；
-- **开发热重载（`open` / `reload`）**：经 `IRIS_CONTROL` 触发宿主权限审核与热替换。
+- **隔离预览（`preview` / `preview --watch`）**：自动创建并标记 `.iris-preview-profile` 一次性隔离配置目录（拒绝符号链接或非空非预览目录，绝不触碰用户真实配置），默认离线（需 `--online` 才允许自动更新检查）并分配独立 `IRIS_CONTROL` 端点自动加载开发插件；加上 `--watch` 后在预览运行期间持续监听清单、源码与 `assets/` 变更并自动防抖校验与热重载；
+- **监听自动重编与热重载（`watch`）**：按可配置轮询间隔（`--interval`）与静默防抖窗口（`--debounce`）监听插件目录（自动忽略 `target/`、`dist/`、`.git/` 与编辑器交换文件），执行规范 `check` + 确定性 `pack` 并经 `IRIS_CONTROL` 自动发送 `plugin_reload`，遇到临时语法或校验错误时输出诊断并保持监听直至下次合法修改；
+- **开发热重载与 `devtools` 模拟场景面板（`open` / `reload` / `mock-panel`）**：经 `IRIS_CONTROL` 触发宿主权限审核与热替换；仅在 `--features devtools` 构建中编译的模拟场景与诊断面板（命令面板「开发工具：模拟场景与工作台诊断面板」或 `IRIS_CONTROL` `mock-panel` 命令）支持无副作用注入播放/语言/RTL/主题/视口模拟状态并实时检查隔离字体与布局诊断，绝不编入正式版、不落盘且不放宽任何沙箱/授权/双向字符红线。
 
 Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatch_typed` 与 `client::{Host, WasmHost, ScopedBlob, Init, crypto}`，并可直接复用高层辅助模块：`window::WindowMap`（4 窗口上限与 `Generation` 代次重置）、`ops::*`（`PendingOps` 及类型化 HTTP/WS/TCP/Auth/Artifact/Hash/StateList 辅助）、`ui::{ModalBuilder, SidebarBuilder, SectionBuilder, StatusBadgeBuilder, ToolbarButtonBuilder, OverlayBuilder, playback}`（支持 `ModalBuilder::*_when`、`secondary_action`、`status`）、`workbench_view::{DecorRegionBuilder, set_workbench_region, clear_workbench_region, ScopedSubtitleTransferBuilder, execute_scoped_subtitle_transfer, submit_translated_subtitle}`、`source::{PageBuilder, SourceEntryBuilder, StreamBuilder, source_error, publish_source_summaries}`（内置 40 KiB JSON 与 128 条目分页预算，支持 `badge`/`description`/`watched_ratio`/`action`/`playable_folder`/`breadcrumbs`/`fallback_url`/`start_position`/`chapters`、`SourceEntrySummary` 与结构化 `SourceError`）以及原生单测替身 `testing::MockHost`（`#[cfg(not(target_arch = "wasm32"))]`）。目标为 `wasm32-unknown-unknown`，无 WASI。C 的最小 ABI 夹具见 `crates/iris-plugin-sdk/tests/fixtures/contract.c`。官方 WebDAV 展示完整异步任务、Origin 确认、凭据、条件显隐表单、次级探测动作、状态保存和目录分页。
 
@@ -88,7 +90,7 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
   "version": "0.1.0",
   "protocol": 2,
   "abi": 2,
-  "api_version": "0.1.4",
+  "api_version": "0.1.5",
   "entry": "plugin.wasm",
   "permissions": ["read_state", "ui_status"],
   "commands": [{"id":"reset","title":"重置计时","context_menu":true}]
@@ -97,7 +99,7 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
 
 命令面板、快捷键与当前视口右键共用声明的命令；每插件最多 16 个右键项，菜单总共最多 32 个。清单支持可选 `settings_command_id`（必须指向 `commands` 中已声明的命令 ID），宿主将在「设置 → 插件 → 详情页」渲染「插件设置 / Settings」按钮一键触发该命令。
 
-**接口版本控制、事件订阅与严格解码（`protocol: 2 / ABI: 2 / api_version: "0.1.4"`）**：
+**接口版本控制、事件订阅与严格解码（`protocol: 2 / ABI: 2 / api_version: "0.1.5"`）**：
 - **接口版本控制**。清单和社区目录声明最低接口版本，安装、审核、加载与自动更新统一调用 `iris_api::check_api_compatibility`。宿主通过 `HostEvent::Init` 提供自身 API 与授权集合，插件使用 `Init::supports` 判断可选操作。
 - **Opt-in 增量事件**：宿主仅向在清单 `subscribe_events` 中显式声明订阅的插件派发增量事件：`media_closed`（`HostEvent::MediaClosed`）、`media_ended`（`HostEvent::MediaEnded`）、`seeked`（`HostEvent::Seeked`）、`workspace_changed`（`HostEvent::WorkspaceChanged`）、`queue_changed`（`HostEvent::QueueChanged`）；`HostEvent::SourceEntryAction` 仅派发给在自身 `SourceEntry.actions` 中声明了该动作的插件；单元事件 `HostEvent::PresetActivated` / `HostEvent::PresetDeactivated` 仅在用户进入或退出该插件自身的预设模式时单播给所属插件（无需 `read_state`）；工作台区域重绘 `HostEvent::WorkbenchRegionRequest` 与受限字幕翻译 `HostEvent::SubtitleTranslateRequest` / `HostEvent::SubtitleTransferCompleted` 按需定向单播给目标插件。
 - **全量严格解码（`bounded_json::decode_exact` / `deny_unknown_fields`）**：宿主解析 `Manifest`（含 `theme`/`theme.shell`/`preset`/`workbench`/`locales`/`subtitle_transfer`/`component_slots`/`auto_rules`）、`WorkbenchViewDoc`、`LocaleCatalog` 与 `HostCommand` 全程严格拒绝重复键、超深嵌套、未知键与非法枚举值，不保留任何静默跳过或历史字段兼容垫片。新增功能必须保持已发布报文可解码。
@@ -128,6 +130,7 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
 **声明式与 Wasm 增强自定义工作台、本地化、组件槽位与自动化规则（API `0.1.x`）**：
 - **声明式工作台（`Manifest.workbench` / `WorkbenchViewDoc`）**：支持纯声明式工作台包（`entry: null`，零 Wasm / 零权限）与可选 Wasm 局部增强。`WorkbenchSpec` 声明主视图 JSON（`view`）、可选窗口初始尺寸与边框（`WorkbenchWindowSpec`，`240..=3840 × 120..=2160`）、最多 **128** 枚安全静态 SVG 图标（`icons`）及最多 **8** 个辅助窗（`AuxiliaryWindowSpec`，由 `ViewAction::OpenAuxiliary` 打开；辅助窗禁止放置媒体视口与嵌套再开辅助窗）。视图树 `ViewNode` 包含 15 类受控原语，分别为`Canvas`、`Flow`（含 `compact_below` 响应式切换）、`Pages`（多页声明式导航）、`List`、`Grid`（由 `GridMetrics` 统一计算列数与虚拟化可见行，`min_column_width >= 48`、`prefetch_rows <= 4`）、`Range`（支持条形与弧形 `ArcSpec` 拖动几何与中心死区保护）、`Button`、`Text`（`Time`/`Percent`/`Speed`/`Plain` 宿主格式化）、`Viewport`（每个主工作台布局至多 **1** 个原生矩形媒体视口，禁止置于模板或 `Region` 内）、`Slot`、`Region`（含无 Wasm 或故障时的静态 `fallback`）、`SvgDecor`（支持宿主时钟 `DecorClock::{Static, EffectivePlaybackTime, MediaPosition}` 零 Wasm 唤醒旋转）、`Line`、`ComponentValue` 与 `ComponentSwitch`。单视图树限 **512** 节点、深度 **≤ 16**。宿主与 SDK 通过 `WorkbenchViewDoc::validate_for_api` 校验清单门槛并计算 `DerivedWorkbenchScope`，在审核/切换界面向用户呈现工作台直接操作范围；激活态与临时几何覆盖严格为**窗口本地状态**，不影响其他窗口或持久化基线。
 - **可选 Wasm 非交互装饰区域与窄章节权限**：声明了 `ViewNode::Region` 的 Wasm 插件可响应 `HostEvent::WorkbenchRegionRequest` 并发送 `HostCommand::SetWorkbenchRegion { region_id, generation, nodes }`，仅可提交最多 **256** 个严格非交互矢量图元 `DecorNode::{Line, Arc, Circle, Polyline}`（零按钮、零动作、零文本/URL，不按帧驱动）。仅需绘制章节刻度而无需读取完整播放状态的插件可只申请窄权限 `Capability::ReadChapters`（`read_chapters`），宿主在未授 `read_state` 时仅提供章节信息（`PlaybackSnapshot.chapters`）。
+- **每包 / 每窗隔离自定义字体与显式 RTL 双向布局镜像（API `0.1.5`）**：插件可在 `theme.fonts` 或 `workbench.fonts` 中声明至多 2 个槽位（`"ui"` / `"mono"`）指向包内只读 `assets/*.ttf` / `.otf` 文件（单文件 ≤ 4 MiB），并在 `theme.direction` / `workbench.direction` / `ViewNode::Flow.{layout_direction, align, padding_start, padding_end}` 中声明显式结构化布局方向（`"ltr"` | `"rtl"`，未显式指定时按当前工作台 BCP-47 语言标签自动识别阿拉伯语/希伯来语/波斯语/乌尔都语等 RTL 语言）。宿主纯 Rust SFNT 校验器拒绝字体合集（`ttcf`）、Web 压缩包（`wOFF`/`wOF2`）、越界/重叠/坏校验和表与内嵌 `SVG ` 表，并将 `name` 表家族名确定性重写为保留前缀 `irf-{u|m}-{22hex}`（按 `(plugin_id, install_digest, generation, slot)` 唯一派生，同步重算表校验和与 `head.checkSumAdjustment`），且严格在归属窗口内解析（不写入进程级全局字体且屏蔽外部 `irf-` 引用，安全授权弹窗始终锁定内置字体），彻底消除跨窗口与卸载/重载后的字体残留。RTL 模式镜像水平行顺序、起止对齐与逻辑边距、`Grid` 行序、`Pages` 导航栏与方向提示、辅助窗关闭按钮及 `Range`（条形与弧形）进度方向与指针/方向键交互，同时保持 `is_bidi_control` 双向控制字符拒收红线不变。
 - **包内本地化目录（`Manifest.locales`）**：`PluginLocalesSpec` 声明 `default_locale` 与最多 **32** 份 `assets/*.json` `LocaleCatalog`（单文件 ≤ **512** 条消息、单条 ≤ **1024 B**、格式化结果 ≤ **2048 B**）。宿主按 BCP-47 校验标签并执行 CLDR 字形感知解析（`resolve_locale_tag`：`zh-TW`/`zh-HK`/`zh-MO` 归 `Hant`、`zh-CN`/`zh-SG` 归 `Hans`，`zh-Hant` 绝不回退至 `zh-Hans`）；缺失键按整条回退至 `default_locale`，`format_message_with_fallback` 仅执行单遍非递归 `{name}` 占位替换。
 - **工作台与组件分页**　每个 `Pages` 从自己的 `start` 开始，按视图内的结构路径独立保存历史。跳转从当前容器逐级向外查找，不跨组件边界。隐藏分支、卸载或替换后的组件不能再接收旧回调。`Canvas` 内没有坐标的布局容器按声明顺序横向排列，矢量图和带坐标的控件仍使用画布坐标。目录条目的显示、播放、菜单和导航使用该页绑定的访问记录，绑定失效后停止操作。进度控件的鼠标、键盘与辅助功能输入都校验所属挂载、当前页面和媒体代次。
 - **规则归属**　从 API `0.1.4` 起，SDK `ui::playback::apply_auto_rule` 可显式指定规则。例如 `{"command":"apply_auto_rule","rule_id":"podcast","value":{"command":"set_speed","speed":1.5}}`。宿主要求当前插件声明该 ID 及其控制键。普通播放命令统一归插件，不推断规则。安装标识、包摘要、播放控制授权和规则声明共同决定控制权是否有效。宿主按控制项分别保留待裁决命令。确认和取消都绑定具体请求，替换后的旧回调失效。裁决时复核双方，只有播放器接受提交才切换控制方并记录偏好。`default_enabled` 用于默认唤醒，不决定命令归属。自动倍速在规则释放、停止或切换媒体时恢复，手动或预设接管后保留新值。长按期间暂存规则目标，松键提交失败时恢复上一个已接受的倍速。手动或预设提交失败不会取消长按恢复。临时加速与自动倍速都不会写入用户设置。开启记忆倍速后，切换媒体再启动自动化也会保存先前手动选择的倍速。首选控制方接管会同时撤回该项已失效的冲突。

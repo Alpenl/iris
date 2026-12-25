@@ -796,7 +796,7 @@ impl WindowShell {
             self.reconcile_plugin_presets(window.as_deref_mut(), cx);
         }
         if status_changed && self.app.active_custom_workbench().is_some() {
-            self.sync_custom_workbench_assets();
+            self.sync_custom_workbench_assets(cx);
         }
         if status_changed || d.uninstalled_changed {
             self.reconcile_tool_choices();
@@ -1363,7 +1363,7 @@ impl WindowShell {
         if let Some(wb) = self.app.active_custom_workbench() {
             self.workbench_ui.last_pre_enter_normal_size = wb.pre_enter_normal_size;
             if self.workbench_assets.is_none() {
-                self.sync_custom_workbench_assets();
+                self.sync_custom_workbench_assets(cx);
             }
             return false;
         }

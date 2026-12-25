@@ -146,12 +146,8 @@ fn render_canvas_layout(
         return None;
     }
     let width = ctx.allocated_w / count as f32;
-    let row = div()
-        .absolute()
-        .inset_0()
-        .flex()
-        .flex_row()
-        .children(containers.map(|(i, node)| {
+    let rendered: Vec<AnyElement> = containers
+        .map(|(i, node)| {
             let path = WorkbenchPages::child_path(ctx.path, i);
             render_view_node(
                 &LayoutNodeCtx {
@@ -162,7 +158,15 @@ fn render_canvas_layout(
                 window,
                 cx,
             )
-        }));
+        })
+        .collect();
+    let rendered = super::bidi::mirror_horizontal_items(ctx.rctx.layout_direction, rendered);
+    let row = div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .flex_row()
+        .children(rendered);
     Some(row.into_any_element())
 }
 
@@ -197,9 +201,13 @@ pub(super) fn render_view_node(
         ViewNode::Flow {
             id,
             direction,
+            layout_direction,
+            align,
             compact_below,
             gap,
             padding,
+            padding_start,
+            padding_end,
             background,
             children,
         } => render_flow(
@@ -207,9 +215,13 @@ pub(super) fn render_view_node(
             &FlowSpec {
                 id: id.as_deref(),
                 direction: *direction,
+                layout_direction: *layout_direction,
+                align: *align,
                 compact_below: *compact_below,
                 gap: gap.unwrap_or(0.0),
                 padding: padding.unwrap_or(0.0),
+                padding_start: *padding_start,
+                padding_end: *padding_end,
                 background: background.as_ref(),
                 children,
             },
@@ -463,15 +475,23 @@ pub(super) fn render_auxiliary_view_node(
         ViewNode::Flow {
             id,
             direction,
+            layout_direction,
+            align,
             compact_below,
             gap,
             padding,
+            padding_start,
+            padding_end,
             background,
             children,
         } => {
+            let dir =
+                super::bidi::resolve_container_direction(rctx.layout_direction, *layout_direction);
             let eff_dir = effective_flow_direction(*direction, *compact_below, allocated_w);
             let pad = padding.unwrap_or(0.0).max(0.0);
-            let inner_w = (allocated_w - pad * 2.0).max(1.0);
+            let (pad_left, pad_right) =
+                super::bidi::resolve_horizontal_padding(dir, pad, *padding_start, *padding_end);
+            let inner_w = (allocated_w - pad_left - pad_right).max(1.0);
             let bg = background
                 .as_ref()
                 .map(|c| resolve_view_color(Some(c), t.window_bg, t));
@@ -487,19 +507,43 @@ pub(super) fn render_auxiliary_view_node(
                 .size_full()
                 .flex()
                 .gap(px(gap.unwrap_or(0.0).max(0.0)))
-                .p(px(pad))
+                .pt(px(pad))
+                .pb(px(pad))
+                .pl(px(pad_left))
+                .pr(px(pad_right))
                 .when_some(bg, |d, color| d.bg(color));
             container = match eff_dir {
-                FlowDirection::Row => container.flex_row().items_center(),
-                FlowDirection::Column => container.flex_col(),
+                FlowDirection::Row => {
+                    let mut c = container.flex_row().items_center();
+                    match super::bidi::resolve_row_justify(dir, *align) {
+                        Some(super::bidi::PhysicalJustify::Left) => c = c.justify_start(),
+                        Some(super::bidi::PhysicalJustify::Center) => c = c.justify_center(),
+                        Some(super::bidi::PhysicalJustify::Right) => c = c.justify_end(),
+                        None => {}
+                    }
+                    c
+                }
+                FlowDirection::Column => {
+                    let mut c = container.flex_col();
+                    match super::bidi::resolve_column_cross_align(dir, *align) {
+                        Some(super::bidi::PhysicalCrossAlign::Left) => c = c.items_start(),
+                        Some(super::bidi::PhysicalCrossAlign::Center) => c = c.items_center(),
+                        Some(super::bidi::PhysicalCrossAlign::Right) => c = c.items_end(),
+                        None => {}
+                    }
+                    c
+                }
             };
-            container
-                .children(
-                    children
-                        .iter()
-                        .map(|c| render_auxiliary_view_node(model, target, cx, rctx, c, inner_w)),
-                )
-                .into_any_element()
+            let mut child_rctx = rctx.clone();
+            child_rctx.layout_direction = dir;
+            let mut rendered: Vec<AnyElement> = children
+                .iter()
+                .map(|c| render_auxiliary_view_node(model, target, cx, &child_rctx, c, inner_w))
+                .collect();
+            if matches!(eff_dir, FlowDirection::Row) {
+                rendered = super::bidi::mirror_horizontal_items(dir, rendered);
+            }
+            container.children(rendered).into_any_element()
         }
         ViewNode::Text {
             id,
@@ -519,7 +563,7 @@ pub(super) fn render_auxiliary_view_node(
             let text = resolve_localized_text(shell, rctx, &spec, None, *format);
             let fg = resolve_view_color(foreground.as_ref(), t.text, t);
             let sz = font_size.unwrap_or(14.0);
-            div()
+            let mut el = div()
                 .id(SharedString::from(format!(
                     "wb-aux-text-{}-{}",
                     rctx.workbench_instance_id.0,
@@ -528,9 +572,21 @@ pub(super) fn render_auxiliary_view_node(
                 .w_full()
                 .min_w(px(0.))
                 .text_size(px(sz))
-                .text_color(fg)
-                .child(text)
-                .into_any_element()
+                .text_color(fg);
+            if matches!(
+                format,
+                Some(
+                    iris_api::TextFormat::Time
+                        | iris_api::TextFormat::Speed
+                        | iris_api::TextFormat::Percent
+                )
+            ) {
+                el = el.font_family(rctx.fonts.mono.clone());
+            }
+            if rctx.layout_direction.is_rtl() {
+                el = el.text_right();
+            }
+            el.child(text).into_any_element()
         }
         ViewNode::Line {
             x1,
@@ -834,6 +890,7 @@ mod tests {
             default_locale: None,
             icon_svgs: Default::default(),
             decor_svgs: Default::default(),
+            font_assets: Default::default(),
             component_scopes: Default::default(),
             component_slot_views: Default::default(),
         });
@@ -845,6 +902,8 @@ mod tests {
             active_locale: "en".into(),
             system_locale: None,
             tokens: ThemeTokens::resolve("graphite", None),
+            fonts: crate::theme::ThemeFonts::builtin(),
+            layout_direction: iris_api::LayoutDirection::Ltr,
             slot_scope: None,
             mount: None,
             page_path: None,

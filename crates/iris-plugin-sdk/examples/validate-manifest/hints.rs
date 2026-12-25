@@ -127,6 +127,12 @@ pub(crate) fn view_hint(code: &str) -> &'static str {
         "playback_api_version" => {
             "raise `api_version` in plugin.json or remove the new playback controls"
         }
+        "workbench_ext_api_version" => {
+            "raise `api_version` to 0.1.5 or later in plugin.json to use RTL layout direction, alignment, or directional padding"
+        }
+        "missing_font_asset" | "unsafe_font_asset" | "invalid_font_asset" => {
+            "package a valid single-face TTF/OTF font (<= 4 MiB) under `assets/` with intact SFNT checksums"
+        }
         "invalid_geometry" => {
             "use finite, positive sizes/radii/steps and a non-zero arc `sweep_deg`"
         }
@@ -196,7 +202,7 @@ pub(crate) fn manifest_hint(field: &str) -> &'static str {
             "use `\"entry\": \"plugin.wasm\"`, or declare a theme, preset, workbench, or component slot"
         }
         "theme" => {
-            "use valid #RRGGBB[AA] colors, finite metrics in range, <= 128 icons, and safe static SVGs"
+            "use valid #RRGGBB[AA] colors, finite metrics in range, <= 128 icons, safe static SVGs, and valid TTF/OTF font assets (API >= 0.1.5 for fonts/direction)"
         }
         "preset" => {
             "use single-line preset metadata, a built-in/self theme, and playback/layout values within host bounds"

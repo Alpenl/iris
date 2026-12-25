@@ -285,13 +285,22 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
     let m = model.read(cx);
     let vp = window.viewport_size();
     let scrim_top = f32::from(m.modal_scrim_top(ThemeTokens::of(cx)));
+    let builtin_fonts = ThemeFonts::builtin();
     let chrome = ModalChrome {
         loc: m.ui_locale(),
-        // Security invariant: trusted host consent modals ALWAYS use built-in "graphite".
+        // Security invariant: trusted host consent modals ALWAYS use built-in "graphite"
+        // tokens and built-in fonts (never plugin themes or plugin bundled fonts).
         tokens: ThemeTokens::resolve_scaled("graphite", None, m.settings().ui_size),
-        mono_font: ThemeFonts::of(cx).mono,
+        mono_font: builtin_fonts.mono,
         width: (f32::from(vp.width) - 24.).clamp(0., 600.),
         max_height: (f32::from(vp.height) - scrim_top - 24.).clamp(0., 580.),
+    };
+
+    let lock_font = |el: AnyElement| {
+        div()
+            .font_family(builtin_fonts.ui.clone())
+            .child(el)
+            .into_any_element()
     };
 
     if let Some(top) = m.trusted_modals.top() {
@@ -323,11 +332,11 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
                 render_preset_stream_guard_modal(model, m, preset_id, affected_plugins, &chrome, cx)
             }
         };
-        return vec![modal];
+        return vec![lock_font(modal)];
     }
 
     if let Some(menu) = m.workbench_ui.entry_menu.as_ref() {
-        return vec![render_entry_menu_modal(model, menu, &chrome, cx)];
+        return vec![lock_font(render_entry_menu_modal(model, menu, &chrome, cx))];
     }
 
     Vec::new()

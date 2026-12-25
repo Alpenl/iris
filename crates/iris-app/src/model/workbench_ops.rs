@@ -132,6 +132,26 @@ impl<S> AppModel<S> {
         self.plugins.active_theme()
     }
 
+    /// Returns the currently active plugin theme paired with its owning installation
+    /// identity and reload generation (always `None` in Safe Mode).
+    pub fn active_plugin_theme_with_identity(&self) -> Option<iris_plugin_host::ActivePluginTheme> {
+        if self.is_safe_mode() {
+            return None;
+        }
+        self.plugins.active_theme_with_identity()
+    }
+
+    /// Returns the explicit structural layout direction declared by the active plugin
+    /// theme (`None` in Safe Mode or when unset).
+    pub fn active_plugin_theme_direction(&self) -> Option<iris_api::LayoutDirection> {
+        if self.is_safe_mode() {
+            return None;
+        }
+        self.plugins
+            .active_theme_summary()
+            .and_then(|summary| summary.direction)
+    }
+
     /// Returns the display name of the active plugin theme when one is currently active
     /// (always `None` in Safe Mode).
     pub fn active_plugin_theme_name(&self) -> Option<String> {
@@ -676,6 +696,20 @@ impl<S> AppModel<S> {
     pub fn select_active_theme(
         &mut self,
     ) -> (String, Option<UiThemeSpec>, iris_core::settings::UiSize) {
+        let (theme_id, plugin_theme, ui_size) = self.select_active_theme_with_identity();
+        (theme_id, plugin_theme.map(|t| t.spec), ui_size)
+    }
+
+    /// Synchronizes the active plugin theme with `settings.theme_id` and returns
+    /// `(theme_id, active_plugin_theme_with_identity, ui_size)` so presentation shells
+    /// can scope bundled custom font assets strictly per `(plugin_id, digest, generation)`.
+    pub fn select_active_theme_with_identity(
+        &mut self,
+    ) -> (
+        String,
+        Option<iris_plugin_host::ActivePluginTheme>,
+        iris_core::settings::UiSize,
+    ) {
         let theme_id = self.workbench.settings.theme_id.clone();
         if self.is_safe_mode() {
             // In Safe Mode, never apply plugin themes AND never overwrite the user's persisted
@@ -687,10 +721,10 @@ impl<S> AppModel<S> {
             };
             return (effective, None, self.workbench.settings.ui_size);
         }
-        let (plugin_theme, _) = self.reconcile_selected_theme(false);
+        let _ = self.reconcile_selected_theme(false);
         (
             self.workbench.settings.theme_id.clone(),
-            plugin_theme,
+            self.plugins.active_theme_with_identity(),
             self.workbench.settings.ui_size,
         )
     }

@@ -6,19 +6,19 @@ use gpui::{
     StyledImage, Window, div, fill, img, point, prelude::FluentBuilder, px, svg,
 };
 use iris_api::{
-    ButtonShape, Color, FlowDirection, ImageBindSpec, TextFormat, TextSpec, ViewAction,
-    ViewBinding, ViewNode,
+    ButtonShape, Color, FlowAlign, FlowDirection, ImageBindSpec, LayoutDirection, TextFormat,
+    TextSpec, ViewAction, ViewBinding, ViewNode,
 };
 
 use super::super::super::kit::{IconSize, ellipsis_text, hstack, icon as kit_icon};
 use super::super::super::{IrisWindow, TitlebarState, WindowShell};
 use super::super::{
-    ItemBindContext, WorkbenchButtonSpec, WorkbenchRenderCtx, bind_workbench_button_interactions,
-    resolve_button_icon_uri, resolve_localized_text, resolve_view_color,
+    ItemBindContext, WorkbenchButtonSpec, WorkbenchRenderCtx, bidi,
+    bind_workbench_button_interactions, resolve_button_icon_uri, resolve_localized_text,
+    resolve_view_color,
 };
 use super::{LayoutNodeCtx, host_button, render_empty_workbench_fallback, render_view_node};
 use crate::assets::Icon;
-use crate::theme::ThemeFonts;
 
 /// Responsive `Flow` breakpoint: switches to `Column` strictly when `allocated_width < compact_below`
 /// (`560.0` stays `Row`, `559.0` switches to `Column`).
@@ -63,9 +63,13 @@ pub(super) fn background_outside_video(
 pub(super) struct FlowSpec<'a> {
     pub(super) id: Option<&'a str>,
     pub(super) direction: FlowDirection,
+    pub(super) layout_direction: Option<LayoutDirection>,
+    pub(super) align: Option<FlowAlign>,
     pub(super) compact_below: Option<f32>,
     pub(super) gap: f32,
     pub(super) padding: f32,
+    pub(super) padding_start: Option<f32>,
+    pub(super) padding_end: Option<f32>,
     pub(super) background: Option<&'a Color>,
     pub(super) children: &'a [ViewNode],
 }
@@ -93,10 +97,13 @@ pub(super) fn render_flow(
     cx: &mut Context<IrisWindow>,
 ) -> AnyElement {
     let t = ctx.rctx.tokens;
+    let dir = bidi::resolve_container_direction(ctx.rctx.layout_direction, spec.layout_direction);
     let eff_dir = effective_flow_direction(spec.direction, spec.compact_below, ctx.allocated_w);
     let pad = spec.padding.max(0.0);
+    let (pad_left, pad_right) =
+        bidi::resolve_horizontal_padding(dir, pad, spec.padding_start, spec.padding_end);
     let g = spec.gap.max(0.0);
-    let inner_w = (ctx.allocated_w - pad * 2.0).max(1.0);
+    let inner_w = (ctx.allocated_w - pad_left - pad_right).max(1.0);
     let inner_h = (ctx.allocated_h - pad * 2.0).max(1.0);
     let bg = spec
         .background
@@ -109,7 +116,10 @@ pub(super) fn render_flow(
         .min_h(px(0.))
         .flex()
         .gap(px(g))
-        .p(px(pad));
+        .pt(px(pad))
+        .pb(px(pad))
+        .pl(px(pad_left))
+        .pr(px(pad_right));
     // libmpv composites below GPUI. A Flow's background must leave the
     // native viewport transparent. The viewport probe runs in prepaint,
     // so even a resize uses the current frame's bounds, not the last layout.
@@ -166,8 +176,28 @@ pub(super) fn render_flow(
         FlowDirection::Column => container.flex_col(),
     };
 
-    if matches!(eff_dir, FlowDirection::Row) && matches!(spec.children, [ViewNode::Slot { .. }]) {
-        container = container.w_full().justify_end();
+    if matches!(eff_dir, FlowDirection::Row) {
+        if matches!(spec.children, [ViewNode::Slot { .. }]) {
+            container = if dir.is_rtl() {
+                container.w_full().justify_start()
+            } else {
+                container.w_full().justify_end()
+            };
+        } else {
+            match bidi::resolve_row_justify(dir, spec.align) {
+                Some(bidi::PhysicalJustify::Left) => container = container.justify_start(),
+                Some(bidi::PhysicalJustify::Center) => container = container.justify_center(),
+                Some(bidi::PhysicalJustify::Right) => container = container.justify_end(),
+                None => {}
+            }
+        }
+    } else {
+        match bidi::resolve_column_cross_align(dir, spec.align) {
+            Some(bidi::PhysicalCrossAlign::Left) => container = container.items_start(),
+            Some(bidi::PhysicalCrossAlign::Center) => container = container.items_center(),
+            Some(bidi::PhysicalCrossAlign::Right) => container = container.items_end(),
+            None => {}
+        }
     }
 
     // A compact column can be taller than its window. Keep its controls
@@ -199,6 +229,8 @@ pub(super) fn render_flow(
         }
     };
 
+    let mut child_rctx = ctx.rctx.clone();
+    child_rctx.layout_direction = dir;
     let rendered: Vec<AnyElement> = spec
         .children
         .iter()
@@ -221,6 +253,7 @@ pub(super) fn render_flow(
             let path = iris_app::WorkbenchPages::child_path(ctx.path, index);
             render_view_node(
                 &LayoutNodeCtx {
+                    rctx: &child_rctx,
                     path: &path,
                     ..ctx.child(false, cw, ch)
                 },
@@ -230,6 +263,11 @@ pub(super) fn render_flow(
             )
         })
         .collect();
+    let rendered = if matches!(eff_dir, FlowDirection::Row) {
+        bidi::mirror_horizontal_items(dir, rendered)
+    } else {
+        rendered
+    };
 
     container.children(rendered).into_any_element()
 }
@@ -282,91 +320,82 @@ pub(super) fn render_pages(
 
     // Host fallback & navigation bar: ALWAYS present even if a plugin page is empty!
     let host_bar_h = 34.0_f32;
+    let dir = ctx.rctx.layout_direction;
+    let (back_label, forward_label) = bidi::nav_cue_labels(loc, dir);
     let back = ctx.rctx.page_target();
     let forward = back.clone();
-    let mut host_bar = div()
-        .id(ctx.rctx.element_id("host-bar", spec.id.unwrap_or("pages")))
-        .w_full()
-        .h(px(host_bar_h))
-        .flex_none()
-        .px(px(10.))
-        .bg(t.panel)
-        .border_b_1()
-        .border_color(t.line)
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(8.))
-        .child(
-            hstack(6.)
-                .child(host_button(
-                    model,
-                    t,
-                    ctx.rctx.element_id("host-back", spec.id.unwrap_or("pages")),
-                    loc.pick("后退", "Back"),
-                    can_back,
-                    move |shell, window, cx| {
-                        shell.navigate_workbench_history(&back, false, window, cx)
-                    },
-                ))
-                .child(host_button(
-                    model,
-                    t,
-                    ctx.rctx
-                        .element_id("host-forward", spec.id.unwrap_or("pages")),
-                    loc.pick("前进", "Forward"),
-                    can_fwd,
-                    move |shell, window, cx| {
-                        shell.navigate_workbench_history(&forward, true, window, cx)
-                    },
-                ))
-                .when(
-                    !ctx.rctx.in_slot() && model.read(cx).hidden_playback_page().is_some(),
-                    |bar| {
-                        bar.child(host_button(
-                            model,
-                            t,
-                            "wb-host-now-playing",
-                            loc.pick("播放页", "Now Playing"),
-                            true,
-                            WindowShell::show_workbench_playback,
-                        ))
-                    },
-                ),
+    let mut nav_buttons: Vec<AnyElement> = vec![
+        host_button(
+            model,
+            t,
+            ctx.rctx.element_id("host-back", spec.id.unwrap_or("pages")),
+            back_label,
+            can_back,
+            move |shell, window, cx| shell.navigate_workbench_history(&back, false, window, cx),
         )
-        .when(!ctx.rctx.in_slot(), |bar| {
-            bar.child(
-                hstack(6.)
-                    .child(host_button(
-                        model,
-                        t,
-                        "wb-host-open-local",
-                        loc.pick("打开本地文件", "Open Local File"),
-                        true,
-                        WindowShell::trigger_workbench_open_local_file,
-                    ))
-                    .when(
-                        model.read(cx).shell_presentation().titlebar != TitlebarState::Docked,
-                        |bar| {
-                            bar.child(host_button(
-                                model,
-                                t,
-                                "wb-host-exit-wb",
-                                loc.pick("退出工作台", "Exit Workbench"),
-                                true,
-                                WindowShell::trigger_workbench_exit,
-                            ))
-                        },
-                    ),
+        .into_any_element(),
+        host_button(
+            model,
+            t,
+            ctx.rctx
+                .element_id("host-forward", spec.id.unwrap_or("pages")),
+            forward_label,
+            can_fwd,
+            move |shell, window, cx| shell.navigate_workbench_history(&forward, true, window, cx),
+        )
+        .into_any_element(),
+    ];
+    if !ctx.rctx.in_slot() && model.read(cx).hidden_playback_page().is_some() {
+        nav_buttons.push(
+            host_button(
+                model,
+                t,
+                "wb-host-now-playing",
+                loc.pick("播放页", "Now Playing"),
+                true,
+                WindowShell::show_workbench_playback,
             )
-        });
+            .into_any_element(),
+        );
+    }
+    let nav_group = hstack(6.)
+        .children(bidi::mirror_horizontal_items(dir, nav_buttons))
+        .into_any_element();
 
-    if !ctx.rctx.in_slot() && visit_tabs.len() > 1 {
-        let tab_strip = hstack(4.)
-            .flex_1()
-            .min_w(px(0.))
-            .overflow_hidden()
-            .children(visit_tabs.into_iter().map(|(vid, tab_label, active)| {
+    let action_group = (!ctx.rctx.in_slot()).then(|| {
+        let mut actions = vec![
+            host_button(
+                model,
+                t,
+                "wb-host-open-local",
+                loc.pick("打开本地文件", "Open Local File"),
+                true,
+                WindowShell::trigger_workbench_open_local_file,
+            )
+            .into_any_element(),
+        ];
+        if model.read(cx).shell_presentation().titlebar != TitlebarState::Docked {
+            actions.push(
+                host_button(
+                    model,
+                    t,
+                    "wb-host-exit-wb",
+                    loc.pick("退出工作台", "Exit Workbench"),
+                    true,
+                    WindowShell::trigger_workbench_exit,
+                )
+                .into_any_element(),
+            );
+        }
+        hstack(6.)
+            .children(bidi::mirror_horizontal_items(dir, actions))
+            .into_any_element()
+    });
+
+    let tab_strip = (!ctx.rctx.in_slot() && visit_tabs.len() > 1).then(|| {
+        let tab_els: Vec<AnyElement> = visit_tabs
+            .into_iter()
+            .map(|(vid, tab_label, active)| {
                 let click_pages = ctx.rctx.page_target();
                 let a11y_pages = click_pages.clone();
                 let weak_tab = model.downgrade();
@@ -401,9 +430,39 @@ pub(super) fn render_pages(
                         });
                     })
                     .child(ellipsis_text(tab_label))
-            }));
-        host_bar = host_bar.child(tab_strip);
+                    .into_any_element()
+            })
+            .collect();
+        hstack(4.)
+            .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .when(dir.is_rtl(), |s| s.justify_end())
+            .children(bidi::mirror_horizontal_items(dir, tab_els))
+            .into_any_element()
+    });
+
+    let mut bar_groups: Vec<AnyElement> = vec![nav_group];
+    if let Some(tabs) = tab_strip {
+        bar_groups.push(tabs);
     }
+    if let Some(actions) = action_group {
+        bar_groups.push(actions);
+    }
+    let host_bar = div()
+        .id(ctx.rctx.element_id("host-bar", spec.id.unwrap_or("pages")))
+        .w_full()
+        .h(px(host_bar_h))
+        .flex_none()
+        .px(px(10.))
+        .bg(t.panel)
+        .border_b_1()
+        .border_color(t.line)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .children(bidi::mirror_horizontal_items(dir, bar_groups));
 
     let page_node = spec
         .children
@@ -635,10 +694,31 @@ pub(super) fn render_flow_button(
                         .py(px(6.))
                         .text_size(t.text_sm)
                         .text_color(fg)
+                        .when(rctx.layout_direction.is_rtl(), |el| el.text_right())
                         .child(ellipsis_text(label_text.clone())),
                 )
             });
     } else {
+        let mut parts: Vec<AnyElement> = Vec::with_capacity(2);
+        if let Some(uri) = icon_uri {
+            parts.push(
+                svg()
+                    .path(uri)
+                    .size(px(15.))
+                    .flex_none()
+                    .text_color(fg)
+                    .into_any_element(),
+            );
+        }
+        if !label_text.is_empty() {
+            parts.push(
+                div()
+                    .text_size(t.text_sm)
+                    .text_color(fg)
+                    .child(label_text)
+                    .into_any_element(),
+            );
+        }
         btn = btn
             .px(px(12.))
             .py(px(6.))
@@ -646,12 +726,7 @@ pub(super) fn render_flow_button(
             .items_center()
             .justify_center()
             .gap(px(6.))
-            .when_some(icon_uri, |d, uri| {
-                d.child(svg().path(uri).size(px(15.)).flex_none().text_color(fg))
-            })
-            .when(!label_text.is_empty(), |d| {
-                d.child(div().text_size(t.text_sm).text_color(fg).child(label_text))
-            });
+            .children(bidi::mirror_horizontal_items(rctx.layout_direction, parts));
     }
 
     if !disabled {
@@ -751,7 +826,10 @@ pub(super) fn render_text_node(
         spec.format,
         Some(TextFormat::Time | TextFormat::Speed | TextFormat::Percent)
     ) {
-        el = el.font_family(ThemeFonts::of(cx).mono);
+        el = el.font_family(ctx.rctx.fonts.mono.clone());
+    }
+    if ctx.rctx.layout_direction.is_rtl() {
+        el = el.text_right();
     }
     el.child(text).into_any_element()
 }

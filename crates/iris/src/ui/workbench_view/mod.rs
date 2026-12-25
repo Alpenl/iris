@@ -13,6 +13,7 @@
 //!   `PlaybackView` — ZERO new `Session` or `PluginHost` window sessions.
 
 mod auxiliary;
+mod bidi;
 mod canvas;
 mod layout;
 mod media;
@@ -55,7 +56,7 @@ use super::state::PopoverKind;
 use super::views::model_listener;
 use super::window_manager::WindowManager;
 use super::{IrisWindow, WindowShell};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeFonts, ThemeTokens};
 
 /// Default amber progress accent (`#F3B85F`) when a `Range` node omits explicit `fill`.
 pub(super) const DEFAULT_RANGE_FILL: u32 = 0xF3B85FFF;
@@ -572,6 +573,8 @@ pub(super) struct WorkbenchRenderCtx {
     pub(super) active_locale: String,
     pub(super) system_locale: Option<String>,
     pub(super) tokens: ThemeTokens,
+    pub(super) fonts: ThemeFonts,
+    pub(super) layout_direction: iris_api::LayoutDirection,
     pub(super) slot_scope: Option<String>,
     pub(super) mount: Option<SlotMount>,
     pub(super) page_path: Option<String>,
@@ -615,6 +618,8 @@ impl WorkbenchRenderCtx {
             active_locale: self.active_locale.clone(),
             system_locale: self.system_locale.clone(),
             tokens: self.tokens,
+            fonts: self.fonts.clone(),
+            layout_direction: self.layout_direction,
             slot_scope: Some(scope),
             mount: None,
             page_path: None,
@@ -655,6 +660,10 @@ pub(super) fn resolve_decor_color(color: &Color, opacity: f32, t: ThemeTokens) -
 /// Single source of truth resolving displayed playback `(seconds, ratio)` across
 /// active linear bar drag, radial dial drag/confirm hold, and live playback state.
 pub(super) fn resolve_displayed_playback(shell: &WindowShell, now: Instant) -> (f64, f64) {
+    #[cfg(feature = "devtools")]
+    if let Some(mock) = shell.mock_scenario.playback.as_ref() {
+        return (mock.clamped_pos(), mock.ratio());
+    }
     let view = shell.playback_view();
     let st = view.state();
     let media_gen = shell.plugins().generation().media;
@@ -687,6 +696,66 @@ fn workbench_binding(
     let view = shell.playback_view();
     let st = view.state();
     let loc = shell.ui_locale();
+    #[cfg(feature = "devtools")]
+    if let Some(mock) = shell.mock_scenario.playback.as_ref() {
+        let mocked = match binding {
+            ViewBinding::PlaybackPosition => {
+                let format = format.unwrap_or(TextFormat::Time);
+                let val = match format {
+                    TextFormat::Time | TextFormat::Plain => mock.clamped_pos(),
+                    TextFormat::Percent => mock.ratio(),
+                    TextFormat::Speed => mock.speed,
+                };
+                Some(format_workbench_numeric_binding(format, val))
+            }
+            ViewBinding::MediaTitle => Some(mock.title.clone()),
+            ViewBinding::LyricsCurrentLine => Some(mock.subtitle_line.clone()),
+            ViewBinding::PlaybackDuration => (!mock.is_live && mock.duration > 0.0).then(|| {
+                format_workbench_numeric_binding(format.unwrap_or(TextFormat::Time), mock.duration)
+            }),
+            ViewBinding::PlaybackPaused => Some(
+                if mock.paused {
+                    loc.pick("已暂停", "Paused")
+                } else {
+                    loc.pick("播放中", "Playing")
+                }
+                .to_owned(),
+            ),
+            ViewBinding::PlaybackBuffering => Some(
+                if mock.buffering {
+                    loc.pick("缓冲中", "Buffering")
+                } else {
+                    loc.pick("已就绪", "Ready")
+                }
+                .to_owned(),
+            ),
+            ViewBinding::PlaybackSeekable => Some(
+                if !mock.is_live && mock.duration > 0.0 {
+                    loc.pick("可定位", "Seekable")
+                } else {
+                    loc.pick("不可定位", "Not seekable")
+                }
+                .to_owned(),
+            ),
+            ViewBinding::PlaybackVolume => Some(if format == Some(TextFormat::Plain) {
+                format_workbench_numeric_binding(TextFormat::Plain, mock.volume)
+            } else {
+                format!("{:.0}%", mock.volume)
+            }),
+            ViewBinding::PlaybackMuted => Some(
+                if mock.muted {
+                    loc.pick("已静音", "Muted")
+                } else {
+                    loc.pick("未静音", "Unmuted")
+                }
+                .to_owned(),
+            ),
+            _ => None,
+        };
+        if let Some(val) = mocked {
+            return Some(val);
+        }
+    }
     let value = match binding {
         ViewBinding::PlaybackPosition => {
             let (secs, ratio) = resolve_displayed_playback(shell, Instant::now());
@@ -1343,8 +1412,8 @@ pub(in crate::ui) fn render_custom_workbench(
     window: &mut Window,
     cx: &mut Context<IrisWindow>,
 ) -> AnyElement {
-    let t = ThemeTokens::of(cx);
-    let (rctx, main_view, has_visible_viewport, needs_region_sync) = {
+    let base_tokens = ThemeTokens::of(cx);
+    let (rctx, main_view, has_visible_viewport, needs_region_sync, mock_viewport) = {
         let m = model.read(cx);
         let Some(wb) = m.app.active_custom_workbench() else {
             return div().flex_1().size_full().into_any_element();
@@ -1386,14 +1455,49 @@ pub(in crate::ui) fn render_custom_workbench(
                     key != stamp || (count < 4 && Instant::now() >= time)
                 });
 
+        #[cfg(feature = "devtools")]
+        let (devtools_dir, devtools_locale, devtools_theme, devtools_vp) = (
+            m.mock_scenario.direction_override,
+            m.mock_scenario.locale_override.as_deref(),
+            m.mock_scenario.theme_override.as_deref(),
+            m.mock_scenario.viewport_size_override,
+        );
+        #[cfg(not(feature = "devtools"))]
+        let (devtools_dir, devtools_locale, devtools_theme, devtools_vp) = (
+            None::<iris_api::LayoutDirection>,
+            None::<&str>,
+            None::<&str>,
+            None::<[f32; 2]>,
+        );
+
+        let effective_tokens = match devtools_theme {
+            Some(theme_id) => ThemeTokens::resolve_scaled(theme_id, None, m.settings().ui_size),
+            None => base_tokens,
+        };
+        let active_locale = match devtools_locale {
+            Some(tag) => wb
+                .bundle
+                .resolve_locale_tag(Some(tag), &[])
+                .unwrap_or_else(|| tag.to_owned()),
+            None => wb.active_locale.clone(),
+        };
+        let layout_direction = bidi::resolve_workbench_direction(
+            devtools_dir,
+            wb.spec.direction,
+            m.app.active_plugin_theme_direction(),
+            &active_locale,
+        );
+
         let rctx = WorkbenchRenderCtx {
             plugin_id: wb.plugin_id.clone(),
             digest_hex: crate::assets::format_digest_hex(&wb.content_digest),
             workbench_instance_id: wb.workbench_instance_id,
             bundle: Arc::clone(&wb.bundle),
-            active_locale: wb.active_locale.clone(),
+            active_locale,
             system_locale: crate::platform::system_locale_tag(),
-            tokens: t,
+            tokens: effective_tokens,
+            fonts: m.effective_workbench_fonts(),
+            layout_direction,
             slot_scope: None,
             mount: None,
             page_path: None,
@@ -1405,8 +1509,10 @@ pub(in crate::ui) fn render_custom_workbench(
             wb.bundle.main_view.clone(),
             has_vp,
             region_sync.then_some(stamp),
+            devtools_vp,
         )
     };
+    let t = rctx.tokens;
 
     // Hide/show the window's single native VideoSurface WITHOUT unloading media when switching
     // between non-player and player pages. Only mutate when visibility actually flips.
@@ -1434,8 +1540,12 @@ pub(in crate::ui) fn render_custom_workbench(
         } else {
             0.0
         };
-    let allocated_w = f32::from(vp.width).max(1.0);
-    let allocated_h = (f32::from(vp.height) - titlebar_h).max(1.0);
+    let window_w = f32::from(vp.width).max(1.0);
+    let window_h = (f32::from(vp.height) - titlebar_h).max(1.0);
+    let (allocated_w, allocated_h) = match mock_viewport {
+        Some([mw, mh]) => (mw.min(window_w).max(1.0), mh.min(window_h).max(1.0)),
+        None => (window_w, window_h),
+    };
 
     let content = match main_view {
         Some(doc) => layout::render_view_node(
@@ -1446,9 +1556,34 @@ pub(in crate::ui) fn render_custom_workbench(
         ),
         None => layout::render_empty_workbench_fallback(model, t, cx),
     };
+    let content = if let Some([_, _]) = mock_viewport {
+        div()
+            .flex_1()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(base_tokens.window_bg)
+            .child(
+                div()
+                    .w(px(allocated_w))
+                    .h(px(allocated_h))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(t.accent)
+                    .bg(t.window_bg)
+                    .flex()
+                    .flex_col()
+                    .child(content),
+            )
+            .into_any_element()
+    } else {
+        content
+    };
 
     div()
         .id("custom-workbench-root")
+        .font_family(rctx.fonts.ui.clone())
         // A focused range is a sibling of the viewport, not its descendant.
         // Put playback bindings on their common ancestor. Focused controls
         // still consume their own keys before workspace actions.
@@ -2647,6 +2782,8 @@ mod tests {
                 view: "assets/cinema.json".into(),
                 window: None,
                 icons: Default::default(),
+                fonts: Default::default(),
+                direction: None,
                 auxiliary: vec![],
             },
             bundle: Arc::new(ValidatedWorkbenchBundle {
@@ -2657,6 +2794,7 @@ mod tests {
                 default_locale: None,
                 icon_svgs: Default::default(),
                 decor_svgs: Default::default(),
+                font_assets: Default::default(),
                 component_scopes: Default::default(),
                 component_slot_views: Default::default(),
             }),
