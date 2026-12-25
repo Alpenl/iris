@@ -1,6 +1,6 @@
 //! Window, sidebar, overlay, screenshot, and photo-view action handlers.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{Context, PathPromptOptions, Window};
@@ -23,17 +23,7 @@ use super::state::{
 };
 use super::window_manager::WindowManager;
 use crate::platform;
-use crate::platform::photo_transfer::Target;
-
-fn screenshot_directory(target: Option<Target>, custom: &str) -> Option<PathBuf> {
-    let dir = match target? {
-        Target::Desktop if custom.is_empty() => platform::default_screenshot_dir(),
-        Target::Desktop => PathBuf::from(custom),
-        #[cfg(feature = "devtools")]
-        Target::Isolated { profile, .. } => profile.join("Screenshots"),
-    };
-    dir.is_absolute().then_some(dir)
-}
+use crate::platform::photo_transfer::{Target, screenshot_directory};
 
 fn format_screenshot_stamp() -> String {
     let dur = SystemTime::now()
@@ -1256,40 +1246,5 @@ impl WindowShell {
             });
         })
         .detach();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn screenshot_directory_honors_isolation_before_using_a_desktop_destination() {
-        let custom = std::env::temp_dir().join("用户截图");
-        let path = custom.to_str().unwrap();
-        assert_eq!(screenshot_directory(None, ""), None);
-        assert_eq!(screenshot_directory(None, path), None);
-        assert_eq!(
-            screenshot_directory(Some(Target::Desktop), "relative"),
-            None
-        );
-        assert_eq!(
-            screenshot_directory(Some(Target::Desktop), path).as_ref(),
-            Some(&custom)
-        );
-
-        #[cfg(feature = "devtools")]
-        for setting in ["", path] {
-            let profile = std::env::temp_dir().join("isolated-profile");
-            let target = Target::Isolated {
-                profile: profile.clone(),
-                #[cfg(target_os = "macos")]
-                name: String::new(),
-            };
-            assert_eq!(
-                screenshot_directory(Some(target), setting),
-                Some(profile.join("Screenshots"))
-            );
-        }
     }
 }

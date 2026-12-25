@@ -2,9 +2,7 @@
 //! needs the GPUI window. Never pass through the source file's metadata.
 use std::fs::OpenOptions;
 use std::io::Read;
-use std::path::Path;
-#[cfg(feature = "devtools")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use image::{DynamicImage, ImageEncoder as _, RgbaImage};
@@ -27,6 +25,16 @@ pub(crate) enum Target {
         #[cfg(target_os = "macos")]
         name: String,
     },
+}
+
+pub(crate) fn screenshot_directory(target: Option<Target>, custom: &str) -> Option<PathBuf> {
+    let dir = match target? {
+        Target::Desktop if custom.is_empty() => super::default_screenshot_dir(),
+        Target::Desktop => PathBuf::from(custom),
+        #[cfg(feature = "devtools")]
+        Target::Isolated { profile, .. } => profile.join("Screenshots"),
+    };
+    dir.is_absolute().then_some(dir)
 }
 
 impl Target {
