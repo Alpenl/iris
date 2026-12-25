@@ -1105,18 +1105,31 @@ fn failed_canonical_rewrite_keeps_valid_history_and_never_replays_pruning() {
 }
 
 #[test]
-fn prune_rejects_unread_history_when_the_lock_cannot_open() {
+fn lock_open_failure_keeps_history_readable_and_blocks_pruning_until_a_locked_save() {
     let dir = TestDir::new("store-prune-lock-open");
     let lock = dir.join("records.lock");
     std::fs::create_dir(&lock).unwrap();
     let clip = MediaUri::from(dir.join("missing.mp4").as_path());
     let key = hex_str(&clip.to_uri_string());
     let records = format!("{key}\t1\t15.000\t100.000\n");
-    let recent = format!("{key}\n");
+    let recent = format!("{key}\t{}\tfuture\n", hex_str("Missing"));
     std::fs::write(dir.join("records.tsv"), &records).unwrap();
     std::fs::write(dir.join("recent.tsv"), &recent).unwrap();
 
+    let journal = crate::profile_restore::portable_journal_path(&dir.join("settings.conf"));
+    std::fs::write(&journal, b"pending").unwrap();
+    let pending = Store::load_from_dir(dir.path());
+    assert!(pending.records().is_empty());
+    assert!(pending.recent().is_empty());
+    assert!(pending.is_records_write_blocked());
+    assert!(pending.is_recent_write_blocked());
+    std::fs::remove_file(journal).unwrap();
+
     let mut store = Store::load_from_dir(dir.path());
+    assert!(store.is_favorite(&clip));
+    assert_eq!(store.resume(&clip), 15.);
+    assert_eq!(store.recent(), std::slice::from_ref(&clip));
+    assert_eq!(store.recent_title(&clip), Some("Missing"));
     assert!(store.is_records_write_blocked());
     assert!(store.is_recent_write_blocked());
     assert!(store.prune_missing_local_records().is_err());

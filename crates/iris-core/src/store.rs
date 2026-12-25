@@ -526,9 +526,22 @@ impl Store {
         };
         match fs_util::lock_file(&dir.join("records.lock")) {
             Ok(_lock) => store.sync(dir),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                // Each canonical file is atomically replaced. Read the last complete
-                // snapshots now, and defer writes until we own the lock.
+            Err(e) => {
+                // A read-only profile may not even allow opening records.lock.
+                // Keep both refreshes pending and fence destructive operations
+                // until a locked reread succeeds. Ordinary contention can retry.
+                let pending =
+                    crate::profile_restore::is_restore_pending(&dir.join("settings.conf"));
+                if pending || e.kind() != io::ErrorKind::WouldBlock {
+                    store.records.write_guard.mark_load_error();
+                    store.recent.write_guard.mark_load_error();
+                    log::error!("locking media store failed: {e}");
+                }
+                // Each file is replaced atomically, but an interrupted import
+                // can leave a mixture of old and new files until recovery.
+                if pending {
+                    return store;
+                }
                 let mut ignored_extras = ExtraColumns::new();
                 match Self::read_records(
                     &dir.join("records.tsv"),
@@ -542,7 +555,7 @@ impl Store {
                     }
                     Err(e) => {
                         store.records.write_guard.mark_load_error();
-                        log::error!("reading records during lock contention: {e}");
+                        log::error!("reading records without the store lock: {e}");
                     }
                 }
                 store.records.rebuild_fast();
@@ -560,16 +573,9 @@ impl Store {
                     }
                     Err(e) => {
                         store.recent.write_guard.mark_load_error();
-                        log::error!("reading recent list during lock contention: {e}");
+                        log::error!("reading recent list without the store lock: {e}");
                     }
                 }
-            }
-            Err(e) => {
-                // Neither snapshot was read. Keep both refresh requests pending
-                // so a later locked save can recover the original files.
-                store.records.write_guard.mark_load_error();
-                store.recent.write_guard.mark_load_error();
-                log::error!("locking media store failed: {e}");
             }
         }
         store
