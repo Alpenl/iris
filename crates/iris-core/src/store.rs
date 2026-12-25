@@ -867,8 +867,8 @@ impl Store {
         }
         let mut cleared = 0;
         if !matches!(op, RecordSync::Save) {
-            // Count what the window showed, including unsaved first plays but
-            // excluding progress already retired by EOF.
+            // Count what the window showed, including unsaved first plays and
+            // completed items.
             let visible = self
                 .records
                 .records
@@ -972,11 +972,16 @@ impl Store {
     }
 
     /// Raw watch progress ratio `(position / duration).clamp(0.0, 1.0)` whenever a record
-    /// has `duration > 0` and `position >= 5.0` (including near-end records where
-    /// [`Self::progress_ratio`] returns `None` to suppress resume).
+    /// has `duration > 0` and either `position >= 5.0` or completed EOF (`position >= duration`),
+    /// including near-end/completed records where [`Self::progress_ratio`] returns `None` to
+    /// suppress resume.
     pub fn watched_ratio(&self, uri: &MediaUri) -> Option<f32> {
         let r = self.record_for(uri)?;
-        if r.duration.is_finite() && r.duration > 0. && r.position.is_finite() && r.position >= 5. {
+        if r.duration.is_finite()
+            && r.duration > 0.
+            && r.position.is_finite()
+            && (r.position >= 5. || r.position >= r.duration - 1e-3)
+        {
             Some((r.position / r.duration).clamp(0., 1.) as f32)
         } else {
             None
@@ -1035,24 +1040,23 @@ impl Store {
         let previous = self.records.fast.get(&key).copied();
         let before = previous.map(|r| (r.position, r.duration));
         if eof {
-            let Some(r) = previous else { return false };
-            if r.favorite && r.position == 0. && r.duration == 0. {
+            if let Some(r) = previous
+                && (r.position - duration).abs() < 0.01
+                && (r.duration - duration).abs() < 0.01
+            {
                 return false;
             }
             self.abort_in_flight_flush();
-            self.records.record_progress_edit(&key, before, (0., 0.));
-            if r.favorite {
-                self.records.set(
-                    key,
-                    Record {
-                        position: 0.,
-                        duration: 0.,
-                        ..r
-                    },
-                );
-            } else {
-                self.records.remove(&key);
-            }
+            self.records
+                .record_progress_edit(&key, before, (duration, duration));
+            self.records.set(
+                key,
+                Record {
+                    favorite: previous.is_some_and(|r| r.favorite),
+                    position: duration,
+                    duration,
+                },
+            );
             return true;
         }
         let next_pos = position.max(0.);

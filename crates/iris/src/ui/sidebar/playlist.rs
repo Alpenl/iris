@@ -27,7 +27,9 @@ use super::super::context_menu::ContextTarget;
 use super::super::kit::list_row::{
     interactive_scrollbar, kind_glyph, row_action_icon, with_hover_actions,
 };
-use super::super::kit::{Button, ellipsis_text, icon, stable_element_id, tip};
+use super::super::kit::{
+    Button, ellipsis_text, icon, progressive_gray_title, stable_element_id, tip,
+};
 use super::super::state::ScrollbarTarget;
 use super::super::views::model_listener;
 use crate::assets::Icon;
@@ -37,6 +39,7 @@ const ROW_PAD_X: f32 = 10.;
 const SECTION_PT_COMPACT: f32 = 3.;
 const SECTION_PT_REGULAR: f32 = 6.;
 const GRID_PROGRESS_H: f32 = 2.;
+const SOURCE_PROGRESS_H: f32 = 1.5;
 const TOOLS_GAP: f32 = 2.;
 const WARNING_GAP: f32 = 6.;
 
@@ -115,7 +118,7 @@ pub(in crate::ui) fn clamp_playlist_focus(
 
 /// Chooses the initial keyboard focus target when activating sidebar navigation on the
 /// 播放列表 page: keeps a valid prior focus, otherwise focuses the active queue item,
-/// active grid cell (when expanded), first queue item, or first upcoming source row.
+/// first queued manual item, active source anchor (when expanded), or first source row.
 pub(in crate::ui) fn initial_playlist_focus(
     view: &PlaylistView<'_>,
     prior: Option<PlaylistFocusTarget>,
@@ -127,17 +130,15 @@ pub(in crate::ui) fn initial_playlist_focus(
     if let Some(ix) = view.current_queue_index() {
         return Some(PlaylistFocusTarget::Queue(ix));
     }
-    if upcoming_expanded
-        && view.number_grid()
-        && let Some(anchor) = view.anchor()
-        && anchor < view.source_len()
-    {
-        return Some(PlaylistFocusTarget::Source(anchor));
-    }
     if let Some(qix) = view.first_queue_index() {
         return Some(PlaylistFocusTarget::Queue(qix));
     }
     let range = view.navigable_source_range(upcoming_expanded);
+    if let Some(anchor) = view.anchor()
+        && range.contains(&anchor)
+    {
+        return Some(PlaylistFocusTarget::Source(anchor));
+    }
     (!range.is_empty()).then_some(PlaylistFocusTarget::Source(range.start))
 }
 
@@ -1114,7 +1115,12 @@ fn render_source_row(
     };
     let t = ctx.t;
     let loc = ctx.m.ui_locale();
+    let is_anchor = ctx.view.anchor() == Some(six);
+    let is_playing_here = is_anchor && ctx.view.current_queue_index().is_none();
     let played = r.watched;
+    let played_ratio =
+        (!is_anchor && played).then(|| r.watched_ratio.unwrap_or(1.0).clamp(0.0, 1.0));
+    let partial_ratio = played_ratio.filter(|ratio| *ratio >= 0.01 && *ratio < 0.98);
     let kb_focused = kb_focus == Some(PlaylistFocusTarget::Source(six));
     let Some(key) = ctx
         .view
@@ -1126,14 +1132,32 @@ fn render_source_row(
     let cover = matches!(r.target, PlaylistTarget::PluginEntry { .. })
         .then(|| ctx.m.plugin_playback_cover(Some(key.occurrence())))
         .flatten();
-    let row =
-        base_row(stable_element_id("pl-src", &key), ctx.row_h).when_some(cover, |row, image| {
+    let row = base_row(stable_element_id("pl-src", &key), ctx.row_h)
+        .relative()
+        .when(is_playing_here, |row| {
+            row.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(5.))
+                    .bottom(px(5.))
+                    .w(px(2.))
+                    .bg(t.accent),
+            )
+        })
+        .when_some(cover, |row, image| {
             row.child(
                 gpui::img(image)
                     .size(px(ctx.row_h - 8.))
                     .flex_none()
                     .object_fit(gpui::ObjectFit::Cover),
             )
+        })
+        .when(is_playing_here, |row| {
+            row.child(icon(Icon::Play, IconSize::Sm, t.accent, t))
+        })
+        .when(is_anchor && !is_playing_here, |row| {
+            row.child(div().size(px(5.)).flex_none().bg(t.accent))
         });
     let row = if guard.is_none() {
         draggable_source(row, &r.target, ctx.m)
@@ -1143,18 +1167,19 @@ fn render_source_row(
     let row = row
         .mx(px(SPACE_XS))
         .rounded(t.radius_sm)
+        .when(is_playing_here && !kb_focused, |d| d.bg(t.selected))
         .when(kb_focused, |d| {
-            d.bg(t.hover).border_1().border_color(t.accent)
+            d.bg(if is_playing_here { t.selected } else { t.hover })
+                .border_1()
+                .border_color(t.accent)
         })
         .cursor_pointer()
-        .hover(|s| s.bg(t.hover));
+        .when(!is_playing_here, |d| d.hover(|s| s.bg(t.hover)));
     let title = SharedString::from(r.title);
-    let text_color = if kb_focused {
-        t.text
-    } else if played {
-        t.text_faint
+    let (played_color, unplayed_color, title_ratio) = if kb_focused || is_anchor {
+        (t.text, t.text, None)
     } else {
-        t.text_muted
+        (t.text_faint, t.text_muted, played_ratio)
     };
     let row = if guard.is_none()
         && let PlaylistTarget::Catalog(ref catalog_item) = r.target
@@ -1192,10 +1217,13 @@ fn render_source_row(
             row,
             SPACE_SM,
             move || {
-                ellipsis_text(title.clone())
-                    .flex_1()
-                    .text_size(t.text_sm)
-                    .text_color(text_color)
+                progressive_gray_title(
+                    title.clone(),
+                    title_ratio,
+                    t.text_sm,
+                    played_color,
+                    unplayed_color,
+                )
             },
             None,
             add_btn,
@@ -1218,14 +1246,27 @@ fn render_source_row(
             }),
         )
     } else {
-        row.child(
-            ellipsis_text(title)
-                .flex_1()
-                .text_size(t.text_sm)
-                .text_color(text_color),
-        )
+        row.child(progressive_gray_title(
+            title,
+            title_ratio,
+            t.text_sm,
+            played_color,
+            unplayed_color,
+        ))
     };
-    row.on_click(model_listener(ctx.model, move |this, _, _, cx| {
+    row.when_some(partial_ratio, |d, ratio| {
+        d.child(
+            div()
+                .absolute()
+                .left(px(ROW_PAD_X))
+                .right(px(ROW_PAD_X))
+                .bottom(px(1.))
+                .h(px(SOURCE_PROGRESS_H))
+                .bg(t.line)
+                .child(div().h_full().w(relative(ratio)).bg(t.text_faint)),
+        )
+    })
+    .on_click(model_listener(ctx.model, move |this, _, _, cx| {
         if guard.as_ref().is_none_or(|check| check(this)) {
             this.activate_playlist_row(&key, PlaylistEdit::Play, cx);
         }
@@ -1864,7 +1905,16 @@ mod tests {
         let rows = virtual_rows(&view, true, expanded);
         assert_eq!(
             kinds(&rows),
-            ["sec-now", "now", "sec-queue", "q", "sec-next", "src"]
+            [
+                "sec-now",
+                "now",
+                "sec-queue",
+                "q",
+                "sec-next",
+                "src",
+                "src",
+                "src"
+            ]
         );
         let rows = virtual_rows(
             &view,
@@ -1875,6 +1925,7 @@ mod tests {
             },
         );
         assert_eq!(kinds(&rows).last(), Some(&"src"));
+        assert!(!kinds(&rows).contains(&"sec-played"));
     }
 
     #[test]
@@ -1917,8 +1968,8 @@ mod tests {
 
     #[test]
     fn keyboard_navigation_covers_queue_upcoming_source_rows_and_episode_grid() {
-        // 1. Standard list mode: Queue rows + Upcoming source rows (after anchor).
-        let (list_rig, list_cur) = TestPlaylistRig::new(
+        // 1. Standard list mode: Queue rows + all in-place source rows (`0..len`).
+        let (mut list_rig, list_cur) = TestPlaylistRig::new(
             "kb-list",
             &["ep1", "ep2", "ep3", "ep4"],
             Some(1),
@@ -1948,6 +1999,10 @@ mod tests {
         cur = step_playlist_focus(&list_view, cur, PlaylistNavKey::Down, true);
         assert_eq!(cur, Some(PlaylistFocusTarget::Queue(1)));
         cur = step_playlist_focus(&list_view, cur, PlaylistNavKey::Down, true);
+        assert_eq!(cur, Some(PlaylistFocusTarget::Source(0)));
+        cur = step_playlist_focus(&list_view, cur, PlaylistNavKey::Down, true);
+        assert_eq!(cur, Some(PlaylistFocusTarget::Source(1)));
+        cur = step_playlist_focus(&list_view, cur, PlaylistNavKey::Down, true);
         assert_eq!(cur, Some(PlaylistFocusTarget::Source(2)));
         cur = step_playlist_focus(&list_view, cur, PlaylistNavKey::Down, true);
         assert_eq!(cur, Some(PlaylistFocusTarget::Source(3)));
@@ -1963,10 +2018,21 @@ mod tests {
             step_playlist_focus(&list_view, cur, PlaylistNavKey::End, true),
             Some(PlaylistFocusTarget::Source(3))
         );
-        // Clamping snaps stale pre-anchor indices to the first upcoming row, and drops focus when empty.
+        // Pre-anchor indices remain directly focusable; out-of-bounds indices clamp to `len - 1`.
         assert_eq!(
             clamp_playlist_focus(&list_view, Some(PlaylistFocusTarget::Source(0)), true),
-            Some(PlaylistFocusTarget::Source(2))
+            Some(PlaylistFocusTarget::Source(0))
+        );
+        assert_eq!(
+            clamp_playlist_focus(&list_view, Some(PlaylistFocusTarget::Source(99)), true),
+            Some(PlaylistFocusTarget::Source(3))
+        );
+        // Without a manual queue, initial focus lands directly on the active source anchor.
+        list_rig.catalog.clear_queue();
+        let list_no_queue = list_rig.view(list_cur.as_ref());
+        assert_eq!(
+            initial_playlist_focus(&list_no_queue, None, true),
+            Some(PlaylistFocusTarget::Source(1))
         );
         let (empty_rig, _) = TestPlaylistRig::new("kb-empty", &[], None, &[]);
         assert_eq!(

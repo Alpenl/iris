@@ -640,7 +640,7 @@ fn recent_row_actions(
                             index,
                             &reset_uri,
                             this.settings().privacy_mode,
-                        ) || store.progress_ratio(&reset_uri).is_none()
+                        ) || store.watched_ratio(&reset_uri).is_none()
                         {
                             return;
                         }
@@ -878,7 +878,8 @@ fn render_recent_history_row(
         .filter(|r| r.is_finite() && *r > 0.01)
         .map(|r| format!("{}%", (r.clamp(0., 1.) * 100.).round() as u32));
     let uri_menu = uri.clone();
-    let actions = recent_row_actions(model, index, &uri, progress.is_some(), loc, t);
+    let has_stored_progress = m.catalog().store().watched_ratio(&uri).is_some();
+    let actions = recent_row_actions(model, index, &uri, has_stored_progress, loc, t);
     let metadata = (pct_label.is_some() || badge.is_some()).then(|| {
         hstack(SPACE_XS)
             .flex_none()
