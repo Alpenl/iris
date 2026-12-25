@@ -1038,22 +1038,6 @@ impl PlayerMachine {
                     },
                 }
             }
-            MediaSourceState::Loaded {
-                entry_id,
-                identity,
-                transport,
-                deferred_local_subs,
-                ..
-            } => MediaSourceState::Loaded {
-                entry_id,
-                identity,
-                transport,
-                deferred_local_subs,
-                dirty: DirtyFlags {
-                    tracks: true,
-                    chapters: true,
-                },
-            },
             other => {
                 self.source = other;
                 return (Vec::new(), Vec::new());
