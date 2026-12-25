@@ -506,10 +506,12 @@ impl WindowShell {
             }
             BuiltinDialog::PortableConfigImport { candidate, .. } => {
                 let was_privacy = self.settings().privacy_mode;
+                let wid = self.window_id;
                 match self.app.import_portable_profile_from(
                     &candidate.source_dir,
                     &candidate.target_dir,
                     Instant::now(),
+                    |files| WindowManager::retire_imported_edits(wid, files, cx),
                 ) {
                     Ok((outcome, plugin_out)) => {
                         self.overlays.recording_shortcut = None;
@@ -528,7 +530,6 @@ impl WindowShell {
                             self.clear_history_previews(cx);
                         }
                         self.refresh_portable_import_probe();
-                        let wid = self.window_id;
                         let sync_stores = outcome.bookmarks_changed || outcome.store_changed;
                         let sync_folder_skips = outcome.folder_skips_changed;
                         cx.defer(move |cx| {

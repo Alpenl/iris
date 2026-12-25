@@ -2762,25 +2762,72 @@ fn folder_skip_waits_for_seek_barrier_before_accepting_new_crossings() {
         episode_tick(ctrl, OnEof::Next, vec![SessionEvent::Position(pos)]);
     };
     tick(&mut ctrl, 164.6);
-    ctrl.seek_absolute(168.);
-    // Two already queued ticks for the same file arrive before mpv acknowledges the seek.
-    tick(&mut ctrl, 164.9);
-    tick(&mut ctrl, 165.1);
-    episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Seek]);
-    tick(&mut ctrl, 168.);
-    assert_eq!(ctrl.session().commands, ["SeekAbsolute(168)"]);
-    ctrl.seek_absolute(160.);
-    episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Seek]);
+    for (id, target) in [(1, 164.8), (2, 160.)] {
+        ctrl.seek_absolute(target);
+        ctrl.session_mut()
+            .state
+            .track_submission(&Command::SeekAbsolute(target), id);
+    }
+    for id in [1, 2] {
+        // Ticks before the first reply and ticks following the older seek are both stale.
+        tick(&mut ctrl, 164.9);
+        tick(&mut ctrl, 165.1);
+        assert_eq!(ctrl.session().commands.len(), 2);
+        episode_tick(
+            &mut ctrl,
+            OnEof::Next,
+            vec![
+                SessionEvent::CommandReply { id, error: 0 },
+                SessionEvent::Seek,
+            ],
+        );
+    }
     tick(&mut ctrl, 164.9);
     tick(&mut ctrl, 165.1);
     assert_eq!(
         ctrl.session().commands,
         [
-            "SeekAbsolute(168)",
+            "SeekAbsolute(164.8)",
             "SeekAbsolute(160)",
             "SeekAbsolute(180)"
         ]
     );
+}
+
+#[test]
+fn folder_skip_does_not_join_position_samples_across_an_overflow() {
+    let mut ctrl = episode(0.);
+    episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(164.9)]);
+    let report = episode_tick(
+        &mut ctrl,
+        OnEof::Next,
+        vec![SessionEvent::Position(165.1), SessionEvent::QueueOverflow],
+    );
+    assert!(report.position.is_none());
+    episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(165.2)]);
+    assert!(ctrl.session().commands.is_empty());
+}
+
+#[test]
+fn folder_skip_recovers_when_a_seek_is_lost_or_fails_without_a_seek_event() {
+    for recovery in [
+        SessionEvent::QueueOverflow,
+        SessionEvent::CommandReply { id: 1, error: -1 },
+    ] {
+        let mut ctrl = episode(0.);
+        ctrl.seek_absolute(160.);
+        ctrl.session_mut()
+            .state
+            .track_submission(&Command::SeekAbsolute(160.), 1);
+        episode_tick(&mut ctrl, OnEof::Next, vec![recovery]);
+        for pos in [164.9, 165.1] {
+            episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Position(pos)]);
+        }
+        assert_eq!(
+            ctrl.session().commands,
+            ["SeekAbsolute(160)", "SeekAbsolute(180)"]
+        );
+    }
 }
 
 #[test]

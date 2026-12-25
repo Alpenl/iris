@@ -164,7 +164,13 @@ def check_focus(session):
         state = interaction(session)
         check(state["pause_dispatches"] == count + offset and state["query_chars"] == 0, state)
     check(settings_window(session) == child, "player shortcuts dismissed Settings")
+    check(reply(session, "set_theme daylight") == "daylight ok", "set a non-default theme")
+    check(session.query_ui_json()["theme_id"] == "daylight", "expected Daylight before reset")
+    check(reply(session, "settings-window key secondary-alt-shift-r") == "key true",
+          "Settings did not handle Reset Appearance")
+    wait(session.query_ui_json, lambda s: s["theme_id"] == "graphite", "reset owner theme")
     close_settings(session)
+    show_test_window(session)  # Reset Appearance also clears Always on Top.
     return {"text": "p a", "pause_commands_typing": 0, "pause_commands_after_escape": 2}
 
 

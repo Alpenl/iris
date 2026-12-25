@@ -177,6 +177,22 @@ impl WindowManager {
         }
     }
 
+    /// The UI thread already holds the importer’s records.lock. Only retire
+    /// pending edits here. The normal post-import broadcast refreshes views.
+    pub(in crate::ui) fn retire_imported_edits(
+        source_id: u64,
+        files: &[iris_core::portable_import::PortableProfileFile],
+        cx: &mut App,
+    ) {
+        for win in Self::live_windows(cx) {
+            if win.id != source_id
+                && let Some(shell) = win.shell.upgrade()
+            {
+                shell.update(cx, |shell, _| shell.app.retire_imported_edits(files));
+            }
+        }
+    }
+
     /// Reloads shared bookmarks and `Store` records/recent/favorites on sibling windows after
     /// `source_id` mutates shared persistence (favorites, bookmarks, recent, progress reset).
     pub(in crate::ui) fn broadcast_store_sync(source_id: u64, cx: &mut App) {

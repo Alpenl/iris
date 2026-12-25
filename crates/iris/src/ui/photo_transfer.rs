@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use futures::lock::Mutex;
 use gpui::{Context, PathPromptOptions, Window};
-use iris_app::CompletedScreenshot;
+use iris_app::{CompletedScreenshot, PluginDomainChanges};
 use iris_core::geometry::OrientationTransform;
 use iris_core::library::{self, Kind};
 use iris_core::locale::UiLocale;
@@ -284,7 +284,20 @@ impl PhotoTransfer {
         self.clipboard.cancel();
     }
 
-    /// Cancels media-scoped transfers when navigating away from the current photo.
+    /// A plugin playlist can release the old stream before the next resolve
+    /// finishes, even if the new item never opens. A pending quality switch
+    /// still owns its current stream.
+    pub(super) fn sync_plugin_playback(
+        &mut self,
+        changes: &PluginDomainChanges,
+        scoped_released: bool,
+    ) {
+        if changes.playback_changed && scoped_released {
+            self.cancel_current();
+        }
+    }
+
+    /// Cancels media-scoped transfers when navigating away from the current item.
     pub(super) fn cancel_current(&mut self) {
         self.clipboard.cancel();
         self.screenshot.cancel();
@@ -1350,6 +1363,27 @@ mod tests {
         let (_, late) = current.begin_export();
         drop(current);
         assert!(late.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn plugin_stream_release_cancels_screenshot_before_the_next_item_opens() {
+        let mut transfer = PhotoTransfer::default();
+        let shot = transfer.clipboard.arm();
+        let changes = PluginDomainChanges {
+            playback_changed: true,
+            ..Default::default()
+        };
+        transfer.sync_plugin_playback(&changes, false);
+        assert!(transfer.clipboard.is_active(&shot));
+
+        transfer.sync_plugin_playback(&changes, true);
+        assert!(shot.load(Ordering::Acquire));
+        assert_eq!(
+            finish_screenshot_clipboard(&mut transfer, &shot, true, Some(()), |()| {
+                panic!("a released stream must not publish its screenshot")
+            }),
+            ScreenshotClipboardOutcome::Skipped
+        );
     }
 
     #[test]

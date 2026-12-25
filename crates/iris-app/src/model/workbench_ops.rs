@@ -1104,6 +1104,11 @@ impl<S: SessionPort> AppModel<S> {
         Ok((outcome, plugin_outcome))
     }
 
+    /// Retire a sibling's replaced edits without reacquiring the importer’s lock.
+    pub fn retire_imported_edits(&mut self, files: &[PortableProfileFile]) {
+        self.catalog.retire_imported_edits(files);
+    }
+
     /// Copies eligible validated configuration and data files from `source_dir` into
     /// `target_dir` (never mutating `source_dir`) and reloads all affected controllers in memory.
     pub fn import_portable_profile_from(
@@ -1111,6 +1116,7 @@ impl<S: SessionPort> AppModel<S> {
         source_dir: &Path,
         target_dir: &Path,
         now: Instant,
+        retire_peer_edits: impl FnOnce(&[PortableProfileFile]),
     ) -> Result<(PortableImportOutcome, PluginBatchOutcome), PortableImportError> {
         let mut blocked = self.write_blocked_configs();
         if self.catalog.store().is_annotations_write_blocked() {
@@ -1119,7 +1125,7 @@ impl<S: SessionPort> AppModel<S> {
 
         let report = self
             .catalog
-            .copy_portable_profile(source_dir, target_dir, &blocked)
+            .copy_portable_profile(source_dir, target_dir, &blocked, retire_peer_edits)
             .inspect_err(|err| {
                 self.workbench
                     .block_profile_writes(self.catalog.locations_mut(), err.blocked_targets());

@@ -17,6 +17,7 @@ use super::kit::{
 };
 use super::views::model_listener;
 use crate::assets::Icon;
+use crate::platform::prompt_for_save_path;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
 
 /// Details card over an expanded panel.
@@ -339,12 +340,10 @@ impl WindowShell {
         };
         let epoch = self.app.privacy_epoch();
         let dir = self.app.default_playlist_export_dir();
-        let rx = cx.prompt_for_new_path(&dir, Some("Iris.txt"));
+        let rx = prompt_for_save_path(cx, &dir, "Iris.txt");
         cx.spawn(async move |this, cx| {
             let path = match super::await_save_dialog(&dir, rx, || {
-                Some(cx.update(|cx| {
-                    cx.prompt_for_new_path(std::path::Path::new(""), Some("Iris.txt"))
-                }))
+                Some(cx.update(|cx| prompt_for_save_path(cx, std::path::Path::new(""), "Iris.txt")))
             })
             .await
             {

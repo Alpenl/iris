@@ -21,6 +21,7 @@ use super::super::kit::{Button, ButtonSize, ButtonVariant, hstack, surface_card,
 use super::super::state::settings_keys;
 use super::super::strings::settings::{self as s_str, backup as s_bk};
 use super::super::views::model_listener;
+use crate::platform::prompt_for_save_path;
 use crate::theme::ThemeTokens;
 
 const CONFIRM_IMPORT_FILE_KEY: &str = "backup-import-file";
@@ -95,14 +96,11 @@ impl WindowShell {
             }
         };
         let dir = self.app.default_playlist_export_dir();
-        let rx = cx.prompt_for_new_path(&dir, Some("iris-profile-backup.json"));
+        let rx = prompt_for_save_path(cx, &dir, "iris-profile-backup.json");
         cx.spawn(async move |this, cx| {
             let raw_path = match super::super::await_save_dialog(&dir, rx, || {
                 Some(cx.update(|cx| {
-                    cx.prompt_for_new_path(
-                        std::path::Path::new(""),
-                        Some("iris-profile-backup.json"),
-                    )
+                    prompt_for_save_path(cx, std::path::Path::new(""), "iris-profile-backup.json")
                 }))
             })
             .await
@@ -117,6 +115,9 @@ impl WindowShell {
                     return;
                 }
             };
+            if this.upgrade().is_none() {
+                return;
+            }
             let res = cx
                 .background_executor()
                 .spawn(async move { write_backup_file(&raw_path, &json) })

@@ -618,7 +618,7 @@ fn portable_import_retires_only_replaced_progress_and_fences_old_receipts() {
         })
     };
     let import = |catalog: &mut super::CatalogController| {
-        let report = catalog.copy_portable_profile(&source, &target, &[])?;
+        let report = catalog.copy_portable_profile(&source, &target, &[], |_| {})?;
         catalog.reload_imported_stores(&target, &report.copied_files, false);
         Ok::<_, iris_core::portable_import::PortableImportError>(())
     };
@@ -666,6 +666,78 @@ fn portable_import_retires_only_replaced_progress_and_fences_old_receipts() {
         .flush_progress(progress(60.), true, false, false)
         .unwrap();
     assert!(rig.catalog.complete_store_flush(third.run()).is_none());
+    assert_eq!(Store::load_from_dir(&target).resume_path(&movie), 60.);
+}
+
+#[test]
+fn portable_import_retires_peer_edits_before_workers_and_store_sync_can_replay_them() {
+    use super::{CatalogController, SidebarMode, SortBy, SortOrder};
+
+    let mut rig = CatalogRig::new("portable-import-peers");
+    let target = rig.data_dir();
+    let source = rig.dir.0.join("standard");
+    std::fs::create_dir(&source).unwrap();
+    let mut peer = CatalogController::with_stores(
+        LocationStore::load_from(&rig.locations_file()),
+        Store::load_from_dir(&target),
+        SidebarMode::Browse,
+        SortBy::Name,
+        SortOrder::Asc,
+    );
+    let movie = rig.dir.0.join("movie.mp4");
+    let flush = |peer: &mut CatalogController, path: &std::path::Path, pos| {
+        assert!(peer.store.remember_path(path, pos, 120., false));
+        peer.begin_store_flush().unwrap()
+    };
+    let mut import = |peer: &mut CatalogController| {
+        rig.catalog
+            .copy_portable_profile(&source, &target, &[], |files| {
+                peer.retire_imported_edits(files);
+            })
+    };
+
+    let first = flush(&mut peer, &movie, 20.);
+    std::fs::write(source.join("records.tsv"), b"broken").unwrap();
+    assert!(import(&mut peer).is_err());
+    assert!(peer.is_store_flush_in_flight());
+
+    // A recent-only import must discard the pending push but preserve progress.
+    std::fs::remove_file(source.join("records.tsv")).unwrap();
+    std::fs::write(source.join("recent.tsv"), b"").unwrap();
+    import(&mut peer).unwrap();
+    assert!(peer.is_store_flush_in_flight());
+    let delayed = first.run();
+    assert!(delayed.succeeded());
+    assert!(peer.complete_store_flush(delayed).is_none());
+    let lock = iris_base::fs_util::lock_file(&target.join("records.lock")).unwrap();
+    peer.store.push_recent_path(&movie);
+    drop(lock);
+    assert!(!peer.store().recent().is_empty());
+    import(&mut peer).unwrap();
+    peer.refresh_shared_stores();
+    assert!(peer.store().recent().is_empty());
+    assert_eq!(peer.store().resume_path(&movie), 20.);
+
+    // A first play with no disk baseline would otherwise match the imported
+    // empty file, both in the waiting worker and in the later peer refresh.
+    let other = rig.dir.0.join("other.mp4");
+    let pending = flush(&mut peer, &other, 40.);
+    std::fs::write(source.join("records.tsv"), b"").unwrap();
+    import(&mut peer).unwrap();
+    assert!(!peer.is_store_flush_in_flight());
+    let cancelled = pending.run();
+    assert!(!cancelled.succeeded());
+    peer.refresh_shared_stores();
+    assert!(peer.store().records().is_empty());
+    assert!(
+        std::fs::read(target.join("records.tsv"))
+            .unwrap()
+            .is_empty()
+    );
+    let next = flush(&mut peer, &movie, 60.);
+    assert!(peer.complete_store_flush(cancelled).is_none());
+    assert!(peer.is_store_flush_in_flight());
+    assert!(peer.complete_store_flush(next.run()).is_none());
     assert_eq!(Store::load_from_dir(&target).resume_path(&movie), 60.);
 }
 

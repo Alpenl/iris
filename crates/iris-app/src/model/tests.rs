@@ -782,8 +782,10 @@ fn failed_portable_import_protects_repaired_settings_from_both_windows() {
     peer.workbench = app.clone_workbench_for_secondary_window().workbench;
 
     let import = |app: &mut AppModel<MockAppSession>| {
-        app.import_portable_profile_from(&source.path, &target.path, Instant::now())
-            .unwrap_err()
+        app.import_portable_profile_from(&source.path, &target.path, Instant::now(), |_| {
+            panic!("failed import must not retire edits")
+        })
+        .unwrap_err()
     };
     std::fs::write(source.join("settings.conf"), "invalid").unwrap();
     assert!(matches!(
@@ -5351,7 +5353,7 @@ fn portable_profile_import_copies_and_reloads_all_stores_in_memory_without_touch
 
     // Run portable profile import and verify live in-memory reload!
     let (outcome, _) = app
-        .import_portable_profile_from(&standard_dir, &portable_dir, now)
+        .import_portable_profile_from(&standard_dir, &portable_dir, now, |_| {})
         .expect("portable import succeeds");
     assert_eq!(
         outcome.report.copied_files,
@@ -5468,7 +5470,7 @@ fn portable_profile_import_copies_and_reloads_all_stores_in_memory_without_touch
         blocked_wb,
     );
     let err = blocked_app
-        .import_portable_profile_from(&standard_dir, &blocked_portable, now)
+        .import_portable_profile_from(&standard_dir, &blocked_portable, now, |_| {})
         .unwrap_err();
     assert_eq!(
         err,

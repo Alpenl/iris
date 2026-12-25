@@ -27,7 +27,7 @@ struct FolderSkipGuardContext {
     was_paused: bool,
     was_ended: bool,
     saw_ended_now: bool,
-    seeked: bool,
+    timeline_interrupted: bool,
     has_error: bool,
     loop_file_mode: bool,
 }
@@ -62,6 +62,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let mut changes = PlaybackDomainChanges::default();
         let mut saw_position: Option<f64> = None;
         let mut position_settled = false;
+        let mut timeline_interrupted = false;
         let mut clock_changed = false;
         let mut saw_ended_now = false;
         let mut saw_paused_true = false;
@@ -80,6 +81,11 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 ev,
                 SessionEvent::QueueOverflow | SessionEvent::TracksChanged
             );
+            if matches!(ev, SessionEvent::Seek | SessionEvent::QueueOverflow) {
+                // A seek or lost events break continuity with earlier position samples.
+                timeline_interrupted = true;
+                saw_position = None;
+            }
             if matches!(ev, SessionEvent::QueueOverflow) {
                 // A resync invalidates pending pause acknowledgements and can
                 // also recover a lost FILE_LOADED or END_FILE for this entry.
@@ -109,9 +115,6 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             );
             match ev {
                 SessionEvent::Seek => {
-                    if let Some(active) = self.folder_playback.as_mut() {
-                        active.awaiting_seek = false;
-                    }
                     self.seek_progress_ready = false;
                     changes.seek_settled = false;
                     changes.seeked = true;
@@ -304,11 +307,14 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             was_paused,
             was_ended,
             saw_ended_now,
-            seeked: changes.seeked,
+            timeline_interrupted,
             has_error: last_error.is_some(),
             loop_file_mode: on_eof.is_loop_file(),
         });
-        self.apply_folder_skip(saw_position, suppress_folder_skip, now);
+        // An older Seek can arrive while the latest command is still pending.
+        // Only the transport's settled samples can cross an outro or release a scrub.
+        let settled_position = saw_position.filter(|_| position_settled);
+        self.apply_folder_skip(settled_position, suppress_folder_skip, now);
 
         if !stepping_frame && (saw_unpaused_now || (pause_completed && !paused)) {
             self.eof_advance_guard.on_unpaused();
@@ -319,7 +325,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             ended,
             saw_ended_now,
             duration,
-            saw_position.filter(|_| position_settled),
+            settled_position,
         );
 
         let mut eof_outcome = EofOutcome::None;
@@ -459,7 +465,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     const fn should_suppress_folder_skip(&self, guard: FolderSkipGuardContext) -> bool {
         let transitioning = guard.media_load_pending || guard.scoped_released;
         let user_interacting =
-            guard.scrub_seeking || self.eof_advance_guard.is_active() || guard.seeked;
+            guard.scrub_seeking || self.eof_advance_guard.is_active() || guard.timeline_interrupted;
         let non_advancing_state = guard.was_paused
             || guard.was_ended
             || guard.saw_ended_now

@@ -363,6 +363,8 @@ impl WindowShell {
         {
             self.clear_plugin_slider_drag();
         }
+        self.photo_transfer
+            .sync_plugin_playback(d, self.app.plugins().scoped_released());
         if d.stream_meta_cleared {
             self.overlays.close_variants_popover();
         }

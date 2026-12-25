@@ -3,6 +3,7 @@
 mod drop_target;
 mod imageio;
 pub(super) mod photo_transfer;
+mod save_dialog;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 mod snapshot;
 
@@ -42,6 +43,7 @@ pub(crate) fn set_cursor_hidden(hidden: bool) {
 pub(crate) use drop_target::install_external_drop_target;
 pub(crate) use imageio::{PhotoPixels, decode_photo, decode_photo_bytes, photo_from_bgra};
 pub(super) use imageio::{decode_thumbnail_imageio, decode_thumbnail_imageio_bytes};
+pub(crate) use save_dialog::prompt_for_save_path;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) use snapshot::{snapshot_backend, snapshot_window};
 
