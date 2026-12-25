@@ -15,9 +15,10 @@ use iris_core::player::RemoteMediaRequest;
 use iris_core::settings::Settings;
 
 use super::{CatalogController, ReturnSource};
+use crate::playback::QueueReplay;
 use crate::plugins::{
     ActiveSource, PluginBatchOutcome, PluginContext, PluginController, PluginPlaylistStep,
-    QueueReplay, SessionPort, SourceBrowseParams, remote_search_query,
+    SessionPort, SourceBrowseParams, remote_search_query,
 };
 use crate::state_util::IndexedStep;
 

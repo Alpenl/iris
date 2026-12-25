@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedReceiver;
 use iris_app::{
-    AppModel, CatalogController, LocalOpenIntent, MediaOpenCommit, PlaybackOrchestrator,
-    PluginController, StepAction, workbench::WorkbenchController,
+    AppModel, CatalogController, MediaOpenCommit, PlaybackOrchestrator, PluginController,
+    StepAction, workbench::WorkbenchController,
 };
 use iris_core::{
     catalog::{QueueItem, SidebarMode},
@@ -49,12 +49,7 @@ fn audio(dir: &Path, name: &str) -> PathBuf {
 }
 
 fn commit(app: &mut AppModel, generation: u64, path: &Path) -> MediaOpenCommit {
-    app.commit_prepared_local_open(
-        generation,
-        prepare(path, None),
-        LocalOpenIntent::Select,
-        Instant::now(),
-    )
+    app.commit_prepared_local_open(generation, prepare(path, None), Instant::now())
 }
 
 fn loaded(app: &mut AppModel, rx: &mut UnboundedReceiver<SessionUpdate>) {

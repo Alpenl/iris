@@ -178,7 +178,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let unpause_pending = self.playback_claim.is_unpause_pending();
 
         if media_load_pending
-            && !self.load.pending_uri.as_ref().is_some_and(|uri| match uri {
+            && !self.pending_uri().is_some_and(|uri| match uri {
                 iris_core::media_uri::MediaUri::Local(p) => {
                     library::kind_of(p) == Some(Kind::Photo)
                 }
