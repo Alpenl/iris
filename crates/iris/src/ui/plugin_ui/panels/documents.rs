@@ -483,7 +483,7 @@ impl WindowShell {
             .keys()
             .copied()
             .find(|id| key.starts_with(&format!("dock:{}:", id.0)) && self.panel_visible(*id))
-            .map(Plugin)
+            .map(Mounted)
     }
     pub(in crate::ui) fn seek_active_document(
         &mut self,
