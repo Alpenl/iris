@@ -174,7 +174,7 @@ cargo test -p iris audio_info::tests
 cargo check -p iris
 ```
 
-覆盖的来源优先级、源位深/码率含义、损坏候选、内嵌歌词优先级、当前曲目身份栅栏（迟到结果、切歌、隐私切换、失败重试）、当前单行选择与封面每个修订号只解码一次都在上述自动化中。页面只有一套居中单栏（封面、曲目资料、单行当前歌词、无封面默认占位图），不再有宽窄切换或整页歌词列表。同一整合树（2026-12-25）还通过了 `cargo test --locked --workspace`（全部通过，无失败；原有 `#[ignore]` 用例保持默认跳过）、`cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings` 与 `cargo fmt --all -- --check`。本机没有 Python 解释器，`scripts/check-project.py` 与 Python 单测套件由 CI 复核；模块环检查已人工核对无新增 UI 子模块环。真实窗口中的封面等比缩放与默认占位图、宽/窄窗口布局一致、单行截断、隐私模式、选择本地歌词、界面缩放与中英文长文本排版，以及 macOS 平台尚未在本机实机点验。
+覆盖的来源优先级、源位深/码率含义、损坏候选、内嵌歌词优先级、当前曲目身份栅栏（迟到结果、切歌、隐私切换、失败重试）、当前单行选择与封面每个修订号只解码一次都在上述自动化中。页面只有一套居中单栏（封面、曲目资料、单行当前歌词、无封面默认占位图），不再有宽窄切换或整页歌词列表。同一整合树（2026-12-25）还通过了 `cargo test --locked --workspace`（全部通过，无失败；原有 `#[ignore]` 用例保持默认跳过）、`cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings` 与 `cargo fmt --all -- --check`。本机没有 Python 解释器，`scripts/check-project.py` 与 Python 单测套件由 CI 复核。真实窗口中的封面等比缩放与默认占位图、宽/窄窗口布局一致、单行截断、隐私模式、选择本地歌词、界面缩放与中英文长文本排版经用户手动测试通过（Windows x64，2026-12-25）；macOS 平台尚未在本机实机点验。
 
 ## 音频播放页二期（自动隐藏底栏点击）
 
@@ -182,9 +182,9 @@ cargo check -p iris
 
 `crates/iris/src/ui/chrome/shell.rs` 的 `media_card_reserves_an_overlay_dock_from_presentation_not_hover_reveal` 覆盖：Auto 悬浮与 Floating 胶囊预留底栏占位（含 margin），Always→Docked、无媒体、workbench 压制为 0。
 
-本机 Windows（2026-12-25，v0.0.61 基线，工作树未提交）实际运行并通过：`cargo fmt --all -- --check`、`cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings`、`cargo test --locked --workspace`（全部通过，原有 `#[ignore]` 保持跳过）、`cargo test -p iris --bin iris media_card_reserves_an_overlay_dock`（1 passed）。本机无 Python，`scripts/check-project.py` 与 Python 单测由 CI 复核。
+本机 Windows（2026-12-25，v0.0.61 基线）实际运行并通过：`cargo fmt --all -- --check`、`cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings`、`cargo test --locked --workspace`（全部通过，原有 `#[ignore]` 保持跳过）、`cargo test -p iris --bin iris media_card_reserves_an_overlay_dock`（1 passed）。本机无 Python，`scripts/check-project.py` 与 Python 单测由 CI 复核（PR #375 的 CI 全绿）。
 
-- **未验证（需实窗手测）**：自动隐藏底栏（默认悬浮底栏）下打开 `bare.wav`，鼠标慢慢移向「选择本地歌词」并点击——底栏弹出时按钮不被顶走，能打开对话框并选 `notes.lrc`；以及 macOS 实机。
+- 用户手动测试（Windows x64，2026-12-25）确认：自动隐藏底栏（默认悬浮底栏）下「选择本地歌词」可正常点击并选择本地 LRC，底栏弹出时按钮不被顶走。macOS 实机仍未验证。
 - 底栏实时波形曾按路线 A 实现并通过自动化，随后用户决定取消；相关代码（`waveform.rs`、`workbench_view/media.rs` 的宿主需求、`rows.rs` 的 Spacer 替换、`playback_ops.rs` 的门禁放宽）与测试已全部移除（2026-12-25）。
 
 ## 照片实测脚本
