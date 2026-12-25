@@ -982,6 +982,10 @@ class MpvTrackSwitchTests(unittest.TestCase):
             seek = mpv / "demux/demux.c"
             reset = mpv / "audio/out/buffer.c"
             clip = mpv / "audio/aframe.c"
+            player = mpv / "player/audio.c"
+            player.parent.mkdir()
+            player.write_text("        ao_chain_set_ao(ao_c, mpctx->ao);\n        talloc_free(out_fmt);\n"
+                              "        ao_c->last_out_pts = mp_aframe_end_pts(af);\n        update_throttle(mpctx);")
             seek.parent.mkdir()
             reset.parent.mkdir(parents=True)
             clip.write_text("int skip = (start - f->pts) * rate;\nint new = (end - f->pts) * rate;")
@@ -994,6 +998,11 @@ class MpvTrackSwitchTests(unittest.TestCase):
                 self.assertEqual(reset.read_text().count("p->prepause_state = (struct mp_pcm_state){0};"), 1)
                 self.assertIn("int skip = lrint((start - f->pts) * rate);", clip.read_text())
                 self.assertIn("int new = lrint((end - f->pts) * rate);", clip.read_text())
+                self.assertEqual(player.read_text().count("MPV_EVENT_AUDIO_RECONFIG"), 1)
+                self.assertEqual(player.read_text().count("prev + samples / real_samplerate"), 1)
+            player.write_text("changed")
+            with self.assertRaisesRegex(RuntimeError, "audio.c"):
+                build_media.prepare_mpv_track_switch(mpv)
             clip.write_text("changed")
             with self.assertRaisesRegex(RuntimeError, "aframe.c"):
                 build_media.prepare_mpv_track_switch(mpv)

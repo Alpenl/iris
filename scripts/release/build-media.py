@@ -185,6 +185,30 @@ def prepare_mpv_track_switch(mpv):
             ("int skip = (start - f->pts) * rate;", "int skip = lrint((start - f->pts) * rate);"),
             ("int new = (end - f->pts) * rate;", "int new = lrint((end - f->pts) * rate);"),
         ]),
+        (mpv / "player/audio.c", [
+            # Reusing the AO skips the normal open path. Notify clients when
+            # the new input parameters are ready, just as for a new AO.
+            ("        ao_chain_set_ao(ao_c, mpctx->ao);\n        talloc_free(out_fmt);",
+             "        ao_chain_set_ao(ao_c, mpctx->ao);\n"
+             "        mp_notify(mpctx, MPV_EVENT_AUDIO_RECONFIG, NULL);\n        talloc_free(out_fmt);"),
+            # During paused prefill no samples have played. AO delay counts
+            # samples, but the decoded tail includes container PTS smoothing.
+            # Advancing from that tail moves the next cut on every switch.
+            ("        ao_c->last_out_pts = mp_aframe_end_pts(af);\n        update_throttle(mpctx);",
+             """        // Match the AO delay clock only for contiguous paused PCM.
+        // Honor off-target starts, real gaps and live decoder correction.
+        bool first = ao_c->last_out_pts == MP_NOPTS_VALUE;
+        double prev = first ? startpts : ao_c->last_out_pts;
+        if (startpts != MP_NOPTS_VALUE && get_internal_paused(mpctx) &&
+            af_fmt_is_pcm(mp_aframe_get_format(af)) &&
+            fabs(mp_aframe_get_pts(af) - prev) <=
+                (first ? 0.5 / real_samplerate : MP_PTS_ROUNDING_TOLERANCE)) {
+            ao_c->last_out_pts = prev + samples / real_samplerate;
+        } else {
+            ao_c->last_out_pts = mp_aframe_end_pts(af);
+        }
+        update_throttle(mpctx);"""),
+        ]),
     ):
         original = updated = path.read_text(encoding="utf-8")
         for upstream, embedded in changes:
