@@ -653,7 +653,7 @@ impl WindowShell {
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.macos_floating_grace_pending = false;
                     let _ = this.chrome.geometry.finish_startup_grace();
-                    this.sync_always_on_top_for_playback(window);
+                    this.sync_always_on_top_for_playback(window, cx);
                     if opening_fullscreen || opening_maximized {
                         this.snapshot_window_state(window, cx);
                     }
@@ -1377,8 +1377,12 @@ impl WindowShell {
             .should_pin(self.playback_view().is_actively_playing())
     }
 
-    pub(in crate::ui) fn sync_always_on_top_for_playback(&mut self, window: &mut Window) {
-        self.sync_native_always_on_top(window);
+    pub(in crate::ui) fn sync_always_on_top_for_playback(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_native_always_on_top(window, cx);
     }
 
     #[inline]
@@ -1868,11 +1872,35 @@ impl Drop for WindowShell {
     }
 }
 
+pub(in crate::ui) fn observe_native_window_appearance<V: 'static>(
+    window: &mut Window,
+    clear: fn(&mut V),
+    cx: &mut Context<V>,
+) -> Subscription {
+    cx.observe_window_appearance(window, move |this, window, cx| {
+        clear(this);
+        if !platform::IS_MACOS {
+            // GPUI Windows calls `configure_dwm_dark_mode` right AFTER `appearance_changed`;
+            // defer invalidation + refresh onto the next loop turn so Iris re-applies its own
+            // theme polarity and DWM border color after GPUI's `ImmersiveColorSet` handler finishes.
+            cx.spawn_in(window, async move |this, cx| {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    clear(this);
+                    window.refresh();
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    })
+}
+
 pub(crate) struct IrisWindow {
     model: Entity<WindowShell>,
     presented_images: state::PresentedImages,
     last_window_title: String,
-    last_window_dark: Option<bool>,
+    window_appearance: Option<platform::WindowAppearanceState>,
     light_hover: titlebar::LightHover,
     _appearance_subscription: Subscription,
     _media_visibility: Subscription,
@@ -1894,28 +1922,16 @@ impl IrisWindow {
                 model.update(cx, |shell, cx| shell.on_url_drop(event, window, cx));
             }
         });
-        let appearance_subscription = cx.observe_window_appearance(window, |this, window, cx| {
-            this.last_window_dark = None;
-            if !platform::IS_MACOS {
-                // GPUI Windows calls `configure_dwm_dark_mode` right AFTER `appearance_changed`;
-                // defer invalidation + refresh onto the next loop turn so Iris re-applies its own
-                // theme polarity after GPUI's `ImmersiveColorSet` handler finishes.
-                cx.spawn_in(window, async move |this, cx| {
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        this.last_window_dark = None;
-                        window.refresh();
-                        cx.notify();
-                    });
-                })
-                .detach();
-            }
-            cx.notify();
-        });
+        let appearance_subscription = observe_native_window_appearance(
+            window,
+            |this: &mut Self| this.window_appearance = None,
+            cx,
+        );
         Self {
             model,
             presented_images: state::PresentedImages::default(),
             last_window_title: "Iris".to_string(),
-            last_window_dark: None,
+            window_appearance: None,
             light_hover: Default::default(),
             _appearance_subscription: appearance_subscription,
             _media_visibility: cx.observe_window_visibility(window, |this, visibility, _, cx| {
@@ -2007,8 +2023,9 @@ impl Render for IrisWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         WindowShell::begin_cover_frame(&self.model, None, cx);
         WindowShell::begin_media_view(&self.model, None, window.is_visible(), cx);
-        self.model
-            .update(cx, |shell, _| shell.sync_always_on_top_for_playback(window));
+        self.model.update(cx, |shell, cx| {
+            shell.sync_always_on_top_for_playback(window, cx)
+        });
         let shell = self.model.read(cx);
         let retired = self.presented_images.take_retired(
             &shell.video_preview,
@@ -2104,11 +2121,12 @@ impl Render for IrisWindow {
             window.set_window_title(&desired_title);
             self.last_window_title = desired_title;
         }
-        let is_dark = t.is_dark();
-        if self.last_window_dark != Some(is_dark) {
-            platform::sync_window_appearance(window, is_dark, cx);
-            self.last_window_dark = Some(is_dark);
-        }
+        let _ = platform::sync_window_appearance_for_tokens(
+            window,
+            &t,
+            &mut self.window_appearance,
+            cx,
+        );
         let pin_opacity = if platform::IS_MACOS {
             platform::sync_app_menus();
             let shell = self.model.read(cx);

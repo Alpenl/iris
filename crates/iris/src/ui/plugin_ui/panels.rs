@@ -31,7 +31,7 @@ use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
 
 /// Native identities are scoped to their player, independent of Wasm mount ids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PanelKey {
+pub(in crate::ui) enum PanelKey {
     Native(SidebarMode),
     Plugin(Id),
 }
@@ -142,7 +142,12 @@ impl WindowShell {
         if p.mode == Placement::Detached
             && let Some(h) = self.detached_window(id, cx)
         {
-            let _ = h.update(cx, |_, window, _| window.activate_window());
+            let pinned = self.native_always_on_top;
+            let _ = h.update(cx, |view, window, cx| {
+                view.apply_always_on_top(window, pinned, pinned);
+                window.activate_window();
+                cx.activate(true);
+            });
             return;
         }
         // Another panel was asked for, so make room for it beside the player.
@@ -346,15 +351,18 @@ impl WindowShell {
             self.notify_ui(cx);
         }
     }
-    fn detached_window(&self, id: PanelKey, cx: &App) -> Option<gpui::WindowHandle<PanelWindow>> {
+    pub(in crate::ui) fn detached_windows(&self, cx: &App) -> Vec<gpui::WindowHandle<PanelWindow>> {
+        let owner = self.root_view.as_ref().map(|r| r.entity_id());
         cx.windows()
             .into_iter()
             .filter_map(|w| w.downcast::<PanelWindow>())
-            .find(|h| {
-                h.read(cx).is_ok_and(|v| {
-                    v.id == id && v.owner_root == self.root_view.as_ref().map(|r| r.entity_id())
-                })
-            })
+            .filter(|h| h.read(cx).is_ok_and(|v| v.owner_root == owner))
+            .collect()
+    }
+    fn detached_window(&self, id: PanelKey, cx: &App) -> Option<gpui::WindowHandle<PanelWindow>> {
+        self.detached_windows(cx)
+            .into_iter()
+            .find(|h| h.read(cx).is_ok_and(|v| v.id == id))
     }
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(in crate::ui) fn panel_window_handle(
@@ -387,12 +395,15 @@ impl WindowShell {
             title,
             p,
             root,
-            detached_content,
-            |shell, id, failed, cx| {
-                shell.reattach_panel(id, cx);
-                if failed {
-                    shell.show_error_toast("无法创建独立窗口", cx);
-                }
+            DetachedPanelHooks {
+                content: detached_content,
+                is_pinned: |shell, cx| shell.read(cx).is_native_always_on_top(),
+                reattach: |shell, id, failed, cx| {
+                    shell.reattach_panel(id, cx);
+                    if failed {
+                        shell.show_error_toast("无法创建独立窗口", cx);
+                    }
+                },
             },
             cx,
         );
@@ -415,7 +426,7 @@ impl WindowShell {
     }
 }
 
-type PanelWindow = DetachedPanel<WindowShell, PanelKey>;
+pub(in crate::ui) type PanelWindow = DetachedPanel<WindowShell, PanelKey>;
 
 fn detached_content(
     model: &Entity<WindowShell>,
@@ -442,6 +453,8 @@ fn detached_content(
         cx,
     );
     let child_menu = WindowShell::child_context_menu(model, window, cx);
+    let shell = model.read(cx);
+    let ui_font = shell.window_theme_fonts().ui;
     let overlay = shell.text_inputs.overlay_focus.clone();
     let focus = shell.focus.clone();
     if matches!(id, Native(_)) && window.focused(cx).is_none() {
@@ -452,7 +465,7 @@ fn detached_content(
             .relative()
             .size_full()
             .bg(ThemeTokens::of(cx).panel)
-            .font_family(crate::theme::ThemeFonts::of(cx).ui)
+            .font_family(ui_font)
             .text_color(ThemeTokens::of(cx).text)
             .when(matches!(id, Native(_)), |d| {
                 d.track_focus(&focus)
@@ -825,30 +838,84 @@ fn panel_body(
         }
     };
     let handle = (!detached && displayed == p).then(|| {
-        let el = div().absolute().hover(|d| d.bg(t.accent)).on_mouse_down(
-            MouseButton::Left,
-            model_listener(model, move |s, e: &MouseDownEvent, _, cx| {
-                if e.click_count >= 2 {
-                    s.reset_panel_layout(id, cx);
-                } else {
-                    s.begin_panel_drag(id, true, e.position, cx);
-                }
-                cx.stop_propagation();
-            }),
-        );
+        let resize_id = id.element("resize");
+        let resize_group = id.element("resize-grip");
+        let resizing_this = shell
+            .panels
+            .drag
+            .as_ref()
+            .is_some_and(|d| d.resize && d.id == id);
+        let mut hover_accent = t.accent;
+        hover_accent.a *= 0.85;
+        let el = div()
+            .id(resize_id)
+            .group(resize_group.clone())
+            .absolute()
+            .on_mouse_down(
+                MouseButton::Left,
+                model_listener(model, move |s, e: &MouseDownEvent, _, cx| {
+                    if e.click_count >= 2 {
+                        s.reset_panel_layout(id, cx);
+                    } else {
+                        s.begin_panel_drag(id, true, e.position, cx);
+                    }
+                    cx.stop_propagation();
+                }),
+            );
         if matches!(p.mode, Placement::Floating { .. }) {
-            el.bottom_0().right_0().size(px(12.)).cursor_pointer()
+            let corner = div()
+                .absolute()
+                .bottom(px(1.))
+                .right(px(1.))
+                .size(px(7.))
+                .border_r_1()
+                .border_b_1()
+                .when(resizing_this, |d| d.border_color(t.accent))
+                .when(!resizing_this, |d| {
+                    d.border_color(gpui::transparent_black())
+                        .group_hover(resize_group, |s| s.border_color(hover_accent))
+                });
+            el.bottom_0()
+                .right_0()
+                .size(px(12.))
+                .cursor_pointer()
+                .child(corner)
         } else {
+            let line = div()
+                .absolute()
+                .when(resizing_this, |d| d.bg(t.accent))
+                .when(!resizing_this, |d| {
+                    d.group_hover(resize_group, |s| s.bg(hover_accent))
+                });
             match p.edge {
-                Left => el.right_0().top_0().h_full().w(px(5.)).cursor_col_resize(),
-                Right => el.left_0().top_0().h_full().w(px(5.)).cursor_col_resize(),
+                Left => el
+                    .right_0()
+                    .top_0()
+                    .h_full()
+                    .w(px(5.))
+                    .cursor_col_resize()
+                    .child(line.right_0().top_0().h_full().w(px(1.))),
+                Right => el
+                    .left_0()
+                    .top_0()
+                    .h_full()
+                    .w(px(5.))
+                    .cursor_col_resize()
+                    .child(line.left_0().top_0().h_full().w(px(1.))),
                 Top => el
                     .bottom_0()
                     .left_0()
                     .w_full()
                     .h(px(5.))
-                    .cursor_row_resize(),
-                Bottom => el.top_0().left_0().w_full().h(px(5.)).cursor_row_resize(),
+                    .cursor_row_resize()
+                    .child(line.bottom_0().left_0().w_full().h(px(1.))),
+                Bottom => el
+                    .top_0()
+                    .left_0()
+                    .w_full()
+                    .h(px(5.))
+                    .cursor_row_resize()
+                    .child(line.top_0().left_0().w_full().h(px(1.))),
             }
         }
         .into_any_element()

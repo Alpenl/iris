@@ -166,6 +166,18 @@ impl<H: Copy + PartialEq> AuxiliaryWindowRegistry<H> {
         self.slots.contains_key(key)
     }
 
+    fn for_parent(&self, parent_window_id: u64) -> Vec<H> {
+        self.slots
+            .iter()
+            .filter_map(|((pid, _, _), slot)| match slot {
+                AuxiliaryWindowSlot::Open { handle, .. } if *pid == parent_window_id => {
+                    Some(*handle)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     fn take_for_parent(&mut self, parent_window_id: u64) -> Vec<H> {
         let keys: Vec<_> = self
             .slots
@@ -608,8 +620,9 @@ impl WindowManager {
         let Some(parent_shell) = parent.shell.upgrade() else {
             return;
         };
-        let (initial_size, aux_title) = {
+        let (initial_size, aux_title, owner_pinned) = {
             let shell = parent_shell.read(cx);
+            let owner_pinned = shell.is_native_always_on_top();
             let Some(wb) = shell.app.active_custom_workbench().filter(|wb| {
                 wb.workbench_instance_id == workbench_id && wb.auxiliary_open.contains(&target_id)
             }) else {
@@ -624,7 +637,11 @@ impl WindowManager {
                 .map(|[w, h]| size(px(w as f32), px(h as f32)))
                 .unwrap_or_else(|| size(px(420.), px(320.)));
             let plugin_name = shell.plugins().display_name(&wb.plugin_id);
-            (initial_size, format!("{plugin_name} · {target_id} — Iris"))
+            (
+                initial_size,
+                format!("{plugin_name} · {target_id} — Iris"),
+                owner_pinned,
+            )
         };
 
         let attempt_id = match cx
@@ -633,10 +650,23 @@ impl WindowManager {
             .begin_open(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS)
         {
             AuxiliaryOpenReserve::AlreadyOpen(handle) => {
-                let _ = handle.update(cx, |_, window, cx| {
-                    window.activate_window();
-                    cx.activate(true);
-                });
+                if let Some(typed) =
+                    handle.downcast::<crate::ui::workbench_view::AuxiliaryWorkbenchWindow>()
+                {
+                    let _ = typed.update(cx, |view, window, cx| {
+                        view.apply_always_on_top(window, owner_pinned, owner_pinned);
+                        window.activate_window();
+                        cx.activate(true);
+                    });
+                } else {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        if owner_pinned {
+                            platform::set_always_on_top(window, true);
+                        }
+                        window.activate_window();
+                        cx.activate(true);
+                    });
+                }
                 return;
             }
             AuxiliaryOpenReserve::AlreadyPending => return,
@@ -664,11 +694,22 @@ impl WindowManager {
         let parent_root = parent.root.clone();
         let key_in_builder = key.clone();
         let open_task = cx.open_window(options, move |window, cx| {
+            platform::sync_window_icon(window);
+            let initial_pinned = parent_root.upgrade().map_or(owner_pinned, |root| {
+                root.read(cx)
+                    .shell_entity()
+                    .read(cx)
+                    .is_native_always_on_top()
+            });
+            if initial_pinned {
+                platform::set_always_on_top(window, true);
+            }
             let view = cx.new(|cx| {
                 crate::ui::workbench_view::AuxiliaryWorkbenchWindow::new(
                     parent_root,
                     target_id,
                     workbench_id,
+                    initial_pinned,
                     cx,
                 )
             });
@@ -1001,6 +1042,16 @@ impl WindowManager {
                     .finish_open_err(parent.id, attempt_id);
             }
         }
+    }
+
+    /// Returns all currently open auxiliary workbench window handles belonging to `parent_window_id`.
+    pub(in crate::ui) fn auxiliary_windows_for_parent(
+        parent_window_id: u64,
+        cx: &App,
+    ) -> Vec<AnyWindowHandle> {
+        cx.try_global::<Self>()
+            .map(|mgr| mgr.auxiliary_windows.for_parent(parent_window_id))
+            .unwrap_or_default()
     }
 
     /// Returns whether `parent_window_id` currently has an open Presenter Control Window.

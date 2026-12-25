@@ -309,6 +309,8 @@ pub(in crate::ui) struct PresenterControlWindow {
     target_display_num: usize,
     focus: FocusHandle,
     focused_once: bool,
+    appearance: Option<crate::platform::WindowAppearanceState>,
+    appearance_obs: Option<Subscription>,
     parent_obs: Option<Subscription>,
     shell_obs: Option<Subscription>,
     progress_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -334,6 +336,8 @@ impl PresenterControlWindow {
             target_display_num,
             focus: cx.focus_handle(),
             focused_once: false,
+            appearance: None,
+            appearance_obs: None,
             parent_obs: None,
             shell_obs: None,
             progress_bounds: Rc::new(Cell::new(None)),
@@ -576,6 +580,13 @@ impl Render for PresenterControlWindow {
             return div().size_full().into_any_element();
         };
         let shell_entity = parent_view.read(cx).shell_entity();
+        if self.appearance_obs.is_none() {
+            self.appearance_obs = Some(super::observe_native_window_appearance(
+                window,
+                |this: &mut Self| this.appearance = None,
+                cx,
+            ));
+        }
         if self.parent_obs.is_none() {
             self.parent_obs = Some(cx.observe(&parent_view, |_, _, cx| cx.notify()));
         }
@@ -588,6 +599,12 @@ impl Render for PresenterControlWindow {
         }
 
         let t = ThemeTokens::of(cx);
+        let _ = crate::platform::sync_window_appearance_for_tokens(
+            window,
+            &t,
+            &mut self.appearance,
+            cx,
+        );
         let fonts = ThemeFonts::of(cx);
         let ui_font = fonts.ui;
         let mono_font = fonts.mono;

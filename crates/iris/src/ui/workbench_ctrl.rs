@@ -49,6 +49,29 @@ fn plan_native_always_on_top_sync(
     }
 }
 
+/// Returns `(apply_first_pass, defer_until_after_peers)` for a companion window when
+/// its owning player transitions `native_always_on_top`.
+///
+/// When a companion window (e.g. `SettingsWindow`) is currently active (`!player_active`),
+/// it is deferred past inactive peers and the player so toggling Always-on-Top from inside
+/// Settings never buries Settings underneath the player.
+#[inline]
+const fn plan_companion_always_on_top_order(
+    companion_active: bool,
+    player_active: bool,
+) -> (bool, bool) {
+    if companion_active && !player_active {
+        (false, true)
+    } else {
+        (true, false)
+    }
+}
+
+#[inline]
+const fn should_reassert_player_topmost_last(pinned: bool, player_active: bool) -> bool {
+    pinned && player_active
+}
+
 fn reconcile_sidebar_visibility_state(
     visible: bool,
     sidebar_kb_active: &mut bool,
@@ -226,10 +249,19 @@ impl WindowShell {
         }
     }
 
+    pub(in crate::ui) fn is_native_always_on_top(&self) -> bool {
+        self.native_always_on_top
+    }
+
     /// Synchronizes OS always-on-top level against `always_on_top_target()` while
     /// respecting macOS fullscreen isolation (never floats an `NSWindow` inside a
-    /// macOS fullscreen Space) and pending startup fullscreen / floating grace.
-    pub(in crate::ui) fn sync_native_always_on_top(&mut self, window: &Window) {
+    /// macOS fullscreen Space) and pending startup fullscreen / floating grace,
+    /// keeping all live companion windows in the same Z-order band.
+    pub(in crate::ui) fn sync_native_always_on_top(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let pending_grace = self.chrome.geometry.is_pending_startup_fullscreen()
             || self.macos_floating_grace_pending;
         if let AlwaysOnTopSyncAction::Apply(pinned) = plan_native_always_on_top_sync(
@@ -241,7 +273,108 @@ impl WindowShell {
         ) {
             self.native_always_on_top = pinned;
             platform::set_always_on_top(window, pinned);
+            self.sync_companion_windows_always_on_top(pinned, window.is_window_active(), cx);
         }
+    }
+
+    /// Synchronizes OS always-on-top level for all live companion windows owned by this
+    /// player (`SettingsWindow`, detached panels, and auxiliary workbench windows) so
+    /// companion windows are never trapped underneath a pinned player window or left
+    /// floating after the player unpins.
+    pub(in crate::ui) fn sync_companion_windows_always_on_top(
+        &self,
+        pinned: bool,
+        player_active: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = self
+            .settings_window
+            .and_then(|h| h.downcast::<super::settings_window::SettingsWindow>());
+        let panels = self.detached_windows(cx);
+        let auxiliaries: Vec<_> = WindowManager::auxiliary_windows_for_parent(self.window_id, cx)
+            .into_iter()
+            .filter_map(|h| h.downcast::<super::workbench_view::AuxiliaryWorkbenchWindow>())
+            .collect();
+        if settings.is_none() && panels.is_empty() && auxiliaries.is_empty() {
+            return;
+        }
+        let player_handle = self.window_handle;
+        cx.defer(move |cx| {
+            let mut active_settings = None;
+            if let Some(h) = settings {
+                let defer_last = h
+                    .update(cx, |view, window, _| {
+                        let (first, defer) = plan_companion_always_on_top_order(
+                            window.is_window_active(),
+                            player_active,
+                        );
+                        if first {
+                            view.apply_always_on_top(window, pinned, true);
+                        }
+                        defer
+                    })
+                    .unwrap_or(false);
+                if defer_last {
+                    active_settings = Some(h);
+                }
+            }
+            let mut active_panel = None;
+            for h in panels {
+                let defer_last = h
+                    .update(cx, |view, window, _| {
+                        let (first, defer) = plan_companion_always_on_top_order(
+                            window.is_window_active(),
+                            player_active,
+                        );
+                        if first {
+                            view.apply_always_on_top(window, pinned, true);
+                        }
+                        defer
+                    })
+                    .unwrap_or(false);
+                if defer_last {
+                    active_panel = Some(h);
+                }
+            }
+            let mut active_aux = None;
+            for h in auxiliaries {
+                let defer_last = h
+                    .update(cx, |view, window, _| {
+                        let (first, defer) = plan_companion_always_on_top_order(
+                            window.is_window_active(),
+                            player_active,
+                        );
+                        if first {
+                            view.apply_always_on_top(window, pinned, true);
+                        }
+                        defer
+                    })
+                    .unwrap_or(false);
+                if defer_last {
+                    active_aux = Some(h);
+                }
+            }
+            if let Some(h) = active_settings {
+                let _ = h.update(cx, |view, window, _| {
+                    view.apply_always_on_top(window, pinned, true);
+                });
+            }
+            if let Some(h) = active_panel {
+                let _ = h.update(cx, |view, window, _| {
+                    view.apply_always_on_top(window, pinned, true);
+                });
+            }
+            if let Some(h) = active_aux {
+                let _ = h.update(cx, |view, window, _| {
+                    view.apply_always_on_top(window, pinned, true);
+                });
+            }
+            if should_reassert_player_topmost_last(pinned, player_active) {
+                let _ = player_handle.update(cx, |_, window, _| {
+                    platform::set_always_on_top(window, true);
+                });
+            }
+        });
     }
 
     /// Applies pure headless [`WorkbenchDomainChanges`] onto GPUI globals, key bindings,
@@ -269,13 +402,13 @@ impl WindowShell {
         }
         if changes.always_on_top_changed.is_some() {
             if let Some(w) = window.as_deref() {
-                self.sync_native_always_on_top(w);
+                self.sync_native_always_on_top(w, cx);
             } else {
                 let window_handle = self.window_handle;
                 cx.spawn(async move |this, cx| {
                     let _ = window_handle.update(cx, |_, window, app| {
-                        let _ = this.update(app, |this, _| {
-                            this.sync_native_always_on_top(window);
+                        let _ = this.update(app, |this, cx| {
+                            this.sync_native_always_on_top(window, cx);
                         });
                     });
                 })
@@ -1191,7 +1324,8 @@ impl WindowShell {
 #[cfg(test)]
 mod tests {
     use super::{
-        AlwaysOnTopSyncAction, plan_native_always_on_top_sync, reconcile_sidebar_visibility_state,
+        AlwaysOnTopSyncAction, plan_companion_always_on_top_order, plan_native_always_on_top_sync,
+        reconcile_sidebar_visibility_state, should_reassert_player_topmost_last,
     };
 
     #[test]
@@ -1233,5 +1367,33 @@ mod tests {
             plan_native_always_on_top_sync(false, false, false, true, true),
             AlwaysOnTopSyncAction::Noop
         );
+    }
+
+    #[test]
+    fn companion_always_on_top_ordering_preserves_whichever_window_is_active() {
+        // Toggling Always-on-Top inside Settings (`companion_active && !player_active`) defers
+        // Settings to the final pass so it stays above the newly pinned player window.
+        assert_eq!(
+            plan_companion_always_on_top_order(true, false),
+            (false, true)
+        );
+        assert_eq!(
+            plan_companion_always_on_top_order(false, false),
+            (true, false)
+        );
+        assert!(!should_reassert_player_topmost_last(true, false));
+
+        // Clicking Pin on the active player (`player_active`) updates companions first and
+        // reasserts the player last so the player remains in front until a companion is clicked.
+        assert_eq!(
+            plan_companion_always_on_top_order(false, true),
+            (true, false)
+        );
+        assert_eq!(
+            plan_companion_always_on_top_order(true, true),
+            (true, false)
+        );
+        assert!(should_reassert_player_topmost_last(true, true));
+        assert!(!should_reassert_player_topmost_last(false, true));
     }
 }

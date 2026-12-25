@@ -601,6 +601,16 @@ pub(crate) fn sync_window_appearance(_window: &gpui::Window, dark: bool, cx: &gp
     cx.set_window_appearance(Some(appearance));
 }
 
+pub(crate) fn sync_window_appearance_with_border(
+    window: &gpui::Window,
+    dark: bool,
+    _border_color: u32,
+    cx: &gpui::App,
+) -> bool {
+    sync_window_appearance(window, dark, cx);
+    true
+}
+
 unsafe extern "C" {
     fn objc_getAssociatedObject(object: id, key: *const c_void) -> id;
     fn objc_setAssociatedObject(object: id, key: *const c_void, value: id, policy: usize);

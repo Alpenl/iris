@@ -23,7 +23,9 @@ use windows::Win32::{
     UI::WindowsAndMessaging::GetClientRect,
 };
 
-pub(crate) use appearance::{sync_window_appearance, sync_window_icon};
+pub(crate) use appearance::{
+    sync_window_appearance, sync_window_appearance_with_border, sync_window_icon,
+};
 pub(crate) use dialogs::set_desktop_background;
 pub(super) use dialogs::{
     clear_os_recent_documents, is_safe_mode_shift_held, known_screenshot_dir,

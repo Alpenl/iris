@@ -760,6 +760,7 @@ pub(in crate::ui) fn render_settings(
         .flex_1()
         .min_w(px(0.))
         .h_full()
+        .bg(t.panel)
         .flex()
         .flex_col()
         .when_some(pinned_banners, |d, banners| {

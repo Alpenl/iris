@@ -2001,6 +2001,7 @@ impl WindowShell {
         let always_on_top = self.always_on_top_target();
         platform::sync_fullscreen_shell(window, fs, always_on_top);
         if platform::IS_MACOS {
+            let prev_pinned = self.native_always_on_top;
             if fs {
                 if self.native_always_on_top {
                     platform::set_always_on_top(window, false);
@@ -2011,6 +2012,13 @@ impl WindowShell {
                     platform::set_always_on_top(window, false);
                 }
                 self.native_always_on_top = always_on_top;
+            }
+            if self.native_always_on_top != prev_pinned {
+                self.sync_companion_windows_always_on_top(
+                    self.native_always_on_top,
+                    window.is_window_active(),
+                    cx,
+                );
             }
             self.sync_macos_traffic_lights(window, cx);
         }

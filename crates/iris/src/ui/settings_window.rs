@@ -4,13 +4,28 @@ use crate::{platform, theme::ThemeTokens};
 use gpui::{
     AppContext, Bounds, Context, Entity, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Render, Styled, TitlebarOptions, WeakEntity, Window, WindowBounds,
-    WindowOptions, div, px, size,
+    WindowOptions, div, prelude::FluentBuilder, px, size,
 };
 
-struct SettingsWindow {
+pub(in crate::ui) struct SettingsWindow {
     parent: WeakEntity<IrisWindow>,
     _subscriptions: Vec<gpui::Subscription>,
-    dark: Option<bool>,
+    appearance: Option<platform::WindowAppearanceState>,
+    pinned: Option<bool>,
+}
+
+impl SettingsWindow {
+    pub(in crate::ui) fn apply_always_on_top(
+        &mut self,
+        window: &Window,
+        pinned: bool,
+        force: bool,
+    ) {
+        if force || self.pinned != Some(pinned) {
+            self.pinned = Some(pinned);
+            platform::set_always_on_top(window, pinned);
+        }
+    }
 }
 
 impl WindowShell {
@@ -25,12 +40,24 @@ impl WindowShell {
         display_id: Option<gpui::DisplayId>,
         cx: &mut Context<Self>,
     ) {
+        let owner_pinned = self.native_always_on_top;
         if let Some(handle) = self.settings_window {
             cx.defer(move |cx| {
-                let _ = handle.update(cx, |_, window, cx| {
-                    window.activate_window();
-                    cx.activate(true);
-                });
+                if let Some(typed) = handle.downcast::<SettingsWindow>() {
+                    let _ = typed.update(cx, |view, window, cx| {
+                        view.apply_always_on_top(window, owner_pinned, owner_pinned);
+                        window.activate_window();
+                        cx.activate(true);
+                    });
+                } else {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        if owner_pinned {
+                            platform::set_always_on_top(window, true);
+                        }
+                        window.activate_window();
+                        cx.activate(true);
+                    });
+                }
             });
             return;
         }
@@ -62,12 +89,22 @@ impl WindowShell {
             platform::sync_window_icon(window);
             cx.new(|cx| {
                 let mut subscriptions = Vec::new();
+                let mut pinned = owner_pinned;
                 if let Some(root) = parent.upgrade() {
                     let model = root.read(cx).shell_entity();
+                    pinned = model.read(cx).is_native_always_on_top();
+                    if pinned {
+                        platform::set_always_on_top(window, true);
+                    }
                     model.update(cx, |m, cx| {
                         m.settings_window = Some(handle);
                         m.begin_overlay_focus(window, cx);
                     });
+                    subscriptions.push(super::observe_native_window_appearance(
+                        window,
+                        |this: &mut SettingsWindow| this.appearance = None,
+                        cx,
+                    ));
                     subscriptions.push(cx.observe(&root, |_, _, cx| cx.notify()));
                     subscriptions
                         .push(cx.observe_release_in(&root, window, |_, _, w, _| w.remove_window()));
@@ -85,7 +122,8 @@ impl WindowShell {
                 SettingsWindow {
                     parent,
                     _subscriptions: subscriptions,
-                    dark: None,
+                    appearance: None,
+                    pinned: Some(pinned),
                 }
             })
         });
@@ -131,10 +169,9 @@ impl Render for SettingsWindow {
         if window.window_title() != title {
             window.set_window_title(title);
         }
-        if self.dark != Some(t.is_dark()) {
-            platform::sync_window_appearance(window, t.is_dark(), cx);
-            self.dark = Some(t.is_dark());
-        }
+        self.apply_always_on_top(window, m.is_native_always_on_top(), false);
+        let native_border =
+            platform::sync_window_appearance_for_tokens(window, &t, &mut self.appearance, cx);
         let recording = m
             .overlays
             .is_recording(m.text_inputs.recorder_focus.is_focused(window));
@@ -143,6 +180,8 @@ impl Render for SettingsWindow {
             .relative()
             .size_full()
             .bg(t.window_bg)
+            .when(native_border, |d| d.border_t_1().border_color(t.line))
+            .when(!native_border, |d| d.border_1().border_color(t.line_strong))
             .font_family(m.window_theme_fonts().ui)
             .text_color(t.text)
             .key_context(super::build_root_key_context(

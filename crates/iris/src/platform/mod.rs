@@ -79,6 +79,8 @@ pub(crate) fn enter_fullscreen_on_display(
 }
 
 #[cfg(target_os = "macos")]
+use macos::sync_window_appearance_with_border;
+#[cfg(target_os = "macos")]
 pub(crate) use macos::{
     MediaKeyBridge, SleepPreventer, begin_window_drag, exit_fullscreen_unmaximized,
     hide_window_for_close, is_cursor_inside_window, is_window_resizing, mark_app_menus_dirty,
@@ -93,6 +95,8 @@ pub(crate) use macos::{
     snapshot_backend, snapshot_window, synth_key_up, synth_mouse, window_visibility,
 };
 #[cfg(target_os = "windows")]
+use windows::sync_window_appearance_with_border;
+#[cfg(target_os = "windows")]
 pub(crate) use windows::{
     MediaKeyBridge, SleepPreventer, WinVideoHost, begin_window_drag, exit_fullscreen_unmaximized,
     hide_window_for_close, is_cursor_inside_window, is_window_resizing, mark_app_menus_dirty,
@@ -101,6 +105,87 @@ pub(crate) use windows::{
     sync_traffic_lights, sync_window_appearance, sync_window_aspect_lock, sync_window_icon,
     titlebar_double_click, toggle_fullscreen, toggle_maximize, touchscreen_pinches,
 };
+
+/// Win11 `DWMWA_BORDER_COLOR` sentinel suppressing the 1px window frame border (fullscreen).
+pub(crate) const DWM_BORDER_COLOR_NONE: u32 = 0xFFFF_FFFE;
+/// Win11 `DWMWA_BORDER_COLOR` sentinel restoring the OS default border color.
+pub(crate) const DWM_BORDER_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+
+#[inline]
+fn blend_rgba_over(fg: gpui::Rgba, bg: [f32; 3]) -> [f32; 3] {
+    let a = fg.a.clamp(0.0, 1.0);
+    [
+        fg.r.clamp(0.0, 1.0) * a + bg[0] * (1.0 - a),
+        fg.g.clamp(0.0, 1.0) * a + bg[1] * (1.0 - a),
+        fg.b.clamp(0.0, 1.0) * a + bg[2] * (1.0 - a),
+    ]
+}
+
+/// Resolves the Win32 `COLORREF` (`0x00BBGGRR`) for a window's 1px DWM frame border
+/// from [`crate::theme::ThemeTokens`].
+///
+/// Fullscreen windows use [`DWM_BORDER_COLOR_NONE`] so monitor edges stay borderless.
+/// Windowed surfaces composite `line_strong` (falling back to `line` if transparent)
+/// over `panel` / `window_bg`, giving overlapping dark/OLED windows a crisp 1px boundary.
+pub(crate) fn resolve_window_border_colorref(
+    tokens: &crate::theme::ThemeTokens,
+    fullscreen: bool,
+) -> u32 {
+    if fullscreen {
+        return DWM_BORDER_COLOR_NONE;
+    }
+    let base = [
+        tokens.window_bg.r.clamp(0.0, 1.0),
+        tokens.window_bg.g.clamp(0.0, 1.0),
+        tokens.window_bg.b.clamp(0.0, 1.0),
+    ];
+    let surface = blend_rgba_over(tokens.panel, base);
+    let stroke = if tokens.line_strong.a > 0.0 {
+        tokens.line_strong
+    } else if tokens.line.a > 0.0 {
+        tokens.line
+    } else {
+        return DWM_BORDER_COLOR_DEFAULT;
+    };
+    let rgb = blend_rgba_over(stroke, surface);
+    let r = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u32;
+    (b << 16) | (g << 8) | r
+}
+
+/// Cached OS window polarity + DWM border state so windows re-sync native appearance
+/// across dark/light flips, same-polarity theme switches (e.g. Graphite <-> OLED), and
+/// fullscreen transitions without redundant syscalls per frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WindowAppearanceState {
+    pub(crate) dark: bool,
+    pub(crate) border_colorref: u32,
+    pub(crate) native_border: bool,
+}
+
+pub(crate) fn sync_window_appearance_for_tokens(
+    window: &gpui::Window,
+    tokens: &crate::theme::ThemeTokens,
+    cached: &mut Option<WindowAppearanceState>,
+    cx: &gpui::App,
+) -> bool {
+    let dark = tokens.is_dark();
+    let border_colorref = resolve_window_border_colorref(tokens, window.is_fullscreen());
+    if let Some(prev) = *cached
+        && prev.dark == dark
+        && prev.border_colorref == border_colorref
+    {
+        return prev.native_border;
+    }
+    let native_border = sync_window_appearance_with_border(window, dark, border_colorref, cx);
+    *cached = Some(WindowAppearanceState {
+        dark,
+        border_colorref,
+        native_border,
+    });
+    native_border
+}
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{synth_key_up, synth_mouse, window_visibility};
@@ -1698,6 +1783,51 @@ mod tests {
         assert!(
             decode_audio_cover_bytes(b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn resolve_window_border_colorref_contrasts_dark_oled_light_and_hides_in_fullscreen() {
+        use crate::theme::ThemeTokens;
+        use iris_core::settings::UiSize;
+
+        let graphite = ThemeTokens::resolve_scaled("graphite", None, UiSize::default());
+        let oled = ThemeTokens::resolve_scaled("oled", None, UiSize::default());
+        let daylight = ThemeTokens::resolve_scaled("daylight", None, UiSize::default());
+
+        // Graphite `line_strong` (#3A3F46) -> COLORREF 0x00BBGGRR = 0x00463F3A.
+        assert_eq!(
+            super::resolve_window_border_colorref(&graphite, false),
+            0x0046_3F3A
+        );
+        // OLED `line_strong` (#343A45) -> COLORREF 0x00453A34 (distinct from #000000 background).
+        assert_eq!(
+            super::resolve_window_border_colorref(&oled, false),
+            0x0045_3A34
+        );
+        assert_ne!(super::resolve_window_border_colorref(&oled, false), 0);
+        // Daylight `line_strong` (#BFC6D1) -> COLORREF 0x00D1C6BF.
+        assert_eq!(
+            super::resolve_window_border_colorref(&daylight, false),
+            0x00D1_C6BF
+        );
+        // Fullscreen always suppresses the DWM border (`DWMWA_COLOR_NONE`).
+        assert_eq!(
+            super::resolve_window_border_colorref(&graphite, true),
+            super::DWM_BORDER_COLOR_NONE
+        );
+
+        // Transparent `line_strong` falls back to `line`, then `DWM_BORDER_COLOR_DEFAULT`.
+        let mut custom = oled;
+        custom.line_strong = gpui::rgba(0x0000_0000);
+        assert_eq!(
+            super::resolve_window_border_colorref(&custom, false),
+            0x0030_2824
+        );
+        custom.line = gpui::rgba(0x0000_0000);
+        assert_eq!(
+            super::resolve_window_border_colorref(&custom, false),
+            super::DWM_BORDER_COLOR_DEFAULT
         );
     }
 }

@@ -1724,7 +1724,10 @@ fn directory_media_filter_preserves_subfolders_aligns_navigation_and_keeps_queue
     );
     assert_eq!(rig.catalog.playable_count(), 2);
     assert_eq!(rig.catalog.current_playable_number(), None);
-    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&u_v1), 1, false));
+    assert!(
+        rig.catalog
+            .can_step_media(&rig.plugins, Some(&u_v1), 1, false)
+    );
     assert!(matches!(
         step(&mut rig, &u_v1, 1, false),
         StepAction::OpenCatalogItem(it) if it.uri == u_p1
@@ -1825,7 +1828,10 @@ fn directory_media_filter_preserves_subfolders_aligns_navigation_and_keeps_queue
             .push_queue_item(QueueItem::new(u_v2.clone(), "05_clip.mkv", Kind::Video))
     );
     assert!(rig.catalog.is_queue_active(Some(&u_p1)));
-    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&u_p1), 1, false));
+    assert!(
+        rig.catalog
+            .can_step_media(&rig.plugins, Some(&u_p1), 1, false)
+    );
     assert!(matches!(
         step(&mut rig, &u_p1, 1, false),
         StepAction::OpenMediaUri { uri, .. } if uri == u_a1
@@ -1846,7 +1852,10 @@ fn directory_media_filter_preserves_subfolders_aligns_navigation_and_keeps_queue
     ));
     open_dir(&mut rig, &photo_only, Some(&u_v1));
     rig.catalog.set_filter(MediaFilter::Photo, Some(&u_v1));
-    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&u_v1), 1, false));
+    assert!(
+        rig.catalog
+            .can_step_media(&rig.plugins, Some(&u_v1), 1, false)
+    );
     assert!(matches!(
         step(&mut rig, &u_v1, 1, false),
         StepAction::OpenCatalogItem(it) if it.uri == u_v2

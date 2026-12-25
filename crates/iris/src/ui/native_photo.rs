@@ -411,9 +411,8 @@ impl NativePhotos {
     /// active foreground or comparison plane was dropped and the GPU surface should be synced.
     pub(super) fn evict_trashed_path(&mut self, path: &Path) -> bool {
         let uri = MediaUri::from(path);
-        let matches = |frame_uri: &MediaUri| {
-            *frame_uri == uri || frame_uri.as_local_path() == Some(path)
-        };
+        let matches =
+            |frame_uri: &MediaUri| *frame_uri == uri || frame_uri.as_local_path() == Some(path);
         self.cache.frames.retain(|f| !matches(&f.uri));
         let mut cleared_plane = false;
         if self

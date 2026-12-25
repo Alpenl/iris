@@ -1319,13 +1319,12 @@ impl CatalogController {
         if self.is_queue_active(Some(uri)) {
             let mut ordered: Vec<MediaUri> = Vec::new();
             let items = self.queue.items();
-            let push_if_matching =
-                |item: &iris_core::catalog::QueueItem, out: &mut Vec<MediaUri>| {
-                    if item.kind == Kind::Photo && self.photo_filter.matches(&item.uri, &self.store)
-                    {
-                        out.push(item.uri.clone());
-                    }
-                };
+            let push_if_matching = |item: &iris_core::catalog::QueueItem,
+                                    out: &mut Vec<MediaUri>| {
+                if item.kind == Kind::Photo && self.photo_filter.matches(&item.uri, &self.store) {
+                    out.push(item.uri.clone());
+                }
+            };
             if let Some(order) = self.queue.shuffle_order() {
                 for &ix in order.iter() {
                     if let Some(item) = items.get(ix) {
