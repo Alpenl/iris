@@ -17,7 +17,7 @@ use super::AppModel;
 use crate::catalog::{
     BookmarkAction, CaptureSortJob, CompletedCaptureSort, CompletedFavoriteScan, FavoriteScanJob,
     LocalRefreshTicket, PlaylistImportOutcome, StepAction, StoreFlushIntent, StoreFlushReceipt,
-    default_playlist_export_dir,
+    TrashedPhotoOutcome, default_playlist_export_dir,
 };
 use crate::playback::{NowPlayingSnapshot, SessionPort, SlideshowState};
 use crate::plugins::{DialCancelReason, PluginBatchOutcome};
@@ -148,6 +148,56 @@ impl<S: SessionPort> AppModel<S> {
                 self.catalog.store().folder_skip(folder).ok()
             });
         }
+    }
+
+    /// Stops active media and transitions playback cleanly back to idle/welcome state.
+    pub fn stop_to_idle(&mut self) -> Result<()> {
+        self.photo_edits.cancel_advance();
+        self.plugins.clear_active_stream_meta();
+        self.plugins.catalog_visits.cancel_in_flight_play();
+        let result = self.playback.stop_to_idle();
+        self.rebuild_directory_rows();
+        result
+    }
+
+    /// Releases the backend session handle (e.g. mpv holding an open photo file on Windows)
+    /// without clearing active catalog/photo filters so a retry can still resolve the next
+    /// filtered photo on success or reopen the same photo on failure.
+    pub fn release_playback_for_trash(&mut self) -> Result<()> {
+        self.photo_edits.cancel_advance();
+        self.plugins.clear_active_stream_meta();
+        self.plugins.catalog_visits.cancel_in_flight_play();
+        self.playback.stop_to_idle()
+    }
+
+    /// Removes a local photo already moved to the OS Recycle Bin / Trash from active catalog,
+    /// queue, and play source state, persisting queue edits and transitioning to idle when the
+    /// last remaining photo was removed while still viewed.
+    pub fn remove_trashed_local_photo(
+        &mut self,
+        path: &Path,
+        still_viewing: bool,
+    ) -> TrashedPhotoOutcome {
+        self.photo_edits.cancel_advance();
+        let cur_uri = self.playback.session().current_media_uri();
+        let cur_local = self.playback.session().current();
+        let outcome = self.catalog.remove_trashed_local_photo(
+            path,
+            &self.plugins,
+            cur_uri.as_ref(),
+            cur_local,
+            still_viewing,
+        );
+        if outcome.queue_changed {
+            if self.catalog.queue().is_empty() {
+                self.queue_pause_after_each = false;
+            }
+            self.save_queue_if_allowed();
+        }
+        if still_viewing && outcome.next_photo.is_none() {
+            let _ = self.stop_to_idle();
+        }
+        outcome
     }
 
     pub fn begin_local_open(&mut self, first: Option<PathBuf>) -> u64 {

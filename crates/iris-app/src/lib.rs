@@ -28,8 +28,8 @@ pub use catalog::{
     BookmarkAction, CatalogController, CatalogCounts, CompletedFavoriteScan, DirRow,
     DirectStreamTarget, FavoriteScanJob, LocalRefreshTicket, OpenBatchPlan, OpenMediaBatchAction,
     PhotoColorFilter, PhotoFilter, PhotoRatingFilter, PlaylistExportOutcome, PlaylistImportOutcome,
-    QueueOrder, StepAction, StepOptions, StoreFlushIntent, StoreFlushReceipt, can_step_queue,
-    default_playlist_export_dir, ensure_m3u8_extension, export_queue_to_m3u8_file,
+    QueueOrder, StepAction, StepOptions, StoreFlushIntent, StoreFlushReceipt, TrashedPhotoOutcome,
+    can_step_queue, default_playlist_export_dir, ensure_m3u8_extension, export_queue_to_m3u8_file,
     fav_uri_to_catalog_item, load_playlist_from_path, parse_direct_stream_input, plan_open_paths,
     playlist_entries_to_queue_items, resolve_queue_paths,
 };

@@ -2707,3 +2707,128 @@ fn stats_hud_and_info_card_stay_mutually_exclusive_share_polling_and_bind_cleanl
         }
     });
 }
+
+#[test]
+fn photo_trash_binding_fires_only_in_unblocked_image_viewport_and_thumb_cache_evicts_trashed_path()
+{
+    use gpui::{Action, Keystroke};
+    use iris_core::keymap::{Keymap, KeymapScheme};
+    use iris_core::library::Kind;
+
+    use super::actions::TrashPhoto;
+    use super::build_root_key_context;
+    use super::viewport::build_viewport_key_context_with_sidebar_modes;
+
+    // 1. Keymap & focus firewall: `photo_trash` (`Delete`) fires ONLY when viewing an image
+    //    in an unblocked viewport (never in Video/Audio/idle, text inputs, modals, dir popup,
+    //    photo gallery, sidebar keyboard nav, or shortcut recorder).
+    let delete_ks = Keystroke::parse("delete").unwrap();
+    crate::with_test_app(|cx| {
+        for &scheme in KeymapScheme::ALL {
+            let mut km = Keymap::default();
+            km.scheme = scheme;
+            let bindings = super::actions::runtime_bindings(&km, cx);
+            let trash_bindings: Vec<_> = bindings
+                .iter()
+                .filter(|b| TrashPhoto.partial_eq(b.action()))
+                .collect();
+            assert_eq!(
+                trash_bindings.len(),
+                1,
+                "expected single runtime binding for photo_trash in {scheme:?}"
+            );
+            assert_eq!(
+                trash_bindings[0].match_keystrokes(std::slice::from_ref(&delete_ks)),
+                Some(false),
+                "photo_trash must bind to `delete` in {scheme:?}"
+            );
+            let pred = trash_bindings[0]
+                .predicate()
+                .expect("photo_trash predicate");
+
+            // Allowed: unblocked image viewport (both fit and zoomed).
+            for zoomed in [false, true] {
+                let ok_ctx = [
+                    build_root_key_context(false, false, false),
+                    build_viewport_key_context_with_sidebar_modes(
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        Some(Kind::Photo),
+                        zoomed,
+                    ),
+                ];
+                assert!(
+                    pred.depth_of(&ok_ctx).is_some(),
+                    "photo_trash must match unblocked image viewport (zoomed={zoomed}) in {scheme:?}"
+                );
+            }
+
+            // Blocked: non-photo media kinds (Video, Audio, Idle).
+            for kind in [Some(Kind::Video), Some(Kind::Audio), None] {
+                let non_photo_ctx = [
+                    build_root_key_context(false, false, false),
+                    build_viewport_key_context_with_sidebar_modes(
+                        false, false, false, false, false, kind, false,
+                    ),
+                ];
+                assert!(
+                    pred.depth_of(&non_photo_ctx).is_none(),
+                    "photo_trash must not match non-photo kind {kind:?} in {scheme:?}"
+                );
+            }
+
+            // Blocked: TextInput, Modal, DirPopup/Gallery, SidebarNav, and ShortcutRecorder.
+            for (label, recording, modal, dir_or_gallery, sidebar_nav, typing) in [
+                ("text_input", false, false, false, false, true),
+                ("modal", false, true, false, false, false),
+                ("dir_popup_or_gallery", false, false, true, false, false),
+                ("sidebar_nav", false, false, false, true, false),
+                ("shortcut_recorder", true, true, false, false, false),
+            ] {
+                let blocked_ctx = [
+                    build_root_key_context(recording, modal, typing),
+                    build_viewport_key_context_with_sidebar_modes(
+                        modal,
+                        dir_or_gallery,
+                        sidebar_nav,
+                        false,
+                        typing,
+                        Some(Kind::Photo),
+                        false,
+                    ),
+                ];
+                assert!(
+                    pred.depth_of(&blocked_ctx).is_none(),
+                    "photo_trash must be blocked by {label} in {scheme:?}"
+                );
+            }
+        }
+    });
+
+    // 2. `ThumbCache::evict` removes a cached thumbnail, drops pending work, bumps revision,
+    //    and prevents a stale in-flight decode from re-inserting the trashed photo.
+    let mut cache = ThumbCache::default();
+    let p1 = PathBuf::from("/album/1.jpg");
+    let p2 = PathBuf::from("/album/2.jpg");
+    cache.enqueue_window(vec![p1.clone(), p2.clone()]);
+    let batch = cache.pop_next_batch();
+    assert_eq!(batch.len(), 2);
+    let (job1, path1) = batch[0].clone();
+    let (job2, path2) = batch[1].clone();
+    assert!(cache.finish(job1, path1, Some(dummy_img())));
+    assert!(cache.get(&p1).is_some());
+
+    // Evicting cached `p1` removes it immediately and bumps `image_revision`.
+    let rev_before = cache.image_revision();
+    cache.evict(&p1);
+    assert!(cache.get(&p1).is_none());
+    assert_ne!(cache.image_revision(), rev_before);
+
+    // Evicting in-flight `p2` causes its late completion to be rejected.
+    cache.evict(&p2);
+    assert!(!cache.finish(job2, path2, Some(dummy_img())));
+    assert!(cache.get(&p2).is_none());
+}

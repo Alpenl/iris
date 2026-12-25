@@ -1586,3 +1586,203 @@ fn name_sort_flip_in_place_matches_full_sort_with_case_ties_and_photos() {
     );
     assert_eq!(rig.catalog.filmstrip_index(), 1);
 }
+
+#[test]
+fn remove_trashed_local_photo_updates_directory_and_advances_next_prev_or_idle() {
+    use crate::PhotoFilter;
+    use iris_core::library::{Entry, Kind};
+
+    let mut rig = CatalogRig::new("trash-dir-nav");
+    let folder = rig.dir.0.join("album");
+    std::fs::create_dir_all(&folder).unwrap();
+    let p1 = folder.join("01.jpg");
+    let p2 = folder.join("02.jpg");
+    let p3 = folder.join("03.jpg");
+    let p4 = folder.join("04.jpg");
+    let vid = folder.join("05.mp4");
+
+    let mk = |path: &PathBuf, kind: Kind| Entry {
+        path: path.clone(),
+        name: path.file_name().unwrap().to_string_lossy().into_owned(),
+        kind,
+        size: 100,
+        modified_secs: 10,
+    };
+    let local_dir = LocalDirectory {
+        folder: Some(folder.clone()),
+        entries: vec![
+            mk(&p1, Kind::Photo),
+            mk(&p2, Kind::Photo),
+            mk(&p3, Kind::Photo),
+            mk(&p4, Kind::Photo),
+            mk(&vid, Kind::Video),
+        ],
+        subfolders: Vec::new(),
+    };
+    let u2 = MediaUri::Local(p2.clone());
+    rig.catalog
+        .set_local_directory(local_dir, &rig.plugins, Some(&u2), Some(&p2));
+
+    // 1. Trashing middle photo advances to the next photo (`03.jpg`) and removes `02.jpg`.
+    let out = rig
+        .catalog
+        .remove_trashed_local_photo(&p2, &rig.plugins, Some(&u2), Some(&p2), true);
+    assert_eq!(out.next_photo.as_deref(), Some(p3.as_path()));
+    assert!(out.catalog_changed);
+    assert!(!out.queue_changed);
+    assert_eq!(
+        rig.catalog.photo_paths(),
+        &[p1.clone(), p3.clone(), p4.clone()]
+    );
+    assert_eq!(rig.catalog.filmstrip_index(), 1);
+
+    // 2. Trashing the last photo (`04.jpg`) moves backward to previous (`03.jpg`), never wrapping.
+    let u4 = MediaUri::Local(p4.clone());
+    rig.catalog.rebuild_rows(&rig.plugins, Some(&u4), Some(&p4));
+    let out = rig
+        .catalog
+        .remove_trashed_local_photo(&p4, &rig.plugins, Some(&u4), Some(&p4), true);
+    assert_eq!(out.next_photo.as_deref(), Some(p3.as_path()));
+    assert_eq!(rig.catalog.photo_paths(), &[p1.clone(), p3.clone()]);
+
+    // 3. Respects Name Desc sort order: in `[03.jpg, 01.jpg]`, trashing `03.jpg` advances to `01.jpg`.
+    let u3 = MediaUri::Local(p3.clone());
+    rig.catalog.set_sort(
+        SortBy::Name,
+        SortOrder::Desc,
+        &rig.plugins,
+        Some(&u3),
+        Some(&p3),
+    );
+    assert_eq!(rig.catalog.photo_paths(), &[p3.clone(), p1.clone()]);
+    let out = rig
+        .catalog
+        .remove_trashed_local_photo(&p3, &rig.plugins, Some(&u3), Some(&p3), true);
+    assert_eq!(out.next_photo.as_deref(), Some(p1.as_path()));
+    assert_eq!(rig.catalog.photo_paths(), std::slice::from_ref(&p1));
+
+    // 4. Trashing the sole remaining photo returns `None` (transition to idle/welcome, ignoring videos).
+    let u1 = MediaUri::Local(p1.clone());
+    let out = rig
+        .catalog
+        .remove_trashed_local_photo(&p1, &rig.plugins, Some(&u1), Some(&p1), true);
+    assert_eq!(out.next_photo, None);
+    assert!(rig.catalog.photo_paths().is_empty());
+
+    // 5. Active PhotoFilter (`hide_rejected`) skips hidden photos and handles `still_viewing = false`.
+    let local_dir2 = LocalDirectory {
+        folder: Some(folder.clone()),
+        entries: vec![
+            mk(&p1, Kind::Photo),
+            mk(&p2, Kind::Photo),
+            mk(&p3, Kind::Photo),
+        ],
+        subfolders: Vec::new(),
+    };
+    let u1 = MediaUri::Local(p1.clone());
+    rig.catalog.set_sort(
+        SortBy::Name,
+        SortOrder::Asc,
+        &rig.plugins,
+        Some(&u1),
+        Some(&p1),
+    );
+    rig.catalog
+        .set_local_directory(local_dir2, &rig.plugins, Some(&u1), Some(&p1));
+    let target = rig.catalog.store().annotation_target().unwrap();
+    let snapshot = target
+        .transact(
+            Some((
+                std::slice::from_ref(&u2),
+                &iris_core::store::AnnotationEdit::Rejected { rejected: true },
+            )),
+            "test",
+            |_, _| Ok(std::sync::Arc::new(())),
+            || Ok(()),
+        )
+        .unwrap();
+    let _ = rig
+        .catalog
+        .with_plugin_parts(|store, _| store.apply_annotation_snapshot(snapshot).unwrap());
+    let filter = PhotoFilter {
+        hide_rejected: true,
+        ..Default::default()
+    };
+    rig.catalog.set_photo_filter(filter, Some(&u1));
+    assert_eq!(rig.catalog.photo_paths(), &[p1.clone(), p3.clone()]);
+
+    // Trashing `01.jpg` while `02.jpg` is hidden advances straight to `03.jpg`.
+    let out = rig
+        .catalog
+        .remove_trashed_local_photo(&p1, &rig.plugins, Some(&u1), Some(&p1), true);
+    assert_eq!(out.next_photo.as_deref(), Some(p3.as_path()));
+    assert_eq!(rig.catalog.photo_paths(), std::slice::from_ref(&p3));
+
+    // `still_viewing = false` removes `02.jpg` cleanly without returning a navigation target.
+    let u3 = MediaUri::Local(p3.clone());
+    let out =
+        rig.catalog
+            .remove_trashed_local_photo(&p2, &rig.plugins, Some(&u3), Some(&p3), false);
+    assert_eq!(out.next_photo, None);
+    assert!(out.catalog_changed);
+    assert_eq!(rig.catalog.photo_paths(), &[p3]);
+}
+
+#[test]
+fn remove_trashed_local_photo_handles_sequential_shuffled_and_mixed_queues() {
+    use iris_core::catalog::QueueItem;
+    use iris_core::library::Kind;
+
+    let mut rig = CatalogRig::new("trash-queue-nav");
+    let folder = rig.dir.0.join("q");
+    std::fs::create_dir_all(&folder).unwrap();
+    let p1 = folder.join("a.jpg");
+    let v1 = folder.join("clip.mp4");
+    let p2 = folder.join("b.jpg");
+    let p3 = folder.join("c.jpg");
+
+    let q_item = |p: &PathBuf, kind: Kind| {
+        QueueItem::new(
+            MediaUri::Local(p.clone()),
+            p.file_name().unwrap().to_string_lossy().into_owned(),
+            kind,
+        )
+    };
+    let _ = rig.catalog.insert_queue_items(
+        vec![
+            q_item(&p1, Kind::Photo),
+            q_item(&v1, Kind::Video),
+            q_item(&p2, Kind::Photo),
+            q_item(&p3, Kind::Photo),
+        ],
+        None,
+        false,
+    );
+
+    // 1. Mixed queue: trashing `a.jpg` skips `clip.mp4` and advances to `b.jpg`.
+    let u1 = MediaUri::Local(p1.clone());
+    let out = rig
+        .catalog
+        .remove_trashed_local_photo(&p1, &rig.plugins, Some(&u1), Some(&p1), true);
+    assert!(out.queue_changed);
+    assert_eq!(out.next_photo.as_deref(), Some(p2.as_path()));
+    assert!(!rig.catalog.queue().items().iter().any(|i| i.uri == u1));
+
+    // 2. Last photo in queue (`c.jpg`) moves backward to `b.jpg` (never wrapping).
+    let u3 = MediaUri::Local(p3.clone());
+    let out = rig
+        .catalog
+        .remove_trashed_local_photo(&p3, &rig.plugins, Some(&u3), Some(&p3), true);
+    assert!(out.queue_changed);
+    assert_eq!(out.next_photo.as_deref(), Some(p2.as_path()));
+
+    // 3. Last remaining photo in mixed queue (`b.jpg`) returns `None` instead of jumping to `clip.mp4`.
+    let u2 = MediaUri::Local(p2.clone());
+    let out = rig
+        .catalog
+        .remove_trashed_local_photo(&p2, &rig.plugins, Some(&u2), Some(&p2), true);
+    assert!(out.queue_changed);
+    assert_eq!(out.next_photo, None);
+    assert_eq!(rig.catalog.queue().items().len(), 1);
+    assert_eq!(rig.catalog.queue().items()[0].uri, MediaUri::Local(v1));
+}

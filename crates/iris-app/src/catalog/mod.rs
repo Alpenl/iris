@@ -49,7 +49,8 @@ pub use playlist::{
     playlist_entries_to_queue_items,
 };
 pub use sync::{
-    CompletedFavoriteScan, FavoriteScanJob, LocalRefreshTicket, fav_uri_to_catalog_item,
+    CompletedFavoriteScan, FavoriteScanJob, LocalRefreshTicket, TrashedPhotoOutcome,
+    fav_uri_to_catalog_item,
 };
 pub use taken::{CaptureSortJob, CompletedCaptureSort};
 

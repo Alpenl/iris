@@ -1,21 +1,23 @@
 //! Per-window user requests. Image and screenshot work follows the visible
 //! media. A folder export owns a frozen selection, independent of navigation.
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use futures::lock::Mutex;
 use gpui::{Context, PathPromptOptions, Window};
 use iris_app::CompletedScreenshot;
 use iris_core::geometry::OrientationTransform;
+use iris_core::library::{self, Kind};
 use iris_core::locale::UiLocale;
 use iris_core::photo::FileVersion;
 use iris_core::photo::transfer::{CopyReport, LocalPhoto, Selection};
 
 use super::WindowShell;
 use crate::platform::{
-    self,
+    self, TrashError,
     photo_transfer::{self, Clipboard, ClipboardData, Target},
 };
 
@@ -63,6 +65,14 @@ impl CancelSlot {
         if let Some(flag) = self.0.take() {
             flag.store(true, Ordering::Release);
         }
+    }
+
+    fn is_active(&self, flag: &Arc<AtomicBool>) -> bool {
+        !flag.load(Ordering::Acquire)
+            && self
+                .0
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, flag))
     }
 
     fn complete(&mut self, flag: &Arc<AtomicBool>) -> bool {
@@ -139,6 +149,117 @@ const fn screenshot_failed_toast(loc: UiLocale) -> &'static str {
     loc.pick("截图失败，请稍后重试", "Screenshot failed; please retry")
 }
 
+const fn trash_succeeded_toast(loc: UiLocale, is_macos: bool) -> &'static str {
+    if is_macos {
+        loc.pick("已移至废纸篓", "Moved to Trash")
+    } else {
+        loc.pick("已移至回收站", "Moved to Trash")
+    }
+}
+
+const fn trash_privacy_toast(loc: UiLocale, is_macos: bool) -> &'static str {
+    if is_macos {
+        loc.pick(
+            "隐私模式下无法移至废纸篓",
+            "Cannot move to Trash in Privacy Mode",
+        )
+    } else {
+        loc.pick(
+            "隐私模式下无法移至回收站",
+            "Cannot move to Trash in Privacy Mode",
+        )
+    }
+}
+
+const fn trash_failed_toast(loc: UiLocale, err: TrashError, is_macos: bool) -> &'static str {
+    match err {
+        TrashError::NotLocal => {
+            if is_macos {
+                loc.pick(
+                    "仅本地照片支持移至废纸篓",
+                    "Only local photos can be moved to Trash",
+                )
+            } else {
+                loc.pick(
+                    "仅本地照片支持移至回收站",
+                    "Only local photos can be moved to Trash",
+                )
+            }
+        }
+        TrashError::UnsupportedVolume => {
+            if is_macos {
+                loc.pick(
+                    "当前磁盘不支持废纸篓，未删除文件",
+                    "This volume does not support Trash; file kept",
+                )
+            } else {
+                loc.pick(
+                    "当前磁盘不支持回收站，未删除文件",
+                    "This drive does not support the Recycle Bin; file kept",
+                )
+            }
+        }
+        TrashError::InUse => {
+            if is_macos {
+                loc.pick(
+                    "照片正被占用，无法移至废纸篓",
+                    "Photo is in use and cannot be moved to Trash",
+                )
+            } else {
+                loc.pick(
+                    "照片正被占用，无法移至回收站",
+                    "Photo is in use and cannot be moved to Trash",
+                )
+            }
+        }
+        TrashError::PermissionDenied => {
+            if is_macos {
+                loc.pick(
+                    "没有权限移至废纸篓",
+                    "Permission denied moving photo to Trash",
+                )
+            } else {
+                loc.pick(
+                    "没有权限移至回收站",
+                    "Permission denied moving photo to Trash",
+                )
+            }
+        }
+        TrashError::Changed => {
+            if is_macos {
+                loc.pick(
+                    "无法移至废纸篓，请检查原图",
+                    "Could not move to Trash. Check the original photo.",
+                )
+            } else {
+                loc.pick(
+                    "无法移至回收站，请检查原图",
+                    "Could not move to Trash. Check the original photo.",
+                )
+            }
+        }
+        TrashError::Failed | TrashError::Cancelled => {
+            if is_macos {
+                loc.pick(
+                    "移至废纸篓失败，请稍后重试",
+                    "Failed to move photo to Trash",
+                )
+            } else {
+                loc.pick(
+                    "移至回收站失败，请稍后重试",
+                    "Failed to move photo to Trash",
+                )
+            }
+        }
+    }
+}
+
+fn is_local_trashable_photo_path(path: &Path) -> bool {
+    path.is_absolute()
+        && !library::is_slow_network_path(path)
+        && library::kind_of(path) == Some(Kind::Photo)
+}
+
 struct PendingVideoScreenshot {
     epoch: u64,
     clipboard: Option<(Clipboard, Arc<AtomicBool>)>,
@@ -149,6 +270,7 @@ pub(super) struct PhotoTransfer {
     clipboard: CancelSlot,
     screenshot: CancelSlot,
     desktop: CancelSlot,
+    trash: CancelSlot,
     video_screenshots: BTreeMap<u64, PendingVideoScreenshot>,
     export: ExportState,
     next_export_id: u64,
@@ -166,6 +288,11 @@ impl PhotoTransfer {
         self.clipboard.cancel();
         self.screenshot.cancel();
         self.desktop.cancel();
+        self.trash.cancel();
+    }
+
+    pub(super) fn trashing(&self) -> bool {
+        self.trash.0.is_some()
     }
 
     pub(super) fn clear(&mut self) {
@@ -391,6 +518,265 @@ impl WindowShell {
                 .playback_view()
                 .current()
                 .is_some_and(platform::supports_desktop_background)
+    }
+
+    pub(super) fn can_trash_photo(&self) -> bool {
+        self.can_copy_photo()
+            && !self.photo_transfer.trashing()
+            && self
+                .playback_view()
+                .current()
+                .is_some_and(is_local_trashable_photo_path)
+    }
+
+    fn has_live_text_input_focus(&self, window: &Window) -> bool {
+        let ti = &self.text_inputs;
+        (ti.search_open && ti.search_focus.is_focused(window))
+            || (self.overlays.palette_open && ti.palette_focus.is_focused(window))
+            || (ti.active_form_key.is_some() && ti.form_focused_here(window))
+            || ti.recorder_focus.is_focused(window)
+    }
+
+    /// Keyboard entry point for `photo_trash` (`Delete` in Photo mode): strictly blocks
+    /// whenever any text input, modal, popover, menu, directory popup, settings window,
+    /// sidebar keyboard navigation, or photo gallery is active.
+    pub(super) fn trash_photo_key_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active()
+            || self.is_settings_window(window)
+            || self.has_blocking_overlay()
+            || self.overlays.dir_popup.is_open()
+            || self.text_inputs.is_any_focused(window)
+            || self.sidebar_kb_nav_active()
+            || self.gallery_open()
+        {
+            return;
+        }
+        self.trash_current_photo(window, cx);
+    }
+
+    /// Moves the currently displayed verified local photo to the OS Recycle Bin / Trash
+    /// on a background worker, then evicts caches, removes it from the active catalog/queue,
+    /// and advances smoothly to the next (or previous) photo or clean idle state.
+    pub(super) fn trash_current_photo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active()
+            || self.is_settings_window(window)
+            || self.has_blocking_overlay()
+            || self.overlays.dir_popup.is_open()
+            || self.gallery_open()
+            || self.has_live_text_input_focus(window)
+            || self.photo_transfer.trashing()
+            || !self.photo_interactive()
+        {
+            return;
+        }
+        let loc = self.ui_locale();
+        if self.settings().privacy_mode {
+            self.show_error_toast(trash_privacy_toast(loc, platform::IS_MACOS), cx);
+            return;
+        }
+        let session = self.playback_view();
+        if !session.may_share_current_identity() {
+            self.show_error_toast(
+                trash_failed_toast(loc, TrashError::NotLocal, platform::IS_MACOS),
+                cx,
+            );
+            return;
+        }
+        let Some((path, version)) = self.local_photo_identity() else {
+            self.show_error_toast(
+                trash_failed_toast(loc, TrashError::NotLocal, platform::IS_MACOS),
+                cx,
+            );
+            return;
+        };
+        if !is_local_trashable_photo_path(&path) {
+            self.show_error_toast(
+                trash_failed_toast(loc, TrashError::NotLocal, platform::IS_MACOS),
+                cx,
+            );
+            return;
+        }
+        let is_mpv_photo = session.native_photo_rotation().is_none();
+
+        self.stop_slideshow();
+        self.end_photo_peek(None, cx);
+        self.photo_transfer.cancel_current();
+        self.photos.cancel();
+        let decode_lock = self.photos.decode_lock();
+        let generation = self.playback().load_generation();
+        let epoch = self.app.privacy_epoch();
+        let flag = self.photo_transfer.trash.arm();
+        let cancelled = flag.clone();
+        let task_path = path.clone();
+        let task_version = version.clone();
+        let task = cx.background_executor().spawn(async move {
+            let _guard = decode_lock.lock().await;
+            platform::capture_and_trash_local_photo(task_path, &task_version, &cancelled)
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            if result == Err(TrashError::InUse) && is_mpv_photo {
+                let stopped_gen = this
+                    .update_in(cx, |this, _, _| {
+                        if this.photo_transfer.trash.is_active(&flag)
+                            && generation == this.playback().load_generation()
+                            && epoch == this.app.privacy_epoch()
+                            && this.playback_view().current() == Some(path.as_path())
+                        {
+                            let _ = this.app.release_playback_for_trash();
+                            Some(this.playback().load_generation())
+                        } else {
+                            None
+                        }
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(stopped_gen) = stopped_gen {
+                    let retry_path = path.clone();
+                    let retry_version = version.clone();
+                    let retry_cancel = flag.clone();
+                    let bg = cx.background_executor().clone();
+                    let retry_result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let mut last = Err(TrashError::InUse);
+                            for attempt in 0..20 {
+                                if retry_cancel.load(Ordering::Acquire) {
+                                    return Err(TrashError::Cancelled);
+                                }
+                                if attempt > 0 {
+                                    bg.timer(Duration::from_millis(25)).await;
+                                }
+                                last = platform::capture_and_trash_local_photo(
+                                    retry_path.clone(),
+                                    &retry_version,
+                                    &retry_cancel,
+                                );
+                                if last != Err(TrashError::InUse) {
+                                    break;
+                                }
+                            }
+                            last
+                        })
+                        .await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let slot_completed = this.photo_transfer.trash.complete(&flag);
+                        let still_waiting = slot_completed
+                            && stopped_gen == this.playback().load_generation()
+                            && epoch == this.app.privacy_epoch();
+                        match retry_result {
+                            Ok(()) => {
+                                this.finish_trashed_photo(&path, epoch, still_waiting, window, cx);
+                            }
+                            Err(err) => {
+                                if still_waiting {
+                                    this.open_path(&path, cx);
+                                    if err != TrashError::Cancelled {
+                                        this.show_error_toast(
+                                            trash_failed_toast(
+                                                this.ui_locale(),
+                                                err,
+                                                platform::IS_MACOS,
+                                            ),
+                                            cx,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    return;
+                }
+            }
+
+            let _ = this.update_in(cx, |this, window, cx| {
+                let slot_completed = this.photo_transfer.trash.complete(&flag);
+                match result {
+                    Ok(()) => {
+                        let still_viewing = slot_completed
+                            && generation == this.playback().load_generation()
+                            && epoch == this.app.privacy_epoch()
+                            && this.playback_view().current() == Some(path.as_path());
+                        this.finish_trashed_photo(&path, epoch, still_viewing, window, cx);
+                    }
+                    Err(err) => {
+                        if slot_completed
+                            && err != TrashError::Cancelled
+                            && generation == this.playback().load_generation()
+                            && epoch == this.app.privacy_epoch()
+                        {
+                            this.show_error_toast(
+                                trash_failed_toast(this.ui_locale(), err, platform::IS_MACOS),
+                                cx,
+                            );
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish_trashed_photo(
+        &mut self,
+        path: &Path,
+        epoch: u64,
+        still_viewing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cleared_photo_plane = self.photos.evict_trashed_path(path);
+        self.catalog_ui.thumbs.evict(path);
+        let outcome = self.app.remove_trashed_local_photo(path, still_viewing);
+        if outcome.queue_changed {
+            self.broadcast_queue_changed_now(Some(window), cx);
+        }
+        if still_viewing {
+            if let Some(next_path) = outcome.next_photo {
+                if cleared_photo_plane
+                    && let Some(video) = self.active().video.borrow_mut().as_mut()
+                {
+                    video.set_photos(&[]);
+                }
+                self.photos.direction = 1;
+                self.open_path(&next_path, cx);
+                self.refresh_gallery(cx);
+            } else {
+                self.plugin_ui.reset_marker_page();
+                if self.reset_ui_for_media_stop_or_change(true, cx) {
+                    self.reconcile_input_focus(window, cx);
+                }
+                if let Some(video) = self.active().video.borrow_mut().as_mut() {
+                    video.set_photos(&[]);
+                }
+                self.catalog_ui.gallery.reset();
+                self.catalog_ui.thumbs.enqueue_window(Vec::new());
+                self.sync_viewport_effects(cx);
+                self.sleep_preventer
+                    .set_active(self.app.playback().should_prevent_sleep());
+                self.sync_now_playing(true, cx);
+                let closed_out = self.app.broadcast_plugin_media_closed(Instant::now());
+                self.apply_plugin_outcome(closed_out, Some(window), cx);
+                self.schedule_sync_window_fit(cx);
+            }
+        } else {
+            if cleared_photo_plane {
+                self.sync_native_photo(cx);
+            }
+            self.ensure_filmstrip_thumbnails(cx);
+            self.refresh_gallery(cx);
+        }
+        if self.catalog_ui.sidebar_kb_active {
+            self.sync_sidebar_kb_cursor();
+        }
+        if epoch == self.app.privacy_epoch() {
+            self.show_toast(
+                trash_succeeded_toast(self.ui_locale(), platform::IS_MACOS),
+                cx,
+            );
+        }
+        self.notify_ui(cx);
     }
 
     /// Hands the original file to the system. Iris neither converts nor modifies it.
@@ -1252,5 +1638,90 @@ mod tests {
         assert_eq!(outcome_inactive, ScreenshotClipboardOutcome::Skipped);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn photo_trash_slot_cancels_on_navigation_privacy_and_drop_and_formats_localized_toasts() {
+        let mut transfer = PhotoTransfer::default();
+        assert!(!transfer.trashing());
+
+        let first = transfer.trash.arm();
+        assert!(transfer.trashing());
+        assert!(transfer.trash.is_active(&first));
+        transfer.cancel_current();
+        assert!(!transfer.trashing());
+        assert!(first.load(Ordering::Acquire));
+        assert!(!transfer.trash.is_active(&first));
+        assert!(!transfer.trash.complete(&first));
+
+        let second = transfer.trash.arm();
+        assert!(transfer.trash.complete(&second));
+        assert!(!transfer.trashing());
+        assert!(!transfer.trash.complete(&second));
+
+        let third = transfer.trash.arm();
+        transfer.clear();
+        assert!(third.load(Ordering::Acquire));
+        assert!(!transfer.trashing());
+
+        let fourth = transfer.trash.arm();
+        drop(transfer);
+        assert!(fourth.load(Ordering::Acquire));
+
+        // Path guard rejects relative paths, network/UNC shares, and non-photo media.
+        assert!(!is_local_trashable_photo_path(Path::new("relative.jpg")));
+        assert!(!is_local_trashable_photo_path(Path::new(
+            r"\\server\share\photo.jpg"
+        )));
+        #[cfg(windows)]
+        {
+            assert!(is_local_trashable_photo_path(Path::new(
+                r"C:\Photos\shot.jpg"
+            )));
+            assert!(!is_local_trashable_photo_path(Path::new(
+                r"C:\Videos\clip.mp4"
+            )));
+            assert!(!is_local_trashable_photo_path(Path::new(
+                r"C:\Music\track.flac"
+            )));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(is_local_trashable_photo_path(Path::new("/Photos/shot.jpg")));
+            assert!(!is_local_trashable_photo_path(Path::new(
+                "/Videos/clip.mp4"
+            )));
+            assert!(!is_local_trashable_photo_path(Path::new(
+                "/Music/track.flac"
+            )));
+        }
+
+        // Localized toast copy covers Windows/macOS and ZhHans/En cleanly.
+        assert_eq!(
+            trash_succeeded_toast(UiLocale::ZhHans, false),
+            "已移至回收站"
+        );
+        assert_eq!(
+            trash_succeeded_toast(UiLocale::ZhHans, true),
+            "已移至废纸篓"
+        );
+        assert_eq!(trash_succeeded_toast(UiLocale::En, false), "Moved to Trash");
+        assert_eq!(trash_succeeded_toast(UiLocale::En, true), "Moved to Trash");
+        for is_macos in [false, true] {
+            for loc in [UiLocale::ZhHans, UiLocale::En] {
+                assert!(!trash_privacy_toast(loc, is_macos).is_empty());
+                for err in [
+                    TrashError::NotLocal,
+                    TrashError::UnsupportedVolume,
+                    TrashError::InUse,
+                    TrashError::PermissionDenied,
+                    TrashError::Changed,
+                    TrashError::Failed,
+                    TrashError::Cancelled,
+                ] {
+                    assert!(!trash_failed_toast(loc, err, is_macos).is_empty());
+                }
+            }
+        }
     }
 }

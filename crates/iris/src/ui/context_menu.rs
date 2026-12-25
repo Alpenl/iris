@@ -51,6 +51,7 @@ enum ContextAction {
     Photo(&'static str),
     CopyPhoto(CopyPhoto, u64),
     SetDesktopBackground(u64),
+    TrashPhoto(u64),
     ExportPhotos,
     CancelPhotoExport,
     RotateCw,
@@ -709,6 +710,16 @@ fn viewport_context_entries(
             ContextAction::SetDesktopBackground(m.playback().load_generation()),
         ));
     }
+    if m.can_trash_photo() {
+        out.push(ContextEntry::item(
+            "cm-vp-trash-photo",
+            Some(Icon::DeleteImage),
+            super::strings::actions::action_title(loc, "photo_trash"),
+            m.key_hint("photo_trash"),
+            false,
+            ContextAction::TrashPhoto(m.playback().load_generation()),
+        ));
+    }
     if m.photo_transfer.exporting() {
         let cancelling = m.photo_transfer.export_cancelling();
         out.push(ContextEntry::item(
@@ -1292,6 +1303,7 @@ impl WindowShell {
             ContextAction::CopyPhoto(CopyPhoto::Image, _) => "image",
             ContextAction::CopyPhoto(CopyPhoto::File, _) => "file",
             ContextAction::SetDesktopBackground(_) => "background",
+            ContextAction::TrashPhoto(_) => "trash",
             ContextAction::ExportPhotos => "export",
             ContextAction::CancelPhotoExport => "cancel",
             ContextAction::TakeScreenshot => "screenshot",
@@ -1423,6 +1435,7 @@ impl WindowShell {
             | ContextAction::Photo(_)
             | ContextAction::CopyPhoto(..)
             | ContextAction::SetDesktopBackground(_)
+            | ContextAction::TrashPhoto(_)
             | ContextAction::ExportPhotos
             | ContextAction::CancelPhotoExport
             | ContextAction::RotateCw
@@ -1510,6 +1523,12 @@ impl WindowShell {
                 self.notify_ui(cx);
                 if generation == self.playback().load_generation() {
                     self.set_desktop_background(w, cx);
+                }
+            }
+            ContextAction::TrashPhoto(generation) => {
+                self.notify_ui(cx);
+                if generation == self.playback().load_generation() {
+                    self.trash_current_photo(w, cx);
                 }
             }
             ContextAction::ExportPhotos => {

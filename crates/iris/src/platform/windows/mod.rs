@@ -11,6 +11,7 @@ mod smtc;
 mod subclass;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 mod synth;
+mod trash;
 mod wic;
 mod window_ops;
 
@@ -37,6 +38,7 @@ pub(crate) use subclass::{
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) use synth::{snapshot_window, synth_key_up, synth_mouse, window_visibility};
+pub(super) use trash::trash_local_photo;
 pub(super) use wic::decode_thumbnail_wic;
 pub(crate) use window_ops::{
     SleepPreventer, begin_window_drag, enter_fullscreen_on_display, exit_fullscreen_unmaximized,

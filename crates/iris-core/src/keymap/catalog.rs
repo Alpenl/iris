@@ -578,6 +578,15 @@ pub const ACTIONS: &[ActionEntry] = &[
         "shift-x",
     ),
     act(
+        "photo_trash",
+        C_PHOTO,
+        CTX_IMG,
+        "delete",
+        "delete",
+        "delete",
+        "delete",
+    ),
+    act(
         "photo_undo",
         C_PHOTO,
         CTX_IMG,

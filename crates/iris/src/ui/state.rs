@@ -1732,6 +1732,16 @@ impl ThumbCache {
         self.enqueue_window(Vec::new());
     }
 
+    /// Evicts a single path (e.g. a trashed photo) from the thumbnail cache, pending
+    /// queue, and any in-flight decode job so stale thumbnails are retired immediately.
+    pub(super) fn evict(&mut self, path: &Path) {
+        self.cache.remove(path, true);
+        self.needed.retain(|p| p != path);
+        if let Some(job) = self.inflight.get_mut(path) {
+            job.invalidated = true;
+        }
+    }
+
     pub(super) fn pop_next_batch(&mut self) -> Vec<(u64, PathBuf)> {
         let mut out = Vec::new();
         for path in &self.needed {

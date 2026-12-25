@@ -134,6 +134,13 @@ pub(crate) fn action_title(locale: UiLocale, id: &str) -> &'static str {
         "photo_undo" => locale.pick("撤销照片标记", "Undo Photo Mark"),
         "photo_redo" => locale.pick("重做照片标记", "Redo Photo Mark"),
         "photo_reject" => locale.pick("切换照片淘汰标记", "Toggle Photo Rejection"),
+        "photo_trash" => {
+            if crate::platform::IS_MACOS {
+                locale.pick("移至废纸篓", "Move to Trash")
+            } else {
+                locale.pick("移至回收站", "Move to Trash")
+            }
+        }
         "clear_photo_rating" => locale.pick("清除照片评分", "Clear Photo Rating"),
         "rate_photo_1" => locale.pick("照片评为 1 星", "Rate Photo 1 Star"),
         "rate_photo_2" => locale.pick("照片评为 2 星", "Rate Photo 2 Stars"),
@@ -249,6 +256,9 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
         "photo_undo" => "photo image mark rating undo chexiao",
         "photo_redo" => "photo image mark rating redo chongzuo",
         "photo_reject" => "photo image mark reject restore taotai 淘汰 取消",
+        "photo_trash" => {
+            "photo image delete remove trash recycle bin 照片 图片 删除 移至回收站 回收站 废纸篓 sc hsz fzl shanchu huishouzhan feizhilou"
+        }
         id if iris_core::keymap::PHOTO_RATING_ACTIONS.contains(&id) => {
             "photo image rate rating stars 照片 图片 评分 星级 pingfen xingji"
         }

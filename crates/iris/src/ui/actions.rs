@@ -92,6 +92,7 @@ actions!(
         UndoPhotoMark,
         RedoPhotoMark,
         TogglePhotoRejection,
+        TrashPhoto,
         NewWindow,
         OpenFile,
         OpenFolder,
@@ -267,6 +268,7 @@ fn action_for_id(action_id: &str, canonical_key: &str) -> Option<Box<dyn Action>
         "photo_undo" => Box::new(UndoPhotoMark),
         "photo_redo" => Box::new(RedoPhotoMark),
         "photo_reject" => Box::new(TogglePhotoRejection),
+        "photo_trash" => Box::new(TrashPhoto),
         "open_prev" => Box::new(OpenPreviousMedia),
         "open_next" => Box::new(OpenNextMedia),
         "photo_advance" => Box::new(AdvancePhoto),
@@ -652,6 +654,7 @@ impl WindowShell {
             "photo_undo" => self.replay_photo_edit(PhotoHistoryAction::Undo, cx),
             "photo_redo" => self.replay_photo_edit(PhotoHistoryAction::Redo, cx),
             "photo_reject" => self.toggle_photo_rejection(None, cx),
+            "photo_trash" => self.trash_current_photo(window, cx),
             "open_prev" => self.prev_item(&OpenPreviousMedia, window, cx),
             "open_next" => self.next_item(&OpenNextMedia, window, cx),
             "open_file" => self.open_file(&OpenFile, window, cx),
@@ -828,6 +831,9 @@ pub(super) fn bind_window_actions(
                 this.toggle_photo_rejection(None, cx);
             },
         ))
+        .on_action(model_listener(model, |this, _: &TrashPhoto, window, cx| {
+            this.trash_photo_key_action(window, cx);
+        }))
         .on_action(model_listener(model, WindowShell::new_window))
         .on_action(model_listener(model, WindowShell::open_file))
         .on_action(model_listener(model, WindowShell::open_folder))

@@ -430,3 +430,36 @@ fn fallback_photo_preserves_album_state_and_non_photo_clear_resets_even_without_
     assert_eq!(photos.direction, 0);
     assert!(photos.cache.frames.is_empty());
 }
+
+#[test]
+fn evicting_trashed_photo_clears_active_compare_and_cache_without_recaching() {
+    let album = Album::new("trash-evict");
+    let a = album.add("a.png", 10);
+    let b = album.add("b.png", 10);
+    let c = album.add("c.png", 10);
+    let a_id = media_path_identity(&a);
+    let b_id = media_path_identity(&b);
+
+    let mut photos = NativePhotos::default();
+    photos.set_reusable(true);
+    photos.install(load(&photos, &a), true);
+    photos.install(load(&photos, &b), true);
+    let pin = photos.pin(Some(OrientationTransform::IDENTITY)).unwrap();
+    photos.compare = CompareState::Active(pin);
+    assert!(photos.has_active());
+    assert!(photos.comparing());
+    assert_eq!(photos.cache.frames.len(), 1);
+
+    // Evicting the active photo (`b`) drops active plane and matching compare pin, and installing
+    // the next photo (`c`) must not push `b` back into the neighbor cache.
+    assert!(photos.evict_trashed_path(&b_id));
+    assert!(!photos.has_active());
+    assert!(!photos.comparing());
+    photos.install(load(&photos, &c), true);
+    assert!(photos.cache.frames.iter().all(|f| f.path != b_id));
+
+    // Evicting a cached neighbor (`a`) removes it from `cache.frames` without clearing `c`.
+    assert!(!photos.evict_trashed_path(&a_id));
+    assert!(photos.has_active());
+    assert!(photos.cache.frames.iter().all(|f| f.path != a_id));
+}
