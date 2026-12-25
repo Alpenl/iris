@@ -573,7 +573,10 @@ fn deferred_local_subtitles_reject_non_unicode_synchronously_and_flush_after_las
         flush_ops,
         vec![
             MpvOp::DisableHlsPolicy,
-            MpvOp::cmd_sync(&["sub-add", "/subs/user.srt", "select"]),
+            MpvOp::AddLocalSubtitle {
+                path: "/subs/user.srt".into(),
+                mode: "select"
+            },
             MpvOp::RestoreAttachmentPolicy,
             MpvOp::cmd_async(&["set", "sub-visibility", "yes"]),
         ]
@@ -2472,7 +2475,10 @@ fn secondary_external_subtitle_resolves_from_track_list_and_reuses_existing_trac
         ops,
         vec![
             MpvOp::DisableHlsPolicy,
-            MpvOp::cmd_sync(&["sub-add", "/subs/en.srt", "auto"]),
+            MpvOp::AddLocalSubtitle {
+                path: "/subs/en.srt".into(),
+                mode: "auto"
+            },
         ]
     );
     assert!(!machine.state.subs_visible);
@@ -2482,7 +2488,7 @@ fn secondary_external_subtitle_resolves_from_track_list_and_reuses_existing_trac
             .iter()
             .map(|pending| (pending.utf8_path.as_str(), pending.slot))
             .collect::<Vec<_>>(),
-        vec![("/subs/en.srt", SubtitleSlot::Secondary)]
+        vec![("/subs/en.srt", Some(SubtitleSlot::Secondary))]
     );
 
     machine.state.tracks.push(Track {
@@ -2547,7 +2553,10 @@ fn deferred_secondary_subtitle_keeps_its_slot_until_plugin_adds_settle() {
         ops,
         vec![
             MpvOp::DisableHlsPolicy,
-            MpvOp::cmd_sync(&["sub-add", "/subs/top.ass", "auto"]),
+            MpvOp::AddLocalSubtitle {
+                path: "/subs/top.ass".into(),
+                mode: "auto"
+            },
             MpvOp::RestoreAttachmentPolicy,
         ]
     );
@@ -2557,7 +2566,7 @@ fn deferred_secondary_subtitle_keeps_its_slot_until_plugin_adds_settle() {
             .iter()
             .map(|pending| pending.slot)
             .collect::<Vec<_>>(),
-        vec![SubtitleSlot::Secondary]
+        vec![Some(SubtitleSlot::Secondary)]
     );
 }
 
@@ -2587,8 +2596,8 @@ fn pending_external_subtitles_resolve_both_slots_without_overwriting() {
             .map(|pending| (pending.utf8_path.as_str(), pending.slot))
             .collect::<Vec<_>>(),
         vec![
-            ("/subs/a.srt", SubtitleSlot::Primary),
-            ("/subs/b.srt", SubtitleSlot::Secondary),
+            ("/subs/a.srt", Some(SubtitleSlot::Primary)),
+            ("/subs/b.srt", Some(SubtitleSlot::Secondary)),
         ]
     );
 
@@ -2669,9 +2678,12 @@ fn newer_pending_subtitle_in_same_slot_supersedes_the_older_file() {
         machine
             .pending_external_subtitles
             .iter()
-            .map(|pending| pending.utf8_path.as_str())
+            .map(|pending| (pending.utf8_path.as_str(), pending.slot))
             .collect::<Vec<_>>(),
-        vec!["/subs/c.srt"]
+        vec![
+            ("/subs/a.srt", None),
+            ("/subs/c.srt", Some(SubtitleSlot::Primary))
+        ]
     );
 
     push_external_sub_track(&mut machine, 4, "/subs/a.srt", false);
@@ -2708,6 +2720,111 @@ fn reusing_a_subtitle_in_a_batch_supersedes_unresolved_selections() {
         assert!(machine.resolve_pending_external_subtitles().is_empty());
         assert_eq!(machine.selected_primary_subtitle_id(), Some(1));
     }
+}
+
+#[test]
+fn reselecting_an_unresolved_file_submits_it_only_once() {
+    for deferred in [false, true] {
+        let mut machine = loaded_local_machine();
+        let mut ops = Vec::new();
+        let repeated = if cfg!(windows) {
+            r"\SUBS\A.srt"
+        } else {
+            "/subs/a.srt"
+        };
+        for path in ["/subs/a.srt", "/subs/b.srt", repeated] {
+            ops.extend(
+                machine
+                    .queue_or_emit_local_subtitle(
+                        Path::new(path),
+                        SubtitleSlot::Primary,
+                        deferred,
+                        false,
+                    )
+                    .unwrap(),
+            );
+        }
+        ops.extend(machine.drain_deferred_local_subs(false, false));
+        let adds: Vec<_> = ops
+            .into_iter()
+            .filter_map(|op| match op {
+                MpvOp::AddLocalSubtitle { path, mode } => Some((path, mode)),
+                _ => None,
+            })
+            .collect();
+        let expected = if deferred {
+            vec![
+                ("/subs/b.srt".to_owned(), "auto"),
+                (repeated.to_owned(), "select"),
+            ]
+        } else {
+            vec![
+                ("/subs/a.srt".to_owned(), "select"),
+                ("/subs/b.srt".to_owned(), "select"),
+            ]
+        };
+        assert_eq!(adds, expected);
+        push_external_sub_track(&mut machine, 1, "/subs/a.srt", deferred);
+        push_external_sub_track(&mut machine, 2, "/subs/b.srt", !deferred);
+        assert_eq!(
+            machine.resolve_pending_external_subtitles(),
+            vec![
+                MpvOp::cmd_async(&["set", "sid", "1"]),
+                MpvOp::cmd_async(&["set", "sub-visibility", "yes"])
+            ]
+        );
+        assert!(machine.pending_external_subtitles.is_empty());
+    }
+}
+
+#[test]
+fn explicit_track_choices_supersede_pending_and_deferred_files() {
+    let mut machine = loaded_local_machine();
+    push_sub_track(&mut machine, 1, false);
+    machine
+        .queue_or_emit_local_subtitle(
+            Path::new("/subs/a.srt"),
+            SubtitleSlot::Secondary,
+            false,
+            false,
+        )
+        .unwrap();
+    machine
+        .queue_or_emit_local_subtitle(Path::new("/subs/b.srt"), SubtitleSlot::Primary, true, true)
+        .unwrap();
+    machine
+        .reduce_pure_command(&Command::SelectSecondarySubtitle(None))
+        .unwrap()
+        .unwrap();
+    machine
+        .reduce_pure_command(&Command::SelectSubtitle(Some(1)))
+        .unwrap()
+        .unwrap();
+    let (ops, _) = machine.reduce_event(
+        &SessionEvent::CommandReply { id: 1, error: 0 },
+        EnhancementView {
+            plugin_reply_done: true,
+            has_any_plugin_tracks: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        ops,
+        vec![
+            MpvOp::DisableHlsPolicy,
+            MpvOp::AddLocalSubtitle {
+                path: "/subs/b.srt".into(),
+                mode: "auto"
+            },
+            MpvOp::RestoreAttachmentPolicy,
+        ]
+    );
+    push_external_sub_track(&mut machine, 2, "/subs/a.srt", false);
+    push_external_sub_track(&mut machine, 3, "/subs/b.srt", false);
+    assert!(machine.resolve_pending_external_subtitles().is_empty());
+    assert!(machine.pending_external_subtitles.is_empty());
+    assert_eq!(machine.selected_primary_subtitle_id(), Some(1));
+    assert!(machine.state.secondary_sub.is_empty());
 }
 
 #[cfg(unix)]
@@ -2757,9 +2874,12 @@ fn retargeting_the_same_pending_file_moves_it_between_slots_once() {
         machine
             .pending_external_subtitles
             .iter()
-            .map(|pending| pending.slot)
+            .map(|pending| (pending.utf8_path.as_str(), pending.slot))
             .collect::<Vec<_>>(),
-        vec![SubtitleSlot::Secondary]
+        vec![
+            ("/subs/a.srt", Some(SubtitleSlot::Secondary)),
+            ("/subs/b.srt", None)
+        ]
     );
 
     push_external_sub_track(&mut machine, 4, "/subs/a.srt", true);
@@ -2841,9 +2961,20 @@ fn withhold_subtitles_suppresses_and_restores_both_slots_and_rollback_clears_fai
             false,
         )
         .unwrap();
+    machine
+        .queue_or_emit_local_subtitle(
+            Path::new("/subs/other.srt"),
+            SubtitleSlot::Primary,
+            false,
+            false,
+        )
+        .unwrap();
+    machine.rollback_pending_external_subtitle("/subs/broken.srt");
     assert_eq!(machine.pending_external_subtitles.len(), 1);
-    machine.rollback_pending_external_subtitle(Path::new("/subs/broken.srt"));
-    assert!(machine.pending_external_subtitles.is_empty());
+    assert_eq!(
+        machine.pending_external_subtitles[0].utf8_path,
+        "/subs/other.srt"
+    );
 }
 
 #[test]

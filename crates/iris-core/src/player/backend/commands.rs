@@ -112,10 +112,7 @@ impl Session {
                     self.enhancements.tracks.has_pending_adds(),
                     self.enhancements.tracks.has_any_tracks(),
                 )?;
-                if let Err(err) = self.run_ops(ops) {
-                    self.machine.rollback_pending_external_subtitle(&resolved);
-                    return Err(err);
-                }
+                self.run_ops(ops)?;
             }
             // Plugin commands can reach Session directly without the UI action checks.
             Command::RotateMedia(_) | Command::ToggleHFlip | Command::ToggleVFlip
