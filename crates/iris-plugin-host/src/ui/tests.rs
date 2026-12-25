@@ -3129,6 +3129,7 @@ fn catalog_diff_ignores_ready_runtime_telemetry_churn_and_flags_real_surface_mut
         object: "obj_feed_01".into(),
         grants: BTreeSet::from([Capability::MediaSource]),
         network: NetworkDeclaration::default(),
+        local_files: Vec::new(),
         subtitle_transfer: None,
         github: None,
         commit_state: Default::default(),
