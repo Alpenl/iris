@@ -1319,11 +1319,17 @@ impl Worker {
                     notice.check_source_reply(requests, |binding| {
                         (binding.installed.installation_id == installation_id).then_some(error)
                     });
-                    if let Notice::SourceError { request, .. }
+                    // RequestOrigin IDs come from the guest. An unrelated
+                    // plugin's origin error can share this source request ID.
+                    if let Notice::SourceError {
+                        plugin, request, ..
+                    }
                     | Notice::Error {
+                        plugin: Some(plugin),
                         request: Some(request),
                         ..
                     } = notice
+                        && plugin == id
                     {
                         reported.insert(*request);
                     }
@@ -2066,6 +2072,51 @@ mod state_machine_tests {
             rig.resources.ledger.used(Some(owner), Resource::Handle),
             handles
         );
+    }
+
+    #[test]
+    fn cleanup_deduplicates_unread_origin_errors_only_for_the_same_plugin() {
+        let mut rig = HubRig::new("origin-error-owner");
+        let generation = Generation::default();
+        let window = Id(1);
+        let inbox = rig.open_window(window, generation);
+        let owner = "source-installation";
+        let plugin = "vendor.source";
+        let issue = || {
+            inbox
+                .lock()
+                .requests
+                .issue(
+                    owner,
+                    generation.context,
+                    crate::requests::RequestTarget::Url {
+                        url: "https://example.org/video".into(),
+                    },
+                )
+                .unwrap()
+                .id
+        };
+        let collision = issue();
+        let reported = issue();
+        // Origin review reports the guest-chosen ID before the guest can
+        // finish its source request in response to OriginGranted.
+        for (provider, request) in [("vendor.other", collision), (plugin, reported)] {
+            rig.worker.error(
+                window,
+                Some(provider.into()),
+                Some(request),
+                ErrorCode::IoError,
+                None,
+            );
+        }
+        rig.worker
+            .fail_plugin_requests(plugin, owner, ErrorCode::Cancelled);
+
+        let state = inbox.lock();
+        assert_eq!(state.notices.len(), 3);
+        assert!(matches!(state.notices.back(),
+            Some(Notice::Error { plugin: Some(provider), request: Some(request), code: ErrorCode::Cancelled, .. })
+                if provider == plugin && *request == collision));
     }
 
     #[test]
