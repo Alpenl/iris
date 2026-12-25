@@ -492,6 +492,51 @@ fn parse_listing(
 }
 
 #[test]
+fn deep_directory_playlist_keeps_the_selected_episode_and_adjacent_rows_in_order() {
+    let (plugin, _) = fixture("https://nas.example/dav/");
+    let conn = &plugin.servers[0];
+    // Each path and HTTP URL fits 4096 bytes, but the 16 preceding paths
+    // alone exceed the entire 56 KiB resolve reply budget.
+    let folder = format!("/{}", "a".repeat(184)).repeat(20);
+    let url = conn.build_url(&folder, true).unwrap();
+    let mut xml = String::from("<multistatus xmlns='DAV:'>");
+    for i in 0..18 {
+        xml.push_str(&format!("<response><href>ep{i}.mp4</href></response>"));
+    }
+    xml.push_str("</multistatus>");
+    let listing = parse_listing(&xml, &url, &folder).unwrap();
+    let selected = format!("{folder}/ep16.mp4");
+    assert!(conn.build_url(&selected, false).unwrap().as_str().len() <= 4096);
+    let cache = browse::Cache::new(
+        conn.clone(),
+        std::rc::Rc::new(listing),
+        Id(1),
+        None,
+        Some(folder.clone()),
+    )
+    .unwrap();
+    let first = cache.first_page(Id(1), Some(&folder)).unwrap();
+    assert!(matches!(
+        first.as_slice(),
+        [HostCommand::ProvideSourcePage { page, .. }] if page.next_page.is_some()
+    ));
+
+    let commands = cache.resolve(Id(2), &selected, &[], Some(Id(9))).unwrap();
+    let [HostCommand::ResolveStream { media, .. }] = commands.as_slice() else {
+        panic!("expected ResolveStream");
+    };
+    let rows = &media.playlist;
+    assert!((3..18).contains(&rows.len()));
+    let expected = &cache.listing.entries[18 - rows.len()..];
+    for (row, item) in rows.iter().zip(expected) {
+        assert_eq!(row.entry_id, item.path);
+    }
+    assert_eq!(rows[rows.len() - 2].entry_id, selected);
+    let reply = iris_plugin_sdk::api::v2::Reply::Ok { ok: commands };
+    assert!(serde_json::to_vec(&reply).unwrap().len() <= 56 * 1024);
+}
+
+#[test]
 fn subtitles_follow_the_longest_video_stem_across_browse_pages() {
     let (plugin, _) = fixture("https://nas.example/dav/");
     let conn = &plugin.servers[0];
