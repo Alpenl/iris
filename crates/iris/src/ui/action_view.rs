@@ -23,6 +23,17 @@ use super::state::{
 };
 use super::window_manager::WindowManager;
 use crate::platform;
+use crate::platform::photo_transfer::Target;
+
+fn screenshot_directory(target: Option<Target>, custom: &str) -> Option<PathBuf> {
+    let dir = match target? {
+        Target::Desktop if custom.is_empty() => platform::default_screenshot_dir(),
+        Target::Desktop => PathBuf::from(custom),
+        #[cfg(feature = "devtools")]
+        Target::Isolated { profile, .. } => profile.join("Screenshots"),
+    };
+    dir.is_absolute().then_some(dir)
+}
 
 fn format_screenshot_stamp() -> String {
     let dur = SystemTime::now()
@@ -592,22 +603,20 @@ impl WindowShell {
         let stem = if stem.is_empty() { "iris" } else { &stem };
         let ext = self.settings().screenshot_format.extension();
         let filename = format!("Iris-{stem}-{}.{ext}", format_screenshot_stamp());
-        let custom_dir = &self.settings().screenshot_dir;
-        let dir = if custom_dir.is_empty() {
-            platform::default_screenshot_dir()
-        } else {
-            PathBuf::from(custom_dir)
+        // Resolve test isolation before either backend can touch a user's folder.
+        let unavailable = loc.pick("截图保存目录不可用", "Screenshot folder unavailable");
+        let Some(dir) = screenshot_directory(Target::resolve(), &self.settings().screenshot_dir)
+        else {
+            self.show_error_toast(unavailable, cx);
+            return;
         };
         let out = dir.join(filename);
         if session.native_photo_rotation().is_some() {
             self.save_native_screenshot(out, window, cx);
             return;
         }
-        if !dir.is_absolute() || (!dir.is_dir() && std::fs::create_dir_all(&dir).is_err()) {
-            self.show_error_toast(
-                loc.pick("截图保存目录不可用", "Screenshot folder unavailable"),
-                cx,
-            );
+        if !dir.is_dir() && std::fs::create_dir_all(&dir).is_err() {
+            self.show_error_toast(unavailable, cx);
             return;
         }
         let with_subs = self.settings().screenshot_subs;
@@ -1247,5 +1256,40 @@ impl WindowShell {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_directory_honors_isolation_before_using_a_desktop_destination() {
+        let custom = std::env::temp_dir().join("用户截图");
+        let path = custom.to_str().unwrap();
+        assert_eq!(screenshot_directory(None, ""), None);
+        assert_eq!(screenshot_directory(None, path), None);
+        assert_eq!(
+            screenshot_directory(Some(Target::Desktop), "relative"),
+            None
+        );
+        assert_eq!(
+            screenshot_directory(Some(Target::Desktop), path).as_ref(),
+            Some(&custom)
+        );
+
+        #[cfg(feature = "devtools")]
+        for setting in ["", path] {
+            let profile = std::env::temp_dir().join("isolated-profile");
+            let target = Target::Isolated {
+                profile: profile.clone(),
+                #[cfg(target_os = "macos")]
+                name: String::new(),
+            };
+            assert_eq!(
+                screenshot_directory(Some(target), setting),
+                Some(profile.join("Screenshots"))
+            );
+        }
     }
 }
