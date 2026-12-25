@@ -69,7 +69,6 @@ pub(in crate::ui) struct PanelWorkspace {
     page: page::Page,
     confirm: Option<Id>,
     closing: Option<Id>,
-    excerpt: Option<documents::Excerpt>,
 }
 pub(in crate::ui) struct Drag {
     id: PanelKey,
@@ -255,8 +254,6 @@ impl WindowShell {
             .text_inputs
             .form_fields
             .keys()
-            // An edit in the minutes keeps the tab key to its own fields.
-            .filter(|k| k.contains(":edit:") == key.contains(":edit:"))
             .filter(|k| self.panel_key_visible(k))
             .cloned()
             .collect::<Vec<_>>();
@@ -643,10 +640,6 @@ fn panel_body(
         .collect::<Vec<_>>();
     same.sort_by_key(|k| k.tab_order());
     let tabbed = same.len() > 1 && displayed.mode == Placement::Docked;
-    let minutes = match id {
-        Plugin(mount) => documents::minutes::document(shell, mount),
-        Native(_) => None,
-    };
     // Tabs name every panel in the frame, so they replace the title and are its drag handles.
     let heading = if tabbed {
         let mut tabs = hstack(4.).flex_wrap().py(px(5.)).pl(px(2.));
@@ -682,8 +675,6 @@ fn panel_body(
             });
         }
         tabs
-    } else if let Some(pages) = minutes.and_then(|d| documents::minutes::pages(model, d, cx)) {
-        pages.pl(px(12.))
     } else {
         div()
             .pl(px(9.))
@@ -719,15 +710,6 @@ fn panel_body(
             actions = Some(documents::document_actions(row, model, doc, width, cx));
         } else {
             header = documents::document_actions(header, model, doc, width, cx);
-        }
-    }
-    if let Some(doc) = minutes {
-        let renew = documents::minutes::renew_button(model, doc, cx);
-        if !tabbed {
-            header = header.children(renew);
-        } else if let Some(pages) = documents::minutes::pages(model, doc, cx) {
-            let row = hstack(3.).h(px(34.)).flex_none().pl(px(16.)).pr(px(4.));
-            actions = Some(row.child(pages.flex_1()).children(renew));
         }
     }
     if detached {
@@ -771,9 +753,7 @@ fn panel_body(
                 })),
         ),
     );
-    controls = controls
-        .children(actions)
-        .when(minutes.is_some(), |d| d.border_b_1().border_color(t.line));
+    controls = controls.children(actions);
     if shell.panels.menu == Some(id) && !detached {
         let mut bar = hstack(4.).flex_wrap().p(px(6.));
         for (edge, label) in [(Left, "左"), (Right, "右"), (Top, "上"), (Bottom, "下")] {

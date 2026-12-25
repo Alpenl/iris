@@ -837,10 +837,6 @@ fn handle_text_field_key(
         cx.stop_propagation();
         return;
     }
-    if key == "escape" && slot == ActiveSlot::Form && shell.cancel_edit(w, cx) {
-        cx.stop_propagation();
-        return;
-    }
     if key == "escape" && slot == ActiveSlot::Form && shell.close_note_find(w, cx) {
         cx.stop_propagation();
         return;

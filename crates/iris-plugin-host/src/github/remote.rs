@@ -520,14 +520,14 @@ fn select_plugin_candidate(
     Ok(best.clone())
 }
 
-pub(crate) fn download_verified_bytes(
+pub(crate) fn download_verified_plugin_bytes(
     raw_url: &str,
     expected_sha256: &str,
     allow_loopback_http: bool,
     cancel: &CancelToken,
 ) -> Result<Vec<u8>, String> {
     let expected = normalize_sha256(expected_sha256)
-        .ok_or_else(|| "The download is missing a valid SHA-256 digest".to_owned())?;
+        .ok_or_else(|| "Plugin package is missing a valid SHA-256 digest".to_owned())?;
     let url = parse_trusted_github_url(raw_url, allow_loopback_http)?;
     let scope = github_network_scope(url.clone(), allow_loopback_http);
     let deadline = Instant::now() + DOWNLOAD_TIMEOUT;
@@ -543,10 +543,13 @@ pub(crate) fn download_verified_bytes(
         cancel,
         Some(deadline),
     )
-    .map_err(|e| format!("Failed to connect to GitHub to download: {e:#}"))?;
+    .map_err(|e| format!("Failed to connect to GitHub to download plugin package: {e:#}"))?;
 
     if stream.status != 200 {
-        return Err(format!("The download returned HTTP {}", stream.status));
+        return Err(format!(
+            "Plugin package download returned HTTP {}",
+            stream.status
+        ));
     }
     if let Some(len) = stream
         .headers
@@ -554,7 +557,7 @@ pub(crate) fn download_verified_bytes(
         .and_then(|v| v.parse::<usize>().ok())
         && len > PACKAGE_LIMIT
     {
-        return Err("The download size exceeds the 32 MiB safety limit".into());
+        return Err("Plugin package size exceeds the 32 MiB safety limit".into());
     }
 
     let mut out = Vec::new();
@@ -565,17 +568,17 @@ pub(crate) fn download_verified_bytes(
             return Err("Download cancelled".into());
         }
         if Instant::now() >= deadline {
-            return Err("The download timed out".into());
+            return Err("Plugin package download timed out".into());
         }
         let n = stream
             .body()
             .read(&mut buf)
-            .map_err(|e| format!("Failed to read the download: {e}"))?;
+            .map_err(|e| format!("Failed to read plugin package stream: {e}"))?;
         if n == 0 {
             break;
         }
         if out.len().saturating_add(n) > PACKAGE_LIMIT {
-            return Err("The download size exceeds the 32 MiB safety limit".into());
+            return Err("Plugin package size exceeds the 32 MiB safety limit".into());
         }
         hasher.update(&buf[..n]);
         out.extend_from_slice(&buf[..n]);
@@ -589,7 +592,7 @@ pub(crate) fn download_verified_bytes(
         .collect();
     if actual_hex != expected {
         return Err(format!(
-            "SHA-256 verification failed (expected {}..., got {}...)",
+            "Plugin package SHA-256 verification failed (expected {}..., got {}...)",
             &expected[..12],
             &actual_hex[..12]
         ));
