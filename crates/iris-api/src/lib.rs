@@ -52,19 +52,24 @@ pub use workbench::{
     validate_theme_spec,
 };
 pub use workbench_view::{
-    ArcDragSample, ArcEdge, ArcSpec, AuxiliaryWindowSpec, ButtonShape, ComponentContract,
-    ComponentField, ComponentFormat, ComponentOperation, ComponentPresentation, DecorClock,
-    DecorNode, DerivedWorkbenchScope, FlowAlign, FlowDirection, GridMetrics, ImageBindSpec,
-    RangeShape, TextFormat, TextSpec, ViewAction, ViewBinding, ViewNode, WorkbenchDiagnostic,
-    WorkbenchRole, WorkbenchSpec, WorkbenchValidationContext, WorkbenchViewDoc,
-    WorkbenchWindowSpec, is_valid_workbench_window_size, validate_decor_nodes,
+    ArcDragSample, ArcEdge, ArcSpec, AuxiliaryWindowSpec, ButtonShape, CatalogSource,
+    ComponentContract, ComponentField, ComponentFormat, ComponentOperation, ComponentPresentation,
+    DecorClock, DecorNode, DerivedWorkbenchScope, FlowAlign, FlowDirection, GridMetrics,
+    ImageBindSpec, RangeShape, TextFormat, TextSpec, ViewAction, ViewBinding, ViewNode,
+    WorkbenchDiagnostic, WorkbenchRole, WorkbenchSpec, WorkbenchValidationContext,
+    WorkbenchViewDoc, WorkbenchWindowSpec, is_valid_workbench_window_size, validate_decor_nodes,
     validate_workbench_view,
 };
 /// Canonical package/control protocol. ABI has its own versioned constant.
 pub const PROTOCOL_VERSION: u32 = 2;
 /// Canonical plugin interface version decoupled from host application version.
-pub const PLUGIN_API_VERSION: &str = "0.1.7";
+pub const PLUGIN_API_VERSION: &str = "0.1.8";
 
+pub const CATALOG_API: ApiVersion = ApiVersion {
+    major: 0,
+    minor: 1,
+    patch: 8,
+};
 /// First manifest version supporting source playback extensions.
 pub const PLAYBACK_API: ApiVersion = ApiVersion {
     major: 0,

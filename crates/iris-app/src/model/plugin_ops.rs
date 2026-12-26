@@ -276,6 +276,14 @@ impl<S: SessionPort> AppModel<S> {
         out
     }
 
+    pub fn confirm_delivery(&mut self, id: Id, approved: bool) -> PluginBatchOutcome {
+        self.plugins.confirm_delivery(id, approved)
+    }
+
+    pub fn expire_delivery(&mut self, id: Id) {
+        self.plugins.expire_delivery(id);
+    }
+
     pub fn poll_plugins(&mut self, now: Instant) -> (PluginBatchOutcome, WorkbenchDomainChanges) {
         let mut out = self.with_plugin_ctx(|ctrl, ctx| ctrl.poll(ctx, now));
         let mut wb = WorkbenchDomainChanges::empty();
@@ -931,6 +939,23 @@ impl<S: SessionPort> AppModel<S> {
 
     pub fn toggle_insecure_auth(&mut self, origin_id: Id) -> bool {
         self.plugins.toggle_insecure_auth(origin_id)
+    }
+
+    pub fn dependency_ready(&self) -> bool {
+        self.plugins.dependency_ready()
+    }
+
+    pub fn next_dependency(&mut self) -> Option<iris_api::v2::PluginDependency> {
+        self.plugins.next_dependency()
+    }
+    pub fn download_dependency(
+        &mut self,
+        dep: iris_api::v2::PluginDependency,
+    ) -> Result<PluginBatchOutcome, String> {
+        self.plugins.download_dependency(dep)
+    }
+    pub fn select_dependency(&mut self, id: Id, dependency: &str, selected: bool) {
+        self.plugins.select_dependency(id, dependency, selected)
     }
 
     pub fn toggle_keep_identity(&mut self, review_id: Id) -> bool {

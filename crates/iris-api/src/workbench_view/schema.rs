@@ -111,6 +111,20 @@ pub enum ViewBinding {
     ItemName,
     #[serde(rename = "item.thumbnail")]
     ItemThumbnail,
+    #[serde(rename = "selection.thumbnail")]
+    SelectionThumbnail,
+    #[serde(rename = "selection.description")]
+    SelectionDescription,
+    #[serde(rename = "selection.badge")]
+    SelectionBadge,
+    #[serde(rename = "selection.subtitle")]
+    SelectionSubtitle,
+    #[serde(rename = "item.description")]
+    ItemDescription,
+    #[serde(rename = "item.badge")]
+    ItemBadge,
+    #[serde(rename = "item.subtitle")]
+    ItemSubtitle,
 }
 
 impl ViewBinding {
@@ -149,6 +163,13 @@ impl ViewBinding {
             Self::SelectionName => "selection.name",
             Self::ItemName => "item.name",
             Self::ItemThumbnail => "item.thumbnail",
+            Self::SelectionThumbnail => "selection.thumbnail",
+            Self::SelectionDescription => "selection.description",
+            Self::SelectionBadge => "selection.badge",
+            Self::SelectionSubtitle => "selection.subtitle",
+            Self::ItemDescription => "item.description",
+            Self::ItemBadge => "item.badge",
+            Self::ItemSubtitle => "item.subtitle",
         }
     }
 
@@ -156,6 +177,9 @@ impl ViewBinding {
         matches!(
             self,
             Self::ItemName
+                | Self::ItemSubtitle
+                | Self::ItemBadge
+                | Self::ItemDescription
                 | Self::ItemThumbnail
                 | Self::ItemCreator
                 | Self::ItemCollection
@@ -168,7 +192,7 @@ impl ViewBinding {
     }
 
     pub const fn is_image(self) -> bool {
-        matches!(self, Self::ItemThumbnail)
+        matches!(self, Self::ItemThumbnail | Self::SelectionThumbnail)
     }
 }
 
@@ -199,6 +223,7 @@ pub enum ViewAction {
     BrowseSource,
     OpenEntry,
     PlayEntry,
+    RunEntryAction,
     EntryActions,
     ChooseSubtitle,
     TranslateTrack,
@@ -231,6 +256,7 @@ impl ViewAction {
             Self::BrowseSource => "browse_source",
             Self::OpenEntry => "open_entry",
             Self::PlayEntry => "play_entry",
+            Self::RunEntryAction => "run_entry_action",
             Self::EntryActions => "entry_actions",
             Self::ChooseSubtitle => "choose_subtitle",
             Self::TranslateTrack => "translate_track",
@@ -546,6 +572,14 @@ impl WorkbenchViewDoc {
         use crate::{PLAYBACK_API, WORKBENCH_EXT_API};
         let scope = self.validate(file, ctx)?;
         let parsed = api_version.and_then(crate::ApiVersion::parse);
+        if scope.uses_catalog && parsed.is_none_or(|v| v < crate::CATALOG_API) {
+            return Err(vec![WorkbenchDiagnostic {
+                file: file.into(),
+                path: "root".into(),
+                code: "catalog_api_version",
+                message: "catalog controls require API 0.1.8".into(),
+            }]);
+        }
         if scope.requires_extended_playback() && parsed.is_none_or(|v| v < PLAYBACK_API) {
             return Err(vec![WorkbenchDiagnostic {
                 file: file.to_owned(),
@@ -574,6 +608,13 @@ impl From<ViewNode> for WorkbenchViewDoc {
     fn from(root: ViewNode) -> Self {
         Self { root }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogSource {
+    pub source_id: String,
+    pub folder_id: Option<String>,
 }
 
 /// Declarative workbench view tree node.
@@ -620,13 +661,35 @@ pub enum ViewNode {
         #[serde(default)]
         children: Vec<ViewNode>,
     },
+    SearchField {
+        id: String,
+        placeholder: String,
+        target: String,
+        source: Option<CatalogSource>,
+    },
+    SourceFilters {
+        id: String,
+    },
+    NumberGrid {
+        id: String,
+        bind: ViewBinding,
+        target: Option<String>,
+    },
+    SiblingPicker {
+        id: String,
+    },
     List {
         id: String,
+        source: Option<CatalogSource>,
+        title: Option<String>,
         bind: ViewBinding,
         item: Box<ViewNode>,
     },
     Grid {
         id: String,
+        source: Option<CatalogSource>,
+        title: Option<String>,
+        max_rows: Option<u8>,
         bind: ViewBinding,
         min_column_width: f32,
         #[serde(default)]
@@ -664,6 +727,12 @@ pub enum ViewNode {
     },
     Button {
         id: String,
+        folder_target: Option<String>,
+        source: Option<CatalogSource>,
+        subtitle: Option<Box<TextSpec>>,
+        badge: Option<Box<TextSpec>>,
+        #[serde(default)]
+        show_progress: bool,
         action: ViewAction,
         #[serde(default)]
         target: Option<String>,
@@ -764,7 +833,11 @@ impl ViewNode {
             | Self::Pages { id, .. }
             | Self::Text { id, .. }
             | Self::SvgDecor { id, .. } => id.as_deref(),
-            Self::List { id, .. }
+            Self::SearchField { id, .. }
+            | Self::SourceFilters { id }
+            | Self::NumberGrid { id, .. }
+            | Self::SiblingPicker { id }
+            | Self::List { id, .. }
             | Self::Grid { id, .. }
             | Self::Range { id, .. }
             | Self::ComponentValue { id, .. }

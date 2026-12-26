@@ -2324,7 +2324,7 @@ dependencies = [
 
 [[package]]
 name = "iris-api"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2413,6 +2413,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "iris-example-minutes"
+version = "0.1.0"
+dependencies = [
+ "iris-plugin-sdk",
+]
+
+[[package]]
 name = "iris-example-notebook"
 version = "0.1.0"
 dependencies = [
@@ -2474,7 +2481,7 @@ version = "0.0.61"
 
 [[package]]
 name = "iris-plugin-guides"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "iris-plugin-sdk",
 ]
@@ -2518,7 +2525,7 @@ dependencies = [
 
 [[package]]
 name = "iris-plugin-sdk"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "iris-api",
  "serde",
@@ -2527,7 +2534,7 @@ dependencies = [
 
 [[package]]
 name = "iris-plugin-webdav"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

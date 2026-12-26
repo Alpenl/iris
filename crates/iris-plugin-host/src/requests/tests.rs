@@ -10,6 +10,7 @@ fn target() -> BrowseTarget {
 }
 fn page(entry: &str, next: Option<&str>) -> SourcePage {
     SourcePage {
+        siblings: Vec::new(),
         revision: None,
         source_id: "nas".into(),
         folder_id: Some("/videos".into()),

@@ -1,0 +1,28 @@
+{
+  "id": "example.minutes",
+  "name": "影音纪要",
+  "author": "Iris Examples",
+  "version": "0.1.0",
+  "api_version": "0.1.8",
+  "protocol": 2,
+  "abi": 2,
+  "description": "在本窗口记录播放时间点，可选将纪要追加到学习笔记。",
+  "entry": "plugin.wasm",
+  "permissions": [
+    "read_state",
+    "ui_sidebar"
+  ],
+  "dependencies": [
+    {
+      "id": "example.study",
+      "github_spec": "iris-plugins/study",
+      "min_version": "0.1.0",
+      "feature": "记到学习笔记",
+      "feature_en": "Save to Study",
+      "contract": {
+        "id": "notes.append",
+        "version": 1
+      }
+    }
+  ]
+}

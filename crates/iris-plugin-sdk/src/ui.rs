@@ -19,6 +19,40 @@ pub use iris_api::content::{
     TextContent,
 };
 
+/// Reports availability only for a dependency in the caller’s manifest.
+pub fn check_dependency(
+    request_id: iris_api::v2::Id,
+    dependency: impl Into<String>,
+) -> HostCommand {
+    HostCommand::CheckDependency {
+        request_id,
+        dependency: dependency.into(),
+    }
+}
+
+/// Requires a user interaction. Never retry an unknown outcome automatically.
+pub fn deliver_text(
+    request_id: iris_api::v2::Id,
+    dependency: impl Into<String>,
+    text: impl Into<String>,
+) -> HostCommand {
+    HostCommand::DeliverText {
+        request_id,
+        dependency: dependency.into(),
+        text: text.into(),
+    }
+}
+
+pub fn resolve_delivery(
+    delivery_id: iris_api::v2::Id,
+    outcome: iris_api::v2::DeliveryOutcome,
+) -> HostCommand {
+    HostCommand::ResolveDelivery {
+        delivery_id,
+        outcome,
+    }
+}
+
 pub fn rich_text(id: impl Into<String>, content: TextContent) -> Widget {
     Widget::RichText {
         id: id.into(),

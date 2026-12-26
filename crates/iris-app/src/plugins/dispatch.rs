@@ -58,6 +58,7 @@ impl PluginController {
         }
         out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
         out.merge(self.drain_pending_intents_ref(&mut ctx, now));
+        self.reconcile_delivery();
         if !ctx.player.state().seek_status.is_step()
             && let Some(candidate) = self
                 .browse
@@ -612,6 +613,19 @@ impl PluginController {
                 out.effects
                     .push(PluginSideEffect::FocusSidebar { open, mode });
             }
+            ActionKind::CheckDependency {
+                request_id,
+                dependency,
+            } => self.check_dependency(&binding, request_id, &dependency),
+            ActionKind::DeliverText {
+                request_id,
+                dependency,
+                text,
+            } => self.request_delivery(binding, request_id, &dependency, text, &mut out),
+            ActionKind::ResolveDelivery {
+                delivery_id,
+                outcome,
+            } => self.resolve_delivery(&binding, delivery_id, outcome),
             ActionKind::CopyToClipboard { text } => {
                 out.effects.push(PluginSideEffect::CopyToClipboard { text });
             }
@@ -707,7 +721,45 @@ impl PluginController {
                 }
                 out
             }
-            Notice::Review(review) => self.consent.accept_review(&self.window, review, now),
+            Notice::Review(review) => {
+                let expected = self.github.reviewing.take_if(|(id, _)| *id == review.id);
+                if let Some((_, dep)) = &expected {
+                    let version = iris_api::ApiVersion::parse(&review.manifest.version);
+                    if review.manifest.id != dep.id
+                        || version.is_none()
+                        || version < iris_api::ApiVersion::parse(&dep.min_version)
+                        || !super::directory::supports_dependency_contract(dep, &review.manifest)
+                        || !review.github.as_ref().is_some_and(|source| {
+                            dep.github_spec.as_deref().is_some_and(|spec| {
+                                spec.eq_ignore_ascii_case(&format!(
+                                    "{}/{}",
+                                    source.owner, source.repo
+                                ))
+                            })
+                        })
+                    {
+                        let _ = self.window.dismiss_review(review.id);
+                        let mut out = PluginBatchOutcome::default();
+                        out.push_toast(
+                            self.locale
+                                .pick(
+                                    "配套插件与声明不符",
+                                    "Companion package does not match its declaration",
+                                )
+                                .to_owned(),
+                            true,
+                        );
+                        return out;
+                    }
+                }
+                let out = self.consent.accept_review(&self.window, review, now);
+                if expected.is_some()
+                    && let Some(r) = &mut self.consent.review
+                {
+                    r.selected.clear();
+                }
+                out
+            }
             Notice::Origin(origin) => self.consent.accept_origin(&self.window, origin),
             Notice::OriginClosed(id) => {
                 let has_modal = self.window.active_modal().is_some();
@@ -1370,6 +1422,7 @@ impl PluginController {
         // even if its ID happens to match another review in this window.
         let matched_source = match (plugin.as_deref(), request) {
             (None, Some(id)) => {
+                self.github.reviewing.take_if(|(rid, _)| *rid == id);
                 (out.domain.consent_changed, out.domain.modal_changed) =
                     self.consent.on_request_error(
                         id,
@@ -1410,6 +1463,23 @@ impl PluginController {
     }
 
     fn handle_installed_notice(&mut self, record: Installed) -> PluginBatchOutcome {
+        if let Some(review) = &self.consent.review
+            && review.summary.manifest.id == record.plugin_id
+            && review.summary.digest == record.digest
+            && self.consent.is_busy(review.summary.id)
+        {
+            for dep in &review.summary.manifest.dependencies {
+                if review.selected.contains(&dep.id)
+                    && !self
+                        .github
+                        .dependencies
+                        .iter()
+                        .any(|other| other.id == dep.id)
+                {
+                    self.github.dependencies.push_back(dep.clone());
+                }
+            }
+        }
         self.clear_plugin_github_state(&record.plugin_id);
         let has_modal = self.window.active_modal().is_some();
         let name = self.display_name(&record.plugin_id);

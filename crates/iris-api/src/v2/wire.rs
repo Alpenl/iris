@@ -73,6 +73,20 @@ pub enum ComponentFailure {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum HostEvent<T> {
+    DependencyAvailability {
+        request_id: Id,
+        available: bool,
+    },
+    ReceiveText {
+        delivery_id: Id,
+        sender: String,
+        contract: super::DeliveryContract,
+        text: String,
+    },
+    DeliveryResult {
+        request_id: Id,
+        outcome: super::DeliveryOutcome,
+    },
     CollectionRead {
         request: crate::content::CollectionRead,
     },
@@ -416,6 +430,19 @@ impl AutoRuleValue {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HostCommand {
+    CheckDependency {
+        request_id: Id,
+        dependency: String,
+    },
+    DeliverText {
+        request_id: Id,
+        dependency: String,
+        text: String,
+    },
+    ResolveDelivery {
+        delivery_id: Id,
+        outcome: super::DeliveryOutcome,
+    },
     CollectionBatch {
         batch: crate::content::CollectionBatch,
     },
@@ -931,7 +958,10 @@ impl HostCommand {
             Self::EditAnnotation { .. } | Self::ReadAnnotation { .. } => {
                 grants.contains(&Capability::Annotations)
             }
-            Self::CopyToClipboard { .. }
+            Self::CheckDependency { .. }
+            | Self::DeliverText { .. }
+            | Self::ResolveDelivery { .. }
+            | Self::CopyToClipboard { .. }
             | Self::Log { .. }
             | Self::SetPreset { .. }
             | Self::ActivatePreset { .. }
@@ -1066,6 +1096,9 @@ impl HostCommand {
             | Self::ComponentState { .. }
             | Self::SetWorkbenchRegion { .. }
             | Self::PublishSourceSummaries { .. }
+            | Self::CheckDependency { .. }
+            | Self::DeliverText { .. }
+            | Self::ResolveDelivery { .. }
             | Self::CopyToClipboard { .. }
             | Self::Log { .. } => {}
         }

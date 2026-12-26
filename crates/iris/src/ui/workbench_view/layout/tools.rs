@@ -171,6 +171,10 @@ pub(super) fn switch(
     render_flow_button(
         ctx,
         &FlowButtonSpec {
+            source: None,
+            subtitle: None,
+            badge: None,
+            show_progress: false,
             node_id: id,
             toggled: state.as_ref().and_then(|v| match v.values.get(field) {
                 Some(ComponentValue::Bool(value)) => Some(*value),

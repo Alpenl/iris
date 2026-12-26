@@ -4,7 +4,7 @@ use iris_plugin_sdk::{
     api::{
         Widget,
         v2::{
-            ErrorCode, HostCommand as Cmd, HostEvent as Event, Id, WireU64,
+            DeliveryOutcome, ErrorCode, HostCommand as Cmd, HostEvent as Event, Id, WireU64,
             task_result::{StoreRead, StoreWrite},
         },
     },
@@ -19,6 +19,16 @@ pub struct Study {
     windows: WindowMap<Notebook>,
     epoch: u64,
     writer: Option<(Id, Id)>,
+    append: Option<Append>,
+}
+
+struct Append {
+    delivery: Id,
+    stage: AppendStage,
+}
+enum AppendStage {
+    Reading(String),
+    Writing,
 }
 #[derive(Default)]
 struct Notebook {
@@ -45,16 +55,42 @@ impl Study {
                 if self.writer.is_some_and(|w| w.0 == window) {
                     self.epoch += 1;
                     self.writer = None;
+                    self.append = None;
                 }
             }
             return Ok(vec![]);
         };
         self.windows.route(window, generation, |_, _, _| {}, |_| {});
+        // Never replace an editor with unsaved local changes.
+        let editing = self.windows.values().any(|n| n.session.is_some());
         let Some(note) = self.windows.get_mut(&window) else {
             return Ok(vec![]);
         };
         let mut commands = Vec::new();
         match *body {
+            Event::ReceiveText {
+                delivery_id,
+                contract,
+                text,
+                ..
+            } => {
+                if contract.id != "notes.append"
+                    || contract.version != 1
+                    || self.writer.is_some()
+                    || editing
+                    || text.trim().is_empty()
+                {
+                    commands.push(ui::resolve_delivery(delivery_id, DeliveryOutcome::Rejected));
+                } else if let Ok(op) = ops::state_read(host, KEY) {
+                    self.writer = Some((window, op));
+                    self.append = Some(Append {
+                        delivery: delivery_id,
+                        stage: AppendStage::Reading(text),
+                    });
+                } else {
+                    commands.push(ui::resolve_delivery(delivery_id, DeliveryOutcome::Failed));
+                }
+            }
             Event::DockPanelOpened { mount_id, .. } => {
                 commands.push(
                     DockPanel::new(mount_id, WireU64(1))
@@ -140,7 +176,46 @@ impl Study {
                 ..
             } if self.writer == Some((window, operation_id)) => {
                 self.writer = None;
-                if let Some((id, delivery, rev)) = note.save.take() {
+                if let Some(Append { delivery, stage }) = self.append.take() {
+                    let outcome = match stage {
+                        AppendStage::Reading(text) => {
+                            if let Ok(read) = completed::<StoreRead>(result)
+                                && !editing
+                            {
+                                let mut next = read.store_value.unwrap_or_default();
+                                if !next.is_empty() {
+                                    next.push_str("\n\n");
+                                }
+                                // Treat received text as a literal Markdown code block.
+                                for line in text.lines() {
+                                    next.push_str("    ");
+                                    next.push_str(line);
+                                    next.push('\n');
+                                }
+                                if next.len() <= 24 * 1024
+                                    && let Ok(op) = ops::state_write(host, KEY, Some(next))
+                                {
+                                    self.writer = Some((window, op));
+                                    self.append = Some(Append {
+                                        delivery,
+                                        stage: AppendStage::Writing,
+                                    });
+                                    return Ok(commands);
+                                }
+                            }
+                            DeliveryOutcome::Failed
+                        }
+                        AppendStage::Writing => {
+                            self.epoch += 1;
+                            if completed::<StoreWrite>(result).is_ok_and(|w| w.stored) {
+                                DeliveryOutcome::Completed
+                            } else {
+                                DeliveryOutcome::Unknown
+                            }
+                        }
+                    };
+                    commands.push(ui::resolve_delivery(delivery, outcome));
+                } else if let Some((id, delivery, rev)) = note.save.take() {
                     let ok = completed::<StoreWrite>(result).is_ok_and(|w| w.stored);
                     if ok {
                         self.epoch += 1;
@@ -174,3 +249,75 @@ impl Study {
 }
 iris_plugin_sdk::export_typed_plugin!(Study, |app, event| app
     .event(event, &mut iris_plugin_sdk::client::WasmHost));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iris_plugin_sdk::{
+        api::v2::{DeliveryContract, task::Task},
+        serde_json::json,
+        testing::{MockHost, completed_err, completed_ok},
+    };
+    fn window(body: Event<Value>) -> Event<Value> {
+        Event::Window {
+            window: Id(7),
+            generation: Default::default(),
+            body: Box::new(body),
+        }
+    }
+    fn receive() -> Event<Value> {
+        window(Event::ReceiveText {
+            delivery_id: Id(1),
+            sender: "example.minutes".into(),
+            contract: DeliveryContract {
+                id: "notes.append".into(),
+                version: 1,
+            },
+            text: "Sample".into(),
+        })
+    }
+    #[test]
+    fn append_preserves_existing_notes_and_acknowledges_after_storage() {
+        let mut app = Study::default();
+        let mut host = MockHost::default();
+        assert!(app.event(receive(), &mut host).unwrap().is_empty());
+        let (read, Task::StateRead { .. }) = host.pop() else {
+            panic!()
+        };
+        let event = window(completed_ok(read, json!({"store_value":"Old"})));
+        assert!(app.event(event, &mut host).unwrap().is_empty());
+        let (write, Task::StateWrite { value: Some(v), .. }) = host.pop() else {
+            panic!()
+        };
+        assert_eq!(v, "Old\n\n    Sample\n");
+        let out = app
+            .event(
+                window(completed_ok(write, json!({"stored":true}))),
+                &mut host,
+            )
+            .unwrap();
+        assert!(matches!(
+            out.as_slice(),
+            [Cmd::ResolveDelivery {
+                delivery_id: Id(1),
+                outcome: DeliveryOutcome::Completed
+            }]
+        ));
+        app.event(receive(), &mut host).unwrap();
+        let (read, _) = host.pop();
+        let out = app
+            .event(
+                window(completed_err(read, ErrorCode::Internal, None)),
+                &mut host,
+            )
+            .unwrap();
+        assert!(matches!(
+            out.as_slice(),
+            [Cmd::ResolveDelivery {
+                outcome: DeliveryOutcome::Failed,
+                ..
+            }]
+        ));
+        assert!(host.tasks.is_empty());
+    }
+}

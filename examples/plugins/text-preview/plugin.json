@@ -2,7 +2,7 @@
   "id": "example.text-preview",
   "name": "输出预览",
   "version": "0.1.0",
-  "api_version": "0.1.7",
+  "api_version": "0.1.8",
   "protocol": 2,
   "abi": 2,
   "entry": "plugin.wasm",

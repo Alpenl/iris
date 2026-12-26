@@ -675,6 +675,7 @@ fn on_installed_for_unrelated_plugin_or_digest_preserves_active_review() {
             summary: review_b.clone(),
             created_at: Instant::now(),
             keep_identity: false,
+            selected: Default::default(),
         }),
         ..Default::default()
     };

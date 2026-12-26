@@ -16,6 +16,7 @@ use super::ports::PluginBatchOutcome;
 pub const REVIEW_EXPIRY: Duration = Duration::from_secs(300);
 
 pub(super) struct ActiveReview {
+    pub selected: BTreeSet<String>,
     pub summary: Arc<ReviewSummary>,
     pub created_at: Instant,
     pub keep_identity: bool,
@@ -139,7 +140,27 @@ impl HostConsentState {
                 _ => false,
             };
         let new_id = review.id;
+        let selected = review
+            .manifest
+            .dependencies
+            .iter()
+            // Upgrading a main plugin must not opt in to newly introduced dependencies.
+            .filter(|_| review.previous.is_none())
+            .filter(|dep| {
+                let info = window.list().iter().find(|i| i.id == dep.id);
+                let state = super::dependency_status(dep, info);
+                state == super::DependencyStatus::Disabled
+                    || (dep.github_spec.is_some()
+                        && matches!(
+                            state,
+                            super::DependencyStatus::Missing
+                                | super::DependencyStatus::Outdated { pinned: false }
+                        ))
+            })
+            .map(|d| d.id.clone())
+            .collect();
         if let Some(old) = self.review.replace(ActiveReview {
+            selected,
             summary: review,
             created_at: now,
             keep_identity,

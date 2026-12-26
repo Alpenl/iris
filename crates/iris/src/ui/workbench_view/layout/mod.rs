@@ -1,6 +1,7 @@
 //! Layout container renderer (`Flow`, `Pages`, virtualized `List`/`Grid`, `Viewport`, `Slot`,
 //! `Text`, and Flow `Button`) plus host-trusted `"graphite"` consent & guard modals.
 
+mod catalog;
 mod content;
 mod flow;
 mod grid;
@@ -276,14 +277,22 @@ pub(super) fn render_view_node(
                 .into_any_element()
         }
         ViewNode::MediaCover { size, .. } => media_cover(ctx.model.read(cx), *size, t),
+        ViewNode::SearchField { .. }
+        | ViewNode::SourceFilters { .. }
+        | ViewNode::SiblingPicker { .. }
+        | ViewNode::NumberGrid { .. } => catalog::render(ctx, node, window, cx),
         ViewNode::List {
             id,
+            source,
+            title,
             bind,
             item: item_tpl,
         } => render_list(
             ctx,
             &ListSpec {
                 id,
+                source: source.as_ref(),
+                title: title.as_deref(),
                 bind: *bind,
                 item_tpl,
             },
@@ -292,6 +301,9 @@ pub(super) fn render_view_node(
         ),
         ViewNode::Grid {
             id,
+            source,
+            title,
+            max_rows,
             bind,
             min_column_width,
             gap,
@@ -301,6 +313,9 @@ pub(super) fn render_view_node(
             ctx,
             &GridSpec {
                 id,
+                source: source.as_ref(),
+                title: title.as_deref(),
+                max_rows: *max_rows,
                 bind: *bind,
                 min_column_width: *min_column_width,
                 gap: *gap,
@@ -342,6 +357,11 @@ pub(super) fn render_view_node(
         } => tools::switch(ctx, id, field, target, label, cx),
         ViewNode::Button {
             id,
+            source,
+            folder_target,
+            subtitle,
+            badge,
+            show_progress,
             action,
             target,
             label,
@@ -355,8 +375,18 @@ pub(super) fn render_view_node(
             &FlowButtonSpec {
                 node_id: id,
                 toggled: None,
+                source: source.as_ref(),
+                subtitle: subtitle.as_deref(),
+                badge: badge.as_deref(),
+                show_progress: *show_progress,
                 action: *action,
-                target: target.as_deref(),
+                target: if *action == iris_api::ViewAction::OpenEntry
+                    && ctx.item.is_some_and(|it| it.is_folder)
+                {
+                    folder_target.as_deref()
+                } else {
+                    target.as_deref()
+                },
                 label: label.as_ref(),
                 image: image.as_ref(),
                 shape: shape.as_ref(),

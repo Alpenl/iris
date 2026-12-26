@@ -86,6 +86,9 @@ pub struct PluginGithubMirror {
 
 #[derive(Default)]
 pub(super) struct GithubPluginOrchestrator {
+    pub(super) dependencies: std::collections::VecDeque<iris_api::v2::PluginDependency>,
+    pub(super) fetching: Option<iris_api::v2::PluginDependency>,
+    pub(super) reviewing: Option<(iris_api::v2::Id, iris_api::v2::PluginDependency)>,
     pub handle: Option<Arc<PluginUpdaterHandle>>,
     active_install: Option<ActiveGithubInstall>,
     pub checking_updates: bool,
@@ -95,6 +98,75 @@ pub(super) struct GithubPluginOrchestrator {
 }
 
 impl PluginController {
+    pub fn dependency_selected(&self, id: &str) -> bool {
+        self.consent
+            .review
+            .as_ref()
+            .is_some_and(|r| r.selected.contains(id))
+    }
+
+    pub(crate) fn select_dependency(
+        &mut self,
+        id: iris_api::v2::Id,
+        dependency: &str,
+        selected: bool,
+    ) {
+        if self.consent.is_busy(id) {
+            return;
+        }
+        if let Some(review) = self
+            .consent
+            .review
+            .as_mut()
+            .filter(|r| r.summary.id == id && r.summary.previous.is_none())
+            && review
+                .summary
+                .manifest
+                .dependencies
+                .iter()
+                .any(|d| d.id == dependency)
+        {
+            if selected {
+                review.selected.insert(dependency.to_owned());
+            } else {
+                review.selected.remove(dependency);
+            }
+        }
+    }
+
+    pub(crate) fn dependency_ready(&self) -> bool {
+        if self.safe_mode
+            || self.has_host_consent()
+            || self.github.active_install.is_some()
+            || self.github.fetching.is_some()
+            || self.github.reviewing.is_some()
+        {
+            return false;
+        }
+        !self.github.dependencies.is_empty()
+    }
+
+    pub(crate) fn next_dependency(&mut self) -> Option<iris_api::v2::PluginDependency> {
+        if !self.dependency_ready() {
+            return None;
+        }
+        self.github.dependencies.pop_front()
+    }
+
+    pub(crate) fn download_dependency(
+        &mut self,
+        dep: iris_api::v2::PluginDependency,
+    ) -> Result<PluginBatchOutcome, String> {
+        let spec = dep.github_spec.as_deref().ok_or_else(|| {
+            self.locale
+                .pick("无安装来源", "No install source")
+                .to_owned()
+        })?;
+        let out = self.install_plugin_from_github(spec)?;
+        self.github.fetching = Some(dep);
+        Ok(out)
+    }
+
     /// Returns the attached GitHub plugin updater handle (`None` in Safe Mode).
     pub fn github_updater_handle(&self) -> Option<&Arc<PluginUpdaterHandle>> {
         self.github.handle.as_ref()
@@ -255,7 +327,10 @@ impl PluginController {
                 )
                 .to_owned());
         }
-        if self.github.active_install.is_some() {
+        if self.github.active_install.is_some()
+            || self.github.fetching.is_some()
+            || self.github.reviewing.is_some()
+        {
             return Err(self
                 .locale
                 .pick(
@@ -661,20 +736,32 @@ impl PluginController {
                         self.github.active_install = None;
                     }
                     out.status_changed = true;
+                    let dep = self.github.fetching.take_if(|d| {
+                        d.github_spec.as_deref().is_some_and(|s| {
+                            parse_github_plugin_spec(s).is_ok_and(|spec| {
+                                spec.display_spec().eq_ignore_ascii_case(&spec_label)
+                            })
+                        })
+                    });
                     match result {
                         Ok((bytes, record)) => {
-                            if let Err(err) = self.window.review_github_package(bytes, record) {
-                                let prefix = self.locale.pick(
-                                    "提交 GitHub 插件审核失败",
-                                    "Failed to submit GitHub plugin review",
-                                );
-                                out.push_toast(
-                                    format!(
-                                        "{prefix} · {}",
-                                        crate::i18n::error_code_label(self.locale, err)
-                                    ),
-                                    true,
-                                );
+                            match self.window.review_github_package(bytes, record) {
+                                Ok(id) => {
+                                    self.github.reviewing = dep.map(|d| (id, d));
+                                }
+                                Err(err) => {
+                                    let prefix = self.locale.pick(
+                                        "提交 GitHub 插件审核失败",
+                                        "Failed to submit GitHub plugin review",
+                                    );
+                                    out.push_toast(
+                                        format!(
+                                            "{prefix} · {}",
+                                            crate::i18n::error_code_label(self.locale, err)
+                                        ),
+                                        true,
+                                    );
+                                }
                             }
                         }
                         Err(err) => {

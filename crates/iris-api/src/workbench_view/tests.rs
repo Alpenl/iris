@@ -255,6 +255,7 @@ fn circular_turntable_and_multipage_media_views_roundtrip_and_validate() {
     }"##;
     let doc: WorkbenchViewDoc = assert_decode_exact(turntable_raw);
     let ctx = WorkbenchValidationContext {
+        source_ids: Default::default(),
         role: super::WorkbenchRole::Main,
         auxiliary_ids: BTreeSet::from(["lyrics".into()]),
         available_assets: Some(BTreeSet::from(["assets/platter.svg".into()])),
@@ -359,6 +360,7 @@ fn circular_turntable_and_multipage_media_views_roundtrip_and_validate() {
 #[test]
 fn validator_catches_all_contract_violations() {
     let base_ctx = WorkbenchValidationContext {
+        source_ids: Default::default(),
         role: super::WorkbenchRole::Main,
         auxiliary_ids: BTreeSet::from(["lyrics".into()]),
         available_assets: Some(BTreeSet::from(["assets/ok.svg".into()])),
@@ -384,6 +386,11 @@ fn validator_catches_all_contract_violations() {
         children: vec![
             ViewNode::Viewport { id: "vp".into() },
             ViewNode::Button {
+                source: None,
+                folder_target: None,
+                subtitle: None,
+                badge: None,
+                show_progress: false,
                 id: "open_sub".into(),
                 action: ViewAction::OpenAuxiliary,
                 target: Some("lyrics".into()),
@@ -421,6 +428,11 @@ fn validator_catches_all_contract_violations() {
                 ViewNode::Viewport { id: "vp1".into() },
                 ViewNode::Viewport { id: "vp2".into() },
                 ViewNode::Button {
+                    source: None,
+                    folder_target: None,
+                    subtitle: None,
+                    badge: None,
+                    show_progress: false,
                     id: "dup".into(),
                     action: ViewAction::SeekAbsolute,
                     target: None,
@@ -432,6 +444,11 @@ fn validator_catches_all_contract_violations() {
                     icon: None,
                 },
                 ViewNode::Button {
+                    source: None,
+                    folder_target: None,
+                    subtitle: None,
+                    badge: None,
+                    show_progress: false,
                     id: "dup".into(),
                     action: ViewAction::NavigateTo,
                     target: Some("no_such_page".into()),
@@ -700,6 +717,11 @@ fn decor_clock_ccw_arc_asset_paths_and_simultaneous_viewport_rules() {
             ViewNode::Region {
                 id: "r1".into(),
                 fallback: vec![ViewNode::Button {
+                    source: None,
+                    folder_target: None,
+                    subtitle: None,
+                    badge: None,
+                    show_progress: false,
                     id: "bad_btn".into(),
                     action: ViewAction::TogglePlayback,
                     target: None,
@@ -824,6 +846,11 @@ fn validator_forbids_slot_in_auxiliary_and_recursive_region_or_template_nesting(
 
     // [UI-8b] Repeating `list.item` / `grid.item` forbids `List`, `Grid`, `Pages`, and `Slot`.
     let leaf_btn = |id: &str| ViewNode::Button {
+        source: None,
+        folder_target: None,
+        subtitle: None,
+        badge: None,
+        show_progress: false,
         id: id.into(),
         action: ViewAction::PlayEntry,
         target: None,
@@ -839,6 +866,8 @@ fn validator_forbids_slot_in_auxiliary_and_recursive_region_or_template_nesting(
         icon: None,
     };
     let nested_in_item = ViewNode::List {
+        source: None,
+        title: None,
         id: "outer_list".into(),
         bind: ViewBinding::MediaSources,
         item: Box::new(ViewNode::Flow {
@@ -854,11 +883,16 @@ fn validator_forbids_slot_in_auxiliary_and_recursive_region_or_template_nesting(
             background: None,
             children: vec![
                 ViewNode::List {
+                    source: None,
+                    title: None,
                     id: "inner_list".into(),
                     bind: ViewBinding::SourceEntries,
                     item: Box::new(leaf_btn("b1")),
                 },
                 ViewNode::Grid {
+                    source: None,
+                    title: None,
+                    max_rows: None,
                     id: "inner_grid".into(),
                     bind: ViewBinding::SourceEntries,
                     min_column_width: 120.0,
@@ -896,6 +930,8 @@ fn validator_forbids_slot_in_auxiliary_and_recursive_region_or_template_nesting(
 
     // Non-nested `Flow` item template inside `List` remains valid.
     let ok_item = ViewNode::List {
+        source: None,
+        title: None,
         id: "ok_list".into(),
         bind: ViewBinding::SourceEntries,
         item: Box::new(ViewNode::Flow {
@@ -1492,4 +1528,29 @@ fn rtl_layout_fields_require_api_0_1_5_and_preserve_bidi_control_rejection() {
             ch as u32
         );
     }
+}
+
+#[test]
+fn catalog_controls_require_new_api_and_declared_directories() {
+    use serde_json::json;
+    let ctx = WorkbenchValidationContext {
+        source_ids: BTreeSet::from(["audio".into()]),
+        ..Default::default()
+    };
+    let make = |n, source: &str| {
+        let controls = (0..n).map(|i|json!({"kind":"search_field","id":format!("q{i}"), "placeholder":"Search", "target":"home","source":{"source_id":source,"folder_id":format!("season-{i}")}})).collect::<Vec<_>>();
+        serde_json::from_value::<WorkbenchViewDoc>(json!({"kind":"pages","id":"catalog","start":"home","children":[
+            {"kind":"flow","id":"home","direction":"column","children":controls},
+            {"kind":"flow","id":"show","direction":"column","children":[
+                {"kind":"source_filters","id":"filters"},{"kind":"sibling_picker","id":"seasons"},
+                {"kind":"number_grid","id":"episodes","bind":"source.entries","target":"home"}
+            ]},
+            {"kind":"viewport","id":"player"}
+        ]})).unwrap()
+    };
+    let check = |n, src, api| make(n, src).validate_for_api("view.json", &ctx, Some(api));
+    check(4, "audio", "0.1.8").unwrap();
+    assert!(check(4, "audio", "0.1.7").is_err());
+    assert!(check(1, "missing", "0.1.8").is_err());
+    assert!(check(5, "audio", "0.1.8").is_err());
 }

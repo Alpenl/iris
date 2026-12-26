@@ -543,7 +543,10 @@ impl Client {
     ) -> Result<(), ErrorCode> {
         if matches!(
             event,
-            HostEvent::ContentAction { .. }
+            HostEvent::DependencyAvailability { .. }
+                | HostEvent::ReceiveText { .. }
+                | HostEvent::DeliveryResult { .. }
+                | HostEvent::ContentAction { .. }
                 | HostEvent::CollectionRead { .. }
                 | HostEvent::ComponentUse { .. }
                 | HostEvent::ComponentCommand { .. }

@@ -744,6 +744,14 @@ impl Mailbox {
                 "Non-control instances cannot emit host control commands".to_owned(),
             ));
         }
+        if commands
+            .iter()
+            .filter(|cmd| matches!(cmd, HostCommand::DeliverText { .. }))
+            .count()
+            > 1
+        {
+            return Err((ErrorCode::Denied, "Only one delivery per gesture".into()));
+        }
         for command in commands {
             if window.is_none() && !is_global_command(command) {
                 return Err((
@@ -758,6 +766,12 @@ impl Mailbox {
                 return Err((
                     ErrorCode::Denied,
                     "Opening a dock panel requires a user gesture".into(),
+                ));
+            }
+            if matches!(command, HostCommand::DeliverText { .. }) && !user_initiated {
+                return Err((
+                    ErrorCode::Denied,
+                    "Text delivery requires a user gesture".into(),
                 ));
             }
             if matches!(command, HostCommand::CopyToClipboard { .. }) && !user_initiated {
@@ -907,6 +921,9 @@ pub(crate) fn command_name(command: &HostCommand) -> &'static str {
         HostCommand::EditAnnotation { .. } => "EditAnnotation",
         HostCommand::ReadAnnotation { .. } => "ReadAnnotation",
         HostCommand::RequestOrigin { .. } => "RequestOrigin",
+        HostCommand::CheckDependency { .. } => "CheckDependency",
+        HostCommand::DeliverText { .. } => "DeliverText",
+        HostCommand::ResolveDelivery { .. } => "ResolveDelivery",
         HostCommand::CopyToClipboard { .. } => "CopyToClipboard",
         HostCommand::SetWorkbenchRegion { .. } => "SetWorkbenchRegion",
         HostCommand::PublishSourceSummaries { .. } => "PublishSourceSummaries",

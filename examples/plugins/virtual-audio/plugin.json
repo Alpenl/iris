@@ -2,7 +2,7 @@
   "id": "example.virtual-audio",
   "name": "虚拟音频数据源",
   "version": "0.1.0",
-  "api_version": "0.1.7",
+  "api_version": "0.1.8",
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",
@@ -15,6 +15,7 @@
     "read_state",
     "ui_sidebar"
   ],
+  "workbench": { "view": "assets/series.json", "window": { "frame": "standard" } },
   "sources": [
     {
       "id": "audio",

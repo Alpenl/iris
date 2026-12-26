@@ -173,6 +173,7 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
         ok: vec![HostCommand::ProvideSourcePage {
             request_id: Id(999_999_991),
             page: Box::new(SourcePage {
+                siblings: Vec::new(),
                 revision: None,
                 source_id: "slow".into(),
                 folder_id: None,

@@ -274,6 +274,7 @@ impl WindowShell {
         if combined_slots.panels || status_changed {
             self.sync_panels(cx);
         }
+        self.schedule_next_dependency(cx);
         self.finalize_plugin_outcome(
             &combined_domain,
             combined_slots,
@@ -443,6 +444,90 @@ impl WindowShell {
                 flags.workspace_dirty = true;
                 flags.dirty = true;
             }
+            PluginSideEffect::OfferDependency {
+                sender,
+                installation,
+                digest,
+                dep,
+            } => {
+                if let Some(window) = window.as_deref_mut() {
+                    let loc = self.ui_locale();
+                    let prompt = window.prompt(
+                        gpui::PromptLevel::Info,
+                        loc.pick(
+                            "查看并安装或启用配套插件？本次内容不会重发。",
+                            "Review and install or enable this plugin? Text will not be resent.",
+                        ),
+                        Some(&format!(
+                            "{sender} → {} ({})",
+                            dep.id,
+                            dep.github_spec.as_deref().unwrap_or_default()
+                        )),
+                        &[
+                            gpui::PromptButton::cancel(loc.pick("取消", "Cancel")),
+                            gpui::PromptButton::new(loc.pick("继续", "Continue")),
+                        ],
+                        cx,
+                    );
+                    cx.spawn(async move |weak, cx| {
+                        if prompt.await.ok() == Some(1) {
+                            let _ = weak.update(cx, |this, cx| {
+                                if this.plugins().plugin_identity(&sender)
+                                    == Some((installation.as_str(), digest))
+                                {
+                                    this.process_dependency(*dep, cx);
+                                }
+                            });
+                        }
+                    })
+                    .detach();
+                }
+            }
+            PluginSideEffect::ConfirmDelivery {
+                id,
+                sender,
+                receiver,
+                contract,
+                bytes,
+            } => {
+                let loc = self.ui_locale();
+                let prompt = window.as_deref_mut().map(|window| {
+                    window.prompt(
+                        gpui::PromptLevel::Warning,
+                        loc.pick(
+                            "允许这两个插件在本窗口传送文本？",
+                            "Allow text delivery between these plugins in this window?",
+                        ),
+                        Some(&format!(
+                            "{sender} → {receiver}\n{contract} · UTF-8 · {bytes} B"
+                        )),
+                        &[
+                            gpui::PromptButton::cancel(loc.pick("拒绝", "Deny")),
+                            gpui::PromptButton::new(loc.pick("允许", "Allow")),
+                        ],
+                        cx,
+                    )
+                });
+                cx.spawn(async move |weak, cx| {
+                    let approved = match prompt {
+                        Some(p) => p.await.ok() == Some(1),
+                        None => false,
+                    };
+                    let _ = weak.update(cx, |this, cx| {
+                        let out = this.app.confirm_delivery(id, approved);
+                        this.apply_plugin_outcome(out, None, cx);
+                    });
+                })
+                .detach();
+            }
+            PluginSideEffect::DeliveryTimeout(id) => {
+                let timer = cx.background_executor().timer(Duration::from_secs(15));
+                cx.spawn(async move |weak, cx| {
+                    timer.await;
+                    let _ = weak.update(cx, |this, _| this.app.expire_delivery(id));
+                })
+                .detach();
+            }
             PluginSideEffect::CopyToClipboard { text } => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
@@ -505,6 +590,19 @@ impl WindowShell {
                 source_id,
             } => {
                 self.reload_plugin_source(&plugin_id, &source_id, cx);
+                let ids: Vec<_> = self
+                    .app
+                    .catalog_visits()
+                    .ordered_visits()
+                    .into_iter()
+                    .filter(|v| v.plugin_id == plugin_id && v.source_id == source_id)
+                    .map(|v| v.visit_id)
+                    .collect();
+                for id in ids {
+                    if self.app.catalog_visits_mut().prepare_refresh(id) {
+                        self.browse_workbench_visit(id, None, cx);
+                    }
+                }
                 flags.dirty = true;
             }
             PluginSideEffect::TakeScreenshot { allow_clipboard } => {
@@ -1401,6 +1499,48 @@ impl WindowShell {
             self.chrome.pending_focus_reconcile = true;
         }
         true
+    }
+
+    fn schedule_next_dependency(&self, cx: &mut Context<Self>) {
+        if self.app.dependency_ready() {
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(dep) = this.app.next_dependency() {
+                        this.process_dependency(dep, cx);
+                    }
+                });
+            });
+        }
+    }
+
+    pub(in crate::ui) fn process_dependency(
+        &mut self,
+        dep: iris_api::v2::PluginDependency,
+        cx: &mut Context<Self>,
+    ) {
+        let info = self.plugins().list().iter().find(|i| i.id == dep.id);
+        match iris_app::dependency_status(&dep, info) {
+            iris_app::DependencyStatus::Disabled => {
+                self.toggle_plugin_enabled(&dep.id, true, cx);
+                return;
+            }
+            iris_app::DependencyStatus::Missing
+            | iris_app::DependencyStatus::Outdated { pinned: false } => {
+                match self.app.download_dependency(dep) {
+                    Ok(out) => {
+                        let wid = self.window_id;
+                        WindowManager::set_plugin_updater_target(wid, cx);
+                        self.apply_plugin_outcome(out, None, cx);
+                        cx.defer(move |cx| WindowManager::broadcast_github_mirror(wid, cx));
+                        return;
+                    }
+                    Err(e) => self.show_error_toast(e, cx),
+                }
+            }
+            _ => {}
+        }
+        self.schedule_next_dependency(cx);
     }
 
     pub(super) fn toggle_plugin_enabled(
