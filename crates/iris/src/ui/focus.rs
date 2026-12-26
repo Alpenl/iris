@@ -189,6 +189,28 @@ impl WindowShell {
         }
     }
 
+    pub(in crate::ui) fn is_catalog_field(kind: &TextFieldKind) -> bool {
+        matches!(kind, TextFieldKind::Form { key, .. } if matches!(
+            classify_form_key(key), FormKeyScope::PlaylistEpisode | FormKeyScope::Catalog { .. }
+        ))
+    }
+
+    pub(in crate::ui) fn focus_catalog_field(
+        &mut self,
+        kind: &TextFieldKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let TextFieldKind::Form {
+            key, seed, secret, ..
+        } = kind
+            && self.claim_text_input(kind, cx)
+        {
+            self.focus_form_field(key.clone(), seed.as_deref(), *secret, window, cx);
+            self.notify_ui(cx);
+        }
+    }
+
     pub(in crate::ui) fn text_field_supports_clear(&self, kind: &TextFieldKind) -> bool {
         match kind {
             TextFieldKind::Palette | TextFieldKind::Search => true,
@@ -295,6 +317,19 @@ impl WindowShell {
                         .dialog
                         .as_ref()
                         .is_some_and(|dialog| dialog.has_input(key))
+            }
+            FormKeyScope::PlaylistEpisode => {
+                !self.has_blocking_overlay()
+                    && self.native_panel_visible(SidebarMode::Playlist)
+                    && self.app.playlist_view().episode_segments().nth(1).is_some()
+            }
+            FormKeyScope::Catalog { instance, visit } => {
+                !self.has_blocking_overlay()
+                    && self
+                        .app
+                        .active_custom_workbench()
+                        .is_some_and(|wb| wb.workbench_instance_id.0 == instance)
+                    && self.app.catalog_visits().visit(visit).is_some()
             }
             FormKeyScope::Other(_) => false,
         }
@@ -873,6 +908,15 @@ fn handle_text_field_key(
         return;
     }
     let secondary = mods.secondary(cx);
+    if key == "tab" && !secondary && !mods.alt && WindowShell::is_catalog_field(kind) {
+        if mods.shift {
+            w.focus_prev(cx);
+        } else {
+            w.focus_next(cx);
+        }
+        cx.stop_propagation();
+        return;
+    }
     if let Some(i) = slot_ref(shell, slot).filter(|i| i.area.is_some()) {
         if !secondary
             && !mods.shift

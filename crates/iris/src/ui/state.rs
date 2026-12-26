@@ -230,10 +230,21 @@ pub(in crate::ui) mod dialog_keys {
     }
 }
 
+pub(in crate::ui) const PLAYLIST_EPISODE: &str = "playlist-episode";
+
+pub(in crate::ui) fn catalog_field(instance: u64, visit: u64, control: &str) -> String {
+    format!("catalog:{instance}:{visit}:{control}")
+}
+
 /// Structured classification of a [`TextInputBuffers::form_fields`] key, eliminating
 /// ad-hoc prefix sniffing across focus capture, visibility checks, and `Esc` dismissal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) enum FormKeyScope<'a> {
+    PlaylistEpisode,
+    Catalog {
+        instance: u64,
+        visit: u64,
+    },
     PluginModal(&'a str),
     SidebarPlugin {
         plugin_id: &'a str,
@@ -257,7 +268,16 @@ impl FormKeyScope<'_> {
 
 /// Classifies a [`TextInputBuffers::form_fields`] key into its owning UI scope.
 pub(in crate::ui) fn classify_form_key(key: &str) -> FormKeyScope<'_> {
-    if let Some(rest) = key.strip_prefix("modal:") {
+    if key == PLAYLIST_EPISODE {
+        FormKeyScope::PlaylistEpisode
+    } else if let Some(rest) = key.strip_prefix("catalog:")
+        && let Some((instance, field)) = rest.split_once(':')
+        && let Some((visit, control)) = field.split_once(':')
+        && !control.is_empty()
+        && let (Ok(instance), Ok(visit)) = (instance.parse(), visit.parse())
+    {
+        FormKeyScope::Catalog { instance, visit }
+    } else if let Some(rest) = key.strip_prefix("modal:") {
         FormKeyScope::PluginModal(rest)
     } else if let Some(rest) = key.strip_prefix("sb:") {
         match rest.split_once(':') {
@@ -3196,6 +3216,20 @@ mod tests {
                 input_id: "query",
             }
         );
+        assert_eq!(
+            classify_form_key(super::PLAYLIST_EPISODE),
+            FormKeyScope::PlaylistEpisode
+        );
+        assert_eq!(
+            classify_form_key(&super::catalog_field(1, 2, "search:home")),
+            FormKeyScope::Catalog {
+                instance: 1,
+                visit: 2
+            }
+        );
+        for key in ["catalog:", "catalog:1:2:", "catalog:bad:2:search"] {
+            assert_eq!(classify_form_key(key), FormKeyScope::Other(key));
+        }
         assert_eq!(classify_form_key("unknown"), FormKeyScope::Other("unknown"));
     }
 

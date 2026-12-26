@@ -507,6 +507,25 @@ dependencies = ["dep 2.0.0 (registry+https://github.com/rust-lang/crates.io-inde
 
 
 class CommunityPluginTests(unittest.TestCase):
+    def test_staging_requires_complete_unchanged_public_inventory(self):
+        entries = [{"id": "test.a"}, {"id": "test.b"}]
+        candidate = {"schema_version": 2, "entries": entries}
+        for schema in (1, 2):
+            live = {"schema_version": schema, "entries": entries}
+            self.assertEqual(community_plugins.verified_entries(candidate, live), entries)
+            for altered in ([], entries[:1], entries + [{"id": "test.c"}],
+                            [entries[0], {"id": "test.b", "dependencies": []}]):
+                with self.assertRaises(ValueError):
+                    community_plugins.verified_entries(candidate, {**live, "entries": altered})
+        for invalid in (True, 0, 2.0, 3, None):
+            with self.assertRaises(ValueError):
+                community_plugins.verified_entries(candidate, {**candidate, "schema_version": invalid})
+        with self.assertRaises(ValueError):
+            community_plugins.verified_entries({**candidate, "schema_version": 1}, candidate)
+        duplicate = {"schema_version": 2, "entries": [{"id": "a"}, {"id": "A"}]}
+        with self.assertRaises(ValueError):
+            community_plugins.verified_entries(duplicate, duplicate)
+
     def test_real_archive_identity_hash_and_api_are_all_required(self):
         entry = {"id": "test.theme", "github_spec": "community/theme", "api_version": "0.0.3"}
         data = io.BytesIO()

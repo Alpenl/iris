@@ -606,13 +606,14 @@ impl WindowShell {
                 }
             }
             SidebarMode::Playlist => {
-                let next = {
-                    let view = self.app.playlist_view();
-                    let upcoming = self.playlist_expansion(&view).upcoming;
-                    initial_playlist_focus(&view, self.focused_playlist_target(&view), upcoming)
-                };
-                self.catalog_ui.playlist_focus =
-                    next.and_then(|target| target.key(&self.app.playlist_view()));
+                let view = self.app.playlist_view();
+                let upcoming = self.playlist_expansion(&view).upcoming;
+                let prior = self.focused_playlist_target(&view);
+                let next = initial_playlist_focus(&view, prior, upcoming);
+                if self.catalog_ui.playlist_focus.is_none() || prior.is_none() {
+                    self.catalog_ui.playlist_focus =
+                        next.and_then(|target| target.initial_key(&view));
+                }
                 if let Some(target) = next {
                     self.scroll_playlist_to_target(target, ScrollStrategy::Center);
                     self.request_playlist_preview_for_focus(cx);
@@ -794,10 +795,10 @@ impl WindowShell {
                         true
                     }
                     "enter" => {
-                        if self
-                            .focused_playlist_target(&self.app.playlist_view())
-                            .is_some()
-                            && let Some(row) = self.catalog_ui.playlist_focus.clone()
+                        let view = self.app.playlist_view();
+                        if let Some(row) = self
+                            .focused_playlist_target(&view)
+                            .and_then(|target| target.key(&view))
                         {
                             self.activate_playlist_row(&row, PlaylistEdit::Play, cx);
                         }

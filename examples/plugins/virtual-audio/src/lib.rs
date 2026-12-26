@@ -319,6 +319,7 @@ fn series_page(
             .build()
         });
     Ok(page
+        .revision(folder)
         .siblings(seasons)
         .max_entries(100)
         .push_paged(rows.skip(offset), offset, |n| n.to_string())?
@@ -1533,6 +1534,7 @@ mod series_tests {
                     panic!()
                 };
                 assert_eq!(page.siblings.len(), 16);
+                assert_eq!(page.revision.as_deref(), Some(folder.as_str()));
                 assert_eq!(page.folder_id.as_deref(), Some(folder.as_str()));
                 for entry in &page.entries {
                     let n = entry

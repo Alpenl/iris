@@ -150,6 +150,28 @@
       "permissions_hint": [
         "ui_theme"
       ]
+    },
+    {
+      "id": "community.aurora-glass",
+      "name": "Aurora Glass 极光玻璃",
+      "name_en": "Aurora Glass",
+      "summary": "Windows 11 玻璃质感现代深色主题：半透明悬浮胶囊控制栏、加大圆角与栏高、Lucide 加粗图标，附带一键沉浸观影预设。",
+      "summary_en": "Modern glassy dark theme for Windows 11: translucent floating capsule dock, larger rounded corners, bold Lucide icons, and an immersive preset.",
+      "kind": "theme",
+      "github_spec": "leesing/iris-theme-aurora-glass",
+      "author": "Leesing",
+      "tags": [
+        "theme",
+        "dark",
+        "glass",
+        "floating"
+      ],
+      "homepage": "https://github.com/leesing/iris-theme-aurora-glass",
+      "min_iris_version": "0.0.43",
+      "api_version": "0.0.3",
+      "permissions_hint": [
+        "ui_theme"
+      ]
     }
   ]
 }

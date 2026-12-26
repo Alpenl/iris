@@ -535,13 +535,13 @@ mod tests {
         let bytes = std::fs::read(&path).expect("read examples/registry.json");
         let reg = parse_registry_json(&bytes).expect("valid canonical registry");
         assert_eq!(reg.schema_version, 2);
-        assert_eq!(reg.entries.len(), 5);
+        assert_eq!(reg.entries.len(), 6);
         assert_eq!(
             reg.entries
                 .iter()
                 .filter(|e| e.kind == RegistryKind::Theme)
                 .count(),
-            1
+            2
         );
         assert_eq!(
             reg.entries
@@ -689,7 +689,7 @@ mod tests {
 
         let url = format!("http://{addr}/registry.json");
         let reg = fetch_plugin_registry(&url, true, &CancelToken::new()).expect("fetch ok");
-        assert_eq!(reg.entries.len(), 5);
+        assert_eq!(reg.entries.len(), 6);
         server.join().unwrap();
     }
 }

@@ -73,23 +73,38 @@ def check_entry(entry, binary, host_version, directory):
     print(f"{pid} {release} API {api_version} -> {report['api_version']} OK", flush=True)
 
 
+def verified_entries(candidate, live):
+    """Test the staged schema and every live package before changing Discover."""
+    if (not isinstance(candidate, dict) or type(candidate.get("schema_version")) is not int
+            or candidate["schema_version"] != 2):
+        raise ValueError("Invalid candidate registry schema")
+    entries = candidate.get("entries")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("Empty or invalid candidate registry")
+    ids = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+            raise ValueError("Invalid registry entry or missing id")
+        key = entry["id"].lower()
+        if key in ids:
+            raise ValueError(f"Duplicate registry entry: {key}")
+        ids.add(key)
+    # The public inventory is authoritative for *which* releases must be tested.
+    # No parsing, conversion or publishing of an older directory by the host.
+    if (not isinstance(live, dict) or type(live.get("schema_version")) is not int
+            or not 0 < live["schema_version"] <= candidate["schema_version"]
+            or live.get("entries") != entries):
+        raise ValueError("Candidate entries must match the entire live community directory")
+    return entries
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("version")
     args = parser.parse_args()
-    registry = json.loads(fetch(REGISTRY, 512 << 10))
-    if type(registry.get("schema_version")) is not int or registry["schema_version"] != 2 or not isinstance(registry.get("entries"), list):
-        raise ValueError("Invalid registry schema or entries")
-    entries = registry["entries"]
-    ids = set()
-    for entry in entries:
-        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
-            raise ValueError("Invalid registry entry or missing id")
-        ids.add(entry["id"])
-    required = {e["id"] for e in json.loads(BASELINE.read_text(encoding="utf-8"))["entries"]}
-    if len(ids) != len(entries) or not required <= ids or not ids:
-        raise ValueError(f"Invalid registry or missing community plugins: {required - ids}")
+    entries = verified_entries(json.loads(BASELINE.read_text(encoding="utf-8")),
+                               json.loads(fetch(REGISTRY, 512 << 10)))
     with tempfile.TemporaryDirectory() as tmp:
         for entry in entries:
             check_entry(entry, args.binary.resolve(), args.version, Path(tmp))
