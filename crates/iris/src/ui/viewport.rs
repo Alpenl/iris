@@ -953,7 +953,8 @@ fn bounds_probe(
                     // area. Invalidate them after the first probe and on size changes.
                     let uses_bounds = match this.playback_view().kind() {
                         Some(Kind::Photo) => true,
-                        Some(Kind::Audio) | None => this.theme_illustration.is_some(),
+                        Some(Kind::Audio) => this.theme_illustration.is_some(),
+                        None => this.theme_illustration.is_some() || this.theme_home_art.is_some(),
                         _ => false,
                     };
                     if uses_bounds && (prev.rect != next.rect || prev.scale != next.scale) {

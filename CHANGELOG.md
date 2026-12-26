@@ -5,6 +5,7 @@ All notable changes to Iris are documented in this file.
 ## [Unreleased]
 
 - Fix a gap at the start of playback on Windows shared audio devices and let short sounds finish before pausing at the end (#353).
+- Let a theme supply `assets/theme/home.png` for an illustrated home: a greeting, the open actions and the last three items on the left, the art on the right. Small windows and other themes keep the current home.
 
 ## [v0.0.62] — 2026-12-26
 
