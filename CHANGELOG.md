@@ -4,6 +4,8 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+- Fix a gap at the start of playback on Windows shared audio devices and let short sounds finish before pausing at the end (#353).
+
 ## [v0.0.62] — 2026-12-26
 
 ### 账号、私有插件与诊断
