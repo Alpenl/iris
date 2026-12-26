@@ -1017,6 +1017,39 @@ impl WindowSession {
         report
     }
 
+    /// Neither text nor a receipt carries click authority. Bind both ends before enqueueing.
+    pub fn send_delivery(
+        &self,
+        sender: &Binding,
+        recipient: &crate::Installed,
+        event: HostEvent<serde_json::Value>,
+    ) -> Result<iris_base::rt::CancelToken, ErrorCode> {
+        if !matches!(
+            event,
+            HostEvent::DependencyAvailability { .. }
+                | HostEvent::ReceiveText { .. }
+                | HostEvent::DeliveryResult { .. }
+        ) {
+            return Err(ErrorCode::Denied);
+        }
+        let cancel = iris_base::rt::CancelToken::default();
+        sender.link_request(&cancel)?;
+        if let Some(binding) = self.binding(&recipient.plugin_id) {
+            binding.link_request(&cancel)?;
+        }
+        self.client.send_workbench(
+            &recipient.plugin_id,
+            event,
+            crate::hub::EventOrigin::Bound {
+                preset: None,
+                installation: recipient.installation_id.clone(),
+                digest: recipient.digest,
+                cancel: cancel.clone(),
+            },
+        )?;
+        Ok(cancel)
+    }
+
     pub fn send_to(&self, plugin: &str, event: HostEvent<serde_json::Value>) -> PollReport {
         Self::sent(Some(plugin), self.client.send(plugin, event))
     }

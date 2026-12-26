@@ -261,3 +261,44 @@ fn resolved_titles_and_playlist_rows_share_a_single_line_byte_limit() {
         assert_eq!(validate_resolved_media(&media), expected);
     }
 }
+
+#[test]
+fn siblings_are_bounded_unique_folders_and_include_the_current_season() {
+    let mut page: SourcePage = serde_json::from_value(json!({
+        "source_id":"feed", "title":"Series","folder_id":"one","entries":[],
+        "siblings":[{"id":"one","kind":"folder","name":"First"},{"id":"two","kind":"folder","name":"Second"}]
+    })).unwrap();
+    let valid = |p: &SourcePage| {
+        command(&HostCommand::ProvideSourcePage {
+            request_id: Id(1),
+            page: Box::new(p.clone()),
+        })
+        .is_ok()
+    };
+    assert!(valid(&page));
+    page.folder_id = Some("absent".into());
+    assert!(!valid(&page));
+    page.folder_id = Some("one".into());
+    page.siblings[1].id = "one".into();
+    assert!(!valid(&page));
+    page.siblings[1].id = "two".into();
+    page.siblings[1].kind = iris_api::SourceEntryKind::Audio;
+    assert!(!valid(&page));
+}
+
+#[test]
+fn text_delivery_accepts_only_bounded_nonempty_text() {
+    let valid = |text: String| {
+        command(&HostCommand::DeliverText {
+            request_id: Id(5),
+            dependency: "example.study".into(),
+            text,
+        })
+        .is_ok()
+    };
+    assert!(valid("第一行\n第二行".into()));
+    assert!(valid("a".repeat(16 * 1024)));
+    assert!(!valid("文".repeat(6000)));
+    assert!(!valid(" \n".into()));
+    assert!(!valid("a\0b".into()));
+}

@@ -338,6 +338,11 @@ impl<T> NavigationHistory<T> {
         }
     }
 
+    pub(crate) fn replace(&mut self, entry: T) {
+        self.current = Some(entry);
+        self.forward_stack.clear();
+    }
+
     pub(crate) fn current(&self) -> Option<&T> {
         self.current.as_ref()
     }

@@ -219,6 +219,9 @@ pub struct SourceFilter {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourcePage {
+    /// Ordered seasons, including the current folder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub siblings: Vec<SourceEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
     pub source_id: String,
@@ -454,6 +457,7 @@ mod tests {
 
         // Rich v2 SourcePage round-trips cleanly.
         let rich_page = SourcePage {
+            siblings: Vec::new(),
             revision: None,
             source_id: "bili".into(),
             folder_id: Some("bangumi".into()),

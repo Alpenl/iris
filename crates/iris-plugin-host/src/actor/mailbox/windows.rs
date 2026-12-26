@@ -473,6 +473,7 @@ fn is_context_deliverable_command(command: &HostCommand) -> bool {
     matches!(
         command,
         HostCommand::RequestOrigin { .. }
+            | HostCommand::ResolveDelivery { .. }
             | HostCommand::ProvideSourcePage { .. }
             | HostCommand::SourceError { .. }
             | HostCommand::SetDockPanel { .. }

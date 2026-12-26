@@ -342,6 +342,7 @@ enum PlaylistSourceRef<'a> {
 struct EpisodeGrid {
     rows: Vec<PlaylistVirtualRow>,
     row_for_slot: Vec<usize>,
+    visible: Range<usize>,
 }
 
 impl EpisodeGrid {
@@ -383,7 +384,26 @@ impl EpisodeGrid {
                 *to = (*to).min(max_number);
             }
         }
-        Some(Self { rows, row_for_slot })
+        let mut grid = Self {
+            rows,
+            row_for_slot,
+            visible: 0..0,
+        };
+        grid.show_slot(0);
+        Some(grid)
+    }
+
+    fn show_slot(&mut self, slot: usize) {
+        if let Some(&index) = self.row_for_slot.get(slot) {
+            let is_label =
+                |r: &PlaylistVirtualRow| matches!(r, PlaylistVirtualRow::GridLabel { .. });
+            let start = self.rows[..index].iter().rposition(is_label).unwrap_or(0);
+            let end = self.rows[index..]
+                .iter()
+                .position(is_label)
+                .map_or(self.rows.len(), |offset| index + offset);
+            self.visible = start..end;
+        }
     }
 
     fn row(&self, slot: usize) -> Option<Range<usize>> {
@@ -491,7 +511,7 @@ impl<'a> PlaylistView<'a> {
         if let Some(order) = source_order {
             anchor = anchor.and_then(|ix| order.iter().position(|&entry| entry == ix));
         }
-        let grid = match &source {
+        let mut grid = match &source {
             _ if shuffled => None,
             PlaylistSourceRef::Plugin { entries, .. } => {
                 EpisodeGrid::new(entries.iter().map(|e| e.title.as_str()))
@@ -501,6 +521,9 @@ impl<'a> PlaylistView<'a> {
             }
             PlaylistSourceRef::Empty => None,
         };
+        if let (Some(grid), Some(slot)) = (&mut grid, anchor) {
+            grid.show_slot(slot);
+        }
         let revision = PlaylistRevision {
             queue: catalog.queue().revision(),
             source: source_revision,
@@ -544,6 +567,26 @@ impl<'a> PlaylistView<'a> {
 
     pub fn number_grid(&self) -> bool {
         self.grid.is_some()
+    }
+
+    pub fn show_episode_slot(&mut self, slot: usize) {
+        if let Some(grid) = &mut self.grid {
+            grid.show_slot(slot);
+        }
+    }
+
+    /// First source occurrence and inclusive episode range for each non-empty segment.
+    pub fn episode_segments(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        self.grid
+            .iter()
+            .flat_map(|grid| grid.rows.windows(2))
+            .filter_map(|pair| match pair {
+                [
+                    PlaylistVirtualRow::GridLabel { from, to },
+                    PlaylistVirtualRow::Grid { start, .. },
+                ] => Some((*start, *from, *to)),
+                _ => None,
+            })
     }
 
     /// Cells in the same displayed row as this source occurrence, excluding labels.
@@ -821,7 +864,7 @@ impl<'a> PlaylistView<'a> {
         } else if !upcoming_expanded {
             1
         } else if let Some(grid) = &self.grid {
-            1 + grid.rows.len()
+            1 + grid.visible.len()
         } else {
             1 + self.visible_source_len()
         };
@@ -889,7 +932,7 @@ impl<'a> PlaylistView<'a> {
                 return None;
             }
             if let Some(grid) = &self.grid {
-                return grid.rows.get(rel - 1).copied();
+                return grid.rows[grid.visible.clone()].get(rel - 1).copied();
             }
             return Some(PlaylistVirtualRow::Source {
                 source_index: rel - 1,
@@ -938,7 +981,11 @@ impl<'a> PlaylistView<'a> {
         }
         let (_, upcoming_start, _, _) = self.section_offsets(has_now_playing, expansion.upcoming);
         if let Some(grid) = &self.grid {
-            return Some(upcoming_start + 1 + grid.row_for_slot.get(source_index)?);
+            let row = *grid.row_for_slot.get(source_index)?;
+            return grid
+                .visible
+                .contains(&row)
+                .then(|| upcoming_start + 1 + row - grid.visible.start);
         }
         (source_index < self.visible_source_len()).then_some(upcoming_start + 1 + source_index)
     }
@@ -1600,29 +1647,25 @@ mod tests {
             grid_view.flat_row_index_for_source(31, false, collapsed),
             None
         );
-        // No NowPlaying: Queue(hdr + EmptyQueue = 2) + Upcoming hdr(1) + Seg0(1+5=6) + Seg1(1+1=2) = 11.
-        assert_eq!(grid_view.virtual_row_count(false, expanded_upcoming), 11);
+        // Only the playing segment contributes virtual rows.
+        assert_eq!(grid_view.virtual_row_count(false, expanded_upcoming), 5);
         assert_eq!(
             grid_view.virtual_row_at(3, false, expanded_upcoming),
-            Some(PlaylistVirtualRow::GridLabel { from: 1, to: 30 })
-        );
-        assert_eq!(
-            grid_view.virtual_row_at(4, false, expanded_upcoming),
-            Some(PlaylistVirtualRow::Grid { start: 0, end: 6 })
-        );
-        assert_eq!(
-            grid_view.virtual_row_at(9, false, expanded_upcoming),
             Some(PlaylistVirtualRow::GridLabel { from: 31, to: 35 })
         );
         assert_eq!(
-            grid_view.virtual_row_at(10, false, expanded_upcoming),
+            grid_view.virtual_row_at(4, false, expanded_upcoming),
             Some(PlaylistVirtualRow::Grid { start: 30, end: 35 })
         );
         assert_eq!(
             grid_view.flat_row_index_for_source(31, false, expanded_upcoming),
-            Some(10)
+            Some(4)
         );
-        assert_eq!(grid_view.virtual_row_at(11, false, expanded_upcoming), None);
+        assert_eq!(
+            grid_view.flat_row_index_for_source(0, false, expanded_upcoming),
+            None
+        );
+        assert_eq!(grid_view.virtual_row_at(5, false, expanded_upcoming), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

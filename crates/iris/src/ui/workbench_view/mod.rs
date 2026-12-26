@@ -223,6 +223,13 @@ struct CollectionScroll {
 /// polluting `iris_app::AppModel` with GPUI handles or per-frame paint caches.
 #[derive(Default)]
 pub(in crate::ui) struct WorkbenchUiState {
+    last_submission: Option<(
+        iris_app::CatalogEntryTarget,
+        ViewAction,
+        Option<String>,
+        Instant,
+    )>,
+    catalog_picker: Option<SharedString>,
     tools: layout::ToolChoices,
     media: RefCell<media::Surfaces>,
     content_provider: Option<(Id, String, String)>,
@@ -243,6 +250,29 @@ pub(in crate::ui) struct WorkbenchUiState {
 }
 
 impl WorkbenchUiState {
+    fn admit_submission(
+        &mut self,
+        row: &iris_app::CatalogEntryTarget,
+        action: ViewAction,
+        choice: Option<&str>,
+        now: Instant,
+    ) -> bool {
+        if self
+            .last_submission
+            .as_ref()
+            .is_some_and(|(target, last, id, time)| {
+                target == row
+                    && *last == action
+                    && id.as_deref() == choice
+                    && now.saturating_duration_since(*time) < std::time::Duration::from_millis(400)
+            })
+        {
+            return false;
+        }
+        self.last_submission = Some((row.clone(), action, choice.map(str::to_owned), now));
+        true
+    }
+
     // Element IDs include the instance, component slot and page. A page can occur
     // multiple times in navigation history, once for each live catalog visit.
     fn collection_scroll(
@@ -531,12 +561,30 @@ impl PageTarget {
         Some(key)
     }
 
+    fn item_visit<'a>(
+        &self,
+        shell: &'a WindowShell,
+        item: Option<&ItemBindContext>,
+    ) -> Option<&'a iris_app::CatalogVisit> {
+        if let Some(id) = item.and_then(|it| it.visit_id)
+            && let Some(v) = shell.app.catalog_visits().visit(id)
+            && v.fixed.is_some()
+        {
+            let wb = shell.app.active_custom_workbench()?;
+            self.read(wb, |_| ())?;
+            return (wb.plugin_id == v.plugin_id
+                && shell.plugins().plugin_identity(&v.plugin_id)?.0 == v.provider_installation_id)
+                .then_some(v);
+        }
+        self.visit(shell)
+    }
+
     fn entry_target(
         &self,
         shell: &WindowShell,
         item: Option<&ItemBindContext>,
     ) -> Option<iris_app::CatalogEntryTarget> {
-        let visit = self.visit(shell)?;
+        let visit = self.item_visit(shell, item)?;
         let key = match item {
             Some(it) if it.visit_id == Some(visit.visit_id) => it.entry_key.clone()?,
             Some(_) => return None,
@@ -811,10 +859,31 @@ fn workbench_binding(
         ViewBinding::LyricsCurrentLine => view.current_sub_text().unwrap_or("").to_owned(),
         ViewBinding::SelectionName => return resolve_selected_entry_name(shell, pages),
         ViewBinding::ItemName => item?.item_name.clone(),
+        ViewBinding::SelectionThumbnail => return None,
+        ViewBinding::ItemSubtitle
+        | ViewBinding::ItemBadge
+        | ViewBinding::ItemDescription
+        | ViewBinding::SelectionSubtitle
+        | ViewBinding::SelectionBadge
+        | ViewBinding::SelectionDescription => {
+            let target =
+                pages.entry_target(shell, if binding.is_item_scoped() { item } else { None })?;
+            let e = &shell
+                .app
+                .catalog_visits()
+                .visit(target.visit_id)?
+                .find_entry(&target.key)?
+                .entry;
+            match binding {
+                ViewBinding::ItemSubtitle | ViewBinding::SelectionSubtitle => e.subtitle.clone()?,
+                ViewBinding::ItemBadge | ViewBinding::SelectionBadge => e.badge.clone()?,
+                _ => e.description.clone()?,
+            }
+        }
         ViewBinding::ItemCreator
         | ViewBinding::ItemCollection
         | ViewBinding::ItemUnavailableReason => {
-            let visit = pages.visit(shell)?;
+            let visit = pages.item_visit(shell, item)?;
             let item = item.filter(|i| i.visit_id == Some(visit.visit_id))?;
             let details = visit
                 .find_entry(item.entry_key.as_ref()?)?
@@ -1079,6 +1148,7 @@ fn button_target(
         | ViewAction::ResumeEntry
         | ViewAction::PlayFromBeginning
         | ViewAction::PlayGroup
+        | ViewAction::RunEntryAction
         | ViewAction::EntryActions => {
             entry = pages.entry_target(shell, item);
             action.as_str().to_owned()
@@ -1997,12 +2067,21 @@ impl WindowShell {
                 {
                     return;
                 }
+                let folder_id = it.visit_id.and_then(|id| {
+                    self.app
+                        .catalog_visits()
+                        .visit(id)?
+                        .fixed
+                        .as_ref()?
+                        .folder_id
+                        .clone()
+                });
                 let visit_id = self.app.catalog_visits_mut().open_visit(NewCatalogVisit {
                     tab_label: it.item_name.clone(),
                     provider_installation_id: inst_id,
                     plugin_id: pid.clone(),
                     source_id: sid.clone(),
-                    folder_id: None,
+                    folder_id,
                     query: None,
                     filter: BTreeMap::new(),
                     sort: None,
@@ -2025,10 +2104,13 @@ impl WindowShell {
                 let Some(key) = it.entry_key.clone() else {
                     return;
                 };
-                let Some(visit) = pages.visit(self) else {
+                let Some(visit) = pages.item_visit(self, item) else {
                     return;
                 };
-                if it.visit_id != Some(visit.visit_id) || visit.error().is_some() {
+                if it.visit_id != Some(visit.visit_id)
+                    || visit.replacing_entries()
+                    || visit.error().is_some()
+                {
                     return;
                 }
                 let Some(row) = visit.find_entry(&key) else {
@@ -2036,6 +2118,7 @@ impl WindowShell {
                 };
                 let vid = visit.visit_id;
                 if row.entry.kind == iris_api::SourceEntryKind::Folder {
+                    let folder = row.clone();
                     let pid = visit.plugin_id.clone();
                     let sid = visit.source_id.clone();
                     let tab_label = row.entry.name.clone();
@@ -2050,11 +2133,21 @@ impl WindowShell {
                         filter: BTreeMap::new(),
                         sort: None,
                     });
-                    let dest_page = pages
-                        .current(self)
-                        .map(|entry| entry.page_id)
+                    let dest_page = target
+                        .map(String::from)
+                        .or_else(|| pages.current(self).map(|e| e.page_id))
                         .unwrap_or_else(|| "catalog".into());
-                    self.navigate_workbench_to(pages, &dest_page, Some(next_vid), None, window, cx);
+                    if let Some(v) = self.app.catalog_visits_mut().visit_mut(next_vid) {
+                        v.folder = Some(folder);
+                    }
+                    self.navigate_workbench_to(
+                        pages,
+                        &dest_page,
+                        Some(next_vid),
+                        Some(key),
+                        window,
+                        cx,
+                    );
                     self.browse_workbench_visit(next_vid, None, cx);
                 } else {
                     self.app.catalog_visits_mut().set_visit_focus(
@@ -2121,10 +2214,10 @@ impl WindowShell {
             | ViewAction::PlayFromBeginning
             | ViewAction::PlayGroup
             | ViewAction::QueueNext => {
-                let Some(visit) = pages.visit(self) else {
+                let Some(visit) = pages.item_visit(self, item) else {
                     return;
                 };
-                if visit.error().is_some() {
+                if visit.replacing_entries() || visit.error().is_some() {
                     return;
                 }
                 let Some(row_target) = pages.entry_target(self, item) else {
@@ -2142,6 +2235,12 @@ impl WindowShell {
                     let out = self.app.queue_visit_entry(visit_id, key, true);
                     self.apply_plugin_outcome(out, None, cx);
                     self.notify_ui(cx);
+                    return;
+                }
+                if !self
+                    .workbench_ui
+                    .admit_submission(&row_target, action, None, Instant::now())
+                {
                     return;
                 }
                 if action == ViewAction::PlayGroup {
@@ -2190,6 +2289,29 @@ impl WindowShell {
                 self.apply_plugin_outcome(out, None, cx);
                 self.notify_ui(cx);
             }
+            ViewAction::RunEntryAction => {
+                if let Some(menu) = self.entry_menu(pages, item)
+                    && menu.plugin_id == wb.plugin_id
+                    && let Some(choice) =
+                        menu.choices.iter().find(|c| Some(c.id.as_str()) == target)
+                    && self.workbench_ui.admit_submission(
+                        &menu.target,
+                        action,
+                        Some(&choice.id),
+                        Instant::now(),
+                    )
+                {
+                    self.invoke_plugin_source_entry_action(
+                        &menu.plugin_id,
+                        &menu.target.key.source_id,
+                        menu.folder_id,
+                        &menu.target.key.entry_id,
+                        &choice.id,
+                        window,
+                        cx,
+                    );
+                }
+            }
             ViewAction::EntryActions => {
                 let Some(menu) = self.entry_menu(pages, item) else {
                     return;
@@ -2236,6 +2358,7 @@ impl WindowShell {
         if key.provider_installation_id != installation
             || visit.provider_installation_id != installation
             || key.source_id != visit.source_id
+            || visit.replacing_entries()
             || visit.error().is_some()
         {
             return None;
@@ -2367,6 +2490,7 @@ impl WindowShell {
     }
 
     fn workbench_page_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workbench_ui.catalog_picker = None;
         // The activating button disappears with its page. Keep shortcuts on
         // the live dispatch path and discard pointer state from the old page.
         self.cancel_workbench_interactions(DialCancelReason::TargetReplaced, cx);

@@ -261,6 +261,7 @@ impl PageBuilder {
     pub fn new(source_id: impl Into<String>, title: impl Into<String>) -> Self {
         Self {
             page: SourcePage {
+                siblings: Vec::new(),
                 revision: None,
                 source_id: source_id.into(),
                 folder_id: None,
@@ -308,6 +309,12 @@ impl PageBuilder {
     pub fn authenticated(mut self, authenticated: bool, auth_hint: Option<String>) -> Self {
         self.page.authenticated = authenticated;
         self.page.auth_hint = auth_hint;
+        self.envelope_bytes = None;
+        self
+    }
+
+    pub fn siblings(mut self, folders: Vec<SourceEntry>) -> Self {
+        self.page.siblings = folders;
         self.envelope_bytes = None;
         self
     }

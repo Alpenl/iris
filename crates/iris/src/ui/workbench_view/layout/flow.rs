@@ -83,6 +83,7 @@ fn needs_viewport_space(node: &ViewNode) -> bool {
         | ViewNode::PlaybackList { .. }
         | ViewNode::TimedText { .. }
         | ViewNode::List { .. }
+        | ViewNode::NumberGrid { .. }
         | ViewNode::Grid { .. }
         | ViewNode::Pages { .. } => true,
         ViewNode::Flow { children, .. } => children.iter().any(needs_viewport_space),
@@ -241,6 +242,7 @@ pub(super) fn render_flow(
                 ViewNode::Canvas { size, .. } => size[0].min(inner_w),
                 ViewNode::TimedText { .. }
                 | ViewNode::PlaybackList { .. }
+                | ViewNode::NumberGrid { .. }
                 | ViewNode::Grid { .. }
                 | ViewNode::List { .. }
                 | ViewNode::Viewport { .. } => inner_w,
@@ -307,6 +309,7 @@ pub(super) fn render_pages(
         let tabs: Vec<(u64, String, bool)> = visits
             .ordered_visits()
             .into_iter()
+            .filter(|v| v.fixed.is_none())
             .map(|v| {
                 (
                     v.visit_id,
@@ -527,6 +530,10 @@ pub(super) fn caption_height(text_size: Pixels) -> f32 {
 }
 
 pub(super) struct FlowButtonSpec<'a> {
+    pub(super) source: Option<&'a iris_api::CatalogSource>,
+    pub(super) subtitle: Option<&'a TextSpec>,
+    pub(super) badge: Option<&'a TextSpec>,
+    pub(super) show_progress: bool,
     pub(super) toggled: Option<bool>,
     pub(super) node_id: &'a str,
     pub(super) action: ViewAction,
@@ -546,14 +553,32 @@ pub(super) fn render_flow_button(
 ) -> AnyElement {
     let model = ctx.model;
     let rctx = ctx.rctx;
-    let item = ctx.item;
+    let fixed = spec
+        .source
+        .and_then(|src| super::catalog::source_item(ctx, src, cx));
+    let item = fixed.as_ref().or(ctx.item);
     let t = rctx.tokens;
     let (label_text, icon_uri, disabled) = {
         let shell = model.read(cx);
-        let text = spec
-            .label
-            .map(|label_spec| resolve_localized_text(shell, rctx, label_spec, item, None))
-            .unwrap_or_default();
+        let text = if spec.action == ViewAction::RunEntryAction {
+            let Some(label) = shell
+                .entry_menu(&rctx.page_target(), item)
+                .filter(|m| m.plugin_id == rctx.plugin_id)
+                .and_then(|m| {
+                    m.choices
+                        .into_iter()
+                        .find(|a| Some(a.id.as_str()) == spec.target)
+                })
+                .map(|a| a.label)
+            else {
+                return div().into_any_element();
+            };
+            label
+        } else {
+            spec.label
+                .map(|label_spec| resolve_localized_text(shell, rctx, label_spec, item, None))
+                .unwrap_or_default()
+        };
         let ic = spec
             .icon
             .and_then(|ic| resolve_button_icon_uri(shell, rctx, ic, spec.action));
@@ -650,7 +675,26 @@ pub(super) fn render_flow_button(
         } else {
             Icon::Video
         };
-        let cover = item.and_then(|it| it.visit_id.zip(it.entry_key.clone()));
+        let shell = model.read(cx);
+        let cover = rctx
+            .page_target()
+            .entry_target(shell, item)
+            .map(|target| (target.visit_id, target.key));
+        let progress = cover
+            .as_ref()
+            .and_then(|(id, key)| {
+                shell
+                    .app
+                    .catalog_visits()
+                    .visit(*id)?
+                    .find_entry(key)?
+                    .entry
+                    .watched_ratio
+            })
+            .filter(|_| spec.show_progress);
+        let resolve = |s: &TextSpec| resolve_localized_text(shell, rctx, s, item, None);
+        let badge = spec.badge.map(resolve).filter(|s| !s.is_empty());
+        let subtitle = spec.subtitle.map(resolve);
         btn = btn
             .w_full()
             .overflow_hidden()
@@ -701,6 +745,30 @@ pub(super) fn render_flow_button(
                         )
                     }),
             )
+            .when_some(badge, |d, b| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(6.))
+                        .right(px(6.))
+                        .px(px(5.))
+                        .rounded(t.radius_sm)
+                        .bg(t.panel)
+                        .text_size(t.text_xs)
+                        .child(b),
+                )
+            })
+            .when_some(progress, |d, p| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(poster_h - 3.))
+                        .left_0()
+                        .h(px(3.))
+                        .w(gpui::relative(p.clamp(0., 1.)))
+                        .bg(t.accent),
+                )
+            })
             .when(spec.label.is_some(), |d| {
                 let caption = caption_height(t.text_sm);
                 d.child(
@@ -714,6 +782,17 @@ pub(super) fn render_flow_button(
                         .text_color(fg)
                         .when(rctx.layout_direction.is_rtl(), |el| el.text_right())
                         .child(ellipsis_text(label_text.clone())),
+                )
+            })
+            .when_some(subtitle, |d, s| {
+                d.child(
+                    div()
+                        .w_full()
+                        .px(px(8.))
+                        .h(px(caption_height(t.text_sm)))
+                        .text_size(t.text_xs)
+                        .text_color(t.text_dim)
+                        .child(ellipsis_text(s)),
                 )
             });
     } else {

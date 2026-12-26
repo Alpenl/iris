@@ -297,6 +297,7 @@ impl Validator<'_> {
             self.check_font_asset("plugin.json", slot, "workbench.fonts", path);
         }
         let base = WorkbenchValidationContext {
+            source_ids: manifest.sources.iter().map(|s| s.id.clone()).collect(),
             role: iris_plugin_sdk::api::WorkbenchRole::Main,
             auxiliary_ids: workbench.auxiliary_id_set(),
             available_assets: Some(self.assets.clone()),
@@ -327,6 +328,7 @@ impl Validator<'_> {
             return;
         }
         let slot_ctx = WorkbenchValidationContext {
+            source_ids: manifest.sources.iter().map(|s| s.id.clone()).collect(),
             role: manifest.component_role(),
             auxiliary_ids: BTreeSet::new(),
             available_assets: Some(self.assets.clone()),

@@ -950,6 +950,21 @@ impl Worker {
                         .then_some(cancel)
                 });
                 let result = match command {
+                    _ if (matches!(
+                        command,
+                        HostCommand::CheckDependency { .. }
+                            | HostCommand::DeliverText { .. }
+                            | HostCommand::ResolveDelivery { .. }
+                    ) || matches!(command, HostCommand::ProvideSourcePage {page,..} if !page.siblings.is_empty()))
+                        && binding
+                            .manifest
+                            .api_version
+                            .as_deref()
+                            .and_then(iris_api::ApiVersion::parse)
+                            .is_none_or(|v| v < iris_api::CATALOG_API) =>
+                    {
+                        Err(ErrorCode::Unsupported)
+                    }
                     _ if !playback_api && crate::validation::requires_playback_api(command) => {
                         Err(ErrorCode::Unsupported)
                     }

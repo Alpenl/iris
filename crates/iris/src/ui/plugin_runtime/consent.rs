@@ -436,11 +436,41 @@ fn render_package_review_body(
             .to_owned(),
             t,
         ));
-        for dep in &review.manifest.dependencies {
-            optional = optional.child(consent_muted_line(
-                crate::ui::strings::settings::workspace::plugin_dependency_label(loc, dep),
-                t,
-            ));
+        for (idx, dep) in review.manifest.dependencies.iter().enumerate() {
+            let label = crate::ui::strings::settings::workspace::plugin_dependency_label(loc, dep);
+            let info = ctx.shell.plugins().list().iter().find(|i| i.id == dep.id);
+            let state = iris_app::dependency_status(dep, info);
+            let action = match state {
+                iris_app::DependencyStatus::Missing if dep.github_spec.is_some() => {
+                    Some(loc.pick("安装", "Install"))
+                }
+                iris_app::DependencyStatus::Outdated { pinned: false }
+                    if dep.github_spec.is_some() =>
+                {
+                    Some(loc.pick("更新", "Update"))
+                }
+                iris_app::DependencyStatus::Disabled => Some(loc.pick("启用", "Enable")),
+                _ => None,
+            };
+            if let Some(action) = action {
+                let id = dep.id.clone();
+                let consent_id = ctx.consent_id;
+                optional = optional.child(checkbox(
+                    ("dependency", idx),
+                    ctx.shell.plugins().dependency_selected(&id),
+                    format!("{action} · {label}"),
+                    t,
+                    ctx.busy_reason.clone(),
+                    model_listener(ctx.model, move |this, &next, _, cx| {
+                        this.app.select_dependency(consent_id, &id, next);
+                        this.notify_ui(cx)
+                    }),
+                ));
+            } else {
+                let status =
+                    crate::ui::strings::settings::workspace::plugin_dependency_status(loc, state);
+                optional = optional.child(consent_muted_line(format!("{label} · {status}"), t));
+            }
         }
         body = body.child(optional);
     }

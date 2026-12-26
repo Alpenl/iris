@@ -6,6 +6,7 @@ mod catalog_visits;
 mod commands;
 mod consent;
 mod custom_workbench;
+mod delivery;
 mod diagnostics;
 mod directory;
 mod dispatch;
@@ -188,6 +189,7 @@ pub struct PluginController {
     pending_group: Option<catalog_visits::PendingPlaybackGroup>,
     browse: BrowseState,
     stream: StreamPlaybackState,
+    deliveries: delivery::Deliveries,
     consent: HostConsentState,
     modal: PluginModalState,
     overlay_frame: Option<Arc<OverlayFrame>>,
@@ -303,6 +305,7 @@ impl PluginController {
             deferred_preset_activation: None,
             subtitle_track_revisions: BTreeMap::new(),
             alive_workbench_ids: BTreeSet::new(),
+            deliveries: Default::default(),
             catalog_visits: CatalogVisitManager::new(),
             pending_group: None,
             browse: BrowseState::default(),

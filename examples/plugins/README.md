@@ -8,11 +8,13 @@
 >
 > The plugins below stay in this repository as host regression fixtures: CI builds them, `crates/iris-plugin-host/tests/plugin_v2_examples.rs`
 > drives the Wasm examples end to end, and the theme tests parse the theme manifests. They are not listed in the community directory.
-> `examples/registry.json` is the repository reference sample for the community directory (`schema_version: 2`); every entry must declare an `api_version` compatible with `PLUGIN_API_VERSION` (`0.1.7`).
+> `examples/registry.json` is the repository reference sample for the community directory (`schema_version: 2`); every entry must declare an `api_version` compatible with `PLUGIN_API_VERSION` (`0.1.8`).
+
+The local `minutes` example records playback timestamps. Install `study` separately to append those timestamps after host approval. The companion repository names used by the examples are illustrative. For offline checks, deselect downloads and install the local archives. The `virtual-audio` workbench includes 16 seasons, a 1,000-episode season and a deliberately missing episode 57 in season 1.
 
 [Study notebook](../../docs/PLUGIN_STUDY.md) combines Markdown, linked frames, subtitle excerpts and opt-in audio transcription. The optional local English service runs separately from the Wasm archive.
 
-All examples target Iris Plugin Protocol v2 / ABI v2 (`api_version: "0.1.7"`) and build into `.irisplugin` archives (including every `assets/**` file) via `scripts/build-example-plugins.py`.
+All examples target Iris Plugin Protocol v2 / ABI v2 (`api_version: "0.1.8"`) and build into `.irisplugin` archives (including every `assets/**` file) via `scripts/build-example-plugins.py`.
 
 ## Dockable panels and multiline text
 

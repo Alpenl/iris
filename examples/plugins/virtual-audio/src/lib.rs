@@ -130,6 +130,16 @@ const TONE_PRESETS: &[TonePreset] = &[
 ];
 
 fn find_preset_by_entry(entry_id: &str) -> Option<&'static TonePreset> {
+    if let Some(pair) = entry_id.strip_prefix("season-") {
+        let (season, episode) = pair.split_once('-')?;
+        let season = season.parse::<usize>().ok()?;
+        let episode = episode.parse::<usize>().ok()?;
+        return ((1..=16).contains(&season)
+            && (1..=season_count(season)).contains(&episode)
+            && !(season == 1 && episode == 57)
+            && entry_id == format!("season-{season}-{episode}"))
+        .then(|| &TONE_PRESETS[episode % TONE_PRESETS.len()]);
+    }
     TONE_PRESETS.iter().find(|p| p.entry_id == entry_id)
 }
 
@@ -217,6 +227,102 @@ fn lesson(preset: &TonePreset, custom: ToneProfile) -> SourceEntry {
 
 fn playlist_entry_for_preset(preset: &TonePreset, custom: ToneProfile) -> PlaylistEntry {
     lesson(preset, custom).as_playlist_entry("audio")
+}
+
+fn season_count(season: usize) -> usize {
+    match season {
+        1 => 398,
+        2 => 1000,
+        3 => 1,
+        4 => 30,
+        5 => 31,
+        6 => 100,
+        7 => 101,
+        _ => 12,
+    }
+}
+
+fn series_page(
+    request: Id,
+    folder: &str,
+    cursor: Option<&str>,
+    query: Option<&str>,
+    length: Option<&str>,
+) -> Result<HostCommand, ErrorCode> {
+    use iris_plugin_sdk::api::{SelectOption, v2::source::SourceFilter};
+    let seasons = (1..=16)
+        .map(|i| {
+            let count = season_count(i);
+            SourceEntryBuilder::folder(format!("season-{i}"), format!("听辨练习 · 第 {i} 季"))
+                .subtitle(format!("第 {i} 组 · 虚拟 PCM"))
+                .description(format!("第 {i} 季，选择集号试听三秒测试音。"))
+                .badge(format!("{count} 集"))
+                .watched_ratio(if i == 1 { 142.0 / 398.0 } else { 0.0 })
+                .build()
+        })
+        .collect::<Vec<_>>();
+    let offset = cursor.and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+    let page = PageBuilder::new("audio", "听辨练习").folder_id(Some(folder.into()));
+    if folder == "series" {
+        let filter = SourceFilter {
+            id: "length".into(),
+            label: "长度".into(),
+            selected: length.map(str::to_owned),
+            required: false,
+            options: [("all", "全部"), ("short", "短篇"), ("long", "长篇")]
+                .into_iter()
+                .map(|(value, label)| SelectOption {
+                    value: value.into(),
+                    label: label.into(),
+                })
+                .collect(),
+        };
+        let rows = seasons
+            .into_iter()
+            .enumerate()
+            .filter(|(i, entry)| {
+                matches_entry_query(&entry.name, query)
+                    && match length {
+                        Some("short") => season_count(i + 1) <= 100,
+                        Some("long") => season_count(i + 1) > 100,
+                        _ => true,
+                    }
+            })
+            .map(|(_, entry)| entry);
+        return Ok(page
+            .filter(filter)
+            .max_entries(8)
+            .push_paged(rows.skip(offset), offset, |n| n.to_string())?
+            .into_command(request));
+    }
+    let Some(i) = seasons
+        .iter()
+        .position(|season| season.id == folder)
+        .map(|n| n + 1)
+    else {
+        return Ok(source_error(
+            request,
+            "未找到练习目录",
+            SourceErrorKind::NotFound,
+            None,
+        ));
+    };
+    let rows = (1..=season_count(i))
+        .filter(|n| i != 1 || *n != 57)
+        .map(|n| {
+            SourceEntryBuilder::media(
+                format!("{folder}-{n}"),
+                format!("第 {n} 集"),
+                SourceEntryKind::Audio,
+            )
+            .watched_ratio(if i == 1 && n == 142 { 0.5 } else { 0.0 })
+            .build()
+        });
+    Ok(page
+        .siblings(seasons)
+        .max_entries(100)
+        .push_paged(rows.skip(offset), offset, |n| n.to_string())?
+        .into_command(request))
 }
 
 fn lesson_page(
@@ -584,9 +690,20 @@ fn handle_window(
             folder_id,
             page,
             query,
-            ..
+            filters,
         } => {
-            if source_id != "audio" || folder_id.is_some() {
+            if source_id == "audio"
+                && let Some(folder) = &folder_id
+            {
+                return Ok(vec![series_page(
+                    request_id,
+                    folder,
+                    page.as_deref(),
+                    query.as_deref(),
+                    filters.get("length").map(String::as_str),
+                )?]);
+            }
+            if source_id != "audio" {
                 return Ok(vec![source_error(
                     request_id,
                     "未找到练习目录",
@@ -1397,5 +1514,57 @@ mod tests {
         assert_eq!(stream_host.replied[0].0, Id(20));
         assert_eq!(stream_host.replied[0].1.len(), SIZE);
         assert!(stream_host.replied[0].2, "expected EOF on full read");
+    }
+}
+
+#[cfg(test)]
+mod series_tests {
+    use super::*;
+    #[test]
+    fn season_pages_preserve_episode_numbers_and_distinct_playback_targets() {
+        for season in 1..=16 {
+            let folder = format!("season-{season}");
+            let mut cursor = None;
+            let mut numbers = Vec::new();
+            loop {
+                let HostCommand::ProvideSourcePage { page, .. } =
+                    series_page(Id(1), &folder, cursor.as_deref(), None, None).unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(page.siblings.len(), 16);
+                assert_eq!(page.folder_id.as_deref(), Some(folder.as_str()));
+                for entry in &page.entries {
+                    let n = entry
+                        .id
+                        .strip_prefix(&format!("{folder}-"))
+                        .unwrap()
+                        .parse::<usize>()
+                        .unwrap();
+                    assert_eq!(entry.playback_id(), entry.id);
+                    assert!(resolve_error("audio", entry.playback_id(), None).is_none());
+                    numbers.push(n);
+                }
+                cursor = page.next_page;
+                if cursor.is_none() {
+                    break;
+                }
+                assert!(numbers.len() < 1000);
+            }
+            assert_eq!(
+                numbers,
+                (1..=season_count(season))
+                    .filter(|n| season != 1 || *n != 57)
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert!(resolve_error("audio", "season-1-57", None).is_some());
+        assert!(resolve_error("audio", "season-2-1001", None).is_some());
+        let HostCommand::ProvideSourcePage { page, .. } =
+            series_page(Id(1), "series", None, Some("missing"), None).unwrap()
+        else {
+            panic!()
+        };
+        assert!(page.entries.is_empty());
     }
 }

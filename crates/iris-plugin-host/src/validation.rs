@@ -210,7 +210,19 @@ pub(crate) fn page(page: &SourcePage) -> Result<(), ErrorCode> {
     }
     // Duplicate entry IDs within a page are deduplicated gracefully by `RequestTable::accept_page`
     // rather than quarantining the plugin.
-    for entry in &page.entries {
+    if !page.siblings.is_empty() {
+        let mut ids = std::collections::BTreeSet::new();
+        if page.siblings.len() > 64
+            || page
+                .siblings
+                .iter()
+                .any(|e| e.kind != iris_api::SourceEntryKind::Folder || !ids.insert(&e.id))
+            || page.folder_id.as_ref().is_none_or(|id| !ids.contains(id))
+        {
+            return Err(ErrorCode::InvalidArgument);
+        }
+    }
+    for entry in page.entries.iter().chain(&page.siblings) {
         text(&entry.id, 4096)?;
         details(entry.details.as_ref())?;
         if let Some(id) = &entry.playback_id {
@@ -519,6 +531,9 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
         | PublishSourceSummaries { .. } => validate_source_command(command),
         ShowToast { .. }
         | ShowOsd { .. }
+        | CheckDependency { .. }
+        | DeliverText { .. }
+        | ResolveDelivery { .. }
         | CopyToClipboard { .. }
         | SetOverlay { .. }
         | OpenDockPanel { .. }
@@ -877,6 +892,33 @@ fn validate_ui_command(command: &HostCommand) -> Result<(), ErrorCode> {
     use HostCommand::*;
     match command {
         ShowToast { message } | ShowOsd { message } => text(message, 512),
+        CheckDependency {
+            request_id,
+            dependency,
+        } => {
+            if request_id.0 == 0 {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            identifier(dependency)
+        }
+        DeliverText {
+            request_id,
+            dependency,
+            text: value,
+        } => {
+            identifier(dependency)?;
+            if request_id.0 == 0 || value.trim().is_empty() || value.len() > 16 * 1024 {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            validate_clipboard_text(value)
+        }
+        ResolveDelivery { delivery_id, .. } => {
+            if delivery_id.0 > 0 {
+                Ok(())
+            } else {
+                Err(ErrorCode::InvalidArgument)
+            }
+        }
         CopyToClipboard { text: value } => validate_clipboard_text(value),
         SetOverlay { nodes } => overlay(nodes, true),
         OpenDockPanel { panel_id } => identifier(panel_id),

@@ -111,11 +111,15 @@ pub fn dependency_status(
     {
         return Status::Suspended;
     }
-    if dep
-        .contract
-        .as_ref()
-        .is_some_and(|required| !manifest.delivery_contracts.contains(required))
-    {
+    if dep.contract.as_ref().is_some_and(|required| {
+        !manifest.delivery_contracts.contains(required)
+            || manifest.entry.is_none()
+            || manifest
+                .api_version
+                .as_deref()
+                .and_then(iris_api::ApiVersion::parse)
+                .is_none_or(|v| v < iris_api::CATALOG_API)
+    }) {
         return Status::UnsupportedContract;
     }
     Status::Available
@@ -596,6 +600,9 @@ mod tests {
         plugin.manifest = Some(Arc::new(manifest.clone()));
         assert_eq!(state(&plugin), State::UnsupportedContract);
         manifest.delivery_contracts[0].version = 1;
+        plugin.manifest = Some(Arc::new(manifest.clone()));
+        assert_eq!(state(&plugin), State::UnsupportedContract);
+        manifest.api_version = Some("0.1.8".into());
         plugin.manifest = Some(Arc::new(manifest));
         for status in [
             PluginStatus::Dormant,

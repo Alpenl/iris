@@ -481,6 +481,9 @@ impl Slots {
             | HostCommand::EditAnnotation { .. }
             | HostCommand::ReadAnnotation { .. }
             | HostCommand::RequestOrigin { .. }
+            | HostCommand::CheckDependency { .. }
+            | HostCommand::DeliverText { .. }
+            | HostCommand::ResolveDelivery { .. }
             | HostCommand::CopyToClipboard { .. }
             | HostCommand::ActivatePreset { .. }
             | HostCommand::PublishSourceSummaries { .. }
