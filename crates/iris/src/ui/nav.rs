@@ -2,13 +2,13 @@
 //! key priority routing, Chinese IME `marked_range` guard helper, and window-captured
 //! virtual scrollbar drag coordination.
 
-use gpui::{Context, KeyDownEvent, MouseButton, MouseMoveEvent, ScrollStrategy, Window, point, px};
+use gpui::{Context, KeyDownEvent, MouseButton, MouseMoveEvent, ScrollStrategy, Window};
 use iris_app::sidebar_pages::PlaylistEdit;
 use iris_app::{ActiveSource, DirRow};
 use iris_core::catalog::SidebarMode;
 
 use super::WindowShell;
-use super::kit::list_row::scrollbar_offset_for_pointer;
+use super::kit::list_row::drag_scrollbar;
 use super::kit::text_field::TextFieldKind;
 use super::sidebar::{PlaylistNavKey, initial_playlist_focus, step_playlist_focus};
 use super::state::{
@@ -311,23 +311,7 @@ impl WindowShell {
             ScrollbarTarget::Files => &self.catalog_ui.dir_scroll,
             ScrollbarTarget::Queue => &self.catalog_ui.queue_scroll,
         };
-        let (track_top_y, view_h, max_y, cur_x) = {
-            let st = handle.0.borrow();
-            let b = st.base_handle.bounds();
-            (
-                f32::from(b.origin.y),
-                f32::from(b.size.height),
-                f32::from(st.base_handle.max_offset().y),
-                st.base_handle.offset().x,
-            )
-        };
-        let local_y = f32::from(ev.position.y) - track_top_y;
-        let next_y = scrollbar_offset_for_pointer(local_y, view_h, max_y, drag.grab_offset);
-        {
-            let mut st = handle.0.borrow_mut();
-            st.deferred_scroll_to_item = None;
-            st.base_handle.set_offset(point(cur_x, px(next_y)));
-        }
+        drag_scrollbar(handle, ev.position.y, drag.grab_offset);
         self.notify_ui(cx);
         true
     }

@@ -1637,6 +1637,26 @@ fn audio_device_list_is_cached_from_session_events() {
 }
 
 #[test]
+fn playlist_title_waits_for_the_same_load_commit_as_queue_selection() {
+    let mut ctrl = PlaybackOrchestrator::new(
+        FakeSession {
+            title: Some("next".into()),
+            local_path: Some("next.mp4".into()),
+            loaded: false,
+            ..Default::default()
+        },
+        Instant::now(),
+    );
+    assert_eq!(ctrl.view().current_title(), Some("next"));
+    assert_eq!(ctrl.view().playlist_now_title(), None);
+    ctrl.session_mut().loaded = true;
+    assert_eq!(ctrl.view().playlist_now_title().as_deref(), Some("next"));
+    ctrl.session_mut().loaded = false;
+    ctrl.session_mut().title = None;
+    assert_eq!(ctrl.view().playlist_now_title(), None);
+}
+
+#[test]
 fn playback_view_reads_cached_state_and_finds_chapters() {
     let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
     assert!(ctrl.view().chapter_index_at(10.0).is_none());

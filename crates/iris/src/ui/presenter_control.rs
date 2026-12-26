@@ -32,6 +32,7 @@ use iris_core::library::Kind;
 use iris_core::player::{SeekStatus, format_time};
 
 use super::IrisWindow;
+use super::kit::list_row::{drag_scrollbar, interactive_scrollbar};
 use super::kit::{Button, ButtonSize, ButtonVariant, ellipsis_text, hstack, tip, vstack};
 use super::volume::{VOLUME_BAR_COUNT, volume_filled_bars, volume_from_bar_ratio};
 use crate::assets::Icon;
@@ -205,14 +206,43 @@ fn presenter_nav_key(
 /// occurrences can differ from their underlying indices in shuffle mode.
 fn presenter_playlist(
     model: &gpui::Entity<super::WindowShell>,
-    cx: &gpui::App,
+    presenter: &PresenterControlWindow,
+    window: &Window,
+    cx: &Context<PresenterControlWindow>,
 ) -> impl IntoElement + use<> {
     let shell = model.read(cx);
     let loc = shell.ui_locale();
     let view = shell.app.playlist_view();
     let count = presenter_list_len(&view);
+    let scroll = &presenter.queue_scroll;
+    let control = cx.weak_entity();
+    // GPUI measures virtual rows after render. Refresh only when the measured
+    // track changed, including the first frame of a paused presentation.
+    if count > 0 {
+        let handle = scroll.0.borrow().base_handle.clone();
+        let before = (handle.bounds().size, handle.max_offset());
+        let owner = control.clone();
+        window.on_next_frame(move |_, cx| {
+            if before != (handle.bounds().size, handle.max_offset()) {
+                let _ = owner.update(cx, |_, cx| cx.notify());
+            }
+        });
+    }
     let weak = model.downgrade();
     let t = ThemeTokens::of(cx);
+    let scrollbar = interactive_scrollbar(
+        "presenter-queue-scrollbar",
+        scroll,
+        presenter.queue_grab.is_some(),
+        0.,
+        t,
+        move |grab, _, cx| {
+            let _ = control.update(cx, |this, cx| {
+                this.queue_grab = Some(grab);
+                cx.notify();
+            });
+        },
+    );
     div()
         .flex_1()
         .min_h_0()
@@ -288,8 +318,10 @@ fn presenter_playlist(
                         })
                         .collect::<Vec<_>>()
                 })
+                .track_scroll(scroll)
                 .size_full(),
             )
+            .children(scrollbar)
         })
 }
 
@@ -342,6 +374,8 @@ pub(in crate::ui) struct PresenterControlWindow {
     seek: Option<PresenterSeek>,
     dragging_volume: bool,
     list_scroll: ScrollHandle,
+    queue_scroll: gpui::UniformListScrollHandle,
+    queue_grab: Option<f32>,
     show_directory: bool,
 }
 
@@ -367,6 +401,8 @@ impl PresenterControlWindow {
             seek: None,
             dragging_volume: false,
             list_scroll: ScrollHandle::new(),
+            queue_scroll: Default::default(),
+            queue_grab: None,
             show_directory: false,
         }
     }
@@ -486,6 +522,15 @@ impl PresenterControlWindow {
     }
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if let Some(grab) = self.queue_grab {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                drag_scrollbar(&self.queue_scroll, ev.position.y, grab);
+            } else {
+                self.queue_grab = None;
+            }
+            cx.notify();
+            return;
+        }
         if let Some(seek) = &mut self.seek {
             if ev.pressed_button == Some(MouseButton::Left) {
                 if let Some(ratio) = pointer_bar_ratio(ev.position.x, self.progress_bounds.get()) {
@@ -512,6 +557,9 @@ impl PresenterControlWindow {
     }
 
     fn on_mouse_up(&mut self, ev: &MouseUpEvent, cx: &mut Context<Self>) {
+        if self.queue_grab.take().is_some() {
+            cx.notify();
+        }
         self.finish_seek(ev.position.x, cx);
         if self.dragging_volume {
             self.dragging_volume = false;
@@ -636,6 +684,7 @@ impl Render for PresenterControlWindow {
             self.focused_once = true;
             cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
+                    this.queue_grab = None;
                     this.cancel_seek(cx);
                     cx.notify();
                 }
@@ -1145,7 +1194,7 @@ impl Render for PresenterControlWindow {
                     })))
                     .child(if self.show_directory { playable_items.len() } else { presenter_list_len(&shell_entity.read(cx).app.playlist_view()) }.to_string()),
             )
-            .when(!self.show_directory, |d| d.child(presenter_playlist(&shell_entity, cx)))
+            .when(!self.show_directory, |d| d.child(presenter_playlist(&shell_entity, self, window, cx)))
             .when(self.show_directory, |d| d.child(
                 div()
                     .id("presenter-directory-scroll")
@@ -1251,7 +1300,7 @@ impl Render for PresenterControlWindow {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseUpEvent, _, cx| {
-                    this.finish_seek(ev.position.x, cx);
+                    this.on_mouse_up(ev, cx);
                 }),
             )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {

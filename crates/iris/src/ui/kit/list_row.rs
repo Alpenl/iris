@@ -697,6 +697,30 @@ pub(in crate::ui) enum ThumbHit {
     TrackJump { grab_offset: f32, new_offset: f32 },
 }
 
+pub(in crate::ui) fn drag_scrollbar(
+    handle: &UniformListScrollHandle,
+    pointer_y: gpui::Pixels,
+    grab_offset: f32,
+) {
+    let (track_top_y, view_h, max_y, cur_x) = {
+        let st = handle.0.borrow();
+        let b = st.base_handle.bounds();
+        (
+            f32::from(b.origin.y),
+            f32::from(b.size.height),
+            f32::from(st.base_handle.max_offset().y),
+            st.base_handle.offset().x,
+        )
+    };
+    let local_y = f32::from(pointer_y) - track_top_y;
+    let next_y = scrollbar_offset_for_pointer(local_y, view_h, max_y, grab_offset);
+    {
+        let mut st = handle.0.borrow_mut();
+        st.deferred_scroll_to_item = None;
+        st.base_handle.set_offset(point(cur_x, px(next_y)));
+    }
+}
+
 /// Interactive right-aligned virtual scrollbar: 10px hit zone, 3px->6px thumb expansion on
 /// hover/drag, track-click jump, optional right inset (to avoid overlapping a left-docked
 /// sidebar's outer resize handle), and drag-start callback (zero host coupling).

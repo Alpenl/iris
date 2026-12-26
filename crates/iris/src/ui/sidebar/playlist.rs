@@ -398,8 +398,7 @@ impl WindowShell {
     ) {
         let view = self.visible_playlist();
         let expansion = self.playlist_expansion(&view);
-        let has_now = self.playback_view().current_title().is_some()
-            || self.playback_view().current_media_uri().is_some();
+        let has_now = self.playback_view().playlist_now_title().is_some();
         let row_pos = match target {
             PlaylistFocusTarget::Queue(qix) => view.flat_row_index_for_queue(qix, has_now),
             PlaylistFocusTarget::Source(six) => {
@@ -656,15 +655,10 @@ pub(super) fn render_playlist_page(
     let t = ThemeTokens::of(cx);
     let row_h = playlist_row_height(compact_header);
     let view = m.visible_playlist();
-    let now_title: Option<SharedString> = m
+    let now_title = m
         .playback_view()
-        .current_title()
-        .map(|s| SharedString::from(s.to_owned()))
-        .or_else(|| {
-            m.playback_view()
-                .current_media_uri()
-                .map(|u| SharedString::from(u.display_name()))
-        });
+        .playlist_now_title()
+        .map(SharedString::from);
     let has_now_playing = now_title.is_some();
     let expansion = m.playlist_expansion(&view);
     let row_count = view.virtual_row_count(has_now_playing, expansion);
@@ -907,13 +901,8 @@ pub(in crate::ui) fn render_workbench_playlist(
     let m = model.read(cx);
     let now_title = m
         .playback_view()
-        .current_title()
-        .map(|s| SharedString::from(s.to_owned()))
-        .or_else(|| {
-            m.playback_view()
-                .current_media_uri()
-                .map(|u| SharedString::from(u.display_name()))
-        });
+        .playlist_now_title()
+        .map(SharedString::from);
     let view = m.visible_playlist();
     let count = view.virtual_row_count(now_title.is_some(), m.playlist_expansion(&view));
     playlist_rows(model, count, now_title, PLAYLIST_ROW_H, Some(guard)).size_full()
