@@ -63,7 +63,7 @@ impl Drop for DemoRelease {
     }
 }
 
-fn installed_github_demo_with_available_update() -> (AppRig, DemoRelease) {
+fn demo_release() -> DemoRelease {
     let zip_v1 = declarative_plugin_zip("demo.github", "0.0.1", r#"["ui_theme"]"#);
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -147,14 +147,25 @@ fn installed_github_demo_with_available_update() -> (AppRig, DemoRelease) {
         }
     });
 
-    let mut rig = AppRig::new("github-e2e");
     let config = PluginUpdaterConfig {
         github_web_base: base.clone(),
         github_api_base: base,
         allow_loopback_http: true,
         ..PluginUpdaterConfig::default()
     };
-    rig.ctrl.enable_github_updater_with_config(config.clone());
+    DemoRelease {
+        state,
+        config,
+        addr,
+        server: Some(server),
+    }
+}
+
+fn installed_github_demo_with_available_update() -> (AppRig, DemoRelease) {
+    let release = demo_release();
+    let mut rig = AppRig::new("github-e2e");
+    rig.ctrl
+        .enable_github_updater_with_config(release.config.clone());
 
     // 1. npm-style shorthand install (`Alpenl/iris-plugin-demo`) -> Permission Review -> Ready v0.0.1.
     let start_out = rig
@@ -198,20 +209,100 @@ fn installed_github_demo_with_available_update() -> (AppRig, DemoRelease) {
     });
 
     {
-        let mut st = state.lock().unwrap();
+        let mut st = release.state.lock().unwrap();
         st.tag = "v0.0.2".into();
         st.versioned_asset_name = "demo.github-v0.0.2.irisplugin".into();
         st.zip_bytes = declarative_plugin_zip("demo.github", "0.0.2", r#"["ui_theme"]"#);
     }
-    (
-        rig,
-        DemoRelease {
-            state,
-            config,
-            addr,
-            server: Some(server),
-        },
-    )
+    (rig, release)
+}
+
+#[test]
+fn dependency_chain_survives_bad_download_cancel_and_window_close() {
+    use super::{build_routed_wat, support::wasm_zip};
+    use serde_json::json;
+
+    for decision in ["approve", "cancel", "close"] {
+        let release = demo_release();
+        let mut rig = AppRig::new("companion-install");
+        rig.ctrl
+            .enable_github_updater_with_config(release.config.clone());
+        let deps = ["demo.unavailable", "demo.github"].map(|id| {
+            json!({
+                "id":id, "github_spec":format!("Alpenl/{id}"), "min_version":"0.0.1", "feature": id
+            })
+        });
+        let main = json!({"id":"demo.main","name":"Main","version":"0.1.0",
+            "api_version":iris_api::PLUGIN_API_VERSION,"protocol":2,"abi":2,
+            "entry":"plugin.wasm","permissions":[],"dependencies":deps});
+        rig.install_zip_dormant(
+            "demo.main",
+            &wasm_zip(main, &build_routed_wat(&[], r#"{"ok":[]}"#)),
+        );
+
+        // A corrupt first download must not open review or discard its successor.
+        release.state.lock().unwrap().override_sha = Some("0".repeat(64));
+        let first = rig.ctrl.next_dependency().unwrap();
+        assert_eq!(first.id, "demo.unavailable");
+        rig.ctrl.download_dependency(first).unwrap();
+        assert!(rig.ctrl.next_dependency().is_none());
+        wait_until("download error", || {
+            let out = rig.poll(Instant::now());
+            assert!(!rig.ctrl.has_host_consent());
+            out.effects
+                .iter()
+                .any(|effect| matches!(effect, PluginSideEffect::ShowToast { is_error: true, .. }))
+        });
+        release.state.lock().unwrap().override_sha = None;
+        let second = rig.ctrl.next_dependency().unwrap();
+        assert_eq!(second.id, "demo.github");
+        rig.ctrl.download_dependency(second).unwrap();
+        wait_until("separate companion review", || {
+            rig.poll(Instant::now());
+            rig.ctrl
+                .review_summary()
+                .is_some_and(|r| r.manifest.id == "demo.github")
+        });
+        assert!(!rig.ctrl.list().iter().any(|p| p.id == "demo.github"));
+        match decision {
+            "approve" => {
+                rig.ctrl.approve_host_consent();
+            }
+            "cancel" => {
+                rig.ctrl.cancel_host_consent();
+            }
+            _ => {
+                rig.ctrl.shutdown();
+                let host = iris_plugin_host::PluginHost::open_in(
+                    &rig.dir.0,
+                    iris_core::vault::CredentialVault::in_memory(),
+                    &[],
+                    false,
+                )
+                .unwrap();
+                (rig.ctrl, rig.wake_rx) = crate::plugins::PluginController::open_window(
+                    host,
+                    &[],
+                    "graphite",
+                    Instant::now(),
+                );
+            }
+        }
+        wait_until("main still usable", || {
+            rig.poll(Instant::now());
+            !rig.ctrl.has_host_consent()
+                && rig.ctrl.list().iter().any(|p| {
+                    p.id == "demo.main"
+                        && p.enabled
+                        && matches!(p.status, PluginStatus::Dormant | PluginStatus::Ready)
+                })
+        });
+        assert_eq!(
+            rig.ctrl.list().iter().any(|p| p.id == "demo.github"),
+            decision == "approve"
+        );
+        assert!(rig.ctrl.next_dependency().is_none());
+    }
 }
 
 #[test]

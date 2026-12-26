@@ -1,5 +1,27 @@
 # 测试与实测记录
 
+## 2026-12-26 工作台选集和可选依赖候选验收
+
+在 `d05b35af` 上加入本次焦点修复。macOS 27.3 Apple 芯片和 Windows 10 19045 x64 使用 devtools 构建、独立配置和静音测试媒体，没有替换已安装客户端。Windows 可执行文件在 Windows 11 26300 x64 编译。
+
+```sh
+python3 -B scripts/build-example-plugins.py
+python3 -B scripts/test-workbench-catalog.py --bin target/debug/iris --package target/plugin-v2/examples/example.virtual-audio.irisplugin --output target/catalog-acceptance --screenshots
+```
+
+Windows 将二进制路径改为对应的 iris.exe，并让配套的 mpv DLL 可用。每组独立启动。通过真实输入打开工作台，搜索 1，点海报进入详情，尝试缺失的 57，输入 398，首次回车仍在选集页，第二次回车播放。暂停后返回，选择第二季，检查媒体仍处于已加载状态，再跳到 1000 播放，后退两次回到搜索结果。结果保存在 results.json，截图供核对文字和选中状态。
+
+| 系统 | 中文 1280 / 824 / 560 px | 英文 1280 / 824 / 560 px | 工作台原有 9 个场景 |
+|---|---|---|---|
+| macOS Apple 芯片 | 3 / 3 | 3 / 3 | 首次表盘悬停超时，单独重跑通过，其他 8 项通过 |
+| Windows 10 x64 | 3 / 3 | 3 / 3 | 9 / 9 通过 |
+
+两端还使用本地 example.minutes 和 example.study 分包实测。取消勾选学习笔记后批准纪要，打开合成视频并记录一个时间点。点击记到笔记，取消宿主给出的补装提示，再从本地安装学习笔记。再次点击，核对首次确认的双方、notes.append v1 和 19 字节大小，允许后两端均显示「已追加到学习笔记」。Windows 11 运行本地模拟发布源测试，覆盖首包校验失败后继续、单独批准、取消及关窗重开。
+
+两端候选宿主分别校验线上六个包以及本地 community.minutes 0.1.1 和 community.study 0.1.0。macOS 使用按 GitHub 发布摘要校验过的 v0.0.60 宿主检查 community.bilibili 0.4.1，明确以 incompatible_api_version 拒绝 API 0.1.3。
+
+未覆盖物理中文输入法选字、读屏软件、红果真实账号与长剧、500 条卡片滚动、全部自动连播边界、公开仓库补装和卸载提示全流程。以上记录不能代替正式发版或目录切换。
+
 ## 2026-12-26 工作台和 WebDAV 候选构建
 
 - macOS Apple 芯片与 Windows x64 在独立配置中运行 `scripts/test-window-interactions.py --workbench-suite`。macOS 初测发现字幕授权弹窗没有可点击区域，修正受信任弹窗的根节点后复跑 `--workbench-subtitle`，取消、切换媒体、退出工作台与本地字幕提交均通过。Windows 在修正后运行整套 9 项通过。

@@ -25,6 +25,10 @@ Iris 在 **设置 → 插件 → 发现** 内提供只读的社区插件与主�
 
 ---
 
+### 正式发布前检查
+
+在宿主正式发布之前保持线上地址不变。仓库中的 `examples/registry.json` 必须是当前格式，且条目与线上完整清单一致，包括次序、版本、下载来源及可选依赖。目录有任何条目变更都需重新同步并审核快照。`scripts/release/community_plugins.py` 验证这个条件后，逐一下载真实发布包，检查摘要、宿主校验结果、接口和依赖声明。此检查只比较线上发布清单，客户端发现页仍严格只读格式 2。支持新格式的宿主正式发布后再合入目录改动，随后才能收录新发布的配套包。
+
 ## 2. Schema 定义（`schema_version = 2`）
 
 默认拉取地址：`https://raw.githubusercontent.com/iris-plugins/.github/main/registry.json`（完整可提交清单及接口契约见 [PLUGIN_API_0_0_1_MIGRATION.md](PLUGIN_API_0_0_1_MIGRATION.md)；仓库内 [examples/registry.json](../examples/registry.json) 保留已验收的目录快照，每个条目的 `api_version` 与实际发布包一致）。

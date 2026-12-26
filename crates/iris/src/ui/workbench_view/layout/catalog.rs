@@ -171,7 +171,7 @@ pub(super) fn render(
                     .into_any_element();
             }
             let target = target.clone();
-            let field = format!("wb-search-{key}-{id}");
+            let field = crate::ui::state::catalog_field(pages.instance.0, id, &key);
             let submit = field.clone();
             let enter = Rc::new(
                 move |shell: &mut WindowShell,
@@ -349,6 +349,7 @@ fn picker(
                 shell.notify_ui(cx);
             },
         )
+        .aria_expanded(open)
         .flex_1();
         let mut head = div().flex().w_full().min_w_0().gap(px(4.));
         if ranges {
@@ -510,7 +511,7 @@ fn episodes(
                     }
                 },
             );
-            let field = format!("wb-jump-{id}");
+            let field = crate::ui::state::catalog_field(pages.instance.0, id, "jump");
             let submit = field.clone();
             let pages = pages.clone();
             let target = target.clone();
@@ -578,6 +579,7 @@ fn episodes(
         .overflow_y_scroll()
         .flex()
         .flex_wrap()
+        .content_start()
         .gap(px(5.));
     for (i, entry) in v.entries.iter().enumerate().take(2000) {
         let n = numbers.as_ref().map(|nums| nums[i]);
@@ -620,6 +622,13 @@ fn episodes(
             )
             .min_w(px(44.))
             .flex_none()
+            .aria_label(n.map_or_else(
+                || entry.entry.name.clone(),
+                |n| match loc {
+                    iris_core::locale::UiLocale::En => format!("Episode {n}"),
+                    _ => format!("第 {n} 集"),
+                },
+            ))
             .aria_selected(selected)
             .when(selected, |b| b.border_color(t.accent))
             .when_some(entry.entry.watched_ratio.filter(|r| *r > 0.), |b, r| {

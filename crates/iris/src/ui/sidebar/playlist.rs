@@ -609,7 +609,11 @@ pub(super) fn render_playlist_page(
                 move |this: &mut WindowShell,
                       _: &mut gpui::Window,
                       cx: &mut Context<WindowShell>| {
-                    let Ok(n) = this.form_value("playlist-episode").trim().parse::<u32>() else {
+                    let Ok(n) = this
+                        .form_value(crate::ui::state::PLAYLIST_EPISODE)
+                        .trim()
+                        .parse::<u32>()
+                    else {
                         return;
                     };
                     let view = this.app.playlist_view();
@@ -643,7 +647,7 @@ pub(super) fn render_playlist_page(
             d.child(render_text_field(
                 model,
                 TextFieldSpec::form(
-                    "playlist-episode".into(),
+                    crate::ui::state::PLAYLIST_EPISODE.into(),
                     None,
                     loc.pick("跳到第 N 集", "Go to episode"),
                     false,
