@@ -335,6 +335,21 @@ impl AppRig {
             PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).expect("host");
         let now = Instant::now();
         let (ctrl, wake_rx) = PluginController::open_window(host, &[], "graphite", now);
+        Self::with_window(dir, ctrl, wake_rx)
+    }
+
+    pub fn sibling(&self) -> Self {
+        let (ctrl, wake_rx) = PluginController::open_shared_window(
+            self.ctrl.shared_host(),
+            self.ctrl.github_updater_handle().unwrap().clone(),
+            &[],
+            "graphite",
+            Instant::now(),
+        );
+        Self::with_window(TempDir::new("sibling"), ctrl, wake_rx)
+    }
+
+    fn with_window(dir: TempDir, ctrl: PluginController, wake_rx: UnboundedReceiver<()>) -> Self {
         let store = Store::load_from_dir(&dir.0);
         Self {
             dir,

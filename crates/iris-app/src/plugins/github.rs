@@ -5,11 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use iris_api::v2::Capability;
+use iris_api::v2::{Capability, Id, PluginDependency};
 use iris_core::media_uri::MediaUri;
 use iris_plugin_host::{
-    GithubCheckTarget, GithubPluginSpec, GithubSourceRecord, PluginRegistry, PluginUpdaterConfig,
-    PluginUpdaterEvent, PluginUpdaterHandle, parse_github_plugin_spec,
+    GithubCheckTarget, GithubDownload, GithubInstall, GithubPluginSpec, GithubSourceRecord,
+    PluginRegistry, PluginUpdaterConfig, PluginUpdaterEvent, PluginUpdaterHandle,
+    parse_github_plugin_spec,
 };
 
 use super::PluginController;
@@ -70,7 +71,18 @@ enum GithubUpgradePhase {
         retry_card: Option<PluginGithubCardState>,
     },
     Escalated(EscalatedGithubUpgrade),
-    FetchingReview(EscalatedGithubUpgrade),
+    FetchingReview(EscalatedGithubUpgrade, GithubDownload),
+}
+
+enum InstallRequest {
+    Downloading {
+        download: GithubDownload,
+        dependency: Option<PluginDependency>,
+    },
+    AwaitingReview {
+        id: Id,
+        dependency: PluginDependency,
+    },
 }
 
 /// Lightweight app-wide mirror of GitHub installer / community directory state synced
@@ -87,14 +99,28 @@ pub struct PluginGithubMirror {
 #[derive(Default)]
 pub(super) struct GithubPluginOrchestrator {
     pub(super) dependencies: std::collections::VecDeque<iris_api::v2::PluginDependency>,
-    pub(super) fetching: Option<iris_api::v2::PluginDependency>,
-    pub(super) reviewing: Option<(iris_api::v2::Id, iris_api::v2::PluginDependency)>,
+    install: Option<InstallRequest>,
     pub handle: Option<Arc<PluginUpdaterHandle>>,
     active_install: Option<ActiveGithubInstall>,
     pub checking_updates: bool,
     pub last_auto_check: Option<Instant>,
     upgrades: BTreeMap<String, GithubUpgradePhase>,
     blocked_auto_updates: BTreeSet<String>,
+}
+
+impl GithubPluginOrchestrator {
+    pub(super) fn downloads(&self) -> impl Iterator<Item = &GithubDownload> {
+        self.install
+            .iter()
+            .filter_map(|request| match request {
+                InstallRequest::Downloading { download, .. } => Some(download),
+                _ => None,
+            })
+            .chain(self.upgrades.values().filter_map(|phase| match phase {
+                GithubUpgradePhase::FetchingReview(_, download) => Some(download),
+                _ => None,
+            }))
+    }
 }
 
 impl PluginController {
@@ -138,8 +164,7 @@ impl PluginController {
         if self.safe_mode
             || self.has_host_consent()
             || self.github.active_install.is_some()
-            || self.github.fetching.is_some()
-            || self.github.reviewing.is_some()
+            || self.github.install.is_some()
         {
             return false;
         }
@@ -157,14 +182,29 @@ impl PluginController {
         &mut self,
         dep: iris_api::v2::PluginDependency,
     ) -> Result<PluginBatchOutcome, String> {
-        let spec = dep.github_spec.as_deref().ok_or_else(|| {
+        let spec = dep.github_spec.clone().ok_or_else(|| {
             self.locale
                 .pick("无安装来源", "No install source")
                 .to_owned()
         })?;
-        let out = self.install_plugin_from_github(spec)?;
-        self.github.fetching = Some(dep);
-        Ok(out)
+        self.start_github_install(
+            GithubInstall::Public(GithubPluginSpec::parse_for(&spec, self.locale)?),
+            Some(dep),
+        )
+    }
+
+    pub(super) fn take_review_dependency(&mut self, review_id: Id) -> Option<PluginDependency> {
+        match self.github.install.take_if(|request| {
+            matches!(request,
+            InstallRequest::AwaitingReview { id, .. } if *id == review_id)
+        }) {
+            Some(InstallRequest::AwaitingReview { dependency, .. }) => Some(dependency),
+            _ => None,
+        }
+    }
+
+    pub fn has_github_downloads(&self) -> bool {
+        self.github.downloads().next().is_some()
     }
 
     /// Returns the attached GitHub plugin updater handle (`None` in Safe Mode).
@@ -300,7 +340,7 @@ impl PluginController {
 
     pub fn github_card_state(&self, plugin_id: &str) -> Option<PluginGithubCardState> {
         match self.github.upgrades.get(plugin_id)? {
-            GithubUpgradePhase::Escalated(esc) | GithubUpgradePhase::FetchingReview(esc) => {
+            GithubUpgradePhase::Escalated(esc) | GithubUpgradePhase::FetchingReview(esc, _) => {
                 Some(esc.card.clone())
             }
             GithubUpgradePhase::DeferredIdle(st) => {
@@ -318,6 +358,17 @@ impl PluginController {
         &mut self,
         raw_spec: &str,
     ) -> Result<PluginBatchOutcome, String> {
+        self.start_github_install(
+            GithubInstall::Public(GithubPluginSpec::parse_for(raw_spec, self.locale)?),
+            None,
+        )
+    }
+
+    pub(crate) fn start_github_install(
+        &mut self,
+        install: GithubInstall,
+        dependency: Option<PluginDependency>,
+    ) -> Result<PluginBatchOutcome, String> {
         if self.safe_mode {
             return Err(self
                 .locale
@@ -327,10 +378,7 @@ impl PluginController {
                 )
                 .to_owned());
         }
-        if self.github.active_install.is_some()
-            || self.github.fetching.is_some()
-            || self.github.reviewing.is_some()
-        {
+        if self.github.active_install.is_some() || self.github.install.is_some() {
             return Err(self
                 .locale
                 .pick(
@@ -345,9 +393,13 @@ impl PluginController {
                 .pick("插件更新服务未启用", "Plugin updater service is disabled")
                 .to_owned());
         };
-        let spec = parse_github_plugin_spec(raw_spec)?;
+        let spec = install.spec();
         let label = spec.display_spec();
-        handle.start_install(spec.clone())?;
+        let download = handle.start_install(install)?;
+        self.github.install = Some(InstallRequest::Downloading {
+            download,
+            dependency,
+        });
         self.github.active_install = Some(ActiveGithubInstall {
             label: label.clone(),
             parsed: Some(spec),
@@ -472,7 +524,7 @@ impl PluginController {
         let mut out = PluginBatchOutcome::default();
         if matches!(
             self.github.upgrades.get(plugin_id),
-            Some(GithubUpgradePhase::FetchingReview(_))
+            Some(GithubUpgradePhase::FetchingReview(..))
         ) {
             out.push_toast(
                 self.locale.pick(
@@ -483,8 +535,7 @@ impl PluginController {
             );
             return out;
         }
-        let Some(GithubUpgradePhase::Escalated(entry)) = self.github.upgrades.remove(plugin_id)
-        else {
+        let Some(GithubUpgradePhase::Escalated(entry)) = self.github.upgrades.get(plugin_id) else {
             out.push_toast(
                 self.locale.pick(
                     "当前没有待审核的插件权限升级，请重新检查更新",
@@ -497,9 +548,6 @@ impl PluginController {
         let (Some(meta), PluginGithubCardState::PendingPermissionReview { version, .. }) =
             (entry.meta.clone(), &entry.card)
         else {
-            self.github
-                .upgrades
-                .insert(plugin_id.to_owned(), GithubUpgradePhase::Escalated(entry));
             out.push_toast(
                 self.locale.pick(
                     "无法打开插件升级权限审核，请重新检查更新",
@@ -510,9 +558,6 @@ impl PluginController {
             return out;
         };
         let Some(handle) = self.github.handle.as_ref() else {
-            self.github
-                .upgrades
-                .insert(plugin_id.to_owned(), GithubUpgradePhase::Escalated(entry));
             out.push_toast(
                 self.locale.pick(
                     "插件更新服务未启用，无法打开权限审核",
@@ -528,17 +573,14 @@ impl PluginController {
             meta.download_url,
             meta.source,
         ) {
-            Ok(()) => {
+            Ok(download) => {
                 self.github.upgrades.insert(
                     plugin_id.to_owned(),
-                    GithubUpgradePhase::FetchingReview(entry),
+                    GithubUpgradePhase::FetchingReview(entry.clone(), download),
                 );
                 out.status_changed = true;
             }
             Err(err) => {
-                self.github
-                    .upgrades
-                    .insert(plugin_id.to_owned(), GithubUpgradePhase::Escalated(entry));
                 let prefix = self.locale.pick(
                     "无法打开插件升级权限审核",
                     "Unable to open plugin upgrade review",
@@ -580,7 +622,7 @@ impl PluginController {
     ) {
         let meta = match self.github.upgrades.remove(&plugin_id) {
             Some(GithubUpgradePhase::Applying { meta, .. }) => Some(meta),
-            Some(GithubUpgradePhase::Escalated(e) | GithubUpgradePhase::FetchingReview(e)) => {
+            Some(GithubUpgradePhase::Escalated(e) | GithubUpgradePhase::FetchingReview(e, _)) => {
                 e.meta
             }
             Some(GithubUpgradePhase::DeferredIdle(_)) | None => None,
@@ -617,14 +659,16 @@ impl PluginController {
         owns_uri || owns_stream
     }
 
-    /// Flushes deferred playback-idle GitHub plugin updates when neither this window nor
-    /// any sibling window (`active_plugins_elsewhere`) is actively playing the plugin.
-    pub fn flush_shared_idle_github_updates<P: SessionPort>(
+    /// Poll only this window's downloads and flush its deferred updates through
+    /// the same playback gate as global checks.
+    pub fn poll_window_github_updates<P: SessionPort>(
         &mut self,
         player: &P,
         active_plugins_elsewhere: &BTreeSet<String>,
     ) -> PluginBatchOutcome {
-        self.flush_idle_github_updates_ref(player, Some(active_plugins_elsewhere))
+        let mut out = self.drain_github_downloads();
+        out.merge(self.flush_idle_github_updates_ref(player, Some(active_plugins_elsewhere)));
+        out
     }
 
     pub(super) fn flush_idle_github_updates_ref<P: SessionPort>(
@@ -700,6 +744,87 @@ impl PluginController {
         out
     }
 
+    /// Consume only this window's downloads. The shared worker wake can
+    /// also represent another window's operation or a directory refresh.
+    pub(crate) fn drain_github_downloads(&mut self) -> PluginBatchOutcome {
+        let mut out = PluginBatchOutcome::default();
+        let active = self
+            .github
+            .handle
+            .as_ref()
+            .and_then(|handle| handle.installing_spec());
+        let label = active.as_ref().map(GithubPluginSpec::display_spec);
+        if label.as_deref() != self.is_github_installing() {
+            self.github.active_install = label.map(ActiveGithubInstall::from_label);
+            out.status_changed = true;
+        }
+        if let Some(InstallRequest::Downloading { download, .. }) = &self.github.install
+            && let Some(result) = download.take_result()
+            && let Some(InstallRequest::Downloading { dependency, .. }) = self.github.install.take()
+        {
+            out.status_changed = true;
+            match result {
+                Ok((bytes, record)) => match self.window.review_github_package(bytes, record) {
+                    Ok(id) => {
+                        self.github.install = dependency
+                            .map(|dependency| InstallRequest::AwaitingReview { id, dependency });
+                    }
+                    Err(err) => self.push_rejected_toast(
+                        &mut out,
+                        "提交 GitHub 插件审核失败",
+                        "Failed to submit GitHub plugin review",
+                        err,
+                    ),
+                },
+                Err(err) => {
+                    let prefix = self
+                        .locale
+                        .pick("GitHub 插件获取失败", "Failed to fetch GitHub plugin");
+                    out.push_toast(format!("{prefix} · {err}"), true);
+                }
+            }
+        }
+
+        for phase in self.github.upgrades.values_mut() {
+            let GithubUpgradePhase::FetchingReview(entry, download) = phase else {
+                continue;
+            };
+            let Some(result) = download.take_result() else {
+                continue;
+            };
+            out.status_changed = true;
+            match result {
+                Ok((bytes, source)) => {
+                    let (
+                        Some(meta),
+                        PluginGithubCardState::PendingPermissionReview { version, .. },
+                        Some(source),
+                    ) = (&entry.meta, &entry.card, source)
+                    else {
+                        unreachable!("review requires verified release metadata")
+                    };
+                    *phase = GithubUpgradePhase::DeferredIdle(StagedIdleUpdate {
+                        manual: true,
+                        retry_card: Some(entry.card.clone()),
+                        version: version.clone(),
+                        download_url: meta.download_url.clone(),
+                        bytes,
+                        source,
+                    });
+                }
+                Err(error) => {
+                    *phase = GithubUpgradePhase::Escalated(entry.clone());
+                    let prefix = self.locale.pick(
+                        "重新下载插件升级包失败",
+                        "Failed to re-download plugin upgrade",
+                    );
+                    out.push_toast(format!("{prefix} · {error}"), true);
+                }
+            }
+        }
+        out
+    }
+
     pub(super) fn drain_github_updater_events_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
@@ -717,61 +842,9 @@ impl PluginController {
         else {
             return out;
         };
-        if events.is_empty() {
-            return out;
-        }
+        out.merge(self.drain_github_downloads());
         for ev in events {
             match ev {
-                PluginUpdaterEvent::InstallStarted { spec_label } => {
-                    self.github.active_install = Some(ActiveGithubInstall::from_label(spec_label));
-                    out.status_changed = true;
-                }
-                PluginUpdaterEvent::InstallFetched { spec_label, result } => {
-                    if self
-                        .github
-                        .active_install
-                        .as_ref()
-                        .is_some_and(|cur| cur.label == spec_label)
-                    {
-                        self.github.active_install = None;
-                    }
-                    out.status_changed = true;
-                    let dep = self.github.fetching.take_if(|d| {
-                        d.github_spec.as_deref().is_some_and(|s| {
-                            parse_github_plugin_spec(s).is_ok_and(|spec| {
-                                spec.display_spec().eq_ignore_ascii_case(&spec_label)
-                            })
-                        })
-                    });
-                    match result {
-                        Ok((bytes, record)) => {
-                            match self.window.review_github_package(bytes, record) {
-                                Ok(id) => {
-                                    self.github.reviewing = dep.map(|d| (id, d));
-                                }
-                                Err(err) => {
-                                    let prefix = self.locale.pick(
-                                        "提交 GitHub 插件审核失败",
-                                        "Failed to submit GitHub plugin review",
-                                    );
-                                    out.push_toast(
-                                        format!(
-                                            "{prefix} · {}",
-                                            crate::i18n::error_code_label(self.locale, err)
-                                        ),
-                                        true,
-                                    );
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            let prefix = self
-                                .locale
-                                .pick("GitHub 插件获取失败", "Failed to fetch GitHub plugin");
-                            out.push_toast(format!("{prefix} · {err}"), true);
-                        }
-                    }
-                }
                 PluginUpdaterEvent::CheckBatchStarted { .. } => {
                     self.github.checking_updates = true;
                     out.status_changed = true;
@@ -814,20 +887,19 @@ impl PluginController {
                     {
                         continue;
                     }
-                    let retry_card = match self.github.upgrades.remove(&plugin_id) {
-                        Some(GithubUpgradePhase::FetchingReview(entry))
-                            if manual
-                                && entry.meta.as_ref().is_some_and(|m| m.source == source) =>
-                        {
-                            Some(entry.card)
-                        }
-                        _ => None,
-                    };
+                    // An explicit, bound review owns the pending upgrade until
+                    // its reply is consumed or the plugin is removed.
+                    if matches!(
+                        self.github.upgrades.get(&plugin_id),
+                        Some(GithubUpgradePhase::FetchingReview(..))
+                    ) {
+                        continue;
+                    }
                     self.github.upgrades.insert(
                         plugin_id,
                         GithubUpgradePhase::DeferredIdle(StagedIdleUpdate {
                             manual,
-                            retry_card,
+                            retry_card: None,
                             version: new_version,
                             download_url,
                             bytes,
@@ -835,24 +907,6 @@ impl PluginController {
                         }),
                     );
                     out.status_changed = true;
-                }
-                PluginUpdaterEvent::ReviewFetchFailed { plugin_id, error } => {
-                    if matches!(
-                        self.github.upgrades.get(&plugin_id),
-                        Some(GithubUpgradePhase::FetchingReview(_))
-                    ) && let Some(GithubUpgradePhase::FetchingReview(entry)) =
-                        self.github.upgrades.remove(&plugin_id)
-                    {
-                        self.github
-                            .upgrades
-                            .insert(plugin_id, GithubUpgradePhase::Escalated(entry));
-                    }
-                    out.status_changed = true;
-                    let prefix = self.locale.pick(
-                        "重新下载插件升级包失败",
-                        "Failed to re-download plugin upgrade",
-                    );
-                    out.push_toast(format!("{prefix} · {error}"), true);
                 }
                 PluginUpdaterEvent::PluginCheckFailed {
                     plugin_name,
@@ -1003,13 +1057,25 @@ mod tests {
                 new_permissions: vec![Capability::NetHttp],
                 network_changed: false,
             };
+            ctrl.enable_github_updater();
             ctrl.github.upgrades.insert(
                 "demo.plug".into(),
-                GithubUpgradePhase::FetchingReview(EscalatedGithubUpgrade {
+                GithubUpgradePhase::Escalated(EscalatedGithubUpgrade {
                     card: card.clone(),
-                    meta: None,
+                    meta: Some(PendingGithubReviewMeta {
+                        download_url: "invalid".into(),
+                        source: GithubSourceRecord {
+                            owner: "owner".into(),
+                            repo: "repo".into(),
+                            pinned_tag: None,
+                            release_tag: Some("v2.0.0".into()),
+                            archive_sha256: Some("a".repeat(64)),
+                            auto_update: true,
+                        },
+                    }),
                 }),
             );
+            assert!(ctrl.open_plugin_github_review("demo.plug").status_changed);
             assert_eq!(ctrl.github_card_state("demo.plug"), Some(card));
             let dup = ctrl.open_plugin_github_review("demo.plug");
             assert!(dup.effects.iter().any(|e| matches!(

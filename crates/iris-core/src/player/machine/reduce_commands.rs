@@ -387,14 +387,12 @@ impl PlayerMachine {
             return Vec::new();
         }
         let pct = percent.clamp(0., 100.);
-        let duration = self.state.duration;
         // mpv's queue_seek discards relative input behind a queued percentage seek.
         // Seconds let a subsequent arrow key combine with the last click, even while
         // a previous frame is decoding.
-        let seconds =
-            self.is_loaded() && !self.state.is_live && duration.is_finite() && duration > 0.;
-        let value = if seconds { pct / 100. * duration } else { pct };
-        let flags = match (seconds, exact) {
+        let seconds = self.state.percent_seconds(pct).filter(|_| self.is_loaded());
+        let value = seconds.unwrap_or(pct);
+        let flags = match (seconds.is_some(), exact) {
             (true, true) => "absolute+exact",
             (true, false) => "absolute+keyframes",
             (false, true) => "absolute-percent+exact",

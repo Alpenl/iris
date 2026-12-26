@@ -529,3 +529,37 @@ fn policy_write_is_bound_to_the_reviewed_installation_and_repository() {
         installed
     );
 }
+
+#[test]
+fn private_release_requires_approval_and_never_creates_public_update_authority() {
+    let mut rig = Rig::new();
+    let review = Review::from_github_detailed(
+        package("2.0.0", true),
+        None,
+        &rig.installer,
+        &rig.resources,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert!(rig.installer.record("test.github").unwrap().is_none());
+    assert!(review.github().is_none());
+    let installed = review
+        .approve_with_cleanup(
+            &mut rig.installer,
+            BTreeSet::from([Capability::Secrets]),
+            false,
+            |_| panic!("unexpected purge"),
+        )
+        .unwrap();
+    assert!(installed.github.is_none());
+    for manual in [false, true] {
+        assert!(matches!(
+            rig.apply(package("3.0.0", false), manual),
+            Err(ErrorCode::Denied)
+        ));
+    }
+    assert_eq!(
+        rig.installer.record("test.github").unwrap(),
+        Some(installed)
+    );
+}

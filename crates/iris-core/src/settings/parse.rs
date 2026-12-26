@@ -78,6 +78,14 @@ pub(super) fn preserved_unknown_entries(text: &str) -> Result<Vec<(&str, &str)>,
         if key == "screenshot_dir" && !super::Settings::valid_screenshot_dir(value) {
             return Err("cannot preserve an invalid screenshot directory");
         }
+        if matches!(
+            key,
+            "privacy_mode" | "telemetry_enabled" | "telemetry_errors"
+        ) && parse_bool(value).is_none()
+        {
+            // A malformed opt-out must never be silently replaced by the default.
+            return Err("cannot preserve an invalid privacy preference");
+        }
         if key == "ui_size" {
             ui_size = Some(value);
             continue;

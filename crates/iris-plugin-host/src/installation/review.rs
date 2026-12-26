@@ -76,20 +76,20 @@ impl Review {
         resources: &Resources,
         cancel: &CancelToken,
     ) -> Result<Self, ErrorCode> {
-        Self::from_github_detailed(bytes, github, installer, resources, cancel)
+        Self::from_github_detailed(bytes, Some(github), installer, resources, cancel)
             .map_err(|(err, _)| err)
     }
     pub(crate) fn from_github_detailed(
         bytes: Vec<u8>,
-        github: GithubSourceRecord,
+        github: Option<GithubSourceRecord>,
         installer: &Installer,
         resources: &Resources,
         cancel: &CancelToken,
     ) -> Result<Self, (ErrorCode, Option<String>)> {
-        if !github.validate() {
+        if github.as_ref().is_some_and(|source| !source.validate()) {
             return Err((ErrorCode::InvalidArgument, None));
         }
-        Self::from_bytes_detailed(bytes, Some(github), installer, resources, cancel, false)
+        Self::from_bytes_detailed(bytes, github, installer, resources, cancel, false)
     }
     pub(super) fn from_bytes_detailed(
         bytes: Vec<u8>,

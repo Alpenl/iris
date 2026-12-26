@@ -93,6 +93,10 @@ impl EventBus {
         self.has_extra_sinks.store(true, Ordering::Release);
     }
 
+    pub(super) fn reserve_sequence(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     pub(super) fn emit(
         &self,
         level: EventLevel,
@@ -100,11 +104,13 @@ impl EventBus {
         event: &'static str,
         fields: Value,
     ) -> TelemetryEvent {
-        self.emit_sanitized(level, category, event, redact_json(fields))
+        let seq = self.reserve_sequence();
+        self.emit_sanitized(seq, level, category, event, redact_json(fields))
     }
 
     pub(super) fn emit_sanitized(
         &self,
+        seq: u64,
         level: EventLevel,
         category: &'static str,
         event: &'static str,
@@ -113,7 +119,6 @@ impl EventBus {
         let ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let payload = TelemetryEvent {
             schema: EVENT_SCHEMA_VERSION,
             ts_ms,
@@ -163,6 +168,12 @@ impl EventBus {
             }
         }
     }
+}
+
+/// Last event started in this process, including events still being redacted
+/// or written to disk. Observers can exclude events predating an opt-in.
+pub fn event_sequence() -> u64 {
+    global_bus().seq.load(Ordering::SeqCst)
 }
 
 pub(super) fn global_bus() -> &'static EventBus {

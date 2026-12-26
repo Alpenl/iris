@@ -12,11 +12,15 @@
 
 按 ⌘S / Ctrl+S 或点击 ✓ 保存。正文保存在 Iris 数据目录的 `notes/` 下，通用笔记为 `notes.md`，媒体笔记按媒体 URI 的摘要命名，移动文件后标识可能变化。两个窗口同时编辑时，过期的保存会被拒绝，请先复制草稿。内置笔记不读取或改写插件私有存储。转写需要下文的本机服务，每次发送前均需确认。
 
+## 从影音纪要追加
+
+在[影音纪要](https://github.com/iris-plugins/iris-plugin-minutes)的纪要页点击「记到笔记」，选中一条时只发送该条，未选中时发送整份纪要。先保存并关闭所有窗口中的通用笔记。核对确认框并允许后，选择「打开笔记」查看追加的正文。每次上限 16 KiB，内容按纯文本保存。该操作不会更改当前媒体笔记，也不向插件提供读取笔记的权限。详见[本体交付约定](PLUGIN_DEPENDENCIES.md#追加到本体通用笔记)。
+
 ## SDK 示例（可选）
 
 以下示例用于验证插件接口。使用内置笔记无需构建或安装这些包。
 
-当前工作树使用 Rust 包 `iris-api`、`iris-plugin-sdk` 0.4.0，清单最低接口 0.1.4，协议与 ABI 均为 2。参见[示例代码](../examples/plugins/study/src/lib.rs)、[清单](../examples/plugins/study/plugin.json)和[面板基础](PLUGIN_PANELS.md)。
+`example.study` 和 `example.minutes` 演示插件之间的文本交付，示例数据与本体笔记分开保存。当前示例使用 Rust 包 `iris-api`、`iris-plugin-sdk` 0.8.0，清单接口 0.1.8，协议与 ABI 均为 2。参见[示例代码](../examples/plugins/study/src/lib.rs)、[清单](../examples/plugins/study/plugin.json)和[面板基础](PLUGIN_PANELS.md)。
 
 ## 运行示例
 

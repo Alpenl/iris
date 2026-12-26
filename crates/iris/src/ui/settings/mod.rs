@@ -1,6 +1,7 @@
 //! Settings content shared by all player-owned settings windows.
 
 mod about;
+mod account;
 mod appearance;
 mod backup;
 mod file_associations;
@@ -501,7 +502,10 @@ impl WindowShell {
             self.refresh_portable_import_probe();
         }
         match sub_view {
-            Some(SettingsSubView::General(view)) => self.overlays.general_view = view,
+            Some(SettingsSubView::General(view)) => {
+                self.show_general_view(view, window, cx);
+                return;
+            }
             Some(SettingsSubView::Appearance(view)) => self.overlays.appearance_view = view,
             Some(SettingsSubView::Playback(view)) => self.overlays.playback_view = view,
             Some(SettingsSubView::Tracks(view)) => self.overlays.tracks_view = view,
@@ -837,7 +841,25 @@ pub(in crate::ui) fn render_settings(
 #[cfg(test)]
 mod tests {
     use super::matching_settings_entries_with_target;
+    use crate::ui::state::{GeneralView, SettingsSubView};
     use iris_core::locale::UiLocale;
+
+    #[test]
+    fn account_and_telemetry_search_opens_the_account_page() {
+        for (locale, query) in [
+            (UiLocale::En, "private github"),
+            (UiLocale::ZhHans, "账号 绑定"),
+            (UiLocale::En, "telemetry"),
+            (UiLocale::ZhHans, "上传 错误"),
+        ] {
+            let matches = matching_settings_entries_with_target(locale, query);
+            assert_eq!(
+                matches.first().and_then(|(entry, _)| entry.sub_view),
+                Some(SettingsSubView::General(GeneralView::Account)),
+                "{query}"
+            );
+        }
+    }
 
     #[test]
     fn settings_search_matches_bilingual_multi_token_queries_and_rejects_empty() {

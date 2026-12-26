@@ -884,6 +884,7 @@ impl WindowShell {
                 "\"photo_width_index\":{},\"photo_fit_width\":{},\"photo_scroll_y\":{},",
                 "\"photo_sort_button\":{},\"photo_sort\":\"{}\",\"photo_sorting\":{},",
                 "\"directory_covers\":[{}],\"photo_culling\":{},\"retry_settings\":{},",
+                "\"telemetry_controls\":[{},{}],\"account_actions\":[{},{}],",
                 "\"playlist_selected_slot\":{},\"playlist_preview_ready\":{},\"playlist_upcoming_expanded\":{},",
                 "\"painted_preview\":{},\"timeline\":{}}}"
             ),
@@ -939,6 +940,10 @@ impl WindowShell {
             covers,
             culling,
             json_bounds(self.chrome.probes.retry_settings.get()),
+            json_bounds(self.chrome.probes.account_controls[0].get()),
+            json_bounds(self.chrome.probes.account_controls[1].get()),
+            json_bounds(self.chrome.probes.account_controls[2].get()),
+            json_bounds(self.chrome.probes.account_controls[3].get()),
             playlist_selected_slot,
             playlist_preview_ready,
             playlist_upcoming_expanded,
@@ -1253,6 +1258,25 @@ impl WindowShell {
                 eprintln!(
                     "[iris/control] workbench-playback {}",
                     self.debug_media_views()
+                );
+            }
+            "workbench-catalog" => {
+                // Expose only counts and episode numbers. Do not log the query,
+                // filter values, titles, plugin-provided ids or remote locations.
+                let visit = self.app.catalog_visits().active_visit();
+                let playlist = self.app.playlist_view();
+                let playing = playlist
+                    .anchor()
+                    .and_then(|i| playlist.source_title_at(i))
+                    .and_then(iris_app::sidebar_pages::episode_number);
+                eprintln!(
+                    "[iris/control] workbench-catalog {{\"entries\":{},\"seasons\":{},\"ready\":{},\"jump\":{},\"playing\":{},\"segments\":{}}}",
+                    visit.map_or(0, |v| v.entries.len()),
+                    visit.map_or(0, |v| v.siblings.len()),
+                    visit.is_some_and(|v| v.is_exhausted() && !v.loading()),
+                    visit.and_then(|v| v.jump).unwrap_or(0),
+                    playing.unwrap_or(0),
+                    playlist.episode_segments().count(),
                 );
             }
             "workbench-subtitle" => {

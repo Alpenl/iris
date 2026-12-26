@@ -723,6 +723,7 @@ impl PlayerMachine {
     }
 
     pub(super) fn advance_audio_revision(&mut self) {
+        self.state.paused_seek_target = None;
         self.state.audio_track_revision = self.state.audio_track_revision.wrapping_add(1);
     }
 

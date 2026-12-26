@@ -3128,6 +3128,33 @@ mod tests {
     }
 
     #[test]
+    fn repeated_submissions_are_scoped_to_the_exact_row_and_action() {
+        let mut state = WorkbenchUiState::default();
+        let mut row = iris_app::CatalogEntryTarget {
+            visit_id: 5,
+            page_generation: 3,
+            key: CatalogEntryKey::new("installation", "movies", "one"),
+        };
+        let now = Instant::now();
+        for (action, choice) in [
+            (ViewAction::PlayEntry, None),
+            (ViewAction::PlayGroup, None),
+            (ViewAction::RunEntryAction, Some("save")),
+            (ViewAction::RunEntryAction, Some("remove")),
+        ] {
+            assert!(state.admit_submission(&row, action, choice, now));
+            assert!(!state.admit_submission(
+                &row,
+                action,
+                choice,
+                now + std::time::Duration::from_millis(120)
+            ));
+        }
+        row.page_generation += 1;
+        assert!(state.admit_submission(&row, ViewAction::RunEntryAction, Some("remove"), now));
+    }
+
+    #[test]
     fn action_confirmation_is_bound_to_the_visible_row_and_exact_choices() {
         let current = EntryMenu {
             workbench_id: Id(4),

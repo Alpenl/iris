@@ -144,9 +144,9 @@ pub(super) const GRAPHITE_PALETTE: ThemePalette = ThemePalette {
     line: 0x2A2E33FF,
     line_strong: 0x3A3F46FF,
     text: 0xE6E8EBFF,
-    text_muted: 0xB4B9BFFF,
-    text_dim: 0x8D939AFF,
-    text_faint: 0x676D75FF,
+    text_muted: 0xB9BEC4FF,
+    text_dim: 0x9BA1A8FF,
+    text_faint: 0x8E949DFF,
     accent: 0xFF5B1FFF,
     danger: DANGER_DEFAULT,
     overlay: 0x15171AE6,
@@ -163,9 +163,9 @@ const OLED_PALETTE: ThemePalette = ThemePalette {
     line: 0x242830FF,
     line_strong: 0x343A45FF,
     text: 0xE0E2E6FF,
-    text_muted: 0xA6ABB3FF,
-    text_dim: 0x8A9099FF,
-    text_faint: 0x646A73FF,
+    text_muted: 0xB5BAC2FF,
+    text_dim: 0x989EA7FF,
+    text_faint: 0x8B919BFF,
     accent: 0xFF5B1FFF,
     danger: DANGER_DEFAULT,
     overlay: 0x08090BEB,
@@ -182,9 +182,9 @@ const STUDIO_PALETTE: ThemePalette = ThemePalette {
     line: 0x36322EFF,
     line_strong: 0x4A453FFF,
     text: 0xEAE6E1FF,
-    text_muted: 0xB8B2AAFF,
-    text_dim: 0x9B948BFF,
-    text_faint: 0x746E67FF,
+    text_muted: 0xC9C3BAFF,
+    text_dim: 0xACA59BFF,
+    text_faint: 0x9E9891FF,
     accent: 0xE59934FF,
     danger: DANGER_DEFAULT,
     overlay: 0x1C1A18E6,
@@ -201,9 +201,9 @@ const GLACIER_PALETTE: ThemePalette = ThemePalette {
     line: 0x263145FF,
     line_strong: 0x374661FF,
     text: 0xECF2FAFF,
-    text_muted: 0xB6C2D4FF,
-    text_dim: 0x8695ABFF,
-    text_faint: 0x64738AFF,
+    text_muted: 0xB5C1D3FF,
+    text_dim: 0x95A4BAFF,
+    text_faint: 0x8897AFFF,
     accent: 0x38BDF8FF,
     danger: DANGER_DEFAULT,
     overlay: 0x111620E6,
@@ -220,9 +220,9 @@ pub(super) const DAYLIGHT_PALETTE: ThemePalette = ThemePalette {
     line: 0xD8DCE3FF,
     line_strong: 0xBFC6D1FF,
     text: 0x16181DFF,
-    text_muted: 0x3D434FFF,
-    text_dim: 0x5C6472FF,
-    text_faint: 0x7A8290FF,
+    text_muted: 0x3E4450FF,
+    text_dim: 0x525967FF,
+    text_faint: 0x5C6471FF,
     accent: 0xB83B0BFF,
     danger: 0xC81E1EFF,
     overlay: 0xFFFFFFEB,
@@ -239,9 +239,9 @@ pub(super) const PAPER_PALETTE: ThemePalette = ThemePalette {
     line: 0xD0C9BDFF,
     line_strong: 0xB8B0A2FF,
     text: 0x1E1B18FF,
-    text_muted: 0x45403AFF,
-    text_dim: 0x625C54FF,
-    text_faint: 0x80796FFF,
+    text_muted: 0x3F3A34FF,
+    text_dim: 0x555048FF,
+    text_faint: 0x605950FF,
     accent: 0x9A4406FF,
     danger: 0xC81E1EFF,
     overlay: 0xF8F6F1EB,
@@ -683,9 +683,9 @@ mod tests {
         assert_eq!(g.line, rgba(0x2A2E33FF));
         assert_eq!(g.line_strong, rgba(0x3A3F46FF));
         assert_eq!(g.text, rgba(0xE6E8EBFF));
-        assert_eq!(g.text_muted, rgba(0xB4B9BFFF));
-        assert_eq!(g.text_dim, rgba(0x8D939AFF));
-        assert_eq!(g.text_faint, rgba(0x676D75FF));
+        assert_eq!(g.text_muted, rgba(0xB9BEC4FF));
+        assert_eq!(g.text_dim, rgba(0x9BA1A8FF));
+        assert_eq!(g.text_faint, rgba(0x8E949DFF));
         assert_eq!(g.accent, rgba(0xFF5B1FFF));
         assert_eq!(g.accent_text, g.window_bg);
         assert_eq!(g.danger, rgba(0xF05252FF));

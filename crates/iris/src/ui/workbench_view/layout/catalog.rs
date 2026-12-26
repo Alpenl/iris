@@ -204,6 +204,7 @@ pub(super) fn render(
         }
         ViewNode::SourceFilters { .. } => {
             let mut list = div().w_full().flex().flex_col().gap(px(4.));
+            let origin = Rc::new(v.request());
             for (index, f) in v.filters.iter().enumerate() {
                 let mut strip = div()
                     .id(gpui::SharedString::from(format!("{key}-{index}")))
@@ -218,30 +219,27 @@ pub(super) fn render(
                     let value = option.value.clone();
                     let pages = pages.clone();
                     let active = selected == Some(&value);
-                    let required = f.required;
+                    let origin = origin.clone();
                     strip = strip.child(
                         host_button(
                             model,
                             t,
                             gpui::SharedString::from(format!("{key}-{index}-{j}")),
                             option.label.clone(),
-                            !active || !required,
+                            !active || !f.required,
                             move |shell, w, cx| {
-                                let Some(v) = pages.visit(shell).filter(|v| v.visit_id == id)
-                                else {
+                                let Some(v) = pages.visit(shell) else {
                                     return;
                                 };
-                                let mut spec = v.request();
-                                if active {
-                                    spec.filter.remove(&field);
-                                } else {
-                                    spec.filter.insert(field.clone(), value.clone());
-                                }
+                                let Some(spec) = v.filter_request(&origin, &field, &value) else {
+                                    return;
+                                };
                                 change_page(shell, &pages, spec, None, v.folder.clone(), w, cx);
                             },
                         )
                         .flex_none()
-                        .aria_selected(active)
+                        // AccessKit maps button state to Toggle, not SelectionItem.
+                        .aria_toggled(active.into())
                         .when(active, |b| b.border_color(t.accent)),
                     );
                 }
@@ -404,7 +402,7 @@ fn picker(
                 },
             )
             .flex_none()
-            .aria_selected(i == active)
+            .aria_toggled((i == active).into())
             .when(i == active, |b| b.border_color(t.accent)),
         );
     }
@@ -636,7 +634,7 @@ fn episodes(
                     _ => format!("第 {n} 集"),
                 },
             ))
-            .aria_selected(selected)
+            .aria_toggled(selected.into())
             .when(selected, |b| b.border_color(t.accent))
             .when_some(entry.entry.watched_ratio.filter(|r| *r > 0.), |b, r| {
                 b.relative().text_color(t.text_dim).when(r < 1., |b| {

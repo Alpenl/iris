@@ -98,7 +98,8 @@ pub enum PluginSideEffect {
     ConfirmDelivery {
         id: Id,
         sender: String,
-        receiver: String,
+        /// None for a one-shot append to the player's general notes.
+        receiver: Option<String>,
         contract: String,
         bytes: usize,
     },

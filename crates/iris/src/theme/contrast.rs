@@ -1,10 +1,11 @@
 //! WCAG luminance math and minimal crash-safety backing guard for plugin
 //! [`iris_api::UiThemeSpec`] overrides.
 //!
-//! Built-in palettes remain WCAG AA verified by unit tests below; plugin themes
-//! enjoy full aesthetic freedom (translucent surfaces, borderless `#00000000`
-//! dividers, custom hues) with only opaque `window_bg` backing enforced for the
-//! native video surface layer.
+//! All four built-in text tiers remain WCAG AA verified (4.5:1 or better on every
+//! built-in surface) by the unit tests below; plugin themes enjoy full aesthetic
+//! freedom (translucent surfaces, borderless `#00000000` dividers, custom hues)
+//! with only opaque `window_bg` backing enforced for the native video surface
+//! layer.
 
 use gpui::Rgba;
 
@@ -71,27 +72,28 @@ mod tests {
     fn builtin_palettes_meet_wcag_aa_legibility_and_oled_surface_separation() {
         for info in BUILTIN_THEMES {
             let t = ThemeTokens::resolve(info.id, None);
-            let surfaces = [t.window_bg, t.panel, t.hover, t.selected];
-
-            for bg in surfaces {
-                assert!(
-                    contrast(t.text, bg) >= MIN_TEXT_CONTRAST,
-                    "{}: text contrast {:.2} < 4.5",
-                    info.id,
-                    contrast(t.text, bg)
-                );
-                assert!(
-                    contrast(t.text_muted, bg) >= MIN_TEXT_CONTRAST,
-                    "{}: text_muted contrast {:.2} < 4.5",
-                    info.id,
-                    contrast(t.text_muted, bg)
-                );
-                assert!(
-                    contrast(t.text_dim, bg) >= MIN_TEXT_CONTRAST,
-                    "{}: text_dim contrast {:.2} < 4.5",
-                    info.id,
-                    contrast(t.text_dim, bg)
-                );
+            let surfaces = [
+                ("window_bg", t.window_bg),
+                ("panel", t.panel),
+                ("hover", t.hover),
+                ("selected", t.selected),
+                ("overlay", composite(t.overlay, t.window_bg)),
+            ];
+            let text_tiers = [
+                ("text", t.text),
+                ("text_muted", t.text_muted),
+                ("text_dim", t.text_dim),
+                ("text_faint", t.text_faint),
+            ];
+            for (surface_name, bg) in surfaces {
+                for (tier_name, fg) in text_tiers {
+                    let ratio = contrast(fg, bg);
+                    assert!(
+                        ratio >= MIN_TEXT_CONTRAST,
+                        "{}: {tier_name} contrast {ratio:.2} < {MIN_TEXT_CONTRAST} on {surface_name}",
+                        info.id
+                    );
+                }
             }
 
             // Primary buttons draw `window_bg` text on `accent`; badges/active rows draw
@@ -111,19 +113,7 @@ mod tests {
                     info.id,
                     contrast(t.danger, bg)
                 );
-                assert!(
-                    contrast(t.text_faint, bg) >= 3.4,
-                    "{}: text_faint contrast {:.2} < 3.4",
-                    info.id,
-                    contrast(t.text_faint, bg)
-                );
             }
-            assert!(
-                contrast(t.text_faint, t.selected) >= 2.5,
-                "{}: text_faint on selected {:.2} < 2.5",
-                info.id,
-                contrast(t.text_faint, t.selected)
-            );
 
             let (l_text, l_muted, l_dim, l_faint) = (
                 relative_luminance(t.text),

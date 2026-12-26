@@ -57,10 +57,21 @@ macOS 版的签名方式见发行说明。首次升级到使用固定自签证�
 - **[播放列表与浏览](https://iris-plugins.github.io/iris-website/guide/sidebar/)**：跨文件夹和远程来源的队列、M3U 导入导出、收藏、书签，内置 WebDAV 可以直接连 NAS。
 - **[系统视频缩略图](docs/SYSTEM-THUMBNAILS.md)** 默认关闭。在「设置 → 常规 → 基础设置」中为访达或 Windows 资源管理器开启，无需更改默认播放器。Windows 需使用安装版。
 - **[外观与预设](https://iris-plugins.github.io/iris-website/guide/appearance/)**：六套内置主题、四档界面大小、工作区预设，以及 [Iris、mpv、PotPlayer、IINA](https://iris-plugins.github.io/iris-website/guide/shortcuts/) 四套快捷键。
-- **[插件](https://iris-plugins.github.io/iris-website/guide/plugins/)**：从内置目录或任意 GitHub 仓库安装，安装前先由你确认权限。
+- **[插件](https://iris-plugins.github.io/iris-website/guide/plugins/)**：从内置目录或公开 GitHub 仓库安装，安装前先由你确认权限。
 - **[隐私](https://iris-plugins.github.io/iris-website/guide/privacy/)**：不改动你的媒体文件。隐私模式不记录历史，密码存在系统凭据库，设置可以备份成文件。
 
 界面支持简体中文和英文。
+
+## 账号与诊断
+
+播放和安装公开插件都无需登录。在「设置 → 常规 → 账号与诊断」中，可以通过系统浏览器登录 Google 或 GitHub，并主动绑定另一个账号。使用 GitHub 时，选择允许 Iris 读取的个人或所属组织的私有仓库，即可[安装自己的插件](docs/PLUGINS.md#1-安装github-分发与自动更新)。
+
+配置了在线服务的构建默认开启遥测。可在同一页关闭全部遥测，或只关闭错误上报。隐私模式和安全模式会暂停上报。
+
+- 使用统计按随机安装标识去重，包含应用版本、系统和处理器架构，不关联登录账号。首次上报至少等 60 秒，统计保留 30 天。
+- 错误摘要只含预定义的错误类型、代码和次数。排查具体问题时可手动发送本次运行最近 32 条脱敏错误记录，将报告编号提供给维护者。报告保留 7 天。两种方式均不上传日志原文、媒体路径、播放地址或凭据。
+
+未配置服务地址的构建保留本地功能，不会发起登录或遥测请求。Go 服务端在独立私有仓库维护，运行[桌面端测试](docs/TESTING.md#账号私有插件与遥测)无需访问该仓库。
 
 ## 开始使用
 

@@ -253,7 +253,25 @@ fn dependency_chain_survives_bad_download_cancel_and_window_close() {
                 .iter()
                 .any(|effect| matches!(effect, PluginSideEffect::ShowToast { is_error: true, .. }))
         });
-        release.state.lock().unwrap().override_sha = None;
+        // The companion points back to the already installed main plugin
+        // and also suggests another missing plugin. Neither may be implicitly
+        // queued as a result of approving this second, independent review.
+        {
+            let mut state = release.state.lock().unwrap();
+            state.override_sha = None;
+            let nested = ["demo.main", "demo.other"].map(|id| {
+                json!({
+                    "id":id,"github_spec":format!("Alpenl/{id}"), "min_version":"0.0.1","feature":id
+                })
+            });
+            let companion = json!({
+                "id":"demo.github", "name":"Companion", "version":"0.0.1",
+                "api_version":iris_api::PLUGIN_API_VERSION, "protocol":2, "abi":2,
+                "entry":"plugin.wasm","permissions":[],
+                "dependencies":nested
+            });
+            state.zip_bytes = wasm_zip(companion, &build_routed_wat(&[], r#"{"ok":[]}"#));
+        }
         let second = rig.ctrl.next_dependency().unwrap();
         assert_eq!(second.id, "demo.github");
         rig.ctrl.download_dependency(second).unwrap();
@@ -264,6 +282,9 @@ fn dependency_chain_survives_bad_download_cancel_and_window_close() {
                 .is_some_and(|r| r.manifest.id == "demo.github")
         });
         assert!(!rig.ctrl.list().iter().any(|p| p.id == "demo.github"));
+        for id in ["demo.main", "demo.other"] {
+            assert!(!rig.ctrl.dependency_selected(id));
+        }
         match decision {
             "approve" => {
                 rig.ctrl.approve_host_consent();
@@ -303,6 +324,115 @@ fn dependency_chain_survives_bad_download_cancel_and_window_close() {
         );
         assert!(rig.ctrl.next_dependency().is_none());
     }
+}
+
+fn drain_shared(rig: &mut AppRig) {
+    rig.ctrl.drain_shared_github_updater_events(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        &BTreeSet::new(),
+    );
+}
+
+fn companion(id: &str) -> iris_api::v2::PluginDependency {
+    iris_api::v2::PluginDependency {
+        id: id.to_owned(),
+        github_spec: Some("Alpenl/iris-plugin-demo".into()),
+        min_version: "0.0.1".into(),
+        feature: "Notes".into(),
+        feature_en: None,
+        contract: None,
+    }
+}
+
+#[test]
+fn companion_fetch_can_only_be_reviewed_by_its_initiating_window() {
+    let release = demo_release();
+    let mut other = AppRig::new("github-owner");
+    other
+        .ctrl
+        .enable_github_updater_with_config(release.config.clone());
+    let mut owner = other.sibling();
+    owner
+        .ctrl
+        .download_dependency(companion("other.expected"))
+        .unwrap();
+    let updater = owner.ctrl.github_updater_handle().unwrap().clone();
+    wait_until("download completed", || !updater.is_busy());
+    // A directory refresh or automatic check can select a different global drain window.
+    drain_shared(&mut other);
+    owner
+        .ctrl
+        .poll_window_github_updates(&owner.player, &BTreeSet::new());
+    let mut rejected = false;
+    wait_until("companion identity checked", || {
+        other.poll(Instant::now());
+        assert!(
+            other.ctrl.review_summary().is_none(),
+            "sibling opened an unbound companion review"
+        );
+        let out = owner.poll(Instant::now());
+        rejected |= out
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, PluginSideEffect::ShowToast { is_error: true, .. }));
+        rejected
+    });
+    assert!(owner.ctrl.review_summary().is_none());
+    owner
+        .ctrl
+        .download_dependency(companion("demo.github"))
+        .unwrap();
+    wait_until("second download completed", || !updater.is_busy());
+    drain_shared(&mut other);
+    owner
+        .ctrl
+        .poll_window_github_updates(&owner.player, &BTreeSet::new());
+    wait_until("valid companion reaches original window", || {
+        other.poll(Instant::now());
+        owner.poll(Instant::now());
+        owner.ctrl.review_summary().is_some()
+    });
+    assert!(other.ctrl.review_summary().is_none());
+}
+
+#[test]
+fn closing_a_companion_owner_discards_the_result_before_a_same_spec_retry() {
+    let release = demo_release();
+    let mut primary = AppRig::new("github-primary");
+    primary
+        .ctrl
+        .enable_github_updater_with_config(release.config.clone());
+    let mut departing = primary.sibling();
+    departing
+        .ctrl
+        .download_dependency(companion("other.expected"))
+        .unwrap();
+    let updater = primary.ctrl.github_updater_handle().unwrap().clone();
+    wait_until("download completed", || !updater.is_busy());
+    drop(departing);
+    drain_shared(&mut primary);
+    release.state.lock().unwrap().zip_bytes =
+        declarative_plugin_zip("demo.github", "0.0.2", r#"["ui_theme"]"#);
+    assert!(
+        primary
+            .ctrl
+            .install_plugin_from_github("Alpenl/iris-plugin-demo")
+            .is_ok()
+    );
+    wait_until("new download completed", || !updater.is_busy());
+    wait_until("new review only", || {
+        primary.poll(Instant::now());
+        primary.ctrl.review_summary().is_some()
+    });
+    let summary = primary.ctrl.review_summary().unwrap();
+    assert_eq!(summary.manifest.id, "demo.github");
+    assert_eq!(summary.manifest.version, "0.0.2");
 }
 
 #[test]
@@ -530,7 +660,7 @@ fn manual_update_waits_for_every_window_and_remains_manual_after_idle() {
     });
     assert!(
         !rig.ctrl
-            .flush_shared_idle_github_updates(&rig.player, &playing)
+            .poll_window_github_updates(&rig.player, &playing)
             .status_changed
     );
 
