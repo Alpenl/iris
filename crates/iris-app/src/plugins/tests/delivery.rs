@@ -77,13 +77,13 @@ fn delivery_confirms_once_wakes_receiver_and_never_retries_timeout() {
         &ask(&mut rig, "deny")[..],
         [PluginSideEffect::ConfirmDelivery { id: Id(1), .. }]
     ));
-    rig.ctrl.confirm_delivery(Id(1), false);
+    rig.ctrl.confirm_delivery(Id(1), false, |_| unreachable!());
     wait_result(&mut rig, "denied");
     assert!(matches!(
         &ask(&mut rig, "save-now")[..],
         [PluginSideEffect::ConfirmDelivery { id: Id(2), .. }]
     ));
-    let result = rig.ctrl.confirm_delivery(Id(2), true);
+    let result = rig.ctrl.confirm_delivery(Id(2), true, |_| unreachable!());
     assert!(matches!(
         &result.effects[..],
         [PluginSideEffect::DeliveryTimeout(Id(2))]
@@ -177,4 +177,95 @@ fn upgrading_the_main_package_never_queues_new_dependencies() {
     manifest["dependencies"] = json!([{"id":"test.notes","github_spec":"test/notes","min_version":"0.1.0","feature":"Notes"}]);
     rig.install_zip_dormant("test.main", &wasm_zip(manifest, &guest));
     assert!(rig.ctrl.next_dependency().is_none());
+}
+
+#[test]
+fn native_notes_require_an_exact_declaration_and_fresh_consent_for_each_write() {
+    use crate::plugins::{DependencyStatus, dependency_status};
+    let dep = json!({"id":"iris.notes","min_version":"0.1.8","feature":"Notes",
+        "contract":{"id":"notes.append","version":1}});
+    let status = |value| dependency_status(&serde_json::from_value(value).unwrap(), None);
+    assert_eq!(status(dep.clone()), DependencyStatus::Available);
+    for (field, value, expected) in [
+        (
+            "contract",
+            json!({"id":"notes.append","version":2}),
+            DependencyStatus::UnsupportedContract,
+        ),
+        (
+            "contract",
+            json!({"id":"notes.read","version":1}),
+            DependencyStatus::UnsupportedContract,
+        ),
+        (
+            "min_version",
+            json!("99.0.0"),
+            DependencyStatus::Outdated { pinned: false },
+        ),
+        (
+            "github_spec",
+            json!("other/notes"),
+            DependencyStatus::DifferentSource,
+        ),
+    ] {
+        let mut invalid = dep.clone();
+        invalid[field] = value;
+        assert_eq!(status(invalid), expected);
+    }
+    let mut rig = AppRig::new("native-notes");
+    let sender = json!({"id":"test.writer","name":"writer","version":"0.1.0",
+        "api_version":iris_api::PLUGIN_API_VERSION,"protocol":2,"abi":2,"entry":"plugin.wasm",
+        "permissions":[Capability::Notifications],"dependencies":[dep]});
+    let notify = |s: &str| reply(vec![HostCommand::ShowToast { message: s.into() }]);
+    let sending = build_routed_wat(
+        &[
+            (b"complete", &notify("written")),
+            (b"rejected", &notify("denied")),
+            (b"\"failed\"", &notify("failure")),
+        ],
+        &reply(vec![]),
+    );
+    rig.install_zip("test.writer", &wasm_zip(sender, &sending));
+    let writer = rig
+        .ctrl
+        .list()
+        .iter()
+        .find(|p| p.id == "test.writer")
+        .unwrap()
+        .binding
+        .clone()
+        .unwrap();
+    let ask = |rig: &mut AppRig, target| {
+        let mut out = PluginBatchOutcome::default();
+        rig.ctrl
+            .request_delivery(writer.clone(), Id(7), target, "note".into(), &mut out);
+        out.effects
+    };
+    assert!(ask(&mut rig, "iris.other").is_empty());
+    wait_result(&mut rig, "failure");
+    for n in 1..=4 {
+        assert!(matches!(&ask(&mut rig, "iris.notes")[..],
+            [PluginSideEffect::ConfirmDelivery { id, receiver: None, bytes: 4, .. }] if id.0 == n));
+        if n == 4 {
+            rig.ctrl.expire_delivery(Id(n));
+        }
+        rig.ctrl.confirm_delivery(Id(n), n != 1, |text| {
+            assert_eq!(text, "note");
+            match n {
+                2 => DeliveryOutcome::Completed,
+                3 => DeliveryOutcome::Failed,
+                _ => panic!("unapproved append"),
+            }
+        });
+        rig.ctrl
+            .confirm_delivery(Id(n), true, |_| panic!("replayed append"));
+        wait_result(
+            &mut rig,
+            match n {
+                1 => "denied",
+                2 => "written",
+                _ => "failure",
+            },
+        );
+    }
 }

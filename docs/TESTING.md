@@ -23,12 +23,12 @@ python3 -B scripts/test-workbench-catalog.py --bin target/debug/iris --package t
 
 ### #395
 
-在 macOS Apple 芯片与 Windows 10 19045 x64 两端，使用未经改写的独立候选包 community.minutes 0.1.1 和 community.study 0.1.0，以静音合成视频和预置的本地纪要运行，未调用转写或总结服务。
+在 macOS Apple 芯片和 Windows 10 19045 x64 上，用同一份[影音纪要候选包](https://github.com/iris-plugins/iris-plugin-minutes/pull/2) `community.minutes 0.1.1`（SHA-256 前缀 `a88c70d04b77`）、独立配置、静音合成视频和本地预置纪要验证。没有调用转写或总结服务。Windows 11 编译的 devtools 构建在 Windows 10 桌面运行。Mac 测试应用另链接了仅用于点击本应用确认框按钮的 AppKit 测试代码。
 
-1. 取消勾选学习笔记后安装影音纪要，打开纪要。点「记到笔记」能看到补装提示，取消后没有自动发送。
-2. 从本地补装学习笔记，再点「记到笔记」。首次确认展示发送方、接收方、notes.append v1、UTF-8 和 34 B。批准后直接核对接收端笔记存储，两端均恰好写入一份测试正文。
-3. 详情页和删除确认框均说明「记到学习笔记」将不可用。保留数据并删除隔离配置里的学习笔记，影音纪要仍在已安装列表。
-4. 本地模拟 GitHub 下载的测试 `dependency_chain_survives_bad_download_cancel_and_window_close` 增加了配套包依赖主包和另一个未安装插件的场景。审核不能默认选中两者，批准后不产生新下载。
+1. 只安装影音纪要，在通用笔记预置「原文」。点击「记到笔记」，拒绝后文件逐字节不变。
+2. 再点一次，允许后核对 `notes/notes.md` 及重新打开的通用笔记。两端均保留「原文」，仅追加一份含「概览」和「Iris offline native fixture」的正文。Mac 两次确认均显示发送方、本体通用笔记、`notes.append` v1、UTF-8 和 35 B。
+3. Windows 10 保持通用笔记打开，切回纪要并再次允许，收到未追加提示。文件仍只有一份正文。两平台的存储测试另覆盖过期保存、容量上限、无效 UTF-8 和含回车的 Markdown 输入。
+4. SDK 示例 `example.minutes` 与 `example.study` 继续覆盖插件间交付，实测见下文。本地模拟 GitHub 下载的测试 `dependency_chain_survives_bad_download_cancel_and_window_close` 增加了配套包依赖主包和另一个未安装插件的场景。审核不能默认选中两者，批准后不产生新下载。
 
 此次未发布插件、未更换线上目录。真实下载、正式包验收和旧客户端的线上行为仍须按发布顺序核对。
 
@@ -67,11 +67,11 @@ python3 -B scripts/check-project.py --python-unit-suite scripts/test_plugin_ui_h
 
 两端还使用本地 example.minutes 和 example.study 分包实测。取消勾选学习笔记后批准纪要，打开合成视频并记录一个时间点。点击记到笔记，取消宿主给出的补装提示，再从本地安装学习笔记。再次点击，核对首次确认的双方、notes.append v1 和 19 字节大小，允许后两端均显示「已追加到学习笔记」。Windows 11 运行本地模拟发布源测试，覆盖首包校验失败后继续、单独批准、取消及关窗重开。
 
-两端均核对了深海影院的观影统计依赖审核。Windows 10 还使用将目标改为 community.study 的示例发送端验证独立候选接收端，收到追加成功回执。
+两端均核对了深海影院的观影统计依赖审核。
 
 Windows 10 实测卸载前列表和详情页已有影响说明，但原确认框遮住了说明。本次把同一提示放进确认框，复测显示影音纪要的「记到学习笔记」将不可用。确认删除示例学习笔记后，影音纪要仍启用。
 
-两端候选宿主分别校验线上六个包以及本地 community.minutes 0.1.1 和 community.study 0.1.0。macOS 使用按 GitHub 发布摘要校验过的 v0.0.60 宿主检查 community.bilibili 0.4.1，明确以 incompatible_api_version 拒绝 API 0.1.3。
+两端候选宿主分别校验线上六个包。macOS 使用按 GitHub 发布摘要校验过的 v0.0.60 宿主检查 community.bilibili 0.4.1，明确以 incompatible_api_version 拒绝 API 0.1.3。
 
 未覆盖物理中文输入法选字、读屏软件、红果真实账号与长剧、逐帧滚动稳定性、全部自动连播边界、正式社区包从公开仓库补装到卸载的全流程。以上记录不能代替正式发版或目录切换。
 
@@ -876,4 +876,4 @@ Windows 11 专业版 `10.0.26300` x64（`3840×2160 @ 175% DPI / 168 DPI`，基�
 
 运行工作区测试，并用 scripts/build-example-plugins.py 生成示例。运行 scripts/test-plugin-v2-examples.py --no-build --debug 检查真实 Wasm 包，运行 scripts/test-window-interactions.py --bin target/debug/iris --workbench-suite target/plugin-v2/examples 回归桌面工作台。调试版宿主需启用 iris/devtools。
 
-虚拟音频第一季缺第 57 集，第 142 集有观看进度，第二季有 1000 集。检查缺集提示、跨段跳转、搜索和返回。再用影音纪要与学习笔记检查拒绝、补装、确认、追加和卸载提示。桌面自动化通过不代表这组人工检查或 Windows 实机已完成。
+虚拟音频第一季缺第 57 集，第 142 集有观看进度，第二季有 1000 集。检查缺集提示、跨段跳转、搜索和返回。用影音纪要检查拒绝、确认和通用笔记追加，再用 SDK 示例检查配套包补装、跨插件交付和卸载提示。桌面自动化通过不代表这组人工检查或 Windows 实机已完成。

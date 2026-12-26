@@ -1,6 +1,6 @@
 # Iris 插件开发指南（protocol: 2 / ABI: 2）
 
-[可选依赖、配套包审核及文本交付](PLUGIN_DEPENDENCIES.md) 使用本地候选接口。尚未切换线上目录。
+[可选依赖、配套包审核及文本交付](PLUGIN_DEPENDENCIES.md) 使用本地候选接口。影音纪要通过 `iris.notes` 向[本体通用笔记](PLUGIN_STUDY.md)追加文本。SDK 的学习笔记示例保留独立存储。尚未切换线上目录。
 
 ## 目录与分季工作台（接口 0.1.8）
 

@@ -1,4 +1,5 @@
 //! Window-local, single-flight text delivery. A receipt is never an invitation to retry.
+use super::directory::NOTES;
 use super::{
     DependencyStatus, PluginBatchOutcome, PluginController, PluginSideEffect, dependency_status,
 };
@@ -19,12 +20,29 @@ enum Stage {
     Sent(CancelToken),
 }
 
+#[derive(PartialEq, Eq)]
+enum Target {
+    Notes(DeliveryContract),
+    Plugin {
+        recipient: Box<Installed>,
+        grant: Grant,
+    },
+}
+
+impl Target {
+    fn id(&self) -> &str {
+        match self {
+            Self::Notes(_) => NOTES,
+            Self::Plugin { recipient, .. } => &recipient.plugin_id,
+        }
+    }
+}
+
 struct Pending {
     id: Id,
     request: Id,
     sender: Arc<Binding>,
-    recipient: Installed,
-    grant: Grant,
+    target: Target,
     stage: Stage,
 }
 
@@ -75,7 +93,7 @@ impl PluginController {
         }
     }
 
-    fn delivery_target(&self, sender: &Binding, dependency: &str) -> Option<(Installed, Grant)> {
+    fn delivery_target(&self, sender: &Binding, dependency: &str) -> Option<Target> {
         if self.safe_mode || !sender.is_live() {
             return None;
         }
@@ -85,23 +103,27 @@ impl PluginController {
             .iter()
             .find(|d| d.id == dependency)?;
         let contract = dep.contract.clone()?;
-        let info = self.list().iter().find(|p| p.id == dependency)?;
-        if dependency_status(dep, Some(info)) != DependencyStatus::Available {
+        let info = self.list().iter().find(|p| p.id == dependency);
+        if dependency_status(dep, info) != DependencyStatus::Available {
             return None;
         }
+        if dependency == NOTES {
+            return Some(Target::Notes(contract));
+        }
+        let info = info?;
         let recipient = info
             .binding
             .as_ref()
             .map(|b| &b.installed)
             .or(info.installed.as_ref())?;
-        Some((
-            recipient.clone(),
-            Grant {
+        Some(Target::Plugin {
+            recipient: Box::new(recipient.clone()),
+            grant: Grant {
                 from: identity(&sender.installed),
                 to: identity(recipient),
                 contract,
             },
-        ))
+        })
     }
 
     pub(super) fn request_delivery(
@@ -112,7 +134,7 @@ impl PluginController {
         text: String,
         out: &mut PluginBatchOutcome,
     ) {
-        let Some((recipient, grant)) = self.delivery_target(&sender, dependency) else {
+        let Some(target) = self.delivery_target(&sender, dependency) else {
             if !self.safe_mode
                 && sender.is_live()
                 && self.deliveries.pending.is_none()
@@ -142,13 +164,19 @@ impl PluginController {
         }
         self.deliveries.next += 1;
         let id = Id(self.deliveries.next);
-        let known = self.deliveries.grants.contains(&grant);
+        let known = matches!(&target, Target::Plugin { grant, .. } if self.deliveries.grants.contains(grant));
         if !known {
+            let (receiver, contract) = match &target {
+                Target::Notes(c) => (None, c),
+                Target::Plugin { recipient, grant } => {
+                    (Some(recipient.plugin_id.clone()), &grant.contract)
+                }
+            };
             out.effects.push(PluginSideEffect::ConfirmDelivery {
                 id,
                 sender: sender.installed.plugin_id.clone(),
-                receiver: recipient.plugin_id.clone(),
-                contract: format!("{} v{}", grant.contract.id, grant.contract.version),
+                receiver,
+                contract: format!("{} v{}", contract.id, contract.version),
                 bytes: text.len(),
             });
         }
@@ -156,16 +184,44 @@ impl PluginController {
             id,
             request,
             sender,
-            recipient,
-            grant,
+            target,
             stage: Stage::Awaiting(text),
         });
         if known {
-            out.merge(self.confirm_delivery(id, true));
+            out.merge(self.dispatch_plugin(id));
         }
     }
 
-    pub(crate) fn confirm_delivery(&mut self, id: Id, approved: bool) -> PluginBatchOutcome {
+    pub(crate) fn confirm_delivery(
+        &mut self,
+        id: Id,
+        approved: bool,
+        append: impl FnOnce(&str) -> Outcome,
+    ) -> PluginBatchOutcome {
+        if approved
+            && matches!(&self.deliveries.pending, Some(p) if p.id == id && matches!(p.target, Target::Plugin { .. }))
+        {
+            return self.dispatch_plugin(id);
+        }
+        if let Some(p) = self
+            .deliveries
+            .pending
+            .take_if(|p| p.id == id && matches!(p.stage, Stage::Awaiting(_)))
+            && let Stage::Awaiting(text) = p.stage
+        {
+            let result = if !approved {
+                Outcome::Rejected
+            } else if self.delivery_target(&p.sender, NOTES) == Some(p.target) {
+                append(&text)
+            } else {
+                Outcome::Failed
+            };
+            self.reply_delivery(&p.sender, p.request, result);
+        }
+        PluginBatchOutcome::default()
+    }
+
+    fn dispatch_plugin(&mut self, id: Id) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         let Some(mut p) = self
             .deliveries
@@ -177,15 +233,12 @@ impl PluginController {
         let Stage::Awaiting(text) = p.stage else {
             unreachable!()
         };
-        if !approved {
-            self.reply_delivery(&p.sender, p.request, Outcome::Rejected);
-            return out;
-        }
-        if let Some((_, grant)) = self.delivery_target(&p.sender, &p.recipient.plugin_id)
-            && grant == p.grant
+        if let Some(Target::Plugin { recipient, grant }) =
+            self.delivery_target(&p.sender, p.target.id())
+            && matches!(&p.target, Target::Plugin { grant: original, .. } if *original == grant)
             && let Ok(cancel) = self.window.send_delivery(
                 &p.sender,
-                &p.recipient,
+                &recipient,
                 HostEvent::ReceiveText {
                     delivery_id: id,
                     sender: p.sender.installed.plugin_id.clone(),
@@ -213,8 +266,8 @@ impl PluginController {
         if let Some(p) = self.deliveries.pending.take_if(|p| {
             p.id == id
                 && receiver.is_live()
-                && p.recipient.plugin_id == receiver.installed.plugin_id
-                && identity(&receiver.installed) == p.grant.to
+                && matches!(&p.target, Target::Plugin { recipient, grant }
+                    if recipient.plugin_id == receiver.installed.plugin_id && identity(&receiver.installed) == grant.to)
                 && matches!(&p.stage,Stage::Sent(cancel) if !cancel.is_cancelled())
         }) {
             self.reply_delivery(&p.sender, p.request, outcome);
@@ -224,9 +277,7 @@ impl PluginController {
     pub(super) fn reconcile_delivery(&mut self) {
         if let Some(p) = &self.deliveries.pending
             && (matches!(&p.stage,Stage::Sent(cancel) if cancel.is_cancelled())
-                || self
-                    .delivery_target(&p.sender, &p.recipient.plugin_id)
-                    .is_none_or(|(_, g)| g != p.grant))
+                || self.delivery_target(&p.sender, p.target.id()).as_ref() != Some(&p.target))
         {
             self.expire_delivery(p.id);
         }

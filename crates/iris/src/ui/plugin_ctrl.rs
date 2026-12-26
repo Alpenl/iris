@@ -495,13 +495,24 @@ impl WindowShell {
                 bytes,
             } => {
                 let loc = self.ui_locale();
+                let title = if receiver.is_none() {
+                    loc.pick(
+                        "允许本次追加文本到通用笔记？",
+                        "Append this text to general notes once?",
+                    )
+                } else {
+                    loc.pick(
+                        "允许这两个插件在本窗口传送文本？",
+                        "Allow text delivery between these plugins in this window?",
+                    )
+                };
+                let receiver = receiver
+                    .as_deref()
+                    .unwrap_or(loc.pick("本体通用笔记", "Iris general notes"));
                 let prompt = window.as_deref_mut().map(|window| {
                     window.prompt(
                         gpui::PromptLevel::Warning,
-                        loc.pick(
-                            "允许这两个插件在本窗口传送文本？",
-                            "Allow text delivery between these plugins in this window?",
-                        ),
+                        title,
                         Some(&format!(
                             "{sender} → {receiver}\n{contract} · UTF-8 · {bytes} B"
                         )),
@@ -518,7 +529,9 @@ impl WindowShell {
                         None => false,
                     };
                     let _ = weak.update(cx, |this, cx| {
-                        let out = this.app.confirm_delivery(id, approved);
+                        let out =
+                            this.app
+                                .confirm_delivery(id, approved, Self::append_general_note);
                         this.apply_plugin_outcome(out, None, cx);
                     });
                 })

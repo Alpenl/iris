@@ -1,8 +1,15 @@
 //! Player-owned Markdown notes. No plugin installation, binding or store is involved.
 use super::*;
 use crate::ui::kit::text_buffer::markdown::digest;
+use iris_api::v2::DeliveryOutcome;
 use iris_api::{DockPanelSpec, MarkdownOptions, SpeechService};
 use std::io;
+
+fn notes_root() -> Option<PathBuf> {
+    fs_util::data_dir().map(|dir| dir.join("notes"))
+}
+
+const GENERAL: &str = "notes";
 
 // The plugin host only allocates handles up to i64::MAX.
 static NEXT_NOTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 63);
@@ -35,17 +42,53 @@ pub(super) struct NoteFile {
     pub(super) media: Option<String>,
     pub(super) reader: reading::Reader,
     saved: Option<String>,
+    // Editors in other windows may hold unsaved text. Keep this separate
+    // from the short exclusive lock used by every save.
+    _editor: Option<std::fs::File>,
 }
 impl NoteFile {
-    fn read(path: PathBuf, media: Option<String>) -> io::Result<Self> {
+    fn open(path: PathBuf, media: Option<String>) -> io::Result<Self> {
+        let editor = if media.is_none() {
+            Some(fs_util::lock_file_shared_with_timeout(
+                &path.with_extension("editing"),
+                Duration::ZERO,
+            )?)
+        } else {
+            None
+        };
+        Self::read(path, media, editor)
+    }
+    fn read(
+        path: PathBuf,
+        media: Option<String>,
+        editor: Option<std::fs::File>,
+    ) -> io::Result<Self> {
         let saved = fs_util::read_regular_utf8_bounded(&path, iris_api::TEXT_DOCUMENT_BYTES)?;
         Ok(Self {
             path,
             media,
             saved,
+            _editor: editor,
             reader: Default::default(),
         })
     }
+    fn append(path: PathBuf, text: &str) -> io::Result<()> {
+        let _exclusive =
+            fs_util::lock_file_with_timeout(&path.with_extension("editing"), Duration::ZERO)?;
+        let mut file = Self::read(path, None, None)?;
+        let mut next = file.saved.clone().unwrap_or_default();
+        if !next.is_empty() {
+            next.push_str("\n\n");
+        }
+        // Keep untrusted Markdown (including links) literal, even after a bare CR.
+        for line in text.replace("\r\n", "\n").replace('\r', "\n").lines() {
+            next.push_str("    ");
+            next.push_str(line);
+            next.push('\n');
+        }
+        file.save(&next)
+    }
+
     pub(super) fn matches(&self, shell: &WindowShell) -> bool {
         self.media.as_ref().is_none_or(|key| {
             shell
@@ -75,6 +118,17 @@ impl NoteFile {
 }
 
 impl WindowShell {
+    pub(in crate::ui) fn append_general_note(text: &str) -> DeliveryOutcome {
+        let Some(root) = notes_root() else {
+            return DeliveryOutcome::Failed;
+        };
+        match NoteFile::append(root.join(format!("{GENERAL}.md")), text) {
+            Ok(()) => DeliveryOutcome::Completed,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => DeliveryOutcome::Rejected,
+            Err(_) => DeliveryOutcome::Failed,
+        }
+    }
+
     pub(in crate::ui) fn open_notes(&mut self, media: bool, cx: &mut Context<Self>) {
         let (title, key) = if media {
             let Some(uri) = self.playback_view().current_media_uri().filter(|_| {
@@ -99,7 +153,7 @@ impl WindowShell {
         key: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(root) = fs_util::data_dir().map(|dir| dir.join("notes")) else {
+        let Some(root) = notes_root() else {
             return self.show_error_toast("无法找到笔记目录", cx);
         };
         let name = if key.is_some() { "media" } else { "notes" };
@@ -112,8 +166,8 @@ impl WindowShell {
             self.select_note_tab(id, reading::Tab::Body, cx);
             return self.activate_mounted_panel(id, cx);
         }
-        let document_id = key.clone().unwrap_or_else(|| "notes".into());
-        let Ok(file) = NoteFile::read(root.join(format!("{document_id}.md")), key) else {
+        let document_id = key.clone().unwrap_or_else(|| GENERAL.into());
+        let Ok(file) = NoteFile::open(root.join(format!("{document_id}.md")), key) else {
             return self.show_error_toast("无法读取笔记，已保留原文件", cx);
         };
         let id = Id(NEXT_NOTE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
@@ -226,11 +280,41 @@ impl WindowShell {
 mod tests {
     use super::*;
     #[test]
+    fn native_note_delivery_is_literal_and_never_overwrites_a_draft_or_invalid_file() {
+        let root = std::env::temp_dir().join(format!("iris-append-note-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("notes.md");
+        let append = |s| NoteFile::append(path.clone(), s);
+        append("first").unwrap();
+        let mut editor = NoteFile::open(path.clone(), None).unwrap();
+        assert_eq!(editor.saved.as_deref(), Some("    first\n"));
+        editor.save("# 原文").unwrap();
+        assert_eq!(
+            append("busy").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(editor);
+        append("一\r\n二\r[link](iris:example)").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "# 原文\n\n    一\n    二\n    [link](iris:example)\n"
+        );
+        let full = "x".repeat(iris_api::TEXT_DOCUMENT_BYTES);
+        std::fs::write(&path, &full).unwrap();
+        assert!(append("extra").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), full);
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(append("bad").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn native_notes_protect_concurrent_edits_and_unreadable_files() {
         let root = std::env::temp_dir().join(format!("iris-native-note-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("notes.md");
-        let open = || NoteFile::read(path.clone(), None);
+        let open = || NoteFile::open(path.clone(), None);
         let mut first = open().unwrap();
         let mut second = open().unwrap();
         first.save("中文\n# Heading").unwrap();
