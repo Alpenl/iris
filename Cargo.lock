@@ -2335,7 +2335,9 @@ name = "iris-app"
 version = "0.0.61"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "futures",
+ "httparse",
  "iris-api",
  "iris-base",
  "iris-core",

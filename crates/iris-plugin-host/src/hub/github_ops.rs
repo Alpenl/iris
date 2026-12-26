@@ -21,7 +21,7 @@ impl Worker {
         window: Id,
         id: Id,
         bytes: Vec<u8>,
-        github: GithubSourceRecord,
+        github: Option<GithubSourceRecord>,
     ) -> Result<(), ErrorCode> {
         if bytes.len() > PACKAGE_LIMIT {
             return Err(ErrorCode::QuotaExceeded);

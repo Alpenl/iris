@@ -57,10 +57,21 @@ On macOS, check the release notes for the signing method. When you first switch 
 - **[Library](https://iris-plugins.github.io/iris-website/en/guide/sidebar/)**: a queue across folders and remote sources, M3U import and export, favorites, bookmarks, and built-in WebDAV for a NAS.
 - **System video thumbnails** are off by default. Enable them in Settings → General → Basic for Finder or Windows Explorer without changing your default player. Windows requires the Setup installer.
 - **[Your own setup](https://iris-plugins.github.io/iris-website/en/guide/appearance/)**: six built-in themes, four interface sizes, workspace presets, and shortcut schemes for [Iris, mpv, PotPlayer and IINA](https://iris-plugins.github.io/iris-website/en/guide/shortcuts/).
-- **[Plugins](https://iris-plugins.github.io/iris-website/en/guide/plugins/)**: install from the built-in directory or any GitHub repository. You review the permissions first.
+- **[Plugins](https://iris-plugins.github.io/iris-website/en/guide/plugins/)**: install from the built-in directory or a public GitHub repository. You review the permissions first.
 - **[Privacy](https://iris-plugins.github.io/iris-website/en/guide/privacy/)**: Iris never modifies your media. Privacy mode stops recording history, passwords stay in the system keychain, and settings can be backed up to a file.
 
 The interface is available in English and Simplified Chinese.
+
+## Accounts and diagnostics
+
+Playback and public plugins work without signing in. Under **Settings → General → Account & diagnostics**, sign in with Google or GitHub in your browser. You can link the other account and use either one next time. Install plugins from stable releases in private repositories you own or in organizations you belong to. Only repositories authorized for the GitHub App are included.
+
+Builds configured with the online service enable telemetry by default. Turn it off on the same page or disable error reporting separately. Privacy mode and Safe Mode pause reporting.
+
+- A random installation ID helps count active installations separately from accounts. Reports include app version, OS and CPU architecture. Iris waits at least 60 seconds before sending. Statistics are retained for 30 days.
+- Automatic error summaries contain only known event types, codes and counts. To help diagnose a specific issue, you can send the last 32 sanitized errors from this session and share the report ID with a maintainer. Reports expire after seven days. Neither option uploads raw logs, media paths, URLs or credentials.
+
+Without a configured endpoint, Iris keeps local features available and sends no sign-in or telemetry requests. The Go service is maintained in a separate private repository. [Desktop tests](docs/TESTING.md#账号私有插件与遥测) run locally without access to that repository.
 
 ## First steps
 

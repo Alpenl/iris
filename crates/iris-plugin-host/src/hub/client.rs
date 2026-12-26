@@ -990,7 +990,7 @@ impl Client {
     pub(crate) fn review_github(
         &self,
         bytes: Vec<u8>,
-        github: crate::github::GithubSourceRecord,
+        github: Option<crate::github::GithubSourceRecord>,
     ) -> Result<Id, ErrorCode> {
         let (_, inbox) = self.live()?;
         if bytes.len() > crate::package::PACKAGE_LIMIT {

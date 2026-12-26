@@ -408,6 +408,61 @@ def check_rapid_window_turnover(session):
     return remaining[0]["id"]
 
 
+def open_account_settings(session):
+    key(session, f"{MOD}-,")
+    settings_window(session)
+    check(reply(session, f"settings-window key {MOD}-1") == "key true", "General tab")
+
+    def open_page():
+        switches = interaction(session)["telemetry_controls"]
+        if not all(switches):
+            # Center of the middle sub-tab in the standard-size Settings window.
+            check(reply(session, "settings-window click 450 33") == "pointer true", "Account tab")
+        return switches
+
+    return wait(open_page, all, "account settings", interval=0.2)
+
+
+def check_account_settings(binary, log):
+    """Exercise both telemetry switches across two windows in a disposable profile."""
+    profile = tempfile.TemporaryDirectory(prefix="iris-account-")
+    with profile as folder:
+        settings = Path(folder) / "settings.conf"
+        settings.write_text("locale=zh-CN\nui_size=standard\nauto_update=off\n", encoding="utf-8")
+
+        def preferences():
+            return dict(re.findall(r"(?m)^(telemetry_(?:enabled|errors))\s*=\s*(true|false)",
+                                   settings.read_text(encoding="utf-8")))
+
+        with IrisHarnessSession(binary, profile=profile, log_path=log) as session:
+            focus_test_window(session)
+            primary = interaction(session)["window_id"]
+            check(reply(session, "new-window") == "ok", "new window failed")
+            secondary = wait(lambda: interaction(session)["window_id"], lambda w: w != primary,
+                             "second account window")
+            _, errors = open_account_settings(session)
+            click(session, errors, target="settings-window ")
+            wait(preferences, lambda p: p == {"telemetry_enabled": "true", "telemetry_errors": "false"},
+                 "error opt-out without disabling active counts")
+            close_settings(session)
+            focus_window(session, primary)
+            activity, _ = open_account_settings(session)
+            click(session, activity, target="settings-window ")
+            off = {"telemetry_enabled": "false", "telemetry_errors": "false"}
+            wait(preferences, lambda p: p == off, "telemetry opt-out")
+            close_settings(session)
+            focus_window(session, secondary)
+            _, errors = open_account_settings(session)
+            click(session, errors, target="settings-window ")
+            close_settings(session)
+            check(reply(session, "close-window") == "ok", "close secondary window")
+            wait(lambda: json.loads(reply(session, "windows")),
+                 lambda r: len(r) == 1 and r[0]["id"] == primary, "one surviving window")
+            close_last_window(session, "account", shortcut="cmd-w" if sys.platform == "darwin" else None)
+        check(preferences() == off, "disabled control or shutdown changed the saved opt-out")
+        return preferences()
+
+
 def check_inline_focus(session):
     """Exercise a real inline plugin form without submitting it or inspecting any field text."""
     session.resize(1100, 720)
@@ -510,7 +565,8 @@ def click(session, bounds, *, target=""):
     check(bounds and min(bounds["w"], bounds["h"]) > 0, f"missing hit target {bounds}")
     x = bounds["x"] + bounds["w"] / 2
     y = bounds["y"] + bounds["h"] / 2
-    check(reply(session, f"{target}click {x:.1f} {y:.1f}") != "failed", f"click rejected at {x}, {y}")
+    result = reply(session, f"{target}click {x:.1f} {y:.1f}")
+    check(result == "pointer true" if target else result != "failed", f"click rejected at {x}, {y}")
 
 
 def wait_frameless_rect(session):
@@ -2540,6 +2596,7 @@ def parse_args(argv=None):
     mode.add_argument("--plugin-lifecycle", type=Path, metavar="WATCH_STATS", help="Test lazy activation and safe launch with 50 copies of the watch-stats example")
     mode.add_argument("--playlist-drop", action="store_true", help="Drop local files into the playlist after keyboard input")
     mode.add_argument("--inline-focus", action="store_true", help="Only test inline WebDAV field focus")
+    mode.add_argument("--account-settings", action="store_true", help="Only test telemetry opt-out in Settings")
     mode.add_argument("--close-first", action="store_true", help="On macOS, close the older window first")
     parser.add_argument("--output-report", type=Path)
     args = parser.parse_args(argv)
@@ -2553,6 +2610,8 @@ def parse_args(argv=None):
 def main():
     args = parse_args()
     log = args.output_report.with_suffix(".log") if args.output_report else None
+    if args.account_settings:
+        return write_report(check_account_settings(args.bin.resolve(), log), args.output_report)
     if args.workbench_suite:
         report = check_workbench_suite(args.bin.resolve(), args.workbench_suite.resolve(), args.movie,
                                        args.output_report)

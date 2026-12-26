@@ -418,6 +418,9 @@ jobs:
         # Let that runner seed its Cargo cache within the existing 30-minute job.
         timeout-minutes: ${{ matrix.runner == 'macos-15-intel' && 25 || 15 }}
         run: cargo test --locked --workspace --future-incompat-report
+      - name: Exercise desktop account and diagnostics against the loopback fixture
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner == 'macos-15'
+        run: cargo test --locked -p iris-app --lib --features devtools desktop_service_roundtrip
       - name: Check non-empty headless photo groups using the workspace binaries
         if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
         run: python3 -B scripts/dev.py test photo --workspace

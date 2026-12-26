@@ -1,6 +1,7 @@
 //! Centralized bilingual (`zh-Hans` / `en`) copy for the 7-tab Settings modal,
 //! global settings search index, General tab, Appearance tab, and About tab.
 
+pub(in crate::ui) mod account;
 pub(in crate::ui) mod backup;
 pub(in crate::ui) mod media;
 mod system;
@@ -44,6 +45,7 @@ pub(in crate::ui) const fn tab_label(loc: UiLocale, tab: SettingsTab) -> &'stati
 pub(in crate::ui) const fn general_view_label(loc: UiLocale, view: GeneralView) -> &'static str {
     match view {
         GeneralView::Basic => loc.pick("基础设置", "Basic"),
+        GeneralView::Account => loc.pick("账号与诊断", "Account & diagnostics"),
         GeneralView::DataBackup => loc.pick("数据与备份", "Data & Backup"),
     }
 }
@@ -133,6 +135,20 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         title_zh: "系统视频缩略图",
         title_en: "System Video Thumbnails",
         keywords: "缩略图 视频 资源管理器 访达 explorer finder quick look thumbnails",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::General,
+        sub_view: Some(SettingsSubView::General(GeneralView::Account)),
+        title_zh: "登录、绑定账号与私有插件",
+        title_en: "Sign in, link accounts and install private plugins",
+        keywords: "登录 登陆 绑定 退出 账户 账号 私有 插件 google github login link sign out private plugins",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::General,
+        sub_view: Some(SettingsSubView::General(GeneralView::Account)),
+        title_zh: "遥测与错误摘要",
+        title_en: "Telemetry and error summaries",
+        keywords: "隐私 遥测 统计 使用 错误 日志 上传 诊断 privacy telemetry usage error logs diagnostics",
     },
     SettingsSearchEntry {
         tab: SettingsTab::General,
@@ -592,7 +608,7 @@ pub(in crate::ui) const fn window_startup_options(loc: UiLocale) -> [(&'static s
 l10n! {
     pub(in crate::ui), {
         privacy_mode_title => ("隐私模式", "Privacy Mode");
-        privacy_mode_hint => ("开启后不再记录最近打开与播放进度，隐藏欢迎页及侧栏中的历史记录，并清理系统任务栏 / 最近文档列表（不会删除既有历史文件）", "Pause recording recent items and playback progress, hide history lists in the welcome screen and sidebar, and clear OS taskbar / recent documents (keeps existing saved records intact)");
+        privacy_mode_hint => ("开启后暂停遥测，不再记录最近打开与播放进度，隐藏欢迎页及侧栏中的历史记录，并清理系统任务栏 / 最近文档列表（不会删除既有历史文件）", "Pause telemetry and recording of recent items and playback progress, hide history lists in the welcome screen and sidebar, and clear OS taskbar / recent documents (keeps existing saved records intact)");
     }
 }
 
@@ -888,7 +904,11 @@ mod tests {
                 assert!(badge_en.contains(" › "));
             }
         }
-        for view in [GeneralView::Basic, GeneralView::DataBackup] {
+        for view in [
+            GeneralView::Basic,
+            GeneralView::Account,
+            GeneralView::DataBackup,
+        ] {
             let zh = general_view_label(UiLocale::ZhHans, view);
             let en = general_view_label(UiLocale::En, view);
             assert!(!zh.is_empty() && !en.is_empty() && zh != en && !has_cjk(en));

@@ -695,7 +695,7 @@ impl WindowSession {
     pub fn review_github_package(
         &self,
         bytes: Vec<u8>,
-        github: super::github::GithubSourceRecord,
+        github: Option<super::github::GithubSourceRecord>,
     ) -> Result<Id, ErrorCode> {
         self.client.review_github(bytes, github)
     }

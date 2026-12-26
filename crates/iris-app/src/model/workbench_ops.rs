@@ -31,7 +31,8 @@ use crate::plugins::{
     WorkbenchEnterOutcome, WorkbenchExitOutcome, WorkbenchExitReason, WorkbenchPages,
     WorkbenchRangeState, build_workbench_consent_prompt,
 };
-use crate::workbench::{BackupImportOutcome, WorkbenchDomainChanges};
+use crate::telemetry::TelemetryPolicy;
+use crate::workbench::{BackupImportOutcome, PersistMode, WorkbenchDomainChanges};
 
 /// Outcome returned after copying standard profile files into `portable_data/`
 /// and reloading all affected in-memory controllers.
@@ -882,6 +883,32 @@ impl<S> AppModel<S> {
         }
     }
 
+    pub fn telemetry_policy(&self) -> TelemetryPolicy {
+        let settings = self.settings();
+        if !settings.telemetry_enabled
+            || settings.privacy_mode
+            || self.is_safe_mode()
+            || self.workbench.is_settings_write_blocked()
+            || self.workbench.settings_save_pending()
+        {
+            TelemetryPolicy::Off
+        } else if settings.telemetry_errors {
+            TelemetryPolicy::Diagnostics
+        } else {
+            TelemetryPolicy::Activity
+        }
+    }
+
+    pub fn set_telemetry_enabled(&mut self, enabled: bool) -> WorkbenchDomainChanges {
+        self.workbench
+            .commit_settings_edit(PersistMode::Immediate, |s| s.telemetry_enabled = enabled)
+    }
+
+    pub fn set_telemetry_errors(&mut self, enabled: bool) -> WorkbenchDomainChanges {
+        self.workbench
+            .commit_settings_edit(PersistMode::Immediate, |s| s.telemetry_errors = enabled)
+    }
+
     pub fn set_auto_update_mode(
         &mut self,
         mode: AutoUpdateMode,
@@ -1116,6 +1143,18 @@ impl<S: SessionPort> AppModel<S> {
         now: Instant,
         retire_peer_edits: impl FnOnce(&[PortableProfileFile]),
     ) -> Result<(PortableImportOutcome, PluginBatchOutcome), PortableImportError> {
+        // The portable importer retains telemetry choices from the locked file.
+        // An unsaved opt-out may exist only in memory. Allow a normal save retry
+        // instead of replacing it or latching a permanent file error.
+        if self.workbench.settings_save_pending()
+            && candidate
+                .available_files
+                .contains(&PortableProfileFile::Settings)
+        {
+            return Err(PortableImportError::TargetWriteBlocked(vec![
+                PortableProfileFile::Settings.file_name(),
+            ]));
+        }
         let target_dir = &candidate.target_dir;
         let mut blocked = self.write_blocked_configs();
         if self.catalog.store().is_annotations_write_blocked() {

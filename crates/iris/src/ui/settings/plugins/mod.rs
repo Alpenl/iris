@@ -25,7 +25,7 @@ use super::super::kit::{
     surface_card, vstack,
 };
 use super::super::state::{BuiltinDialog, PluginsView, SettingsTab};
-use super::super::strings::settings::workspace as s_ws;
+use super::super::strings::settings::{account, workspace as s_ws};
 use super::super::views::model_listener;
 use super::{SubViewTabStrip, render_sub_view_tabs};
 use crate::assets::Icon;
@@ -423,6 +423,18 @@ fn render_discover(
                     )
                     .on_click(model_listener(model, |this, _, _, cx| {
                         this.choose_plugin_package(cx);
+                    })),
+                )
+                .child(
+                    chip_button(
+                        "my-private-plugins",
+                        account::private_plugins(loc),
+                        false,
+                        t,
+                    )
+                    .on_click(model_listener(model, |this, _, w, cx| {
+                        this.switch_settings_tab(SettingsTab::General, false, Some(w), cx);
+                        this.show_general_view(super::super::state::GeneralView::Account, w, cx);
                     })),
                 ),
         );
