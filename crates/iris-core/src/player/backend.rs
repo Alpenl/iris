@@ -2572,6 +2572,90 @@ mod tests {
     }
 
     #[test]
+    fn legacy_ass_without_script_info_loads_from_a_staged_copy() {
+        let dir = crate::test_util::TestDir::new("legacy-ass-subtitle");
+        let audio_path = dir.join("legacy.wav");
+        let subtitle_path = dir.join("legacy.ass");
+        std::fs::write(&audio_path, silent_wav(1)).unwrap();
+        let cue = "缺少段头的旧字幕";
+        let subtitle = format!(
+            "\u{feff}[V4+ Styles]\r\n\
+             Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\r\n\
+             Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\r\n\
+             \r\n\
+             [Events]\r\n\
+             Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n\
+             Dialogue: Marked=0,0:00:00.00,0:00:03.00,Default,,0000,0000,0000,,{cue}\r\n"
+        );
+        std::fs::write(&subtitle_path, &subtitle).unwrap();
+
+        let mut session = Session::new_headless(true).unwrap();
+        let mut events = session.events().unwrap();
+        session
+            .load(&audio_path, Some(Kind::Audio), None, 0.5, true)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            while let Ok(update) = events.try_recv() {
+                session.apply_update(&update);
+            }
+            session.flush_deferred();
+            if session.is_loaded() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "audio load timed out");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        session
+            .execute(Command::LoadSubtitle {
+                path: subtitle_path.clone(),
+                slot: SubtitleSlot::Primary,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            while let Ok(update) = events.try_recv() {
+                session.apply_update(&update);
+            }
+            session.flush_deferred();
+            if session.state().current_sub_text.as_deref() == Some(cue) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected the cue from the headerless ASS, got {:?}",
+                session.state().current_sub_text
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let subtitles = session.tracks_of(crate::player::TrackKind::Sub);
+        assert_eq!(subtitles.len(), 1);
+        let external_path = subtitles[0]
+            .external_path
+            .as_deref()
+            .expect("the staged subtitle path should be visible in the track list");
+        assert_ne!(external_path, subtitle_path.to_str().unwrap());
+        assert!(external_path.contains("iris-subtitle-repair-"));
+        assert_eq!(std::fs::read(&subtitle_path).unwrap(), subtitle.as_bytes());
+
+        let unreadable = dir.join("unreadable.ass");
+        std::fs::write(&unreadable, "not an SSA subtitle\r\n").unwrap();
+        let error = session
+            .execute(Command::LoadSubtitle {
+                path: unreadable,
+                slot: SubtitleSlot::Primary,
+            })
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<crate::player::PlayerActionError>(),
+            Some(&crate::player::PlayerActionError::SubtitleLoadFailed)
+        );
+        assert!(format!("{error:#}").contains("mpv error"));
+        session.shutdown();
+    }
+
+    #[test]
     fn apply_settings_pushes_independent_primary_and_secondary_sub_positions() {
         let mut session = Session::new_headless(true).unwrap();
         let settings = crate::settings::Settings {

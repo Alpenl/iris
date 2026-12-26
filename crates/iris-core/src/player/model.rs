@@ -108,6 +108,8 @@ pub enum PlayerActionError {
     NoVisualMedia,
     InvalidSubtitlePath,
     SubtitleFileNotFound,
+    /// The subtitle backend could not load an otherwise readable file.
+    SubtitleLoadFailed,
     /// mpv takes UTF-8 paths; a lossy conversion would name a different file.
     NonUnicodePath,
 }
@@ -126,6 +128,7 @@ impl std::fmt::Display for PlayerActionError {
             Self::SubtitleFileNotFound => {
                 f.write_str("subtitle path does not exist or is not a regular file")
             }
+            Self::SubtitleLoadFailed => f.write_str("the player could not load the subtitle file"),
             Self::NonUnicodePath => f.write_str("path is not valid Unicode and cannot reach mpv"),
         }
     }

@@ -4,6 +4,8 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+- Load legacy local SSA/ASS subtitles that lack the `[Script Info]` section by handing mpv a repaired temporary copy. The original subtitle file is left untouched.
+- Report a subtitle file that the player cannot read as an unsupported or damaged subtitle instead of a generic unavailable action.
 - Fix intermittent failures when scanning loudness or extracting study audio from short clips.
 - Keep the episode list when playing from a versioned season so automatic playback can continue across episode ranges. The playlist follows the playing episode until you select a different range.
 - Fix keyboard focus for workbench search and episode jumps in the workbench and playlist. Enter now stays in the active field.

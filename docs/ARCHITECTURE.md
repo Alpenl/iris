@@ -42,6 +42,7 @@ crates/
 - `crates/iris-core/src/player/`：
   - `machine.rs` + `machine/reduce.rs` + `model.rs` + `backend.rs` + `inspect.rs`：不依赖 `libmpv` 即可独立单测的纯状态机 `PlayerMachine`、穷尽生命周期变体 `MediaSourceState::{Idle, Opening, Loaded, Failed}`（收拢 `entry_id`、`OpeningTransport` / `LoadedTransport` / `FailedTransport`、`in_flight_adds`、`deferred_local_subs`、`dirty`、`reattach_on_load`、`FailedEnhancements` 与 `eof_paused`，令非法标志位组合不可表达）、双字幕（`secondary-sid` / `secondary-sub-visibility`）、`sub-pos`、可读文本字幕轨判定（`Track.{external_path, is_text_codec, is_readable_text_subtitle()}`，明确排除 PGS/VobSub/DVD/DVB/XSUB 位图字幕）与有界实时 `sub-text` 观测（`MAX_SUB_TEXT_BYTES = 4 KiB`、`SessionEvent::SubTextChanged`、`PlaybackState.current_sub_text`，副字幕对应 `secondary-sub-text` 与 `secondary_sub_text`）、容器标签 `PlaybackState.tags`（歌名、歌手、专辑、内嵌歌词）、`audio-delay`、软音量增益 `volume_boost`（`volume-max` 100/150）与 `audio_pitch_correction` 状态控制、声明式副作用 `MpvOp` 与批次属性合并纯函数 `coalesce_updates`。
   - `time_parse.rs`：无状态跳转时间解析器 `parse_jump_timestamp`（支持秒/`MM:SS`/`H:MM:SS`、`P%` 百分比与相对 `+`/`-` 偏移并严格拦截 NaN/溢出/越界）。
+  - `subtitle_repair.rs`：本地旧式 SSA/ASS 缺少 `[Script Info]` 段时的修复暂存 `SubtitleRepairStaging`；只在会话临时目录放置带段头的副本交给 mpv，源字幕文件不变。
   - `recovery.rs`：跨平台视频轨恢复状态机 `VideoRecoveryHandle`（由 `EventPump` 驱动异步 `vid` 查询，供渲染层在设备重建后恢复活跃视频轨）。
   - `relay.rs` + `scoped.rs` + `enhance.rs`：会话级 HTTP(S) 密封回环中继（按 `RelayWorkerBudget` 限流）、`ScopedStream` / `MonitorLutFilter` 窄接口挂载及插件增强生命周期。
 - `crates/iris-core/src/{safe_mode,ownership}.rs`：

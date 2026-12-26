@@ -16,6 +16,7 @@ mod relay;
 mod scoped;
 mod study;
 pub use study::{FrameCapture, VideoFrame, audio_segment};
+mod subtitle_repair;
 mod time_parse;
 
 use std::cell::RefCell;
@@ -170,6 +171,8 @@ pub struct Session {
     subtitle_scale: f64,
     /// Preserves initial pause in `Session::new_headless(true)` integration tests.
     start_paused: bool,
+    /// Repaired copies of legacy local subtitles that mpv's ASS probe rejects.
+    subtitle_repair: subtitle_repair::SubtitleRepairStaging,
 }
 
 impl Session {
@@ -211,6 +214,7 @@ impl Session {
             photo_background: PhotoBackground::default(),
             subtitle_scale: DEFAULT_SUB_SCALE,
             start_paused,
+            subtitle_repair: subtitle_repair::SubtitleRepairStaging::default(),
         })
     }
 
