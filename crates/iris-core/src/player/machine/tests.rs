@@ -2322,6 +2322,108 @@ fn loaded_local_machine() -> PlayerMachine {
     machine
 }
 
+fn paused_audio() -> PlayerMachine {
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    machine.begin_load(
+        1,
+        identity("file:///test.wav", Kind::Audio),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    let _ = machine.promote_opening_to_loaded();
+    machine.state.paused = true;
+    machine.state.duration = 3.;
+    machine
+}
+
+fn transport(machine: &mut PlayerMachine, event: SessionEvent) {
+    machine.state.observe_transport(&event);
+    let _ = machine.reduce_event(&event, EnhancementView::default());
+}
+
+fn land(machine: &mut PlayerMachine, command: Command, position: f64) {
+    machine.state.track_submission(&command, 2);
+    transport(machine, SessionEvent::CommandReply { id: 2, error: 0 });
+    transport(machine, SessionEvent::Seek);
+    transport(machine, SessionEvent::Position(position));
+}
+
+#[test]
+fn paused_audio_seek_uses_only_the_latest_confirmed_target_until_resume() {
+    let mut m = paused_audio();
+    m.state.track_submission(&Command::SeekAbsolute(1.4), 1);
+    m.state.track_submission(&Command::SeekAbsolute(1.5), 2);
+    transport(&mut m, SessionEvent::CommandReply { id: 1, error: 0 });
+    transport(&mut m, SessionEvent::Seek);
+    transport(&mut m, SessionEvent::Position(1.4));
+    assert_eq!(m.state.time_pos, 1.4);
+    transport(&mut m, SessionEvent::CommandReply { id: 2, error: 0 });
+    transport(&mut m, SessionEvent::Position(1.41));
+    assert_eq!(m.state.time_pos, 1.41);
+    transport(&mut m, SessionEvent::Seek);
+    transport(&mut m, SessionEvent::Position(1.499_982));
+    assert_eq!(m.state.time_pos, 1.5);
+    transport(&mut m, SessionEvent::Speed(1.01));
+    transport(&mut m, SessionEvent::Position(1.497_951));
+    assert_eq!(m.state.time_pos, 1.5);
+    // The null output can report more than half a second of drift at 2x.
+    transport(&mut m, SessionEvent::Speed(2.));
+    transport(&mut m, SessionEvent::Position(0.935529));
+    assert_eq!(m.state.time_pos, 1.5);
+    transport(&mut m, SessionEvent::Paused(false));
+    transport(&mut m, SessionEvent::Position(1.51));
+    assert_eq!(m.state.time_pos, 1.51);
+}
+
+#[test]
+fn paused_audio_seek_releases_on_discontinuities_and_never_overrides_video() {
+    for event in [
+        SessionEvent::Seek,
+        SessionEvent::Audio("2".into()),
+        SessionEvent::Ended(true),
+        SessionEvent::QueueOverflow,
+        SessionEvent::Error(-1),
+    ] {
+        let mut m = paused_audio();
+        land(&mut m, Command::SeekPercent(50.), 1.33);
+        assert_eq!(m.state.time_pos, 1.5);
+        transport(&mut m, event);
+        transport(&mut m, SessionEvent::Position(1.49));
+        assert_eq!(m.state.time_pos, 1.49);
+    }
+    let mut m = loaded_local_machine();
+    m.state.paused = true;
+    m.state.duration = 3.;
+    land(&mut m, Command::SeekAbsolute(1.5), 1.48);
+    assert_eq!(m.state.time_pos, 1.48);
+}
+
+#[test]
+fn paused_audio_seek_respects_rejection_other_landings_and_new_commands() {
+    let mut m = paused_audio();
+    m.state.track_submission(&Command::SeekAbsolute(1.5), 1);
+    transport(&mut m, SessionEvent::CommandReply { id: 1, error: -1 });
+    transport(&mut m, SessionEvent::Position(1.49));
+    assert_eq!(m.state.time_pos, 1.49);
+    land(&mut m, Command::SeekAbsolute(1.5), 0.5);
+    assert_eq!(m.state.time_pos, 0.5);
+    transport(&mut m, SessionEvent::Position(1.499));
+    assert_eq!(m.state.time_pos, 1.499);
+    land(&mut m, Command::SeekAbsolute(1.5), 1.499);
+    land(&mut m, Command::SeekPercentFast(50.), 1.46);
+    assert_eq!(m.state.time_pos, 1.46);
+    land(&mut m, Command::SeekAbsolute(1.5), 1.499);
+    m.begin_load(
+        2,
+        identity("file:///next.wav", Kind::Audio),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    assert_eq!(m.state.paused_seek_target, None);
+}
+
 #[test]
 fn subtitle_slots_are_exclusive_and_swap_when_cross_selected() {
     let mut machine = PlayerMachine::new(CommandReceipts::new());

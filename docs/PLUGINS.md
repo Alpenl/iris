@@ -1,6 +1,6 @@
 # Iris 插件开发指南（protocol: 2 / ABI: 2）
 
-[可选依赖、配套包审核及文本交付](PLUGIN_DEPENDENCIES.md) 使用本地候选接口。尚未切换线上目录。
+[可选依赖、配套包审核及文本交付](PLUGIN_DEPENDENCIES.md) 使用 Iris v0.0.62 的接口。影音纪要通过 `iris.notes` 向[本体通用笔记](PLUGIN_STUDY.md)追加文本。SDK 的学习笔记示例保留独立存储。
 
 ## 目录与分季工作台（接口 0.1.8）
 
@@ -25,12 +25,16 @@ Rust 包 `iris-api` 和 `iris-plugin-sdk` 使用 Cargo 版本 `0.8.0`。清单�
 在「设置 → 插件」中提供三个子页：**已安装（Installed）**、**发现（Discover）**与**权限（Permissions）**，覆盖插件浏览、安装（含开发版侧载）、详情管理与权限审计：
 - **只读社区插件与主题目录（`registry.json`）**：打开「设置 → 插件 → 发现」顶部即展示「社区目录」，默认从 `https://raw.githubusercontent.com/iris-plugins/.github/main/registry.json` 拉取并按分类/关键词浏览经审核收录的社区主题皮肤与插件，仓库由作者各自维护（仓库内同步示例索引见 [examples/registry.json](../examples/registry.json)，完整 Schema、收录规则与安全规则见 [社区目录规范](PLUGIN_REGISTRY.md)）。目录仅作只读发现，点击「安装…」前严格校验 `min_iris_version` 与必填 `api_version`，随后 100% 路由至下述 GitHub 安装校验与权限审核流，不引入任何新信任边界；同标签页下的「权限」子页提供按 5 类高敏感能力分组汇总的权限审计总览，点击插件条目可直接进入其详情页。
 - **从 GitHub 安装（npm 风格）**：在「设置 → 插件 → 发现」下方的「手动安装」卡片点击「GitHub 仓库…」（或通过命令面板）输入 `owner/repo`、`github:owner/repo`、`owner/repo#v0.1.0`（或 `@v0.1.0` 锁定版本）及完整 GitHub 仓库/Release 链接。宿主优先读取 GitHub Releases 的 `SHA256SUMS` / `latest.json`（回退 `api.github.com` 资产 `digest`），流式校验 `.irisplugin` 的 `SHA-256` 摘要与 Wasm 模块后打开宿主权限审核弹窗，不在批准前执行模块。
+- **我的私有插件**。在「发现」点击「我的私有插件」，或打开「常规 → 账号与诊断」。登录或绑定 GitHub 后点击「选择仓库」，仅为需要的仓库安装 GitHub App，再刷新列表。
+  - 列表包含本人拥有的私有仓库，以及通过[组织成员身份](https://docs.github.com/en/rest/repos/repos#list-repositories-for-the-authenticated-user)可以读取的私有仓库。仅受邀协作的仓库不在范围内。对组织仓库，请让管理员在对应组织下安装 App 并选中目标仓库。[GitHub App 用户令牌](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app)只能读取用户和 App 共同获准访问的内容，无需写入权限。
+  - 请把不超过 32 MiB 的 `.irisplugin` 上传到最新正式 Release，确认 [GitHub 资产](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)带有 SHA-256 摘要。草稿和预发布不列出。每次最多检查 120 个仓库、256 个包，限时 90 秒。
+  - 选择安装后按资产 ID 下载，核对摘要并复用宿主权限审核。若下载期间切换到其他应用，请回到播放器窗口查看审核。安装按本地包管理，更新时重新选择安装。退出账号会取消待下载的私有包，保留已经安装的插件。
 - **从本地安装**：在「设置 → 插件 → 发现」下方的「手动安装」卡片点击「本地安装包…」选择 `.irisplugin` 包，经同样的快照校验与权限审核后安装。
 - **本地开发目录侧载与热重载（正式版需在「设置 → 插件 → 发现 → 开发者模式」手动打开，默认关闭；debug / `--features devtools` 构建始终可用）**：打开后在同一卡片点击「开发目录…」选择本地解压插件目录（或通过 `scripts/iris-plugin.py open` / `IRIS_CONTROL` 的 `plugin_dev_open` 触发），首次加载仍须经标准宿主权限审核与 Wasm 预编译；后续在「已安装」中点击该插件进入详情页并点击「热重载」（或运行 `scripts/iris-plugin.py reload` / `plugin_reload`）时，若权限与 `network` 声明未扩张则保留原 `installation_id`（凭据、Cookie 与插件状态不丢失）原地热替换生效，若新增能力或变更网络范围则自动升级回权限审核弹窗（`Review`）。
 
 在「设置 → 插件 → 已安装」点击任一插件行进入**插件详情页**，可集中查看运行状态、提供的功能（主题/数据源/命令快捷入口，若清单声明了 `settings_command_id` 则额外呈现一键「插件设置 / Settings」按钮直接派发该命令）、GitHub 来源与更新策略、已授予权限、删除入口以及可展开的**运行诊断**抽屉：宿主为每个插件维护 64 条有界环形日志缓冲（统一经 `iris_core::logging::redact_text` 脱敏、剥离控制/双向字符并按 512B 截断，限流丢弃计入 `dropped_logs`），集中记录 `HostCommand::Log`、`GuestError`、命令校验失败与 Wasm trap；抽屉同步展示实时 `Ledger` 各类配额占用，并支持刷新、清空与一键复制脱敏诊断报告。
 
-从 GitHub 安装且未锁定 `#tag` 的插件默认开启自动更新。Iris 会在启动后和每 12 小时检查一次。可在「已安装」中检查全部插件，或在详情页的「来源与更新」中单独检查、开关自动更新和解除版本锁定。
+从 GitHub 公开仓库安装且未锁定 `#tag` 的插件默认开启自动更新。Iris 会在启动后和每 12 小时检查一次。可在「已安装」中检查全部插件，或在详情页的「来源与更新」中单独检查、开关自动更新和解除版本锁定。
 
 - 只有同一 `owner/repo` 和插件 ID 的候选包通过 SHA-256、接口版本、清单和模块校验后，才能进入更新流程。正常更新沿用 `installation_id`，保留登录状态和配置。候选需要更高接口版本时，后台检查跳过，手动检查会提示升级 Iris。
 - 新增权限或网络范围变化时，需要用户重新审核。若旧包已无法解析，但仍有可验证的 GitHub 安装记录，仍可查找同源更新。此时必须重新审核新包，宿主不会为了读出版本号而运行旧包。
@@ -62,7 +66,7 @@ Rust 包 `iris-api` 和 `iris-plugin-sdk` 使用 Cargo 版本 `0.8.0`。清单�
 
 ## 2. 选择与宿主接口对应的 SDK
 
-Iris v0.0.43 使用已发布的 [iris-api](https://crates.io/crates/iris-api/0.0.3) 与 [iris-plugin-sdk](https://crates.io/crates/iris-plugin-sdk/0.0.3)。[社区模板](https://github.com/iris-plugins/iris-plugin-template)以这版为最低目标。v0.0.44–v0.0.53 的宿主 API 是 `0.1.0`，v0.0.54–v0.0.59 是 `0.1.1`，v0.0.60 是 `0.1.2`，v0.0.61 是 `0.1.4`。当前主干宿主 API `0.1.5` 延续 `0.1.x` 冻结契约，可加载声明 `0.0.3` 或 `0.1.0` 至 `0.1.5` 的插件。Rust 包版本为 `0.5.0`，详见[接口升级指南](PLUGIN_API_0_0_1_MIGRATION.md)。脚手架默认将检出版本的源码与许可证放入 `vendor/`，请和工作流一起提交。
+Iris v0.0.43 使用已发布的 [iris-api](https://crates.io/crates/iris-api/0.0.3) 与 [iris-plugin-sdk](https://crates.io/crates/iris-plugin-sdk/0.0.3)。[社区模板](https://github.com/iris-plugins/iris-plugin-template)以这版为最低目标。v0.0.44–v0.0.53 的宿主 API 是 `0.1.0`，v0.0.54–v0.0.59 是 `0.1.1`，v0.0.60 是 `0.1.2`，v0.0.61 是 `0.1.4`。Iris v0.0.62 的宿主 API 为 `0.1.8`，可加载声明 `0.0.3` 或 `0.1.0` 至 `0.1.8` 的插件。对应的 Rust 包版本为 `0.8.0`，详见[接口升级指南](PLUGIN_API_0_0_1_MIGRATION.md)。脚手架默认将检出版本的源码与许可证放入 `vendor/`，请和工作流一起提交。
 
 API 与 SDK 通过 `.github/workflows/plugin-sdk-publish.yml` 同步发布。变更发布包内容必须升版本。兼容变更递增补丁位，破坏既有插件的变更才切换系列。完整规则、协商示例与发布步骤见[升级指南](PLUGIN_API_0_0_1_MIGRATION.md)。
 

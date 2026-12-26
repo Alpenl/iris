@@ -1,4 +1,4 @@
-//! Compatibility staging for local legacy SSA/ASS subtitles that lack a
+//! File format normalization for local legacy SSA/ASS subtitles that lack a
 //! `[Script Info]` section.
 //!
 //! FFmpeg's ASS probe only accepts text that starts with `[Script Info]`, so
@@ -21,7 +21,7 @@ const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 #[derive(Default)]
 pub(in crate::player) struct SubtitleRepairStaging {
     dir: Option<TempDir>,
-    staged: HashMap<PathBuf, PathBuf>,
+    staged: HashMap<(PathBuf, [u8; 32]), PathBuf>,
 }
 
 impl SubtitleRepairStaging {
@@ -29,17 +29,21 @@ impl SubtitleRepairStaging {
     /// local SSA/ASS file is missing its `[Script Info]` section. `None` means
     /// the original path is used unchanged.
     pub(in crate::player) fn prepare(&mut self, path: &Path) -> Option<PathBuf> {
-        if let Some(staged) = self.staged.get(path) {
+        // A subtitle can be edited and reopened at the same path in this session.
+        // Keep earlier generations immutable while mpv still references them.
+        let repaired = repaired_subtitle(path)?;
+        let digest = ring::digest::digest(&ring::digest::SHA256, &repaired);
+        let key = (path.to_owned(), digest.as_ref().try_into().ok()?);
+        if let Some(staged) = self.staged.get(&key) {
             return Some(staged.clone());
         }
-        let repaired = repaired_subtitle(path)?;
         let index = self.staged.len();
         let file_name = path.file_name()?.to_str()?;
         let directory = self.staging_dir()?.path().to_path_buf();
         let destination = directory.join(format!("{index:03}-{file_name}"));
         destination.to_str()?;
         fs::write(&destination, repaired).ok()?;
-        self.staged.insert(path.to_path_buf(), destination.clone());
+        self.staged.insert(key, destination.clone());
         Some(destination)
     }
 
@@ -154,6 +158,21 @@ mod tests {
             staged.file_name().and_then(|name| name.to_str()),
             Some("000-legacy.ass")
         );
+    }
+
+    #[test]
+    fn reopening_an_edited_file_does_not_reuse_stale_text() {
+        let dir = TestDir::new("subtitle-repair-edit");
+        let source = dir.join("episode.ssa");
+        let mut staging = SubtitleRepairStaging::default();
+        fs::write(&source, "[Events]\nDialogue: old").unwrap();
+        let first = staging.prepare(&source).unwrap();
+        fs::write(&source, "[Events]\nDialogue: new").unwrap();
+        let next = staging.prepare(&source).unwrap();
+        assert!(fs::read_to_string(first).unwrap().ends_with("old"));
+        assert!(fs::read_to_string(next).unwrap().ends_with("new"));
+        fs::write(&source, "[Script Info]\n[Events]\nDialogue: new").unwrap();
+        assert!(staging.prepare(&source).is_none());
     }
 
     #[test]

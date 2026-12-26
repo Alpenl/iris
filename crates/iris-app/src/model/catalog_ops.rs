@@ -869,24 +869,39 @@ impl<S: SessionPort> AppModel<S> {
         (next, wb)
     }
 
-    pub fn remove_queue_at(&mut self, ix: usize) -> Option<QueueItem> {
-        let removed = self.catalog.remove_queue_at(ix);
-        if removed.is_some() {
-            if self.catalog.queue().is_empty() {
-                self.queue_pause_after_each = false;
-            }
-            self.save_queue_if_allowed();
+    fn queue_items_removed(&mut self) {
+        if self.catalog.queue().is_empty() {
+            self.queue_pause_after_each = false;
         }
-        removed
+        self.save_queue_if_allowed();
+    }
+
+    /// Validate the whole selection before mutation, then use the normal
+    /// removal path for cursor, metadata and return-to-source bookkeeping.
+    pub fn remove_queue_indices(&mut self, indices: &std::collections::BTreeSet<usize>) -> bool {
+        if indices
+            .last()
+            .is_none_or(|&last| last >= self.catalog.queue().len())
+        {
+            return false;
+        }
+        for &ix in indices.iter().rev() {
+            self.catalog.remove_queue_at(ix);
+        }
+        self.queue_items_removed();
+        true
+    }
+
+    pub fn remove_queue_at(&mut self, ix: usize) -> Option<QueueItem> {
+        let removed = self.catalog.remove_queue_at(ix)?;
+        self.queue_items_removed();
+        Some(removed)
     }
 
     pub fn remove_queue_uri(&mut self, uri: &MediaUri) -> bool {
         let removed = self.catalog.remove_queue_uri(uri);
         if removed {
-            if self.catalog.queue().is_empty() {
-                self.queue_pause_after_each = false;
-            }
-            self.save_queue_if_allowed();
+            self.queue_items_removed();
         }
         removed
     }

@@ -632,7 +632,7 @@ enum Command {
         window: Id,
         id: Id,
         bytes: Vec<u8>,
-        github: GithubSourceRecord,
+        github: Option<GithubSourceRecord>,
     },
     ApplyGithubUpdate {
         window: Id,

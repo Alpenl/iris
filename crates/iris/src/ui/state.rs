@@ -523,6 +523,7 @@ pub(crate) enum SettingsTab {
 pub(crate) enum GeneralView {
     Basic,
     DataBackup,
+    Account,
 }
 
 /// Sub-page of Settings -> Appearance.

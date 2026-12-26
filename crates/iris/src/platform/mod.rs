@@ -36,6 +36,8 @@ pub(crate) enum SyntheticMouse {
     /// Signed vertical wheel notches. Positive values scroll up.
     Wheel(i16),
     Click,
+    ToggleClick,
+    ShiftClick,
     DoubleClick,
     RightClick,
     DragStart,

@@ -276,8 +276,13 @@ impl<S: SessionPort> AppModel<S> {
         out
     }
 
-    pub fn confirm_delivery(&mut self, id: Id, approved: bool) -> PluginBatchOutcome {
-        self.plugins.confirm_delivery(id, approved)
+    pub fn confirm_delivery(
+        &mut self,
+        id: Id,
+        approved: bool,
+        append: impl FnOnce(&str) -> iris_api::v2::DeliveryOutcome,
+    ) -> PluginBatchOutcome {
+        self.plugins.confirm_delivery(id, approved, append)
     }
 
     pub fn expire_delivery(&mut self, id: Id) {
@@ -828,17 +833,25 @@ impl<S: SessionPort> AppModel<S> {
         &mut self,
         raw_spec: &str,
     ) -> Result<PluginBatchOutcome, String> {
-        let _ = iris_plugin_host::GithubPluginSpec::parse_for(raw_spec, self.active_locale)?;
-        if self.plugins.is_github_installing().is_some() {
-            return Err(self
-                .active_locale
-                .pick(
-                    "已有 GitHub 插件正在下载或等待审核，请稍候",
-                    "Another GitHub plugin download or review is already in progress",
-                )
-                .to_owned());
-        }
         let mut out = self.plugins.install_plugin_from_github(raw_spec)?;
+        self.reconcile_plugin_outcome(&mut out);
+        Ok(out)
+    }
+
+    pub(crate) fn install_private_plugin(
+        &mut self,
+        plugin: iris_plugin_host::PrivatePlugin,
+        token: String,
+        session_cancel: iris_base::rt::CancelToken,
+    ) -> Result<PluginBatchOutcome, String> {
+        let mut out = self.plugins.start_github_install(
+            iris_plugin_host::GithubInstall::Private {
+                plugin,
+                token,
+                session_cancel,
+            },
+            None,
+        )?;
         self.reconcile_plugin_outcome(&mut out);
         Ok(out)
     }
@@ -906,13 +919,13 @@ impl<S: SessionPort> AppModel<S> {
         })
     }
 
-    pub fn flush_shared_idle_github_updates(
+    pub fn poll_window_github_updates(
         &mut self,
         active_plugins_elsewhere: &BTreeSet<String>,
     ) -> PluginBatchOutcome {
         let mut out = self
             .plugins
-            .flush_shared_idle_github_updates(self.playback.session(), active_plugins_elsewhere);
+            .poll_window_github_updates(self.playback.session(), active_plugins_elsewhere);
         self.reconcile_plugin_outcome(&mut out);
         out
     }

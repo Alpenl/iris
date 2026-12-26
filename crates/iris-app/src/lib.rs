@@ -3,13 +3,16 @@
 //! Coordinates `iris-core` domain engines and the `iris-plugin-host` facade without
 //! depending on `gpui`, native windowing crates, or `iris-mpv` directly.
 
+pub mod account;
 pub mod catalog;
 pub mod i18n;
 pub mod model;
 pub mod playback;
 pub mod plugins;
+mod service;
 pub mod sidebar_pages;
 pub(crate) mod state_util;
+pub mod telemetry;
 pub mod text_match;
 pub mod updater;
 pub mod window_routing;

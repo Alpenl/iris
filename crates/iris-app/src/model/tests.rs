@@ -504,6 +504,110 @@ fn build_test_app_model(
 }
 
 #[test]
+fn telemetry_gates_follow_the_profile_and_restores_cannot_reenable_uploads() {
+    use crate::telemetry::TelemetryPolicy::{Activity, Diagnostics, Off};
+    use iris_core::backup::BackupSelection;
+
+    let dir = TempAppDir::new("telemetry");
+    let (mut app, path, _, _) = build_test_app_model(&dir, Rc::default());
+    let peer_dir = TempAppDir::new("telemetry-peer");
+    let (mut peer, _, _, _) = build_test_app_model(&peer_dir, Rc::default());
+    peer.workbench = app.clone_workbench_for_secondary_window().workbench;
+    let backup = app
+        .export_profile_bundle_json("1.0.0", BackupSelection::default())
+        .unwrap();
+    assert_eq!(app.telemetry_policy(), Diagnostics);
+    assert!(app.set_telemetry_errors(false).changed);
+    assert_eq!(app.telemetry_policy(), Activity);
+    app.set_privacy_mode(true);
+    assert_eq!(app.telemetry_policy(), Off);
+    app.set_privacy_mode(false);
+    assert_eq!(app.telemetry_policy(), Activity);
+    assert!(app.set_telemetry_enabled(false).changed);
+    assert!(!app.set_telemetry_enabled(false).changed);
+    peer.apply_workbench_sync_snapshot(&app.export_workbench_sync_snapshot());
+    assert_eq!(peer.telemetry_policy(), Off);
+    assert!(!peer.settings().telemetry_errors);
+    app.import_profile_bundle_bytes(
+        backup.as_bytes(),
+        BackupSelection::default(),
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(app.telemetry_policy(), Off);
+    let persisted = Settings::load_from(&path);
+    assert!(!persisted.telemetry_enabled && !persisted.telemetry_errors);
+    app.set_telemetry_enabled(true);
+    assert_eq!(app.telemetry_policy(), Activity);
+    app.launch_mode = crate::LaunchMode::SafeMode(crate::SafeModeReason::CliFlag);
+    assert_eq!(app.telemetry_policy(), Off);
+    app.launch_mode = crate::LaunchMode::Normal;
+    for invalid in [
+        "privacy_mode = maybe",
+        "telemetry_enabled = no",
+        "telemetry_errors = invalid",
+        "broken",
+    ] {
+        std::fs::write(&path, invalid).unwrap();
+        app.workbench =
+            StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
+        assert!(app.workbench.is_settings_write_blocked());
+        assert_eq!(app.telemetry_policy(), Off);
+        app.set_telemetry_enabled(false);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+    }
+}
+
+#[test]
+fn telemetry_follows_save_failure_retry_and_write_protection_across_windows() {
+    use crate::telemetry::TelemetryPolicy::{Activity, Diagnostics, Off};
+    use iris_core::portable_import::{PortableImportError, probe_portable_import_in};
+
+    let dir = TempAppDir::new("telemetry-retry");
+    let (mut first, path, _, _) = build_test_app_model(&dir, Rc::default());
+    let peer_dir = TempAppDir::new("telemetry-retry-peer");
+    let (mut peer, _, _, _) = build_test_app_model(&peer_dir, Rc::default());
+    peer.workbench = first.clone_workbench_for_secondary_window().workbench;
+    first.playback.session_mut().commands.clear();
+    peer.playback.session_mut().commands.clear();
+    assert_eq!(first.telemetry_policy(), Diagnostics);
+
+    std::fs::create_dir(&path).unwrap();
+    assert!(first.set_telemetry_errors(false).changed);
+    assert!(first.workbench().settings_save_pending());
+    assert_eq!(first.telemetry_policy(), Off);
+    peer.apply_workbench_sync_snapshot(&first.export_workbench_sync_snapshot());
+    assert_eq!(peer.telemetry_policy(), Off);
+    std::fs::remove_dir(&path).unwrap();
+    let standard = TempAppDir::new("telemetry-standard");
+    Settings::default()
+        .save_to(&standard.join("settings.conf"))
+        .unwrap();
+    let candidate = probe_portable_import_in(&standard.path, &dir.path).unwrap();
+    assert!(matches!(
+        peer.import_portable_profile_from(&candidate, Instant::now(), |_| {}),
+        Err(PortableImportError::TargetWriteBlocked(_))
+    ));
+    assert!(!path.exists());
+    assert!(peer.workbench_mut().retry_settings_save());
+    first.apply_workbench_sync_snapshot(&peer.export_workbench_sync_snapshot());
+    assert_eq!(first.telemetry_policy(), Activity);
+    assert_eq!(peer.telemetry_policy(), Activity);
+    assert!(!Settings::load_from(&path).telemetry_errors);
+
+    let corrupt = "telemetry_enabled = malformed\n";
+    std::fs::write(&path, corrupt).unwrap();
+    assert!(peer.set_telemetry_errors(true).changed);
+    assert!(peer.workbench().is_settings_write_blocked());
+    first.apply_workbench_sync_snapshot(&peer.export_workbench_sync_snapshot());
+    assert_eq!(first.telemetry_policy(), Off);
+    assert_eq!(peer.telemetry_policy(), Off);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), corrupt);
+    assert!(first.playback.session().commands.is_empty());
+    assert!(peer.playback.session().commands.is_empty());
+}
+
+#[test]
 fn photo_selection_tracks_an_in_flight_turn_without_retargeting_the_player() {
     use iris_core::catalog::LocalDirectory;
     use iris_core::library::entry_from_path;
@@ -3539,6 +3643,32 @@ fn missing_source_suggests_install_without_interrupting_playback() {
         Some(MediaUri::Local(media))
     );
     app.shutdown_plugins();
+}
+
+#[test]
+fn queue_bulk_removal_rejects_invalid_sets_and_persists_only_survivors() {
+    let dir = TempAppDir::new("queue-bulk");
+    let (mut app, _, store, _) = build_test_app_model(&dir, Default::default());
+    let paths = ["a", "b", "c", "d"].map(|name| dir.join(&format!("{name}.mp4")));
+    let items = paths
+        .iter()
+        .map(|path| {
+            std::fs::write(path, b"stub").unwrap();
+            QueueItem::new(MediaUri::Local(path.clone()), "same title", Kind::Video)
+        })
+        .collect::<Vec<_>>();
+    app.insert_queue_items(items.clone(), None, false);
+    let saved = || iris_core::store::QueueStore::load_from(&store.join("queue.json"));
+    assert!(!app.remove_queue_indices(&Default::default()));
+    assert!(!app.remove_queue_indices(&[1, 4].into()));
+    assert_eq!(app.queue_items_snapshot(), items);
+    assert_eq!(saved().items(), items);
+    assert!(app.remove_queue_indices(&[0, 2].into()));
+    assert_eq!(saved().items(), &[items[1].clone(), items[3].clone()]);
+    assert_eq!(app.queue_items_snapshot(), saved().items());
+    assert!(app.remove_queue_indices(&[0, 1].into()));
+    assert!(saved().items().is_empty());
+    assert!(paths.iter().all(|path| path.is_file()));
 }
 
 #[test]

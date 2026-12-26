@@ -1,4 +1,4 @@
-//! General settings tab split into two sub-pages:
+//! General settings tab with account and diagnostics alongside
 //! `Basic` (UI language, startup window state, privacy mode, file associations) and
 //! `Data & Backup` (portable config backup & restore, config/log paths, history cleanup).
 
@@ -26,7 +26,11 @@ use super::file_associations::render_file_associations_section;
 use crate::platform::{IS_MACOS, reveal_in_file_manager_label};
 use crate::theme::{ThemeFonts, ThemeTokens};
 
-const VIEWS: [GeneralView; 2] = [GeneralView::Basic, GeneralView::DataBackup];
+const VIEWS: [GeneralView; 3] = [
+    GeneralView::Basic,
+    GeneralView::Account,
+    GeneralView::DataBackup,
+];
 
 impl WindowShell {
     pub(in crate::ui) fn confirm_prune_missing(&mut self, cx: &mut Context<Self>) {
@@ -65,6 +69,11 @@ impl WindowShell {
             self.overlays.file_association_status =
                 Some(crate::platform::file_association_status());
             self.refresh_thumbnails(cx);
+        } else if view == GeneralView::Account {
+            super::super::window_manager::WindowManager::account_action(
+                iris_app::account::Action::Restore,
+                cx,
+            );
         } else {
             self.refresh_portable_import_probe();
         }
@@ -474,6 +483,7 @@ pub(super) fn settings_general(
                 cx,
             ))
             .into_any_element(),
+        GeneralView::Account => super::account::render(model, t, cx),
         GeneralView::DataBackup => vstack(14.)
             .w_full()
             .child(render_backup_section(model, loc, t))

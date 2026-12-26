@@ -252,6 +252,31 @@ fn github_spec_matches_same_package_distinguishes_asset_hints() {
 }
 
 #[test]
+fn cancelled_queued_download_releases_its_slot_before_the_worker_resumes() {
+    let handle = PluginUpdaterHandle::new(PluginUpdaterConfig::default(), None);
+    handle.queue.lock().unwrap().worker_running = true;
+    let spec = GithubPluginSpec {
+        owner: "Owner".into(),
+        repo: "iris".into(),
+        target: GithubPluginTarget::Tag("v1".into()),
+        asset_hint: None,
+    };
+    let start = || {
+        handle
+            .start_install(GithubInstall::Public(spec.clone()))
+            .unwrap()
+    };
+    for _ in 0..10 {
+        let download = start();
+        assert!(handle.is_install_in_flight(&spec));
+        drop(download);
+        assert!(handle.installing_spec().is_none());
+        assert!(!handle.is_install_in_flight(&spec));
+    }
+    assert!(handle.queue.lock().unwrap().jobs.is_empty());
+}
+
+#[test]
 fn start_install_rejects_duplicate_in_flight_and_queued_specs() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -294,20 +319,28 @@ fn start_install_rejects_duplicate_in_flight_and_queued_specs() {
         asset_hint: Some("example.nordic-glass.irisplugin".into()),
     };
 
-    handle.start_install(spec_a.clone()).unwrap();
+    let _a = handle
+        .start_install(GithubInstall::Public(spec_a.clone()))
+        .unwrap();
     assert!(handle.is_install_in_flight(&spec_a));
     // Wait until worker has popped spec_a into `active_install` and connected to server.
     accepted_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("worker should start fetching spec_a");
     assert!(handle.is_install_in_flight(&spec_a_case));
-    assert!(handle.start_install(spec_a_case).is_err());
+    assert!(
+        handle
+            .start_install(GithubInstall::Public(spec_a_case))
+            .is_err()
+    );
 
     // A distinct sibling asset on the same tag can still be queued once, but not duplicated.
     assert!(!handle.is_install_in_flight(&spec_b));
-    handle.start_install(spec_b.clone()).unwrap();
+    let _b = handle
+        .start_install(GithubInstall::Public(spec_b.clone()))
+        .unwrap();
     assert!(handle.is_install_in_flight(&spec_b));
-    assert!(handle.start_install(spec_b).is_err());
+    assert!(handle.start_install(GithubInstall::Public(spec_b)).is_err());
 
     handle.shutdown();
     let _ = release_tx.send(());
@@ -340,13 +373,13 @@ fn manual_update_check_upgrades_queued_background_check_and_merges_targets() {
     );
 
     // Block worker on an in-flight install so subsequent Check jobs stay queued.
-    handle
-        .start_install(GithubPluginSpec {
+    let _install = handle
+        .start_install(GithubInstall::Public(GithubPluginSpec {
             owner: "owner".into(),
             repo: "blocker".into(),
             target: GithubPluginTarget::Latest,
             asset_hint: None,
-        })
+        }))
         .unwrap();
     accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
@@ -398,6 +431,24 @@ fn manual_update_check_upgrades_queued_background_check_and_merges_targets() {
 }
 
 #[test]
+fn exiting_worker_cannot_clear_the_next_workers_active_job() {
+    let handle = PluginUpdaterHandle::new(PluginUpdaterConfig::default(), None);
+    handle.queue.lock().unwrap().worker_running = true;
+    let mut guard = WorkerRunningGuard(Some(&handle.queue));
+    assert!(guard.pop_next_job(&handle.cancel).is_none());
+    {
+        let mut queue = handle.queue.lock().unwrap();
+        assert!(!queue.worker_running);
+        queue.worker_running = true;
+        queue.active_job = Some(ActiveJob::FetchRegistry);
+    }
+    drop(guard);
+    let queue = handle.queue.lock().unwrap();
+    assert!(queue.worker_running);
+    assert!(matches!(queue.active_job, Some(ActiveJob::FetchRegistry)));
+}
+
+#[test]
 fn updater_deduplicates_active_registry_review_and_check_jobs() {
     let disabled = PluginUpdaterHandle::disabled();
     assert!(!disabled.is_enabled());
@@ -439,7 +490,7 @@ fn updater_deduplicates_active_registry_review_and_check_jobs() {
         archive_sha256: Some("a".repeat(64)),
         auto_update: true,
     };
-    handle
+    let _review = handle
         .start_review_fetch(
             "p.demo".into(),
             "2.0.0".into(),

@@ -183,7 +183,12 @@ impl Render for SettingsWindow {
         }
         let m = model.read(cx);
         #[cfg(any(debug_assertions, feature = "devtools"))]
-        m.chrome.probes.retry_settings.set(None);
+        {
+            m.chrome.probes.retry_settings.set(None);
+            for slot in &m.chrome.probes.account_controls {
+                slot.set(None);
+            }
+        }
         let t = ThemeTokens::of(cx);
         let title = strings::settings::modal_title(m.ui_locale());
         if window.window_title() != title {

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::time::{Duration, Instant};
 
-use iris_base::net::http_client::{NetworkScope, Request, open_stream, read_bounded};
+use iris_base::net::http_client::{HttpStream, NetworkScope, Request, open_stream, read_bounded};
 use iris_base::rt::CancelToken;
 use iris_core::semver::parse_semver;
 use ring::digest::{Context as ShaContext, SHA256};
@@ -20,7 +20,7 @@ use crate::package::PACKAGE_LIMIT;
 
 const META_MAX_BYTES: usize = 512 * 1024;
 const META_TIMEOUT: Duration = Duration::from_secs(20);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+pub(super) const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 
 const ALLOWED_GITHUB_HOSTS: &[&str] = &[
     "github.com",
@@ -531,7 +531,7 @@ pub(crate) fn download_verified_plugin_bytes(
     let url = parse_trusted_github_url(raw_url, allow_loopback_http)?;
     let scope = github_network_scope(url.clone(), allow_loopback_http);
     let deadline = Instant::now() + DOWNLOAD_TIMEOUT;
-    let mut stream = open_stream(
+    let stream = open_stream(
         Request {
             method: "GET",
             url,
@@ -545,6 +545,15 @@ pub(crate) fn download_verified_plugin_bytes(
     )
     .map_err(|e| format!("Failed to connect to GitHub to download plugin package: {e:#}"))?;
 
+    read_verified_package(stream, &expected, cancel, deadline)
+}
+
+pub(super) fn read_verified_package(
+    mut stream: HttpStream,
+    expected: &str,
+    cancel: &CancelToken,
+    deadline: Instant,
+) -> Result<Vec<u8>, String> {
     if stream.status != 200 {
         return Err(format!(
             "Plugin package download returned HTTP {}",
@@ -592,9 +601,7 @@ pub(crate) fn download_verified_plugin_bytes(
         .collect();
     if actual_hex != expected {
         return Err(format!(
-            "Plugin package SHA-256 verification failed (expected {}..., got {}...)",
-            &expected[..12],
-            &actual_hex[..12]
+            "Plugin package SHA-256 verification failed (expected {expected:.12}..., got {actual_hex:.12}...)"
         ));
     }
     Ok(out)
@@ -622,7 +629,7 @@ pub(crate) fn parse_sha256sums_entries(text: &str) -> Vec<(String, String)> {
     out
 }
 
-fn normalize_sha256(raw: &str) -> Option<String> {
+pub(super) fn normalize_sha256(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let hex = trimmed.strip_prefix("sha256:").unwrap_or(trimmed).trim();
     let lower = hex.to_ascii_lowercase();
